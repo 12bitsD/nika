@@ -1,8 +1,19 @@
+"""Tool runtime, session-scoped allowlists, and single-entry schema airlock.
+
+Spec / Ownership:
+- Owns tool registration, dynamic ToolSpec refinement, per-session identity &
+  allowlist scoping, and session-scoped receipts/lock flags.
+- Single schema airlock: both AgentLoop and invoke_direct pass through
+  `validate()`, so handlers trust JSON Schema types/enums and enforce only
+  module-owned semantic invariants.
+"""
+
 from __future__ import annotations
 
 import asyncio
 import json
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from nextloop import (
@@ -21,26 +32,15 @@ from .contracts import SessionIdentity
 SpecRefiner = Callable[[ToolSpec, Mapping[str, Any]], ToolSpec]
 
 
-def opt_str(args: Mapping[str, Any], key: str) -> str:
-    val = args.get(key)
-    return val if isinstance(val, str) else ""
-
-
-def req_str(args: Mapping[str, Any], key: str) -> str | None:
-    val = args.get(key)
-    return val if isinstance(val, str) else None
-
-
 def _apply_refiners(
     validated: tuple[ValidatedCall, ...],
     refiners: Mapping[str, SpecRefiner],
 ) -> tuple[ValidatedCall, ...]:
+    """Refine validated call specs (e.g. downgrade read-only actions to PARALLEL)."""
     refined: list[ValidatedCall] = []
     for item in validated:
         fn = refiners.get(item.call.name)
         if fn is not None:
-            from dataclasses import replace
-
             refined.append(replace(item, spec=fn(item.spec, item.arguments)))
         else:
             refined.append(item)
@@ -48,6 +48,8 @@ def _apply_refiners(
 
 
 class ScopedToolRuntime:
+    """Session-bound view of NikaToolRuntime enforcing specialist allowlists."""
+
     def __init__(
         self,
         parent: NikaToolRuntime,
@@ -63,11 +65,13 @@ class ScopedToolRuntime:
         }
 
     def catalog(self) -> Sequence[ToolSpec]:
+        """Return only ToolSpecs visible to this session's allowlist."""
         return tuple(self._visible.values())
 
     def validate(
         self, calls: Sequence[ToolCall]
     ) -> tuple[tuple[ValidatedCall, ...], tuple[ValidationIssue, ...]]:
+        """Validate calls against the scoped catalog and apply dynamic refiners."""
         validated, issues = validate_calls(calls, self._visible)
         return self._parent.refine_calls(validated), issues
 
@@ -82,6 +86,7 @@ class ScopedToolRuntime:
         step: int,
         cancel: asyncio.Event,
     ) -> ToolOutcome:
+        """Guard session identity and allowlist before delegating to parent."""
         if session_id != self._identity.session_id:
             return Completed(
                 f"Session identity mismatch: expected {self._identity.session_id}",
@@ -103,6 +108,8 @@ class ScopedToolRuntime:
 
 
 class NikaToolRuntime:
+    """Shared tool registry + per-session identity, receipts, and lock flags."""
+
     def __init__(self) -> None:
         self._registry = ToolRegistry()
         self._refiners: dict[str, SpecRefiner] = {}
@@ -117,6 +124,7 @@ class NikaToolRuntime:
         *,
         refiner: SpecRefiner | None = None,
     ) -> None:
+        """Register a tool handler with an optional dynamic ToolSpec refiner."""
         self._registry.register(spec, handler)
         if refiner is not None:
             self._refiners[spec.name] = refiner
@@ -124,14 +132,17 @@ class NikaToolRuntime:
     def refine_calls(
         self, validated: tuple[ValidatedCall, ...]
     ) -> tuple[ValidatedCall, ...]:
+        """Apply registered dynamic refiners to already-validated calls."""
         return _apply_refiners(validated, self._refiners)
 
     def catalog(self) -> Sequence[ToolSpec]:
+        """Return all registered ToolSpecs."""
         return self._registry.catalog()
 
     def validate(
         self, calls: Sequence[ToolCall]
     ) -> tuple[tuple[ValidatedCall, ...], tuple[ValidationIssue, ...]]:
+        """Run JSON Schema validation via nextloop and apply dynamic refiners."""
         validated, issues = self._registry.validate(calls)
         return self.refine_calls(validated), issues
 
@@ -146,6 +157,7 @@ class NikaToolRuntime:
         step: int,
         cancel: asyncio.Event,
     ) -> ToolOutcome:
+        """Execute a validated tool call; unhandled exceptions become error Completed."""
         return await self._registry.execute(
             call,
             arguments,
@@ -156,28 +168,42 @@ class NikaToolRuntime:
         )
 
     def bind_session(self, identity: SessionIdentity) -> None:
+        """Bind a SessionIdentity for handler role/kind/depth lookups."""
         self._sessions[identity.session_id] = identity
 
     def get_identity(self, session_id: str) -> SessionIdentity | None:
+        """Look up the active SessionIdentity for a running session."""
         return self._sessions.get(session_id)
 
     def record_wiki_receipt(self, session_id: str, receipt: str) -> None:
+        """Record a Git commit receipt to guarantee delivery attachment."""
         self._wiki_receipts.setdefault(session_id, []).append(receipt)
 
+    def get_wiki_receipts(self, session_id: str) -> tuple[str, ...]:
+        """Inspect recorded Wiki receipts without consuming them (retry-safe)."""
+        return tuple(self._wiki_receipts.get(session_id, ()))
+
     def pop_wiki_receipts(self, session_id: str) -> tuple[str, ...]:
-        items = self._wiki_receipts.pop(session_id, [])
-        return tuple(items)
+        """Drain recorded Wiki receipts for a session after settled delivery."""
+        return tuple(self._wiki_receipts.pop(session_id, ()))
 
     def record_cloud_locked(self, session_id: str) -> None:
+        """Mark that a Pocket 409 CLOUD_LOCKED occurred in this session."""
         self._cloud_locked.add(session_id)
 
+    def is_cloud_locked(self, session_id: str) -> bool:
+        """Check Pocket 409 CLOUD_LOCKED flag without consuming it (retry-safe)."""
+        return session_id in self._cloud_locked
+
     def pop_cloud_locked(self, session_id: str) -> bool:
+        """Consume and return whether this session hit Pocket 409 CLOUD_LOCKED."""
         if session_id in self._cloud_locked:
             self._cloud_locked.discard(session_id)
             return True
         return False
 
     def cleanup_session(self, session_id: str) -> None:
+        """Release all per-session state when a turn finishes or fails."""
         self._sessions.pop(session_id, None)
         self._wiki_receipts.pop(session_id, None)
         self._cloud_locked.discard(session_id)
@@ -185,6 +211,7 @@ class NikaToolRuntime:
     def scope(
         self, identity: SessionIdentity, allowed_tools: frozenset[str]
     ) -> ScopedToolRuntime:
+        """Bind session identity and return an allowlist-scoped runtime view."""
         self.bind_session(identity)
         return ScopedToolRuntime(self, identity, allowed_tools)
 
@@ -194,19 +221,25 @@ class NikaToolRuntime:
         arguments: Mapping[str, Any],
         session_id: str = "direct",
     ) -> Completed:
+        """Validate via JSON Schema airlock and execute a single tool call directly."""
         call = ToolCall(
             call_id="direct_call",
             name=name,
             arguments=json.dumps(dict(arguments), ensure_ascii=False),
             operation_id="op_direct",
         )
+        validated, issues = self.validate([call])
+        if issues:
+            msg = "; ".join(issue.message for issue in issues)
+            return Completed(msg, is_error=True)
         outcome = await self.execute(
-            call,
-            arguments,
+            validated[0].call,
+            validated[0].arguments,
             session_id=session_id,
             turn=1,
             step=1,
             cancel=asyncio.Event(),
         )
-        assert isinstance(outcome, Completed)
+        if not isinstance(outcome, Completed):
+            raise TypeError(f"Expected Completed tool outcome, got {outcome!r}")
         return outcome

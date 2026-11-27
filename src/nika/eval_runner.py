@@ -1,3 +1,12 @@
+"""Live LLM provider builder, groundedness judge, and bounded eval runner.
+
+Spec / Ownership:
+- Owns provider config loading (env vars > local JSON file), strict delivery
+  judge parsing, transient infra-error classification, and bounded retries.
+- Separates transport/provider errors (retryable INFRA_ERROR vs FAILED) from
+  test assertion failures without silently swallowing unrelated harness bugs.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -52,6 +61,8 @@ class EvalCaseResult:
 
 @dataclass(frozen=True)
 class LiveProviderSettings:
+    """Validated endpoint/key settings for live OpenAI-compatible eval runs."""
+
     base_url: str
     api_key: str = field(repr=False)
     model_id: str = DEFAULT_EVAL_MODEL
@@ -65,6 +76,7 @@ class LiveProviderSettings:
 def load_provider_settings(
     env: Mapping[str, str], local_file: Path
 ) -> LiveProviderSettings:
+    """Load provider config from NIKA_EVAL_* env vars or fallback JSON file."""
     env_url = env.get("NIKA_EVAL_BASE_URL", "").strip()
     env_key = env.get("NIKA_EVAL_API_KEY", "").strip()
     if bool(env_url) != bool(env_key):
@@ -93,6 +105,7 @@ def load_provider_settings(
 
 
 def build_http_client(settings: LiveProviderSettings) -> httpx.AsyncClient:
+    """Build httpx AsyncClient honoring optional custom CA bundle."""
     if settings.ca_bundle.strip():
         bundle = Path(settings.ca_bundle)
         if not bundle.is_file():
@@ -105,6 +118,7 @@ def build_http_client(settings: LiveProviderSettings) -> httpx.AsyncClient:
 def build_openai_provider(
     settings: LiveProviderSettings, client: httpx.AsyncClient
 ) -> OpenAIProvider:
+    """Build nextloop OpenAIProvider configured for live eval/daemon turns."""
     return OpenAIProvider(
         model_id=settings.model_id,
         base_url=settings.base_url,
@@ -119,7 +133,10 @@ def _is_transient_status(status_code: int) -> bool:
     return status_code in (408, 429) or 500 <= status_code <= 599
 
 
-def classify_provider_exception(exc: BaseException) -> EvalOutcomeKind:
+def classify_provider_exception(
+    exc: ProviderError | httpx.HTTPError | TimeoutError,
+) -> EvalOutcomeKind:
+    """Classify provider/transport errors into retryable INFRA_ERROR vs FAILED."""
     if isinstance(exc, ProviderError):
         code_num = int(exc.code) if exc.code and exc.code.isdigit() else 0
         if exc.retryable and code_num != 409:
@@ -150,6 +167,7 @@ def _extract_json_dict(cleaned: str) -> dict[str, Any] | None:
 
 
 def parse_judge_verdict(raw_text: str, rubric: str = "") -> JudgeVerdict:
+    """Parse strict JSON verdict from delivery judge output."""
     cleaned = raw_text.strip()
     data = _extract_json_dict(cleaned)
     if data is None:
@@ -170,6 +188,7 @@ def parse_judge_verdict(raw_text: str, rubric: str = "") -> JudgeVerdict:
 async def judge_delivery(
     provider: ModelProvider, item: JudgeInput
 ) -> JudgeVerdict:
+    """Ask a blind LLM judge to grade groundedness, conciseness, and rubric."""
     system = (
         "You are a strict delivery evaluator. Inspect ONLY user query, "
         "tool evidence, and delivered reply. Return ONLY JSON: "
@@ -206,19 +225,20 @@ async def _run_once(
     case_id: str,
     fn: Callable[[], Awaitable[tuple[bool, str]]],
 ) -> EvalCaseResult:
+    """Execute one eval case, separating provider failures from case failures."""
     try:
         ok, detail = await fn()
-    except (
-        ProviderError,
-        httpx.HTTPError,
-        TimeoutError,
-        AssertionError,
-        RuntimeError,
-        ValueError,
-    ) as exc:
+    except (ProviderError, httpx.HTTPError, TimeoutError) as exc:
         kind = classify_provider_exception(exc)
         return EvalCaseResult(
             feature, case_id, kind, f"{type(exc).__name__}: {exc}"
+        )
+    except (AssertionError, RuntimeError, ValueError) as exc:
+        return EvalCaseResult(
+            feature,
+            case_id,
+            EvalOutcomeKind.FAILED,
+            f"{type(exc).__name__}: {exc}",
         )
     kind = EvalOutcomeKind.PASSED if ok else EvalOutcomeKind.FAILED
     return EvalCaseResult(feature, case_id, kind, detail)
@@ -230,6 +250,7 @@ async def run_case_with_retry(
     fn: Callable[[], Awaitable[tuple[bool, str]]],
     max_attempts: int = 4,
 ) -> EvalCaseResult:
+    """Retry a single case only on transient INFRA_ERROR outcomes."""
     result = await _run_once(feature, case_id, fn)
     attempt = 1
     while (
@@ -250,6 +271,7 @@ async def run_cases_bounded(
     specs: Sequence[tuple[str, str, Callable[[], Awaitable[tuple[bool, str]]]]],
     concurrency: int = 4,
 ) -> list[EvalCaseResult]:
+    """Run eval cases with bounded concurrency and preserve input order."""
     sem = asyncio.Semaphore(concurrency)
 
     async def _guarded(

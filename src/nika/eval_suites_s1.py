@@ -17,17 +17,13 @@ from .eval_runner import (
     run_cases_bounded,
 )
 from .feishu import FeishuAdapter, FeishuInboundEvent, RecordedFeishuTransport
-from .feishu_doc import InMemoryFeishuDocStore, register_feishu_doc_tools
+from .feishu_doc import register_feishu_doc_tools
 from .packs import load_specialist_packs
 from .scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from .sessions import register_session_tools
+from .testing import InMemoryFeishuDocStore, init_git_repo
 from .tools import NikaToolRuntime
-from .wiki import (
-    WikiMount,
-    git_head_sha,
-    init_git_repo,
-    register_wiki_tools,
-)
+from .wiki import WikiMount, git_head_sha, register_wiki_tools
 from .workspace import WorkspaceMount, register_workspace_tools
 
 

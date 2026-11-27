@@ -30,12 +30,13 @@ from nika.feishu import (
     LiveStatusCardSession,
     RecordedFeishuTransport,
 )
-from nika.feishu_doc import InMemoryFeishuDocStore, register_feishu_doc_tools
+from nika.feishu_doc import register_feishu_doc_tools
 from nika.packs import load_specialist_packs
 from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from nika.sessions import register_session_tools
+from nika.testing import InMemoryFeishuDocStore, init_git_repo
 from nika.tools import NikaToolRuntime
-from nika.wiki import WikiMount, init_git_repo, register_wiki_tools
+from nika.wiki import WikiMount, register_wiki_tools
 from nika.workspace import WorkspaceMount, register_workspace_tools
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

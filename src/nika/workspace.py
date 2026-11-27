@@ -1,3 +1,13 @@
+"""Workspace filesystem/bash tools and single-source path sandbox.
+
+Spec / Ownership:
+- Single source of truth for read/write path containment, symlink denial,
+  `..` traversal denial, and protected behavior-file guards (reused by wiki).
+- Owns env-var secret stripping and isolated process-group bash execution.
+- JSON Schema types/ranges are validated upstream by nextloop.validate_calls;
+  unhandled Path/re/OSError failures pass through ToolRegistry.execute.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -22,8 +32,12 @@ from nextloop import (
 )
 
 from .contracts import SpecialistId
-from .tools import NikaToolRuntime, opt_str, req_str
-from .wiki import PROTECTED_ANYWHERE, PROTECTED_LOWER
+from .tools import NikaToolRuntime
+
+PROTECTED_LOWER = frozenset(
+    {"agents.md", "claude.md", ".agents", "skills", "specialists", ".git"}
+)
+PROTECTED_ANYWHERE = frozenset({"agents.md", "claude.md", ".git"})
 
 SECRET_PREFIXES = (
     "NIKA_",
@@ -45,9 +59,19 @@ SECRET_SUFFIXES = (
 
 @dataclass(frozen=True)
 class WorkspaceMount:
+    """Allowed workspace roots, scratch roots, and write-denied subtrees."""
+
     roots: tuple[Path, ...]
     scratch_roots: tuple[Path, ...] = ()
     denied_write_roots: tuple[Path, ...] = ()
+
+
+@dataclass(frozen=True)
+class _BashLimit:
+    """Cancellation event and wall-clock timeout for a bash subprocess."""
+
+    cancel: asyncio.Event
+    timeout: float
 
 
 def _is_secret_env_key(key: str) -> bool:
@@ -56,12 +80,14 @@ def _is_secret_env_key(key: str) -> bool:
 
 
 def _sanitize_env(base_env: Mapping[str, str]) -> dict[str, str]:
+    """Strip provider/channel secrets before spawning child shell processes."""
     return {k: v for k, v in base_env.items() if not _is_secret_env_key(k)}
 
 
 def _allowed_roots_for(
     runtime: NikaToolRuntime, session_id: str, mount: WorkspaceMount
 ) -> tuple[Path, ...]:
+    """Resolve readable/writable roots for caller (top_talent -> scratch only)."""
     ident = runtime.get_identity(session_id)
     if ident is not None and ident.specialist == SpecialistId.TOP_TALENT:
         return tuple(r.expanduser().resolve() for r in mount.scratch_roots)
@@ -70,69 +96,62 @@ def _allowed_roots_for(
 
 
 def _has_symlink_below_root(matching_root: Path, lexical: Path) -> bool:
-    ancestors = [lexical, *lexical.parents]
-    base_anc = next(
-        (
-            a
-            for a in ancestors
-            if not a.is_symlink() and a.resolve() == matching_root
-        ),
-        None,
-    )
-    if base_anc is None:
-        base_anc = next(
-            (a for a in ancestors if a.resolve() == matching_root), None
-        )
-    if base_anc is None:
-        return True
-    rel_parts = lexical.relative_to(base_anc).parts
-    chain = [
-        base_anc.joinpath(*rel_parts[: idx + 1])
-        for idx in range(len(rel_parts))
+    """Detect any symlink component strictly below the outermost root alias."""
+    matches = [
+        a for a in (lexical, *lexical.parents) if a.resolve() == matching_root
     ]
-    return any(p.is_symlink() for p in chain)
-
-
-def _resolve_ws_read(raw_path: str, allowed_roots: Sequence[Path]) -> Path:
-    if not allowed_roots or not raw_path.strip():
-        raise PermissionError("No workspace roots permitted for caller")
-    raw = Path(raw_path).expanduser()
-    base_candidate = raw if raw.is_absolute() else (allowed_roots[0] / raw)
-    resolved = base_candidate.resolve()
-    if any(
-        resolved == root or root in resolved.parents for root in allowed_roots
-    ):
-        return resolved
-    raise PermissionError(f"Path outside workspace roots: {raw_path}")
+    if not matches:
+        return True
+    base = next(
+        (a for a in reversed(matches) if not a.is_symlink()), matches[-1]
+    )
+    rel_parts = lexical.relative_to(base).parts
+    return any(
+        base.joinpath(*rel_parts[: idx + 1]).is_symlink()
+        for idx in range(len(rel_parts))
+    )
 
 
 def _check_protected_rel(rel_parts: Sequence[str], raw_path: str) -> None:
+    """Reject writes targeting repo root or protected behavior paths."""
     lowered = [p.lower() for p in rel_parts]
     if not lowered:
-        raise PermissionError(f"Cannot overwrite workspace root: {raw_path}")
+        raise PermissionError(f"Cannot overwrite root directory: {raw_path}")
     if lowered[0] in PROTECTED_LOWER or any(
         p in PROTECTED_ANYWHERE for p in lowered
     ):
         raise PermissionError(f"Protected behavior path denied: {raw_path}")
 
 
-def _resolve_ws_write(
+def resolve_read_path(raw_path: str, allowed_roots: Sequence[Path]) -> Path:
+    """Resolve a read target and enforce containment within allowed_roots."""
+    roots = [r.expanduser().resolve() for r in allowed_roots]
+    if not roots or not raw_path.strip():
+        raise PermissionError("No permitted read roots or empty path")
+    raw = Path(raw_path).expanduser()
+    resolved = (raw if raw.is_absolute() else (roots[0] / raw)).resolve()
+    if any(resolved == root or root in resolved.parents for root in roots):
+        return resolved
+    raise PermissionError(f"Path outside allowed roots: {raw_path}")
+
+
+def resolve_write_path(
     raw_path: str,
     allowed_roots: Sequence[Path],
     denied_roots: Sequence[Path] = (),
 ) -> Path:
-    if not allowed_roots or not raw_path.strip():
-        raise PermissionError("No writable workspace roots for caller")
+    """Resolve a write target: deny '..', escapes, denied roots, symlinks, protected files."""
+    roots = [r.expanduser().resolve() for r in allowed_roots]
+    if not roots or not raw_path.strip():
+        raise PermissionError("No permitted write roots or empty path")
     raw = Path(raw_path).expanduser()
     if ".." in raw.parts:
         raise PermissionError(f"Parent traversal '..' denied: {raw_path}")
-    lexical = raw if raw.is_absolute() else (allowed_roots[0] / raw)
+    lexical = raw if raw.is_absolute() else (roots[0] / raw)
     resolved = lexical.resolve()
-    matching_root = next(
-        (r for r in allowed_roots if r in resolved.parents), None
-    )
+    matching_root = next((r for r in roots if r in resolved.parents), None)
     if matching_root is None:
-        raise PermissionError(f"Write target escapes workspace: {raw_path}")
+        raise PermissionError(f"Write target escapes allowed root: {raw_path}")
     resolved_denied = [d.expanduser().resolve() for d in denied_roots]
     if any(resolved == d or d in resolved.parents for d in resolved_denied):
         raise PermissionError(
@@ -145,10 +164,9 @@ def _resolve_ws_write(
 
 
 def _apply_edit(target: Path, old_text: str, new_text: str) -> Completed:
+    """Replace an exact unique block in target; fail if missing or ambiguous."""
     if not target.is_file():
         return Completed(f"File not found: {target}", is_error=True)
-    if not old_text:
-        return Completed("old_text must be non-empty", is_error=True)
     content = target.read_text(encoding="utf-8")
     occurrences = content.count(old_text)
     if occurrences == 0:
@@ -171,6 +189,7 @@ def _grep_single_file(file_path: Path, rx: re.Pattern[str]) -> list[str]:
 
 
 def _collect_grep_files(target: Path) -> list[Path]:
+    """Collect regular non-symlink, non-.git files under target."""
     if target.is_file():
         return [] if target.is_symlink() else [target]
     root = target.resolve()
@@ -185,12 +204,8 @@ def _collect_grep_files(target: Path) -> list[Path]:
 
 
 def _run_grep_sync(target: Path, pattern: str) -> Completed:
-    if not pattern:
-        return Completed("pattern must be non-empty", is_error=True)
-    try:
-        rx = re.compile(pattern)
-    except re.error as exc:
-        return Completed(f"Invalid regex pattern: {exc}", is_error=True)
+    """Search regex pattern across regular files; invalid regex propagates."""
+    rx = re.compile(pattern)
     hits: list[str] = []
     for f in _collect_grep_files(target):
         hits.extend(_grep_single_file(f, rx))
@@ -216,24 +231,13 @@ def _decode_bash_result(
     )
 
 
-def _parse_bash_timeout(raw: Any) -> float | None:
-    if raw is None:
-        return 30.0
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return None
-    val = float(raw)
-    if not math.isfinite(val) or val <= 0:
-        return None
-    return min(val, 300.0)
-
-
 async def _run_bash_command(
     command: str,
     cwd: Path,
     clean_env: Mapping[str, str],
-    ctx_and_timeout: tuple[asyncio.Event, float],
+    limit: _BashLimit,
 ) -> ToolOutcome:
-    cancel, timeout = ctx_and_timeout
+    """Execute bash in a new session; SIGKILL entire pgid on cancel or timeout."""
     proc = await asyncio.create_subprocess_exec(
         "/bin/bash",
         "-lc",
@@ -245,14 +249,14 @@ async def _run_bash_command(
         start_new_session=True,
     )
     comm_task = asyncio.create_task(proc.communicate())
-    cancel_task = asyncio.create_task(cancel.wait())
+    cancel_task = asyncio.create_task(limit.cancel.wait())
     try:
         done, _ = await asyncio.wait(
             {comm_task, cancel_task},
-            timeout=timeout,
+            timeout=limit.timeout,
             return_when=asyncio.FIRST_COMPLETED,
         )
-        if cancel.is_set() or cancel_task in done:
+        if limit.cancel.is_set() or cancel_task in done:
             _kill_process_group(proc.pid)
             await comm_task
             return Cancelled(
@@ -262,7 +266,7 @@ async def _run_bash_command(
             _kill_process_group(proc.pid)
             await comm_task
             return Completed(
-                f"Command timed out after {timeout}s (process group killed)",
+                f"Command timed out after {limit.timeout}s (process group killed)",
                 is_error=True,
             )
         out_b, err_b = await comm_task
@@ -279,7 +283,7 @@ WRITE_SPEC = ToolSpec(
     parameters={
         "type": "object",
         "properties": {
-            "path": {"type": "string"},
+            "path": {"type": "string", "minLength": 1},
             "content": {"type": "string"},
         },
         "required": ["path", "content"],
@@ -295,8 +299,8 @@ EDIT_SPEC = ToolSpec(
     parameters={
         "type": "object",
         "properties": {
-            "path": {"type": "string"},
-            "old_text": {"type": "string"},
+            "path": {"type": "string", "minLength": 1},
+            "old_text": {"type": "string", "minLength": 1},
             "new_text": {"type": "string"},
         },
         "required": ["path", "old_text", "new_text"],
@@ -312,7 +316,7 @@ GREP_SPEC = ToolSpec(
     parameters={
         "type": "object",
         "properties": {
-            "pattern": {"type": "string"},
+            "pattern": {"type": "string", "minLength": 1},
             "path": {"type": "string"},
         },
         "required": ["pattern"],
@@ -328,7 +332,7 @@ BASH_SPEC = ToolSpec(
     parameters={
         "type": "object",
         "properties": {
-            "command": {"type": "string"},
+            "command": {"type": "string", "minLength": 1},
             "cwd": {"type": "string"},
             "timeout_seconds": {
                 "type": ["number", "null"],
@@ -345,6 +349,8 @@ BASH_SPEC = ToolSpec(
 
 
 class _WorkspaceToolSet:
+    """Handlers for write/edit/grep/bash; schema-validated args trusted upstream."""
+
     def __init__(
         self,
         runtime: NikaToolRuntime,
@@ -356,59 +362,46 @@ class _WorkspaceToolSet:
         self._env = clean_env
 
     def write(self, args: Mapping[str, Any], ctx: ToolContext) -> Completed:
-        path_s = req_str(args, "path")
-        content_s = req_str(args, "content")
-        if path_s is None or content_s is None:
-            return Completed("path and content must be strings", is_error=True)
         roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
-        target = _resolve_ws_write(
-            path_s, roots, self._mount.denied_write_roots
+        target = resolve_write_path(
+            str(args["path"]), roots, self._mount.denied_write_roots
         )
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content_s, encoding="utf-8")
+        target.write_text(str(args["content"]), encoding="utf-8")
         return Completed(f"Wrote {target}")
 
     def edit(self, args: Mapping[str, Any], ctx: ToolContext) -> Completed:
-        path_s = req_str(args, "path")
-        old_s = req_str(args, "old_text")
-        new_s = req_str(args, "new_text")
-        if path_s is None or old_s is None or new_s is None:
-            return Completed(
-                "path, old_text, and new_text must be strings", is_error=True
-            )
         roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
-        target = _resolve_ws_write(
-            path_s, roots, self._mount.denied_write_roots
+        target = resolve_write_path(
+            str(args["path"]), roots, self._mount.denied_write_roots
         )
-        return _apply_edit(target, old_s, new_s)
+        return _apply_edit(target, str(args["old_text"]), str(args["new_text"]))
 
     async def grep(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
-        pat_s = req_str(args, "pattern")
-        if pat_s is None:
-            return Completed("pattern must be a string", is_error=True)
         roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
-        raw_p = opt_str(args, "path") or (str(roots[0]) if roots else "")
-        target = _resolve_ws_read(raw_p, roots)
-        return await asyncio.to_thread(_run_grep_sync, target, pat_s)
+        raw_p = str(args.get("path") or "") or (str(roots[0]) if roots else "")
+        target = resolve_read_path(raw_p, roots)
+        return await asyncio.to_thread(
+            _run_grep_sync, target, str(args["pattern"])
+        )
 
     async def bash(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> ToolOutcome:
-        cmd_s = req_str(args, "command")
-        timeout = _parse_bash_timeout(args.get("timeout_seconds"))
-        if cmd_s is None or timeout is None:
-            return Completed(
-                "Invalid command or timeout_seconds", is_error=True
-            )
+        raw_timeout = args.get("timeout_seconds")
+        timeout = 30.0 if raw_timeout is None else float(raw_timeout)
+        if not math.isfinite(timeout):
+            raise ValueError("timeout_seconds must be finite")
         roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
-        raw_cwd = opt_str(args, "cwd") or (str(roots[0]) if roots else "")
-        cwd = _resolve_ws_read(raw_cwd, roots)
+        raw_cwd = str(args.get("cwd") or "") or (str(roots[0]) if roots else "")
+        cwd = resolve_read_path(raw_cwd, roots)
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
+        limit = _BashLimit(cancel=ctx.cancel, timeout=timeout)
         return await _run_bash_command(
-            cmd_s, cwd, self._env, (ctx.cancel, timeout)
+            str(args["command"]), cwd, self._env, limit
         )
 
 
@@ -418,6 +411,7 @@ def register_workspace_tools(
     *,
     base_env: Mapping[str, str] | None = None,
 ) -> None:
+    """Register write/edit/grep/bash with sanitized subprocess environment."""
     clean_env = _sanitize_env(
         base_env if base_env is not None else {"PATH": "/usr/bin:/bin"}
     )

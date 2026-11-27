@@ -1,3 +1,14 @@
+"""Task scheduler, delivery owner, dispatch_task tool, and crash recovery.
+
+Spec / Ownership:
+- Ingress chain: accept_ingress -> exhaustive match on IngressAction
+  (DUPLICATE / STEER_ACTIVE / RESUME_DECISION / HOLD_BLOCKED / START_NEW).
+- Execution chain: load pack -> hydrate prior surface messages -> scope tools
+  & skills -> run nextloop.AgentLoop -> settle delivery -> spawn handoff.
+- Recovery chain: online/offline share _recover(*, resume_queued) so RUNNING
+  redelivery and QUEUED handling stay symmetric.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -6,16 +17,15 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, assert_never
 
 from nextloop import (
     AgentLoop,
     Completed,
     CompositeToolRuntime,
-    Event,
     EventStore,
-    EventType,
     FinalMessage,
+    LoopConfig,
     Message,
     ModelProvider,
     ToolContext,
@@ -25,10 +35,10 @@ from nextloop import (
     ToolRuntime,
     ToolSpec,
     TurnContext,
+    TurnOutcome,
     TurnStatus,
     skill_view,
 )
-from nextloop.events.codec import message_from_data
 from nextloop.execute.result_read import with_result_reads
 
 from .contracts import (
@@ -54,106 +64,23 @@ from .orchestration import (
 )
 from .packs import SpecialistPack
 from .pocket import PocketCallbackNotice
+from .sessions import iter_surface_messages
 from .tools import NikaToolRuntime
 
 ORCHESTRATION_TOOLS = ("dispatch_task", "report_task", "consult_peer")
 
-logger = logging.getLogger(__name__)
-
-
-@dataclass
-class SchedulerDeps:
-    ledger: NikaLedger
-    store: EventStore
-    provider: ModelProvider
-    runtime: NikaToolRuntime
-    packs: Mapping[SpecialistId, SpecialistPack]
-    feishu_transport: FeishuTransport
-    shared_skills_dir: Path | None = None
-    pocket_callback_sender: Callable[[PocketCallbackNotice], Any] | None = None
-    clock: Callable[[], float] = time.monotonic
-
-
-@dataclass(frozen=True)
-class RecoverySummary:
-    redelivered: int
-    failed_interrupted: int
-    resumed_queued: int
-
-
-def _append_missing_receipts(text: str, receipts: Sequence[str]) -> str:
-    missing = [rec for rec in receipts if rec not in text]
-    if not missing:
-        return text
-    return "\n\n".join([text.rstrip(), *missing])
-
-
-class TaskDeliveryOwner:
-    def __init__(
-        self,
-        task: TaskRecord,
-        deps: SchedulerDeps,
-        bridge: PreviewProgressBridge | None = None,
-    ) -> None:
-        self._task = task
-        self._deps = deps
-        self._bridge = bridge
-
-    async def deliver(self, message: FinalMessage) -> None:
-        if self._bridge is not None:
-            await self._bridge.flush()
-        latest = await self._deps.ledger.get_task(self._task.task_id)
-        if latest is None:
-            raise LookupError(f"Task missing on delivery: {self._task.task_id}")
-        receipts = self._deps.runtime.pop_wiki_receipts(latest.session_id)
-        text = _append_missing_receipts(
-            latest.summary or message.content, receipts
-        )
-        suppress_external = latest.kind == TaskKind.CONSULT or (
-            latest.report_status
-            in (ReportStatus.HANDOFF, ReportStatus.DISPATCHED)
-        )
-        if not suppress_external:
-            await self._send_external(latest, text)
-        await self._deps.ledger.settle_delivered(
-            latest.task_id, message.final_message_id, text
-        )
-
-    async def _send_external(self, task: TaskRecord, text: str) -> None:
-        target = task.reply_target
-        if target is None:
-            return
-        if target.kind == ReplyKind.FEISHU_CARD:
-            if self._bridge is not None:
-                await self._bridge.card.finalize(text)
-            else:
-                await self._deps.feishu_transport.send_card(
-                    target.channel_id, text
-                )
-        elif target.kind == ReplyKind.FEISHU_COMMENT:
-            cid = str(target.metadata.get("comment_id", ""))
-            await self._deps.feishu_transport.reply_comment(
-                target.channel_id, cid, text
-            )
-        elif (
-            target.kind == ReplyKind.POCKET_CALLBACK
-            and self._deps.pocket_callback_sender is not None
-        ):
-            locked = self._deps.runtime.pop_cloud_locked(task.session_id)
-            reason = (
-                "cloud_locked"
-                if locked
-                else (
-                    task.report_status.value
-                    if task.report_status
-                    in (ReportStatus.NEED_DECISION, ReportStatus.BLOCKED)
-                    else ""
-                )
-            )
-            await self._deps.pocket_callback_sender(
-                PocketCallbackNotice(target, text, reason)
-            )
-
+SKILL_VIEW_SPEC = ToolSpec(
+    name="skill_view",
+    description="Load instructions for an available Skill",
+    parameters={
+        "type": "object",
+        "properties": {"name": {"type": "string"}},
+        "required": ["name"],
+        "additionalProperties": False,
+    },
+    mode=ToolExecutionMode.PARALLEL,
+    effect=ToolEffect.READ_ONLY,
+)
 
 DISPATCH_TOOL_SPEC = ToolSpec(
     name="dispatch_task",
@@ -169,7 +96,7 @@ DISPATCH_TOOL_SPEC = ToolSpec(
                 "type": "string",
                 "enum": ["coder", "doc_research", "eval", "top_talent"],
             },
-            "goal": {"type": "string"},
+            "goal": {"type": "string", "minLength": 1},
         },
         "required": ["specialist", "goal"],
         "additionalProperties": False,
@@ -178,29 +105,123 @@ DISPATCH_TOOL_SPEC = ToolSpec(
     effect=ToolEffect.NON_IDEMPOTENT,
 )
 
+logger = logging.getLogger(__name__)
 
-def _validate_dispatch_args(
-    args: Mapping[str, Any], packs: Mapping[SpecialistId, SpecialistPack]
-) -> tuple[SpecialistId | None, str, str | None]:
-    raw_spec = args.get("specialist")
-    raw_goal = args.get("goal")
-    if not isinstance(raw_spec, str) or not isinstance(raw_goal, str):
-        return None, "", "specialist and goal must be strings"
-    goal = raw_goal.strip()
-    if not goal:
-        return None, "", "goal must be non-empty"
-    try:
-        spec_id = SpecialistId(raw_spec)
-    except ValueError:
-        return None, "", f"Unknown specialist: {raw_spec}"
-    if spec_id == SpecialistId.MAIN:
-        return None, "", "Cannot dispatch to 'main'"
-    if spec_id not in packs and len(packs) > 1:
-        return None, "", f"Specialist '{spec_id.value}' is not configured"
-    return spec_id, goal, None
+
+@dataclass
+class SchedulerDeps:
+    """Injected runtime dependencies for NikaScheduler."""
+
+    ledger: NikaLedger
+    store: EventStore
+    provider: ModelProvider
+    runtime: NikaToolRuntime
+    packs: Mapping[SpecialistId, SpecialistPack]
+    feishu_transport: FeishuTransport
+    shared_skills_dir: Path | None = None
+    pocket_callback_sender: Callable[[PocketCallbackNotice], Any] | None = None
+    clock: Callable[[], float] = time.monotonic
+
+
+@dataclass(frozen=True)
+class RecoverySummary:
+    """Counts produced by online or offline startup recovery."""
+
+    redelivered: int
+    failed_interrupted: int
+    resumed_queued: int
+
+
+def _append_missing_receipts(text: str, receipts: Sequence[str]) -> str:
+    """Guarantee Wiki commit receipts appear in the delivered reply."""
+    missing = [rec for rec in receipts if rec not in text]
+    return "\n\n".join([text.rstrip(), *missing]) if missing else text
+
+
+class TaskDeliveryOwner:
+    """Single-flight delivery sink bridging nextloop FinalMessage to channels."""
+
+    def __init__(
+        self,
+        task: TaskRecord,
+        deps: SchedulerDeps,
+        bridge: PreviewProgressBridge | None = None,
+    ) -> None:
+        self._task = task
+        self._deps = deps
+        self._bridge = bridge
+
+    async def deliver(self, message: FinalMessage) -> None:
+        """Flush progress card, append receipts, send externally, and settle DB."""
+        if self._bridge is not None:
+            await self._bridge.flush()
+        latest = await self._deps.ledger.get_task(self._task.task_id)
+        if latest is None:
+            raise LookupError(f"Task missing on delivery: {self._task.task_id}")
+        receipts = self._deps.runtime.get_wiki_receipts(latest.session_id)
+        locked = self._deps.runtime.is_cloud_locked(latest.session_id)
+        alert_reason = (
+            "cloud_locked"
+            if locked
+            else (
+                latest.report_status.value
+                if latest.report_status
+                in (ReportStatus.NEED_DECISION, ReportStatus.BLOCKED)
+                else ""
+            )
+        )
+        text = _append_missing_receipts(
+            latest.summary or message.content, receipts
+        )
+        suppress_external = latest.kind == TaskKind.CONSULT or (
+            latest.report_status
+            in (ReportStatus.HANDOFF, ReportStatus.DISPATCHED)
+        )
+        if not suppress_external:
+            await self._send_external(latest, text, alert_reason)
+        await self._deps.ledger.settle_delivered(
+            latest.task_id, message.final_message_id, text
+        )
+        self._deps.runtime.pop_wiki_receipts(latest.session_id)
+        self._deps.runtime.pop_cloud_locked(latest.session_id)
+
+    async def _send_external(
+        self, task: TaskRecord, text: str, alert_reason: str
+    ) -> None:
+        target = task.reply_target
+        if target is None:
+            return
+        if target.kind == ReplyKind.FEISHU_CARD:
+            if self._bridge is not None:
+                await self._bridge.card.finalize(text)
+            else:
+                await self._deps.feishu_transport.send_card(
+                    target.channel_id, text
+                )
+        elif target.kind == ReplyKind.FEISHU_COMMENT:
+            cid = str(target.metadata.get("comment_id", "")).strip()
+            if not cid:
+                raise ValueError(
+                    f"Missing comment_id on FEISHU_COMMENT task {task.task_id}"
+                )
+            await self._deps.feishu_transport.reply_comment(
+                target.channel_id, cid, text
+            )
+        elif target.kind == ReplyKind.POCKET_CALLBACK:
+            if self._deps.pocket_callback_sender is None:
+                logger.warning(
+                    "Skipping Pocket callback for %s: no sender configured",
+                    task.task_id,
+                )
+                return
+            await self._deps.pocket_callback_sender(
+                PocketCallbackNotice(target, text, alert_reason)
+            )
 
 
 class NikaScheduler:
+    """Async coordinator owning ingress routing, turn execution, and recovery."""
+
     def __init__(self, deps: SchedulerDeps) -> None:
         verify_nextloop_version()
         self._deps = deps
@@ -212,6 +233,7 @@ class NikaScheduler:
         self._register_orchestration_tools()
 
     def set_provider(self, provider: ModelProvider) -> None:
+        """Swap the ModelProvider used by subsequent turns (tests/hot-swap)."""
         self._deps.provider = provider
 
     def _register_orchestration_tools(self) -> None:
@@ -228,6 +250,7 @@ class NikaScheduler:
         )
 
     async def _run_consult_child(self, child: TaskRecord) -> str | None:
+        """Run an isolated depth=1 consult child synchronously for its parent."""
         try:
             await self._run_task(child, None, child.task_id)
         except asyncio.CancelledError:
@@ -243,8 +266,10 @@ class NikaScheduler:
         return settled.summary
 
     async def _spawn_handoff_to_main(self, settled: TaskRecord) -> None:
+        """Start the queued main handoff child created atomically on settle."""
         if (
-            settled.kind == TaskKind.CONSULT
+            settled.status != TaskStatus.DONE
+            or settled.kind == TaskKind.CONSULT
             or settled.report_status != ReportStatus.HANDOFF
             or settled.specialist == SpecialistId.MAIN
         ):
@@ -256,6 +281,7 @@ class NikaScheduler:
     async def _resolve_dispatch_target(
         self, parent: TaskRecord, spec_id: SpecialistId, goal: str
     ) -> tuple[str, ReplyTarget | None]:
+        """Fork a Feishu DM card into a dedicated specialist thread on dispatch."""
         thread_key = parent.thread_key
         reply_target = parent.reply_target
         if (
@@ -282,15 +308,16 @@ class NikaScheduler:
     ) -> Completed:
         identity = self._deps.runtime.get_identity(ctx.session_id)
         if identity is None or identity.specialist != SpecialistId.MAIN:
-            return Completed(
-                "Only 'main' may call dispatch_task", is_error=True
-            )
-        spec_id, goal, err = _validate_dispatch_args(args, self._deps.packs)
-        if err is not None or spec_id is None:
-            return Completed(err or "invalid dispatch", is_error=True)
+            raise ValueError("Only 'main' may call dispatch_task")
+        goal = str(args["goal"]).strip()
+        if not goal:
+            raise ValueError("goal must be non-empty")
+        spec_id = SpecialistId(str(args["specialist"]))
+        if spec_id not in self._deps.packs and len(self._deps.packs) > 1:
+            raise ValueError(f"Specialist '{spec_id.value}' is not configured")
         parent = await self._deps.ledger.get_task(identity.task_id)
         if parent is None:
-            return Completed("Parent task not found", is_error=True)
+            raise LookupError("Parent task not found")
         await self._deps.ledger.record_report(
             parent.task_id,
             ReportStatus.DISPATCHED,
@@ -320,27 +347,37 @@ class NikaScheduler:
         )
 
     async def ingest(self, envelope: IngressEnvelope) -> str:
+        """Accept an inbound event and route exhaustively by ledger decision."""
         decision = await self._deps.ledger.accept_ingress(envelope)
         if decision.action == IngressAction.DUPLICATE:
             return decision.task.task_id if decision.task else "duplicate"
-        assert decision.task is not None
-        task = decision.task
-        if decision.action == IngressAction.STEER_ACTIVE:
-            steered = await self._loop.steer(
-                task.session_id, envelope.prompt, input_id=envelope.event_id
+        if decision.task is None:
+            raise RuntimeError(
+                f"Ledger returned {decision.action.value} without task record"
             )
-            if not steered:
-                self._pending_steers.setdefault(task.task_id, []).append(
-                    (envelope.event_id, envelope.prompt)
+        task = decision.task
+        match decision.action:
+            case IngressAction.STEER_ACTIVE:
+                steered = await self._loop.steer(
+                    task.session_id,
+                    envelope.prompt,
+                    input_id=envelope.event_id,
                 )
-            return task.task_id
-        if decision.action == IngressAction.RESUME_DECISION:
-            self._spawn_runner(task, envelope.prompt, envelope.event_id)
-            return task.task_id
-        if decision.action == IngressAction.HOLD_BLOCKED:
-            return task.task_id
-        self._spawn_runner(task, None, envelope.event_id)
-        return task.task_id
+                if not steered:
+                    self._pending_steers.setdefault(task.task_id, []).append(
+                        (envelope.event_id, envelope.prompt)
+                    )
+                return task.task_id
+            case IngressAction.RESUME_DECISION:
+                self._spawn_runner(task, envelope.prompt, envelope.event_id)
+                return task.task_id
+            case IngressAction.HOLD_BLOCKED:
+                return task.task_id
+            case IngressAction.START_NEW:
+                self._spawn_runner(task, None, envelope.event_id)
+                return task.task_id
+            case _:
+                assert_never(decision.action)
 
     def _spawn_runner(
         self,
@@ -359,48 +396,34 @@ class NikaScheduler:
 
         bg.add_done_callback(_cleanup)
 
-    @staticmethod
-    def _event_to_prior_message(ev: Event) -> Message | None:
-        if ev.event_type not in (
-            EventType.USER_MESSAGE,
-            EventType.ASSISTANT_MESSAGE,
-        ):
-            return None
-        msg = message_from_data(ev.payload["message"])
-        if not msg.content or msg.content.startswith("[WorkingContext"):
-            return None
-        return Message(role=msg.role, content=msg.content)
-
     async def _hydrate_prior_messages(
         self, thread_key: str, current_session_id: str
     ) -> tuple[Message, ...]:
+        """Load up to 6 recent surface messages from the thread's prior session."""
         prev_sid = await self._deps.ledger.get_thread_last_session(thread_key)
         if not prev_sid or prev_sid == current_session_id:
             return ()
         events = await self._deps.store.load_surface(prev_sid)
-        hydrated = [
-            m
-            for m in (self._event_to_prior_message(ev) for ev in events)
-            if m is not None
+        msgs = [
+            Message(role=role, content=content)
+            for _, _, role, content in iter_surface_messages(events)
         ]
-        return tuple(hydrated[-6:])
-
-    @staticmethod
-    def _allowed_tools_for(
-        task: TaskRecord, pack: SpecialistPack
-    ) -> frozenset[str]:
-        if task.kind != TaskKind.CONSULT:
-            return pack.tools
-        return frozenset(
-            t for t in pack.tools if t not in CONSULT_FORBIDDEN_TOOLS
-        )
+        return tuple(msgs[-6:])
 
     def _assemble_runtime_and_config(
         self,
         task: TaskRecord,
         pack: SpecialistPack,
         prior_msgs: tuple[Message, ...],
-    ) -> tuple[ToolRuntime, Any]:
+    ) -> tuple[ToolRuntime, LoopConfig]:
+        """Build allowlist-scoped runtime, skill_view bridge, and LoopConfig."""
+        allowed = (
+            pack.tools
+            if task.kind != TaskKind.CONSULT
+            else frozenset(
+                t for t in pack.tools if t not in CONSULT_FORBIDDEN_TOOLS
+            )
+        )
         identity = SessionIdentity(
             session_id=task.session_id,
             task_id=task.task_id,
@@ -408,27 +431,11 @@ class NikaScheduler:
             kind=task.kind,
             depth=task.depth,
         )
-        scoped: ToolRuntime = self._deps.runtime.scope(
-            identity, self._allowed_tools_for(task, pack)
-        )
+        scoped: ToolRuntime = self._deps.runtime.scope(identity, allowed)
         loop_cfg = replace(pack.loop_config, bootstrap_messages=prior_msgs)
         if pack.skill_registry is not None:
             skill_reg = ToolRegistry()
-            skill_reg.register(
-                ToolSpec(
-                    "skill_view",
-                    "Load instructions for an available Skill",
-                    {
-                        "type": "object",
-                        "properties": {"name": {"type": "string"}},
-                        "required": ["name"],
-                        "additionalProperties": False,
-                    },
-                    mode=ToolExecutionMode.PARALLEL,
-                    effect=ToolEffect.READ_ONLY,
-                ),
-                skill_view(pack.skill_registry),
-            )
+            skill_reg.register(SKILL_VIEW_SPEC, skill_view(pack.skill_registry))
             scoped = CompositeToolRuntime([scoped, skill_reg])
             meta = "\n".join(
                 f"- {s.name}: {s.description}"
@@ -455,12 +462,17 @@ class NikaScheduler:
     async def _start_task_bridge(
         self, task: TaskRecord
     ) -> PreviewProgressBridge | None:
-        bridge = self._make_progress_bridge(task)
-        if bridge is not None:
-            self._bridges[task.session_id] = bridge
-            await bridge.card.emit_progress(
-                f"⏳ `{task.specialist.value}` thinking..."
-            )
+        target = task.reply_target
+        if target is None or target.kind != ReplyKind.FEISHU_CARD:
+            return None
+        card = LiveStatusCardSession(
+            transport=self._deps.feishu_transport,
+            channel_id=target.channel_id,
+            clock=self._deps.clock,
+        )
+        bridge = PreviewProgressBridge(card)
+        self._bridges[task.session_id] = bridge
+        await card.emit_progress(f"⏳ `{task.specialist.value}` thinking...")
         return bridge
 
     async def _run_task(
@@ -469,6 +481,7 @@ class NikaScheduler:
         resume_input: str | None,
         input_id: str | None,
     ) -> None:
+        """Execute one task turn end-to-end and trigger post-settle handoff."""
         current = await self._deps.ledger.get_task(task.task_id)
         if current is None or current.status == TaskStatus.FAILED:
             return
@@ -502,8 +515,9 @@ class NikaScheduler:
             preview=bridge,
         )
         outcome = await self._execute_turn_safely(task.task_id, ctx, bridge)
-        await self._finalize_non_delivered_outcome(task.task_id, outcome.status)
-        latest = await self._deps.ledger.get_task(task.task_id)
+        latest = await self._finalize_non_delivered_outcome(
+            task.task_id, outcome.status
+        )
         if latest is not None:
             await self._spawn_handoff_to_main(latest)
 
@@ -512,7 +526,8 @@ class NikaScheduler:
         task_id: str,
         ctx: TurnContext,
         bridge: PreviewProgressBridge | None,
-    ) -> Any:
+    ) -> TurnOutcome:
+        """Run nextloop turn, mark FAILED on unhandled crash, and always clean up."""
         try:
             return await self._loop.run(ctx)
         except Exception:
@@ -527,35 +542,25 @@ class NikaScheduler:
             finally:
                 self._deps.runtime.cleanup_session(ctx.session_id)
 
-    def _make_progress_bridge(
-        self, task: TaskRecord
-    ) -> PreviewProgressBridge | None:
-        target = task.reply_target
-        if target is None or target.kind != ReplyKind.FEISHU_CARD:
-            return None
-        card = LiveStatusCardSession(
-            transport=self._deps.feishu_transport,
-            channel_id=target.channel_id,
-            clock=self._deps.clock,
-        )
-        return PreviewProgressBridge(card)
-
     async def _finalize_non_delivered_outcome(
         self, task_id: str, status: TurnStatus
-    ) -> None:
+    ) -> TaskRecord | None:
         latest = await self._deps.ledger.get_task(task_id)
         if latest is None or latest.status != TaskStatus.RUNNING:
-            return
-        if status == TurnStatus.APPROVAL_PENDING:
-            await self._deps.ledger.set_task_status(
-                task_id, TaskStatus.NEED_DECISION
-            )
-        elif status in (TurnStatus.BLOCKED, TurnStatus.DELIVERY_UNKNOWN):
-            await self._deps.ledger.set_task_status(task_id, TaskStatus.BLOCKED)
-        elif status in (TurnStatus.CANCELLED, TurnStatus.FAILED):
-            await self._deps.ledger.set_task_status(task_id, TaskStatus.FAILED)
+            return latest
+        next_status = {
+            TurnStatus.APPROVAL_PENDING: TaskStatus.NEED_DECISION,
+            TurnStatus.BLOCKED: TaskStatus.BLOCKED,
+            TurnStatus.DELIVERY_UNKNOWN: TaskStatus.BLOCKED,
+            TurnStatus.CANCELLED: TaskStatus.FAILED,
+            TurnStatus.FAILED: TaskStatus.FAILED,
+        }.get(status)
+        if next_status is not None:
+            await self._deps.ledger.set_task_status(task_id, next_status)
+        return None
 
-    async def _recover_running_task(self, task: TaskRecord) -> tuple[int, int]:
+    async def _recover_running_task(self, task: TaskRecord) -> str:
+        """Attempt nextloop redelivery for one interrupted RUNNING task."""
         try:
             outcome = await self._loop.recover(
                 task.session_id,
@@ -572,18 +577,18 @@ class NikaScheduler:
             await self._deps.ledger.set_task_status(
                 task.task_id, TaskStatus.FAILED
             )
-            return 0, 1
+            return "failed"
         if outcome.delivered_final_ids:
-            return 1, 0
+            return "redelivered"
         if outcome.delivery_unknown_final_ids:
             await self._deps.ledger.set_task_status(
                 task.task_id, TaskStatus.BLOCKED
             )
-            return 0, 0
+            return "blocked"
         await self._deps.ledger.set_task_status(task.task_id, TaskStatus.FAILED)
-        return 0, 1
+        return "failed"
 
-    async def _resume_or_fail_queued(self, task: TaskRecord) -> int:
+    async def _resume_queued_online(self, task: TaskRecord) -> bool:
         if (
             task.kind == TaskKind.CONSULT
             or task.specialist not in self._deps.packs
@@ -591,47 +596,43 @@ class NikaScheduler:
             await self._deps.ledger.set_task_status(
                 task.task_id, TaskStatus.FAILED
             )
-            return 0
+            return False
         self._spawn_runner(task, None, task.origin_event_id or task.task_id)
-        return 1
+        return True
 
-    async def _fail_if_orphan_consult(self, task: TaskRecord) -> int:
+    async def _fail_orphan_consult(self, task: TaskRecord) -> bool:
         if task.kind != TaskKind.CONSULT:
-            return 0
+            return False
         await self._deps.ledger.set_task_status(task.task_id, TaskStatus.FAILED)
-        return 1
+        return True
+
+    async def _recover(self, *, resume_queued: bool) -> RecoverySummary:
+        """Two-phase recovery: settle RUNNING tasks, then handle QUEUED."""
+        initial = await self._deps.ledger.list_unfinished_tasks()
+        running = [t for t in initial if t.status == TaskStatus.RUNNING]
+        outcomes = [await self._recover_running_task(t) for t in running]
+        redelivered = outcomes.count("redelivered")
+        failed_int = outcomes.count("failed")
+        remaining = await self._deps.ledger.list_unfinished_tasks()
+        queued = [t for t in remaining if t.status == TaskStatus.QUEUED]
+        if resume_queued:
+            resumed = sum(
+                [await self._resume_queued_online(t) for t in queued]
+            )
+            return RecoverySummary(redelivered, failed_int, resumed)
+        orphans = sum([await self._fail_orphan_consult(t) for t in queued])
+        return RecoverySummary(redelivered, failed_int + orphans, 0)
 
     async def recover(self) -> RecoverySummary:
-        initial = await self._deps.ledger.list_unfinished_tasks()
-        running = [t for t in initial if t.status == TaskStatus.RUNNING]
-        run_counts = [await self._recover_running_task(t) for t in running]
-        redelivered = sum(r for r, _ in run_counts)
-        failed_int = sum(f for _, f in run_counts)
-        remaining = await self._deps.ledger.list_unfinished_tasks()
-        queued = [t for t in remaining if t.status == TaskStatus.QUEUED]
-        resumed = sum([await self._resume_or_fail_queued(t) for t in queued])
-        return RecoverySummary(
-            redelivered=redelivered,
-            failed_interrupted=failed_int,
-            resumed_queued=resumed,
-        )
+        """Online startup recovery: redeliver RUNNING tasks and resume QUEUED."""
+        return await self._recover(resume_queued=True)
 
     async def recover_offline(self) -> RecoverySummary:
-        initial = await self._deps.ledger.list_unfinished_tasks()
-        running = [t for t in initial if t.status == TaskStatus.RUNNING]
-        run_counts = [await self._recover_running_task(t) for t in running]
-        redelivered = sum(r for r, _ in run_counts)
-        failed_int = sum(f for _, f in run_counts)
-        remaining = await self._deps.ledger.list_unfinished_tasks()
-        queued = [t for t in remaining if t.status == TaskStatus.QUEUED]
-        orphan_c = sum([await self._fail_if_orphan_consult(t) for t in queued])
-        return RecoverySummary(
-            redelivered=redelivered,
-            failed_interrupted=failed_int + orphan_c,
-            resumed_queued=0,
-        )
+        """Offline recovery: settle RUNNING and orphan consults without LLM."""
+        return await self._recover(resume_queued=False)
 
     async def stop(self, thread_key: str) -> bool:
+        """Cancel the active task and its open children on thread_key."""
         active = await self._deps.ledger.get_active_task(thread_key)
         if active is None:
             return False
@@ -647,11 +648,13 @@ class NikaScheduler:
         return True
 
     async def drain(self) -> None:
+        """Await all spawned background task runners until quiescent."""
         while self._bg_tasks:
             pending = tuple(self._bg_tasks)
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def close(self) -> None:
+        """Cancel and await all background runners during shutdown."""
         for bg in tuple(self._bg_tasks):
             bg.cancel()
         if self._bg_tasks:

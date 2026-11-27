@@ -1,3 +1,12 @@
+"""Feishu inbound adapter, thread-key derivation, and throttled live cards.
+
+Spec / Ownership:
+- Inbound chain: actor allowlist -> /stop short-circuit -> derive thread_key
+  + ReplyTarget -> IngressEnvelope -> scheduler.ingest.
+- Outbound progress chain: PreviewProgressBridge bridges nextloop step previews
+  into a 2s-throttled LiveStatusCardSession until finalized.
+"""
+
 from __future__ import annotations
 
 import asyncio

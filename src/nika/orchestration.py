@@ -1,6 +1,18 @@
+"""Specialist orchestration tools: report_task and consult_peer.
+
+Spec / Ownership:
+- report_task: lets non-main specialists conclude a turn with status
+  done / need_decision / blocked / handoff (capped at 1 handoff per event;
+  consult children may only report done).
+- consult_peer: lets allowed depth=0 callers trigger a read-only, isolated,
+  idempotent blind peer review (depth=1 cap, no self-consult).
+- Invariant failures raise ValueError and flow through ToolRegistry.execute.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from nextloop import (
@@ -20,9 +32,7 @@ from .contracts import (
 )
 from .db import ChildTaskSpec, NikaLedger, TaskRecord
 from .packs import SpecialistPack
-from .tools import NikaToolRuntime, req_str
-
-_AsyncHandler = Callable[[Mapping[str, Any], ToolContext], Awaitable[Completed]]
+from .tools import NikaToolRuntime
 
 REPORT_STATUSES = (
     ReportStatus.DONE,
@@ -62,7 +72,7 @@ REPORT_TASK_SPEC = ToolSpec(
         "type": "object",
         "properties": {
             "status": {"type": "string", "enum": list(REPORT_STATUS_VALUES)},
-            "summary": {"type": "string"},
+            "summary": {"type": "string", "minLength": 1},
         },
         "required": ["status", "summary"],
         "additionalProperties": False,
@@ -85,8 +95,8 @@ CONSULT_PEER_SPEC = ToolSpec(
                 "type": "string",
                 "enum": [t.value for t in CONSULT_TARGETS],
             },
-            "artifact": {"type": "string"},
-            "question": {"type": "string"},
+            "artifact": {"type": "string", "minLength": 1},
+            "question": {"type": "string", "minLength": 1},
         },
         "required": ["specialist", "artifact", "question"],
         "additionalProperties": False,
@@ -96,107 +106,47 @@ CONSULT_PEER_SPEC = ToolSpec(
 )
 
 
-def _validate_report_call(
+def _require_report_args(
     ident: SessionIdentity | None, args: Mapping[str, Any]
-) -> tuple[ReportStatus | None, str, str | None]:
+) -> tuple[SessionIdentity, ReportStatus, str]:
+    """Validate report_task role, non-empty summary, and consult-done rule."""
     if ident is None or ident.specialist == SpecialistId.MAIN:
-        return None, "", "Only specialists may call report_task"
-    raw_status = req_str(args, "status")
-    summary = (req_str(args, "summary") or "").strip()
-    if raw_status not in REPORT_STATUS_VALUES or not summary:
-        return None, "", "Valid status and summary required"
-    rep = ReportStatus(raw_status)
+        raise ValueError("Only specialists may call report_task")
+    summary = str(args["summary"]).strip()
+    if not summary:
+        raise ValueError("summary must be non-empty")
+    rep = ReportStatus(str(args["status"]))
     if ident.kind == TaskKind.CONSULT and rep != ReportStatus.DONE:
-        return None, "", "consult_peer may only report status='done'"
-    return rep, summary, None
+        raise ValueError("consult_peer may only report status='done'")
+    return ident, rep, summary
 
 
-def _check_consult_caller(ident: SessionIdentity | None) -> str | None:
-    if ident is None:
-        return "Unbound session identity"
-    if ident.depth >= 1 or ident.kind == TaskKind.CONSULT:
-        return "Nested consult_peer is forbidden at depth >= 1"
-    if ident.specialist not in CONSULT_ALLOWED_CALLERS:
-        return f"{ident.specialist.value} may not call consult_peer"
-    return None
-
-
-def _validate_consult_args(
-    ident: SessionIdentity,
+def _require_consult_args(
+    ident: SessionIdentity | None,
     args: Mapping[str, Any],
     packs: Mapping[SpecialistId, SpecialistPack],
-) -> tuple[SpecialistId | None, str, str | None]:
-    raw_spec = req_str(args, "specialist")
-    artifact = (req_str(args, "artifact") or "").strip()
-    question = (req_str(args, "question") or "").strip()
-    if raw_spec is None or not artifact or not question:
-        return None, "", "specialist, artifact, and question must be non-empty"
-    try:
-        target_spec = SpecialistId(raw_spec)
-    except ValueError:
-        return None, "", f"Unknown peer specialist: {raw_spec}"
-    if target_spec not in CONSULT_TARGETS or target_spec not in packs:
-        return None, "", f"Peer specialist '{target_spec.value}' unavailable"
-    if target_spec == ident.specialist:
-        return None, "", f"{ident.specialist.value} may not consult_peer itself"
+) -> tuple[SessionIdentity, SpecialistId, str]:
+    """Validate depth=0 caller, non-empty artifact/question, and peer pack."""
+    if ident is None:
+        raise ValueError("Unbound session identity")
+    if ident.depth >= 1 or ident.kind == TaskKind.CONSULT:
+        raise ValueError("Nested consult_peer is forbidden at depth >= 1")
+    if ident.specialist not in CONSULT_ALLOWED_CALLERS:
+        raise ValueError(f"{ident.specialist.value} may not call consult_peer")
+    artifact = str(args["artifact"]).strip()
+    question = str(args["question"]).strip()
+    if not artifact or not question:
+        raise ValueError("artifact and question must be non-empty")
+    target = SpecialistId(str(args["specialist"]))
+    if target not in packs:
+        raise ValueError(f"Peer specialist '{target.value}' unavailable")
+    if target == ident.specialist:
+        raise ValueError(f"{ident.specialist.value} may not consult itself")
     prompt = (
         f"[Peer Review Question]\n{question}\n\n"
         f"[Artifact Under Review]\n{artifact}"
     )
-    return target_spec, prompt, None
-
-
-async def _reject_excess_handoff(
-    ledger: NikaLedger, task: TaskRecord, rep: ReportStatus
-) -> str | None:
-    if rep != ReportStatus.HANDOFF:
-        return None
-    ev_key = task.origin_event_id or task.task_id
-    if await ledger.count_handoffs(ev_key) >= 1:
-        return "Handoff limit (1) reached; report blocked instead"
-    return None
-
-
-def _make_report_handler(
-    runtime: NikaToolRuntime, ledger: NikaLedger
-) -> _AsyncHandler:
-    async def _handle_report(
-        args: Mapping[str, Any], ctx: ToolContext
-    ) -> Completed:
-        ident = runtime.get_identity(ctx.session_id)
-        rep, summary, err = _validate_report_call(ident, args)
-        if err is not None or rep is None or ident is None:
-            return Completed(err or "Invalid report", is_error=True)
-        task = await ledger.get_task(ident.task_id)
-        if task is None:
-            return Completed("Task not found", is_error=True)
-        ho_err = await _reject_excess_handoff(ledger, task, rep)
-        if ho_err is not None:
-            return Completed(ho_err, is_error=True)
-        await ledger.record_report(task.task_id, rep, summary)
-        return Completed(summary, concludes_turn=True)
-
-    return _handle_report
-
-
-def _build_consult_child_spec(
-    parent: TaskRecord,
-    ctx: ToolContext,
-    target_spec: SpecialistId,
-    prompt: str,
-) -> ChildTaskSpec:
-    call_key = ctx.operation_id or f"consult_{ctx.turn}_{ctx.step}"
-    return ChildTaskSpec(
-        parent_task_id=parent.task_id,
-        origin_event_id=parent.origin_event_id or parent.task_id,
-        origin_call_id=call_key,
-        thread_key=parent.thread_key,
-        kind=TaskKind.CONSULT,
-        specialist=target_spec,
-        depth=1,
-        prompt=prompt,
-        reply_target=None,
-    )
+    return ident, target, prompt
 
 
 async def _execute_or_replay_consult(
@@ -204,49 +154,72 @@ async def _execute_or_replay_consult(
     child: TaskRecord,
     run_consult: Callable[[TaskRecord], Awaitable[str | None]],
 ) -> Completed:
+    """Execute consult child once per (parent, call_key); replay cached DONE."""
     if child.status == TaskStatus.DONE:
         return Completed(child.summary or "(empty review)")
     if child.status == TaskStatus.RUNNING:
-        return Completed(
-            "Concurrent duplicate consult_peer rejected", is_error=True
-        )
+        raise RuntimeError("Concurrent duplicate consult_peer rejected")
     if child.status == TaskStatus.FAILED:
         await ledger.set_task_status(child.task_id, TaskStatus.QUEUED)
     out = await run_consult(child)
     if not out:
-        return Completed(
-            "(consult_peer failed or produced no output)", is_error=True
-        )
+        raise RuntimeError("consult_peer failed or produced no output")
     return Completed(out)
 
 
-def _make_consult_handler(
-    runtime: NikaToolRuntime,
-    ledger: NikaLedger,
-    packs: Mapping[SpecialistId, SpecialistPack],
-    run_consult: Callable[[TaskRecord], Awaitable[str | None]],
-) -> _AsyncHandler:
-    async def _handle_consult(
-        args: Mapping[str, Any], ctx: ToolContext
-    ) -> Completed:
-        ident = runtime.get_identity(ctx.session_id)
-        caller_err = _check_consult_caller(ident)
-        if caller_err is not None or ident is None:
-            return Completed(caller_err or "Invalid caller", is_error=True)
-        target_spec, prompt, arg_err = _validate_consult_args(
-            ident, args, packs
-        )
-        if arg_err is not None or target_spec is None:
-            return Completed(arg_err or "invalid consult_peer", is_error=True)
-        parent = await ledger.get_task(ident.task_id)
-        if parent is None:
-            return Completed("Parent task missing", is_error=True)
-        child = await ledger.create_child_task(
-            _build_consult_child_spec(parent, ctx, target_spec, prompt)
-        )
-        return await _execute_or_replay_consult(ledger, child, run_consult)
+@dataclass(frozen=True)
+class _OrchestrationHandlers:
+    """Bound handlers for report_task and consult_peer."""
 
-    return _handle_consult
+    runtime: NikaToolRuntime
+    ledger: NikaLedger
+    packs: Mapping[SpecialistId, SpecialistPack]
+    run_consult: Callable[[TaskRecord], Awaitable[str | None]]
+
+    async def report(
+        self, args: Mapping[str, Any], ctx: ToolContext
+    ) -> Completed:
+        ident, rep, summary = _require_report_args(
+            self.runtime.get_identity(ctx.session_id), args
+        )
+        task = await self.ledger.get_task(ident.task_id)
+        if task is None:
+            raise LookupError("Task not found")
+        if rep == ReportStatus.HANDOFF:
+            ev_key = task.origin_event_id or task.task_id
+            if await self.ledger.count_handoffs(ev_key) >= 1:
+                raise ValueError(
+                    "Handoff limit (1) reached; report blocked instead"
+                )
+        await self.ledger.record_report(task.task_id, rep, summary)
+        return Completed(summary, concludes_turn=True)
+
+    async def consult(
+        self, args: Mapping[str, Any], ctx: ToolContext
+    ) -> Completed:
+        ident, target, prompt = _require_consult_args(
+            self.runtime.get_identity(ctx.session_id), args, self.packs
+        )
+        parent = await self.ledger.get_task(ident.task_id)
+        if parent is None:
+            raise LookupError("Parent task missing")
+        call_key = ctx.operation_id or f"consult_{ctx.turn}_{ctx.step}"
+        child = await self.ledger.create_child_task(
+            ChildTaskSpec(
+                parent_task_id=parent.task_id,
+                origin_event_id=parent.origin_event_id or parent.task_id,
+                origin_call_id=call_key,
+                thread_key=parent.thread_key,
+                kind=TaskKind.CONSULT,
+                specialist=target,
+                depth=1,
+                prompt=prompt,
+                reply_target=None,
+            )
+        )
+        return await _execute_or_replay_consult(
+            self.ledger, child, self.run_consult
+        )
 
 
 def register_specialist_orchestration(
@@ -255,13 +228,10 @@ def register_specialist_orchestration(
     packs: Mapping[SpecialistId, SpecialistPack],
     run_consult: Callable[[TaskRecord], Awaitable[str | None]],
 ) -> None:
+    """Register report_task and consult_peer once onto the shared runtime."""
     existing = {spec.name for spec in runtime.catalog()}
+    handlers = _OrchestrationHandlers(runtime, ledger, packs, run_consult)
     if "report_task" not in existing:
-        runtime.register(
-            REPORT_TASK_SPEC, _make_report_handler(runtime, ledger)
-        )
+        runtime.register(REPORT_TASK_SPEC, handlers.report)
     if "consult_peer" not in existing:
-        runtime.register(
-            CONSULT_PEER_SPEC,
-            _make_consult_handler(runtime, ledger, packs, run_consult),
-        )
+        runtime.register(CONSULT_PEER_SPEC, handlers.consult)

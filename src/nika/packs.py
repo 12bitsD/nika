@@ -1,3 +1,12 @@
+"""Declarative specialist pack loader (pack.toml + prompt.md + shared skills).
+
+Spec / Ownership:
+- Loads specialists/_shared/{RED_LINES,COMPACTION}.md and each specialist's
+  pack.toml + prompt.md, validating schema/version pins and tool allowlists.
+- Fails closed with HarnessError on missing files, version drift, or unknown
+  tool references before the scheduler accepts any traffic.
+"""
+
 from __future__ import annotations
 
 import tomllib
