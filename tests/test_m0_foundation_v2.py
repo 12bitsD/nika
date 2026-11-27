@@ -1,0 +1,554 @@
+"""M0 Verifier suite: legacy DB migration, concurrency, routing fallback, SSE, config."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from nextloop import (
+    CandidateRequest,
+    FinishReason,
+    ModelResponse,
+    ModelUsage,
+    ProviderError,
+    SQLiteEventStore,
+)
+
+from nika.config import (
+    ModelEntry,
+    ensure_nika_home,
+    load_nika_config,
+    load_secrets_env,
+    validate_colima_mount_paths,
+)
+from nika.contracts import (
+    AttachmentRef,
+    ControlAction,
+    ControlActionKind,
+    IngressEnvelope,
+    IngressSource,
+    ReplyKind,
+    ReplyTarget,
+    ReportStatus,
+    SpeakerContext,
+    SpecialistId,
+    TaskStatus,
+)
+from nika.db import SCHEMA_VERSION, IngressAction, NikaLedger
+from nika.events import OutputEventBus
+from nika.feishu import FeishuAdapter, RecordedFeishuTransport
+from nika.http_app import HttpDaemonDeps, NikaHttpServer
+from nika.models import RoutingModelProvider
+from nika.packs import load_specialist_packs
+from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from nika.tools import NikaToolRuntime
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+_STAGE4_LEGACY_DDL = """
+CREATE TABLE ingress_events (
+    event_id    TEXT PRIMARY KEY,
+    source      TEXT NOT NULL CHECK (source IN ('feishu', 'pocket')),
+    thread_key  TEXT NOT NULL,
+    task_id     TEXT NOT NULL,
+    received_at TEXT NOT NULL
+);
+CREATE TABLE tasks (
+    task_id           TEXT PRIMARY KEY,
+    session_id        TEXT NOT NULL UNIQUE,
+    parent_task_id    TEXT,
+    origin_event_id   TEXT,
+    origin_call_id    TEXT,
+    thread_key        TEXT NOT NULL,
+    kind              TEXT NOT NULL
+                      CHECK (kind IN ('ingress', 'dispatch', 'consult')),
+    specialist        TEXT NOT NULL CHECK (
+                      specialist IN (
+                          'main', 'top_talent', 'coder', 'doc_research', 'eval'
+                      )),
+    depth             INTEGER NOT NULL CHECK (depth IN (0, 1)),
+    status            TEXT NOT NULL CHECK (
+                      status IN (
+                          'queued', 'running', 'need_decision',
+                          'blocked', 'done', 'failed'
+                      )),
+    report_status     TEXT CHECK (
+                      report_status IS NULL OR report_status IN (
+                          'done', 'need_decision', 'blocked',
+                          'handoff', 'dispatched'
+                      )),
+    prompt            TEXT NOT NULL,
+    reply_target_json TEXT,
+    summary           TEXT,
+    final_message_id  TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+CREATE TABLE threads (
+    thread_key      TEXT PRIMARY KEY,
+    active_task_id  TEXT UNIQUE,
+    last_session_id TEXT,
+    last_specialist TEXT,
+    last_task_id    TEXT,
+    updated_at      TEXT NOT NULL
+);
+"""
+
+
+async def test_legacy_stage4_db_migration_preserves_rows_and_lifts_checks(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "legacy_stage4.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(_STAGE4_LEGACY_DDL)
+    conn.execute(
+        "INSERT INTO tasks VALUES (?, ?, NULL, ?, NULL, ?, 'ingress', 'main', 0, "
+        "'done', 'done', 'old prompt', NULL, 'old summary', 'fm_old', "
+        "'2026-11-24T00:00:00Z', '2026-11-24T00:01:00Z')",
+        ("task_old", "sess_old", "feishu:om_old", "feishu:dm:oc_old"),
+    )
+    conn.execute(
+        "INSERT INTO ingress_events VALUES (?, 'feishu', ?, ?, '2026-11-24T00:00:00Z')",
+        ("feishu:om_old", "feishu:dm:oc_old", "task_old"),
+    )
+    conn.execute(
+        "INSERT INTO threads VALUES (?, NULL, 'sess_old', NULL, 'task_old', '2026-11-24T00:01:00Z')",
+        ("feishu:dm:oc_old",),
+    )
+    conn.commit()
+    conn.close()
+
+    ledger = NikaLedger(db_path)
+    try:
+        with sqlite3.connect(str(db_path)) as chk:
+            ver = chk.execute("PRAGMA user_version").fetchone()[0]
+        assert ver == SCHEMA_VERSION
+
+        old = await ledger.get_task("task_old")
+        assert old is not None
+        assert old.summary == "old summary"
+        assert old.specialist == SpecialistId.MAIN
+
+        # Extensible source="web", custom specialist, and interrupted status.
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="web:msg_1",
+                source=IngressSource.WEB,
+                thread_key="web:th_custom",
+                prompt="analyze custom",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                speaker=SpeakerContext(actor_id="owner", is_owner=True),
+                attachments=(
+                    AttachmentRef(
+                        attachment_id="att_1",
+                        kind="image",
+                        filename="snap.png",
+                        mime_type="image/png",
+                        size_bytes=512,
+                        local_path="sess_1/snap.png",
+                    ),
+                ),
+                requested_specialist="custom_analyst",
+                requested_workspace="nika-bot",
+            )
+        )
+        assert dec.action == IngressAction.START_NEW and dec.task is not None
+        assert dec.task.specialist == "custom_analyst"
+        await ledger.set_task_status(dec.task.task_id, TaskStatus.INTERRUPTED)
+        interrupted = await ledger.get_task(dec.task.task_id)
+        assert (
+            interrupted is not None
+            and interrupted.status == TaskStatus.INTERRUPTED
+        )
+        assert await ledger.get_active_task("web:th_custom") is None
+    finally:
+        await ledger.close()
+
+
+async def test_concurrent_duplicate_event_id_executes_once(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "conc.db")
+    try:
+        env = IngressEnvelope(
+            event_id="web:dup_race_1",
+            source="web",
+            thread_key="web:race",
+            prompt="hello race",
+            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+        )
+        decisions = await asyncio.gather(
+            *(ledger.accept_ingress(env) for _ in range(10))
+        )
+        starts = [d for d in decisions if d.action == IngressAction.START_NEW]
+        dups = [d for d in decisions if d.action == IngressAction.DUPLICATE]
+        assert len(starts) == 1 and len(dups) == 9
+    finally:
+        await ledger.close()
+
+
+class _FailingProvider:
+    def __init__(self, *, retryable: bool, code: str) -> None:
+        self._retryable = retryable
+        self._code = code
+        self.calls = 0
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del request, attempt, cancel
+        self.calls += 1
+        raise ProviderError(
+            f"upstream {self._code}",
+            retryable=self._retryable,
+            code=self._code,
+        )
+
+
+class _DeltaFallbackProvider:
+    def __init__(self, tokens: tuple[str, ...]) -> None:
+        self._tokens = tokens
+        self.calls = 0
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del request, attempt, cancel
+        self.calls += 1
+        return ModelResponse(
+            content="".join(self._tokens),
+            finish_reason=FinishReason.STOP,
+            usage=ModelUsage(
+                input_tokens=100_000, output_tokens=50_000, cached_tokens=20_000
+            )
+            if False
+            else ModelUsage(
+                input_tokens=100_000,
+                output_tokens=50_000,
+                cached_input_tokens=20_000,
+            ),
+        )
+
+    async def complete_with_preview(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+        emit: Callable[[Mapping[str, Any]], None],
+    ) -> ModelResponse:
+        for tok in self._tokens:
+            emit({"channel": "content", "delta": tok})
+        return await self.complete(request, attempt=attempt, cancel=cancel)
+
+
+async def test_routing_provider_fallback_streaming_usage_and_budget_alert(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "route.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    bus = OutputEventBus(ledger)
+    alerts: list[tuple[float, float]] = []
+
+    async def _on_budget(total: float, warn: float) -> None:
+        alerts.append((total, warn))
+
+    primary = _FailingProvider(retryable=True, code="429")
+    backup = _DeltaFallbackProvider(("hello ", "fallback"))
+    models = {
+        "fast": ModelEntry(
+            alias="fast",
+            provider="p1",
+            model_id="m_fast",
+            fallback="safe",
+            input_cost_per_1m=1.0,
+            output_cost_per_1m=2.0,
+        ),
+        "safe": ModelEntry(
+            alias="safe",
+            provider="p2",
+            model_id="m_safe",
+            fallback="fast",  # intentional cycle to test cycle-safe chain
+            input_cost_per_1m=10.0,
+            output_cost_per_1m=20.0,
+        ),
+    }
+    router = RoutingModelProvider(
+        models=models,
+        backends={"fast": primary, "safe": backup},
+        specialist="main",
+        model_alias="fast",
+        usage_recorder=ledger.record_usage,
+        daily_warn_usd=1.0,
+        budget_alert=_on_budget,
+    )
+    runtime = NikaToolRuntime()
+    packs = load_specialist_packs(
+        REPO_ROOT / "specialists",
+        available_tools=[
+            "wiki",
+            "read",
+            "write",
+            "edit",
+            "grep",
+            "bash",
+            "feishu_doc",
+            "pocket",
+            "session_ctl",
+            *ORCHESTRATION_TOOLS,
+        ],
+    )
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=router,
+            runtime=runtime,
+            packs=packs,
+            feishu_transport=RecordedFeishuTransport(),
+            event_bus=bus,
+        )
+    )
+    try:
+        await sched.ingest(
+            IngressEnvelope(
+                event_id="web:stream_1",
+                source="web",
+                thread_key="web:th_stream",
+                prompt="hi",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await sched.drain()
+        assert primary.calls == 1 and backup.calls == 1
+        assert len(alerts) == 1 and alerts[0][0] >= 1.0
+        summary = await ledger.daily_usage_summary(
+            (await bus.replay("web:th_stream"))[0].created_at[:10]
+        )
+        assert summary["calls"] == 1
+        assert summary["input_tokens"] == 100_000
+        assert summary["output_tokens"] == 50_000
+        assert summary["cached_tokens"] == 20_000
+
+        events = await bus.replay("web:th_stream", after_seq=0)
+        deltas = [
+            ev.payload["delta"] for ev in events if ev.kind == "text_delta"
+        ]
+        finals = [ev.payload["text"] for ev in events if ev.kind == "final"]
+        assert deltas == ["hello ", "fallback"]
+        assert finals == ["hello fallback"]
+
+        # Non-retryable error must propagate without calling fallback.
+        hard_fail = _FailingProvider(retryable=False, code="400")
+        router2 = RoutingModelProvider(
+            models=models,
+            backends={"fast": hard_fail, "safe": backup},
+            model_alias="fast",
+        )
+        with pytest.raises(ProviderError):
+            await router2.complete(
+                CandidateRequest("s", 1, 1, (), ()),
+                attempt=1,
+                cancel=asyncio.Event(),
+            )
+        assert hard_fail.calls == 1 and backup.calls == 1
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()
+
+
+async def test_control_action_state_sync_sse_resume_and_two_stage_cleanup(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "ctl.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    bus = OutputEventBus(ledger)
+    tx = RecordedFeishuTransport()
+    runtime = NikaToolRuntime()
+    packs = load_specialist_packs(
+        REPO_ROOT / "specialists",
+        available_tools=[
+            "wiki",
+            "read",
+            "write",
+            "edit",
+            "grep",
+            "bash",
+            "feishu_doc",
+            "pocket",
+            "session_ctl",
+            *ORCHESTRATION_TOOLS,
+        ],
+    )
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=_DeltaFallbackProvider(("resumed ok",)),
+            runtime=runtime,
+            packs=packs,
+            feishu_transport=tx,
+            event_bus=bus,
+        )
+    )
+    feishu = FeishuAdapter(scheduler=sched, allowlist=frozenset({"ou_owner"}))
+    srv = NikaHttpServer(HttpDaemonDeps(feishu_adapter=feishu, event_bus=bus))
+    port = await srv.start("127.0.0.1", 0)
+    try:
+        # Seed a task paused in NEED_DECISION, then decide via ControlAction.
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="feishu:om_dec",
+                source="feishu_dm",
+                thread_key="feishu:dm:oc_sync",
+                prompt="delete doc?",
+                reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, "oc_sync"),
+            )
+        )
+        assert dec.task is not None
+        await ledger.record_report(
+            dec.task.task_id, ReportStatus.NEED_DECISION, "confirm delete?"
+        )
+        await ledger.set_task_status(dec.task.task_id, TaskStatus.NEED_DECISION)
+
+        res = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key="feishu:dm:oc_sync",
+                source="web",
+                approval_id="apr_1",
+                decision="approve",
+                text="proceed",
+            )
+        )
+        await sched.drain()
+        assert res["ok"] is True
+
+        # Stream persisted events over Starlette SSE with Last-Event-ID resume.
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port}", timeout=5.0
+        ) as http:
+            seqs_a: list[int] = []
+            async with http.stream(
+                "GET", "/api/threads/feishu:dm:oc_sync/events?limit=2"
+            ) as r1:
+                assert r1.status_code == 200
+                async for line in r1.aiter_lines():
+                    if line.startswith("id: "):
+                        seqs_a.append(int(line[4:]))
+            assert len(seqs_a) == 2
+
+            res_arch = await sched.apply_control(
+                ControlAction(
+                    action=ControlActionKind.ARCHIVE,
+                    thread_key="feishu:dm:oc_sync",
+                    source="web",
+                )
+            )
+            assert res_arch["ok"] is True
+
+            kinds_b: list[str] = []
+            async with http.stream(
+                "GET",
+                "/api/threads/feishu:dm:oc_sync/events?limit=3",
+                headers={"Last-Event-ID": str(seqs_a[-1])},
+            ) as r2:
+                async for line in r2.aiter_lines():
+                    if line.startswith("data: "):
+                        kinds_b.append(str(json.loads(line[6:])["kind"]))
+            assert kinds_b == ["text_delta", "final", "state_sync"]
+
+        # Two-stage cleanup guard: archived+dreamed waits for export.
+        await ledger.mark_thread_dreamed("feishu:dm:oc_sync")
+        assert await ledger.list_purgeable_threads(retention_days=30) == ()
+        await ledger.mark_thread_exported("feishu:dm:oc_sync")
+        purgeable = await ledger.list_purgeable_threads(retention_days=30)
+        assert [t.thread_key for t in purgeable] == ["feishu:dm:oc_sync"]
+
+        # Independent FTS5 search & local schedules catch-up query.
+        await ledger.upsert_trace_fts(
+            session_id="sess_fts_1",
+            thread_key="feishu:dm:oc_sync",
+            source="feishu_dm",
+            specialist="main",
+            content="colima virtiofs mount verification passed",
+        )
+        hits = await ledger.search_trace_fts("virtiofs", source="feishu_dm")
+        assert len(hits) == 1 and hits[0].session_id == "sess_fts_1"
+
+        await ledger.create_schedule(
+            kind="once",
+            expr="2026-11-26T00:00:00Z",
+            prompt="catchup check",
+            next_run_at="2026-11-26T00:00:00Z",
+        )
+        due = await ledger.list_due_schedules("2026-11-27T00:00:00Z")
+        assert len(due) == 1 and due[0].prompt == "catchup check"
+    finally:
+        await srv.close()
+        await sched.close()
+        store.close()
+        await ledger.close()
+
+
+def test_config_loader_secrets_and_colima_home_mount_guard(
+    tmp_path: Path,
+) -> None:
+    home = ensure_nika_home(tmp_path / "fake_home" / ".nika")
+    assert (home / "extensions" / "hooks").is_dir()
+    sec = home / "secrets.env"
+    sec.write_text('# comment\nNIKA_KEY="s3cr3t"\n', encoding="utf-8")
+    assert load_secrets_env(sec) == {"NIKA_KEY": "s3cr3t"}
+
+    cfg_path = home / "config.toml"
+    cfg_path.write_text(
+        """
+[runtime]
+port = 9001
+[providers.primary]
+protocol = "openai"
+base_url = "https://api.example.com/v1"
+api_key_env = "NIKA_KEY"
+[models.fast]
+provider = "primary"
+model_id = "m1"
+[sandbox]
+workspace_roots = ["~/Projects"]
+[sandbox.profiles.coder]
+backend = "docker_persistent"
+mounts = ["workspace_roots:rw", "attachments:ro"]
+[wiki.personal]
+root_path = "~/Desktop/0h"
+default_state = "draft"
+[specialists.main]
+model = "fast"
+sandbox_profile = "none"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_nika_config(cfg_path)
+    assert cfg.runtime.port == 9001
+    assert cfg.models["fast"].model_id == "m1"
+    assert cfg.sandbox.profiles["coder"].backend == "docker_persistent"
+    assert cfg.wikis["personal"].default_state == "draft"
+    built = RoutingModelProvider.from_config(cfg, {"NIKA_KEY": "s3cr3t"})
+    assert built is not None
+
+    fake_home = tmp_path / "fake_home"
+    ok_errs = validate_colima_mount_paths(
+        (fake_home / "Projects",), home_root=fake_home
+    )
+    assert ok_errs == []
+    bad_errs = validate_colima_mount_paths(
+        (Path("/var/folders/outside"),), home_root=fake_home
+    )
+    assert len(bad_errs) == 1 and "Colima virtiofs" in bad_errs[0]

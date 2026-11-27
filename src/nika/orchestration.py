@@ -124,7 +124,8 @@ def _require_report_args(
 def _require_consult_args(
     ident: SessionIdentity | None,
     args: Mapping[str, Any],
-    packs: Mapping[SpecialistId, SpecialistPack],
+    packs: Mapping[SpecialistId, SpecialistPack]
+    | Mapping[str, SpecialistPack],
 ) -> tuple[SessionIdentity, SpecialistId, str]:
     """Validate depth=0 caller, non-empty artifact/question, and peer pack."""
     if ident is None:
@@ -132,7 +133,7 @@ def _require_consult_args(
     if ident.depth >= 1 or ident.kind == TaskKind.CONSULT:
         raise ValueError("Nested consult_peer is forbidden at depth >= 1")
     if ident.specialist not in CONSULT_ALLOWED_CALLERS:
-        raise ValueError(f"{ident.specialist.value} may not call consult_peer")
+        raise ValueError(f"{ident.specialist} may not call consult_peer")
     artifact = str(args["artifact"]).strip()
     question = str(args["question"]).strip()
     if not artifact or not question:
@@ -141,7 +142,7 @@ def _require_consult_args(
     if target not in packs:
         raise ValueError(f"Peer specialist '{target.value}' unavailable")
     if target == ident.specialist:
-        raise ValueError(f"{ident.specialist.value} may not consult itself")
+        raise ValueError(f"{ident.specialist} may not consult itself")
     prompt = (
         f"[Peer Review Question]\n{question}\n\n"
         f"[Artifact Under Review]\n{artifact}"
@@ -173,7 +174,7 @@ class _OrchestrationHandlers:
 
     runtime: NikaToolRuntime
     ledger: NikaLedger
-    packs: Mapping[SpecialistId, SpecialistPack]
+    packs: Mapping[SpecialistId, SpecialistPack] | Mapping[str, SpecialistPack]
     run_consult: Callable[[TaskRecord], Awaitable[str | None]]
 
     async def report(
@@ -225,7 +226,8 @@ class _OrchestrationHandlers:
 def register_specialist_orchestration(
     runtime: NikaToolRuntime,
     ledger: NikaLedger,
-    packs: Mapping[SpecialistId, SpecialistPack],
+    packs: Mapping[SpecialistId, SpecialistPack]
+    | Mapping[str, SpecialistPack],
     run_consult: Callable[[TaskRecord], Awaitable[str | None]],
 ) -> None:
     """Register report_task and consult_peer once onto the shared runtime."""

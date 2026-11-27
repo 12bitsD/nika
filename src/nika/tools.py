@@ -94,7 +94,7 @@ class ScopedToolRuntime:
             )
         if call.name not in self._visible:
             return Completed(
-                f"Tool '{call.name}' is not permitted for {self._identity.specialist.value}",
+                f"Tool '{call.name}' is not permitted for {self._identity.specialist}",
                 is_error=True,
             )
         return await self._parent.execute(

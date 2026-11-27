@@ -1,0 +1,186 @@
+"""Unified real-time OutputEvent bus and nextloop PreviewSink adapter.
+
+Spec / Ownership:
+- Persist-before-broadcast: every OutputEvent is appended to SQLite WAL
+  (output_events) before live subscribers receive it, guaranteeing zero-loss
+  SSE Last-Event-ID resume and Feishu <-> Web state_sync.
+- Bridges nextloop PreviewKind.DELTA (token streaming) and ATTEMPT_STARTED
+  into unified OutputEvents without blocking slow subscribers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from collections.abc import AsyncIterator, Mapping
+from concurrent.futures import Future
+from contextlib import asynccontextmanager, suppress
+from typing import Any
+
+from nextloop import PreviewEvent, PreviewKind
+
+from .contracts import OutputEvent, OutputEventKind
+from .db import NikaLedger
+from .feishu import PreviewProgressBridge
+
+_SUBSCRIBER_QUEUE_MAX = 256
+
+
+class OutputEventBus:
+    """SQLite-backed pub/sub bus for real-time cross-channel OutputEvents."""
+
+    def __init__(self, ledger: NikaLedger) -> None:
+        self._ledger = ledger
+        self._thread_subs: dict[str, set[asyncio.Queue[OutputEvent]]] = {}
+        self._global_subs: set[asyncio.Queue[OutputEvent]] = set()
+
+    @staticmethod
+    def _offer(queue: asyncio.Queue[OutputEvent], event: OutputEvent) -> None:
+        if queue.full():
+            with suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
+        with suppress(asyncio.QueueFull):
+            queue.put_nowait(event)
+
+    async def emit(
+        self,
+        *,
+        thread_key: str,
+        task_id: str,
+        session_id: str,
+        specialist: str,
+        kind: OutputEventKind,
+        payload: Mapping[str, Any],
+    ) -> OutputEvent:
+        """Persist event first, then notify thread and global subscribers."""
+        event = await self._ledger.append_output_event(
+            thread_key=thread_key,
+            task_id=task_id,
+            session_id=session_id,
+            specialist=specialist,
+            kind=kind,
+            payload=payload,
+        )
+        for q in tuple(self._thread_subs.get(thread_key, ())):
+            self._offer(q, event)
+        for q in tuple(self._global_subs):
+            self._offer(q, event)
+        return event
+
+    async def replay(
+        self, thread_key: str, *, after_seq: int = 0, limit: int = 200
+    ) -> tuple[OutputEvent, ...]:
+        """Fetch persisted events strictly after after_seq for SSE resume."""
+        return await self._ledger.list_output_events(
+            thread_key, after_seq=after_seq, limit=limit
+        )
+
+    @asynccontextmanager
+    async def subscribe(
+        self, thread_key: str | None = None
+    ) -> AsyncIterator[asyncio.Queue[OutputEvent]]:
+        """Subscribe to live OutputEvents for one thread or all threads."""
+        q: asyncio.Queue[OutputEvent] = asyncio.Queue(
+            maxsize=_SUBSCRIBER_QUEUE_MAX
+        )
+        if thread_key is None:
+            self._global_subs.add(q)
+        else:
+            self._thread_subs.setdefault(thread_key, set()).add(q)
+        try:
+            yield q
+        finally:
+            if thread_key is None:
+                self._global_subs.discard(q)
+            else:
+                bucket = self._thread_subs.get(thread_key)
+                if bucket is not None:
+                    bucket.discard(q)
+                    if not bucket:
+                        self._thread_subs.pop(thread_key, None)
+
+
+class UnifiedPreviewBridge:
+    """Forwards nextloop PreviewEvents to OutputEventBus and optional Feishu card."""
+
+    def __init__(
+        self,
+        *,
+        bus: OutputEventBus,
+        thread_key: str,
+        task_id: str,
+        session_id: str,
+        specialist: str,
+        card_bridge: PreviewProgressBridge | None = None,
+    ) -> None:
+        self._bus = bus
+        self._thread_key = thread_key
+        self._task_id = task_id
+        self._session_id = session_id
+        self._specialist = specialist
+        self.card_bridge = card_bridge
+        self._loop = asyncio.get_running_loop()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._futures: list[Future[OutputEvent]] = []
+
+    def publish(self, event: PreviewEvent) -> None:
+        """Translate nextloop token deltas and step starts into OutputEvents."""
+        if self.card_bridge is not None:
+            self.card_bridge.publish(event)
+        mapped = self._map_preview(event)
+        if mapped is None:
+            return
+        kind, payload = mapped
+        with self._lock:
+            if self._closed:
+                return
+            fut = asyncio.run_coroutine_threadsafe(
+                self._bus.emit(
+                    thread_key=self._thread_key,
+                    task_id=self._task_id,
+                    session_id=self._session_id,
+                    specialist=self._specialist,
+                    kind=kind,
+                    payload=payload,
+                ),
+                self._loop,
+            )
+            self._futures.append(fut)
+
+    @staticmethod
+    def _map_preview(
+        event: PreviewEvent,
+    ) -> tuple[OutputEventKind, dict[str, Any]] | None:
+        if event.kind == PreviewKind.DELTA:
+            channel = str(event.delta.get("channel", "content"))
+            delta = str(event.delta.get("delta", ""))
+            if channel == "content" and delta:
+                return "text_delta", {
+                    "step": event.step,
+                    "delta": delta,
+                }
+            if channel == "tool_call":
+                return "step", {
+                    "step": event.step,
+                    "channel": "tool_call",
+                    "name": str(event.delta.get("name_delta", "")),
+                }
+            return None
+        if event.kind == PreviewKind.ATTEMPT_STARTED:
+            return "step", {"step": event.step, "status": "running"}
+        return None
+
+    async def flush(self) -> None:
+        """Drain pending event writes and flush optional Feishu card bridge."""
+        with self._lock:
+            self._closed = True
+            tracked = list(self._futures)
+            self._futures.clear()
+        if tracked:
+            await asyncio.gather(
+                *(asyncio.wrap_future(f) for f in tracked),
+                return_exceptions=True,
+            )
+        if self.card_bridge is not None:
+            await self.card_bridge.flush()

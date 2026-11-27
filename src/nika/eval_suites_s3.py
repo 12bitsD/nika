@@ -272,7 +272,7 @@ async def _verify_direct_coder_followup(
         and tasks_mid[-1].specialist == SpecialistId.CODER
         and "def mul" in body
     )
-    specs = [t.specialist.value for t in tasks_mid]
+    specs = [str(t.specialist) for t in tasks_mid]
     return ok, f"expected 1-hop coder, got {specs}"
 
 

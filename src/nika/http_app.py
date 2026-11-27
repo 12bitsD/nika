@@ -1,10 +1,10 @@
-"""Minimal HTTP/1.1 webhook daemon built on asyncio + h11.
+"""ASGI HTTP daemon built on Starlette + uvicorn.
 
 Spec / Ownership:
-- Request chain: _next_http_event -> _read_body_chunks (1 MiB cap) ->
-  _read_request -> _safe_route (500 airlock + logging) -> route table dispatch.
-- Owns HTTP framing, Feishu signature/token auth, single-pass Pocket Bearer
-  auth, and JSON payload parsing; delegates domain routing to adapters.
+- Replaces raw h11 framing with Starlette + uvicorn while preserving 100% of
+  /healthz, /webhooks/feishu (fail-closed token/HMAC), and /webhooks/pocket.
+- Provides reverse-proxy-friendly SSE event streaming with Last-Event-ID
+  resume and heartbeat pings, ready for M1 Web/PWA auth and attachments.
 """
 
 from __future__ import annotations
@@ -14,44 +14,39 @@ import hashlib
 import hmac
 import json
 import logging
+import socket
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
-import h11
+import uvicorn
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
 
+from .events import OutputEventBus
 from .feishu import FeishuAdapter, FeishuInboundEvent
 from .pocket import PocketAdapter, PocketWebhookRequest
 
-MAX_BODY_BYTES = 1_048_576
-READ_TIMEOUT_SECONDS = 15.0
+MAX_WEBHOOK_BYTES = 1_048_576
 SIGNATURE_MAX_SKEW_SECONDS = 300
+SSE_HEARTBEAT_SECONDS = 15.0
 
 logger = logging.getLogger(__name__)
-
-_RouteHandler = Callable[
-    ["_RawHttpRequest"], Awaitable[tuple[int, dict[str, Any]]]
-]
 
 
 @dataclass(frozen=True)
 class HttpDaemonDeps:
-    """Adapters and webhook secrets injected into NikaHttpServer."""
+    """Adapters, webhook secrets, and optional event bus for ASGI app."""
 
     feishu_adapter: FeishuAdapter
     pocket_adapter: PocketAdapter | None = None
     feishu_verification_token: str = ""
     feishu_encrypt_key: str = ""
-
-
-@dataclass(frozen=True)
-class _RawHttpRequest:
-    method: str
-    target: str
-    headers: dict[str, str]
-    body: bytes
+    event_bus: OutputEventBus | None = None
 
 
 def _str_field(mapping: Mapping[str, Any], key: str) -> str:
@@ -217,208 +212,213 @@ def _parse_pocket_payload(
     )
 
 
-def _write_http_reply(
-    conn: h11.Connection,
-    writer: asyncio.StreamWriter,
-    status: int,
-    body_obj: Mapping[str, Any],
-) -> None:
-    raw_out = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
-    if conn.our_state is h11.SEND_RESPONSE:
-        res = h11.Response(
-            status_code=status,
-            headers=[
-                (b"content-type", b"application/json; charset=utf-8"),
-                (b"content-length", str(len(raw_out)).encode("ascii")),
-                (b"connection", b"close"),
-            ],
+def _format_sse_event(seq: int, data: Mapping[str, Any]) -> bytes:
+    encoded = json.dumps(dict(data), ensure_ascii=False)
+    return f"id: {seq}\ndata: {encoded}\n\n".encode()
+
+
+def _parse_after_seq(request: Request) -> int:
+    raw = request.headers.get("last-event-id") or request.query_params.get(
+        "after_seq", "0"
+    )
+    return int(raw) if raw.isdigit() else 0
+
+
+def _build_feishu_route(deps: HttpDaemonDeps) -> Any:
+    async def handle_feishu(request: Request) -> Response:
+        body = await request.body()
+        if len(body) > MAX_WEBHOOK_BYTES:
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
+        payload, ok = _parse_json_object(body)
+        if not ok:
+            return JSONResponse({"error": "invalid_json"}, status_code=400)
+        hdrs = {k.lower(): v for k, v in request.headers.items()}
+        if not _verify_feishu_auth(deps, hdrs, body, payload):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if payload.get("type") == "url_verification":
+            return JSONResponse({"challenge": _str_field(payload, "challenge")})
+        parsed = _parse_feishu_event(payload)
+        if parsed is None:
+            return JSONResponse({"accepted": False})
+        accepted = await deps.feishu_adapter.handle_event(parsed)
+        return JSONResponse({"accepted": accepted})
+
+    return handle_feishu
+
+
+def _build_pocket_route(deps: HttpDaemonDeps) -> Any:
+    async def handle_pocket(request: Request) -> Response:
+        adapter = deps.pocket_adapter
+        if adapter is None:
+            return JSONResponse(
+                {"error": "pocket_not_configured"}, status_code=404
+            )
+        body = await request.body()
+        if len(body) > MAX_WEBHOOK_BYTES:
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
+        auth = request.headers.get("authorization", "")
+        if not adapter.verify_bearer(auth):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        payload, ok = _parse_json_object(body)
+        parsed = _parse_pocket_payload(payload) if ok else None
+        if parsed is None:
+            return JSONResponse(
+                {"error": "invalid_pocket_payload"}, status_code=400
+            )
+        accepted = await adapter.accept_verified_webhook(parsed)
+        if not accepted:
+            return JSONResponse(
+                {"error": "rejected_callback_origin"}, status_code=400
+            )
+        return JSONResponse({"accepted": True}, status_code=202)
+
+    return handle_pocket
+
+
+def _event_wire_dict(ev: Any) -> dict[str, Any]:
+    return {
+        "seq": ev.seq,
+        "thread_key": ev.thread_key,
+        "task_id": ev.task_id,
+        "session_id": ev.session_id,
+        "specialist": ev.specialist,
+        "kind": ev.kind,
+        "payload": dict(ev.payload),
+        "created_at": ev.created_at,
+    }
+
+
+async def _sse_event_stream(
+    bus: OutputEventBus,
+    request: Request,
+    thread_key: str,
+    after_seq: int,
+    max_events: int,
+) -> AsyncIterator[bytes]:
+    sent = 0
+    last_seq = after_seq
+    yield b": ping\n\n"
+    async with bus.subscribe(thread_key) as queue:
+        for ev in await bus.replay(thread_key, after_seq=last_seq):
+            last_seq = ev.seq
+            sent += 1
+            yield _format_sse_event(ev.seq, _event_wire_dict(ev))
+            if max_events and sent >= max_events:
+                return
+        while not max_events or sent < max_events:
+            if await request.is_disconnected():
+                return
+            try:
+                ev = await asyncio.wait_for(
+                    queue.get(), timeout=SSE_HEARTBEAT_SECONDS
+                )
+            except TimeoutError:
+                yield b": ping\n\n"
+                continue
+            if ev.seq <= last_seq:
+                continue
+            last_seq = ev.seq
+            sent += 1
+            yield _format_sse_event(ev.seq, _event_wire_dict(ev))
+
+
+def _build_sse_route(deps: HttpDaemonDeps) -> Any:
+    async def handle_stream(request: Request) -> Response:
+        bus = deps.event_bus
+        if bus is None:
+            return JSONResponse(
+                {"error": "event_bus_not_configured"}, status_code=503
+            )
+        thread_key = str(request.path_params["thread_key"])
+        after_seq = _parse_after_seq(request)
+        raw_limit = request.query_params.get("limit", "")
+        max_events = int(raw_limit) if raw_limit.isdigit() else 0
+        return StreamingResponse(
+            _sse_event_stream(bus, request, thread_key, after_seq, max_events),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
         )
-        writer.write(conn.send(res) + conn.send(h11.Data(data=raw_out)))
-        writer.write(conn.send(h11.EndOfMessage()))
-        return
-    head = (
-        f"HTTP/1.1 {status} Error\r\n"
-        "Content-Type: application/json; charset=utf-8\r\n"
-        f"Content-Length: {len(raw_out)}\r\n"
-        "Connection: close\r\n\r\n"
-    ).encode("ascii")
-    writer.write(head + raw_out)
+
+    return handle_stream
 
 
-async def _next_http_event(
-    conn: h11.Connection, reader: asyncio.StreamReader
-) -> h11.Event | None:
-    """Feed socket bytes into h11 until one concrete event arrives or EOF."""
-    while True:
-        event = conn.next_event()
-        if isinstance(event, h11.Event):
-            return event
-        if event is not h11.NEED_DATA:
-            return None
-        data = await asyncio.wait_for(
-            reader.read(16384), timeout=READ_TIMEOUT_SECONDS
-        )
-        conn.receive_data(data)
-        if not data:
-            return None
+def create_http_app(deps: HttpDaemonDeps) -> Starlette:
+    """Build the Starlette ASGI application for webhooks and SSE streams."""
 
+    async def handle_healthz(request: Request) -> Response:
+        del request
+        return JSONResponse({"status": "ok", "service": "nika"})
 
-async def _read_body_chunks(
-    conn: h11.Connection, reader: asyncio.StreamReader
-) -> tuple[bytes | None, int]:
-    """Stream h11.Data chunks until EndOfMessage, enforcing MAX_BODY_BYTES."""
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        event = await _next_http_event(conn, reader)
-        if event is None:
-            return None, 400
-        if isinstance(event, h11.EndOfMessage):
-            return b"".join(chunks), 200
-        if isinstance(event, h11.Data):
-            total += len(event.data)
-            if total > MAX_BODY_BYTES:
-                return None, 413
-            chunks.append(bytes(event.data))
+    routes = [
+        Route("/healthz", handle_healthz, methods=["GET"]),
+        Route("/webhooks/feishu", _build_feishu_route(deps), methods=["POST"]),
+        Route("/webhooks/pocket", _build_pocket_route(deps), methods=["POST"]),
+        Route(
+            "/api/threads/{thread_key:path}/events",
+            _build_sse_route(deps),
+            methods=["GET"],
+        ),
+    ]
+    return Starlette(routes=routes)
 
 
 class NikaHttpServer:
-    """Single-request-per-connection HTTP webhook server for Feishu and Pocket."""
+    """In-loop uvicorn ASGI server exposing Starlette routes on host:port."""
 
     def __init__(self, deps: HttpDaemonDeps) -> None:
         self._deps = deps
-        self._server: asyncio.Server | None = None
-        self._routes: dict[str, tuple[str, _RouteHandler]] = {
-            "/healthz": ("GET", self._handle_healthz),
-            "/webhooks/feishu": ("POST", self._dispatch_feishu),
-            "/webhooks/pocket": ("POST", self._dispatch_pocket),
-        }
+        self._app = create_http_app(deps)
+        self._server: uvicorn.Server | None = None
+        self._serve_task: asyncio.Task[None] | None = None
+        self._socket: socket.socket | None = None
+
+    @property
+    def app(self) -> Starlette:
+        """Expose underlying Starlette ASGI app for in-process testing."""
+        return self._app
 
     async def start(self, host: str = "127.0.0.1", port: int = 8787) -> int:
-        """Bind TCP listener and return the actual bound port."""
-        self._server = await asyncio.start_server(
-            self._handle_conn, host=host, port=port
+        """Bind TCP socket, launch uvicorn on current loop, return bound port."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+        sock.set_inheritable(True)
+        bound_port = int(sock.getsockname()[1])
+        config = uvicorn.Config(
+            self._app,
+            host=host,
+            port=bound_port,
+            log_level="warning",
+            lifespan="off",
+            proxy_headers=True,
+            forwarded_allow_ips="*",
         )
-        if not self._server.sockets:
-            return port
-        return int(self._server.sockets[0].getsockname()[1])
+        server = uvicorn.Server(config)
+        self._socket = sock
+        self._server = server
+        self._serve_task = asyncio.create_task(server.serve(sockets=[sock]))
+        for _ in range(100):
+            if server.started or self._serve_task.done():
+                break
+            await asyncio.sleep(0.01)
+        if not server.started:
+            await self.close()
+            raise RuntimeError("uvicorn server failed to start")
+        return bound_port
 
     async def close(self) -> None:
-        """Stop accepting connections and wait for server sockets to close."""
+        """Gracefully shut down uvicorn and close listening socket."""
         if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
-
-    async def _handle_healthz(
-        self, req: _RawHttpRequest
-    ) -> tuple[int, dict[str, Any]]:
-        del req
-        return 200, {"status": "ok", "service": "nika"}
-
-    async def _read_request(
-        self, conn: h11.Connection, reader: asyncio.StreamReader
-    ) -> tuple[_RawHttpRequest | None, int]:
-        try:
-            first = await _next_http_event(conn, reader)
-            if first is None:
-                return None, 0
-            if not isinstance(first, h11.Request):
-                return None, 400
-            body, err_code = await _read_body_chunks(conn, reader)
-        except h11.RemoteProtocolError:
-            return None, 400
-        if body is None:
-            return None, err_code
-        hdrs = {
-            k.decode("latin1").lower(): v.decode("latin1")
-            for k, v in first.headers
-        }
-        return (
-            _RawHttpRequest(
-                first.method.decode("ascii"),
-                first.target.decode("ascii"),
-                hdrs,
-                body,
-            ),
-            200,
-        )
-
-    async def _dispatch_feishu(
-        self, req: _RawHttpRequest
-    ) -> tuple[int, dict[str, Any]]:
-        payload, ok = _parse_json_object(req.body)
-        if not ok:
-            return 400, {"error": "invalid_json"}
-        if not _verify_feishu_auth(self._deps, req.headers, req.body, payload):
-            return 401, {"error": "unauthorized"}
-        if payload.get("type") == "url_verification":
-            return 200, {"challenge": _str_field(payload, "challenge")}
-        parsed = _parse_feishu_event(payload)
-        if parsed is None:
-            return 200, {"accepted": False}
-        accepted = await self._deps.feishu_adapter.handle_event(parsed)
-        return 200, {"accepted": accepted}
-
-    async def _dispatch_pocket(
-        self, req: _RawHttpRequest
-    ) -> tuple[int, dict[str, Any]]:
-        adapter = self._deps.pocket_adapter
-        if adapter is None:
-            return 404, {"error": "pocket_not_configured"}
-        auth = req.headers.get("authorization", "")
-        if not adapter.verify_bearer(auth):
-            return 401, {"error": "unauthorized"}
-        payload, ok = _parse_json_object(req.body)
-        parsed = _parse_pocket_payload(payload) if ok else None
-        if parsed is None:
-            return 400, {"error": "invalid_pocket_payload"}
-        accepted = await adapter.accept_verified_webhook(parsed)
-        if not accepted:
-            return 400, {"error": "rejected_callback_origin"}
-        return 202, {"accepted": True}
-
-    async def _route_request(
-        self, req: _RawHttpRequest
-    ) -> tuple[int, dict[str, Any]]:
-        """Dispatch via single route table with unified 404/405 handling."""
-        path = req.target.split("?", 1)[0]
-        entry = self._routes.get(path)
-        if entry is None:
-            return 404, {"error": "not_found"}
-        allowed_method, handler = entry
-        if req.method != allowed_method:
-            return 405, {"error": "method_not_allowed"}
-        return await handler(req)
-
-    async def _safe_route(
-        self, req: _RawHttpRequest | None, err_code: int
-    ) -> tuple[int, dict[str, Any]]:
-        if req is None:
-            err_name = "payload_too_large" if err_code == 413 else "bad_request"
-            return err_code, {"error": err_name}
-        try:
-            return await self._route_request(req)
-        except Exception:
-            logger.exception(
-                "Unhandled HTTP error on %s %s", req.method, req.target
-            )
-            return 500, {"error": "internal_error"}
-
-    async def _handle_conn(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
-        conn = h11.Connection(h11.SERVER)
-        try:
-            req, err_code = await self._read_request(conn, reader)
-            if req is None and err_code == 0:
-                return
-            status, body_obj = await self._safe_route(req, err_code)
-            _write_http_reply(conn, writer, status, body_obj)
-            await writer.drain()
-        except (TimeoutError, h11.ProtocolError, OSError) as exc:
-            logger.debug("HTTP connection aborted: %s", exc)
-        finally:
-            writer.close()
+            self._server.should_exit = True
+        if self._serve_task is not None:
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait_for(self._serve_task, timeout=5.0)
+            self._serve_task = None
+        if self._socket is not None:
             with suppress(OSError):
-                await writer.wait_closed()
+                self._socket.close()
+            self._socket = None
+        self._server = None

@@ -42,7 +42,10 @@ from nextloop import (
 from nextloop.execute.result_read import with_result_reads
 
 from .contracts import (
+    ControlAction,
+    ControlActionKind,
     IngressEnvelope,
+    OutputEventKind,
     ReplyKind,
     ReplyTarget,
     ReportStatus,
@@ -53,6 +56,7 @@ from .contracts import (
     verify_nextloop_version,
 )
 from .db import ChildTaskSpec, IngressAction, NikaLedger, TaskRecord
+from .events import OutputEventBus, UnifiedPreviewBridge
 from .feishu import (
     FeishuTransport,
     LiveStatusCardSession,
@@ -116,10 +120,11 @@ class SchedulerDeps:
     store: EventStore
     provider: ModelProvider
     runtime: NikaToolRuntime
-    packs: Mapping[SpecialistId, SpecialistPack]
+    packs: Mapping[SpecialistId, SpecialistPack] | Mapping[str, SpecialistPack]
     feishu_transport: FeishuTransport
     shared_skills_dir: Path | None = None
     pocket_callback_sender: Callable[[PocketCallbackNotice], Any] | None = None
+    event_bus: OutputEventBus | None = None
     clock: Callable[[], float] = time.monotonic
 
 
@@ -130,6 +135,16 @@ class RecoverySummary:
     redelivered: int
     failed_interrupted: int
     resumed_queued: int
+
+
+def _lookup_pack(
+    packs: Mapping[SpecialistId, SpecialistPack]
+    | Mapping[str, SpecialistPack],
+    specialist: SpecialistId | str,
+) -> SpecialistPack | None:
+    by_str: Mapping[Any, SpecialistPack] = packs
+    found = by_str.get(specialist)
+    return found if found is not None else by_str.get(str(specialist))
 
 
 def _append_missing_receipts(text: str, receipts: Sequence[str]) -> str:
@@ -145,11 +160,16 @@ class TaskDeliveryOwner:
         self,
         task: TaskRecord,
         deps: SchedulerDeps,
-        bridge: PreviewProgressBridge | None = None,
+        bridge: PreviewProgressBridge | UnifiedPreviewBridge | None = None,
     ) -> None:
         self._task = task
         self._deps = deps
         self._bridge = bridge
+
+    def _card_bridge(self) -> PreviewProgressBridge | None:
+        if isinstance(self._bridge, UnifiedPreviewBridge):
+            return self._bridge.card_bridge
+        return self._bridge
 
     async def deliver(self, message: FinalMessage) -> None:
         """Flush progress card, append receipts, send externally, and settle DB."""
@@ -179,6 +199,24 @@ class TaskDeliveryOwner:
         )
         if not suppress_external:
             await self._send_external(latest, text, alert_reason)
+            if self._deps.event_bus is not None:
+                ev_kind: OutputEventKind = (
+                    "need_decision"
+                    if latest.report_status == ReportStatus.NEED_DECISION
+                    else "final"
+                )
+                await self._deps.event_bus.emit(
+                    thread_key=latest.thread_key,
+                    task_id=latest.task_id,
+                    session_id=latest.session_id,
+                    specialist=str(latest.specialist),
+                    kind=ev_kind,
+                    payload={
+                        "text": text,
+                        "final_message_id": message.final_message_id,
+                        "alert_reason": alert_reason,
+                    },
+                )
         await self._deps.ledger.settle_delivered(
             latest.task_id, message.final_message_id, text
         )
@@ -191,9 +229,10 @@ class TaskDeliveryOwner:
         target = task.reply_target
         if target is None:
             return
+        card_bridge = self._card_bridge()
         if target.kind == ReplyKind.FEISHU_CARD:
-            if self._bridge is not None:
-                await self._bridge.card.finalize(text)
+            if card_bridge is not None:
+                await card_bridge.card.finalize(text)
             else:
                 await self._deps.feishu_transport.send_card(
                     target.channel_id, text
@@ -228,7 +267,9 @@ class NikaScheduler:
         self._loop = AgentLoop()
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._runners: dict[str, asyncio.Task[None]] = {}
-        self._bridges: dict[str, PreviewProgressBridge] = {}
+        self._bridges: dict[
+            str, PreviewProgressBridge | UnifiedPreviewBridge
+        ] = {}
         self._pending_steers: dict[str, list[tuple[str, str]]] = {}
         self._register_orchestration_tools()
 
@@ -291,8 +332,13 @@ class NikaScheduler:
         ):
             banner = f"📋 Dispatched to `{spec_id.value}`: {goal[:120]}"
             parent_bridge = self._bridges.get(parent.session_id)
-            if parent_bridge is not None:
-                card_id = await parent_bridge.card.finalize(banner)
+            card_bridge = (
+                parent_bridge.card_bridge
+                if isinstance(parent_bridge, UnifiedPreviewBridge)
+                else parent_bridge
+            )
+            if card_bridge is not None:
+                card_id = await card_bridge.card.finalize(banner)
             else:
                 card_id = await self._deps.feishu_transport.send_card(
                     reply_target.channel_id, banner
@@ -461,19 +507,31 @@ class NikaScheduler:
 
     async def _start_task_bridge(
         self, task: TaskRecord
-    ) -> PreviewProgressBridge | None:
+    ) -> PreviewProgressBridge | UnifiedPreviewBridge | None:
         target = task.reply_target
-        if target is None or target.kind != ReplyKind.FEISHU_CARD:
-            return None
-        card = LiveStatusCardSession(
-            transport=self._deps.feishu_transport,
-            channel_id=target.channel_id,
-            clock=self._deps.clock,
-        )
-        bridge = PreviewProgressBridge(card)
-        self._bridges[task.session_id] = bridge
-        await card.emit_progress(f"⏳ `{task.specialist.value}` thinking...")
-        return bridge
+        card_bridge: PreviewProgressBridge | None = None
+        if target is not None and target.kind == ReplyKind.FEISHU_CARD:
+            card = LiveStatusCardSession(
+                transport=self._deps.feishu_transport,
+                channel_id=target.channel_id,
+                clock=self._deps.clock,
+            )
+            card_bridge = PreviewProgressBridge(card)
+            await card.emit_progress(f"⏳ `{task.specialist}` thinking...")
+        if self._deps.event_bus is not None:
+            unified = UnifiedPreviewBridge(
+                bus=self._deps.event_bus,
+                thread_key=task.thread_key,
+                task_id=task.task_id,
+                session_id=task.session_id,
+                specialist=str(task.specialist),
+                card_bridge=card_bridge,
+            )
+            self._bridges[task.session_id] = unified
+            return unified
+        if card_bridge is not None:
+            self._bridges[task.session_id] = card_bridge
+        return card_bridge
 
     async def _run_task(
         self,
@@ -485,7 +543,7 @@ class NikaScheduler:
         current = await self._deps.ledger.get_task(task.task_id)
         if current is None or current.status == TaskStatus.FAILED:
             return
-        pack = self._deps.packs.get(task.specialist)
+        pack = _lookup_pack(self._deps.packs, task.specialist)
         if pack is None:
             await self._deps.ledger.set_task_status(
                 task.task_id, TaskStatus.FAILED
@@ -525,7 +583,7 @@ class NikaScheduler:
         self,
         task_id: str,
         ctx: TurnContext,
-        bridge: PreviewProgressBridge | None,
+        bridge: PreviewProgressBridge | UnifiedPreviewBridge | None,
     ) -> TurnOutcome:
         """Run nextloop turn, mark FAILED on unhandled crash, and always clean up."""
         try:
@@ -630,6 +688,127 @@ class NikaScheduler:
     async def recover_offline(self) -> RecoverySummary:
         """Offline recovery: settle RUNNING and orphan consults without LLM."""
         return await self._recover(resume_queued=False)
+
+    async def _emit_state_sync(
+        self,
+        *,
+        thread_key: str,
+        task: TaskRecord | None,
+        state: str,
+        source: str,
+        detail: Mapping[str, Any] | None = None,
+    ) -> None:
+        if self._deps.event_bus is None:
+            return
+        await self._deps.event_bus.emit(
+            thread_key=thread_key,
+            task_id=task.task_id if task is not None else "",
+            session_id=task.session_id if task is not None else "",
+            specialist=str(task.specialist) if task is not None else "",
+            kind="state_sync",
+            payload={"state": state, "source": source, **dict(detail or {})},
+        )
+
+    async def _control_stop(self, action: ControlAction) -> dict[str, Any]:
+        active = await self._deps.ledger.get_active_task(action.thread_key)
+        stopped = await self.stop(action.thread_key)
+        if stopped:
+            await self._emit_state_sync(
+                thread_key=action.thread_key,
+                task=active,
+                state="stopped",
+                source=action.source,
+            )
+        return {"ok": stopped, "action": "stop"}
+
+    async def _control_archive(self, action: ControlAction) -> dict[str, Any]:
+        archived = await self._deps.ledger.archive_thread(action.thread_key)
+        if archived:
+            await self._emit_state_sync(
+                thread_key=action.thread_key,
+                task=None,
+                state="archived",
+                source=action.source,
+            )
+        return {"ok": archived, "action": "archive"}
+
+    async def _control_steer(self, action: ControlAction) -> dict[str, Any]:
+        active = await self._deps.ledger.get_active_task(action.thread_key)
+        if active is None or not action.text:
+            return {"ok": False, "action": "steer"}
+        steered = await self._loop.steer(active.session_id, action.text)
+        if not steered:
+            self._pending_steers.setdefault(active.task_id, []).append(
+                (f"steer:{action.source}", action.text)
+            )
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=active,
+            state="steered",
+            source=action.source,
+            detail={"text": action.text},
+        )
+        return {"ok": True, "action": "steer", "task_id": active.task_id}
+
+    async def _control_decide(self, action: ControlAction) -> dict[str, Any]:
+        active = await self._deps.ledger.get_active_task(action.thread_key)
+        if active is None or active.status != TaskStatus.NEED_DECISION:
+            return {"ok": False, "action": "decide"}
+        note = action.text or action.decision or "approved"
+        resumed = await self.ingest(
+            IngressEnvelope(
+                event_id=(
+                    f"decide:{action.source}:{active.task_id}:"
+                    f"{action.approval_id or 'default'}"
+                ),
+                source=action.source,
+                thread_key=action.thread_key,
+                prompt=f"[Decision from {action.source}: {note}]",
+                reply_target=active.reply_target
+                or ReplyTarget(ReplyKind.WEB_ONLY),
+                actor_id=action.actor_id,
+            )
+        )
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=active,
+            state="decided",
+            source=action.source,
+            detail={
+                "approval_id": action.approval_id,
+                "decision": action.decision,
+                "note": note,
+            },
+        )
+        return {"ok": True, "action": "decide", "task_id": resumed}
+
+    async def _control_send(self, action: ControlAction) -> dict[str, Any]:
+        if not action.text:
+            return {"ok": False, "action": "send"}
+        tid = await self.ingest(
+            IngressEnvelope(
+                event_id=(
+                    f"ctl:{action.source}:{action.thread_key}:{time.time_ns()}"
+                ),
+                source=action.source,
+                thread_key=action.thread_key,
+                prompt=action.text,
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                actor_id=action.actor_id,
+            )
+        )
+        return {"ok": True, "action": "send", "task_id": tid}
+
+    async def apply_control(self, action: ControlAction) -> dict[str, Any]:
+        """Execute a unified ControlAction and broadcast state_sync."""
+        handlers = {
+            ControlActionKind.STOP: self._control_stop,
+            ControlActionKind.ARCHIVE: self._control_archive,
+            ControlActionKind.STEER: self._control_steer,
+            ControlActionKind.DECIDE: self._control_decide,
+            ControlActionKind.SEND: self._control_send,
+        }
+        return await handlers[action.action](action)
 
     async def stop(self, thread_key: str) -> bool:
         """Cancel the active task and its open children on thread_key."""
