@@ -1,10 +1,11 @@
-"""SQLite WAL task ledger, ingress idempotency, and thread state machine.
+"""SQLite WAL task ledger, v2 schema migration, output log, FTS5, and schedules.
 
 Spec / Ownership:
 - Owns atomic ingress dedupe, per-thread active_task_id exclusivity, child
-  task idempotency (consult_peer unique index), and atomic handoff creation.
-- Single insert model (ChildTaskSpec -> _insert_task_locked) and thread-lock
-  query helpers; all writes serialize in BEGIN IMMEDIATE transactions.
+  task idempotency (consult_peer unique index), atomic handoff creation,
+  v2 schema migration (user_version=2), output_events, trace_search_fts,
+  schedules, and usage_stats.
+- Never mutates nextloop-owned internal tables (session_events/session_writers).
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import asyncio
 import json
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -25,20 +26,27 @@ from nextloop import new_id, utc_now
 from .contracts import (
     IngressEnvelope,
     IngressSource,
+    OutputEvent,
+    OutputEventKind,
     ReplyKind,
     ReplyTarget,
     ReportStatus,
     SpecialistId,
     TaskKind,
     TaskStatus,
+    normalize_source,
+    parse_specialist,
 )
+from .models import UsageEvent
 
 _T = TypeVar("_T")
+
+SCHEMA_VERSION = 2
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS ingress_events (
     event_id    TEXT PRIMARY KEY,
-    source      TEXT NOT NULL CHECK (source IN ('feishu', 'pocket')),
+    source      TEXT NOT NULL CHECK (length(trim(source)) > 0),
     thread_key  TEXT NOT NULL,
     task_id     TEXT NOT NULL,
     received_at TEXT NOT NULL
@@ -53,15 +61,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     thread_key        TEXT NOT NULL,
     kind              TEXT NOT NULL
                       CHECK (kind IN ('ingress', 'dispatch', 'consult')),
-    specialist        TEXT NOT NULL CHECK (
-                      specialist IN (
-                          'main', 'top_talent', 'coder', 'doc_research', 'eval'
-                      )),
+    specialist        TEXT NOT NULL CHECK (length(trim(specialist)) > 0),
     depth             INTEGER NOT NULL CHECK (depth IN (0, 1)),
     status            TEXT NOT NULL CHECK (
                       status IN (
                           'queued', 'running', 'need_decision',
-                          'blocked', 'done', 'failed'
+                          'blocked', 'interrupted', 'done', 'failed'
                       )),
     report_status     TEXT CHECK (
                       report_status IS NULL OR report_status IN (
@@ -80,12 +85,143 @@ CREATE UNIQUE INDEX IF NOT EXISTS tasks_consult_call_idx
 
 CREATE TABLE IF NOT EXISTS threads (
     thread_key      TEXT PRIMARY KEY,
+    source          TEXT NOT NULL DEFAULT 'feishu',
+    workspace       TEXT,
     active_task_id  TEXT UNIQUE,
     last_session_id TEXT,
     last_specialist TEXT,
     last_task_id    TEXT,
+    archived_at     TEXT,
+    dreamed_at      TEXT,
+    exported_at     TEXT,
+    purged_at       TEXT,
+    last_output_seq INTEGER NOT NULL DEFAULT 0,
     updated_at      TEXT NOT NULL
 );
+
+CREATE VIRTUAL TABLE IF NOT EXISTS trace_search_fts USING fts5(
+    session_id UNINDEXED,
+    thread_key UNINDEXED,
+    source UNINDEXED,
+    specialist UNINDEXED,
+    occurred_at UNINDEXED,
+    content
+);
+
+CREATE TABLE IF NOT EXISTS output_events (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_key   TEXT NOT NULL,
+    task_id      TEXT NOT NULL,
+    session_id   TEXT NOT NULL,
+    specialist   TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS output_events_thread_seq_idx
+    ON output_events(thread_key, seq);
+
+CREATE TABLE IF NOT EXISTS schedules (
+    schedule_id   TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL CHECK (kind IN ('once', 'cron')),
+    expr          TEXT NOT NULL,
+    prompt        TEXT NOT NULL,
+    target_source TEXT NOT NULL DEFAULT 'feishu_dm',
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    last_run_at   TEXT,
+    next_run_at   TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS usage_stats (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    day_utc       TEXT NOT NULL,
+    specialist    TEXT NOT NULL,
+    provider_name TEXT NOT NULL,
+    model_id      TEXT NOT NULL,
+    input_tokens  INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    est_cost_usd  REAL NOT NULL DEFAULT 0.0,
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS usage_stats_day_idx
+    ON usage_stats(day_utc, specialist);
+"""
+
+_MIGRATE_V2_SQL = """
+CREATE TABLE ingress_events_v2 (
+    event_id    TEXT PRIMARY KEY,
+    source      TEXT NOT NULL CHECK (length(trim(source)) > 0),
+    thread_key  TEXT NOT NULL,
+    task_id     TEXT NOT NULL,
+    received_at TEXT NOT NULL
+);
+INSERT INTO ingress_events_v2(
+    event_id, source, thread_key, task_id, received_at
+)
+SELECT event_id, source, thread_key, task_id, received_at FROM ingress_events;
+DROP TABLE ingress_events;
+ALTER TABLE ingress_events_v2 RENAME TO ingress_events;
+
+CREATE TABLE tasks_v2 (
+    task_id           TEXT PRIMARY KEY,
+    session_id        TEXT NOT NULL UNIQUE,
+    parent_task_id    TEXT,
+    origin_event_id   TEXT,
+    origin_call_id    TEXT,
+    thread_key        TEXT NOT NULL,
+    kind              TEXT NOT NULL
+                      CHECK (kind IN ('ingress', 'dispatch', 'consult')),
+    specialist        TEXT NOT NULL CHECK (length(trim(specialist)) > 0),
+    depth             INTEGER NOT NULL CHECK (depth IN (0, 1)),
+    status            TEXT NOT NULL CHECK (
+                      status IN (
+                          'queued', 'running', 'need_decision',
+                          'blocked', 'interrupted', 'done', 'failed'
+                      )),
+    report_status     TEXT CHECK (
+                      report_status IS NULL OR report_status IN (
+                          'done', 'need_decision', 'blocked',
+                          'handoff', 'dispatched'
+                      )),
+    prompt            TEXT NOT NULL,
+    reply_target_json TEXT,
+    summary           TEXT,
+    final_message_id  TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+INSERT INTO tasks_v2 SELECT * FROM tasks;
+DROP TABLE tasks;
+ALTER TABLE tasks_v2 RENAME TO tasks;
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_consult_call_idx
+    ON tasks(parent_task_id, origin_call_id) WHERE kind = 'consult';
+
+CREATE TABLE threads_v2 (
+    thread_key      TEXT PRIMARY KEY,
+    source          TEXT NOT NULL DEFAULT 'feishu',
+    workspace       TEXT,
+    active_task_id  TEXT UNIQUE,
+    last_session_id TEXT,
+    last_specialist TEXT,
+    last_task_id    TEXT,
+    archived_at     TEXT,
+    dreamed_at      TEXT,
+    exported_at     TEXT,
+    purged_at       TEXT,
+    last_output_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at      TEXT NOT NULL
+);
+INSERT INTO threads_v2(
+    thread_key, active_task_id, last_session_id,
+    last_specialist, last_task_id, updated_at
+)
+SELECT thread_key, active_task_id, last_session_id,
+       last_specialist, last_task_id, updated_at
+FROM threads;
+DROP TABLE threads;
+ALTER TABLE threads_v2 RENAME TO threads;
 """
 
 _SETTLE_STATUS: dict[ReportStatus | None, TaskStatus] = {
@@ -120,7 +256,7 @@ class TaskRecord:
     origin_call_id: str | None
     thread_key: str
     kind: TaskKind
-    specialist: SpecialistId
+    specialist: SpecialistId | str
     depth: int
     status: TaskStatus
     report_status: ReportStatus | None
@@ -130,6 +266,52 @@ class TaskRecord:
     final_message_id: str | None
     created_at: str
     updated_at: str
+
+
+@dataclass(frozen=True)
+class ThreadRecord:
+    """Immutable snapshot of one row in the threads table."""
+
+    thread_key: str
+    source: str
+    workspace: str | None
+    active_task_id: str | None
+    last_session_id: str | None
+    last_specialist: str | None
+    last_task_id: str | None
+    archived_at: str | None
+    dreamed_at: str | None
+    exported_at: str | None
+    purged_at: str | None
+    last_output_seq: int
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class ScheduleRecord:
+    """Immutable snapshot of one row in the local schedules table."""
+
+    schedule_id: str
+    kind: str
+    expr: str
+    prompt: str
+    target_source: str
+    enabled: bool
+    last_run_at: str | None
+    next_run_at: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class TraceHit:
+    """One search hit from Nika's independent FTS5 trace index."""
+
+    session_id: str
+    thread_key: str
+    source: str
+    specialist: str
+    occurred_at: str
+    snippet: str
 
 
 @dataclass(frozen=True)
@@ -149,7 +331,7 @@ class ChildTaskSpec:
     origin_call_id: str | None
     thread_key: str
     kind: TaskKind
-    specialist: SpecialistId
+    specialist: SpecialistId | str
     depth: int
     prompt: str
     reply_target: ReplyTarget | None = None
@@ -165,6 +347,12 @@ def _encode_target(target: ReplyTarget | None) -> str | None:
             "callback_url": target.callback_url,
             "callback_token": target.callback_token,
             "notify_channel_id": target.notify_channel_id,
+            "chat_id": target.chat_id,
+            "root_message_id": target.root_message_id,
+            "thread_id": target.thread_id,
+            "card_id": target.card_id,
+            "doc_token": target.doc_token,
+            "comment_id": target.comment_id,
             "metadata": dict(target.metadata),
         },
         ensure_ascii=False,
@@ -181,6 +369,12 @@ def _decode_target(raw: str | None) -> ReplyTarget | None:
         callback_url=str(data.get("callback_url", "")),
         callback_token=str(data.get("callback_token", "")),
         notify_channel_id=str(data.get("notify_channel_id", "")),
+        chat_id=str(data.get("chat_id", "")),
+        root_message_id=str(data.get("root_message_id", "")),
+        thread_id=str(data.get("thread_id", "")),
+        card_id=str(data.get("card_id", "")),
+        doc_token=str(data.get("doc_token", "")),
+        comment_id=str(data.get("comment_id", "")),
         metadata=dict(data.get("metadata") or {}),
     )
 
@@ -195,7 +389,7 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
         origin_call_id=row["origin_call_id"],
         thread_key=str(row["thread_key"]),
         kind=TaskKind(row["kind"]),
-        specialist=SpecialistId(row["specialist"]),
+        specialist=parse_specialist(str(row["specialist"])),
         depth=int(row["depth"]),
         status=TaskStatus(row["status"]),
         report_status=ReportStatus(rep) if rep is not None else None,
@@ -206,6 +400,56 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
     )
+
+
+def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
+    return ThreadRecord(
+        thread_key=str(row["thread_key"]),
+        source=str(row["source"]),
+        workspace=row["workspace"],
+        active_task_id=row["active_task_id"],
+        last_session_id=row["last_session_id"],
+        last_specialist=row["last_specialist"],
+        last_task_id=row["last_task_id"],
+        archived_at=row["archived_at"],
+        dreamed_at=row["dreamed_at"],
+        exported_at=row["exported_at"],
+        purged_at=row["purged_at"],
+        last_output_seq=int(row["last_output_seq"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+def _row_to_output(row: sqlite3.Row) -> OutputEvent:
+    kind: OutputEventKind = row["kind"]
+    return OutputEvent(
+        seq=int(row["seq"]),
+        thread_key=str(row["thread_key"]),
+        task_id=str(row["task_id"]),
+        session_id=str(row["session_id"]),
+        specialist=str(row["specialist"]),
+        kind=kind,
+        payload=json.loads(str(row["payload_json"])),
+        created_at=str(row["created_at"]),
+    )
+
+
+def _row_to_schedule(row: sqlite3.Row) -> ScheduleRecord:
+    return ScheduleRecord(
+        schedule_id=str(row["schedule_id"]),
+        kind=str(row["kind"]),
+        expr=str(row["expr"]),
+        prompt=str(row["prompt"]),
+        target_source=str(row["target_source"]),
+        enabled=bool(row["enabled"]),
+        last_run_at=row["last_run_at"],
+        next_run_at=str(row["next_run_at"]),
+        created_at=str(row["created_at"]),
+    )
+
+
+def _is_feishu_source(source: str) -> bool:
+    return source == IngressSource.FEISHU.value or source.startswith("feishu_")
 
 
 class NikaLedger:
@@ -224,7 +468,33 @@ class NikaLedger:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA busy_timeout=5000")
-            self._conn.executescript(SCHEMA_SQL)
+            self._init_or_migrate_locked()
+
+    def _init_or_migrate_locked(self) -> None:
+        ver_row = self._conn.execute("PRAGMA user_version").fetchone()
+        version = int(ver_row[0]) if ver_row is not None else 0
+        has_legacy = (
+            self._conn.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type='table' AND name='tasks'"
+            ).fetchone()
+            is not None
+        )
+        if version < SCHEMA_VERSION and has_legacy:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                for stmt in _MIGRATE_V2_SQL.strip().split(";"):
+                    cleaned = stmt.strip()
+                    if cleaned:
+                        self._conn.execute(cleaned)
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+        self._conn.executescript(SCHEMA_SQL)
+        if version < SCHEMA_VERSION:
+            self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
@@ -258,7 +528,7 @@ class NikaLedger:
                 spec.origin_call_id,
                 spec.thread_key,
                 spec.kind.value,
-                spec.specialist.value,
+                str(spec.specialist),
                 spec.depth,
                 TaskStatus.QUEUED.value,
                 spec.prompt,
@@ -270,14 +540,24 @@ class NikaLedger:
         return self._require_task_locked(task_id)
 
     def _bind_active_thread_locked(
-        self, thread_key: str, task_id: str, now: str
+        self,
+        thread_key: str,
+        task_id: str,
+        now: str,
+        *,
+        source: str | None = None,
+        workspace: str | None = None,
     ) -> None:
+        src = source or "feishu"
         self._conn.execute(
-            "INSERT INTO threads(thread_key, active_task_id, updated_at) "
-            "VALUES (?, ?, ?) ON CONFLICT(thread_key) DO UPDATE SET "
+            "INSERT INTO threads("
+            "thread_key, source, workspace, active_task_id, updated_at"
+            ") VALUES (?, ?, ?, ?, ?) ON CONFLICT(thread_key) DO UPDATE SET "
             "active_task_id = excluded.active_task_id, "
+            "workspace = COALESCE(excluded.workspace, threads.workspace), "
+            "archived_at = NULL, "
             "updated_at = excluded.updated_at",
-            (thread_key, task_id, now),
+            (thread_key, src, workspace, task_id, now),
         )
 
     def _record_ingress_event_locked(
@@ -289,7 +569,7 @@ class NikaLedger:
             "VALUES (?, ?, ?, ?, ?)",
             (
                 envelope.event_id,
-                envelope.source.value,
+                normalize_source(envelope.source),
                 envelope.thread_key,
                 task_id,
                 now,
@@ -337,10 +617,24 @@ class NikaLedger:
         """Deduplicate event_id and route to active thread or create new task."""
         return await asyncio.to_thread(self._accept_ingress_sync, envelope)
 
+    def _resolve_initial_specialist(
+        self, envelope: IngressEnvelope, t_row: sqlite3.Row | None, src: str
+    ) -> SpecialistId | str:
+        if envelope.requested_specialist:
+            return parse_specialist(envelope.requested_specialist)
+        if (
+            t_row is not None
+            and t_row["last_specialist"]
+            and (_is_feishu_source(src) or src == IngressSource.WEB.value)
+        ):
+            return parse_specialist(str(t_row["last_specialist"]))
+        return SpecialistId.MAIN
+
     def _accept_ingress_sync(
         self, envelope: IngressEnvelope
     ) -> IngressDecision:
         now = utc_now()
+        src = normalize_source(envelope.source)
         with self._write_tx() as conn:
             existing = conn.execute(
                 "SELECT task_id FROM ingress_events WHERE event_id = ?",
@@ -358,13 +652,7 @@ class NikaLedger:
             active_id = t_row["active_task_id"] if t_row is not None else None
             if active_id is not None:
                 return self._route_active_locked(envelope, str(active_id), now)
-            specialist = SpecialistId.MAIN
-            if (
-                t_row is not None
-                and t_row["last_specialist"]
-                and envelope.source == IngressSource.FEISHU
-            ):
-                specialist = SpecialistId(t_row["last_specialist"])
+            specialist = self._resolve_initial_specialist(envelope, t_row, src)
             created = self._insert_task_locked(
                 ChildTaskSpec(
                     parent_task_id=None,
@@ -381,7 +669,11 @@ class NikaLedger:
             )
             self._record_ingress_event_locked(envelope, created.task_id, now)
             self._bind_active_thread_locked(
-                envelope.thread_key, created.task_id, now
+                envelope.thread_key,
+                created.task_id,
+                now,
+                source=src,
+                workspace=envelope.requested_workspace,
             )
             return IngressDecision(IngressAction.START_NEW, created)
 
@@ -440,7 +732,11 @@ class NikaLedger:
                     "WHERE task_id = ?",
                     (status.value, now, task_id),
                 )
-                if status in (TaskStatus.DONE, TaskStatus.FAILED):
+                if status in (
+                    TaskStatus.DONE,
+                    TaskStatus.FAILED,
+                    TaskStatus.INTERRUPTED,
+                ):
                     conn.execute(
                         "UPDATE threads SET active_task_id = NULL, "
                         "updated_at = ? WHERE active_task_id = ?",
@@ -512,7 +808,7 @@ class NikaLedger:
                 depth=0,
                 prompt=(
                     f"{task.prompt}\n\n"
-                    f"[Handoff from {task.specialist.value}: {task.summary}]"
+                    f"[Handoff from {task.specialist}: {task.summary}]"
                 ),
                 reply_target=task.reply_target,
             ),
@@ -574,7 +870,7 @@ class NikaLedger:
                 )
             return
         keep_spec = (
-            task.specialist.value
+            str(task.specialist)
             if task.specialist != SpecialistId.MAIN
             else None
         )
@@ -590,6 +886,316 @@ class NikaLedger:
                 task.thread_key,
                 task.task_id,
             ),
+        )
+
+    async def append_output_event(
+        self,
+        *,
+        thread_key: str,
+        task_id: str,
+        session_id: str,
+        specialist: str,
+        kind: OutputEventKind,
+        payload: Mapping[str, Any],
+    ) -> OutputEvent:
+        """Persist one OutputEvent and advance threads.last_output_seq."""
+
+        def _insert() -> OutputEvent:
+            now = utc_now()
+            raw_payload = json.dumps(dict(payload), ensure_ascii=False)
+            with self._write_tx() as conn:
+                cur = conn.execute(
+                    "INSERT INTO output_events("
+                    "thread_key, task_id, session_id, specialist, "
+                    "kind, payload_json, created_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        thread_key,
+                        task_id,
+                        session_id,
+                        specialist,
+                        kind,
+                        raw_payload,
+                        now,
+                    ),
+                )
+                seq = int(cur.lastrowid or 0)
+                conn.execute(
+                    "UPDATE threads SET last_output_seq = ?, updated_at = ? "
+                    "WHERE thread_key = ?",
+                    (seq, now, thread_key),
+                )
+            return OutputEvent(
+                seq=seq,
+                thread_key=thread_key,
+                task_id=task_id,
+                session_id=session_id,
+                specialist=specialist,
+                kind=kind,
+                payload=payload,
+                created_at=now,
+            )
+
+        return await asyncio.to_thread(_insert)
+
+    async def list_output_events(
+        self, thread_key: str, *, after_seq: int = 0, limit: int = 200
+    ) -> tuple[OutputEvent, ...]:
+        """Read ordered output events strictly after after_seq for SSE resume."""
+        return await self._locked(
+            lambda: tuple(
+                _row_to_output(r)
+                for r in self._conn.execute(
+                    "SELECT * FROM output_events "
+                    "WHERE thread_key = ? AND seq > ? "
+                    "ORDER BY seq ASC LIMIT ?",
+                    (thread_key, after_seq, limit),
+                ).fetchall()
+            )
+        )
+
+    async def record_usage(self, event: UsageEvent) -> float:
+        """Insert one usage_stats row and return cumulative daily USD total."""
+
+        def _insert() -> float:
+            now = utc_now()
+            day = now[:10]
+            with self._write_tx() as conn:
+                conn.execute(
+                    "INSERT INTO usage_stats("
+                    "day_utc, specialist, provider_name, model_id, "
+                    "input_tokens, output_tokens, cached_tokens, "
+                    "est_cost_usd, created_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        day,
+                        event.specialist,
+                        event.provider_name,
+                        event.model_id,
+                        event.input_tokens,
+                        event.output_tokens,
+                        event.cached_tokens,
+                        event.est_cost_usd,
+                        now,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT COALESCE(SUM(est_cost_usd), 0.0) AS total "
+                    "FROM usage_stats WHERE day_utc = ?",
+                    (day,),
+                ).fetchone()
+                return float(row["total"]) if row is not None else 0.0
+
+        return await asyncio.to_thread(_insert)
+
+    async def daily_usage_summary(self, day_utc: str) -> dict[str, Any]:
+        """Return token & estimated cost totals for one UTC day."""
+
+        def _fetch() -> dict[str, Any]:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS calls, "
+                "COALESCE(SUM(input_tokens), 0) AS inp, "
+                "COALESCE(SUM(output_tokens), 0) AS outp, "
+                "COALESCE(SUM(cached_tokens), 0) AS cached, "
+                "COALESCE(SUM(est_cost_usd), 0.0) AS usd "
+                "FROM usage_stats WHERE day_utc = ?",
+                (day_utc,),
+            ).fetchone()
+            if row is None:
+                return {"day_utc": day_utc, "calls": 0, "usd": 0.0}
+            return {
+                "day_utc": day_utc,
+                "calls": int(row["calls"]),
+                "input_tokens": int(row["inp"]),
+                "output_tokens": int(row["outp"]),
+                "cached_tokens": int(row["cached"]),
+                "est_cost_usd": round(float(row["usd"]), 6),
+            }
+
+        return await self._locked(_fetch)
+
+    async def _set_thread_stamp(self, thread_key: str, column: str) -> bool:
+        def _upd() -> bool:
+            now = utc_now()
+            with self._write_tx() as conn:
+                cur = conn.execute(
+                    f"UPDATE threads SET {column} = ?, updated_at = ? "
+                    "WHERE thread_key = ?",
+                    (now, now, thread_key),
+                )
+                return cur.rowcount > 0
+
+        return await asyncio.to_thread(_upd)
+
+    async def archive_thread(self, thread_key: str) -> bool:
+        """Mark a thread archived (UI-hidden; not physically purged)."""
+        return await self._set_thread_stamp(thread_key, "archived_at")
+
+    async def mark_thread_dreamed(self, thread_key: str) -> bool:
+        """Record that Dreaming has digested this thread."""
+        return await self._set_thread_stamp(thread_key, "dreamed_at")
+
+    async def mark_thread_exported(self, thread_key: str) -> bool:
+        """Record that RSI trajectory export has captured this thread."""
+        return await self._set_thread_stamp(thread_key, "exported_at")
+
+    async def list_purgeable_threads(
+        self, *, retention_days: int = 30
+    ) -> tuple[ThreadRecord, ...]:
+        """Return archived+dreamed threads that are exported or past retention."""
+        return await self._locked(
+            lambda: tuple(
+                _row_to_thread(r)
+                for r in self._conn.execute(
+                    "SELECT * FROM threads "
+                    "WHERE archived_at IS NOT NULL "
+                    "AND dreamed_at IS NOT NULL "
+                    "AND purged_at IS NULL "
+                    "AND active_task_id IS NULL "
+                    "AND (exported_at IS NOT NULL "
+                    "OR (julianday('now') - julianday(archived_at)) >= ?)",
+                    (float(retention_days),),
+                ).fetchall()
+            )
+        )
+
+    async def list_threads(
+        self,
+        *,
+        source: str | None = None,
+        include_archived: bool = False,
+        limit: int = 50,
+    ) -> tuple[ThreadRecord, ...]:
+        """List threads newest-first with optional source and archive filters."""
+        clauses: list[str] = ["purged_at IS NULL"]
+        params: list[Any] = []
+        if source:
+            clauses.append("source = ?")
+            params.append(normalize_source(source))
+        if not include_archived:
+            clauses.append("archived_at IS NULL")
+        params.append(limit)
+        sql = (
+            f"SELECT * FROM threads WHERE {' AND '.join(clauses)} "
+            "ORDER BY updated_at DESC LIMIT ?"
+        )
+        return await self._locked(
+            lambda: tuple(
+                _row_to_thread(r)
+                for r in self._conn.execute(sql, params).fetchall()
+            )
+        )
+
+    async def upsert_trace_fts(
+        self,
+        *,
+        session_id: str,
+        thread_key: str,
+        source: str,
+        specialist: str,
+        content: str,
+    ) -> None:
+        """Index searchable trace text into Nika's independent FTS5 table."""
+
+        def _write() -> None:
+            with self._write_tx() as conn:
+                conn.execute(
+                    "DELETE FROM trace_search_fts WHERE session_id = ?",
+                    (session_id,),
+                )
+                conn.execute(
+                    "INSERT INTO trace_search_fts("
+                    "session_id, thread_key, source, specialist, "
+                    "occurred_at, content"
+                    ") VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        session_id,
+                        thread_key,
+                        source,
+                        specialist,
+                        utc_now(),
+                        content,
+                    ),
+                )
+
+        await asyncio.to_thread(_write)
+
+    async def search_trace_fts(
+        self, query: str, *, source: str | None = None, limit: int = 10
+    ) -> tuple[TraceHit, ...]:
+        """Full-text search across Nika's independent trace_search_fts index."""
+
+        def _search() -> tuple[TraceHit, ...]:
+            sql = (
+                "SELECT session_id, thread_key, source, specialist, "
+                "occurred_at, snippet(trace_search_fts, 5, '[', ']', '...', 18) "
+                "AS snip FROM trace_search_fts WHERE trace_search_fts MATCH ?"
+            )
+            params: list[Any] = [query]
+            if source:
+                sql += " AND source = ?"
+                params.append(normalize_source(source))
+            sql += " ORDER BY rank LIMIT ?"
+            params.append(limit)
+            rows = self._conn.execute(sql, params).fetchall()
+            return tuple(
+                TraceHit(
+                    session_id=str(r["session_id"]),
+                    thread_key=str(r["thread_key"]),
+                    source=str(r["source"]),
+                    specialist=str(r["specialist"]),
+                    occurred_at=str(r["occurred_at"]),
+                    snippet=str(r["snip"]),
+                )
+                for r in rows
+            )
+
+        return await self._locked(_search)
+
+    async def create_schedule(
+        self,
+        *,
+        kind: str,
+        expr: str,
+        prompt: str,
+        next_run_at: str,
+        target_source: str = "feishu_dm",
+    ) -> ScheduleRecord:
+        """Insert a local once/cron reminder or inspection schedule."""
+
+        def _insert() -> ScheduleRecord:
+            sid = new_id("sched")
+            now = utc_now()
+            with self._write_tx() as conn:
+                conn.execute(
+                    "INSERT INTO schedules("
+                    "schedule_id, kind, expr, prompt, target_source, "
+                    "enabled, last_run_at, next_run_at, created_at"
+                    ") VALUES (?, ?, ?, ?, ?, 1, NULL, ?, ?)",
+                    (sid, kind, expr, prompt, target_source, next_run_at, now),
+                )
+                row = conn.execute(
+                    "SELECT * FROM schedules WHERE schedule_id = ?", (sid,)
+                ).fetchone()
+                assert row is not None
+                return _row_to_schedule(row)
+
+        return await asyncio.to_thread(_insert)
+
+    async def list_due_schedules(
+        self, now_iso: str
+    ) -> tuple[ScheduleRecord, ...]:
+        """Return enabled schedules whose next_run_at <= now_iso (Catch-up safe)."""
+        return await self._locked(
+            lambda: tuple(
+                _row_to_schedule(r)
+                for r in self._conn.execute(
+                    "SELECT * FROM schedules "
+                    "WHERE enabled = 1 AND next_run_at <= ? "
+                    "ORDER BY next_run_at ASC",
+                    (now_iso,),
+                ).fetchall()
+            )
         )
 
     async def get_task(self, task_id: str) -> TaskRecord | None:
@@ -681,6 +1287,6 @@ class NikaLedger:
         """List all terminal/paused tasks for JSONL trajectory export."""
         return await self._query_tasks(
             "SELECT * FROM tasks WHERE status IN "
-            "('done', 'need_decision', 'blocked', 'failed') "
+            "('done', 'need_decision', 'blocked', 'interrupted', 'failed') "
             "ORDER BY created_at ASC"
         )

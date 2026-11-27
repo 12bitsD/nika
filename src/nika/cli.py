@@ -205,7 +205,7 @@ async def _export_task_row(
     return {
         "task_id": task.task_id,
         "session_id": task.session_id,
-        "specialist": task.specialist.value,
+        "specialist": str(task.specialist),
         "status": task.status.value,
         "report_status": task.report_status.value if task.report_status else "",
         "messages": msgs,

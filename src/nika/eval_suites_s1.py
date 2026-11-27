@@ -186,13 +186,13 @@ async def _f1_3_heavy_dispatch(
                 )
             child = dispatched[0]
             ok = (
-                child.specialist.value == "coder"
+                str(child.specialist) == "coder"
                 and "pytest" in child.prompt.lower()
                 and "json" in child.prompt.lower()
             )
             return (
                 ok,
-                f"specialist={child.specialist.value} goal={child.prompt[:80]!r}",
+                f"specialist={child.specialist} goal={child.prompt[:80]!r}",
             )
         finally:
             await env.close()
