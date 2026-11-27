@@ -1,15 +1,24 @@
+"""SQLite WAL task ledger, ingress idempotency, and thread state machine.
+
+Spec / Ownership:
+- Owns atomic ingress dedupe, per-thread active_task_id exclusivity, child
+  task idempotency (consult_peer unique index), and atomic handoff creation.
+- Single insert model (ChildTaskSpec -> _insert_task_locked) and thread-lock
+  query helpers; all writes serialize in BEGIN IMMEDIATE transactions.
+"""
+
 from __future__ import annotations
 
 import asyncio
 import json
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from nextloop import new_id, utc_now
 
@@ -23,6 +32,8 @@ from .contracts import (
     TaskKind,
     TaskStatus,
 )
+
+_T = TypeVar("_T")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS ingress_events (
@@ -77,6 +88,18 @@ CREATE TABLE IF NOT EXISTS threads (
 );
 """
 
+_SETTLE_STATUS: dict[ReportStatus | None, TaskStatus] = {
+    ReportStatus.NEED_DECISION: TaskStatus.NEED_DECISION,
+    ReportStatus.BLOCKED: TaskStatus.BLOCKED,
+}
+
+_INSERT_TASK_SQL = (
+    "INSERT INTO tasks(task_id, session_id, parent_task_id, origin_event_id, "
+    "origin_call_id, thread_key, kind, specialist, depth, status, report_status, "
+    "prompt, reply_target_json, summary, final_message_id, created_at, updated_at) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, ?, ?)"
+)
+
 
 class IngressAction(StrEnum):
     START_NEW = "start_new"
@@ -88,6 +111,8 @@ class IngressAction(StrEnum):
 
 @dataclass(frozen=True)
 class TaskRecord:
+    """Immutable snapshot of one row in the tasks table."""
+
     task_id: str
     session_id: str
     parent_task_id: str | None
@@ -109,15 +134,19 @@ class TaskRecord:
 
 @dataclass(frozen=True)
 class IngressDecision:
+    """Ledger routing decision for an inbound event."""
+
     action: IngressAction
     task: TaskRecord | None
 
 
 @dataclass(frozen=True)
 class ChildTaskSpec:
-    parent_task_id: str
+    """Unified creation spec for ingress, dispatch, consult, and handoff tasks."""
+
+    parent_task_id: str | None
     origin_event_id: str | None
-    origin_call_id: str
+    origin_call_id: str | None
     thread_key: str
     kind: TaskKind
     specialist: SpecialistId
@@ -180,6 +209,8 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
 
 
 class NikaLedger:
+    """Thread-safe SQLite WAL ledger backing NikaScheduler and CLI tools."""
+
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         if str(path) != ":memory:":
@@ -207,16 +238,103 @@ class NikaLedger:
                     self._conn.execute("ROLLBACK")
                 raise
 
-    async def close(self) -> None:
-        await asyncio.to_thread(self._close_sync)
+    async def _locked(self, fn: Callable[[], _T]) -> _T:
+        def _call() -> _T:
+            with self._lock:
+                return fn()
 
-    def _close_sync(self) -> None:
-        with self._lock:
-            self._conn.close()
+        return await asyncio.to_thread(_call)
+
+    def _insert_task_locked(self, spec: ChildTaskSpec, now: str) -> TaskRecord:
+        task_id = new_id("task")
+        session_id = new_id("sess")
+        self._conn.execute(
+            _INSERT_TASK_SQL,
+            (
+                task_id,
+                session_id,
+                spec.parent_task_id,
+                spec.origin_event_id or spec.parent_task_id,
+                spec.origin_call_id,
+                spec.thread_key,
+                spec.kind.value,
+                spec.specialist.value,
+                spec.depth,
+                TaskStatus.QUEUED.value,
+                spec.prompt,
+                _encode_target(spec.reply_target),
+                now,
+                now,
+            ),
+        )
+        return self._require_task_locked(task_id)
+
+    def _bind_active_thread_locked(
+        self, thread_key: str, task_id: str, now: str
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO threads(thread_key, active_task_id, updated_at) "
+            "VALUES (?, ?, ?) ON CONFLICT(thread_key) DO UPDATE SET "
+            "active_task_id = excluded.active_task_id, "
+            "updated_at = excluded.updated_at",
+            (thread_key, task_id, now),
+        )
+
+    def _record_ingress_event_locked(
+        self, envelope: IngressEnvelope, task_id: str, now: str
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO ingress_events("
+            "event_id, source, thread_key, task_id, received_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                envelope.event_id,
+                envelope.source.value,
+                envelope.thread_key,
+                task_id,
+                now,
+            ),
+        )
+
+    def _require_task_locked(self, task_id: str) -> TaskRecord:
+        found = self._get_task_locked(task_id)
+        if found is None:
+            raise LookupError(f"Task not found: {task_id}")
+        return found
+
+    def _get_task_locked(self, task_id: str) -> TaskRecord | None:
+        row = self._conn.execute(
+            "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        return _row_to_task(row) if row is not None else None
+
+    async def _query_one_task(
+        self, sql: str, params: Sequence[Any] = ()
+    ) -> TaskRecord | None:
+        def _fetch() -> TaskRecord | None:
+            row = self._conn.execute(sql, params).fetchone()
+            return _row_to_task(row) if row is not None else None
+
+        return await self._locked(_fetch)
+
+    async def _query_tasks(
+        self, sql: str, params: Sequence[Any] = ()
+    ) -> tuple[TaskRecord, ...]:
+        return await self._locked(
+            lambda: tuple(
+                _row_to_task(r)
+                for r in self._conn.execute(sql, params).fetchall()
+            )
+        )
+
+    async def close(self) -> None:
+        """Close the underlying SQLite connection safely off the event loop."""
+        await self._locked(self._conn.close)
 
     async def accept_ingress(
         self, envelope: IngressEnvelope
     ) -> IngressDecision:
+        """Deduplicate event_id and route to active thread or create new task."""
         return await asyncio.to_thread(self._accept_ingress_sync, envelope)
 
     def _accept_ingress_sync(
@@ -229,8 +347,10 @@ class NikaLedger:
                 (envelope.event_id,),
             ).fetchone()
             if existing is not None:
-                task = self._get_task_locked(str(existing["task_id"]))
-                return IngressDecision(IngressAction.DUPLICATE, task)
+                return IngressDecision(
+                    IngressAction.DUPLICATE,
+                    self._get_task_locked(str(existing["task_id"])),
+                )
             t_row = conn.execute(
                 "SELECT * FROM threads WHERE thread_key = ?",
                 (envelope.thread_key,),
@@ -245,8 +365,23 @@ class NikaLedger:
                 and envelope.source == IngressSource.FEISHU
             ):
                 specialist = SpecialistId(t_row["last_specialist"])
-            created = self._insert_ingress_task_locked(
-                envelope, specialist, now
+            created = self._insert_task_locked(
+                ChildTaskSpec(
+                    parent_task_id=None,
+                    origin_event_id=envelope.event_id,
+                    origin_call_id=None,
+                    thread_key=envelope.thread_key,
+                    kind=TaskKind.INGRESS,
+                    specialist=specialist,
+                    depth=0,
+                    prompt=envelope.prompt,
+                    reply_target=envelope.reply_target,
+                ),
+                now,
+            )
+            self._record_ingress_event_locked(envelope, created.task_id, now)
+            self._bind_active_thread_locked(
+                envelope.thread_key, created.task_id, now
             )
             return IngressDecision(IngressAction.START_NEW, created)
 
@@ -257,17 +392,7 @@ class NikaLedger:
         now: str,
     ) -> IngressDecision:
         active = self._require_task_locked(active_id)
-        self._conn.execute(
-            "INSERT INTO ingress_events(event_id, source, thread_key, task_id, received_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (
-                envelope.event_id,
-                envelope.source.value,
-                envelope.thread_key,
-                active.task_id,
-                now,
-            ),
-        )
+        self._record_ingress_event_locked(envelope, active.task_id, now)
         if active.status in (TaskStatus.QUEUED, TaskStatus.RUNNING):
             return IngressDecision(IngressAction.STEER_ACTIVE, active)
         if active.status == TaskStatus.NEED_DECISION:
@@ -276,57 +401,14 @@ class NikaLedger:
                 "updated_at = ? WHERE task_id = ?",
                 (TaskStatus.QUEUED.value, now, active.task_id),
             )
-            updated = self._require_task_locked(active.task_id)
-            return IngressDecision(IngressAction.RESUME_DECISION, updated)
+            return IngressDecision(
+                IngressAction.RESUME_DECISION,
+                self._require_task_locked(active.task_id),
+            )
         return IngressDecision(IngressAction.HOLD_BLOCKED, active)
 
-    def _insert_ingress_task_locked(
-        self,
-        envelope: IngressEnvelope,
-        specialist: SpecialistId,
-        now: str,
-    ) -> TaskRecord:
-        task_id = new_id("task")
-        session_id = new_id("sess")
-        self._conn.execute(
-            "INSERT INTO tasks(task_id, session_id, parent_task_id, origin_event_id, "
-            "origin_call_id, thread_key, kind, specialist, depth, status, report_status, "
-            "prompt, reply_target_json, summary, final_message_id, created_at, updated_at) "
-            "VALUES (?, ?, NULL, ?, NULL, ?, ?, ?, 0, ?, NULL, ?, ?, NULL, NULL, ?, ?)",
-            (
-                task_id,
-                session_id,
-                envelope.event_id,
-                envelope.thread_key,
-                TaskKind.INGRESS.value,
-                specialist.value,
-                TaskStatus.QUEUED.value,
-                envelope.prompt,
-                _encode_target(envelope.reply_target),
-                now,
-                now,
-            ),
-        )
-        self._conn.execute(
-            "INSERT INTO ingress_events(event_id, source, thread_key, task_id, received_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (
-                envelope.event_id,
-                envelope.source.value,
-                envelope.thread_key,
-                task_id,
-                now,
-            ),
-        )
-        self._conn.execute(
-            "INSERT INTO threads(thread_key, active_task_id, updated_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(thread_key) DO UPDATE SET active_task_id = excluded.active_task_id, "
-            "updated_at = excluded.updated_at",
-            (envelope.thread_key, task_id, now),
-        )
-        return self._require_task_locked(task_id)
-
     async def create_child_task(self, spec: ChildTaskSpec) -> TaskRecord:
+        """Insert a dispatch or idempotent consult child task atomically."""
         return await asyncio.to_thread(self._create_child_sync, spec)
 
     def _create_child_sync(self, spec: ChildTaskSpec) -> TaskRecord:
@@ -334,88 +416,64 @@ class NikaLedger:
         with self._write_tx() as conn:
             if spec.kind == TaskKind.CONSULT:
                 found = conn.execute(
-                    "SELECT * FROM tasks WHERE parent_task_id = ? AND origin_call_id = ? "
-                    "AND kind = 'consult'",
+                    "SELECT * FROM tasks WHERE parent_task_id = ? "
+                    "AND origin_call_id = ? AND kind = 'consult'",
                     (spec.parent_task_id, spec.origin_call_id),
                 ).fetchone()
                 if found is not None:
                     return _row_to_task(found)
-            task_id = new_id("task")
-            session_id = new_id("sess")
-            ev_id = spec.origin_event_id or spec.parent_task_id
-            conn.execute(
-                "INSERT INTO tasks(task_id, session_id, parent_task_id, origin_event_id, "
-                "origin_call_id, thread_key, kind, specialist, depth, status, report_status, "
-                "prompt, reply_target_json, summary, final_message_id, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, ?, ?)",
-                (
-                    task_id,
-                    session_id,
-                    spec.parent_task_id,
-                    ev_id,
-                    spec.origin_call_id,
-                    spec.thread_key,
-                    spec.kind.value,
-                    spec.specialist.value,
-                    spec.depth,
-                    TaskStatus.QUEUED.value,
-                    spec.prompt,
-                    _encode_target(spec.reply_target),
-                    now,
-                    now,
-                ),
-            )
+            created = self._insert_task_locked(spec, now)
             if spec.kind == TaskKind.DISPATCH:
-                conn.execute(
-                    "INSERT INTO threads(thread_key, active_task_id, updated_at) "
-                    "VALUES (?, ?, ?) ON CONFLICT(thread_key) DO UPDATE SET "
-                    "active_task_id = excluded.active_task_id, updated_at = excluded.updated_at",
-                    (spec.thread_key, task_id, now),
+                self._bind_active_thread_locked(
+                    spec.thread_key, created.task_id, now
                 )
-            return self._require_task_locked(task_id)
+            return created
 
     async def set_task_status(self, task_id: str, status: TaskStatus) -> None:
-        await asyncio.to_thread(self._set_status_sync, task_id, status)
+        """Transition task status and release thread lock on terminal states."""
 
-    def _set_status_sync(self, task_id: str, status: TaskStatus) -> None:
-        now = utc_now()
-        with self._write_tx() as conn:
-            conn.execute(
-                "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?",
-                (status.value, now, task_id),
-            )
-            if status in (TaskStatus.DONE, TaskStatus.FAILED):
+        def _update() -> None:
+            now = utc_now()
+            with self._write_tx() as conn:
                 conn.execute(
-                    "UPDATE threads SET active_task_id = NULL, updated_at = ? "
-                    "WHERE active_task_id = ?",
-                    (now, task_id),
+                    "UPDATE tasks SET status = ?, updated_at = ? "
+                    "WHERE task_id = ?",
+                    (status.value, now, task_id),
                 )
+                if status in (TaskStatus.DONE, TaskStatus.FAILED):
+                    conn.execute(
+                        "UPDATE threads SET active_task_id = NULL, "
+                        "updated_at = ? WHERE active_task_id = ?",
+                        (now, task_id),
+                    )
+
+        await asyncio.to_thread(_update)
 
     async def record_report(
         self, task_id: str, status: ReportStatus, summary: str
     ) -> None:
-        await asyncio.to_thread(
-            self._record_report_sync, task_id, status, summary
-        )
+        """Persist a specialist report_task / dispatch_task outcome."""
 
-    def _record_report_sync(
-        self, task_id: str, status: ReportStatus, summary: str
-    ) -> None:
-        with self._write_tx() as conn:
-            conn.execute(
-                "UPDATE tasks SET report_status = ?, summary = ?, updated_at = ? "
-                "WHERE task_id = ?",
-                (status.value, summary, utc_now(), task_id),
-            )
+        def _update() -> None:
+            with self._write_tx() as conn:
+                conn.execute(
+                    "UPDATE tasks SET report_status = ?, summary = ?, "
+                    "updated_at = ? WHERE task_id = ?",
+                    (status.value, summary, utc_now(), task_id),
+                )
+
+        await asyncio.to_thread(_update)
 
     async def settle_delivered(
         self, task_id: str, final_message_id: str, content: str
     ) -> TaskRecord:
+        """Settle a delivered task and update thread / handoff pointer atomically."""
         return await asyncio.to_thread(
             self._settle_delivered_sync, task_id, final_message_id, content
         )
 
     async def cancel_task_if_open(self, task_id: str) -> bool:
+        """Mark an open task and its open children FAILED and release thread."""
         return await asyncio.to_thread(self._cancel_open_sync, task_id)
 
     def _cancel_open_sync(self, task_id: str) -> bool:
@@ -424,17 +482,8 @@ class NikaLedger:
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, updated_at = ? "
                 "WHERE (task_id = ? OR parent_task_id = ?) "
-                "AND status IN (?, ?, ?, ?)",
-                (
-                    TaskStatus.FAILED.value,
-                    now,
-                    task_id,
-                    task_id,
-                    TaskStatus.QUEUED.value,
-                    TaskStatus.RUNNING.value,
-                    TaskStatus.NEED_DECISION.value,
-                    TaskStatus.BLOCKED.value,
-                ),
+                "AND status IN ('queued', 'running', 'need_decision', 'blocked')",
+                (TaskStatus.FAILED.value, now, task_id, task_id),
             )
             conn.execute(
                 "UPDATE threads SET active_task_id = NULL, updated_at = ? "
@@ -452,35 +501,24 @@ class NikaLedger:
         ).fetchone()
         if found is not None:
             return str(found["task_id"])
-        cid = new_id("task")
-        sid = new_id("sess")
-        ev_id = task.origin_event_id or task.task_id
-        ho_prompt = (
-            f"{task.prompt}\n\n"
-            f"[Handoff from {task.specialist.value}: {task.summary}]"
-        )
-        self._conn.execute(
-            "INSERT INTO tasks(task_id, session_id, parent_task_id, origin_event_id, "
-            "origin_call_id, thread_key, kind, specialist, depth, status, report_status, "
-            "prompt, reply_target_json, summary, final_message_id, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, NULL, NULL, ?, ?)",
-            (
-                cid,
-                sid,
-                task.task_id,
-                ev_id,
-                call_id,
-                task.thread_key,
-                TaskKind.DISPATCH.value,
-                SpecialistId.MAIN.value,
-                TaskStatus.QUEUED.value,
-                ho_prompt,
-                _encode_target(task.reply_target),
-                now,
-                now,
+        child = self._insert_task_locked(
+            ChildTaskSpec(
+                parent_task_id=task.task_id,
+                origin_event_id=task.origin_event_id or task.task_id,
+                origin_call_id=call_id,
+                thread_key=task.thread_key,
+                kind=TaskKind.DISPATCH,
+                specialist=SpecialistId.MAIN,
+                depth=0,
+                prompt=(
+                    f"{task.prompt}\n\n"
+                    f"[Handoff from {task.specialist.value}: {task.summary}]"
+                ),
+                reply_target=task.reply_target,
             ),
+            now,
         )
-        return cid
+        return child.task_id
 
     def _settle_delivered_sync(
         self, task_id: str, final_message_id: str, content: str
@@ -488,17 +526,19 @@ class NikaLedger:
         now = utc_now()
         with self._write_tx() as conn:
             task = self._require_task_locked(task_id)
-            rep = task.report_status
-            summary = content or task.summary
-            next_status = TaskStatus.DONE
-            if rep == ReportStatus.NEED_DECISION:
-                next_status = TaskStatus.NEED_DECISION
-            elif rep == ReportStatus.BLOCKED:
-                next_status = TaskStatus.BLOCKED
+            next_status = _SETTLE_STATUS.get(
+                task.report_status, TaskStatus.DONE
+            )
             conn.execute(
                 "UPDATE tasks SET status = ?, summary = ?, final_message_id = ?, "
                 "updated_at = ? WHERE task_id = ?",
-                (next_status.value, summary, final_message_id, now, task_id),
+                (
+                    next_status.value,
+                    content or task.summary,
+                    final_message_id,
+                    now,
+                    task_id,
+                ),
             )
             self._update_thread_on_settle_locked(task, next_status, now)
             return self._require_task_locked(task_id)
@@ -527,9 +567,10 @@ class NikaLedger:
             if task.specialist != SpecialistId.MAIN:
                 cid = self._insert_handoff_child_locked(task, now)
                 self._conn.execute(
-                    "UPDATE threads SET active_task_id = ?, last_specialist = NULL, "
-                    "updated_at = ? WHERE thread_key = ?",
-                    (cid, now, task.thread_key),
+                    "UPDATE threads SET active_task_id = ?, "
+                    "last_specialist = NULL, updated_at = ? "
+                    "WHERE thread_key = ? AND active_task_id = ?",
+                    (cid, now, task.thread_key, task.task_id),
                 )
             return
         keep_spec = (
@@ -551,53 +592,31 @@ class NikaLedger:
             ),
         )
 
-    def _require_task_locked(self, task_id: str) -> TaskRecord:
-        found = self._get_task_locked(task_id)
-        if found is None:
-            raise LookupError(f"Task not found: {task_id}")
-        return found
-
-    def _get_task_locked(self, task_id: str) -> TaskRecord | None:
-        row = self._conn.execute(
-            "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
-        ).fetchone()
-        return _row_to_task(row) if row is not None else None
-
     async def get_task(self, task_id: str) -> TaskRecord | None:
-        return await asyncio.to_thread(self._get_task_sync, task_id)
-
-    def _get_task_sync(self, task_id: str) -> TaskRecord | None:
-        with self._lock:
-            return self._get_task_locked(task_id)
+        """Fetch a single task by task_id."""
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
+        )
 
     async def get_task_by_session(self, session_id: str) -> TaskRecord | None:
-        return await asyncio.to_thread(self._get_by_session_sync, session_id)
-
-    def _get_by_session_sync(self, session_id: str) -> TaskRecord | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM tasks WHERE session_id = ?", (session_id,)
-            ).fetchone()
-            return _row_to_task(row) if row is not None else None
+        """Fetch a single task by nextloop session_id."""
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE session_id = ?", (session_id,)
+        )
 
     async def get_active_task(self, thread_key: str) -> TaskRecord | None:
-        return await asyncio.to_thread(self._get_active_sync, thread_key)
-
-    def _get_active_sync(self, thread_key: str) -> TaskRecord | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT active_task_id FROM threads WHERE thread_key = ?",
-                (thread_key,),
-            ).fetchone()
-            if row is None or row["active_task_id"] is None:
-                return None
-            return self._get_task_locked(str(row["active_task_id"]))
+        """Return the currently active task for thread_key, if any."""
+        return await self._query_one_task(
+            "SELECT t.* FROM tasks t "
+            "JOIN threads th ON th.active_task_id = t.task_id "
+            "WHERE th.thread_key = ?",
+            (thread_key,),
+        )
 
     async def get_thread_last_session(self, thread_key: str) -> str | None:
-        return await asyncio.to_thread(self._get_last_sess_sync, thread_key)
+        """Return the last completed session_id on thread_key for hydration."""
 
-    def _get_last_sess_sync(self, thread_key: str) -> str | None:
-        with self._lock:
+        def _fetch() -> str | None:
             row = self._conn.execute(
                 "SELECT last_session_id FROM threads WHERE thread_key = ?",
                 (thread_key,),
@@ -608,26 +627,21 @@ class NikaLedger:
                 else None
             )
 
+        return await self._locked(_fetch)
+
     async def list_tasks_for_thread(
         self, thread_key: str
     ) -> tuple[TaskRecord, ...]:
-        return await asyncio.to_thread(self._list_for_thread_sync, thread_key)
-
-    def _list_for_thread_sync(self, thread_key: str) -> tuple[TaskRecord, ...]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM tasks WHERE thread_key = ? ORDER BY created_at ASC",
-                (thread_key,),
-            ).fetchall()
-            return tuple(_row_to_task(r) for r in rows)
-
-    async def count_handoffs(self, origin_event_id: str) -> int:
-        return await asyncio.to_thread(
-            self._count_handoffs_sync, origin_event_id
+        """List all tasks for thread_key ordered oldest-first."""
+        return await self._query_tasks(
+            "SELECT * FROM tasks WHERE thread_key = ? ORDER BY created_at ASC",
+            (thread_key,),
         )
 
-    def _count_handoffs_sync(self, origin_event_id: str) -> int:
-        with self._lock:
+    async def count_handoffs(self, origin_event_id: str) -> int:
+        """Count prior specialist->main handoffs for one origin event."""
+
+        def _count() -> int:
             row = self._conn.execute(
                 "SELECT COUNT(*) AS cnt FROM tasks "
                 "WHERE (origin_event_id = ? OR task_id = ?) "
@@ -636,57 +650,37 @@ class NikaLedger:
             ).fetchone()
             return int(row["cnt"]) if row is not None else 0
 
-    async def get_handoff_child(self, parent_task_id: str) -> TaskRecord | None:
-        return await asyncio.to_thread(
-            self._get_handoff_child_sync, parent_task_id
-        )
+        return await self._locked(_count)
 
-    def _get_handoff_child_sync(self, parent_task_id: str) -> TaskRecord | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM tasks WHERE parent_task_id = ? "
-                "AND origin_call_id = ?",
-                (parent_task_id, f"handoff_{parent_task_id}"),
-            ).fetchone()
-            return _row_to_task(row) if row is not None else None
+    async def get_handoff_child(self, parent_task_id: str) -> TaskRecord | None:
+        """Look up the main handoff child created for parent_task_id."""
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE parent_task_id = ? "
+            "AND origin_call_id = ?",
+            (parent_task_id, f"handoff_{parent_task_id}"),
+        )
 
     async def list_open_children(
         self, parent_task_id: str
     ) -> tuple[TaskRecord, ...]:
-        return await asyncio.to_thread(
-            self._list_open_children_sync, parent_task_id
+        """List QUEUED/RUNNING children of parent_task_id."""
+        return await self._query_tasks(
+            "SELECT * FROM tasks WHERE parent_task_id = ? "
+            "AND status IN ('queued', 'running')",
+            (parent_task_id,),
         )
 
-    def _list_open_children_sync(
-        self, parent_task_id: str
-    ) -> tuple[TaskRecord, ...]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM tasks WHERE parent_task_id = ? "
-                "AND status IN ('queued', 'running')",
-                (parent_task_id,),
-            ).fetchall()
-            return tuple(_row_to_task(r) for r in rows)
-
     async def list_unfinished_tasks(self) -> tuple[TaskRecord, ...]:
-        return await asyncio.to_thread(self._list_unfinished_sync)
-
-    def _list_unfinished_sync(self) -> tuple[TaskRecord, ...]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM tasks WHERE status IN ('queued', 'running') "
-                "ORDER BY created_at ASC"
-            ).fetchall()
-            return tuple(_row_to_task(r) for r in rows)
+        """List all QUEUED/RUNNING tasks across threads for startup recovery."""
+        return await self._query_tasks(
+            "SELECT * FROM tasks WHERE status IN ('queued', 'running') "
+            "ORDER BY created_at ASC"
+        )
 
     async def list_settled_tasks(self) -> tuple[TaskRecord, ...]:
-        return await asyncio.to_thread(self._list_settled_sync)
-
-    def _list_settled_sync(self) -> tuple[TaskRecord, ...]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM tasks WHERE status IN "
-                "('done', 'need_decision', 'blocked', 'failed') "
-                "ORDER BY created_at ASC"
-            ).fetchall()
-            return tuple(_row_to_task(r) for r in rows)
+        """List all terminal/paused tasks for JSONL trajectory export."""
+        return await self._query_tasks(
+            "SELECT * FROM tasks WHERE status IN "
+            "('done', 'need_decision', 'blocked', 'failed') "
+            "ORDER BY created_at ASC"
+        )

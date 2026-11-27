@@ -1,3 +1,12 @@
+"""Minimal HTTP/1.1 webhook daemon built on asyncio + h11.
+
+Spec / Ownership:
+- Request chain: _next_http_event -> _read_body_chunks (1 MiB cap) ->
+  _read_request -> _safe_route (500 airlock + logging) -> route table dispatch.
+- Owns HTTP framing, Feishu signature/token auth, single-pass Pocket Bearer
+  auth, and JSON payload parsing; delegates domain routing to adapters.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -6,7 +15,7 @@ import hmac
 import json
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
@@ -22,9 +31,15 @@ SIGNATURE_MAX_SKEW_SECONDS = 300
 
 logger = logging.getLogger(__name__)
 
+_RouteHandler = Callable[
+    ["_RawHttpRequest"], Awaitable[tuple[int, dict[str, Any]]]
+]
+
 
 @dataclass(frozen=True)
 class HttpDaemonDeps:
+    """Adapters and webhook secrets injected into NikaHttpServer."""
+
     feishu_adapter: FeishuAdapter
     pocket_adapter: PocketAdapter | None = None
     feishu_verification_token: str = ""
@@ -70,13 +85,13 @@ def _extract_feishu_token(payload: Mapping[str, Any]) -> str:
 def _verify_lark_signature(
     encrypt_key: str, headers: Mapping[str, str], raw_body: bytes
 ) -> bool:
+    """Verify Feishu X-Lark-Signature SHA-256 HMAC and timestamp skew."""
     ts = _str_field(headers, "x-lark-request-timestamp")
     nonce = _str_field(headers, "x-lark-request-nonce")
     sig = _str_field(headers, "x-lark-signature")
     if not ts.isdigit() or not nonce or not sig:
         return False
-    ts_int = int(ts)
-    if abs(time.time() - ts_int) > SIGNATURE_MAX_SKEW_SECONDS:
+    if abs(time.time() - int(ts)) > SIGNATURE_MAX_SKEW_SECONDS:
         return False
     prefix = f"{ts}{nonce}{encrypt_key}".encode()
     digest = hashlib.sha256(prefix + raw_body).hexdigest()
@@ -89,6 +104,7 @@ def _verify_feishu_auth(
     raw_body: bytes,
     payload: Mapping[str, Any],
 ) -> bool:
+    """Fail-closed Feishu auth: require configured secret and valid token/sig."""
     if not deps.feishu_encrypt_key and not deps.feishu_verification_token:
         return False
     if payload.get("type") == "url_verification":
@@ -147,6 +163,7 @@ def _parse_comment_event(
 def _parse_feishu_event(
     payload: Mapping[str, Any],
 ) -> FeishuInboundEvent | None:
+    """Parse Feishu message or document comment event; return None if ignored."""
     ev = payload.get("event")
     if not isinstance(ev, Mapping):
         return None
@@ -231,6 +248,7 @@ def _write_http_reply(
 async def _next_http_event(
     conn: h11.Connection, reader: asyncio.StreamReader
 ) -> h11.Event | None:
+    """Feed socket bytes into h11 until one concrete event arrives or EOF."""
     while True:
         event = conn.next_event()
         if isinstance(event, h11.Event):
@@ -248,6 +266,7 @@ async def _next_http_event(
 async def _read_body_chunks(
     conn: h11.Connection, reader: asyncio.StreamReader
 ) -> tuple[bytes | None, int]:
+    """Stream h11.Data chunks until EndOfMessage, enforcing MAX_BODY_BYTES."""
     chunks: list[bytes] = []
     total = 0
     while True:
@@ -264,11 +283,19 @@ async def _read_body_chunks(
 
 
 class NikaHttpServer:
+    """Single-request-per-connection HTTP webhook server for Feishu and Pocket."""
+
     def __init__(self, deps: HttpDaemonDeps) -> None:
         self._deps = deps
         self._server: asyncio.Server | None = None
+        self._routes: dict[str, tuple[str, _RouteHandler]] = {
+            "/healthz": ("GET", self._handle_healthz),
+            "/webhooks/feishu": ("POST", self._dispatch_feishu),
+            "/webhooks/pocket": ("POST", self._dispatch_pocket),
+        }
 
     async def start(self, host: str = "127.0.0.1", port: int = 8787) -> int:
+        """Bind TCP listener and return the actual bound port."""
         self._server = await asyncio.start_server(
             self._handle_conn, host=host, port=port
         )
@@ -277,10 +304,17 @@ class NikaHttpServer:
         return int(self._server.sockets[0].getsockname()[1])
 
     async def close(self) -> None:
+        """Stop accepting connections and wait for server sockets to close."""
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+
+    async def _handle_healthz(
+        self, req: _RawHttpRequest
+    ) -> tuple[int, dict[str, Any]]:
+        del req
+        return 200, {"status": "ok", "service": "nika"}
 
     async def _read_request(
         self, conn: h11.Connection, reader: asyncio.StreamReader
@@ -339,7 +373,7 @@ class NikaHttpServer:
         parsed = _parse_pocket_payload(payload) if ok else None
         if parsed is None:
             return 400, {"error": "invalid_pocket_payload"}
-        accepted = await adapter.handle_webhook(auth, parsed)
+        accepted = await adapter.accept_verified_webhook(parsed)
         if not accepted:
             return 400, {"error": "rejected_callback_origin"}
         return 202, {"accepted": True}
@@ -347,26 +381,15 @@ class NikaHttpServer:
     async def _route_request(
         self, req: _RawHttpRequest
     ) -> tuple[int, dict[str, Any]]:
+        """Dispatch via single route table with unified 404/405 handling."""
         path = req.target.split("?", 1)[0]
-        if path == "/healthz":
-            return (
-                (200, {"status": "ok", "service": "nika"})
-                if req.method == "GET"
-                else (405, {"error": "method_not_allowed"})
-            )
-        if path == "/webhooks/feishu":
-            return (
-                await self._dispatch_feishu(req)
-                if req.method == "POST"
-                else (405, {"error": "method_not_allowed"})
-            )
-        if path == "/webhooks/pocket":
-            return (
-                await self._dispatch_pocket(req)
-                if req.method == "POST"
-                else (405, {"error": "method_not_allowed"})
-            )
-        return 404, {"error": "not_found"}
+        entry = self._routes.get(path)
+        if entry is None:
+            return 404, {"error": "not_found"}
+        allowed_method, handler = entry
+        if req.method != allowed_method:
+            return 405, {"error": "method_not_allowed"}
+        return await handler(req)
 
     async def _safe_route(
         self, req: _RawHttpRequest | None, err_code: int
@@ -393,8 +416,8 @@ class NikaHttpServer:
             status, body_obj = await self._safe_route(req, err_code)
             _write_http_reply(conn, writer, status, body_obj)
             await writer.drain()
-        except (TimeoutError, h11.ProtocolError, OSError):
-            writer.close()
+        except (TimeoutError, h11.ProtocolError, OSError) as exc:
+            logger.debug("HTTP connection aborted: %s", exc)
         finally:
             writer.close()
             with suppress(OSError):

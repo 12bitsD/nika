@@ -10,29 +10,47 @@ import pytest
 from nextloop import (
     CandidateRequest,
     Completed,
+    FinalMessage,
     FinishReason,
     ModelResponse,
     SQLiteEventStore,
     ToolCall,
 )
 
-from nika.contracts import SessionIdentity, SpecialistId, TaskKind
+from nika.contracts import (
+    IngressEnvelope,
+    IngressSource,
+    ReplyKind,
+    ReplyTarget,
+    SessionIdentity,
+    SpecialistId,
+    TaskKind,
+)
 from nika.db import NikaLedger
 from nika.feishu import RecordedFeishuTransport
-from nika.feishu_doc import InMemoryFeishuDocStore, register_feishu_doc_tools
+from nika.feishu_doc import register_feishu_doc_tools
 from nika.packs import load_specialist_packs
 from nika.pocket import (
-    LocalPocketContractServer,
     PocketAdapter,
     PocketAdapterDeps,
     PocketRpcClient,
     PocketWebhookRequest,
     register_pocket_tools,
 )
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from nika.scheduler import (
+    ORCHESTRATION_TOOLS,
+    NikaScheduler,
+    SchedulerDeps,
+    TaskDeliveryOwner,
+)
 from nika.sessions import register_session_tools
+from nika.testing import (
+    InMemoryFeishuDocStore,
+    LocalPocketContractServer,
+    init_git_repo,
+)
 from nika.tools import NikaToolRuntime
-from nika.wiki import WikiMount, init_git_repo, register_wiki_tools
+from nika.wiki import WikiMount, register_wiki_tools
 from nika.workspace import WorkspaceMount, register_workspace_tools
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -454,3 +472,89 @@ async def test_pocket_non_json_502_and_structured_lock_escalation(
         assert len(h.tx.created_cards) == 1
     finally:
         await h.close()
+
+
+class _FlakyFeishuTransport(RecordedFeishuTransport):
+    def __init__(self) -> None:
+        super().__init__()
+        self._failed_once = False
+
+    async def send_card(self, channel_id: str, text: str) -> str:
+        if not self._failed_once:
+            self._failed_once = True
+            raise RuntimeError("transient network drop")
+        return await super().send_card(channel_id, text)
+
+
+async def test_bash_nan_symlink_loop_and_unbound_pocket(
+    tmp_path: Path,
+) -> None:
+    real_ws = tmp_path / "real_ws"
+    real_ws.mkdir()
+    sym_root = tmp_path / "sym_root"
+    sym_root.symlink_to(real_ws)
+    (real_ws / "loop").symlink_to(real_ws)
+
+    rt = NikaToolRuntime()
+    register_workspace_tools(rt, WorkspaceMount(roots=(sym_root,)))
+    nan_res = await rt.invoke_direct(
+        "bash", {"command": "echo nope", "timeout_seconds": float("nan")}
+    )
+    assert nan_res.is_error is True and "finite" in nan_res.content
+    loop_res = await rt.invoke_direct(
+        "write", {"path": str(sym_root / "loop" / "x.txt"), "content": "x"}
+    )
+    assert loop_res.is_error is True and "Symlink" in loop_res.content
+
+    async with httpx.AsyncClient() as client:
+        adapter = PocketAdapter(
+            PocketAdapterDeps("sec", client, RecordedFeishuTransport())
+        )
+        req = PocketWebhookRequest(
+            "d1", "t1", "@nika", "hi", "2026-11-25T08:00:00Z", "http://x/cb", "k"
+        )
+        with pytest.raises(RuntimeError, match="not bound"):
+            await adapter.accept_verified_webhook(req)
+
+
+async def test_deliver_retry_preserves_receipts_and_lock(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "retry.db")
+    store = SQLiteEventStore(str(tmp_path / "retry.db"))
+    rt = NikaToolRuntime()
+    tx = _FlakyFeishuTransport()
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="feishu:om_retry",
+                source=IngressSource.FEISHU,
+                thread_key="feishu:dm:oc_retry",
+                prompt="hi",
+                reply_target=ReplyTarget(
+                    kind=ReplyKind.FEISHU_CARD, channel_id="oc_retry"
+                ),
+            )
+        )
+        assert dec.task is not None
+        rt.record_wiki_receipt(dec.task.session_id, "📝 Wiki: work:a.md · rev 1")
+        rt.record_cloud_locked(dec.task.session_id)
+        owner = TaskDeliveryOwner(
+            dec.task,
+            SchedulerDeps(ledger, store, _EchoProvider(), rt, {}, tx),
+        )
+        with pytest.raises(RuntimeError, match="transient"):
+            await owner.deliver(
+                FinalMessage("fm_1", dec.task.session_id, 1, 1, "done")
+            )
+        assert rt.get_wiki_receipts(dec.task.session_id)
+        assert rt.is_cloud_locked(dec.task.session_id) is True
+        await owner.deliver(
+            FinalMessage("fm_1", dec.task.session_id, 1, 1, "done")
+        )
+        assert "rev 1" in tx.created_cards[0][2]
+        assert rt.get_wiki_receipts(dec.task.session_id) == ()
+        assert rt.is_cloud_locked(dec.task.session_id) is False
+    finally:
+        store.close()
+        await ledger.close()

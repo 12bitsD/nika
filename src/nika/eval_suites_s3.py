@@ -18,17 +18,18 @@ from .eval_runner import (
     run_cases_bounded,
 )
 from .feishu import FeishuAdapter, FeishuInboundEvent, RecordedFeishuTransport
-from .feishu_doc import InMemoryFeishuDocStore, register_feishu_doc_tools
+from .feishu_doc import register_feishu_doc_tools
 from .packs import load_specialist_packs
-from .pocket import (
-    LocalPocketContractServer,
-    PocketRpcClient,
-    register_pocket_tools,
-)
+from .pocket import PocketRpcClient, register_pocket_tools
 from .scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from .sessions import register_session_tools
+from .testing import (
+    InMemoryFeishuDocStore,
+    LocalPocketContractServer,
+    init_git_repo,
+)
 from .tools import NikaToolRuntime
-from .wiki import WikiMount, init_git_repo, register_wiki_tools
+from .wiki import WikiMount, register_wiki_tools
 from .workspace import WorkspaceMount, register_workspace_tools
 
 
