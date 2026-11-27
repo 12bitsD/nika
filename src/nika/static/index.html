@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<meta name="theme-color" content="#0f1115" />
+<link rel="manifest" href="/manifest.webmanifest" />
+<title>Nika</title>
+<style>
+:root{--bg:#0f1115;--panel:#161922;--line:#262b38;--fg:#eef1f6;--muted:#8f98ab;--accent:#5b8cff;--danger:#e05252;--ok:#34c759}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.hidden{display:none!important}
+.login{display:grid;place-items:center;height:100%;padding:24px}
+.login form{width:100%;max-width:340px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:24px;display:grid;gap:12px}
+input,select,textarea,button{font:inherit;color:var(--fg);background:#0c0e13;border:1px solid var(--line);border-radius:10px;padding:9px 12px}
+button{background:var(--accent);border:none;cursor:pointer;font-weight:600}
+button.ghost{background:transparent;border:1px solid var(--line);color:var(--muted)}
+button.danger{background:var(--danger)}
+.app{display:grid;grid-template-columns:260px 1fr;height:100%}
+.side{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.side-top{padding:12px;display:grid;gap:8px;border-bottom:1px solid var(--line)}
+.threads{flex:1;overflow:auto;padding:8px;display:grid;gap:4px;align-content:start}
+.th{padding:9px 10px;border-radius:9px;cursor:pointer;border:1px solid transparent}
+.th.active{background:#202534;border-color:var(--line)}
+.th small{display:block;color:var(--muted);font-size:12px}
+.main{display:flex;flex-direction:column;min-width:0;min-height:0}
+.bar{padding:10px 14px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--ok);margin-left:auto}
+.feed{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
+.msg{max-width:780px;padding:10px 14px;border-radius:12px;background:var(--panel);border:1px solid var(--line);white-space:pre-wrap;word-break:break-word}
+.msg.user{align-self:flex-end;background:#1e2a45;border-color:#2f4270}
+.msg.sync{font-size:13px;color:var(--muted);background:transparent;border-style:dashed}
+.msg img{max-width:260px;border-radius:8px;display:block;margin-top:6px}
+.compose{padding:12px 14px;border-top:1px solid var(--line);display:grid;gap:8px}
+.compose-row{display:flex;gap:8px;align-items:flex-end}
+.compose textarea{flex:1;min-height:44px;max-height:160px;resize:vertical}
+.att-bar{display:flex;gap:6px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+.mobile-toggle{display:none}
+@media(max-width:760px){.app{grid-template-columns:1fr}.side{position:fixed;inset:0 auto 0 0;width:270px;z-index:20;transform:translateX(-100%);transition:.2s}.side.open{transform:none}.mobile-toggle{display:inline-flex}}
+</style>
+</head>
+<body>
+<div id="loginView" class="login">
+  <form id="loginForm">
+    <h2 style="margin:0">Nika</h2>
+    <input id="pwd" type="password" placeholder="输入密码" autocomplete="current-password" required />
+    <button type="submit">登录</button>
+    <div id="loginErr" style="color:var(--danger);font-size:13px"></div>
+  </form>
+</div>
+<div id="appView" class="app hidden">
+  <aside id="sidebar" class="side">
+    <div class="side-top">
+      <div style="display:flex;gap:6px">
+        <button id="newBtn" style="flex:1">+ 新对话</button>
+        <button id="logoutBtn" class="ghost">退出</button>
+      </div>
+      <select id="sourceFilter">
+        <option value="">全部来源</option>
+        <option value="web">Web</option>
+        <option value="feishu_dm">飞书私聊</option>
+        <option value="feishu_thread">飞书话题</option>
+        <option value="feishu_comment">文档评论</option>
+        <option value="cron">定时</option>
+        <option value="pocket">Pocket</option>
+      </select>
+      <label style="font-size:12px;color:var(--muted)"><input id="showArch" type="checkbox" /> 显示已归档</label>
+    </div>
+    <div id="threadList" class="threads"></div>
+  </aside>
+  <main class="main">
+    <div class="bar">
+      <button id="menuBtn" class="ghost mobile-toggle">☰</button>
+      <select id="specSel">
+        <option value="">默认 (main)</option>
+        <option value="main">main</option>
+        <option value="coder">coder</option>
+        <option value="doc_research">doc_research</option>
+        <option value="top_talent">top_talent</option>
+        <option value="eval">eval</option>
+      </select>
+      <input id="wsInput" placeholder="代码仓（可选）" style="width:150px" />
+      <button id="stopBtn" class="danger">停止</button>
+      <button id="archBtn" class="ghost">归档</button>
+      <span id="healthDot" class="dot" title="系统状态"></span>
+    </div>
+    <div id="feed" class="feed"></div>
+    <div id="decisionBar" class="bar hidden">
+      <span id="decisionPrompt" style="font-size:13px"></span>
+      <button id="approveBtn">批准继续</button>
+      <button id="rejectBtn" class="danger">拒绝</button>
+    </div>
+    <form id="composeForm" class="compose">
+      <div id="attBar" class="att-bar"></div>
+      <div class="compose-row">
+        <input id="fileInput" type="file" multiple class="hidden" />
+        <button type="button" id="pickFileBtn" class="ghost">📎</button>
+        <textarea id="msgInput" placeholder="发消息或运行中直接插话（支持粘贴图片/拖拽文件）"></textarea>
+        <button type="submit">发送</button>
+      </div>
+    </form>
+  </main>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+let curThread='web:default',es=null,lastSeq=0,pendingAtts=[],curApproval='';
+async function api(url,opt){const r=await fetch(url,opt);if(r.status===401){showLogin();throw new Error('401');}return r;}
+function showLogin(){$('loginView').classList.remove('hidden');$('appView').classList.add('hidden');if(es){es.close();es=null;}}
+function showApp(){$('loginView').classList.add('hidden');$('appView').classList.remove('hidden');loadThreads();loadStatus();openThread(curThread);}
+async function boot(){if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});const r=await fetch('/auth/me');if(r.ok)showApp();else showLogin();}
+$('loginForm').onsubmit=async e=>{e.preventDefault();$('loginErr').textContent='';const r=await fetch('/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('pwd').value})});if(r.ok){$('pwd').value='';showApp();}else{$('loginErr').textContent=r.status===429?'失败次数过多，请稍后再试':'密码错误';}};
+$('logoutBtn').onclick=async()=>{await fetch('/auth/logout',{method:'POST'});showLogin();};
+$('menuBtn').onclick=()=>$('sidebar').classList.toggle('open');
+$('newBtn').onclick=()=>{curThread='web:'+Date.now();openThread(curThread);};
+$('sourceFilter').onchange=loadThreads;$('showArch').onchange=loadThreads;
+async function loadStatus(){try{const d=await(await api('/api/status')).json();$('healthDot').title=JSON.stringify(d);}catch{}}
+async function loadThreads(){const qs=new URLSearchParams();if($('sourceFilter').value)qs.set('source',$('sourceFilter').value);if($('showArch').checked)qs.set('include_archived','1');const d=await(await api('/api/threads?'+qs)).json();$('threadList').innerHTML='';for(const t of d.threads||[]){const el=document.createElement('div');el.className='th'+(t.thread_key===curThread?' active':'');const title=document.createElement('div');title.textContent=t.thread_key;const meta=document.createElement('small');meta.textContent=t.source+(t.archived_at?' · 已归档':'');el.append(title,meta);el.onclick=()=>{curThread=t.thread_key;$('sidebar').classList.remove('open');openThread(curThread);};$('threadList').appendChild(el);}}
+function appendMsg(cls,text){const el=document.createElement('div');el.className='msg '+cls;el.textContent=text;$('feed').appendChild(el);$('feed').scrollTop=$('feed').scrollHeight;return el;}
+async function openThread(tk){curThread=tk;lastSeq=0;$('feed').innerHTML='';$('decisionBar').classList.add('hidden');if(es){es.close();es=null;}const h=await(await api('/api/threads/'+encodeURIComponent(tk)+'/history')).json();let streamEl=null;for(const ev of h.events||[]){lastSeq=Math.max(lastSeq,ev.seq);streamEl=renderEv(ev,streamEl);}connectSse(tk,streamEl);}
+function renderEv(ev,streamEl){const p=ev.payload||{};if(ev.kind==='text_delta'){if(!streamEl)streamEl=appendMsg('bot','');streamEl.textContent+=p.delta||'';$('feed').scrollTop=$('feed').scrollHeight;return streamEl;}if(ev.kind==='final'){if(streamEl){streamEl.textContent=p.text||'';return null;}appendMsg('bot',p.text||'');return null;}if(ev.kind==='need_decision'){curApproval=p.approval_id||'default';$('decisionPrompt').textContent=p.text||'需要拍板';$('decisionBar').classList.remove('hidden');appendMsg('bot',p.text||'');return null;}if(ev.kind==='state_sync'){appendMsg('sync',`[${p.source}] ${p.state}${p.text?': '+p.text:''}`);return streamEl;}if(ev.kind==='attachment'&&p.url){const el=appendMsg('bot',p.filename||'附件');if((p.mime_type||'').startsWith('image/')){const img=document.createElement('img');img.src=p.url;el.appendChild(img);}else{const a=document.createElement('a');a.href=p.url;a.textContent='下载 '+p.filename;a.target='_blank';el.appendChild(a);}return null;}return streamEl;}
+function connectSse(tk,streamEl){es=new EventSource('/api/threads/'+encodeURIComponent(tk)+'/events?after_seq='+lastSeq);es.onmessage=e=>{const ev=JSON.parse(e.data);lastSeq=Math.max(lastSeq,ev.seq);streamEl=renderEv(ev,streamEl);};es.onerror=()=>{if(es){es.close();es=null;}setTimeout(()=>{if(curThread===tk)connectSse(tk,streamEl);},1500);};}
+async function uploadFile(file){const fd=new FormData();fd.append('file',file);fd.append('session_key',curThread);const d=await(await api('/api/attachments',{method:'POST',body:fd})).json();pendingAtts.push(d);renderAtts();}
+function renderAtts(){$('attBar').textContent=pendingAtts.map(a=>a.filename).join(', ');}
+$('pickFileBtn').onclick=()=>$('fileInput').click();
+$('fileInput').onchange=async e=>{for(const f of e.target.files)await uploadFile(f);e.target.value='';};
+$('msgInput').addEventListener('paste',async e=>{for(const it of e.clipboardData?.items||[]){if(it.kind==='file'){const f=it.getAsFile();if(f)await uploadFile(f);}}});
+$('composeForm').onsubmit=async e=>{e.preventDefault();const text=$('msgInput').value.trim();if(!text&&!pendingAtts.length)return;$('msgInput').value='';appendMsg('user',text||(pendingAtts.map(a=>a.filename).join(', ')));const body={text,specialist:$('specSel').value||null,workspace:$('wsInput').value.trim()||null,attachment_ids:pendingAtts.map(a=>a.attachment_id)};pendingAtts=[];renderAtts();const d=await(await api('/api/threads/'+encodeURIComponent(curThread)+'/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();if(d.steered)appendMsg('sync','已注入当前运行中的任务');loadThreads();};
+$('stopBtn').onclick=()=>api('/api/threads/'+encodeURIComponent(curThread)+'/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'stop'})});
+$('archBtn').onclick=async()=>{await api('/api/threads/'+encodeURIComponent(curThread)+'/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'archive'})});loadThreads();};
+$('approveBtn').onclick=async()=>{$('decisionBar').classList.add('hidden');await api('/api/threads/'+encodeURIComponent(curThread)+'/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'decide',decision:'approve',approval_id:curApproval})});};
+$('rejectBtn').onclick=async()=>{$('decisionBar').classList.add('hidden');await api('/api/threads/'+encodeURIComponent(curThread)+'/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'decide',decision:'reject',approval_id:curApproval})});};
+boot();
+</script>
+</body>
+</html>

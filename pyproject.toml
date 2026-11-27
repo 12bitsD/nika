@@ -29,7 +29,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-nika = ["py.typed"]
+nika = ["py.typed", "static/*"]
 
 [tool.pytest.ini_options]
 addopts = "-ra"
