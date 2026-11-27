@@ -252,7 +252,7 @@ async def test_crash_recovery_redelivers_unwedges_and_resumes_queued(
         t_mid = await st.ledger.get_task(mid_id)
         t_q = await st.ledger.get_task(q_id)
         assert t_pend is not None and t_pend.status == TaskStatus.DONE
-        assert t_mid is not None and t_mid.status == TaskStatus.FAILED
+        assert t_mid is not None and t_mid.status == TaskStatus.INTERRUPTED
         assert await st.ledger.get_active_task("feishu:dm:ev_mid") is None
         assert t_q is not None and t_q.status == TaskStatus.DONE
         assert any("RECOVERED_FINAL_OK" in t for t in st.tx.final_card_texts)

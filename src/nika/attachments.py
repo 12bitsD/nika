@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import Protocol
@@ -145,6 +146,17 @@ class AttachmentStore:
         if not candidate.is_file():
             raise FileNotFoundError(f"Attachment missing: {ref.attachment_id}")
         return candidate
+
+    def delete_session_dir(self, session_key: str) -> bool:
+        """Remove all stored attachments for a purged session safely."""
+        safe_sess = _safe_segment(session_key, "")
+        if not safe_sess:
+            return False
+        target = (self.root / safe_sess).resolve()
+        if self.root not in target.parents or not target.exists():
+            return False
+        shutil.rmtree(target)
+        return True
 
     def prune_expired(self, *, now_epoch: float | None = None) -> int:
         """Delete stored attachment files older than ttl_days."""
