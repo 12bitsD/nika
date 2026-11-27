@@ -227,6 +227,13 @@ class TaskDeliveryOwner:
         await self._deps.ledger.settle_delivered(
             latest.task_id, message.final_message_id, text
         )
+        await self._deps.ledger.upsert_trace_fts(
+            session_id=latest.session_id,
+            thread_key=latest.thread_key,
+            source=latest.thread_key.split(":", 1)[0],
+            specialist=str(latest.specialist),
+            content=f"USER: {latest.prompt}\nAGENT: {text}",
+        )
         self._deps.runtime.pop_wiki_receipts(latest.session_id)
         self._deps.runtime.pop_cloud_locked(latest.session_id)
 
@@ -670,7 +677,16 @@ class NikaScheduler:
                 task.task_id, TaskStatus.BLOCKED
             )
             return "blocked"
-        await self._deps.ledger.set_task_status(task.task_id, TaskStatus.FAILED)
+        await self._deps.ledger.set_task_status(
+            task.task_id, TaskStatus.INTERRUPTED
+        )
+        await self._emit_state_sync(
+            thread_key=task.thread_key,
+            task=task,
+            state="interrupted",
+            source="system",
+            detail={"resumable": True},
+        )
         return "failed"
 
     async def _resume_queued_online(self, task: TaskRecord) -> bool:
@@ -715,6 +731,32 @@ class NikaScheduler:
     async def recover_offline(self) -> RecoverySummary:
         """Offline recovery: settle RUNNING and orphan consults without LLM."""
         return await self._recover(resume_queued=False)
+
+    async def resume_interrupted(
+        self, thread_key: str, *, note: str = ""
+    ) -> str | None:
+        """One-click resume for the latest INTERRUPTED task on thread_key."""
+        interrupted = await self._deps.ledger.get_latest_interrupted_task(
+            thread_key
+        )
+        if interrupted is None:
+            return None
+        suffix = f"\n[续跑补充] {note.strip()}" if note.strip() else ""
+        prompt = (
+            f"[从中断任务 {interrupted.task_id} 续跑] "
+            f"{interrupted.prompt}{suffix}"
+        )
+        return await self.ingest(
+            IngressEnvelope(
+                event_id=f"resume:{interrupted.task_id}:{time.time_ns()}",
+                source=thread_key.split(":", 1)[0],
+                thread_key=thread_key,
+                prompt=prompt,
+                reply_target=interrupted.reply_target
+                or ReplyTarget(ReplyKind.WEB_ONLY),
+                requested_specialist=str(interrupted.specialist),
+            )
+        )
 
     async def _emit_state_sync(
         self,

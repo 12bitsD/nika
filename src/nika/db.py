@@ -874,14 +874,17 @@ class NikaLedger:
             if task.specialist != SpecialistId.MAIN
             else None
         )
+        auto_archive = now if task.thread_key.startswith("pocket:") else None
         self._conn.execute(
             "UPDATE threads SET active_task_id = NULL, last_session_id = ?, "
-            "last_specialist = ?, last_task_id = ?, updated_at = ? "
+            "last_specialist = ?, last_task_id = ?, "
+            "archived_at = COALESCE(?, archived_at), updated_at = ? "
             "WHERE thread_key = ? AND active_task_id = ?",
             (
                 task.session_id,
                 keep_spec,
                 task.task_id,
+                auto_archive,
                 now,
                 task.thread_key,
                 task.task_id,
@@ -1038,6 +1041,52 @@ class NikaLedger:
     async def mark_thread_exported(self, thread_key: str) -> bool:
         """Record that RSI trajectory export has captured this thread."""
         return await self._set_thread_stamp(thread_key, "exported_at")
+
+    async def mark_thread_purged(self, thread_key: str) -> bool:
+        """Record that Stage-2 physical purge completed for this thread."""
+        return await self._set_thread_stamp(thread_key, "purged_at")
+
+    async def delete_thread_search_and_events(
+        self, thread_key: str, session_ids: Sequence[str]
+    ) -> None:
+        """Delete Nika-owned FTS5 rows and output_events for a purged thread."""
+
+        def _delete() -> None:
+            with self._write_tx() as conn:
+                conn.execute(
+                    "DELETE FROM output_events WHERE thread_key = ?",
+                    (thread_key,),
+                )
+                conn.execute(
+                    "DELETE FROM trace_search_fts WHERE thread_key = ?",
+                    (thread_key,),
+                )
+                for sid in session_ids:
+                    conn.execute(
+                        "DELETE FROM trace_search_fts WHERE session_id = ?",
+                        (sid,),
+                    )
+
+        await asyncio.to_thread(_delete)
+
+    async def list_undreamed_threads(
+        self, *, limit: int = 50
+    ) -> tuple[ThreadRecord, ...]:
+        """Return settled threads not yet digested by Dreaming."""
+        return await self._locked(
+            lambda: tuple(
+                _row_to_thread(r)
+                for r in self._conn.execute(
+                    "SELECT * FROM threads "
+                    "WHERE dreamed_at IS NULL "
+                    "AND purged_at IS NULL "
+                    "AND active_task_id IS NULL "
+                    "AND last_session_id IS NOT NULL "
+                    "ORDER BY updated_at ASC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            )
+        )
 
     async def list_purgeable_threads(
         self, *, retention_days: int = 30
@@ -1196,6 +1245,72 @@ class NikaLedger:
                     (now_iso,),
                 ).fetchall()
             )
+        )
+
+    async def list_schedules(
+        self, *, include_disabled: bool = False
+    ) -> tuple[ScheduleRecord, ...]:
+        """List configured local schedules ordered by next_run_at."""
+        sql = (
+            "SELECT * FROM schedules ORDER BY next_run_at ASC"
+            if include_disabled
+            else "SELECT * FROM schedules WHERE enabled = 1 "
+            "ORDER BY next_run_at ASC"
+        )
+        return await self._locked(
+            lambda: tuple(
+                _row_to_schedule(r)
+                for r in self._conn.execute(sql).fetchall()
+            )
+        )
+
+    async def delete_schedule(self, schedule_id: str) -> bool:
+        """Delete a local schedule by schedule_id."""
+
+        def _del() -> bool:
+            with self._write_tx() as conn:
+                cur = conn.execute(
+                    "DELETE FROM schedules WHERE schedule_id = ?",
+                    (schedule_id,),
+                )
+                return cur.rowcount > 0
+
+        return await asyncio.to_thread(_del)
+
+    async def advance_schedule(
+        self,
+        schedule_id: str,
+        *,
+        last_run_at: str,
+        next_run_at: str,
+        enabled: bool,
+    ) -> bool:
+        """Advance last_run_at/next_run_at (or disable once-schedules) atomically."""
+
+        def _upd() -> bool:
+            with self._write_tx() as conn:
+                cur = conn.execute(
+                    "UPDATE schedules SET last_run_at = ?, next_run_at = ?, "
+                    "enabled = ? WHERE schedule_id = ?",
+                    (
+                        last_run_at,
+                        next_run_at,
+                        1 if enabled else 0,
+                        schedule_id,
+                    ),
+                )
+                return cur.rowcount > 0
+
+        return await asyncio.to_thread(_upd)
+
+    async def get_latest_interrupted_task(
+        self, thread_key: str
+    ) -> TaskRecord | None:
+        """Fetch the newest INTERRUPTED task on thread_key for 1-click resume."""
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE thread_key = ? "
+            "AND status = 'interrupted' ORDER BY updated_at DESC LIMIT 1",
+            (thread_key,),
         )
 
     async def get_task(self, task_id: str) -> TaskRecord | None:
