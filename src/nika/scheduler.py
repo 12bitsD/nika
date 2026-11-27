@@ -62,6 +62,11 @@ from .feishu import (
     LiveStatusCardSession,
     PreviewProgressBridge,
 )
+from .memory_prefix import (
+    FrozenPrefixAssembler,
+    SoftAwareness,
+    format_soft_awareness,
+)
 from .orchestration import (
     CONSULT_FORBIDDEN_TOOLS,
     register_specialist_orchestration,
@@ -125,6 +130,8 @@ class SchedulerDeps:
     shared_skills_dir: Path | None = None
     pocket_callback_sender: Callable[[PocketCallbackNotice], Any] | None = None
     event_bus: OutputEventBus | None = None
+    memory_dir: Path | None = None
+    red_lines: str = ""
     clock: Callable[[], float] = time.monotonic
 
 
@@ -271,6 +278,7 @@ class NikaScheduler:
             str, PreviewProgressBridge | UnifiedPreviewBridge
         ] = {}
         self._pending_steers: dict[str, list[tuple[str, str]]] = {}
+        self._prefixes = FrozenPrefixAssembler(deps.memory_dir)
         self._register_orchestration_tools()
 
     def set_provider(self, provider: ModelProvider) -> None:
@@ -478,7 +486,17 @@ class NikaScheduler:
             depth=task.depth,
         )
         scoped: ToolRuntime = self._deps.runtime.scope(identity, allowed)
-        loop_cfg = replace(pack.loop_config, bootstrap_messages=prior_msgs)
+        frozen_sys = self._prefixes.assemble(
+            session_id=task.session_id,
+            specialist=str(task.specialist),
+            base_system_prompt=pack.loop_config.system_prompt,
+            red_lines=self._deps.red_lines,
+        )
+        loop_cfg = replace(
+            pack.loop_config,
+            system_prompt=frozen_sys,
+            bootstrap_messages=prior_msgs,
+        )
         if pack.skill_registry is not None:
             skill_reg = ToolRegistry()
             skill_reg.register(SKILL_VIEW_SPEC, skill_view(pack.skill_registry))
@@ -501,9 +519,18 @@ class NikaScheduler:
     ) -> str:
         base = resume_input if resume_input is not None else task.prompt
         queued = self._pending_steers.pop(task.task_id, [])
-        if not queued:
-            return base
-        return "\n\n".join([base, *(text for _, text in queued)])
+        body = (
+            "\n\n".join([base, *(text for _, text in queued)])
+            if queued
+            else base
+        )
+        if self._deps.memory_dir is None:
+            return body
+        source_hint = task.thread_key.split(":", 1)[0]
+        header = format_soft_awareness(
+            SoftAwareness(specialist=str(task.specialist), source=source_hint)
+        )
+        return f"{header}\n{body}"
 
     async def _start_task_bridge(
         self, task: TaskRecord
