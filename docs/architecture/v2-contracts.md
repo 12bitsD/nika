@@ -1,0 +1,331 @@
+# Nika v2 核心契约冻结稿（Step 2）
+
+> **定位**：冻结 M0–M4 全部跨模块接口、数据库迁移、配置 Schema、权限边界与 9 类故障兜底契约。任何实现改动必须遵守本文档不变量。
+
+---
+
+## 契约 1：`IngressEvent` 与 `ControlAction`
+
+### 1.1 `IngressEvent`（统一入站信封）
+所有入口（飞书私聊/话题/评论、Web、定时任务、Pocket、MCP）在薄适配器层归一化为单一不可变信封，不再写死 `source` 数据库枚举。
+
+```python
+@dataclass(frozen=True)
+class AttachmentRef:
+    attachment_id: str          # att_<uuid>
+    kind: Literal["image", "audio", "file"]
+    filename: str
+    mime_type: str
+    size_bytes: int
+    local_path: str             # 相对 ~/.nika/attachments/<session_id>/ 的安全路径
+    transcript: str = ""        # 语音经 ASR 转写后的文本（附 [语音转写] 标记）
+
+@dataclass(frozen=True)
+class SpeakerContext:
+    actor_id: str               # 渠道已鉴权身份（如飞书 open_id / web_owner）
+    is_owner: bool              # 仅当 is_owner=True 时才允许触发执行
+    display_name: str = ""
+
+@dataclass(frozen=True)
+class IngressEvent:
+    event_id: str               # 全局幂等主键：<source>:<platform_event_id>
+    source: str                 # 可扩展标识：feishu_dm | feishu_thread | feishu_comment | web | cron | pocket | mcp
+    thread_key: str             # 唯一会话线索键，决定上下文继承与 1 跳路由
+    prompt: str                 # 归一化文本（含文档锚点 / 群聊只读背景隔离块 / 语音转写）
+    reply_target: ReplyTarget   # 拆分后的精确回传目标
+    speaker: SpeakerContext
+    attachments: tuple[AttachmentRef, ...] = ()
+    requested_specialist: str | None = None  # Web 端快捷指定分身（默认 None -> main 或 1 跳原分身）
+    requested_workspace: str | None = None   # 目标代码仓标识（相对 workspace_roots）
+```
+
+**`ReplyTarget` 明确拆分字段**：
+- `kind`: `feishu_card` | `feishu_comment` | `web_only` | `pocket_callback` | `cron_notify`
+- `chat_id` / `root_message_id` / `thread_id` / `card_id` / `doc_token` / `comment_id`（飞书场景不再混塞单一 `channel_id`）
+- `callback_url` / `callback_token` / `notify_channel_id`（Pocket 保留字段）
+
+### 1.2 `ControlAction`（统一控制动作通道）
+飞书卡片按钮、飞书 `/stop`、Web 端操作全部收敛为统一 `ControlAction`，确保双端行为完全一致：
+
+| `action` | 触发来源 | 确定性语义 |
+| --- | --- | --- |
+| `send` | 飞书/Web/Pocket/Cron | 正常入站；若线程已有活跃运行任务则按 `steer` 注入，处于 `need_decision` 则按 `decide` 恢复 |
+| `steer` | 飞书/Web 运行中追加消息 | 调 `nextloop` `steer()` 注入活跃 Turn，并广播 `OutputEvent(kind="state_sync", state="steered")` |
+| `stop` | 飞书 `/stop`、卡片停止按钮、Web 停止按钮 | 级联取消当前任务及其 `dispatch`/`consult` 子任务，写终态并广播 `state_sync` 刷新另一端 |
+| `decide` | 飞书卡片拍板按钮/回复、Web 拍板按钮 | 携带 `approval_id` + `decision("approve"|"reject")` + 可选 `note`，恢复 `need_decision` / `APPROVAL_PENDING`，广播 `state_sync` 同步另一端卡片/界面 |
+| `archive` | Web 按钮、Dreaming 结单、Pocket 结单 | 置 `threads.archived_at`，UI 默认折叠隐藏（不直接物理删除） |
+
+---
+
+## 契约 2：`OutputEvent` 统一实时事件流与双端同步
+
+所有 `AgentLoop` 进度、token 流、附件、拍板请求与控制状态变化，均先落盘（或进有序内存环缓冲 + SQLite 持久序），再统一推送到各订阅出口（飞书 CardKit 2.0 渲染器 + Web SSE 流）。
+
+```python
+OutputEventKind = Literal[
+    "step",          # 步骤/工具调用进度（折叠展示）
+    "text_delta",    # 来自 nextloop PreviewKind.DELTA 的流式正文切片
+    "attachment",    # Agent 产出的图片/文件回传（供飞书上传 & Web 预览下载）
+    "need_decision", # 高危操作/分身请求拍板（带 approval_id、风险说明、选项）
+    "state_sync",    # 双端状态同步（stopped / decided / steered / interrupted / archived）
+    "final",         # 最终确认文本 + Wiki Git 回执
+    "error",         # 结构化错误（含明确指引，如 lark-cli User 登录态失效）
+]
+
+@dataclass(frozen=True)
+class OutputEvent:
+    seq: int                    # 线程内单调递增序号，作 SSE Last-Event-ID 断点续传游标
+    thread_key: str
+    task_id: str
+    session_id: str
+    specialist: str
+    kind: OutputEventKind
+    payload: Mapping[str, Any]
+    created_at: str             # ISO-8601 UTC
+```
+
+**双端同步硬契约**：
+1. 飞书发起的任务在 Web 端执行 `stop` 或 `decide` 时，Scheduler 写入终态并发布 `state_sync`；飞书出口收到后必须原位更新原 CardKit 卡片（标注“已由 Web 端确认/停止”），消除两端状态漂移。
+2. Web 端 SSE 断连重连携带 `Last-Event-ID: <seq>` 时，服务端按 `seq > last_seq` 从持久/缓冲事件补发全部缺失事件，且每 15s 发送 `: ping\n\n` 心跳保活。
+3. 飞书卡片流式更新遇到限流或 API 报错时，自动降级为节流/最终普通消息，绝不抛异常打断 `AgentLoop`。
+
+---
+
+## 契约 3：`nika.db`（SQLite WAL）表结构与迁移契约
+
+**铁律**：`nextloop` 独占 `session_events` / `session_writers` / `session_leases` / `session_tombstones`，Nika **绝不**对其执行 `ALTER`/`TRIGGER`/`DELETE`；物理删除会话时唯一合法入口是 `await store.delete_session(session_id)`。
+
+### 3.1 迁移策略（向后兼容旧版 Stage 4 数据库）
+- 通过 `PRAGMA user_version` 管理迁移版本号（Stage 4 基线为 `0`，v2 迁移后为 `2`）。
+- 在单个 `BEGIN IMMEDIATE` 事务内重建 `ingress_events`、`tasks`、`threads`（迁移保留全部历史行）：
+  1. **放开硬编码 `CHECK`**：移除 `ingress_events.source` 与 `tasks.specialist` 的枚举 `CHECK`，改由应用层配置校验；
+  2. **扩展 `TaskStatus`**：新增 `'interrupted'`（崩溃/重启中断待一键续跑）；
+  3. **扩展 `threads` 生命周期字段**：新增 `source TEXT NOT NULL DEFAULT 'feishu'`、`workspace TEXT`、`archived_at TEXT`、`dreamed_at TEXT`、`exported_at TEXT`、`purged_at TEXT`、`last_output_seq INTEGER NOT NULL DEFAULT 0`。
+
+### 3.2 新增 Nika 独立表
+
+```sql
+-- 1. Nika 独立全文检索表（不碰 nextloop.session_events）
+CREATE VIRTUAL TABLE IF NOT EXISTS trace_search_fts USING fts5(
+    session_id UNINDEXED,
+    thread_key UNINDEXED,
+    source UNINDEXED,
+    specialist UNINDEXED,
+    occurred_at UNINDEXED,
+    content
+);
+
+-- 2. 统一实时输出事件表（支撑 Web SSE Last-Event-ID 断点续传与跨端回放）
+CREATE TABLE IF NOT EXISTS output_events (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_key  TEXT NOT NULL,
+    task_id     TEXT NOT NULL,
+    session_id  TEXT NOT NULL,
+    specialist  TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS output_events_thread_seq_idx
+    ON output_events(thread_key, seq);
+
+-- 3. Nika 本地轻量定时/提醒表（独立于 Pocket，支持休眠唤醒 Catch-up）
+CREATE TABLE IF NOT EXISTS schedules (
+    schedule_id  TEXT PRIMARY KEY,
+    kind         TEXT NOT NULL CHECK (kind IN ('once', 'cron')),
+    expr         TEXT NOT NULL,       -- once 为 ISO-8601 时间；cron 为 5 段表达式
+    prompt       TEXT NOT NULL,
+    target_source TEXT NOT NULL DEFAULT 'feishu_dm',
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    last_run_at  TEXT,
+    next_run_at  TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+
+-- 4. 按日/按角色模型用量与费用观测表
+CREATE TABLE IF NOT EXISTS usage_stats (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    day_utc        TEXT NOT NULL,     -- YYYY-MM-DD
+    specialist     TEXT NOT NULL,
+    provider_name  TEXT NOT NULL,
+    model_id       TEXT NOT NULL,
+    input_tokens   INTEGER NOT NULL DEFAULT 0,
+    output_tokens  INTEGER NOT NULL DEFAULT 0,
+    cached_tokens  INTEGER NOT NULL DEFAULT 0,
+    est_cost_usd   REAL NOT NULL DEFAULT 0.0,
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS usage_stats_day_idx ON usage_stats(day_utc, specialist);
+```
+
+### 3.3 两阶段会话清理不变量
+- **阶段 1（UI 归档）**：Dreaming 消化完一次性会话后写 `threads.archived_at` 与 `dreamed_at`（侧栏默认折叠）。
+- **阶段 2（物理清理）**：仅当 `archived_at IS NOT NULL AND dreamed_at IS NOT NULL AND (exported_at IS NOT NULL OR julianday('now') - julianday(archived_at) >= retention_days)` 时，按序执行：`store.delete_session(sid)` → 清理 `trace_search_fts` / `output_events` / `~/.nika/attachments/<sid>` → 写 `purged_at`。
+
+---
+
+## 契约 4：`~/.nika/config.toml` 统一配置 Schema 与热加载边界
+
+所有运行态配置收口至 `~/.nika/config.toml`，密钥只放 `~/.nika/secrets.env`（权限 `0600`）或 macOS Keychain，配置文件中仅引用环境变量名（`api_key_env`）。
+
+```toml
+[runtime]
+home_dir = "~/.nika"
+db_path = "~/.nika/nika.db"
+memory_dir = "~/.nika/memory"
+extensions_dir = "~/.nika/extensions"
+attachments_dir = "~/.nika/attachments"
+attachments_ttl_days = 14
+archive_purge_retention_days = 30
+host = "127.0.0.1"
+port = 8787
+
+[auth]
+# 单用户 Web 登录凭证哈希存于 ~/.nika/auth.json (0600)，由 `nika auth init|reset` 管理
+session_ttl_hours = 168
+max_failed_attempts = 5
+lockout_seconds = 300
+
+[feishu]
+# 默认直接复用本机 ~/.lark-cli/config.json 中的 appId/appSecret 与 owner_open_id
+credentials_source = "lark_cli"     # "lark_cli" | "env"
+lark_cli_config = "~/.lark-cli/config.json"
+owner_open_id = ""                  # 留空时自动取 lark-cli 已登录 User openId
+ws_transport = "lark_oapi"          # "lark_oapi" | "lark_cli_event"
+
+[providers.primary]
+protocol = "openai"                 # "openai" | "anthropic"
+base_url = "https://api.example.com/v1"
+api_key_env = "NIKA_PRIMARY_API_KEY"
+timeout_seconds = 90.0
+
+[providers.fallback]
+protocol = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key_env = "NIKA_FALLBACK_API_KEY"
+timeout_seconds = 90.0
+
+[models.fast]
+provider = "primary"
+model_id = "fast-model"
+fallback = "reasoning"
+vision = true
+
+[models.reasoning]
+provider = "primary"
+model_id = "reasoning-model"
+fallback = "backup_reasoning"
+vision = true
+
+[models.backup_reasoning]
+provider = "fallback"
+model_id = "claude-sonnet"
+vision = true
+
+[models.dreaming]
+provider = "primary"
+model_id = "long-context-cheap-model"
+
+[asr]
+provider = "primary"
+model_id = "whisper-1"
+
+[budget]
+daily_warn_usd = 10.0               # 超阈仅告警，不硬熔断进行中的任务
+
+[dreaming]
+idle_trigger_seconds = 300
+nightly_time = "03:00"
+catchup_max_age_hours = 24
+
+[wiki.personal]
+root_path = "~/Desktop/0h"
+scope = "个人非工作项目、技术探索与项目炼化"
+protocol_file = "skills/0h/SKILL.md"
+default_write_dir = "wiki/inbox"
+default_state = "draft"
+validate_cmd = ["python3", "scripts/wiki.py", "validate"]
+post_write_cmd = ["python3", "scripts/wiki.py", "index"]
+
+[wiki.work]
+root_path = "~/Desktop/workwiki"
+scope = "工作项目、会议、团队协作、trace 入口与 SOP"
+protocol_file = "AGENTS.md"
+pre_read_hook = ["python3", "scripts/before-read.py", "--sync"]
+default_state = "proposed"
+
+[sandbox]
+image = "python:3.11-slim-bookworm"
+workspace_roots = ["~/Projects"]  # 必须位于 $HOME 下（Colima virtiofs 约束）
+scratch_root = "~/.nika/scratch"
+proxy_url = ""                      # 可选：http://host.docker.internal:<port>
+denied_host_paths = [
+  "~/.ssh",
+  "~/.nika/secrets.env",
+  "~/.nika/auth.json",
+  "~/.nika/nika.db",
+  "~/.nika/memory",
+  "~/Desktop/0h",
+  "~/Desktop/workwiki",
+]
+
+[specialists.main]
+model = "fast"
+sandbox_profile = "none"
+tools = ["search_trace", "wiki_locate", "wiki_read", "wiki_propose_or_write", "lark_read", "pocket", "schedule_ctl", "session_ctl", "dispatch_task", "consult_peer"]
+
+[specialists.coder]
+model = "reasoning"
+sandbox_profile = "docker_persistent_rw"
+tools = ["read", "write", "edit", "grep", "bash", "git_host_push", "consult_peer", "report_task"]
+
+[specialists.top_talent]
+model = "reasoning"
+sandbox_profile = "docker_persistent_scratch"
+tools = ["read", "write", "edit", "grep", "bash", "report_task"]
+
+[specialists.doc_research]
+model = "reasoning"
+sandbox_profile = "none"
+tools = ["search_trace", "wiki_locate", "wiki_read", "wiki_propose_or_write", "read", "grep", "lark_full", "consult_peer", "report_task"]
+
+[specialists.eval]
+model = "reasoning"
+sandbox_profile = "docker_persistent_ro"
+tools = ["read", "grep", "bash", "report_task"]
+```
+
+**热生效 vs 重载边界**：
+- **免重启即时生效**：`~/.nika/memory/`（`MEMORY.md`、`roles/*.md`、`topics/` 对下一个新会话生效，当前会话冻结前缀保 KV Cache）、`~/.nika/extensions/`（Yomi `hooks/` 与 `tools/` 通过 `chmod ±x` 开关）。
+- **重载生效**：`~/.nika/config.toml` 支持 `nika reload`（发 `SIGHUP` 重新加载模型路由、Wiki Registry、MCP、Sandbox Profile）或 `launchd` 快速重启。
+
+---
+
+## 契约 5：工具权限、安全边界与 9 类故障兜底矩阵
+
+### 5.1 系统前缀冻结顺序（KV Cache 100% 保护）
+新建 Session 时一次性拼装并冻结，Turn 运行期间绝不改写：
+1. 静态红线：`specialists/_shared/RED_LINES.md`（公开仓受保护）；
+2. 分身灵魂：`~/.nika/memory/roles/<specialist>.md`（含锋利取舍、反品味黑名单、手癖、Good/Bad 短例）；
+3. 热记忆入口：`~/.nika/memory/MEMORY.md`（严控 ≤ 200 行）；
+4. 轻量软感知（放在首条用户消息元信息头而非改写 System Prefix）：当前 `source`、当前工作仓、步数/耗时提示。
+
+### 5.2 硬安全红线（代码层 + `pre_tool_use` + 容器内核三层防御）
+- **文件防篡改**：`AGENTS.md`、`CLAUDE.md`、`skills/**`、`specialists/**`、`.git/**` 写操作代码层硬拦截。
+- **容器内核隔离**：`workspace_roots` 与 `attachments` 均须在 `$HOME` 下；`eval` 挂载被测仓为 `:ro`；全局黑名单路径永不挂入容器；容器内无 SSH 密钥，远端 `git push` 走宿主机受控工具 + `need_decision`。
+- **多人工作群防注入**：仅响应 `speaker.is_owner == True` 的触发；群聊背景中非主人发言一律包裹为 `<untrusted_group_message speaker="...">...</untrusted_group_message>`，仅作只读数据绝不当指令。
+- **高危动作拍板**：`lark-cli` 删文档/整篇覆盖/改权限、宿主机 `git push`、`host_approved` 宿主机 shell 全部强制触发 `need_decision`（映射 `nextloop` `ApprovalPolicy` / `APPROVAL_PENDING`）。
+
+### 5.3 9 类高频故障兜底矩阵（Step 3 逐条实测）
+
+| # | 故障场景 | 确定性兜底行为 | 验证方式 |
+| --- | --- | --- | --- |
+| 1 | 重复 `event_id` 投递 | `ingress_events` 主键冲突直接返回 `DUPLICATE`，零重复执行 | M0 并发 10 次同 `event_id` 注入 |
+| 2 | 飞书卡片流式更新限流/报错 | 自动节流并降级为普通消息交付，绝不中断 `AgentLoop` | M1 注入 99991400 限流错误 |
+| 3 | 任务执行中途进程崩溃/重启 | 启动扫描 `running → interrupted`（不重放副作用），原位提示一键续跑 | M4 强杀进程重启演练 |
+| 4 | Pocket 撞 `409 CLOUD_LOCKED` / 回调 `409 CANCELLED` | `CLOUD_LOCKED` 原样透传并戳飞书；回调 `409` 静默丢弃不重试 | M3 Pocket 契约回归测试 |
+| 5 | `lark-cli` User 登录态失效 | 识别 `returncode=3` + `error.type="authentication"`，输出续期命令并告警 | M2 隔离 `HOME` 失效注入 |
+| 6 | 手机 Web 切后台断网重连 / 双端并发操作 | 按 `Last-Event-ID` 断点续传补齐事件；任一端停止/拍板广播 `state_sync` 同步另一端 | M1 SSE 断连 + 双端联动测试 |
+| 7 | 模型 API 429/5xx/超时 | `RoutingModelProvider` 自动切换配置的 `fallback` 模型，全失败则结构化报错 | M0 Provider 故障注入 |
+| 8 | Mac 合盖休眠错过 Dreaming / 本地定时 | 唤醒检测 `now - last_run_at > window` 且有新 Trace/到期任务，自动 Catch-up 补跑一次 | M3 时钟快进 30h 唤醒测试 |
+| 9 | Dreaming 遭遇外部 Prompt Injection 或写偏记忆 | 外部网页/工具结果/群他人消息数据隔离；`~/.nika/memory/` 自动 `git commit` 支持一键 `revert`；双仓 Wiki 严守 `draft`/`proposed` | M3 注入恶意指令红队测试 |
