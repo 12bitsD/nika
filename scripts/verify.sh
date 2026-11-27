@@ -4,7 +4,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-VENV_BIN="${NIKA_VENV_BIN:-/Users/user/Projects/nextloop/.venv/bin}"
+if [[ -n "${NIKA_VENV_BIN:-}" ]]; then
+  VENV_BIN="$NIKA_VENV_BIN"
+elif [[ -x "$ROOT/.venv/bin/python" ]]; then
+  VENV_BIN="$ROOT/.venv/bin"
+else
+  VENV_BIN="/Users/user/Projects/nextloop/.venv/bin"
+fi
 if [[ -z "${BITS_BIN:-}" ]]; then
   if [[ -x "/Users/user/Desktop/Projects/bits-style/target/release/bits" ]]; then
     BITS_BIN="/Users/user/Desktop/Projects/bits-style/target/release/bits"
