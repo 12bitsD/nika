@@ -1,19 +1,28 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+import subprocess
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+import pytest
 from nextloop import (
     CandidateRequest,
+    Event,
+    EventType,
     FinishReason,
     ModelProvider,
     ModelResponse,
     SQLiteEventStore,
+    SurfaceOp,
     ToolCall,
+    ToolEffect,
+    ToolExecutionMode,
 )
 
+from nika import wiki as wiki_module
 from nika.contracts import (
     IngressEnvelope,
     IngressSource,
@@ -33,10 +42,10 @@ from nika.feishu import (
 from nika.feishu_doc import register_feishu_doc_tools
 from nika.packs import load_specialist_packs
 from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
-from nika.sessions import register_session_tools
+from nika.sessions import iter_surface_messages, register_session_tools
 from nika.testing import InMemoryFeishuDocStore, init_git_repo
 from nika.tools import NikaToolRuntime
-from nika.wiki import WikiMount, register_wiki_tools
+from nika.wiki import WikiMount, format_read_slice, register_wiki_tools
 from nika.workspace import WorkspaceMount, register_workspace_tools
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -647,3 +656,169 @@ async def test_resume_decision_runs_fresh_turn_not_replay(
         assert "turn1_ask" in calls and "turn2_choice" in calls
     finally:
         await h.close()
+
+
+
+def test_wiki_h2_toc_ignores_headings_inside_fences() -> None:
+    lines = [
+        "## Real One",
+        "````markdown",
+        "## Fake Backtick",
+        "```",
+        "## Still Fake Backtick",
+        "````",
+        "## Real Two",
+        "~~~text",
+        "## Fake Tilde",
+        "~~~",
+        "## Real Three",
+    ]
+
+    toc = "\n".join(wiki_module._h2_toc(lines))
+
+    assert "## Real One" in toc
+    assert "## Real Two" in toc
+    assert "## Real Three" in toc
+    assert "Fake" not in toc
+
+
+def test_wiki_search_skips_symlinked_files(tmp_path: Path) -> None:
+    root = tmp_path / "work"
+    init_git_repo(root, {"safe.md": "needle from safe file\n"})
+    outside = tmp_path / "outside.md"
+    outside.write_text("needle from OUTSIDE_SECRET\n", encoding="utf-8")
+    (root / "escape.md").symlink_to(outside)
+
+    hits = wiki_module._search_single_repo("work", root, ("needle",))
+    rendered = "\n".join(text for _, text in hits)
+
+    assert "work:safe.md" in rendered
+    assert "escape.md" not in rendered
+    assert "OUTSIDE_SECRET" not in rendered
+
+
+def test_wiki_git_run_enforces_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "work"
+    init_git_repo(root, {"note.md": "hello\n"})
+    real_run = subprocess.run
+    timeouts: list[float | None] = []
+
+    def _recording_run(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        timeouts.append(kwargs.get("timeout"))
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _recording_run)
+    wiki_module._git_run(root, ("status", "--porcelain"))
+
+    assert timeouts == [30.0]
+
+
+@pytest.mark.parametrize("fail_op", ["add", "status", "commit"])
+@pytest.mark.parametrize("file_mode", ["new", "existing"])
+def test_wiki_upsert_restores_and_unstages_on_git_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_op: str,
+    file_mode: str,
+) -> None:
+    existing = file_mode == "existing"
+    rel_path = "projects/note.md" if existing else "projects/new.md"
+    files = {"README.md": "seed\n"}
+    if existing:
+        files[rel_path] = "original\n"
+    root = tmp_path / "work"
+    init_git_repo(root, files)
+    target = root / rel_path
+    original_git_run = wiki_module._git_run
+
+    def _fail_git(cwd: Path, args: Sequence[str]) -> str:
+        if args[0] == fail_op:
+            raise subprocess.CalledProcessError(1, ["git", *args])
+        return original_git_run(cwd, args)
+
+    monkeypatch.setattr(wiki_module, "_git_run", _fail_git)
+    with pytest.raises(subprocess.CalledProcessError):
+        wiki_module._upsert_sync(
+            root,
+            wiki_module.WikiUpsertSpec(
+                repo_name="work",
+                rel_path=rel_path,
+                content="updated\n",
+                message="test",
+            ),
+        )
+
+    assert target.exists() is existing
+    if existing:
+        assert target.read_text(encoding="utf-8") == "original\n"
+    cached = subprocess.run(
+        ["git", "diff", "--cached", "--name-only", "--", rel_path],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert cached == ""
+
+
+def test_format_read_slice_rejects_files_over_four_mib(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "large.md"
+    with target.open("wb") as stream:
+        stream.truncate(4 * 1024 * 1024 + 1)
+
+    with pytest.raises(ValueError, match="4 MiB"):
+        format_read_slice(target, None, None)
+
+
+def test_wiki_search_refiner_is_registered(tmp_path: Path) -> None:
+    runtime = NikaToolRuntime()
+    register_wiki_tools(
+        runtime,
+        WikiMount(work=tmp_path / "work", personal=tmp_path / "personal"),
+    )
+    call = ToolCall(
+        call_id="wiki-search",
+        name="wiki",
+        arguments='{"action":"search","query":"hello","repo":"all"}',
+    )
+
+    validated, issues = runtime.validate([call])
+
+    assert not issues
+    assert len(validated) == 1
+    spec = validated[0].spec
+    assert spec.mode == ToolExecutionMode.PARALLEL
+    assert spec.effect == ToolEffect.READ_ONLY
+    assert spec.resources == ()
+
+
+def test_iter_surface_messages_skips_malformed_message_rows() -> None:
+    def _event(seq: int, message: dict[str, str]) -> Event:
+        return Event(
+            session_id="session",
+            seq=seq,
+            turn=1,
+            step=0,
+            attempt=1,
+            writer_epoch=1,
+            event_id=f"event-{seq}",
+            event_type=EventType.USER_MESSAGE,
+            surface_op=SurfaceOp.APPEND,
+            payload={"message": message},
+            occurred_at="2026-11-28T00:00:00Z",
+        )
+
+    events = [
+        _event(1, {"content": "missing role"}),
+        _event(2, {"role": "user", "content": "valid message"}),
+    ]
+
+    assert iter_surface_messages(events) == [
+        (1, "2026-11-28T00:00:00Z", "user", "valid message")
+    ]
