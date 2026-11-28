@@ -145,6 +145,23 @@ class WikiUpsertSpec:
     message: str
 
 
+def _safe_search_markdown_file(root: Path, candidate: Path) -> Path | None:
+    try:
+        current = root
+        for part in candidate.relative_to(root).parts:
+            current = current / part
+            if current.is_symlink():
+                return None
+        if not candidate.is_file():
+            return None
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if resolved == root or root not in resolved.parents:
+        return None
+    return candidate
+
+
 def _search_single_repo(
     name: str, root: Path, terms: Sequence[str]
 ) -> list[tuple[int, str]]:
@@ -155,18 +172,9 @@ def _search_single_repo(
     for candidate in sorted(resolved_root.rglob("*.md")):
         if ".git" in candidate.parts or candidate.name == "INDEX.md":
             continue
-        resolved = candidate.resolve()
-        if resolved == resolved_root or resolved_root not in resolved.parents:
-            continue
-        current = resolved_root
-        has_symlink = False
-        for part in candidate.relative_to(resolved_root).parts:
-            current = current / part
-            if current.is_symlink():
-                has_symlink = True
-                break
-        if not has_symlink:
-            md_files.append(candidate)
+        safe_file = _safe_search_markdown_file(resolved_root, candidate)
+        if safe_file is not None:
+            md_files.append(safe_file)
     hits = [
         _score_and_format_file(name, resolved_root, f, terms) for f in md_files
     ]

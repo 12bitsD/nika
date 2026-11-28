@@ -859,3 +859,47 @@ async def test_session_working_context_refiner_is_exclusive_and_idempotent(
     finally:
         store.close()
         await ledger.close()
+
+
+
+def test_frozen_prefix_rejects_symlinked_roles_directory(
+    tmp_path: Path,
+) -> None:
+    memory_dir = tmp_path / "memory"
+    memory_dir.mkdir()
+    (memory_dir / "MEMORY.md").write_text("safe memory\n", encoding="utf-8")
+    outside_roles = tmp_path / "outside-roles"
+    outside_roles.mkdir()
+    (outside_roles / "main.md").write_text(
+        "ESCAPED_ROLE_SECRET\n", encoding="utf-8"
+    )
+    (memory_dir / "roles").symlink_to(
+        outside_roles, target_is_directory=True
+    )
+
+    frozen = FrozenPrefixAssembler(memory_dir).assemble(
+        session_id="symlinked-roles",
+        specialist="main",
+        base_system_prompt="BASE_PROMPT",
+    )
+
+    assert "BASE_PROMPT" in frozen
+    assert "safe memory" in frozen
+    assert "ESCAPED_ROLE_SECRET" not in frozen
+
+
+def test_frozen_prefix_handles_memory_symlink_loop(tmp_path: Path) -> None:
+    memory_dir = tmp_path / "memory"
+    (memory_dir / "roles").mkdir(parents=True)
+    (memory_dir / "roles" / "main.md").write_text(
+        "safe role\n", encoding="utf-8"
+    )
+    (memory_dir / "MEMORY.md").symlink_to("MEMORY.md")
+
+    frozen = FrozenPrefixAssembler(memory_dir).assemble(
+        session_id="memory-symlink-loop",
+        specialist="main",
+        base_system_prompt="BASE_PROMPT",
+    )
+
+    assert "safe role" in frozen

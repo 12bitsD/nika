@@ -298,7 +298,8 @@ def _update_memory_index(
         if _is_injection_text(fact):
             rejected.append(f"fact:{fact[:60]}")
             continue
-        bullet = f"- {fact}"
+        normalized_fact = re.sub(r"[\r\n]+", " ", fact)
+        bullet = f"- {normalized_fact}"
         if bullet not in bullets:
             bullets.append(bullet)
     kept_preamble = preamble[:MAX_MEMORY_MD_LINES]
