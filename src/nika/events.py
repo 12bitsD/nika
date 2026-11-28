@@ -122,7 +122,11 @@ class UnifiedPreviewBridge:
         self._loop = asyncio.get_running_loop()
         self._lock = threading.Lock()
         self._closed = False
-        self._futures: list[Future[OutputEvent]] = []
+        self._futures: set[Future[OutputEvent]] = set()
+
+    def _drop_future(self, fut: Future[OutputEvent]) -> None:
+        with self._lock:
+            self._futures.discard(fut)
 
     def publish(self, event: PreviewEvent) -> None:
         """Translate nextloop token deltas and step starts into OutputEvents."""
@@ -146,7 +150,8 @@ class UnifiedPreviewBridge:
                 ),
                 self._loop,
             )
-            self._futures.append(fut)
+            self._futures.add(fut)
+            fut.add_done_callback(self._drop_future)
 
     @staticmethod
     def _map_preview(

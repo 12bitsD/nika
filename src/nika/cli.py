@@ -11,15 +11,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
 import os
 import re
 import signal
 import sqlite3
+import subprocess
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from typing import Any
@@ -27,6 +30,13 @@ from typing import Any
 import httpx
 from nextloop import CandidateRequest, ModelResponse, SQLiteEventStore
 
+from .attachments import AttachmentStore
+from .auth import SingleUserAuth, write_auth_hash
+from .config import (
+    ensure_nika_home,
+    load_nika_config,
+    validate_colima_mount_paths,
+)
 from .contracts import verify_nextloop_version
 from .db import NikaLedger, TaskRecord
 from .eval_runner import (
@@ -34,24 +44,38 @@ from .eval_runner import (
     build_openai_provider,
     load_provider_settings,
 )
+from .events import OutputEventBus
+from .extensions import YomiExtensionEngine
 from .feishu import FeishuAdapter, FeishuTransport, RecordedFeishuTransport
 from .http_app import HttpDaemonDeps, NikaHttpServer
 from .packs import load_specialist_packs
 from .pocket import PocketAdapter, PocketAdapterDeps
 from .scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from .schedules import register_schedule_tools
 from .sessions import iter_surface_messages, register_session_tools
 from .tools import NikaToolRuntime
+from .trace_tools import register_trace_tools
+from .wiki_registry import WikiRegistry, register_wiki_registry_tools
 
 ALL_DECLARED_TOOLS = (
     "wiki",
+    "wiki_locate",
+    "wiki_read",
+    "wiki_propose_or_write",
     "read",
     "write",
     "edit",
     "grep",
     "bash",
+    "sandbox_bash",
+    "git_host_push",
     "feishu_doc",
+    "lark_read",
+    "lark_full",
     "pocket",
     "session_ctl",
+    "search_trace",
+    "schedule_ctl",
     *ORCHESTRATION_TOOLS,
 )
 
@@ -82,6 +106,8 @@ class _ServeSpec:
     repo: Path
     db_path: Path
     cfg_path: Path
+    home_dir: Path
+    extensions_dir: Path
     host: str
     port: int
 
@@ -143,8 +169,18 @@ def _atomic_output(target: Path, prefix: str) -> Iterator[Path]:
         raise
 
 
+def _probe_cmd_ok(argv: Sequence[str]) -> bool:
+    try:
+        proc = subprocess.run(
+            list(argv), capture_output=True, text=True, timeout=5
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _cmd_check(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
-    """Verify nextloop version, specialist packs, and SQLite ledger boot."""
+    """Verify nextloop, specialist packs, ledger boot, and v2 config guards."""
     del env
     repo_root, db_path = Path(ns.repo_root), Path(ns.db)
     verify_nextloop_version()
@@ -155,13 +191,63 @@ def _cmd_check(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     )
     ledger = NikaLedger(db_path)
     asyncio.run(ledger.close())
+    cfg_arg = getattr(ns, "config", "")
+    mount_errors: list[str] = []
+    if cfg_arg:
+        cfg = load_nika_config(Path(cfg_arg))
+        mount_errors = validate_colima_mount_paths(cfg.sandbox.workspace_roots)
+    payload: dict[str, Any] = {
+        "status": "error" if mount_errors else "ok",
+        "nextloop": pkg_version("nextloop"),
+        "specialists": sorted(k.value for k in packs),
+        "db": str(db_path),
+        "mount_errors": mount_errors,
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 1 if mount_errors else 0
+
+
+def _cmd_status(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
+    """Print structured JSON runtime health: DB, usage, Docker, and memory."""
+    del env
+    cfg_path = Path(ns.config).expanduser() if ns.config else None
+    cfg = load_nika_config(cfg_path)
+    db_path = Path(ns.db).expanduser() if ns.db else cfg.runtime.db_path
+    day = datetime.now(UTC).strftime("%Y-%m-%d")
+    usage: dict[str, Any] = {"day_utc": day, "calls": 0, "est_cost_usd": 0.0}
+    if db_path.is_file():
+        ledger = NikaLedger(db_path)
+        try:
+            usage = asyncio.run(ledger.daily_usage_summary(day))
+        finally:
+            asyncio.run(ledger.close())
+    mem_dir = cfg.runtime.memory_dir
+    mem_head = ""
+    if (mem_dir / ".git").exists():
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=mem_dir,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            mem_head = proc.stdout.strip()
+    docker_ok = _probe_cmd_ok(["docker", "info", "--format", "{{.ID}}"])
+    alerts: list[str] = []
+    if float(usage.get("est_cost_usd", 0.0)) > cfg.budget.daily_warn_usd:
+        alerts.append("daily_budget_exceeded")
+    if not docker_ok:
+        alerts.append("docker_unavailable")
     print(
         json.dumps(
             {
                 "status": "ok",
                 "nextloop": pkg_version("nextloop"),
-                "specialists": sorted(k.value for k in packs),
-                "db": str(db_path),
+                "db_exists": db_path.is_file(),
+                "docker_ready": docker_ok,
+                "memory_head": mem_head,
+                "daily_usage": usage,
+                "alerts": alerts,
             },
             ensure_ascii=False,
         )
@@ -169,8 +255,44 @@ def _cmd_check(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     return 0
 
 
+def _cmd_auth(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
+    """Initialize or reset single-user Web/PWA auth.json (0o600)."""
+    home = ensure_nika_home(Path(ns.home))
+    password = (
+        str(ns.password or "").strip()
+        or env.get("NIKA_AUTH_PASSWORD", "").strip()
+        or getpass.getpass("Nika Web password (min 8 chars): ")
+    )
+    if len(password) < 8:
+        raise ValueError("Password must be at least 8 characters")
+    auth_file = write_auth_hash(home / "auth.json", password)
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "action": str(ns.auth_action),
+                "auth_file": str(auth_file),
+            }
+        )
+    )
+    return 0
+
+
+def _cmd_reload(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
+    """Send SIGHUP to a running Nika daemon via its PID file."""
+    del env
+    pid_file = Path(ns.pid_file).expanduser()
+    if not pid_file.is_file():
+        print(json.dumps({"status": "error", "reason": "pid_file_missing"}))
+        return 1
+    pid = int(pid_file.read_text(encoding="utf-8").strip())
+    os.kill(pid, signal.SIGHUP)
+    print(json.dumps({"status": "ok", "pid": pid, "signal": "SIGHUP"}))
+    return 0
+
+
 def _cmd_backup(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
-    """Run online SQLite backup, integrity_check, and atomic 0o600 replace."""
+    """Run online SQLite backup, integrity_check, optional memory bundle."""
     del env
     db_path, out_path = Path(ns.db), Path(ns.out)
     if not db_path.is_file():
@@ -188,7 +310,30 @@ def _cmd_backup(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
             check = dst.execute("PRAGMA integrity_check").fetchone()
         if not (check and check[0] == "ok"):
             raise RuntimeError(f"Backup verification failed: {check}")
-    print(json.dumps({"status": "ok", "backup": str(out_path)}))
+    bundle_out = ""
+    raw_mem = getattr(ns, "memory_dir", "")
+    if raw_mem:
+        mem_dir = Path(raw_mem).expanduser().resolve()
+        if (mem_dir / ".git").exists():
+            bundle_path = out_path.with_suffix(out_path.suffix + ".memory.bundle")
+            subprocess.run(
+                ["git", "bundle", "create", str(bundle_path), "--all"],
+                cwd=mem_dir,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            os.chmod(bundle_path, 0o600)
+            bundle_out = str(bundle_path)
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "backup": str(out_path),
+                "memory_bundle": bundle_out,
+            }
+        )
+    )
     return 0
 
 
@@ -235,10 +380,13 @@ async def _export_async(db_path: Path, out_dir: Path) -> dict[str, int]:
     try:
         tasks = await ledger.list_settled_tasks()
         rows = [await _export_task_row(store, t) for t in tasks]
+        written = await asyncio.to_thread(_write_grouped_jsonl, out_dir, rows)
+        for thread_key in {t.thread_key for t in tasks}:
+            await ledger.mark_thread_exported(thread_key)
+        return written
     finally:
         store.close()
         await ledger.close()
-    return await asyncio.to_thread(_write_grouped_jsonl, out_dir, rows)
 
 
 def _cmd_export(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
@@ -318,6 +466,11 @@ def _build_serve_http(
     sched: NikaScheduler,
     pocket_adapter: PocketAdapter | None,
     env: Mapping[str, str],
+    *,
+    bus: OutputEventBus,
+    ledger: NikaLedger,
+    auth: SingleUserAuth | None,
+    attachments: AttachmentStore,
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
@@ -329,6 +482,11 @@ def _build_serve_http(
             pocket_adapter=pocket_adapter,
             feishu_verification_token=env.get("NIKA_FEISHU_VERIFY_TOKEN", ""),
             feishu_encrypt_key=env.get("NIKA_FEISHU_ENCRYPT_KEY", ""),
+            event_bus=bus,
+            auth=auth,
+            scheduler=sched,
+            ledger=ledger,
+            attachments=attachments,
         )
     )
 
@@ -341,6 +499,24 @@ async def _wait_stop_signal() -> None:
     await stop_ev.wait()
 
 
+def _load_serve_assets(
+    spec: _ServeSpec,
+) -> tuple[SingleUserAuth | None, str, Path | None, WikiRegistry | None]:
+    cfg = load_nika_config(spec.home_dir / "config.toml")
+    auth_file = spec.home_dir / "auth.json"
+    auth = SingleUserAuth.from_file(auth_file) if auth_file.is_file() else None
+    rl_path = spec.repo / "specialists" / "_shared" / "RED_LINES.md"
+    red_lines = rl_path.read_text(encoding="utf-8") if rl_path.is_file() else ""
+    mem_dir = (
+        cfg.runtime.memory_dir if cfg.runtime.memory_dir.is_dir() else None
+    )
+    wiki_reg = WikiRegistry(cfg.wikis) if cfg.wikis else None
+    pid_file = spec.home_dir / "nika.pid"
+    if spec.home_dir.is_dir():
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    return auth, red_lines, mem_dir, wiki_reg
+
+
 async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
     """Boot clients, ledger, packs, recovery, and HTTP daemon until stopped."""
     settings = load_provider_settings(env, spec.cfg_path)
@@ -349,17 +525,30 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
         available_tools=ALL_DECLARED_TOOLS,
         shared_skills_dir=spec.repo / "skills",
     )
+    auth, red_lines, mem_dir, wiki_reg = await asyncio.to_thread(
+        _load_serve_assets, spec
+    )
     async with (
         build_http_client(settings) as p_http,
         httpx.AsyncClient(timeout=15.0) as cb_http,
     ):
         ledger = NikaLedger(spec.db_path)
         store = SQLiteEventStore(str(spec.db_path))
+        bus = OutputEventBus(ledger)
+        atts = AttachmentStore(spec.home_dir / "attachments")
         sched: NikaScheduler | None = None
         server: NikaHttpServer | None = None
+        yomi = YomiExtensionEngine(spec.extensions_dir)
         try:
             runtime = NikaToolRuntime()
             register_session_tools(runtime, store, ledger)
+            register_trace_tools(runtime, ledger)
+            register_schedule_tools(runtime, ledger)
+            if wiki_reg is not None:
+                register_wiki_registry_tools(runtime, wiki_reg)
+            yomi.bind_runtime(runtime)
+            yomi.register_dynamic_tools(runtime)
+            await yomi.run_lifecycle_hook("daemon_up", {"port": spec.port})
             tx = RecordedFeishuTransport()
             p_adapter = _build_optional_pocket(env, cb_http, tx)
             sched = NikaScheduler(
@@ -374,14 +563,26 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                     pocket_callback_sender=(
                         p_adapter.deliver_callback if p_adapter else None
                     ),
+                    event_bus=bus,
+                    memory_dir=mem_dir,
+                    red_lines=red_lines,
                 )
             )
-            server = _build_serve_http(sched, p_adapter, env)
+            server = _build_serve_http(
+                sched,
+                p_adapter,
+                env,
+                bus=bus,
+                ledger=ledger,
+                auth=auth,
+                attachments=atts,
+            )
             await sched.recover()
             bound = await server.start(spec.host, spec.port)
             print(json.dumps({"status": "serving", "port": bound}), flush=True)
             await _wait_stop_signal()
         finally:
+            await yomi.run_lifecycle_hook("daemon_down", {"port": spec.port})
             if server is not None:
                 await server.close()
             if sched is not None:
@@ -394,6 +595,7 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
 def _cmd_serve(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     """Parse serve config paths and run the HTTP webhook daemon."""
     repo = Path(ns.repo_root).resolve()
+    home_dir = Path(env.get("NIKA_HOME", "~/.nika")).expanduser()
     spec = _ServeSpec(
         repo=repo,
         db_path=Path(ns.db).resolve(),
@@ -403,6 +605,8 @@ def _cmd_serve(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
                 str(repo / ".local" / "eval_provider.json"),
             )
         ),
+        home_dir=home_dir,
+        extensions_dir=home_dir / "extensions",
         host=str(ns.host),
         port=int(ns.port),
     )
@@ -419,11 +623,31 @@ def _build_parser(env: Mapping[str, str]) -> argparse.ArgumentParser:
     p_chk = sub.add_parser("check")
     p_chk.add_argument("--repo-root", default=default_repo)
     p_chk.add_argument("--db", default=default_db)
+    p_chk.add_argument("--config", default="")
     p_chk.set_defaults(handler=_cmd_check)
+
+    p_st = sub.add_parser("status")
+    p_st.add_argument("--config", default="")
+    p_st.add_argument("--db", default="")
+    p_st.set_defaults(handler=_cmd_status)
+
+    p_auth = sub.add_parser("auth")
+    p_auth.add_argument("auth_action", choices=["init", "reset"])
+    p_auth.add_argument("--home", default=env.get("NIKA_HOME", "~/.nika"))
+    p_auth.add_argument("--password", default="")
+    p_auth.set_defaults(handler=_cmd_auth)
+
+    p_rel = sub.add_parser("reload")
+    p_rel.add_argument(
+        "--pid-file",
+        default=str(Path(env.get("NIKA_HOME", "~/.nika")) / "nika.pid"),
+    )
+    p_rel.set_defaults(handler=_cmd_reload)
 
     p_bak = sub.add_parser("backup")
     p_bak.add_argument("--db", required=True)
     p_bak.add_argument("--out", required=True)
+    p_bak.add_argument("--memory-dir", default="")
     p_bak.set_defaults(handler=_cmd_backup)
 
     p_exp = sub.add_parser("export")

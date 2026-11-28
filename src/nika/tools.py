@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -30,6 +30,9 @@ from nextloop.execute.tools import ToolHandler, validate_calls
 from .contracts import SessionIdentity
 
 SpecRefiner = Callable[[ToolSpec, Mapping[str, Any]], ToolSpec]
+PreToolHook = Callable[
+    [str, Mapping[str, Any], str, str], Awaitable[tuple[bool, str]]
+]
 
 
 def _apply_refiners(
@@ -116,6 +119,11 @@ class NikaToolRuntime:
         self._sessions: dict[str, SessionIdentity] = {}
         self._wiki_receipts: dict[str, list[str]] = {}
         self._cloud_locked: set[str] = set()
+        self._pre_tool_hook: PreToolHook | None = None
+
+    def set_pre_tool_hook(self, hook: PreToolHook | None) -> None:
+        """Attach an async pre_tool_use hook (returns (allowed, reason))."""
+        self._pre_tool_hook = hook
 
     def register(
         self,
@@ -158,6 +166,17 @@ class NikaToolRuntime:
         cancel: asyncio.Event,
     ) -> ToolOutcome:
         """Execute a validated tool call; unhandled exceptions become error Completed."""
+        if self._pre_tool_hook is not None:
+            ident = self._sessions.get(session_id)
+            spec_name = str(ident.specialist) if ident is not None else ""
+            allowed, reason = await self._pre_tool_hook(
+                call.name, arguments, session_id, spec_name
+            )
+            if not allowed:
+                return Completed(
+                    f"[HOOK_VETO] {reason or 'Blocked by pre_tool_use hook'}",
+                    is_error=True,
+                )
         return await self._registry.execute(
             call,
             arguments,

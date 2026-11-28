@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from nextloop import (
@@ -97,6 +98,7 @@ class RoutingModelProvider:
         self._usage_recorder = usage_recorder
         self._daily_warn_usd = daily_warn_usd
         self._budget_alert = budget_alert
+        self._alerted_day: str = ""
 
     @classmethod
     def from_config(
@@ -162,11 +164,14 @@ class RoutingModelProvider:
             est_cost_usd=estimate_cost_usd(model, usage),
         )
         daily_total = await self._usage_recorder(ev)
+        today_utc = datetime.now(UTC).strftime("%Y-%m-%d")
         if (
             self._budget_alert is not None
             and self._daily_warn_usd > 0
             and daily_total >= self._daily_warn_usd
+            and self._alerted_day != today_utc
         ):
+            self._alerted_day = today_utc
             await self._budget_alert(daily_total, self._daily_warn_usd)
 
     async def _invoke(
