@@ -84,12 +84,15 @@ class CliResult:
 LarkCliRunner = Callable[[Sequence[str]], Awaitable[CliResult]]
 
 
-async def _default_lark_cli_runner(args: Sequence[str]) -> CliResult:
+async def _default_lark_cli_runner(
+    args: Sequence[str], stdin_bytes: bytes | None = None
+) -> CliResult:
     env = dict(os.environ)
     env["LARK_CLI_NO_PROXY_WARN"] = "1"
     result = await run_bounded_process(
         ["lark-cli", *args],
         env=env,
+        stdin_bytes=stdin_bytes,
         max_seconds=30.0,
         max_output_bytes=_LARK_CLI_MAX_OUTPUT_BYTES,
     )

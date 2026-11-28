@@ -3,13 +3,16 @@
 Spec / Ownership:
 - Owns fence-aware H2 Markdown parsing/rendering, per-document write locking,
   consult read-only guard, and post-write read-back verification.
+- LarkCliFeishuDocTransport translates bounded lark-cli responses and auth
+  failures at the production transport boundary.
 - Invariant failures raise ValueError and flow through ToolRegistry.execute.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+import json
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
@@ -22,6 +25,12 @@ from nextloop import (
 )
 
 from .contracts import TaskKind
+from .lark_tools import (
+    CliResult,
+    _default_lark_cli_runner,
+    _format_auth_failure,
+    _parse_lark_response,
+)
 from .markdown_sections import find_h2_indices as _find_h2_indices
 from .tools import NikaToolRuntime
 
@@ -31,6 +40,121 @@ class FeishuDocTransport(Protocol):
 
     async def read_doc(self, doc_token: str) -> str: ...
     async def write_doc(self, doc_token: str, markdown: str) -> None: ...
+
+
+LarkCliDocRunner = Callable[[Sequence[str], bytes | None], Awaitable[CliResult]]
+
+
+def _raise_lark_cli_doc_error(
+    result: CliResult, payload: Mapping[str, Any] | str | None
+) -> None:
+    if isinstance(payload, Mapping):
+        auth_error = _format_auth_failure(payload)
+        if auth_error is not None:
+            raise RuntimeError(auth_error)
+    if result.returncode == 3:
+        raise RuntimeError(
+            "[LARK_AUTH_REQUIRED] lark-cli user authentication is missing "
+            "or expired. Run `lark-cli auth login --recommend` on the host."
+        )
+    if isinstance(payload, Mapping):
+        detail = json.dumps(payload, ensure_ascii=False)
+    else:
+        detail = payload or result.stdout or result.stderr
+    raise RuntimeError(
+        f"lark-cli document command failed (exit {result.returncode}): "
+        f"{detail[:2000]}"
+    )
+
+
+_NO_MARKDOWN_CONTENT = "lark-cli docs +fetch returned no Markdown content"
+
+
+def _parse_lark_json(raw: str) -> tuple[Any, bool]:
+    try:
+        return json.loads(raw), True
+    except ValueError:
+        return None, False
+
+
+def _mapping_markdown_content(payload: Mapping[str, Any]) -> str | None:
+    auth_error = _format_auth_failure(payload)
+    if auth_error is not None:
+        raise RuntimeError(auth_error)
+    data = payload.get("data")
+    if not isinstance(data, Mapping):
+        return None
+    document = data.get("document")
+    if not isinstance(document, Mapping):
+        return None
+    content = document.get("content")
+    return content if isinstance(content, str) else None
+
+
+def _decode_lark_doc_markdown(result: CliResult) -> str:
+    payload, parsed = _parse_lark_json(result.stdout or result.stderr)
+    if result.returncode != 0:
+        _raise_lark_cli_doc_error(result, payload)
+    if not parsed:
+        if result.stdout:
+            return result.stdout
+        raise RuntimeError(_NO_MARKDOWN_CONTENT)
+    if isinstance(payload, str):
+        return payload
+    if isinstance(payload, Mapping):
+        content = _mapping_markdown_content(payload)
+        if content is not None:
+            return content
+    raise RuntimeError(_NO_MARKDOWN_CONTENT)
+
+
+class LarkCliFeishuDocTransport:
+    """Production Feishu Markdown transport using bounded lark-cli commands."""
+
+    def __init__(
+        self, *, runner: LarkCliDocRunner = _default_lark_cli_runner
+    ) -> None:
+        self._runner = runner
+
+    async def read_doc(self, doc_token: str) -> str:
+        result = await self._runner(
+            (
+                "docs",
+                "+fetch",
+                "--doc",
+                doc_token,
+                "--doc-format",
+                "markdown",
+                "--as",
+                "user",
+                "--jq",
+                ".data.document.content",
+            ),
+            None,
+        )
+        return _decode_lark_doc_markdown(result)
+
+    async def write_doc(self, doc_token: str, markdown: str) -> None:
+        result = await self._runner(
+            (
+                "docs",
+                "+update",
+                "--doc",
+                doc_token,
+                "--command",
+                "overwrite",
+                "--doc-format",
+                "markdown",
+                "--content",
+                "-",
+                "--as",
+                "user",
+            ),
+            markdown.encode("utf-8"),
+        )
+        ok, parsed = _parse_lark_response(result)
+        if result.returncode != 0 or not ok:
+            _raise_lark_cli_doc_error(result, parsed)
 
 
 @dataclass(frozen=True)
