@@ -573,6 +573,8 @@ class NikaLedger:
             "active_task_id = excluded.active_task_id, "
             "workspace = COALESCE(excluded.workspace, threads.workspace), "
             "archived_at = NULL, "
+            "dreamed_at = NULL, "
+            "exported_at = NULL, "
             "updated_at = excluded.updated_at",
             (thread_key, src, workspace, task_id, now),
         )
@@ -1111,23 +1113,29 @@ class NikaLedger:
         await asyncio.to_thread(_delete)
 
     async def list_undreamed_threads(
-        self, *, limit: int = 50
+        self, *, limit: int | None = 50
     ) -> tuple[ThreadRecord, ...]:
         """Return settled threads not yet digested by Dreaming."""
-        return await self._locked(
-            lambda: tuple(
-                _row_to_thread(r)
-                for r in self._conn.execute(
-                    "SELECT * FROM threads "
-                    "WHERE dreamed_at IS NULL "
-                    "AND purged_at IS NULL "
-                    "AND active_task_id IS NULL "
-                    "AND last_session_id IS NOT NULL "
-                    "ORDER BY updated_at ASC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+
+        def _fetch() -> tuple[ThreadRecord, ...]:
+            sql = (
+                "SELECT * FROM threads "
+                "WHERE dreamed_at IS NULL "
+                "AND purged_at IS NULL "
+                "AND active_task_id IS NULL "
+                "AND last_session_id IS NOT NULL "
+                "ORDER BY updated_at ASC"
             )
-        )
+            params: tuple[object, ...] = ()
+            if limit is not None:
+                sql += " LIMIT ?"
+                params = (limit,)
+            return tuple(
+                _row_to_thread(row)
+                for row in self._conn.execute(sql, params).fetchall()
+            )
+
+        return await self._locked(_fetch)
 
     async def list_purgeable_threads(
         self, *, retention_days: int = 30

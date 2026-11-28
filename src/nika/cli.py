@@ -24,7 +24,7 @@ import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from typing import Any
@@ -37,7 +37,11 @@ from nextloop import (
     SQLiteEventStore,
 )
 
-from .attachments import AttachmentStore
+from .attachments import (
+    AsrTranscriber,
+    AttachmentStore,
+    OpenAiWhisperTranscriber,
+)
 from .auth import SingleUserAuth, write_auth_hash
 from .config import (
     NikaConfig,
@@ -48,6 +52,7 @@ from .config import (
 )
 from .contracts import verify_nextloop_version
 from .db import NikaLedger, TaskRecord
+from .dreaming import DreamingEngine, make_model_analyzer
 from .eval_runner import (
     build_http_client,
     build_openai_provider,
@@ -55,8 +60,20 @@ from .eval_runner import (
 )
 from .events import OutputEventBus
 from .extensions import YomiExtensionEngine
-from .feishu import FeishuAdapter, FeishuTransport, RecordedFeishuTransport
-from .feishu_live import FeishuStateSyncListener
+from .feishu import (
+    FeishuAdapter,
+    FeishuTransport,
+    LarkApiFeishuTransport,
+    RecordedFeishuTransport,
+)
+from .feishu_live import (
+    FeishuAppCredentials,
+    FeishuStateSyncListener,
+    FeishuWsBridge,
+    load_feishu_credentials,
+    parse_feishu_multimodal_message,
+    parse_lark_card_action,
+)
 from .http_app import HttpDaemonDeps, NikaHttpServer
 from .lark_tools import register_lark_cli_tools
 from .mcp_bridge import build_nextloop_mcp_configs
@@ -68,7 +85,7 @@ from .scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from .schedules import ScheduleRunner, register_schedule_tools
 from .sessions import iter_surface_messages, register_session_tools
 from .tools import NikaToolRuntime
-from .trace_tools import register_trace_tools
+from .trace_tools import purge_eligible_threads, register_trace_tools
 from .wiki_registry import WikiRegistry, register_wiki_registry_tools
 from .workspace import WorkspaceMount, register_workspace_tools
 
@@ -137,6 +154,7 @@ class _ServeResources:
     sched: NikaScheduler | None = None
     server: NikaHttpServer | None = None
     listener: FeishuStateSyncListener | None = None
+    ws_bridge: FeishuWsBridge | None = None
     sandbox: SandboxManager | None = None
     yomi: YomiExtensionEngine | None = None
     poll_task: asyncio.Task[None] | None = None
@@ -525,6 +543,134 @@ def _build_optional_pocket(
     )
 
 
+def _select_feishu_transport(
+    cfg: NikaConfig,
+) -> tuple[FeishuTransport, FeishuAppCredentials | None]:
+    config_path = cfg.feishu.lark_cli_config.expanduser()
+    if not config_path.is_file():
+        return RecordedFeishuTransport(), None
+    credentials = load_feishu_credentials(config_path)
+    transport = LarkApiFeishuTransport(
+        credentials.app_id, credentials.app_secret
+    )
+    return transport, credentials
+
+
+def _feishu_allowlist(
+    cfg: NikaConfig,
+    credentials: FeishuAppCredentials | None,
+    env: Mapping[str, str],
+) -> frozenset[str]:
+    configured = {
+        x.strip()
+        for x in env.get("NIKA_FEISHU_ALLOWLIST", "").split(",")
+        if x.strip()
+    }
+    owner = cfg.feishu.owner_open_id or (
+        credentials.owner_open_id if credentials is not None else ""
+    )
+    if owner:
+        configured.add(owner)
+    return frozenset(configured)
+
+
+def _configured_asr(
+    cfg: NikaConfig, env: Mapping[str, str]
+) -> AsrTranscriber | None:
+    provider = cfg.providers.get(cfg.asr.provider)
+    if provider is None:
+        return None
+    api_key = env.get(provider.api_key_env, "").strip()
+    if not api_key:
+        return None
+    return OpenAiWhisperTranscriber(
+        base_url=provider.base_url,
+        api_key=api_key,
+        model_id=cfg.asr.model_id,
+    )
+
+
+def _build_feishu_ws_bridge(
+    *,
+    credentials: FeishuAppCredentials,
+    scheduler: NikaScheduler,
+    transport: LarkApiFeishuTransport,
+    attachments: AttachmentStore,
+    allowlist: frozenset[str],
+    asr: AsrTranscriber | None,
+) -> FeishuWsBridge:
+    adapter = FeishuAdapter(scheduler=scheduler, allowlist=allowlist)
+
+    async def _on_message(payload: Mapping[str, Any]) -> None:
+        raw_event = payload.get("event")
+        event = raw_event if isinstance(raw_event, Mapping) else payload
+        sender = event.get("sender")
+        sender_id = (
+            sender.get("sender_id") if isinstance(sender, Mapping) else None
+        )
+        actor_id = (
+            str(sender_id.get("open_id", "")).strip()
+            if isinstance(sender_id, Mapping)
+            else ""
+        )
+        message = event.get("message")
+        if (
+            not actor_id
+            or actor_id not in allowlist
+            or not isinstance(message, Mapping)
+        ):
+            return
+        inbound = await parse_feishu_multimodal_message(
+            message,
+            actor_id=actor_id,
+            attachments=attachments,
+            fetcher=transport.fetch_resource,
+            asr=asr,
+        )
+        if inbound is not None:
+            await adapter.handle_event(inbound)
+
+    async def _on_card_action(payload: Mapping[str, Any]) -> None:
+        action = parse_lark_card_action(payload)
+        if (
+            action is None
+            or not allowlist
+            or action.actor_id not in allowlist
+        ):
+            return
+        await scheduler.apply_control(action)
+
+    return FeishuWsBridge(
+        credentials=credentials,
+        on_message=_on_message,
+        on_card_action=_on_card_action,
+    )
+
+
+def _configured_ws_bridge(
+    *,
+    cfg: NikaConfig,
+    credentials: FeishuAppCredentials | None,
+    scheduler: NikaScheduler,
+    transport: FeishuTransport,
+    attachments: AttachmentStore,
+    allowlist: frozenset[str],
+    env: Mapping[str, str],
+) -> FeishuWsBridge | None:
+    if credentials is None or not isinstance(
+        transport, LarkApiFeishuTransport
+    ):
+        return None
+    return _build_feishu_ws_bridge(
+        credentials=credentials,
+        scheduler=scheduler,
+        transport=transport,
+        attachments=attachments,
+        allowlist=allowlist,
+        asr=_configured_asr(cfg, env),
+    )
+
+
 def _build_serve_http(
     sched: NikaScheduler,
     pocket_adapter: PocketAdapter | None,
@@ -535,11 +681,14 @@ def _build_serve_http(
     auth: SingleUserAuth | None,
     attachments: AttachmentStore,
     status_provider: Callable[[], dict[str, Any]],
+    feishu_allowlist: frozenset[str] = frozenset(),
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
     raw_allow = env.get("NIKA_FEISHU_ALLOWLIST", "")
-    allow = frozenset(x.strip() for x in raw_allow.split(",") if x.strip())
+    allow = feishu_allowlist | frozenset(
+        x.strip() for x in raw_allow.split(",") if x.strip()
+    )
     return NikaHttpServer(
         HttpDaemonDeps(
             feishu_adapter=FeishuAdapter(scheduler=sched, allowlist=allow),
@@ -569,9 +718,8 @@ async def _wait_stop_signal() -> None:
 
 
 def _load_serve_assets(
-    spec: _ServeSpec,
+    spec: _ServeSpec, cfg: NikaConfig
 ) -> tuple[SingleUserAuth | None, str, Path | None, WikiRegistry | None]:
-    cfg = load_nika_config(spec.home_dir / "config.toml")
     home_dir = ensure_nika_home(spec.home_dir)
     auth_file = home_dir / "auth.json"
     auth = SingleUserAuth.from_file(auth_file) if auth_file.is_file() else None
@@ -661,6 +809,8 @@ async def _stop_serve_background(
     if resources.poll_task is not None:
         resources.poll_task.cancel()
         await asyncio.gather(resources.poll_task, return_exceptions=True)
+    if resources.ws_bridge is not None:
+        await asyncio.to_thread(resources.ws_bridge.stop)
     if resources.listener is not None:
         await resources.listener.stop()
     if resources.provider_cleanup_tasks:
@@ -730,16 +880,141 @@ async def _refresh_status_health(
     )
 
 
+def _build_dreaming_engine(
+    *,
+    cfg: NikaConfig,
+    ledger: NikaLedger,
+    store: SQLiteEventStore,
+    memory_dir: Path | None,
+    wiki_registry: WikiRegistry | None,
+    main_routing: RoutingModelProvider | None,
+    fallback_provider: ModelProvider,
+) -> DreamingEngine | None:
+    if memory_dir is None:
+        return None
+    provider = fallback_provider
+    if main_routing is not None:
+        alias = (
+            "dreaming"
+            if "dreaming" in cfg.models
+            and "dreaming" not in cfg.specialists
+            else configured_model_alias(cfg, "dreaming")
+        )
+        candidate = main_routing.for_specialist("dreaming", alias)
+        if candidate.has_usable_backend():
+            provider = candidate
+    return DreamingEngine(
+        ledger=ledger,
+        store=store,
+        memory_dir=memory_dir,
+        analyzer=make_model_analyzer(provider),
+        wiki_registry=wiki_registry,
+    )
+
+
+def _feishu_ws_connected(bridge: FeishuWsBridge | None) -> bool:
+    return bridge is not None and bridge.connected
+
+
+class _ServeMaintenance:
+    def __init__(
+        self,
+        *,
+        cfg: NikaConfig,
+        ledger: NikaLedger,
+        store: SQLiteEventStore,
+        attachments: AttachmentStore,
+        dreaming: DreamingEngine | None,
+    ) -> None:
+        self._cfg = cfg
+        self._ledger = ledger
+        self._store = store
+        self._attachments = attachments
+        self._dreaming = dreaming
+        self._last_housekeeping_at: datetime | None = None
+        self._last_poll_at: datetime | None = None
+        self._last_nightly_day = ""
+
+    async def poll(self, *, now: datetime | None = None) -> None:
+        current = now or datetime.now(UTC)
+        if self._housekeeping_due(current):
+            await asyncio.to_thread(self._attachments.prune_expired)
+            await purge_eligible_threads(
+                self._ledger,
+                self._store,
+                self._attachments,
+                retention_days=self._cfg.runtime.archive_purge_retention_days,
+            )
+            self._last_housekeeping_at = current
+        if self._dreaming is not None:
+            await self._poll_dreaming(current)
+        self._last_poll_at = current
+
+    def _housekeeping_due(self, now: datetime) -> bool:
+        return (
+            self._last_housekeeping_at is None
+            or now - self._last_housekeeping_at >= timedelta(hours=1)
+        )
+
+    async def _poll_dreaming(self, now: datetime) -> None:
+        assert self._dreaming is not None
+        catchup = await self._dreaming.run_if_catchup_due(
+            now=now,
+            max_age_hours=self._cfg.dreaming.catchup_max_age_hours,
+        )
+        if catchup is not None:
+            return
+        undreamed = await self._ledger.list_undreamed_threads(limit=None)
+        if await self._run_nightly_if_due(now, len(undreamed)):
+            return
+        if not undreamed:
+            return
+        activities: list[datetime] = []
+        for thread in undreamed:
+            activity = datetime.fromisoformat(
+                thread.updated_at.replace("Z", "+00:00")
+            )
+            if activity.tzinfo is None:
+                activity = activity.replace(tzinfo=UTC)
+            activities.append(activity)
+        idle_for = now - max(activities)
+        if idle_for >= timedelta(
+            seconds=self._cfg.dreaming.idle_trigger_seconds
+        ):
+            await self._dreaming.run_once(now_iso=now.isoformat())
+
+    async def _run_nightly_if_due(
+        self, now: datetime, pending_threads: int
+    ) -> bool:
+        assert self._dreaming is not None
+        day = now.date().isoformat()
+        if self._last_nightly_day == day:
+            return False
+        configured = datetime.strptime(
+            self._cfg.dreaming.nightly_time, "%H:%M"
+        ).time()
+        target = datetime.combine(now.date(), configured).replace(
+            tzinfo=now.tzinfo or UTC
+        )
+        previous = self._last_poll_at
+        if now < target or (previous is not None and previous >= target):
+            return False
+        if pending_threads:
+            await self._dreaming.run_once(now_iso=now.isoformat())
+        self._last_nightly_day = day
+        return True
+
+
 async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
     """Boot clients, ledger, packs, recovery, and HTTP daemon until stopped."""
+    cfg = load_nika_config(spec.home_dir / "config.toml")
     auth, red_lines, mem_dir, wiki_reg = await asyncio.to_thread(
-        _load_serve_assets, spec
+        _load_serve_assets, spec, cfg
     )
     clients: list[httpx.AsyncClient] = []
     resources = _ServeResources(clients=clients)
     loop = asyncio.get_running_loop()
     try:
-        cfg = load_nika_config(spec.home_dir / "config.toml")
         merged_env = {
             **load_secrets_env(spec.home_dir / "secrets.env"),
             **dict(env),
@@ -763,6 +1038,7 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
         sched: NikaScheduler | None = None
         server: NikaHttpServer | None = None
         listener: FeishuStateSyncListener | None = None
+        ws_bridge: FeishuWsBridge | None = None
         sandbox: SandboxManager | None = None
         yomi: YomiExtensionEngine | None = None
         poll_task: asyncio.Task[None] | None = None
@@ -770,12 +1046,16 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
         try:
             store = SQLiteEventStore(str(spec.db_path))
             bus = OutputEventBus(ledger)
-            atts = AttachmentStore(spec.home_dir / "attachments")
-            tx = RecordedFeishuTransport()
+            atts = AttachmentStore(
+                cfg.runtime.attachments_dir,
+                ttl_days=cfg.runtime.attachments_ttl_days,
+            )
+            tx, feishu_credentials = _select_feishu_transport(cfg)
+            allowlist = _feishu_allowlist(cfg, feishu_credentials, merged_env)
             listener = FeishuStateSyncListener(bus=bus, transport=tx)
             sandbox = SandboxManager.from_config(
                 cfg.sandbox,
-                attachments_dir=spec.home_dir / "attachments",
+                attachments_dir=cfg.runtime.attachments_dir,
             )
             yomi = YomiExtensionEngine(spec.extensions_dir)
             status_state: dict[str, Any] = {
@@ -783,6 +1063,7 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                 "docker_ready": False,
                 "memory_head": "",
                 "config_reloads": 0,
+                "feishu_live": feishu_credentials is not None,
             }
 
             runtime = NikaToolRuntime()
@@ -831,10 +1112,12 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
 
             p_adapter = _build_optional_pocket(merged_env, cb_http, tx)
             provider_resolver: Callable[[str], ModelProvider] | None = None
+            main_routing: RoutingModelProvider | None = None
             if use_routing:
-                resources.active_provider, provider_resolver = (
-                    _build_routing_provider_graph(cfg, merged_env, ledger)
+                main_routing, provider_resolver = _build_routing_provider_graph(
+                    cfg, merged_env, ledger
                 )
+                resources.active_provider = main_routing
             else:
                 assert settings is not None and provider_http is not None
                 resources.active_provider = build_openai_provider(
@@ -842,6 +1125,15 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                 )
                 resources.provider_http = provider_http
             assert resources.active_provider is not None
+            dreaming = _build_dreaming_engine(
+                cfg=cfg,
+                ledger=ledger,
+                store=store,
+                memory_dir=mem_dir,
+                wiki_registry=wiki_reg,
+                main_routing=main_routing,
+                fallback_provider=resources.active_provider,
+            )
             sched = NikaScheduler(
                 SchedulerDeps(
                     ledger=ledger,
@@ -868,6 +1160,22 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                 sched.ingest,
                 owner_dm_channel=merged_env.get("NIKA_OWNER_DM_CHANNEL", ""),
             )
+            ws_bridge = _configured_ws_bridge(
+                cfg=cfg,
+                credentials=feishu_credentials,
+                scheduler=sched,
+                transport=tx,
+                attachments=atts,
+                allowlist=allowlist,
+                env=merged_env,
+            )
+            maintenance = _ServeMaintenance(
+                cfg=cfg,
+                ledger=ledger,
+                store=store,
+                attachments=atts,
+                dreaming=dreaming,
+            )
 
             async def _poll_schedules() -> None:
                 while True:
@@ -876,6 +1184,7 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                         await _refresh_status_health(
                             status_state, mem_dir, ledger
                         )
+                        await maintenance.poll()
                     except asyncio.CancelledError:
                         raise
                     except Exception:
@@ -887,7 +1196,7 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                     "status": "ok",
                     "db": str(spec.db_path),
                     "db_ready": True,
-                    "feishu_ws": False,
+                    "feishu_ws": _feishu_ws_connected(ws_bridge),
                     "schedule_runner_running": bool(
                         poll_task is not None and not poll_task.done()
                     ),
@@ -948,13 +1257,16 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                 auth=auth,
                 attachments=atts,
                 status_provider=_status_provider,
+                feishu_allowlist=allowlist,
             )
             listener.start()
             loop.add_signal_handler(signal.SIGHUP, _reload_config)
             hup_registered = True
             await sched.recover()
-            poll_task = asyncio.create_task(_poll_schedules())
             bound = await server.start(spec.host, spec.port)
+            if ws_bridge is not None:
+                ws_bridge.start(loop)
+            poll_task = asyncio.create_task(_poll_schedules())
             print(json.dumps({"status": "serving", "port": bound}), flush=True)
             await _wait_stop_signal()
         finally:
@@ -963,6 +1275,7 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
             resources.sched = sched
             resources.server = server
             resources.listener = listener
+            resources.ws_bridge = ws_bridge
             resources.sandbox = sandbox
             resources.yomi = yomi
             resources.poll_task = poll_task
