@@ -38,8 +38,10 @@ from nika.contracts import (
 from nika.db import NikaLedger
 from nika.feishu import RecordedFeishuTransport
 from nika.lark_tools import CliResult, register_lark_cli_tools
+from nika.memory_prefix import FrozenPrefixAssembler
 from nika.packs import SpecialistPack, load_specialist_packs
 from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from nika.sessions import register_session_tools
 from nika.tools import NikaToolRuntime
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -770,3 +772,90 @@ def test_lark_non_dict_json_is_an_error(raw: str) -> None:
         "returncode": 0,
         "parse_error": "Expected JSON object",
     }
+
+
+
+@pytest.mark.parametrize("attack", ["traversal", "symlink"])
+def test_frozen_prefix_rejects_role_path_escape(
+    tmp_path: Path, attack: str
+) -> None:
+    memory_dir = tmp_path / "memory"
+    (memory_dir / "roles").mkdir(parents=True)
+    (memory_dir / "MEMORY.md").write_text("safe memory\n", encoding="utf-8")
+    if attack == "traversal":
+        (memory_dir / "outside.md").write_text(
+            "ROLE_SECRET\n", encoding="utf-8"
+        )
+        specialist = "../outside"
+    else:
+        outside = tmp_path / "outside.md"
+        outside.write_text("ROLE_SECRET\n", encoding="utf-8")
+        (memory_dir / "roles" / "main.md").symlink_to(outside)
+        specialist = "main"
+
+    frozen = FrozenPrefixAssembler(memory_dir).assemble(
+        session_id=f"session-{attack}",
+        specialist=specialist,
+        base_system_prompt="BASE_PROMPT",
+    )
+
+    assert "BASE_PROMPT" in frozen
+    assert "safe memory" in frozen
+    assert "ROLE_SECRET" not in frozen
+
+
+def test_frozen_prefix_rejects_memory_symlink(tmp_path: Path) -> None:
+    memory_dir = tmp_path / "memory"
+    (memory_dir / "roles").mkdir(parents=True)
+    (memory_dir / "roles" / "main.md").write_text(
+        "safe role\n", encoding="utf-8"
+    )
+    outside = tmp_path / "outside-memory.md"
+    outside.write_text("MEMORY_SECRET\n", encoding="utf-8")
+    (memory_dir / "MEMORY.md").symlink_to(outside)
+
+    frozen = FrozenPrefixAssembler(memory_dir).assemble(
+        session_id="memory-symlink",
+        specialist="main",
+        base_system_prompt="BASE_PROMPT",
+    )
+
+    assert "safe role" in frozen
+    assert "MEMORY_SECRET" not in frozen
+
+
+async def test_session_working_context_refiner_is_exclusive_and_idempotent(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "sessions.db")
+    store = SQLiteEventStore(str(tmp_path / "sessions.db"))
+    runtime = NikaToolRuntime()
+    register_session_tools(runtime, store, ledger)
+    try:
+
+        def _spec_for(action: str) -> Any:
+            arguments = {"action": action}
+            if action == "working_context":
+                arguments["content"] = "remember this"
+            call = ToolCall(
+                call_id=f"call-{action}",
+                name="session_ctl",
+                arguments=json.dumps(arguments),
+            )
+            validated, issues = runtime.validate([call])
+            assert not issues
+            assert len(validated) == 1
+            return validated[0].spec
+
+        working = _spec_for("working_context")
+        recent = _spec_for("recent")
+        inspect = _spec_for("inspect")
+        assert working.mode == ToolExecutionMode.EXCLUSIVE
+        assert working.effect == ToolEffect.IDEMPOTENT
+        assert recent.mode == ToolExecutionMode.PARALLEL
+        assert recent.effect == ToolEffect.READ_ONLY
+        assert inspect.mode == ToolExecutionMode.PARALLEL
+        assert inspect.effect == ToolEffect.READ_ONLY
+    finally:
+        store.close()
+        await ledger.close()

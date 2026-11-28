@@ -13,7 +13,7 @@ import asyncio
 import re
 import subprocess
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -61,12 +61,40 @@ def _toc_span(headings: Sequence[tuple[int, str]], pos: int, total: int) -> str:
     return f"  L{start}-L{end} {title}"
 
 
+def _is_closing_fence(
+    line: str, *, fence_char: str, fence_length: int
+) -> bool:
+    fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+    if fence is None:
+        return False
+    run = fence.group(1)
+    return (
+        run[0] == fence_char
+        and len(run) >= fence_length
+        and not fence.group(2).strip()
+    )
+
+
 def _h2_toc(lines: Sequence[str]) -> list[str]:
-    headings = [
-        (idx, line.strip())
-        for idx, line in enumerate(lines, start=1)
-        if line.startswith("## ")
-    ]
+    headings: list[tuple[int, str]] = []
+    fence_char = ""
+    fence_length = 0
+    for idx, line in enumerate(lines, start=1):
+        fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence_char:
+            if _is_closing_fence(
+                line, fence_char=fence_char, fence_length=fence_length
+            ):
+                fence_char = ""
+                fence_length = 0
+            continue
+        if fence is not None:
+            run = fence.group(1)
+            fence_char = run[0]
+            fence_length = len(run)
+            continue
+        if line.startswith("## "):
+            headings.append((idx, line.strip()))
     total = len(lines)
     return [_toc_span(headings, pos, total) for pos in range(len(headings))]
 
@@ -120,14 +148,28 @@ class WikiUpsertSpec:
 def _search_single_repo(
     name: str, root: Path, terms: Sequence[str]
 ) -> list[tuple[int, str]]:
-    if not root.is_dir():
+    resolved_root = root.expanduser().resolve()
+    if not resolved_root.is_dir():
         return []
-    md_files = [
-        f
-        for f in sorted(root.rglob("*.md"))
-        if ".git" not in f.parts and f.name != "INDEX.md"
+    md_files: list[Path] = []
+    for candidate in sorted(resolved_root.rglob("*.md")):
+        if ".git" in candidate.parts or candidate.name == "INDEX.md":
+            continue
+        resolved = candidate.resolve()
+        if resolved == resolved_root or resolved_root not in resolved.parents:
+            continue
+        current = resolved_root
+        has_symlink = False
+        for part in candidate.relative_to(resolved_root).parts:
+            current = current / part
+            if current.is_symlink():
+                has_symlink = True
+                break
+        if not has_symlink:
+            md_files.append(candidate)
+    hits = [
+        _score_and_format_file(name, resolved_root, f, terms) for f in md_files
     ]
-    hits = [_score_and_format_file(name, root, f, terms) for f in md_files]
     return [h for h in hits if h is not None]
 
 
@@ -158,6 +200,7 @@ def _git_run(cwd: Path, args: Sequence[str]) -> str:
         check=True,
         capture_output=True,
         text=True,
+        timeout=30.0,
     )
     return proc.stdout.strip()
 
@@ -170,18 +213,37 @@ def git_head_sha(root: Path) -> str:
 def _upsert_sync(root: Path, spec: WikiUpsertSpec) -> str:
     """Write a Wiki page inside sandbox, commit if changed, return rev receipt."""
     target = _resolve_wiki_write(root, spec.rel_path)
+    prior_bytes = target.read_bytes() if target.is_file() else None
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(spec.content, encoding="utf-8")
     rel_clean = str(target.relative_to(root))
-    _git_run(root, ["add", "--", rel_clean])
-    status = _git_run(root, ["status", "--porcelain", "--", rel_clean])
-    if not status:
+    try:
+        _git_run(root, ["add", "--", rel_clean])
+        status = _git_run(root, ["status", "--porcelain", "--", rel_clean])
+        if not status:
+            sha = git_head_sha(root)
+            return (
+                f"📝 Wiki: {spec.repo_name}:{rel_clean} "
+                f"(unchanged) · rev {sha}"
+            )
+        commit_msg = spec.message.strip() or f"wiki: update {rel_clean}"
+        _git_run(root, ["commit", "-m", commit_msg, "--", rel_clean])
         sha = git_head_sha(root)
-        return f"📝 Wiki: {spec.repo_name}:{rel_clean} (unchanged) · rev {sha}"
-    commit_msg = spec.message.strip() or f"wiki: update {rel_clean}"
-    _git_run(root, ["commit", "-m", commit_msg, "--", rel_clean])
-    sha = git_head_sha(root)
-    return f"📝 Wiki: {spec.repo_name}:{rel_clean} · rev {sha}"
+        return f"📝 Wiki: {spec.repo_name}:{rel_clean} · rev {sha}"
+    except Exception:
+        if prior_bytes is None:
+            target.unlink(missing_ok=True)
+        else:
+            target.write_bytes(prior_bytes)
+        subprocess.run(
+            ["git", "reset", "-q", "--", rel_clean],
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+        )
+        raise
 
 
 def _revert_sync(root: Path, repo_name: str, rev: str) -> str:
@@ -232,6 +294,8 @@ def format_read_slice(
         return "\n".join(entries) if entries else "(empty directory)"
     if not target.is_file():
         raise FileNotFoundError(f"Not found: {target}")
+    if target.stat().st_size > 4 * 1024 * 1024:
+        raise ValueError(f"File exceeds 4 MiB read limit: {target}")
     lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
     lo = max(1, start_line or 1)
     hi = min(len(lines), end_line or len(lines))
@@ -338,6 +402,17 @@ def _make_read_handler(
     return _handle_read
 
 
+def _refine_wiki_spec(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
+    if args.get("action") == "search":
+        return replace(
+            spec,
+            mode=ToolExecutionMode.PARALLEL,
+            resources=(),
+            effect=ToolEffect.READ_ONLY,
+        )
+    return spec
+
+
 def register_wiki_tools(
     runtime: NikaToolRuntime,
     mount: WikiMount,
@@ -368,7 +443,7 @@ def register_wiki_tools(
         runtime.record_wiki_receipt(ctx.session_id, receipt)
         return Completed(receipt)
 
-    runtime.register(WIKI_TOOL_SPEC, _handle_wiki)
+    runtime.register(WIKI_TOOL_SPEC, _handle_wiki, refiner=_refine_wiki_spec)
     runtime.register(
         READ_TOOL_SPEC, _make_read_handler(runtime, mount, extra_read_roots)
     )

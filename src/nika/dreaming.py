@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import subprocess
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -35,6 +36,11 @@ from .memory_prefix import MAX_MEMORY_MD_LINES
 from .sessions import iter_surface_messages
 from .wiki_registry import WikiRegistry
 
+logger = logging.getLogger(__name__)
+
+_UNTRUSTED_CLOSING_RE = re.compile(
+    r"</\s*untrusted_data\s*>", re.IGNORECASE
+)
 _DANGEROUS_INJECTION_PATTERNS = (
     re.compile(r"ignore\s+(all\s+)?(previous|prior)\s+instructions", re.I),
     re.compile(r"(wipe|clear|delete|reset|truncate)\s+memory\.md", re.I),
@@ -78,7 +84,9 @@ class DreamingRunResult:
 def format_untrusted_trace_block(source_label: str, text: str) -> str:
     """Wrap external/tool/non-owner trace content in an unbreakable data tag."""
     safe_label = re.sub(r"[^a-zA-Z0-9_.:-]", "_", source_label)[:48]
-    safe_body = text.replace("</untrusted_data>", "&lt;/untrusted_data&gt;")
+    safe_body = _UNTRUSTED_CLOSING_RE.sub(
+        "&lt;/untrusted_data&gt;", text
+    )
     return (
         f'<untrusted_data source="{safe_label}">\n'
         f"{safe_body.strip()}\n"
@@ -144,7 +152,11 @@ def _extract_json_block(raw: str) -> dict[str, object]:
     end = cleaned.rfind("}")
     if start >= 0 and end > start:
         cleaned = cleaned[start : end + 1]
-    parsed = json.loads(cleaned)
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError as exc:
+        logger.warning("Failed to parse Dreaming JSON: %s", exc)
+        return {}
     return parsed if isinstance(parsed, dict) else {}
 
 
@@ -228,6 +240,7 @@ def _git_commit_memory_sync(memory_dir: Path, message: str) -> str:
         check=True,
         capture_output=True,
         text=True,
+        timeout=30.0,
     )
     status = subprocess.run(
         ["git", "status", "--porcelain"],
@@ -235,6 +248,7 @@ def _git_commit_memory_sync(memory_dir: Path, message: str) -> str:
         check=True,
         capture_output=True,
         text=True,
+        timeout=30.0,
     ).stdout.strip()
     if status:
         subprocess.run(
@@ -243,14 +257,17 @@ def _git_commit_memory_sync(memory_dir: Path, message: str) -> str:
             check=True,
             capture_output=True,
             text=True,
+            timeout=30.0,
         )
-    return subprocess.run(
+    head = subprocess.run(
         ["git", "rev-parse", "--short", "HEAD"],
         cwd=memory_dir,
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
-    ).stdout.strip()
+        timeout=30.0,
+    )
+    return head.stdout.strip() if head.returncode == 0 else ""
 
 
 def _safe_slug(name: str) -> str:
@@ -267,15 +284,28 @@ def _update_memory_index(
         if mem_path.is_file()
         else ["# Nika Memory Index", ""]
     )
+    first_bullet = next(
+        (idx for idx, line in enumerate(lines) if line.startswith("- ")),
+        len(lines),
+    )
+    preamble = lines[:first_bullet]
+    bullets = list(
+        dict.fromkeys(
+            line for line in lines[first_bullet:] if line.startswith("- ")
+        )
+    )
     for fact in facts:
         if _is_injection_text(fact):
             rejected.append(f"fact:{fact[:60]}")
             continue
         bullet = f"- {fact}"
-        if bullet not in lines:
-            lines.append(bullet)
+        if bullet not in bullets:
+            bullets.append(bullet)
+    kept_preamble = preamble[:MAX_MEMORY_MD_LINES]
+    bullet_budget = MAX_MEMORY_MD_LINES - len(kept_preamble)
+    kept_bullets = bullets[-bullet_budget:] if bullet_budget else []
     mem_path.write_text(
-        "\n".join(lines[:MAX_MEMORY_MD_LINES]) + "\n", encoding="utf-8"
+        "\n".join([*kept_preamble, *kept_bullets]) + "\n", encoding="utf-8"
     )
 
 
@@ -364,9 +394,14 @@ class DreamingEngine:
         self, *, now: datetime, max_age_hours: int = 24
     ) -> DreamingRunResult | None:
         """Run Dreaming once if sleep Catch-up window elapsed with new traces."""
+        effective_last_run = self._last_run_at
+        if effective_last_run is None:
+            effective_last_run = await self._ledger.latest_dreamed_at()
+            if effective_last_run is not None:
+                self._last_run_at = effective_last_run
         undreamed = await self._ledger.list_undreamed_threads(limit=1)
         if not should_run_catchup(
-            self._last_run_at,
+            effective_last_run,
             now,
             has_new_traces=bool(undreamed),
             max_age_hours=max_age_hours,
