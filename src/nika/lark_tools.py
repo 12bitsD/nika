@@ -318,8 +318,9 @@ LARK_FULL_SPEC = ToolSpec(
     description=(
         "Full lark-cli business suite for doc_research (docs, comments, wiki, "
         "base, sheets, slides, calendar, tasks, mail, minutes). High-risk "
-        "writes require approved=true after user need_decision; doc writes "
-        "verify via verify_args + expected_text read-back."
+        "writes require a server-side owner approval grant issued after "
+        "need_decision confirmation; doc writes verify via verify_args + "
+        "expected_text read-back."
     ),
     parameters={
         "type": "object",
@@ -333,7 +334,6 @@ LARK_FULL_SPEC = ToolSpec(
                 "type": "string",
                 "enum": ["user", "bot", "auto"],
             },
-            "approved": {"type": "boolean"},
             "verify_args": {
                 "type": "array",
                 "items": {"type": "string", "minLength": 1},
@@ -446,16 +446,15 @@ def register_lark_cli_tools(
     async def handle_lark_full(
         args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
-        del ctx
         cmd = _build_cli_args(args, default_identity="user")
-        approved = bool(args.get("approved", False))
         verify_cmd = _validated_verify_args(args)
-        if _is_high_risk_command(cmd) and not approved:
+        if _is_high_risk_command(cmd) and not runtime.consume_approval(
+            ctx.session_id, "lark_high_risk"
+        ):
             return Completed(
                 "[NEED_DECISION] High-risk Feishu write blocked "
                 f"(command: {' '.join(cmd[:4])}). Request user approval via "
-                "report_task(status='need_decision') before retrying with "
-                "approved=true.",
+                "report_task(status='need_decision') before retrying.",
                 is_error=True,
             )
         res = await runner(cmd)

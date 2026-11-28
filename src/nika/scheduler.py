@@ -918,6 +918,7 @@ class NikaScheduler:
                 "decision": "reject",
                 "task_id": active.task_id,
             }
+        self._deps.runtime.grant_approval(active.session_id, "*", uses=1)
         resumed = await self.ingest(
             IngressEnvelope(
                 event_id=(
