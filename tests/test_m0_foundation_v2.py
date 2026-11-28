@@ -20,6 +20,7 @@ from nextloop import (
     SQLiteEventStore,
 )
 
+from nika.auth import SingleUserAuth
 from nika.config import (
     ModelEntry,
     ensure_nika_home,
@@ -401,7 +402,28 @@ async def test_control_action_state_sync_sse_resume_and_two_stage_cleanup(
         )
     )
     feishu = FeishuAdapter(scheduler=sched, allowlist=frozenset({"ou_owner"}))
-    srv = NikaHttpServer(HttpDaemonDeps(feishu_adapter=feishu, event_bus=bus))
+    unauth_srv = NikaHttpServer(
+        HttpDaemonDeps(feishu_adapter=feishu, event_bus=bus)
+    )
+    unauth_port = await unauth_srv.start("127.0.0.1", 0)
+    try:
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{unauth_port}", timeout=5.0
+        ) as http:
+            denied = await http.get(
+                "/api/threads/feishu:dm:oc_sync/events?limit=1"
+            )
+            assert denied.status_code == 503
+    finally:
+        await unauth_srv.close()
+
+    srv = NikaHttpServer(
+        HttpDaemonDeps(
+            feishu_adapter=feishu,
+            event_bus=bus,
+            auth=SingleUserAuth.from_plaintext("test-pass-123"),
+        )
+    )
     port = await srv.start("127.0.0.1", 0)
     try:
         # Seed a task paused in NEED_DECISION, then decide via ControlAction.
@@ -437,6 +459,15 @@ async def test_control_action_state_sync_sse_resume_and_two_stage_cleanup(
         async with httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{port}", timeout=5.0
         ) as http:
+            unauthorized = await http.get(
+                "/api/threads/feishu:dm:oc_sync/events?limit=1"
+            )
+            assert unauthorized.status_code == 401
+            login = await http.post(
+                "/auth/login", json={"password": "test-pass-123"}
+            )
+            assert login.status_code == 200
+
             seqs_a: list[int] = []
             async with http.stream(
                 "GET", "/api/threads/feishu:dm:oc_sync/events?limit=2"
@@ -495,6 +526,103 @@ async def test_control_action_state_sync_sse_resume_and_two_stage_cleanup(
         assert len(due) == 1 and due[0].prompt == "catchup check"
     finally:
         await srv.close()
+        await sched.close()
+        store.close()
+        await ledger.close()
+
+
+def test_load_secrets_env_matching_quotes_and_export_prefix(
+    tmp_path: Path,
+) -> None:
+    sec = tmp_path / "secrets.env"
+    sec.write_text(
+        'export NIKA_EXPORT="exported value"\n'
+        "NIKA_SINGLE='a\"b'\n"
+        'NIKA_DOUBLE="it\'s"\n'
+        'NIKA_MISMATCH="mixed\'\n'
+        'NIKA_TRAILING="value" trailing\n'
+        "export NIKA_PLAIN = unquoted\n",
+        encoding="utf-8",
+    )
+    assert load_secrets_env(sec) == {
+        "NIKA_EXPORT": "exported value",
+        "NIKA_SINGLE": 'a"b',
+        "NIKA_DOUBLE": "it's",
+        "NIKA_MISMATCH": '"mixed\'',
+        "NIKA_TRAILING": '"value" trailing',
+        "NIKA_PLAIN": "unquoted",
+    }
+
+
+async def test_specialist_provider_resolver_uses_alias_and_usage_identity(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "specialist-route.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    models = {
+        "fast": ModelEntry(alias="fast", provider="p1", model_id="m_fast"),
+        "reasoning": ModelEntry(
+            alias="reasoning", provider="p1", model_id="m_reasoning"
+        ),
+    }
+    fast = _DeltaFallbackProvider(("main answer",))
+    reasoning = _DeltaFallbackProvider(("coder answer",))
+    main_router = RoutingModelProvider(
+        models=models,
+        backends={"fast": fast, "reasoning": reasoning},
+        specialist="main",
+        model_alias="fast",
+        usage_recorder=ledger.record_usage,
+    )
+    coder_router = main_router.for_specialist("coder", "reasoning")
+    packs = load_specialist_packs(
+        REPO_ROOT / "specialists",
+        available_tools=[
+            "wiki",
+            "read",
+            "write",
+            "edit",
+            "grep",
+            "bash",
+            "feishu_doc",
+            "pocket",
+            "session_ctl",
+            *ORCHESTRATION_TOOLS,
+        ],
+    )
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=main_router,
+            provider_resolver=lambda specialist: (
+                coder_router if specialist == "coder" else main_router
+            ),
+            runtime=NikaToolRuntime(),
+            packs=packs,
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    try:
+        await sched.ingest(
+            IngressEnvelope(
+                event_id="web:specialist_route_1",
+                source="web",
+                thread_key="web:specialist_route",
+                prompt="use the coder route",
+                requested_specialist="coder",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await sched.drain()
+        assert fast.calls == 0 and reasoning.calls == 1
+        with sqlite3.connect(str(db_path)) as conn:
+            row = conn.execute(
+                "SELECT specialist, model_id FROM usage_stats"
+            ).fetchone()
+        assert row == ("coder", "m_reasoning")
+    finally:
         await sched.close()
         store.close()
         await ledger.close()

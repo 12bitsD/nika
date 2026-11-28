@@ -133,6 +133,7 @@ class SchedulerDeps:
     memory_dir: Path | None = None
     red_lines: str = ""
     clock: Callable[[], float] = time.monotonic
+    provider_resolver: Callable[[str], ModelProvider] | None = None
 
 
 @dataclass(frozen=True)
@@ -291,6 +292,12 @@ class NikaScheduler:
     def set_provider(self, provider: ModelProvider) -> None:
         """Swap the ModelProvider used by subsequent turns (tests/hot-swap)."""
         self._deps.provider = provider
+
+    def set_provider_resolver(
+        self, resolver: Callable[[str], ModelProvider] | None
+    ) -> None:
+        """Swap specialist-aware routing used by subsequent turns."""
+        self._deps.provider_resolver = resolver
 
     def _register_orchestration_tools(self) -> None:
         existing = {spec.name for spec in self._deps.runtime.catalog()}
@@ -595,12 +602,17 @@ class NikaScheduler:
             )
         )
         tools, loop_cfg = self._assemble_runtime_and_config(task, pack, prior)
+        provider = (
+            self._deps.provider_resolver(str(task.specialist))
+            if self._deps.provider_resolver is not None
+            else self._deps.provider
+        )
         ctx = TurnContext(
             session_id=task.session_id,
             initial_input=self._drain_initial_prompt(task, resume_input),
             config=loop_cfg,
             store=self._deps.store,
-            provider=self._deps.provider,
+            provider=provider,
             tools=tools,
             delivery=TaskDeliveryOwner(task, self._deps, bridge),
             input_id=input_id or task.origin_event_id or task.task_id,
