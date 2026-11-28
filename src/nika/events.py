@@ -135,17 +135,21 @@ class UnifiedPreviewBridge:
         self._lock = threading.Lock()
         self._flush_lock = asyncio.Lock()
         self._closed = False
+        self._close_signalled = asyncio.Event()
         self._queue: asyncio.Queue[
             tuple[OutputEventKind, dict[str, Any]] | None
         ] = asyncio.Queue()
         self._drainer: asyncio.Task[None] | None = None
 
     def _enqueue(self, kind: OutputEventKind, payload: dict[str, Any]) -> None:
-        if self._closed:
-            return
         if self._drainer is None:
             self._drainer = asyncio.create_task(self._drain())
         self._queue.put_nowait((kind, payload))
+
+    def _signal_close(self) -> None:
+        if self._drainer is not None:
+            self._queue.put_nowait(None)
+        self._close_signalled.set()
 
     async def _drain(self) -> None:
         while True:
@@ -208,12 +212,12 @@ class UnifiedPreviewBridge:
         """Drain pending event writes and flush optional Feishu card bridge."""
         async with self._flush_lock:
             with self._lock:
-                self._closed = True
-            await asyncio.sleep(0)
+                if not self._closed:
+                    self._closed = True
+                    self._loop.call_soon_threadsafe(self._signal_close)
+            await self._close_signalled.wait()
             drainer = self._drainer
             if drainer is not None:
-                if not drainer.done():
-                    self._queue.put_nowait(None)
                 await drainer
                 self._drainer = None
             if self.card_bridge is not None:

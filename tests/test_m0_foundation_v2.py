@@ -981,3 +981,30 @@ def test_output_event_bus_logs_when_full_queue_drops_event(
 
     assert queue.get_nowait().seq == 2
     assert "Dropping OutputEvent seq=1" in caplog.text
+
+
+async def test_unified_preview_bridge_same_loop_flush_keeps_accepted_events(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "same-loop-fifo.db")
+    bridge = UnifiedPreviewBridge(
+        bus=OutputEventBus(ledger),
+        thread_key="web:same_loop_fifo",
+        task_id="task_same_loop_fifo",
+        session_id="sess_same_loop_fifo",
+        specialist="main",
+    )
+
+    for index in range(6):
+        bridge.publish(_delta_preview(index))
+    await bridge.flush()
+
+    bridge.publish(_delta_preview(99))
+    await asyncio.gather(bridge.flush(), bridge.flush())
+
+    events = await ledger.list_output_events("web:same_loop_fifo", limit=20)
+    assert [event.payload["delta"] for event in events] == [
+        f"{index:03d}" for index in range(6)
+    ]
+    assert [event.seq for event in events] == list(range(1, 7))
+    await ledger.close()
