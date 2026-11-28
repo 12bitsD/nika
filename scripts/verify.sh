@@ -9,16 +9,24 @@ if [[ -n "${NIKA_VENV_BIN:-}" ]]; then
 elif [[ -x "$ROOT/.venv/bin/python" ]]; then
   VENV_BIN="$ROOT/.venv/bin"
 else
-  VENV_BIN="/Users/user/Projects/nextloop/.venv/bin"
+  echo "error: no project venv; set NIKA_VENV_BIN or create $ROOT/.venv" >&2
+  exit 1
 fi
 if [[ -z "${BITS_BIN:-}" ]]; then
-  if [[ -x "/Users/user/Desktop/Projects/bits-style/target/release/bits" ]]; then
-    BITS_BIN="/Users/user/Desktop/Projects/bits-style/target/release/bits"
-  else
-    BITS_BIN="/Users/user/.cargo/bin/bits"
+  BITS_BIN="$(command -v bits || true)"
+  if [[ -z "$BITS_BIN" && -x "$HOME/.cargo/bin/bits" ]]; then
+    BITS_BIN="$HOME/.cargo/bin/bits"
+  fi
+  if [[ -z "$BITS_BIN" ]]; then
+    echo "error: bits not found; set BITS_BIN or add bits to PATH" >&2
+    exit 1
   fi
 fi
-export PYTHONPATH="$ROOT/src:/Users/user/Projects/nextloop/src${PYTHONPATH:+:$PYTHONPATH}"
+if ! NEXTLOOP_SRC="$("$VENV_BIN/python" -c "import nextloop, pathlib; print(pathlib.Path(nextloop.__file__).resolve().parent)")"; then
+  echo "error: nextloop is not importable from $VENV_BIN/python" >&2
+  exit 1
+fi
+export PYTHONPATH="$ROOT/src:$NEXTLOOP_SRC${PYTHONPATH:+:$PYTHONPATH}"
 
 echo "==> [1/5] bits style check"
 "$BITS_BIN" style check src tests scripts/check_hygiene.py scripts/eval.py

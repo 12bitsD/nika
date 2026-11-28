@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import logging
 import os
@@ -25,10 +26,11 @@ from nextloop import (
 )
 
 import nika.auth as auth_module
+import nika.cli as nika_cli
 import nika.http_app as http_module
 from nika.attachments import AttachmentStore, OpenAiWhisperTranscriber
 from nika.auth import SingleUserAuth, verify_password_hash, write_auth_hash
-from nika.config import AuthConfig
+from nika.config import AuthConfig, load_nika_config
 from nika.contracts import (
     ControlActionKind,
     IngressEnvelope,
@@ -45,6 +47,7 @@ from nika.feishu import (
     FeishuAdapter,
     FeishuInboundEvent,
     GroupContextMessage,
+    LarkApiFeishuTransport,
     LiveStatusCardSession,
     RecordedFeishuTransport,
     derive_feishu_thread_key,
@@ -1357,3 +1360,218 @@ def test_web_ui_has_view_race_and_failure_safety_guards() -> None:
     assert upload.index("if(!r.ok)") < upload.index(
         "pendingByThread[tk].push(d)"
     )
+
+
+class _FakeLarkApiClient:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[tuple[str, Any]] = []
+        message = SimpleNamespace(
+            create=self._create,
+            reply=self._reply,
+            patch=self._patch,
+        )
+        resource = SimpleNamespace(get=self._get)
+        self.im = SimpleNamespace(
+            v1=SimpleNamespace(message=message, message_resource=resource)
+        )
+        comments = SimpleNamespace(create=self._comment)
+        self.drive = SimpleNamespace(
+            v1=SimpleNamespace(file_comment_reply=comments)
+        )
+
+    def _response(self) -> Any:
+        return SimpleNamespace(
+            success=lambda: not self.fail,
+            code=999 if self.fail else 0,
+            msg="rate limited" if self.fail else "ok",
+            data=SimpleNamespace(
+                message_id="om_created", reply_id="reply_created"
+            ),
+        )
+
+    def _record(self, operation: str, request: Any) -> Any:
+        self.calls.append((operation, request))
+        return self._response()
+
+    def _create(self, request: Any) -> Any:
+        return self._record("create", request)
+
+    def _reply(self, request: Any) -> Any:
+        return self._record("reply", request)
+
+    def _patch(self, request: Any) -> Any:
+        return self._record("patch", request)
+
+    def _comment(self, request: Any) -> Any:
+        return self._record("comment", request)
+
+    def _get(self, request: Any) -> Any:
+        self.calls.append(("resource", request))
+        return SimpleNamespace(
+            success=lambda: True,
+            file=io.BytesIO(b"image-bytes"),
+            file_name="capture.png",
+        )
+
+
+async def test_lark_api_transport_builds_real_sdk_requests() -> None:
+    client = _FakeLarkApiClient()
+    transport = LarkApiFeishuTransport("app", "secret", client=client)
+
+    assert await transport.send_card("oc_room", "hello") == "om_created"
+    assert await transport.send_card("omt_thread", "reply") == "om_created"
+    await transport.patch_card("om_created", "patched")
+    assert (
+        await transport.reply_comment("doc_token", "comment_1", "answer")
+        == "reply_created"
+    )
+    content, filename, mime = await transport.fetch_resource(
+        "om_source", "img_key"
+    )
+
+    create = client.calls[0][1]
+    assert create.receive_id_type == "chat_id"
+    assert create.request_body.receive_id == "oc_room"
+    assert create.request_body.msg_type == "interactive"
+    assert json.loads(create.request_body.content)["schema"] == "2.0"
+    reply = client.calls[1][1]
+    assert reply.message_id == "omt_thread"
+    assert reply.request_body.reply_in_thread is True
+    patch = client.calls[2][1]
+    assert patch.message_id == "om_created"
+    assert json.loads(patch.request_body.content)["body"]["elements"][0][
+        "content"
+    ] == "patched"
+    comment = client.calls[3][1]
+    assert comment.file_token == "doc_token"
+    assert comment.file_type == "docx"
+    assert comment.comment_id == "comment_1"
+    assert (
+        comment.request_body.content.elements[0].text_run.text == "answer"
+    )
+    resource = client.calls[4][1]
+    assert resource.message_id == "om_source"
+    assert resource.file_key == "img_key"
+    assert resource.type == "image"
+    assert (content, filename, mime) == (
+        b"image-bytes",
+        "capture.png",
+        "image/png",
+    )
+
+
+async def test_lark_api_transport_surfaces_sdk_failure() -> None:
+    transport = LarkApiFeishuTransport(
+        "app", "secret", client=_FakeLarkApiClient(fail=True)
+    )
+    with pytest.raises(RuntimeError, match="code=999.*rate limited"):
+        await transport.send_card("oc_room", "hello")
+    with pytest.raises(ValueError, match="app_id and app_secret"):
+        LarkApiFeishuTransport("", "secret", client=SimpleNamespace())
+
+
+async def test_live_transport_selection_and_owner_ws_callbacks(
+    tmp_path: Path,
+) -> None:
+    lark_config = tmp_path / "lark.json"
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        f'[feishu]\nlark_cli_config = "{lark_config}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_nika_config(config_path)
+    fallback, no_credentials = nika_cli._select_feishu_transport(cfg)
+    assert isinstance(fallback, RecordedFeishuTransport)
+    assert no_credentials is None
+
+    lark_config.write_text(
+        json.dumps(
+            {
+                "apps": [
+                    {
+                        "appId": "app",
+                        "appSecret": "secret",
+                        "users": [{"openId": "ou_owner"}],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    live, credentials = nika_cli._select_feishu_transport(cfg)
+    assert isinstance(live, LarkApiFeishuTransport)
+    assert credentials is not None
+    allowlist = nika_cli._feishu_allowlist(
+        cfg, credentials, {"NIKA_FEISHU_ALLOWLIST": "ou_other"}
+    )
+    assert allowlist == frozenset({"ou_owner", "ou_other"})
+
+    scheduler = _WsCallbackScheduler()
+    bridge = nika_cli._build_feishu_ws_bridge(
+        credentials=credentials,
+        scheduler=cast(NikaScheduler, scheduler),
+        transport=live,
+        attachments=AttachmentStore(tmp_path / "attachments"),
+        allowlist=allowlist,
+        asr=None,
+    )
+    message = {
+        "message_id": "om_inbound",
+        "chat_id": "oc_room",
+        "message_type": "text",
+        "content": json.dumps({"text": "run"}),
+    }
+    await bridge._on_message(
+        {
+            "event": {
+                "sender": {"sender_id": {"open_id": "ou_intruder"}},
+                "message": message,
+            }
+        }
+    )
+    assert scheduler.envelopes == []
+    await bridge._on_message(
+        {
+            "event": {
+                "sender": {"sender_id": {"open_id": "ou_owner"}},
+                "message": message,
+            }
+        }
+    )
+    assert len(scheduler.envelopes) == 1
+    assert scheduler.envelopes[0].prompt == "run"
+
+    card_event: dict[str, Any] = {
+        "event": {
+            "operator": {"open_id": "ou_owner"},
+            "action": {
+                "value": {"action": "stop", "thread_key": "feishu:dm:oc_room"}
+            },
+        }
+    }
+    await bridge._on_card_action(card_event)
+    assert len(scheduler.controls) == 1
+    card_event["event"]["operator"]["open_id"] = "ou_intruder"
+    await bridge._on_card_action(card_event)
+    assert len(scheduler.controls) == 1
+    bridge.connected = True
+    assert nika_cli._feishu_ws_connected(bridge) is True
+
+
+class _WsCallbackScheduler:
+    def __init__(self) -> None:
+        self.envelopes: list[IngressEnvelope] = []
+        self.controls: list[Any] = []
+
+    async def ingest(self, envelope: IngressEnvelope) -> str:
+        self.envelopes.append(envelope)
+        return envelope.thread_key
+
+    async def stop(self, thread_key: str) -> bool:
+        del thread_key
+        return True
+
+    async def apply_control(self, action: Any) -> dict[str, Any]:
+        self.controls.append(action)
+        return {"ok": True}

@@ -15,14 +15,17 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 from nextloop import (
     Completed,
+    SQLiteEventStore,
+    ToolCall,
     ToolEffect,
     ToolExecutionMode,
     ToolSpec,
@@ -33,6 +36,7 @@ from nika import cli as nika_cli
 from nika import extensions as extensions_module
 from nika import sandbox as sandbox_module
 from nika import workspace as workspace_module
+from nika.attachments import AttachmentStore
 from nika.auth import SingleUserAuth, write_auth_hash
 from nika.cli import run_cli
 from nika.config import (
@@ -63,6 +67,7 @@ from nika.sandbox import (
 )
 from nika.scheduler import NikaScheduler, SchedulerDeps
 from nika.tools import NikaToolRuntime
+from nika.wiki_registry import WikiRegistry
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -604,6 +609,8 @@ mcp = ["demo"]
 [specialists.coder]
 model = "reasoning"
 sandbox_profile = "none"
+[feishu]
+lark_cli_config = "{home}/missing-lark.json"
 [mcp.demo]
 command = ["test-mcp-not-started"]
 [sandbox]
@@ -619,6 +626,22 @@ async def _wait_until(predicate: Callable[[], bool]) -> None:
             return
         await asyncio.sleep(0.01)
     raise AssertionError("Timed out waiting for serve lifecycle state")
+
+
+class _ServeWsDouble:
+    def __init__(self) -> None:
+        self.connected = False
+        self.started = 0
+        self.stopped = 0
+
+    def start(self, loop: asyncio.AbstractEventLoop) -> None:
+        del loop
+        self.started += 1
+        self.connected = True
+
+    def stop(self) -> None:
+        self.stopped += 1
+        self.connected = False
 
 
 async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
@@ -648,6 +671,18 @@ async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
 
     monkeypatch.setattr(nika_cli, "_probe_cmd_ok", _fake_probe)
     monkeypatch.setattr(nika_cli, "_memory_git_head", _fake_memory_head)
+    ws_bridge = _ServeWsDouble()
+    monkeypatch.setattr(
+        nika_cli, "_configured_ws_bridge", lambda **_kwargs: ws_bridge
+    )
+    config_loads: list[Path | None] = []
+    real_load_config = load_nika_config
+
+    def _record_config_load(path: Path | None = None) -> Any:
+        config_loads.append(path)
+        return real_load_config(path)
+
+    monkeypatch.setattr(nika_cli, "load_nika_config", _record_config_load)
 
     stop_event = asyncio.Event()
 
@@ -736,6 +771,10 @@ async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
             assert login.status_code == 200
             initial = (await http.get("/api/status")).json()
             assert initial["db_ready"] is True
+            assert initial["feishu_live"] is False
+            assert initial["feishu_ws"] is True
+            assert ws_bridge.started == 1
+            assert len(config_loads) == 1
             assert initial["schedule_runner_running"] is True
             assert initial["latest_dreamed_at"] == dreamed_at
             assert initial["memory_head"] == "abc123"
@@ -783,6 +822,8 @@ async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
 
     assert first_provider in closed_providers
     assert deps.provider in closed_providers
+    assert ws_bridge.stopped == 1
+    assert ws_bridge.connected is False
     assert not (home / "nika.pid").exists()
     await asyncio.sleep(0)
     current = asyncio.current_task()
@@ -852,7 +893,9 @@ async def test_serve_legacy_eval_provider_fallback(
     home = tmp_path / "legacy-home"
     home.mkdir()
     (home / "config.toml").write_text(
-        f'[runtime]\nhome_dir = "{home}"\n', encoding="utf-8"
+        f'[runtime]\nhome_dir = "{home}"\n'
+        f'[feishu]\nlark_cli_config = "{home}/missing-lark.json"\n',
+        encoding="utf-8",
     )
     legacy_path = home / "eval_provider.json"
     legacy_path.write_text(
@@ -1681,3 +1724,329 @@ def test_yomi_discovery_skips_invalid_schema_and_empty_tool_name(
     assert [spec.name for spec, _ in discovered] == ["good"]
     assert "bad_schema" in caplog.text
     assert "empty_name" in caplog.text
+
+
+class _ManagedRuntimeDouble:
+    def __init__(
+        self, *tool_names: str, add_on_start: bool = False
+    ) -> None:
+        self._tool_names = list(tool_names)
+        self._add_on_start = add_on_start
+        self.catalog_calls = 0
+        self.closed = 0
+        self.executed: list[str] = []
+
+    def catalog(self) -> Sequence[ToolSpec]:
+        self.catalog_calls += 1
+        return tuple(
+            ToolSpec(
+                name=name,
+                description=name,
+                parameters={"type": "object", "properties": {}},
+            )
+            for name in self._tool_names
+        )
+
+    async def start(self) -> None:
+        if self._add_on_start:
+            self._tool_names.append("managed_tool")
+
+    async def close(self) -> None:
+        self.closed += 1
+
+    async def execute(
+        self,
+        call: ToolCall,
+        arguments: Mapping[str, Any],
+        *,
+        session_id: str,
+        turn: int,
+        step: int,
+        cancel: asyncio.Event,
+    ) -> Completed:
+        del arguments, session_id, turn, step, cancel
+        self.executed.append(call.name)
+        return Completed(f"managed:{call.name}")
+
+
+def _routing_identity() -> SessionIdentity:
+    return SessionIdentity(
+        session_id="routing_session",
+        task_id="routing_task",
+        specialist=SpecialistId.MAIN,
+        kind=TaskKind.INGRESS,
+    )
+
+
+async def test_outermost_runtime_rebuilds_once_then_dispatches_o1() -> None:
+    parent = NikaToolRuntime()
+    inner = NikaToolRuntime()
+
+    async def _ok(_args: Mapping[str, Any], _ctx: Any) -> Completed:
+        return Completed("inner")
+
+    inner.register(
+        ToolSpec(
+            name="inner_tool",
+            description="inner",
+            parameters={"type": "object", "properties": {}},
+        ),
+        _ok,
+    )
+    managed = _ManagedRuntimeDouble(add_on_start=True)
+    outer = parent.wrap_outermost(
+        inner, _routing_identity(), managed_runtimes=(cast(Any, managed),)
+    )
+    await outer.start()
+    assert {spec.name for spec in outer.catalog()} == {
+        "inner_tool",
+        "managed_tool",
+    }
+    catalog_calls = managed.catalog_calls
+    call = ToolCall(
+        call_id="call_managed",
+        name="managed_tool",
+        arguments="{}",
+        operation_id="op_managed",
+    )
+    validated, issues = outer.validate([call])
+    assert not issues and len(validated) == 1
+    outcome = await outer.execute(
+        call,
+        {},
+        session_id="routing_session",
+        turn=1,
+        step=1,
+        cancel=asyncio.Event(),
+    )
+    assert isinstance(outcome, Completed)
+    assert outcome.content == "managed:managed_tool"
+    assert managed.executed == ["managed_tool"]
+    assert managed.catalog_calls == catalog_calls
+    await outer.close()
+    assert managed.closed == 1
+
+
+async def test_outermost_runtime_rejects_duplicate_tool_names() -> None:
+    parent = NikaToolRuntime()
+    inner = NikaToolRuntime()
+
+    async def _ok(_args: Mapping[str, Any], _ctx: Any) -> Completed:
+        return Completed("ok")
+
+    inner.register(
+        ToolSpec(
+            name="duplicate",
+            description="duplicate",
+            parameters={"type": "object", "properties": {}},
+        ),
+        _ok,
+    )
+    with pytest.raises(ValueError, match="Duplicate tool name 'duplicate'"):
+        parent.wrap_outermost(
+            inner,
+            _routing_identity(),
+            managed_runtimes=(cast(Any, _ManagedRuntimeDouble("duplicate")),),
+        )
+
+
+class _DreamingMaintenanceDouble:
+    def __init__(self) -> None:
+        self.catchup_calls: list[int] = []
+        self.run_calls: list[str | None] = []
+
+    async def run_if_catchup_due(
+        self, *, now: datetime, max_age_hours: int
+    ) -> None:
+        del now
+        self.catchup_calls.append(max_age_hours)
+        return None
+
+    async def run_once(self, *, now_iso: str | None = None) -> None:
+        self.run_calls.append(now_iso)
+        return None
+
+
+def _write_maintenance_config(
+    path: Path, home: Path, *, nightly: str, idle_seconds: int
+) -> None:
+    path.write_text(
+        f'[runtime]\nhome_dir = "{home}"\n'
+        "[dreaming]\n"
+        f'nightly_time = "{nightly}"\n'
+        f"idle_trigger_seconds = {idle_seconds}\n"
+        "catchup_max_age_hours = 24\n",
+        encoding="utf-8",
+    )
+
+
+async def _seed_undreamed_thread(ledger: NikaLedger, key: str) -> None:
+    decision = await ledger.accept_ingress(
+        IngressEnvelope(
+            event_id=f"web:{key}",
+            source="web",
+            thread_key=f"web:{key}",
+            prompt="maintenance",
+            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+        )
+    )
+    assert decision.task is not None
+    await ledger.settle_delivered(decision.task.task_id, "fm_maint", "Done")
+
+
+async def test_serve_maintenance_prunes_purges_and_triggers_dreaming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "maintenance"
+    home.mkdir()
+    now = datetime.now(UTC)
+    config_path = home / "config.toml"
+    _write_maintenance_config(
+        config_path, home, nightly=now.strftime("%H:%M"), idle_seconds=999999
+    )
+    cfg = load_nika_config(config_path)
+    ledger = NikaLedger(home / "maintenance.db")
+    store = SQLiteEventStore(str(home / "maintenance.db"))
+    dreamer = _DreamingMaintenanceDouble()
+    prune_calls: list[int] = []
+    purge_calls: list[int] = []
+
+    def _prune(_self: Any) -> int:
+        prune_calls.append(1)
+        return 0
+
+    async def _purge(
+        _ledger: Any,
+        _store: Any,
+        _attachments: Any,
+        *,
+        retention_days: int,
+    ) -> list[str]:
+        purge_calls.append(retention_days)
+        return []
+
+    monkeypatch.setattr(AttachmentStore, "prune_expired", _prune)
+    monkeypatch.setattr(nika_cli, "purge_eligible_threads", _purge)
+    try:
+        await _seed_undreamed_thread(ledger, "nightly")
+        maintenance = nika_cli._ServeMaintenance(
+            cfg=cfg,
+            ledger=ledger,
+            store=store,
+            attachments=AttachmentStore(home / "attachments"),
+            dreaming=cast(Any, dreamer),
+        )
+        await maintenance.poll(now=now)
+        await maintenance.poll(now=now)
+        assert dreamer.run_calls == [now.isoformat()]
+        assert dreamer.catchup_calls == [24, 24]
+        assert prune_calls == [1]
+        assert purge_calls == [30]
+
+        await maintenance.poll(now=now + timedelta(hours=1))
+        assert prune_calls == [1, 1]
+        assert purge_calls == [30, 30]
+
+        idle_config = home / "idle.toml"
+        _write_maintenance_config(
+            idle_config,
+            home,
+            nightly=(now + timedelta(hours=2)).strftime("%H:%M"),
+            idle_seconds=0,
+        )
+        idle_dreamer = _DreamingMaintenanceDouble()
+        idle_maintenance = nika_cli._ServeMaintenance(
+            cfg=load_nika_config(idle_config),
+            ledger=ledger,
+            store=store,
+            attachments=AttachmentStore(home / "attachments"),
+            dreaming=cast(Any, idle_dreamer),
+        )
+        idle_now = now + timedelta(seconds=1)
+        await idle_maintenance.poll(now=idle_now)
+        assert idle_dreamer.run_calls == [idle_now.isoformat()]
+    finally:
+        store.close()
+        await ledger.close()
+
+
+async def test_dreaming_engine_uses_alias_and_wiki_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "dreaming"
+    memory = home / "memory"
+    memory.mkdir(parents=True)
+    config_path = home / "config.toml"
+    config_path.write_text(
+        f'[runtime]\nhome_dir = "{home}"\nmemory_dir = "{memory}"\n'
+        "[providers.primary]\n"
+        'protocol = "openai"\nbase_url = "http://127.0.0.1:9/v1"\n'
+        'api_key_env = "DREAM_TEST_KEY"\n'
+        "[models.fast]\nprovider = \"primary\"\nmodel_id = \"fast\"\n"
+        "[models.dreaming]\n"
+        'provider = "primary"\nmodel_id = "long-context"\n'
+        f'[wiki.personal]\nroot_path = "{home}/wiki"\n',
+        encoding="utf-8",
+    )
+    cfg = load_nika_config(config_path)
+    ledger = NikaLedger(home / "dreaming.db")
+    store = SQLiteEventStore(str(home / "dreaming.db"))
+    main, _resolver = nika_cli._build_routing_provider_graph(
+        cfg, {"DREAM_TEST_KEY": "secret"}, ledger
+    )
+    captured: dict[str, Any] = {}
+
+    def _capture_analyzer(provider: Any) -> Any:
+        captured["provider"] = provider
+
+        async def _analyze(_text: str) -> Any:
+            raise AssertionError("analyzer must not run during wiring")
+
+        return _analyze
+
+    def _capture_engine(**kwargs: Any) -> Any:
+        captured["engine"] = kwargs
+        return object()
+
+    monkeypatch.setattr(nika_cli, "make_model_analyzer", _capture_analyzer)
+    monkeypatch.setattr(nika_cli, "DreamingEngine", _capture_engine)
+    try:
+        wiki = WikiRegistry(cfg.wikis)
+        result = nika_cli._build_dreaming_engine(
+            cfg=cfg,
+            ledger=ledger,
+            store=store,
+            memory_dir=memory,
+            wiki_registry=wiki,
+            main_routing=main,
+            fallback_provider=main,
+        )
+        assert result is not None
+        assert captured["provider"]._model_alias == "dreaming"
+        assert captured["provider"]._specialist == "dreaming"
+        assert captured["engine"]["memory_dir"] == memory
+        assert captured["engine"]["wiki_registry"] is wiki
+    finally:
+        await main.close()
+        store.close()
+        await ledger.close()
+
+
+def test_eval_and_verify_paths_are_portable() -> None:
+    eval_source = (REPO_ROOT / "src/nika/eval_suites_s3.py").read_text(
+        encoding="utf-8"
+    )
+    verify_source = (REPO_ROOT / "scripts/verify.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "/Users/user/" not in eval_source
+    assert "/Users/user/" not in verify_source
+    assert "Path(sys.executable).parent" in eval_source
+    assert '[sys.executable, "-m", "pytest", "-q"]' in eval_source
+    assert "command -v bits" in verify_source
+    assert "nextloop.__file__" in verify_source
+    assert "NIKA_VENV_BIN" in verify_source
+    assert "BITS_BIN" in verify_source
+    subprocess.run(
+        ["bash", "-n", str(REPO_ROOT / "scripts/verify.sh")], check=True
+    )
