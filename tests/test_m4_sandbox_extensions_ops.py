@@ -940,16 +940,16 @@ def test_runtime_approval_grants_exact_wildcard_and_cleanup() -> None:
     with pytest.raises(ValueError, match="uses"):
         runtime.grant_approval("session", "git_host_push", uses=0)
 
-    runtime.grant_approval("session", "git_host_push", uses=2)
+    runtime.grant_approval("session", " git_host_push ", uses=2)
     runtime.grant_approval("session", "git_host_push")
-    assert runtime.has_approval("session", "git_host_push")
-    assert runtime.consume_approval("session", "git_host_push")
+    assert runtime.has_approval("session", " git_host_push ")
+    assert runtime.consume_approval("session", " git_host_push ")
     assert runtime.consume_approval("session", "git_host_push")
     assert runtime.consume_approval("session", "git_host_push")
     assert not runtime.consume_approval("session", "git_host_push")
 
     runtime.grant_approval("session", "lark_high_risk")
-    runtime.grant_approval("session", "*")
+    runtime.grant_approval("session", " * ")
     assert runtime.consume_approval("session", "lark_high_risk")
     assert runtime.consume_approval("session", "lark_high_risk")
     assert not runtime.has_approval("session", "lark_high_risk")
@@ -1090,6 +1090,7 @@ async def test_git_host_push_rejects_empty_workspace_roots(
     )
     assert result.is_error
     assert calls == []
+    assert runtime.has_approval("direct", "git_host_push")
 
 
 @pytest.mark.parametrize(
@@ -1133,6 +1134,26 @@ async def test_git_host_push_rejects_invalid_remote_and_ref(
     )
     assert result.is_error
     assert calls == []
+    assert runtime.has_approval("direct", "git_host_push")
+
+
+async def test_git_host_push_invalid_path_preserves_grant(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    runtime = NikaToolRuntime()
+    register_sandbox_tools(
+        runtime,
+        SandboxManager(SandboxConfig(workspace_roots=(workspace,))),
+    )
+    runtime.grant_approval("direct", "git_host_push")
+
+    result = await runtime.invoke_direct(
+        "git_host_push", {"repo_path": str(tmp_path)}
+    )
+    assert result.is_error
+    assert runtime.has_approval("direct", "git_host_push")
 
 
 async def test_git_host_push_hardens_argv_and_sanitizes_environment(

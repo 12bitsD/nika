@@ -68,9 +68,11 @@ class _PrefixCapturingProvider:
 
 
 class _ApprovalFlowProvider:
-    def __init__(self) -> None:
+    def __init__(self, gate: asyncio.Event | None = None) -> None:
         self.calls = 0
         self.requests: list[CandidateRequest] = []
+        self.started = asyncio.Event()
+        self._gate = gate
 
     async def complete(
         self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
@@ -78,6 +80,10 @@ class _ApprovalFlowProvider:
         del attempt, cancel
         self.calls += 1
         self.requests.append(request)
+        if self.calls == 1:
+            self.started.set()
+            if self._gate is not None:
+                await self._gate.wait()
         if self.calls <= 2:
             return ModelResponse(
                 tool_calls=(
@@ -215,7 +221,8 @@ async def test_control_decide_approve_grants_resumed_turn_once(
         return CliResult(returncode=0, stdout='{"ok": true}', stderr="")
 
     register_lark_cli_tools(runtime, runner=_fake_runner)
-    provider = _ApprovalFlowProvider()
+    provider_gate = asyncio.Event()
+    provider = _ApprovalFlowProvider(provider_gate)
     packs = {
         SpecialistId.MAIN: SpecialistPack(
             specialist=SpecialistId.MAIN,
@@ -256,18 +263,30 @@ async def test_control_decide_approve_grants_resumed_turn_once(
 
     try:
         approved_sid = await _pause("web:approve_1", "web:approve")
-        approved = await sched.apply_control(
-            ControlAction(
-                action=ControlActionKind.DECIDE,
-                thread_key="web:approve",
-                source="web",
-                approval_id="approval_1",
-                decision="approve",
-                text="proceed",
-            )
+        approve_action = ControlAction(
+            action=ControlActionKind.DECIDE,
+            thread_key="web:approve",
+            source="web",
+            approval_id="approval_1",
+            decision="approve",
+            text="proceed",
         )
-        await sched.drain()
+        approved = await sched.apply_control(approve_action)
         assert approved["ok"] is True
+        await asyncio.wait_for(provider.started.wait(), timeout=1.0)
+        assert runtime._approvals.get(approved_sid) == {"*": 1}
+
+        await ledger.set_task_status(
+            str(approved["task_id"]), TaskStatus.NEED_DECISION
+        )
+        replayed = await sched.apply_control(approve_action)
+        assert replayed["ok"] is True
+        assert runtime._approvals.get(approved_sid) == {"*": 1}
+        assert provider.calls == 1
+        assert runner_calls == []
+
+        provider_gate.set()
+        await sched.drain()
         assert runner_calls == [("drive", "delete", "file_1", "--as", "user")]
         assert provider.calls == 3
         assert any(
@@ -275,6 +294,25 @@ async def test_control_decide_approve_grants_resumed_turn_once(
             for message in provider.requests[-1].messages
         )
         assert not runtime.has_approval(approved_sid, "*")
+
+        deferred_sid = await _pause("web:defer_1", "web:defer")
+        deferred = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key="web:defer",
+                source="web",
+                approval_id="approval_defer",
+                decision="defer",
+            )
+        )
+        await sched.drain()
+        assert deferred == {
+            "ok": False,
+            "action": "decide",
+            "error": "invalid_decision",
+        }
+        assert not runtime.has_approval(deferred_sid, "*")
+        assert provider.calls == 3
 
         rejected_sid = await _pause("web:reject_1", "web:reject")
         rejected = await sched.apply_control(

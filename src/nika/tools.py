@@ -224,24 +224,27 @@ class NikaToolRuntime:
         self, session_id: str, scope: str, *, uses: int = 1
     ) -> None:
         """Grant server-side approval uses for one session and action scope."""
-        if not scope.strip():
+        normalized_scope = scope.strip()
+        if not normalized_scope:
             raise ValueError("Approval scope must be non-empty")
         if uses < 1:
             raise ValueError("Approval uses must be at least 1")
         grants = self._approvals.setdefault(session_id, {})
-        grants[scope] = grants.get(scope, 0) + uses
+        grants[normalized_scope] = grants.get(normalized_scope, 0) + uses
 
     def has_approval(self, session_id: str, scope: str) -> bool:
         """Check exact-scope or wildcard approval without consuming it."""
+        normalized_scope = scope.strip()
         grants = self._approvals.get(session_id, {})
-        return grants.get(scope, 0) > 0 or grants.get("*", 0) > 0
+        return grants.get(normalized_scope, 0) > 0 or grants.get("*", 0) > 0
 
     def consume_approval(self, session_id: str, scope: str) -> bool:
         """Consume one exact-scope approval use, falling back to wildcard."""
+        normalized_scope = scope.strip()
         grants = self._approvals.get(session_id)
         if not grants:
             return False
-        for candidate in (scope, "*"):
+        for candidate in (normalized_scope, "*"):
             remaining = grants.get(candidate, 0)
             if remaining < 1:
                 continue

@@ -695,13 +695,6 @@ def register_sandbox_tools(
         repo_raw = str(args["repo_path"])
         remote = str(args.get("remote", "origin")).strip() or "origin"
         branch = str(args.get("branch", "HEAD")).strip() or "HEAD"
-        if not runtime.consume_approval(ctx.session_id, "git_host_push"):
-            return Completed(
-                f"[NEED_DECISION] git_host_push to {remote}/{branch} for "
-                f"'{repo_raw}' requires a server-side owner approval grant "
-                "after need_decision confirmation.",
-                is_error=True,
-            )
         roots = manager.config.workspace_roots
         if not roots:
             return Completed(
@@ -713,6 +706,13 @@ def register_sandbox_tools(
         if not _valid_git_ref(branch):
             return Completed(f"Invalid git ref: {branch}", is_error=True)
         target = resolve_read_path(repo_raw, roots)
+        if not runtime.consume_approval(ctx.session_id, "git_host_push"):
+            return Completed(
+                f"[NEED_DECISION] git_host_push to {remote}/{branch} for "
+                f"'{repo_raw}' requires a server-side owner approval grant "
+                "after need_decision confirmation.",
+                is_error=True,
+            )
         env = _sanitize_env(os.environ)
         if "SSH_AUTH_SOCK" in os.environ:
             env["SSH_AUTH_SOCK"] = os.environ["SSH_AUTH_SOCK"]
