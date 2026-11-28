@@ -12,6 +12,7 @@ import stat
 import sys
 import threading
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
@@ -49,6 +50,7 @@ from nika.feishu import (
     GroupContextMessage,
     LarkApiFeishuTransport,
     LiveStatusCardSession,
+    PreviewProgressBridge,
     RecordedFeishuTransport,
     derive_feishu_thread_key,
     format_feishu_prompt,
@@ -65,7 +67,12 @@ from nika.feishu_live import (
 from nika.http_app import HttpDaemonDeps, NikaHttpServer, create_http_app
 from nika.packs import load_specialist_packs
 from nika.pocket import PocketAdapter, PocketAdapterDeps
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from nika.scheduler import (
+    ORCHESTRATION_TOOLS,
+    NikaScheduler,
+    SchedulerDeps,
+    TaskDeliveryOwner,
+)
 from nika.tools import NikaToolRuntime
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1575,3 +1582,93 @@ class _WsCallbackScheduler:
     async def apply_control(self, action: Any) -> dict[str, Any]:
         self.controls.append(action)
         return {"ok": True}
+
+
+def test_card_actions_require_thread_and_follow_session_state() -> None:
+    legacy = build_cardkit2_payload("legacy")
+    assert all(
+        element["tag"] != "action" for element in legacy["body"]["elements"]
+    )
+    running = build_cardkit2_payload(
+        "working", thread_key="feishu:dm:oc_1", state="running"
+    )
+    stop = running["body"]["elements"][-1]["actions"][0]
+    assert stop["value"] == {
+        "action": "stop",
+        "thread_key": "feishu:dm:oc_1",
+    }
+    decision = build_cardkit2_payload(
+        "approve",
+        thread_key="feishu:dm:oc_1",
+        state="need_decision",
+        approval_id="task_1",
+    )
+    actions = decision["body"]["elements"][-1]["actions"]
+    assert [item["value"]["decision"] for item in actions] == [
+        "approve",
+        "reject",
+    ]
+    assert all(item["value"]["approval_id"] == "task_1" for item in actions)
+    final = build_cardkit2_payload(
+        "done", thread_key="feishu:dm:oc_1", state="final"
+    )
+    assert all(
+        element["tag"] != "action" for element in final["body"]["elements"]
+    )
+
+
+async def test_scheduler_cards_carry_running_and_decision_context(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "card-actions.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    tx = RecordedFeishuTransport()
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=_SlowOrEchoProvider(),
+            runtime=NikaToolRuntime(),
+            packs=_all_packs(),
+            feishu_transport=tx,
+        )
+    )
+    thread_key = "feishu:dm:oc_actions"
+    decision = await ledger.accept_ingress(
+        IngressEnvelope(
+            event_id="feishu:om_actions",
+            source="feishu_dm",
+            thread_key=thread_key,
+            prompt="needs approval",
+            reply_target=ReplyTarget(
+                ReplyKind.FEISHU_CARD, channel_id="oc_actions"
+            ),
+        )
+    )
+    assert decision.task is not None
+    task = decision.task
+    try:
+        bridge = await sched._start_task_bridge(task)
+        assert isinstance(bridge, PreviewProgressBridge)
+        assert bridge.card.thread_key == thread_key
+        assert tx.action_card_states[-1][:4] == (
+            "send",
+            thread_key,
+            "running",
+            "",
+        )
+
+        paused = replace(task, report_status=ReportStatus.NEED_DECISION)
+        owner = TaskDeliveryOwner(paused, sched._deps, bridge)
+        await owner._send_external(paused, "Approve?", "need_decision")
+        assert tx.action_card_states[-1][:4] == (
+            "patch",
+            thread_key,
+            "need_decision",
+            task.task_id,
+        )
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()

@@ -892,11 +892,17 @@ def _build_dreaming_engine(
 ) -> DreamingEngine | None:
     if memory_dir is None:
         return None
-    provider = (
-        main_routing.for_specialist("dreaming", "dreaming")
-        if main_routing is not None and "dreaming" in cfg.models
-        else fallback_provider
-    )
+    provider = fallback_provider
+    if main_routing is not None:
+        alias = (
+            "dreaming"
+            if "dreaming" in cfg.models
+            and "dreaming" not in cfg.specialists
+            else configured_model_alias(cfg, "dreaming")
+        )
+        candidate = main_routing.for_specialist("dreaming", alias)
+        if candidate.has_usable_backend():
+            provider = candidate
     return DreamingEngine(
         ledger=ledger,
         store=store,
@@ -926,6 +932,7 @@ class _ServeMaintenance:
         self._attachments = attachments
         self._dreaming = dreaming
         self._last_housekeeping_at: datetime | None = None
+        self._last_poll_at: datetime | None = None
         self._last_nightly_day = ""
 
     async def poll(self, *, now: datetime | None = None) -> None:
@@ -941,6 +948,7 @@ class _ServeMaintenance:
             self._last_housekeeping_at = current
         if self._dreaming is not None:
             await self._poll_dreaming(current)
+        self._last_poll_at = current
 
     def _housekeeping_due(self, now: datetime) -> bool:
         return (
@@ -956,17 +964,20 @@ class _ServeMaintenance:
         )
         if catchup is not None:
             return
-        undreamed = await self._ledger.list_undreamed_threads(limit=1)
+        undreamed = await self._ledger.list_undreamed_threads(limit=None)
         if await self._run_nightly_if_due(now, len(undreamed)):
             return
         if not undreamed:
             return
-        last_activity = datetime.fromisoformat(
-            undreamed[0].updated_at.replace("Z", "+00:00")
-        )
-        if last_activity.tzinfo is None:
-            last_activity = last_activity.replace(tzinfo=UTC)
-        idle_for = now - last_activity
+        activities: list[datetime] = []
+        for thread in undreamed:
+            activity = datetime.fromisoformat(
+                thread.updated_at.replace("Z", "+00:00")
+            )
+            if activity.tzinfo is None:
+                activity = activity.replace(tzinfo=UTC)
+            activities.append(activity)
+        idle_for = now - max(activities)
         if idle_for >= timedelta(
             seconds=self._cfg.dreaming.idle_trigger_seconds
         ):
@@ -977,10 +988,16 @@ class _ServeMaintenance:
     ) -> bool:
         assert self._dreaming is not None
         day = now.date().isoformat()
-        if (
-            now.strftime("%H:%M") != self._cfg.dreaming.nightly_time
-            or self._last_nightly_day == day
-        ):
+        if self._last_nightly_day == day:
+            return False
+        configured = datetime.strptime(
+            self._cfg.dreaming.nightly_time, "%H:%M"
+        ).time()
+        target = datetime.combine(now.date(), configured).replace(
+            tzinfo=now.tzinfo or UTC
+        )
+        previous = self._last_poll_at
+        if now < target or (previous is not None and previous >= target):
             return False
         if pending_threads:
             await self._dreaming.run_once(now_iso=now.isoformat())

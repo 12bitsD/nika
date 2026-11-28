@@ -1970,6 +1970,86 @@ async def test_serve_maintenance_prunes_purges_and_triggers_dreaming(
         await ledger.close()
 
 
+def _set_thread_updated(ledger: NikaLedger, key: str, value: str) -> None:
+    with ledger._write_tx() as conn:
+        conn.execute(
+            "UPDATE threads SET updated_at = ? WHERE thread_key = ?",
+            (value, f"web:{key}"),
+        )
+
+
+async def test_idle_dreaming_waits_for_newest_undreamed_thread(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "idle-newest"
+    home.mkdir()
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+    config = home / "config.toml"
+    _write_maintenance_config(
+        config, home, nightly="23:59", idle_seconds=300
+    )
+    ledger = NikaLedger(home / "idle.db")
+    store = SQLiteEventStore(str(home / "idle.db"))
+    dreamer = _DreamingMaintenanceDouble()
+    try:
+        await _seed_undreamed_thread(ledger, "old")
+        await _seed_undreamed_thread(ledger, "fresh")
+        _set_thread_updated(ledger, "old", "2026-11-29T10:00:00+00:00")
+        _set_thread_updated(ledger, "fresh", "2026-11-29T11:59:55+00:00")
+        maintenance = nika_cli._ServeMaintenance(
+            cfg=load_nika_config(config),
+            ledger=ledger,
+            store=store,
+            attachments=AttachmentStore(home / "attachments"),
+            dreaming=cast(Any, dreamer),
+        )
+        await maintenance.poll(now=now)
+        assert dreamer.run_calls == []
+
+        _set_thread_updated(ledger, "fresh", "2026-11-29T11:00:00+00:00")
+        later = now + timedelta(seconds=31)
+        await maintenance.poll(now=later)
+        assert dreamer.run_calls == [later.isoformat()]
+    finally:
+        store.close()
+        await ledger.close()
+
+
+async def test_nightly_dreaming_runs_once_when_poll_crosses_boundary(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "nightly-crossing"
+    home.mkdir()
+    config = home / "config.toml"
+    _write_maintenance_config(
+        config, home, nightly="03:00", idle_seconds=999999
+    )
+    ledger = NikaLedger(home / "nightly.db")
+    store = SQLiteEventStore(str(home / "nightly.db"))
+    dreamer = _DreamingMaintenanceDouble()
+    try:
+        await _seed_undreamed_thread(ledger, "crossing")
+        maintenance = nika_cli._ServeMaintenance(
+            cfg=load_nika_config(config),
+            ledger=ledger,
+            store=store,
+            attachments=AttachmentStore(home / "attachments"),
+            dreaming=cast(Any, dreamer),
+        )
+        await maintenance.poll(
+            now=datetime(2026, 11, 29, 2, 59, 59, tzinfo=UTC)
+        )
+        assert dreamer.run_calls == []
+        crossed = datetime(2026, 11, 29, 3, 0, 1, tzinfo=UTC)
+        await maintenance.poll(now=crossed)
+        assert dreamer.run_calls == [crossed.isoformat()]
+        await maintenance.poll(now=crossed + timedelta(seconds=30))
+        assert dreamer.run_calls == [crossed.isoformat()]
+    finally:
+        store.close()
+        await ledger.close()
+
+
 async def test_dreaming_engine_uses_alias_and_wiki_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1982,9 +2062,12 @@ async def test_dreaming_engine_uses_alias_and_wiki_snapshot(
         "[providers.primary]\n"
         'protocol = "openai"\nbase_url = "http://127.0.0.1:9/v1"\n'
         'api_key_env = "DREAM_TEST_KEY"\n'
+        "[providers.secondary]\n"
+        'protocol = "openai"\nbase_url = "http://127.0.0.1:9/v1"\n'
+        'api_key_env = "DREAM_SECONDARY_KEY"\n'
         "[models.fast]\nprovider = \"primary\"\nmodel_id = \"fast\"\n"
         "[models.dreaming]\n"
-        'provider = "primary"\nmodel_id = "long-context"\n'
+        'provider = "secondary"\nmodel_id = "long-context"\n'
         f'[wiki.personal]\nroot_path = "{home}/wiki"\n',
         encoding="utf-8",
     )
@@ -1992,8 +2075,11 @@ async def test_dreaming_engine_uses_alias_and_wiki_snapshot(
     ledger = NikaLedger(home / "dreaming.db")
     store = SQLiteEventStore(str(home / "dreaming.db"))
     main, _resolver = nika_cli._build_routing_provider_graph(
-        cfg, {"DREAM_TEST_KEY": "secret"}, ledger
+        cfg,
+        {"DREAM_TEST_KEY": "secret", "DREAM_SECONDARY_KEY": "secret"},
+        ledger,
     )
+    missing: RoutingModelProvider | None = None
     captured: dict[str, Any] = {}
 
     def _capture_analyzer(provider: Any) -> Any:
@@ -2026,7 +2112,26 @@ async def test_dreaming_engine_uses_alias_and_wiki_snapshot(
         assert captured["provider"]._specialist == "dreaming"
         assert captured["engine"]["memory_dir"] == memory
         assert captured["engine"]["wiki_registry"] is wiki
+
+        missing, _ = nika_cli._build_routing_provider_graph(
+            cfg, {"DREAM_TEST_KEY": "secret"}, ledger
+        )
+        assert missing.has_usable_backend()
+        captured.clear()
+        fallback = nika_cli._build_dreaming_engine(
+            cfg=cfg,
+            ledger=ledger,
+            store=store,
+            memory_dir=memory,
+            wiki_registry=wiki,
+            main_routing=missing,
+            fallback_provider=missing,
+        )
+        assert fallback is not None
+        assert captured["provider"] is missing
     finally:
+        if missing is not None:
+            await missing.close()
         await main.close()
         store.close()
         await ledger.close()
