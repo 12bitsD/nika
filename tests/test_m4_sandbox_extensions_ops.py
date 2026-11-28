@@ -109,6 +109,8 @@ def _init_mem_repo(mem_dir: Path) -> None:
 
 async def test_real_colima_container_red_team_isolation_and_recovery() -> None:
     if not _docker_available():
+        if os.environ.get("NIKA_REQUIRE_DOCKER") == "1":
+            pytest.fail("Docker required by NIKA_REQUIRE_DOCKER=1 but unavailable")
         pytest.skip("Colima Docker runtime unavailable")
 
     # Colima virtiofs requires bind mounts under $HOME
@@ -130,6 +132,8 @@ async def test_real_colima_container_red_team_isolation_and_recovery() -> None:
     (fake_wiki / "private.md").write_text("WIKI_PRIVATE\n", encoding="utf-8")
 
     denied = (secret_file, fake_ssh, fake_wiki)
+    coder_sbx: DockerPersistentBackend | None = None
+    eval_sbx: DockerPersistentBackend | None = None
     manager: SandboxManager | None = None
     try:
         # 1. Mount guards reject /tmp (outside $HOME) and denied_host_paths
@@ -237,9 +241,19 @@ async def test_real_colima_container_red_team_isolation_and_recovery() -> None:
         )
         assert push_deny.is_error and "[NEED_DECISION]" in push_deny.content
     finally:
-        if manager is not None:
-            await manager.close_all()
-        shutil.rmtree(base, ignore_errors=True)
+        try:
+            if coder_sbx is not None:
+                await coder_sbx.close()
+        finally:
+            try:
+                if eval_sbx is not None:
+                    await eval_sbx.close()
+            finally:
+                try:
+                    if manager is not None:
+                        await manager.close_all()
+                finally:
+                    shutil.rmtree(base, ignore_errors=True)
 
 
 async def test_yomi_hooks_live_chmod_veto_fail_open_and_dynamic_tools(
@@ -802,15 +816,21 @@ async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
             (home / "secrets.env").write_text(
                 "SERVE_TEST_API_KEY=\n", encoding="utf-8"
             )
+            loads_before_missing_key = len(config_loads)
             os.kill(os.getpid(), signal.SIGHUP)
-            await asyncio.sleep(0.1)
+            await _wait_until(
+                lambda: len(config_loads) > loads_before_missing_key
+            )
             missing_key = (await http.get("/api/status")).json()
             assert missing_key["config_reloads"] == 1
             assert deps.provider is working_provider
 
             config_path.write_text("[providers.primary\n", encoding="utf-8")
+            loads_before_broken_config = len(config_loads)
             os.kill(os.getpid(), signal.SIGHUP)
-            await asyncio.sleep(0.1)
+            await _wait_until(
+                lambda: len(config_loads) > loads_before_broken_config
+            )
             broken = (await http.get("/api/status")).json()
             assert broken["config_reloads"] == 1
             assert deps.provider is working_provider
@@ -956,8 +976,10 @@ async def test_serve_legacy_eval_provider_fallback(
 
 
 class _RecordingExecBackend:
-    def __init__(self) -> None:
+    def __init__(self, close_error: RuntimeError | None = None) -> None:
         self.commands: list[str] = []
+        self.close_calls = 0
+        self._close_error = close_error
 
     async def execute(
         self,
@@ -973,7 +995,32 @@ class _RecordingExecBackend:
         return sandbox_module.ExecResult(command, "", 0)
 
     async def close(self) -> None:
-        return None
+        self.close_calls += 1
+        if self._close_error is not None:
+            raise self._close_error
+
+
+async def test_close_all_attempts_every_backend_and_aggregates_failures(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    first = _RecordingExecBackend(RuntimeError("first close failed"))
+    second = _RecordingExecBackend(RuntimeError("second close failed"))
+    healthy = _RecordingExecBackend()
+    manager = SandboxManager(
+        SandboxConfig(workspace_roots=(tmp_path,)),
+        backends={"first": first, "second": second, "healthy": healthy},
+    )
+    caplog.set_level(logging.ERROR, logger="nika.sandbox")
+
+    with pytest.raises(ExceptionGroup) as caught:
+        await manager.close_all()
+
+    assert [str(exc) for exc in caught.value.exceptions] == [
+        "first close failed",
+        "second close failed",
+    ]
+    assert first.close_calls == second.close_calls == healthy.close_calls == 1
+    assert "first" in caplog.text and "second" in caplog.text
 
 
 def _bind_sandbox_identity(runtime: NikaToolRuntime, session_id: str) -> None:

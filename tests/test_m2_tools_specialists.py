@@ -57,6 +57,28 @@ from nika.tools import NikaToolRuntime, OutermostToolRuntime
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+async def _read_background_pid(pid_file: Path) -> int:
+    for _ in range(200):
+        try:
+            raw_pid = await asyncio.to_thread(
+                pid_file.read_text, encoding="utf-8"
+            )
+            return int(raw_pid.strip())
+        except (FileNotFoundError, ValueError):
+            await asyncio.sleep(0.01)
+    raise AssertionError(f"Background child PID was not written: {pid_file}")
+
+
+async def _assert_process_died(pid: int) -> None:
+    for _ in range(200):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"Background child process is still alive: {pid}")
+
+
 class _PrefixCapturingProvider:
     def __init__(self) -> None:
         self.system_hashes: list[str] = []
@@ -654,7 +676,7 @@ async def test_bounded_process_caps_streams_and_forwards_stdin() -> None:
 
 
 async def test_bounded_process_cancel_event_kills_process_group(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     real_killpg = os.killpg
     killed: list[tuple[int, int]] = []
@@ -665,22 +687,32 @@ async def test_bounded_process_cancel_event_kills_process_group(
 
     monkeypatch.setattr(os, "killpg", _spy_killpg)
     cancel = asyncio.Event()
+    pid_file = tmp_path / "bounded-cancel-child.pid"
     task = asyncio.create_task(
         run_bounded_process(
-            ["/bin/sh", "-c", "sleep 0.8 & wait"],
+            [
+                "/bin/sh",
+                "-c",
+                f"/bin/sleep 60 & echo $! > {pid_file}; wait",
+            ],
             max_seconds=5.0,
             cancel=cancel,
         )
     )
-    await asyncio.sleep(0.05)
-    cancel.set()
-    result = await task
+    try:
+        child_pid = await _read_background_pid(pid_file)
+        cancel.set()
+        result = await task
+    finally:
+        cancel.set()
+        await task
 
     assert result.cancelled
     assert result.returncode is None
     assert result.stdout == result.stderr == ""
     assert len(killed) == 1
     assert killed[0][1] == signal.SIGKILL
+    await _assert_process_died(child_pid)
 
 
 async def test_default_lark_runner_preserves_large_json_for_read_back(
@@ -712,69 +744,87 @@ async def test_default_lark_runner_preserves_large_json_for_read_back(
 
 
 async def test_default_lark_runner_kills_process_group_on_timeout(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     real_spawn = asyncio.create_subprocess_exec
     real_wait_for = asyncio.wait_for
     real_killpg = os.killpg
     sessions: list[bool] = []
     killed: list[tuple[int, int]] = []
+    pid_file = tmp_path / "lark-timeout-child.pid"
 
     async def _spawn(*_args: Any, **kwargs: Any) -> Any:
         sessions.append(bool(kwargs.get("start_new_session")))
         return await real_spawn(
-            "/bin/sh", "-c", "sleep 0.8 & wait", **kwargs
+            "/bin/sh",
+            "-c",
+            f"/bin/sleep 60 & echo $! > {pid_file}; wait",
+            **kwargs,
         )
 
     async def _short_wait_for(awaitable: Any, **kwargs: Any) -> Any:
         seconds = float(kwargs["timeout"])
-        shortened = 0.05 if seconds == 30.0 else seconds
+        shortened = 0.2 if seconds == 30.0 else seconds
         return await real_wait_for(awaitable, timeout=shortened)
 
     def _spy_killpg(pgid: int, sig: int) -> None:
         killed.append((pgid, sig))
         real_killpg(pgid, sig)
 
-    monkeypatch.setattr(
-        asyncio, "create_subprocess_exec", _spawn
-    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn)
     monkeypatch.setattr(asyncio, "wait_for", _short_wait_for)
     monkeypatch.setattr(os, "killpg", _spy_killpg)
-    with pytest.raises(TimeoutError):
-        await lark_tools_module._default_lark_cli_runner([])
+    runner = asyncio.create_task(lark_tools_module._default_lark_cli_runner([]))
+    try:
+        child_pid = await _read_background_pid(pid_file)
+        with pytest.raises(TimeoutError):
+            await runner
+    finally:
+        if not runner.done():
+            runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
     assert sessions == [True]
     assert len(killed) == 1
+    await _assert_process_died(child_pid)
 
 
 async def test_default_lark_runner_kills_process_group_on_cancellation(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     real_spawn = asyncio.create_subprocess_exec
     real_killpg = os.killpg
     sessions: list[bool] = []
     killed: list[tuple[int, int]] = []
+    pid_file = tmp_path / "lark-cancel-child.pid"
 
     async def _spawn(*_args: Any, **kwargs: Any) -> Any:
         sessions.append(bool(kwargs.get("start_new_session")))
         return await real_spawn(
-            "/bin/sh", "-c", "sleep 0.8 & wait", **kwargs
+            "/bin/sh",
+            "-c",
+            f"/bin/sleep 60 & echo $! > {pid_file}; wait",
+            **kwargs,
         )
 
     def _spy_killpg(pgid: int, sig: int) -> None:
         killed.append((pgid, sig))
         real_killpg(pgid, sig)
 
-    monkeypatch.setattr(
-        asyncio, "create_subprocess_exec", _spawn
-    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn)
     monkeypatch.setattr(os, "killpg", _spy_killpg)
     task = asyncio.create_task(lark_tools_module._default_lark_cli_runner([]))
-    await asyncio.sleep(0.05)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    try:
+        child_pid = await _read_background_pid(pid_file)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
     assert sessions == [True]
     assert len(killed) == 1
+    await _assert_process_died(child_pid)
 
 
 def test_lark_command_positions_handle_inline_options_and_end_marker() -> None:
