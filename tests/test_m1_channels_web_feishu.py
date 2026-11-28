@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import stat
+import threading
+from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import httpx
+import pytest
 from nextloop import (
     CandidateRequest,
     FinishReason,
@@ -17,8 +22,10 @@ from nextloop import (
     SQLiteEventStore,
 )
 
+import nika.auth as auth_module
+import nika.http_app as http_module
 from nika.attachments import AttachmentStore, OpenAiWhisperTranscriber
-from nika.auth import SingleUserAuth, write_auth_hash
+from nika.auth import SingleUserAuth, verify_password_hash, write_auth_hash
 from nika.config import AuthConfig
 from nika.contracts import (
     ControlActionKind,
@@ -46,8 +53,9 @@ from nika.feishu_live import (
     parse_feishu_multimodal_message,
     parse_lark_card_action,
 )
-from nika.http_app import HttpDaemonDeps, NikaHttpServer
+from nika.http_app import HttpDaemonDeps, NikaHttpServer, create_http_app
 from nika.packs import load_specialist_packs
+from nika.pocket import PocketAdapter, PocketAdapterDeps
 from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from nika.tools import NikaToolRuntime
 
@@ -482,3 +490,351 @@ async def test_cardkit2_degradation_callback_and_bidirectional_web_sync(
         credentials=creds, on_message=_noop, on_card_action=_noop
     )
     assert ws_bridge.connected is False
+
+
+def _fast_password_hash(password: str) -> str:
+    salt = b"\x00" * 16
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, 1
+    )
+    return f"pbkdf2_sha256$1${salt.hex()}${digest.hex()}"
+
+
+def test_auth_unicode_global_pruning_and_capacity() -> None:
+    now = [100.0]
+    auth = SingleUserAuth(
+        password_hash=_fast_password_hash("pw"),
+        config=AuthConfig(
+            max_failed_attempts=2,
+            lockout_seconds=10,
+            session_ttl_hours=1,
+        ),
+        clock=lambda: now[0],
+    )
+    assert not verify_password_hash("\ud800", _fast_password_hash("pw"))
+    assert auth.login("bad-ip", "\ud800").status_code == 401
+    assert not auth.verify_token("tok\u00e9")
+    auth.logout("tok\u00e9")
+
+    first = auth.login("one", "pw").token
+    second = auth.login("two", "pw").token
+    assert first and second
+    now[0] += 3601
+    assert not auth.verify_token("missing")
+    assert not auth._sessions
+    assert not auth._failures
+
+    failures = SingleUserAuth(password_hash=_fast_password_hash("pw"))
+    for idx in range(1025):
+        assert failures.login(f"ip-{idx}", "wrong").status_code == 401
+    assert len(failures._failures) == 1024
+    assert "ip-0" not in failures._failures
+    assert "ip-1024" in failures._failures
+
+    sessions = SingleUserAuth(password_hash=_fast_password_hash("pw"))
+    tokens = [sessions.login("ip", "pw").token for _ in range(129)]
+    assert len(sessions._sessions) == 128
+    assert not sessions.verify_token(tokens[0])
+    assert sessions.verify_token(tokens[-1])
+
+
+async def test_auth_login_async_offloads_and_rechecks_lockout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth = SingleUserAuth(password_hash=_fast_password_hash("pw"))
+    real_to_thread = asyncio.to_thread
+    calls = [0]
+
+    async def _recording_to_thread(
+        func: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        calls[0] += 1
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _recording_to_thread)
+    assert (await auth.login_async("ip", "pw")).ok
+    assert (await auth.login_async("ip", "\ud800")).status_code == 401
+    assert calls[0] == 2
+
+    locked = SingleUserAuth(
+        password_hash=_fast_password_hash("pw"),
+        config=AuthConfig(max_failed_attempts=1),
+    )
+    release = threading.Event()
+
+    def _slow_invalid_hash(password: str, encoded: str) -> bool:
+        del password, encoded
+        release.wait(1)
+        return False
+
+    monkeypatch.setattr(auth_module, "verify_password_hash", _slow_invalid_hash)
+    attempts = [
+        asyncio.create_task(locked.login_async("same-ip", "bad"))
+        for _ in range(3)
+    ]
+    await asyncio.sleep(0.05)
+    release.set()
+    outcomes = await asyncio.gather(*attempts)
+    assert sorted(outcome.status_code for outcome in outcomes) == [
+        401,
+        429,
+        429,
+    ]
+
+
+class _UnusedHttpScheduler:
+    async def stop(self, thread_key: str) -> bool:
+        del thread_key
+        return False
+
+    async def ingest(self, envelope: IngressEnvelope) -> str:
+        del envelope
+        return "unused"
+
+
+def _http_test_deps(
+    *,
+    auth: SingleUserAuth | None = None,
+    attachments: AttachmentStore | None = None,
+    event_bus: OutputEventBus | None = None,
+    pocket_adapter: PocketAdapter | None = None,
+    trusted_proxies: frozenset[str] = frozenset(
+        {"testclient", "127.0.0.1", "::1"}
+    ),
+) -> HttpDaemonDeps:
+    return HttpDaemonDeps(
+        feishu_adapter=FeishuAdapter(
+            scheduler=_UnusedHttpScheduler(), allowlist=frozenset({"ou_owner"})
+        ),
+        pocket_adapter=pocket_adapter,
+        feishu_encrypt_key="encrypt-key",
+        event_bus=event_bus,
+        auth=auth,
+        attachments=attachments,
+        trusted_proxies=trusted_proxies,
+    )
+
+
+async def test_http_proxy_stream_limits_safe_digits_and_uploads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(http_module, "MAX_LOGIN_BYTES", 64)
+    monkeypatch.setattr(http_module, "MAX_WEBHOOK_BYTES", 64)
+    monkeypatch.setattr(http_module, "MAX_ATTACHMENT_BYTES", 64)
+
+    untrusted_auth = SingleUserAuth(
+        password_hash=_fast_password_hash("pw"),
+        config=AuthConfig(max_failed_attempts=1),
+    )
+    untrusted = create_http_app(
+        _http_test_deps(auth=untrusted_auth, trusted_proxies=frozenset())
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=untrusted),
+        base_url="http://test",
+    ) as client:
+        spoofed = await client.post(
+            "/auth/login",
+            json={"password": "bad"},
+            headers={"X-Forwarded-For": "198.51.100.8"},
+        )
+        assert spoofed.status_code == 401
+        assert "198.51.100.8" not in untrusted_auth._failures
+        locked = await client.post("/auth/login", json={"password": "pw"})
+        assert locked.status_code == 429
+
+    ledger = NikaLedger(tmp_path / "http-security.db")
+    bus = OutputEventBus(ledger)
+    auth = SingleUserAuth(password_hash=_fast_password_hash("pw"))
+    try:
+        async with httpx.AsyncClient() as pocket_http:
+            pocket = PocketAdapter(
+                PocketAdapterDeps(
+                    webhook_secret="pocket-secret",
+                    http_client=pocket_http,
+                    feishu_transport=RecordedFeishuTransport(),
+                )
+            )
+            app = create_http_app(
+                _http_test_deps(
+                    auth=auth,
+                    attachments=AttachmentStore(tmp_path / "bounded-atts"),
+                    event_bus=bus,
+                    pocket_adapter=pocket,
+                )
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+            ) as client:
+                forwarded = await client.post(
+                    "/auth/login",
+                    json={"password": "bad"},
+                    headers={
+                        "X-Forwarded-For": "203.0.113.99, 198.51.100.9"
+                    },
+                )
+                assert forwarded.status_code == 401
+                assert set(auth._failures) == {"198.51.100.9"}
+                good = await client.post(
+                    "/auth/login", json={"password": "pw"}
+                )
+                assert good.status_code == 200
+                client.cookies.set("nika_session", good.cookies["nika_session"])
+
+                surrogate = await client.post(
+                    "/auth/login",
+                    content=json.dumps({"password": "\ud800"}).encode(
+                        "ascii"
+                    ),
+                    headers={"Content-Type": "application/json"},
+                )
+                assert surrogate.status_code == 401
+                declared = await client.post(
+                    "/auth/login", content=b"x" * 65
+                )
+                assert declared.status_code == 413
+
+                async def _chunks() -> AsyncIterator[bytes]:
+                    yield b"x" * 32
+                    yield b"x" * 32
+                    yield b"x"
+
+                streamed = await client.post(
+                    "/auth/login", content=_chunks()
+                )
+                assert streamed.status_code == 413
+                feishu = await client.post(
+                    "/webhooks/feishu", content=b"x" * 65
+                )
+                pocket_response = await client.post(
+                    "/webhooks/pocket", content=b"x" * 65
+                )
+                assert feishu.status_code == 413
+                assert pocket_response.status_code == 413
+
+                for timestamp in ("²", "9" * 13):
+                    invalid_sig = await client.post(
+                        "/webhooks/feishu",
+                        content=b"{}",
+                        headers=[
+                            (
+                                b"X-Lark-Request-Timestamp",
+                                timestamp.encode("latin-1"),
+                            ),
+                            (b"X-Lark-Request-Nonce", b"nonce"),
+                            (b"X-Lark-Signature", b"invalid"),
+                        ],
+                    )
+                    assert invalid_sig.status_code == 401
+
+                oversized = await client.post(
+                    "/api/attachments",
+                    files={"file": ("big.bin", b"x" * 100)},
+                )
+                assert oversized.status_code == 413
+                monkeypatch.setattr(
+                    http_module, "MULTIPART_OVERHEAD_BYTES", 1
+                )
+                early = await client.post(
+                    "/api/attachments",
+                    files={"file": ("declared.bin", b"x" * 10)},
+                )
+                assert early.status_code == 413
+
+                multipart_body = (
+                    b"--nika-boundary\r\n"
+                    b"Content-Disposition: form-data; name=\"file\"; "
+                    b"filename=\"chunked.bin\"\r\n"
+                    b"Content-Type: application/octet-stream\r\n\r\n"
+                    + b"x" * 10
+                    + b"\r\n--nika-boundary--\r\n"
+                )
+                streamed_parts: list[bytes] = []
+
+                async def _multipart_chunks() -> AsyncIterator[bytes]:
+                    for offset in range(0, len(multipart_body), 16):
+                        part = multipart_body[offset : offset + 16]
+                        streamed_parts.append(part)
+                        yield part
+
+                chunked = await client.post(
+                    "/api/attachments",
+                    content=_multipart_chunks(),
+                    headers={
+                        "Content-Type": (
+                            "multipart/form-data; boundary=nika-boundary"
+                        )
+                    },
+                )
+                assert chunked.status_code == 413
+                assert len(b"".join(streamed_parts)) < len(multipart_body)
+                malformed = await client.post(
+                    "/api/attachments",
+                    content=b"--nika-boundary\r\n",
+                    headers={
+                        "Content-Type": (
+                            "multipart/form-data; boundary=nika-boundary"
+                        )
+                    },
+                )
+                assert malformed.status_code == 400
+
+                history = await client.get(
+                    "/api/threads/web:t/history?after_seq=١"
+                )
+                assert history.status_code == 200
+                assert http_module._parse_ascii_uint("٩") is None
+                assert http_module._parse_ascii_uint("9" * 13) is None
+                assert http_module._parse_ascii_uint("12") == 12
+    finally:
+        await ledger.close()
+
+
+class _CloseTrackingSocket:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+async def test_http_server_close_cleans_up_on_failure_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _failed_serve() -> None:
+        raise RuntimeError("serve failed")
+
+    failed = NikaHttpServer(_http_test_deps())
+    failed_server = SimpleNamespace(should_exit=False)
+    failed_socket = _CloseTrackingSocket()
+    failed._server = cast(Any, failed_server)
+    failed._socket = cast(Any, failed_socket)
+    failed._serve_task = asyncio.create_task(_failed_serve())
+    await failed.close()
+    assert failed_server.should_exit
+    assert failed_socket.closed
+    assert failed._serve_task is None
+    assert failed._socket is None
+    assert failed._server is None
+
+    timed_out = NikaHttpServer(_http_test_deps())
+    timeout_server = SimpleNamespace(should_exit=False)
+    timeout_socket = _CloseTrackingSocket()
+    serve_task = asyncio.create_task(asyncio.sleep(60))
+    timed_out._server = cast(Any, timeout_server)
+    timed_out._socket = cast(Any, timeout_socket)
+    timed_out._serve_task = serve_task
+
+    async def _always_timeout(awaitable: Any, **kwargs: Any) -> Any:
+        del awaitable, kwargs
+        raise TimeoutError
+
+    monkeypatch.setattr(asyncio, "wait_for", _always_timeout)
+    await timed_out.close()
+    assert serve_task.cancelled()
+    assert timeout_server.should_exit
+    assert timeout_socket.closed
+    assert timed_out._serve_task is None
+    assert timed_out._socket is None
+    assert timed_out._server is None

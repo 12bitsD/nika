@@ -24,6 +24,8 @@ from typing import Any
 
 import uvicorn
 from starlette.applications import Starlette
+from starlette.datastructures import FormData
+from starlette.formparsers import MultiPartException
 from starlette.requests import Request
 from starlette.responses import (
     FileResponse,
@@ -33,8 +35,9 @@ from starlette.responses import (
     StreamingResponse,
 )
 from starlette.routing import Route
+from starlette.types import Message
 
-from .attachments import AttachmentStore
+from .attachments import MAX_ATTACHMENT_BYTES, AttachmentStore
 from .auth import SESSION_COOKIE_NAME, SingleUserAuth, is_https_request
 from .contracts import (
     ControlAction,
@@ -54,10 +57,16 @@ from .scheduler import NikaScheduler
 from .web_ui import load_web_asset
 
 MAX_WEBHOOK_BYTES = 1_048_576
+MAX_LOGIN_BYTES = 16 * 1024
+MULTIPART_OVERHEAD_BYTES = 64 * 1024
 SIGNATURE_MAX_SKEW_SECONDS = 300
 SSE_HEARTBEAT_SECONDS = 15.0
 
 logger = logging.getLogger(__name__)
+
+
+class _PayloadTooLargeError(MultiPartException):
+    """Abort multipart parsing as soon as the streamed body crosses its cap."""
 
 
 @dataclass(frozen=True)
@@ -74,6 +83,7 @@ class HttpDaemonDeps:
     ledger: NikaLedger | None = None
     attachments: AttachmentStore | None = None
     status_provider: Callable[[], dict[str, Any]] | None = None
+    trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 
 
 def _str_field(mapping: Mapping[str, Any], key: str) -> str:
@@ -95,6 +105,54 @@ def _parse_json_object(raw: bytes) -> tuple[dict[str, Any], bool]:
     return {}, False
 
 
+def _parse_ascii_uint(raw: str, *, max_digits: int = 12) -> int | None:
+    if (
+        not raw
+        or len(raw) > max_digits
+        or not raw.isascii()
+        or not raw.isdigit()
+    ):
+        return None
+    return int(raw)
+
+
+def _content_length_exceeds(request: Request, max_bytes: int) -> bool:
+    raw = request.headers.get("content-length", "").strip()
+    if not raw:
+        return False
+    declared = _parse_ascii_uint(raw)
+    return declared is None or declared > max_bytes
+
+
+async def _read_bounded_body(
+    request: Request, max_bytes: int
+) -> tuple[bytes, bool]:
+    if _content_length_exceeds(request, max_bytes):
+        return b"", False
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > max_bytes:
+            return b"", False
+        body.extend(chunk)
+    return bytes(body), True
+
+
+def _bounded_multipart_request(request: Request, max_bytes: int) -> Request:
+    received = [0]
+
+    async def _receive() -> Message:
+        message = await request.receive()
+        if message["type"] == "http.request":
+            received[0] += len(message.get("body", b""))
+            if received[0] > max_bytes:
+                raise _PayloadTooLargeError("payload_too_large")
+        return message
+
+    scope = dict(request.scope)
+    scope.pop("app", None)
+    return Request(scope, _receive)
+
+
 def _extract_feishu_token(payload: Mapping[str, Any]) -> str:
     hdr = payload.get("header")
     if isinstance(hdr, Mapping):
@@ -110,9 +168,10 @@ def _verify_lark_signature(
     ts = _str_field(headers, "x-lark-request-timestamp")
     nonce = _str_field(headers, "x-lark-request-nonce")
     sig = _str_field(headers, "x-lark-signature")
-    if not ts.isdigit() or not nonce or not sig:
+    timestamp = _parse_ascii_uint(ts)
+    if timestamp is None or not nonce or not sig:
         return False
-    if abs(time.time() - int(ts)) > SIGNATURE_MAX_SKEW_SECONDS:
+    if abs(time.time() - timestamp) > SIGNATURE_MAX_SKEW_SECONDS:
         return False
     prefix = f"{ts}{nonce}{encrypt_key}".encode()
     digest = hashlib.sha256(prefix + raw_body).hexdigest()
@@ -236,11 +295,19 @@ def _parse_pocket_payload(
     )
 
 
-def _client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for", "")
-    if fwd:
-        return fwd.split(",", 1)[0].strip()
-    return request.client.host if request.client else "127.0.0.1"
+def _client_ip(request: Request, trusted_proxies: frozenset[str]) -> str:
+    peer = request.client.host if request.client else "127.0.0.1"
+    if peer not in trusted_proxies:
+        return peer
+    hops = [
+        hop.strip()
+        for hop in request.headers.get("x-forwarded-for", "").split(",")
+        if hop.strip()
+    ]
+    for hop in reversed(hops):
+        if hop not in trusted_proxies:
+            return hop
+    return hops[0] if hops else peer
 
 
 def _require_web_auth(
@@ -263,7 +330,7 @@ def _parse_after_seq(request: Request) -> int:
     raw = request.headers.get("last-event-id") or request.query_params.get(
         "after_seq", "0"
     )
-    return int(raw) if raw.isdigit() else 0
+    return _parse_ascii_uint(raw) or 0
 
 
 def _event_wire_dict(ev: Any) -> dict[str, Any]:
@@ -315,8 +382,10 @@ async def _sse_event_stream(
 
 def _build_feishu_route(deps: HttpDaemonDeps) -> Any:
     async def handle_feishu(request: Request) -> Response:
-        body = await request.body()
-        if len(body) > MAX_WEBHOOK_BYTES:
+        body, within_limit = await _read_bounded_body(
+            request, MAX_WEBHOOK_BYTES
+        )
+        if not within_limit:
             return JSONResponse({"error": "payload_too_large"}, status_code=413)
         payload, ok = _parse_json_object(body)
         if not ok:
@@ -342,8 +411,10 @@ def _build_pocket_route(deps: HttpDaemonDeps) -> Any:
             return JSONResponse(
                 {"error": "pocket_not_configured"}, status_code=404
             )
-        body = await request.body()
-        if len(body) > MAX_WEBHOOK_BYTES:
+        body, within_limit = await _read_bounded_body(
+            request, MAX_WEBHOOK_BYTES
+        )
+        if not within_limit:
             return JSONResponse({"error": "payload_too_large"}, status_code=413)
         auth = request.headers.get("authorization", "")
         if not adapter.verify_bearer(auth):
@@ -370,11 +441,15 @@ def _auth_routes(deps: HttpDaemonDeps) -> list[Route]:
             return JSONResponse(
                 {"error": "auth_not_configured"}, status_code=503
             )
-        payload, ok = _parse_json_object(await request.body())
+        body, within_limit = await _read_bounded_body(request, MAX_LOGIN_BYTES)
+        if not within_limit:
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
+        payload, ok = _parse_json_object(body)
         if not ok:
             return JSONResponse({"error": "invalid_json"}, status_code=400)
-        res = deps.auth.login(
-            _client_ip(request), str(payload.get("password", ""))
+        res = await deps.auth.login_async(
+            _client_ip(request, deps.trusted_proxies),
+            str(payload.get("password", "")),
         )
         if not res.ok:
             return JSONResponse(
@@ -564,7 +639,7 @@ def _client_thread_routes(deps: HttpDaemonDeps) -> list[Route]:
         tk = str(request.path_params["thread_key"])
         after = _parse_after_seq(request)
         raw_lim = request.query_params.get("limit", "")
-        lim = int(raw_lim) if raw_lim.isdigit() else 0
+        lim = _parse_ascii_uint(raw_lim) or 0
         return StreamingResponse(
             _sse_event_stream(deps.event_bus, request, tk, after, lim),
             media_type="text/event-stream",
@@ -596,6 +671,43 @@ def _client_thread_routes(deps: HttpDaemonDeps) -> list[Route]:
     ]
 
 
+async def _store_attachment_form(
+    deps: HttpDaemonDeps, form: FormData
+) -> Response:
+    file_obj = form.get("file")
+    if file_obj is None or not hasattr(file_obj, "read"):
+        return JSONResponse({"error": "missing_file"}, status_code=400)
+    content = await file_obj.read(MAX_ATTACHMENT_BYTES + 1)
+    if len(content) > MAX_ATTACHMENT_BYTES:
+        return JSONResponse({"error": "payload_too_large"}, status_code=413)
+    sess_key = str(form.get("session_key", "web"))
+    filename = str(getattr(file_obj, "filename", "upload.bin") or "upload.bin")
+    mime = str(
+        getattr(file_obj, "content_type", "application/octet-stream")
+        or "application/octet-stream"
+    )
+    if deps.attachments is None:
+        return JSONResponse(
+            {"error": "attachments_unavailable"}, status_code=503
+        )
+    try:
+        ref = await asyncio.to_thread(
+            deps.attachments.save_bytes, sess_key, filename, mime, content
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=413)
+    return JSONResponse(
+        {
+            "attachment_id": ref.attachment_id,
+            "kind": ref.kind,
+            "filename": ref.filename,
+            "mime_type": ref.mime_type,
+            "size_bytes": ref.size_bytes,
+            "url": f"/api/attachments/{ref.attachment_id}",
+        }
+    )
+
+
 def _attachment_and_status_routes(deps: HttpDaemonDeps) -> list[Route]:
     async def handle_status(request: Request) -> Response:
         deny = _require_web_auth(deps, request)
@@ -612,35 +724,23 @@ def _attachment_and_status_routes(deps: HttpDaemonDeps) -> list[Route]:
             return JSONResponse(
                 {"error": "attachments_unavailable"}, status_code=503
             )
-        form = await request.form()
-        file_obj = form.get("file")
-        if file_obj is None or not hasattr(file_obj, "read"):
-            return JSONResponse({"error": "missing_file"}, status_code=400)
-        content = await file_obj.read()
-        sess_key = str(form.get("session_key", "web"))
-        filename = str(
-            getattr(file_obj, "filename", "upload.bin") or "upload.bin"
+        max_request_bytes = MAX_ATTACHMENT_BYTES + MULTIPART_OVERHEAD_BYTES
+        if _content_length_exceeds(request, max_request_bytes):
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
+        bounded_request = _bounded_multipart_request(
+            request, max_request_bytes
         )
-        mime = str(
-            getattr(file_obj, "content_type", "application/octet-stream")
-            or "application/octet-stream"
-        )
+        form: FormData | None = None
         try:
-            ref = await asyncio.to_thread(
-                deps.attachments.save_bytes, sess_key, filename, mime, content
-            )
-        except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=413)
-        return JSONResponse(
-            {
-                "attachment_id": ref.attachment_id,
-                "kind": ref.kind,
-                "filename": ref.filename,
-                "mime_type": ref.mime_type,
-                "size_bytes": ref.size_bytes,
-                "url": f"/api/attachments/{ref.attachment_id}",
-            }
-        )
+            form = await bounded_request.form()
+            return await _store_attachment_form(deps, form)
+        except _PayloadTooLargeError:
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
+        except MultiPartException as exc:
+            return JSONResponse({"detail": exc.message}, status_code=400)
+        finally:
+            if form is not None:
+                await form.close()
 
     async def download_att(request: Request) -> Response:
         deny = _require_web_auth(deps, request)
@@ -736,7 +836,7 @@ class NikaHttpServer:
             log_level="warning",
             lifespan="off",
             proxy_headers=True,
-            forwarded_allow_ips="*",
+            forwarded_allow_ips=",".join(sorted(self._deps.trusted_proxies)),
         )
         server = uvicorn.Server(config)
         self._socket = sock
@@ -753,14 +853,29 @@ class NikaHttpServer:
 
     async def close(self) -> None:
         """Gracefully shut down uvicorn and close listening socket."""
-        if self._server is not None:
-            self._server.should_exit = True
-        if self._serve_task is not None:
-            with suppress(asyncio.CancelledError):
-                await asyncio.wait_for(self._serve_task, timeout=5.0)
+        serve_task = self._serve_task
+        sock = self._socket
+        try:
+            if self._server is not None:
+                self._server.should_exit = True
+            if serve_task is not None:
+                try:
+                    await asyncio.wait_for(serve_task, timeout=5.0)
+                except TimeoutError:
+                    logger.warning("Timed out stopping HTTP server")
+                    serve_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await serve_task
+                except asyncio.CancelledError:
+                    logger.debug("HTTP serve task cancelled during shutdown")
+                except Exception:
+                    logger.exception("HTTP serve task failed during shutdown")
+        finally:
+            if serve_task is not None and not serve_task.done():
+                serve_task.cancel()
+            if sock is not None:
+                with suppress(OSError):
+                    sock.close()
             self._serve_task = None
-        if self._socket is not None:
-            with suppress(OSError):
-                self._socket.close()
             self._socket = None
-        self._server = None
+            self._server = None
