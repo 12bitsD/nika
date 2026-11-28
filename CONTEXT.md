@@ -6,28 +6,34 @@ This file defines `nika`'s product vocabulary. Execution terms (`AgentLoop`, `Tu
 
 | Term | Definition |
 |---|---|
-| Unified Internal Envelope | Single ingress shape `{event_id, source, thread_key, prompt, reply_target}` consumed by Nika's core; external apps translate to/from it in thin channel adapters (`FeishuAdapter`, `PocketAdapter`). |
-| Deterministic Scheduler | Pure-code glue (`src/nika/scheduler.py`) owning dedup, thread binding, and task stages in `nika.db`—never inferring routing state from free-form model text. |
-| Specialist Config Pack | Read-only bundle (System Prompt, Skills, tool allowlist) for `main`, `top_talent`, `coder`, `doc_research`, or `eval`; mounted per Task and evolved offline by a separate RSI repo. |
-| 1-hop Thread Binding | Mapping `thread_key` → specialist Task Session so follow-ups in the same Feishu thread/comment reach that specialist directly without re-entering `main`. |
-| `consult_peer` (`depth=1`) | Blind artifact-only peer review tool; scheduler rejects any nested call (`depth >= 1`) to prevent recursive agent loops. |
+| Unified Internal Envelope | Single ingress shape with core fields `{event_id, source, thread_key, prompt, reply_target}` plus optional actor/speaker identity, attachments, requested specialist, and requested workspace. Thin adapters translate Feishu, Web, cron, Pocket, and MCP traffic to/from it. |
+| Nika Ledger | `NikaLedger` (`src/nika/db.py`) owns seven Nika tables in WAL-mode `nika.db`: `ingress_events`, `threads`, `tasks`, `output_events`, `schedules`, `usage_stats`, and the FTS5 virtual table `trace_search_fts`. Nextloop-owned event tables remain untouched. |
+| Deterministic Scheduler | Pure-code glue (`src/nika/scheduler.py`) owning dedup, thread binding, task stages, and specialist execution—never inferring routing state from free-form model text. Task states are `queued`, `running`, `need_decision`, `blocked`, `interrupted`, `done`, and `failed`. |
+| Specialist Config Pack & Route | A read-only `specialists/*/pack.toml` bundle supplies the default prompt, Skills, and tool allowlist for `main`, `top_talent`, `coder`, `doc_research`, or `eval`. A `[specialists.<name>]` route in `~/.nika/config.toml` can override the model alias, registered-tool allowlist, Sandbox Profile, and MCP allowlist; model selection and fallback are resolved by `RoutingModelProvider`. |
+| 1-hop Thread Binding | Mapping `thread_key` → specialist Task Session so follow-ups in the same Feishu thread/comment or Web conversation reach that specialist directly without re-entering `main`. |
+| `consult_peer` (`depth=1`) | Blind artifact-only peer review tool; the scheduler rejects nested calls (`depth >= 1`) and self-review, while tool allowlists and module guards make the review read-only. |
+| OutputEvent & SSE Resume | Ordered progress, text, attachment, decision, state-sync, final, and error events persisted in `output_events`. The Starlette ASGI app replays them for Web/PWA history and SSE using `Last-Event-ID` (or `after_seq`), with heartbeat pings. |
 | Pocket Silent Boundary | Scheduled Pocket tasks write results back to Pocket via one-time `callback_token` and stay off Feishu unless a reminder was requested or the run fails / locks / needs a decision. |
 
 ## Memory & Knowledge
 
 | Term | Definition |
 |---|---|
-| `AGENTS.md` | Persona, expression rules, and static core project/person aliases injected at Session start (`chmod 444`, 100% prompt-cache hit). |
-| Dual-repo Wiki | Nika's long-term memory formed by mounting the existing work (`workwiki`) and personal (`0h`) Git repositories directly—no third private Wiki schema. |
-| H2-TOC Search | `wiki(action="search")` output combining repo/path, native frontmatter, Markdown `## H2` headings with line ranges (`L12-L28`), and body snippets for single-hop `read` targeting. |
-| Git Receipt | Single-line footer (`📝 Wiki: <repo>:<path> (<state>) · rev <sha>`) appended when `wiki(action="upsert")` commits to a mounted Wiki repo, enabling zero-friction `git revert`. |
-| Cross-entry SQLite Recall | `session_ctl(action="recent" \| "inspect")` querying raw first/last message snippets across recent Sessions directly from SQLite (< 1ms, zero LLM overhead). |
+| Frozen System Prefix | A byte-stable per-Session prompt assembled once by `FrozenPrefixAssembler` in strict order: `specialists/_shared/RED_LINES.md` → `~/.nika/memory/roles/<specialist>.md` → `~/.nika/memory/MEMORY.md` (capped at 200 lines). It is cached per `session_id`; edits affect new Sessions, not active ones. Containment, symlink checks, the 200-line cap, and protected-path write guards are enforced in code rather than by filesystem permission bits. |
+| One-layer Memory | The single private Git-backed memory layer at `~/.nika/memory/`, containing global `MEMORY.md`, per-specialist `roles/*.md`, and optional topics/log data. Two-stage Dreaming evolves it with injection guards, a 200-line global-memory cap, and auditable Git commits. |
+| Wiki Registry | Config-driven mounting of existing Git repositories such as `0h` and `WorkWiki` through `[wiki.<name>]`; additional repositories need configuration, not a new schema or code fork. Each entry carries its own scope, protocol, hooks, write boundary, validators, and Git receipts. |
+| Progressive Wiki Disclosure | The Registry tool sequence `wiki_locate` → `wiki_read` → `wiki_propose_or_write`: locate compact metadata and H2 outlines, read the selected page/section, then propose or write within the repository's rules. |
+| H2-TOC Search | Wiki search output combining repository/path, native frontmatter, Markdown `## H2` headings with line locations/ranges, and focused snippets for single-hop read targeting. |
+| Git Receipt | Single-line footer such as `📝 Wiki: <repo>:<path> · rev <short_sha>` returned after a Registry write commits to a mounted Git repository, enabling audit and `git revert`. |
+| Cross-entry SQLite Recall | `session_ctl(action="recent" \| "inspect")` reads recent Session surface snippets from SQLite; `search_trace` performs full-text search over Nika's independent `trace_search_fts` index across Feishu, Web, and other sources. |
+| Protected Behavior Paths | Writes to `AGENTS.md`, `CLAUDE.md`, `skills/**`, `specialists/**`, and `.git/**` are rejected by `workspace.resolve_write_path`; this code-enforced guard replaces reliance on read-only permission bits. |
 
 ## Product capabilities & UX
 
 | Term | Definition |
 |---|---|
-| `Comment-as-Anchor` | Feishu ingress mechanism that automatically slices the commented document passage ±2 surrounding paragraphs into Step 1 context. |
-| Single Live Status Card | One Feishu Interactive Card per Turn patched in place (≤ 1 patch / 2s) for progress, WorkingContext, `/stop`, `ask_user`, and final delivery. |
-| Deep Tool Catalog | Consolidated set of orthogonal tools (`read`, `edit`, `write`, `grep`, `bash`, `wiki`, `pocket`, `feishu_doc`, `gui`, `session_ctl`) plus 3 internal orchestration tools (`dispatch_task`, `report_task`, `consult_peer`). |
-| Step Pacing Watermark | Deterministic runtime hint injected at every 15 Steps in a Turn to prompt convergence, replacing `lite/pro/promax` and `configure_budget`. |
+| `Comment-as-Anchor` | Feishu ingress mechanism that supplies the commented document passage and surrounding context to the task before document editing. |
+| Single Live Status Card | One Feishu CardKit 2.0 card per active task patched in place for progress, WorkingContext, stop/decide controls, and final delivery; state sync is shared with Web/PWA. |
+| Deep Tool Catalog | Declared built-ins cover workspace tools (`read`, `write`, `edit`, `grep`, `bash`), sandbox execution (`sandbox_bash`, `git_host_push`), knowledge (`wiki`, `wiki_locate`, `wiki_read`, `wiki_propose_or_write`, `search_trace`), Feishu (`feishu_doc`, `lark_read`, `lark_full`), and operations (`pocket`, `session_ctl`, `schedule_ctl`), plus `dispatch_task`, `report_task`, and `consult_peer`. Runtime exposure is filtered by registration and per-specialist allowlists; Skills, Yomi dynamic tools, and MCP can add more. |
+| ExecBackend Sandbox | Pluggable execution boundary selected per specialist profile: `none`, Colima-backed `docker_persistent` / `docker_ephemeral`, approval-gated `host_approved`, or the reserved `device_link`. `sandbox_bash` executes through the selected backend; `git_host_push` keeps SSH credentials on the host and requires owner approval. Colima bind mounts must remain under `$HOME` and respect denied host paths. |
+| Step Pacing Watermark | A nextloop-engine feature, not a `src/nika` implementation: `nextloop/contracts.py` sets `pacing_step_interval=15` by default, and `nextloop/events/outcome.py` (`settle_outcomes`) appends a deterministic convergence hint when the Step is a positive multiple of that interval. The nextloop driver supplies the configured interval. |
