@@ -29,6 +29,7 @@ from nextloop import (
     LoopConfig,
     Message,
     ModelProvider,
+    ToolConfig,
     ToolContext,
     ToolEffect,
     ToolExecutionMode,
@@ -75,7 +76,7 @@ from .orchestration import (
 from .packs import SpecialistPack
 from .pocket import PocketCallbackNotice
 from .sessions import iter_surface_messages
-from .tools import NikaToolRuntime
+from .tools import NikaToolRuntime, OutermostToolRuntime
 
 ORCHESTRATION_TOOLS = ("dispatch_task", "report_task", "consult_peer")
 _COMPLETED_PREFIX_LIMIT = 256
@@ -127,7 +128,7 @@ class SchedulerDeps:
     store: EventStore
     provider: ModelProvider
     runtime: NikaToolRuntime
-    packs: Mapping[SpecialistId, SpecialistPack] | Mapping[str, SpecialistPack]
+    packs: Mapping[Any, SpecialistPack]
     feishu_transport: FeishuTransport
     shared_skills_dir: Path | None = None
     pocket_callback_sender: Callable[[PocketCallbackNotice], Any] | None = None
@@ -137,6 +138,8 @@ class SchedulerDeps:
     clock: Callable[[], float] = time.monotonic
     provider_resolver: Callable[[str], ModelProvider] | None = None
     on_feishu_card_created: Callable[[str, str], None] | None = None
+    specialist_tools: Mapping[str, frozenset[str]] | None = None
+    specialist_mcp_configs: Mapping[str, Sequence[ToolConfig]] | None = None
 
 
 @dataclass(frozen=True)
@@ -149,8 +152,7 @@ class RecoverySummary:
 
 
 def _lookup_pack(
-    packs: Mapping[SpecialistId, SpecialistPack]
-    | Mapping[str, SpecialistPack],
+    packs: Mapping[Any, SpecialistPack],
     specialist: SpecialistId | str,
 ) -> SpecialistPack | None:
     by_str: Mapping[Any, SpecialistPack] = packs
@@ -521,13 +523,18 @@ class NikaScheduler:
         prior_msgs: tuple[Message, ...],
     ) -> tuple[ToolRuntime, LoopConfig]:
         """Build allowlist-scoped runtime, skill_view bridge, and LoopConfig."""
-        allowed = (
-            pack.tools
-            if task.kind != TaskKind.CONSULT
-            else frozenset(
-                t for t in pack.tools if t not in CONSULT_FORBIDDEN_TOOLS
-            )
+        configured = (self._deps.specialist_tools or {}).get(
+            str(task.specialist)
         )
+        if configured:
+            registered = {spec.name for spec in self._deps.runtime.catalog()}
+            allowed = frozenset(t for t in configured if t in registered)
+        else:
+            allowed = pack.tools
+        if task.kind == TaskKind.CONSULT:
+            allowed = frozenset(
+                t for t in allowed if t not in CONSULT_FORBIDDEN_TOOLS
+            )
         identity = SessionIdentity(
             session_id=task.session_id,
             task_id=task.task_id,
@@ -562,7 +569,20 @@ class NikaScheduler:
         wrapped = with_result_reads(
             scoped, self._deps.store, loop_cfg.tool_result_bytes
         )
-        return wrapped, loop_cfg
+        mcp_configs = (self._deps.specialist_mcp_configs or {}).get(
+            str(task.specialist), ()
+        )
+        managed = (
+            (CompositeToolRuntime.from_configs(mcp_configs),)
+            if mcp_configs
+            else ()
+        )
+        return (
+            self._deps.runtime.wrap_outermost(
+                wrapped, identity, managed_runtimes=managed
+            ),
+            loop_cfg,
+        )
 
     async def _drain_initial_prompt(
         self, task: TaskRecord, resume_input: str | None
@@ -688,6 +708,8 @@ class NikaScheduler:
         """Run nextloop turn, mark FAILED on unhandled crash, and always clean up."""
         self._live_prefix_sessions.add(ctx.session_id)
         try:
+            if isinstance(ctx.tools, OutermostToolRuntime):
+                await ctx.tools.start()
             return await self._loop.run(ctx)
         except (asyncio.CancelledError, Exception):
             await self._deps.ledger.set_task_status(task_id, TaskStatus.FAILED)
@@ -699,15 +721,25 @@ class NikaScheduler:
                 if bridge is not None:
                     await bridge.flush()
             finally:
-                latest = await self._deps.ledger.get_task(task_id)
-                if latest is None or latest.status in (
-                    TaskStatus.FAILED,
-                    TaskStatus.INTERRUPTED,
-                ):
-                    self._release_prefix(ctx.session_id)
-                elif latest.status == TaskStatus.DONE:
-                    self._complete_prefix(ctx.session_id)
-                self._deps.runtime.cleanup_session(ctx.session_id)
+                try:
+                    if isinstance(ctx.tools, OutermostToolRuntime):
+                        await ctx.tools.close()
+                finally:
+                    latest = await self._deps.ledger.get_task(task_id)
+                    if latest is None or latest.status in (
+                        TaskStatus.FAILED,
+                        TaskStatus.INTERRUPTED,
+                    ):
+                        self._release_prefix(ctx.session_id)
+                    elif latest.status == TaskStatus.DONE:
+                        self._complete_prefix(ctx.session_id)
+                    if latest is not None and latest.status in (
+                        TaskStatus.DONE,
+                        TaskStatus.FAILED,
+                    ):
+                        self._deps.runtime.cleanup_session(ctx.session_id)
+                    else:
+                        self._deps.runtime.cleanup_execution(ctx.session_id)
 
     async def _finalize_non_delivered_outcome(
         self, task_id: str, status: TurnStatus
@@ -726,6 +758,8 @@ class NikaScheduler:
             await self._deps.ledger.set_task_status(task_id, next_status)
             if next_status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
                 self._release_prefix(latest.session_id)
+            if next_status == TaskStatus.FAILED:
+                self._deps.runtime.cleanup_session(latest.session_id)
         return None
 
     async def _recover_running_task(self, task: TaskRecord) -> str:
@@ -913,7 +947,7 @@ class NikaScheduler:
 
     async def _control_decide(self, action: ControlAction) -> dict[str, Any]:
         decision = action.decision.lower()
-        if decision not in ("", "approve", "reject"):
+        if decision not in ("approve", "reject"):
             return {
                 "ok": False,
                 "action": "decide",

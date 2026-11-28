@@ -13,14 +13,17 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import replace
-from typing import Any
+from typing import Any, Protocol
 
+import jsonschema  # type: ignore[import-untyped]
 from nextloop import (
     Completed,
     ToolCall,
     ToolOutcome,
     ToolRegistry,
+    ToolRuntime,
     ToolSpec,
     ValidatedCall,
     ValidationIssue,
@@ -33,6 +36,16 @@ SpecRefiner = Callable[[ToolSpec, Mapping[str, Any]], ToolSpec]
 PreToolHook = Callable[
     [str, Mapping[str, Any], str, str], Awaitable[tuple[bool, str]]
 ]
+
+_PRE_TOOL_HOOK_ACTIVE: ContextVar[bool] = ContextVar(
+    "nika_pre_tool_hook_active", default=False
+)
+
+
+class ManagedToolRuntime(ToolRuntime, Protocol):
+    async def start(self) -> None: ...
+
+    async def close(self) -> None: ...
 
 
 def _apply_refiners(
@@ -133,6 +146,7 @@ class NikaToolRuntime:
         refiner: SpecRefiner | None = None,
     ) -> None:
         """Register a tool handler with an optional dynamic ToolSpec refiner."""
+        jsonschema.Draft202012Validator.check_schema(spec.parameters)
         self._registry.register(spec, handler)
         if refiner is not None:
             self._refiners[spec.name] = refiner
@@ -165,17 +179,10 @@ class NikaToolRuntime:
         cancel: asyncio.Event,
     ) -> ToolOutcome:
         """Execute a validated tool call; unhandled exceptions become error Completed."""
-        if self._pre_tool_hook is not None:
-            ident = self._sessions.get(session_id)
-            spec_name = str(ident.specialist) if ident is not None else ""
-            allowed, reason = await self._pre_tool_hook(
-                call.name, arguments, session_id, spec_name
-            )
-            if not allowed:
-                return Completed(
-                    f"[HOOK_VETO] {reason or 'Blocked by pre_tool_use hook'}",
-                    is_error=True,
-                )
+        if not _PRE_TOOL_HOOK_ACTIVE.get():
+            veto = await self.run_pre_tool_hook(call, arguments, session_id)
+            if veto is not None:
+                return veto
         return await self._registry.execute(
             call,
             arguments,
@@ -183,6 +190,27 @@ class NikaToolRuntime:
             turn=turn,
             step=step,
             cancel=cancel,
+        )
+
+    async def run_pre_tool_hook(
+        self,
+        call: ToolCall,
+        arguments: Mapping[str, Any],
+        session_id: str,
+    ) -> Completed | None:
+        """Run the configured hook and return its veto, if any."""
+        if self._pre_tool_hook is None:
+            return None
+        ident = self._sessions.get(session_id)
+        spec_name = str(ident.specialist) if ident is not None else ""
+        allowed, reason = await self._pre_tool_hook(
+            call.name, arguments, session_id, spec_name
+        )
+        if allowed:
+            return None
+        return Completed(
+            f"[HOOK_VETO] {reason or 'Blocked by pre_tool_use hook'}",
+            is_error=True,
         )
 
     def bind_session(self, identity: SessionIdentity) -> None:
@@ -257,12 +285,26 @@ class NikaToolRuntime:
             return True
         return False
 
-    def cleanup_session(self, session_id: str) -> None:
-        """Release all per-session state when a turn finishes or fails."""
+    def cleanup_execution(self, session_id: str) -> None:
+        """Release execution state while preserving delivery recovery state."""
         self._sessions.pop(session_id, None)
+        self._approvals.pop(session_id, None)
+
+    def cleanup_session(self, session_id: str) -> None:
+        """Release all per-session state after a terminal outcome."""
+        self.cleanup_execution(session_id)
         self._wiki_receipts.pop(session_id, None)
         self._cloud_locked.discard(session_id)
-        self._approvals.pop(session_id, None)
+
+    def wrap_outermost(
+        self,
+        inner: ToolRuntime,
+        identity: SessionIdentity,
+        *,
+        managed_runtimes: Sequence[ManagedToolRuntime] = (),
+    ) -> OutermostToolRuntime:
+        """Apply Nika refiners and hooks around a fully composed runtime."""
+        return OutermostToolRuntime(self, inner, identity, managed_runtimes)
 
     def scope(
         self, identity: SessionIdentity, allowed_tools: frozenset[str]
@@ -299,3 +341,81 @@ class NikaToolRuntime:
         if not isinstance(outcome, Completed):
             raise TypeError(f"Expected Completed tool outcome, got {outcome!r}")
         return outcome
+
+
+class OutermostToolRuntime:
+    """Nika-wide validation and hook boundary around a composed runtime."""
+
+    def __init__(
+        self,
+        parent: NikaToolRuntime,
+        inner: ToolRuntime,
+        identity: SessionIdentity,
+        managed_runtimes: Sequence[ManagedToolRuntime],
+    ) -> None:
+        self._parent = parent
+        self._inner = inner
+        self._identity = identity
+        self._managed = tuple(managed_runtimes)
+
+    def catalog(self) -> Sequence[ToolSpec]:
+        return (
+            *self._inner.catalog(),
+            *(spec for runtime in self._managed for spec in runtime.catalog()),
+        )
+
+    def validate(
+        self, calls: Sequence[ToolCall]
+    ) -> tuple[tuple[ValidatedCall, ...], tuple[ValidationIssue, ...]]:
+        specs = {spec.name: spec for spec in self.catalog()}
+        validated, issues = validate_calls(calls, specs)
+        return self._parent.refine_calls(validated), issues
+
+    async def execute(
+        self,
+        call: ToolCall,
+        arguments: Mapping[str, Any],
+        *,
+        session_id: str,
+        turn: int,
+        step: int,
+        cancel: asyncio.Event,
+    ) -> ToolOutcome:
+        if session_id != self._identity.session_id:
+            return Completed(
+                f"Session identity mismatch: expected {self._identity.session_id}",
+                is_error=True,
+            )
+        veto = await self._parent.run_pre_tool_hook(call, arguments, session_id)
+        if veto is not None:
+            return veto
+        runtime = self._inner
+        if call.name not in {spec.name for spec in runtime.catalog()}:
+            runtime = next(
+                (
+                    candidate
+                    for candidate in self._managed
+                    if call.name in {spec.name for spec in candidate.catalog()}
+                ),
+                runtime,
+            )
+        token = _PRE_TOOL_HOOK_ACTIVE.set(True)
+        try:
+            return await runtime.execute(
+                call,
+                arguments,
+                session_id=session_id,
+                turn=turn,
+                step=step,
+                cancel=cancel,
+            )
+        finally:
+            _PRE_TOOL_HOOK_ACTIVE.reset(token)
+
+    async def start(self) -> None:
+        for runtime in self._managed:
+            await runtime.start()
+
+    async def close(self) -> None:
+        for runtime in reversed(self._managed):
+            await runtime.close()

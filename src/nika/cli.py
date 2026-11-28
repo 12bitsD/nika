@@ -59,6 +59,7 @@ from .feishu import FeishuAdapter, FeishuTransport, RecordedFeishuTransport
 from .feishu_live import FeishuStateSyncListener
 from .http_app import HttpDaemonDeps, NikaHttpServer
 from .lark_tools import register_lark_cli_tools
+from .mcp_bridge import build_nextloop_mcp_configs
 from .models import RoutingModelProvider, configured_model_alias
 from .packs import load_specialist_packs
 from .pocket import PocketAdapter, PocketAdapterDeps
@@ -69,6 +70,7 @@ from .sessions import iter_surface_messages, register_session_tools
 from .tools import NikaToolRuntime
 from .trace_tools import register_trace_tools
 from .wiki_registry import WikiRegistry, register_wiki_registry_tools
+from .workspace import WorkspaceMount, register_workspace_tools
 
 ALL_DECLARED_TOOLS = (
     "wiki",
@@ -239,7 +241,7 @@ def _cmd_check(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     payload: dict[str, Any] = {
         "status": "error" if mount_errors else "ok",
         "nextloop": pkg_version("nextloop"),
-        "specialists": sorted(k.value for k in packs),
+        "specialists": sorted(str(k) for k in packs),
         "db": str(db_path),
         "mount_errors": mount_errors,
     }
@@ -748,11 +750,6 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
             if use_routing
             else load_provider_settings(merged_env, spec.cfg_path)
         )
-        packs = load_specialist_packs(
-            spec.repo / "specialists",
-            available_tools=ALL_DECLARED_TOOLS,
-            shared_skills_dir=spec.repo / "skills",
-        )
         cb_http = httpx.AsyncClient(timeout=15.0)
         clients.append(cb_http)
         provider_http: httpx.AsyncClient | None = None
@@ -776,7 +773,10 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
             atts = AttachmentStore(spec.home_dir / "attachments")
             tx = RecordedFeishuTransport()
             listener = FeishuStateSyncListener(bus=bus, transport=tx)
-            sandbox = SandboxManager(cfg.sandbox)
+            sandbox = SandboxManager.from_config(
+                cfg.sandbox,
+                attachments_dir=spec.home_dir / "attachments",
+            )
             yomi = YomiExtensionEngine(spec.extensions_dir)
             status_state: dict[str, Any] = {
                 "latest_dreamed_at": None,
@@ -798,10 +798,35 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                     for name, route in cfg.specialists.items()
                 },
             )
+            if cfg.sandbox.workspace_roots:
+                register_workspace_tools(
+                    runtime,
+                    WorkspaceMount(roots=cfg.sandbox.workspace_roots),
+                )
             if wiki_reg is not None:
                 register_wiki_registry_tools(runtime, wiki_reg)
             yomi.bind_runtime(runtime)
             yomi.register_dynamic_tools(runtime)
+            packs = load_specialist_packs(
+                spec.repo / "specialists",
+                available_tools=(
+                    *ALL_DECLARED_TOOLS,
+                    *(tool.name for tool in runtime.catalog()),
+                ),
+                shared_skills_dir=spec.repo / "skills",
+            )
+            specialist_tools = {
+                name: frozenset(route.tools)
+                for name, route in cfg.specialists.items()
+                if route.tools
+            }
+            specialist_mcp_configs = {
+                name: build_nextloop_mcp_configs(
+                    cfg.mcp_servers, allowed_names=route.mcp
+                )
+                for name, route in cfg.specialists.items()
+                if route.mcp
+            }
             await yomi.run_lifecycle_hook("daemon_up", {"port": spec.port})
 
             p_adapter = _build_optional_pocket(merged_env, cb_http, tx)
@@ -834,6 +859,8 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                     event_bus=bus,
                     memory_dir=mem_dir,
                     red_lines=red_lines,
+                    specialist_tools=specialist_tools,
+                    specialist_mcp_configs=specialist_mcp_configs,
                 )
             )
             schedule_runner = ScheduleRunner(

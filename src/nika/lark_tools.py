@@ -127,6 +127,7 @@ async def _default_lark_cli_runner(args: Sequence[str]) -> CliResult:
 
 def _command_position_args(args: Sequence[str]) -> list[str]:
     low = [a.lower().strip() for a in args if a.strip()]
+    value_options = {"--as", "--topic", "--format"}
     positioned: list[str] = []
     index = 0
     while index < len(low):
@@ -135,9 +136,7 @@ def _command_position_args(args: Sequence[str]) -> list[str]:
             positioned.extend(low[index + 1 :])
             break
         if token.startswith("-"):
-            if "=" in token:
-                index += 1
-            elif index + 1 < len(low) and not low[index + 1].startswith("-"):
+            if token in value_options and "=" not in token:
                 index += 2
             else:
                 index += 1
@@ -164,6 +163,7 @@ def _is_read_only_verb(token: str) -> bool:
 
 def _read_only_option_prefix_is_safe(args: Sequence[str]) -> bool:
     known_value_options = {"--as", "--topic", "--format"}
+    known_boolean_options = {"--json", "-v", "--verbose"}
     low = [a.lower().strip() for a in args if a.strip()]
     options = True
     index = 0
@@ -172,12 +172,14 @@ def _read_only_option_prefix_is_safe(args: Sequence[str]) -> bool:
         if options and token == "--":
             options = False
         elif options and token.startswith("-"):
-            if "=" in token:
+            option_name = token.split("=", 1)[0]
+            if option_name in known_boolean_options:
                 index += 1
                 continue
-            if token not in known_value_options:
+            if option_name not in known_value_options:
                 return False
-            index += 1
+            if "=" not in token:
+                index += 1
         elif _is_read_only_verb(token):
             return True
         index += 1
@@ -197,12 +199,18 @@ def _is_read_only_command(args: Sequence[str]) -> bool:
 
 def _is_high_risk_command(args: Sequence[str]) -> bool:
     positioned = _command_position_args(args)
-    if (
-        len(positioned) >= 2
-        and positioned[0] == "api"
-        and positioned[1] in ("post", "put", "patch", "delete")
-    ):
-        return True
+    if positioned and positioned[0] == "api":
+        if any(
+            token in ("post", "put", "patch", "delete")
+            for token in positioned[1:]
+        ):
+            return True
+        if (
+            len(positioned) < 2
+            or positioned[1] != "get"
+            or not _read_only_option_prefix_is_safe(args)
+        ):
+            return True
     tokens: set[str] = set()
     for arg in args:
         normalized = (
