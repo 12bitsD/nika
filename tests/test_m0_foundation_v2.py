@@ -483,7 +483,7 @@ async def test_control_action_state_sync_sse_resume_and_two_stage_cleanup(
                 action=ControlActionKind.DECIDE,
                 thread_key="feishu:dm:oc_sync",
                 source="web",
-                approval_id="apr_1",
+                approval_id=dec.task.task_id,
                 decision="approve",
                 text="proceed",
             )
@@ -864,7 +864,7 @@ async def test_control_reject_fails_paused_task_without_resuming(
                 source="web",
                 decision="ReJeCt",
                 text="do not delete",
-                approval_id="approval_reject",
+                approval_id=dec.task.task_id,
             )
         )
         await sched.drain()
@@ -884,7 +884,7 @@ async def test_control_reject_fails_paused_task_without_resuming(
         assert events[0].kind == "state_sync"
         assert events[0].payload["state"] == "decided"
         assert events[0].payload["decision"] == "reject"
-        assert events[0].payload["approval_id"] == "approval_reject"
+        assert events[0].payload["approval_id"] == dec.task.task_id
     finally:
         await sched.close()
         store.close()

@@ -187,8 +187,8 @@ max_failed_attempts = 5
 lockout_seconds = 300
 
 [feishu]
-# 默认直接复用本机 ~/.lark-cli/config.json 中的 appId/appSecret 与 owner_open_id
-credentials_source = "lark_cli"     # "lark_cli" | "env"
+# 显式配置飞书时默认复用 ~/.lark-cli/config.json，缺失凭据必须 fail-fast
+credentials_source = "lark_cli"     # "lark_cli" | "recorded"（仅 dev/test）| "none"（纯 Web）
 lark_cli_config = "~/.lark-cli/config.json"
 owner_open_id = ""                  # 留空时自动取 lark-cli 已登录 User openId
 ws_transport = "lark_oapi"          # "lark_oapi" | "lark_cli_event"
@@ -297,7 +297,7 @@ tools = ["read", "grep", "bash", "report_task"]
 
 **热生效 vs 重载边界**：
 - **免重启即时生效**：`~/.nika/memory/`（`MEMORY.md`、`roles/*.md`、`topics/` 对下一个新会话生效，当前会话冻结前缀保 KV Cache）、`~/.nika/extensions/`（Yomi `hooks/` 与 `tools/` 通过 `chmod ±x` 开关）。
-- **重载生效**：`~/.nika/config.toml` 支持 `nika reload`（发 `SIGHUP` 重新加载模型路由、Wiki Registry、MCP、Sandbox Profile）或 `launchd` 快速重启。
+- **重载生效**：`~/.nika/config.toml` 支持 `nika reload`（发 `SIGHUP` 重新加载模型路由、Wiki Registry、分身工具/MCP 配置、Sandbox Profile/Runtime）或 `launchd` 快速重启。替换前的 Provider/HTTP client 与 Sandbox 等待在途任务结束后关闭，重载候选校验失败则完整保留旧配置。未配置 `[feishu]` 且无飞书环境变量时默认纯 Web fail-closed；`recorded` 必须显式声明。
 
 ---
 

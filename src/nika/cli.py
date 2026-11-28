@@ -24,7 +24,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import version as pkg_version
 from pathlib import Path
@@ -37,6 +37,7 @@ from nextloop import (
     ModelResponse,
     SkillRegistry,
     SQLiteEventStore,
+    ToolConfig,
 )
 
 from .attachments import (
@@ -141,6 +142,16 @@ REDACT_KV_RE = re.compile(
     re.IGNORECASE,
 )
 
+REDACT_ENV_KV_RE = re.compile(
+    r"(?P<prefix>(?<![A-Za-z0-9_])(?:export\s+)?(?P<quote>[\"']?)"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*(?:_API_KEY|_SECRET|_SECRET_KEY|_TOKEN|_PASSWORD)"
+    r"|token|access_token|refresh_token|callback_token|verification_token"
+    r"|encrypt_key|api_key|secret|app_secret|client_secret|password)"
+    r"(?P=quote))(?P<spacing>\s*(?:=|:)\s*)"
+    r"(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;#]+)",
+    re.IGNORECASE,
+)
+
 _CliHandler = Callable[[argparse.Namespace, Mapping[str, str]], int]
 
 logger = logging.getLogger(__name__)
@@ -177,6 +188,19 @@ class _ServeResources:
     provider_cleanup_tasks: set[asyncio.Task[None]] = field(
         default_factory=set
     )
+    config_reload_tasks: set[asyncio.Task[None]] = field(
+        default_factory=set
+    )
+
+
+@dataclass
+class _ConfiguredServeRuntime:
+    sandbox: SandboxManager
+    wiki_registry: WikiRegistry | None
+    runtime: NikaToolRuntime
+    packs: dict[Any, SpecialistPack]
+    specialist_tools: dict[str, frozenset[str]]
+    specialist_mcp_configs: dict[str, tuple[ToolConfig, ...]]
 
 
 class _NoopRecoveryProvider:
@@ -192,25 +216,40 @@ class _NoopRecoveryProvider:
 
 
 class _FailClosedTransport:
+    def __init__(
+        self, reason: str = "Offline recover has no live outbound transport"
+    ) -> None:
+        self._reason = reason
+
     async def send_card(self, channel_id: str, text: str) -> str:
         del channel_id, text
-        raise RuntimeError("Offline recover has no live outbound transport")
+        raise RuntimeError(self._reason)
 
     async def patch_card(self, card_id: str, text: str) -> None:
         del card_id, text
-        raise RuntimeError("Offline recover has no live outbound transport")
+        raise RuntimeError(self._reason)
 
     async def reply_comment(
         self, doc_token: str, comment_id: str, text: str
     ) -> str:
         del doc_token, comment_id, text
-        raise RuntimeError("Offline recover has no live outbound transport")
+        raise RuntimeError(self._reason)
 
 
 def _redact_secrets(text: str) -> str:
-    """Scrub bearer tokens, API keys, and JSON secret fields before export."""
+    """Scrub bearer tokens and JSON, shell, env, or YAML secret fields."""
     step1 = REDACT_TOKEN_RE.sub("[REDACTED]", text)
-    return REDACT_KV_RE.sub(r"\1[REDACTED]\3", step1)
+    step2 = REDACT_KV_RE.sub(r"\1[REDACTED]\3", step1)
+    def _replace_env_secret(match: re.Match[str]) -> str:
+        value = match.group("value")
+        redacted = (
+            f"{value[0]}[REDACTED]{value[0]}"
+            if value[:1] in ('"', "'")
+            else "[REDACTED]"
+        )
+        return f"{match.group('prefix')}{match.group('spacing')}{redacted}"
+
+    return REDACT_ENV_KV_RE.sub(_replace_env_secret, step2)
 
 
 @contextmanager
@@ -246,22 +285,94 @@ def _probe_cmd_ok(argv: Sequence[str]) -> bool:
         return False
 
 
+async def _check_serve_assembly(
+    repo_root: Path,
+    cfg_path: Path,
+    db_path: Path,
+    env: Mapping[str, str],
+) -> dict[str, Any]:
+    cfg = load_nika_config(cfg_path)
+    merged_env = {
+        **load_secrets_env(cfg.runtime.home_dir / "secrets.env"),
+        **dict(env),
+    }
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    callback_http = httpx.AsyncClient(timeout=15.0)
+    configured: _ConfiguredServeRuntime | None = None
+    provider: ModelProvider | None = None
+    provider_http: httpx.AsyncClient | None = None
+    try:
+        _select_feishu_transport(cfg, merged_env)
+        configured = _build_configured_serve_runtime(
+            repo_root=repo_root,
+            cfg=cfg,
+            store=store,
+            ledger=ledger,
+            yomi=YomiExtensionEngine(cfg.runtime.extensions_dir),
+            env=merged_env,
+            callback_http=callback_http,
+        )
+        if cfg.providers and cfg.models:
+            provider, _ = _build_routing_provider_graph(
+                cfg, merged_env, ledger
+            )
+        else:
+            legacy_path = Path(
+                merged_env.get(
+                    "NIKA_PROVIDER_CONFIG",
+                    str(repo_root / ".local" / "eval_provider.json"),
+                )
+            )
+            settings = load_provider_settings(merged_env, legacy_path)
+            provider_http = build_http_client(settings)
+            provider = build_openai_provider(settings, provider_http)
+        available = _serve_available_tool_names(configured.runtime)
+        disabled = {
+            tool: _tool_backend_hint(tool)
+            for tool in ALL_DECLARED_TOOLS
+            if tool not in available
+        }
+        return {
+            "specialists": sorted(str(k) for k in configured.packs),
+            "tools": sorted(available),
+            "disabled_tools": disabled,
+        }
+    finally:
+        if provider is not None:
+            await _close_model_provider(provider)
+        if provider_http is not None:
+            await provider_http.aclose()
+        if configured is not None:
+            await configured.sandbox.close_all()
+        await callback_http.aclose()
+        store.close()
+        await ledger.close()
+
+
+def _resolve_check_config_path(
+    ns: argparse.Namespace, env: Mapping[str, str]
+) -> Path | None:
+    cfg_arg = str(getattr(ns, "config", "") or "")
+    if cfg_arg:
+        return Path(cfg_arg).expanduser()
+    home = env.get("NIKA_HOME", "").strip()
+    if not home:
+        return None
+    candidate = Path(home).expanduser() / "config.toml"
+    return candidate if candidate.is_file() else None
+
+
 def _cmd_check(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
-    """Verify nextloop, specialist packs, ledger boot, and v2 config guards."""
-    del env
+    """Validate the production serve assembly and local boot prerequisites."""
     repo_root, db_path = Path(ns.repo_root), Path(ns.db)
     verify_nextloop_version()
-    packs = load_specialist_packs(
-        repo_root / "specialists",
-        available_tools=ALL_DECLARED_TOOLS,
-        shared_skills_dir=repo_root / "skills",
-    )
-    ledger = NikaLedger(db_path)
-    asyncio.run(ledger.close())
-    cfg_arg = getattr(ns, "config", "")
+    cfg_path = _resolve_check_config_path(ns, env)
     mount_errors: list[str] = []
-    if cfg_arg:
-        cfg = load_nika_config(Path(cfg_arg))
+    assembly: dict[str, Any] = {}
+    assembly_error = ""
+    if cfg_path is not None:
+        cfg = load_nika_config(cfg_path)
         mount_errors = validate_colima_mount_paths(
             (
                 *cfg.sandbox.workspace_roots,
@@ -269,15 +380,32 @@ def _cmd_check(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
                 cfg.runtime.attachments_dir,
             )
         )
+        try:
+            assembly = asyncio.run(
+                _check_serve_assembly(repo_root, cfg_path, db_path, env)
+            )
+        except Exception as exc:
+            assembly_error = str(exc)
+    else:
+        packs = load_specialist_packs(
+            repo_root / "specialists",
+            available_tools=ALL_DECLARED_TOOLS,
+            shared_skills_dir=repo_root / "skills",
+        )
+        assembly = {"specialists": sorted(str(k) for k in packs)}
+        asyncio.run(NikaLedger(db_path).close())
+    failed = bool(mount_errors or assembly_error)
     payload: dict[str, Any] = {
-        "status": "error" if mount_errors else "ok",
+        "status": "error" if failed else "ok",
         "nextloop": pkg_version("nextloop"),
-        "specialists": sorted(str(k) for k in packs),
         "db": str(db_path),
         "mount_errors": mount_errors,
+        **assembly,
     }
+    if assembly_error:
+        payload["assembly_error"] = assembly_error
     print(json.dumps(payload, ensure_ascii=False))
-    return 1 if mount_errors else 0
+    return 1 if failed else 0
 
 
 async def _status_db_snapshot(
@@ -459,13 +587,19 @@ async def _export_task_row(
     }
 
 
+_SPECIALIST_EXPORT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
 def _write_grouped_jsonl(
     out_dir: Path, rows: Sequence[dict[str, Any]]
 ) -> dict[str, int]:
     out_dir.mkdir(parents=True, exist_ok=True)
     grouped: dict[str, list[str]] = {}
     for row in rows:
-        grouped.setdefault(str(row["specialist"]), []).append(
+        specialist = str(row["specialist"])
+        if not _SPECIALIST_EXPORT_NAME_RE.fullmatch(specialist):
+            raise ValueError(f"Unsafe specialist name for export: {specialist!r}")
+        grouped.setdefault(specialist, []).append(
             json.dumps(row, ensure_ascii=False)
         )
     counts: dict[str, int] = {}
@@ -567,12 +701,42 @@ def _build_optional_pocket(
 
 
 def _select_feishu_transport(
-    cfg: NikaConfig,
+    cfg: NikaConfig, env: Mapping[str, str] | None = None
 ) -> tuple[FeishuTransport, FeishuAppCredentials | None]:
+    source = cfg.feishu.credentials_source.strip().lower()
+    feishu_env = env or {}
+    env_expects_feishu = any(
+        feishu_env.get(key, "").strip()
+        for key in ("NIKA_FEISHU_ALLOWLIST", "NIKA_OWNER_DM_CHANNEL")
+    )
+    if source in ("none", "disabled") and not env_expects_feishu:
+        return (
+            _FailClosedTransport(
+                "Feishu is disabled by credentials_source='none'"
+            ),
+            None,
+        )
+    if source == "recorded":
+        return RecordedFeishuTransport(), None
+    if source not in ("lark_cli", "none", "disabled"):
+        raise ValueError(
+            f"Unsupported feishu.credentials_source '{source}'; "
+            "use 'lark_cli', 'recorded', or 'none'"
+        )
     config_path = cfg.feishu.lark_cli_config.expanduser()
     if not config_path.is_file():
-        return RecordedFeishuTransport(), None
-    credentials = load_feishu_credentials(config_path)
+        raise FileNotFoundError(
+            f"Feishu credentials are required but {config_path} is missing. "
+            "Configure [feishu].lark_cli_config and lark-cli auth, set "
+            "credentials_source='recorded' explicitly for dev/test, or use "
+            "credentials_source='none' for a pure-Web deployment."
+        )
+    try:
+        credentials = load_feishu_credentials(config_path)
+    except Exception as exc:
+        raise ValueError(
+            f"Unable to load Feishu credentials from {config_path}: {exc}"
+        ) from exc
     transport = LarkApiFeishuTransport(
         credentials.app_id, credentials.app_secret
     )
@@ -809,17 +973,42 @@ async def _close_replaced_provider(
             await client.aclose()
 
 
+async def _retire_serve_runtime(
+    provider: ModelProvider | None,
+    client: httpx.AsyncClient | None,
+    wait_for: Sequence[asyncio.Task[None]],
+    sandbox: SandboxManager | None,
+) -> None:
+    try:
+        if wait_for:
+            await asyncio.gather(*wait_for, return_exceptions=True)
+        await _close_replaced_provider(provider, client)
+    finally:
+        if sandbox is not None:
+            await sandbox.close_all()
+
+
 def _track_replaced_provider(
     resources: _ServeResources,
     provider: ModelProvider | None,
     client: httpx.AsyncClient | None,
+    *,
+    wait_for: Sequence[asyncio.Task[None]] = (),
+    sandbox: SandboxManager | None = None,
 ) -> None:
-    if provider is None and client is None:
+    if provider is None and client is None and sandbox is None:
         return
     if client is not None:
         with suppress(ValueError):
             resources.clients.remove(client)
-    task = asyncio.create_task(_close_replaced_provider(provider, client))
+
+    async def _cleanup() -> None:
+        try:
+            await _retire_serve_runtime(provider, client, wait_for, sandbox)
+        except Exception:
+            logger.exception("Failed to retire replaced serve runtime")
+
+    task = asyncio.create_task(_cleanup())
     resources.provider_cleanup_tasks.add(task)
     task.add_done_callback(resources.provider_cleanup_tasks.discard)
 
@@ -836,9 +1025,11 @@ async def _stop_serve_background(
         await asyncio.to_thread(resources.ws_bridge.stop)
     if resources.listener is not None:
         await resources.listener.stop()
-    if resources.provider_cleanup_tasks:
+    for task in tuple(resources.config_reload_tasks):
+        task.cancel()
+    if resources.config_reload_tasks:
         await asyncio.gather(
-            *tuple(resources.provider_cleanup_tasks), return_exceptions=True
+            *tuple(resources.config_reload_tasks), return_exceptions=True
         )
 
 
@@ -853,6 +1044,10 @@ async def _close_serve_runtime(resources: _ServeResources, port: int) -> None:
         await resources.sandbox.close_all()
     if resources.active_provider is not None:
         await _close_model_provider(resources.active_provider)
+    if resources.provider_cleanup_tasks:
+        await asyncio.gather(
+            *tuple(resources.provider_cleanup_tasks), return_exceptions=True
+        )
 
 
 async def _close_serve_storage(resources: _ServeResources) -> None:
@@ -957,6 +1152,12 @@ class _ServeMaintenance:
         self._last_housekeeping_at: datetime | None = None
         self._last_poll_at: datetime | None = None
         self._last_nightly_day = ""
+
+    def reconfigure(
+        self, cfg: NikaConfig, dreaming: DreamingEngine | None
+    ) -> None:
+        self._cfg = cfg
+        self._dreaming = dreaming
 
     async def poll(self, *, now: datetime | None = None) -> None:
         current = now or datetime.now(UTC)
@@ -1118,7 +1319,10 @@ def _assemble_serve_tool_runtime(
     if cfg.sandbox.workspace_roots:
         register_workspace_tools(
             runtime,
-            WorkspaceMount(roots=cfg.sandbox.workspace_roots),
+            WorkspaceMount(
+                roots=cfg.sandbox.workspace_roots,
+                scratch_roots=(cfg.sandbox.scratch_root,),
+            ),
         )
     _register_configured_wiki_tools(runtime, cfg, wiki_registry)
     _register_configured_feishu_doc_tools(
@@ -1144,18 +1348,71 @@ def _serve_available_tool_names(runtime: NikaToolRuntime) -> frozenset[str]:
 
 
 def _load_serve_packs(
-    repo_root: Path, runtime: NikaToolRuntime
+    repo_root: Path,
+    runtime: NikaToolRuntime,
+    cfg: NikaConfig | None = None,
 ) -> dict[Any, SpecialistPack]:
     available = _serve_available_tool_names(runtime)
     shared_skills_dir = repo_root / "skills"
-    SkillRegistry(
-        [shared_skills_dir], available_tools=tuple(sorted(available))
-    )
-    return load_specialist_packs(
+    packs = load_specialist_packs(
         repo_root / "specialists",
-        available_tools=tuple(sorted(available)),
+        available_tools=ALL_DECLARED_TOOLS,
         shared_skills_dir=shared_skills_dir,
     )
+    narrowed: dict[Any, SpecialistPack] = {}
+    for key, pack in packs.items():
+        route = (
+            cfg.specialists.get(str(pack.specialist))
+            if cfg is not None
+            else None
+        )
+        effective = (
+            frozenset(route.tools)
+            if route is not None and route.tools
+            else pack.tools & available
+        )
+        enabled_skills: list[str] = []
+        skill_dirs: list[Path] = []
+        for declared in pack.skills:
+            skill_dir = shared_skills_dir / declared
+            specs = SkillRegistry([skill_dir]).list()
+            required = {
+                tool for spec in specs for tool in spec.requires_tools
+            }
+            if required <= effective and required <= available:
+                enabled_skills.append(declared)
+                skill_dirs.append(skill_dir)
+        registry = (
+            SkillRegistry(
+                skill_dirs,
+                available_tools=tuple(
+                    sorted(effective | {"skill_view", "read_tool_result"})
+                ),
+            )
+            if skill_dirs
+            else None
+        )
+        narrowed[key] = replace(
+            pack,
+            tools=effective,
+            skills=tuple(enabled_skills),
+            skill_registry=registry,
+        )
+    return narrowed
+
+
+def _tool_backend_hint(tool: str) -> str:
+    if tool in {"read", "write", "edit", "grep", "bash"}:
+        return "configure sandbox.workspace_roots"
+    if tool == "wiki":
+        return "configure both [wiki.work] and [wiki.personal]"
+    if tool in {"wiki_locate", "wiki_read", "wiki_propose_or_write"}:
+        return "configure at least one [wiki.<name>] repository"
+    if tool == "feishu_doc":
+        return "install and authenticate lark-cli"
+    if tool == "pocket":
+        return "set both NIKA_POCKET_BASE_URL and NIKA_POCKET_TOKEN"
+    return "register its backend or remove it from the specialist route"
 
 
 def _serve_specialist_tools(
@@ -1163,18 +1420,73 @@ def _serve_specialist_tools(
 ) -> dict[str, frozenset[str]]:
     available = _serve_available_tool_names(runtime)
     overrides: dict[str, frozenset[str]] = {}
+    errors: list[str] = []
     for name, route in cfg.specialists.items():
         if not route.tools:
             continue
         configured = frozenset(route.tools)
         missing = sorted(configured - available)
         if missing:
-            raise ValueError(
-                f"specialists.{name}.tools has no runtime handler: "
-                f"{', '.join(missing)}"
+            hints = sorted({_tool_backend_hint(tool) for tool in missing})
+            errors.append(
+                f"specialists.{name}.tools unavailable: {', '.join(missing)} "
+                f"({'; '.join(hints)})"
             )
         overrides[name] = configured
+    if errors:
+        raise ValueError(
+            "Configured specialist tools lack required backends:\n"
+            + "\n".join(errors)
+        )
     return overrides
+
+
+def _build_configured_serve_runtime(
+    *,
+    repo_root: Path,
+    cfg: NikaConfig,
+    store: SQLiteEventStore,
+    ledger: NikaLedger,
+    yomi: YomiExtensionEngine,
+    env: Mapping[str, str],
+    callback_http: httpx.AsyncClient,
+    lark_cli_available: bool | None = None,
+    feishu_doc_transport: FeishuDocTransport | None = None,
+) -> _ConfiguredServeRuntime:
+    wiki_registry = WikiRegistry(cfg.wikis) if cfg.wikis else None
+    sandbox = SandboxManager.from_config(
+        cfg.sandbox,
+        attachments_dir=cfg.runtime.attachments_dir,
+    )
+    runtime = _assemble_serve_tool_runtime(
+        cfg=cfg,
+        store=store,
+        ledger=ledger,
+        sandbox=sandbox,
+        wiki_registry=wiki_registry,
+        yomi=yomi,
+        env=env,
+        callback_http=callback_http,
+        lark_cli_available=lark_cli_available,
+        feishu_doc_transport=feishu_doc_transport,
+    )
+    packs = _load_serve_packs(repo_root, runtime, cfg)
+    specialist_tools = _serve_specialist_tools(cfg, runtime)
+    specialist_mcp_configs = {
+        name: build_nextloop_mcp_configs(
+            cfg.mcp_servers, allowed_names=route.mcp
+        )
+        for name, route in cfg.specialists.items()
+        if route.mcp
+    }
+    return _ConfiguredServeRuntime(
+        sandbox=sandbox,
+        wiki_registry=wiki_registry,
+        runtime=runtime,
+        packs=packs,
+        specialist_tools=specialist_tools,
+        specialist_mcp_configs=specialist_mcp_configs,
+    )
 
 
 async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
@@ -1222,13 +1534,9 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                 cfg.runtime.attachments_dir,
                 ttl_days=cfg.runtime.attachments_ttl_days,
             )
-            tx, feishu_credentials = _select_feishu_transport(cfg)
+            tx, feishu_credentials = _select_feishu_transport(cfg, merged_env)
             allowlist = _feishu_allowlist(cfg, feishu_credentials, merged_env)
             listener = FeishuStateSyncListener(bus=bus, transport=tx)
-            sandbox = SandboxManager.from_config(
-                cfg.sandbox,
-                attachments_dir=cfg.runtime.attachments_dir,
-            )
             yomi = YomiExtensionEngine(spec.extensions_dir)
             status_state: dict[str, Any] = {
                 "latest_dreamed_at": None,
@@ -1237,26 +1545,22 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                 "config_reloads": 0,
                 "feishu_live": feishu_credentials is not None,
             }
-
-            runtime = _assemble_serve_tool_runtime(
+            configured = _build_configured_serve_runtime(
+                repo_root=spec.repo,
                 cfg=cfg,
                 store=store,
                 ledger=ledger,
-                sandbox=sandbox,
-                wiki_registry=wiki_reg,
                 yomi=yomi,
                 env=merged_env,
                 callback_http=cb_http,
             )
-            packs = _load_serve_packs(spec.repo, runtime)
-            specialist_tools = _serve_specialist_tools(cfg, runtime)
-            specialist_mcp_configs = {
-                name: build_nextloop_mcp_configs(
-                    cfg.mcp_servers, allowed_names=route.mcp
-                )
-                for name, route in cfg.specialists.items()
-                if route.mcp
-            }
+            sandbox = configured.sandbox
+            resources.sandbox = sandbox
+            wiki_reg = configured.wiki_registry
+            runtime = configured.runtime
+            packs = configured.packs
+            specialist_tools = configured.specialist_tools
+            specialist_mcp_configs = configured.specialist_mcp_configs
             await yomi.run_lifecycle_hook("daemon_up", {"port": spec.port})
 
             p_adapter = _build_optional_pocket(merged_env, cb_http, tx)
@@ -1325,6 +1629,7 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                 attachments=atts,
                 dreaming=dreaming,
             )
+            reload_lock = asyncio.Lock()
 
             async def _poll_schedules() -> None:
                 while True:
@@ -1333,7 +1638,8 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                         await _refresh_status_health(
                             status_state, mem_dir, ledger
                         )
-                        await maintenance.poll()
+                        async with reload_lock:
+                            await maintenance.poll()
                     except asyncio.CancelledError:
                         raise
                     except Exception:
@@ -1352,49 +1658,110 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                     **status_state,
                 }
 
-            def _reload_config() -> None:
+            async def _reload_config_async() -> None:
                 assert sched is not None
-                previous_provider = resources.active_provider
-                previous_http = resources.provider_http
-                next_provider: ModelProvider | None = None
-                next_http: httpx.AsyncClient | None = None
-                try:
-                    next_cfg = load_nika_config(spec.home_dir / "config.toml")
-                    next_env = {
-                        **load_secrets_env(spec.home_dir / "secrets.env"),
-                        **dict(env),
-                    }
-                    next_resolver: Callable[[str], ModelProvider] | None = None
-                    if next_cfg.providers and next_cfg.models:
-                        next_provider, next_resolver = (
-                            _build_routing_provider_graph(
-                                next_cfg, next_env, ledger
+                async with reload_lock:
+                    previous_provider = resources.active_provider
+                    previous_http = resources.provider_http
+                    previous_sandbox = resources.sandbox
+                    previous_tasks = tuple(sched._bg_tasks)
+                    next_provider: ModelProvider | None = None
+                    next_http: httpx.AsyncClient | None = None
+                    next_configured: _ConfiguredServeRuntime | None = None
+                    try:
+                        next_cfg = load_nika_config(
+                            spec.home_dir / "config.toml"
+                        )
+                        next_env = {
+                            **load_secrets_env(spec.home_dir / "secrets.env"),
+                            **dict(env),
+                        }
+                        next_configured = _build_configured_serve_runtime(
+                            repo_root=spec.repo,
+                            cfg=next_cfg,
+                            store=store,
+                            ledger=ledger,
+                            yomi=yomi,
+                            env=next_env,
+                            callback_http=cb_http,
+                        )
+                        next_resolver: Callable[[str], ModelProvider] | None = (
+                            None
+                        )
+                        if next_cfg.providers and next_cfg.models:
+                            next_provider, next_resolver = (
+                                _build_routing_provider_graph(
+                                    next_cfg, next_env, ledger
+                                )
                             )
+                        else:
+                            next_settings = load_provider_settings(
+                                next_env, spec.cfg_path
+                            )
+                            next_http = build_http_client(next_settings)
+                            clients.append(next_http)
+                            next_provider = build_openai_provider(
+                                next_settings, next_http
+                            )
+                        assert next_provider is not None
+                        next_dreaming = _build_dreaming_engine(
+                            cfg=next_cfg,
+                            ledger=ledger,
+                            store=store,
+                            memory_dir=mem_dir,
+                            wiki_registry=next_configured.wiki_registry,
+                            main_routing=(
+                                next_provider
+                                if isinstance(
+                                    next_provider, RoutingModelProvider
+                                )
+                                else None
+                            ),
+                            fallback_provider=next_provider,
                         )
-                    else:
-                        next_settings = load_provider_settings(
-                            next_env, spec.cfg_path
+                    except Exception:
+                        _track_replaced_provider(
+                            resources,
+                            next_provider,
+                            next_http,
+                            sandbox=(
+                                next_configured.sandbox
+                                if next_configured is not None
+                                else None
+                            ),
                         )
-                        next_http = build_http_client(next_settings)
-                        clients.append(next_http)
-                        next_provider = build_openai_provider(
-                            next_settings, next_http
+                        logger.exception(
+                            "Failed to reload Nika config; keeping current"
                         )
-                except Exception:
-                    _track_replaced_provider(
-                        resources, next_provider, next_http
+                        return
+                    assert next_provider is not None
+                    deps = sched._deps
+                    deps.runtime = next_configured.runtime
+                    deps.packs = next_configured.packs
+                    deps.specialist_tools = next_configured.specialist_tools
+                    deps.specialist_mcp_configs = (
+                        next_configured.specialist_mcp_configs
                     )
-                    logger.exception("Failed to reload Nika config; keeping current")
-                    return
-                assert next_provider is not None
-                resources.active_provider = next_provider
-                resources.provider_http = next_http
-                sched.set_provider(next_provider)
-                sched.set_provider_resolver(next_resolver)
-                _track_replaced_provider(
-                    resources, previous_provider, previous_http
-                )
-                status_state["config_reloads"] += 1
+                    sched._register_orchestration_tools()
+                    resources.active_provider = next_provider
+                    resources.provider_http = next_http
+                    resources.sandbox = next_configured.sandbox
+                    sched.set_provider(next_provider)
+                    sched.set_provider_resolver(next_resolver)
+                    maintenance.reconfigure(next_cfg, next_dreaming)
+                    _track_replaced_provider(
+                        resources,
+                        previous_provider,
+                        previous_http,
+                        wait_for=previous_tasks,
+                        sandbox=previous_sandbox,
+                    )
+                    status_state["config_reloads"] += 1
+
+            def _reload_config() -> None:
+                task = asyncio.create_task(_reload_config_async())
+                resources.config_reload_tasks.add(task)
+                task.add_done_callback(resources.config_reload_tasks.discard)
 
             await _refresh_status_health(status_state, mem_dir, ledger)
             server = _build_serve_http(
@@ -1425,7 +1792,6 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
             resources.server = server
             resources.listener = listener
             resources.ws_bridge = ws_bridge
-            resources.sandbox = sandbox
             resources.yomi = yomi
             resources.poll_task = poll_task
             resources.hup_registered = hup_registered
