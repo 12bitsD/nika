@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -45,6 +47,51 @@ SCHEMA_VERSION = 3
 APPROVAL_SCOPES = frozenset(
     {"git_host_push", "lark_high_risk", "host_approved", "wiki_curate"}
 )
+
+_APPROVAL_DENIAL_PATTERNS = (
+    (
+        re.compile(
+            r"\[NEED_DECISION\] High-risk Feishu write blocked "
+            r"\(command: .+\)\. Request user approval via "
+            r"report_task\(status='need_decision'\) before retrying\.",
+            re.DOTALL,
+        ),
+        "lark_high_risk",
+    ),
+    (
+        re.compile(
+            r"\[NEED_DECISION\] git_host_push to \S+ for '.+' requires "
+            r"a server-side owner approval grant after need_decision "
+            r"confirmation\.",
+            re.DOTALL,
+        ),
+        "git_host_push",
+    ),
+    (
+        re.compile(
+            r"\[NEED_DECISION\] host_approved command requires explicit "
+            r"owner approval before execution\."
+        ),
+        "host_approved",
+    ),
+    (
+        re.compile(
+            r"Unauthorized write outside '[^']+' in repo '[^']+': .+",
+            re.DOTALL,
+        ),
+        "wiki_curate",
+    ),
+    (
+        re.compile(
+            r"Cannot overwrite '[^']+' page without explicit curate "
+            r"authorization: .+",
+            re.DOTALL,
+        ),
+        "wiki_curate",
+    ),
+)
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS ingress_events (
@@ -411,8 +458,14 @@ def _validated_approval_scope(scope: str) -> str:
 
 
 def _approval_scope_from_text(text: str) -> str:
+    denial = text.strip()
     return next(
-        (scope for scope in sorted(APPROVAL_SCOPES) if scope in text), ""
+        (
+            scope
+            for pattern, scope in _APPROVAL_DENIAL_PATTERNS
+            if pattern.fullmatch(denial)
+        ),
+        "",
     )
 
 
@@ -547,6 +600,12 @@ class NikaLedger:
             statements.append("ALTER TABLE tasks ADD COLUMN live_card_id TEXT")
         self._run_migration_statements(statements)
 
+    def _secure_db_files_after_commit(self) -> None:
+        try:
+            self._secure_db_files()
+        except OSError as exc:
+            logger.warning("Post-commit database chmod failed: %s", exc)
+
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
         version = int(ver_row[0]) if ver_row is not None else 0
@@ -574,11 +633,11 @@ class NikaLedger:
             try:
                 yield self._conn
                 self._conn.execute("COMMIT")
-                self._secure_db_files()
             except BaseException:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
+            self._secure_db_files_after_commit()
 
     async def _locked(self, fn: Callable[[], _T]) -> _T:
         def _call() -> _T:
@@ -770,7 +829,7 @@ class NikaLedger:
         if active.status == TaskStatus.NEED_DECISION:
             self._conn.execute(
                 "UPDATE tasks SET status = ?, report_status = NULL, "
-                "updated_at = ? WHERE task_id = ?",
+                "pending_approval_scope = '', updated_at = ? WHERE task_id = ?",
                 (TaskStatus.QUEUED.value, now, active.task_id),
             )
             return IngressDecision(
@@ -815,11 +874,11 @@ class NikaLedger:
             with self._write_tx() as conn:
                 task = self._require_task_locked(task_id)
                 scope = task.pending_approval_scope
-                if status == TaskStatus.NEED_DECISION:
-                    if approval_scope is not None:
-                        scope = _validated_approval_scope(approval_scope)
-                    elif not scope:
-                        scope = _approval_scope_from_text(task.summary or "")
+                if (
+                    status == TaskStatus.NEED_DECISION
+                    and approval_scope is not None
+                ):
+                    scope = _validated_approval_scope(approval_scope)
                 conn.execute(
                     "UPDATE tasks SET status = ?, "
                     "pending_approval_scope = ?, updated_at = ? "
