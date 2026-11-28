@@ -14,14 +14,18 @@ import pytest
 from nextloop import (
     CandidateRequest,
     FinishReason,
+    LoopConfig,
     ModelResponse,
     SQLiteEventStore,
+    ToolCall,
     ToolEffect,
     ToolExecutionMode,
 )
 
 from nika import lark_tools as lark_tools_module
 from nika.contracts import (
+    ControlAction,
+    ControlActionKind,
     IngressEnvelope,
     ReplyKind,
     ReplyTarget,
@@ -34,7 +38,7 @@ from nika.contracts import (
 from nika.db import NikaLedger
 from nika.feishu import RecordedFeishuTransport
 from nika.lark_tools import CliResult, register_lark_cli_tools
-from nika.packs import load_specialist_packs
+from nika.packs import SpecialistPack, load_specialist_packs
 from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from nika.tools import NikaToolRuntime
 
@@ -61,6 +65,41 @@ class _PrefixCapturingProvider:
         )
         self.user_texts.append(usr_txt)
         return ModelResponse(content="DONE", finish_reason=FinishReason.STOP)
+
+
+class _ApprovalFlowProvider:
+    def __init__(self, gate: asyncio.Event | None = None) -> None:
+        self.calls = 0
+        self.requests: list[CandidateRequest] = []
+        self.started = asyncio.Event()
+        self._gate = gate
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        self.calls += 1
+        self.requests.append(request)
+        if self.calls == 1:
+            self.started.set()
+            if self._gate is not None:
+                await self._gate.wait()
+        if self.calls <= 2:
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        call_id=f"call_lark_approval_{self.calls}",
+                        name="lark_full",
+                        arguments=json.dumps(
+                            {"args": ["drive", "delete", "file_1"]}
+                        ),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        return ModelResponse(
+            content="approved write completed", finish_reason=FinishReason.STOP
+        )
 
 
 async def test_lark_cli_permission_split_auth_expiry_and_readback() -> None:
@@ -118,15 +157,24 @@ async def test_lark_cli_permission_split_auth_expiry_and_readback() -> None:
     )
     assert bad_write.is_error and "rejects mutating" in bad_write.content
 
-    # 2. lark_full blocks high-risk delete/overwrite until approved=True.
+    # 2. lark_full requires a single-use server-side high-risk grant.
     blocked = await runtime.invoke_direct(
         "lark_full", {"args": ["drive", "delete", "file_1"]}
     )
     assert blocked.is_error and "[NEED_DECISION]" in blocked.content
-    allowed = await runtime.invoke_direct(
+    forged = await runtime.invoke_direct(
         "lark_full", {"args": ["drive", "delete", "file_1"], "approved": True}
     )
+    assert forged.is_error and "approved" in forged.content
+    runtime.grant_approval("direct", "lark_high_risk")
+    allowed = await runtime.invoke_direct(
+        "lark_full", {"args": ["drive", "delete", "file_1"]}
+    )
     assert not allowed.is_error
+    blocked_again = await runtime.invoke_direct(
+        "lark_full", {"args": ["drive", "delete", "file_1"]}
+    )
+    assert blocked_again.is_error and "[NEED_DECISION]" in blocked_again.content
 
     # 3. Auth expiry (exit code 3 + authentication) returns actionable hint.
     exp = await runtime.invoke_direct(
@@ -146,6 +194,7 @@ async def test_lark_cli_permission_split_auth_expiry_and_readback() -> None:
     )
     assert drop.is_error and "Read-back verification mismatch" in drop.content
 
+    runtime.grant_approval("direct", "lark_high_risk")
     good = await runtime.invoke_direct(
         "lark_full",
         {
@@ -155,6 +204,136 @@ async def test_lark_cli_permission_split_auth_expiry_and_readback() -> None:
         },
     )
     assert not good.is_error
+    assert runtime.has_approval("direct", "lark_high_risk")
+
+
+async def test_control_decide_approve_grants_resumed_turn_once(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "approval.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    runtime = NikaToolRuntime()
+    runner_calls: list[tuple[str, ...]] = []
+
+    async def _fake_runner(args: Sequence[str]) -> CliResult:
+        runner_calls.append(tuple(args))
+        return CliResult(returncode=0, stdout='{"ok": true}', stderr="")
+
+    register_lark_cli_tools(runtime, runner=_fake_runner)
+    provider_gate = asyncio.Event()
+    provider = _ApprovalFlowProvider(provider_gate)
+    packs = {
+        SpecialistId.MAIN: SpecialistPack(
+            specialist=SpecialistId.MAIN,
+            loop_config=LoopConfig(system_prompt="main"),
+            tools=frozenset({"lark_full"}),
+            skills=(),
+        )
+    }
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=provider,
+            runtime=runtime,
+            packs=packs,
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+
+    async def _pause(event_id: str, thread_key: str) -> str:
+        decision = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id=event_id,
+                source="web",
+                thread_key=thread_key,
+                prompt="delete the document?",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert decision.task is not None
+        await ledger.record_report(
+            decision.task.task_id, ReportStatus.NEED_DECISION, "confirm delete"
+        )
+        await ledger.set_task_status(
+            decision.task.task_id, TaskStatus.NEED_DECISION
+        )
+        return decision.task.session_id
+
+    try:
+        approved_sid = await _pause("web:approve_1", "web:approve")
+        approve_action = ControlAction(
+            action=ControlActionKind.DECIDE,
+            thread_key="web:approve",
+            source="web",
+            approval_id="approval_1",
+            decision="approve",
+            text="proceed",
+        )
+        approved = await sched.apply_control(approve_action)
+        assert approved["ok"] is True
+        await asyncio.wait_for(provider.started.wait(), timeout=1.0)
+        assert runtime._approvals.get(approved_sid) == {"*": 1}
+
+        await ledger.set_task_status(
+            str(approved["task_id"]), TaskStatus.NEED_DECISION
+        )
+        replayed = await sched.apply_control(approve_action)
+        assert replayed["ok"] is True
+        assert runtime._approvals.get(approved_sid) == {"*": 1}
+        assert provider.calls == 1
+        assert runner_calls == []
+
+        provider_gate.set()
+        await sched.drain()
+        assert runner_calls == [("drive", "delete", "file_1", "--as", "user")]
+        assert provider.calls == 3
+        assert any(
+            "[NEED_DECISION]" in (message.content or "")
+            for message in provider.requests[-1].messages
+        )
+        assert not runtime.has_approval(approved_sid, "*")
+
+        deferred_sid = await _pause("web:defer_1", "web:defer")
+        deferred = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key="web:defer",
+                source="web",
+                approval_id="approval_defer",
+                decision="defer",
+            )
+        )
+        await sched.drain()
+        assert deferred == {
+            "ok": False,
+            "action": "decide",
+            "error": "invalid_decision",
+        }
+        assert not runtime.has_approval(deferred_sid, "*")
+        assert provider.calls == 3
+
+        rejected_sid = await _pause("web:reject_1", "web:reject")
+        rejected = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key="web:reject",
+                source="web",
+                approval_id="approval_2",
+                decision="reject",
+                text="do not delete",
+            )
+        )
+        await sched.drain()
+        assert rejected["ok"] is True
+        assert not runtime.has_approval(rejected_sid, "*")
+        assert provider.calls == 3
+        assert runner_calls == [("drive", "delete", "file_1", "--as", "user")]
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()
 
 
 async def test_kv_cache_prefix_freeze_and_role_isolation(
@@ -369,16 +548,17 @@ async def test_lark_full_rejects_unsafe_verify_args_before_writing(
 
     runtime = NikaToolRuntime()
     register_lark_cli_tools(runtime, runner=_fake_runner)
+    runtime.grant_approval("direct", "lark_high_risk")
     result = await runtime.invoke_direct(
         "lark_full",
         {
-            "args": ["docs", "patch_ok"],
+            "args": ["api", "POST"],
             "verify_args": verify_args,
-            "approved": True,
         },
     )
     assert result.is_error
     assert calls == []
+    assert runtime.has_approval("direct", "lark_high_risk")
 
 
 def test_lark_full_refiner_requires_safe_verify_args() -> None:

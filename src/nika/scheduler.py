@@ -442,6 +442,11 @@ class NikaScheduler:
 
     async def ingest(self, envelope: IngressEnvelope) -> str:
         """Accept an inbound event and route exhaustively by ledger decision."""
+        return await self._ingest(envelope, grant_scope=None)
+
+    async def _ingest(
+        self, envelope: IngressEnvelope, *, grant_scope: str | None
+    ) -> str:
         decision = await self._deps.ledger.accept_ingress(envelope)
         if decision.action == IngressAction.DUPLICATE:
             return decision.task.task_id if decision.task else "duplicate"
@@ -463,6 +468,10 @@ class NikaScheduler:
                     )
                 return task.task_id
             case IngressAction.RESUME_DECISION:
+                if grant_scope is not None:
+                    self._deps.runtime.grant_approval(
+                        task.session_id, grant_scope, uses=1
+                    )
                 self._spawn_runner(task, envelope.prompt, envelope.event_id)
                 return task.task_id
             case IngressAction.HOLD_BLOCKED:
@@ -895,11 +904,18 @@ class NikaScheduler:
         return {"ok": True, "action": "steer", "task_id": active.task_id}
 
     async def _control_decide(self, action: ControlAction) -> dict[str, Any]:
+        decision = action.decision.lower()
+        if decision not in ("", "approve", "reject"):
+            return {
+                "ok": False,
+                "action": "decide",
+                "error": "invalid_decision",
+            }
         active = await self._deps.ledger.get_active_task(action.thread_key)
         if active is None or active.status != TaskStatus.NEED_DECISION:
             return {"ok": False, "action": "decide"}
         note = action.text or action.decision or "approved"
-        if action.decision.lower() == "reject":
+        if decision == "reject":
             await self.stop(action.thread_key)
             await self._emit_state_sync(
                 thread_key=action.thread_key,
@@ -918,7 +934,7 @@ class NikaScheduler:
                 "decision": "reject",
                 "task_id": active.task_id,
             }
-        resumed = await self.ingest(
+        resumed = await self._ingest(
             IngressEnvelope(
                 event_id=(
                     f"decide:{action.source}:{active.task_id}:"
@@ -930,7 +946,8 @@ class NikaScheduler:
                 reply_target=active.reply_target
                 or ReplyTarget(ReplyKind.WEB_ONLY),
                 actor_id=action.actor_id,
-            )
+            ),
+            grant_scope="*",
         )
         await self._emit_state_sync(
             thread_key=action.thread_key,

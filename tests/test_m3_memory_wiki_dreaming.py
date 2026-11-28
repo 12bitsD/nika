@@ -401,6 +401,91 @@ async def test_wiki_registry_boundaries_validation_lint_and_backflow(
     assert "personal:wiki/inbox/idea.md" in lint.inbox_backlog
 
 
+async def test_wiki_model_curate_flag_rejected_and_grant_single_use(
+    tmp_path: Path,
+) -> None:
+    root = _init_git_repo(
+        tmp_path / "personal", {"wiki/index.md": "# Personal Wiki\n"}
+    )
+    registry = WikiRegistry(
+        {
+            "personal": WikiRepoConfig(
+                name="personal",
+                root_path=root,
+                default_write_dir="wiki/inbox",
+                default_state="draft",
+            )
+        }
+    )
+    runtime = NikaToolRuntime()
+    register_wiki_registry_tools(runtime, registry)
+    curated_path = root / "wiki/canonical.md"
+
+    forged = await runtime.invoke_direct(
+        "wiki_propose_or_write",
+        {
+            "repo": "personal",
+            "path": "wiki/canonical.md",
+            "content": "# Forged\n",
+            "curate_authorized": True,
+        },
+    )
+    assert forged.is_error and "curate_authorized" in forged.content
+    assert not curated_path.exists()
+    denied = await runtime.invoke_direct(
+        "wiki_propose_or_write",
+        {
+            "repo": "personal",
+            "path": "wiki/canonical.md",
+            "content": "# Unauthorized\n",
+        },
+    )
+    assert denied.is_error
+    assert not curated_path.exists()
+
+    runtime.grant_approval("direct", "wiki_curate")
+    inbox = await runtime.invoke_direct(
+        "wiki_propose_or_write",
+        {
+            "repo": "personal",
+            "path": "wiki/inbox/draft.md",
+            "content": "# Draft\n",
+        },
+    )
+    assert not inbox.is_error
+    assert runtime.has_approval("direct", "wiki_curate")
+
+    allowed = await runtime.invoke_direct(
+        "wiki_propose_or_write",
+        {
+            "repo": "personal",
+            "path": "wiki/canonical.md",
+            "content": "# Curated\n",
+        },
+    )
+    assert not allowed.is_error
+    assert not runtime.has_approval("direct", "wiki_curate")
+    denied_again = await runtime.invoke_direct(
+        "wiki_propose_or_write",
+        {
+            "repo": "personal",
+            "path": "wiki/canonical.md",
+            "content": "# Replacement\n",
+        },
+    )
+    assert denied_again.is_error
+    assert curated_path.read_text(encoding="utf-8") == "# Curated\n"
+
+    trusted = registry.propose_or_write_sync(
+        "personal",
+        "wiki/canonical.md",
+        "# Trusted Python caller\n",
+        curate_authorized=True,
+    )
+    assert "· rev " in trusted
+    assert curated_path.read_text(encoding="utf-8") == "# Trusted Python caller\n"
+
+
 async def test_two_stage_safe_purge_and_search_trace(tmp_path: Path) -> None:
     db_path = tmp_path / "nika.db"
     ledger = NikaLedger(db_path)
