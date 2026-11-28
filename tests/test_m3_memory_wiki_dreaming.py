@@ -23,6 +23,8 @@ from nextloop import (
     NewEvent,
     SQLiteEventStore,
     SurfaceOp,
+    TurnOutcome,
+    TurnStatus,
 )
 from nextloop.events.codec import message_to_data
 
@@ -91,6 +93,7 @@ def _init_git_repo(path: Path, initial_files: dict[str, str]) -> Path:
 class _StaticProvider:
     def __init__(self, reply: str) -> None:
         self._reply = reply
+        self.requests: list[CandidateRequest] = []
 
     async def complete(
         self,
@@ -99,7 +102,8 @@ class _StaticProvider:
         attempt: int,
         cancel: asyncio.Event,
     ) -> ModelResponse:
-        _ = (request, attempt, cancel)
+        _ = (attempt, cancel)
+        self.requests.append(request)
         return ModelResponse(content=self._reply, tool_calls=())
 
 
@@ -579,6 +583,7 @@ async def test_interrupted_recovery_one_click_resume_and_pocket_archive(
     bus = OutputEventBus(ledger)
     tx = RecordedFeishuTransport()
     runtime = NikaToolRuntime()
+    provider = _StaticProvider("RESUMED_OK")
     packs = {
         SpecialistId.MAIN: SpecialistPack(
             specialist=SpecialistId.MAIN,
@@ -591,7 +596,7 @@ async def test_interrupted_recovery_one_click_resume_and_pocket_archive(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_StaticProvider("RESUMED_OK"),
+            provider=provider,
             runtime=runtime,
             packs=packs,
             feishu_transport=tx,
@@ -609,6 +614,11 @@ async def test_interrupted_recovery_one_click_resume_and_pocket_archive(
             )
         )
         assert dec.task is not None
+        sched._prefixes.assemble(
+            session_id=dec.task.session_id,
+            specialist="main",
+            base_system_prompt="interrupted-prefix",
+        )
         await ledger.set_task_status(dec.task.task_id, TaskStatus.RUNNING)
         epoch, seq, _ = await store.attach_writer(
             dec.task.session_id, force=True
@@ -617,13 +627,51 @@ async def test_interrupted_recovery_one_click_resume_and_pocket_archive(
             dec.task.session_id,
             epoch,
             seq + 1,
-            [NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "e1"})],
+            [
+                NewEvent(
+                    EventType.TURN_START, 1, 0, payload={"input_id": "e1"}
+                ),
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    1,
+                    0,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "message": message_to_data(
+                            Message(role="user", content="Finish report")
+                        )
+                    },
+                ),
+                NewEvent(
+                    EventType.ASSISTANT_MESSAGE,
+                    1,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "message": message_to_data(
+                            Message(role="assistant", content="Partial answer")
+                        )
+                    },
+                ),
+            ],
         )
 
         rec = await sched.recover()
         assert rec.failed_interrupted == 1
         crashed = await ledger.get_task(dec.task.task_id)
         assert crashed is not None and crashed.status == TaskStatus.INTERRUPTED
+        interrupted_thread = await ledger.get_thread("web:crash_mid")
+        assert interrupted_thread is not None
+        assert interrupted_thread.last_session_id == dec.task.session_id
+        assert interrupted_thread.last_task_id == dec.task.task_id
+        assert (
+            sched._prefixes.assemble(
+                session_id=dec.task.session_id,
+                specialist="main",
+                base_system_prompt="released-interrupted-prefix",
+            )
+            == "released-interrupted-prefix"
+        )
         evs = await ledger.list_output_events("web:crash_mid")
         assert any(
             e.kind == "state_sync" and e.payload.get("state") == "interrupted"
@@ -637,6 +685,13 @@ async def test_interrupted_recovery_one_click_resume_and_pocket_archive(
         await sched.drain()
         resumed = await ledger.get_task(resumed_id)
         assert resumed is not None and resumed.status == TaskStatus.DONE
+        retired = await ledger.get_task(dec.task.task_id)
+        assert retired is not None and retired.status == TaskStatus.FAILED
+        assert await sched.resume_interrupted("web:crash_mid") is None
+        assert any(
+            message.content == "Partial answer"
+            for message in provider.requests[-1].messages
+        )
 
         # Pocket thread auto-archives on settle
         p_id = await sched.ingest(
@@ -936,3 +991,193 @@ def test_wiki_registry_lock_serializes_direct_distill_calls(
     assert concurrency["max_active"] == 1
     assert (root / "notes/0.md").is_file()
     assert (root / "notes/1.md").is_file()
+
+
+def _main_only_pack() -> dict[SpecialistId, SpecialistPack]:
+    return {
+        SpecialistId.MAIN: SpecialistPack(
+            specialist=SpecialistId.MAIN,
+            loop_config=LoopConfig(system_prompt="You are main."),
+            tools=frozenset(),
+            skills=(),
+        )
+    }
+
+
+async def test_runtime_awareness_and_delivery_use_thread_metadata(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "metadata.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    provider = _StaticProvider("metadata done")
+    memory_dir = tmp_path / "memory"
+    memory_dir.mkdir()
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=provider,
+            runtime=NikaToolRuntime(),
+            packs=_main_only_pack(),
+            feishu_transport=RecordedFeishuTransport(),
+            memory_dir=memory_dir,
+        )
+    )
+    try:
+        task_id = await sched.ingest(
+            IngressEnvelope(
+                event_id="feishu:comment:metadata",
+                source="feishu_comment",
+                thread_key="feishu:comment:doc:metadata",
+                prompt="metadata prompt",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                requested_workspace="workspace-alpha",
+            )
+        )
+        await sched.drain()
+
+        task = await ledger.get_task(task_id)
+        assert task is not None and task.status == TaskStatus.DONE
+        latest_user = provider.requests[-1].messages[-1].content
+        assert (
+            "[RuntimeContext: role=main | source=feishu_comment | "
+            "workspace=workspace-alpha]" in latest_user
+        )
+        thread = await ledger.get_thread("feishu:comment:doc:metadata")
+        assert thread is not None
+        assert thread.source == "feishu_comment"
+        assert thread.workspace == "workspace-alpha"
+        hits = await ledger.search_trace_fts(
+            "metadata", source="feishu_comment"
+        )
+        assert len(hits) == 1
+        assert hits[0].session_id == task.session_id
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()
+
+
+@pytest.mark.parametrize("failure_mode", ["cancelled-error", "failed-outcome"])
+async def test_unsuccessful_turn_fails_task_releases_thread_and_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    db_path = tmp_path / "cancelled.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=_StaticProvider("unused"),
+            runtime=NikaToolRuntime(),
+            packs=_main_only_pack(),
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+
+    async def _unsuccessful_run(ctx: Any) -> TurnOutcome:
+        if failure_mode == "cancelled-error":
+            raise asyncio.CancelledError
+        return TurnOutcome(
+            status=TurnStatus.FAILED, session_id=ctx.session_id, turn=1, step=1
+        )
+
+    monkeypatch.setattr(sched._loop, "run", _unsuccessful_run)
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="web:cancelled_1",
+                source="web",
+                thread_key="web:cancelled",
+                prompt="cancel this turn",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        if failure_mode == "cancelled-error":
+            with pytest.raises(asyncio.CancelledError):
+                await sched._run_task(dec.task, None, None)
+        else:
+            await sched._run_task(dec.task, None, None)
+
+        task = await ledger.get_task(dec.task.task_id)
+        assert task is not None and task.status == TaskStatus.FAILED
+        assert await ledger.get_active_task("web:cancelled") is None
+        assert (
+            sched._prefixes.assemble(
+                session_id=dec.task.session_id,
+                specialist="main",
+                base_system_prompt="released-cancelled-prefix",
+            )
+            == "released-cancelled-prefix"
+        )
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()
+
+
+async def test_completed_prefix_cache_is_bounded_and_close_releases_it(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "prefix-cache.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=_StaticProvider("unused"),
+            runtime=NikaToolRuntime(),
+            packs=_main_only_pack(),
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    try:
+        for index in range(257):
+            session_id = f"sess_{index}"
+            frozen = f"frozen_{index}"
+            assert (
+                sched._prefixes.assemble(
+                    session_id=session_id,
+                    specialist="main",
+                    base_system_prompt=frozen,
+                )
+                == frozen
+            )
+            sched._complete_prefix(session_id)
+
+        assert len(sched._completed_prefix_sessions) == 256
+        assert (
+            sched._prefixes.assemble(
+                session_id="sess_0",
+                specialist="main",
+                base_system_prompt="rebuilt_0",
+            )
+            == "rebuilt_0"
+        )
+        assert (
+            sched._prefixes.assemble(
+                session_id="sess_256",
+                specialist="main",
+                base_system_prompt="wrong_rebuild",
+            )
+            == "frozen_256"
+        )
+        await sched.close()
+        assert (
+            sched._prefixes.assemble(
+                session_id="sess_256",
+                specialist="main",
+                base_system_prompt="released_on_close",
+            )
+            == "released_on_close"
+        )
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()

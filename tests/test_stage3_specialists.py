@@ -1,22 +1,35 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 from nextloop import (
     CandidateRequest,
+    Completed,
     FinishReason,
+    LoopConfig,
     ModelProvider,
     ModelResponse,
     SQLiteEventStore,
     ToolCall,
+    ToolContext,
+    ToolEffect,
+    ToolExecutionMode,
+    ToolSpec,
 )
 
-from nika.contracts import ReportStatus, SpecialistId, TaskKind, TaskStatus
+from nika.contracts import (
+    ReportStatus,
+    SessionIdentity,
+    SpecialistId,
+    TaskKind,
+    TaskStatus,
+)
 from nika.db import ChildTaskSpec, NikaLedger
 from nika.feishu import (
     FeishuAdapter,
@@ -24,7 +37,11 @@ from nika.feishu import (
     RecordedFeishuTransport,
 )
 from nika.feishu_doc import register_feishu_doc_tools
-from nika.packs import load_specialist_packs
+from nika.orchestration import (
+    CONSULT_FORBIDDEN_TOOLS,
+    _require_consult_args,
+)
+from nika.packs import SpecialistPack, load_specialist_packs
 from nika.pocket import PocketRpcClient, register_pocket_tools
 from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from nika.sessions import register_session_tools
@@ -469,4 +486,86 @@ async def test_atomic_handoff_child_and_null_origin_cap(tmp_path: Path) -> None:
         assert ho_child.origin_event_id == "synthetic_root"
         assert await ledger.count_handoffs(ho_child.origin_event_id) == 1
     finally:
+        await ledger.close()
+
+
+async def _noop_tool(args: Mapping[str, Any], ctx: ToolContext) -> Completed:
+    return Completed("ok")
+
+
+async def test_consult_excludes_v2_mutations_and_accepts_string_pack_keys(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "consult-v2.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    runtime = NikaToolRuntime()
+    for name in ("read", *CONSULT_FORBIDDEN_TOOLS):
+        runtime.register(
+            ToolSpec(
+                name=name,
+                description=name,
+                parameters={"type": "object", "properties": {}},
+                mode=ToolExecutionMode.PARALLEL,
+                effect=ToolEffect.READ_ONLY,
+            ),
+            _noop_tool,
+        )
+    pack = SpecialistPack(
+        specialist=SpecialistId.CODER,
+        loop_config=LoopConfig(system_prompt="coder"),
+        tools=frozenset(("read", *CONSULT_FORBIDDEN_TOOLS)),
+        skills=(),
+    )
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=_ConsultIsolationAndSelfBlockProvider(),
+            runtime=runtime,
+            packs={SpecialistId.CODER: pack},
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    try:
+        task = await ledger.create_child_task(
+            ChildTaskSpec(
+                parent_task_id="parent_v2",
+                origin_event_id="parent_v2",
+                origin_call_id="review_v2",
+                thread_key="web:consult_v2",
+                kind=TaskKind.CONSULT,
+                specialist=SpecialistId.CODER,
+                depth=1,
+                prompt="review only",
+            )
+        )
+        scoped, _ = sched._assemble_runtime_and_config(task, pack, ())
+        visible = {spec.name for spec in scoped.catalog()}
+        assert "read" in visible
+        assert visible.isdisjoint(CONSULT_FORBIDDEN_TOOLS)
+        assert {
+            "sandbox_bash",
+            "git_host_push",
+            "lark_full",
+            "wiki_propose_or_write",
+            "schedule_ctl",
+        }.issubset(CONSULT_FORBIDDEN_TOOLS)
+
+        ident = SessionIdentity(
+            session_id="sess_string_keys",
+            task_id="task_string_keys",
+            specialist=SpecialistId.MAIN,
+            kind=TaskKind.INGRESS,
+        )
+        _, target, prompt = _require_consult_args(
+            ident,
+            {"specialist": "coder", "artifact": "code", "question": "safe?"},
+            {"coder": pack},
+        )
+        assert target == SpecialistId.CODER
+        assert "code" in prompt and "safe?" in prompt
+    finally:
+        await sched.close()
+        store.close()
         await ledger.close()
