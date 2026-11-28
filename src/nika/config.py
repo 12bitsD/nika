@@ -125,6 +125,14 @@ class SpecialistRouteConfig:
 
 
 @dataclass(frozen=True)
+class McpServerConfig:
+    name: str
+    command: tuple[str, ...] = ()
+    target: str | None = None
+    timeout_seconds: float = 30.0
+
+
+@dataclass(frozen=True)
 class NikaConfig:
     runtime: RuntimePathsConfig
     auth: AuthConfig = field(default_factory=AuthConfig)
@@ -139,6 +147,7 @@ class NikaConfig:
     specialists: Mapping[str, SpecialistRouteConfig] = field(
         default_factory=dict
     )
+    mcp_servers: Mapping[str, McpServerConfig] = field(default_factory=dict)
 
 
 def _expand(raw: str | Path) -> Path:
@@ -317,6 +326,23 @@ def _parse_specialists(
     return out
 
 
+def _parse_mcp_servers(
+    raw: Mapping[str, Any],
+) -> dict[str, McpServerConfig]:
+    out: dict[str, McpServerConfig] = {}
+    for name, cfg in raw.items():
+        if not isinstance(cfg, Mapping):
+            continue
+        raw_target = cfg.get("target")
+        out[str(name)] = McpServerConfig(
+            name=str(name),
+            command=_str_tuple(cfg.get("command")),
+            target=str(raw_target).strip() if raw_target else None,
+            timeout_seconds=float(cfg.get("timeout_seconds", 30.0)),
+        )
+    return out
+
+
 def _section(raw: Mapping[str, Any], key: str) -> Mapping[str, Any]:
     val = raw.get(key)
     return val if isinstance(val, Mapping) else {}
@@ -378,4 +404,5 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
         wikis=_parse_wikis(_section(raw, "wiki")),
         sandbox=_parse_sandbox(_section(raw, "sandbox"), runtime.home_dir),
         specialists=_parse_specialists(_section(raw, "specialists")),
+        mcp_servers=_parse_mcp_servers(_section(raw, "mcp")),
     )

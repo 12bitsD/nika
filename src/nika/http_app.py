@@ -247,7 +247,7 @@ def _require_web_auth(
     deps: HttpDaemonDeps, request: Request
 ) -> Response | None:
     if deps.auth is None:
-        return None
+        return JSONResponse({"error": "auth_not_configured"}, status_code=503)
     tok = request.cookies.get(SESSION_COOKIE_NAME, "")
     if not deps.auth.verify_token(tok):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
@@ -441,13 +441,16 @@ async def _dispatch_web_message(
         TaskStatus.QUEUED,
         TaskStatus.RUNNING,
     ):
+        steer_text = text or (
+            "[附件: " + ", ".join(r.filename for r in refs) + "]"
+        )
         res = await deps.scheduler.apply_control(
             ControlAction(
                 action=ControlActionKind.STEER,
                 thread_key=tk,
                 source="web",
                 actor_id="web_owner",
-                text=text,
+                text=steer_text,
             )
         )
         return JSONResponse({"ok": res["ok"], "steered": True})
@@ -622,7 +625,12 @@ def _attachment_and_status_routes(deps: HttpDaemonDeps) -> list[Route]:
             getattr(file_obj, "content_type", "application/octet-stream")
             or "application/octet-stream"
         )
-        ref = deps.attachments.save_bytes(sess_key, filename, mime, content)
+        try:
+            ref = await asyncio.to_thread(
+                deps.attachments.save_bytes, sess_key, filename, mime, content
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=413)
         return JSONResponse(
             {
                 "attachment_id": ref.attachment_id,

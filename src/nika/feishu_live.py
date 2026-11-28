@@ -344,6 +344,7 @@ class FeishuStateSyncListener:
             "stopped": f"⏹ 已由 {origin} 端停止执行",
             "decided": f"✅ 已由 {origin} 端拍板确认，继续执行",
             "steered": f"💬 已由 {origin} 端插入补充指令",
+            "interrupted": "⚠️ 进程重启导致执行中断，可回复继续或一键续跑",
             "archived": f"📦 已由 {origin} 端归档",
         }.get(state)
         if not banner:
