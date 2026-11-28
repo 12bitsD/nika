@@ -56,7 +56,12 @@ CONSULT_FORBIDDEN_TOOLS = (
     "write",
     "edit",
     "bash",
+    "sandbox_bash",
+    "git_host_push",
     "pocket",
+    "lark_full",
+    "wiki_propose_or_write",
+    "schedule_ctl",
     "session_ctl",
     "dispatch_task",
 )
@@ -139,7 +144,7 @@ def _require_consult_args(
     if not artifact or not question:
         raise ValueError("artifact and question must be non-empty")
     target = SpecialistId(str(args["specialist"]))
-    if target not in packs:
+    if target not in packs and target.value not in packs:
         raise ValueError(f"Peer specialist '{target.value}' unavailable")
     if target == ident.specialist:
         raise ValueError(f"{ident.specialist} may not consult itself")

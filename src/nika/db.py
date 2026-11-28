@@ -192,7 +192,15 @@ CREATE TABLE tasks_v2 (
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL
 );
-INSERT INTO tasks_v2 SELECT * FROM tasks;
+INSERT INTO tasks_v2(
+    task_id, session_id, parent_task_id, origin_event_id, origin_call_id,
+    thread_key, kind, specialist, depth, status, report_status, prompt,
+    reply_target_json, summary, final_message_id, created_at, updated_at
+)
+SELECT task_id, session_id, parent_task_id, origin_event_id, origin_call_id,
+       thread_key, kind, specialist, depth, status, report_status, prompt,
+       reply_target_json, summary, final_message_id, created_at, updated_at
+FROM tasks;
 DROP TABLE tasks;
 ALTER TABLE tasks_v2 RENAME TO tasks;
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_consult_call_idx
@@ -214,11 +222,20 @@ CREATE TABLE threads_v2 (
     updated_at      TEXT NOT NULL
 );
 INSERT INTO threads_v2(
-    thread_key, active_task_id, last_session_id,
-    last_specialist, last_task_id, updated_at
+    thread_key, source, workspace, active_task_id, last_session_id,
+    last_specialist, last_task_id, archived_at, dreamed_at, exported_at,
+    purged_at, last_output_seq, updated_at
 )
-SELECT thread_key, active_task_id, last_session_id,
-       last_specialist, last_task_id, updated_at
+SELECT thread_key,
+       CASE
+           WHEN thread_key LIKE 'pocket:%' THEN 'pocket'
+           WHEN thread_key LIKE 'feishu:comment:%' THEN 'feishu_comment'
+           WHEN thread_key LIKE 'feishu:thread:%' THEN 'feishu_thread'
+           WHEN thread_key LIKE 'feishu:dm:%' THEN 'feishu_dm'
+           ELSE 'feishu'
+       END,
+       NULL, active_task_id, last_session_id, last_specialist, last_task_id,
+       NULL, NULL, NULL, NULL, 0, updated_at
 FROM threads;
 DROP TABLE threads;
 ALTER TABLE threads_v2 RENAME TO threads;
@@ -732,11 +749,16 @@ class NikaLedger:
                     "WHERE task_id = ?",
                     (status.value, now, task_id),
                 )
-                if status in (
-                    TaskStatus.DONE,
-                    TaskStatus.FAILED,
-                    TaskStatus.INTERRUPTED,
-                ):
+                if status == TaskStatus.INTERRUPTED:
+                    conn.execute(
+                        "UPDATE threads SET active_task_id = NULL, "
+                        "last_session_id = COALESCE("
+                        "(SELECT session_id FROM tasks WHERE task_id = ?), "
+                        "last_session_id), last_task_id = ?, updated_at = ? "
+                        "WHERE active_task_id = ?",
+                        (task_id, task_id, now, task_id),
+                    )
+                elif status in (TaskStatus.DONE, TaskStatus.FAILED):
                     conn.execute(
                         "UPDATE threads SET active_task_id = NULL, "
                         "updated_at = ? WHERE active_task_id = ?",
@@ -1005,7 +1027,14 @@ class NikaLedger:
                 (day_utc,),
             ).fetchone()
             if row is None:
-                return {"day_utc": day_utc, "calls": 0, "usd": 0.0}
+                return {
+                    "day_utc": day_utc,
+                    "calls": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cached_tokens": 0,
+                    "est_cost_usd": 0.0,
+                }
             return {
                 "day_utc": day_utc,
                 "calls": int(row["calls"]),
@@ -1185,6 +1214,10 @@ class NikaLedger:
         self, query: str, *, source: str | None = None, limit: int = 10
     ) -> tuple[TraceHit, ...]:
         """Full-text search across Nika's independent trace_search_fts index."""
+        escaped = (token.replace('"', '""') for token in query.split())
+        safe_query = " ".join(f'"{token}"' for token in escaped)
+        if not safe_query:
+            return ()
 
         def _search() -> tuple[TraceHit, ...]:
             sql = (
@@ -1192,7 +1225,7 @@ class NikaLedger:
                 "occurred_at, snippet(trace_search_fts, 5, '[', ']', '...', 18) "
                 "AS snip FROM trace_search_fts WHERE trace_search_fts MATCH ?"
             )
-            params: list[Any] = [query]
+            params: list[Any] = [safe_query]
             if source:
                 sql += " AND source = ?"
                 params.append(normalize_source(source))
@@ -1345,6 +1378,17 @@ class NikaLedger:
             "WHERE th.thread_key = ?",
             (thread_key,),
         )
+
+    async def get_thread(self, thread_key: str) -> ThreadRecord | None:
+        """Fetch a single thread by thread_key."""
+
+        def _fetch() -> ThreadRecord | None:
+            row = self._conn.execute(
+                "SELECT * FROM threads WHERE thread_key = ?", (thread_key,)
+            ).fetchone()
+            return _row_to_thread(row) if row is not None else None
+
+        return await self._locked(_fetch)
 
     async def get_thread_last_session(self, thread_key: str) -> str | None:
         """Return the last completed session_id on thread_key for hydration."""
