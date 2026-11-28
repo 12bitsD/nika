@@ -133,6 +133,20 @@ class RoutingModelProvider:
             budget_alert=budget_alert,
         )
 
+    def for_specialist(
+        self, specialist: str, model_alias: str
+    ) -> RoutingModelProvider:
+        """Reuse this provider graph with another specialist's model route."""
+        return RoutingModelProvider(
+            models=self._models,
+            backends=self._backends,
+            specialist=specialist,
+            model_alias=model_alias,
+            usage_recorder=self._usage_recorder,
+            daily_warn_usd=self._daily_warn_usd,
+            budget_alert=self._budget_alert,
+        )
+
     def _fallback_chain(self) -> list[tuple[str, ModelEntry, ModelProvider]]:
         chain: list[tuple[str, ModelEntry, ModelProvider]] = []
         seen: set[str] = set()

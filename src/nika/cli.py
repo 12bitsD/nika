@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import getpass
 import json
+import logging
 import os
 import re
 import signal
@@ -21,20 +22,27 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from typing import Any
 
 import httpx
-from nextloop import CandidateRequest, ModelResponse, SQLiteEventStore
+from nextloop import (
+    CandidateRequest,
+    ModelProvider,
+    ModelResponse,
+    SQLiteEventStore,
+)
 
 from .attachments import AttachmentStore
 from .auth import SingleUserAuth, write_auth_hash
 from .config import (
+    NikaConfig,
     ensure_nika_home,
     load_nika_config,
+    load_secrets_env,
     validate_colima_mount_paths,
 )
 from .contracts import verify_nextloop_version
@@ -47,11 +55,15 @@ from .eval_runner import (
 from .events import OutputEventBus
 from .extensions import YomiExtensionEngine
 from .feishu import FeishuAdapter, FeishuTransport, RecordedFeishuTransport
+from .feishu_live import FeishuStateSyncListener
 from .http_app import HttpDaemonDeps, NikaHttpServer
+from .lark_tools import register_lark_cli_tools
+from .models import RoutingModelProvider
 from .packs import load_specialist_packs
 from .pocket import PocketAdapter, PocketAdapterDeps
+from .sandbox import SandboxManager, register_sandbox_tools
 from .scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
-from .schedules import register_schedule_tools
+from .schedules import ScheduleRunner, register_schedule_tools
 from .sessions import iter_surface_messages, register_session_tools
 from .tools import NikaToolRuntime
 from .trace_tools import register_trace_tools
@@ -98,6 +110,8 @@ REDACT_KV_RE = re.compile(
 
 _CliHandler = Callable[[argparse.Namespace, Mapping[str, str]], int]
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class _ServeSpec:
@@ -110,6 +124,20 @@ class _ServeSpec:
     extensions_dir: Path
     host: str
     port: int
+
+
+@dataclass
+class _ServeResources:
+    clients: list[httpx.AsyncClient] = field(default_factory=list)
+    ledger: NikaLedger | None = None
+    store: SQLiteEventStore | None = None
+    sched: NikaScheduler | None = None
+    server: NikaHttpServer | None = None
+    listener: FeishuStateSyncListener | None = None
+    sandbox: SandboxManager | None = None
+    yomi: YomiExtensionEngine | None = None
+    poll_task: asyncio.Task[None] | None = None
+    hup_registered: bool = False
 
 
 class _NoopRecoveryProvider:
@@ -195,7 +223,13 @@ def _cmd_check(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     mount_errors: list[str] = []
     if cfg_arg:
         cfg = load_nika_config(Path(cfg_arg))
-        mount_errors = validate_colima_mount_paths(cfg.sandbox.workspace_roots)
+        mount_errors = validate_colima_mount_paths(
+            (
+                *cfg.sandbox.workspace_roots,
+                cfg.sandbox.scratch_root,
+                cfg.runtime.attachments_dir,
+            )
+        )
     payload: dict[str, Any] = {
         "status": "error" if mount_errors else "ok",
         "nextloop": pkg_version("nextloop"),
@@ -207,6 +241,30 @@ def _cmd_check(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     return 1 if mount_errors else 0
 
 
+async def _status_db_snapshot(
+    db_path: Path, day: str
+) -> tuple[dict[str, Any], str | None]:
+    ledger = NikaLedger(db_path)
+    try:
+        usage = await ledger.daily_usage_summary(day)
+        latest_dreamed_at = await ledger.latest_dreamed_at()
+        return usage, latest_dreamed_at
+    finally:
+        await ledger.close()
+
+
+def _memory_git_head(mem_dir: Path | None) -> str:
+    if mem_dir is None or not (mem_dir / ".git").exists():
+        return ""
+    proc = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"],
+        cwd=mem_dir,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
 def _cmd_status(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     """Print structured JSON runtime health: DB, usage, Docker, and memory."""
     del env
@@ -215,26 +273,15 @@ def _cmd_status(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     db_path = Path(ns.db).expanduser() if ns.db else cfg.runtime.db_path
     day = datetime.now(UTC).strftime("%Y-%m-%d")
     usage: dict[str, Any] = {"day_utc": day, "calls": 0, "est_cost_usd": 0.0}
+    latest_dreamed_at: str | None = None
     if db_path.is_file():
-        ledger = NikaLedger(db_path)
-        try:
-            usage = asyncio.run(ledger.daily_usage_summary(day))
-        finally:
-            asyncio.run(ledger.close())
-    mem_dir = cfg.runtime.memory_dir
-    mem_head = ""
-    if (mem_dir / ".git").exists():
-        proc = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=mem_dir,
-            capture_output=True,
-            text=True,
+        usage, latest_dreamed_at = asyncio.run(
+            _status_db_snapshot(db_path, day)
         )
-        if proc.returncode == 0:
-            mem_head = proc.stdout.strip()
+    mem_head = _memory_git_head(cfg.runtime.memory_dir)
     docker_ok = _probe_cmd_ok(["docker", "info", "--format", "{{.ID}}"])
     alerts: list[str] = []
-    if float(usage.get("est_cost_usd", 0.0)) > cfg.budget.daily_warn_usd:
+    if float(usage.get("est_cost_usd", 0.0)) >= cfg.budget.daily_warn_usd:
         alerts.append("daily_budget_exceeded")
     if not docker_ok:
         alerts.append("docker_unavailable")
@@ -247,6 +294,7 @@ def _cmd_status(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
                 "docker_ready": docker_ok,
                 "memory_head": mem_head,
                 "daily_usage": usage,
+                "latest_dreamed_at": latest_dreamed_at,
                 "alerts": alerts,
             },
             ensure_ascii=False,
@@ -471,6 +519,7 @@ def _build_serve_http(
     ledger: NikaLedger,
     auth: SingleUserAuth | None,
     attachments: AttachmentStore,
+    status_provider: Callable[[], dict[str, Any]],
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
@@ -487,6 +536,7 @@ def _build_serve_http(
             scheduler=sched,
             ledger=ledger,
             attachments=attachments,
+            status_provider=status_provider,
         )
     )
 
@@ -496,14 +546,19 @@ async def _wait_stop_signal() -> None:
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop_ev.set)
-    await stop_ev.wait()
+    try:
+        await stop_ev.wait()
+    finally:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.remove_signal_handler(sig)
 
 
 def _load_serve_assets(
     spec: _ServeSpec,
 ) -> tuple[SingleUserAuth | None, str, Path | None, WikiRegistry | None]:
     cfg = load_nika_config(spec.home_dir / "config.toml")
-    auth_file = spec.home_dir / "auth.json"
+    home_dir = ensure_nika_home(spec.home_dir)
+    auth_file = home_dir / "auth.json"
     auth = SingleUserAuth.from_file(auth_file) if auth_file.is_file() else None
     rl_path = spec.repo / "specialists" / "_shared" / "RED_LINES.md"
     red_lines = rl_path.read_text(encoding="utf-8") if rl_path.is_file() else ""
@@ -511,51 +566,172 @@ def _load_serve_assets(
         cfg.runtime.memory_dir if cfg.runtime.memory_dir.is_dir() else None
     )
     wiki_reg = WikiRegistry(cfg.wikis) if cfg.wikis else None
-    pid_file = spec.home_dir / "nika.pid"
-    if spec.home_dir.is_dir():
-        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    (home_dir / "nika.pid").write_text(str(os.getpid()), encoding="utf-8")
     return auth, red_lines, mem_dir, wiki_reg
+
+
+async def _log_budget_alert(total: float, warn: float) -> None:
+    logger.warning("Daily model budget exceeded: $%.6f >= $%.6f", total, warn)
+
+
+def _build_routing_provider_graph(
+    config: NikaConfig, env: Mapping[str, str], ledger: NikaLedger
+) -> tuple[ModelProvider, Callable[[str], ModelProvider]]:
+    main = RoutingModelProvider.from_config(
+        config,
+        env,
+        specialist="main",
+        usage_recorder=ledger.record_usage,
+        budget_alert=_log_budget_alert,
+    )
+    providers: dict[str, ModelProvider] = {"main": main}
+
+    def _resolve(specialist: str) -> ModelProvider:
+        cached = providers.get(specialist)
+        if cached is not None:
+            return cached
+        route = config.specialists.get(specialist)
+        alias = route.model if route is not None else "fast"
+        created = main.for_specialist(specialist, alias)
+        providers[specialist] = created
+        return created
+
+    return main, _resolve
+
+
+async def _stop_serve_background(
+    resources: _ServeResources, loop: asyncio.AbstractEventLoop
+) -> None:
+    if resources.hup_registered:
+        loop.remove_signal_handler(signal.SIGHUP)
+    if resources.poll_task is not None:
+        resources.poll_task.cancel()
+        await asyncio.gather(resources.poll_task, return_exceptions=True)
+    if resources.listener is not None:
+        await resources.listener.stop()
+
+
+async def _close_serve_runtime(resources: _ServeResources, port: int) -> None:
+    if resources.yomi is not None:
+        await resources.yomi.run_lifecycle_hook("daemon_down", {"port": port})
+    if resources.server is not None:
+        await resources.server.close()
+    if resources.sched is not None:
+        await resources.sched.close()
+    if resources.sandbox is not None:
+        await resources.sandbox.close_all()
+
+
+async def _close_serve_storage(resources: _ServeResources) -> None:
+    if resources.store is not None:
+        resources.store.close()
+    if resources.ledger is not None:
+        await resources.ledger.close()
+    for client in reversed(resources.clients):
+        await client.aclose()
+
+
+async def _shutdown_serve(
+    resources: _ServeResources,
+    loop: asyncio.AbstractEventLoop,
+    spec: _ServeSpec,
+) -> None:
+    await _stop_serve_background(resources, loop)
+    await _close_serve_runtime(resources, spec.port)
+    await _close_serve_storage(resources)
+    with suppress(OSError):
+        (spec.home_dir / "nika.pid").unlink()
 
 
 async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
     """Boot clients, ledger, packs, recovery, and HTTP daemon until stopped."""
-    settings = load_provider_settings(env, spec.cfg_path)
-    packs = load_specialist_packs(
-        spec.repo / "specialists",
-        available_tools=ALL_DECLARED_TOOLS,
-        shared_skills_dir=spec.repo / "skills",
-    )
     auth, red_lines, mem_dir, wiki_reg = await asyncio.to_thread(
         _load_serve_assets, spec
     )
-    async with (
-        build_http_client(settings) as p_http,
-        httpx.AsyncClient(timeout=15.0) as cb_http,
-    ):
+    clients: list[httpx.AsyncClient] = []
+    resources = _ServeResources(clients=clients)
+    loop = asyncio.get_running_loop()
+    try:
+        cfg = load_nika_config(spec.home_dir / "config.toml")
+        merged_env = {
+            **load_secrets_env(spec.home_dir / "secrets.env"),
+            **dict(env),
+        }
+        use_routing = bool(cfg.providers and cfg.models)
+        settings = (
+            None
+            if use_routing
+            else load_provider_settings(merged_env, spec.cfg_path)
+        )
+        packs = load_specialist_packs(
+            spec.repo / "specialists",
+            available_tools=ALL_DECLARED_TOOLS,
+            shared_skills_dir=spec.repo / "skills",
+        )
+        cb_http = httpx.AsyncClient(timeout=15.0)
+        clients.append(cb_http)
+        provider_http: httpx.AsyncClient | None = None
+        if settings is not None:
+            provider_http = build_http_client(settings)
+            clients.append(provider_http)
+
         ledger = NikaLedger(spec.db_path)
-        store = SQLiteEventStore(str(spec.db_path))
-        bus = OutputEventBus(ledger)
-        atts = AttachmentStore(spec.home_dir / "attachments")
+        resources.ledger = ledger
+        store: SQLiteEventStore | None = None
         sched: NikaScheduler | None = None
         server: NikaHttpServer | None = None
-        yomi = YomiExtensionEngine(spec.extensions_dir)
+        listener: FeishuStateSyncListener | None = None
+        sandbox: SandboxManager | None = None
+        yomi: YomiExtensionEngine | None = None
+        poll_task: asyncio.Task[None] | None = None
+        hup_registered = False
         try:
+            store = SQLiteEventStore(str(spec.db_path))
+            bus = OutputEventBus(ledger)
+            atts = AttachmentStore(spec.home_dir / "attachments")
+            tx = RecordedFeishuTransport()
+            listener = FeishuStateSyncListener(bus=bus, transport=tx)
+            sandbox = SandboxManager(cfg.sandbox)
+            yomi = YomiExtensionEngine(spec.extensions_dir)
+            status_state: dict[str, Any] = {
+                "latest_dreamed_at": None,
+                "config_reloads": 0,
+            }
+
             runtime = NikaToolRuntime()
             register_session_tools(runtime, store, ledger)
             register_trace_tools(runtime, ledger)
             register_schedule_tools(runtime, ledger)
+            register_lark_cli_tools(runtime)
+            register_sandbox_tools(
+                runtime,
+                sandbox,
+                specialist_profiles={
+                    name: route.sandbox_profile
+                    for name, route in cfg.specialists.items()
+                },
+            )
             if wiki_reg is not None:
                 register_wiki_registry_tools(runtime, wiki_reg)
             yomi.bind_runtime(runtime)
             yomi.register_dynamic_tools(runtime)
             await yomi.run_lifecycle_hook("daemon_up", {"port": spec.port})
-            tx = RecordedFeishuTransport()
-            p_adapter = _build_optional_pocket(env, cb_http, tx)
+
+            p_adapter = _build_optional_pocket(merged_env, cb_http, tx)
+            provider_resolver: Callable[[str], ModelProvider] | None = None
+            if use_routing:
+                provider, provider_resolver = _build_routing_provider_graph(
+                    cfg, merged_env, ledger
+                )
+            else:
+                assert settings is not None and provider_http is not None
+                provider = build_openai_provider(settings, provider_http)
             sched = NikaScheduler(
                 SchedulerDeps(
                     ledger=ledger,
                     store=store,
-                    provider=build_openai_provider(settings, p_http),
+                    provider=provider,
+                    provider_resolver=provider_resolver,
                     runtime=runtime,
                     packs=packs,
                     feishu_transport=tx,
@@ -568,27 +744,103 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                     red_lines=red_lines,
                 )
             )
+            schedule_runner = ScheduleRunner(
+                ledger,
+                sched.ingest,
+                owner_dm_channel=merged_env.get("NIKA_OWNER_DM_CHANNEL", ""),
+            )
+
+            async def _poll_schedules() -> None:
+                while True:
+                    try:
+                        await schedule_runner.poll_due()
+                        status_state["latest_dreamed_at"] = (
+                            await ledger.latest_dreamed_at()
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("Schedule polling failed")
+                    await asyncio.sleep(30.0)
+
+            def _status_provider() -> dict[str, Any]:
+                return {
+                    "status": "ok",
+                    "db": str(spec.db_path),
+                    "db_ready": True,
+                    "feishu_ws": False,
+                    "docker_ready": _probe_cmd_ok(
+                        ["docker", "info", "--format", "{{.ID}}"]
+                    ),
+                    "memory_head": _memory_git_head(mem_dir),
+                    "schedule_runner_running": bool(
+                        poll_task is not None and not poll_task.done()
+                    ),
+                    **status_state,
+                }
+
+            def _reload_config() -> None:
+                nonlocal provider_http
+                assert sched is not None
+                try:
+                    next_cfg = load_nika_config(spec.home_dir / "config.toml")
+                    next_env = {
+                        **load_secrets_env(spec.home_dir / "secrets.env"),
+                        **dict(env),
+                    }
+                    next_resolver: Callable[[str], ModelProvider] | None = None
+                    if next_cfg.providers and next_cfg.models:
+                        next_provider, next_resolver = (
+                            _build_routing_provider_graph(
+                                next_cfg, next_env, ledger
+                            )
+                        )
+                    else:
+                        next_settings = load_provider_settings(
+                            next_env, spec.cfg_path
+                        )
+                        provider_http = build_http_client(next_settings)
+                        clients.append(provider_http)
+                        next_provider = build_openai_provider(
+                            next_settings, provider_http
+                        )
+                    sched.set_provider(next_provider)
+                    sched.set_provider_resolver(next_resolver)
+                    status_state["config_reloads"] += 1
+                except Exception:
+                    logger.exception("Failed to reload Nika config; keeping current")
+
+            status_state["latest_dreamed_at"] = await ledger.latest_dreamed_at()
             server = _build_serve_http(
                 sched,
                 p_adapter,
-                env,
+                merged_env,
                 bus=bus,
                 ledger=ledger,
                 auth=auth,
                 attachments=atts,
+                status_provider=_status_provider,
             )
+            listener.start()
+            loop.add_signal_handler(signal.SIGHUP, _reload_config)
+            hup_registered = True
             await sched.recover()
+            poll_task = asyncio.create_task(_poll_schedules())
             bound = await server.start(spec.host, spec.port)
             print(json.dumps({"status": "serving", "port": bound}), flush=True)
             await _wait_stop_signal()
         finally:
-            await yomi.run_lifecycle_hook("daemon_down", {"port": spec.port})
-            if server is not None:
-                await server.close()
-            if sched is not None:
-                await sched.close()
-            store.close()
-            await ledger.close()
+            resources.ledger = ledger
+            resources.store = store
+            resources.sched = sched
+            resources.server = server
+            resources.listener = listener
+            resources.sandbox = sandbox
+            resources.yomi = yomi
+            resources.poll_task = poll_task
+            resources.hup_registered = hup_registered
+    finally:
+        await _shutdown_serve(resources, loop, spec)
     return 0
 
 
