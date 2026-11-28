@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 import stat
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,7 @@ from nextloop import (
 )
 
 from nika.attachments import AttachmentStore
+from nika.config import WikiRepoConfig
 from nika.contracts import (
     ControlAction,
     ControlActionKind,
@@ -45,11 +47,13 @@ from nika.feishu import (
     RecordedFeishuTransport,
 )
 from nika.feishu_live import FeishuStateSyncListener
+from nika.lark_tools import CliResult, register_lark_cli_tools
 from nika.packs import SpecialistPack
 from nika.pocket import PocketCallbackNotice
 from nika.scheduler import NikaScheduler, SchedulerDeps, TaskDeliveryOwner
 from nika.tools import NikaToolRuntime, OutermostToolRuntime
 from nika.trace_tools import purge_eligible_threads
+from nika.wiki_registry import WikiRegistry
 
 
 class _EchoProvider:
@@ -282,7 +286,9 @@ async def test_approval_resume_validates_id_and_grants_only_persisted_scope(
         await st.ledger.record_report(
             task.task_id,
             ReportStatus.NEED_DECISION,
-            "Approve git_host_push exactly once",
+            "[NEED_DECISION] git_host_push to origin/main for '/tmp/repo' "
+            "requires a server-side owner approval grant after need_decision "
+            "confirmation.",
         )
         await st.ledger.set_task_status(task.task_id, TaskStatus.NEED_DECISION)
         resumed: list[str] = []
@@ -321,12 +327,142 @@ async def test_approval_resume_validates_id_and_grants_only_persisted_scope(
         )
         assert approved["ok"] is True
         assert resumed == [task.task_id]
+        resumed_task = await st.ledger.get_task(task.task_id)
+        assert resumed_task is not None
+        assert resumed_task.pending_approval_scope == ""
         assert st.runtime._approvals.get(task.session_id) == {
             "git_host_push": 1
         }
         assert not st.runtime.has_approval(task.session_id, "lark_high_risk")
         assert st.runtime.consume_approval(task.session_id, "git_host_push")
         assert not st.runtime.consume_approval(task.session_id, "git_host_push")
+
+
+async def _assert_real_denial_grants_exact_scope(
+    st: _Stack,
+    task: TaskRecord,
+    denial: str,
+    scope: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await st.ledger.record_report(
+        task.task_id, ReportStatus.NEED_DECISION, denial
+    )
+    await st.ledger.set_task_status(task.task_id, TaskStatus.NEED_DECISION)
+    monkeypatch.setattr(st.sched, "_spawn_runner", lambda *args: None)
+    result = await st.sched.apply_control(
+        ControlAction(
+            action=ControlActionKind.DECIDE,
+            thread_key=task.thread_key,
+            source="web",
+            decision="approve",
+            approval_id=task.task_id,
+        )
+    )
+    assert result["ok"] is True
+    assert st.runtime._approvals.get(task.session_id) == {scope: 1}
+    resumed = await st.ledger.get_task(task.task_id)
+    assert resumed is not None and resumed.pending_approval_scope == ""
+    await st.ledger.set_task_status(task.task_id, TaskStatus.NEED_DECISION)
+    repaused = await st.ledger.get_task(task.task_id)
+    assert repaused is not None and repaused.pending_approval_scope == ""
+    assert st.runtime.consume_approval(task.session_id, scope)
+    assert not st.runtime.consume_approval(task.session_id, scope)
+
+
+async def test_real_lark_denial_grants_lark_high_risk_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _stack(tmp_path) as st:
+        async def _runner(args: Sequence[str]) -> CliResult:
+            del args
+            return CliResult(returncode=0, stdout="{}", stderr="")
+
+        register_lark_cli_tools(st.runtime, runner=_runner)
+        denied = await st.runtime.invoke_direct(
+            "lark_full", {"args": ["drive", "delete", "file_1"]}
+        )
+        assert denied.is_error
+        task = await _ingress(st.ledger)
+        await _assert_real_denial_grants_exact_scope(
+            st, task, denied.content, "lark_high_risk", monkeypatch
+        )
+
+
+def _real_wiki_denial(
+    root: Path,
+    rel_path: str,
+    default_write_dir: str,
+    existing_content: str = "",
+) -> str:
+    root.mkdir(parents=True, exist_ok=True)
+    if existing_content:
+        (root / rel_path).write_text(existing_content, encoding="utf-8")
+    registry = WikiRegistry(
+        {
+            "personal": WikiRepoConfig(
+                name="personal",
+                root_path=root,
+                default_write_dir=default_write_dir,
+            )
+        }
+    )
+    with pytest.raises(PermissionError) as caught:
+        registry.propose_or_write_sync("personal", rel_path, "replacement")
+    return str(caught.value)
+
+
+async def test_real_wiki_curate_denials_grant_wiki_curate_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = _real_wiki_denial(
+        tmp_path / "outside", "wiki/canonical.md", "wiki/inbox"
+    )
+    overwrite = _real_wiki_denial(
+        tmp_path / "overwrite",
+        "canonical.md",
+        "",
+        "---\nstate: confirmed\n---\n\noriginal",
+    )
+    assert outside.startswith("Unauthorized write outside 'wiki/inbox/'")
+    assert overwrite.startswith("Cannot overwrite 'confirmed' page without")
+    async with _stack(tmp_path) as st:
+        for index, denial in enumerate((outside, overwrite)):
+            task = await _ingress(
+                st.ledger,
+                event_id=f"feishu:om_wiki_{index}",
+                thread_key=f"feishu:dm:oc_wiki_{index}",
+            )
+            await _assert_real_denial_grants_exact_scope(
+                st, task, denial, "wiki_curate", monkeypatch
+            )
+
+
+async def test_scope_token_in_untrusted_prose_does_not_grant_host_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _stack(tmp_path) as st:
+        task = await _ingress(st.ledger)
+        await st.ledger.record_report(
+            task.task_id,
+            ReportStatus.NEED_DECISION,
+            "Please approve host_approved for this ordinary decision",
+        )
+        await st.ledger.set_task_status(task.task_id, TaskStatus.NEED_DECISION)
+        paused = await st.ledger.get_task(task.task_id)
+        assert paused is not None and paused.pending_approval_scope == ""
+        monkeypatch.setattr(st.sched, "_spawn_runner", lambda *args: None)
+        result = await st.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key=task.thread_key,
+                source="web",
+                decision="approve",
+                approval_id=task.task_id,
+            )
+        )
+        assert result["ok"] is True
+        assert st.runtime._approvals.get(task.session_id) is None
 
 
 async def test_need_decision_delivery_includes_real_approval_id_in_sse(
@@ -453,6 +589,35 @@ async def test_state_sync_listener_hydrates_persisted_live_card(
         assert listener._thread_cards[task.thread_key] == "card_running"
 
 
+async def test_state_sync_hydration_prefers_active_task_card(
+    tmp_path: Path,
+) -> None:
+    async with _stack(tmp_path) as st:
+        first = await _ingress(st.ledger)
+        await st.ledger.set_live_card_id(first.task_id, "card_previous")
+        await st.ledger.settle_delivered(first.task_id, "fm_previous", "done")
+        active = await _ingress(st.ledger, event_id="feishu:om_active")
+        await st.ledger.set_live_card_id(active.task_id, "card_active")
+        listener = FeishuStateSyncListener(
+            bus=OutputEventBus(st.ledger), transport=st.tx
+        )
+        handled = await listener.handle_event(
+            OutputEvent(
+                seq=1,
+                thread_key=active.thread_key,
+                task_id="",
+                session_id="",
+                specialist="",
+                kind="state_sync",
+                payload={"source": "web", "state": "archived"},
+                created_at="now",
+            )
+        )
+        assert handled is True
+        assert st.tx.patched_cards[-1][0] == "card_active"
+        assert all(card != "card_previous" for card, _ in st.tx.patched_cards)
+
+
 async def test_restart_redelivery_patches_original_running_card(
     tmp_path: Path,
 ) -> None:
@@ -509,6 +674,40 @@ async def test_stage2_purge_deletes_feishu_message_attachment_dirs(
         ) == [task.thread_key]
         for key in (task.session_id, task.thread_key, "om_attachment"):
             assert not (attachments.root / key).exists()
+
+
+async def test_post_commit_chmod_failure_does_not_fail_committed_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ledger = NikaLedger(tmp_path / "chmod.db")
+
+    def _fail_chmod(*args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+        raise OSError("simulated chmod failure")
+
+    try:
+        with monkeypatch.context() as patches:
+            patches.setattr(Path, "chmod", _fail_chmod)
+            with caplog.at_level(logging.WARNING, logger="nika.db"):
+                decision = await ledger.accept_ingress(
+                    IngressEnvelope(
+                        event_id="web:chmod_1",
+                        source="web",
+                        thread_key="web:chmod",
+                        prompt="committed despite chmod failure",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+            assert decision.task is not None
+            assert decision.task.status == TaskStatus.QUEUED
+            persisted = await ledger.get_task(decision.task.task_id)
+            assert persisted is not None
+            assert not ledger._conn.in_transaction
+        assert "Post-commit database chmod failed" in caplog.text
+    finally:
+        await ledger.close()
 
 
 async def test_sqlite_full_synchronous_and_private_file_modes(

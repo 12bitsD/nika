@@ -357,7 +357,11 @@ class FeishuStateSyncListener:
         task_id = event.task_id
         if not task_id:
             thread = await self._ledger.get_thread(event.thread_key)
-            task_id = (thread.last_task_id or "") if thread is not None else ""
+            task_id = (
+                (thread.active_task_id or thread.last_task_id or "")
+                if thread is not None
+                else ""
+            )
         if not task_id:
             return ""
         task = await self._ledger.get_task(task_id)
