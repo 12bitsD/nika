@@ -26,6 +26,7 @@ from nextloop import (
 )
 
 from .contracts import SpecialistId, TaskKind
+from .markdown_sections import h2_outline
 from .tools import NikaToolRuntime
 from .workspace import resolve_read_path, resolve_write_path
 
@@ -61,40 +62,10 @@ def _toc_span(headings: Sequence[tuple[int, str]], pos: int, total: int) -> str:
     return f"  L{start}-L{end} {title}"
 
 
-def _is_closing_fence(
-    line: str, *, fence_char: str, fence_length: int
-) -> bool:
-    fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
-    if fence is None:
-        return False
-    run = fence.group(1)
-    return (
-        run[0] == fence_char
-        and len(run) >= fence_length
-        and not fence.group(2).strip()
-    )
-
-
 def _h2_toc(lines: Sequence[str]) -> list[str]:
-    headings: list[tuple[int, str]] = []
-    fence_char = ""
-    fence_length = 0
-    for idx, line in enumerate(lines, start=1):
-        fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
-        if fence_char:
-            if _is_closing_fence(
-                line, fence_char=fence_char, fence_length=fence_length
-            ):
-                fence_char = ""
-                fence_length = 0
-            continue
-        if fence is not None:
-            run = fence.group(1)
-            fence_char = run[0]
-            fence_length = len(run)
-            continue
-        if line.startswith("## "):
-            headings.append((idx, line.strip()))
+    headings = [
+        (idx + 1, line.strip()) for idx, line in h2_outline(lines)
+    ]
     total = len(lines)
     return [_toc_span(headings, pos, total) for pos in range(len(headings))]
 

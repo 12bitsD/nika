@@ -51,6 +51,7 @@ from nika.dreaming import (
 )
 from nika.events import OutputEventBus
 from nika.feishu import RecordedFeishuTransport
+from nika.markdown_sections import extract_h2_section
 from nika.packs import SpecialistPack
 from nika.scheduler import NikaScheduler, SchedulerDeps
 from nika.schedules import (
@@ -815,6 +816,23 @@ async def test_interrupted_recovery_one_click_resume_and_pocket_archive(
         await sched.close()
         await ledger.close()
         store.close()
+
+
+def test_markdown_section_extraction_ignores_fenced_h2_boundaries() -> None:
+    text = (
+        "## Target\n"
+        "````markdown\n"
+        "```\n"
+        "## Hidden\n"
+        "````\n"
+        "## Next\n"
+        "end\n"
+    )
+
+    assert extract_h2_section(text, "target") == (
+        "## Target\n````markdown\n```\n## Hidden\n````"
+    )
+    assert extract_h2_section(text, "missing") == ""
 
 
 def test_wiki_frontmatter_fences_symlinks_and_invalid_dates(

@@ -10,12 +10,9 @@ Spec / Ownership:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
-import signal
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,6 +24,7 @@ from nextloop import (
     ToolSpec,
 )
 
+from .proc import run_bounded_process
 from .tools import NikaToolRuntime
 
 READ_ONLY_VERBS = frozenset(
@@ -85,48 +83,18 @@ class CliResult:
 LarkCliRunner = Callable[[Sequence[str]], Awaitable[CliResult]]
 
 
-async def _kill_lark_process_group(
-    proc: asyncio.subprocess.Process,
-    comm: asyncio.Task[tuple[bytes, bytes]],
-) -> None:
-    with suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
-    with suppress(TimeoutError):
-        await asyncio.wait_for(asyncio.shield(comm), timeout=2.0)
-    if not comm.done():
-        comm.cancel()
-        with suppress(asyncio.CancelledError):
-            await comm
-    with suppress(TimeoutError):
-        await asyncio.wait_for(proc.wait(), timeout=2.0)
-
-
 async def _default_lark_cli_runner(args: Sequence[str]) -> CliResult:
     env = dict(os.environ)
     env["LARK_CLI_NO_PROXY_WARN"] = "1"
-    proc = await asyncio.create_subprocess_exec(
-        "lark-cli",
-        *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-        start_new_session=True,
+    result = await run_bounded_process(
+        ["lark-cli", *args], env=env, max_seconds=30.0
     )
-    comm = asyncio.create_task(proc.communicate())
-    try:
-        out_b, err_b = await asyncio.wait_for(
-            asyncio.shield(comm), timeout=30.0
-        )
-    except TimeoutError:
-        await _kill_lark_process_group(proc, comm)
-        raise
-    except asyncio.CancelledError:
-        await _kill_lark_process_group(proc, comm)
-        raise
+    if result.timed_out:
+        raise TimeoutError
     return CliResult(
-        returncode=int(proc.returncode or 0),
-        stdout=out_b.decode("utf-8", errors="replace").strip(),
-        stderr=err_b.decode("utf-8", errors="replace").strip(),
+        returncode=int(result.returncode or 0),
+        stdout=result.stdout.strip(),
+        stderr=result.stderr.strip(),
     )
 
 

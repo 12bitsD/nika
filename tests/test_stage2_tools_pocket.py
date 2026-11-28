@@ -30,6 +30,7 @@ from nika.contracts import (
 from nika.db import NikaLedger
 from nika.feishu import RecordedFeishuTransport
 from nika.feishu_doc import register_feishu_doc_tools
+from nika.markdown_sections import find_h2_indices
 from nika.packs import load_specialist_packs
 from nika.pocket import (
     PocketAdapter,
@@ -561,6 +562,22 @@ async def test_deliver_retry_preserves_receipts_and_lock(
     finally:
         store.close()
         await ledger.close()
+
+
+def test_h2_indices_preserve_feishu_arbitrary_fence_indent() -> None:
+    lines = [
+        "\t````markdown",
+        "## Hidden backtick",
+        "```",
+        "## Still hidden backtick",
+        "````",
+        "    ~~~text",
+        "## Hidden tilde",
+        "~~~",
+        "## Visible",
+    ]
+
+    assert find_h2_indices(lines) == [8]
 
 
 async def test_feishu_doc_long_fence_does_not_close_on_short_run() -> None:
