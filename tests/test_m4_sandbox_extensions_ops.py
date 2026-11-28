@@ -599,6 +599,8 @@ def test_status_exact_budget_threshold_and_latest_dreamed_at(
 
 
 def _write_serve_config(path: Path, home: Path, main_alias: str) -> None:
+    (home / "work").mkdir(exist_ok=True)
+    (home / "personal").mkdir(exist_ok=True)
     path.write_text(
         f"""
 [runtime]
@@ -623,6 +625,10 @@ mcp = ["demo"]
 [specialists.coder]
 model = "reasoning"
 sandbox_profile = "none"
+[wiki.work]
+root_path = "{home / "work"}"
+[wiki.personal]
+root_path = "{home / "personal"}"
 [feishu]
 lark_cli_config = "{home}/missing-lark.json"
 [mcp.demo]
@@ -668,7 +674,10 @@ async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
     config_path = home / "config.toml"
     _write_serve_config(config_path, home, "fast")
     (home / "secrets.env").write_text(
-        "SERVE_TEST_API_KEY=from-secrets\n", encoding="utf-8"
+        "SERVE_TEST_API_KEY=from-secrets\n"
+        "NIKA_POCKET_BASE_URL=http://pocket.local\n"
+        "NIKA_POCKET_TOKEN=pkt_tok\n",
+        encoding="utf-8",
     )
     write_auth_hash(home / "auth.json", "serve-pass-123")
     probe_calls: list[int] = []
@@ -684,6 +693,7 @@ async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
         return "abc123"
 
     monkeypatch.setattr(nika_cli, "_probe_cmd_ok", _fake_probe)
+    monkeypatch.setattr(nika_cli, "_lark_cli_available", lambda: True)
     monkeypatch.setattr(nika_cli, "_memory_git_head", _fake_memory_head)
     ws_bridge = _ServeWsDouble()
     monkeypatch.setattr(
@@ -912,8 +922,13 @@ async def test_serve_legacy_eval_provider_fallback(
 ) -> None:
     home = tmp_path / "legacy-home"
     home.mkdir()
+    (home / "work").mkdir()
+    (home / "personal").mkdir()
     (home / "config.toml").write_text(
         f'[runtime]\nhome_dir = "{home}"\n'
+        f'[wiki.work]\nroot_path = "{home / "work"}"\n'
+        f'[wiki.personal]\nroot_path = "{home / "personal"}"\n'
+        f'[sandbox]\nworkspace_roots = ["{home}"]\n'
         f'[feishu]\nlark_cli_config = "{home}/missing-lark.json"\n',
         encoding="utf-8",
     )
@@ -929,6 +944,7 @@ async def test_serve_legacy_eval_provider_fallback(
         encoding="utf-8",
     )
     monkeypatch.setattr(nika_cli, "_probe_cmd_ok", lambda _argv: True)
+    monkeypatch.setattr(nika_cli, "_lark_cli_available", lambda: True)
     stop_event = asyncio.Event()
 
     async def _wait_for_test_stop() -> None:
@@ -959,7 +975,15 @@ async def test_serve_legacy_eval_provider_fallback(
         host="127.0.0.1",
         port=0,
     )
-    serve_task = asyncio.create_task(nika_cli._serve_async(spec, {}))
+    serve_task = asyncio.create_task(
+        nika_cli._serve_async(
+            spec,
+            {
+                "NIKA_POCKET_BASE_URL": "http://pocket.local",
+                "NIKA_POCKET_TOKEN": "pkt_tok",
+            },
+        )
+    )
     try:
         for _ in range(300):
             if schedulers:
