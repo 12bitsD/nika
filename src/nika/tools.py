@@ -110,7 +110,7 @@ class ScopedToolRuntime:
 
 
 class NikaToolRuntime:
-    """Shared tool registry + per-session identity, receipts, and lock flags."""
+    """Shared tools plus per-session identity, receipts, locks, and approvals."""
 
     def __init__(self) -> None:
         self._registry = ToolRegistry()
@@ -118,6 +118,7 @@ class NikaToolRuntime:
         self._sessions: dict[str, SessionIdentity] = {}
         self._wiki_receipts: dict[str, list[str]] = {}
         self._cloud_locked: set[str] = set()
+        self._approvals: dict[str, dict[str, int]] = {}
         self._pre_tool_hook: PreToolHook | None = None
 
     def set_pre_tool_hook(self, hook: PreToolHook | None) -> None:
@@ -219,11 +220,49 @@ class NikaToolRuntime:
             return True
         return False
 
+    def grant_approval(
+        self, session_id: str, scope: str, *, uses: int = 1
+    ) -> None:
+        """Grant server-side approval uses for one session and action scope."""
+        normalized_scope = scope.strip()
+        if not normalized_scope:
+            raise ValueError("Approval scope must be non-empty")
+        if uses < 1:
+            raise ValueError("Approval uses must be at least 1")
+        grants = self._approvals.setdefault(session_id, {})
+        grants[normalized_scope] = grants.get(normalized_scope, 0) + uses
+
+    def has_approval(self, session_id: str, scope: str) -> bool:
+        """Check exact-scope or wildcard approval without consuming it."""
+        normalized_scope = scope.strip()
+        grants = self._approvals.get(session_id, {})
+        return grants.get(normalized_scope, 0) > 0 or grants.get("*", 0) > 0
+
+    def consume_approval(self, session_id: str, scope: str) -> bool:
+        """Consume one exact-scope approval use, falling back to wildcard."""
+        normalized_scope = scope.strip()
+        grants = self._approvals.get(session_id)
+        if not grants:
+            return False
+        for candidate in (normalized_scope, "*"):
+            remaining = grants.get(candidate, 0)
+            if remaining < 1:
+                continue
+            if remaining == 1:
+                grants.pop(candidate)
+            else:
+                grants[candidate] = remaining - 1
+            if not grants:
+                self._approvals.pop(session_id, None)
+            return True
+        return False
+
     def cleanup_session(self, session_id: str) -> None:
         """Release all per-session state when a turn finishes or fails."""
         self._sessions.pop(session_id, None)
         self._wiki_receipts.pop(session_id, None)
         self._cloud_locked.discard(session_id)
+        self._approvals.pop(session_id, None)
 
     def scope(
         self, identity: SessionIdentity, allowed_tools: frozenset[str]

@@ -586,7 +586,8 @@ SANDBOX_BASH_SPEC = ToolSpec(
     name="sandbox_bash",
     description=(
         "Execute a shell command inside the specialist's configured sandbox "
-        "container/profile (isolated from host SSH keys, secrets, and DB)."
+        "container/profile (isolated from host SSH keys, secrets, and DB). "
+        "The host_approved profile requires a server-side owner approval grant."
     ),
     parameters={
         "type": "object",
@@ -598,7 +599,6 @@ SANDBOX_BASH_SPEC = ToolSpec(
                 "minimum": 0.5,
                 "maximum": 300,
             },
-            "approved": {"type": "boolean"},
         },
         "required": ["command"],
         "additionalProperties": False,
@@ -611,7 +611,8 @@ GIT_HOST_PUSH_SPEC = ToolSpec(
     name="git_host_push",
     description=(
         "Host-side controlled `git push` (containers have no SSH keys). "
-        "Always blocks with [NEED_DECISION] unless approved=true."
+        "Requires a server-side owner approval grant issued after "
+        "need_decision confirmation."
     ),
     parameters={
         "type": "object",
@@ -619,7 +620,6 @@ GIT_HOST_PUSH_SPEC = ToolSpec(
             "repo_path": {"type": "string", "minLength": 1},
             "remote": {"type": "string"},
             "branch": {"type": "string"},
-            "approved": {"type": "boolean"},
         },
         "required": ["repo_path"],
         "additionalProperties": False,
@@ -670,12 +670,18 @@ def register_sandbox_tools(
         spec_key = str(ident.specialist) if ident is not None else ""
         profile = profile_map.get(spec_key, "none")
         backend = manager.get(profile)
+        approved = False
+        requires_host_approval = profile == "host_approved" or isinstance(
+            backend, HostApprovedBackend
+        )
+        if requires_host_approval:
+            approved = runtime.consume_approval(ctx.session_id, "host_approved")
         res = await backend.execute(
             str(args["command"]),
             cwd=str(args.get("cwd", "")),
             max_seconds=float(args.get("timeout_seconds", 30.0)),
             cancel=ctx.cancel,
-            approved=bool(args.get("approved", False)),
+            approved=approved,
         )
         combined = f"{res.stdout}\n{res.stderr}".strip()
         return Completed(
@@ -689,13 +695,6 @@ def register_sandbox_tools(
         repo_raw = str(args["repo_path"])
         remote = str(args.get("remote", "origin")).strip() or "origin"
         branch = str(args.get("branch", "HEAD")).strip() or "HEAD"
-        if not bool(args.get("approved", False)):
-            return Completed(
-                f"[NEED_DECISION] git_host_push to {remote}/{branch} for "
-                f"'{repo_raw}' requires owner approval (set approved=true "
-                "after confirmation).",
-                is_error=True,
-            )
         roots = manager.config.workspace_roots
         if not roots:
             return Completed(
@@ -707,6 +706,13 @@ def register_sandbox_tools(
         if not _valid_git_ref(branch):
             return Completed(f"Invalid git ref: {branch}", is_error=True)
         target = resolve_read_path(repo_raw, roots)
+        if not runtime.consume_approval(ctx.session_id, "git_host_push"):
+            return Completed(
+                f"[NEED_DECISION] git_host_push to {remote}/{branch} for "
+                f"'{repo_raw}' requires a server-side owner approval grant "
+                "after need_decision confirmation.",
+                is_error=True,
+            )
         env = _sanitize_env(os.environ)
         if "SSH_AUTH_SOCK" in os.environ:
             env["SSH_AUTH_SOCK"] = os.environ["SSH_AUTH_SOCK"]

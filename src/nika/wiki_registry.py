@@ -373,6 +373,23 @@ class WikiRegistry:
             raise ValueError(f"Section '## {section}' not found in {rel_path}")
         return text
 
+    def requires_curate(self, repo: str, rel_path: str) -> bool:
+        """Return whether a write crosses repo boundaries or protected state."""
+        cfg = self.get(repo)
+        root = cfg.root_path.expanduser().resolve()
+        target = resolve_write_path(rel_path.strip().lstrip("/"), (root,))
+        rel_clean = str(target.relative_to(root)).replace("\\", "/")
+        if cfg.default_write_dir:
+            allowed_prefix = cfg.default_write_dir.strip("/").rstrip("/") + "/"
+            if not rel_clean.startswith(allowed_prefix):
+                return True
+        if target.is_file():
+            existing_state, _, _ = _extract_meta(
+                target.read_text(encoding="utf-8", errors="ignore")
+            )
+            return existing_state in _PROTECTED_STATES
+        return False
+
     def _enforce_write_boundary(
         self,
         cfg: WikiRepoConfig,
@@ -665,7 +682,8 @@ WIKI_PROPOSE_SPEC = ToolSpec(
     name="wiki_propose_or_write",
     description=(
         "Propose or write a Wiki page respecting repo draft/proposed rules, "
-        "protected-path guards, validators, and Git commit receipts."
+        "protected-path guards, validators, and Git commit receipts. Curated "
+        "writes require a server-side owner approval grant."
     ),
     parameters={
         "type": "object",
@@ -674,7 +692,6 @@ WIKI_PROPOSE_SPEC = ToolSpec(
             "path": {"type": "string", "minLength": 1},
             "content": {"type": "string"},
             "message": {"type": "string"},
-            "curate_authorized": {"type": "boolean"},
         },
         "required": ["repo", "path", "content"],
         "additionalProperties": False,
@@ -714,13 +731,20 @@ def register_wiki_registry_tools(
         if ident is not None and ident.kind == TaskKind.CONSULT:
             return Completed("Consult peer review is read-only", is_error=True)
         async with write_lock:
+            repo = str(args["repo"])
+            path = str(args["path"])
+            curate_authorized = False
+            if registry.requires_curate(repo, path):
+                curate_authorized = runtime.consume_approval(
+                    ctx.session_id, "wiki_curate"
+                )
             receipt = await asyncio.to_thread(
                 registry.propose_or_write_sync,
-                str(args["repo"]),
-                str(args["path"]),
+                repo,
+                path,
                 str(args["content"]),
                 message=str(args.get("message", "")),
-                curate_authorized=bool(args.get("curate_authorized", False)),
+                curate_authorized=curate_authorized,
             )
         runtime.record_wiki_receipt(ctx.session_id, receipt)
         return Completed(receipt)

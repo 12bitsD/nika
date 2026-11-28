@@ -927,10 +927,70 @@ def _bind_sandbox_identity(runtime: NikaToolRuntime, session_id: str) -> None:
     )
 
 
-def test_sandbox_bash_schema_removes_profile_but_keeps_approved() -> None:
+def test_sandbox_bash_schema_removes_profile_and_approved() -> None:
     properties = sandbox_module.SANDBOX_BASH_SPEC.parameters["properties"]
     assert "profile" not in properties
-    assert "approved" in properties
+    assert "approved" not in properties
+
+
+def test_runtime_approval_grants_exact_wildcard_and_cleanup() -> None:
+    runtime = NikaToolRuntime()
+    with pytest.raises(ValueError, match="scope"):
+        runtime.grant_approval("session", "")
+    with pytest.raises(ValueError, match="uses"):
+        runtime.grant_approval("session", "git_host_push", uses=0)
+
+    runtime.grant_approval("session", " git_host_push ", uses=2)
+    runtime.grant_approval("session", "git_host_push")
+    assert runtime.has_approval("session", " git_host_push ")
+    assert runtime.consume_approval("session", " git_host_push ")
+    assert runtime.consume_approval("session", "git_host_push")
+    assert runtime.consume_approval("session", "git_host_push")
+    assert not runtime.consume_approval("session", "git_host_push")
+
+    runtime.grant_approval("session", "lark_high_risk")
+    runtime.grant_approval("session", " * ")
+    assert runtime.consume_approval("session", "lark_high_risk")
+    assert runtime.consume_approval("session", "lark_high_risk")
+    assert not runtime.has_approval("session", "lark_high_risk")
+
+    runtime.grant_approval("session", "wiki_curate")
+    runtime.cleanup_session("session")
+    assert not runtime.has_approval("session", "wiki_curate")
+
+
+async def test_sandbox_bash_rejects_forgery_and_consumes_host_grant(
+    tmp_path: Path,
+) -> None:
+    manager = SandboxManager(SandboxConfig(workspace_roots=(tmp_path,)))
+    runtime = NikaToolRuntime()
+    register_sandbox_tools(
+        runtime, manager, specialist_profiles={"coder": "host_approved"}
+    )
+    _bind_sandbox_identity(runtime, "coder-session")
+    marker = tmp_path / "forged.txt"
+
+    forged = await runtime.invoke_direct(
+        "sandbox_bash",
+        {"command": f"echo forged > {marker}", "approved": True},
+        session_id="coder-session",
+    )
+    assert forged.is_error and "approved" in forged.content
+    assert not marker.exists()
+
+    denied = await runtime.invoke_direct(
+        "sandbox_bash", {"command": "echo HOST_OK"}, session_id="coder-session"
+    )
+    assert denied.is_error and "[NEED_DECISION]" in denied.content
+    runtime.grant_approval("coder-session", "host_approved")
+    allowed = await runtime.invoke_direct(
+        "sandbox_bash", {"command": "echo HOST_OK"}, session_id="coder-session"
+    )
+    assert not allowed.is_error and "HOST_OK" in allowed.content
+    denied_again = await runtime.invoke_direct(
+        "sandbox_bash", {"command": "echo HOST_OK"}, session_id="coder-session"
+    )
+    assert denied_again.is_error and "[NEED_DECISION]" in denied_again.content
 
 
 async def test_sandbox_bash_uses_only_session_profile_mapping(
@@ -957,12 +1017,56 @@ async def test_sandbox_bash_uses_only_session_profile_mapping(
     assert mapped.commands == []
     assert caller_selected.commands == []
 
+    runtime.grant_approval("coder-session", "host_approved")
     resolved = await runtime.invoke_direct(
         "sandbox_bash", {"command": "echo mapped"}, session_id="coder-session"
     )
     assert not resolved.is_error
     assert mapped.commands == ["echo mapped"]
     assert caller_selected.commands == []
+    assert runtime.has_approval("coder-session", "host_approved")
+
+
+async def test_git_host_push_rejects_forgery_and_consumes_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[Sequence[str]] = []
+
+    async def _fake_run(
+        argv: Sequence[str], **_kwargs: Any
+    ) -> sandbox_module.ExecResult:
+        calls.append(argv)
+        return sandbox_module.ExecResult("pushed", "", 0)
+
+    monkeypatch.setattr(sandbox_module, "_run_subproc", _fake_run)
+    runtime = NikaToolRuntime()
+    register_sandbox_tools(
+        runtime,
+        SandboxManager(SandboxConfig(workspace_roots=(tmp_path,))),
+    )
+
+    forged = await runtime.invoke_direct(
+        "git_host_push", {"repo_path": str(tmp_path), "approved": True}
+    )
+    assert forged.is_error and "approved" in forged.content
+    assert calls == []
+    denied = await runtime.invoke_direct(
+        "git_host_push", {"repo_path": str(tmp_path)}
+    )
+    assert denied.is_error and "[NEED_DECISION]" in denied.content
+    assert calls == []
+
+    runtime.grant_approval("direct", "git_host_push")
+    allowed = await runtime.invoke_direct(
+        "git_host_push", {"repo_path": str(tmp_path)}
+    )
+    assert not allowed.is_error
+    assert len(calls) == 1
+    denied_again = await runtime.invoke_direct(
+        "git_host_push", {"repo_path": str(tmp_path)}
+    )
+    assert denied_again.is_error and "[NEED_DECISION]" in denied_again.content
+    assert len(calls) == 1
 
 
 async def test_git_host_push_rejects_empty_workspace_roots(
@@ -979,12 +1083,14 @@ async def test_git_host_push_rejects_empty_workspace_roots(
     monkeypatch.setattr(sandbox_module, "_run_subproc", _fake_run)
     runtime = NikaToolRuntime()
     register_sandbox_tools(runtime, SandboxManager(SandboxConfig()))
+    runtime.grant_approval("direct", "git_host_push")
     result = await runtime.invoke_direct(
         "git_host_push",
-        {"repo_path": str(tmp_path), "approved": True},
+        {"repo_path": str(tmp_path)},
     )
     assert result.is_error
     assert calls == []
+    assert runtime.has_approval("direct", "git_host_push")
 
 
 @pytest.mark.parametrize(
@@ -1017,17 +1123,37 @@ async def test_git_host_push_rejects_invalid_remote_and_ref(
         runtime,
         SandboxManager(SandboxConfig(workspace_roots=(tmp_path,))),
     )
+    runtime.grant_approval("direct", "git_host_push")
     result = await runtime.invoke_direct(
         "git_host_push",
         {
             "repo_path": str(tmp_path),
             "remote": remote,
             "branch": branch,
-            "approved": True,
         },
     )
     assert result.is_error
     assert calls == []
+    assert runtime.has_approval("direct", "git_host_push")
+
+
+async def test_git_host_push_invalid_path_preserves_grant(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    runtime = NikaToolRuntime()
+    register_sandbox_tools(
+        runtime,
+        SandboxManager(SandboxConfig(workspace_roots=(workspace,))),
+    )
+    runtime.grant_approval("direct", "git_host_push")
+
+    result = await runtime.invoke_direct(
+        "git_host_push", {"repo_path": str(tmp_path)}
+    )
+    assert result.is_error
+    assert runtime.has_approval("direct", "git_host_push")
 
 
 async def test_git_host_push_hardens_argv_and_sanitizes_environment(
@@ -1050,13 +1176,13 @@ async def test_git_host_push_hardens_argv_and_sanitizes_environment(
         runtime,
         SandboxManager(SandboxConfig(workspace_roots=(tmp_path,))),
     )
+    runtime.grant_approval("direct", "git_host_push")
     result = await runtime.invoke_direct(
         "git_host_push",
         {
             "repo_path": str(tmp_path),
             "remote": "origin",
             "branch": "feature/hardened",
-            "approved": True,
         },
     )
     assert not result.is_error
