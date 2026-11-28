@@ -131,8 +131,13 @@ def _command_position_args(args: Sequence[str]) -> list[str]:
     index = 0
     while index < len(low):
         token = low[index]
+        if token == "--":
+            positioned.extend(low[index + 1 :])
+            break
         if token.startswith("-"):
-            if index + 1 < len(low) and not low[index + 1].startswith("-"):
+            if "=" in token:
+                index += 1
+            elif index + 1 < len(low) and not low[index + 1].startswith("-"):
                 index += 2
             else:
                 index += 1
@@ -157,13 +162,37 @@ def _is_read_only_verb(token: str) -> bool:
     }
 
 
+def _read_only_option_prefix_is_safe(args: Sequence[str]) -> bool:
+    known_value_options = {"--as", "--topic", "--format"}
+    low = [a.lower().strip() for a in args if a.strip()]
+    options = True
+    index = 0
+    while index < len(low):
+        token = low[index]
+        if options and token == "--":
+            options = False
+        elif options and token.startswith("-"):
+            if "=" in token:
+                index += 1
+                continue
+            if token not in known_value_options:
+                return False
+            index += 1
+        elif _is_read_only_verb(token):
+            return True
+        index += 1
+    return True
+
+
 def _is_read_only_command(args: Sequence[str]) -> bool:
     positioned = _command_position_args(args)
-    if not positioned or _is_high_risk_command(positioned):
+    if not positioned or _is_high_risk_command(args):
+        return False
+    if not _read_only_option_prefix_is_safe(args):
         return False
     if positioned[0] == "api":
         return len(positioned) >= 2 and positioned[1] == "get"
-    return any(_is_read_only_verb(token) for token in positioned)
+    return any(_is_read_only_verb(token) for token in positioned[:2])
 
 
 def _is_high_risk_command(args: Sequence[str]) -> bool:
@@ -196,9 +225,14 @@ def _parse_lark_response(res: CliResult) -> tuple[bool, dict[str, Any]]:
     raw = res.stdout or res.stderr
     try:
         parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            ok = res.returncode == 0 and parsed.get("ok") is not False
-            return ok, parsed
+        if not isinstance(parsed, dict):
+            return False, {
+                "raw": raw[:2000],
+                "returncode": res.returncode,
+                "parse_error": "Expected JSON object",
+            }
+        ok = res.returncode == 0 and parsed.get("ok") is not False
+        return ok, parsed
     except ValueError as exc:
         return False, {
             "raw": raw[:2000],
@@ -230,6 +264,12 @@ def _format_auth_failure(parsed: Mapping[str, Any]) -> str | None:
     )
 
 
+def _has_identity_arg(cmd: Sequence[str]) -> bool:
+    return any(
+        token == "--as" or token.startswith("--as=") for token in cmd
+    )
+
+
 def _build_cli_args(
     args: Mapping[str, Any], *, default_identity: str
 ) -> list[str]:
@@ -242,7 +282,7 @@ def _build_cli_args(
     identity = str(args.get("identity") or default_identity).strip().lower()
     if identity not in ("user", "bot", "auto"):
         raise ValueError(f"Unsupported lark identity: {identity}")
-    if "--as" not in cmd:
+    if not _has_identity_arg(cmd):
         cmd.extend(["--as", identity])
     return cmd
 
@@ -333,9 +373,11 @@ def _refine_lark_full(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
 
 def _effective_identity(cmd: Sequence[str], fallback: str) -> str:
     identity = fallback
-    for index, token in enumerate(cmd[:-1]):
-        if token == "--as":
+    for index, token in enumerate(cmd):
+        if token == "--as" and index + 1 < len(cmd):
             identity = cmd[index + 1].strip().lower()
+        elif token.startswith("--as="):
+            identity = token.partition("=")[2].strip().lower()
     return identity
 
 
@@ -346,7 +388,7 @@ async def _run_read_back_check(
     identity: str,
 ) -> str | None:
     cmd = list(verify_args)
-    if "--as" not in cmd:
+    if not _has_identity_arg(cmd):
         cmd.extend(["--as", identity])
     res = await runner(cmd)
     ok, parsed = _parse_lark_response(res)
@@ -386,7 +428,7 @@ def register_lark_cli_tools(
     ) -> Completed:
         del ctx
         cmd = _build_cli_args(args, default_identity="user")
-        if not _is_read_only_command(cmd):
+        if not _is_safe_read_only_command(cmd):
             return Completed(
                 "lark_read rejects mutating or non-read command; "
                 "use doc_research / lark_full.",

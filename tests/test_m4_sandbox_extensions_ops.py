@@ -1044,6 +1044,7 @@ async def test_git_host_push_hardens_argv_and_sanitizes_environment(
     monkeypatch.setattr(sandbox_module, "_run_subproc", _fake_run)
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "must-not-leak")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/nika-test-agent.sock")
     runtime = NikaToolRuntime()
     register_sandbox_tools(
         runtime,
@@ -1074,6 +1075,7 @@ async def test_git_host_push_hardens_argv_and_sanitizes_environment(
     assert "env" in kwargs
     env = kwargs["env"]
     assert env["PATH"] == "/usr/bin:/bin"
+    assert env["SSH_AUTH_SOCK"] == "/tmp/nika-test-agent.sock"
     assert "AWS_SECRET_ACCESS_KEY" not in env
 
 
@@ -1427,3 +1429,68 @@ async def test_yomi_hook_timeout_kills_group_with_bounded_wait(
     assert rc is None
     assert elapsed < 0.6
     assert len(killed) == 1
+
+
+def test_workspace_grep_skips_vanished_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = tmp_path / "missing.txt"
+    good = tmp_path / "good.txt"
+    good.write_text("needle survives\n", encoding="utf-8")
+    monkeypatch.setattr(
+        workspace_module,
+        "_collect_grep_files",
+        lambda _target: [missing, good],
+    )
+    result = workspace_module._run_grep_sync(tmp_path, "needle")
+    assert str(good) in result.content
+
+
+def test_workspace_grep_skips_file_read_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad = tmp_path / "bad.txt"
+    good = tmp_path / "good.txt"
+    bad.write_text("unreadable\n", encoding="utf-8")
+    good.write_text("needle survives\n", encoding="utf-8")
+    monkeypatch.setattr(
+        workspace_module,
+        "_collect_grep_files",
+        lambda _target: [bad, good],
+    )
+    original = workspace_module._grep_single_file
+
+    def _skip_bad_read(
+        file_path: Path, rx: re.Pattern[str], *args: Any
+    ) -> list[str]:
+        if file_path == bad:
+            raise OSError("simulated unreadable file")
+        return original(file_path, rx, *args)
+
+    monkeypatch.setattr(workspace_module, "_grep_single_file", _skip_bad_read)
+    result = workspace_module._run_grep_sync(tmp_path, "needle")
+    assert str(good) in result.content
+
+
+def test_sandbox_manager_disambiguates_duplicate_workspace_mount_names(
+    tmp_path: Path,
+) -> None:
+    roots = tuple(tmp_path / parent / "app" for parent in ("a", "b", "c"))
+    config = SandboxConfig(
+        workspace_roots=roots,
+        profiles={
+            "duplicate": SandboxProfileConfig(
+                name="duplicate",
+                backend="docker_persistent",
+                mounts=("workspace_roots:rw",),
+            )
+        },
+    )
+    manager = SandboxManager.from_config(config, home_root=tmp_path)
+    backend = manager.get("duplicate")
+    assert isinstance(backend, DockerPersistentBackend)
+    assert [mount.container_path for mount in backend._mounts] == [
+        "/workspace",
+        "/workspace/1-app",
+        "/workspace/2-app",
+    ]

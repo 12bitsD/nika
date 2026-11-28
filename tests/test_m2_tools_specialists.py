@@ -307,7 +307,7 @@ def test_lark_read_only_command_ignores_option_values() -> None:
     assert not lark_tools_module._is_read_only_command(
         ["docs", "--topic", "get", "--as", "user"]
     )
-    assert lark_tools_module._is_read_only_command(
+    assert not lark_tools_module._is_read_only_command(
         ["docs", "get", "--topic", "delete", "--as", "user"]
     )
     assert lark_tools_module._is_read_only_command(
@@ -484,3 +484,109 @@ async def test_default_lark_runner_kills_process_group_on_cancellation(
         await task
     assert sessions == [True]
     assert len(killed) == 1
+
+
+def test_lark_command_positions_handle_inline_options_and_end_marker() -> None:
+    assert lark_tools_module._command_position_args(
+        ["api", "--format=json", "POST", "/x"]
+    ) == ["api", "post", "/x"]
+    assert lark_tools_module._command_position_args(
+        ["docs", "--as=user", "get"]
+    ) == ["docs", "get"]
+    assert lark_tools_module._command_position_args(
+        ["docs", "--", "get"]
+    ) == ["docs", "get"]
+    assert lark_tools_module._command_position_args(
+        ["docs", "--", "--as=bot", "get"]
+    ) == ["docs", "--as=bot", "get"]
+
+
+def test_lark_inline_api_write_is_high_risk() -> None:
+    args = ["api", "--format=json", "POST", "/x"]
+    assert lark_tools_module._is_high_risk_command(args)
+    assert not lark_tools_module._is_read_only_command(args)
+
+
+def test_lark_inline_identity_read_only_command_is_valid() -> None:
+    assert lark_tools_module._is_read_only_command(
+        ["docs", "--as=user", "get"]
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["im", "+messages-send", "get"],
+        ["docs", "create", "read_notes"],
+        ["im", "--verbose", "+messages-send", "get"],
+        ["docs", "--foo", "delete", "get"],
+    ],
+)
+async def test_lark_read_rejects_mutating_payload_and_hidden_verbs(
+    args: list[str],
+) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    async def _fake_runner(argv: Sequence[str]) -> CliResult:
+        calls.append(tuple(argv))
+        return CliResult(returncode=0, stdout='{"ok": true}', stderr="")
+
+    assert not lark_tools_module._is_read_only_command(args)
+    runtime = NikaToolRuntime()
+    register_lark_cli_tools(runtime, runner=_fake_runner)
+    result = await runtime.invoke_direct("lark_read", {"args": args})
+    assert result.is_error
+    assert calls == []
+
+
+async def test_lark_read_back_supports_inline_primary_identity() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    async def _fake_runner(args: Sequence[str]) -> CliResult:
+        calls.append(tuple(args))
+        return CliResult(returncode=0, stdout='{"ok": true}', stderr="")
+
+    runtime = NikaToolRuntime()
+    register_lark_cli_tools(runtime, runner=_fake_runner)
+    result = await runtime.invoke_direct(
+        "lark_full",
+        {
+            "args": ["docs", "patch_ok", "--as=bot"],
+            "verify_args": ["docs", "read_doc"],
+        },
+    )
+    assert not result.is_error
+    assert calls == [
+        ("docs", "patch_ok", "--as=bot"),
+        ("docs", "read_doc", "--as", "bot"),
+    ]
+
+
+async def test_lark_read_back_inline_identity_not_duplicated() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    async def _fake_runner(args: Sequence[str]) -> CliResult:
+        calls.append(tuple(args))
+        return CliResult(returncode=0, stdout='{"ok": true}', stderr="")
+
+    error = await lark_tools_module._run_read_back_check(
+        _fake_runner,
+        ["docs", "read_doc", "--as=bot"],
+        "",
+        "user",
+    )
+    assert error is None
+    assert calls == [("docs", "read_doc", "--as=bot")]
+
+
+@pytest.mark.parametrize("raw", ["[]", '"error"', "123", "false", "null"])
+def test_lark_non_dict_json_is_an_error(raw: str) -> None:
+    ok, parsed = lark_tools_module._parse_lark_response(
+        CliResult(returncode=0, stdout=raw, stderr="")
+    )
+    assert not ok
+    assert parsed == {
+        "raw": raw,
+        "returncode": 0,
+        "parse_error": "Expected JSON object",
+    }
