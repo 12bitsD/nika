@@ -105,6 +105,7 @@ class ScopedToolRuntime:
                 identity.kind != TaskKind.CONSULT
                 or spec.effect == ToolEffect.READ_ONLY
                 or spec.name in _CONSULT_ORCHESTRATION_TOOLS
+                or parent.has_refiner(spec.name)
             )
         }
 
@@ -200,6 +201,10 @@ class NikaToolRuntime:
     ) -> tuple[ValidatedCall, ...]:
         """Apply registered dynamic refiners to already-validated calls."""
         return _apply_refiners(validated, self._refiners)
+
+    def has_refiner(self, name: str) -> bool:
+        """Return whether a native tool has argument-dependent effects."""
+        return name in self._refiners
 
     def catalog(self) -> Sequence[ToolSpec]:
         """Return all registered ToolSpecs."""
@@ -406,6 +411,43 @@ class OutermostToolRuntime:
         self._routes: dict[str, ToolRuntime] = {}
         self._rebuild_routing()
 
+    def _consult_spec_hidden(
+        self, runtime: ToolRuntime, spec: ToolSpec
+    ) -> bool:
+        if self._identity.kind != TaskKind.CONSULT:
+            return False
+        if spec.effect == ToolEffect.READ_ONLY:
+            return False
+        if runtime is not self._inner:
+            return True
+        if spec.name in _CONSULT_ORCHESTRATION_TOOLS:
+            return False
+        return not self._parent.has_refiner(spec.name)
+
+    def _find_tool_spec(self, name: str) -> ToolSpec | None:
+        spec = self._specs.get(name)
+        if spec is not None:
+            return spec
+        spec = next(
+            (
+                candidate
+                for runtime in (self._inner, *self._managed)
+                for candidate in runtime.catalog()
+                if candidate.name == name
+            ),
+            None,
+        )
+        if spec is not None:
+            return spec
+        return next(
+            (
+                candidate
+                for candidate in self._parent.catalog()
+                if candidate.name == name
+            ),
+            None,
+        )
+
     def _rebuild_routing(self) -> None:
         catalog: list[ToolSpec] = []
         specs: dict[str, ToolSpec] = {}
@@ -420,14 +462,7 @@ class OutermostToolRuntime:
                         f"Duplicate tool name '{spec.name}' across tool runtimes"
                     )
                 seen.add(spec.name)
-                if (
-                    self._identity.kind == TaskKind.CONSULT
-                    and spec.effect != ToolEffect.READ_ONLY
-                    and not (
-                        runtime is self._inner
-                        and spec.name in _CONSULT_ORCHESTRATION_TOOLS
-                    )
-                ):
+                if self._consult_spec_hidden(runtime, spec):
                     continue
                 catalog.append(spec)
                 specs[spec.name] = spec
@@ -460,17 +495,7 @@ class OutermostToolRuntime:
                 f"Session identity mismatch: expected {self._identity.session_id}",
                 is_error=True,
             )
-        spec = self._specs.get(call.name)
-        if spec is None:
-            spec = next(
-                (
-                    candidate
-                    for runtime in (self._inner, *self._managed)
-                    for candidate in runtime.catalog()
-                    if candidate.name == call.name
-                ),
-                None,
-            )
+        spec = self._find_tool_spec(call.name)
         if spec is not None and (
             spec.name not in _CONSULT_ORCHESTRATION_TOOLS
             or self._routes.get(call.name) is not self._inner
@@ -480,10 +505,18 @@ class OutermostToolRuntime:
             )
             if consult_veto is not None:
                 return consult_veto
+        runtime = self._routes.get(call.name)
+        if spec is None:
+            return Completed(f"Unknown Tool name '{call.name}'", is_error=True)
+        if runtime is None:
+            return Completed(
+                f"Tool '{call.name}' is not permitted for "
+                f"{self._identity.specialist}",
+                is_error=True,
+            )
         veto = await self._parent.run_pre_tool_hook(call, arguments, session_id)
         if veto is not None:
             return veto
-        runtime = self._routes.get(call.name, self._inner)
         token = _PRE_TOOL_HOOK_ACTIVE.set(True)
         try:
             return await runtime.execute(

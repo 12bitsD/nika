@@ -26,9 +26,14 @@ from nextloop import (
 
 from nika import sandbox as sandbox_module
 from nika.contracts import SessionIdentity, SpecialistId, TaskKind
-from nika.feishu_doc import _DocEdit, _mutate_doc_locked
+from nika.feishu_doc import (
+    _DocEdit,
+    _mutate_doc_locked,
+    register_feishu_doc_tools,
+)
 from nika.lark_tools import CliResult, register_lark_cli_tools
 from nika.sandbox import DockerEphemeralBackend, DockerPersistentBackend
+from nika.testing import InMemoryFeishuDocStore
 from nika.tools import NikaToolRuntime
 from nika.workspace import (
     WorkspaceMount,
@@ -998,3 +1003,102 @@ def test_host_bash_allows_safe_locale_environment_assignments(
     error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
 
     assert error is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git reflog write refs/heads/main "
+        "0123456789012345678901234567890123456789 "
+        "abcdefabcdefabcdefabcdefabcdefabcdefabcd FORGED",
+        "git reflog frobnicate",
+        "git diff --output=denied/out",
+        "git diff --ext-diff",
+        "git show --textconv",
+        "git branch --delete feature",
+        "git tag --delete release",
+        "git remote remove origin",
+        "git stash drop",
+        "git worktree remove /tmp/worktree",
+        "git config core.pager evil",
+        "git notes add -m forged HEAD",
+        "git update-index --assume-unchanged notes.txt",
+        "git symbolic-ref HEAD refs/heads/forged",
+    ],
+)
+def test_git_mutation_families_fail_closed(
+    tmp_path: Path, command: str
+) -> None:
+    denied = tmp_path / "denied"
+    denied.mkdir()
+
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), (denied,))
+
+    assert error is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["git reflog show", "git reflog exists refs/heads/main", "git reflog list"],
+)
+def test_git_reflog_read_only_actions_are_allowed(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is None
+
+
+async def test_consult_dynamic_doc_read_and_unknown_tool_fallback(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteEventStore(str(tmp_path / "dynamic-consult.db"))
+    doc_store = InMemoryFeishuDocStore({"doc_1": "## Intro\nread me\n"})
+    parent = NikaToolRuntime()
+    register_feishu_doc_tools(parent, doc_store)
+
+    async def _filtered_handler(
+        args: Mapping[str, Any], ctx: ToolContext
+    ) -> Completed:
+        del args, ctx
+        return Completed("must not execute")
+
+    parent.register(
+        _tool_spec("filtered_write", ToolEffect.NON_IDEMPOTENT),
+        _filtered_handler,
+    )
+    identity = _identity()
+    scoped = parent.scope(identity, frozenset({"feishu_doc"}))
+    inner = with_result_reads(scoped, store)
+    outer = parent.wrap_outermost(inner, identity)
+
+    assert "feishu_doc" in {spec.name for spec in outer.catalog()}
+    read_result = await _execute(
+        outer, "feishu_doc", {"action": "read", "doc_token": "doc_1"}
+    )
+    append_result = await _execute(
+        outer,
+        "feishu_doc",
+        {
+            "action": "append",
+            "doc_token": "doc_1",
+            "heading": "Forbidden",
+            "content": "must not persist",
+        },
+    )
+    filtered_result = await _execute(outer, "filtered_write", {})
+    unknown_result = await _execute(outer, "missing_tool", {})
+
+    assert isinstance(read_result, Completed)
+    assert not read_result.is_error
+    assert "read me" in read_result.content
+    assert isinstance(append_result, Completed)
+    assert append_result.is_error
+    assert "read-only" in append_result.content
+    assert isinstance(filtered_result, Completed)
+    assert filtered_result.is_error
+    assert "read-only" in filtered_result.content
+    assert isinstance(unknown_result, Completed)
+    assert unknown_result.is_error
+    assert "missing_tool" in unknown_result.content
+    store.close()

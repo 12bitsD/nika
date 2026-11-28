@@ -291,6 +291,7 @@ async def test_control_decide_approve_grants_resumed_turn_once(
             decision.task.task_id,
             ReportStatus.NEED_DECISION,
             "confirm delete lark_high_risk",
+            approval_scope="lark_high_risk",
         )
         await ledger.set_task_status(
             decision.task.task_id, TaskStatus.NEED_DECISION
