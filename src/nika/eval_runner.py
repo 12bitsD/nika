@@ -155,21 +155,32 @@ def classify_provider_exception(
 
 def _extract_json_dict(cleaned: str) -> dict[str, Any] | None:
     decoder = json.JSONDecoder()
-    starts = [idx for idx, ch in enumerate(cleaned) if ch == "{"]
-    for idx in reversed(starts):
+    verdicts: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        start = cleaned.find("{", offset)
+        if start < 0:
+            break
         try:
-            obj, _ = decoder.raw_decode(cleaned[idx:])
+            obj, end = decoder.raw_decode(cleaned[start:])
         except json.JSONDecodeError:
+            offset = start + 1
             continue
         if isinstance(obj, dict) and "grounded" in obj:
-            return obj
-    return None
+            verdicts.append(obj)
+        offset = start + end
+    if len(verdicts) > 1:
+        raise ValueError("multiple verdict objects")
+    return verdicts[0] if verdicts else None
 
 
 def parse_judge_verdict(raw_text: str, rubric: str = "") -> JudgeVerdict:
     """Parse strict JSON verdict from delivery judge output."""
     cleaned = raw_text.strip()
-    data = _extract_json_dict(cleaned)
+    try:
+        data = _extract_json_dict(cleaned)
+    except ValueError as exc:
+        return JudgeVerdict(passed=False, reason=str(exc))
     if data is None:
         snippet = cleaned[:100]
         return JudgeVerdict(passed=False, reason=f"invalid JSON: {snippet}")
