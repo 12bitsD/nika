@@ -599,9 +599,15 @@ model_id = "m-reasoning"
 [specialists.main]
 model = "{main_alias}"
 sandbox_profile = "none"
+tools = ["session_ctl"]
+mcp = ["demo"]
 [specialists.coder]
 model = "reasoning"
 sandbox_profile = "none"
+[mcp.demo]
+command = ["test-mcp-not-started"]
+[sandbox]
+workspace_roots = ["{home}"]
 """,
         encoding="utf-8",
     )
@@ -676,6 +682,14 @@ async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
         return bound
 
     monkeypatch.setattr(NikaHttpServer, "start", _record_port)
+    dynamic_tool = home / "extensions" / "tools" / "demo_dynamic"
+    dynamic_tool.mkdir(parents=True)
+    (dynamic_tool / "tool.json").write_text(
+        json.dumps({"name": "demo_dynamic", "parameters": {"type": "object"}}),
+        encoding="utf-8",
+    )
+    (dynamic_tool / "run").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (dynamic_tool / "run").chmod(0o755)
     spec = nika_cli._ServeSpec(
         repo=REPO_ROOT,
         db_path=db_path,
@@ -708,6 +722,10 @@ async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
         assert {"lark_read", "lark_full", "sandbox_bash", "git_host_push"} <= (
             tool_names
         )
+        assert {"write", "edit", "grep", "bash", "demo_dynamic"} <= tool_names
+        assert deps.specialist_tools == {"main": frozenset({"session_ctl"})}
+        assert deps.specialist_mcp_configs is not None
+        assert deps.specialist_mcp_configs["main"][0].namespace == "demo"
 
         async with httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{ports[0]}", timeout=5.0
@@ -1620,3 +1638,46 @@ def test_sandbox_manager_disambiguates_duplicate_workspace_mount_names(
         "/workspace/1-app",
         "/workspace/2-app",
     ]
+
+
+def test_target_only_mcp_entry_is_skipped_with_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    config = tmp_path / "mcp.toml"
+    config.write_text(
+        '[mcp.linear]\ntarget = "https://mcp.linear.example/sse"\n',
+        encoding="utf-8",
+    )
+    cfg = load_nika_config(config)
+    caplog.set_level(logging.WARNING, logger="nika.mcp_bridge")
+    assert build_nextloop_mcp_configs(
+        cfg.mcp_servers, allowed_names=("linear",)
+    ) == ()
+    assert "target-only MCP entry 'linear'" in caplog.text
+
+
+def test_yomi_discovery_skips_invalid_schema_and_empty_tool_name(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    tools = tmp_path / "extensions" / "tools"
+    manifests = {
+        "bad_schema": {
+            "name": "bad_schema",
+            "parameters": {"type": "object", "required": "not-an-array"},
+        },
+        "empty_name": {"name": "  ", "parameters": {"type": "object"}},
+        "good": {"name": "good", "parameters": {"type": "object"}},
+    }
+    for directory, manifest in manifests.items():
+        entry = tools / directory
+        entry.mkdir(parents=True)
+        (entry / "tool.json").write_text(json.dumps(manifest), encoding="utf-8")
+        runner = entry / "run"
+        runner.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        runner.chmod(0o755)
+    engine = YomiExtensionEngine(tmp_path / "extensions")
+    caplog.set_level(logging.WARNING, logger="nika.extensions")
+    discovered = engine.discover_tools_sync()
+    assert [spec.name for spec, _ in discovered] == ["good"]
+    assert "bad_schema" in caplog.text
+    assert "empty_name" in caplog.text

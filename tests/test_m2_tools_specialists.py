@@ -6,23 +6,30 @@ import asyncio
 import hashlib
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 from nextloop import (
     CandidateRequest,
+    Completed,
     FinishReason,
+    HarnessError,
     LoopConfig,
     ModelResponse,
     SQLiteEventStore,
     ToolCall,
+    ToolConfig,
     ToolEffect,
     ToolExecutionMode,
+    ToolSpec,
+    TurnStatus,
 )
 
 from nika import lark_tools as lark_tools_module
+from nika import packs as packs_module
+from nika.cli import ALL_DECLARED_TOOLS
 from nika.contracts import (
     ControlAction,
     ControlActionKind,
@@ -42,7 +49,7 @@ from nika.memory_prefix import FrozenPrefixAssembler
 from nika.packs import SpecialistPack, load_specialist_packs
 from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from nika.sessions import register_session_tools
-from nika.tools import NikaToolRuntime
+from nika.tools import NikaToolRuntime, OutermostToolRuntime
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -316,6 +323,25 @@ async def test_control_decide_approve_grants_resumed_turn_once(
         assert not runtime.has_approval(deferred_sid, "*")
         assert provider.calls == 3
 
+        empty_sid = await _pause("web:empty_1", "web:empty")
+        empty = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key="web:empty",
+                source="web",
+                approval_id="approval_empty",
+                decision="",
+            )
+        )
+        await sched.drain()
+        assert empty == {
+            "ok": False,
+            "action": "decide",
+            "error": "invalid_decision",
+        }
+        assert not runtime.has_approval(empty_sid, "*")
+        assert provider.calls == 3
+
         rejected_sid = await _pause("web:reject_1", "web:reject")
         rejected = await sched.apply_control(
             ControlAction(
@@ -495,7 +521,7 @@ def test_lark_read_only_command_ignores_option_values() -> None:
         ["docs", "read_doc", "--as", "user"]
     )
     assert lark_tools_module._is_read_only_command(
-        ["api", "GET", "--as", "bot"]
+        ["api", "GET", "/open-apis/bot/v3/info", "--as", "bot"]
     )
     assert not lark_tools_module._is_read_only_command(
         ["api", "POST", "--as", "bot"]
@@ -520,7 +546,9 @@ def test_lark_high_risk_command_catches_normalized_writes(
 
 
 def test_lark_high_risk_command_allows_api_get() -> None:
-    assert not lark_tools_module._is_high_risk_command(["api", "GET"])
+    assert not lark_tools_module._is_high_risk_command(
+        ["api", "GET", "/open-apis/bot/v3/info"]
+    )
 
 
 def test_lark_malformed_json_is_an_error_even_with_zero_exit() -> None:
@@ -903,3 +931,355 @@ def test_frozen_prefix_handles_memory_symlink_loop(tmp_path: Path) -> None:
     )
 
     assert "safe role" in frozen
+
+
+async def test_scheduler_outermost_refines_and_hooks_every_tool(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "outermost.db")
+    store = SQLiteEventStore(str(tmp_path / "outermost.db"))
+    runtime = NikaToolRuntime()
+    register_session_tools(runtime, store, ledger)
+    packs = load_specialist_packs(
+        REPO_ROOT / "specialists",
+        available_tools=ALL_DECLARED_TOOLS,
+        shared_skills_dir=REPO_ROOT / "skills",
+    )
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=_PrefixCapturingProvider(),
+            runtime=runtime,
+            packs={SpecialistId.MAIN: packs[SpecialistId.MAIN]},
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    try:
+        decision = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="web:outermost",
+                source="web",
+                thread_key="web:outermost",
+                prompt="test",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert decision.task is not None
+        task = decision.task
+        tools, _ = sched._assemble_runtime_and_config(
+            task, packs[SpecialistId.MAIN], ()
+        )
+        validated, issues = tools.validate(
+            [
+                ToolCall(
+                    call_id="working-context",
+                    name="session_ctl",
+                    arguments=json.dumps(
+                        {"action": "working_context", "content": "remember"}
+                    ),
+                )
+            ]
+        )
+        assert issues == ()
+        assert validated[0].spec.mode == ToolExecutionMode.EXCLUSIVE
+        assert validated[0].spec.effect == ToolEffect.IDEMPOTENT
+
+        hook_calls: list[str] = []
+
+        async def _veto(
+            name: str,
+            _arguments: Mapping[str, Any],
+            _session_id: str,
+            _specialist: str,
+        ) -> tuple[bool, str]:
+            hook_calls.append(name)
+            return name == "session_ctl", "outermost veto"
+
+        runtime.set_pre_tool_hook(_veto)
+        calls: tuple[tuple[str, Mapping[str, Any]], ...] = (
+            ("skill_view", {"name": "wiki"}),
+            ("read_tool_result", {"event_id": "missing", "limit": 256}),
+            (
+                "session_ctl",
+                {"action": "working_context", "content": "remember"},
+            ),
+        )
+        for index, (name, arguments) in enumerate(calls):
+            outcome = await tools.execute(
+                ToolCall(f"hook-{index}", name, "{}"),
+                arguments,
+                session_id=task.session_id,
+                turn=1,
+                step=1,
+                cancel=asyncio.Event(),
+            )
+            if name == "session_ctl":
+                assert not getattr(outcome, "is_error", False)
+            else:
+                assert getattr(outcome, "is_error", False)
+                assert "[HOOK_VETO]" in getattr(outcome, "content", "")
+        assert hook_calls == [
+            "skill_view",
+            "read_tool_result",
+            "session_ctl",
+        ]
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()
+
+
+async def test_scheduler_applies_specialist_tool_and_mcp_config(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "specialist-config.db")
+    store = SQLiteEventStore(str(tmp_path / "specialist-config.db"))
+    runtime = NikaToolRuntime()
+
+    async def _ok(_args: Mapping[str, Any], _ctx: Any) -> Completed:
+        return Completed("ok")
+
+    for name in ("alpha", "beta"):
+        runtime.register(
+            ToolSpec(
+                name=name,
+                description=name,
+                parameters={"type": "object", "properties": {}},
+            ),
+            _ok,
+        )
+    pack = SpecialistPack(
+        specialist=SpecialistId.MAIN,
+        tools=frozenset({"beta"}),
+        skills=(),
+        loop_config=LoopConfig(system_prompt="main"),
+    )
+    mcp_config = ToolConfig(
+        driver="mcp", command=("test-mcp",), namespace="test"
+    )
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=_PrefixCapturingProvider(),
+            runtime=runtime,
+            packs={SpecialistId.MAIN: pack},
+            feishu_transport=RecordedFeishuTransport(),
+            specialist_tools={"main": frozenset({"alpha", "not_registered"})},
+            specialist_mcp_configs={"main": (mcp_config,)},
+        )
+    )
+    try:
+        decision = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="web:specialist-config",
+                source="web",
+                thread_key="web:specialist-config",
+                prompt="test",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert decision.task is not None
+        tools, _ = sched._assemble_runtime_and_config(
+            decision.task, pack, ()
+        )
+        assert isinstance(tools, OutermostToolRuntime)
+        names = {spec.name for spec in tools.catalog()}
+        assert "alpha" in names
+        assert "beta" not in names
+        assert "not_registered" not in names
+        assert "read_tool_result" in names
+        assert len(tools._managed) == 1
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()
+
+
+async def test_delivery_unknown_preserves_receipts_until_terminal_cleanup(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "delivery-unknown.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    runtime = NikaToolRuntime()
+    pack = SpecialistPack(
+        specialist=SpecialistId.MAIN,
+        tools=frozenset(),
+        skills=(),
+        loop_config=LoopConfig(system_prompt="main"),
+    )
+
+    async def _fail_delivery(_notice: Any) -> None:
+        raise RuntimeError("transient delivery failure")
+
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=_PrefixCapturingProvider(),
+            runtime=runtime,
+            packs={SpecialistId.MAIN: pack},
+            feishu_transport=RecordedFeishuTransport(),
+            pocket_callback_sender=_fail_delivery,
+        )
+    )
+    try:
+        decision = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="pocket:delivery-unknown",
+                source="pocket",
+                thread_key="pocket:delivery-unknown",
+                prompt="test",
+                reply_target=ReplyTarget(
+                    kind=ReplyKind.POCKET_CALLBACK,
+                    callback_url="https://pocket.example/callback",
+                    callback_token="token",
+                ),
+            )
+        )
+        assert decision.task is not None
+        task = decision.task
+        runtime.record_wiki_receipt(task.session_id, "wiki-receipt")
+        runtime.record_cloud_locked(task.session_id)
+        runtime.grant_approval(task.session_id, "demo")
+        await sched._run_task(task, None, None)
+        blocked = await ledger.get_task(task.task_id)
+        assert blocked is not None and blocked.status == TaskStatus.BLOCKED
+        assert runtime.get_wiki_receipts(task.session_id) == ("wiki-receipt",)
+        assert runtime.is_cloud_locked(task.session_id)
+        assert runtime.get_identity(task.session_id) is None
+        assert not runtime.has_approval(task.session_id, "demo")
+
+        await ledger.set_task_status(task.task_id, TaskStatus.RUNNING)
+        await sched._finalize_non_delivered_outcome(
+            task.task_id, TurnStatus.FAILED
+        )
+        assert runtime.get_wiki_receipts(task.session_id) == ()
+        assert not runtime.is_cloud_locked(task.session_id)
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()
+
+
+def test_custom_specialist_pack_and_default_compaction_prompt(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "specialists"
+    (root / "_shared").mkdir(parents=True)
+    (root / "_shared" / "RED_LINES.md").write_text("red lines\n")
+    for name in ("main", "custom_analyst"):
+        pack_dir = root / name
+        pack_dir.mkdir()
+        (pack_dir / "pack.toml").write_text(
+            'schema = "nika.specialist/v1"\n'
+            f'name = "{name}"\n'
+            'min_nextloop = "1.1.0rc1"\n'
+            'event_schema = "1.1"\n'
+            "tools = []\n"
+        )
+        (pack_dir / "prompt.md").write_text(f"{name} prompt\n")
+
+    packs = load_specialist_packs(root, available_tools=())
+    assert packs[SpecialistId.MAIN].specialist == SpecialistId.MAIN
+    assert packs["custom_analyst"].specialist == "custom_analyst"
+    assert packs["custom_analyst"].loop_config.compaction_prompt.strip()
+
+
+@pytest.mark.parametrize(
+    "loop",
+    [
+        {"context_window": True},
+        {"context_window": "128000"},
+        {"context_window": 0},
+        {"output_reserve": False},
+        {"output_reserve": "0"},
+        {"output_reserve": -1},
+        {"context_window": 10, "output_reserve": 10},
+        {"max_steps": True},
+        {"max_steps": "2"},
+        {"max_steps": 0},
+    ],
+)
+def test_pack_loop_rejects_invalid_types_and_ranges(
+    loop: dict[str, Any],
+) -> None:
+    with pytest.raises(HarnessError):
+        packs_module._build_loop_config(
+            {"loop": loop}, "system", "compact"
+        )
+
+
+_UNSAFE_RAW_API_CASES = (
+    ("api", "--json", "PATCH", "/open-apis/docx/v1/documents/x"),
+    ("api", "-v", "POST", "/open-apis/docx/v1/documents"),
+    ("api",),
+    ("api", "--unknown", "GET", "/open-apis/bot/v3/info"),
+    (
+        "api",
+        "GET",
+        "/open-apis/im/v1/files/x/download",
+        "--output",
+        "/tmp/pwn",
+    ),
+    (
+        "api",
+        "GET",
+        "/open-apis/bot/v3/info",
+        "--file",
+        "/Users/user/.nika/secrets.env",
+    ),
+    ("api", "GET", "/open-apis/bot/v3/info", "--data", "{}"),
+    ("api", "GET", "/open-apis/bot/v3/info", "--unknown"),
+    ("api", "GET", "/open-apis/bot/v3/info", "extra_positional"),
+)
+
+
+@pytest.mark.parametrize("args", _UNSAFE_RAW_API_CASES)
+def test_lark_api_fails_closed_with_flags_or_unknown_method(
+    args: tuple[str, ...],
+) -> None:
+    assert lark_tools_module._is_high_risk_command(args)
+    assert not lark_tools_module._is_read_only_command(args)
+    refined = lark_tools_module._refine_lark_full(
+        lark_tools_module.LARK_FULL_SPEC, {"args": list(args)}
+    )
+    assert refined.mode == ToolExecutionMode.EXCLUSIVE
+    assert refined.effect == ToolEffect.NON_IDEMPOTENT
+    assert refined.resources == ("lark_write_lock",)
+
+
+@pytest.mark.parametrize("args", _UNSAFE_RAW_API_CASES)
+async def test_lark_read_rejects_unsafe_raw_api_before_subprocess(
+    args: tuple[str, ...],
+) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    async def _fake_runner(argv: Sequence[str]) -> CliResult:
+        calls.append(tuple(argv))
+        return CliResult(returncode=0, stdout='{"ok": true}', stderr="")
+
+    runtime = NikaToolRuntime()
+    register_lark_cli_tools(runtime, runner=_fake_runner)
+    result = await runtime.invoke_direct("lark_read", {"args": list(args)})
+    assert result.is_error
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["api", "--json", "GET", "/open-apis/bot/v3/info"],
+        ["api", "GET", "/open-apis/bot/v3/info", "--json"],
+    ],
+)
+def test_lark_api_json_get_remains_read_only(args: list[str]) -> None:
+    assert not lark_tools_module._is_high_risk_command(args)
+    assert lark_tools_module._is_read_only_command(args)
+    refined = lark_tools_module._refine_lark_full(
+        lark_tools_module.LARK_FULL_SPEC, {"args": args}
+    )
+    assert refined.mode == ToolExecutionMode.PARALLEL
+    assert refined.effect == ToolEffect.READ_ONLY

@@ -8,11 +8,14 @@ Spec / Ownership:
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 
 from nextloop import ToolConfig
 
 from .config import McpServerConfig
+
+logger = logging.getLogger(__name__)
 
 
 def build_nextloop_mcp_configs(
@@ -28,7 +31,12 @@ def build_nextloop_mcp_configs(
             continue
         seen.add(name)
         srv = servers[name]
-        if not srv.command and not srv.target:
+        if not srv.command:
+            if srv.target:
+                logger.warning(
+                    "Skipping target-only MCP entry '%s': a command is required",
+                    name,
+                )
             continue
         configs.append(
             ToolConfig(

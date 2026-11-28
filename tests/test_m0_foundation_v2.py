@@ -11,9 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import jsonschema  # type: ignore[import-untyped]
 import pytest
 from nextloop import (
     CandidateRequest,
+    Completed,
     FinishReason,
     LoopConfig,
     ModelResponse,
@@ -22,6 +24,9 @@ from nextloop import (
     PreviewKind,
     ProviderError,
     SQLiteEventStore,
+    ToolEffect,
+    ToolExecutionMode,
+    ToolSpec,
 )
 
 from nika.auth import SingleUserAuth
@@ -43,8 +48,10 @@ from nika.contracts import (
     ReplyKind,
     ReplyTarget,
     ReportStatus,
+    SessionIdentity,
     SpeakerContext,
     SpecialistId,
+    TaskKind,
     TaskStatus,
 )
 from nika.db import SCHEMA_VERSION, IngressAction, NikaLedger
@@ -1008,3 +1015,67 @@ async def test_unified_preview_bridge_same_loop_flush_keeps_accepted_events(
     ]
     assert [event.seq for event in events] == list(range(1, 7))
     await ledger.close()
+
+
+async def test_tool_schema_hook_and_execution_cleanup_split() -> None:
+    runtime = NikaToolRuntime()
+    invalid = ToolSpec(
+        name="invalid_schema",
+        description="invalid",
+        parameters={"type": "object", "required": "not-an-array"},
+        mode=ToolExecutionMode.EXCLUSIVE,
+        effect=ToolEffect.NON_IDEMPOTENT,
+    )
+
+    async def _handler(_args: Mapping[str, Any], _ctx: Any) -> Completed:
+        return Completed("ran")
+
+    with pytest.raises(jsonschema.SchemaError):
+        runtime.register(invalid, _handler)
+    assert runtime.catalog() == ()
+
+    runtime.register(
+        ToolSpec(
+            name="demo",
+            description="demo",
+            parameters={"type": "object", "properties": {}},
+        ),
+        _handler,
+    )
+    hook_calls: list[str] = []
+
+    async def _veto(
+        name: str,
+        _arguments: Mapping[str, Any],
+        _session_id: str,
+        _specialist: str,
+    ) -> tuple[bool, str]:
+        hook_calls.append(name)
+        return False, "blocked by regression test"
+
+    runtime.set_pre_tool_hook(_veto)
+    outcome = await runtime.invoke_direct("demo", {})
+    assert outcome.is_error and "[HOOK_VETO]" in outcome.content
+    assert hook_calls == ["demo"]
+
+    runtime.bind_session(
+        SessionIdentity(
+            session_id="direct",
+            task_id="task-cleanup",
+            specialist=SpecialistId.MAIN,
+            kind=TaskKind.INGRESS,
+            depth=0,
+        )
+    )
+    runtime.grant_approval("direct", "demo")
+    runtime.record_wiki_receipt("direct", "wiki-receipt")
+    runtime.record_cloud_locked("direct")
+    runtime.cleanup_execution("direct")
+    assert runtime.get_identity("direct") is None
+    assert not runtime.has_approval("direct", "demo")
+    assert runtime.get_wiki_receipts("direct") == ("wiki-receipt",)
+    assert runtime.is_cloud_locked("direct")
+
+    runtime.cleanup_session("direct")
+    assert runtime.get_wiki_receipts("direct") == ()
+    assert not runtime.is_cloud_locked("direct")

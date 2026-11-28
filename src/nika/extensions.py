@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import jsonschema  # type: ignore[import-untyped]
 from nextloop import (
     Completed,
     ToolContext,
@@ -106,12 +107,21 @@ def _read_tool_spec(entry: Path) -> ToolSpec:
     meta = json.loads((entry / "tool.json").read_text(encoding="utf-8"))
     if not isinstance(meta, Mapping):
         raise TypeError("tool.json must contain an object")
+    name = meta.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("tool name must be a non-empty string")
+    raw_parameters = meta.get("parameters") or {
+        "type": "object",
+        "properties": {},
+    }
+    if not isinstance(raw_parameters, Mapping):
+        raise TypeError("tool parameters must be an object")
+    parameters = dict(raw_parameters)
+    jsonschema.Draft202012Validator.check_schema(parameters)
     return ToolSpec(
-        name=str(meta.get("name") or entry.name),
+        name=name.strip(),
         description=str(meta.get("description", "Custom Yomi tool")),
-        parameters=dict(
-            meta.get("parameters") or {"type": "object", "properties": {}}
-        ),
+        parameters=parameters,
         mode=ToolExecutionMode.EXCLUSIVE,
         effect=ToolEffect.NON_IDEMPOTENT,
     )
@@ -236,7 +246,13 @@ class YomiExtensionEngine:
                 continue
             try:
                 spec = _read_tool_spec(entry)
-            except (OSError, ValueError, TypeError, KeyError) as exc:
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                jsonschema.SchemaError,
+            ) as exc:
                 logger.warning(
                     "Skipping malformed tool %s: %s", entry.name, exc
                 )
