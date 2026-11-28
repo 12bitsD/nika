@@ -31,6 +31,11 @@ def _next_fence_state(
     stripped = _strip_fence_indent(line, max_fence_indent)
     marker = _fence_run(line, max_fence_indent)
     if active is None:
+        if marker is None:
+            return None
+        char, run_len = marker
+        if char == "`" and "`" in stripped[run_len:]:
+            return None
         return marker
     if marker is None:
         return active

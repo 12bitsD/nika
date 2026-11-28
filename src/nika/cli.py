@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -34,6 +35,7 @@ from nextloop import (
     CandidateRequest,
     ModelProvider,
     ModelResponse,
+    SkillRegistry,
     SQLiteEventStore,
 )
 
@@ -66,6 +68,11 @@ from .feishu import (
     LarkApiFeishuTransport,
     RecordedFeishuTransport,
 )
+from .feishu_doc import (
+    FeishuDocTransport,
+    LarkCliFeishuDocTransport,
+    register_feishu_doc_tools,
+)
 from .feishu_live import (
     FeishuAppCredentials,
     FeishuStateSyncListener,
@@ -78,14 +85,20 @@ from .http_app import HttpDaemonDeps, NikaHttpServer
 from .lark_tools import register_lark_cli_tools
 from .mcp_bridge import build_nextloop_mcp_configs
 from .models import RoutingModelProvider, configured_model_alias
-from .packs import load_specialist_packs
-from .pocket import PocketAdapter, PocketAdapterDeps
+from .packs import SpecialistPack, load_specialist_packs
+from .pocket import (
+    PocketAdapter,
+    PocketAdapterDeps,
+    PocketRpcClient,
+    register_pocket_tools,
+)
 from .sandbox import SandboxManager, register_sandbox_tools
 from .scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from .schedules import ScheduleRunner, register_schedule_tools
 from .sessions import iter_surface_messages, register_session_tools
 from .tools import NikaToolRuntime
 from .trace_tools import purge_eligible_threads, register_trace_tools
+from .wiki import WikiMount, register_wiki_tools
 from .wiki_registry import WikiRegistry, register_wiki_registry_tools
 from .workspace import WorkspaceMount, register_workspace_tools
 
@@ -372,10 +385,18 @@ def _cmd_reload(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     return 0
 
 
+def _resolve_db_path(raw_db: str, home_dir: Path) -> Path:
+    if raw_db.strip():
+        return Path(raw_db).expanduser().resolve()
+    cfg = load_nika_config(home_dir / "config.toml")
+    return cfg.runtime.db_path.expanduser().resolve()
+
+
 def _cmd_backup(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     """Run online SQLite backup, integrity_check, optional memory bundle."""
     del env
-    db_path, out_path = Path(ns.db), Path(ns.out)
+    db_path = _resolve_db_path(ns.db, Path(ns.home).expanduser())
+    out_path = Path(ns.out)
     if not db_path.is_file():
         raise FileNotFoundError(f"Source DB missing: {db_path}")
     if out_path.is_symlink():
@@ -473,7 +494,8 @@ async def _export_async(db_path: Path, out_dir: Path) -> dict[str, int]:
 def _cmd_export(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     """Export secret-redacted settled trajectories grouped by specialist."""
     del env
-    counts = asyncio.run(_export_async(Path(ns.db), Path(ns.out)))
+    db_path = _resolve_db_path(ns.db, Path(ns.home).expanduser())
+    counts = asyncio.run(_export_async(db_path, Path(ns.out)))
     print(json.dumps({"status": "ok", "exported": counts}))
     return 0
 
@@ -517,8 +539,9 @@ async def _recover_offline_async(
 def _cmd_recover(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     """Run offline ledger/store recovery with fail-closed provider & transport."""
     del env
+    db_path = _resolve_db_path(ns.db, Path(ns.home).expanduser())
     summary = asyncio.run(
-        _recover_offline_async(Path(ns.repo_root), Path(ns.db))
+        _recover_offline_async(Path(ns.repo_root), db_path)
     )
     print(json.dumps({"status": "ok", "recovery": summary}))
     return 0
@@ -1005,6 +1028,155 @@ class _ServeMaintenance:
         return True
 
 
+def _lark_cli_available() -> bool:
+    return shutil.which("lark-cli") is not None
+
+
+def _register_configured_wiki_tools(
+    runtime: NikaToolRuntime,
+    cfg: NikaConfig,
+    wiki_registry: WikiRegistry | None,
+) -> None:
+    if "work" in cfg.wikis and "personal" in cfg.wikis:
+        register_wiki_tools(
+            runtime,
+            WikiMount(
+                work=cfg.wikis["work"].root_path,
+                personal=cfg.wikis["personal"].root_path,
+                scratch_roots=(cfg.sandbox.scratch_root,),
+            ),
+            extra_read_roots=(
+                *cfg.sandbox.workspace_roots,
+                cfg.sandbox.scratch_root,
+            ),
+        )
+    if wiki_registry is not None:
+        register_wiki_registry_tools(runtime, wiki_registry)
+
+
+def _register_configured_pocket_tools(
+    runtime: NikaToolRuntime,
+    env: Mapping[str, str],
+    callback_http: httpx.AsyncClient,
+) -> None:
+    base_url = env.get("NIKA_POCKET_BASE_URL", "").strip()
+    token = env.get("NIKA_POCKET_TOKEN", "").strip()
+    if bool(base_url) != bool(token):
+        raise ValueError(
+            "NIKA_POCKET_BASE_URL and NIKA_POCKET_TOKEN must be set together"
+        )
+    if base_url and token:
+        register_pocket_tools(
+            runtime, PocketRpcClient(base_url, token, callback_http)
+        )
+
+
+def _register_configured_feishu_doc_tools(
+    runtime: NikaToolRuntime,
+    *,
+    lark_cli_available: bool | None,
+    transport: FeishuDocTransport | None,
+) -> None:
+    doc_transport = transport
+    cli_available = (
+        _lark_cli_available()
+        if lark_cli_available is None
+        else lark_cli_available
+    )
+    if doc_transport is None and cli_available:
+        doc_transport = LarkCliFeishuDocTransport()
+    if doc_transport is not None:
+        register_feishu_doc_tools(runtime, doc_transport)
+
+
+def _assemble_serve_tool_runtime(
+    *,
+    cfg: NikaConfig,
+    store: SQLiteEventStore,
+    ledger: NikaLedger,
+    sandbox: SandboxManager,
+    wiki_registry: WikiRegistry | None,
+    yomi: YomiExtensionEngine,
+    env: Mapping[str, str],
+    callback_http: httpx.AsyncClient,
+    lark_cli_available: bool | None = None,
+    feishu_doc_transport: FeishuDocTransport | None = None,
+) -> NikaToolRuntime:
+    runtime = NikaToolRuntime()
+    register_session_tools(runtime, store, ledger)
+    register_trace_tools(runtime, ledger)
+    register_schedule_tools(runtime, ledger)
+    register_lark_cli_tools(runtime)
+    register_sandbox_tools(
+        runtime,
+        sandbox,
+        specialist_profiles={
+            name: route.sandbox_profile
+            for name, route in cfg.specialists.items()
+        },
+    )
+    if cfg.sandbox.workspace_roots:
+        register_workspace_tools(
+            runtime,
+            WorkspaceMount(roots=cfg.sandbox.workspace_roots),
+        )
+    _register_configured_wiki_tools(runtime, cfg, wiki_registry)
+    _register_configured_feishu_doc_tools(
+        runtime,
+        lark_cli_available=lark_cli_available,
+        transport=feishu_doc_transport,
+    )
+    _register_configured_pocket_tools(runtime, env, callback_http)
+    yomi.bind_runtime(runtime)
+    yomi.register_dynamic_tools(runtime)
+    return runtime
+
+
+def _serve_available_tool_names(runtime: NikaToolRuntime) -> frozenset[str]:
+    return frozenset(
+        (
+            *(spec.name for spec in runtime.catalog()),
+            *ORCHESTRATION_TOOLS,
+            "skill_view",
+            "read_tool_result",
+        )
+    )
+
+
+def _load_serve_packs(
+    repo_root: Path, runtime: NikaToolRuntime
+) -> dict[Any, SpecialistPack]:
+    available = _serve_available_tool_names(runtime)
+    shared_skills_dir = repo_root / "skills"
+    SkillRegistry(
+        [shared_skills_dir], available_tools=tuple(sorted(available))
+    )
+    return load_specialist_packs(
+        repo_root / "specialists",
+        available_tools=tuple(sorted(available)),
+        shared_skills_dir=shared_skills_dir,
+    )
+
+
+def _serve_specialist_tools(
+    cfg: NikaConfig, runtime: NikaToolRuntime
+) -> dict[str, frozenset[str]]:
+    available = _serve_available_tool_names(runtime)
+    overrides: dict[str, frozenset[str]] = {}
+    for name, route in cfg.specialists.items():
+        if not route.tools:
+            continue
+        configured = frozenset(route.tools)
+        missing = sorted(configured - available)
+        if missing:
+            raise ValueError(
+                f"specialists.{name}.tools has no runtime handler: "
+                f"{', '.join(missing)}"
+            )
+        overrides[name] = configured
+    return overrides
+
+
 async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
     """Boot clients, ledger, packs, recovery, and HTTP daemon until stopped."""
     cfg = load_nika_config(spec.home_dir / "config.toml")
@@ -1066,41 +1238,18 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                 "feishu_live": feishu_credentials is not None,
             }
 
-            runtime = NikaToolRuntime()
-            register_session_tools(runtime, store, ledger)
-            register_trace_tools(runtime, ledger)
-            register_schedule_tools(runtime, ledger)
-            register_lark_cli_tools(runtime)
-            register_sandbox_tools(
-                runtime,
-                sandbox,
-                specialist_profiles={
-                    name: route.sandbox_profile
-                    for name, route in cfg.specialists.items()
-                },
+            runtime = _assemble_serve_tool_runtime(
+                cfg=cfg,
+                store=store,
+                ledger=ledger,
+                sandbox=sandbox,
+                wiki_registry=wiki_reg,
+                yomi=yomi,
+                env=merged_env,
+                callback_http=cb_http,
             )
-            if cfg.sandbox.workspace_roots:
-                register_workspace_tools(
-                    runtime,
-                    WorkspaceMount(roots=cfg.sandbox.workspace_roots),
-                )
-            if wiki_reg is not None:
-                register_wiki_registry_tools(runtime, wiki_reg)
-            yomi.bind_runtime(runtime)
-            yomi.register_dynamic_tools(runtime)
-            packs = load_specialist_packs(
-                spec.repo / "specialists",
-                available_tools=(
-                    *ALL_DECLARED_TOOLS,
-                    *(tool.name for tool in runtime.catalog()),
-                ),
-                shared_skills_dir=spec.repo / "skills",
-            )
-            specialist_tools = {
-                name: frozenset(route.tools)
-                for name, route in cfg.specialists.items()
-                if route.tools
-            }
+            packs = _load_serve_packs(spec.repo, runtime)
+            specialist_tools = _serve_specialist_tools(cfg, runtime)
             specialist_mcp_configs = {
                 name: build_nextloop_mcp_configs(
                     cfg.mcp_servers, allowed_names=route.mcp
@@ -1291,7 +1440,7 @@ def _cmd_serve(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     home_dir = Path(env.get("NIKA_HOME", "~/.nika")).expanduser()
     spec = _ServeSpec(
         repo=repo,
-        db_path=Path(ns.db).resolve(),
+        db_path=_resolve_db_path(ns.db, home_dir),
         cfg_path=Path(
             env.get(
                 "NIKA_PROVIDER_CONFIG",
@@ -1338,24 +1487,27 @@ def _build_parser(env: Mapping[str, str]) -> argparse.ArgumentParser:
     p_rel.set_defaults(handler=_cmd_reload)
 
     p_bak = sub.add_parser("backup")
-    p_bak.add_argument("--db", required=True)
+    p_bak.add_argument("--db", default="")
+    p_bak.add_argument("--home", default=env.get("NIKA_HOME", "~/.nika"))
     p_bak.add_argument("--out", required=True)
     p_bak.add_argument("--memory-dir", default="")
     p_bak.set_defaults(handler=_cmd_backup)
 
     p_exp = sub.add_parser("export")
-    p_exp.add_argument("--db", required=True)
+    p_exp.add_argument("--db", default="")
+    p_exp.add_argument("--home", default=env.get("NIKA_HOME", "~/.nika"))
     p_exp.add_argument("--out", required=True)
     p_exp.set_defaults(handler=_cmd_export)
 
     p_rec = sub.add_parser("recover")
     p_rec.add_argument("--repo-root", default=default_repo)
-    p_rec.add_argument("--db", required=True)
+    p_rec.add_argument("--db", default="")
+    p_rec.add_argument("--home", default=env.get("NIKA_HOME", "~/.nika"))
     p_rec.set_defaults(handler=_cmd_recover)
 
     p_srv = sub.add_parser("serve")
     p_srv.add_argument("--repo-root", default=default_repo)
-    p_srv.add_argument("--db", default=default_db)
+    p_srv.add_argument("--db", default=env.get("NIKA_DB_PATH", ""))
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8787)
     p_srv.set_defaults(handler=_cmd_serve)
