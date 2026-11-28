@@ -35,7 +35,7 @@ from .contracts import TaskKind
 from .tools import NikaToolRuntime
 from .workspace import resolve_read_path, resolve_write_path
 
-_STATE_RE = re.compile(r"^state:\s*(\S+)", re.MULTILINE)
+_STATE_RE = re.compile(r"^state:\s*(.+?)\s*$", re.MULTILINE)
 _UPDATED_RE = re.compile(r"^updated:\s*(\d{4}-\d{2}-\d{2})", re.MULTILINE)
 _TITLE_RE = re.compile(r"^title:\s*(.+)$", re.MULTILINE)
 _FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
@@ -70,12 +70,26 @@ def _parse_frontmatter(text: str) -> tuple[str, str]:
     return fm, body
 
 
+def _normalise_state(value: str) -> str:
+    text = value.strip()
+    quote = ""
+    for idx, char in enumerate(text):
+        if char in {"'", '"'}:
+            if not quote:
+                quote = char
+            elif quote == char:
+                quote = ""
+        elif char == "#" and not quote:
+            text = text[:idx].strip()
+            break
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
+        text = text[1:-1]
+    return text.strip().lower()
+
+
 def _extract_meta(text: str) -> tuple[str, str, str]:
     fm, _ = _parse_frontmatter(text)
-    states = [
-        value.strip().strip("\"'").lower()
-        for value in _STATE_RE.findall(fm)
-    ]
+    states = [_normalise_state(value) for value in _STATE_RE.findall(fm)]
     protected = next((s for s in states if s in _PROTECTED_STATES), "")
     upd_m = _UPDATED_RE.search(fm)
     title_m = _TITLE_RE.search(fm)
@@ -162,6 +176,60 @@ def _run_cmd(
 
 def _is_git_repo(root: Path) -> bool:
     return (root / ".git").exists()
+
+
+def _read_bytes_if_file(path: Path) -> bytes | None:
+    return path.read_bytes() if path.is_file() else None
+
+
+def _snapshot_index(
+    root: Path, rel_clean: str, post_write_cmd: tuple[str, ...]
+) -> bytes | None:
+    if rel_clean == "INDEX.md" or not post_write_cmd:
+        return None
+    return _read_bytes_if_file(root / "INDEX.md")
+
+
+def _restore_prior_bytes(path: Path, prior_bytes: bytes | None) -> None:
+    if prior_bytes is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_bytes(prior_bytes)
+
+
+def _restore_index_on_failure(
+    root: Path,
+    rel_clean: str,
+    post_write_cmd: tuple[str, ...],
+    prior_bytes: bytes | None,
+) -> None:
+    if rel_clean == "INDEX.md" or not post_write_cmd:
+        return
+    _restore_prior_bytes(root / "INDEX.md", prior_bytes)
+
+
+def _rollback_git_paths(root: Path, staged_paths: Sequence[str]) -> None:
+    if not _is_git_repo(root):
+        return
+    with suppress(
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+        OSError,
+    ):
+        try:
+            _run_cmd(root, ["git", "reset", "--", *staged_paths])
+        except subprocess.CalledProcessError:
+            _run_cmd(
+                root,
+                [
+                    "git",
+                    "rm",
+                    "--cached",
+                    "--ignore-unmatch",
+                    "--",
+                    *staged_paths,
+                ],
+            )
 
 
 def _safe_markdown_files(root: Path) -> list[Path]:
@@ -378,11 +446,12 @@ class WikiRegistry:
             prepared = self._enforce_write_boundary(
                 cfg, root, target, content, curate_authorized=curate_authorized
             )
-            prior_text = (
-                target.read_text(encoding="utf-8") if target.is_file() else None
-            )
+            prior_bytes = _read_bytes_if_file(target)
             rel_clean = str(target.relative_to(root)).replace("\\", "/")
             staged_paths = [rel_clean]
+            index_prior_bytes = _snapshot_index(
+                root, rel_clean, cfg.post_write_cmd
+            )
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(prepared, encoding="utf-8")
@@ -405,21 +474,11 @@ class WikiRegistry:
                         ["git", "commit", "-m", msg, "--", *staged_paths],
                     )
             except BaseException:
-                if prior_text is None:
-                    target.unlink(missing_ok=True)
-                else:
-                    target.write_text(prior_text, encoding="utf-8")
-                if _is_git_repo(root):
-                    with suppress(
-                        subprocess.CalledProcessError,
-                        subprocess.TimeoutExpired,
-                        OSError,
-                    ):
-                        _run_cmd(
-                            root,
-                            ["git", "reset", "--", *staged_paths],
-                            check=False,
-                        )
+                _restore_prior_bytes(target, prior_bytes)
+                _restore_index_on_failure(
+                    root, rel_clean, cfg.post_write_cmd, index_prior_bytes
+                )
+                _rollback_git_paths(root, staged_paths)
                 raise
             sha = _run_cmd(root, ["git", "rev-parse", "--short", "HEAD"])
             return f"📝 Wiki: {cfg.name}:{rel_clean} · rev {sha}"

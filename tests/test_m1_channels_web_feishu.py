@@ -670,7 +670,9 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                 forwarded = await client.post(
                     "/auth/login",
                     json={"password": "bad"},
-                    headers={"X-Forwarded-For": "198.51.100.9"},
+                    headers={
+                        "X-Forwarded-For": "203.0.113.99, 198.51.100.9"
+                    },
                 )
                 assert forwarded.status_code == 401
                 assert set(auth._failures) == {"198.51.100.9"}
@@ -739,6 +741,44 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                     files={"file": ("declared.bin", b"x" * 10)},
                 )
                 assert early.status_code == 413
+
+                multipart_body = (
+                    b"--nika-boundary\r\n"
+                    b"Content-Disposition: form-data; name=\"file\"; "
+                    b"filename=\"chunked.bin\"\r\n"
+                    b"Content-Type: application/octet-stream\r\n\r\n"
+                    + b"x" * 10
+                    + b"\r\n--nika-boundary--\r\n"
+                )
+                streamed_parts: list[bytes] = []
+
+                async def _multipart_chunks() -> AsyncIterator[bytes]:
+                    for offset in range(0, len(multipart_body), 16):
+                        part = multipart_body[offset : offset + 16]
+                        streamed_parts.append(part)
+                        yield part
+
+                chunked = await client.post(
+                    "/api/attachments",
+                    content=_multipart_chunks(),
+                    headers={
+                        "Content-Type": (
+                            "multipart/form-data; boundary=nika-boundary"
+                        )
+                    },
+                )
+                assert chunked.status_code == 413
+                assert len(b"".join(streamed_parts)) < len(multipart_body)
+                malformed = await client.post(
+                    "/api/attachments",
+                    content=b"--nika-boundary\r\n",
+                    headers={
+                        "Content-Type": (
+                            "multipart/form-data; boundary=nika-boundary"
+                        )
+                    },
+                )
+                assert malformed.status_code == 400
 
                 history = await client.get(
                     "/api/threads/web:t/history?after_seq=١"

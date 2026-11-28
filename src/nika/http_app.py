@@ -24,6 +24,8 @@ from typing import Any
 
 import uvicorn
 from starlette.applications import Starlette
+from starlette.datastructures import FormData
+from starlette.formparsers import MultiPartException
 from starlette.requests import Request
 from starlette.responses import (
     FileResponse,
@@ -33,6 +35,7 @@ from starlette.responses import (
     StreamingResponse,
 )
 from starlette.routing import Route
+from starlette.types import Message
 
 from .attachments import MAX_ATTACHMENT_BYTES, AttachmentStore
 from .auth import SESSION_COOKIE_NAME, SingleUserAuth, is_https_request
@@ -60,6 +63,10 @@ SIGNATURE_MAX_SKEW_SECONDS = 300
 SSE_HEARTBEAT_SECONDS = 15.0
 
 logger = logging.getLogger(__name__)
+
+
+class _PayloadTooLargeError(MultiPartException):
+    """Abort multipart parsing as soon as the streamed body crosses its cap."""
 
 
 @dataclass(frozen=True)
@@ -128,6 +135,22 @@ async def _read_bounded_body(
             return b"", False
         body.extend(chunk)
     return bytes(body), True
+
+
+def _bounded_multipart_request(request: Request, max_bytes: int) -> Request:
+    received = [0]
+
+    async def _receive() -> Message:
+        message = await request.receive()
+        if message["type"] == "http.request":
+            received[0] += len(message.get("body", b""))
+            if received[0] > max_bytes:
+                raise _PayloadTooLargeError("payload_too_large")
+        return message
+
+    scope = dict(request.scope)
+    scope.pop("app", None)
+    return Request(scope, _receive)
 
 
 def _extract_feishu_token(payload: Mapping[str, Any]) -> str:
@@ -274,10 +297,17 @@ def _parse_pocket_payload(
 
 def _client_ip(request: Request, trusted_proxies: frozenset[str]) -> str:
     peer = request.client.host if request.client else "127.0.0.1"
-    fwd = request.headers.get("x-forwarded-for", "")
-    if peer in trusted_proxies and fwd:
-        return fwd.split(",", 1)[0].strip() or peer
-    return peer
+    if peer not in trusted_proxies:
+        return peer
+    hops = [
+        hop.strip()
+        for hop in request.headers.get("x-forwarded-for", "").split(",")
+        if hop.strip()
+    ]
+    for hop in reversed(hops):
+        if hop not in trusted_proxies:
+            return hop
+    return hops[0] if hops else peer
 
 
 def _require_web_auth(
@@ -641,6 +671,43 @@ def _client_thread_routes(deps: HttpDaemonDeps) -> list[Route]:
     ]
 
 
+async def _store_attachment_form(
+    deps: HttpDaemonDeps, form: FormData
+) -> Response:
+    file_obj = form.get("file")
+    if file_obj is None or not hasattr(file_obj, "read"):
+        return JSONResponse({"error": "missing_file"}, status_code=400)
+    content = await file_obj.read(MAX_ATTACHMENT_BYTES + 1)
+    if len(content) > MAX_ATTACHMENT_BYTES:
+        return JSONResponse({"error": "payload_too_large"}, status_code=413)
+    sess_key = str(form.get("session_key", "web"))
+    filename = str(getattr(file_obj, "filename", "upload.bin") or "upload.bin")
+    mime = str(
+        getattr(file_obj, "content_type", "application/octet-stream")
+        or "application/octet-stream"
+    )
+    if deps.attachments is None:
+        return JSONResponse(
+            {"error": "attachments_unavailable"}, status_code=503
+        )
+    try:
+        ref = await asyncio.to_thread(
+            deps.attachments.save_bytes, sess_key, filename, mime, content
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=413)
+    return JSONResponse(
+        {
+            "attachment_id": ref.attachment_id,
+            "kind": ref.kind,
+            "filename": ref.filename,
+            "mime_type": ref.mime_type,
+            "size_bytes": ref.size_bytes,
+            "url": f"/api/attachments/{ref.attachment_id}",
+        }
+    )
+
+
 def _attachment_and_status_routes(deps: HttpDaemonDeps) -> list[Route]:
     async def handle_status(request: Request) -> Response:
         deny = _require_web_auth(deps, request)
@@ -657,41 +724,23 @@ def _attachment_and_status_routes(deps: HttpDaemonDeps) -> list[Route]:
             return JSONResponse(
                 {"error": "attachments_unavailable"}, status_code=503
             )
-        if _content_length_exceeds(
-            request, MAX_ATTACHMENT_BYTES + MULTIPART_OVERHEAD_BYTES
-        ):
+        max_request_bytes = MAX_ATTACHMENT_BYTES + MULTIPART_OVERHEAD_BYTES
+        if _content_length_exceeds(request, max_request_bytes):
             return JSONResponse({"error": "payload_too_large"}, status_code=413)
-        form = await request.form()
-        file_obj = form.get("file")
-        if file_obj is None or not hasattr(file_obj, "read"):
-            return JSONResponse({"error": "missing_file"}, status_code=400)
-        content = await file_obj.read(MAX_ATTACHMENT_BYTES + 1)
-        if len(content) > MAX_ATTACHMENT_BYTES:
-            return JSONResponse({"error": "payload_too_large"}, status_code=413)
-        sess_key = str(form.get("session_key", "web"))
-        filename = str(
-            getattr(file_obj, "filename", "upload.bin") or "upload.bin"
+        bounded_request = _bounded_multipart_request(
+            request, max_request_bytes
         )
-        mime = str(
-            getattr(file_obj, "content_type", "application/octet-stream")
-            or "application/octet-stream"
-        )
+        form: FormData | None = None
         try:
-            ref = await asyncio.to_thread(
-                deps.attachments.save_bytes, sess_key, filename, mime, content
-            )
-        except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=413)
-        return JSONResponse(
-            {
-                "attachment_id": ref.attachment_id,
-                "kind": ref.kind,
-                "filename": ref.filename,
-                "mime_type": ref.mime_type,
-                "size_bytes": ref.size_bytes,
-                "url": f"/api/attachments/{ref.attachment_id}",
-            }
-        )
+            form = await bounded_request.form()
+            return await _store_attachment_form(deps, form)
+        except _PayloadTooLargeError:
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
+        except MultiPartException as exc:
+            return JSONResponse({"detail": exc.message}, status_code=400)
+        finally:
+            if form is not None:
+                await form.close()
 
     async def download_att(request: Request) -> Response:
         deny = _require_web_auth(deps, request)
