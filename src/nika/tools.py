@@ -21,6 +21,7 @@ import jsonschema  # type: ignore[import-untyped]
 from nextloop import (
     Completed,
     ToolCall,
+    ToolEffect,
     ToolOutcome,
     ToolRegistry,
     ToolRuntime,
@@ -30,7 +31,7 @@ from nextloop import (
 )
 from nextloop.execute.tools import ToolHandler, validate_calls
 
-from .contracts import SessionIdentity
+from .contracts import SessionIdentity, TaskKind
 
 SpecRefiner = Callable[[ToolSpec, Mapping[str, Any]], ToolSpec]
 PreToolHook = Callable[
@@ -40,6 +41,7 @@ PreToolHook = Callable[
 _PRE_TOOL_HOOK_ACTIVE: ContextVar[bool] = ContextVar(
     "nika_pre_tool_hook_active", default=False
 )
+_CONSULT_ORCHESTRATION_TOOLS = frozenset({"consult_peer", "report_task"})
 
 
 class ManagedToolRuntime(ToolRuntime, Protocol):
@@ -63,6 +65,27 @@ def _apply_refiners(
     return tuple(refined)
 
 
+def _consult_execution_veto(
+    parent: NikaToolRuntime,
+    identity: SessionIdentity,
+    call: ToolCall,
+    spec: ToolSpec,
+    arguments: Mapping[str, Any],
+) -> Completed | None:
+    if identity.kind != TaskKind.CONSULT:
+        return None
+    refined = parent.refine_calls(
+        (ValidatedCall(call=call, spec=spec, arguments=arguments),)
+    )[0]
+    if refined.spec.effect == ToolEffect.READ_ONLY:
+        return None
+    return Completed(
+        f"Consult peer review is read-only; tool '{call.name}' has "
+        f"effect {refined.spec.effect.value}",
+        is_error=True,
+    )
+
+
 class ScopedToolRuntime:
     """Session-bound view of NikaToolRuntime enforcing specialist allowlists."""
 
@@ -78,6 +101,11 @@ class ScopedToolRuntime:
             spec.name: spec
             for spec in parent.catalog()
             if spec.name in allowed_tools
+            and (
+                identity.kind != TaskKind.CONSULT
+                or spec.effect == ToolEffect.READ_ONLY
+                or spec.name in _CONSULT_ORCHESTRATION_TOOLS
+            )
         }
 
     def catalog(self) -> Sequence[ToolSpec]:
@@ -107,7 +135,23 @@ class ScopedToolRuntime:
                 f"Session identity mismatch: expected {self._identity.session_id}",
                 is_error=True,
             )
-        if call.name not in self._visible:
+        spec = self._visible.get(call.name)
+        if spec is None:
+            spec = next(
+                (
+                    candidate
+                    for candidate in self._parent.catalog()
+                    if candidate.name == call.name
+                ),
+                None,
+            )
+        if spec is not None and spec.name not in _CONSULT_ORCHESTRATION_TOOLS:
+            veto = _consult_execution_veto(
+                self._parent, self._identity, call, spec, arguments
+            )
+            if veto is not None:
+                return veto
+        if spec is None or call.name not in self._visible:
             return Completed(
                 f"Tool '{call.name}' is not permitted for {self._identity.specialist}",
                 is_error=True,
@@ -366,12 +410,23 @@ class OutermostToolRuntime:
         catalog: list[ToolSpec] = []
         specs: dict[str, ToolSpec] = {}
         routes: dict[str, ToolRuntime] = {}
+        seen: set[str] = set()
         for runtime in (self._inner, *self._managed):
             for spec in runtime.catalog():
-                if spec.name in routes:
+                if spec.name in seen:
                     raise ValueError(
                         f"Duplicate tool name '{spec.name}' across tool runtimes"
                     )
+                seen.add(spec.name)
+                if (
+                    self._identity.kind == TaskKind.CONSULT
+                    and spec.effect != ToolEffect.READ_ONLY
+                    and not (
+                        runtime is self._inner
+                        and spec.name in _CONSULT_ORCHESTRATION_TOOLS
+                    )
+                ):
+                    continue
                 catalog.append(spec)
                 specs[spec.name] = spec
                 routes[spec.name] = runtime
@@ -403,6 +458,26 @@ class OutermostToolRuntime:
                 f"Session identity mismatch: expected {self._identity.session_id}",
                 is_error=True,
             )
+        spec = self._specs.get(call.name)
+        if spec is None:
+            spec = next(
+                (
+                    candidate
+                    for runtime in (self._inner, *self._managed)
+                    for candidate in runtime.catalog()
+                    if candidate.name == call.name
+                ),
+                None,
+            )
+        if spec is not None and (
+            spec.name not in _CONSULT_ORCHESTRATION_TOOLS
+            or self._routes.get(call.name) is not self._inner
+        ):
+            consult_veto = _consult_execution_veto(
+                self._parent, self._identity, call, spec, arguments
+            )
+            if consult_veto is not None:
+                return consult_veto
         veto = await self._parent.run_pre_tool_hook(call, arguments, session_id)
         if veto is not None:
             return veto

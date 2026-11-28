@@ -288,7 +288,9 @@ async def test_control_decide_approve_grants_resumed_turn_once(
         )
         assert decision.task is not None
         await ledger.record_report(
-            decision.task.task_id, ReportStatus.NEED_DECISION, "confirm delete"
+            decision.task.task_id,
+            ReportStatus.NEED_DECISION,
+            "confirm delete lark_high_risk",
         )
         await ledger.set_task_status(
             decision.task.task_id, TaskStatus.NEED_DECISION
@@ -301,21 +303,20 @@ async def test_control_decide_approve_grants_resumed_turn_once(
             action=ControlActionKind.DECIDE,
             thread_key="web:approve",
             source="web",
-            approval_id="approval_1",
             decision="approve",
             text="proceed",
         )
         approved = await sched.apply_control(approve_action)
         assert approved["ok"] is True
         await asyncio.wait_for(provider.started.wait(), timeout=1.0)
-        assert runtime._approvals.get(approved_sid) == {"*": 1}
+        assert runtime.has_approval(approved_sid, "lark_high_risk")
 
         await ledger.set_task_status(
             str(approved["task_id"]), TaskStatus.NEED_DECISION
         )
         replayed = await sched.apply_control(approve_action)
         assert replayed["ok"] is True
-        assert runtime._approvals.get(approved_sid) == {"*": 1}
+        assert runtime.has_approval(approved_sid, "lark_high_risk")
         assert provider.calls == 1
         assert runner_calls == []
 
@@ -327,7 +328,7 @@ async def test_control_decide_approve_grants_resumed_turn_once(
             "[NEED_DECISION]" in (message.content or "")
             for message in provider.requests[-1].messages
         )
-        assert not runtime.has_approval(approved_sid, "*")
+        assert not runtime.has_approval(approved_sid, "lark_high_risk")
 
         deferred_sid = await _pause("web:defer_1", "web:defer")
         deferred = await sched.apply_control(
@@ -335,7 +336,6 @@ async def test_control_decide_approve_grants_resumed_turn_once(
                 action=ControlActionKind.DECIDE,
                 thread_key="web:defer",
                 source="web",
-                approval_id="approval_defer",
                 decision="defer",
             )
         )
@@ -345,7 +345,7 @@ async def test_control_decide_approve_grants_resumed_turn_once(
             "action": "decide",
             "error": "invalid_decision",
         }
-        assert not runtime.has_approval(deferred_sid, "*")
+        assert not runtime.has_approval(deferred_sid, "lark_high_risk")
         assert provider.calls == 3
 
         empty_sid = await _pause("web:empty_1", "web:empty")
@@ -354,7 +354,6 @@ async def test_control_decide_approve_grants_resumed_turn_once(
                 action=ControlActionKind.DECIDE,
                 thread_key="web:empty",
                 source="web",
-                approval_id="approval_empty",
                 decision="",
             )
         )
@@ -364,7 +363,7 @@ async def test_control_decide_approve_grants_resumed_turn_once(
             "action": "decide",
             "error": "invalid_decision",
         }
-        assert not runtime.has_approval(empty_sid, "*")
+        assert not runtime.has_approval(empty_sid, "lark_high_risk")
         assert provider.calls == 3
 
         rejected_sid = await _pause("web:reject_1", "web:reject")
@@ -373,14 +372,13 @@ async def test_control_decide_approve_grants_resumed_turn_once(
                 action=ControlActionKind.DECIDE,
                 thread_key="web:reject",
                 source="web",
-                approval_id="approval_2",
                 decision="reject",
                 text="do not delete",
             )
         )
         await sched.drain()
         assert rejected["ok"] is True
-        assert not runtime.has_approval(rejected_sid, "*")
+        assert not runtime.has_approval(rejected_sid, "lark_high_risk")
         assert provider.calls == 3
         assert runner_calls == [("drive", "delete", "file_1", "--as", "user")]
     finally:
@@ -646,6 +644,7 @@ async def test_lark_read_back_uses_effective_cli_identity() -> None:
         {
             "args": ["docs", "patch_ok", "--as", "bot"],
             "verify_args": ["docs", "read_doc"],
+            "expected_text": "ok",
         },
     )
     assert not result.is_error
@@ -894,6 +893,7 @@ async def test_lark_read_back_supports_inline_primary_identity() -> None:
         {
             "args": ["docs", "patch_ok", "--as=bot"],
             "verify_args": ["docs", "read_doc"],
+            "expected_text": "ok",
         },
     )
     assert not result.is_error

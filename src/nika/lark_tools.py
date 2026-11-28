@@ -245,6 +245,25 @@ def _is_safe_read_only_command(args: Sequence[str]) -> bool:
     return _is_read_only_command(args) and not _is_high_risk_command(args)
 
 
+def _is_document_mutation_command(args: Sequence[str]) -> bool:
+    positioned = _command_position_args(args)
+    if not positioned or _is_safe_read_only_command(args):
+        return False
+    if positioned[0] in {"doc", "docs", "docx"}:
+        return True
+    return positioned[0] == "api" and any(
+        "docx" in token or "document" in token for token in positioned[2:]
+    )
+
+
+def _document_verification_missing(
+    cmd: Sequence[str], verify_cmd: Sequence[str] | None, expected: str
+) -> bool:
+    if not _is_document_mutation_command(cmd):
+        return False
+    return verify_cmd is None or not expected
+
+
 def _parse_lark_response(res: CliResult) -> tuple[bool, dict[str, Any]]:
     raw = res.stdout or res.stderr
     try:
@@ -414,10 +433,14 @@ async def _run_read_back_check(
     cmd = list(verify_args)
     if not _has_identity_arg(cmd):
         cmd.extend(["--as", identity])
-    res = await runner(cmd)
+    try:
+        res = await runner(cmd)
+    except (OSError, RuntimeError, TimeoutError) as exc:
+        return f"Read-back verification failed: {exc}"
     ok, parsed = _parse_lark_response(res)
     if not ok:
-        return f"Read-back verification failed: {json.dumps(parsed, ensure_ascii=False)}"
+        rendered = json.dumps(parsed, ensure_ascii=False)
+        return f"Read-back verification failed: {rendered}"
     rendered = json.dumps(parsed, ensure_ascii=False)
     if expected_text and expected_text not in rendered:
         return (
@@ -425,6 +448,16 @@ async def _run_read_back_check(
             "persisted Feishu resource."
         )
     return None
+
+
+def _lark_verification_failure(cmd: Sequence[str], err: str) -> Completed:
+    if _is_safe_read_only_command(cmd):
+        return Completed(err, is_error=True)
+    return Completed(
+        f"[UNCERTAIN] Write may have persisted; {err}. "
+        "Query current state before retrying.",
+        is_error=True,
+    )
 
 
 def _validated_verify_args(args: Mapping[str, Any]) -> list[str] | None:
@@ -472,6 +505,13 @@ def register_lark_cli_tools(
     ) -> Completed:
         cmd = _build_cli_args(args, default_identity="user")
         verify_cmd = _validated_verify_args(args)
+        expected = str(args.get("expected_text", "")).strip()
+        if _document_verification_missing(cmd, verify_cmd, expected):
+            return Completed(
+                "Feishu document mutations require non-empty verify_args and "
+                "expected_text for mandatory read-back verification.",
+                is_error=True,
+            )
         if _is_high_risk_command(cmd) and not runtime.consume_approval(
             ctx.session_id, "lark_high_risk"
         ):
@@ -490,7 +530,6 @@ def register_lark_cli_tools(
             return Completed(
                 json.dumps(parsed, ensure_ascii=False)[:16_000], is_error=True
             )
-        expected = str(args.get("expected_text", "")).strip()
         if verify_cmd:
             fallback = str(args.get("identity") or "user").strip().lower()
             identity = _effective_identity(cmd, fallback)
@@ -498,7 +537,7 @@ def register_lark_cli_tools(
                 runner, verify_cmd, expected, identity
             )
             if err is not None:
-                return Completed(err, is_error=True)
+                return _lark_verification_failure(cmd, err)
         return Completed(json.dumps(parsed, ensure_ascii=False)[:16_000])
 
     runtime.register(LARK_READ_SPEC, handle_lark_read)

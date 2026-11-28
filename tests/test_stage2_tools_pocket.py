@@ -165,16 +165,26 @@ async def test_feishu_doc_replace_section_and_mandatory_readback() -> None:
     assert "## Risks\nkeep risks" in updated
 
     doc_store.drop_writes()
-    failed = await runtime.invoke_direct(
-        "feishu_doc",
+    scoped = runtime.scope(
+        SessionIdentity(
+            "doc_drop", "task_drop", SpecialistId.CODER, TaskKind.DISPATCH
+        ),
+        frozenset({"feishu_doc"}),
+    )
+    failed = await scoped.execute(
+        ToolCall("drop_write", "feishu_doc", "{}"),
         {
             "action": "replace_section",
             "doc_token": "doc_1",
             "heading": "Rollout",
             "content": "silent drop attempt",
         },
+        session_id="doc_drop",
+        turn=1,
+        step=1,
+        cancel=asyncio.Event(),
     )
-    assert failed.is_error is True
+    assert isinstance(failed, UncertainSettled)
     assert "read-back" in failed.content.lower()
 
 
