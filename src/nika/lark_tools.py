@@ -67,6 +67,11 @@ HIGH_RISK_TOKENS = frozenset(
     }
 )
 
+_RAW_API_VALUE_OPTIONS = frozenset(
+    {"--as", "--format", "--jq", "-q", "--page-size", "--page-token"}
+)
+_RAW_API_BOOLEAN_OPTIONS = frozenset({"--json", "-v", "--verbose"})
+
 
 @dataclass(frozen=True)
 class CliResult:
@@ -186,30 +191,66 @@ def _read_only_option_prefix_is_safe(args: Sequence[str]) -> bool:
     return True
 
 
+def _consume_raw_api_option(args: Sequence[str], index: int) -> int | None:
+    token = args[index].strip().lower()
+    name, separator, inline_value = token.partition("=")
+    if name in _RAW_API_BOOLEAN_OPTIONS:
+        return None if separator else index + 1
+    if name not in _RAW_API_VALUE_OPTIONS:
+        return None
+    if separator:
+        return index + 1 if inline_value else None
+    if index + 1 >= len(args):
+        return None
+    value = args[index + 1].strip()
+    if not value or value.startswith("-"):
+        return None
+    return index + 2
+
+
+def _is_safe_raw_api_get(args: Sequence[str]) -> bool:
+    positioned: list[str] = []
+    options = True
+    index = 0
+    while index < len(args):
+        token = args[index].strip().lower()
+        if not token:
+            index += 1
+            continue
+        if options and token == "--":
+            options = False
+            index += 1
+            continue
+        if not options or not token.startswith("-"):
+            positioned.append(token)
+            index += 1
+            continue
+        next_index = _consume_raw_api_option(args, index)
+        if next_index is None:
+            return False
+        index = next_index
+    return (
+        len(positioned) == 3
+        and positioned[:2] == ["api", "get"]
+        and not positioned[2].startswith("-")
+    )
+
+
 def _is_read_only_command(args: Sequence[str]) -> bool:
     positioned = _command_position_args(args)
     if not positioned or _is_high_risk_command(args):
         return False
+    if positioned[0] == "api":
+        return _is_safe_raw_api_get(args)
     if not _read_only_option_prefix_is_safe(args):
         return False
-    if positioned[0] == "api":
-        return len(positioned) >= 2 and positioned[1] == "get"
     return any(_is_read_only_verb(token) for token in positioned[:2])
 
 
 def _is_high_risk_command(args: Sequence[str]) -> bool:
     positioned = _command_position_args(args)
     if positioned and positioned[0] == "api":
-        if any(
-            token in ("post", "put", "patch", "delete")
-            for token in positioned[1:]
-        ):
-            return True
-        if (
-            len(positioned) < 2
-            or positioned[1] != "get"
-            or not _read_only_option_prefix_is_safe(args)
-        ):
+        if not _is_safe_raw_api_get(args):
             return True
     tokens: set[str] = set()
     for arg in args:

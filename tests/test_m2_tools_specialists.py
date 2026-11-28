@@ -521,7 +521,7 @@ def test_lark_read_only_command_ignores_option_values() -> None:
         ["docs", "read_doc", "--as", "user"]
     )
     assert lark_tools_module._is_read_only_command(
-        ["api", "GET", "--as", "bot"]
+        ["api", "GET", "/open-apis/bot/v3/info", "--as", "bot"]
     )
     assert not lark_tools_module._is_read_only_command(
         ["api", "POST", "--as", "bot"]
@@ -546,7 +546,9 @@ def test_lark_high_risk_command_catches_normalized_writes(
 
 
 def test_lark_high_risk_command_allows_api_get() -> None:
-    assert not lark_tools_module._is_high_risk_command(["api", "GET"])
+    assert not lark_tools_module._is_high_risk_command(
+        ["api", "GET", "/open-apis/bot/v3/info"]
+    )
 
 
 def test_lark_malformed_json_is_an_error_even_with_zero_exit() -> None:
@@ -1210,23 +1212,74 @@ def test_pack_loop_rejects_invalid_types_and_ranges(
         )
 
 
-@pytest.mark.parametrize(
-    "args",
-    [
-        ["api", "--json", "PATCH", "/open-apis/docx/v1/documents/x"],
-        ["api", "-v", "POST", "/open-apis/docx/v1/documents"],
-        ["api"],
-        ["api", "--unknown", "GET", "/open-apis/bot/v3/info"],
-    ],
+_UNSAFE_RAW_API_CASES = (
+    ("api", "--json", "PATCH", "/open-apis/docx/v1/documents/x"),
+    ("api", "-v", "POST", "/open-apis/docx/v1/documents"),
+    ("api",),
+    ("api", "--unknown", "GET", "/open-apis/bot/v3/info"),
+    (
+        "api",
+        "GET",
+        "/open-apis/im/v1/files/x/download",
+        "--output",
+        "/tmp/pwn",
+    ),
+    (
+        "api",
+        "GET",
+        "/open-apis/bot/v3/info",
+        "--file",
+        "/Users/user/.nika/secrets.env",
+    ),
+    ("api", "GET", "/open-apis/bot/v3/info", "--data", "{}"),
+    ("api", "GET", "/open-apis/bot/v3/info", "--unknown"),
+    ("api", "GET", "/open-apis/bot/v3/info", "extra_positional"),
 )
+
+
+@pytest.mark.parametrize("args", _UNSAFE_RAW_API_CASES)
 def test_lark_api_fails_closed_with_flags_or_unknown_method(
-    args: list[str],
+    args: tuple[str, ...],
 ) -> None:
     assert lark_tools_module._is_high_risk_command(args)
     assert not lark_tools_module._is_read_only_command(args)
+    refined = lark_tools_module._refine_lark_full(
+        lark_tools_module.LARK_FULL_SPEC, {"args": list(args)}
+    )
+    assert refined.mode == ToolExecutionMode.EXCLUSIVE
+    assert refined.effect == ToolEffect.NON_IDEMPOTENT
+    assert refined.resources == ("lark_write_lock",)
 
 
-def test_lark_api_json_get_remains_read_only() -> None:
-    args = ["api", "--json", "GET", "/open-apis/bot/v3/info"]
+@pytest.mark.parametrize("args", _UNSAFE_RAW_API_CASES)
+async def test_lark_read_rejects_unsafe_raw_api_before_subprocess(
+    args: tuple[str, ...],
+) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    async def _fake_runner(argv: Sequence[str]) -> CliResult:
+        calls.append(tuple(argv))
+        return CliResult(returncode=0, stdout='{"ok": true}', stderr="")
+
+    runtime = NikaToolRuntime()
+    register_lark_cli_tools(runtime, runner=_fake_runner)
+    result = await runtime.invoke_direct("lark_read", {"args": list(args)})
+    assert result.is_error
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["api", "--json", "GET", "/open-apis/bot/v3/info"],
+        ["api", "GET", "/open-apis/bot/v3/info", "--json"],
+    ],
+)
+def test_lark_api_json_get_remains_read_only(args: list[str]) -> None:
     assert not lark_tools_module._is_high_risk_command(args)
     assert lark_tools_module._is_read_only_command(args)
+    refined = lark_tools_module._refine_lark_full(
+        lark_tools_module.LARK_FULL_SPEC, {"args": args}
+    )
+    assert refined.mode == ToolExecutionMode.PARALLEL
+    assert refined.effect == ToolEffect.READ_ONLY
