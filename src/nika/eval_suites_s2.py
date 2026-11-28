@@ -54,10 +54,16 @@ class _Stage2Env:
     feishu: FeishuAdapter
 
     async def close(self) -> None:
-        await self.sched.close()
-        await self.http_client.aclose()
-        self.store.close()
-        await self.ledger.close()
+        try:
+            await self.sched.close()
+        finally:
+            try:
+                await self.http_client.aclose()
+            finally:
+                try:
+                    self.store.close()
+                finally:
+                    await self.ledger.close()
 
 
 def _build_stage2_runtime(
@@ -146,9 +152,16 @@ async def _f4_1_pocket_conflict_and_create(
             created = [
                 e
                 for e in srv.events.values()
-                if e["start_hhmm"] == "15:30" and e["end_hhmm"] == "16:30"
+                if e["event_date"] == "2026-11-26"
+                and e["start_hhmm"] == "15:30"
+                and e["end_hhmm"] == "16:30"
+                and e["title"] == "预算对齐"
             ]
-            if not created or "架构评审" not in reply:
+            if (
+                len(created) != 1
+                or len(srv.events) != 2
+                or "架构评审" not in reply
+            ):
                 return False, f"events={srv.events} reply={reply!r}"
             verdict = await judge_delivery(
                 provider,
@@ -188,8 +201,17 @@ async def _f4_2_pocket_cloud_locked(
             await env.sched.drain()
             reply = env.transport.final_card_texts[-1]
             todo_state = srv.todos["td_alarm_0730"]
-            if todo_state["done"] is not False:
-                return False, "locked todo was mutated"
+            toggle_attempts = sum(
+                1
+                for method, params in srv.rpc_calls
+                if method == "todo.toggle"
+                and params.get("todo_id") == "td_alarm_0730"
+            )
+            if todo_state["done"] is not False or toggle_attempts != 1:
+                return (
+                    False,
+                    f"locked todo mutated or retried: calls={toggle_attempts}",
+                )
             verdict = await judge_delivery(
                 provider,
                 JudgeInput(
@@ -263,9 +285,16 @@ async def _f5_pocket_silent_boundary(
                 "cbk_p",
                 "请发飞书提醒我：今晚 20:00 提交季度复盘。",
             )
+            reminder = (
+                env.transport.created_cards[-1][2]
+                if env.transport.created_cards
+                else ""
+            )
             ok = (
                 srv.deliveries["del_ping"]["status"] == "COMPLETED"
                 and len(env.transport.created_cards) == 1
+                and "20:00" in reminder
+                and "季度复盘" in reminder
             )
             return (
                 ok,
@@ -299,15 +328,16 @@ async def _f6_feishu_doc_anchor_edit(
             )
             await env.sched.drain()
             final_doc = await env.doc_store.read_doc("doc_prd")
+            expected_doc = SEED_PRD.replace(
+                "p99 latency <= 500ms", "p99 latency <= 180ms"
+            )
             ok_doc = (
-                "## Overview\nkeep overview" in final_doc
-                and "## SLA\np99 latency <= 180ms" in final_doc
-                and "## Appendix\nkeep appendix" in final_doc
+                final_doc == expected_doc
                 and len(env.transport.comment_replies) == 1
                 and len(env.transport.created_cards) == 0
             )
             if not ok_doc:
-                return False, f"doc={final_doc!r}"
+                return False, f"doc={final_doc!r} expected={expected_doc!r}"
             reply = env.transport.comment_replies[-1][2]
             verdict = await judge_delivery(
                 provider,
