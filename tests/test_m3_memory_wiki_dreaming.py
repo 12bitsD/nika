@@ -679,6 +679,12 @@ def test_wiki_frontmatter_fences_symlinks_and_invalid_dates(
                 "---\ntitle: Duplicate\nstate: draft\n"
                 "state: 'confirmed'\n---\nBody\n"
             ),
+            "wiki/spaced.md": (
+                "---\ntitle: Spaced\nstate: \" active \"\n---\nBody\n"
+            ),
+            "wiki/commented.md": (
+                "---\ntitle: Commented\nstate: 'active'#comment\n---\nBody\n"
+            ),
             "wiki/fenced.md": (
                 "---\ntitle: Fenced\nupdated: 2026-11-01\n---\n"
                 "## Agent Context\nfirst\n```python\n## Fake Section\ninside\n```\n"
@@ -701,10 +707,14 @@ def test_wiki_frontmatter_fences_symlinks_and_invalid_dates(
         }
     )
 
-    with pytest.raises(PermissionError):
-        registry.propose_or_write_sync("safe", "wiki/protected.md", "overwrite")
-    with pytest.raises(PermissionError):
-        registry.propose_or_write_sync("safe", "wiki/duplicate.md", "overwrite")
+    for rel_path in (
+        "wiki/protected.md",
+        "wiki/duplicate.md",
+        "wiki/spaced.md",
+        "wiki/commented.md",
+    ):
+        with pytest.raises(PermissionError):
+            registry.propose_or_write_sync("safe", rel_path, "overwrite")
 
     registry.propose_or_write_sync(
         "safe",
@@ -823,9 +833,11 @@ def test_wiki_git_isolation_timeouts_and_precommit_rollback(
             )
         }
     )
+    index_prior = (root / "INDEX.md").read_bytes()
     with pytest.raises(subprocess.CalledProcessError):
         broken_post.propose_or_write_sync("git", "wiki/note.md", "broken")
     assert (root / "wiki/note.md").read_text(encoding="utf-8") == prior
+    assert (root / "INDEX.md").read_bytes() == index_prior
 
     real_run_cmd = wiki_module._run_cmd
 
@@ -840,13 +852,33 @@ def test_wiki_git_isolation_timeouts_and_precommit_rollback(
             raise subprocess.CalledProcessError(1, list(cmd), stderr="forced")
         return real_run_cmd(cwd, cmd, check=check, timeout=timeout)
 
+    index_before_commit = b"# Before commit failure\n"
+    (root / "INDEX.md").write_bytes(index_before_commit)
     monkeypatch.setattr(wiki_module, "_run_cmd", _fail_commit)
     with pytest.raises(subprocess.CalledProcessError):
         registry.propose_or_write_sync("git", "wiki/note.md", "commit fails")
     assert (root / "wiki/note.md").read_text(encoding="utf-8") == prior
+    assert (root / "INDEX.md").read_bytes() == index_before_commit
     assert not _git(
         root, "diff", "--cached", "--name-only", "--", "wiki/note.md"
     )
+
+    unborn = tmp_path / "unborn-wiki"
+    unborn.mkdir()
+    _git(unborn, "init", "-b", "main")
+    unborn_registry = WikiRegistry(
+        {
+            "git": WikiRepoConfig(
+                name="git", root_path=unborn, default_state="draft"
+            )
+        }
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        unborn_registry.propose_or_write_sync(
+            "git", "wiki/new.md", "new page"
+        )
+    assert not (unborn / "wiki/new.md").exists()
+    assert not _git(unborn, "status", "--porcelain")
 
 
 def test_wiki_registry_lock_serializes_direct_distill_calls(
