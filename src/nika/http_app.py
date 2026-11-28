@@ -346,6 +346,31 @@ def _event_wire_dict(ev: Any) -> dict[str, Any]:
     }
 
 
+async def _live_sse_event_stream(
+    request: Request,
+    queue: asyncio.Queue[Any],
+    last_seq: int,
+    max_events: int,
+) -> AsyncIterator[bytes]:
+    sent = 0
+    cursor = last_seq
+    while not max_events or sent < max_events:
+        if await request.is_disconnected():
+            return
+        try:
+            ev = await asyncio.wait_for(
+                queue.get(), timeout=SSE_HEARTBEAT_SECONDS
+            )
+        except TimeoutError:
+            yield b": ping\n\n"
+            continue
+        if ev.seq <= cursor:
+            continue
+        cursor = ev.seq
+        sent += 1
+        yield _format_sse_event(ev.seq, _event_wire_dict(ev))
+
+
 async def _sse_event_stream(
     bus: OutputEventBus,
     request: Request,
@@ -357,27 +382,23 @@ async def _sse_event_stream(
     last_seq = after_seq
     yield b": ping\n\n"
     async with bus.subscribe(thread_key) as queue:
-        for ev in await bus.replay(thread_key, after_seq=last_seq):
-            last_seq = ev.seq
-            sent += 1
-            yield _format_sse_event(ev.seq, _event_wire_dict(ev))
-            if max_events and sent >= max_events:
-                return
-        while not max_events or sent < max_events:
-            if await request.is_disconnected():
-                return
-            try:
-                ev = await asyncio.wait_for(
-                    queue.get(), timeout=SSE_HEARTBEAT_SECONDS
-                )
-            except TimeoutError:
-                yield b": ping\n\n"
-                continue
-            if ev.seq <= last_seq:
-                continue
-            last_seq = ev.seq
-            sent += 1
-            yield _format_sse_event(ev.seq, _event_wire_dict(ev))
+        while True:
+            page = await bus.replay(
+                thread_key, after_seq=last_seq, limit=200
+            )
+            for ev in page:
+                last_seq = ev.seq
+                sent += 1
+                yield _format_sse_event(ev.seq, _event_wire_dict(ev))
+                if max_events and sent >= max_events:
+                    return
+            if len(page) < 200:
+                break
+        remaining = max_events - sent if max_events else 0
+        async for chunk in _live_sse_event_stream(
+            request, queue, last_seq, remaining
+        ):
+            yield chunk
 
 
 def _build_feishu_route(deps: HttpDaemonDeps) -> Any:
@@ -499,14 +520,37 @@ def _resolve_attachment_refs(
     return tuple(out)
 
 
+def _resolve_message_attachments(
+    deps: HttpDaemonDeps, text: str, raw_ids: Any
+) -> tuple[tuple[Any, ...], Response | None]:
+    if raw_ids is not None and not isinstance(raw_ids, list):
+        return (), JSONResponse(
+            {"error": "invalid_attachment_ids"}, status_code=400
+        )
+    if raw_ids and deps.attachments is None:
+        return (), JSONResponse(
+            {"error": "attachments_unavailable"}, status_code=503
+        )
+    refs = _resolve_attachment_refs(deps, raw_ids)
+    if isinstance(raw_ids, list) and len(refs) != len(raw_ids):
+        return (), JSONResponse(
+            {"error": "attachment_not_found"}, status_code=404
+        )
+    if not text and not refs:
+        return (), JSONResponse({"error": "empty_message"}, status_code=400)
+    return refs, None
+
+
 async def _dispatch_web_message(
     deps: HttpDaemonDeps, tk: str, payload: Mapping[str, Any]
 ) -> Response:
     assert deps.scheduler is not None
     text = _str_field(payload, "text")
-    refs = _resolve_attachment_refs(deps, payload.get("attachment_ids"))
-    if not text and not refs:
-        return JSONResponse({"error": "empty_message"}, status_code=400)
+    refs, attachment_error = _resolve_message_attachments(
+        deps, text, payload.get("attachment_ids")
+    )
+    if attachment_error is not None:
+        return attachment_error
     active = (
         await deps.ledger.get_active_task(tk)
         if deps.ledger is not None
@@ -752,8 +796,12 @@ def _attachment_and_status_routes(deps: HttpDaemonDeps) -> list[Route]:
         ref = deps.attachments.get_ref(att_id)
         if ref is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
+        try:
+            path = deps.attachments.resolve_path(ref)
+        except FileNotFoundError:
+            return JSONResponse({"error": "not_found"}, status_code=404)
         return FileResponse(
-            deps.attachments.resolve_path(ref),
+            path,
             media_type=ref.mime_type,
             filename=ref.filename,
         )

@@ -10,11 +10,15 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import re
 import shutil
+import threading
 import time
+from dataclasses import replace
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol, cast
 
 import httpx
 from nextloop import new_id
@@ -28,6 +32,37 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 def _safe_segment(raw: str, fallback: str) -> str:
     cleaned = _SAFE_NAME_RE.sub("_", raw.strip()).strip("._")
     return cleaned[:80] if cleaned else fallback
+
+
+def _session_dir_name(session_key: str) -> str:
+    prefix = _safe_segment(session_key, "shared")[:40]
+    digest = hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}_{digest}"
+
+
+def _metadata_path(data_path: Path) -> Path:
+    return data_path.with_name(f"{data_path.name}.meta.json")
+
+
+def _ref_from_metadata(raw: str) -> AttachmentRef | None:
+    try:
+        data: Any = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        kind = data.get("kind")
+        if kind not in ("image", "audio", "file"):
+            return None
+        return AttachmentRef(
+            attachment_id=str(data["attachment_id"]),
+            kind=cast(AttachmentKind, kind),
+            filename=str(data["filename"]),
+            mime_type=str(data["mime_type"]),
+            size_bytes=int(data["size_bytes"]),
+            local_path=str(data["local_path"]),
+            transcript=str(data.get("transcript", "")),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def infer_attachment_kind(mime_type: str, filename: str) -> AttachmentKind:
@@ -100,6 +135,52 @@ class AttachmentStore:
         self._ttl_days = ttl_days
         self._max_bytes = max_bytes
         self._index: dict[str, AttachmentRef] = {}
+        self._index_lock = threading.Lock()
+        self._rebuild_index()
+
+    def _rebuild_index(self) -> None:
+        rebuilt: dict[str, AttachmentRef] = {}
+        for metadata in sorted(self.root.rglob("*.meta.json")):
+            if metadata.is_symlink():
+                continue
+            resolved_metadata = metadata.resolve()
+            if self.root not in resolved_metadata.parents:
+                continue
+            try:
+                raw = metadata.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+            ref = _ref_from_metadata(raw)
+            if ref is None:
+                continue
+            try:
+                backing = self.resolve_path(ref)
+            except (FileNotFoundError, PermissionError):
+                continue
+            if _metadata_path(backing) != resolved_metadata:
+                continue
+            rebuilt[ref.attachment_id] = ref
+        with self._index_lock:
+            self._index = rebuilt
+
+    def _write_metadata(self, ref: AttachmentRef) -> None:
+        data_path = self.resolve_path(ref)
+        metadata = _metadata_path(data_path)
+        if metadata.is_symlink():
+            raise PermissionError(f"Unsafe attachment metadata: {ref.local_path}")
+        payload = {
+            "attachment_id": ref.attachment_id,
+            "kind": ref.kind,
+            "filename": ref.filename,
+            "mime_type": ref.mime_type,
+            "size_bytes": ref.size_bytes,
+            "local_path": ref.local_path,
+            "transcript": ref.transcript,
+        }
+        metadata.write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True),
+            encoding="utf-8",
+        )
 
     def save_bytes(
         self,
@@ -114,7 +195,7 @@ class AttachmentStore:
                 f"Attachment exceeds max size ({self._max_bytes} bytes)"
             )
         att_id = new_id("att")
-        safe_sess = _safe_segment(session_key, "shared")
+        safe_sess = _session_dir_name(session_key)
         safe_file = _safe_segment(filename, "upload.bin")
         dest_dir = (self.root / safe_sess).resolve()
         if self.root not in dest_dir.parents and dest_dir != self.root:
@@ -131,12 +212,44 @@ class AttachmentStore:
             size_bytes=len(content),
             local_path=rel,
         )
-        self._index[att_id] = ref
+        try:
+            self._write_metadata(ref)
+        except OSError:
+            dest.unlink(missing_ok=True)
+            _metadata_path(dest).unlink(missing_ok=True)
+            raise
+        with self._index_lock:
+            self._index[att_id] = ref
         return ref
+
+    def update_transcript(
+        self, attachment_id: str, transcript: str
+    ) -> AttachmentRef | None:
+        """Persist a transcript on existing attachment metadata."""
+        with self._index_lock:
+            ref = self._index.get(attachment_id)
+        if ref is None:
+            return None
+        updated = replace(ref, transcript=transcript)
+        self._write_metadata(updated)
+        with self._index_lock:
+            self._index[attachment_id] = updated
+        return updated
 
     def get_ref(self, attachment_id: str) -> AttachmentRef | None:
         """Look up metadata for a stored attachment by ID."""
-        return self._index.get(attachment_id)
+        with self._index_lock:
+            ref = self._index.get(attachment_id)
+        if ref is None:
+            return None
+        try:
+            self.resolve_path(ref)
+        except (FileNotFoundError, PermissionError):
+            with self._index_lock:
+                if self._index.get(attachment_id) is ref:
+                    self._index.pop(attachment_id, None)
+            return None
+        return ref
 
     def resolve_path(self, ref: AttachmentRef) -> Path:
         """Resolve an AttachmentRef to a verified absolute file under root."""
@@ -149,14 +262,26 @@ class AttachmentStore:
 
     def delete_session_dir(self, session_key: str) -> bool:
         """Remove all stored attachments for a purged session safely."""
-        safe_sess = _safe_segment(session_key, "")
-        if not safe_sess:
+        dir_name = _session_dir_name(session_key)
+        raw_target = self.root / dir_name
+        if raw_target.is_symlink():
             return False
-        target = (self.root / safe_sess).resolve()
-        if self.root not in target.parents or not target.exists():
+        target = raw_target.resolve()
+        if self.root not in target.parents:
             return False
-        shutil.rmtree(target)
-        return True
+        removed = target.exists()
+        if removed:
+            shutil.rmtree(target)
+        with self._index_lock:
+            doomed = [
+                att_id
+                for att_id, ref in self._index.items()
+                if Path(ref.local_path).parts
+                and Path(ref.local_path).parts[0] == dir_name
+            ]
+            for att_id in doomed:
+                self._index.pop(att_id, None)
+        return removed
 
     def prune_expired(self, *, now_epoch: float | None = None) -> int:
         """Delete stored attachment files older than ttl_days."""
@@ -164,9 +289,23 @@ class AttachmentStore:
         cutoff = now - (self._ttl_days * 86_400.0)
         removed = 0
         for item in list(self.root.rglob("*")):
-            if not item.is_file() or item.is_symlink():
+            if (
+                item.name.endswith(".meta.json")
+                or not item.is_file()
+                or item.is_symlink()
+            ):
                 continue
             if item.stat().st_mtime < cutoff:
                 item.unlink(missing_ok=True)
+                _metadata_path(item).unlink(missing_ok=True)
+                relative = item.relative_to(self.root)
+                with self._index_lock:
+                    doomed = [
+                        att_id
+                        for att_id, ref in self._index.items()
+                        if Path(ref.local_path) == relative
+                    ]
+                    for att_id in doomed:
+                        self._index.pop(att_id, None)
                 removed += 1
         return removed
