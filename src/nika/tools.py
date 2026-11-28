@@ -357,18 +357,35 @@ class OutermostToolRuntime:
         self._inner = inner
         self._identity = identity
         self._managed = tuple(managed_runtimes)
+        self._catalog: tuple[ToolSpec, ...] = ()
+        self._specs: dict[str, ToolSpec] = {}
+        self._routes: dict[str, ToolRuntime] = {}
+        self._rebuild_routing()
+
+    def _rebuild_routing(self) -> None:
+        catalog: list[ToolSpec] = []
+        specs: dict[str, ToolSpec] = {}
+        routes: dict[str, ToolRuntime] = {}
+        for runtime in (self._inner, *self._managed):
+            for spec in runtime.catalog():
+                if spec.name in routes:
+                    raise ValueError(
+                        f"Duplicate tool name '{spec.name}' across tool runtimes"
+                    )
+                catalog.append(spec)
+                specs[spec.name] = spec
+                routes[spec.name] = runtime
+        self._catalog = tuple(catalog)
+        self._specs = specs
+        self._routes = routes
 
     def catalog(self) -> Sequence[ToolSpec]:
-        return (
-            *self._inner.catalog(),
-            *(spec for runtime in self._managed for spec in runtime.catalog()),
-        )
+        return self._catalog
 
     def validate(
         self, calls: Sequence[ToolCall]
     ) -> tuple[tuple[ValidatedCall, ...], tuple[ValidationIssue, ...]]:
-        specs = {spec.name: spec for spec in self.catalog()}
-        validated, issues = validate_calls(calls, specs)
+        validated, issues = validate_calls(calls, self._specs)
         return self._parent.refine_calls(validated), issues
 
     async def execute(
@@ -389,16 +406,7 @@ class OutermostToolRuntime:
         veto = await self._parent.run_pre_tool_hook(call, arguments, session_id)
         if veto is not None:
             return veto
-        runtime = self._inner
-        if call.name not in {spec.name for spec in runtime.catalog()}:
-            runtime = next(
-                (
-                    candidate
-                    for candidate in self._managed
-                    if call.name in {spec.name for spec in candidate.catalog()}
-                ),
-                runtime,
-            )
+        runtime = self._routes.get(call.name, self._inner)
         token = _PRE_TOOL_HOOK_ACTIVE.set(True)
         try:
             return await runtime.execute(
@@ -415,6 +423,7 @@ class OutermostToolRuntime:
     async def start(self) -> None:
         for runtime in self._managed:
             await runtime.start()
+        self._rebuild_routing()
 
     async def close(self) -> None:
         for runtime in reversed(self._managed):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,7 +70,7 @@ def _build_stage3_tools(
         extra_read_roots=(ws, scratch),
     )
     register_session_tools(runtime, store, ledger)
-    python_dir = str(Path("/Users/user/Projects/nextloop/.venv/bin"))
+    python_dir = str(Path(sys.executable).parent)
     register_workspace_tools(
         runtime,
         WorkspaceMount(
@@ -166,7 +167,7 @@ def _write_utf8(path: Path, body: str) -> None:
 
 def _run_pytest_check(proj: Path) -> int:
     proc = subprocess.run(
-        ["/Users/user/Projects/nextloop/.venv/bin/pytest", "-q"],
+        [sys.executable, "-m", "pytest", "-q"],
         cwd=proj,
         capture_output=True,
     )

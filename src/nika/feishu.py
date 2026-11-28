@@ -12,14 +12,19 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
+import mimetypes
 import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol, runtime_checkable
 
+import lark_oapi as lark  # type: ignore[import-untyped]
+import lark_oapi.api.drive.v1 as drive_v1  # type: ignore
+import lark_oapi.api.im.v1 as im_v1  # type: ignore[import-untyped]
 from nextloop import PreviewEvent, PreviewKind
 
 from .contracts import (
@@ -69,12 +74,320 @@ class FeishuTransport(Protocol):
     ) -> str: ...
 
 
+@runtime_checkable
+class ActionCardTransport(Protocol):
+    async def send_action_card(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        thread_key: str = "",
+        state: str = "running",
+        approval_id: str = "",
+    ) -> str: ...
+
+    async def patch_action_card(
+        self,
+        card_id: str,
+        text: str,
+        *,
+        thread_key: str = "",
+        state: str = "running",
+        approval_id: str = "",
+    ) -> None: ...
+
+
+def build_cardkit2_payload(
+    body_markdown: str,
+    *,
+    steps: Sequence[str] = (),
+    thread_key: str = "",
+    state: str = "running",
+    approval_id: str = "",
+) -> dict[str, Any]:
+    """Build a CardKit 2.0 interactive card with collapsible steps & actions."""
+    elements: list[dict[str, Any]] = []
+    if steps:
+        elements.append(
+            {
+                "tag": "collapsible_panel",
+                "expanded": False,
+                "header": {
+                    "title": {
+                        "tag": "plain_text",
+                        "content": f"执行步骤（{len(steps)}）",
+                    }
+                },
+                "elements": [
+                    {
+                        "tag": "markdown",
+                        "content": "\n".join(f"- {s}" for s in steps),
+                    }
+                ],
+            }
+        )
+    elements.append({"tag": "markdown", "content": body_markdown or "…"})
+    actions = _card_action_buttons(state, thread_key, approval_id)
+    if actions:
+        elements.append({"tag": "action", "actions": actions})
+    return {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True, "update_multi": True},
+        "body": {"elements": elements},
+    }
+
+
+def _card_action_buttons(
+    state: str, thread_key: str, approval_id: str
+) -> list[dict[str, Any]]:
+    if not thread_key.strip():
+        return []
+    if state == "running":
+        return [
+            {
+                "tag": "button",
+                "type": "danger",
+                "text": {"tag": "plain_text", "content": "停止"},
+                "value": {"action": "stop", "thread_key": thread_key},
+            }
+        ]
+    if state == "need_decision":
+        return [
+            {
+                "tag": "button",
+                "type": "primary",
+                "text": {"tag": "plain_text", "content": "批准继续"},
+                "value": {
+                    "action": "decide",
+                    "decision": "approve",
+                    "approval_id": approval_id,
+                    "thread_key": thread_key,
+                },
+            },
+            {
+                "tag": "button",
+                "type": "danger",
+                "text": {"tag": "plain_text", "content": "拒绝"},
+                "value": {
+                    "action": "decide",
+                    "decision": "reject",
+                    "approval_id": approval_id,
+                    "thread_key": thread_key,
+                },
+            },
+        ]
+    return []
+
+
+def _lark_response(operation: str, response: Any) -> Any:
+    if not response.success():
+        code = getattr(response, "code", "unknown")
+        message = getattr(response, "msg", "unknown error")
+        raise RuntimeError(f"{operation} failed: code={code} msg={message}")
+    return response
+
+
+def _lark_message_id(operation: str, response: Any) -> str:
+    data = getattr(response, "data", None)
+    message_id = str(getattr(data, "message_id", "") or "").strip()
+    if not message_id:
+        raise RuntimeError(f"{operation} returned no message_id")
+    return message_id
+
+
+class LarkApiFeishuTransport:
+    """Production Feishu transport backed by the blocking lark-oapi client."""
+
+    def __init__(
+        self, app_id: str, app_secret: str, *, client: Any | None = None
+    ) -> None:
+        if not app_id.strip() or not app_secret.strip():
+            raise ValueError("Feishu app_id and app_secret are required")
+        if client is not None:
+            self._client = client
+            return
+        self._client = (
+            lark.Client.builder()
+            .app_id(app_id)
+            .app_secret(app_secret)
+            .build()
+        )
+
+    async def send_card(self, channel_id: str, text: str) -> str:
+        return await self.send_action_card(channel_id, text)
+
+    async def send_action_card(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        thread_key: str = "",
+        state: str = "running",
+        approval_id: str = "",
+    ) -> str:
+        card = json.dumps(
+            build_cardkit2_payload(
+                text,
+                thread_key=thread_key,
+                state=state,
+                approval_id=approval_id,
+            ),
+            ensure_ascii=False,
+        )
+
+        def _send() -> Any:
+
+            if channel_id.startswith("oc_"):
+                request = (
+                    im_v1.CreateMessageRequest.builder()
+                    .receive_id_type("chat_id")
+                    .request_body(
+                        im_v1.CreateMessageRequestBody.builder()
+                        .receive_id(channel_id)
+                        .msg_type("interactive")
+                        .content(card)
+                        .build()
+                    )
+                    .build()
+                )
+                response = self._client.im.v1.message.create(request)
+            elif channel_id.startswith(("om_", "omt_")):
+                request = (
+                    im_v1.ReplyMessageRequest.builder()
+                    .message_id(channel_id)
+                    .request_body(
+                        im_v1.ReplyMessageRequestBody.builder()
+                        .msg_type("interactive")
+                        .content(card)
+                        .reply_in_thread(channel_id.startswith("omt_"))
+                        .build()
+                    )
+                    .build()
+                )
+                response = self._client.im.v1.message.reply(request)
+            else:
+                raise ValueError(f"Unsupported Feishu channel: {channel_id}")
+            return _lark_response("Feishu card send", response)
+
+        response = await asyncio.to_thread(_send)
+        return _lark_message_id("Feishu card send", response)
+
+    async def patch_card(self, card_id: str, text: str) -> None:
+        await self.patch_action_card(card_id, text)
+
+    async def patch_action_card(
+        self,
+        card_id: str,
+        text: str,
+        *,
+        thread_key: str = "",
+        state: str = "running",
+        approval_id: str = "",
+    ) -> None:
+        card = json.dumps(
+            build_cardkit2_payload(
+                text,
+                thread_key=thread_key,
+                state=state,
+                approval_id=approval_id,
+            ),
+            ensure_ascii=False,
+        )
+
+        def _patch() -> Any:
+
+            request = (
+                im_v1.PatchMessageRequest.builder()
+                .message_id(card_id)
+                .request_body(
+                    im_v1.PatchMessageRequestBody.builder()
+                    .content(card)
+                    .build()
+                )
+                .build()
+            )
+            response = self._client.im.v1.message.patch(request)
+            return _lark_response("Feishu card patch", response)
+
+        await asyncio.to_thread(_patch)
+
+    async def reply_comment(
+        self, doc_token: str, comment_id: str, text: str
+    ) -> str:
+        def _reply() -> Any:
+
+            content = (
+                drive_v1.ReplyContent.builder()
+                .elements(
+                    [
+                        drive_v1.ReplyElement.builder()
+                        .type("text_run")
+                        .text_run(drive_v1.TextRun.builder().text(text).build())
+                        .build()
+                    ]
+                )
+                .build()
+            )
+            request = (
+                drive_v1.CreateFileCommentReplyRequest.builder()
+                .file_token(doc_token)
+                .file_type("docx")
+                .comment_id(comment_id)
+                .request_body(
+                    drive_v1.CreateFileCommentReplyRequestBody.builder()
+                    .content(content)
+                    .build()
+                )
+                .build()
+            )
+            response = self._client.drive.v1.file_comment_reply.create(
+                request
+            )
+            return _lark_response("Feishu comment reply", response)
+
+        response = await asyncio.to_thread(_reply)
+        reply_id = str(getattr(response.data, "reply_id", "") or "").strip()
+        if not reply_id:
+            raise RuntimeError("Feishu comment reply returned no reply_id")
+        return reply_id
+
+    async def fetch_resource(
+        self, message_id: str, file_key: str
+    ) -> tuple[bytes, str, str]:
+        def _fetch() -> Any:
+
+            resource_type = "image" if file_key.startswith("img_") else "file"
+            request = (
+                im_v1.GetMessageResourceRequest.builder()
+                .message_id(message_id)
+                .file_key(file_key)
+                .type(resource_type)
+                .build()
+            )
+            response = self._client.im.v1.message_resource.get(request)
+            return _lark_response("Feishu resource download", response)
+
+        response = await asyncio.to_thread(_fetch)
+        filename = str(getattr(response, "file_name", "") or f"{file_key}.bin")
+        source = getattr(response, "file", None)
+        if source is None:
+            raise RuntimeError("Feishu resource download returned no content")
+        content = source.read() if hasattr(source, "read") else bytes(source)
+        mime_type = mimetypes.guess_type(filename)[0] or (
+            "image/png"
+            if file_key.startswith("img_")
+            else "application/octet-stream"
+        )
+        return content, filename, mime_type
+
+
 class RecordedFeishuTransport:
     def __init__(self) -> None:
         self.created_cards: list[tuple[str, str, str]] = []
         self.patched_cards: list[tuple[str, str]] = []
         self.comment_replies: list[tuple[str, str, str]] = []
         self.final_card_texts: list[str] = []
+        self.action_card_states: list[tuple[str, str, str, str, str]] = []
 
     async def send_card(self, channel_id: str, text: str) -> str:
         card_id = f"card_{len(self.created_cards) + 1}"
@@ -85,6 +398,34 @@ class RecordedFeishuTransport:
     async def patch_card(self, card_id: str, text: str) -> None:
         self.patched_cards.append((card_id, text))
         self.final_card_texts.append(text)
+
+    async def send_action_card(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        thread_key: str = "",
+        state: str = "running",
+        approval_id: str = "",
+    ) -> str:
+        self.action_card_states.append(
+            ("send", thread_key, state, approval_id, text)
+        )
+        return await self.send_card(channel_id, text)
+
+    async def patch_action_card(
+        self,
+        card_id: str,
+        text: str,
+        *,
+        thread_key: str = "",
+        state: str = "running",
+        approval_id: str = "",
+    ) -> None:
+        self.action_card_states.append(
+            ("patch", thread_key, state, approval_id, text)
+        )
+        await self.patch_card(card_id, text)
 
     async def reply_comment(
         self, doc_token: str, comment_id: str, text: str
@@ -99,6 +440,7 @@ class RecordedFeishuTransport:
 class LiveStatusCardSession:
     transport: FeishuTransport
     channel_id: str
+    thread_key: str = ""
     clock: Callable[[], float] = time.monotonic
     card_id: str | None = None
     last_patch_at: float = -999.0
@@ -114,6 +456,33 @@ class LiveStatusCardSession:
         if self.on_card_created is not None:
             self.on_card_created(card_id)
 
+    async def _send_card(self, text: str, state: str, approval_id: str) -> str:
+        if isinstance(self.transport, ActionCardTransport):
+            return await self.transport.send_action_card(
+                self.channel_id,
+                text,
+                thread_key=self.thread_key,
+                state=state,
+                approval_id=approval_id,
+            )
+        return await self.transport.send_card(self.channel_id, text)
+
+    async def _patch_card(
+        self, text: str, state: str, approval_id: str
+    ) -> None:
+        if self.card_id is None:
+            return
+        if isinstance(self.transport, ActionCardTransport):
+            await self.transport.patch_action_card(
+                self.card_id,
+                text,
+                thread_key=self.thread_key,
+                state=state,
+                approval_id=approval_id,
+            )
+            return
+        await self.transport.patch_card(self.card_id, text)
+
     async def emit_progress(self, status_line: str) -> str:
         async with self._lock:
             if self._finalized or self.degraded:
@@ -122,9 +491,7 @@ class LiveStatusCardSession:
             if self.card_id is None:
                 try:
                     self._set_card_id(
-                        await self.transport.send_card(
-                            self.channel_id, status_line
-                        )
+                        await self._send_card(status_line, "running", "")
                     )
                     self.last_patch_at = now
                 except Exception as exc:  # noqa: BLE001
@@ -133,28 +500,30 @@ class LiveStatusCardSession:
                 return self.card_id or ""
             if now - self.last_patch_at >= CARD_THROTTLE_SECONDS:
                 try:
-                    await self.transport.patch_card(self.card_id, status_line)
+                    await self._patch_card(status_line, "running", "")
                     self.last_patch_at = now
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Card patch rate-limited/degraded: %s", exc)
                     self.degraded = True
             return self.card_id
 
-    async def finalize(self, final_text: str) -> str:
+    async def finalize(
+        self,
+        final_text: str,
+        *,
+        state: str = "final",
+        approval_id: str = "",
+    ) -> str:
         async with self._lock:
             self._finalized = True
             try:
                 if self.card_id is None or self.degraded:
                     self._set_card_id(
-                        await self.transport.send_card(
-                            self.channel_id, final_text
-                        )
+                        await self._send_card(final_text, state, approval_id)
                     )
                 else:
                     try:
-                        await self.transport.patch_card(
-                            self.card_id, final_text
-                        )
+                        await self._patch_card(final_text, state, approval_id)
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(
                             "Card finalize patch failed; falling back to send: %s",
@@ -162,8 +531,8 @@ class LiveStatusCardSession:
                         )
                         self.degraded = True
                         self._set_card_id(
-                            await self.transport.send_card(
-                                self.channel_id, final_text
+                            await self._send_card(
+                                final_text, state, approval_id
                             )
                         )
             except Exception as exc:  # noqa: BLE001
