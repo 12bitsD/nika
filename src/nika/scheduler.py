@@ -188,16 +188,15 @@ class TaskDeliveryOwner:
             raise LookupError(f"Task missing on delivery: {self._task.task_id}")
         receipts = self._deps.runtime.get_wiki_receipts(latest.session_id)
         locked = self._deps.runtime.is_cloud_locked(latest.session_id)
-        alert_reason = (
-            "cloud_locked"
-            if locked
-            else (
-                latest.report_status.value
-                if latest.report_status
-                in (ReportStatus.NEED_DECISION, ReportStatus.BLOCKED)
-                else ""
-            )
-        )
+        if locked:
+            alert_reason = "cloud_locked"
+        elif latest.report_status in (
+            ReportStatus.NEED_DECISION,
+            ReportStatus.BLOCKED,
+        ):
+            alert_reason = latest.report_status.value
+        else:
+            alert_reason = ""
         text = _append_missing_receipts(
             latest.summary or message.content, receipts
         )

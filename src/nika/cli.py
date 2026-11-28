@@ -140,6 +140,7 @@ class _ServeResources:
     poll_task: asyncio.Task[None] | None = None
     hup_registered: bool = False
     active_provider: ModelProvider | None = None
+    provider_http: httpx.AsyncClient | None = None
     provider_cleanup_tasks: set[asyncio.Task[None]] = field(
         default_factory=set
     )
@@ -769,7 +770,6 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
         yomi: YomiExtensionEngine | None = None
         poll_task: asyncio.Task[None] | None = None
         hup_registered = False
-        provider: ModelProvider | None = None
         try:
             store = SQLiteEventStore(str(spec.db_path))
             bus = OutputEventBus(ledger)
@@ -807,18 +807,21 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
             p_adapter = _build_optional_pocket(merged_env, cb_http, tx)
             provider_resolver: Callable[[str], ModelProvider] | None = None
             if use_routing:
-                provider, provider_resolver = _build_routing_provider_graph(
-                    cfg, merged_env, ledger
+                resources.active_provider, provider_resolver = (
+                    _build_routing_provider_graph(cfg, merged_env, ledger)
                 )
             else:
                 assert settings is not None and provider_http is not None
-                provider = build_openai_provider(settings, provider_http)
-            assert provider is not None
+                resources.active_provider = build_openai_provider(
+                    settings, provider_http
+                )
+                resources.provider_http = provider_http
+            assert resources.active_provider is not None
             sched = NikaScheduler(
                 SchedulerDeps(
                     ledger=ledger,
                     store=store,
-                    provider=provider,
+                    provider=resources.active_provider,
                     provider_resolver=provider_resolver,
                     runtime=runtime,
                     packs=packs,
@@ -864,10 +867,9 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                 }
 
             def _reload_config() -> None:
-                nonlocal provider, provider_http
                 assert sched is not None
-                previous_provider = provider
-                previous_http = provider_http
+                previous_provider = resources.active_provider
+                previous_http = resources.provider_http
                 next_provider: ModelProvider | None = None
                 next_http: httpx.AsyncClient | None = None
                 try:
@@ -899,8 +901,8 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                     logger.exception("Failed to reload Nika config; keeping current")
                     return
                 assert next_provider is not None
-                provider = next_provider
-                provider_http = next_http
+                resources.active_provider = next_provider
+                resources.provider_http = next_http
                 sched.set_provider(next_provider)
                 sched.set_provider_resolver(next_resolver)
                 _track_replaced_provider(
@@ -937,7 +939,6 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
             resources.yomi = yomi
             resources.poll_task = poll_task
             resources.hup_registered = hup_registered
-            resources.active_provider = provider
     finally:
         await _shutdown_serve(resources, loop, spec)
     return 0

@@ -418,7 +418,8 @@ class FeishuWsBridge:
         ) -> None:
             try:
                 payload = json.loads(lark.JSON.marshal(raw))
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to decode Feishu WS event: %s", exc)
                 return
             if isinstance(payload, Mapping):
                 async def _run_cb(p: Mapping[str, Any]) -> None:
