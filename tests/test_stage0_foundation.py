@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import importlib.util
+import subprocess
 from pathlib import Path
+from types import ModuleType
 
 import httpx
 import pytest
@@ -28,6 +31,21 @@ from nika.eval_runner import (
     load_provider_settings,
     parse_judge_verdict,
 )
+
+
+def _load_check_hygiene() -> ModuleType:
+    script = Path(__file__).resolve().parents[1] / "scripts" / "check_hygiene.py"
+    spec = importlib.util.spec_from_file_location("check_hygiene", script)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load hygiene checker at {script}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def hygiene() -> ModuleType:
+    return _load_check_hygiene()
 
 
 def test_version_pin_matches_installed_nextloop() -> None:
@@ -140,3 +158,94 @@ def test_judge_verdict_parser_strict_rubric_and_prose_braces() -> None:
     )
     assert unfaithful.passed is False
     assert parse_judge_verdict("not json at all").passed is False
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Note {ref}\n"
+        '{"grounded": false, "concise": true, "reason": "no"}\n'
+        '{"grounded": true, "concise": true, "reason": "yes"}',
+        '{"grounded": true, "concise": true, "reason": "same"}\n'
+        '{"grounded": true, "concise": true, "reason": "same"}',
+    ],
+)
+def test_judge_verdict_rejects_multiple_verdict_objects(raw: str) -> None:
+    parsed = parse_judge_verdict(raw)
+
+    assert parsed.passed is False
+    assert parsed.reason == "multiple verdict objects"
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_hygiene_scans_staged_blob_after_worktree_edit(
+    tmp_path: Path, hygiene: ModuleType
+) -> None:
+    _git(tmp_path, "init")
+    secret = "ghp_" + "A" * 20
+    target = tmp_path / "staged.txt"
+    target.write_text(secret, encoding="utf-8")
+    _git(tmp_path, "add", "staged.txt")
+    target.write_text("benign working-tree contents\n", encoding="utf-8")
+
+    assert hygiene._check_workspace_secrets(tmp_path) == [
+        f"staged.txt:{secret}"
+    ]
+
+
+def test_hygiene_scans_untracked_worktree_file(
+    tmp_path: Path, hygiene: ModuleType
+) -> None:
+    _git(tmp_path, "init")
+    secret = "xoxb-" + "ab-" * 5
+    (tmp_path / "untracked.txt").write_text(secret, encoding="utf-8")
+
+    assert hygiene._check_workspace_secrets(tmp_path) == [
+        f"untracked.txt:{secret}"
+    ]
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "-----BEGIN " + "RSA PRIVATE KEY-----",
+        "ghp_" + "A" * 20,
+        "github_pat_" + "Ab_" * 7,
+        "xoxb-" + "ab-" * 5,
+        "AKIA" + "ABCDEFGHIJKLMNOP",
+        "SOME_API_KEY=" + "a1+" * 8,
+        "SOME_SECRET=" + "Z9_" * 8,
+    ],
+)
+def test_hygiene_detects_extended_secret_patterns(
+    sample: str, hygiene: ModuleType
+) -> None:
+    assert hygiene.FORBIDDEN_TRACKED.search(sample) is not None
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "API_KEY=your_pocket_webhook_secret_123",
+        'APP_SECRET="test_fake_secret_1234567890"',
+        "ACCESS_TOKEN=pkt_tok",
+        "ACCESS_TOKEN=wh_sec",
+        "ACCESS_TOKEN=cbk_super_secret_1234567890",
+        "API_KEY=1234567890abcdef",
+        "PRIVATE_KEY_DATA",
+        "TOP_SECRET=do_not_leak",
+    ],
+)
+def test_hygiene_allows_existing_test_placeholders(
+    sample: str, hygiene: ModuleType
+) -> None:
+    assert hygiene.FORBIDDEN_TRACKED.search(sample) is None
