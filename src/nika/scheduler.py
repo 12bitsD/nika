@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -77,6 +78,7 @@ from .sessions import iter_surface_messages
 from .tools import NikaToolRuntime
 
 ORCHESTRATION_TOOLS = ("dispatch_task", "report_task", "consult_peer")
+_COMPLETED_PREFIX_LIMIT = 256
 
 SKILL_VIEW_SPEC = ToolSpec(
     name="skill_view",
@@ -227,10 +229,14 @@ class TaskDeliveryOwner:
         await self._deps.ledger.settle_delivered(
             latest.task_id, message.final_message_id, text
         )
+        thread = await self._deps.ledger.get_thread(latest.thread_key)
+        source = getattr(
+            thread, "source", latest.thread_key.split(":", 1)[0]
+        )
         await self._deps.ledger.upsert_trace_fts(
             session_id=latest.session_id,
             thread_key=latest.thread_key,
-            source=latest.thread_key.split(":", 1)[0],
+            source=source,
             specialist=str(latest.specialist),
             content=f"USER: {latest.prompt}\nAGENT: {text}",
         )
@@ -286,7 +292,28 @@ class NikaScheduler:
         ] = {}
         self._pending_steers: dict[str, list[tuple[str, str]]] = {}
         self._prefixes = FrozenPrefixAssembler(deps.memory_dir)
+        self._live_prefix_sessions: set[str] = set()
+        self._completed_prefix_sessions: deque[str] = deque()
         self._register_orchestration_tools()
+
+    def _release_prefix(self, session_id: str) -> None:
+        self._prefixes.release(session_id)
+        self._live_prefix_sessions.discard(session_id)
+        if session_id in self._completed_prefix_sessions:
+            self._completed_prefix_sessions = deque(
+                sid
+                for sid in self._completed_prefix_sessions
+                if sid != session_id
+            )
+
+    def _complete_prefix(self, session_id: str) -> None:
+        self._live_prefix_sessions.discard(session_id)
+        if session_id in self._completed_prefix_sessions:
+            return
+        self._completed_prefix_sessions.append(session_id)
+        if len(self._completed_prefix_sessions) > _COMPLETED_PREFIX_LIMIT:
+            oldest = self._completed_prefix_sessions.popleft()
+            self._release_prefix(oldest)
 
     def set_provider(self, provider: ModelProvider) -> None:
         """Swap the ModelProvider used by subsequent turns (tests/hot-swap)."""
@@ -527,7 +554,7 @@ class NikaScheduler:
         )
         return wrapped, loop_cfg
 
-    def _drain_initial_prompt(
+    async def _drain_initial_prompt(
         self, task: TaskRecord, resume_input: str | None
     ) -> str:
         base = resume_input if resume_input is not None else task.prompt
@@ -539,9 +566,20 @@ class NikaScheduler:
         )
         if self._deps.memory_dir is None:
             return body
-        source_hint = task.thread_key.split(":", 1)[0]
+        thread = await self._deps.ledger.get_thread(task.thread_key)
+        source = (
+            thread.source
+            if thread is not None
+            else task.thread_key.split(":", 1)[0]
+        )
         header = format_soft_awareness(
-            SoftAwareness(specialist=str(task.specialist), source=source_hint)
+            SoftAwareness(
+                specialist=str(task.specialist),
+                source=source,
+                workspace=(
+                    thread.workspace or "" if thread is not None else ""
+                ),
+            )
         )
         return f"{header}\n{body}"
 
@@ -608,7 +646,7 @@ class NikaScheduler:
         )
         ctx = TurnContext(
             session_id=task.session_id,
-            initial_input=self._drain_initial_prompt(task, resume_input),
+            initial_input=await self._drain_initial_prompt(task, resume_input),
             config=loop_cfg,
             store=self._deps.store,
             provider=provider,
@@ -631,9 +669,10 @@ class NikaScheduler:
         bridge: PreviewProgressBridge | UnifiedPreviewBridge | None,
     ) -> TurnOutcome:
         """Run nextloop turn, mark FAILED on unhandled crash, and always clean up."""
+        self._live_prefix_sessions.add(ctx.session_id)
         try:
             return await self._loop.run(ctx)
-        except Exception:
+        except (asyncio.CancelledError, Exception):
             await self._deps.ledger.set_task_status(task_id, TaskStatus.FAILED)
             raise
         finally:
@@ -643,6 +682,14 @@ class NikaScheduler:
                 if bridge is not None:
                     await bridge.flush()
             finally:
+                latest = await self._deps.ledger.get_task(task_id)
+                if latest is None or latest.status in (
+                    TaskStatus.FAILED,
+                    TaskStatus.INTERRUPTED,
+                ):
+                    self._release_prefix(ctx.session_id)
+                elif latest.status == TaskStatus.DONE:
+                    self._complete_prefix(ctx.session_id)
                 self._deps.runtime.cleanup_session(ctx.session_id)
 
     async def _finalize_non_delivered_outcome(
@@ -660,6 +707,8 @@ class NikaScheduler:
         }.get(status)
         if next_status is not None:
             await self._deps.ledger.set_task_status(task_id, next_status)
+            if next_status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
+                self._release_prefix(latest.session_id)
         return None
 
     async def _recover_running_task(self, task: TaskRecord) -> str:
@@ -691,6 +740,7 @@ class NikaScheduler:
         await self._deps.ledger.set_task_status(
             task.task_id, TaskStatus.INTERRUPTED
         )
+        self._release_prefix(task.session_id)
         await self._emit_state_sync(
             thread_key=task.thread_key,
             task=task,
@@ -752,6 +802,10 @@ class NikaScheduler:
         )
         if interrupted is None:
             return None
+        thread = await self._deps.ledger.get_thread(thread_key)
+        await self._deps.ledger.set_task_status(
+            interrupted.task_id, TaskStatus.FAILED
+        )
         suffix = f"\n[续跑补充] {note.strip()}" if note.strip() else ""
         prompt = (
             f"[从中断任务 {interrupted.task_id} 续跑] "
@@ -760,12 +814,19 @@ class NikaScheduler:
         return await self.ingest(
             IngressEnvelope(
                 event_id=f"resume:{interrupted.task_id}:{time.time_ns()}",
-                source=thread_key.split(":", 1)[0],
+                source=(
+                    thread.source
+                    if thread is not None
+                    else thread_key.split(":", 1)[0]
+                ),
                 thread_key=thread_key,
                 prompt=prompt,
                 reply_target=interrupted.reply_target
                 or ReplyTarget(ReplyKind.WEB_ONLY),
                 requested_specialist=str(interrupted.specialist),
+                requested_workspace=(
+                    thread.workspace if thread is not None else None
+                ),
             )
         )
 
@@ -802,8 +863,11 @@ class NikaScheduler:
         return {"ok": stopped, "action": "stop"}
 
     async def _control_archive(self, action: ControlAction) -> dict[str, Any]:
+        thread = await self._deps.ledger.get_thread(action.thread_key)
         archived = await self._deps.ledger.archive_thread(action.thread_key)
         if archived:
+            if thread is not None and thread.last_session_id:
+                self._release_prefix(thread.last_session_id)
             await self._emit_state_sync(
                 thread_key=action.thread_key,
                 task=None,
@@ -835,6 +899,25 @@ class NikaScheduler:
         if active is None or active.status != TaskStatus.NEED_DECISION:
             return {"ok": False, "action": "decide"}
         note = action.text or action.decision or "approved"
+        if action.decision.lower() == "reject":
+            await self.stop(action.thread_key)
+            await self._emit_state_sync(
+                thread_key=action.thread_key,
+                task=active,
+                state="decided",
+                source=action.source,
+                detail={
+                    "approval_id": action.approval_id,
+                    "decision": "reject",
+                    "note": note,
+                },
+            )
+            return {
+                "ok": True,
+                "action": "decide",
+                "decision": "reject",
+                "task_id": active.task_id,
+            }
         resumed = await self.ingest(
             IngressEnvelope(
                 event_id=(
@@ -918,3 +1001,8 @@ class NikaScheduler:
             bg.cancel()
         if self._bg_tasks:
             await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+        sessions = self._live_prefix_sessions.union(
+            self._completed_prefix_sessions
+        )
+        for session_id in sessions:
+            self._release_prefix(session_id)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -14,8 +15,11 @@ import pytest
 from nextloop import (
     CandidateRequest,
     FinishReason,
+    LoopConfig,
     ModelResponse,
     ModelUsage,
+    PreviewEvent,
+    PreviewKind,
     ProviderError,
     SQLiteEventStore,
 )
@@ -34,6 +38,8 @@ from nika.contracts import (
     ControlActionKind,
     IngressEnvelope,
     IngressSource,
+    OutputEvent,
+    OutputEventKind,
     ReplyKind,
     ReplyTarget,
     ReportStatus,
@@ -42,11 +48,11 @@ from nika.contracts import (
     TaskStatus,
 )
 from nika.db import SCHEMA_VERSION, IngressAction, NikaLedger
-from nika.events import OutputEventBus
+from nika.events import OutputEventBus, UnifiedPreviewBridge
 from nika.feishu import FeishuAdapter, RecordedFeishuTransport
 from nika.http_app import HttpDaemonDeps, NikaHttpServer
 from nika.models import RoutingModelProvider
-from nika.packs import load_specialist_packs
+from nika.packs import SpecialistPack, load_specialist_packs
 from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from nika.tools import NikaToolRuntime
 
@@ -122,6 +128,17 @@ async def test_legacy_stage4_db_migration_preserves_rows_and_lifts_checks(
         "INSERT INTO threads VALUES (?, NULL, 'sess_old', NULL, 'task_old', '2026-11-24T00:01:00Z')",
         ("feishu:dm:oc_old",),
     )
+    for thread_key in (
+        "pocket:delivery:old",
+        "feishu:comment:doc:old",
+        "feishu:thread:old",
+        "feishu:other:old",
+    ):
+        conn.execute(
+            "INSERT INTO threads VALUES (?, NULL, NULL, NULL, NULL, "
+            "'2026-11-24T00:01:00Z')",
+            (thread_key,),
+        )
     conn.commit()
     conn.close()
 
@@ -135,6 +152,18 @@ async def test_legacy_stage4_db_migration_preserves_rows_and_lifts_checks(
         assert old is not None
         assert old.summary == "old summary"
         assert old.specialist == SpecialistId.MAIN
+        expected_sources = {
+            "feishu:dm:oc_old": "feishu_dm",
+            "pocket:delivery:old": "pocket",
+            "feishu:comment:doc:old": "feishu_comment",
+            "feishu:thread:old": "feishu_thread",
+            "feishu:other:old": "feishu",
+        }
+        for thread_key, source in expected_sources.items():
+            thread = await ledger.get_thread(thread_key)
+            assert thread is not None
+            assert thread.source == source
+            assert thread.workspace is None
 
         # Extensible source="web", custom specialist, and interrupted status.
         dec = await ledger.accept_ingress(
@@ -737,3 +766,245 @@ async def test_provider_graph_shares_alert_dedupe_and_closes_backends_once(
         assert backend.close_calls == 1
     finally:
         await ledger.close()
+
+
+class _NoRowConnection:
+    def execute(self, _sql: str, _params: object = ()) -> _NoRowConnection:
+        return self
+
+    def fetchone(self) -> None:
+        return None
+
+
+async def test_search_trace_fts_escapes_user_tokens_and_usage_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = NikaLedger(tmp_path / "fts-literals.db")
+    await ledger.upsert_trace_fts(
+        session_id="sess_literals",
+        thread_key="web:literals",
+        source="web",
+        specialist="main",
+        content='alpha OR beta "quoted" colon: dash - star * (paren)',
+    )
+    for query in ("OR", '"', ":", "-", "*", "(", ")"):
+        await ledger.search_trace_fts(query)
+
+    hits = await ledger.search_trace_fts('alpha OR "quoted"')
+    assert len(hits) == 1
+    assert hits[0].session_id == "sess_literals"
+    assert await ledger.search_trace_fts("  \t\n ") == ()
+    await ledger.close()
+
+    monkeypatch.setattr(ledger, "_conn", _NoRowConnection())
+    assert await ledger.daily_usage_summary("2026-11-28") == {
+        "day_utc": "2026-11-28",
+        "calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cached_tokens": 0,
+        "est_cost_usd": 0.0,
+    }
+
+
+async def test_control_reject_fails_paused_task_without_resuming(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "reject.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    bus = OutputEventBus(ledger)
+    provider = _DeltaFallbackProvider(("must not run",))
+    packs = {
+        SpecialistId.MAIN: SpecialistPack(
+            specialist=SpecialistId.MAIN,
+            loop_config=LoopConfig(system_prompt="main"),
+            tools=frozenset(),
+            skills=(),
+        )
+    }
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=provider,
+            runtime=NikaToolRuntime(),
+            packs=packs,
+            feishu_transport=RecordedFeishuTransport(),
+            event_bus=bus,
+        )
+    )
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="web:reject_1",
+                source="web",
+                thread_key="web:reject",
+                prompt="delete this?",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        await ledger.record_report(
+            dec.task.task_id, ReportStatus.NEED_DECISION, "confirmation required"
+        )
+        await ledger.set_task_status(dec.task.task_id, TaskStatus.NEED_DECISION)
+
+        result = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key="web:reject",
+                source="web",
+                decision="ReJeCt",
+                text="do not delete",
+                approval_id="approval_reject",
+            )
+        )
+        await sched.drain()
+
+        assert result == {
+            "ok": True,
+            "action": "decide",
+            "decision": "reject",
+            "task_id": dec.task.task_id,
+        }
+        assert provider.calls == 0
+        task = await ledger.get_task(dec.task.task_id)
+        assert task is not None and task.status == TaskStatus.FAILED
+        assert await ledger.get_active_task("web:reject") is None
+        events = await bus.replay("web:reject")
+        assert len(events) == 1
+        assert events[0].kind == "state_sync"
+        assert events[0].payload["state"] == "decided"
+        assert events[0].payload["decision"] == "reject"
+        assert events[0].payload["approval_id"] == "approval_reject"
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()
+
+
+class _SerialCheckingBus(OutputEventBus):
+    def __init__(self, ledger: NikaLedger) -> None:
+        super().__init__(ledger)
+        self.active_emits = 0
+        self.max_active_emits = 0
+
+    async def emit(
+        self,
+        *,
+        thread_key: str,
+        task_id: str,
+        session_id: str,
+        specialist: str,
+        kind: OutputEventKind,
+        payload: Mapping[str, Any],
+    ) -> OutputEvent:
+        self.active_emits += 1
+        self.max_active_emits = max(self.max_active_emits, self.active_emits)
+        await asyncio.sleep(0.001)
+        try:
+            return await super().emit(
+                thread_key=thread_key,
+                task_id=task_id,
+                session_id=session_id,
+                specialist=specialist,
+                kind=kind,
+                payload=payload,
+            )
+        finally:
+            self.active_emits -= 1
+
+
+def _delta_preview(index: int) -> PreviewEvent:
+    return PreviewEvent(
+        stream_id="stream_fifo",
+        seq=index,
+        session_id="sess_fifo",
+        turn=1,
+        step=1,
+        attempt=1,
+        kind=PreviewKind.DELTA,
+        delta={"channel": "content", "delta": f"{index:03d}"},
+    )
+
+
+async def test_unified_preview_bridge_preserves_fifo_under_burst(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "fifo.db")
+    bus = _SerialCheckingBus(ledger)
+    bridge = UnifiedPreviewBridge(
+        bus=bus,
+        thread_key="web:fifo",
+        task_id="task_fifo",
+        session_id="sess_fifo",
+        specialist="main",
+    )
+
+    def _publish_burst() -> None:
+        for index in range(40):
+            bridge.publish(_delta_preview(index))
+
+    await asyncio.to_thread(_publish_burst)
+    await bridge.flush()
+    await bridge.flush()
+
+    events = await ledger.list_output_events("web:fifo", limit=100)
+    assert [event.payload["delta"] for event in events] == [
+        f"{index:03d}" for index in range(40)
+    ]
+    assert [event.seq for event in events] == list(range(1, 41))
+    assert bus.max_active_emits == 1
+    await ledger.close()
+
+
+def test_output_event_bus_logs_when_full_queue_drops_event(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def _event(seq: int) -> OutputEvent:
+        return OutputEvent(
+            seq=seq,
+            thread_key="web:full",
+            task_id="task_full",
+            session_id="sess_full",
+            specialist="main",
+            kind="text_delta",
+            payload={"delta": str(seq)},
+            created_at="2026-11-28T00:00:00Z",
+        )
+
+    queue: asyncio.Queue[OutputEvent] = asyncio.Queue(maxsize=1)
+    with caplog.at_level(logging.WARNING, logger="nika.events"):
+        OutputEventBus._offer(queue, _event(1))
+        OutputEventBus._offer(queue, _event(2))
+
+    assert queue.get_nowait().seq == 2
+    assert "Dropping OutputEvent seq=1" in caplog.text
+
+
+async def test_unified_preview_bridge_same_loop_flush_keeps_accepted_events(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "same-loop-fifo.db")
+    bridge = UnifiedPreviewBridge(
+        bus=OutputEventBus(ledger),
+        thread_key="web:same_loop_fifo",
+        task_id="task_same_loop_fifo",
+        session_id="sess_same_loop_fifo",
+        specialist="main",
+    )
+
+    for index in range(6):
+        bridge.publish(_delta_preview(index))
+    await bridge.flush()
+
+    bridge.publish(_delta_preview(99))
+    await asyncio.gather(bridge.flush(), bridge.flush())
+
+    events = await ledger.list_output_events("web:same_loop_fifo", limit=20)
+    assert [event.payload["delta"] for event in events] == [
+        f"{index:03d}" for index in range(6)
+    ]
+    assert [event.seq for event in events] == list(range(1, 7))
+    await ledger.close()
