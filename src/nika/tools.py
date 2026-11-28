@@ -413,6 +413,8 @@ class OutermostToolRuntime:
         seen: set[str] = set()
         for runtime in (self._inner, *self._managed):
             for spec in runtime.catalog():
+                if runtime is self._inner and spec.name == "read_tool_result":
+                    spec = replace(spec, effect=ToolEffect.READ_ONLY)
                 if spec.name in seen:
                     raise ValueError(
                         f"Duplicate tool name '{spec.name}' across tool runtimes"

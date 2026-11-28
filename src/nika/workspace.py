@@ -181,63 +181,100 @@ _BASH_SEPARATORS = frozenset({";", "&&", "||", "&", "|", "|&"})
 _BASH_WRITE_REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
 _BASH_READ_REDIRECTS = frozenset({"<"})
 _BASH_FD_REDIRECTS = frozenset({">&", "<&"})
-_BASH_FORBIDDEN_EXECUTABLES = frozenset(
+_BASH_ALLOWED_EXECUTABLES = frozenset(
     {
-        "alias",
-        "awk",
-        "bash",
-        "builtin",
-        "command",
-        "csh",
-        "dash",
-        "declare",
-        "docker",
-        "doas",
-        "enable",
-        "eval",
-        "exec",
-        "export",
-        "fish",
-        "ksh",
-        "kill",
-        "killall",
-        "lark-cli",
-        "local",
-        "lua",
-        "nice",
-        "node",
-        "nohup",
-        "osascript",
-        "perl",
-        "php",
-        "pkill",
-        "python-config",
-        "readonly",
-        "rscript",
-        "ruby",
-        "scp",
-        "sed",
-        "set",
-        "sh",
-        "shopt",
-        "source",
-        "ssh",
-        "ssh-add",
-        "ssh-agent",
-        "ssh-keygen",
-        "sudo",
-        "su",
-        "tcsh",
-        "time",
-        "timeout",
-        "trap",
-        "typeset",
-        "unalias",
-        "unset",
-        "xargs",
-        "zsh",
+        "[",
+        "base64",
+        "basename",
+        "cal",
+        "cat",
+        "cd",
+        "chmod",
+        "chown",
+        "cmp",
+        "cp",
+        "cut",
+        "date",
+        "dd",
+        "diff",
+        "dirname",
+        "du",
+        "echo",
+        "env",
+        "false",
+        "file",
+        "find",
+        "git",
+        "grep",
+        "head",
+        "hostname",
+        "id",
+        "install",
+        "jobs",
+        "jq",
+        "ln",
+        "ls",
+        "md5",
+        "mkdir",
+        "mv",
+        "printf",
+        "ps",
+        "pwd",
+        "pytest",
+        "readlink",
+        "realpath",
+        "rm",
+        "rmdir",
+        "seq",
+        "shasum",
+        "sleep",
+        "stat",
+        "tail",
+        "tee",
+        "test",
+        "touch",
+        "tr",
+        "true",
+        "truncate",
+        "umask",
+        "uname",
+        "uniq",
+        "wc",
+        "which",
+        "whoami",
+        "yes",
     }
 )
+_BASH_WRITE_ALL_OPERANDS = frozenset(
+    {"chmod", "chown", "mkdir", "rm", "rmdir", "tee", "touch", "truncate"}
+)
+_BASH_WRITE_LAST_OPERAND = frozenset({"cp", "install", "ln", "mv", "uniq"})
+_BASH_WRITE_VALUELESS_OPTIONS = frozenset(
+    {
+        "--",
+        "-L",
+        "-P",
+        "-R",
+        "-a",
+        "-d",
+        "-f",
+        "-i",
+        "-n",
+        "-p",
+        "-r",
+        "-rf",
+        "-s",
+        "-u",
+        "-v",
+    }
+)
+_BASH_WRITE_OPTIONS_WITH_VALUES = frozenset({"-m", "-s", "--mode", "--size"})
+_BASH_GIT_SAFE_CONFIG_KEYS = frozenset({"color.ui", "safe.directory"})
+_BASH_SAFE_ENV_KEYS = frozenset({"CI", "LANG", "LC_ALL", "NO_COLOR", "TZ"})
+_BASH_QUOTED_OR_ESCAPED_RE = re.compile(
+    r"'[^']*'|\"(?:\\.|[^\"\\])*\"|\\."
+)
+_BASH_URL_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
 _BASH_GIT_READ_ONLY = frozenset(
     {
         "blame",
@@ -254,7 +291,15 @@ _BASH_GIT_READ_ONLY = frozenset(
     }
 )
 _BASH_GIT_VALUE_OPTIONS = frozenset(
-    {"-C", "-c", "--exec-path", "--git-dir", "--namespace", "--work-tree"}
+    {
+        "-C",
+        "-c",
+        "--config-env",
+        "--exec-path",
+        "--git-dir",
+        "--namespace",
+        "--work-tree",
+    }
 )
 _BASH_SECRET_FILENAMES = frozenset(
     {".env", ".netrc", ".pgpass", "id_dsa", "id_ecdsa", "id_ed25519", "id_rsa"}
@@ -331,11 +376,17 @@ def _bash_candidate_error(
     cwd: Path,
     roots: Sequence[Path],
 ) -> str | None:
-    if not candidate or candidate == "-" or "://" in candidate:
+    if not candidate or candidate == "-":
         return None
     error = _bash_lexical_path_error(candidate)
     if error is not None:
         return error
+    scheme_match = _BASH_URL_SCHEME_RE.match(candidate)
+    if scheme_match is not None:
+        scheme = scheme_match.group(1).lower()
+        if scheme not in {"http", "https"}:
+            return f"Non-http(s) URL scheme denied: {scheme}"
+        return None
     if not _bash_looks_like_path(candidate, cwd):
         return None
     try:
@@ -359,6 +410,79 @@ def _bash_argument_error(
     return None
 
 
+@dataclass(frozen=True)
+class _BashGuard:
+    cwd: Path
+    roots: tuple[Path, ...]
+    denied_roots: tuple[Path, ...]
+
+
+def _bash_write_target_error(raw_target: str, guard: _BashGuard) -> str | None:
+    error = _bash_lexical_path_error(raw_target)
+    if error is not None:
+        return error
+    if _BASH_URL_SCHEME_RE.match(raw_target) is not None:
+        return "URL schemes are denied as local write targets"
+    try:
+        lexical = Path(raw_target).expanduser()
+        target = lexical if lexical.is_absolute() else guard.cwd / lexical
+        resolve_write_path(str(target), guard.roots, guard.denied_roots)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return str(exc)
+    return None
+
+
+def _bash_write_operands(args: Sequence[str]) -> tuple[list[str], str | None]:
+    operands: list[str] = []
+    index = 1
+    while index < len(args):
+        token = args[index]
+        if token in _BASH_WRITE_OPTIONS_WITH_VALUES:
+            if index + 1 >= len(args):
+                return [], f"Missing value for write option: {token}"
+            index += 2
+            continue
+        if token in _BASH_WRITE_VALUELESS_OPTIONS:
+            index += 1
+            continue
+        if token.startswith("-"):
+            return [], f"Write command option is not allowlisted: {token}"
+        operands.append(token)
+        index += 1
+    return operands, None
+
+
+def _bash_write_all_error(args: Sequence[str], guard: _BashGuard) -> str | None:
+    operands, error = _bash_write_operands(args)
+    if error is not None:
+        return error
+    for operand in operands:
+        error = _bash_write_target_error(operand, guard)
+        if error is not None:
+            return error
+    return None
+
+
+def _bash_write_last_error(
+    args: Sequence[str], guard: _BashGuard
+) -> str | None:
+    operands, error = _bash_write_operands(args)
+    if error is not None:
+        return error
+    if operands:
+        return _bash_write_target_error(operands[-1], guard)
+    return None
+
+
+def _dd_bash_error(args: Sequence[str], guard: _BashGuard) -> str | None:
+    for token in args[1:]:
+        if token.startswith("of="):
+            error = _bash_write_target_error(token.split("=", 1)[1], guard)
+            if error is not None:
+                return error
+    return None
+
+
 def _bash_redirect_error(
     operator: str,
     raw_target: str,
@@ -369,6 +493,8 @@ def _bash_redirect_error(
     error = _bash_lexical_path_error(raw_target)
     if error is not None:
         return error
+    if _BASH_URL_SCHEME_RE.match(raw_target) is not None:
+        return "URL schemes are denied as redirection targets"
     try:
         lexical = Path(raw_target).expanduser()
         target = lexical if lexical.is_absolute() else cwd / lexical
@@ -401,7 +527,41 @@ def _python_bash_error(args: Sequence[str]) -> str | None:
     return "Python is restricted to `python -m pytest` in host bash"
 
 
+def _git_config_error(args: Sequence[str]) -> str | None:
+    index = 1
+    while index < len(args):
+        token = args[index]
+        if token == "--exec-path" or token.startswith("--exec-path="):
+            return "git --exec-path is denied"
+        if token in {"-p", "--paginate"}:
+            return "git pagers are denied in host bash"
+        config: str | None = None
+        if token in {"-c", "--config-env"}:
+            if index + 1 >= len(args):
+                return f"Missing git config value after {token}"
+            config = args[index + 1]
+            index += 1
+        elif token.startswith("--config-env="):
+            config = token.split("=", 1)[1]
+        if config is not None:
+            key = config.partition("=")[0].lower()
+            if key not in _BASH_GIT_SAFE_CONFIG_KEYS:
+                return f"Git config key is not allowlisted: {key}"
+        index += 1
+    return None
+
+
+def _git_reflog_error(args: Sequence[str]) -> str | None:
+    mutations = {"delete", "drop", "expire", "--delete"}
+    if any(token in mutations for token in args[1:]):
+        return "Only `git reflog show` is allowed in host bash"
+    return None
+
+
 def _git_bash_error(args: Sequence[str]) -> str | None:
+    error = _git_config_error(args)
+    if error is not None:
+        return error
     subcommand = _git_subcommand(args)
     if subcommand == "push":
         return (
@@ -410,37 +570,80 @@ def _git_bash_error(args: Sequence[str]) -> str | None:
         )
     if subcommand is not None and subcommand not in _BASH_GIT_READ_ONLY:
         return f"Git command may mutate .git and is denied: {subcommand}"
+    if subcommand == "reflog":
+        return _git_reflog_error(args)
     return None
 
 
 def _find_bash_error(args: Sequence[str]) -> str | None:
-    forbidden = {"-exec", "-execdir", "-ok", "-okdir"}
+    forbidden = {
+        "-delete",
+        "-exec",
+        "-execdir",
+        "-fls",
+        "-fprintf",
+        "-fprint",
+        "-ok",
+        "-okdir",
+    }
     if any(token in forbidden for token in args[1:]):
-        return "find -exec/-ok is denied in host bash"
+        return "find command execution, deletion, and file output are denied"
+    return None
+
+
+def _bash_env_assignment_error(token: str) -> str | None:
+    key = token.split("=", 1)[0]
+    if key not in _BASH_SAFE_ENV_KEYS:
+        return f"Environment assignment is not allowlisted: {key}"
+    return None
+
+
+def _bash_leading_assignments_error(args: Sequence[str]) -> str | None:
+    for token in args:
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
+            return None
+        error = _bash_env_assignment_error(token)
+        if error is not None:
+            return error
     return None
 
 
 def _env_bash_error(args: Sequence[str]) -> str | None:
     assignment = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-    if any(not assignment.match(token) for token in args[1:]):
-        return "env options and wrapped commands are denied in host bash"
+    for token in args[1:]:
+        if not assignment.match(token):
+            return "env options and wrapped commands are denied in host bash"
+        error = _bash_env_assignment_error(token)
+        if error is not None:
+            return error
     return None
 
 
-def _bash_simple_command_error(args: Sequence[str]) -> str | None:
+def _bash_simple_command_error(
+    args: Sequence[str], guard: _BashGuard
+) -> str | None:
     if not args:
         return None
     executable = Path(args[0]).name.lower()
-    if executable in _BASH_FORBIDDEN_EXECUTABLES:
-        return f"Unsafe host executable denied: {args[0]}"
     if executable.startswith("python"):
         return _python_bash_error(args)
+    if executable not in _BASH_ALLOWED_EXECUTABLES:
+        return (
+            f"Executable is not allowlisted for host bash: {args[0]}; "
+            "use sandbox_bash or dedicated read/write/edit/grep tools"
+        )
     if executable == "git":
         return _git_bash_error(args)
     if executable == "find":
         return _find_bash_error(args)
     if executable == "env":
         return _env_bash_error(args)
+    if executable in _BASH_WRITE_ALL_OPERANDS:
+        return _bash_write_all_error(args, guard)
+    if executable in _BASH_WRITE_LAST_OPERAND:
+        return _bash_write_last_error(args, guard)
+    if executable == "dd":
+        return _dd_bash_error(args, guard)
     return None
 
 
@@ -510,12 +713,15 @@ def _split_bash_commands(
 
 
 def _bash_token_error(token: str) -> str | None:
-    if token in {"(", ")", "{", "}"} or token in _BASH_RESERVED_WORDS:
+    if "{" in token or "}" in token:
+        return (
+            "Brace expansion and shell groups are denied; "
+            "use sandbox_bash or dedicated tools"
+        )
+    if token in {"(", ")"} or token in _BASH_RESERVED_WORDS:
         return f"Unsupported shell control syntax: {token}"
     if "$" in token and token != "$!":
         return "Shell expansion and command substitution are denied"
-    if "*" in token or "?" in token:
-        return "Shell globbing is denied in host bash"
     return None
 
 
@@ -537,11 +743,14 @@ def _bash_executable_args(argv: Sequence[str]) -> Sequence[str]:
 
 
 def _bash_commands_error(
-    commands: Sequence[Sequence[str]], cwd: Path, roots: Sequence[Path]
+    commands: Sequence[Sequence[str]], guard: _BashGuard
 ) -> str | None:
     for argv in commands:
+        error = _bash_leading_assignments_error(argv)
+        if error is not None:
+            return error
         executable_args = _bash_executable_args(argv)
-        error = _bash_simple_command_error(executable_args)
+        error = _bash_simple_command_error(executable_args, guard)
         if error is not None:
             return error
         if executable_args:
@@ -549,10 +758,15 @@ def _bash_commands_error(
             if error is not None:
                 return error
         for argument in executable_args[1:]:
-            error = _bash_argument_error(argument, cwd, roots)
+            error = _bash_argument_error(argument, guard.cwd, guard.roots)
             if error is not None:
                 return error
     return None
+
+
+def _has_unquoted_glob(command: str) -> bool:
+    unquoted = _BASH_QUOTED_OR_ESCAPED_RE.sub("", command)
+    return "*" in unquoted or "?" in unquoted
 
 
 def _validate_bash_command(
@@ -563,8 +777,11 @@ def _validate_bash_command(
 ) -> str | None:
     if any(char in command for char in ("\x00", "\n", "\r", "`")):
         return "Multiline commands, NUL bytes, and backticks are denied"
+    if _has_unquoted_glob(command):
+        return "Unquoted shell globbing is denied in host bash"
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.commenters = ""
         lexer.whitespace_split = True
         tokens = list(lexer)
     except ValueError as exc:
@@ -575,7 +792,8 @@ def _validate_bash_command(
     commands, error = _split_bash_commands(tokens, cwd, roots, denied_roots)
     if error is not None:
         return error
-    return _bash_commands_error(commands, cwd, roots)
+    guard = _BashGuard(cwd, tuple(roots), tuple(denied_roots))
+    return _bash_commands_error(commands, guard)
 
 
 def _apply_edit(target: Path, old_text: str, new_text: str) -> Completed:

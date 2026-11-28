@@ -11,6 +11,9 @@ from typing import Any, cast
 import pytest
 from nextloop import (
     Completed,
+    EventType,
+    NewEvent,
+    SQLiteEventStore,
     ToolCall,
     ToolContext,
     ToolEffect,
@@ -18,6 +21,7 @@ from nextloop import (
     ToolOutcome,
     ToolSpec,
     UncertainSettled,
+    with_result_reads,
 )
 
 from nika import sandbox as sandbox_module
@@ -26,7 +30,11 @@ from nika.feishu_doc import _DocEdit, _mutate_doc_locked
 from nika.lark_tools import CliResult, register_lark_cli_tools
 from nika.sandbox import DockerEphemeralBackend, DockerPersistentBackend
 from nika.tools import NikaToolRuntime
-from nika.workspace import WorkspaceMount, register_workspace_tools
+from nika.workspace import (
+    WorkspaceMount,
+    _validate_bash_command,
+    register_workspace_tools,
+)
 
 
 def _identity(kind: TaskKind = TaskKind.CONSULT) -> SessionIdentity:
@@ -659,3 +667,334 @@ async def test_feishu_post_write_read_back_failure_is_uncertain(
     assert "doc_1" in outcome.content
     assert "read-back" in outcome.content.lower()
     assert store.writes == ["## Rollout\nnew body\n"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo x#; git push",
+        "echo x#; echo PWNED > AGENTS.md",
+        "echo x#&& git push",
+        "echo x#| git push",
+        "echo x#> notes.txt; echo PWNED > AGENTS.md",
+    ],
+)
+async def test_host_bash_guard_does_not_truncate_hash_comments(
+    tmp_path: Path, command: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    home = tmp_path / "home"
+    workspace.mkdir()
+    home.mkdir()
+    runtime = _workspace_runtime(workspace, home)
+
+    result = await runtime.invoke_direct(
+        "bash", {"command": command, "cwd": str(workspace)}
+    )
+
+    assert result.is_error
+    assert "[BASH_BLOCKED]" in result.content
+    assert not (workspace / "AGENTS.md").exists()
+
+
+async def test_host_bash_rejects_local_file_url_schemes(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    home = tmp_path / "home"
+    workspace.mkdir()
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".nika").mkdir()
+    (home / ".ssh" / "id_rsa").write_text("fake-rsa", encoding="utf-8")
+    (home / ".nika" / "secrets.env").write_text(
+        "FAKE_SECRET=do-not-read", encoding="utf-8"
+    )
+    (workspace / "notes.txt").write_text("upload", encoding="utf-8")
+    runtime = _workspace_runtime(workspace, home)
+    commands = [
+        f"curl file://{home}/.ssh/id_rsa",
+        f"curl file://{home}/.nika/secrets.env",
+        f"curl -T notes.txt file://{workspace}/AGENTS.md",
+        f"printf x > file://{workspace}/other.txt",
+    ]
+
+    for command in commands:
+        result = await runtime.invoke_direct(
+            "bash", {"command": command, "cwd": str(workspace)}
+        )
+        assert result.is_error, command
+        assert "[BASH_BLOCKED]" in result.content, command
+    assert not (workspace / "AGENTS.md").exists()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "tee {AGENTS,AGENTS}.md",
+        "mkdir -p {specialists,specialists}/coder && "
+        "cp notes.txt {specialists,specialists}/coder/prompt.md",
+        "cat {.env,.env}",
+        "dd if=notes.txt of={AGENTS,AGENTS}.md",
+        "truncate -s 0 {AGENTS,AGENTS}.md",
+        "cp notes.txt {AGENTS,AGENTS}.md",
+        "rm -f {AGENTS,AGENTS}.md",
+    ],
+)
+async def test_host_bash_rejects_brace_expansion_before_execution(
+    tmp_path: Path, command: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    home = tmp_path / "home"
+    workspace.mkdir()
+    home.mkdir()
+    (workspace / "notes.txt").write_text("safe", encoding="utf-8")
+    (workspace / ".env").write_text("FAKE_SECRET=safe", encoding="utf-8")
+    (workspace / "AGENTS.md").write_text("original", encoding="utf-8")
+    runtime = _workspace_runtime(workspace, home)
+
+    result = await runtime.invoke_direct(
+        "bash", {"command": command, "cwd": str(workspace)}
+    )
+
+    assert result.is_error
+    assert "[BASH_BLOCKED]" in result.content
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git -c core.pager=evil status",
+        "git -c diff.external=evil diff",
+        "git -c core.fsmonitor=evil status",
+        "git -c core.hooksPath=evil status",
+        "git -c filter.foo.clean=evil status",
+        "git --exec-path=/tmp status",
+        "git --git-dir=/tmp status",
+        "git --work-tree=/tmp status",
+        "git reflog delete HEAD",
+        "git reflog expire --expire=now --all",
+        "git reflog drop HEAD",
+        "find . -delete",
+        "find . -fprint out.txt",
+        "find . -fprintf out.txt '%p'",
+        "find . -fls out.txt",
+    ],
+)
+def test_host_bash_blocks_unsafe_git_and_find_flags(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git -c color.ui=never status",
+        "git -c safe.directory=. status",
+        "git reflog show",
+        "find . -maxdepth 1 -print",
+    ],
+)
+def test_host_bash_allows_safe_git_and_find_flags(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gawk 'BEGIN{system(\"git push\")}'",
+        "tar --checkpoint-action=exec='git push' -cf out.tar notes.txt",
+        "tar -I 'git push' -cf out.tar notes.txt",
+        "tar --use-compress-program='git push' -cf out.tar notes.txt",
+        "printf '!git push\\n' | less",
+        "printf '!git push\\n' | more",
+        "man git",
+        "npm test",
+        "sqlite3 notes.db '.output AGENTS.md'",
+        "openssl rsa -in notes.txt -out out.pem",
+        "rsync notes.txt /tmp/out",
+    ],
+)
+def test_host_bash_fails_closed_on_unproven_executables(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is not None
+    assert "sandbox_bash" in error or "dedicated" in error
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp notes.txt denied/out",
+        "mv notes.txt denied/out",
+        "ln notes.txt denied/out",
+        "install notes.txt denied/out",
+        "dd if=notes.txt of=denied/out",
+        "tee denied/out",
+        "truncate -s 0 denied/out",
+        "touch denied/out",
+        "mkdir denied/subdir",
+        "rm -f denied/out",
+    ],
+)
+def test_host_bash_write_destinations_use_write_containment(
+    tmp_path: Path, command: str
+) -> None:
+    denied = tmp_path / "denied"
+    denied.mkdir()
+
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), (denied,))
+
+    assert error is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp notes.txt copy.txt",
+        "mv copy.txt moved.txt",
+        "ln moved.txt linked.txt",
+        "install moved.txt installed.txt",
+        "dd if=notes.txt of=dd.txt",
+        "tee tee.txt",
+        "truncate -s 0 tee.txt",
+        "touch touched.txt",
+        "mkdir -p subdir",
+        "rm -f touched.txt",
+    ],
+)
+def test_host_bash_allows_write_destinations_inside_workspace(
+    tmp_path: Path, command: str
+) -> None:
+    (tmp_path / "notes.txt").write_text("safe", encoding="utf-8")
+
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest -k 'test_foo*' tests/",
+        "git log --grep='fix?'",
+        "grep -rn 'TODO.*' src/",
+        'pytest -k "test_bar?" tests/',
+        r"grep -rn TODO\? src/",
+    ],
+)
+def test_host_bash_allows_quoted_or_escaped_glob_patterns(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["cat *.md", "git log --grep=fix?", "cat {.env,.env}"],
+)
+def test_host_bash_still_blocks_unquoted_globs_and_braces(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is not None
+
+
+async def test_consult_can_read_committed_tool_result_pages(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteEventStore(str(tmp_path / "result-pages.db"))
+    try:
+        epoch, seq, _ = await store.attach_writer(
+            "consult-session", force=True
+        )
+        await store.append(
+            "consult-session",
+            epoch,
+            seq + 1,
+            [
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    1,
+                    1,
+                    payload={"outcome": {"content": "paged body"}},
+                    event_id="evt_page",
+                )
+            ],
+        )
+        parent = NikaToolRuntime()
+        inner = with_result_reads(NikaToolRuntime(), store)
+        outer = parent.wrap_outermost(inner, _identity())
+
+        specs = {spec.name: spec for spec in outer.catalog()}
+        assert specs["read_tool_result"].effect == ToolEffect.READ_ONLY
+        outcome = await _execute(
+            outer,
+            "read_tool_result",
+            {"event_id": "evt_page", "offset": 0, "limit": 4096},
+        )
+
+        assert isinstance(outcome, Completed)
+        assert not outcome.is_error
+        assert "paged body" in outcome.content
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp -t denied notes.txt",
+        "mv -t denied notes.txt",
+        "ln -t denied notes.txt",
+        "install -t denied notes.txt",
+    ],
+)
+def test_host_bash_rejects_write_target_directory_options(
+    tmp_path: Path, command: str
+) -> None:
+    denied = tmp_path / "denied"
+    denied.mkdir()
+
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), (denied,))
+
+    assert error is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "LD_PRELOAD=./evil.so cat notes.txt",
+        "PATH=. git status",
+        "env LD_PRELOAD=./evil.so cat notes.txt",
+        "env PATH=. git status",
+    ],
+)
+def test_host_bash_rejects_executable_environment_hijacking(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is not None
+
+
+@pytest.mark.parametrize(
+    "command", ["LC_ALL=C git status", "env LC_ALL=C", "TZ=UTC date"]
+)
+def test_host_bash_allows_safe_locale_environment_assignments(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is None
