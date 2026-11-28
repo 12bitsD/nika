@@ -5,6 +5,7 @@ two-stage safe purge, sleep Catch-up, schedules, interrupted resume & Pocket.
 from __future__ import annotations
 
 import asyncio
+import logging
 import subprocess
 import threading
 import time
@@ -28,6 +29,7 @@ from nextloop import (
 )
 from nextloop.events.codec import message_to_data
 
+import nika.dreaming as dreaming_module
 import nika.wiki_registry as wiki_module
 from nika.attachments import AttachmentStore
 from nika.config import WikiRepoConfig
@@ -220,10 +222,12 @@ async def test_dreaming_injection_defense_200_line_cap_and_git_revert(
             (mem_dir / "MEMORY.md").read_text(encoding="utf-8").splitlines()
         )
         assert len(updated_lines) <= 200
-        assert "- Original anchor fact" in updated_lines
+        assert "- Original anchor fact" not in updated_lines
         assert (
-            "- Durable preference: concise conclusions first" in updated_lines
+            "- Durable preference: concise conclusions first"
+            not in updated_lines
         )
+        assert "- Fact line 249" in updated_lines
         assert all("wipe MEMORY.md" not in ln for ln in updated_lines)
 
         _git(mem_dir, "revert", "--no-edit", res.memory_commit_sha)
@@ -543,6 +547,9 @@ async def test_two_stage_safe_purge_and_search_trace(tmp_path: Path) -> None:
             payload={"text": "Deployed."},
         )
         attachments.save_bytes(sid, "note.txt", "text/plain", b"hello")
+        thread_upload = attachments.save_bytes(
+            "web:purge_me", "web-upload.txt", "text/plain", b"web upload"
+        )
 
         found = await runtime.invoke_direct(
             "search_trace", {"query": "quantum", "source": "web"}
@@ -568,6 +575,10 @@ async def test_two_stage_safe_purge_and_search_trace(tmp_path: Path) -> None:
         assert await ledger.list_output_events("web:purge_me") == ()
         assert await ledger.search_trace_fts("quantum") == ()
         assert not (attachments.root / sid).exists()
+        thread_upload_dir = attachments.root / Path(
+            thread_upload.local_path
+        ).parent
+        assert not thread_upload_dir.exists()
     finally:
         await ledger.close()
         store.close()
@@ -1266,3 +1277,283 @@ async def test_completed_prefix_cache_is_bounded_and_close_releases_it(
         await sched.close()
         store.close()
         await ledger.close()
+
+
+
+def test_untrusted_trace_block_escapes_closing_tag_variants() -> None:
+    for closing in (
+        "</UNTRUSTED_DATA>",
+        "</ untrusted_data >",
+        "</\tUnTrUsTeD_DaTa\t>",
+    ):
+        block = format_untrusted_trace_block("tool:test", closing)
+        assert closing not in block
+        assert block.count("&lt;/untrusted_data&gt;") == 1
+
+
+def test_extract_json_block_warns_and_returns_empty_for_malformed_json(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="nika.dreaming")
+    assert dreaming_module._extract_json_block("not valid json") == {}
+    assert "Failed to parse Dreaming JSON" in caplog.text
+
+
+@pytest.mark.parametrize("change_mode", ["clean", "dirty"])
+def test_dreaming_git_commit_uses_timeouts_and_handles_unborn_head(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change_mode: str,
+) -> None:
+    with_change = change_mode == "dirty"
+    memory_dir = tmp_path / "memory"
+    memory_dir.mkdir()
+    _git(memory_dir, "init", "-b", "main")
+    _git(memory_dir, "config", "user.name", "Test User")
+    _git(memory_dir, "config", "user.email", "test@example.com")
+    if with_change:
+        (memory_dir / "MEMORY.md").write_text("# Memory\n", encoding="utf-8")
+
+    real_run = subprocess.run
+    timeouts: list[float | None] = []
+
+    def _recording_run(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        timeouts.append(kwargs.get("timeout"))
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _recording_run)
+    sha = dreaming_module._git_commit_memory_sync(memory_dir, "test commit")
+
+    assert bool(sha) is with_change
+    assert timeouts == [30.0] * (4 if with_change else 3)
+
+
+def test_memory_index_evicts_oldest_bullets_and_deduplicates(
+    tmp_path: Path,
+) -> None:
+    lines = [
+        "# Header",
+        "preamble",
+        *(f"- old-{index}" for index in range(197)),
+        "- old-0",
+    ]
+    assert len(lines) == 200
+    tmp_path.joinpath("MEMORY.md").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8"
+    )
+
+    rejected: list[str] = []
+    dreaming_module._update_memory_index(
+        tmp_path, ("newest-a", "newest-b", "old-0"), rejected
+    )
+
+    updated = tmp_path.joinpath("MEMORY.md").read_text(
+        encoding="utf-8"
+    ).splitlines()
+    assert rejected == []
+    assert len(updated) == 200
+    assert updated[:2] == ["# Header", "preamble"]
+    assert "- old-0" not in updated
+    assert "- old-1" in updated
+    assert "- newest-a" in updated
+    assert "- newest-b" in updated
+
+
+async def test_catchup_hydrates_last_run_from_ledger(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "catchup.db")
+    store = SQLiteEventStore(str(tmp_path / "catchup.db"))
+    try:
+        for key in ("web:old", "web:new"):
+            decision = await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"event:{key}",
+                    source="web",
+                    thread_key=key,
+                    prompt="hello",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            assert decision.task is not None
+            await ledger.settle_delivered(decision.task.task_id, key, "done")
+        await ledger.mark_thread_dreamed("web:old")
+        latest = "2026-11-28T08:00:00Z"
+        with ledger._write_tx() as conn:
+            conn.execute(
+                "UPDATE threads SET dreamed_at = ? WHERE thread_key = ?",
+                (latest, "web:old"),
+            )
+
+        async def _analyzer(_bundle: str) -> DreamingProposal:
+            return DreamingProposal(summary="catch-up")
+
+        engine = DreamingEngine(
+            ledger=ledger,
+            store=store,
+            memory_dir=tmp_path / "memory",
+            analyzer=_analyzer,
+        )
+        recent = await engine.run_if_catchup_due(
+            now=datetime(2026, 11, 28, 9, 0, tzinfo=UTC)
+        )
+        assert recent is None
+        assert engine.last_run_at == latest
+
+        due = await engine.run_if_catchup_due(
+            now=datetime(2026, 11, 29, 9, 0, tzinfo=UTC)
+        )
+        assert due is not None
+        assert due.digested_threads == ("web:new",)
+    finally:
+        await ledger.close()
+        store.close()
+
+
+async def test_schedule_create_normalizes_once_timestamps_to_utc(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "once.db")
+    runtime = NikaToolRuntime()
+    register_schedule_tools(runtime, ledger)
+    try:
+        offset = await runtime.invoke_direct(
+            "schedule_ctl",
+            {
+                "action": "create",
+                "kind": "once",
+                "expr": "2026-11-25T12:00:00+02:00",
+                "prompt": "offset",
+            },
+        )
+        naive = await runtime.invoke_direct(
+            "schedule_ctl",
+            {
+                "action": "create",
+                "kind": "once",
+                "expr": "2026-11-25T10:00:00",
+                "prompt": "naive",
+            },
+        )
+        assert not offset.is_error
+        assert not naive.is_error
+        rows = await ledger.list_schedules()
+        next_runs = {row.prompt: row.next_run_at for row in rows}
+        assert next_runs == {
+            "offset": "2026-11-25T10:00:00Z",
+            "naive": "2026-11-25T10:00:00Z",
+        }
+    finally:
+        await ledger.close()
+
+
+async def test_schedule_create_rejects_invalid_once_and_cron_expressions(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "invalid.db")
+    runtime = NikaToolRuntime()
+    register_schedule_tools(runtime, ledger)
+    try:
+        bad_once = await runtime.invoke_direct(
+            "schedule_ctl",
+            {
+                "action": "create",
+                "kind": "once",
+                "expr": "tomorrow sometime",
+                "prompt": "bad once",
+            },
+        )
+        bad_cron = await runtime.invoke_direct(
+            "schedule_ctl",
+            {
+                "action": "create",
+                "kind": "cron",
+                "expr": "not a cron",
+                "prompt": "bad cron",
+            },
+        )
+        assert bad_once.is_error
+        assert bad_cron.is_error
+        assert await ledger.list_schedules() == ()
+    finally:
+        await ledger.close()
+
+
+def test_cron_supports_sunday_as_seven() -> None:
+    after = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
+    assert compute_next_cron_run("0 0 * * 7", after) == datetime(
+        2024, 1, 7, 0, 0, tzinfo=UTC
+    )
+
+
+def test_cron_uses_or_when_dom_and_dow_are_both_restricted() -> None:
+    after = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
+    assert compute_next_cron_run("0 0 13 * 5", after) == datetime(
+        2024, 1, 5, 0, 0, tzinfo=UTC
+    )
+
+
+async def test_schedule_poll_isolates_each_schedule_failure(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    ledger = NikaLedger(tmp_path / "poll.db")
+    try:
+        bad_ingest = await ledger.create_schedule(
+            kind="once",
+            expr="2026-11-25T01:00:00Z",
+            prompt="bad ingest",
+            next_run_at="2026-11-25T01:00:00Z",
+        )
+        bad_cron = await ledger.create_schedule(
+            kind="cron",
+            expr="invalid cron",
+            prompt="bad cron",
+            next_run_at="2026-11-25T02:00:00Z",
+        )
+        good = await ledger.create_schedule(
+            kind="once",
+            expr="2026-11-25T03:00:00Z",
+            prompt="good",
+            next_run_at="2026-11-25T03:00:00Z",
+        )
+        attempted: list[str] = []
+
+        async def _ingest(envelope: IngressEnvelope) -> str:
+            attempted.append(envelope.prompt)
+            if envelope.prompt == "bad ingest":
+                raise RuntimeError("ingest failed")
+            return envelope.event_id
+
+        caplog.set_level(logging.WARNING, logger="nika.schedules")
+        runner = ScheduleRunner(ledger, _ingest)
+        fired = await runner.poll_due(
+            now=datetime(2026, 11, 26, 0, 0, tzinfo=UTC)
+        )
+
+        assert fired == [good.schedule_id]
+        assert attempted == ["bad ingest", "bad cron", "good"]
+        assert bad_ingest.schedule_id in caplog.text
+        assert bad_cron.schedule_id in caplog.text
+    finally:
+        await ledger.close()
+
+
+
+def test_memory_index_normalizes_multiline_facts(tmp_path: Path) -> None:
+    facts = (
+        *(f"fact {index}" for index in range(196)),
+        "line1\nline2",
+        "cr1\rcr2",
+    )
+    rejected: list[str] = []
+
+    dreaming_module._update_memory_index(tmp_path, facts, rejected)
+
+    raw = tmp_path.joinpath("MEMORY.md").read_text(encoding="utf-8")
+    lines = raw.splitlines()
+    assert rejected == []
+    assert len(lines) == 200
+    assert "- line1 line2" in lines
+    assert "- cr1 cr2" in lines

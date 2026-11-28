@@ -42,12 +42,40 @@ def format_soft_awareness(info: SoftAwareness) -> str:
 
 
 def _read_capped_lines(path: Path, max_lines: int | None = None) -> str:
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return ""
     lines = path.read_text(encoding="utf-8").splitlines()
     if max_lines is not None and len(lines) > max_lines:
         lines = lines[:max_lines]
     return "\n".join(lines).strip()
+
+
+def _resolve_contained_file(
+    root: Path, candidate: Path, *, containing_root: Path | None = None
+) -> Path | None:
+    try:
+        if root.is_symlink():
+            return None
+        relative = candidate.relative_to(root)
+        if ".." in relative.parts:
+            return None
+        current = root
+        for part in relative.parts:
+            current = current / part
+            if current.is_symlink():
+                return None
+        resolved_root = root.resolve()
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if (
+        containing_root is not None
+        and containing_root not in resolved_root.parents
+    ):
+        return None
+    if resolved_root not in resolved.parents:
+        return None
+    return resolved
 
 
 class FrozenPrefixAssembler:
@@ -74,11 +102,20 @@ class FrozenPrefixAssembler:
         if self._memory_dir is None:
             self._cache[session_id] = base_system_prompt
             return base_system_prompt
-        role_text = _read_capped_lines(
-            self._memory_dir / "roles" / f"{specialist}.md"
+        roles_root = self._memory_dir / "roles"
+        role_path = _resolve_contained_file(
+            roles_root,
+            roles_root / f"{specialist}.md",
+            containing_root=self._memory_dir,
         )
-        memory_text = _read_capped_lines(
-            self._memory_dir / "MEMORY.md", max_lines=MAX_MEMORY_MD_LINES
+        role_text = _read_capped_lines(role_path) if role_path else ""
+        memory_path = _resolve_contained_file(
+            self._memory_dir, self._memory_dir / "MEMORY.md"
+        )
+        memory_text = (
+            _read_capped_lines(memory_path, max_lines=MAX_MEMORY_MD_LINES)
+            if memory_path
+            else ""
         )
         sections: list[str] = []
         if red_lines.strip():

@@ -10,6 +10,7 @@ Spec / Ownership:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from nextloop import (
@@ -43,7 +44,10 @@ def iter_surface_messages(
         raw_msg = ev.payload.get("message")
         if not isinstance(raw_msg, Mapping):
             continue
-        msg = message_from_data(raw_msg)
+        try:
+            msg = message_from_data(raw_msg)
+        except (KeyError, TypeError, ValueError):
+            continue
         content = msg.content or ""
         if exclude_working_context and (
             ev.event_type
@@ -140,6 +144,42 @@ def _update_working_context(content: str) -> Completed:
     return Completed("WorkingContext updated.", additional_messages=(msg,))
 
 
+SESSION_CTL_SPEC = ToolSpec(
+    name="session_ctl",
+    description=(
+        "Recall recent cross-entry sessions ('recent' / 'inspect') "
+        "or set/clear 'working_context'."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["recent", "inspect", "working_context"],
+            },
+            "session_id": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+            "last_turns": {"type": "integer", "minimum": 1, "maximum": 10},
+            "content": {"type": "string"},
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
+    mode=ToolExecutionMode.PARALLEL,
+    effect=ToolEffect.READ_ONLY,
+)
+
+
+def _refine_session_spec(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
+    if args.get("action") == "working_context":
+        return replace(
+            spec,
+            mode=ToolExecutionMode.EXCLUSIVE,
+            effect=ToolEffect.IDEMPOTENT,
+        )
+    return spec
+
+
 def register_session_tools(
     runtime: NikaToolRuntime, store: EventStore, ledger: NikaLedger
 ) -> None:
@@ -162,33 +202,5 @@ def register_session_tools(
         return _update_working_context(str(args.get("content", "")))
 
     runtime.register(
-        ToolSpec(
-            name="session_ctl",
-            description=(
-                "Recall recent cross-entry sessions ('recent' / 'inspect') "
-                "or set/clear 'working_context'."
-            ),
-            parameters={
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["recent", "inspect", "working_context"],
-                    },
-                    "session_id": {"type": "string"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 20},
-                    "last_turns": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 10,
-                    },
-                    "content": {"type": "string"},
-                },
-                "required": ["action"],
-                "additionalProperties": False,
-            },
-            mode=ToolExecutionMode.PARALLEL,
-            effect=ToolEffect.READ_ONLY,
-        ),
-        _handle_session_ctl,
+        SESSION_CTL_SPEC, _handle_session_ctl, refiner=_refine_session_spec
     )
