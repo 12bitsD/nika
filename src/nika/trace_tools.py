@@ -91,6 +91,10 @@ async def purge_eligible_threads(
             await store.delete_session(sid)
             if attachments is not None:
                 await asyncio.to_thread(attachments.delete_session_dir, sid)
+        if attachments is not None:
+            await asyncio.to_thread(
+                attachments.delete_session_dir, thread.thread_key
+            )
         await ledger.delete_thread_search_and_events(thread.thread_key, sids)
         await ledger.mark_thread_purged(thread.thread_key)
         purged.append(thread.thread_key)

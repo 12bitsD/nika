@@ -10,7 +10,8 @@ Spec / Ownership:
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+import logging
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -26,6 +27,8 @@ from nextloop import (
 from .contracts import IngressEnvelope, ReplyKind, ReplyTarget
 from .db import NikaLedger, ScheduleRecord
 from .tools import NikaToolRuntime
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_cron_field(expr: str, low: int, high: int) -> set[int]:
@@ -56,6 +59,15 @@ def _parse_cron_field(expr: str, low: int, high: int) -> set[int]:
     return out
 
 
+def _cron_day_matches(
+    *, fields: Sequence[str], doms: set[int], dows: set[int], cursor: datetime
+) -> bool:
+    cron_dow = (cursor.weekday() + 1) % 7
+    if fields[2] != "*" and fields[4] != "*":
+        return cursor.day in doms or cron_dow in dows
+    return cursor.day in doms and cron_dow in dows
+
+
 def compute_next_cron_run(expr: str, after: datetime) -> datetime:
     """Compute next UTC datetime strictly after `after` matching 5-field cron."""
     fields = expr.strip().split()
@@ -65,16 +77,20 @@ def compute_next_cron_run(expr: str, after: datetime) -> datetime:
     hours = _parse_cron_field(fields[1], 0, 23)
     doms = _parse_cron_field(fields[2], 1, 31)
     months = _parse_cron_field(fields[3], 1, 12)
-    dows = _parse_cron_field(fields[4], 0, 6)
+    dows = {
+        0 if value == 7 else value
+        for value in _parse_cron_field(fields[4], 0, 7)
+    }
     base = after.astimezone(UTC).replace(second=0, microsecond=0)
     cursor = base + timedelta(minutes=1)
     limit = cursor + timedelta(days=366)
     while cursor <= limit:
-        cron_dow = (cursor.weekday() + 1) % 7
+        day_matches = _cron_day_matches(
+            fields=fields, doms=doms, dows=dows, cursor=cursor
+        )
         if (
             cursor.month in months
-            and cursor.day in doms
-            and cron_dow in dows
+            and day_matches
             and cursor.hour in hours
             and cursor.minute in mins
         ):
@@ -113,31 +129,37 @@ class ScheduleRunner:
         due = await self._ledger.list_due_schedules(now_iso)
         fired_ids: list[str] = []
         for sched in due:
-            envelope = IngressEnvelope(
-                event_id=f"cron:{sched.schedule_id}:{sched.next_run_at}",
-                source="cron",
-                thread_key=f"cron:{sched.schedule_id}",
-                prompt=sched.prompt,
-                reply_target=self._reply_target_for(sched),
-                actor_id="cron",
-            )
-            await self._ingest(envelope)
-            if sched.kind == "once":
-                await self._ledger.advance_schedule(
-                    sched.schedule_id,
-                    last_run_at=now_iso,
-                    next_run_at=sched.next_run_at,
-                    enabled=False,
+            try:
+                envelope = IngressEnvelope(
+                    event_id=f"cron:{sched.schedule_id}:{sched.next_run_at}",
+                    source="cron",
+                    thread_key=f"cron:{sched.schedule_id}",
+                    prompt=sched.prompt,
+                    reply_target=self._reply_target_for(sched),
+                    actor_id="cron",
                 )
-            else:
-                nxt = compute_next_cron_run(sched.expr, ref)
-                await self._ledger.advance_schedule(
-                    sched.schedule_id,
-                    last_run_at=now_iso,
-                    next_run_at=nxt.isoformat().replace("+00:00", "Z"),
-                    enabled=True,
+                await self._ingest(envelope)
+                if sched.kind == "once":
+                    await self._ledger.advance_schedule(
+                        sched.schedule_id,
+                        last_run_at=now_iso,
+                        next_run_at=sched.next_run_at,
+                        enabled=False,
+                    )
+                else:
+                    nxt = compute_next_cron_run(sched.expr, ref)
+                    await self._ledger.advance_schedule(
+                        sched.schedule_id,
+                        last_run_at=now_iso,
+                        next_run_at=nxt.isoformat().replace("+00:00", "Z"),
+                        enabled=True,
+                    )
+                fired_ids.append(sched.schedule_id)
+            except Exception:
+                logger.warning(
+                    "Schedule %s failed during poll", sched.schedule_id,
+                    exc_info=True,
                 )
-            fired_ids.append(sched.schedule_id)
         return fired_ids
 
 
@@ -166,6 +188,20 @@ SCHEDULE_CTL_SPEC = ToolSpec(
     mode=ToolExecutionMode.EXCLUSIVE,
     effect=ToolEffect.NON_IDEMPOTENT,
 )
+
+
+def _normalize_next_run(*, kind: str, expr: str) -> str:
+    if kind == "once":
+        parsed = datetime.fromisoformat(expr.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        else:
+            parsed = parsed.astimezone(UTC)
+        return parsed.isoformat().replace("+00:00", "Z")
+    nxt = compute_next_cron_run(
+        expr, datetime.fromisoformat(utc_now().replace("Z", "+00:00"))
+    )
+    return nxt.isoformat().replace("+00:00", "Z")
 
 
 def register_schedule_tools(
@@ -197,13 +233,12 @@ def register_schedule_tools(
         prompt = str(args.get("prompt", "")).strip()
         if not expr or not prompt:
             return Completed("expr and prompt are required", is_error=True)
-        if kind == "once":
-            next_run = expr
-        else:
-            nxt = compute_next_cron_run(
-                expr, datetime.fromisoformat(utc_now().replace("Z", "+00:00"))
+        try:
+            next_run = _normalize_next_run(kind=kind, expr=expr)
+        except ValueError as exc:
+            return Completed(
+                f"Invalid schedule expression: {exc}", is_error=True
             )
-            next_run = nxt.isoformat().replace("+00:00", "Z")
         created = await ledger.create_schedule(
             kind=kind,
             expr=expr,
