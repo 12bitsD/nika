@@ -69,6 +69,7 @@ _RAW_API_VALUE_OPTIONS = frozenset(
     {"--as", "--format", "--jq", "-q", "--page-size", "--page-token"}
 )
 _RAW_API_BOOLEAN_OPTIONS = frozenset({"--json", "-v", "--verbose"})
+_LARK_CLI_MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -87,7 +88,10 @@ async def _default_lark_cli_runner(args: Sequence[str]) -> CliResult:
     env = dict(os.environ)
     env["LARK_CLI_NO_PROXY_WARN"] = "1"
     result = await run_bounded_process(
-        ["lark-cli", *args], env=env, max_seconds=30.0
+        ["lark-cli", *args],
+        env=env,
+        max_seconds=30.0,
+        max_output_bytes=_LARK_CLI_MAX_OUTPUT_BYTES,
     )
     if result.timed_out:
         raise TimeoutError

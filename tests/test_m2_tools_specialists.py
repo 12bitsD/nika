@@ -683,6 +683,34 @@ async def test_bounded_process_cancel_event_kills_process_group(
     assert killed[0][1] == signal.SIGKILL
 
 
+async def test_default_lark_runner_preserves_large_json_for_read_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_spawn = asyncio.create_subprocess_exec
+    script = (
+        "import json, sys; sys.stdout.write(json.dumps("
+        "{'ok': True, 'text': 'x' * 100000 + 'EXPECTED_MARKER'}))"
+    )
+
+    async def _spawn(*_args: Any, **kwargs: Any) -> Any:
+        return await real_spawn(sys.executable, "-c", script, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn)
+    result = await lark_tools_module._default_lark_cli_runner([])
+
+    assert len(result.stdout) > 100_000
+    ok, parsed = lark_tools_module._parse_lark_response(result)
+    assert ok
+    assert parsed["text"].endswith("EXPECTED_MARKER")
+    error = await lark_tools_module._run_read_back_check(
+        lark_tools_module._default_lark_cli_runner,
+        ["docs", "read_doc"],
+        "EXPECTED_MARKER",
+        "user",
+    )
+    assert error is None
+
+
 async def test_default_lark_runner_kills_process_group_on_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
