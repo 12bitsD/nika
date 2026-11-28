@@ -21,14 +21,19 @@ from .contracts import (
     EXPECTED_EVENT_SCHEMA,
     EXPECTED_NEXTLOOP_API,
     SpecialistId,
+    parse_specialist,
 )
 
 PACK_SCHEMA = "nika.specialist/v1"
+DEFAULT_COMPACTION_PROMPT = (
+    "Summarize the conversation so far, preserving durable facts, decisions, "
+    "constraints, pending work, and exact identifiers needed to continue safely."
+)
 
 
 @dataclass(frozen=True)
 class SpecialistPack:
-    specialist: SpecialistId
+    specialist: SpecialistId | str
     tools: frozenset[str]
     skills: tuple[str, ...]
     loop_config: LoopConfig
@@ -45,20 +50,47 @@ def _load_shared_texts(root: Path) -> tuple[str, str]:
         compaction_path.read_text(encoding="utf-8").strip()
         if compaction_path.is_file()
         else ""
-    )
+    ) or DEFAULT_COMPACTION_PROMPT
     return red_lines_path.read_text(encoding="utf-8").strip(), compaction
+
+
+def _loop_int(value: Any, name: str, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise HarnessError(f"loop.{name} must be an integer")
+    if value < minimum:
+        raise HarnessError(f"loop.{name} must be at least {minimum}")
+    return value
 
 
 def _build_loop_config(
     raw: Mapping[str, Any], full_prompt: str, compaction_prompt: str
 ) -> LoopConfig:
-    loop_raw = dict(raw.get("loop") or {})
+    raw_loop = raw.get("loop", {})
+    if raw_loop is None:
+        raw_loop = {}
+    if not isinstance(raw_loop, Mapping):
+        raise HarnessError("pack loop config must be a table")
+    loop_raw = dict(raw_loop)
+    context_window = _loop_int(
+        loop_raw.get("context_window", 128_000), "context_window", 1
+    )
+    output_reserve = _loop_int(
+        loop_raw.get("output_reserve", 4_096), "output_reserve", 0
+    )
+    if output_reserve >= context_window:
+        raise HarnessError("loop.output_reserve must be below context_window")
+    raw_max_steps = loop_raw.get("max_steps")
+    max_steps = (
+        None
+        if raw_max_steps is None
+        else _loop_int(raw_max_steps, "max_steps", 1)
+    )
     return LoopConfig(
         system_prompt=full_prompt,
         compaction_prompt=compaction_prompt,
-        context_window=int(loop_raw.get("context_window", 128_000)),
-        output_reserve=int(loop_raw.get("output_reserve", 4_096)),
-        max_steps=loop_raw.get("max_steps"),
+        context_window=context_window,
+        output_reserve=output_reserve,
+        max_steps=max_steps,
     )
 
 
@@ -80,8 +112,8 @@ def _parse_single_pack(
         raise HarnessError(f"{toml_path}: min_nextloop mismatch")
     if raw.get("event_schema") != EXPECTED_EVENT_SCHEMA:
         raise HarnessError(f"{toml_path}: event_schema mismatch")
-    specialist = SpecialistId(str(raw["name"]))
-    if specialist.value != pack_dir.name:
+    specialist = parse_specialist(str(raw["name"]))
+    if str(specialist) != pack_dir.name:
         raise HarnessError(f"{toml_path}: name does not match directory")
     tools = frozenset(str(t) for t in raw.get("tools", []))
     missing = sorted(tools - available - {"skill_view", "read_tool_result"})
@@ -116,7 +148,7 @@ def load_specialist_packs(
     *,
     available_tools: Sequence[str],
     shared_skills_dir: Path | None = None,
-) -> dict[SpecialistId, SpecialistPack]:
+) -> dict[Any, SpecialistPack]:
     root = specialists_root.expanduser().resolve()
     red_lines, compaction = _load_shared_texts(root)
     available = frozenset(available_tools)
@@ -125,7 +157,7 @@ def load_specialist_packs(
         for p in sorted(root.iterdir())
         if p.is_dir() and not p.name.startswith("_")
     ]
-    packs: dict[SpecialistId, SpecialistPack] = {}
+    packs: dict[Any, SpecialistPack] = {}
     for subdir in subdirs:
         parsed = _parse_single_pack(subdir, red_lines, compaction, available)
         reg = _build_pack_skills(shared_skills_dir, parsed)
