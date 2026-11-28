@@ -6,6 +6,8 @@ import asyncio
 import hashlib
 import json
 import os
+import signal
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -47,6 +49,7 @@ from nika.feishu import RecordedFeishuTransport
 from nika.lark_tools import CliResult, register_lark_cli_tools
 from nika.memory_prefix import FrozenPrefixAssembler
 from nika.packs import SpecialistPack, load_specialist_packs
+from nika.proc import run_bounded_process
 from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from nika.sessions import register_session_tools
 from nika.tools import NikaToolRuntime, OutermostToolRuntime
@@ -628,6 +631,84 @@ async def test_lark_read_back_uses_effective_cli_identity() -> None:
         ("docs", "patch_ok", "--as", "bot"),
         ("docs", "read_doc", "--as", "bot"),
     ]
+
+
+async def test_bounded_process_caps_streams_and_forwards_stdin() -> None:
+    result = await run_bounded_process(
+        [
+            sys.executable,
+            "-c",
+            "import sys; data = sys.stdin.buffer.read(); "
+            "sys.stdout.buffer.write(data + b'x' * 100); "
+            "sys.stderr.buffer.write(b'e' * 100)",
+        ],
+        stdin_bytes=b"payload",
+        max_output_bytes=12,
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == "payloadxxxxx"
+    assert result.stderr == "e" * 12
+    assert not result.timed_out
+    assert not result.cancelled
+
+
+async def test_bounded_process_cancel_event_kills_process_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_killpg = os.killpg
+    killed: list[tuple[int, int]] = []
+
+    def _spy_killpg(pgid: int, sig: int) -> None:
+        killed.append((pgid, sig))
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", _spy_killpg)
+    cancel = asyncio.Event()
+    task = asyncio.create_task(
+        run_bounded_process(
+            ["/bin/sh", "-c", "sleep 0.8 & wait"],
+            max_seconds=5.0,
+            cancel=cancel,
+        )
+    )
+    await asyncio.sleep(0.05)
+    cancel.set()
+    result = await task
+
+    assert result.cancelled
+    assert result.returncode is None
+    assert result.stdout == result.stderr == ""
+    assert len(killed) == 1
+    assert killed[0][1] == signal.SIGKILL
+
+
+async def test_default_lark_runner_preserves_large_json_for_read_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_spawn = asyncio.create_subprocess_exec
+    script = (
+        "import json, sys; sys.stdout.write(json.dumps("
+        "{'ok': True, 'text': 'x' * 100000 + 'EXPECTED_MARKER'}))"
+    )
+
+    async def _spawn(*_args: Any, **kwargs: Any) -> Any:
+        return await real_spawn(sys.executable, "-c", script, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn)
+    result = await lark_tools_module._default_lark_cli_runner([])
+
+    assert len(result.stdout) > 100_000
+    ok, parsed = lark_tools_module._parse_lark_response(result)
+    assert ok
+    assert parsed["text"].endswith("EXPECTED_MARKER")
+    error = await lark_tools_module._run_read_back_check(
+        lark_tools_module._default_lark_cli_runner,
+        ["docs", "read_doc"],
+        "EXPECTED_MARKER",
+        "user",
+    )
+    assert error is None
 
 
 async def test_default_lark_runner_kills_process_group_on_timeout(

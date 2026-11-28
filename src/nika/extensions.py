@@ -16,9 +16,7 @@ import asyncio
 import json
 import logging
 import os
-import signal
 from collections.abc import Mapping
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,6 +30,7 @@ from nextloop import (
     ToolSpec,
 )
 
+from .proc import run_bounded_process
 from .tools import NikaToolRuntime
 
 HOOK_VETO_EXIT_CODE = 2
@@ -58,49 +57,20 @@ def _list_executables(directory: Path) -> list[Path]:
     ]
 
 
-async def _kill_hook_process_group(
-    proc: asyncio.subprocess.Process,
-    comm: asyncio.Task[tuple[bytes, bytes]],
-) -> None:
-    with suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
-    with suppress(TimeoutError):
-        await asyncio.wait_for(asyncio.shield(comm), timeout=2.0)
-    if not comm.done():
-        comm.cancel()
-        with suppress(asyncio.CancelledError):
-            await comm
-    with suppress(TimeoutError):
-        await asyncio.wait_for(proc.wait(), timeout=2.0)
-
-
 async def _exec_hook_script(
     script: Path, payload_bytes: bytes, max_seconds: float
 ) -> tuple[int | None, str, str, bool]:
-    proc = await asyncio.create_subprocess_exec(
-        str(script),
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
+    result = await run_bounded_process(
+        [str(script)], stdin_bytes=payload_bytes, max_seconds=max_seconds
     )
-    comm = asyncio.create_task(proc.communicate(payload_bytes))
-    try:
-        out_b, err_b = await asyncio.wait_for(
-            asyncio.shield(comm), timeout=max_seconds
-        )
-        return (
-            proc.returncode,
-            out_b.decode("utf-8", errors="replace").strip(),
-            err_b.decode("utf-8", errors="replace").strip(),
-            False,
-        )
-    except TimeoutError:
-        await _kill_hook_process_group(proc, comm)
+    if result.timed_out:
         return None, "", f"Hook timed out after {max_seconds}s", True
-    except asyncio.CancelledError:
-        await _kill_hook_process_group(proc, comm)
-        raise
+    return (
+        result.returncode,
+        result.stdout.strip(),
+        result.stderr.strip(),
+        False,
+    )
 
 
 def _read_tool_spec(entry: Path) -> ToolSpec:

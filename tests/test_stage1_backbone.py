@@ -40,6 +40,7 @@ from nika.feishu import (
     RecordedFeishuTransport,
 )
 from nika.feishu_doc import register_feishu_doc_tools
+from nika.markdown_sections import h2_outline
 from nika.packs import load_specialist_packs
 from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from nika.sessions import iter_surface_messages, register_session_tools
@@ -657,6 +658,27 @@ async def test_resume_decision_runs_fresh_turn_not_replay(
     finally:
         await h.close()
 
+
+
+def test_h2_outline_tracks_fence_runs_and_commonmark_indent() -> None:
+    lines = [
+        "## Before",
+        "````markdown",
+        "```",
+        "## Hidden short close",
+        "```` trailing",
+        "## Hidden trailing close",
+        "````",
+        "## After",
+        "    ```",
+        "## Outside indented fence",
+    ]
+
+    assert h2_outline(lines) == [
+        (0, "## Before"),
+        (7, "## After"),
+        (9, "## Outside indented fence"),
+    ]
 
 
 def test_wiki_h2_toc_ignores_headings_inside_fences() -> None:

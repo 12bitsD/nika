@@ -32,13 +32,14 @@ from nextloop import (
 
 from .config import WikiRepoConfig
 from .contracts import TaskKind
+from .markdown_sections import extract_h2_section as _extract_section
+from .markdown_sections import h2_outline as _shared_h2_outline
 from .tools import NikaToolRuntime
 from .workspace import resolve_read_path, resolve_write_path
 
 _STATE_RE = re.compile(r"^state:\s*(.+?)\s*$", re.MULTILINE)
 _UPDATED_RE = re.compile(r"^updated:\s*(\d{4}-\d{2}-\d{2})", re.MULTILINE)
 _TITLE_RE = re.compile(r"^title:\s*(.+)$", re.MULTILINE)
-_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)")
 _MDLINK_RE = re.compile(r"\]\(([^)#\s]+\.md)\)")
 _PROTECTED_STATES = frozenset({"active", "confirmed", "verified", "canonical"})
@@ -100,60 +101,11 @@ def _extract_meta(text: str) -> tuple[str, str, str]:
     )
 
 
-def _iter_unfenced_lines(
-    lines: Sequence[str],
-) -> list[tuple[int, str]]:
-    visible: list[tuple[int, str]] = []
-    fence = ""
-    for idx, line in enumerate(lines):
-        match = _FENCE_RE.match(line)
-        if fence:
-            if (
-                match
-                and match.group(1)[0] == fence[0]
-                and len(match.group(1)) >= len(fence)
-                and not match.group(2).strip()
-            ):
-                fence = ""
-            continue
-        if match:
-            fence = match.group(1)
-            continue
-        visible.append((idx, line))
-    return visible
-
-
 def _h2_outline(lines: Sequence[str]) -> list[str]:
     return [
-        f"L{idx + 1}: {ln.strip()}"
-        for idx, ln in _iter_unfenced_lines(lines)
-        if ln.startswith("## ")
+        f"L{idx + 1}: {line.strip()}"
+        for idx, line in _shared_h2_outline(lines)
     ]
-
-
-def _extract_section(text: str, section: str) -> str:
-    lines = text.splitlines()
-    visible = _iter_unfenced_lines(lines)
-    wanted = section.strip().lower()
-    start = next(
-        (
-            idx
-            for idx, ln in visible
-            if ln.startswith("## ") and ln[3:].strip().lower() == wanted
-        ),
-        -1,
-    )
-    if start < 0:
-        return ""
-    end = next(
-        (
-            idx
-            for idx, ln in visible
-            if idx > start and ln.startswith("## ")
-        ),
-        len(lines),
-    )
-    return "\n".join(lines[start:end]).strip()
 
 
 def _run_cmd(

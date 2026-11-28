@@ -9,7 +9,7 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
@@ -22,6 +22,7 @@ from nextloop import (
 )
 
 from .contracts import TaskKind
+from .markdown_sections import find_h2_indices as _find_h2_indices
 from .tools import NikaToolRuntime
 
 
@@ -43,46 +44,6 @@ class _DocEdit:
 
 def _normalize_heading(raw: str) -> str:
     return raw.strip().lstrip("#").strip()
-
-
-def _fence_run(line: str) -> tuple[str, int] | None:
-    stripped = line.lstrip()
-    if not stripped or stripped[0] not in ("`", "~"):
-        return None
-    char = stripped[0]
-    run_len = len(stripped) - len(stripped.lstrip(char))
-    return (char, run_len) if run_len >= 3 else None
-
-
-def _next_fence_state(
-    active: tuple[str, int] | None, line: str
-) -> tuple[str, int] | None:
-    stripped = line.lstrip()
-    marker = _fence_run(stripped)
-    if active is None:
-        return marker
-    if marker is None:
-        return active
-    char, run_len = marker
-    if (
-        char == active[0]
-        and run_len >= active[1]
-        and not stripped[run_len:].strip()
-    ):
-        return None
-    return active
-
-
-def _find_h2_indices(lines: Sequence[str]) -> list[int]:
-    """Locate '## ' headings outside fenced code blocks."""
-    indices: list[int] = []
-    fence: tuple[str, int] | None = None
-    for idx, line in enumerate(lines):
-        prev_fence = fence
-        fence = _next_fence_state(fence, line)
-        if prev_fence is None and fence is None and line.startswith("## "):
-            indices.append(idx)
-    return indices
 
 
 def _parse_h2_blocks(markdown: str) -> tuple[str, list[tuple[str, str]]]:
