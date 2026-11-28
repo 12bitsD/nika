@@ -45,27 +45,38 @@ def _normalize_heading(raw: str) -> str:
     return raw.strip().lstrip("#").strip()
 
 
-def _fence_marker(stripped: str) -> str | None:
-    if stripped.startswith("```"):
-        return "```"
-    if stripped.startswith("~~~"):
-        return "~~~"
-    return None
+def _fence_run(line: str) -> tuple[str, int] | None:
+    stripped = line.lstrip()
+    if not stripped or stripped[0] not in ("`", "~"):
+        return None
+    char = stripped[0]
+    run_len = len(stripped) - len(stripped.lstrip(char))
+    return (char, run_len) if run_len >= 3 else None
 
 
-def _next_fence_state(active: str | None, line: str) -> str | None:
-    marker = _fence_marker(line.lstrip())
-    if marker is None:
-        return active
+def _next_fence_state(
+    active: tuple[str, int] | None, line: str
+) -> tuple[str, int] | None:
+    stripped = line.lstrip()
+    marker = _fence_run(stripped)
     if active is None:
         return marker
-    return None if marker == active else active
+    if marker is None:
+        return active
+    char, run_len = marker
+    if (
+        char == active[0]
+        and run_len >= active[1]
+        and not stripped[run_len:].strip()
+    ):
+        return None
+    return active
 
 
 def _find_h2_indices(lines: Sequence[str]) -> list[int]:
     """Locate '## ' headings outside fenced code blocks."""
     indices: list[int] = []
-    fence: str | None = None
+    fence: tuple[str, int] | None = None
     for idx, line in enumerate(lines):
         prev_fence = fence
         fence = _next_fence_state(fence, line)
@@ -116,13 +127,28 @@ def _build_section_update(before_md: str, edit: _DocEdit) -> str:
     clean_body = edit.content.strip()
     preamble, sections = _parse_h2_blocks(before_md)
     if edit.action == "append":
+        if any(title == clean_h for title, _ in sections):
+            raise ValueError(f"Section '## {clean_h}' already exists")
         sections.append((clean_h, clean_body))
         return _render_h2_blocks(preamble, sections)
     matches = [i for i, (t, _) in enumerate(sections) if t == clean_h]
     if len(matches) != 1:
         raise ValueError(f"Section '## {clean_h}' not uniquely found")
-    sections[matches[0]] = (clean_h, clean_body)
-    return _render_h2_blocks(preamble, sections)
+    lines = before_md.splitlines()
+    h2_indices = _find_h2_indices(lines)
+    start = h2_indices[matches[0]]
+    end = (
+        h2_indices[matches[0] + 1]
+        if matches[0] + 1 < len(h2_indices)
+        else len(lines)
+    )
+    old_span = lines[start:end]
+    trailing_blank: list[str] = []
+    while len(old_span) > 1 and not old_span[-1].strip():
+        trailing_blank.insert(0, old_span.pop())
+    replacement = [f"## {clean_h}", *clean_body.splitlines()]
+    updated = [*lines[:start], *replacement, *trailing_blank, *lines[end:]]
+    return "\n".join(updated) + "\n"
 
 
 FEISHU_DOC_SPEC = ToolSpec(
