@@ -76,6 +76,7 @@ def _git(cwd: Path, *args: str) -> str:
         check=True,
         capture_output=True,
         text=True,
+        timeout=15,
     ).stdout.strip()
 
 
@@ -89,7 +90,16 @@ def _init_git_repo(path: Path, initial_files: dict[str, str]) -> Path:
         fp.parent.mkdir(parents=True, exist_ok=True)
         fp.write_text(body, encoding="utf-8")
     _git(path, "add", "-A")
-    _git(path, "commit", "-m", "init")
+    _git(
+        path,
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "-m",
+        "init",
+    )
     return path
 
 
@@ -1100,7 +1110,8 @@ def test_wiki_registry_lock_serializes_direct_distill_calls(
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
     assert not errors
     assert concurrency["max_active"] == 1
     assert (root / "notes/0.md").is_file()
