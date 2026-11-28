@@ -14,7 +14,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Protocol
+from typing import Any, NoReturn, Protocol
 
 from nextloop import (
     Completed,
@@ -47,7 +47,7 @@ LarkCliDocRunner = Callable[[Sequence[str], bytes | None], Awaitable[CliResult]]
 
 def _raise_lark_cli_doc_error(
     result: CliResult, payload: Mapping[str, Any] | str | None
-) -> None:
+) -> NoReturn:
     if isinstance(payload, Mapping):
         auth_error = _format_auth_failure(payload)
         if auth_error is not None:
@@ -67,9 +67,6 @@ def _raise_lark_cli_doc_error(
     )
 
 
-_NO_MARKDOWN_CONTENT = "lark-cli docs +fetch returned no Markdown content"
-
-
 def _parse_lark_json(raw: str) -> tuple[Any, bool]:
     try:
         return json.loads(raw), True
@@ -77,35 +74,11 @@ def _parse_lark_json(raw: str) -> tuple[Any, bool]:
         return None, False
 
 
-def _mapping_markdown_content(payload: Mapping[str, Any]) -> str | None:
-    auth_error = _format_auth_failure(payload)
-    if auth_error is not None:
-        raise RuntimeError(auth_error)
-    data = payload.get("data")
-    if not isinstance(data, Mapping):
-        return None
-    document = data.get("document")
-    if not isinstance(document, Mapping):
-        return None
-    content = document.get("content")
-    return content if isinstance(content, str) else None
-
-
 def _decode_lark_doc_markdown(result: CliResult) -> str:
-    payload, parsed = _parse_lark_json(result.stdout or result.stderr)
-    if result.returncode != 0:
-        _raise_lark_cli_doc_error(result, payload)
-    if not parsed:
-        if result.stdout:
-            return result.stdout
-        raise RuntimeError(_NO_MARKDOWN_CONTENT)
-    if isinstance(payload, str):
-        return payload
-    if isinstance(payload, Mapping):
-        content = _mapping_markdown_content(payload)
-        if content is not None:
-            return content
-    raise RuntimeError(_NO_MARKDOWN_CONTENT)
+    if result.returncode == 0:
+        return result.stdout
+    payload, _ = _parse_lark_json(result.stdout or result.stderr)
+    _raise_lark_cli_doc_error(result, payload)
 
 
 class LarkCliFeishuDocTransport:
