@@ -270,6 +270,36 @@ _BASH_WRITE_VALUELESS_OPTIONS = frozenset(
 )
 _BASH_WRITE_OPTIONS_WITH_VALUES = frozenset({"-m", "-s", "--mode", "--size"})
 _BASH_GIT_SAFE_CONFIG_KEYS = frozenset({"color.ui", "safe.directory"})
+_GIT_REFLOG_SAFE_ACTIONS = frozenset({"show", "exists", "list"})
+_GIT_REFLOG_SAFE_OPTIONS = frozenset(
+    {
+        "--abbrev-commit",
+        "--all",
+        "--color",
+        "--date",
+        "--decorate",
+        "--follow",
+        "--format",
+        "--graph",
+        "--grep",
+        "--max-count",
+        "--name-only",
+        "--name-status",
+        "--no-abbrev-commit",
+        "--no-color",
+        "--no-decorate",
+        "--no-patch",
+        "--numstat",
+        "--oneline",
+        "--patch",
+        "--pretty",
+        "--relative-date",
+        "--reverse",
+        "--root",
+        "--shortstat",
+        "--stat",
+    }
+)
 _BASH_SAFE_ENV_KEYS = frozenset({"CI", "LANG", "LC_ALL", "NO_COLOR", "TZ"})
 _BASH_QUOTED_OR_ESCAPED_RE = re.compile(
     r"'[^']*'|\"(?:\\.|[^\"\\])*\"|\\."
@@ -527,14 +557,25 @@ def _python_bash_error(args: Sequence[str]) -> str | None:
     return "Python is restricted to `python -m pytest` in host bash"
 
 
+def _git_executable_option_error(token: str) -> str | None:
+    if token == "--exec-path" or token.startswith("--exec-path="):
+        return "git --exec-path is denied"
+    if token in {"-p", "--paginate"}:
+        return "git pagers are denied in host bash"
+    if token in {"--ext-diff", "--textconv"}:
+        return "External git diff/textconv commands are denied"
+    if token == "--output" or token.startswith("--output="):
+        return "Git --output file writes are denied in host bash"
+    return None
+
+
 def _git_config_error(args: Sequence[str]) -> str | None:
     index = 1
     while index < len(args):
         token = args[index]
-        if token == "--exec-path" or token.startswith("--exec-path="):
-            return "git --exec-path is denied"
-        if token in {"-p", "--paginate"}:
-            return "git pagers are denied in host bash"
+        option_error = _git_executable_option_error(token)
+        if option_error is not None:
+            return option_error
         config: str | None = None
         if token in {"-c", "--config-env"}:
             if index + 1 >= len(args):
@@ -551,11 +592,36 @@ def _git_config_error(args: Sequence[str]) -> str | None:
     return None
 
 
-def _git_reflog_error(args: Sequence[str]) -> str | None:
-    mutations = {"delete", "drop", "expire", "--delete"}
-    if any(token in mutations for token in args[1:]):
-        return "Only `git reflog show` is allowed in host bash"
+def _git_reflog_action(args: Sequence[str]) -> str | None:
+    found = False
+    for token in args[1:]:
+        if token == "reflog" and not found:
+            found = True
+            continue
+        if found and not token.startswith("-"):
+            return token.lower()
     return None
+
+
+def _git_reflog_options_error(args: Sequence[str]) -> str | None:
+    found = False
+    for token in args[1:]:
+        if token == "reflog" and not found:
+            found = True
+            continue
+        if not found or not token.startswith("-"):
+            continue
+        option = token.partition("=")[0]
+        if option not in _GIT_REFLOG_SAFE_OPTIONS:
+            return f"Reflog option is not read-only: {option}"
+    return None
+
+
+def _git_reflog_error(args: Sequence[str]) -> str | None:
+    action = _git_reflog_action(args)
+    if action is not None and action not in _GIT_REFLOG_SAFE_ACTIONS:
+        return "Only `git reflog show`, `exists`, or `list` is allowed"
+    return _git_reflog_options_error(args)
 
 
 def _git_bash_error(args: Sequence[str]) -> str | None:
