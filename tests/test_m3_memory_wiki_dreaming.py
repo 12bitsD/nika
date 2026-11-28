@@ -1430,6 +1430,59 @@ async def test_catchup_hydrates_last_run_from_ledger(
         store.close()
 
 
+async def test_followup_turn_resets_dreamed_and_exported_state(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "followup-dreaming.db")
+    thread_key = "web:followup"
+    try:
+        first = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="web:followup:1",
+                source="web",
+                thread_key=thread_key,
+                prompt="first turn",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert first.task is not None
+        await ledger.settle_delivered(first.task.task_id, "fm_first", "done")
+        await ledger.mark_thread_dreamed(thread_key)
+        await ledger.archive_thread(thread_key)
+        await ledger.mark_thread_exported(thread_key)
+        assert thread_key in {
+            thread.thread_key
+            for thread in await ledger.list_purgeable_threads()
+        }
+
+        second = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="web:followup:2",
+                source="web",
+                thread_key=thread_key,
+                prompt="second turn",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert second.task is not None
+        await ledger.settle_delivered(second.task.task_id, "fm_second", "done")
+
+        assert thread_key in {
+            thread.thread_key
+            for thread in await ledger.list_undreamed_threads(limit=None)
+        }
+        assert thread_key not in {
+            thread.thread_key
+            for thread in await ledger.list_purgeable_threads()
+        }
+        current = await ledger.get_thread(thread_key)
+        assert current is not None
+        assert current.dreamed_at is None
+        assert current.exported_at is None
+    finally:
+        await ledger.close()
+
+
 async def test_schedule_create_normalizes_once_timestamps_to_utc(
     tmp_path: Path,
 ) -> None:

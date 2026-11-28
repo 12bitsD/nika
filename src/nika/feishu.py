@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 import lark_oapi as lark  # type: ignore[import-untyped]
 import lark_oapi.api.drive.v1 as drive_v1  # type: ignore
@@ -74,6 +74,29 @@ class FeishuTransport(Protocol):
     ) -> str: ...
 
 
+@runtime_checkable
+class ActionCardTransport(Protocol):
+    async def send_action_card(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        thread_key: str = "",
+        state: str = "running",
+        approval_id: str = "",
+    ) -> str: ...
+
+    async def patch_action_card(
+        self,
+        card_id: str,
+        text: str,
+        *,
+        thread_key: str = "",
+        state: str = "running",
+        approval_id: str = "",
+    ) -> None: ...
+
+
 def build_cardkit2_payload(
     body_markdown: str,
     *,
@@ -117,6 +140,8 @@ def build_cardkit2_payload(
 def _card_action_buttons(
     state: str, thread_key: str, approval_id: str
 ) -> list[dict[str, Any]]:
+    if not thread_key.strip():
+        return []
     if state == "running":
         return [
             {
@@ -189,7 +214,26 @@ class LarkApiFeishuTransport:
         )
 
     async def send_card(self, channel_id: str, text: str) -> str:
-        card = json.dumps(build_cardkit2_payload(text), ensure_ascii=False)
+        return await self.send_action_card(channel_id, text)
+
+    async def send_action_card(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        thread_key: str = "",
+        state: str = "running",
+        approval_id: str = "",
+    ) -> str:
+        card = json.dumps(
+            build_cardkit2_payload(
+                text,
+                thread_key=thread_key,
+                state=state,
+                approval_id=approval_id,
+            ),
+            ensure_ascii=False,
+        )
 
         def _send() -> Any:
 
@@ -229,7 +273,26 @@ class LarkApiFeishuTransport:
         return _lark_message_id("Feishu card send", response)
 
     async def patch_card(self, card_id: str, text: str) -> None:
-        card = json.dumps(build_cardkit2_payload(text), ensure_ascii=False)
+        await self.patch_action_card(card_id, text)
+
+    async def patch_action_card(
+        self,
+        card_id: str,
+        text: str,
+        *,
+        thread_key: str = "",
+        state: str = "running",
+        approval_id: str = "",
+    ) -> None:
+        card = json.dumps(
+            build_cardkit2_payload(
+                text,
+                thread_key=thread_key,
+                state=state,
+                approval_id=approval_id,
+            ),
+            ensure_ascii=False,
+        )
 
         def _patch() -> Any:
 
@@ -324,6 +387,7 @@ class RecordedFeishuTransport:
         self.patched_cards: list[tuple[str, str]] = []
         self.comment_replies: list[tuple[str, str, str]] = []
         self.final_card_texts: list[str] = []
+        self.action_card_states: list[tuple[str, str, str, str, str]] = []
 
     async def send_card(self, channel_id: str, text: str) -> str:
         card_id = f"card_{len(self.created_cards) + 1}"
@@ -334,6 +398,34 @@ class RecordedFeishuTransport:
     async def patch_card(self, card_id: str, text: str) -> None:
         self.patched_cards.append((card_id, text))
         self.final_card_texts.append(text)
+
+    async def send_action_card(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        thread_key: str = "",
+        state: str = "running",
+        approval_id: str = "",
+    ) -> str:
+        self.action_card_states.append(
+            ("send", thread_key, state, approval_id, text)
+        )
+        return await self.send_card(channel_id, text)
+
+    async def patch_action_card(
+        self,
+        card_id: str,
+        text: str,
+        *,
+        thread_key: str = "",
+        state: str = "running",
+        approval_id: str = "",
+    ) -> None:
+        self.action_card_states.append(
+            ("patch", thread_key, state, approval_id, text)
+        )
+        await self.patch_card(card_id, text)
 
     async def reply_comment(
         self, doc_token: str, comment_id: str, text: str
@@ -348,6 +440,7 @@ class RecordedFeishuTransport:
 class LiveStatusCardSession:
     transport: FeishuTransport
     channel_id: str
+    thread_key: str = ""
     clock: Callable[[], float] = time.monotonic
     card_id: str | None = None
     last_patch_at: float = -999.0
@@ -363,6 +456,33 @@ class LiveStatusCardSession:
         if self.on_card_created is not None:
             self.on_card_created(card_id)
 
+    async def _send_card(self, text: str, state: str, approval_id: str) -> str:
+        if isinstance(self.transport, ActionCardTransport):
+            return await self.transport.send_action_card(
+                self.channel_id,
+                text,
+                thread_key=self.thread_key,
+                state=state,
+                approval_id=approval_id,
+            )
+        return await self.transport.send_card(self.channel_id, text)
+
+    async def _patch_card(
+        self, text: str, state: str, approval_id: str
+    ) -> None:
+        if self.card_id is None:
+            return
+        if isinstance(self.transport, ActionCardTransport):
+            await self.transport.patch_action_card(
+                self.card_id,
+                text,
+                thread_key=self.thread_key,
+                state=state,
+                approval_id=approval_id,
+            )
+            return
+        await self.transport.patch_card(self.card_id, text)
+
     async def emit_progress(self, status_line: str) -> str:
         async with self._lock:
             if self._finalized or self.degraded:
@@ -371,9 +491,7 @@ class LiveStatusCardSession:
             if self.card_id is None:
                 try:
                     self._set_card_id(
-                        await self.transport.send_card(
-                            self.channel_id, status_line
-                        )
+                        await self._send_card(status_line, "running", "")
                     )
                     self.last_patch_at = now
                 except Exception as exc:  # noqa: BLE001
@@ -382,28 +500,30 @@ class LiveStatusCardSession:
                 return self.card_id or ""
             if now - self.last_patch_at >= CARD_THROTTLE_SECONDS:
                 try:
-                    await self.transport.patch_card(self.card_id, status_line)
+                    await self._patch_card(status_line, "running", "")
                     self.last_patch_at = now
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Card patch rate-limited/degraded: %s", exc)
                     self.degraded = True
             return self.card_id
 
-    async def finalize(self, final_text: str) -> str:
+    async def finalize(
+        self,
+        final_text: str,
+        *,
+        state: str = "final",
+        approval_id: str = "",
+    ) -> str:
         async with self._lock:
             self._finalized = True
             try:
                 if self.card_id is None or self.degraded:
                     self._set_card_id(
-                        await self.transport.send_card(
-                            self.channel_id, final_text
-                        )
+                        await self._send_card(final_text, state, approval_id)
                     )
                 else:
                     try:
-                        await self.transport.patch_card(
-                            self.card_id, final_text
-                        )
+                        await self._patch_card(final_text, state, approval_id)
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(
                             "Card finalize patch failed; falling back to send: %s",
@@ -411,8 +531,8 @@ class LiveStatusCardSession:
                         )
                         self.degraded = True
                         self._set_card_id(
-                            await self.transport.send_card(
-                                self.channel_id, final_text
+                            await self._send_card(
+                                final_text, state, approval_id
                             )
                         )
             except Exception as exc:  # noqa: BLE001

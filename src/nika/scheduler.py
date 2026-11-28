@@ -60,6 +60,7 @@ from .contracts import (
 from .db import ChildTaskSpec, IngressAction, NikaLedger, TaskRecord
 from .events import OutputEventBus, UnifiedPreviewBridge
 from .feishu import (
+    ActionCardTransport,
     FeishuTransport,
     LiveStatusCardSession,
     PreviewProgressBridge,
@@ -254,8 +255,25 @@ class TaskDeliveryOwner:
             return
         card_bridge = self._card_bridge()
         if target.kind == ReplyKind.FEISHU_CARD:
+            state = "final"
+            approval_id = ""
+            if task.report_status == ReportStatus.NEED_DECISION:
+                state = "need_decision"
+                approval_id = task.task_id
             if card_bridge is not None:
-                await card_bridge.card.finalize(text)
+                await card_bridge.card.finalize(
+                    text, state=state, approval_id=approval_id
+                )
+            elif isinstance(
+                self._deps.feishu_transport, ActionCardTransport
+            ):
+                await self._deps.feishu_transport.send_action_card(
+                    target.channel_id,
+                    text,
+                    thread_key=task.thread_key,
+                    state=state,
+                    approval_id=approval_id,
+                )
             else:
                 await self._deps.feishu_transport.send_card(
                     target.channel_id, text
@@ -628,6 +646,7 @@ class NikaScheduler:
             card = LiveStatusCardSession(
                 transport=self._deps.feishu_transport,
                 channel_id=target.channel_id,
+                thread_key=task.thread_key,
                 clock=self._deps.clock,
                 on_card_created=_on_card_created if on_cb is not None else None,
             )
