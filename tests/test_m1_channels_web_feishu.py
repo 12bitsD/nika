@@ -1060,6 +1060,139 @@ async def test_state_sync_card_registry_is_bounded_and_cleans_terminal_states(
         await ledger.close()
 
 
+def test_attachment_store_restart_collision_cleanup_and_prune(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "durable-atts"
+    store = AttachmentStore(root, ttl_days=0)
+    first = store.save_bytes("a/b", "first.txt", "text/plain", b"first")
+    second = store.save_bytes("a?b", "second.txt", "text/plain", b"second")
+    assert Path(first.local_path).parent != Path(second.local_path).parent
+    first_data = store.resolve_path(first)
+    first_metadata = first_data.with_name(f"{first_data.name}.meta.json")
+    assert first_metadata.is_file()
+
+    restarted = AttachmentStore(root, ttl_days=0)
+    loaded = restarted.get_ref(first.attachment_id)
+    assert loaded is not None
+    assert restarted.resolve_path(loaded).read_bytes() == b"first"
+    updated = restarted.update_transcript(first.attachment_id, " transcript ")
+    assert updated is not None and updated.transcript == "transcript"
+    reloaded = AttachmentStore(root, ttl_days=0).get_ref(first.attachment_id)
+    assert reloaded is not None and reloaded.transcript == "transcript"
+
+    assert restarted.delete_session_dir("a/b") is True
+    assert restarted.get_ref(first.attachment_id) is None
+    assert not first_metadata.exists()
+    remaining = restarted.get_ref(second.attachment_id)
+    assert remaining is not None
+    second_data = restarted.resolve_path(remaining)
+    second_metadata = second_data.with_name(f"{second_data.name}.meta.json")
+    assert second_data.read_bytes() == b"second"
+
+    assert restarted.prune_expired(now_epoch=9_999_999_999.0) == 1
+    assert restarted.get_ref(second.attachment_id) is None
+    assert not second_data.exists()
+    assert not second_metadata.exists()
+
+
+async def test_attachment_missing_file_and_message_ids_fail_cleanly(
+    tmp_path: Path,
+) -> None:
+    store = AttachmentStore(tmp_path / "http-atts")
+    missing = store.save_bytes("web:http", "gone.txt", "text/plain", b"gone")
+    valid = store.save_bytes("web:http", "valid.txt", "text/plain", b"valid")
+    scheduler = _UnusedHttpScheduler()
+    auth = SingleUserAuth(password_hash=_fast_password_hash("pw"))
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(
+                scheduler=scheduler, allowlist=frozenset({"ou_owner"})
+            ),
+            auth=auth,
+            scheduler=cast(Any, scheduler),
+            attachments=store,
+        )
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        login = await client.post("/auth/login", json={"password": "pw"})
+        assert login.status_code == 200
+        client.cookies.set("nika_session", login.cookies["nika_session"])
+        store.resolve_path(missing).unlink()
+        response = await client.get(
+            f"/api/attachments/{missing.attachment_id}"
+        )
+        assert response.status_code == 404
+        assert response.json() == {"error": "not_found"}
+        assert store.get_ref(missing.attachment_id) is None
+
+        unknown = await client.post(
+            "/api/threads/web:http/messages",
+            json={
+                "text": "do not lose this",
+                "attachment_ids": ["att_unknown"],
+            },
+        )
+        assert unknown.status_code == 404
+        assert unknown.json() == {"error": "attachment_not_found"}
+        malformed = await client.post(
+            "/api/threads/web:http/messages",
+            json={"text": "bad shape", "attachment_ids": "att_unknown"},
+        )
+        assert malformed.status_code == 400
+        accepted = await client.post(
+            "/api/threads/web:http/messages",
+            json={"text": "", "attachment_ids": [valid.attachment_id]},
+        )
+        assert accepted.status_code == 200
+        assert accepted.json()["ok"] is True
+
+
+async def test_sse_replay_paginates_beyond_two_hundred_events(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "sse-pages.db")
+    bus = OutputEventBus(ledger)
+    try:
+        for idx in range(250):
+            await ledger.append_output_event(
+                thread_key="web:long",
+                task_id="task_long",
+                session_id="session_long",
+                specialist="main",
+                kind="text_delta",
+                payload={"delta": str(idx)},
+            )
+
+        async def _not_disconnected() -> bool:
+            return False
+
+        request = cast(
+            Any, SimpleNamespace(is_disconnected=_not_disconnected)
+        )
+        chunks = [
+            chunk
+            async for chunk in http_module._sse_event_stream(
+                bus, request, "web:long", 0, 250
+            )
+        ]
+        events = [chunk for chunk in chunks if chunk.startswith(b"id: ")]
+        assert len(events) == 250
+        assert [
+            int(chunk.split(b"\n", 1)[0][4:]) for chunk in events
+        ] == list(range(1, 251))
+        assert [
+            json.loads(chunk.split(b"data: ", 1)[1].split(b"\n", 1)[0])[
+                "payload"
+            ]["delta"]
+            for chunk in events
+        ] == [str(idx) for idx in range(250)]
+    finally:
+        await ledger.close()
+
+
 async def test_scheduler_card_creation_invokes_registered_callback(
     tmp_path: Path,
 ) -> None:
@@ -1191,3 +1324,36 @@ async def test_ws_bridge_logs_callback_failure_and_stops_cleanly(
         thread = bridge._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.0)
+
+
+def test_web_ui_has_view_race_and_failure_safety_guards() -> None:
+    html = (REPO_ROOT / "src/nika/static/index.html").read_text(
+        encoding="utf-8"
+    )
+    for token in (
+        "viewGen",
+        "new AbortController()",
+        "reconnectTimer",
+        "source===es",
+        "pendingByThread",
+        "if(myGen!==viewGen||curThread!==tk)return",
+        "if(!r.ok)",
+        "r.ok&&d.ok",
+        "p.state==='decided'",
+        "p.state==='stopped'",
+        "if(curThread===tk)renderAtts()",
+    ):
+        assert token in html
+    assert "pendingAtts" not in html
+
+    compose = html.split("$('composeForm').onsubmit", 1)[1].split(
+        "$('stopBtn')", 1
+    )[0]
+    assert compose.index("if(!r.ok)") < compose.index("input.value=''")
+    assert compose.index("if(!r.ok)") < compose.index("appendMsg('user'")
+    upload = html.split("async function uploadFile", 1)[1].split(
+        "function renderAtts", 1
+    )[0]
+    assert upload.index("if(!r.ok)") < upload.index(
+        "pendingByThread[tk].push(d)"
+    )
