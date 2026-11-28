@@ -8,7 +8,16 @@ import sys
 from pathlib import Path
 
 FORBIDDEN_TRACKED = re.compile(
-    r"(msh\.team|kimi\.team|ou_2617|sk-[A-Za-z0-9_-]{12,})", re.IGNORECASE
+    r"(msh\.team|kimi\.team|ou_2617|sk-[A-Za-z0-9_-]{12,}"
+    r"|-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{12,}|\bAKIA[0-9A-Z]{16}\b"
+    r"|\b(?:[A-Z][A-Z0-9_]*_)?(?:API_KEY|APP_SECRET|ACCESS_TOKEN|SECRET)"
+    r"\s*=\s*"
+    r"(?![\"']?(?:your_|test_|pkt_tok\b|wh_sec\b|cbk_|"
+    r"1234567890abcdef\b|PRIVATE_KEY_DATA\b|do_not_leak\b))"
+    r"[\"']?[A-Za-z0-9+/=_-]{24,})",
+    re.IGNORECASE,
 )
 
 
@@ -74,32 +83,49 @@ def _find_unused_public(
     return [f"{rel}:{name}" for rel, name in defined if name not in used]
 
 
+def _leak_in_text(rel: str, text: str) -> str | None:
+    match = FORBIDDEN_TRACKED.search(text)
+    return f"{rel}:{match.group(0)}" if match is not None else None
+
+
 def _leak_in_file(repo_root: Path, rel: str) -> str | None:
     path = repo_root / rel
     if path.name == "check_hygiene.py" or not path.is_file():
         return None
     text = path.read_text(encoding="utf-8", errors="ignore")
-    match = FORBIDDEN_TRACKED.search(text)
-    return f"{rel}:{match.group(0)}" if match is not None else None
+    return _leak_in_text(rel, text)
+
+
+def _leak_in_staged_file(repo_root: Path, rel: str) -> str | None:
+    if Path(rel).name == "check_hygiene.py":
+        return None
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "show", f":{rel}"],
+        check=False,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        return _leak_in_file(repo_root, rel)
+    return _leak_in_text(rel, proc.stdout.decode("utf-8", errors="ignore"))
+
+
+def _git_file_names(repo_root: Path, *args: str) -> list[str]:
+    out = subprocess.check_output(
+        ["git", "-C", str(repo_root), "ls-files", *args], text=True
+    )
+    return sorted(set(out.splitlines()))
 
 
 def _check_workspace_secrets(repo_root: Path) -> list[str]:
-    out = subprocess.check_output(
-        [
-            "git",
-            "-C",
-            str(repo_root),
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ],
-        text=True,
-    )
-    found = [
-        _leak_in_file(repo_root, rel) for rel in sorted(set(out.splitlines()))
+    tracked = _git_file_names(repo_root, "--cached")
+    untracked = _git_file_names(repo_root, "--others", "--exclude-standard")
+    staged_leaks = [_leak_in_staged_file(repo_root, rel) for rel in tracked]
+    worktree_leaks = [_leak_in_file(repo_root, rel) for rel in untracked]
+    return [
+        item
+        for item in [*staged_leaks, *worktree_leaks]
+        if item is not None
     ]
-    return [item for item in found if item is not None]
 
 
 def main() -> int:

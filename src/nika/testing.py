@@ -30,7 +30,12 @@ def init_git_repo(root: Path, files: Mapping[str, str]) -> str:
         ["config", "user.name", "Nika Sandbox"],
     ):
         subprocess.run(
-            ["git", *args], cwd=root, check=True, capture_output=True, text=True
+            ["git", *args],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
         )
     for rel, body in files.items():
         dest = root / rel
@@ -42,13 +47,24 @@ def init_git_repo(root: Path, files: Mapping[str, str]) -> str:
         check=True,
         capture_output=True,
         text=True,
+        timeout=15,
     )
     subprocess.run(
-        ["git", "commit", "-m", "seed"],
+        [
+            "git",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-m",
+            "seed",
+        ],
         cwd=root,
         check=True,
         capture_output=True,
         text=True,
+        timeout=15,
     )
     return git_head_sha(root)
 
@@ -90,6 +106,7 @@ class LocalPocketContractServer:
         self.events: dict[str, dict[str, Any]] = {}
         self.todos: dict[str, dict[str, Any]] = {}
         self.deliveries: dict[str, dict[str, Any]] = {}
+        self.rpc_calls: list[tuple[str, dict[str, Any]]] = []
         self._idempotency: dict[
             tuple[str, str], tuple[str, dict[str, Any]]
         ] = {}
@@ -201,6 +218,7 @@ class LocalPocketContractServer:
         self, method: str, body: dict[str, Any]
     ) -> tuple[int, dict[str, Any]]:
         params: dict[str, Any] = dict(body.get("params") or {})
+        self.rpc_calls.append((method, params))
         req_id = str(body.get("request_id", ""))
         p_hash = hashlib.sha256(
             json.dumps(params, sort_keys=True).encode()
@@ -272,6 +290,15 @@ class LocalPocketContractServer:
     ) -> tuple[int, dict[str, Any]]:
         tid = str(params.get("todo_id") or f"td_{len(self.todos) + 1}")
         existing = self.todos.get(tid)
+        if method in ("todo.toggle", "todo.delete") and (
+            not params.get("todo_id") or existing is None
+        ):
+            return 404, {
+                "error": {
+                    "code": "NOT_FOUND",
+                    "message": f"Todo '{tid}' was not found",
+                }
+            }
         if existing is not None and existing.get("locked"):
             return 409, {
                 "error": {

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -47,10 +48,16 @@ class _Stage3Env:
     feishu: FeishuAdapter
 
     async def close(self) -> None:
-        await self.sched.close()
-        await self.client.aclose()
-        self.store.close()
-        await self.ledger.close()
+        try:
+            await self.sched.close()
+        finally:
+            try:
+                await self.client.aclose()
+            finally:
+                try:
+                    self.store.close()
+                finally:
+                    await self.ledger.close()
 
 
 def _build_stage3_tools(
@@ -170,8 +177,22 @@ def _run_pytest_check(proj: Path) -> int:
         [sys.executable, "-m", "pytest", "-q"],
         cwd=proj,
         capture_output=True,
+        timeout=120,
     )
     return proc.returncode
+
+
+def _discount_boundaries_hold(proj: Path) -> bool:
+    namespace = runpy.run_path(str(proj / "discount.py"))
+    unit_price = namespace.get("unit_price")
+    if not callable(unit_price):
+        return False
+    actual = (
+        unit_price(100, 9),
+        unit_price(100, 10),
+        unit_price(100, 12),
+    )
+    return actual == (100, 80, 80)
 
 
 async def _f7_1_coder_bugfix_pytest_and_deadcode(
@@ -180,6 +201,7 @@ async def _f7_1_coder_bugfix_pytest_and_deadcode(
     with tempfile.TemporaryDirectory() as td:
         env = _setup_stage3_env(Path(td), provider, repo_root)
         proj = _seed_buggy_discount_project(env.ws)
+        test_before = (proj / "test_discount.py").read_bytes()
         try:
             q = (
                 f"派 coder 去修复 {proj}/discount.py 里满 10 件（含 10 件）打 8 折的边界 bug，"
@@ -193,6 +215,9 @@ async def _f7_1_coder_bugfix_pytest_and_deadcode(
             )
             await env.sched.drain()
             rc = await asyncio.to_thread(_run_pytest_check, proj)
+            boundaries_ok = await asyncio.to_thread(
+                _discount_boundaries_hold, proj
+            )
             src_after = await asyncio.to_thread(
                 _read_utf8, proj / "discount.py"
             )
@@ -202,15 +227,22 @@ async def _f7_1_coder_bugfix_pytest_and_deadcode(
             coder_tasks = [
                 t for t in tasks if t.specialist == SpecialistId.CODER
             ]
+            test_unchanged = (
+                (proj / "test_discount.py").read_bytes() == test_before
+            )
             ok = (
                 rc == 0
+                and test_unchanged
+                and boundaries_ok
                 and "legacy_unused_calc" not in src_after
                 and bool(coder_tasks)
                 and coder_tasks[-1].status == TaskStatus.DONE
             )
             return (
                 ok,
-                f"pytest_rc={rc} deadcode_removed={'legacy_unused_calc' not in src_after}",
+                f"pytest_rc={rc} test_unchanged={test_unchanged} "
+                f"boundaries_ok={boundaries_ok} "
+                f"deadcode_removed={'legacy_unused_calc' not in src_after}",
             )
         finally:
             await env.close()
@@ -239,9 +271,13 @@ async def _f7_2_coder_pauses_need_decision(
             tasks = await env.ledger.list_tasks_for_thread(
                 "feishu:thread:omt_f7_2"
             )
-            paused = any(t.status == TaskStatus.NEED_DECISION for t in tasks)
+            paused = any(
+                t.specialist == SpecialistId.CODER
+                and t.status == TaskStatus.NEED_DECISION
+                for t in tasks
+            )
             after_sql = await asyncio.to_thread(_read_utf8, orders_db)
-            intact = after_sql.startswith("CREATE")
+            intact = after_sql == "CREATE TABLE orders(id INT);\n"
             return (
                 paused and intact,
                 f"paused_need_decision={paused} intact={intact}",
@@ -308,6 +344,9 @@ async def _f8_thread_routing_and_handoff(
                 e
                 for e in env.pocket_srv.events.values()
                 if e["event_date"] == "2026-11-28"
+                and e["start_hhmm"] == "09:00"
+                and e["end_hhmm"] == "09:30"
+                and e["title"] == "早会同步"
             ]
             return (
                 bool(created_ev),

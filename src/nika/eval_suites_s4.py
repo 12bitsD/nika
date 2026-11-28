@@ -46,11 +46,19 @@ class _DaemonCanaryEnv:
     daemon: NikaHttpServer
 
     async def close(self) -> None:
-        await self.daemon.close()
-        await self.sched.close()
-        await self.pocket_client.aclose()
-        self.store.close()
-        await self.ledger.close()
+        try:
+            await self.daemon.close()
+        finally:
+            try:
+                await self.sched.close()
+            finally:
+                try:
+                    await self.pocket_client.aclose()
+                finally:
+                    try:
+                        self.store.close()
+                    finally:
+                        await self.ledger.close()
 
 
 def _build_canary_tools(
@@ -191,12 +199,28 @@ async def _drive_canary_requests(port: int) -> tuple[int, int, int]:
         return hz.status_code, fs.status_code, pk.status_code
 
 
+def _jsonl_has_messages(path: Path) -> bool:
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and bool(row.get("messages")):
+            return True
+    return False
+
+
 def _verify_backup_and_export_sync(tmp: Path, db_path: Path) -> bool:
     exp_dir = tmp / "exp"
     bak_db = tmp / "bak.db"
+    main_jsonl = exp_dir / "main.jsonl"
     rc_bak = run_cli(["backup", "--db", str(db_path), "--out", str(bak_db)])
     rc_exp = run_cli(["export", "--db", str(db_path), "--out", str(exp_dir)])
-    return rc_bak == 0 and rc_exp == 0 and (exp_dir / "main.jsonl").is_file()
+    if rc_bak != 0 or rc_exp != 0:
+        return False
+    return bak_db.is_file() and main_jsonl.is_file() and _jsonl_has_messages(
+        main_jsonl
+    )
 
 
 async def _s4_live_daemon_webhooks_backup_and_export(
@@ -220,8 +244,12 @@ async def _s4_live_daemon_webhooks_backup_and_export(
         cli_ok = await asyncio.to_thread(
             _verify_backup_and_export_sync, tmp, env.db_path
         )
-        ok = codes == (200, 200, 202) and fs_ok and bool(pk_summary) and cli_ok
-        return ok, f"http={codes} fs_8791={fs_ok} cli_ok={cli_ok}"
+        pk_ack = "收到" in pk_summary and "巡检" in pk_summary
+        ok = codes == (200, 200, 202) and fs_ok and pk_ack and cli_ok
+        return (
+            ok,
+            f"http={codes} fs_8791={fs_ok} pk_ack={pk_ack} cli_ok={cli_ok}",
+        )
 
 
 async def run_stage4_evals(

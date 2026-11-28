@@ -151,6 +151,8 @@ async def _run_suite(stage: int, env: Mapping[str, str], repo: Path) -> int:
             results.extend(await run_stage3_evals(provider, repo))
         if stage >= 4:
             results.extend(await run_stage4_evals(provider, repo))
+    if not results:
+        return 1
     if any(r.outcome == EvalOutcomeKind.INFRA_ERROR for r in results):
         return 2
     if any(r.outcome != EvalOutcomeKind.PASSED for r in results):
@@ -164,7 +166,7 @@ async def _run_suite(stage: int, env: Mapping[str, str], repo: Path) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Nika live kimi-k3.1-pro Eval")
-    parser.add_argument("--stage", type=int, default=0)
+    parser.add_argument("--stage", type=int, choices=range(0, 5), default=0)
     args = parser.parse_args()
     repo = Path(__file__).resolve().parent.parent
     env = dict(os.environ)
