@@ -136,6 +136,7 @@ class SchedulerDeps:
     red_lines: str = ""
     clock: Callable[[], float] = time.monotonic
     provider_resolver: Callable[[str], ModelProvider] | None = None
+    on_feishu_card_created: Callable[[str, str], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -598,10 +599,17 @@ class NikaScheduler:
         target = task.reply_target
         card_bridge: PreviewProgressBridge | None = None
         if target is not None and target.kind == ReplyKind.FEISHU_CARD:
+            on_cb = self._deps.on_feishu_card_created
+
+            def _on_card_created(card_id: str) -> None:
+                if on_cb is not None:
+                    on_cb(task.thread_key, card_id)
+
             card = LiveStatusCardSession(
                 transport=self._deps.feishu_transport,
                 channel_id=target.channel_id,
                 clock=self._deps.clock,
+                on_card_created=_on_card_created if on_cb is not None else None,
             )
             card_bridge = PreviewProgressBridge(card)
             await card.emit_progress(f"⏳ `{task.specialist}` thinking...")
