@@ -201,7 +201,18 @@ def _main() -> int:
         "card_throttle_degradation": throttle,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0
+    checks = (
+        report["local_app_credentials_loaded"],
+        report["lark_cli_im_ws"]["ok"],
+        report["lark_cli_card_callback_subscribed"],
+        report["lark_cli_supports_doc_comment_event"],
+        oapi.get("available") is True,
+        oapi.get("has_cardkit_v1_api") is True,
+        oapi.get("ws_connect_ok") is True,
+        oapi.get("thread_to_asyncio_bridge_ok") is True,
+        throttle["degraded_without_abort"],
+    )
+    return 0 if all(checks) else 1
 
 
 if __name__ == "__main__":
