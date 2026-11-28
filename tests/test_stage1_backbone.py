@@ -822,3 +822,26 @@ def test_iter_surface_messages_skips_malformed_message_rows() -> None:
     assert iter_surface_messages(events) == [
         (1, "2026-11-28T00:00:00Z", "user", "valid message")
     ]
+
+
+
+def test_wiki_search_skips_cyclic_symlinks(tmp_path: Path) -> None:
+    root = tmp_path / "work"
+    init_git_repo(root, {"safe.md": "needle from safe file\n"})
+    (root / "cycle.md").symlink_to("cycle.md")
+
+    hits = wiki_module._search_single_repo("work", root, ("needle",))
+
+    assert len(hits) == 1
+    assert "work:safe.md" in hits[0][1]
+
+
+def test_wiki_search_skips_markdown_directories(tmp_path: Path) -> None:
+    root = tmp_path / "work"
+    init_git_repo(root, {"safe.md": "needle from safe file\n"})
+    (root / "directory.md").mkdir()
+
+    hits = wiki_module._search_single_repo("work", root, ("needle",))
+
+    assert len(hits) == 1
+    assert "work:safe.md" in hits[0][1]

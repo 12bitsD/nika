@@ -1538,3 +1538,22 @@ async def test_schedule_poll_isolates_each_schedule_failure(
         assert bad_cron.schedule_id in caplog.text
     finally:
         await ledger.close()
+
+
+
+def test_memory_index_normalizes_multiline_facts(tmp_path: Path) -> None:
+    facts = (
+        *(f"fact {index}" for index in range(196)),
+        "line1\nline2",
+        "cr1\rcr2",
+    )
+    rejected: list[str] = []
+
+    dreaming_module._update_memory_index(tmp_path, facts, rejected)
+
+    raw = tmp_path.joinpath("MEMORY.md").read_text(encoding="utf-8")
+    lines = raw.splitlines()
+    assert rejected == []
+    assert len(lines) == 200
+    assert "- line1 line2" in lines
+    assert "- cr1 cr2" in lines

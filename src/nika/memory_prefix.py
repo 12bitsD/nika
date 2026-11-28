@@ -50,19 +50,31 @@ def _read_capped_lines(path: Path, max_lines: int | None = None) -> str:
     return "\n".join(lines).strip()
 
 
-def _resolve_contained_file(root: Path, candidate: Path) -> Path | None:
-    resolved_root = root.resolve()
-    resolved = candidate.resolve()
-    if candidate.is_symlink() or resolved_root not in resolved.parents:
-        return None
-    relative = candidate.relative_to(root)
-    if ".." in relative.parts:
-        return None
-    current = root
-    for part in relative.parts:
-        current = current / part
-        if current.is_symlink():
+def _resolve_contained_file(
+    root: Path, candidate: Path, *, containing_root: Path | None = None
+) -> Path | None:
+    try:
+        if root.is_symlink():
             return None
+        relative = candidate.relative_to(root)
+        if ".." in relative.parts:
+            return None
+        current = root
+        for part in relative.parts:
+            current = current / part
+            if current.is_symlink():
+                return None
+        resolved_root = root.resolve()
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if (
+        containing_root is not None
+        and containing_root not in resolved_root.parents
+    ):
+        return None
+    if resolved_root not in resolved.parents:
+        return None
     return resolved
 
 
@@ -92,7 +104,9 @@ class FrozenPrefixAssembler:
             return base_system_prompt
         roles_root = self._memory_dir / "roles"
         role_path = _resolve_contained_file(
-            roles_root, roles_root / f"{specialist}.md"
+            roles_root,
+            roles_root / f"{specialist}.md",
+            containing_root=self._memory_dir,
         )
         role_text = _read_capped_lines(role_path) if role_path else ""
         memory_path = _resolve_contained_file(
