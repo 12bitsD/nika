@@ -103,32 +103,145 @@ button.danger{background:var(--danger)}
 </div>
 <script>
 const $=id=>document.getElementById(id);
-let curThread='web:default',es=null,lastSeq=0,pendingAtts=[],curApproval='';
+let curThread='web:default',es=null,lastSeq=0,curApproval='';
+let viewGen=0,histAbort=null,reconnectTimer=null;
+const pendingByThread={};
 async function api(url,opt){const r=await fetch(url,opt);if(r.status===401){showLogin();throw new Error('401');}return r;}
-function showLogin(){$('loginView').classList.remove('hidden');$('appView').classList.add('hidden');if(es){es.close();es=null;}}
+function showLogin(){
+  viewGen++;
+  if(histAbort){histAbort.abort();histAbort=null;}
+  if(reconnectTimer!==null){clearTimeout(reconnectTimer);reconnectTimer=null;}
+  if(es){const source=es;es=null;source.close();}
+  curApproval='';
+  $('decisionBar').classList.add('hidden');
+  $('loginView').classList.remove('hidden');
+  $('appView').classList.add('hidden');
+}
 function showApp(){$('loginView').classList.add('hidden');$('appView').classList.remove('hidden');loadThreads();loadStatus();openThread(curThread);}
-async function boot(){if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});const r=await fetch('/auth/me');if(r.ok)showApp();else showLogin();}
+async function boot(){if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});try{const r=await fetch('/auth/me');if(r.ok)showApp();else showLogin();}catch{showLogin();}}
 $('loginForm').onsubmit=async e=>{e.preventDefault();$('loginErr').textContent='';const r=await fetch('/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('pwd').value})});if(r.ok){$('pwd').value='';showApp();}else{$('loginErr').textContent=r.status===429?'失败次数过多，请稍后再试':'密码错误';}};
-$('logoutBtn').onclick=async()=>{await fetch('/auth/logout',{method:'POST'});showLogin();};
+$('logoutBtn').onclick=async()=>{try{await fetch('/auth/logout',{method:'POST'});}finally{showLogin();}};
 $('menuBtn').onclick=()=>$('sidebar').classList.toggle('open');
 $('newBtn').onclick=()=>{curThread='web:'+Date.now();openThread(curThread);};
 $('sourceFilter').onchange=loadThreads;$('showArch').onchange=loadThreads;
-async function loadStatus(){try{const d=await(await api('/api/status')).json();$('healthDot').title=JSON.stringify(d);}catch{}}
-async function loadThreads(){const qs=new URLSearchParams();if($('sourceFilter').value)qs.set('source',$('sourceFilter').value);if($('showArch').checked)qs.set('include_archived','1');const d=await(await api('/api/threads?'+qs)).json();$('threadList').innerHTML='';for(const t of d.threads||[]){const el=document.createElement('div');el.className='th'+(t.thread_key===curThread?' active':'');const title=document.createElement('div');title.textContent=t.thread_key;const meta=document.createElement('small');meta.textContent=t.source+(t.archived_at?' · 已归档':'');el.append(title,meta);el.onclick=()=>{curThread=t.thread_key;$('sidebar').classList.remove('open');openThread(curThread);};$('threadList').appendChild(el);}}
+async function loadStatus(){try{const r=await api('/api/status');if(!r.ok)return;const d=await r.json();$('healthDot').title=JSON.stringify(d);}catch{}}
+async function loadThreads(){try{const qs=new URLSearchParams();if($('sourceFilter').value)qs.set('source',$('sourceFilter').value);if($('showArch').checked)qs.set('include_archived','1');const r=await api('/api/threads?'+qs);if(!r.ok)return;const d=await r.json();$('threadList').innerHTML='';for(const t of d.threads||[]){const el=document.createElement('div');el.className='th'+(t.thread_key===curThread?' active':'');const title=document.createElement('div');title.textContent=t.thread_key;const meta=document.createElement('small');meta.textContent=t.source+(t.archived_at?' · 已归档':'');el.append(title,meta);el.onclick=()=>{curThread=t.thread_key;$('sidebar').classList.remove('open');openThread(curThread);};$('threadList').appendChild(el);}}catch{}}
 function appendMsg(cls,text){const el=document.createElement('div');el.className='msg '+cls;el.textContent=text;$('feed').appendChild(el);$('feed').scrollTop=$('feed').scrollHeight;return el;}
-async function openThread(tk){curThread=tk;lastSeq=0;$('feed').innerHTML='';$('decisionBar').classList.add('hidden');if(es){es.close();es=null;}const h=await(await api('/api/threads/'+encodeURIComponent(tk)+'/history')).json();let streamEl=null;for(const ev of h.events||[]){lastSeq=Math.max(lastSeq,ev.seq);streamEl=renderEv(ev,streamEl);}connectSse(tk,streamEl);}
-function renderEv(ev,streamEl){const p=ev.payload||{};if(ev.kind==='text_delta'){if(!streamEl)streamEl=appendMsg('bot','');streamEl.textContent+=p.delta||'';$('feed').scrollTop=$('feed').scrollHeight;return streamEl;}if(ev.kind==='final'){if(streamEl){streamEl.textContent=p.text||'';return null;}appendMsg('bot',p.text||'');return null;}if(ev.kind==='need_decision'){curApproval=p.approval_id||'default';$('decisionPrompt').textContent=p.text||'需要拍板';$('decisionBar').classList.remove('hidden');appendMsg('bot',p.text||'');return null;}if(ev.kind==='state_sync'){appendMsg('sync',`[${p.source}] ${p.state}${p.text?': '+p.text:''}`);return streamEl;}if(ev.kind==='attachment'&&p.url){const el=appendMsg('bot',p.filename||'附件');if((p.mime_type||'').startsWith('image/')){const img=document.createElement('img');img.src=p.url;el.appendChild(img);}else{const a=document.createElement('a');a.href=p.url;a.textContent='下载 '+p.filename;a.target='_blank';el.appendChild(a);}return null;}return streamEl;}
-function connectSse(tk,streamEl){es=new EventSource('/api/threads/'+encodeURIComponent(tk)+'/events?after_seq='+lastSeq);es.onmessage=e=>{const ev=JSON.parse(e.data);lastSeq=Math.max(lastSeq,ev.seq);streamEl=renderEv(ev,streamEl);};es.onerror=()=>{if(es){es.close();es=null;}setTimeout(()=>{if(curThread===tk)connectSse(tk,streamEl);},1500);};}
-async function uploadFile(file){const fd=new FormData();fd.append('file',file);fd.append('session_key',curThread);const d=await(await api('/api/attachments',{method:'POST',body:fd})).json();pendingAtts.push(d);renderAtts();}
-function renderAtts(){$('attBar').textContent=pendingAtts.map(a=>a.filename).join(', ');}
+async function openThread(tk){
+  curThread=tk;
+  const myGen=++viewGen;
+  lastSeq=0;
+  if(histAbort)histAbort.abort();
+  const ctrl=new AbortController();
+  histAbort=ctrl;
+  if(reconnectTimer!==null){clearTimeout(reconnectTimer);reconnectTimer=null;}
+  if(es){const previous=es;es=null;previous.close();}
+  $('feed').innerHTML='';
+  curApproval='';
+  $('decisionBar').classList.add('hidden');
+  renderAtts();
+  let streamEl=null;
+  try{
+    const r=await api('/api/threads/'+encodeURIComponent(tk)+'/history',{signal:ctrl.signal});
+    if(myGen!==viewGen||curThread!==tk)return;
+    if(!r.ok){appendMsg('sync','历史加载失败: '+r.status);return;}
+    const h=await r.json();
+    if(myGen!==viewGen||curThread!==tk)return;
+    for(const ev of h.events||[]){lastSeq=Math.max(lastSeq,ev.seq);streamEl=renderEv(ev,streamEl);}
+    if(myGen!==viewGen||curThread!==tk)return;
+    connectSse(tk,streamEl,myGen);
+  }catch(err){
+    if(myGen!==viewGen||curThread!==tk||err?.name==='AbortError')return;
+    appendMsg('sync','历史加载失败，请重试');
+  }
+}
+function renderEv(ev,streamEl){
+  const p=ev.payload||{};
+  if(ev.kind==='final'||(ev.kind==='state_sync'&&(p.state==='decided'||p.state==='stopped'))){
+    curApproval='';
+    $('decisionBar').classList.add('hidden');
+  }
+  if(ev.kind==='text_delta'){if(!streamEl)streamEl=appendMsg('bot','');streamEl.textContent+=p.delta||'';$('feed').scrollTop=$('feed').scrollHeight;return streamEl;}
+  if(ev.kind==='final'){if(streamEl){streamEl.textContent=p.text||'';return null;}appendMsg('bot',p.text||'');return null;}
+  if(ev.kind==='need_decision'){curApproval=p.approval_id||'default';$('decisionPrompt').textContent=p.text||'需要拍板';$('decisionBar').classList.remove('hidden');appendMsg('bot',p.text||'');return null;}
+  if(ev.kind==='state_sync'){appendMsg('sync',`[${p.source}] ${p.state}${p.text?': '+p.text:''}`);return streamEl;}
+  if(ev.kind==='attachment'&&p.url){const el=appendMsg('bot',p.filename||'附件');if((p.mime_type||'').startsWith('image/')){const img=document.createElement('img');img.src=p.url;el.appendChild(img);}else{const a=document.createElement('a');a.href=p.url;a.textContent='下载 '+p.filename;a.target='_blank';el.appendChild(a);}return null;}
+  return streamEl;
+}
+function connectSse(tk,streamEl,myGen){
+  const source=new EventSource('/api/threads/'+encodeURIComponent(tk)+'/events?after_seq='+lastSeq);
+  es=source;
+  source.onmessage=e=>{
+    if(myGen!==viewGen||curThread!==tk||source!==es)return;
+    const ev=JSON.parse(e.data);
+    lastSeq=Math.max(lastSeq,ev.seq);
+    streamEl=renderEv(ev,streamEl);
+  };
+  source.onerror=()=>{
+    const wasCurrent=source===es;
+    source.close();
+    if(wasCurrent)es=null;
+    if(!wasCurrent||myGen!==viewGen||curThread!==tk)return;
+    if(reconnectTimer!==null)clearTimeout(reconnectTimer);
+    reconnectTimer=setTimeout(()=>{reconnectTimer=null;if(myGen===viewGen&&curThread===tk&&!es)connectSse(tk,streamEl,myGen);},1500);
+  };
+}
+async function uploadFile(file){
+  const tk=curThread;
+  const fd=new FormData();
+  fd.append('file',file);
+  fd.append('session_key',tk);
+  try{
+    const r=await api('/api/attachments',{method:'POST',body:fd});
+    if(!r.ok){if(curThread===tk)appendMsg('sync','附件上传失败: '+r.status);return;}
+    const d=await r.json();
+    if(!d||!d.attachment_id){if(curThread===tk)appendMsg('sync','附件上传失败: 响应无效');return;}
+    if(!pendingByThread[tk])pendingByThread[tk]=[];
+    pendingByThread[tk].push(d);
+    if(curThread===tk)renderAtts();
+  }catch{if(curThread===tk)appendMsg('sync','附件上传失败: 网络错误');}
+}
+function renderAtts(){const atts=pendingByThread[curThread]||[];$('attBar').textContent=atts.map(a=>a.filename).join(', ');}
 $('pickFileBtn').onclick=()=>$('fileInput').click();
 $('fileInput').onchange=async e=>{for(const f of e.target.files)await uploadFile(f);e.target.value='';};
 $('msgInput').addEventListener('paste',async e=>{for(const it of e.clipboardData?.items||[]){if(it.kind==='file'){const f=it.getAsFile();if(f)await uploadFile(f);}}});
-$('composeForm').onsubmit=async e=>{e.preventDefault();const text=$('msgInput').value.trim();if(!text&&!pendingAtts.length)return;$('msgInput').value='';appendMsg('user',text||(pendingAtts.map(a=>a.filename).join(', ')));const body={text,specialist:$('specSel').value||null,workspace:$('wsInput').value.trim()||null,attachment_ids:pendingAtts.map(a=>a.attachment_id)};pendingAtts=[];renderAtts();const d=await(await api('/api/threads/'+encodeURIComponent(curThread)+'/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();if(d.steered)appendMsg('sync','已注入当前运行中的任务');loadThreads();};
+$('composeForm').onsubmit=async e=>{
+  e.preventDefault();
+  const tk=curThread,myGen=viewGen,input=$('msgInput');
+  const text=input.value.trim();
+  const atts=pendingByThread[tk]||[];
+  if(!text&&!atts.length)return;
+  const body={text,specialist:$('specSel').value||null,workspace:$('wsInput').value.trim()||null,attachment_ids:atts.map(a=>a.attachment_id)};
+  try{
+    const r=await api('/api/threads/'+encodeURIComponent(tk)+'/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(!r.ok){if(curThread===tk&&myGen===viewGen)appendMsg('sync','发送失败: '+r.status+'；草稿和附件已保留');return;}
+    const d=await r.json();
+    if(!d||d.ok===false){if(curThread===tk&&myGen===viewGen)appendMsg('sync','发送失败；草稿和附件已保留');return;}
+    const sentIds=new Set(body.attachment_ids);
+    pendingByThread[tk]=(pendingByThread[tk]||[]).filter(a=>!sentIds.has(a.attachment_id));
+    if(curThread===tk&&myGen===viewGen){
+      if(input.value.trim()===text)input.value='';
+      appendMsg('user',text||atts.map(a=>a.filename).join(', '));
+      renderAtts();
+      if(d.steered)appendMsg('sync','已注入当前运行中的任务');
+    }
+    loadThreads();
+  }catch{if(curThread===tk&&myGen===viewGen)appendMsg('sync','发送失败: 网络错误；草稿和附件已保留');}
+};
 $('stopBtn').onclick=()=>api('/api/threads/'+encodeURIComponent(curThread)+'/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'stop'})});
 $('archBtn').onclick=async()=>{await api('/api/threads/'+encodeURIComponent(curThread)+'/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'archive'})});loadThreads();};
-$('approveBtn').onclick=async()=>{$('decisionBar').classList.add('hidden');await api('/api/threads/'+encodeURIComponent(curThread)+'/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'decide',decision:'approve',approval_id:curApproval})});};
-$('rejectBtn').onclick=async()=>{$('decisionBar').classList.add('hidden');await api('/api/threads/'+encodeURIComponent(curThread)+'/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'decide',decision:'reject',approval_id:curApproval})});};
+async function decide(decision){
+  const tk=curThread,myGen=viewGen,approval=curApproval;
+  try{
+    const r=await api('/api/threads/'+encodeURIComponent(tk)+'/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'decide',decision,approval_id:approval})});
+    const d=await r.json().catch(()=>({}));
+    if(r.ok&&d.ok){
+      if(curThread===tk&&myGen===viewGen&&curApproval===approval){curApproval='';$('decisionBar').classList.add('hidden');}
+    }else if(curThread===tk&&myGen===viewGen){appendMsg('sync','拍板失败: '+r.status+'；请重试');}
+  }catch{if(curThread===tk&&myGen===viewGen)appendMsg('sync','拍板失败: 网络错误；请重试');}
+}
+$('approveBtn').onclick=()=>decide('approve');
+$('rejectBtn').onclick=()=>decide('reject');
 boot();
 </script>
 </body>
