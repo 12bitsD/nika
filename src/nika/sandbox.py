@@ -486,7 +486,7 @@ def _profile_mounts(
                 target = (
                     "/workspace"
                     if index == 0
-                    else f"/workspace/{root.expanduser().name}"
+                    else f"/workspace/{index}-{root.expanduser().name}"
                 )
                 mounts.append(
                     BindMountSpec(root.expanduser(), target, read_only)
@@ -707,6 +707,9 @@ def register_sandbox_tools(
         if not _valid_git_ref(branch):
             return Completed(f"Invalid git ref: {branch}", is_error=True)
         target = resolve_read_path(repo_raw, roots)
+        env = _sanitize_env(os.environ)
+        if "SSH_AUTH_SOCK" in os.environ:
+            env["SSH_AUTH_SOCK"] = os.environ["SSH_AUTH_SOCK"]
         res = await _run_subproc(
             [
                 "git",
@@ -721,7 +724,7 @@ def register_sandbox_tools(
             max_seconds=60.0,
             cancel=ctx.cancel,
             cwd=target,
-            env=_sanitize_env(os.environ),
+            env=env,
         )
         combined = f"{res.stdout}\n{res.stderr}".strip()
         return Completed(

@@ -228,9 +228,12 @@ def _run_grep_sync(target: Path, pattern: str) -> Completed:
     rx = re.compile(pattern)
     hits: list[str] = []
     for f in _collect_grep_files(target):
-        if f.stat().st_size > 2 * 1024 * 1024:
+        try:
+            if f.stat().st_size > 2 * 1024 * 1024:
+                continue
+            hits.extend(_grep_single_file(f, rx, 60 - len(hits)))
+        except OSError:
             continue
-        hits.extend(_grep_single_file(f, rx, 60 - len(hits)))
         if len(hits) >= 60:
             break
     if not hits:
