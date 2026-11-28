@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import signal
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -32,6 +34,8 @@ from nextloop import (
 from .tools import NikaToolRuntime
 
 HOOK_VETO_EXIT_CODE = 2
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,22 @@ def _list_executables(directory: Path) -> list[Path]:
     ]
 
 
+async def _kill_hook_process_group(
+    proc: asyncio.subprocess.Process,
+    comm: asyncio.Task[tuple[bytes, bytes]],
+) -> None:
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(TimeoutError):
+        await asyncio.wait_for(asyncio.shield(comm), timeout=2.0)
+    if not comm.done():
+        comm.cancel()
+        with suppress(asyncio.CancelledError):
+            await comm
+    with suppress(TimeoutError):
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+
 async def _exec_hook_script(
     script: Path, payload_bytes: bytes, max_seconds: float
 ) -> tuple[int | None, str, str, bool]:
@@ -61,10 +81,12 @@ async def _exec_hook_script(
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
     )
+    comm = asyncio.create_task(proc.communicate(payload_bytes))
     try:
         out_b, err_b = await asyncio.wait_for(
-            proc.communicate(payload_bytes), timeout=max_seconds
+            asyncio.shield(comm), timeout=max_seconds
         )
         return (
             proc.returncode,
@@ -73,10 +95,26 @@ async def _exec_hook_script(
             False,
         )
     except TimeoutError:
-        proc.kill()
-        with suppress(Exception):
-            await proc.communicate()
+        await _kill_hook_process_group(proc, comm)
         return None, "", f"Hook timed out after {max_seconds}s", True
+    except asyncio.CancelledError:
+        await _kill_hook_process_group(proc, comm)
+        raise
+
+
+def _read_tool_spec(entry: Path) -> ToolSpec:
+    meta = json.loads((entry / "tool.json").read_text(encoding="utf-8"))
+    if not isinstance(meta, Mapping):
+        raise TypeError("tool.json must contain an object")
+    return ToolSpec(
+        name=str(meta.get("name") or entry.name),
+        description=str(meta.get("description", "Custom Yomi tool")),
+        parameters=dict(
+            meta.get("parameters") or {"type": "object", "properties": {}}
+        ),
+        mode=ToolExecutionMode.EXCLUSIVE,
+        effect=ToolEffect.NON_IDEMPOTENT,
+    )
 
 
 class YomiExtensionEngine:
@@ -175,6 +213,8 @@ class YomiExtensionEngine:
                 session_id=session_id,
                 specialist=specialist,
             )
+            for warning in res.warnings:
+                logger.warning("pre_tool_use %s: %s", tool_name, warning)
             return res.allowed, res.reason
 
         runtime.set_pre_tool_hook(_hook)
@@ -194,17 +234,13 @@ class YomiExtensionEngine:
                 continue
             if run_file.is_symlink() or not os.access(run_file, os.X_OK):
                 continue
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            spec = ToolSpec(
-                name=str(meta.get("name") or entry.name),
-                description=str(meta.get("description", "Custom Yomi tool")),
-                parameters=dict(
-                    meta.get("parameters")
-                    or {"type": "object", "properties": {}}
-                ),
-                mode=ToolExecutionMode.EXCLUSIVE,
-                effect=ToolEffect.NON_IDEMPOTENT,
-            )
+            try:
+                spec = _read_tool_spec(entry)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                logger.warning(
+                    "Skipping malformed tool %s: %s", entry.name, exc
+                )
+                continue
             found.append((spec, run_file))
         return found
 
@@ -230,7 +266,10 @@ class YomiExtensionEngine:
                 )
                 if timed_out:
                     return Completed(err, is_error=True)
-                combined = out or err or f"(exit {rc})"
+                if out and err:
+                    combined = f"{out}\n[stderr]\n{err}"
+                else:
+                    combined = out or err or f"(exit {rc})"
                 return Completed(combined, is_error=(rc != 0))
 
             runtime.register(spec, _invoke)
