@@ -2,8 +2,8 @@
 
 Spec / Ownership:
 - RPC chain: method enum validated upstream by POCKET_TOOL_SPEC ->
-  PocketRpcClient attaches request_id on mutations, converts mutation timeouts
-  to UncertainSettled, and forwards server error payloads verbatim.
+  PocketRpcClient attaches request_id on mutations, converts mutation transport
+  failures to UncertainSettled, and forwards server error payloads verbatim.
 - Webhook chain: single-pass bearer auth + callback URL origin SSRF guard ->
   IngressEnvelope.
 - Callback chain: POST result_summary, stay silent on 409 CANCELLED/EXPIRED,
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -58,6 +59,8 @@ FEISHU_NOTIFY_KEYWORDS = (
     "ping me",
 )
 SILENT_409_CODES = frozenset({"DELIVERY_CANCELLED", "DELIVERY_EXPIRED"})
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -131,7 +134,7 @@ class PocketRpcClient:
         params: Mapping[str, Any],
         operation_id: str | None = None,
     ) -> ToolOutcome:
-        """Forward RPC call to Pocket; mutation timeouts return UncertainSettled."""
+        """Forward RPC call; mutation transport failures are uncertain."""
         body: dict[str, Any] = {"source": "agent", "params": dict(params)}
         req_key = operation_id or new_id("op")
         if method not in POCKET_READ_METHODS:
@@ -151,7 +154,15 @@ class PocketRpcClient:
                 "query current state before retrying."
             )
         except httpx.HTTPError as exc:
-            return Completed(f"Pocket transport error: {exc}", is_error=True)
+            if method in POCKET_READ_METHODS:
+                return Completed(
+                    f"Pocket transport error: {exc}", is_error=True
+                )
+            return UncertainSettled(
+                f"Pocket mutation '{method}' had a transport error "
+                f"(request_id=nika_{req_key}): {exc}; "
+                "query current state before retrying."
+            )
         if resp.status_code >= 400:
             code, msg = _extract_rpc_error(resp)
             return Completed(f"{resp.status_code} {code}: {msg}", is_error=True)
@@ -236,13 +247,26 @@ def _valid_callback_url(raw_url: str, allowed_origin: str) -> bool:
     parts = urlsplit(raw_url.strip())
     if parts.scheme not in ("http", "https") or not parts.hostname:
         return False
+    try:
+        port = parts.port
+    except ValueError:
+        return False
     if not allowed_origin.strip():
         return True
     base = urlsplit(allowed_origin.strip())
-    return (parts.scheme, parts.hostname, parts.port) == (
+    try:
+        base_port = base.port
+    except ValueError:
+        return False
+    default_ports = {"http": 80, "https": 443}
+    effective_port = port if port is not None else default_ports[parts.scheme]
+    effective_base_port = (
+        base_port if base_port is not None else default_ports.get(base.scheme)
+    )
+    return (parts.scheme, parts.hostname, effective_port) == (
         base.scheme,
         base.hostname,
-        base.port,
+        effective_base_port,
     )
 
 
@@ -337,5 +361,18 @@ class PocketAdapter:
             _should_escalate(notice) or resp.status_code >= 400
         )
         if should_ping:
-            await self._feishu.send_card(target.notify_channel_id, notice.text)
+            if 200 <= resp.status_code < 300:
+                try:
+                    await self._feishu.send_card(
+                        target.notify_channel_id, notice.text
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Pocket callback delivered; Feishu escalation failed: %s",
+                        exc,
+                    )
+            else:
+                await self._feishu.send_card(
+                    target.notify_channel_id, notice.text
+                )
         resp.raise_for_status()

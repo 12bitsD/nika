@@ -15,6 +15,7 @@ from nextloop import (
     ModelResponse,
     SQLiteEventStore,
     ToolCall,
+    UncertainSettled,
 )
 
 from nika.contracts import (
@@ -33,8 +34,10 @@ from nika.packs import load_specialist_packs
 from nika.pocket import (
     PocketAdapter,
     PocketAdapterDeps,
+    PocketCallbackNotice,
     PocketRpcClient,
     PocketWebhookRequest,
+    _valid_callback_url,
     register_pocket_tools,
 )
 from nika.scheduler import (
@@ -558,3 +561,158 @@ async def test_deliver_retry_preserves_receipts_and_lock(
     finally:
         store.close()
         await ledger.close()
+
+
+async def test_feishu_doc_long_fence_does_not_close_on_short_run() -> None:
+    initial = (
+        "# Guide\n\n## Setup\n````markdown\n```\n## not a heading\n```\n````\n\n"
+        "## Target\nold\n"
+    )
+    store = InMemoryFeishuDocStore({"doc_long_fence": initial})
+    runtime = NikaToolRuntime()
+    register_feishu_doc_tools(runtime, store)
+    result = await runtime.invoke_direct(
+        "feishu_doc", {"action": "read", "doc_token": "doc_long_fence"}
+    )
+    assert result.is_error is False
+    assert result.content.startswith("[H2 Sections: Setup, Target]")
+
+
+async def test_feishu_doc_append_rejects_duplicate_normalized_heading() -> None:
+    initial = "# Doc\n\n## Existing\nkeep\n"
+    store = InMemoryFeishuDocStore({"doc_duplicate": initial})
+    runtime = NikaToolRuntime()
+    register_feishu_doc_tools(runtime, store)
+    result = await runtime.invoke_direct(
+        "feishu_doc",
+        {
+            "action": "append",
+            "doc_token": "doc_duplicate",
+            "heading": "## Existing",
+            "content": "duplicate body",
+        },
+    )
+    assert result.is_error is True
+    assert "already exists" in result.content
+    assert await store.read_doc("doc_duplicate") == initial
+
+
+async def test_feishu_doc_replace_preserves_untouched_source_spans() -> None:
+    initial = (
+        "# Doc\n\n\n"
+        "## Keep\n  indented\n\n\n"
+        "## Target\nold\n\n"
+        "## After\n\tkeep tab  \n\n"
+    )
+    expected = (
+        "# Doc\n\n\n"
+        "## Keep\n  indented\n\n\n"
+        "## Target\nnew\n\n"
+        "## After\n\tkeep tab  \n\n"
+    )
+    store = InMemoryFeishuDocStore({"doc_spans": initial})
+    runtime = NikaToolRuntime()
+    register_feishu_doc_tools(runtime, store)
+    result = await runtime.invoke_direct(
+        "feishu_doc",
+        {
+            "action": "replace_section",
+            "doc_token": "doc_spans",
+            "heading": "Target",
+            "content": "new",
+        },
+    )
+    assert result.is_error is False
+    assert await store.read_doc("doc_spans") == expected
+
+
+def test_callback_url_rejects_malformed_ports_without_raising() -> None:
+    assert _valid_callback_url("https://example.com:bad/cb", "") is False
+    assert (
+        _valid_callback_url(
+            "https://example.com:bad/cb", "https://example.com"
+        )
+        is False
+    )
+    assert (
+        _valid_callback_url("https://example.com/cb", "https://example.com:bad")
+        is False
+    )
+
+
+def test_callback_url_normalizes_default_ports_and_allows_empty_origin(
+) -> None:
+    assert (
+        _valid_callback_url(
+            "https://example.com:443/cb", "https://example.com"
+        )
+        is True
+    )
+    assert (
+        _valid_callback_url(
+            "http://example.com/cb", "http://example.com:80"
+        )
+        is True
+    )
+    assert (
+        _valid_callback_url(
+            "https://example.com:444/cb", "https://example.com"
+        )
+        is False
+    )
+    assert _valid_callback_url("http://other.example/cb", "") is True
+
+
+async def test_pocket_mutation_transport_error_is_uncertain() -> None:
+    def _disconnect(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection dropped", request=request)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_disconnect),
+        base_url="http://pocket.local",
+    ) as client:
+        rpc = PocketRpcClient("http://pocket.local", "tok", client)
+        mutation = await rpc.call("event.set", {}, operation_id="op_disconnect")
+        assert isinstance(mutation, UncertainSettled)
+
+        read = await rpc.call("event.list", {})
+        assert isinstance(read, Completed)
+        assert read.is_error is True
+
+
+class _EscalationFailureTransport(RecordedFeishuTransport):
+    async def send_card(self, channel_id: str, text: str) -> str:
+        del channel_id, text
+        raise RuntimeError("Feishu escalation failed")
+
+
+async def test_pocket_callback_success_tolerates_escalation_failure() -> None:
+    requests: list[httpx.Request] = []
+
+    def _accepted(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_accepted),
+        base_url="http://pocket.local",
+    ) as client:
+        adapter = PocketAdapter(
+            PocketAdapterDeps(
+                webhook_secret="secret",
+                http_client=client,
+                feishu_transport=_EscalationFailureTransport(),
+                owner_dm_channel="oc_owner",
+            )
+        )
+        target = ReplyTarget(
+            kind=ReplyKind.POCKET_CALLBACK,
+            callback_url="http://pocket.local/v1/deliveries/d1/result",
+            callback_token="callback-token",
+            notify_channel_id="oc_owner",
+            metadata={"notify_requested": True},
+        )
+        await adapter.deliver_callback(
+            PocketCallbackNotice(target=target, text="done")
+        )
+    assert len(requests) == 1

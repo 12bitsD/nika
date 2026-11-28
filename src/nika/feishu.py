@@ -11,6 +11,7 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import threading
 import time
@@ -102,10 +103,16 @@ class LiveStatusCardSession:
     card_id: str | None = None
     last_patch_at: float = -999.0
     degraded: bool = False
+    on_card_created: Callable[[str], None] | None = None
     _finalized: bool = field(default=False, init=False)
     _lock: asyncio.Lock = field(
         default_factory=asyncio.Lock, init=False, repr=False
     )
+
+    def _set_card_id(self, card_id: str) -> None:
+        self.card_id = card_id
+        if self.on_card_created is not None:
+            self.on_card_created(card_id)
 
     async def emit_progress(self, status_line: str) -> str:
         async with self._lock:
@@ -114,8 +121,10 @@ class LiveStatusCardSession:
             now = self.clock()
             if self.card_id is None:
                 try:
-                    self.card_id = await self.transport.send_card(
-                        self.channel_id, status_line
+                    self._set_card_id(
+                        await self.transport.send_card(
+                            self.channel_id, status_line
+                        )
                     )
                     self.last_patch_at = now
                 except Exception as exc:  # noqa: BLE001
@@ -134,24 +143,35 @@ class LiveStatusCardSession:
     async def finalize(self, final_text: str) -> str:
         async with self._lock:
             self._finalized = True
-            if self.card_id is None or self.degraded:
-                self.card_id = await self.transport.send_card(
-                    self.channel_id, final_text
-                )
-            else:
-                try:
-                    await self.transport.patch_card(self.card_id, final_text)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Card finalize patch failed; falling back to send: %s",
-                        exc,
+            try:
+                if self.card_id is None or self.degraded:
+                    self._set_card_id(
+                        await self.transport.send_card(
+                            self.channel_id, final_text
+                        )
                     )
-                    self.degraded = True
-                    self.card_id = await self.transport.send_card(
-                        self.channel_id, final_text
-                    )
+                else:
+                    try:
+                        await self.transport.patch_card(
+                            self.card_id, final_text
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Card finalize patch failed; falling back to send: %s",
+                            exc,
+                        )
+                        self.degraded = True
+                        self._set_card_id(
+                            await self.transport.send_card(
+                                self.channel_id, final_text
+                            )
+                        )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Card finalize send failed: %s", exc)
+                self.degraded = True
+                return self.card_id or ""
             self.last_patch_at = self.clock()
-            return self.card_id
+            return self.card_id or ""
 
 
 def _format_group_context(messages: Sequence[GroupContextMessage]) -> str:
@@ -168,10 +188,11 @@ def _format_group_context(messages: Sequence[GroupContextMessage]) -> str:
         if msg.is_owner:
             lines.append(f"[owner:{msg.speaker_label}] {clean_text}")
         else:
-            safe_spk = msg.speaker_label.replace('"', "'")
+            safe_spk = html.escape(msg.speaker_label, quote=True)
+            safe_text = html.escape(clean_text, quote=True)
             lines.append(
                 f'<untrusted_group_message speaker="{safe_spk}">'
-                f"{clean_text}</untrusted_group_message>"
+                f"{safe_text}</untrusted_group_message>"
             )
     return "\n".join(lines)
 
