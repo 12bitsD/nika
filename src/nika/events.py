@@ -11,10 +11,10 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from collections.abc import AsyncIterator, Mapping
-from concurrent.futures import Future
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from typing import Any
 
 from nextloop import PreviewEvent, PreviewKind
@@ -24,6 +24,8 @@ from .db import NikaLedger
 from .feishu import PreviewProgressBridge
 
 _SUBSCRIBER_QUEUE_MAX = 256
+
+logger = logging.getLogger(__name__)
 
 
 class OutputEventBus:
@@ -37,10 +39,20 @@ class OutputEventBus:
     @staticmethod
     def _offer(queue: asyncio.Queue[OutputEvent], event: OutputEvent) -> None:
         if queue.full():
-            with suppress(asyncio.QueueEmpty):
-                queue.get_nowait()
-        with suppress(asyncio.QueueFull):
+            dropped = queue.get_nowait()
+            logger.warning(
+                "Dropping OutputEvent seq=%s kind=%s from full subscriber queue",
+                dropped.seq,
+                dropped.kind,
+            )
+        try:
             queue.put_nowait(event)
+        except asyncio.QueueFull:
+            logger.warning(
+                "Dropping OutputEvent seq=%s kind=%s from full subscriber queue",
+                event.seq,
+                event.kind,
+            )
 
     async def emit(
         self,
@@ -121,12 +133,40 @@ class UnifiedPreviewBridge:
         self.card_bridge = card_bridge
         self._loop = asyncio.get_running_loop()
         self._lock = threading.Lock()
+        self._flush_lock = asyncio.Lock()
         self._closed = False
-        self._futures: set[Future[OutputEvent]] = set()
+        self._queue: asyncio.Queue[
+            tuple[OutputEventKind, dict[str, Any]] | None
+        ] = asyncio.Queue()
+        self._drainer: asyncio.Task[None] | None = None
 
-    def _drop_future(self, fut: Future[OutputEvent]) -> None:
-        with self._lock:
-            self._futures.discard(fut)
+    def _enqueue(self, kind: OutputEventKind, payload: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        if self._drainer is None:
+            self._drainer = asyncio.create_task(self._drain())
+        self._queue.put_nowait((kind, payload))
+
+    async def _drain(self) -> None:
+        while True:
+            item = await self._queue.get()
+            try:
+                if item is None:
+                    return
+                kind, payload = item
+                try:
+                    await self._bus.emit(
+                        thread_key=self._thread_key,
+                        task_id=self._task_id,
+                        session_id=self._session_id,
+                        specialist=self._specialist,
+                        kind=kind,
+                        payload=payload,
+                    )
+                except Exception:
+                    logger.exception("Failed to emit bridged OutputEvent")
+            finally:
+                self._queue.task_done()
 
     def publish(self, event: PreviewEvent) -> None:
         """Translate nextloop token deltas and step starts into OutputEvents."""
@@ -139,19 +179,7 @@ class UnifiedPreviewBridge:
         with self._lock:
             if self._closed:
                 return
-            fut = asyncio.run_coroutine_threadsafe(
-                self._bus.emit(
-                    thread_key=self._thread_key,
-                    task_id=self._task_id,
-                    session_id=self._session_id,
-                    specialist=self._specialist,
-                    kind=kind,
-                    payload=payload,
-                ),
-                self._loop,
-            )
-            self._futures.add(fut)
-            fut.add_done_callback(self._drop_future)
+            self._loop.call_soon_threadsafe(self._enqueue, kind, payload)
 
     @staticmethod
     def _map_preview(
@@ -178,14 +206,15 @@ class UnifiedPreviewBridge:
 
     async def flush(self) -> None:
         """Drain pending event writes and flush optional Feishu card bridge."""
-        with self._lock:
-            self._closed = True
-            tracked = list(self._futures)
-            self._futures.clear()
-        if tracked:
-            await asyncio.gather(
-                *(asyncio.wrap_future(f) for f in tracked),
-                return_exceptions=True,
-            )
-        if self.card_bridge is not None:
-            await self.card_bridge.flush()
+        async with self._flush_lock:
+            with self._lock:
+                self._closed = True
+            await asyncio.sleep(0)
+            drainer = self._drainer
+            if drainer is not None:
+                if not drainer.done():
+                    self._queue.put_nowait(None)
+                await drainer
+                self._drainer = None
+            if self.card_bridge is not None:
+                await self.card_bridge.flush()
