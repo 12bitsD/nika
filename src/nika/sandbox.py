@@ -14,9 +14,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import signal
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -35,6 +33,7 @@ from .config import (
     SandboxProfileConfig,
     validate_colima_mount_paths,
 )
+from .proc import run_bounded_process
 from .tools import NikaToolRuntime
 from .workspace import _sanitize_env, resolve_read_path
 
@@ -42,7 +41,6 @@ _SAFE_CNAME_RE = re.compile(r"[^a-zA-Z0-9_.-]")
 _REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _GIT_REF_FORBIDDEN_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
 _SUBPROCESS_OUTPUT_LIMIT = 64 * 1024
-_POST_KILL_WAIT_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -79,47 +77,6 @@ class ExecBackend(Protocol):
     async def close(self) -> None: ...
 
 
-async def _read_capped(stream: asyncio.StreamReader) -> bytes:
-    data = bytearray()
-    while True:
-        chunk = await stream.read(8192)
-        if not chunk:
-            break
-        remaining = _SUBPROCESS_OUTPUT_LIMIT - len(data)
-        if remaining > 0:
-            data.extend(chunk[:remaining])
-    return bytes(data)
-
-
-async def _collect_process_output(
-    proc: asyncio.subprocess.Process,
-) -> tuple[bytes, bytes, int]:
-    if proc.stdout is None or proc.stderr is None:
-        raise RuntimeError("Subprocess output pipes were not created")
-    out_b, err_b = await asyncio.gather(
-        _read_capped(proc.stdout), _read_capped(proc.stderr)
-    )
-    return out_b, err_b, await proc.wait()
-
-
-async def _kill_and_reap(
-    proc: asyncio.subprocess.Process,
-    comm: asyncio.Task[tuple[bytes, bytes, int]],
-) -> None:
-    with suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
-    try:
-        await asyncio.wait_for(
-            asyncio.shield(comm), timeout=_POST_KILL_WAIT_SECONDS
-        )
-    except TimeoutError:
-        comm.cancel()
-        with suppress(asyncio.CancelledError):
-            await comm
-    with suppress(TimeoutError):
-        await asyncio.wait_for(proc.wait(), timeout=_POST_KILL_WAIT_SECONDS)
-
-
 async def _run_subproc(
     argv: Sequence[str],
     *,
@@ -128,51 +85,28 @@ async def _run_subproc(
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> ExecResult:
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=str(cwd) if cwd is not None else None,
-        env=dict(env) if env is not None else None,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
+    result = await run_bounded_process(
+        argv,
+        cwd=cwd,
+        env=env,
+        max_seconds=max_seconds,
+        cancel=cancel,
+        max_output_bytes=_SUBPROCESS_OUTPUT_LIMIT,
     )
-    comm = asyncio.create_task(_collect_process_output(proc))
-    wait_set: set[asyncio.Task[Any]] = {comm}
-    cancel_task: asyncio.Task[bool] | None = None
-    if cancel is not None:
-        cancel_task = asyncio.create_task(cancel.wait())
-        wait_set.add(cancel_task)
-    try:
-        done, _ = await asyncio.wait(
-            wait_set,
-            timeout=max_seconds,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if cancel_task in done or (cancel is not None and cancel.is_set()):
-            await _kill_and_reap(proc, comm)
-            return ExecResult("", "Command cancelled", -1, cancelled=True)
-        if comm not in done:
-            await _kill_and_reap(proc, comm)
-            return ExecResult(
-                "",
-                f"Command timed out after {max_seconds}s",
-                -1,
-                timed_out=True,
-            )
-        out_b, err_b, returncode = await comm
+    if result.cancelled:
+        return ExecResult("", "Command cancelled", -1, cancelled=True)
+    if result.timed_out:
         return ExecResult(
-            stdout=out_b.decode("utf-8", errors="replace"),
-            stderr=err_b.decode("utf-8", errors="replace"),
-            returncode=returncode,
+            "",
+            f"Command timed out after {max_seconds}s",
+            -1,
+            timed_out=True,
         )
-    except asyncio.CancelledError:
-        await _kill_and_reap(proc, comm)
-        raise
-    finally:
-        if cancel_task is not None:
-            cancel_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await cancel_task
+    return ExecResult(
+        stdout=result.stdout,
+        stderr=result.stderr,
+        returncode=result.returncode if result.returncode is not None else -1,
+    )
 
 
 def validate_bind_mounts(

@@ -12,11 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import math
-import os
 import re
-import signal
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,6 +29,7 @@ from nextloop import (
 )
 
 from .contracts import SpecialistId
+from .proc import BoundedProcessResult, run_bounded_process
 from .tools import NikaToolRuntime
 
 PROTECTED_LOWER = frozenset(
@@ -241,58 +239,11 @@ def _run_grep_sync(target: Path, pattern: str) -> Completed:
     return Completed("\n".join(hits[:60]))
 
 
-def _kill_process_group(pid: int) -> None:
-    with suppress(ProcessLookupError, PermissionError):
-        os.killpg(pid, signal.SIGKILL)
-
-
-async def _read_bash_stream(stream: asyncio.StreamReader) -> bytes:
-    data = bytearray()
-    while True:
-        chunk = await stream.read(8192)
-        if not chunk:
-            break
-        remaining = 64 * 1024 - len(data)
-        if remaining > 0:
-            data.extend(chunk[:remaining])
-    return bytes(data)
-
-
-async def _collect_bash_process_output(
-    proc: asyncio.subprocess.Process,
-) -> tuple[bytes, bytes, int]:
-    if proc.stdout is None or proc.stderr is None:
-        raise RuntimeError("Bash output pipes were not created")
-    out_b, err_b = await asyncio.gather(
-        _read_bash_stream(proc.stdout), _read_bash_stream(proc.stderr)
-    )
-    return out_b, err_b, await proc.wait()
-
-
-async def _reap_bash_process(
-    proc: asyncio.subprocess.Process,
-    comm_task: asyncio.Task[tuple[bytes, bytes, int]],
-) -> None:
-    _kill_process_group(proc.pid)
-    with suppress(TimeoutError):
-        await asyncio.wait_for(asyncio.shield(comm_task), timeout=2.0)
-    if not comm_task.done():
-        comm_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await comm_task
-    with suppress(TimeoutError):
-        await asyncio.wait_for(proc.wait(), timeout=2.0)
-
-
-def _decode_bash_result(
-    out_b: bytes, err_b: bytes, returncode: int | None
-) -> Completed:
-    combined = (
-        out_b.decode("utf-8", errors="replace")[:32_000]
-        + err_b.decode("utf-8", errors="replace")[:32_000]
-    ).strip()
+def _decode_bash_result(result: BoundedProcessResult) -> Completed:
+    combined = (result.stdout[:32_000] + result.stderr[:32_000]).strip()
     return Completed(
-        combined or f"(exit {returncode})", is_error=(returncode != 0)
+        combined or f"(exit {result.returncode})",
+        is_error=(result.returncode != 0),
     )
 
 
@@ -303,44 +254,23 @@ async def _run_bash_command(
     limit: _BashLimit,
 ) -> ToolOutcome:
     """Execute bash in a new session; SIGKILL entire pgid on cancel or timeout."""
-    proc = await asyncio.create_subprocess_exec(
-        "/bin/bash",
-        "-lc",
-        command,
-        cwd=str(cwd),
-        env=dict(clean_env),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
+    result = await run_bounded_process(
+        ["/bin/bash", "-lc", command],
+        cwd=cwd,
+        env=clean_env,
+        max_seconds=limit.timeout,
+        cancel=limit.cancel,
     )
-    comm_task = asyncio.create_task(_collect_bash_process_output(proc))
-    cancel_task = asyncio.create_task(limit.cancel.wait())
-    try:
-        done, _ = await asyncio.wait(
-            {comm_task, cancel_task},
-            timeout=limit.timeout,
-            return_when=asyncio.FIRST_COMPLETED,
+    if result.cancelled:
+        return Cancelled(
+            settled=True, partial_content="Command cancelled; pgid killed"
         )
-        if limit.cancel.is_set() or cancel_task in done:
-            await _reap_bash_process(proc, comm_task)
-            return Cancelled(
-                settled=True, partial_content="Command cancelled; pgid killed"
-            )
-        if comm_task not in done:
-            await _reap_bash_process(proc, comm_task)
-            return Completed(
-                f"Command timed out after {limit.timeout}s (process group killed)",
-                is_error=True,
-            )
-        out_b, err_b, returncode = await comm_task
-        return _decode_bash_result(out_b, err_b, returncode)
-    except asyncio.CancelledError:
-        await _reap_bash_process(proc, comm_task)
-        raise
-    finally:
-        cancel_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await cancel_task
+    if result.timed_out:
+        return Completed(
+            f"Command timed out after {limit.timeout}s (process group killed)",
+            is_error=True,
+        )
+    return _decode_bash_result(result)
 
 
 WRITE_SPEC = ToolSpec(
