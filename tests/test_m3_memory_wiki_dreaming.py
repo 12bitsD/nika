@@ -6,9 +6,14 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+import threading
+import time
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
+import pytest
 from nextloop import (
     CandidateRequest,
     EventType,
@@ -21,6 +26,7 @@ from nextloop import (
 )
 from nextloop.events.codec import message_to_data
 
+import nika.wiki_registry as wiki_module
 from nika.attachments import AttachmentStore
 from nika.config import WikiRepoConfig
 from nika.contracts import (
@@ -658,3 +664,275 @@ async def test_interrupted_recovery_one_click_resume_and_pocket_archive(
         await sched.close()
         await ledger.close()
         store.close()
+
+
+def test_wiki_frontmatter_fences_symlinks_and_invalid_dates(
+    tmp_path: Path,
+) -> None:
+    root = _init_git_repo(
+        tmp_path / "safe-wiki",
+        {
+            "wiki/protected.md": (
+                "---\ntitle: Protected\nstate: \"active\"\n---\nBody\n"
+            ),
+            "wiki/duplicate.md": (
+                "---\ntitle: Duplicate\nstate: draft\n"
+                "state: 'confirmed'\n---\nBody\n"
+            ),
+            "wiki/spaced.md": (
+                "---\ntitle: Spaced\nstate: \" active \"\n---\nBody\n"
+            ),
+            "wiki/commented.md": (
+                "---\ntitle: Commented\nstate: 'active'#comment\n---\nBody\n"
+            ),
+            "wiki/fenced.md": (
+                "---\ntitle: Fenced\nupdated: 2026-11-01\n---\n"
+                "## Agent Context\nfirst\n```python\n## Fake Section\ninside\n```\n"
+                "still context\n~~~text\n## Other Fake\n~~~\n"
+                "## Real Section\nreal\n"
+            ),
+            "wiki/bad-date.md": (
+                "---\ntitle: Bad Date\nupdated: 2026-99-99\n---\nBody\n"
+            ),
+        },
+    )
+    outside = tmp_path / "outside.md"
+    outside.write_text("OUTSIDE_SECRET_MATCH\n", encoding="utf-8")
+    (root / "wiki/escape.md").symlink_to(outside)
+    registry = WikiRegistry(
+        {
+            "safe": WikiRepoConfig(
+                name="safe", root_path=root, default_state="draft"
+            )
+        }
+    )
+
+    for rel_path in (
+        "wiki/protected.md",
+        "wiki/duplicate.md",
+        "wiki/spaced.md",
+        "wiki/commented.md",
+    ):
+        with pytest.raises(PermissionError):
+            registry.propose_or_write_sync("safe", rel_path, "overwrite")
+
+    registry.propose_or_write_sync(
+        "safe",
+        "wiki/inbox/new.md",
+        "---\nstate: active\nstate: 'confirmed'\n---\nBody\n",
+    )
+    written = (root / "wiki/inbox/new.md").read_text(encoding="utf-8")
+    assert written.count("state:") == 1
+    assert "state: draft" in written
+    assert "active" not in written and "confirmed" not in written
+
+    outline = registry.locate_sync("safe", "Fenced")
+    assert "## Agent Context" in outline
+    assert "## Real Section" in outline
+    assert "Fake Section" not in outline
+    section = registry.read_sync("safe", "wiki/fenced.md")
+    assert "still context" in section
+    assert "## Real Section" not in section
+    with pytest.raises(ValueError):
+        registry.read_sync("safe", "wiki/fenced.md", section="Fake Section")
+
+    assert "No Wiki matches" in registry.locate_sync(
+        "safe", "OUTSIDE_SECRET_MATCH"
+    )
+    report = lint_wiki_repos(
+        registry, now=datetime(2026, 11, 28, tzinfo=UTC)
+    )
+    assert "safe:wiki/bad-date.md" in report.orphan_pages
+    assert all("escape.md" not in item for item in report.orphan_pages)
+
+
+def test_wiki_git_isolation_timeouts_and_precommit_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _init_git_repo(
+        tmp_path / "git-wiki",
+        {
+            "wiki/note.md": "---\nstate: draft\n---\nOriginal\n",
+            "INDEX.md": "# Index\n",
+            "unrelated.md": "original sibling\n",
+        },
+    )
+    postprocess = (
+        "from pathlib import Path; "
+        "Path('INDEX.md').write_text('# Generated\\n', encoding='utf-8')"
+    )
+    registry = WikiRegistry(
+        {
+            "git": WikiRepoConfig(
+                name="git",
+                root_path=root,
+                default_state="draft",
+                validate_cmd=("python3", "-c", "pass"),
+                post_write_cmd=("python3", "-c", postprocess),
+            )
+        }
+    )
+    (root / "unrelated.md").write_text("dirty sibling\n", encoding="utf-8")
+    _git(root, "add", "--", "unrelated.md")
+
+    real_subprocess_run = subprocess.run
+    timeouts: list[float | None] = []
+
+    def _recording_run(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        timeouts.append(kwargs.get("timeout"))
+        return real_subprocess_run(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _recording_run)
+    registry.propose_or_write_sync(
+        "git", "wiki/note.md", "---\nstate: active\n---\nUpdated\n"
+    )
+    assert timeouts
+    assert all(timeout == 30.0 for timeout in timeouts)
+    registry.locate_sync("git", "Updated")
+    assert all(timeout == 30.0 for timeout in timeouts)
+
+    changed = _git(root, "show", "--name-only", "--format=", "HEAD")
+    assert set(changed.splitlines()) == {"INDEX.md", "wiki/note.md"}
+    assert _git(root, "show", "HEAD:unrelated.md") == "original sibling"
+    assert (root / "unrelated.md").read_text(encoding="utf-8") == (
+        "dirty sibling\n"
+    )
+    assert "unrelated.md" in _git(root, "diff", "--cached", "--name-only")
+
+    prior = (root / "wiki/note.md").read_text(encoding="utf-8")
+    invalid = WikiRegistry(
+        {
+            "git": WikiRepoConfig(
+                name="git",
+                root_path=root,
+                default_state="draft",
+                validate_cmd=("python3", "-c", "import sys; sys.exit(1)"),
+            )
+        }
+    )
+    with pytest.raises(ValueError):
+        invalid.propose_or_write_sync("git", "wiki/note.md", "invalid")
+    assert (root / "wiki/note.md").read_text(encoding="utf-8") == prior
+
+    broken_post = WikiRegistry(
+        {
+            "git": WikiRepoConfig(
+                name="git",
+                root_path=root,
+                default_state="draft",
+                post_write_cmd=(
+                    "python3",
+                    "-c",
+                    (
+                        "from pathlib import Path; import sys; "
+                        "Path('INDEX.md').write_text('# Broken\\n'); sys.exit(1)"
+                    ),
+                ),
+            )
+        }
+    )
+    index_prior = (root / "INDEX.md").read_bytes()
+    with pytest.raises(subprocess.CalledProcessError):
+        broken_post.propose_or_write_sync("git", "wiki/note.md", "broken")
+    assert (root / "wiki/note.md").read_text(encoding="utf-8") == prior
+    assert (root / "INDEX.md").read_bytes() == index_prior
+
+    real_run_cmd = wiki_module._run_cmd
+
+    def _fail_commit(
+        cwd: Path,
+        cmd: Sequence[str],
+        *,
+        check: bool = True,
+        timeout: float = 30.0,
+    ) -> str:
+        if cmd[:2] == ["git", "commit"]:
+            raise subprocess.CalledProcessError(1, list(cmd), stderr="forced")
+        return real_run_cmd(cwd, cmd, check=check, timeout=timeout)
+
+    index_before_commit = b"# Before commit failure\n"
+    (root / "INDEX.md").write_bytes(index_before_commit)
+    monkeypatch.setattr(wiki_module, "_run_cmd", _fail_commit)
+    with pytest.raises(subprocess.CalledProcessError):
+        registry.propose_or_write_sync("git", "wiki/note.md", "commit fails")
+    assert (root / "wiki/note.md").read_text(encoding="utf-8") == prior
+    assert (root / "INDEX.md").read_bytes() == index_before_commit
+    assert not _git(
+        root, "diff", "--cached", "--name-only", "--", "wiki/note.md"
+    )
+
+    unborn = tmp_path / "unborn-wiki"
+    unborn.mkdir()
+    _git(unborn, "init", "-b", "main")
+    unborn_registry = WikiRegistry(
+        {
+            "git": WikiRepoConfig(
+                name="git", root_path=unborn, default_state="draft"
+            )
+        }
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        unborn_registry.propose_or_write_sync(
+            "git", "wiki/new.md", "new page"
+        )
+    assert not (unborn / "wiki/new.md").exists()
+    assert not _git(unborn, "status", "--porcelain")
+
+
+def test_wiki_registry_lock_serializes_direct_distill_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _init_git_repo(tmp_path / "locked-wiki", {"INDEX.md": "# Index\n"})
+    registry = WikiRegistry(
+        {"locked": WikiRepoConfig(name="locked", root_path=root)}
+    )
+    original = WikiRegistry._validate_and_postprocess
+    counter_lock = threading.Lock()
+    concurrency = {"active": 0, "max_active": 0}
+
+    def _tracked_validate(
+        self: WikiRegistry, cfg: WikiRepoConfig, root_path: Path
+    ) -> bool:
+        with counter_lock:
+            concurrency["active"] += 1
+            concurrency["max_active"] = max(
+                concurrency["max_active"], concurrency["active"]
+            )
+        time.sleep(0.03)
+        try:
+            return original(self, cfg, root_path)
+        finally:
+            with counter_lock:
+                concurrency["active"] -= 1
+
+    monkeypatch.setattr(
+        WikiRegistry, "_validate_and_postprocess", _tracked_validate
+    )
+    errors: list[BaseException] = []
+
+    def _distill(index: int) -> None:
+        try:
+            distill_to_wiki(
+                registry,
+                repo="locked",
+                rel_path=f"notes/{index}.md",
+                title=f"Note {index}",
+                body="serialized",
+                sources=("test",),
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_distill, args=(idx,)) for idx in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors
+    assert concurrency["max_active"] == 1
+    assert (root / "notes/0.md").is_file()
+    assert (root / "notes/1.md").is_file()
