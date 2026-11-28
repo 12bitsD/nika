@@ -28,6 +28,7 @@ from .contracts import (
     ControlActionKind,
     OutputEvent,
 )
+from .db import NikaLedger
 from .events import OutputEventBus
 from .feishu import FeishuInboundEvent, FeishuTransport
 from .feishu import build_cardkit2_payload as build_cardkit2_payload
@@ -324,9 +325,14 @@ class FeishuStateSyncListener:
         *,
         bus: OutputEventBus,
         transport: FeishuTransport,
+        ledger: NikaLedger | None = None,
     ) -> None:
         self._bus = bus
         self._transport = transport
+        bus_ledger = getattr(bus, "_ledger", None)
+        self._ledger = ledger or (
+            bus_ledger if isinstance(bus_ledger, NikaLedger) else None
+        )
         self._thread_cards: dict[str, str] = {}
         self._task: asyncio.Task[None] | None = None
 
@@ -342,6 +348,25 @@ class FeishuStateSyncListener:
             oldest = next(iter(self._thread_cards))
             self._thread_cards.pop(oldest)
 
+    async def _card_id_for_event(self, event: OutputEvent) -> str:
+        registered = self._thread_cards.get(event.thread_key, "")
+        if registered:
+            return registered
+        if self._ledger is None:
+            return ""
+        task_id = event.task_id
+        if not task_id:
+            thread = await self._ledger.get_thread(event.thread_key)
+            task_id = (thread.last_task_id or "") if thread is not None else ""
+        if not task_id:
+            return ""
+        task = await self._ledger.get_task(task_id)
+        card_id = task.live_card_id if task is not None else None
+        if card_id:
+            self.register_card(event.thread_key, card_id)
+            return card_id
+        return ""
+
     async def handle_event(self, event: OutputEvent) -> bool:
         """Patch the bound Feishu card when another channel mutates state."""
         if event.kind != "state_sync":
@@ -349,7 +374,7 @@ class FeishuStateSyncListener:
         origin = str(event.payload.get("source", ""))
         if origin.startswith("feishu"):
             return False
-        card_id = self._thread_cards.get(event.thread_key)
+        card_id = await self._card_id_for_event(event)
         if not card_id:
             return False
         state = str(event.payload.get("state", ""))
