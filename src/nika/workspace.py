@@ -47,6 +47,7 @@ SECRET_PREFIXES = (
     "ANTHROPIC_",
     "MOONSHOT_",
     "KIMI_",
+    "AWS_",
 )
 SECRET_SUFFIXES = (
     "_API_KEY",
@@ -54,7 +55,14 @@ SECRET_SUFFIXES = (
     "_SECRET_KEY",
     "_TOKEN",
     "_PASSWORD",
+    "_KEY",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_COOKIE",
+    "_PRIVATE",
 )
+SECRET_EXACT_KEYS = frozenset({"SSH_AUTH_SOCK"})
+ALLOWED_ENV_KEYS = frozenset({"SAFE_KEY"})
 
 
 @dataclass(frozen=True)
@@ -76,7 +84,14 @@ class _BashLimit:
 
 def _is_secret_env_key(key: str) -> bool:
     up = key.upper()
-    return up.startswith(SECRET_PREFIXES) or up.endswith(SECRET_SUFFIXES)
+    if up in ALLOWED_ENV_KEYS:
+        return False
+    return (
+        up in SECRET_EXACT_KEYS
+        or up.startswith(SECRET_PREFIXES)
+        or up.endswith(SECRET_SUFFIXES)
+        or "_CREDENTIAL" in up
+    )
 
 
 def _sanitize_env(base_env: Mapping[str, str]) -> dict[str, str]:
@@ -179,13 +194,18 @@ def _apply_edit(target: Path, old_text: str, new_text: str) -> Completed:
     return Completed(f"Edited {target}")
 
 
-def _grep_single_file(file_path: Path, rx: re.Pattern[str]) -> list[str]:
+def _grep_single_file(
+    file_path: Path, rx: re.Pattern[str], max_hits: int = 60
+) -> list[str]:
     lines = file_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    return [
-        f"{file_path}:L{idx}: {ln.strip()[:140]}"
-        for idx, ln in enumerate(lines, start=1)
-        if rx.search(ln)
-    ]
+    hits: list[str] = []
+    for idx, line in enumerate(lines, start=1):
+        if not rx.search(line):
+            continue
+        hits.append(f"{file_path}:L{idx}: {line.strip()[:140]}")
+        if len(hits) >= max_hits:
+            break
+    return hits
 
 
 def _collect_grep_files(target: Path) -> list[Path]:
@@ -208,7 +228,14 @@ def _run_grep_sync(target: Path, pattern: str) -> Completed:
     rx = re.compile(pattern)
     hits: list[str] = []
     for f in _collect_grep_files(target):
-        hits.extend(_grep_single_file(f, rx))
+        try:
+            if f.stat().st_size > 2 * 1024 * 1024:
+                continue
+            hits.extend(_grep_single_file(f, rx, 60 - len(hits)))
+        except OSError:
+            continue
+        if len(hits) >= 60:
+            break
     if not hits:
         return Completed(f"No matches for pattern: {pattern}")
     return Completed("\n".join(hits[:60]))
@@ -217,6 +244,44 @@ def _run_grep_sync(target: Path, pattern: str) -> Completed:
 def _kill_process_group(pid: int) -> None:
     with suppress(ProcessLookupError, PermissionError):
         os.killpg(pid, signal.SIGKILL)
+
+
+async def _read_bash_stream(stream: asyncio.StreamReader) -> bytes:
+    data = bytearray()
+    while True:
+        chunk = await stream.read(8192)
+        if not chunk:
+            break
+        remaining = 64 * 1024 - len(data)
+        if remaining > 0:
+            data.extend(chunk[:remaining])
+    return bytes(data)
+
+
+async def _collect_bash_process_output(
+    proc: asyncio.subprocess.Process,
+) -> tuple[bytes, bytes, int]:
+    if proc.stdout is None or proc.stderr is None:
+        raise RuntimeError("Bash output pipes were not created")
+    out_b, err_b = await asyncio.gather(
+        _read_bash_stream(proc.stdout), _read_bash_stream(proc.stderr)
+    )
+    return out_b, err_b, await proc.wait()
+
+
+async def _reap_bash_process(
+    proc: asyncio.subprocess.Process,
+    comm_task: asyncio.Task[tuple[bytes, bytes, int]],
+) -> None:
+    _kill_process_group(proc.pid)
+    with suppress(TimeoutError):
+        await asyncio.wait_for(asyncio.shield(comm_task), timeout=2.0)
+    if not comm_task.done():
+        comm_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await comm_task
+    with suppress(TimeoutError):
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
 
 
 def _decode_bash_result(
@@ -248,7 +313,7 @@ async def _run_bash_command(
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
-    comm_task = asyncio.create_task(proc.communicate())
+    comm_task = asyncio.create_task(_collect_bash_process_output(proc))
     cancel_task = asyncio.create_task(limit.cancel.wait())
     try:
         done, _ = await asyncio.wait(
@@ -257,20 +322,21 @@ async def _run_bash_command(
             return_when=asyncio.FIRST_COMPLETED,
         )
         if limit.cancel.is_set() or cancel_task in done:
-            _kill_process_group(proc.pid)
-            await comm_task
+            await _reap_bash_process(proc, comm_task)
             return Cancelled(
                 settled=True, partial_content="Command cancelled; pgid killed"
             )
         if comm_task not in done:
-            _kill_process_group(proc.pid)
-            await comm_task
+            await _reap_bash_process(proc, comm_task)
             return Completed(
                 f"Command timed out after {limit.timeout}s (process group killed)",
                 is_error=True,
             )
-        out_b, err_b = await comm_task
-        return _decode_bash_result(out_b, err_b, proc.returncode)
+        out_b, err_b, returncode = await comm_task
+        return _decode_bash_result(out_b, err_b, returncode)
+    except asyncio.CancelledError:
+        await _reap_bash_process(proc, comm_task)
+        raise
     finally:
         cancel_task.cancel()
         with suppress(asyncio.CancelledError):

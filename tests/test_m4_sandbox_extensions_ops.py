@@ -6,12 +6,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import re
 import shutil
 import signal
 import stat
 import subprocess
-from collections.abc import Callable
+import sys
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -26,9 +30,16 @@ from nextloop import (
 )
 
 from nika import cli as nika_cli
+from nika import extensions as extensions_module
+from nika import sandbox as sandbox_module
+from nika import workspace as workspace_module
 from nika.auth import SingleUserAuth, write_auth_hash
 from nika.cli import run_cli
-from nika.config import SandboxConfig, load_nika_config
+from nika.config import (
+    SandboxConfig,
+    SandboxProfileConfig,
+    load_nika_config,
+)
 from nika.contracts import (
     IngressEnvelope,
     ReplyKind,
@@ -617,18 +628,16 @@ async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
         "SERVE_TEST_API_KEY=from-secrets\n", encoding="utf-8"
     )
     write_auth_hash(home / "auth.json", "serve-pass-123")
-    probe_calls = 0
-    head_calls = 0
+    probe_calls: list[int] = []
+    head_calls: list[int] = []
 
     def _fake_probe(_argv: object) -> bool:
-        nonlocal probe_calls
-        probe_calls += 1
+        probe_calls.append(0)
         return True
 
     def _fake_memory_head(mem_dir: Path | None) -> str:
-        nonlocal head_calls
         del mem_dir
-        head_calls += 1
+        head_calls.append(0)
         return "abc123"
 
     monkeypatch.setattr(nika_cli, "_probe_cmd_ok", _fake_probe)
@@ -713,8 +722,8 @@ async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
             assert initial["latest_dreamed_at"] == dreamed_at
             assert initial["memory_head"] == "abc123"
             assert initial["config_reloads"] == 0
-            probe_after_startup = probe_calls
-            head_after_startup = head_calls
+            probe_after_startup = len(probe_calls)
+            head_after_startup = len(head_calls)
 
             _write_serve_config(config_path, home, "reasoning")
             os.kill(os.getpid(), signal.SIGHUP)
@@ -748,8 +757,8 @@ async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
             broken = (await http.get("/api/status")).json()
             assert broken["config_reloads"] == 1
             assert deps.provider is working_provider
-            assert probe_calls == probe_after_startup
-            assert head_calls == head_after_startup
+            assert len(probe_calls) == probe_after_startup
+            assert len(head_calls) == head_after_startup
     finally:
         stop_event.set()
         assert await asyncio.wait_for(serve_task, timeout=10.0) == 0
@@ -883,3 +892,605 @@ async def test_serve_legacy_eval_provider_fallback(
         stop_event.set()
         assert await asyncio.wait_for(serve_task, timeout=10.0) == 0
     assert not (home / "nika.pid").exists()
+
+
+class _RecordingExecBackend:
+    def __init__(self) -> None:
+        self.commands: list[str] = []
+
+    async def execute(
+        self,
+        command: str,
+        *,
+        cwd: str = "",
+        max_seconds: float = 30.0,
+        cancel: asyncio.Event | None = None,
+        approved: bool = False,
+    ) -> sandbox_module.ExecResult:
+        del cwd, max_seconds, cancel, approved
+        self.commands.append(command)
+        return sandbox_module.ExecResult(command, "", 0)
+
+    async def close(self) -> None:
+        return None
+
+
+def _bind_sandbox_identity(runtime: NikaToolRuntime, session_id: str) -> None:
+    runtime.bind_session(
+        SessionIdentity(
+            session_id=session_id,
+            task_id=f"task-{session_id}",
+            specialist=SpecialistId.CODER,
+            kind=TaskKind.INGRESS,
+            depth=0,
+        )
+    )
+
+
+def test_sandbox_bash_schema_removes_profile_but_keeps_approved() -> None:
+    properties = sandbox_module.SANDBOX_BASH_SPEC.parameters["properties"]
+    assert "profile" not in properties
+    assert "approved" in properties
+
+
+async def test_sandbox_bash_uses_only_session_profile_mapping(
+    tmp_path: Path,
+) -> None:
+    mapped = _RecordingExecBackend()
+    caller_selected = _RecordingExecBackend()
+    manager = SandboxManager(
+        SandboxConfig(workspace_roots=(tmp_path,)),
+        backends={"mapped": mapped, "caller": caller_selected},
+    )
+    runtime = NikaToolRuntime()
+    register_sandbox_tools(
+        runtime, manager, specialist_profiles={"coder": "mapped"}
+    )
+    _bind_sandbox_identity(runtime, "coder-session")
+
+    overridden = await runtime.invoke_direct(
+        "sandbox_bash",
+        {"command": "echo stolen", "profile": "caller"},
+        session_id="coder-session",
+    )
+    assert overridden.is_error
+    assert mapped.commands == []
+    assert caller_selected.commands == []
+
+    resolved = await runtime.invoke_direct(
+        "sandbox_bash", {"command": "echo mapped"}, session_id="coder-session"
+    )
+    assert not resolved.is_error
+    assert mapped.commands == ["echo mapped"]
+    assert caller_selected.commands == []
+
+
+async def test_git_host_push_rejects_empty_workspace_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[Sequence[str]] = []
+
+    async def _fake_run(
+        argv: Sequence[str], **_kwargs: Any
+    ) -> sandbox_module.ExecResult:
+        calls.append(argv)
+        return sandbox_module.ExecResult("", "", 0)
+
+    monkeypatch.setattr(sandbox_module, "_run_subproc", _fake_run)
+    runtime = NikaToolRuntime()
+    register_sandbox_tools(runtime, SandboxManager(SandboxConfig()))
+    result = await runtime.invoke_direct(
+        "git_host_push",
+        {"repo_path": str(tmp_path), "approved": True},
+    )
+    assert result.is_error
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("remote", "branch"),
+    [
+        ("-o", "HEAD"),
+        ("bad remote", "HEAD"),
+        ("origin", "--upload-pack=touch /tmp/pwned"),
+        ("origin", "bad..branch"),
+        ("origin", "bad branch"),
+    ],
+)
+async def test_git_host_push_rejects_invalid_remote_and_ref(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    remote: str,
+    branch: str,
+) -> None:
+    calls: list[Sequence[str]] = []
+
+    async def _fake_run(
+        argv: Sequence[str], **_kwargs: Any
+    ) -> sandbox_module.ExecResult:
+        calls.append(argv)
+        return sandbox_module.ExecResult("", "", 0)
+
+    monkeypatch.setattr(sandbox_module, "_run_subproc", _fake_run)
+    runtime = NikaToolRuntime()
+    register_sandbox_tools(
+        runtime,
+        SandboxManager(SandboxConfig(workspace_roots=(tmp_path,))),
+    )
+    result = await runtime.invoke_direct(
+        "git_host_push",
+        {
+            "repo_path": str(tmp_path),
+            "remote": remote,
+            "branch": branch,
+            "approved": True,
+        },
+    )
+    assert result.is_error
+    assert calls == []
+
+
+async def test_git_host_push_hardens_argv_and_sanitizes_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[Sequence[str], dict[str, Any]]] = []
+
+    async def _fake_run(
+        argv: Sequence[str], **kwargs: Any
+    ) -> sandbox_module.ExecResult:
+        calls.append((argv, dict(kwargs)))
+        return sandbox_module.ExecResult("pushed", "", 0)
+
+    monkeypatch.setattr(sandbox_module, "_run_subproc", _fake_run)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "must-not-leak")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/nika-test-agent.sock")
+    runtime = NikaToolRuntime()
+    register_sandbox_tools(
+        runtime,
+        SandboxManager(SandboxConfig(workspace_roots=(tmp_path,))),
+    )
+    result = await runtime.invoke_direct(
+        "git_host_push",
+        {
+            "repo_path": str(tmp_path),
+            "remote": "origin",
+            "branch": "feature/hardened",
+            "approved": True,
+        },
+    )
+    assert not result.is_error
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert list(argv) == [
+        "git",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "push",
+        "--no-verify",
+        "--",
+        "origin",
+        "feature/hardened",
+    ]
+    assert "env" in kwargs
+    env = kwargs["env"]
+    assert env["PATH"] == "/usr/bin:/bin"
+    assert env["SSH_AUTH_SOCK"] == "/tmp/nika-test-agent.sock"
+    assert "AWS_SECRET_ACCESS_KEY" not in env
+
+
+async def test_persistent_docker_revalidates_mounts_and_sets_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    real_validate = sandbox_module.validate_bind_mounts
+    validations: list[None] = []
+    commands: list[list[str]] = []
+
+    def _spy_validate(*args: Any, **kwargs: Any) -> None:
+        validations.append(None)
+        real_validate(*args, **kwargs)
+
+    async def _fake_run(
+        argv: Sequence[str], **_kwargs: Any
+    ) -> sandbox_module.ExecResult:
+        commands.append(list(argv))
+        return sandbox_module.ExecResult("", "", 0)
+
+    async def _not_running() -> bool:
+        return False
+
+    monkeypatch.setattr(sandbox_module, "validate_bind_mounts", _spy_validate)
+    monkeypatch.setattr(sandbox_module, "_run_subproc", _fake_run)
+    backend = DockerPersistentBackend(
+        profile_name="coder",
+        image="image:test",
+        mounts=[BindMountSpec(workspace, "/workspace")],
+        home_root=tmp_path,
+    )
+    monkeypatch.setattr(backend, "_is_running", _not_running)
+    validations.clear()
+    await backend.ensure_started()
+    assert len(validations) == 1
+    run_cmd = next(cmd for cmd in commands if cmd[:2] == ["docker", "run"])
+    assert "--memory=1g" in run_cmd
+    assert "--cpus=2" in run_cmd
+
+
+async def test_ephemeral_docker_revalidates_mounts_and_sets_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    real_validate = sandbox_module.validate_bind_mounts
+    validations: list[None] = []
+    commands: list[list[str]] = []
+
+    def _spy_validate(*args: Any, **kwargs: Any) -> None:
+        validations.append(None)
+        real_validate(*args, **kwargs)
+
+    async def _fake_run(
+        argv: Sequence[str], **_kwargs: Any
+    ) -> sandbox_module.ExecResult:
+        commands.append(list(argv))
+        return sandbox_module.ExecResult("", "", 0)
+
+    monkeypatch.setattr(sandbox_module, "validate_bind_mounts", _spy_validate)
+    monkeypatch.setattr(sandbox_module, "_run_subproc", _fake_run)
+    backend = DockerEphemeralBackend(
+        image="image:test",
+        mounts=[BindMountSpec(workspace, "/workspace")],
+        home_root=tmp_path,
+    )
+    validations.clear()
+    result = await backend.execute("echo ok")
+    assert result.returncode == 0
+    assert len(validations) == 1
+    assert len(commands) == 1
+    assert "--memory=1g" in commands[0]
+    assert "--cpus=2" in commands[0]
+
+
+def test_sandbox_manager_from_config_builds_docker_profiles(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    attachments = tmp_path / "attachments"
+    scratch = tmp_path / "scratch"
+    workspace.mkdir()
+    attachments.mkdir()
+    scratch.mkdir()
+    config = SandboxConfig(
+        workspace_roots=(workspace,),
+        scratch_root=scratch,
+        profiles={
+            "coder": SandboxProfileConfig(
+                name="coder",
+                backend="docker_persistent",
+                mounts=("workspace_roots:rw", "attachments:ro"),
+            ),
+            "poc": SandboxProfileConfig(
+                name="poc",
+                backend="docker_ephemeral",
+                mounts=("scratch:rw",),
+            ),
+        },
+    )
+    manager = SandboxManager.from_config(
+        config, attachments_dir=attachments, home_root=tmp_path
+    )
+    persistent = manager.get("coder")
+    ephemeral = manager.get("poc")
+    assert isinstance(persistent, DockerPersistentBackend)
+    assert isinstance(ephemeral, DockerEphemeralBackend)
+    assert [
+        (mount.container_path, mount.read_only)
+        for mount in persistent._mounts
+    ] == [("/workspace", False), ("/attachments", True)]
+    assert [mount.host_path for mount in ephemeral._mounts] == [scratch]
+
+
+async def test_run_subproc_caps_stdout_and_stderr_at_64_kib() -> None:
+    result = await sandbox_module._run_subproc(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.write('x' * 70000); "
+            "sys.stderr.write('e' * 70000)",
+        ]
+    )
+    assert result.returncode == 0
+    assert len(result.stdout) == 64 * 1024
+    assert len(result.stderr) == 64 * 1024
+
+
+async def test_run_subproc_timeout_kills_entire_process_group() -> None:
+    started = time.monotonic()
+    result = await sandbox_module._run_subproc(
+        ["/bin/sh", "-c", "sleep 0.8 & wait"], max_seconds=0.05
+    )
+    elapsed = time.monotonic() - started
+    assert result.timed_out
+    assert elapsed < 0.6
+
+
+async def test_run_subproc_cancel_kills_entire_process_group() -> None:
+    cancel = asyncio.Event()
+    task = asyncio.create_task(
+        sandbox_module._run_subproc(
+            ["/bin/sh", "-c", "sleep 0.8 & wait"],
+            max_seconds=5.0,
+            cancel=cancel,
+        )
+    )
+    await asyncio.sleep(0.05)
+    started = time.monotonic()
+    cancel.set()
+    result = await task
+    elapsed = time.monotonic() - started
+    assert result.cancelled
+    assert elapsed < 0.6
+
+
+def test_workspace_sanitize_env_strips_extended_secret_patterns() -> None:
+    clean = workspace_module._sanitize_env(
+        {
+            "PATH": "/usr/bin:/bin",
+            "KEEP": "safe",
+            "AWS_REGION": "us-east-1",
+            "AWS_SECRET_ACCESS_KEY": "secret",
+            "SSH_AUTH_SOCK": "/tmp/agent.sock",
+            "GITHUB_TOKEN": "secret",
+            "GH_TOKEN": "secret",
+            "SERVICE_CREDENTIAL_FILE": "secret",
+            "SERVICE_KEY": "secret",
+            "SESSION_COOKIE": "secret",
+            "SERVICE_PRIVATE": "secret",
+        }
+    )
+    assert clean == {"PATH": "/usr/bin:/bin", "KEEP": "safe"}
+
+
+def test_workspace_grep_skips_files_over_two_mib(tmp_path: Path) -> None:
+    oversized = tmp_path / "oversized.txt"
+    oversized.write_bytes(b"x" * (2 * 1024 * 1024) + b"needle")
+    result = workspace_module._run_grep_sync(tmp_path, "needle")
+    assert result.content == "No matches for pattern: needle"
+
+
+def test_workspace_grep_stops_reading_after_sixty_hits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "a.txt").write_text(
+        "".join(f"needle {index}\n" for index in range(70)), encoding="utf-8"
+    )
+    (tmp_path / "b.txt").write_text("needle later\n", encoding="utf-8")
+    original = workspace_module._grep_single_file
+    scanned: list[str] = []
+
+    def _spy_grep(
+        file_path: Path, rx: re.Pattern[str], *args: Any
+    ) -> list[str]:
+        scanned.append(file_path.name)
+        return original(file_path, rx, *args)
+
+    monkeypatch.setattr(workspace_module, "_grep_single_file", _spy_grep)
+    result = workspace_module._run_grep_sync(tmp_path, "needle")
+    assert scanned == ["a.txt"]
+    assert len(result.content.splitlines()) == 60
+
+
+async def test_workspace_bash_avoids_unbounded_communicate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _forbid_communicate(
+        _self: asyncio.subprocess.Process,
+    ) -> tuple[bytes, bytes]:
+        raise AssertionError("unbounded communicate() was used")
+
+    monkeypatch.setattr(
+        asyncio.subprocess.Process, "communicate", _forbid_communicate
+    )
+    limit = workspace_module._BashLimit(cancel=asyncio.Event(), timeout=5.0)
+    result = await workspace_module._run_bash_command(
+        f"{sys.executable} -c \"import sys; "
+        "sys.stdout.write('x' * 70000); sys.stderr.write('e' * 70000)\"",
+        tmp_path,
+        {"PATH": os.environ["PATH"]},
+        limit,
+    )
+    assert isinstance(result, Completed)
+    assert not result.is_error
+    assert len(result.content) == 64_000
+
+
+async def test_workspace_bash_kills_process_group_on_outer_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_killpg = os.killpg
+    killed: list[tuple[int, int]] = []
+
+    def _spy_killpg(pgid: int, sig: int) -> None:
+        killed.append((pgid, sig))
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", _spy_killpg)
+    limit = workspace_module._BashLimit(cancel=asyncio.Event(), timeout=30.0)
+    task = asyncio.create_task(
+        workspace_module._run_bash_command(
+            "sleep 0.8 & wait",
+            tmp_path,
+            {"PATH": os.environ["PATH"]},
+            limit,
+        )
+    )
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.85)
+    assert len(killed) == 1
+
+
+async def test_yomi_bind_runtime_logs_fail_open_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    engine = YomiExtensionEngine(tmp_path / "extensions")
+
+    async def _fake_pre_tool(*_args: Any, **_kwargs: Any) -> Any:
+        return extensions_module.HookResult(
+            allowed=True, warnings=("crash warning",)
+        )
+
+    monkeypatch.setattr(engine, "run_pre_tool_use", _fake_pre_tool)
+    runtime = NikaToolRuntime()
+    engine.bind_runtime(runtime)
+    hook = runtime._pre_tool_hook
+    assert hook is not None
+    caplog.set_level(logging.WARNING, logger="nika.extensions")
+    allowed, _ = await hook("demo", {}, "session", "main")
+    assert allowed
+    assert "crash warning" in caplog.text
+
+
+def test_yomi_discovery_skips_only_malformed_tool(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    tools = tmp_path / "extensions" / "tools"
+    bad = tools / "bad"
+    good = tools / "good"
+    bad.mkdir(parents=True)
+    good.mkdir(parents=True)
+    (bad / "tool.json").write_text("{broken", encoding="utf-8")
+    (good / "tool.json").write_text(
+        json.dumps({"name": "good", "parameters": {"type": "object"}}),
+        encoding="utf-8",
+    )
+    for entry in (bad, good):
+        runner = entry / "run"
+        runner.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        runner.chmod(0o755)
+    engine = YomiExtensionEngine(tmp_path / "extensions")
+    caplog.set_level(logging.WARNING, logger="nika.extensions")
+    discovered = engine.discover_tools_sync()
+    assert [spec.name for spec, _ in discovered] == ["good"]
+    assert "bad" in caplog.text
+
+
+async def test_yomi_dynamic_tool_combines_stdout_and_stderr(
+    tmp_path: Path,
+) -> None:
+    tool = tmp_path / "extensions" / "tools" / "dual"
+    tool.mkdir(parents=True)
+    (tool / "tool.json").write_text(
+        json.dumps({"name": "dual", "parameters": {"type": "object"}}),
+        encoding="utf-8",
+    )
+    runner = tool / "run"
+    runner.write_text(
+        "#!/bin/sh\necho visible-out\necho visible-err >&2\nexit 1\n",
+        encoding="utf-8",
+    )
+    runner.chmod(0o755)
+    runtime = NikaToolRuntime()
+    engine = YomiExtensionEngine(tmp_path / "extensions")
+    assert engine.register_dynamic_tools(runtime) == ["dual"]
+    result = await runtime.invoke_direct("dual", {})
+    assert result.is_error
+    assert "visible-out" in result.content
+    assert "visible-err" in result.content
+    assert "[stderr]" in result.content
+
+
+async def test_yomi_hook_timeout_kills_group_with_bounded_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_killpg = os.killpg
+    killed: list[tuple[int, int]] = []
+
+    def _spy_killpg(pgid: int, sig: int) -> None:
+        killed.append((pgid, sig))
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", _spy_killpg)
+    script = tmp_path / "slow.sh"
+    script.write_text("#!/bin/sh\nsleep 0.8 &\nwait\n", encoding="utf-8")
+    script.chmod(0o755)
+    started = time.monotonic()
+    rc, _, _, timed_out = await extensions_module._exec_hook_script(
+        script, b"", 0.05
+    )
+    elapsed = time.monotonic() - started
+    assert timed_out
+    assert rc is None
+    assert elapsed < 0.6
+    assert len(killed) == 1
+
+
+def test_workspace_grep_skips_vanished_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = tmp_path / "missing.txt"
+    good = tmp_path / "good.txt"
+    good.write_text("needle survives\n", encoding="utf-8")
+    monkeypatch.setattr(
+        workspace_module,
+        "_collect_grep_files",
+        lambda _target: [missing, good],
+    )
+    result = workspace_module._run_grep_sync(tmp_path, "needle")
+    assert str(good) in result.content
+
+
+def test_workspace_grep_skips_file_read_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad = tmp_path / "bad.txt"
+    good = tmp_path / "good.txt"
+    bad.write_text("unreadable\n", encoding="utf-8")
+    good.write_text("needle survives\n", encoding="utf-8")
+    monkeypatch.setattr(
+        workspace_module,
+        "_collect_grep_files",
+        lambda _target: [bad, good],
+    )
+    original = workspace_module._grep_single_file
+
+    def _skip_bad_read(
+        file_path: Path, rx: re.Pattern[str], *args: Any
+    ) -> list[str]:
+        if file_path == bad:
+            raise OSError("simulated unreadable file")
+        return original(file_path, rx, *args)
+
+    monkeypatch.setattr(workspace_module, "_grep_single_file", _skip_bad_read)
+    result = workspace_module._run_grep_sync(tmp_path, "needle")
+    assert str(good) in result.content
+
+
+def test_sandbox_manager_disambiguates_duplicate_workspace_mount_names(
+    tmp_path: Path,
+) -> None:
+    roots = tuple(tmp_path / parent / "app" for parent in ("a", "b", "c"))
+    config = SandboxConfig(
+        workspace_roots=roots,
+        profiles={
+            "duplicate": SandboxProfileConfig(
+                name="duplicate",
+                backend="docker_persistent",
+                mounts=("workspace_roots:rw",),
+            )
+        },
+    )
+    manager = SandboxManager.from_config(config, home_root=tmp_path)
+    backend = manager.get("duplicate")
+    assert isinstance(backend, DockerPersistentBackend)
+    assert [mount.container_path for mount in backend._mounts] == [
+        "/workspace",
+        "/workspace/1-app",
+        "/workspace/2-app",
+    ]

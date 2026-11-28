@@ -5,16 +5,22 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
+import pytest
 from nextloop import (
     CandidateRequest,
     FinishReason,
     ModelResponse,
     SQLiteEventStore,
+    ToolEffect,
+    ToolExecutionMode,
 )
 
+from nika import lark_tools as lark_tools_module
 from nika.contracts import (
     IngressEnvelope,
     ReplyKind,
@@ -59,10 +65,9 @@ class _PrefixCapturingProvider:
 
 async def test_lark_cli_permission_split_auth_expiry_and_readback() -> None:
     calls: list[tuple[str, ...]] = []
-    doc_body = "initial"
+    doc_body = {"value": "initial"}
 
     async def _fake_runner(args: Sequence[str]) -> CliResult:
-        nonlocal doc_body
         calls.append(tuple(args))
         joined = " ".join(args)
         if "expired_probe" in joined:
@@ -84,12 +89,14 @@ async def test_lark_cli_permission_split_auth_expiry_and_readback() -> None:
         if "patch_noop" in joined:
             return CliResult(returncode=0, stdout='{"ok": true}', stderr="")
         if "patch_ok" in joined:
-            doc_body = "updated anchor text"
+            doc_body["value"] = "updated anchor text"
             return CliResult(returncode=0, stdout='{"ok": true}', stderr="")
         if "read_doc" in joined:
             return CliResult(
                 returncode=0,
-                stdout=json.dumps({"ok": True, "data": {"body": doc_body}}),
+                stdout=json.dumps(
+                    {"ok": True, "data": {"body": doc_body["value"]}}
+                ),
                 stderr="",
             )
         return CliResult(
@@ -294,3 +301,292 @@ async def test_kv_cache_prefix_freeze_and_role_isolation(
         await sched.close()
         store.close()
         await ledger.close()
+
+
+def test_lark_read_only_command_ignores_option_values() -> None:
+    assert not lark_tools_module._is_read_only_command(
+        ["docs", "--topic", "get", "--as", "user"]
+    )
+    assert not lark_tools_module._is_read_only_command(
+        ["docs", "get", "--topic", "delete", "--as", "user"]
+    )
+    assert lark_tools_module._is_read_only_command(
+        ["docs", "read_doc", "--as", "user"]
+    )
+    assert lark_tools_module._is_read_only_command(
+        ["api", "GET", "--as", "bot"]
+    )
+    assert not lark_tools_module._is_read_only_command(
+        ["api", "POST", "--as", "bot"]
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["drive", "+delete-space"],
+        ["sheets", "replace_all"],
+        ["api", "POST"],
+        ["api", "PATCH"],
+        ["api", "PUT"],
+        ["api", "DELETE"],
+    ],
+)
+def test_lark_high_risk_command_catches_normalized_writes(
+    args: list[str],
+) -> None:
+    assert lark_tools_module._is_high_risk_command(args)
+
+
+def test_lark_high_risk_command_allows_api_get() -> None:
+    assert not lark_tools_module._is_high_risk_command(["api", "GET"])
+
+
+def test_lark_malformed_json_is_an_error_even_with_zero_exit() -> None:
+    ok, parsed = lark_tools_module._parse_lark_response(
+        CliResult(returncode=0, stdout="not-json", stderr="")
+    )
+    assert not ok
+    assert "parse_error" in parsed
+
+
+@pytest.mark.parametrize(
+    "verify_args",
+    [
+        ["drive", "delete", "file_1"],
+        ["api", "POST"],
+        ["docs", "--topic", "get"],
+    ],
+)
+async def test_lark_full_rejects_unsafe_verify_args_before_writing(
+    verify_args: list[str],
+) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    async def _fake_runner(args: Sequence[str]) -> CliResult:
+        calls.append(tuple(args))
+        return CliResult(returncode=0, stdout='{"ok": true}', stderr="")
+
+    runtime = NikaToolRuntime()
+    register_lark_cli_tools(runtime, runner=_fake_runner)
+    result = await runtime.invoke_direct(
+        "lark_full",
+        {
+            "args": ["docs", "patch_ok"],
+            "verify_args": verify_args,
+            "approved": True,
+        },
+    )
+    assert result.is_error
+    assert calls == []
+
+
+def test_lark_full_refiner_requires_safe_verify_args() -> None:
+    unsafe = lark_tools_module._refine_lark_full(
+        lark_tools_module.LARK_FULL_SPEC,
+        {"args": ["docs", "get"], "verify_args": ["drive", "delete"]},
+    )
+    assert unsafe.mode == ToolExecutionMode.EXCLUSIVE
+    assert unsafe.effect == ToolEffect.NON_IDEMPOTENT
+
+    safe = lark_tools_module._refine_lark_full(
+        lark_tools_module.LARK_FULL_SPEC,
+        {"args": ["docs", "get"], "verify_args": ["docs", "read_doc"]},
+    )
+    assert safe.mode == ToolExecutionMode.PARALLEL
+    assert safe.effect == ToolEffect.READ_ONLY
+
+
+async def test_lark_read_back_uses_effective_cli_identity() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    async def _fake_runner(args: Sequence[str]) -> CliResult:
+        calls.append(tuple(args))
+        return CliResult(returncode=0, stdout='{"ok": true}', stderr="")
+
+    runtime = NikaToolRuntime()
+    register_lark_cli_tools(runtime, runner=_fake_runner)
+    result = await runtime.invoke_direct(
+        "lark_full",
+        {
+            "args": ["docs", "patch_ok", "--as", "bot"],
+            "verify_args": ["docs", "read_doc"],
+        },
+    )
+    assert not result.is_error
+    assert calls == [
+        ("docs", "patch_ok", "--as", "bot"),
+        ("docs", "read_doc", "--as", "bot"),
+    ]
+
+
+async def test_default_lark_runner_kills_process_group_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_spawn = asyncio.create_subprocess_exec
+    real_wait_for = asyncio.wait_for
+    real_killpg = os.killpg
+    sessions: list[bool] = []
+    killed: list[tuple[int, int]] = []
+
+    async def _spawn(*_args: Any, **kwargs: Any) -> Any:
+        sessions.append(bool(kwargs.get("start_new_session")))
+        return await real_spawn(
+            "/bin/sh", "-c", "sleep 0.8 & wait", **kwargs
+        )
+
+    async def _short_wait_for(awaitable: Any, **kwargs: Any) -> Any:
+        seconds = float(kwargs["timeout"])
+        shortened = 0.05 if seconds == 30.0 else seconds
+        return await real_wait_for(awaitable, timeout=shortened)
+
+    def _spy_killpg(pgid: int, sig: int) -> None:
+        killed.append((pgid, sig))
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", _spawn
+    )
+    monkeypatch.setattr(asyncio, "wait_for", _short_wait_for)
+    monkeypatch.setattr(os, "killpg", _spy_killpg)
+    with pytest.raises(TimeoutError):
+        await lark_tools_module._default_lark_cli_runner([])
+    assert sessions == [True]
+    assert len(killed) == 1
+
+
+async def test_default_lark_runner_kills_process_group_on_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_spawn = asyncio.create_subprocess_exec
+    real_killpg = os.killpg
+    sessions: list[bool] = []
+    killed: list[tuple[int, int]] = []
+
+    async def _spawn(*_args: Any, **kwargs: Any) -> Any:
+        sessions.append(bool(kwargs.get("start_new_session")))
+        return await real_spawn(
+            "/bin/sh", "-c", "sleep 0.8 & wait", **kwargs
+        )
+
+    def _spy_killpg(pgid: int, sig: int) -> None:
+        killed.append((pgid, sig))
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", _spawn
+    )
+    monkeypatch.setattr(os, "killpg", _spy_killpg)
+    task = asyncio.create_task(lark_tools_module._default_lark_cli_runner([]))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert sessions == [True]
+    assert len(killed) == 1
+
+
+def test_lark_command_positions_handle_inline_options_and_end_marker() -> None:
+    assert lark_tools_module._command_position_args(
+        ["api", "--format=json", "POST", "/x"]
+    ) == ["api", "post", "/x"]
+    assert lark_tools_module._command_position_args(
+        ["docs", "--as=user", "get"]
+    ) == ["docs", "get"]
+    assert lark_tools_module._command_position_args(
+        ["docs", "--", "get"]
+    ) == ["docs", "get"]
+    assert lark_tools_module._command_position_args(
+        ["docs", "--", "--as=bot", "get"]
+    ) == ["docs", "--as=bot", "get"]
+
+
+def test_lark_inline_api_write_is_high_risk() -> None:
+    args = ["api", "--format=json", "POST", "/x"]
+    assert lark_tools_module._is_high_risk_command(args)
+    assert not lark_tools_module._is_read_only_command(args)
+
+
+def test_lark_inline_identity_read_only_command_is_valid() -> None:
+    assert lark_tools_module._is_read_only_command(
+        ["docs", "--as=user", "get"]
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["im", "+messages-send", "get"],
+        ["docs", "create", "read_notes"],
+        ["im", "--verbose", "+messages-send", "get"],
+        ["docs", "--foo", "delete", "get"],
+    ],
+)
+async def test_lark_read_rejects_mutating_payload_and_hidden_verbs(
+    args: list[str],
+) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    async def _fake_runner(argv: Sequence[str]) -> CliResult:
+        calls.append(tuple(argv))
+        return CliResult(returncode=0, stdout='{"ok": true}', stderr="")
+
+    assert not lark_tools_module._is_read_only_command(args)
+    runtime = NikaToolRuntime()
+    register_lark_cli_tools(runtime, runner=_fake_runner)
+    result = await runtime.invoke_direct("lark_read", {"args": args})
+    assert result.is_error
+    assert calls == []
+
+
+async def test_lark_read_back_supports_inline_primary_identity() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    async def _fake_runner(args: Sequence[str]) -> CliResult:
+        calls.append(tuple(args))
+        return CliResult(returncode=0, stdout='{"ok": true}', stderr="")
+
+    runtime = NikaToolRuntime()
+    register_lark_cli_tools(runtime, runner=_fake_runner)
+    result = await runtime.invoke_direct(
+        "lark_full",
+        {
+            "args": ["docs", "patch_ok", "--as=bot"],
+            "verify_args": ["docs", "read_doc"],
+        },
+    )
+    assert not result.is_error
+    assert calls == [
+        ("docs", "patch_ok", "--as=bot"),
+        ("docs", "read_doc", "--as", "bot"),
+    ]
+
+
+async def test_lark_read_back_inline_identity_not_duplicated() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    async def _fake_runner(args: Sequence[str]) -> CliResult:
+        calls.append(tuple(args))
+        return CliResult(returncode=0, stdout='{"ok": true}', stderr="")
+
+    error = await lark_tools_module._run_read_back_check(
+        _fake_runner,
+        ["docs", "read_doc", "--as=bot"],
+        "",
+        "user",
+    )
+    assert error is None
+    assert calls == [("docs", "read_doc", "--as=bot")]
+
+
+@pytest.mark.parametrize("raw", ["[]", '"error"', "123", "false", "null"])
+def test_lark_non_dict_json_is_an_error(raw: str) -> None:
+    ok, parsed = lark_tools_module._parse_lark_response(
+        CliResult(returncode=0, stdout=raw, stderr="")
+    )
+    assert not ok
+    assert parsed == {
+        "raw": raw,
+        "returncode": 0,
+        "parse_error": "Expected JSON object",
+    }
