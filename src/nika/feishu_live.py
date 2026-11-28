@@ -15,6 +15,7 @@ import json
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,8 @@ from .events import OutputEventBus
 from .feishu import FeishuInboundEvent, FeishuTransport
 
 logger = logging.getLogger(__name__)
+
+_MAX_THREAD_CARDS = 512
 
 
 @dataclass(frozen=True)
@@ -179,6 +182,32 @@ def parse_lark_card_action(
 ResourceFetcher = Callable[[str, str], Awaitable[tuple[bytes, str, str]]]
 
 
+def _parse_post_node(node: Mapping[str, Any]) -> str:
+    tag = str(node.get("tag", "")).strip().lower()
+    text = str(node.get("text", ""))
+    if tag == "a":
+        href = str(node.get("href", "")).strip()
+        if href:
+            return f"{text} ({href})" if text else href
+    elif tag == "at":
+        name = str(node.get("user_name") or node.get("user_id") or "").strip()
+        return f"@{name}" if name else ""
+    return text
+
+
+def _post_nodes(parsed: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    blocks = parsed.get("content")
+    if not isinstance(blocks, list):
+        return []
+    return [
+        node
+        for row in blocks
+        if isinstance(row, list)
+        for node in row
+        if isinstance(node, Mapping)
+    ]
+
+
 def _parse_post_text(parsed: Mapping[str, Any]) -> str:
     blocks = parsed.get("content")
     if not isinstance(blocks, list):
@@ -191,9 +220,7 @@ def _parse_post_text(parsed: Mapping[str, Any]) -> str:
         if not isinstance(row, list):
             continue
         line = "".join(
-            str(node.get("text", ""))
-            for node in row
-            if isinstance(node, Mapping) and node.get("text")
+            _parse_post_node(node) for node in row if isinstance(node, Mapping)
         ).strip()
         if line:
             parts.append(line)
@@ -227,7 +254,7 @@ async def parse_feishu_multimodal_message(
         fetcher=fetcher,
         asr=asr,
     )
-    tid = str(msg.get("thread_id") or msg.get("root_id") or "").strip()
+    tid = str(msg.get("thread_id") or "").strip()
     return FeishuInboundEvent(
         message_id=mid,
         actor_id=actor_id.strip(),
@@ -247,9 +274,13 @@ async def _maybe_transcribe(
 ) -> tuple[str, AttachmentRef]:
     if asr is None:
         return f"[audio: {ref.filename}]", ref
-    transcript = await asr.transcribe(
-        attachments.resolve_path(ref), ref.mime_type
-    )
+    try:
+        transcript = await asr.transcribe(
+            attachments.resolve_path(ref), ref.mime_type
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Feishu audio transcription failed: %s", exc)
+        return f"[audio: {ref.filename}]", ref
     if not transcript:
         return f"[audio: {ref.filename}]", ref
     updated = AttachmentRef(
@@ -276,6 +307,36 @@ def _extract_non_media_text(
     return None
 
 
+async def _save_post_media(
+    parsed: Mapping[str, Any],
+    *,
+    mid: str,
+    attachments: AttachmentStore,
+    fetcher: ResourceFetcher,
+) -> tuple[AttachmentRef, ...]:
+    saved: list[AttachmentRef] = []
+    for node in _post_nodes(parsed):
+        tag = str(node.get("tag", "")).strip().lower()
+        if tag not in ("img", "media"):
+            continue
+        key_name = "image_key" if tag == "img" else "file_key"
+        file_key = str(node.get(key_name, "")).strip()
+        if not file_key:
+            continue
+        raw_bytes, filename, mime = await fetcher(mid, file_key)
+        default_mime, default_name = (
+            ("image/png", "image.png")
+            if tag == "img"
+            else ("application/octet-stream", "media.bin")
+        )
+        saved.append(
+            attachments.save_bytes(
+                mid, filename or default_name, mime or default_mime, raw_bytes
+            )
+        )
+    return tuple(saved)
+
+
 async def _extract_media_and_text(
     msg_type: str,
     parsed: Mapping[str, Any],
@@ -287,7 +348,31 @@ async def _extract_media_and_text(
 ) -> tuple[str, tuple[AttachmentRef, ...]]:
     plain = _extract_non_media_text(msg_type, parsed)
     if plain is not None:
-        return plain, ()
+        if msg_type != "post" or attachments is None or fetcher is None:
+            return plain, ()
+        saved = await _save_post_media(
+            parsed, mid=mid, attachments=attachments, fetcher=fetcher
+        )
+        return plain, saved
+    return await _save_standalone_media(
+        msg_type,
+        parsed,
+        mid=mid,
+        attachments=attachments,
+        fetcher=fetcher,
+        asr=asr,
+    )
+
+
+async def _save_standalone_media(
+    msg_type: str,
+    parsed: Mapping[str, Any],
+    *,
+    mid: str,
+    attachments: AttachmentStore | None,
+    fetcher: ResourceFetcher | None,
+    asr: AsrTranscriber | None,
+) -> tuple[str, tuple[AttachmentRef, ...]]:
     key_map = {
         "image": ("image_key", "image/png", "image.png"),
         "file": ("file_key", "application/octet-stream", "file.bin"),
@@ -326,8 +411,15 @@ class FeishuStateSyncListener:
 
     def register_card(self, thread_key: str, card_id: str) -> None:
         """Associate an active Feishu card_id with a thread_key for sync."""
-        if thread_key.strip() and card_id.strip():
-            self._thread_cards[thread_key.strip()] = card_id.strip()
+        key = thread_key.strip()
+        card = card_id.strip()
+        if not key or not card:
+            return
+        self._thread_cards.pop(key, None)
+        self._thread_cards[key] = card
+        while len(self._thread_cards) > _MAX_THREAD_CARDS:
+            oldest = next(iter(self._thread_cards))
+            self._thread_cards.pop(oldest)
 
     async def handle_event(self, event: OutputEvent) -> bool:
         """Patch the bound Feishu card when another channel mutates state."""
@@ -350,6 +442,8 @@ class FeishuStateSyncListener:
         if not banner:
             return False
         await self._transport.patch_card(card_id, banner)
+        if state in ("archived", "stopped"):
+            self._thread_cards.pop(event.thread_key, None)
         return True
 
     def start(self) -> None:
@@ -388,6 +482,7 @@ class FeishuWsBridge:
         self._on_message = on_message
         self._on_card_action = on_card_action
         self._thread: threading.Thread | None = None
+        self._ws_loop: asyncio.AbstractEventLoop | None = None
         self._stop_event = threading.Event()
         self.connected = False
 
@@ -405,9 +500,24 @@ class FeishuWsBridge:
         self._thread.start()
 
     def stop(self) -> None:
-        """Signal the WS worker thread to shut down."""
+        """Signal the WS worker thread to shut down and join it briefly."""
         self._stop_event.set()
         self.connected = False
+        ws_loop = self._ws_loop
+        if ws_loop is not None and ws_loop.is_running():
+            with suppress(RuntimeError):
+                ws_loop.call_soon_threadsafe(ws_loop.stop)
+        thread = self._thread
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=5.0)
+            if thread.is_alive():
+                logger.warning("Feishu WS worker did not stop within 5 seconds")
+        if thread is not None and not thread.is_alive():
+            self._thread = None
 
     def _thread_main(self, main_loop: asyncio.AbstractEventLoop) -> None:
         import lark_oapi as lark  # type: ignore[import-untyped]
@@ -425,7 +535,18 @@ class FeishuWsBridge:
                 async def _run_cb(p: Mapping[str, Any]) -> None:
                     await coro_fn(p)
 
-                asyncio.run_coroutine_threadsafe(_run_cb(payload), main_loop)
+                future = asyncio.run_coroutine_threadsafe(
+                    _run_cb(payload), main_loop
+                )
+
+                def _log_callback_exception(fut: Future[None]) -> None:
+                    if fut.cancelled():
+                        return
+                    exc = fut.exception()
+                    if exc is not None:
+                        logger.error("Feishu WS callback failed: %s", exc)
+
+                future.add_done_callback(_log_callback_exception)
 
         handler = (
             lark.EventDispatcherHandler.builder("", "")
@@ -438,6 +559,7 @@ class FeishuWsBridge:
             .build()
         )
         ws_loop = asyncio.new_event_loop()
+        self._ws_loop = ws_loop
         asyncio.set_event_loop(ws_loop)
         ws_mod.loop = ws_loop
         client = lark.ws.Client(
@@ -451,3 +573,6 @@ class FeishuWsBridge:
             client.start()
         finally:
             self.connected = False
+            if not ws_loop.is_closed():
+                ws_loop.close()
+            self._ws_loop = None
