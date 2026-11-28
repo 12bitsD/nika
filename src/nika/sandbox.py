@@ -12,6 +12,7 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -41,6 +42,8 @@ _SAFE_CNAME_RE = re.compile(r"[^a-zA-Z0-9_.-]")
 _REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _GIT_REF_FORBIDDEN_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
 _SUBPROCESS_OUTPUT_LIMIT = 64 * 1024
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -511,9 +514,18 @@ class SandboxManager:
         return self._backends.get(profile_name, self._backends["none"])
 
     async def close_all(self) -> None:
-        """Tear down all managed sandbox containers cleanly."""
-        for backend in self._backends.values():
-            await backend.close()
+        """Attempt every backend teardown and aggregate close failures."""
+        failures: list[Exception] = []
+        for profile_name, backend in self._backends.items():
+            try:
+                await backend.close()
+            except Exception as exc:
+                logger.exception(
+                    "Failed to close sandbox backend %s", profile_name
+                )
+                failures.append(exc)
+        if failures:
+            raise ExceptionGroup("Failed to close sandbox backends", failures)
 
 
 SANDBOX_BASH_SPEC = ToolSpec(

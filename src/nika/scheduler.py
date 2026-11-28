@@ -1068,10 +1068,27 @@ class NikaScheduler:
         return True
 
     async def drain(self) -> None:
-        """Await all spawned background task runners until quiescent."""
+        """Await all spawned runners, then surface unexpected failures."""
+        failures: list[BaseException] = []
         while self._bg_tasks:
             pending = tuple(self._bg_tasks)
             await asyncio.gather(*pending, return_exceptions=True)
+            self._bg_tasks.difference_update(pending)
+            for runner in pending:
+                if runner.cancelled():
+                    continue
+                exc = runner.exception()
+                if exc is not None and not isinstance(
+                    exc, asyncio.CancelledError
+                ):
+                    failures.append(exc)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            ordinary = [exc for exc in failures if isinstance(exc, Exception)]
+            if len(ordinary) == len(failures):
+                raise ExceptionGroup("Background task runners failed", ordinary)
+            raise BaseExceptionGroup("Background task runners failed", failures)
 
     async def close(self) -> None:
         """Cancel and await all background runners during shutdown."""

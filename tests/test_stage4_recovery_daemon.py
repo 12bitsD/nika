@@ -130,49 +130,51 @@ async def _stage4_stack(tmp_path: Path) -> AsyncIterator[_Stage4Stack]:
     db_path = tmp_path / "nika.db"
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
-    tx = RecordedFeishuTransport()
-    srv = LocalPocketContractServer(agent_token="tok")
-    async with httpx.AsyncClient(
-        transport=srv.asgi_transport(), base_url="http://pocket.local"
-    ) as client:
-        runtime, packs = _build_runtime_and_packs(
-            tmp_path, store, ledger, client
-        )
-        p_adapter = PocketAdapter(
-            PocketAdapterDeps(
-                webhook_secret="pkt_wh_sec",
-                http_client=client,
-                feishu_transport=tx,
-                owner_dm_channel="oc_owner",
-                allowed_callback_origin="http://pocket.local",
+    try:
+        tx = RecordedFeishuTransport()
+        srv = LocalPocketContractServer(agent_token="tok")
+        async with httpx.AsyncClient(
+            transport=srv.asgi_transport(), base_url="http://pocket.local"
+        ) as client:
+            runtime, packs = _build_runtime_and_packs(
+                tmp_path, store, ledger, client
             )
-        )
-        sched = NikaScheduler(
-            SchedulerDeps(
-                ledger=ledger,
-                store=store,
-                provider=_EchoProvider(),
-                runtime=runtime,
-                packs=packs,
-                feishu_transport=tx,
-                pocket_callback_sender=p_adapter.deliver_callback,
+            p_adapter = PocketAdapter(
+                PocketAdapterDeps(
+                    webhook_secret="pkt_wh_sec",
+                    http_client=client,
+                    feishu_transport=tx,
+                    owner_dm_channel="oc_owner",
+                    allowed_callback_origin="http://pocket.local",
+                )
             )
-        )
-        p_adapter.bind_scheduler(sched)
-        try:
-            yield _Stage4Stack(
-                db_path=db_path,
-                ledger=ledger,
-                store=store,
-                tx=tx,
-                pocket_srv=srv,
-                pocket_adapter=p_adapter,
-                sched=sched,
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=ledger,
+                    store=store,
+                    provider=_EchoProvider(),
+                    runtime=runtime,
+                    packs=packs,
+                    feishu_transport=tx,
+                    pocket_callback_sender=p_adapter.deliver_callback,
+                )
             )
-        finally:
-            await sched.close()
-    store.close()
-    await ledger.close()
+            p_adapter.bind_scheduler(sched)
+            try:
+                yield _Stage4Stack(
+                    db_path=db_path,
+                    ledger=ledger,
+                    store=store,
+                    tx=tx,
+                    pocket_srv=srv,
+                    pocket_adapter=p_adapter,
+                    sched=sched,
+                )
+            finally:
+                await sched.close()
+    finally:
+        store.close()
+        await ledger.close()
 
 
 async def _seed_running_task(

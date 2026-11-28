@@ -606,14 +606,17 @@ async def test_auth_login_async_offloads_and_rechecks_lockout(
     ]
 
 
-class _UnusedHttpScheduler:
+class _RecordingHttpScheduler:
+    def __init__(self) -> None:
+        self.envelopes: list[IngressEnvelope] = []
+
     async def stop(self, thread_key: str) -> bool:
         del thread_key
         return False
 
     async def ingest(self, envelope: IngressEnvelope) -> str:
-        del envelope
-        return "unused"
+        self.envelopes.append(envelope)
+        return "task-recorded"
 
 
 def _http_test_deps(
@@ -628,7 +631,7 @@ def _http_test_deps(
 ) -> HttpDaemonDeps:
     return HttpDaemonDeps(
         feishu_adapter=FeishuAdapter(
-            scheduler=_UnusedHttpScheduler(), allowlist=frozenset({"ou_owner"})
+            scheduler=_RecordingHttpScheduler(), allowlist=frozenset({"ou_owner"})
         ),
         pocket_adapter=pocket_adapter,
         feishu_encrypt_key="encrypt-key",
@@ -1112,7 +1115,7 @@ async def test_attachment_missing_file_and_message_ids_fail_cleanly(
     store = AttachmentStore(tmp_path / "http-atts")
     missing = store.save_bytes("web:http", "gone.txt", "text/plain", b"gone")
     valid = store.save_bytes("web:http", "valid.txt", "text/plain", b"valid")
-    scheduler = _UnusedHttpScheduler()
+    scheduler = _RecordingHttpScheduler()
     auth = SingleUserAuth(password_hash=_fast_password_hash("pw"))
     app = create_http_app(
         HttpDaemonDeps(
@@ -1157,7 +1160,16 @@ async def test_attachment_missing_file_and_message_ids_fail_cleanly(
             json={"text": "", "attachment_ids": [valid.attachment_id]},
         )
         assert accepted.status_code == 200
-        assert accepted.json()["ok"] is True
+        assert accepted.json() == {
+            "ok": True,
+            "task_id": "task-recorded",
+            "steered": False,
+        }
+        assert len(scheduler.envelopes) == 1
+        delivered = scheduler.envelopes[0]
+        assert delivered.thread_key == "web:http"
+        assert delivered.prompt == "[附件]"
+        assert delivered.attachments == (valid,)
 
 
 async def test_sse_replay_paginates_beyond_two_hundred_events(

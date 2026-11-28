@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from nextloop import (
     CandidateRequest,
     Completed,
@@ -102,43 +103,85 @@ async def _stage3_harness(
 ) -> AsyncIterator[_Harness]:
     ledger = NikaLedger(tmp_path / "nika.db")
     store = SQLiteEventStore(str(tmp_path / "nika.db"))
-    tx = RecordedFeishuTransport()
-    runtime = NikaToolRuntime()
-    _register_all_tools(tmp_path, runtime, store, ledger)
-    srv = LocalPocketContractServer(agent_token="tok")
-    async with httpx.AsyncClient(
-        transport=srv.asgi_transport(), base_url="http://pocket.local"
-    ) as client:
-        register_pocket_tools(
-            runtime, PocketRpcClient("http://pocket.local", "tok", client)
-        )
-        packs = load_specialist_packs(
-            REPO_ROOT / "specialists",
-            available_tools=[
-                *(s.name for s in runtime.catalog()),
-                *ORCHESTRATION_TOOLS,
-            ],
-            shared_skills_dir=REPO_ROOT / "skills",
-        )
-        sched = NikaScheduler(
-            SchedulerDeps(
-                ledger=ledger,
-                store=store,
-                provider=provider,
-                runtime=runtime,
-                packs=packs,
-                feishu_transport=tx,
+    try:
+        tx = RecordedFeishuTransport()
+        runtime = NikaToolRuntime()
+        _register_all_tools(tmp_path, runtime, store, ledger)
+        srv = LocalPocketContractServer(agent_token="tok")
+        async with httpx.AsyncClient(
+            transport=srv.asgi_transport(), base_url="http://pocket.local"
+        ) as client:
+            register_pocket_tools(
+                runtime, PocketRpcClient("http://pocket.local", "tok", client)
+            )
+            packs = load_specialist_packs(
+                REPO_ROOT / "specialists",
+                available_tools=[
+                    *(s.name for s in runtime.catalog()),
+                    *ORCHESTRATION_TOOLS,
+                ],
+                shared_skills_dir=REPO_ROOT / "skills",
+            )
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=ledger,
+                    store=store,
+                    provider=provider,
+                    runtime=runtime,
+                    packs=packs,
+                    feishu_transport=tx,
+                )
+            )
+            feishu = FeishuAdapter(
+                scheduler=sched, allowlist=frozenset({"ou_owner"})
+            )
+            try:
+                yield _Harness(
+                    ledger=ledger, sched=sched, feishu=feishu, tx=tx
+                )
+            finally:
+                await sched.close()
+    finally:
+        store.close()
+        await ledger.close()
+
+
+class _SuccessfulProvider:
+    async def complete(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+    ) -> ModelResponse:
+        del request, attempt, cancel
+        return ModelResponse(content="ok", finish_reason=FinishReason.STOP)
+
+
+async def test_drain_surfaces_background_runner_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _stage3_harness(tmp_path, _SuccessfulProvider()) as h:
+
+        async def _crash_loop_run(ctx: Any) -> Any:
+            del ctx
+            raise RuntimeError("runner exploded")
+
+        monkeypatch.setattr(h.sched._loop, "run", _crash_loop_run)
+        await h.feishu.handle_event(
+            FeishuInboundEvent(
+                "om_crash",
+                "ou_owner",
+                "oc_crash",
+                thread_id="omt_crash",
+                text="trigger runner crash",
             )
         )
-        feishu = FeishuAdapter(
-            scheduler=sched, allowlist=frozenset({"ou_owner"})
-        )
-        try:
-            yield _Harness(ledger=ledger, sched=sched, feishu=feishu, tx=tx)
-        finally:
-            await sched.close()
-    store.close()
-    await ledger.close()
+        with pytest.raises(RuntimeError, match="runner exploded"):
+            await h.sched.drain()
+        tasks = await h.ledger.list_tasks_for_thread("feishu:thread:omt_crash")
+        assert len(tasks) == 1
+        assert tasks[0].status == TaskStatus.FAILED
 
 
 async def test_all_five_specialist_packs_load_and_enforce_scopes(
@@ -566,6 +609,8 @@ async def test_consult_excludes_v2_mutations_and_accepts_string_pack_keys(
         assert target == SpecialistId.CODER
         assert "code" in prompt and "safe?" in prompt
     finally:
-        await sched.close()
-        store.close()
-        await ledger.close()
+        try:
+            await sched.close()
+        finally:
+            store.close()
+            await ledger.close()
