@@ -8,7 +8,7 @@
   <array>
     <string>/usr/bin/caffeinate</string>
     <string>-i</string>
-    <string>/opt/nika/.venv/bin/nika</string>
+    <string>/Users/REPLACE_WITH_USER/nika/.venv/bin/nika</string>
     <string>serve</string>
     <string>--host</string>
     <string>127.0.0.1</string>
@@ -16,13 +16,13 @@
     <string>8787</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/opt/nika</string>
+  <string>/Users/REPLACE_WITH_USER/nika</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>NIKA_HOME</key>
-    <string>/opt/nika/.nika</string>
+    <string>/Users/REPLACE_WITH_USER/.nika</string>
     <key>NIKA_DB_PATH</key>
-    <string>/opt/nika/.nika/nika.db</string>
+    <string>/Users/REPLACE_WITH_USER/.nika/nika.db</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -31,8 +31,8 @@
   <key>ThrottleInterval</key>
   <integer>5</integer>
   <key>StandardOutPath</key>
-  <string>/opt/nika/.nika/logs/nika.out.log</string>
+  <string>/Users/REPLACE_WITH_USER/.nika/logs/nika.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/opt/nika/.nika/logs/nika.err.log</string>
+  <string>/Users/REPLACE_WITH_USER/.nika/logs/nika.err.log</string>
 </dict>
 </plist>

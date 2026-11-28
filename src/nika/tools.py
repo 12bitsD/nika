@@ -78,7 +78,6 @@ class ScopedToolRuntime:
         validated, issues = validate_calls(calls, self._visible)
         return self._parent.refine_calls(validated), issues
 
-    # bits:allow(BCS004): nextloop ToolRuntime.execute protocol signature
     async def execute(
         self,
         call: ToolCall,
@@ -154,7 +153,6 @@ class NikaToolRuntime:
         validated, issues = self._registry.validate(calls)
         return self.refine_calls(validated), issues
 
-    # bits:allow(BCS004): nextloop ToolRuntime.execute protocol signature
     async def execute(
         self,
         call: ToolCall,

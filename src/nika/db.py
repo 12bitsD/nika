@@ -1017,6 +1017,18 @@ class NikaLedger:
 
         return await self._locked(_fetch)
 
+    async def latest_dreamed_at(self) -> str | None:
+        """Return the newest Dreaming timestamp across all threads."""
+
+        def _fetch() -> str | None:
+            row = self._conn.execute(
+                "SELECT MAX(dreamed_at) AS latest FROM threads "
+                "WHERE dreamed_at IS NOT NULL"
+            ).fetchone()
+            return str(row["latest"]) if row and row["latest"] else None
+
+        return await self._locked(_fetch)
+
     async def _set_thread_stamp(self, thread_key: str, column: str) -> bool:
         def _upd() -> bool:
             now = utc_now()

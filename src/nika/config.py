@@ -175,6 +175,12 @@ def ensure_nika_home(home_dir: Path) -> Path:
     return root
 
 
+def _strip_matching_outer_quotes(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        return value[1:-1]
+    return value
+
+
 def load_secrets_env(secrets_path: Path) -> dict[str, str]:
     """Parse KEY=VALUE pairs from a 0600 secrets.env file if present."""
     path = secrets_path.expanduser()
@@ -185,9 +191,14 @@ def load_secrets_env(secrets_path: Path) -> dict[str, str]:
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or "=" not in stripped:
             continue
-        key, val = stripped.split("=", 1)
+        assignment = (
+            stripped[7:].lstrip()
+            if stripped.startswith("export ")
+            else stripped
+        )
+        key, val = assignment.split("=", 1)
         clean_key = key.strip()
-        clean_val = val.strip().strip('"').strip("'")
+        clean_val = _strip_matching_outer_quotes(val.strip())
         if clean_key:
             loaded[clean_key] = clean_val
     return loaded

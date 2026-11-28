@@ -11,9 +11,11 @@ import shutil
 import signal
 import stat
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from nextloop import (
     Completed,
@@ -23,7 +25,8 @@ from nextloop import (
     new_id,
 )
 
-from nika.auth import SingleUserAuth
+from nika import cli as nika_cli
+from nika.auth import SingleUserAuth, write_auth_hash
 from nika.cli import run_cli
 from nika.config import SandboxConfig, load_nika_config
 from nika.contracts import (
@@ -36,7 +39,9 @@ from nika.contracts import (
 )
 from nika.db import NikaLedger
 from nika.extensions import YomiExtensionEngine
+from nika.http_app import NikaHttpServer
 from nika.mcp_bridge import build_nextloop_mcp_configs
+from nika.models import RoutingModelProvider, UsageEvent
 from nika.sandbox import (
     BindMountSpec,
     DockerEphemeralBackend,
@@ -45,7 +50,10 @@ from nika.sandbox import (
     register_sandbox_tools,
     validate_bind_mounts,
 )
+from nika.scheduler import NikaScheduler, SchedulerDeps
 from nika.tools import NikaToolRuntime
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _docker_available() -> bool:
@@ -446,3 +454,432 @@ def test_mcp_allowlist_bridge_and_v2_cli_ops(
         assert received_hup == [signal.SIGHUP]
     finally:
         signal.signal(signal.SIGHUP, prev_handler)
+
+
+async def _seed_dreamed_db(db_path: Path, event_id: str) -> str:
+    ledger = NikaLedger(db_path)
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id=event_id,
+                source="web",
+                thread_key=f"web:{event_id}",
+                prompt="seed status",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        await ledger.settle_delivered(dec.task.task_id, "fm_status", "Done.")
+        await ledger.mark_thread_dreamed(f"web:{event_id}")
+        latest = await ledger.latest_dreamed_at()
+        assert latest is not None
+        return latest
+    finally:
+        await ledger.close()
+
+
+def test_check_config_rejects_scratch_and_attachments_outside_home(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[runtime]\nattachments_dir = "/var/folders/nika-outside-att"\n'
+        "[sandbox]\n"
+        'scratch_root = "/var/folders/nika-outside-scratch"\n',
+        encoding="utf-8",
+    )
+    rc = run_cli(
+        [
+            "check",
+            "--repo-root",
+            str(REPO_ROOT),
+            "--db",
+            str(tmp_path / "check.db"),
+            "--config",
+            str(cfg_path),
+        ],
+        env_override={},
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 1 and payload["status"] == "error"
+    assert len(payload["mount_errors"]) == 2
+    assert any("nika-outside-att" in err for err in payload["mount_errors"])
+    assert any("nika-outside-scratch" in err for err in payload["mount_errors"])
+
+
+def test_status_exact_budget_threshold_and_latest_dreamed_at(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "status.db"
+    dreamed_at = asyncio.run(_seed_dreamed_db(db_path, "status_threshold"))
+
+    async def _record_exact_budget() -> None:
+        ledger = NikaLedger(db_path)
+        try:
+            await ledger.record_usage(
+                UsageEvent(
+                    specialist="main",
+                    provider_name="test",
+                    model_id="m-test",
+                    input_tokens=1,
+                    output_tokens=1,
+                    cached_tokens=0,
+                    est_cost_usd=1.5,
+                )
+            )
+        finally:
+            await ledger.close()
+
+    asyncio.run(_record_exact_budget())
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        f'[runtime]\nmemory_dir = "{tmp_path / "memory"}"\n'
+        "[budget]\ndaily_warn_usd = 1.5\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(nika_cli, "_probe_cmd_ok", lambda _argv: True)
+    assert (
+        run_cli(
+            ["status", "--config", str(cfg_path), "--db", str(db_path)],
+            env_override={},
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["daily_usage"]["est_cost_usd"] == 1.5
+    assert payload["latest_dreamed_at"] == dreamed_at
+    assert payload["alerts"] == ["daily_budget_exceeded"]
+
+    cfg_path.write_text(
+        f'[runtime]\nmemory_dir = "{tmp_path / "memory"}"\n'
+        "[budget]\ndaily_warn_usd = 0.0\n",
+        encoding="utf-8",
+    )
+    assert (
+        run_cli(
+            ["status", "--config", str(cfg_path), "--db", str(db_path)],
+            env_override={},
+        )
+        == 0
+    )
+    disabled = json.loads(capsys.readouterr().out)
+    assert disabled["alerts"] == []
+
+
+def _write_serve_config(path: Path, home: Path, main_alias: str) -> None:
+    path.write_text(
+        f"""
+[runtime]
+home_dir = "{home}"
+memory_dir = "{home / "memory"}"
+attachments_dir = "{home / "attachments"}"
+[providers.primary]
+protocol = "openai"
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = "SERVE_TEST_API_KEY"
+[models.fast]
+provider = "primary"
+model_id = "m-fast"
+[models.reasoning]
+provider = "primary"
+model_id = "m-reasoning"
+[specialists.main]
+model = "{main_alias}"
+sandbox_profile = "none"
+[specialists.coder]
+model = "reasoning"
+sandbox_profile = "none"
+""",
+        encoding="utf-8",
+    )
+
+
+async def _wait_until(predicate: Callable[[], bool]) -> None:
+    for _ in range(300):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("Timed out waiting for serve lifecycle state")
+
+
+async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "serve-home"
+    home.mkdir()
+    db_path = home / "serve.db"
+    dreamed_at = await _seed_dreamed_db(db_path, "serve_status")
+    config_path = home / "config.toml"
+    _write_serve_config(config_path, home, "fast")
+    (home / "secrets.env").write_text(
+        "SERVE_TEST_API_KEY=from-secrets\n", encoding="utf-8"
+    )
+    write_auth_hash(home / "auth.json", "serve-pass-123")
+    probe_calls = 0
+    head_calls = 0
+
+    def _fake_probe(_argv: object) -> bool:
+        nonlocal probe_calls
+        probe_calls += 1
+        return True
+
+    def _fake_memory_head(mem_dir: Path | None) -> str:
+        nonlocal head_calls
+        del mem_dir
+        head_calls += 1
+        return "abc123"
+
+    monkeypatch.setattr(nika_cli, "_probe_cmd_ok", _fake_probe)
+    monkeypatch.setattr(nika_cli, "_memory_git_head", _fake_memory_head)
+
+    stop_event = asyncio.Event()
+
+    async def _wait_for_test_stop() -> None:
+        await stop_event.wait()
+
+    monkeypatch.setattr(nika_cli, "_wait_stop_signal", _wait_for_test_stop)
+    schedulers: list[NikaScheduler] = []
+    real_scheduler_init = NikaScheduler.__init__
+
+    def _record_scheduler(self: NikaScheduler, deps: SchedulerDeps) -> None:
+        real_scheduler_init(self, deps)
+        schedulers.append(self)
+
+    monkeypatch.setattr(NikaScheduler, "__init__", _record_scheduler)
+    closed_providers: list[RoutingModelProvider] = []
+    real_router_close = RoutingModelProvider.close
+
+    async def _record_router_close(self: RoutingModelProvider) -> None:
+        closed_providers.append(self)
+        await real_router_close(self)
+
+    monkeypatch.setattr(RoutingModelProvider, "close", _record_router_close)
+    ports: list[int] = []
+    real_start = NikaHttpServer.start
+
+    async def _record_port(
+        self: NikaHttpServer, host: str = "127.0.0.1", port: int = 8787
+    ) -> int:
+        bound = await real_start(self, host, port)
+        ports.append(bound)
+        return bound
+
+    monkeypatch.setattr(NikaHttpServer, "start", _record_port)
+    spec = nika_cli._ServeSpec(
+        repo=REPO_ROOT,
+        db_path=db_path,
+        cfg_path=home / "legacy-provider.json",
+        home_dir=home,
+        extensions_dir=home / "extensions",
+        host="127.0.0.1",
+        port=0,
+    )
+    before_tasks = set(asyncio.all_tasks())
+    serve_task = asyncio.create_task(nika_cli._serve_async(spec, {}))
+    try:
+        await _wait_until(
+            lambda: bool(
+                ports and schedulers and (home / "nika.pid").is_file()
+            )
+        )
+        assert ports and len(schedulers) == 1
+        deps = schedulers[0]._deps
+        first_provider = deps.provider
+        assert isinstance(first_provider, RoutingModelProvider)
+        assert first_provider.has_usable_backend()
+        assert first_provider._model_alias == "fast"
+        assert deps.provider_resolver is not None
+        coder_provider = deps.provider_resolver("coder")
+        assert isinstance(coder_provider, RoutingModelProvider)
+        assert coder_provider._model_alias == "reasoning"
+        assert coder_provider._specialist == "coder"
+        tool_names = {tool.name for tool in deps.runtime.catalog()}
+        assert {"lark_read", "lark_full", "sandbox_bash", "git_host_push"} <= (
+            tool_names
+        )
+
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{ports[0]}", timeout=5.0
+        ) as http:
+            login = await http.post(
+                "/auth/login", json={"password": "serve-pass-123"}
+            )
+            assert login.status_code == 200
+            initial = (await http.get("/api/status")).json()
+            assert initial["db_ready"] is True
+            assert initial["schedule_runner_running"] is True
+            assert initial["latest_dreamed_at"] == dreamed_at
+            assert initial["memory_head"] == "abc123"
+            assert initial["config_reloads"] == 0
+            probe_after_startup = probe_calls
+            head_after_startup = head_calls
+
+            _write_serve_config(config_path, home, "reasoning")
+            os.kill(os.getpid(), signal.SIGHUP)
+            reloaded: dict[str, Any] = {}
+            for _ in range(300):
+                reloaded = (await http.get("/api/status")).json()
+                if reloaded.get("config_reloads") == 1:
+                    break
+                await asyncio.sleep(0.01)
+            assert reloaded["config_reloads"] == 1
+            await _wait_until(lambda: first_provider in closed_providers)
+            assert first_provider in closed_providers
+
+            assert deps.provider is not first_provider
+            working_provider = deps.provider
+            assert isinstance(working_provider, RoutingModelProvider)
+            assert working_provider._model_alias == "reasoning"
+
+            (home / "secrets.env").write_text(
+                "SERVE_TEST_API_KEY=\n", encoding="utf-8"
+            )
+            os.kill(os.getpid(), signal.SIGHUP)
+            await asyncio.sleep(0.1)
+            missing_key = (await http.get("/api/status")).json()
+            assert missing_key["config_reloads"] == 1
+            assert deps.provider is working_provider
+
+            config_path.write_text("[providers.primary\n", encoding="utf-8")
+            os.kill(os.getpid(), signal.SIGHUP)
+            await asyncio.sleep(0.1)
+            broken = (await http.get("/api/status")).json()
+            assert broken["config_reloads"] == 1
+            assert deps.provider is working_provider
+            assert probe_calls == probe_after_startup
+            assert head_calls == head_after_startup
+    finally:
+        stop_event.set()
+        assert await asyncio.wait_for(serve_task, timeout=10.0) == 0
+
+    assert first_provider in closed_providers
+    assert deps.provider in closed_providers
+    assert not (home / "nika.pid").exists()
+    await asyncio.sleep(0)
+    current = asyncio.current_task()
+    leaked = [
+        task
+        for task in asyncio.all_tasks()
+        if not task.done() and task not in before_tasks and task is not current
+    ]
+    assert leaked == []
+
+
+async def test_specialist_fallback_without_fast_alias(tmp_path: Path) -> None:
+    home = tmp_path / "fallback-home"
+    home.mkdir()
+    config_path = home / "config.toml"
+    config_path.write_text(
+        """
+[providers.primary]
+protocol = "openai"
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = "SERVE_TEST_API_KEY"
+[models.default]
+provider = "primary"
+model_id = "m-default"
+[models.reasoning]
+provider = "primary"
+model_id = "m-reasoning"
+[specialists.main]
+model = "default"
+[specialists.coder]
+model = "missing"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_nika_config(config_path)
+    ledger = NikaLedger(home / "fallback.db")
+    try:
+        main, resolver = nika_cli._build_routing_provider_graph(
+            cfg, {"SERVE_TEST_API_KEY": "secret"}, ledger
+        )
+        assert main.has_usable_backend()
+        missing = resolver("eval")
+        invalid = resolver("coder")
+        assert isinstance(missing, RoutingModelProvider)
+        assert isinstance(invalid, RoutingModelProvider)
+        assert missing._model_alias == "default"
+        assert invalid._model_alias == "default"
+        await main.close()
+    finally:
+        await ledger.close()
+
+
+def test_pid_cleanup_only_removes_current_process_file(tmp_path: Path) -> None:
+    pid_file = tmp_path / "nika.pid"
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    nika_cli._remove_owned_pid(tmp_path)
+    assert not pid_file.exists()
+
+    pid_file.write_text("999999", encoding="utf-8")
+    nika_cli._remove_owned_pid(tmp_path)
+    assert pid_file.read_text(encoding="utf-8") == "999999"
+
+
+async def test_serve_legacy_eval_provider_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "legacy-home"
+    home.mkdir()
+    (home / "config.toml").write_text(
+        f'[runtime]\nhome_dir = "{home}"\n', encoding="utf-8"
+    )
+    legacy_path = home / "eval_provider.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "base_url": "http://127.0.0.1:9/v1",
+                "api_key": "legacy-secret",
+                "model_id": "legacy-model",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(nika_cli, "_probe_cmd_ok", lambda _argv: True)
+    stop_event = asyncio.Event()
+
+    async def _wait_for_test_stop() -> None:
+        await stop_event.wait()
+
+    async def _fake_start(
+        self: NikaHttpServer, host: str = "127.0.0.1", port: int = 8787
+    ) -> int:
+        del self, host
+        return port
+
+    monkeypatch.setattr(nika_cli, "_wait_stop_signal", _wait_for_test_stop)
+    monkeypatch.setattr(NikaHttpServer, "start", _fake_start)
+    schedulers: list[NikaScheduler] = []
+    real_scheduler_init = NikaScheduler.__init__
+
+    def _record_scheduler(self: NikaScheduler, deps: SchedulerDeps) -> None:
+        real_scheduler_init(self, deps)
+        schedulers.append(self)
+
+    monkeypatch.setattr(NikaScheduler, "__init__", _record_scheduler)
+    spec = nika_cli._ServeSpec(
+        repo=REPO_ROOT,
+        db_path=home / "legacy.db",
+        cfg_path=legacy_path,
+        home_dir=home,
+        extensions_dir=home / "extensions",
+        host="127.0.0.1",
+        port=0,
+    )
+    serve_task = asyncio.create_task(nika_cli._serve_async(spec, {}))
+    try:
+        for _ in range(300):
+            if schedulers:
+                break
+            await asyncio.sleep(0.01)
+        assert len(schedulers) == 1
+        provider = schedulers[0]._deps.provider
+        assert not isinstance(provider, RoutingModelProvider)
+        assert getattr(provider, "model_id", "") == "legacy-model"
+    finally:
+        stop_event.set()
+        assert await asyncio.wait_for(serve_task, timeout=10.0) == 0
+    assert not (home / "nika.pid").exists()
