@@ -14,7 +14,9 @@ from __future__ import annotations
 import asyncio
 import re
 import subprocess
+import threading
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -36,9 +38,11 @@ from .workspace import resolve_read_path, resolve_write_path
 _STATE_RE = re.compile(r"^state:\s*(\S+)", re.MULTILINE)
 _UPDATED_RE = re.compile(r"^updated:\s*(\d{4}-\d{2}-\d{2})", re.MULTILINE)
 _TITLE_RE = re.compile(r"^title:\s*(.+)$", re.MULTILINE)
+_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)")
 _MDLINK_RE = re.compile(r"\]\(([^)#\s]+\.md)\)")
 _PROTECTED_STATES = frozenset({"active", "confirmed", "verified", "canonical"})
+_SUBPROCESS_TIMEOUT_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -68,55 +72,120 @@ def _parse_frontmatter(text: str) -> tuple[str, str]:
 
 def _extract_meta(text: str) -> tuple[str, str, str]:
     fm, _ = _parse_frontmatter(text)
-    state_m = _STATE_RE.search(fm)
+    states = [
+        value.strip().strip("\"'").lower()
+        for value in _STATE_RE.findall(fm)
+    ]
+    protected = next((s for s in states if s in _PROTECTED_STATES), "")
     upd_m = _UPDATED_RE.search(fm)
     title_m = _TITLE_RE.search(fm)
     return (
-        state_m.group(1).strip().lower() if state_m else "",
+        protected or (states[0] if states else ""),
         upd_m.group(1).strip() if upd_m else "",
         title_m.group(1).strip().strip("\"'") if title_m else "",
     )
 
 
+def _iter_unfenced_lines(
+    lines: Sequence[str],
+) -> list[tuple[int, str]]:
+    visible: list[tuple[int, str]] = []
+    fence = ""
+    for idx, line in enumerate(lines):
+        match = _FENCE_RE.match(line)
+        if fence:
+            if (
+                match
+                and match.group(1)[0] == fence[0]
+                and len(match.group(1)) >= len(fence)
+                and not match.group(2).strip()
+            ):
+                fence = ""
+            continue
+        if match:
+            fence = match.group(1)
+            continue
+        visible.append((idx, line))
+    return visible
+
+
 def _h2_outline(lines: Sequence[str]) -> list[str]:
     return [
-        f"L{idx}: {ln.strip()}"
-        for idx, ln in enumerate(lines, start=1)
+        f"L{idx + 1}: {ln.strip()}"
+        for idx, ln in _iter_unfenced_lines(lines)
         if ln.startswith("## ")
     ]
 
 
 def _extract_section(text: str, section: str) -> str:
     lines = text.splitlines()
+    visible = _iter_unfenced_lines(lines)
     wanted = section.strip().lower()
-    start = -1
-    for idx, ln in enumerate(lines):
-        if ln.startswith("## ") and ln[3:].strip().lower() == wanted:
-            start = idx
-            break
+    start = next(
+        (
+            idx
+            for idx, ln in visible
+            if ln.startswith("## ") and ln[3:].strip().lower() == wanted
+        ),
+        -1,
+    )
     if start < 0:
         return ""
-    end = len(lines)
-    for idx in range(start + 1, len(lines)):
-        if lines[idx].startswith("## "):
-            end = idx
-            break
+    end = next(
+        (
+            idx
+            for idx, ln in visible
+            if idx > start and ln.startswith("## ")
+        ),
+        len(lines),
+    )
     return "\n".join(lines[start:end]).strip()
 
 
-def _run_cmd(cwd: Path, cmd: Sequence[str], *, check: bool = True) -> str:
+def _run_cmd(
+    cwd: Path,
+    cmd: Sequence[str],
+    *,
+    check: bool = True,
+    timeout: float = _SUBPROCESS_TIMEOUT_SECONDS,
+) -> str:
     proc = subprocess.run(
         list(cmd),
         cwd=cwd,
         check=check,
         capture_output=True,
         text=True,
+        timeout=timeout,
     )
     return (proc.stdout or proc.stderr).strip()
 
 
 def _is_git_repo(root: Path) -> bool:
     return (root / ".git").exists()
+
+
+def _safe_markdown_files(root: Path) -> list[Path]:
+    safe: list[Path] = []
+    for candidate in sorted(root.rglob("*.md")):
+        try:
+            rel = candidate.relative_to(root)
+            if ".git" in rel.parts:
+                continue
+            current = root
+            for part in rel.parts:
+                current = current / part
+                if current.is_symlink():
+                    break
+            else:
+                resolved = candidate.resolve()
+                if (
+                    resolved.is_file()
+                    and (resolved == root or root in resolved.parents)
+                ):
+                    safe.append(candidate)
+        except (OSError, RuntimeError):
+            continue
+    return safe
 
 
 def _ensure_frontmatter_state(content: str, required_state: str) -> str:
@@ -129,10 +198,18 @@ def _ensure_frontmatter_state(content: str, required_state: str) -> str:
             f"---\nstate: {required_state}\nupdated: {today}\n---\n\n"
             f"{content.lstrip()}"
         )
-    if _STATE_RE.search(fm):
-        new_fm = _STATE_RE.sub(f"state: {required_state}", fm, count=1)
-    else:
-        new_fm = f"{fm}\nstate: {required_state}"
+    fm_lines: list[str] = []
+    found_state = False
+    for line in fm.splitlines():
+        if _STATE_RE.match(line):
+            if not found_state:
+                fm_lines.append(f"state: {required_state}")
+                found_state = True
+            continue
+        fm_lines.append(line)
+    if not found_state:
+        fm_lines.append(f"state: {required_state}")
+    new_fm = "\n".join(fm_lines)
     return f"---\n{new_fm}\n---\n{body}"
 
 
@@ -141,6 +218,7 @@ class WikiRegistry:
 
     def __init__(self, repos: Mapping[str, WikiRepoConfig]) -> None:
         self._repos: dict[str, WikiRepoConfig] = dict(repos)
+        self._write_lock = threading.Lock()
 
     def names(self) -> tuple[str, ...]:
         """Return configured repository names."""
@@ -187,8 +265,8 @@ class WikiRegistry:
         if not root.is_dir():
             return []
         out: list[tuple[int, str]] = []
-        for md in sorted(root.rglob("*.md")):
-            if ".git" in md.parts or md.name == "INDEX.md":
+        for md in _safe_markdown_files(root):
+            if md.name == "INDEX.md":
                 continue
             text = md.read_text(encoding="utf-8", errors="ignore")
             rel = str(md.relative_to(root))
@@ -261,27 +339,27 @@ class WikiRegistry:
         self,
         cfg: WikiRepoConfig,
         root: Path,
-        target: Path,
-        prior_text: str | None,
-    ) -> None:
+    ) -> bool:
         if cfg.validate_cmd:
             proc = subprocess.run(
                 list(cfg.validate_cmd),
                 cwd=root,
                 capture_output=True,
                 text=True,
+                timeout=_SUBPROCESS_TIMEOUT_SECONDS,
             )
             if proc.returncode != 0:
-                if prior_text is None:
-                    target.unlink(missing_ok=True)
-                else:
-                    target.write_text(prior_text, encoding="utf-8")
                 detail = (proc.stderr or proc.stdout).strip()[:300]
                 raise ValueError(
                     f"Wiki validation failed for '{cfg.name}': {detail}"
                 )
-        if cfg.post_write_cmd:
-            _run_cmd(root, cfg.post_write_cmd, check=True)
+        if not cfg.post_write_cmd:
+            return False
+        index = root / "INDEX.md"
+        before = index.read_bytes() if index.is_file() else None
+        _run_cmd(root, cfg.post_write_cmd, check=True)
+        after = index.read_bytes() if index.is_file() else None
+        return before != after
 
     def propose_or_write_sync(
         self,
@@ -293,28 +371,58 @@ class WikiRegistry:
         curate_authorized: bool = False,
     ) -> str:
         """Write/propose one page obeying repo boundaries, validation & git."""
-        cfg = self.get(repo)
-        root = cfg.root_path.expanduser().resolve()
-        target = resolve_write_path(rel_path.strip().lstrip("/"), (root,))
-        prepared = self._enforce_write_boundary(
-            cfg, root, target, content, curate_authorized=curate_authorized
-        )
-        prior_text = (
-            target.read_text(encoding="utf-8") if target.is_file() else None
-        )
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(prepared, encoding="utf-8")
-        self._validate_and_postprocess(cfg, root, target, prior_text)
-        rel_clean = str(target.relative_to(root))
-        if not _is_git_repo(root):
-            return f"📝 Wiki: {cfg.name}:{rel_clean} · saved"
-        _run_cmd(root, ["git", "add", "-A"])
-        status = _run_cmd(root, ["git", "status", "--porcelain"])
-        if status:
-            msg = message.strip() or f"wiki({cfg.name}): update {rel_clean}"
-            _run_cmd(root, ["git", "commit", "-m", msg])
-        sha = _run_cmd(root, ["git", "rev-parse", "--short", "HEAD"])
-        return f"📝 Wiki: {cfg.name}:{rel_clean} · rev {sha}"
+        with self._write_lock:
+            cfg = self.get(repo)
+            root = cfg.root_path.expanduser().resolve()
+            target = resolve_write_path(rel_path.strip().lstrip("/"), (root,))
+            prepared = self._enforce_write_boundary(
+                cfg, root, target, content, curate_authorized=curate_authorized
+            )
+            prior_text = (
+                target.read_text(encoding="utf-8") if target.is_file() else None
+            )
+            rel_clean = str(target.relative_to(root)).replace("\\", "/")
+            staged_paths = [rel_clean]
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(prepared, encoding="utf-8")
+                index_modified = self._validate_and_postprocess(cfg, root)
+                if not _is_git_repo(root):
+                    return f"📝 Wiki: {cfg.name}:{rel_clean} · saved"
+                if index_modified and rel_clean != "INDEX.md":
+                    staged_paths.append("INDEX.md")
+                _run_cmd(root, ["git", "add", "--", *staged_paths])
+                status = _run_cmd(
+                    root, ["git", "status", "--porcelain", "--", *staged_paths]
+                )
+                if status:
+                    msg = (
+                        message.strip()
+                        or f"wiki({cfg.name}): update {rel_clean}"
+                    )
+                    _run_cmd(
+                        root,
+                        ["git", "commit", "-m", msg, "--", *staged_paths],
+                    )
+            except BaseException:
+                if prior_text is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    target.write_text(prior_text, encoding="utf-8")
+                if _is_git_repo(root):
+                    with suppress(
+                        subprocess.CalledProcessError,
+                        subprocess.TimeoutExpired,
+                        OSError,
+                    ):
+                        _run_cmd(
+                            root,
+                            ["git", "reset", "--", *staged_paths],
+                            check=False,
+                        )
+                raise
+            sha = _run_cmd(root, ["git", "rev-parse", "--short", "HEAD"])
+            return f"📝 Wiki: {cfg.name}:{rel_clean} · rev {sha}"
 
 
 def distill_to_wiki(
@@ -363,6 +471,16 @@ def _collect_repo_links(
     return linked
 
 
+def _is_stale(updated: str, cutoff: datetime) -> bool:
+    if not updated:
+        return False
+    try:
+        parsed = datetime.strptime(updated, "%Y-%m-%d").replace(tzinfo=UTC)
+    except ValueError:
+        return False
+    return parsed < cutoff
+
+
 def _lint_single_doc(
     cfg: WikiRepoConfig,
     rel: str,
@@ -387,10 +505,8 @@ def _lint_single_doc(
     )
     if state in {"draft", "proposed"} or in_inbox:
         backlog.append(key)
-    if updated:
-        dt = datetime.strptime(updated, "%Y-%m-%d").replace(tzinfo=UTC)
-        if dt < cutoff:
-            stale.append(key)
+    if _is_stale(updated, cutoff):
+        stale.append(key)
     if title:
         titles.setdefault(f"{cfg.name}:{title.lower()}", []).append(key)
 
@@ -418,8 +534,7 @@ def lint_wiki_repos(
                 str(p.relative_to(root)).replace("\\", "/"),
                 p.read_text(encoding="utf-8", errors="ignore"),
             )
-            for p in sorted(root.rglob("*.md"))
-            if ".git" not in p.parts
+            for p in _safe_markdown_files(root)
         ]
         linked = _collect_repo_links(docs)
         for rel, text in docs:

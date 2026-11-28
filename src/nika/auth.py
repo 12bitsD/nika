@@ -8,12 +8,14 @@ Spec / Ownership:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import os
 import secrets
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
@@ -24,6 +26,8 @@ from .config import AuthConfig
 
 SESSION_COOKIE_NAME = "nika_session"
 _PBKDF2_ITERS = 200_000
+_MAX_TRACKED_IPS = 1024
+_MAX_ACTIVE_SESSIONS = 128
 
 
 @dataclass(frozen=True)
@@ -54,11 +58,10 @@ def verify_password_hash(password: str, encoded: str) -> bool:
         iters = int(parts[1])
         salt = bytes.fromhex(parts[2])
         expected = bytes.fromhex(parts[3])
-    except ValueError:
+        password_bytes = password.encode("utf-8")
+    except (UnicodeEncodeError, ValueError):
         return False
-    actual = hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), salt, iters
-    )
+    actual = hashlib.pbkdf2_hmac("sha256", password_bytes, salt, iters)
     return hmac.compare_digest(actual, expected)
 
 
@@ -108,6 +111,7 @@ class SingleUserAuth:
         self._clock = clock
         self._sessions: dict[str, float] = {}
         self._failures: dict[str, list[float]] = {}
+        self._state_lock = threading.RLock()
 
     @classmethod
     def from_file(
@@ -149,48 +153,107 @@ class SingleUserAuth:
             self._failures.pop(client_ip, None)
         return kept
 
-    def login(self, client_ip: str, password: str) -> LoginOutcome:
-        """Authenticate password with sliding-window per-IP rate limiting."""
-        now = self._clock()
-        ip_key = client_ip.strip() or "unknown"
-        recent = self._recent_failures(ip_key, now)
-        if len(recent) >= self._cfg.max_failed_attempts:
-            return LoginOutcome(
-                ok=False, status_code=429, error="too_many_attempts"
+    def _prune_expired_locked(self, now: float) -> None:
+        for client_ip in tuple(self._failures):
+            self._recent_failures(client_ip, now)
+        for token, expires_at in tuple(self._sessions.items()):
+            if expires_at <= now:
+                self._sessions.pop(token, None)
+
+    def _enforce_failure_cap_locked(self) -> None:
+        while len(self._failures) > _MAX_TRACKED_IPS:
+            oldest = min(
+                self._failures,
+                key=lambda ip: max(self._failures[ip], default=-1.0),
             )
-        if not verify_password_hash(password, self._password_hash):
-            recent.append(now)
-            self._failures[ip_key] = recent
-            return LoginOutcome(
-                ok=False, status_code=401, error="invalid_credentials"
+            self._failures.pop(oldest, None)
+
+    def _enforce_session_cap_locked(self) -> None:
+        while len(self._sessions) > _MAX_ACTIVE_SESSIONS:
+            oldest = min(
+                self._sessions, key=lambda token: self._sessions[token]
             )
-        self._failures.pop(ip_key, None)
+            self._sessions.pop(oldest, None)
+
+    def _issue_session_locked(self, now: float) -> LoginOutcome:
         token = secrets.token_urlsafe(32)
         ttl_s = float(self._cfg.session_ttl_hours) * 3600.0
         self._sessions[token] = now + ttl_s
+        self._enforce_session_cap_locked()
         return LoginOutcome(ok=True, status_code=200, token=token)
+
+    def login(self, client_ip: str, password: str) -> LoginOutcome:
+        """Authenticate password with sliding-window per-IP rate limiting."""
+        ip_key = client_ip.strip() or "unknown"
+        with self._state_lock:
+            now = self._clock()
+            self._prune_expired_locked(now)
+            recent = self._recent_failures(ip_key, now)
+            if len(recent) >= self._cfg.max_failed_attempts:
+                return LoginOutcome(
+                    ok=False, status_code=429, error="too_many_attempts"
+                )
+            if not verify_password_hash(password, self._password_hash):
+                recent.append(now)
+                self._failures[ip_key] = recent
+                self._enforce_failure_cap_locked()
+                return LoginOutcome(
+                    ok=False, status_code=401, error="invalid_credentials"
+                )
+            self._failures.pop(ip_key, None)
+            return self._issue_session_locked(now)
+
+    async def login_async(self, client_ip: str, password: str) -> LoginOutcome:
+        """Authenticate without blocking the event loop on PBKDF2 hashing."""
+        ip_key = client_ip.strip() or "unknown"
+        with self._state_lock:
+            now = self._clock()
+            self._prune_expired_locked(now)
+            recent = self._recent_failures(ip_key, now)
+            if len(recent) >= self._cfg.max_failed_attempts:
+                return LoginOutcome(
+                    ok=False, status_code=429, error="too_many_attempts"
+                )
+        password_ok = await asyncio.to_thread(
+            verify_password_hash, password, self._password_hash
+        )
+        with self._state_lock:
+            now = self._clock()
+            self._prune_expired_locked(now)
+            recent = self._recent_failures(ip_key, now)
+            if len(recent) >= self._cfg.max_failed_attempts:
+                return LoginOutcome(
+                    ok=False, status_code=429, error="too_many_attempts"
+                )
+            if not password_ok:
+                recent.append(now)
+                self._failures[ip_key] = recent
+                self._enforce_failure_cap_locked()
+                return LoginOutcome(
+                    ok=False, status_code=401, error="invalid_credentials"
+                )
+            self._failures.pop(ip_key, None)
+            return self._issue_session_locked(now)
 
     def verify_token(self, token: str) -> bool:
         """Validate session cookie token and evict expired sessions."""
-        if not token:
+        if not token or not token.isascii():
             return False
-        now = self._clock()
-        matched_key = next(
-            (k for k in tuple(self._sessions) if hmac.compare_digest(k, token)),
-            None,
-        )
-        if matched_key is None:
-            return False
-        if self._sessions[matched_key] <= now:
-            self._sessions.pop(matched_key, None)
-            return False
-        return True
+        with self._state_lock:
+            now = self._clock()
+            self._prune_expired_locked(now)
+            return any(
+                key.isascii() and hmac.compare_digest(key, token)
+                for key in tuple(self._sessions)
+            )
 
     def logout(self, token: str) -> None:
         """Revoke an active session cookie token."""
-        if not token:
+        if not token or not token.isascii():
             return
-        for key in tuple(self._sessions):
-            if hmac.compare_digest(key, token):
-                self._sessions.pop(key, None)
-                return
+        with self._state_lock:
+            self._prune_expired_locked(self._clock())
+            for key in tuple(self._sessions):
+                if key.isascii() and hmac.compare_digest(key, token):
+                    self._sessions.pop(key, None)
+                    return
