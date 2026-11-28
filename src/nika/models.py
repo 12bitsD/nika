@@ -10,6 +10,7 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -77,6 +78,18 @@ def estimate_cost_usd(model: ModelEntry, usage: ModelUsage | None) -> float:
     return round(cost, 6)
 
 
+def configured_model_alias(config: NikaConfig, specialist: str) -> str:
+    route = config.specialists.get(specialist)
+    if route is not None and route.model in config.models:
+        return route.model
+    main_route = config.specialists.get("main")
+    if main_route is not None and main_route.model in config.models:
+        return main_route.model
+    if "fast" in config.models:
+        return "fast"
+    return next(iter(config.models), "fast")
+
+
 class RoutingModelProvider:
     """Role-aware ModelProvider with cycle-safe fallback and usage accounting."""
 
@@ -98,7 +111,7 @@ class RoutingModelProvider:
         self._usage_recorder = usage_recorder
         self._daily_warn_usd = daily_warn_usd
         self._budget_alert = budget_alert
-        self._alerted_day: str = ""
+        self._alerted_day: list[str] = [""]
 
     @classmethod
     def from_config(
@@ -121,8 +134,7 @@ class RoutingModelProvider:
             if not api_key:
                 continue
             backends[alias] = factory(p_entry, m_entry, api_key)
-        spec_cfg = config.specialists.get(specialist)
-        alias = spec_cfg.model if spec_cfg is not None else "fast"
+        alias = configured_model_alias(config, specialist)
         return cls(
             models=config.models,
             backends=backends,
@@ -137,7 +149,7 @@ class RoutingModelProvider:
         self, specialist: str, model_alias: str
     ) -> RoutingModelProvider:
         """Reuse this provider graph with another specialist's model route."""
-        return RoutingModelProvider(
+        cloned = RoutingModelProvider(
             models=self._models,
             backends=self._backends,
             specialist=specialist,
@@ -146,6 +158,28 @@ class RoutingModelProvider:
             daily_warn_usd=self._daily_warn_usd,
             budget_alert=self._budget_alert,
         )
+        cloned._alerted_day = self._alerted_day
+        return cloned
+
+    def has_usable_backend(self) -> bool:
+        """Return whether this specialist has a callable model/backend chain."""
+        return bool(self._fallback_chain())
+
+    async def close(self) -> None:
+        """Close each distinct backend client owned by this provider graph."""
+        seen: set[int] = set()
+        for backend in self._backends.values():
+            if id(backend) in seen:
+                continue
+            seen.add(id(backend))
+            close_fn = getattr(backend, "close", None)
+            if close_fn is None:
+                close_fn = getattr(backend, "aclose", None)
+            if close_fn is None:
+                continue
+            result = close_fn()
+            if inspect.isawaitable(result):
+                await result
 
     def _fallback_chain(self) -> list[tuple[str, ModelEntry, ModelProvider]]:
         chain: list[tuple[str, ModelEntry, ModelProvider]] = []
@@ -183,9 +217,9 @@ class RoutingModelProvider:
             self._budget_alert is not None
             and self._daily_warn_usd > 0
             and daily_total >= self._daily_warn_usd
-            and self._alerted_day != today_utc
+            and self._alerted_day[0] != today_utc
         ):
-            self._alerted_day = today_utc
+            self._alerted_day[0] = today_utc
             await self._budget_alert(daily_total, self._daily_warn_usd)
 
     async def _invoke(

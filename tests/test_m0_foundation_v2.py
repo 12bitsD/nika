@@ -680,3 +680,60 @@ sandbox_profile = "none"
         (Path("/var/folders/outside"),), home_root=fake_home
     )
     assert len(bad_errs) == 1 and "Colima virtiofs" in bad_errs[0]
+
+
+class _ClosableDeltaProvider(_DeltaFallbackProvider):
+    def __init__(self) -> None:
+        super().__init__(("ok",))
+        self.close_calls = 0
+
+    async def close(self) -> None:
+        self.close_calls += 1
+
+
+async def test_provider_graph_shares_alert_dedupe_and_closes_backends_once(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "provider-close.db")
+    backend = _ClosableDeltaProvider()
+    models = {
+        alias: ModelEntry(
+            alias=alias,
+            provider="p1",
+            model_id=f"m_{alias}",
+            input_cost_per_1m=10.0,
+            output_cost_per_1m=20.0,
+        )
+        for alias in ("fast", "reasoning")
+    }
+    alerts: list[tuple[float, float]] = []
+
+    async def _alert(total: float, warn: float) -> None:
+        alerts.append((total, warn))
+
+    router = RoutingModelProvider(
+        models=models,
+        backends={"fast": backend, "reasoning": backend},
+        specialist="main",
+        model_alias="fast",
+        usage_recorder=ledger.record_usage,
+        daily_warn_usd=1.0,
+        budget_alert=_alert,
+    )
+    try:
+        await router.complete(
+            CandidateRequest("s-main", 1, 1, (), ()),
+            attempt=1,
+            cancel=asyncio.Event(),
+        )
+        coder = router.for_specialist("coder", "reasoning")
+        await coder.complete(
+            CandidateRequest("s-coder", 1, 1, (), ()),
+            attempt=1,
+            cancel=asyncio.Event(),
+        )
+        assert alerts == [(2.0, 1.0)]
+        await router.close()
+        assert backend.close_calls == 1
+    finally:
+        await ledger.close()
