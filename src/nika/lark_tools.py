@@ -13,7 +13,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -78,6 +80,22 @@ class CliResult:
 LarkCliRunner = Callable[[Sequence[str]], Awaitable[CliResult]]
 
 
+async def _kill_lark_process_group(
+    proc: asyncio.subprocess.Process,
+    comm: asyncio.Task[tuple[bytes, bytes]],
+) -> None:
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(TimeoutError):
+        await asyncio.wait_for(asyncio.shield(comm), timeout=2.0)
+    if not comm.done():
+        comm.cancel()
+        with suppress(asyncio.CancelledError):
+            await comm
+    with suppress(TimeoutError):
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+
 async def _default_lark_cli_runner(args: Sequence[str]) -> CliResult:
     env = dict(os.environ)
     env["LARK_CLI_NO_PROXY_WARN"] = "1"
@@ -87,8 +105,19 @@ async def _default_lark_cli_runner(args: Sequence[str]) -> CliResult:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=env,
+        start_new_session=True,
     )
-    out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+    comm = asyncio.create_task(proc.communicate())
+    try:
+        out_b, err_b = await asyncio.wait_for(
+            asyncio.shield(comm), timeout=30.0
+        )
+    except TimeoutError:
+        await _kill_lark_process_group(proc, comm)
+        raise
+    except asyncio.CancelledError:
+        await _kill_lark_process_group(proc, comm)
+        raise
     return CliResult(
         returncode=int(proc.returncode or 0),
         stdout=out_b.decode("utf-8", errors="replace").strip(),
@@ -96,27 +125,71 @@ async def _default_lark_cli_runner(args: Sequence[str]) -> CliResult:
     )
 
 
-def _is_read_only_command(args: Sequence[str]) -> bool:
-    if not args:
-        return False
+def _command_position_args(args: Sequence[str]) -> list[str]:
     low = [a.lower().strip() for a in args if a.strip()]
-    if low[0] == "api":
-        return len(low) >= 2 and low[1] == "get"
-    if any(tok in HIGH_RISK_TOKENS for tok in low):
+    positioned: list[str] = []
+    index = 0
+    while index < len(low):
+        token = low[index]
+        if token.startswith("-"):
+            if index + 1 < len(low) and not low[index + 1].startswith("-"):
+                index += 2
+            else:
+                index += 1
+            continue
+        positioned.append(token)
+        index += 1
+    return positioned
+
+
+def _is_read_only_verb(token: str) -> bool:
+    if token in READ_ONLY_VERBS:
+        return True
+    return token.split("_", 1)[0] in {
+        "get",
+        "list",
+        "search",
+        "read",
+        "info",
+        "meta",
+        "status",
+        "retrieve",
+    }
+
+
+def _is_read_only_command(args: Sequence[str]) -> bool:
+    positioned = _command_position_args(args)
+    if not positioned or _is_high_risk_command(positioned):
         return False
-    return any(tok in READ_ONLY_VERBS for tok in low)
+    if positioned[0] == "api":
+        return len(positioned) >= 2 and positioned[1] == "get"
+    return any(_is_read_only_verb(token) for token in positioned)
 
 
 def _is_high_risk_command(args: Sequence[str]) -> bool:
-    low = " ".join(a.lower() for a in args)
-    if "api delete" in low or "api put" in low:
+    positioned = _command_position_args(args)
+    if (
+        len(positioned) >= 2
+        and positioned[0] == "api"
+        and positioned[1] in ("post", "put", "patch", "delete")
+    ):
         return True
-    tokens = {
-        part
-        for arg in args
-        for part in arg.lower().replace("-", "_").replace(".", "_").split("_")
-    }
+    tokens: set[str] = set()
+    for arg in args:
+        normalized = (
+            arg.lower()
+            .strip()
+            .lstrip("+")
+            .replace("-", "_")
+            .replace(".", "_")
+        )
+        tokens.add(normalized)
+        tokens.update(part for part in normalized.split("_") if part)
     return bool(tokens & HIGH_RISK_TOKENS)
+
+
+def _is_safe_read_only_command(args: Sequence[str]) -> bool:
+    return _is_read_only_command(args) and not _is_high_risk_command(args)
 
 
 def _parse_lark_response(res: CliResult) -> tuple[bool, dict[str, Any]]:
@@ -127,7 +200,7 @@ def _parse_lark_response(res: CliResult) -> tuple[bool, dict[str, Any]]:
             ok = res.returncode == 0 and parsed.get("ok") is not False
             return ok, parsed
     except ValueError as exc:
-        return res.returncode == 0, {
+        return False, {
             "raw": raw[:2000],
             "returncode": res.returncode,
             "parse_error": str(exc),
@@ -238,16 +311,32 @@ LARK_FULL_SPEC = ToolSpec(
 
 def _refine_lark_full(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
     raw = args.get("args")
-    if isinstance(raw, list) and _is_read_only_command([str(x) for x in raw]):
-        return ToolSpec(
-            name=spec.name,
-            description=spec.description,
-            parameters=spec.parameters,
-            mode=ToolExecutionMode.PARALLEL,
-            resources=(),
-            effect=ToolEffect.READ_ONLY,
-        )
-    return spec
+    if not isinstance(raw, list) or not _is_safe_read_only_command(
+        [str(x) for x in raw]
+    ):
+        return spec
+    verify_raw = args.get("verify_args")
+    if isinstance(verify_raw, list) and verify_raw:
+        if not _is_safe_read_only_command([str(x) for x in verify_raw]):
+            return spec
+    elif verify_raw is not None and not isinstance(verify_raw, list):
+        return spec
+    return ToolSpec(
+        name=spec.name,
+        description=spec.description,
+        parameters=spec.parameters,
+        mode=ToolExecutionMode.PARALLEL,
+        resources=(),
+        effect=ToolEffect.READ_ONLY,
+    )
+
+
+def _effective_identity(cmd: Sequence[str], fallback: str) -> str:
+    identity = fallback
+    for index, token in enumerate(cmd[:-1]):
+        if token == "--as":
+            identity = cmd[index + 1].strip().lower()
+    return identity
 
 
 async def _run_read_back_check(
@@ -270,6 +359,19 @@ async def _run_read_back_check(
             "persisted Feishu resource."
         )
     return None
+
+
+def _validated_verify_args(args: Mapping[str, Any]) -> list[str] | None:
+    raw = args.get("verify_args")
+    if not isinstance(raw, list) or not raw:
+        return None
+    cmd = [str(x).strip() for x in raw]
+    if not _is_safe_read_only_command(cmd):
+        raise ValueError(
+            "verify_args must contain only a read-only lark-cli command "
+            "without high-risk operations."
+        )
+    return cmd
 
 
 def register_lark_cli_tools(
@@ -305,6 +407,7 @@ def register_lark_cli_tools(
         del ctx
         cmd = _build_cli_args(args, default_identity="user")
         approved = bool(args.get("approved", False))
+        verify_cmd = _validated_verify_args(args)
         if _is_high_risk_command(cmd) and not approved:
             return Completed(
                 "[NEED_DECISION] High-risk Feishu write blocked "
@@ -322,12 +425,12 @@ def register_lark_cli_tools(
             return Completed(
                 json.dumps(parsed, ensure_ascii=False)[:16_000], is_error=True
             )
-        verify_raw = args.get("verify_args")
         expected = str(args.get("expected_text", "")).strip()
-        if isinstance(verify_raw, list) and verify_raw:
-            identity = str(args.get("identity") or "user").strip().lower()
+        if verify_cmd:
+            fallback = str(args.get("identity") or "user").strip().lower()
+            identity = _effective_identity(cmd, fallback)
             err = await _run_read_back_check(
-                runner, [str(x) for x in verify_raw], expected, identity
+                runner, verify_cmd, expected, identity
             )
             if err is not None:
                 return Completed(err, is_error=True)
