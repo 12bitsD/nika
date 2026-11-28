@@ -15,6 +15,7 @@ import asyncio
 import logging
 import os
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -318,6 +319,28 @@ class DockerPersistentBackend:
                     f"{res.stderr.strip()}"
                 )
 
+    async def _terminate_exec(self, pid_file: str) -> None:
+        quoted_pid_file = shlex.quote(pid_file)
+        cleanup_script = (
+            f"pid=$(cat {quoted_pid_file} 2>/dev/null || true); "
+            'if [ -n "$pid" ]; then '
+            'kill -KILL -- "-$pid" 2>/dev/null || '
+            'kill -KILL "$pid" 2>/dev/null || true; '
+            "fi; "
+            f"rm -f {quoted_pid_file}"
+        )
+        await _run_subproc(
+            [
+                "docker",
+                "exec",
+                self.container_name,
+                "/bin/sh",
+                "-lc",
+                cleanup_script,
+            ],
+            max_seconds=10.0,
+        )
+
     async def execute(
         self,
         command: str,
@@ -330,6 +353,16 @@ class DockerPersistentBackend:
         del approved
         await self.ensure_started()
         workdir = cwd.strip() or self._default_cwd
+        pid_file = f"/tmp/nika-exec-{new_id('e')[-12:]}.pid"
+        quoted_pid_file = shlex.quote(pid_file)
+        session_script = (
+            f'printf \'%s\' "$$" > {quoted_pid_file} ; '
+            f"exec /bin/sh -lc {shlex.quote(command)}"
+        )
+        exec_script = (
+            f"setsid /bin/sh -lc {shlex.quote(session_script)}; "
+            f"status=$?; rm -f {quoted_pid_file}; exit $status"
+        )
         argv = [
             "docker",
             "exec",
@@ -338,9 +371,18 @@ class DockerPersistentBackend:
             self.container_name,
             "/bin/sh",
             "-lc",
-            command,
+            exec_script,
         ]
-        return await _run_subproc(argv, max_seconds=max_seconds, cancel=cancel)
+        try:
+            result = await _run_subproc(
+                argv, max_seconds=max_seconds, cancel=cancel
+            )
+        except BaseException:
+            await self._terminate_exec(pid_file)
+            raise
+        if result.timed_out or result.cancelled:
+            await self._terminate_exec(pid_file)
+        return result
 
     async def close(self) -> None:
         await _run_subproc(
@@ -380,10 +422,13 @@ class DockerEphemeralBackend:
             self._denied_host_paths,
             home_root=self._home_root,
         )
+        container_name = f"nika-sbx-eph-{new_id('e')[-12:]}"
         argv = [
             "docker",
             "run",
             "--rm",
+            "--name",
+            container_name,
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             "--pids-limit=128",
@@ -399,7 +444,14 @@ class DockerEphemeralBackend:
             host = m.host_path.expanduser().resolve()
             argv.extend(["-v", f"{host}:{m.container_path}:{mode}"])
         argv.extend([self._image, "/bin/sh", "-lc", command])
-        return await _run_subproc(argv, max_seconds=max_seconds, cancel=cancel)
+        try:
+            return await _run_subproc(
+                argv, max_seconds=max_seconds, cancel=cancel
+            )
+        finally:
+            await _run_subproc(
+                ["docker", "rm", "-f", container_name], max_seconds=10.0
+            )
 
     async def close(self) -> None:
         return None

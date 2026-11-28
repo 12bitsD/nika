@@ -21,7 +21,9 @@ from nextloop import (
     ToolContext,
     ToolEffect,
     ToolExecutionMode,
+    ToolOutcome,
     ToolSpec,
+    UncertainSettled,
 )
 
 from .contracts import TaskKind
@@ -251,16 +253,23 @@ async def _mutate_doc_locked(
     lock: asyncio.Lock,
     token: str,
     edit: _DocEdit,
-) -> Completed:
+) -> ToolOutcome:
     """Serialize read -> patch -> write -> mandatory read-back on one doc."""
     async with lock:
         before_md = await store.read_doc(token)
         expected_md = _build_section_update(before_md, edit)
         await store.write_doc(token, expected_md)
-        after_md = await store.read_doc(token)
+        try:
+            after_md = await store.read_doc(token)
+        except Exception as exc:
+            return UncertainSettled(
+                f"Write to {token} may have persisted; mandatory read-back "
+                f"verification failed: {exc}. Query current state before retrying."
+            )
         if after_md.strip() != expected_md.strip():
-            raise RuntimeError(
-                f"Mandatory read-back verification failed on {token}"
+            return UncertainSettled(
+                f"Write to {token} may have persisted; mandatory read-back "
+                "verification mismatched. Query current state before retrying."
             )
     clean_h = _normalize_heading(edit.heading)
     return Completed(
@@ -276,7 +285,7 @@ def register_feishu_doc_tools(
 
     async def _handle_doc(
         args: Mapping[str, Any], ctx: ToolContext
-    ) -> Completed:
+    ) -> ToolOutcome:
         action = str(args["action"])
         token = str(args["doc_token"]).strip()
         if not token:

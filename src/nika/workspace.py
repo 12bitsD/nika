@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -174,6 +175,407 @@ def resolve_write_path(
         raise PermissionError(f"Symlink write denied: {raw_path}")
     _check_protected_rel(resolved.relative_to(matching_root).parts, raw_path)
     return resolved
+
+
+_BASH_SEPARATORS = frozenset({";", "&&", "||", "&", "|", "|&"})
+_BASH_WRITE_REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
+_BASH_READ_REDIRECTS = frozenset({"<"})
+_BASH_FD_REDIRECTS = frozenset({">&", "<&"})
+_BASH_FORBIDDEN_EXECUTABLES = frozenset(
+    {
+        "alias",
+        "awk",
+        "bash",
+        "builtin",
+        "command",
+        "csh",
+        "dash",
+        "declare",
+        "docker",
+        "doas",
+        "enable",
+        "eval",
+        "exec",
+        "export",
+        "fish",
+        "ksh",
+        "kill",
+        "killall",
+        "lark-cli",
+        "local",
+        "lua",
+        "nice",
+        "node",
+        "nohup",
+        "osascript",
+        "perl",
+        "php",
+        "pkill",
+        "python-config",
+        "readonly",
+        "rscript",
+        "ruby",
+        "scp",
+        "sed",
+        "set",
+        "sh",
+        "shopt",
+        "source",
+        "ssh",
+        "ssh-add",
+        "ssh-agent",
+        "ssh-keygen",
+        "sudo",
+        "su",
+        "tcsh",
+        "time",
+        "timeout",
+        "trap",
+        "typeset",
+        "unalias",
+        "unset",
+        "xargs",
+        "zsh",
+    }
+)
+_BASH_GIT_READ_ONLY = frozenset(
+    {
+        "blame",
+        "describe",
+        "diff",
+        "grep",
+        "log",
+        "ls-files",
+        "reflog",
+        "rev-parse",
+        "shortlog",
+        "show",
+        "status",
+    }
+)
+_BASH_GIT_VALUE_OPTIONS = frozenset(
+    {"-C", "-c", "--exec-path", "--git-dir", "--namespace", "--work-tree"}
+)
+_BASH_SECRET_FILENAMES = frozenset(
+    {".env", ".netrc", ".pgpass", "id_dsa", "id_ecdsa", "id_ed25519", "id_rsa"}
+)
+_BASH_RESERVED_WORDS = frozenset(
+    {
+        "case",
+        "coproc",
+        "do",
+        "done",
+        "elif",
+        "else",
+        "esac",
+        "fi",
+        "for",
+        "function",
+        "if",
+        "in",
+        "select",
+        "then",
+        "until",
+        "while",
+    }
+)
+
+
+def _bash_secret_filename(filename: str) -> bool:
+    if filename in _BASH_SECRET_FILENAMES or filename == "secrets.env":
+        return True
+    if filename.startswith(".env."):
+        return True
+    return filename.endswith((".key", ".p12", ".pem", ".pfx", ".ppk"))
+
+
+def _bash_secret_path(parts: Sequence[str]) -> bool:
+    if ".ssh" in parts:
+        return True
+    if ".aws" in parts and parts[-1] == "credentials":
+        return True
+    return _bash_secret_filename(parts[-1])
+
+
+def _bash_lexical_path_error(raw_path: str) -> str | None:
+    normalized = raw_path.replace("\\", "/").lower()
+    parts = [part for part in normalized.split("/") if part]
+    protected = any(
+        part in PROTECTED_LOWER or part in PROTECTED_ANYWHERE
+        for part in parts
+    )
+    if protected:
+        return f"Protected behavior path denied: {raw_path}"
+    if parts and _bash_secret_path(parts):
+        return f"Secret file access denied: {raw_path}"
+    return None
+
+
+def _bash_path_candidates(raw: str) -> list[str]:
+    candidates = [raw]
+    if "=" in raw:
+        candidates.append(raw.split("=", 1)[1])
+    return candidates
+
+
+def _bash_looks_like_path(candidate: str, cwd: Path) -> bool:
+    if candidate.startswith(("/", "~", "./", "../")):
+        return True
+    if "/" in candidate or "\\" in candidate:
+        return True
+    return (cwd / candidate).exists()
+
+
+def _bash_candidate_error(
+    candidate: str,
+    cwd: Path,
+    roots: Sequence[Path],
+) -> str | None:
+    if not candidate or candidate == "-" or "://" in candidate:
+        return None
+    error = _bash_lexical_path_error(candidate)
+    if error is not None:
+        return error
+    if not _bash_looks_like_path(candidate, cwd):
+        return None
+    try:
+        lexical = Path(candidate).expanduser()
+        target = lexical if lexical.is_absolute() else cwd / lexical
+        resolved = resolve_read_path(str(target), roots)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return str(exc)
+    return _bash_lexical_path_error(str(resolved))
+
+
+def _bash_argument_error(
+    raw: str,
+    cwd: Path,
+    roots: Sequence[Path],
+) -> str | None:
+    for candidate in _bash_path_candidates(raw):
+        error = _bash_candidate_error(candidate, cwd, roots)
+        if error is not None:
+            return error
+    return None
+
+
+def _bash_redirect_error(
+    operator: str,
+    raw_target: str,
+    cwd: Path,
+    roots: Sequence[Path],
+    denied_roots: Sequence[Path],
+) -> str | None:
+    error = _bash_lexical_path_error(raw_target)
+    if error is not None:
+        return error
+    try:
+        lexical = Path(raw_target).expanduser()
+        target = lexical if lexical.is_absolute() else cwd / lexical
+        if operator in _BASH_WRITE_REDIRECTS:
+            resolve_write_path(str(target), roots, denied_roots)
+        else:
+            resolve_read_path(str(target), roots)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return str(exc)
+    return None
+
+
+def _git_subcommand(args: Sequence[str]) -> str | None:
+    index = 1
+    while index < len(args):
+        token = args[index]
+        if token in _BASH_GIT_VALUE_OPTIONS:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        return token.lower()
+    return None
+
+
+def _python_bash_error(args: Sequence[str]) -> str | None:
+    if len(args) >= 3 and args[1] == "-m" and args[2] == "pytest":
+        return None
+    return "Python is restricted to `python -m pytest` in host bash"
+
+
+def _git_bash_error(args: Sequence[str]) -> str | None:
+    subcommand = _git_subcommand(args)
+    if subcommand == "push":
+        return (
+            "[NEED_DECISION] Host `git push` must use git_host_push "
+            "with explicit owner approval"
+        )
+    if subcommand is not None and subcommand not in _BASH_GIT_READ_ONLY:
+        return f"Git command may mutate .git and is denied: {subcommand}"
+    return None
+
+
+def _find_bash_error(args: Sequence[str]) -> str | None:
+    forbidden = {"-exec", "-execdir", "-ok", "-okdir"}
+    if any(token in forbidden for token in args[1:]):
+        return "find -exec/-ok is denied in host bash"
+    return None
+
+
+def _env_bash_error(args: Sequence[str]) -> str | None:
+    assignment = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+    if any(not assignment.match(token) for token in args[1:]):
+        return "env options and wrapped commands are denied in host bash"
+    return None
+
+
+def _bash_simple_command_error(args: Sequence[str]) -> str | None:
+    if not args:
+        return None
+    executable = Path(args[0]).name.lower()
+    if executable in _BASH_FORBIDDEN_EXECUTABLES:
+        return f"Unsafe host executable denied: {args[0]}"
+    if executable.startswith("python"):
+        return _python_bash_error(args)
+    if executable == "git":
+        return _git_bash_error(args)
+    if executable == "find":
+        return _find_bash_error(args)
+    if executable == "env":
+        return _env_bash_error(args)
+    return None
+
+
+@dataclass(frozen=True)
+class _BashRedirectResult:
+    next_index: int
+    error: str | None = None
+
+
+def _bash_redirect_at(
+    tokens: Sequence[str],
+    index: int,
+    cwd: Path,
+    roots: Sequence[Path],
+    denied_roots: Sequence[Path],
+) -> _BashRedirectResult:
+    token = tokens[index]
+    redirects = (
+        _BASH_WRITE_REDIRECTS | _BASH_READ_REDIRECTS | _BASH_FD_REDIRECTS
+    )
+    if token not in redirects and token not in {"<<", "<<<"}:
+        return _BashRedirectResult(index)
+    if token in {"<<", "<<<"}:
+        return _BashRedirectResult(
+            index + 1, "Here-documents and here-strings are denied"
+        )
+    if index + 1 >= len(tokens):
+        return _BashRedirectResult(
+            index + 1, f"Missing redirection target after {token}"
+        )
+    target = tokens[index + 1]
+    if token in _BASH_FD_REDIRECTS and target in {"0", "1", "2", "-"}:
+        return _BashRedirectResult(index + 2)
+    operator = {">&": ">", "<&": "<"}.get(token, token)
+    error = _bash_redirect_error(operator, target, cwd, roots, denied_roots)
+    return _BashRedirectResult(index + 2, error)
+
+
+def _split_bash_commands(
+    tokens: Sequence[str],
+    cwd: Path,
+    roots: Sequence[Path],
+    denied_roots: Sequence[Path],
+) -> tuple[list[list[str]], str | None]:
+    commands: list[list[str]] = []
+    current: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in _BASH_SEPARATORS:
+            if current:
+                commands.append(current)
+                current = []
+            index += 1
+            continue
+        redirect = _bash_redirect_at(tokens, index, cwd, roots, denied_roots)
+        if redirect.error is not None:
+            return [], redirect.error
+        if redirect.next_index != index:
+            index = redirect.next_index
+            continue
+        current.append(token)
+        index += 1
+    if current:
+        commands.append(current)
+    return commands, None
+
+
+def _bash_token_error(token: str) -> str | None:
+    if token in {"(", ")", "{", "}"} or token in _BASH_RESERVED_WORDS:
+        return f"Unsupported shell control syntax: {token}"
+    if "$" in token and token != "$!":
+        return "Shell expansion and command substitution are denied"
+    if "*" in token or "?" in token:
+        return "Shell globbing is denied in host bash"
+    return None
+
+
+def _bash_tokens_error(tokens: Sequence[str]) -> str | None:
+    for token in tokens:
+        error = _bash_token_error(token)
+        if error is not None:
+            return error
+    return None
+
+
+def _bash_executable_args(argv: Sequence[str]) -> Sequence[str]:
+    start = 0
+    while start < len(argv) and re.match(
+        r"^[A-Za-z_][A-Za-z0-9_]*=", argv[start]
+    ):
+        start += 1
+    return argv[start:]
+
+
+def _bash_commands_error(
+    commands: Sequence[Sequence[str]], cwd: Path, roots: Sequence[Path]
+) -> str | None:
+    for argv in commands:
+        executable_args = _bash_executable_args(argv)
+        error = _bash_simple_command_error(executable_args)
+        if error is not None:
+            return error
+        if executable_args:
+            error = _bash_lexical_path_error(executable_args[0])
+            if error is not None:
+                return error
+        for argument in executable_args[1:]:
+            error = _bash_argument_error(argument, cwd, roots)
+            if error is not None:
+                return error
+    return None
+
+
+def _validate_bash_command(
+    command: str,
+    cwd: Path,
+    roots: Sequence[Path],
+    denied_roots: Sequence[Path],
+) -> str | None:
+    if any(char in command for char in ("\x00", "\n", "\r", "`")):
+        return "Multiline commands, NUL bytes, and backticks are denied"
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError as exc:
+        return f"Invalid shell syntax: {exc}"
+    error = _bash_tokens_error(tokens)
+    if error is not None:
+        return error
+    commands, error = _split_bash_commands(tokens, cwd, roots, denied_roots)
+    if error is not None:
+        return error
+    return _bash_commands_error(commands, cwd, roots)
 
 
 def _apply_edit(target: Path, old_text: str, new_text: str) -> Completed:
@@ -395,6 +797,14 @@ class _WorkspaceToolSet:
         cwd = resolve_read_path(raw_cwd, roots)
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
+        guard_error = _validate_bash_command(
+            str(args["command"]),
+            cwd,
+            roots,
+            self._mount.denied_write_roots,
+        )
+        if guard_error is not None:
+            return Completed(f"[BASH_BLOCKED] {guard_error}", is_error=True)
         limit = _BashLimit(cancel=ctx.cancel, timeout=timeout)
         return await _run_bash_command(
             str(args["command"]), cwd, self._env, limit
