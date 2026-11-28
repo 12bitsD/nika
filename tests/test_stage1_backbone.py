@@ -681,6 +681,27 @@ def test_h2_outline_tracks_fence_runs_and_commonmark_indent() -> None:
     ]
 
 
+def test_h2_outline_rejects_backtick_in_backtick_fence_info() -> None:
+    lines = [
+        "```python`",
+        "## Visible Before",
+        "```",
+        "## Hidden In Real Fence",
+        "```",
+        "## Visible Middle",
+        "~~~text`",
+        "## Hidden In Tilde Fence",
+        "~~~",
+        "## Visible After",
+    ]
+
+    assert h2_outline(lines) == [
+        (1, "## Visible Before"),
+        (5, "## Visible Middle"),
+        (9, "## Visible After"),
+    ]
+
+
 def test_wiki_h2_toc_ignores_headings_inside_fences() -> None:
     lines = [
         "## Real One",
