@@ -14,7 +14,7 @@ import asyncio
 import json
 import logging
 import threading
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass
@@ -30,6 +30,7 @@ from .contracts import (
 )
 from .events import OutputEventBus
 from .feishu import FeishuInboundEvent, FeishuTransport
+from .feishu import build_cardkit2_payload as build_cardkit2_payload
 
 logger = logging.getLogger(__name__)
 
@@ -66,86 +67,6 @@ def load_feishu_credentials(
     return FeishuAppCredentials(
         app_id=app_id, app_secret=app_secret, owner_open_id=owner_open_id
     )
-
-
-def build_cardkit2_payload(
-    body_markdown: str,
-    *,
-    steps: Sequence[str] = (),
-    thread_key: str = "",
-    state: str = "running",
-    approval_id: str = "",
-) -> dict[str, Any]:
-    """Build a CardKit 2.0 interactive card with collapsible steps & actions."""
-    elements: list[dict[str, Any]] = []
-    if steps:
-        elements.append(
-            {
-                "tag": "collapsible_panel",
-                "expanded": False,
-                "header": {
-                    "title": {
-                        "tag": "plain_text",
-                        "content": f"执行步骤（{len(steps)}）",
-                    }
-                },
-                "elements": [
-                    {
-                        "tag": "markdown",
-                        "content": "\n".join(f"- {s}" for s in steps),
-                    }
-                ],
-            }
-        )
-    elements.append({"tag": "markdown", "content": body_markdown or "…"})
-    actions = _card_action_buttons(state, thread_key, approval_id)
-    if actions:
-        elements.append({"tag": "action", "actions": actions})
-    return {
-        "schema": "2.0",
-        "config": {"wide_screen_mode": True, "update_multi": True},
-        "body": {"elements": elements},
-    }
-
-
-def _card_action_buttons(
-    state: str, thread_key: str, approval_id: str
-) -> list[dict[str, Any]]:
-    if state == "running":
-        return [
-            {
-                "tag": "button",
-                "type": "danger",
-                "text": {"tag": "plain_text", "content": "停止"},
-                "value": {"action": "stop", "thread_key": thread_key},
-            }
-        ]
-    if state == "need_decision":
-        return [
-            {
-                "tag": "button",
-                "type": "primary",
-                "text": {"tag": "plain_text", "content": "批准继续"},
-                "value": {
-                    "action": "decide",
-                    "decision": "approve",
-                    "approval_id": approval_id,
-                    "thread_key": thread_key,
-                },
-            },
-            {
-                "tag": "button",
-                "type": "danger",
-                "text": {"tag": "plain_text", "content": "拒绝"},
-                "value": {
-                    "action": "decide",
-                    "decision": "reject",
-                    "approval_id": approval_id,
-                    "thread_key": thread_key,
-                },
-            },
-        ]
-    return []
 
 
 def parse_lark_card_action(
