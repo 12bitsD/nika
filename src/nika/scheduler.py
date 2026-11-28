@@ -57,7 +57,13 @@ from .contracts import (
     TaskStatus,
     verify_nextloop_version,
 )
-from .db import ChildTaskSpec, IngressAction, NikaLedger, TaskRecord
+from .db import (
+    APPROVAL_SCOPES,
+    ChildTaskSpec,
+    IngressAction,
+    NikaLedger,
+    TaskRecord,
+)
 from .events import OutputEventBus, UnifiedPreviewBridge
 from .feishu import (
     ActionCardTransport,
@@ -167,6 +173,33 @@ def _append_missing_receipts(text: str, receipts: Sequence[str]) -> str:
     return "\n\n".join([text.rstrip(), *missing]) if missing else text
 
 
+def _decision_validation_error(
+    action: ControlAction, active: TaskRecord | None
+) -> dict[str, Any] | None:
+    if action.decision.lower() not in ("approve", "reject"):
+        return {
+            "ok": False,
+            "action": "decide",
+            "error": "invalid_decision",
+        }
+    if active is None or active.status != TaskStatus.NEED_DECISION:
+        return {"ok": False, "action": "decide"}
+    if action.approval_id not in ("", "default", active.task_id):
+        return {
+            "ok": False,
+            "action": "decide",
+            "error": "invalid_approval_id",
+        }
+    scope = active.pending_approval_scope
+    if scope and scope not in APPROVAL_SCOPES:
+        return {
+            "ok": False,
+            "action": "decide",
+            "error": "invalid_approval_scope",
+        }
+    return None
+
+
 class TaskDeliveryOwner:
     """Single-flight delivery sink bridging nextloop FinalMessage to channels."""
 
@@ -218,17 +251,19 @@ class TaskDeliveryOwner:
                     if latest.report_status == ReportStatus.NEED_DECISION
                     else "final"
                 )
+                payload: dict[str, Any] = {
+                    "text": text,
+                    "final_message_id": message.final_message_id,
+                    "alert_reason": alert_reason,
+                    "approval_id": latest.task_id,
+                }
                 await self._deps.event_bus.emit(
                     thread_key=latest.thread_key,
                     task_id=latest.task_id,
                     session_id=latest.session_id,
                     specialist=str(latest.specialist),
                     kind=ev_kind,
-                    payload={
-                        "text": text,
-                        "final_message_id": message.final_message_id,
-                        "alert_reason": alert_reason,
-                    },
+                    payload=payload,
                 )
         await self._deps.ledger.settle_delivered(
             latest.task_id, message.final_message_id, text
@@ -247,37 +282,71 @@ class TaskDeliveryOwner:
         self._deps.runtime.pop_wiki_receipts(latest.session_id)
         self._deps.runtime.pop_cloud_locked(latest.session_id)
 
+    async def notify_failure(self, error: str) -> None:
+        """Emit and deliver a terminal failure without settling the task."""
+        detail = error.strip() or "turn failed"
+        text = f"ERROR: {detail}"
+        if self._deps.event_bus is not None:
+            try:
+                await self._deps.event_bus.emit(
+                    thread_key=self._task.thread_key,
+                    task_id=self._task.task_id,
+                    session_id=self._task.session_id,
+                    specialist=str(self._task.specialist),
+                    kind="error",
+                    payload={"text": text, "error": detail},
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to emit task error event: %s", exc)
+        if self._task.kind != TaskKind.CONSULT:
+            await self._send_external(
+                self._task, text, "failed", failure=True
+            )
+
+    async def _send_feishu_card(
+        self,
+        task: TaskRecord,
+        target: ReplyTarget,
+        text: str,
+        *,
+        failure: bool,
+    ) -> None:
+        state = "error" if failure else "final"
+        approval_id = ""
+        if not failure and task.report_status == ReportStatus.NEED_DECISION:
+            state = "need_decision"
+            approval_id = task.task_id
+        card_bridge = self._card_bridge()
+        if card_bridge is not None:
+            await card_bridge.card.finalize(
+                text, state=state, approval_id=approval_id
+            )
+        elif isinstance(self._deps.feishu_transport, ActionCardTransport):
+            await self._deps.feishu_transport.send_action_card(
+                target.channel_id,
+                text,
+                thread_key=task.thread_key,
+                state=state,
+                approval_id=approval_id,
+            )
+        else:
+            await self._deps.feishu_transport.send_card(
+                target.channel_id, text
+            )
+
     async def _send_external(
-        self, task: TaskRecord, text: str, alert_reason: str
+        self,
+        task: TaskRecord,
+        text: str,
+        alert_reason: str,
+        *,
+        failure: bool = False,
     ) -> None:
         target = task.reply_target
         if target is None:
             return
-        card_bridge = self._card_bridge()
         if target.kind == ReplyKind.FEISHU_CARD:
-            state = "final"
-            approval_id = ""
-            if task.report_status == ReportStatus.NEED_DECISION:
-                state = "need_decision"
-                approval_id = task.task_id
-            if card_bridge is not None:
-                await card_bridge.card.finalize(
-                    text, state=state, approval_id=approval_id
-                )
-            elif isinstance(
-                self._deps.feishu_transport, ActionCardTransport
-            ):
-                await self._deps.feishu_transport.send_action_card(
-                    target.channel_id,
-                    text,
-                    thread_key=task.thread_key,
-                    state=state,
-                    approval_id=approval_id,
-                )
-            else:
-                await self._deps.feishu_transport.send_card(
-                    target.channel_id, text
-                )
+            await self._send_feishu_card(task, target, text, failure=failure)
         elif target.kind == ReplyKind.FEISHU_COMMENT:
             cid = str(target.metadata.get("comment_id", "")).strip()
             if not cid:
@@ -587,8 +656,12 @@ class NikaScheduler:
         wrapped = with_result_reads(
             scoped, self._deps.store, loop_cfg.tool_result_bytes
         )
-        mcp_configs = (self._deps.specialist_mcp_configs or {}).get(
-            str(task.specialist), ()
+        mcp_configs = (
+            ()
+            if task.kind == TaskKind.CONSULT
+            else (self._deps.specialist_mcp_configs or {}).get(
+                str(task.specialist), ()
+            )
         )
         managed = (
             (CompositeToolRuntime.from_configs(mcp_configs),)
@@ -631,29 +704,38 @@ class NikaScheduler:
         )
         return f"{header}\n{body}"
 
-    async def _start_task_bridge(
-        self, task: TaskRecord
-    ) -> PreviewProgressBridge | UnifiedPreviewBridge | None:
+    def _new_card_bridge(
+        self, task: TaskRecord, *, card_id: str | None = None
+    ) -> PreviewProgressBridge | None:
         target = task.reply_target
-        card_bridge: PreviewProgressBridge | None = None
-        if target is not None and target.kind == ReplyKind.FEISHU_CARD:
-            on_cb = self._deps.on_feishu_card_created
+        if target is None or target.kind != ReplyKind.FEISHU_CARD:
+            return None
+        on_cb = self._deps.on_feishu_card_created
 
-            def _on_card_created(card_id: str) -> None:
-                if on_cb is not None:
-                    on_cb(task.thread_key, card_id)
-
-            card = LiveStatusCardSession(
-                transport=self._deps.feishu_transport,
-                channel_id=target.channel_id,
-                thread_key=task.thread_key,
-                clock=self._deps.clock,
-                on_card_created=_on_card_created if on_cb is not None else None,
+        async def _on_card_created(created_card_id: str) -> None:
+            await self._deps.ledger.set_live_card_id(
+                task.task_id, created_card_id
             )
-            card_bridge = PreviewProgressBridge(card)
-            await card.emit_progress(f"⏳ `{task.specialist}` thinking...")
+            if on_cb is not None:
+                on_cb(task.thread_key, created_card_id)
+
+        card = LiveStatusCardSession(
+            transport=self._deps.feishu_transport,
+            channel_id=target.channel_id,
+            thread_key=task.thread_key,
+            clock=self._deps.clock,
+            card_id=card_id,
+            on_card_created=_on_card_created,
+        )
+        return PreviewProgressBridge(card)
+
+    def _with_event_bridge(
+        self,
+        task: TaskRecord,
+        card_bridge: PreviewProgressBridge | None,
+    ) -> PreviewProgressBridge | UnifiedPreviewBridge | None:
         if self._deps.event_bus is not None:
-            unified = UnifiedPreviewBridge(
+            return UnifiedPreviewBridge(
                 bus=self._deps.event_bus,
                 thread_key=task.thread_key,
                 task_id=task.task_id,
@@ -661,11 +743,36 @@ class NikaScheduler:
                 specialist=str(task.specialist),
                 card_bridge=card_bridge,
             )
-            self._bridges[task.session_id] = unified
-            return unified
-        if card_bridge is not None:
-            self._bridges[task.session_id] = card_bridge
         return card_bridge
+
+    async def _start_task_bridge(
+        self, task: TaskRecord
+    ) -> PreviewProgressBridge | UnifiedPreviewBridge | None:
+        card_bridge = self._new_card_bridge(task)
+        if card_bridge is not None:
+            await card_bridge.card.emit_progress(
+                f"⏳ `{task.specialist}` thinking..."
+            )
+        bridge = self._with_event_bridge(task, card_bridge)
+        if bridge is not None:
+            self._bridges[task.session_id] = bridge
+        return bridge
+
+    async def _notify_task_failure(
+        self,
+        task_id: str,
+        error: str,
+        bridge: PreviewProgressBridge | UnifiedPreviewBridge | None = None,
+    ) -> None:
+        latest = await self._deps.ledger.get_task(task_id)
+        if latest is None:
+            return
+        try:
+            await TaskDeliveryOwner(
+                latest, self._deps, bridge
+            ).notify_failure(error)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to notify task failure %s: %s", task_id, exc)
 
     async def _run_task(
         self,
@@ -681,6 +788,9 @@ class NikaScheduler:
         if pack is None:
             await self._deps.ledger.set_task_status(
                 task.task_id, TaskStatus.FAILED
+            )
+            await self._notify_task_failure(
+                task.task_id, "Specialist pack is unavailable"
             )
             return
         await self._deps.ledger.set_task_status(
@@ -713,7 +823,10 @@ class NikaScheduler:
         )
         outcome = await self._execute_turn_safely(task.task_id, ctx, bridge)
         latest = await self._finalize_non_delivered_outcome(
-            task.task_id, outcome.status
+            task.task_id,
+            outcome.status,
+            bridge=bridge,
+            error=outcome.error or "",
         )
         if latest is not None:
             await self._spawn_handoff_to_main(latest)
@@ -730,8 +843,11 @@ class NikaScheduler:
             if isinstance(ctx.tools, OutermostToolRuntime):
                 await ctx.tools.start()
             return await self._loop.run(ctx)
-        except (asyncio.CancelledError, Exception):
+        except (asyncio.CancelledError, Exception) as exc:
             await self._deps.ledger.set_task_status(task_id, TaskStatus.FAILED)
+            await self._notify_task_failure(
+                task_id, f"{type(exc).__name__}: {exc}", bridge
+            )
             raise
         finally:
             self._bridges.pop(ctx.session_id, None)
@@ -761,7 +877,12 @@ class NikaScheduler:
                         self._deps.runtime.cleanup_execution(ctx.session_id)
 
     async def _finalize_non_delivered_outcome(
-        self, task_id: str, status: TurnStatus
+        self,
+        task_id: str,
+        status: TurnStatus,
+        *,
+        bridge: PreviewProgressBridge | UnifiedPreviewBridge | None = None,
+        error: str = "",
     ) -> TaskRecord | None:
         latest = await self._deps.ledger.get_task(task_id)
         if latest is None or latest.status != TaskStatus.RUNNING:
@@ -779,15 +900,24 @@ class NikaScheduler:
                 self._release_prefix(latest.session_id)
             if next_status == TaskStatus.FAILED:
                 self._deps.runtime.cleanup_session(latest.session_id)
+                await self._notify_task_failure(
+                    task_id, error or f"Turn {status.value}", bridge
+                )
         return None
 
     async def _recover_running_task(self, task: TaskRecord) -> str:
         """Attempt nextloop redelivery for one interrupted RUNNING task."""
+        card_bridge = (
+            self._new_card_bridge(task, card_id=task.live_card_id)
+            if task.live_card_id
+            else None
+        )
+        bridge = self._with_event_bridge(task, card_bridge)
         try:
             outcome = await self._loop.recover(
                 task.session_id,
                 self._deps.store,
-                TaskDeliveryOwner(task, self._deps, None),
+                TaskDeliveryOwner(task, self._deps, bridge),
                 force=True,
             )
         except Exception:
@@ -966,15 +1096,15 @@ class NikaScheduler:
 
     async def _control_decide(self, action: ControlAction) -> dict[str, Any]:
         decision = action.decision.lower()
-        if decision not in ("approve", "reject"):
-            return {
-                "ok": False,
-                "action": "decide",
-                "error": "invalid_decision",
-            }
         active = await self._deps.ledger.get_active_task(action.thread_key)
-        if active is None or active.status != TaskStatus.NEED_DECISION:
-            return {"ok": False, "action": "decide"}
+        validation_error = _decision_validation_error(action, active)
+        if validation_error is not None:
+            return validation_error
+        assert active is not None
+        approval_scope = active.pending_approval_scope
+        approval_id = action.approval_id
+        if approval_id in ("", "default"):
+            approval_id = active.task_id
         note = action.text or action.decision or "approved"
         if decision == "reject":
             await self.stop(action.thread_key)
@@ -984,7 +1114,7 @@ class NikaScheduler:
                 state="decided",
                 source=action.source,
                 detail={
-                    "approval_id": action.approval_id,
+                    "approval_id": approval_id,
                     "decision": "reject",
                     "note": note,
                 },
@@ -999,7 +1129,7 @@ class NikaScheduler:
             IngressEnvelope(
                 event_id=(
                     f"decide:{action.source}:{active.task_id}:"
-                    f"{action.approval_id or 'default'}"
+                    f"{approval_id}"
                 ),
                 source=action.source,
                 thread_key=action.thread_key,
@@ -1008,7 +1138,7 @@ class NikaScheduler:
                 or ReplyTarget(ReplyKind.WEB_ONLY),
                 actor_id=action.actor_id,
             ),
-            grant_scope="*",
+            grant_scope=approval_scope or None,
         )
         await self._emit_state_sync(
             thread_key=action.thread_key,
@@ -1016,7 +1146,7 @@ class NikaScheduler:
             state="decided",
             source=action.source,
             detail={
-                "approval_id": action.approval_id,
+                "approval_id": approval_id,
                 "decision": action.decision,
                 "note": note,
             },

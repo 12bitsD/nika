@@ -11,7 +11,7 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from nextloop import (
@@ -70,6 +70,21 @@ def register_trace_tools(
     runtime.register(SEARCH_TRACE_SPEC, _handle)
 
 
+async def _purge_attachment_dirs(
+    ledger: NikaLedger,
+    attachments: AttachmentStore,
+    thread_key: str,
+    session_ids: Sequence[str],
+) -> None:
+    for sid in session_ids:
+        await asyncio.to_thread(attachments.delete_session_dir, sid)
+    await asyncio.to_thread(attachments.delete_session_dir, thread_key)
+    ingress_keys = await ledger.list_ingress_attachment_keys(thread_key)
+    extra_keys = (set(ingress_keys) - set(session_ids)) - {thread_key}
+    for key in sorted(extra_keys):
+        await asyncio.to_thread(attachments.delete_session_dir, key)
+
+
 async def purge_eligible_threads(
     ledger: NikaLedger,
     store: EventStore,
@@ -89,11 +104,9 @@ async def purge_eligible_threads(
             sids.append(thread.last_session_id)
         for sid in sids:
             await store.delete_session(sid)
-            if attachments is not None:
-                await asyncio.to_thread(attachments.delete_session_dir, sid)
         if attachments is not None:
-            await asyncio.to_thread(
-                attachments.delete_session_dir, thread.thread_key
+            await _purge_attachment_dirs(
+                ledger, attachments, thread.thread_key, sids
             )
         await ledger.delete_thread_search_and_events(thread.thread_key, sids)
         await ledger.mark_thread_purged(thread.thread_key)

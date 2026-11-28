@@ -899,11 +899,12 @@ class _SendFailureTransport(RecordedFeishuTransport):
         raise RuntimeError("card patch failed")
 
 
-async def test_live_card_finalize_never_raises_on_send_failure() -> None:
+async def test_live_card_finalize_raises_total_delivery_failure() -> None:
     initial = LiveStatusCardSession(
         transport=_SendFailureTransport(), channel_id="oc_fail"
     )
-    assert await initial.finalize("final") == ""
+    with pytest.raises(RuntimeError, match="card send failed"):
+        await initial.finalize("final")
     assert initial.degraded is True
 
     fallback = LiveStatusCardSession(
@@ -911,7 +912,8 @@ async def test_live_card_finalize_never_raises_on_send_failure() -> None:
         channel_id="oc_fail",
         card_id="card_existing",
     )
-    assert await fallback.finalize("final") == "card_existing"
+    with pytest.raises(RuntimeError, match="card send failed"):
+        await fallback.finalize("final")
     assert fallback.degraded is True
 
 
@@ -1496,14 +1498,20 @@ async def test_live_transport_selection_and_owner_ws_callbacks(
     lark_config = tmp_path / "lark.json"
     config_path = tmp_path / "config.toml"
     config_path.write_text(
+        '[feishu]\ncredentials_source = "recorded"\n'
+        f'lark_cli_config = "{lark_config}"\n',
+        encoding="utf-8",
+    )
+    cfg = load_nika_config(config_path)
+    recorded, no_credentials = nika_cli._select_feishu_transport(cfg)
+    assert isinstance(recorded, RecordedFeishuTransport)
+    assert no_credentials is None
+
+    config_path.write_text(
         f'[feishu]\nlark_cli_config = "{lark_config}"\n',
         encoding="utf-8",
     )
     cfg = load_nika_config(config_path)
-    fallback, no_credentials = nika_cli._select_feishu_transport(cfg)
-    assert isinstance(fallback, RecordedFeishuTransport)
-    assert no_credentials is None
-
     lark_config.write_text(
         json.dumps(
             {

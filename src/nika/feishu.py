@@ -4,8 +4,8 @@ Spec / Ownership:
 - Inbound chain: strict owner allowlist -> /stop short-circuit -> work-group
   untrusted speaker isolation -> split ReplyTarget + multimodal attachments
   -> IngressEnvelope -> scheduler.ingest.
-- Outbound progress chain: throttled LiveStatusCardSession with automatic
-  rate-limit degradation so card API failures never abort AgentLoop.
+- Outbound progress chain: throttled LiveStatusCardSession tolerates progress
+  failures but raises total final-delivery failures for recoverable settlement.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import logging
 import mimetypes
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
@@ -445,27 +445,33 @@ class LiveStatusCardSession:
     card_id: str | None = None
     last_patch_at: float = -999.0
     degraded: bool = False
-    on_card_created: Callable[[str], None] | None = None
+    on_card_created: Callable[[str], Awaitable[None] | None] | None = None
     _finalized: bool = field(default=False, init=False)
     _lock: asyncio.Lock = field(
         default_factory=asyncio.Lock, init=False, repr=False
     )
 
-    def _set_card_id(self, card_id: str) -> None:
+    async def _set_card_id(self, card_id: str) -> None:
         self.card_id = card_id
         if self.on_card_created is not None:
-            self.on_card_created(card_id)
+            callback = self.on_card_created(card_id)
+            if callback is not None:
+                await callback
 
     async def _send_card(self, text: str, state: str, approval_id: str) -> str:
         if isinstance(self.transport, ActionCardTransport):
-            return await self.transport.send_action_card(
+            card_id = await self.transport.send_action_card(
                 self.channel_id,
                 text,
                 thread_key=self.thread_key,
                 state=state,
                 approval_id=approval_id,
             )
-        return await self.transport.send_card(self.channel_id, text)
+        else:
+            card_id = await self.transport.send_card(self.channel_id, text)
+        if not card_id.strip():
+            raise RuntimeError("Feishu card delivery returned an empty card_id")
+        return card_id
 
     async def _patch_card(
         self, text: str, state: str, approval_id: str
@@ -490,7 +496,7 @@ class LiveStatusCardSession:
             now = self.clock()
             if self.card_id is None:
                 try:
-                    self._set_card_id(
+                    await self._set_card_id(
                         await self._send_card(status_line, "running", "")
                     )
                     self.last_patch_at = now
@@ -518,7 +524,7 @@ class LiveStatusCardSession:
             self._finalized = True
             try:
                 if self.card_id is None or self.degraded:
-                    self._set_card_id(
+                    await self._set_card_id(
                         await self._send_card(final_text, state, approval_id)
                     )
                 else:
@@ -530,15 +536,14 @@ class LiveStatusCardSession:
                             exc,
                         )
                         self.degraded = True
-                        self._set_card_id(
+                        await self._set_card_id(
                             await self._send_card(
                                 final_text, state, approval_id
                             )
                         )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Card finalize send failed: %s", exc)
+            except Exception:
                 self.degraded = True
-                return self.card_id or ""
+                raise
             self.last_patch_at = self.clock()
             return self.card_id or ""
 

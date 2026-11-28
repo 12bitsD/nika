@@ -3,7 +3,7 @@
 Spec / Ownership:
 - Owns atomic ingress dedupe, per-thread active_task_id exclusivity, child
   task idempotency (consult_peer unique index), atomic handoff creation,
-  v2 schema migration (user_version=2), output_events, trace_search_fts,
+  schema migrations (user_version=3), output_events, trace_search_fts,
   schedules, and usage_stats.
 - Never mutates nextloop-owned internal tables (session_events/session_writers).
 """
@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -41,7 +43,55 @@ from .models import UsageEvent
 
 _T = TypeVar("_T")
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+APPROVAL_SCOPES = frozenset(
+    {"git_host_push", "lark_high_risk", "host_approved", "wiki_curate"}
+)
+
+_APPROVAL_DENIAL_PATTERNS = (
+    (
+        re.compile(
+            r"\[NEED_DECISION\] High-risk Feishu write blocked "
+            r"\(command: .+\)\. Request user approval via "
+            r"report_task\(status='need_decision'\) before retrying\.",
+            re.DOTALL,
+        ),
+        "lark_high_risk",
+    ),
+    (
+        re.compile(
+            r"\[NEED_DECISION\] git_host_push to \S+ for '.+' requires "
+            r"a server-side owner approval grant after need_decision "
+            r"confirmation\.",
+            re.DOTALL,
+        ),
+        "git_host_push",
+    ),
+    (
+        re.compile(
+            r"\[NEED_DECISION\] host_approved command requires explicit "
+            r"owner approval before execution\."
+        ),
+        "host_approved",
+    ),
+    (
+        re.compile(
+            r"Unauthorized write outside '[^']+' in repo '[^']+': .+",
+            re.DOTALL,
+        ),
+        "wiki_curate",
+    ),
+    (
+        re.compile(
+            r"Cannot overwrite '[^']+' page without explicit curate "
+            r"authorization: .+",
+            re.DOTALL,
+        ),
+        "wiki_curate",
+    ),
+)
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS ingress_events (
@@ -78,7 +128,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     summary           TEXT,
     final_message_id  TEXT,
     created_at        TEXT NOT NULL,
-    updated_at        TEXT NOT NULL
+    updated_at        TEXT NOT NULL,
+    pending_approval_scope TEXT NOT NULL DEFAULT '',
+    live_card_id      TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_consult_call_idx
     ON tasks(parent_task_id, origin_call_id) WHERE kind = 'consult';
@@ -283,6 +335,8 @@ class TaskRecord:
     final_message_id: str | None
     created_at: str
     updated_at: str
+    pending_approval_scope: str = ""
+    live_card_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -396,6 +450,25 @@ def _decode_target(raw: str | None) -> ReplyTarget | None:
     )
 
 
+def _validated_approval_scope(scope: str) -> str:
+    normalized = scope.strip()
+    if normalized and normalized not in APPROVAL_SCOPES:
+        raise ValueError(f"Unsupported approval scope: {normalized}")
+    return normalized
+
+
+def _approval_scope_from_text(text: str) -> str:
+    denial = text.strip()
+    return next(
+        (
+            scope
+            for pattern, scope in _APPROVAL_DENIAL_PATTERNS
+            if pattern.fullmatch(denial)
+        ),
+        "",
+    )
+
+
 def _row_to_task(row: sqlite3.Row) -> TaskRecord:
     rep = row["report_status"]
     return TaskRecord(
@@ -416,6 +489,8 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
         final_message_id=row["final_message_id"],
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
+        pending_approval_scope=str(row["pending_approval_scope"] or ""),
+        live_card_id=row["live_card_id"],
     )
 
 
@@ -483,9 +558,53 @@ class NikaLedger:
         self._lock = threading.Lock()
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=FULL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._init_or_migrate_locked()
+            self._secure_db_files()
+
+    def _secure_db_files(self) -> None:
+        if str(self.path) == ":memory:":
+            return
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(f"{self.path}{suffix}")
+            with suppress(FileNotFoundError):
+                candidate.chmod(0o600)
+
+    def _run_migration_statements(self, statements: Sequence[str]) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in statements:
+                cleaned = statement.strip()
+                if cleaned:
+                    self._conn.execute(cleaned)
+            self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
+    def _migrate_v3_locked(self) -> None:
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(tasks)")
+        }
+        statements: list[str] = []
+        if "pending_approval_scope" not in columns:
+            statements.append(
+                "ALTER TABLE tasks ADD COLUMN "
+                "pending_approval_scope TEXT NOT NULL DEFAULT ''"
+            )
+        if "live_card_id" not in columns:
+            statements.append("ALTER TABLE tasks ADD COLUMN live_card_id TEXT")
+        self._run_migration_statements(statements)
+
+    def _secure_db_files_after_commit(self) -> None:
+        try:
+            self._secure_db_files()
+        except OSError as exc:
+            logger.warning("Post-commit database chmod failed: %s", exc)
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -497,18 +616,12 @@ class NikaLedger:
             ).fetchone()
             is not None
         )
-        if version < SCHEMA_VERSION and has_legacy:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                for stmt in _MIGRATE_V2_SQL.strip().split(";"):
-                    cleaned = stmt.strip()
-                    if cleaned:
-                        self._conn.execute(cleaned)
-                self._conn.execute("COMMIT")
-            except BaseException:
-                if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK")
-                raise
+        if version < 2 and has_legacy:
+            self._run_migration_statements(
+                _MIGRATE_V2_SQL.strip().split(";")
+            )
+        if version < 3 and has_legacy:
+            self._migrate_v3_locked()
         self._conn.executescript(SCHEMA_SQL)
         if version < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -524,6 +637,7 @@ class NikaLedger:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
+            self._secure_db_files_after_commit()
 
     async def _locked(self, fn: Callable[[], _T]) -> _T:
         def _call() -> _T:
@@ -575,6 +689,7 @@ class NikaLedger:
             "archived_at = NULL, "
             "dreamed_at = NULL, "
             "exported_at = NULL, "
+            "purged_at = NULL, "
             "updated_at = excluded.updated_at",
             (thread_key, src, workspace, task_id, now),
         )
@@ -628,7 +743,12 @@ class NikaLedger:
 
     async def close(self) -> None:
         """Close the underlying SQLite connection safely off the event loop."""
-        await self._locked(self._conn.close)
+
+        def _close() -> None:
+            self._secure_db_files()
+            self._conn.close()
+
+        await self._locked(_close)
 
     async def accept_ingress(
         self, envelope: IngressEnvelope
@@ -709,7 +829,7 @@ class NikaLedger:
         if active.status == TaskStatus.NEED_DECISION:
             self._conn.execute(
                 "UPDATE tasks SET status = ?, report_status = NULL, "
-                "updated_at = ? WHERE task_id = ?",
+                "pending_approval_scope = '', updated_at = ? WHERE task_id = ?",
                 (TaskStatus.QUEUED.value, now, active.task_id),
             )
             return IngressDecision(
@@ -740,16 +860,30 @@ class NikaLedger:
                 )
             return created
 
-    async def set_task_status(self, task_id: str, status: TaskStatus) -> None:
+    async def set_task_status(
+        self,
+        task_id: str,
+        status: TaskStatus,
+        *,
+        approval_scope: str | None = None,
+    ) -> None:
         """Transition task status and release thread lock on terminal states."""
 
         def _update() -> None:
             now = utc_now()
             with self._write_tx() as conn:
+                task = self._require_task_locked(task_id)
+                scope = task.pending_approval_scope
+                if (
+                    status == TaskStatus.NEED_DECISION
+                    and approval_scope is not None
+                ):
+                    scope = _validated_approval_scope(approval_scope)
                 conn.execute(
-                    "UPDATE tasks SET status = ?, updated_at = ? "
+                    "UPDATE tasks SET status = ?, "
+                    "pending_approval_scope = ?, updated_at = ? "
                     "WHERE task_id = ?",
-                    (status.value, now, task_id),
+                    (status.value, scope, now, task_id),
                 )
                 if status == TaskStatus.INTERRUPTED:
                     conn.execute(
@@ -770,16 +904,65 @@ class NikaLedger:
         await asyncio.to_thread(_update)
 
     async def record_report(
-        self, task_id: str, status: ReportStatus, summary: str
+        self,
+        task_id: str,
+        status: ReportStatus,
+        summary: str,
+        *,
+        approval_scope: str | None = None,
     ) -> None:
         """Persist a specialist report_task / dispatch_task outcome."""
 
         def _update() -> None:
             with self._write_tx() as conn:
+                task = self._require_task_locked(task_id)
+                scope = task.pending_approval_scope
+                if status == ReportStatus.NEED_DECISION:
+                    scope = _validated_approval_scope(
+                        approval_scope
+                        if approval_scope is not None
+                        else _approval_scope_from_text(summary)
+                    )
                 conn.execute(
                     "UPDATE tasks SET report_status = ?, summary = ?, "
+                    "pending_approval_scope = ?, updated_at = ? "
+                    "WHERE task_id = ?",
+                    (status.value, summary, scope, utc_now(), task_id),
+                )
+
+        await asyncio.to_thread(_update)
+
+    async def set_pending_approval_scope(
+        self, task_id: str, scope: str
+    ) -> None:
+        """Set the exact operation scope required by a pending decision."""
+        normalized = _validated_approval_scope(scope)
+
+        def _update() -> None:
+            with self._write_tx() as conn:
+                task = self._require_task_locked(task_id)
+                if task.status != TaskStatus.NEED_DECISION:
+                    raise ValueError("Approval scope requires NEED_DECISION")
+                conn.execute(
+                    "UPDATE tasks SET pending_approval_scope = ?, "
                     "updated_at = ? WHERE task_id = ?",
-                    (status.value, summary, utc_now(), task_id),
+                    (normalized, utc_now(), task_id),
+                )
+
+        await asyncio.to_thread(_update)
+
+    async def set_live_card_id(self, task_id: str, card_id: str) -> None:
+        """Persist the active Feishu card used for delivery and recovery."""
+        normalized = card_id.strip()
+        if not normalized:
+            raise ValueError("card_id must be non-empty")
+
+        def _update() -> None:
+            with self._write_tx() as conn:
+                conn.execute(
+                    "UPDATE tasks SET live_card_id = ?, updated_at = ? "
+                    "WHERE task_id = ?",
+                    (normalized, utc_now(), task_id),
                 )
 
         await asyncio.to_thread(_update)
@@ -1088,6 +1271,22 @@ class NikaLedger:
     async def mark_thread_purged(self, thread_key: str) -> bool:
         """Record that Stage-2 physical purge completed for this thread."""
         return await self._set_thread_stamp(thread_key, "purged_at")
+
+    async def list_ingress_attachment_keys(
+        self, thread_key: str
+    ) -> tuple[str, ...]:
+        """Return Feishu message IDs used as ingress attachment directories."""
+        return await self._locked(
+            lambda: tuple(
+                str(row["event_id"])[len("feishu:") :]
+                for row in self._conn.execute(
+                    "SELECT event_id FROM ingress_events WHERE thread_key = ? "
+                    "AND event_id LIKE 'feishu:%'",
+                    (thread_key,),
+                ).fetchall()
+                if str(row["event_id"])[len("feishu:") :].strip()
+            )
+        )
 
     async def delete_thread_search_and_events(
         self, thread_key: str, session_ids: Sequence[str]
