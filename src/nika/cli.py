@@ -154,8 +154,8 @@ REDACT_ENV_KV_RE = re.compile(
     rf"{_SECRET_KEY_PATTERN}"
     r"(?P=quote))(?P<spacing>\s*(?:=|:)\s*)"
     r"(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"
-    r"|[^\s,;#\"'\]\}]+)",
-    re.IGNORECASE,
+    r"|[^\r\n,;#\"'\]\}]+?(?=\s+#|\r?$|[\"'\]\},;]))",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 _CliHandler = Callable[[argparse.Namespace, Mapping[str, str]], int]
