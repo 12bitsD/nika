@@ -26,14 +26,16 @@ from nextloop import (
 )
 
 from .contracts import (
+    CONSULT_FORBIDDEN_TOOLS as CONSULT_FORBIDDEN_TOOLS,
+)
+from .contracts import (
     ReportStatus,
     SessionIdentity,
     SpecialistId,
     TaskKind,
     TaskStatus,
 )
-from .db import NikaLedger
-from .ledger_records import ChildTaskSpec, TaskRecord
+from .db import ChildTaskSpec, NikaLedger, TaskRecord
 from .packs import SpecialistPack
 from .tools import NikaToolRuntime
 
@@ -55,31 +57,18 @@ CONSULT_TARGETS = (
     SpecialistId.DOC_RESEARCH,
     SpecialistId.EVAL,
 )
-CONSULT_FORBIDDEN_TOOLS = (
-    "write",
-    "edit",
-    "bash",
-    "sandbox_bash",
-    "git_host_push",
-    "pocket",
-    "lark_full",
-    "wiki_propose_or_write",
-    "schedule_ctl",
-    "session_ctl",
-    "dispatch_task",
-)
 
 REPORT_TASK_SPEC = ToolSpec(
     name="report_task",
-    description=(
-        "Conclude a specialist task ('done', 'need_decision' to pause for "
-        "user approval, 'blocked', or 'handoff' to return out-of-scope "
-        "requests to main) with a concise summary."
-    ),
+    description="结束当前专职任务并汇报结果或请求拍板",
     parameters={
         "type": "object",
         "properties": {
-            "status": {"type": "string", "enum": list(REPORT_STATUS_VALUES)},
+            "status": {
+                "type": "string",
+                "enum": list(REPORT_STATUS_VALUES),
+                "description": "done 完成，need_decision 待拍板，blocked 受阻，handoff 交回 main",
+            },
             "summary": {"type": "string", "minLength": 1},
         },
         "required": ["status", "summary"],
@@ -91,11 +80,7 @@ REPORT_TASK_SPEC = ToolSpec(
 
 CONSULT_PEER_SPEC = ToolSpec(
     name="consult_peer",
-    description=(
-        "Request a read-only clean-context blind review from a peer "
-        "specialist (depth=1 cap). Pass ONLY the artifact and question; "
-        "never include chat history, secrets, or leading bias."
-    ),
+    description="请其他角色对指定材料进行无上下文盲审",
     parameters={
         "type": "object",
         "properties": {
@@ -103,7 +88,11 @@ CONSULT_PEER_SPEC = ToolSpec(
                 "type": "string",
                 "enum": [t.value for t in CONSULT_TARGETS],
             },
-            "artifact": {"type": "string", "minLength": 1},
+            "artifact": {
+                "type": "string",
+                "minLength": 1,
+                "description": "待审材料（不含对话历史、密钥或倾向性暗示）",
+            },
             "question": {"type": "string", "minLength": 1},
         },
         "required": ["specialist", "artifact", "question"],
@@ -132,8 +121,7 @@ def _require_report_args(
 def _require_consult_args(
     ident: SessionIdentity | None,
     args: Mapping[str, Any],
-    packs: Mapping[SpecialistId, SpecialistPack]
-    | Mapping[str, SpecialistPack],
+    packs: Mapping[SpecialistId, SpecialistPack] | Mapping[str, SpecialistPack],
 ) -> tuple[SessionIdentity, SpecialistId, str]:
     """Validate depth=0 caller, non-empty artifact/question, and peer pack."""
     if ident is None:
@@ -234,14 +222,21 @@ class _OrchestrationHandlers:
 def register_specialist_orchestration(
     runtime: NikaToolRuntime,
     ledger: NikaLedger,
-    packs: Mapping[SpecialistId, SpecialistPack]
-    | Mapping[str, SpecialistPack],
+    packs: Mapping[SpecialistId, SpecialistPack] | Mapping[str, SpecialistPack],
     run_consult: Callable[[TaskRecord], Awaitable[str | None]],
 ) -> None:
     """Register report_task and consult_peer once onto the shared runtime."""
     existing = {spec.name for spec in runtime.catalog()}
     handlers = _OrchestrationHandlers(runtime, ledger, packs, run_consult)
     if "report_task" not in existing:
-        runtime.register(REPORT_TASK_SPEC, handlers.report)
+        runtime.register(
+            REPORT_TASK_SPEC,
+            handlers.report,
+            roles=["coder", "doc_research", "eval", "top_talent"],
+        )
     if "consult_peer" not in existing:
-        runtime.register(CONSULT_PEER_SPEC, handlers.consult)
+        runtime.register(
+            CONSULT_PEER_SPEC,
+            handlers.consult,
+            roles=["main", "coder", "doc_research"],
+        )

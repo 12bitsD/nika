@@ -27,6 +27,7 @@ from nextloop import (
 
 from .contracts import SpecialistId, TaskKind
 from .markdown_sections import h2_outline
+from .tool_actions import ActionSchema, ActionSpec
 from .tools import WIKI_GIT_LOCK, NikaToolRuntime
 from .workspace import resolve_read_path, resolve_write_path
 
@@ -63,9 +64,7 @@ def _toc_span(headings: Sequence[tuple[int, str]], pos: int, total: int) -> str:
 
 
 def _h2_toc(lines: Sequence[str]) -> list[str]:
-    headings = [
-        (idx + 1, line.strip()) for idx, line in h2_outline(lines)
-    ]
+    headings = [(idx + 1, line.strip()) for idx, line in h2_outline(lines)]
     total = len(lines)
     return [_toc_span(headings, pos, total) for pos in range(len(headings))]
 
@@ -202,8 +201,7 @@ def _upsert_sync(root: Path, spec: WikiUpsertSpec) -> str:
         if not status:
             sha = git_head_sha(root)
             return (
-                f"📝 Wiki: {spec.repo_name}:{rel_clean} "
-                f"(unchanged) · rev {sha}"
+                f"📝 Wiki: {spec.repo_name}:{rel_clean} (unchanged) · rev {sha}"
             )
         commit_msg = spec.message.strip() or f"wiki: update {rel_clean}"
         _git_run(root, ["commit", "-m", commit_msg, "--", rel_clean])
@@ -282,29 +280,71 @@ def format_read_slice(
     return "\n".join(selected)
 
 
+WIKI_ACTION_SCHEMA = ActionSchema(
+    field="action",
+    actions={
+        "search": ActionSpec(
+            required=("query",),
+            properties={
+                "query": {"type": "string", "description": "搜索关键词"},
+                "repo": {
+                    "type": "string",
+                    "enum": ["all", "work", "personal"],
+                    "description": "搜索范围，默认 all",
+                },
+            },
+        ),
+        "upsert": ActionSpec(
+            required=("repo", "path", "content"),
+            properties={
+                "repo": {
+                    "type": "string",
+                    "enum": ["work", "personal"],
+                    "description": "目标知识库",
+                },
+                "path": {"type": "string", "description": "库内相对路径"},
+                "content": {
+                    "type": "string",
+                    "description": "完整 Markdown 内容",
+                },
+                "message": {"type": "string", "description": "Git 提交说明"},
+            },
+        ),
+        "revert": ActionSpec(
+            required=("repo", "rev"),
+            properties={
+                "repo": {
+                    "type": "string",
+                    "enum": ["work", "personal"],
+                    "description": "目标知识库",
+                },
+                "rev": {"type": "string", "description": "要撤回的提交号"},
+            },
+        ),
+    },
+)
+
 WIKI_TOOL_SPEC = ToolSpec(
     name="wiki",
-    description=(
-        "Search 'work' or 'personal' Git Wikis for H2 line ranges (then "
-        "read by line range), or upsert/revert entries (preserve returned "
-        "rev <sha> receipt in reply)."
-    ),
+    description="检索或更新工作/个人知识库（回复需保留 Git rev 回执）",
     parameters={
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
                 "enum": ["search", "upsert", "revert"],
+                "description": "search 检索，upsert 写入，revert 撤回",
             },
             "repo": {
                 "type": "string",
                 "enum": ["all", "work", "personal"],
+                "description": "目标知识库，search 默认 all",
             },
             "query": {"type": "string"},
             "path": {"type": "string"},
             "content": {"type": "string"},
             "message": {"type": "string"},
-            "rev": {"type": "string"},
+            "rev": {"type": "string", "description": "revert 时的提交号"},
         },
         "required": ["action"],
         "additionalProperties": False,
@@ -316,10 +356,7 @@ WIKI_TOOL_SPEC = ToolSpec(
 
 READ_TOOL_SPEC = ToolSpec(
     name="read",
-    description=(
-        "Read file lines or directory entries. Use '<repo>:<rel_path>' "
-        "with start_line/end_line for Wiki sections."
-    ),
+    description="读取文件、目录或知识库章节（支持 <repo>:<路径> 与行范围）",
     parameters={
         "type": "object",
         "properties": {
@@ -422,7 +459,15 @@ def register_wiki_tools(
         runtime.record_wiki_receipt(ctx.session_id, receipt)
         return Completed(receipt)
 
-    runtime.register(WIKI_TOOL_SPEC, _handle_wiki, refiner=_refine_wiki_spec)
     runtime.register(
-        READ_TOOL_SPEC, _make_read_handler(runtime, mount, extra_read_roots)
+        WIKI_TOOL_SPEC,
+        _handle_wiki,
+        refiner=_refine_wiki_spec,
+        roles=["main", "doc_research"],
+        actions=WIKI_ACTION_SCHEMA,
+    )
+    runtime.register(
+        READ_TOOL_SPEC,
+        _make_read_handler(runtime, mount, extra_read_roots),
+        roles=["main", "coder", "doc_research", "eval", "top_talent"],
     )

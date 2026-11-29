@@ -25,8 +25,8 @@ from nextloop import (
 )
 
 from .contracts import IngressEnvelope, IngressSource, ReplyKind, ReplyTarget
-from .db import NikaLedger
-from .ledger_records import ScheduleRecord
+from .db import NikaLedger, ScheduleRecord
+from .tool_actions import ActionSchema, ActionSpec
 from .tools import NikaToolRuntime
 
 logger = logging.getLogger(__name__)
@@ -158,30 +158,71 @@ class ScheduleRunner:
                 fired_ids.append(sched.schedule_id)
             except Exception:
                 logger.warning(
-                    "Schedule %s failed during poll", sched.schedule_id,
+                    "Schedule %s failed during poll",
+                    sched.schedule_id,
                     exc_info=True,
                 )
         return fired_ids
 
 
+SCHEDULE_CTL_ACTION_SCHEMA = ActionSchema(
+    field="action",
+    actions={
+        "create": ActionSpec(
+            required=("expr", "prompt"),
+            properties={
+                "kind": {
+                    "type": "string",
+                    "enum": ["once", "cron"],
+                    "description": "单次或周期，默认 once",
+                },
+                "expr": {
+                    "type": "string",
+                    "description": "ISO 时间或 cron 表达式",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "触发时执行的任务内容",
+                },
+                "target_source": {
+                    "type": "string",
+                    "description": "结果投递渠道，默认 feishu_dm",
+                },
+            },
+        ),
+        "list": ActionSpec(),
+        "delete": ActionSpec(
+            required=("schedule_id",),
+            properties={
+                "schedule_id": {"type": "string", "description": "定时任务 ID"}
+            },
+        ),
+    },
+)
+
 SCHEDULE_CTL_SPEC = ToolSpec(
     name="schedule_ctl",
-    description=(
-        "Manage Nika local schedules ('create' once/cron, 'list', 'delete') "
-        "for reminders and periodic inspections."
-    ),
+    description="创建、列出或删除本地定时提醒与巡检任务",
     parameters={
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
                 "enum": ["create", "list", "delete"],
+                "description": "创建、列出或删除定时任务",
             },
-            "kind": {"type": "string", "enum": ["once", "cron"]},
-            "expr": {"type": "string"},
+            "kind": {
+                "type": "string",
+                "enum": ["once", "cron"],
+                "description": "单次或周期，默认 once",
+            },
+            "expr": {"type": "string", "description": "ISO 时间或 cron 表达式"},
             "prompt": {"type": "string"},
             "target_source": {"type": "string"},
-            "schedule_id": {"type": "string"},
+            "schedule_id": {
+                "type": "string",
+                "description": "delete 时的任务 ID",
+            },
         },
         "required": ["action"],
         "additionalProperties": False,
@@ -254,4 +295,6 @@ def register_schedule_tools(
             f"({created.kind} {created.expr}, next={created.next_run_at})"
         )
 
-    runtime.register(SCHEDULE_CTL_SPEC, _handle)
+    runtime.register(
+        SCHEDULE_CTL_SPEC, _handle, actions=SCHEDULE_CTL_ACTION_SCHEMA
+    )

@@ -579,11 +579,7 @@ class SandboxManager:
 
 SANDBOX_BASH_SPEC = ToolSpec(
     name="sandbox_bash",
-    description=(
-        "Execute a shell command inside the specialist's configured sandbox "
-        "container/profile (isolated from host SSH keys, secrets, and DB). "
-        "The host_approved profile requires a server-side owner approval grant."
-    ),
+    description="在角色配置的隔离沙箱中执行 shell 命令",
     parameters={
         "type": "object",
         "properties": {
@@ -593,6 +589,7 @@ SANDBOX_BASH_SPEC = ToolSpec(
                 "type": "number",
                 "minimum": 0.5,
                 "maximum": 300,
+                "description": "超时秒数（0.5-300，默认 30）",
             },
         },
         "required": ["command"],
@@ -604,17 +601,20 @@ SANDBOX_BASH_SPEC = ToolSpec(
 
 GIT_HOST_PUSH_SPEC = ToolSpec(
     name="git_host_push",
-    description=(
-        "Host-side controlled `git push` (containers have no SSH keys). "
-        "Requires a server-side owner approval grant issued after "
-        "need_decision confirmation."
-    ),
+    description="在宿主机执行受控 git push，需管理员授权",
     parameters={
         "type": "object",
         "properties": {
-            "repo_path": {"type": "string", "minLength": 1},
-            "remote": {"type": "string"},
-            "branch": {"type": "string"},
+            "repo_path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "工作区内的仓库路径",
+            },
+            "remote": {
+                "type": "string",
+                "description": "远端名称，默认 origin",
+            },
+            "branch": {"type": "string", "description": "分支名，默认 HEAD"},
         },
         "required": ["repo_path"],
         "additionalProperties": False,

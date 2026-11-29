@@ -16,6 +16,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from .tool_compact import normalize_disclosure_mode
+
 
 @dataclass(frozen=True)
 class HomeLayout:
@@ -85,6 +87,7 @@ class RuntimePathsConfig:
     logs_dir: Path
     attachments_ttl_days: int = DEFAULT_ATTACHMENT_TTL_DAYS
     archive_purge_retention_days: int = DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS
+    tool_disclosure: str = "auto"
     host: str = "127.0.0.1"
     port: int = 8787
 
@@ -311,6 +314,9 @@ def _parse_runtime(raw: Mapping[str, Any]) -> RuntimePathsConfig:
                 "archive_purge_retention_days",
                 defaults.archive_purge_retention_days,
             )
+        ),
+        tool_disclosure=normalize_disclosure_mode(
+            raw.get("tool_disclosure", defaults.tool_disclosure)
         ),
         host=str(raw.get("host", defaults.host)).strip(),
         port=int(raw.get("port", defaults.port)),

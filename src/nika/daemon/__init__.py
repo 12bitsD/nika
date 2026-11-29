@@ -6,6 +6,9 @@ from .assembly import (
 from .assembly import (
     build_configured_serve_runtime as build_configured_serve_runtime,
 )
+from .command import (
+    cmd_serve as cmd_serve,
+)
 from .lifecycle import (
     ServeSpec as ServeSpec,
 )
@@ -17,5 +20,6 @@ __all__ = [
     "ConfiguredServeRuntime",
     "ServeSpec",
     "build_configured_serve_runtime",
+    "cmd_serve",
     "serve_async",
 ]
