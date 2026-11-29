@@ -1,4 +1,4 @@
-"""M1 Verifier: Web/PWA auth, multimodal/ASR, work-group isolation, CardKit sync."""
+"""Channels Http regression scenarios consolidated from Rounds 1-10."""
 
 from __future__ import annotations
 
@@ -25,13 +25,23 @@ from nextloop import (
     ModelResponse,
     SQLiteEventStore,
 )
+from support import (
+    REPO_ROOT,
+    IntegrationStack,
+    integration_stack,
+)
 
 import nika.auth as auth_module
-import nika.cli as nika_cli
 import nika.http_app as http_module
 from nika.attachments import AttachmentStore, OpenAiWhisperTranscriber
 from nika.auth import SingleUserAuth, verify_password_hash, write_auth_hash
-from nika.config import AuthConfig, load_nika_config
+from nika.config import (
+    AuthConfig,
+    FeishuConfig,
+    NikaConfig,
+    RuntimePathsConfig,
+    load_nika_config,
+)
 from nika.contracts import (
     ControlActionKind,
     IngressEnvelope,
@@ -42,7 +52,14 @@ from nika.contracts import (
     SpecialistId,
     TaskStatus,
 )
+from nika.daemon.assembly import (
+    _build_feishu_ws_bridge,
+    _feishu_allowlist,
+    _select_feishu_transport,
+)
+from nika.daemon.lifecycle import _feishu_ws_connected
 from nika.db import NikaLedger
+from nika.delivery import TaskDeliveryOwner
 from nika.events import OutputEventBus
 from nika.feishu import (
     FeishuAdapter,
@@ -66,19 +83,15 @@ from nika.feishu_live import (
 )
 from nika.http_app import HttpDaemonDeps, NikaHttpServer, create_http_app
 from nika.packs import load_specialist_packs
-from nika.pocket import PocketAdapter, PocketAdapterDeps
-from nika.scheduler import (
-    ORCHESTRATION_TOOLS,
-    NikaScheduler,
-    SchedulerDeps,
-    TaskDeliveryOwner,
+from nika.pocket import (
+    PocketAdapter,
+    PocketAdapterDeps,
 )
+from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from nika.tools import NikaToolRuntime
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
 
-
-class _SlowOrEchoProvider:
+class _m1_SlowOrEchoProvider:
     def __init__(self, *, hold: asyncio.Event | None = None) -> None:
         self._hold = hold
 
@@ -104,7 +117,7 @@ class _SlowOrEchoProvider:
         )
 
 
-async def _wait_for_condition(predicate: Callable[[], bool]) -> None:
+async def _m1_wait_for_condition(predicate: Callable[[], bool]) -> None:
     for _ in range(100):
         if predicate():
             return
@@ -112,7 +125,7 @@ async def _wait_for_condition(predicate: Callable[[], bool]) -> None:
     raise AssertionError("condition was not met within one second")
 
 
-def _all_packs() -> dict[SpecialistId, Any]:
+def _m1_all_packs() -> dict[SpecialistId, Any]:
     return load_specialist_packs(
         REPO_ROOT / "specialists",
         available_tools=[
@@ -130,11 +143,153 @@ def _all_packs() -> dict[SpecialistId, Any]:
     )
 
 
+class _m1_RateLimitedTransport(RecordedFeishuTransport):
+    async def patch_card(self, card_id: str, text: str) -> None:
+        del card_id, text
+        raise RuntimeError("99991400 rate limit exceeded")
+
+
+def _m1_fast_password_hash(password: str) -> str:
+    salt = b"\x00" * 16
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 1)
+    return f"pbkdf2_sha256$1${salt.hex()}${digest.hex()}"
+
+
+class _m1_RecordingHttpScheduler:
+    def __init__(self) -> None:
+        self.envelopes: list[IngressEnvelope] = []
+
+    async def stop(self, thread_key: str) -> bool:
+        del thread_key
+        return False
+
+    async def ingest(self, envelope: IngressEnvelope) -> str:
+        self.envelopes.append(envelope)
+        return "task-recorded"
+
+
+def _m1_http_test_deps(
+    *,
+    auth: SingleUserAuth | None = None,
+    attachments: AttachmentStore | None = None,
+    event_bus: OutputEventBus | None = None,
+    pocket_adapter: PocketAdapter | None = None,
+    trusted_proxies: frozenset[str] = frozenset(
+        {"testclient", "127.0.0.1", "::1"}
+    ),
+) -> HttpDaemonDeps:
+    return HttpDaemonDeps(
+        feishu_adapter=FeishuAdapter(
+            scheduler=_m1_RecordingHttpScheduler(),
+            allowlist=frozenset({"ou_owner"}),
+        ),
+        pocket_adapter=pocket_adapter,
+        feishu_encrypt_key="encrypt-key",
+        event_bus=event_bus,
+        auth=auth,
+        attachments=attachments,
+        trusted_proxies=trusted_proxies,
+    )
+
+
+class _m1_CloseTrackingSocket:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _m1_SendFailureTransport(RecordedFeishuTransport):
+    async def send_card(self, channel_id: str, text: str) -> str:
+        del channel_id, text
+        raise RuntimeError("card send failed")
+
+    async def patch_card(self, card_id: str, text: str) -> None:
+        del card_id, text
+        raise RuntimeError("card patch failed")
+
+
+class _m1_FailingAsr:
+    async def transcribe(self, audio_path: Path, mime_type: str) -> str:
+        del audio_path, mime_type
+        raise RuntimeError("ASR unavailable")
+
+
+class _m1_FakeLarkApiClient:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[tuple[str, Any]] = []
+        message = SimpleNamespace(
+            create=self._create, reply=self._reply, patch=self._patch
+        )
+        resource = SimpleNamespace(get=self._get)
+        self.im = SimpleNamespace(
+            v1=SimpleNamespace(message=message, message_resource=resource)
+        )
+        comments = SimpleNamespace(create=self._comment)
+        self.drive = SimpleNamespace(
+            v1=SimpleNamespace(file_comment_reply=comments)
+        )
+
+    def _response(self) -> Any:
+        return SimpleNamespace(
+            success=lambda: not self.fail,
+            code=999 if self.fail else 0,
+            msg="rate limited" if self.fail else "ok",
+            data=SimpleNamespace(
+                message_id="om_created", reply_id="reply_created"
+            ),
+        )
+
+    def _record(self, operation: str, request: Any) -> Any:
+        self.calls.append((operation, request))
+        return self._response()
+
+    def _create(self, request: Any) -> Any:
+        return self._record("create", request)
+
+    def _reply(self, request: Any) -> Any:
+        return self._record("reply", request)
+
+    def _patch(self, request: Any) -> Any:
+        return self._record("patch", request)
+
+    def _comment(self, request: Any) -> Any:
+        return self._record("comment", request)
+
+    def _get(self, request: Any) -> Any:
+        self.calls.append(("resource", request))
+        return SimpleNamespace(
+            success=lambda: True,
+            file=io.BytesIO(b"image-bytes"),
+            file_name="capture.png",
+        )
+
+
+class _m1_WsCallbackScheduler:
+    def __init__(self) -> None:
+        self.envelopes: list[IngressEnvelope] = []
+        self.controls: list[Any] = []
+
+    async def ingest(self, envelope: IngressEnvelope) -> str:
+        self.envelopes.append(envelope)
+        return envelope.thread_key
+
+    async def stop(self, thread_key: str) -> bool:
+        del thread_key
+        return True
+
+    async def apply_control(self, action: Any) -> dict[str, Any]:
+        self.controls.append(action)
+        return {"ok": True}
+
+
 async def test_web_auth_lockout_proxy_cookie_pwa_and_large_upload(
     tmp_path: Path,
 ) -> None:
     auth_file = write_auth_hash(tmp_path / "auth.json", "my-pass-123")
-    assert stat.S_IMODE(os.stat(auth_file).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(auth_file).st_mode) == 384
     auth = SingleUserAuth.from_file(
         auth_file, config=AuthConfig(max_failed_attempts=2, lockout_seconds=60)
     )
@@ -147,9 +302,9 @@ async def test_web_auth_lockout_proxy_cookie_pwa_and_large_upload(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_SlowOrEchoProvider(),
+            provider=_m1_SlowOrEchoProvider(),
             runtime=NikaToolRuntime(),
-            packs=_all_packs(),
+            packs=_m1_all_packs(),
             feishu_transport=RecordedFeishuTransport(),
             event_bus=bus,
         )
@@ -175,10 +330,8 @@ async def test_web_auth_lockout_proxy_cookie_pwa_and_large_upload(
             assert (await http.get("/")).status_code == 200
             assert (await http.get("/manifest.webmanifest")).status_code == 200
             assert (await http.get("/sw.js")).status_code == 200
-            # Fail-closed unauthenticated access.
             for path in ("/api/threads", "/api/status", "/auth/me"):
                 assert (await http.get(path)).status_code == 401
-            # Brute-force lockout after 2 bad tries -> 3rd returns 429.
             codes = [
                 (
                     await http.post(
@@ -190,7 +343,6 @@ async def test_web_auth_lockout_proxy_cookie_pwa_and_large_upload(
                 for _ in range(3)
             ]
             assert codes == [401, 401, 429]
-            # Valid login behind HTTPS proxy sets HttpOnly + Secure cookie.
             ok_r = await http.post(
                 "/auth/login",
                 json={"password": "my-pass-123"},
@@ -206,8 +358,7 @@ async def test_web_auth_lockout_proxy_cookie_pwa_and_large_upload(
                 "nika_session", ok_r.cookies.get("nika_session") or ""
             )
             assert (await http.get("/api/status")).json()["ws"] == "ok"
-            # Upload 1.2 MiB attachment & download back verbatim.
-            blob = b"\x89PNG" + (b"x" * 1_200_000)
+            blob = b"\x89PNG" + b"x" * 1200000
             up = await http.post(
                 "/api/attachments",
                 files={"file": ("shot.png", blob, "image/png")},
@@ -217,7 +368,6 @@ async def test_web_auth_lockout_proxy_cookie_pwa_and_large_upload(
             att_id = up.json()["attachment_id"]
             dl = await http.get(f"/api/attachments/{att_id}")
             assert dl.status_code == 200 and dl.content == blob
-            # Logout revokes session.
             r_out = await http.post("/auth/logout")
             assert r_out.status_code == 200
             assert (await http.get("/auth/me")).status_code == 401
@@ -238,15 +388,14 @@ async def test_feishu_workgroup_isolation_and_multimodal_asr(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_SlowOrEchoProvider(),
+            provider=_m1_SlowOrEchoProvider(),
             runtime=NikaToolRuntime(),
-            packs=_all_packs(),
+            packs=_m1_all_packs(),
             feishu_transport=RecordedFeishuTransport(),
         )
     )
     adapter = FeishuAdapter(scheduler=sched, allowlist=frozenset({"ou_owner"}))
     try:
-        # Non-owner in group chat must be ignored completely.
         rejected = await adapter.handle_event(
             FeishuInboundEvent(
                 message_id="om_colleague",
@@ -260,8 +409,6 @@ async def test_feishu_workgroup_isolation_and_multimodal_asr(
         assert (
             await ledger.list_tasks_for_thread("feishu:dm:oc_workgroup") == ()
         )
-
-        # Owner triggers in workgroup with colleague background context.
         accepted = await adapter.handle_event(
             FeishuInboundEvent(
                 message_id="om_owner_grp",
@@ -296,8 +443,6 @@ async def test_feishu_workgroup_isolation_and_multimodal_asr(
         await sched.close()
         store.close()
         await ledger.close()
-
-    # Multimodal audio -> Whisper-compatible ASR transcription.
     atts = AttachmentStore(tmp_path / "att_asr", ttl_days=0)
 
     def _whisper_handler(req: httpx.Request) -> httpx.Response:
@@ -313,7 +458,7 @@ async def test_feishu_workgroup_isolation_and_multimodal_asr(
 
         async def _fetch(mid: str, fkey: str) -> tuple[bytes, str, str]:
             del mid, fkey
-            return b"OggS-audio", "voice.ogg", "audio/ogg"
+            return (b"OggS-audio", "voice.ogg", "audio/ogg")
 
         parsed = await parse_feishu_multimodal_message(
             {
@@ -330,19 +475,12 @@ async def test_feishu_workgroup_isolation_and_multimodal_asr(
         assert parsed is not None
         assert parsed.text == "[语音转写] 检查一下构建状态"
         assert len(parsed.attachments) == 1
-        assert atts.prune_expired(now_epoch=9_999_999_999.0) == 1
-
-
-class _RateLimitedTransport(RecordedFeishuTransport):
-    async def patch_card(self, card_id: str, text: str) -> None:
-        del card_id, text
-        raise RuntimeError("99991400 rate limit exceeded")
+        assert atts.prune_expired(now_epoch=9999999999.0) == 1
 
 
 async def test_cardkit2_degradation_callback_and_bidirectional_web_sync(
     tmp_path: Path,
 ) -> None:
-    # 1. CardKit 2.0 JSON + card callback parsing.
     card_json = build_cardkit2_payload(
         "Need approval",
         steps=("Step 1: read", "Step 2: check"),
@@ -368,9 +506,7 @@ async def test_cardkit2_degradation_callback_and_bidirectional_web_sync(
         }
     )
     assert ctl is not None and ctl.action == ControlActionKind.DECIDE
-
-    # 2. Card rate-limit degrades gracefully to send_card on finalize.
-    rl_tx = _RateLimitedTransport()
+    rl_tx = _m1_RateLimitedTransport()
     sess = LiveStatusCardSession(transport=rl_tx, channel_id="oc_rl")
     await sess.emit_progress("step 1")
     sess.last_patch_at = -999.0
@@ -378,8 +514,6 @@ async def test_cardkit2_degradation_callback_and_bidirectional_web_sync(
     assert sess.degraded is True
     await sess.finalize("FINAL_DELIVERED")
     assert "FINAL_DELIVERED" in rl_tx.final_card_texts
-
-    # 3. Web ControlAction syncs back to Feishu card + workspace route.
     db_path = tmp_path / "sync.db"
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
@@ -394,9 +528,9 @@ async def test_cardkit2_degradation_callback_and_bidirectional_web_sync(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_SlowOrEchoProvider(hold=hold),
+            provider=_m1_SlowOrEchoProvider(hold=hold),
             runtime=NikaToolRuntime(),
-            packs=_all_packs(),
+            packs=_m1_all_packs(),
             feishu_transport=tx,
             event_bus=bus,
         )
@@ -428,7 +562,6 @@ async def test_cardkit2_degradation_callback_and_bidirectional_web_sync(
             dec.task.task_id, ReportStatus.NEED_DECISION, "ok?"
         )
         await ledger.set_task_status(dec.task.task_id, TaskStatus.NEED_DECISION)
-
         async with httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{port}", timeout=5.0
         ) as http:
@@ -439,30 +572,23 @@ async def test_cardkit2_degradation_callback_and_bidirectional_web_sync(
                 json={"action": "decide", "decision": "approve"},
             )
             assert r_dec.status_code == 200 and r_dec.json()["ok"] is True
-            # Send mid-turn Steer from Web while task is held.
             r_steer = await http.post(
                 "/api/threads/feishu:dm:oc_bi/messages",
                 json={"text": "also check tests"},
             )
             assert (
-                r_steer.status_code == 200
-                and r_steer.json()["steered"] is True
+                r_steer.status_code == 200 and r_steer.json()["steered"] is True
             )
-            # Stop from Web -> syncs Feishu card!
             r_stop = await http.post(
-                "/api/threads/feishu:dm:oc_bi/control",
-                json={"action": "stop"},
+                "/api/threads/feishu:dm:oc_bi/control", json={"action": "stop"}
             )
             assert r_stop.status_code == 200 and r_stop.json()["ok"] is True
             hold.set()
             await sched.drain()
             await asyncio.sleep(0.05)
-
             patched_texts = [t for _, t in tx.patched_cards]
             assert any("已由 web 端拍板确认" in t for t in patched_texts)
             assert any("已由 web 端停止执行" in t for t in patched_texts)
-
-            # Web quick specialist + workspace launcher.
             r_ws = await http.post(
                 "/api/threads/web:coder_room/messages",
                 json={
@@ -487,8 +613,6 @@ async def test_cardkit2_degradation_callback_and_bidirectional_web_sync(
         await sched.close()
         store.close()
         await ledger.close()
-
-    # 4. Credentials loader + WS bridge instantiation sanity check.
     fake_cfg = tmp_path / "lark_cfg.json"
     fake_cfg.write_text(
         json.dumps(
@@ -516,30 +640,19 @@ async def test_cardkit2_degradation_callback_and_bidirectional_web_sync(
     assert ws_bridge.connected is False
 
 
-def _fast_password_hash(password: str) -> str:
-    salt = b"\x00" * 16
-    digest = hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), salt, 1
-    )
-    return f"pbkdf2_sha256$1${salt.hex()}${digest.hex()}"
-
-
 def test_auth_unicode_global_pruning_and_capacity() -> None:
     now = [100.0]
     auth = SingleUserAuth(
-        password_hash=_fast_password_hash("pw"),
+        password_hash=_m1_fast_password_hash("pw"),
         config=AuthConfig(
-            max_failed_attempts=2,
-            lockout_seconds=10,
-            session_ttl_hours=1,
+            max_failed_attempts=2, lockout_seconds=10, session_ttl_hours=1
         ),
         clock=lambda: now[0],
     )
-    assert not verify_password_hash("\ud800", _fast_password_hash("pw"))
+    assert not verify_password_hash("\ud800", _m1_fast_password_hash("pw"))
     assert auth.login("bad-ip", "\ud800").status_code == 401
-    assert not auth.verify_token("tok\u00e9")
-    auth.logout("tok\u00e9")
-
+    assert not auth.verify_token("toké")
+    auth.logout("toké")
     first = auth.login("one", "pw").token
     second = auth.login("two", "pw").token
     assert first and second
@@ -547,15 +660,13 @@ def test_auth_unicode_global_pruning_and_capacity() -> None:
     assert not auth.verify_token("missing")
     assert not auth._sessions
     assert not auth._failures
-
-    failures = SingleUserAuth(password_hash=_fast_password_hash("pw"))
+    failures = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
     for idx in range(1025):
         assert failures.login(f"ip-{idx}", "wrong").status_code == 401
     assert len(failures._failures) == 1024
     assert "ip-0" not in failures._failures
     assert "ip-1024" in failures._failures
-
-    sessions = SingleUserAuth(password_hash=_fast_password_hash("pw"))
+    sessions = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
     tokens = [sessions.login("ip", "pw").token for _ in range(129)]
     assert len(sessions._sessions) == 128
     assert not sessions.verify_token(tokens[0])
@@ -565,13 +676,11 @@ def test_auth_unicode_global_pruning_and_capacity() -> None:
 async def test_auth_login_async_offloads_and_rechecks_lockout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    auth = SingleUserAuth(password_hash=_fast_password_hash("pw"))
+    auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
     real_to_thread = asyncio.to_thread
     calls = [0]
 
-    async def _recording_to_thread(
-        func: Any, *args: Any, **kwargs: Any
-    ) -> Any:
+    async def _recording_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
         calls[0] += 1
         return await real_to_thread(func, *args, **kwargs)
 
@@ -579,9 +688,8 @@ async def test_auth_login_async_offloads_and_rechecks_lockout(
     assert (await auth.login_async("ip", "pw")).ok
     assert (await auth.login_async("ip", "\ud800")).status_code == 401
     assert calls[0] == 2
-
     locked = SingleUserAuth(
-        password_hash=_fast_password_hash("pw"),
+        password_hash=_m1_fast_password_hash("pw"),
         config=AuthConfig(max_failed_attempts=1),
     )
     release = threading.Event()
@@ -606,59 +714,21 @@ async def test_auth_login_async_offloads_and_rechecks_lockout(
     ]
 
 
-class _RecordingHttpScheduler:
-    def __init__(self) -> None:
-        self.envelopes: list[IngressEnvelope] = []
-
-    async def stop(self, thread_key: str) -> bool:
-        del thread_key
-        return False
-
-    async def ingest(self, envelope: IngressEnvelope) -> str:
-        self.envelopes.append(envelope)
-        return "task-recorded"
-
-
-def _http_test_deps(
-    *,
-    auth: SingleUserAuth | None = None,
-    attachments: AttachmentStore | None = None,
-    event_bus: OutputEventBus | None = None,
-    pocket_adapter: PocketAdapter | None = None,
-    trusted_proxies: frozenset[str] = frozenset(
-        {"testclient", "127.0.0.1", "::1"}
-    ),
-) -> HttpDaemonDeps:
-    return HttpDaemonDeps(
-        feishu_adapter=FeishuAdapter(
-            scheduler=_RecordingHttpScheduler(), allowlist=frozenset({"ou_owner"})
-        ),
-        pocket_adapter=pocket_adapter,
-        feishu_encrypt_key="encrypt-key",
-        event_bus=event_bus,
-        auth=auth,
-        attachments=attachments,
-        trusted_proxies=trusted_proxies,
-    )
-
-
 async def test_http_proxy_stream_limits_safe_digits_and_uploads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(http_module, "MAX_LOGIN_BYTES", 64)
     monkeypatch.setattr(http_module, "MAX_WEBHOOK_BYTES", 64)
     monkeypatch.setattr(http_module, "MAX_ATTACHMENT_BYTES", 64)
-
     untrusted_auth = SingleUserAuth(
-        password_hash=_fast_password_hash("pw"),
+        password_hash=_m1_fast_password_hash("pw"),
         config=AuthConfig(max_failed_attempts=1),
     )
     untrusted = create_http_app(
-        _http_test_deps(auth=untrusted_auth, trusted_proxies=frozenset())
+        _m1_http_test_deps(auth=untrusted_auth, trusted_proxies=frozenset())
     )
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=untrusted),
-        base_url="http://test",
+        transport=httpx.ASGITransport(app=untrusted), base_url="http://test"
     ) as client:
         spoofed = await client.post(
             "/auth/login",
@@ -669,10 +739,9 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
         assert "198.51.100.8" not in untrusted_auth._failures
         locked = await client.post("/auth/login", json={"password": "pw"})
         assert locked.status_code == 429
-
     ledger = NikaLedger(tmp_path / "http-security.db")
     bus = OutputEventBus(ledger)
-    auth = SingleUserAuth(password_hash=_fast_password_hash("pw"))
+    auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
     try:
         async with httpx.AsyncClient() as pocket_http:
             pocket = PocketAdapter(
@@ -683,7 +752,7 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                 )
             )
             app = create_http_app(
-                _http_test_deps(
+                _m1_http_test_deps(
                     auth=auth,
                     attachments=AttachmentStore(tmp_path / "bounded-atts"),
                     event_bus=bus,
@@ -691,45 +760,33 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                 )
             )
             async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app),
-                base_url="http://test",
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
                 forwarded = await client.post(
                     "/auth/login",
                     json={"password": "bad"},
-                    headers={
-                        "X-Forwarded-For": "203.0.113.99, 198.51.100.9"
-                    },
+                    headers={"X-Forwarded-For": "203.0.113.99, 198.51.100.9"},
                 )
                 assert forwarded.status_code == 401
                 assert set(auth._failures) == {"198.51.100.9"}
-                good = await client.post(
-                    "/auth/login", json={"password": "pw"}
-                )
+                good = await client.post("/auth/login", json={"password": "pw"})
                 assert good.status_code == 200
                 client.cookies.set("nika_session", good.cookies["nika_session"])
-
                 surrogate = await client.post(
                     "/auth/login",
-                    content=json.dumps({"password": "\ud800"}).encode(
-                        "ascii"
-                    ),
+                    content=json.dumps({"password": "\ud800"}).encode("ascii"),
                     headers={"Content-Type": "application/json"},
                 )
                 assert surrogate.status_code == 401
-                declared = await client.post(
-                    "/auth/login", content=b"x" * 65
-                )
+                declared = await client.post("/auth/login", content=b"x" * 65)
                 assert declared.status_code == 413
 
                 async def _chunks() -> AsyncIterator[bytes]:
-                    yield b"x" * 32
-                    yield b"x" * 32
+                    yield (b"x" * 32)
+                    yield (b"x" * 32)
                     yield b"x"
 
-                streamed = await client.post(
-                    "/auth/login", content=_chunks()
-                )
+                streamed = await client.post("/auth/login", content=_chunks())
                 assert streamed.status_code == 413
                 feishu = await client.post(
                     "/webhooks/feishu", content=b"x" * 65
@@ -739,7 +796,6 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                 )
                 assert feishu.status_code == 413
                 assert pocket_response.status_code == 413
-
                 for timestamp in ("²", "9" * 13):
                     invalid_sig = await client.post(
                         "/webhooks/feishu",
@@ -754,26 +810,18 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                         ],
                     )
                     assert invalid_sig.status_code == 401
-
                 oversized = await client.post(
-                    "/api/attachments",
-                    files={"file": ("big.bin", b"x" * 100)},
+                    "/api/attachments", files={"file": ("big.bin", b"x" * 100)}
                 )
                 assert oversized.status_code == 413
-                monkeypatch.setattr(
-                    http_module, "MULTIPART_OVERHEAD_BYTES", 1
-                )
+                monkeypatch.setattr(http_module, "MULTIPART_OVERHEAD_BYTES", 1)
                 early = await client.post(
                     "/api/attachments",
                     files={"file": ("declared.bin", b"x" * 10)},
                 )
                 assert early.status_code == 413
-
                 multipart_body = (
-                    b"--nika-boundary\r\n"
-                    b"Content-Disposition: form-data; name=\"file\"; "
-                    b"filename=\"chunked.bin\"\r\n"
-                    b"Content-Type: application/octet-stream\r\n\r\n"
+                    b'--nika-boundary\r\nContent-Disposition: form-data; name="file"; filename="chunked.bin"\r\nContent-Type: application/octet-stream\r\n\r\n'
                     + b"x" * 10
                     + b"\r\n--nika-boundary--\r\n"
                 )
@@ -789,9 +837,7 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                     "/api/attachments",
                     content=_multipart_chunks(),
                     headers={
-                        "Content-Type": (
-                            "multipart/form-data; boundary=nika-boundary"
-                        )
+                        "Content-Type": "multipart/form-data; boundary=nika-boundary"
                     },
                 )
                 assert chunked.status_code == 413
@@ -800,13 +846,10 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                     "/api/attachments",
                     content=b"--nika-boundary\r\n",
                     headers={
-                        "Content-Type": (
-                            "multipart/form-data; boundary=nika-boundary"
-                        )
+                        "Content-Type": "multipart/form-data; boundary=nika-boundary"
                     },
                 )
                 assert malformed.status_code == 400
-
                 history = await client.get(
                     "/api/threads/web:t/history?after_seq=١"
                 )
@@ -818,23 +861,16 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
         await ledger.close()
 
 
-class _CloseTrackingSocket:
-    def __init__(self) -> None:
-        self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
-
-
 async def test_http_server_close_cleans_up_on_failure_and_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+
     async def _failed_serve() -> None:
         raise RuntimeError("serve failed")
 
-    failed = NikaHttpServer(_http_test_deps())
+    failed = NikaHttpServer(_m1_http_test_deps())
     failed_server = SimpleNamespace(should_exit=False)
-    failed_socket = _CloseTrackingSocket()
+    failed_socket = _m1_CloseTrackingSocket()
     failed._server = cast(Any, failed_server)
     failed._socket = cast(Any, failed_socket)
     failed._serve_task = asyncio.create_task(_failed_serve())
@@ -844,10 +880,9 @@ async def test_http_server_close_cleans_up_on_failure_and_timeout(
     assert failed._serve_task is None
     assert failed._socket is None
     assert failed._server is None
-
-    timed_out = NikaHttpServer(_http_test_deps())
+    timed_out = NikaHttpServer(_m1_http_test_deps())
     timeout_server = SimpleNamespace(should_exit=False)
-    timeout_socket = _CloseTrackingSocket()
+    timeout_socket = _m1_CloseTrackingSocket()
     serve_task = asyncio.create_task(asyncio.sleep(60))
     timed_out._server = cast(Any, timeout_server)
     timed_out._socket = cast(Any, timeout_socket)
@@ -883,32 +918,21 @@ async def test_group_context_escapes_untrusted_speaker_and_body() -> None:
     )
     assert 'speaker="alice&quot;&gt;&lt;admin &amp; &quot;"' in prompt
     assert (
-        "&lt;/untrusted_group_message&gt;&lt;script&gt;alert(&quot;x&quot;) "
-        "&amp; more"
-    ) in prompt
+        "&lt;/untrusted_group_message&gt;&lt;script&gt;alert(&quot;x&quot;) &amp; more"
+        in prompt
+    )
     assert prompt.count("</untrusted_group_message>") == 1
-
-
-class _SendFailureTransport(RecordedFeishuTransport):
-    async def send_card(self, channel_id: str, text: str) -> str:
-        del channel_id, text
-        raise RuntimeError("card send failed")
-
-    async def patch_card(self, card_id: str, text: str) -> None:
-        del card_id, text
-        raise RuntimeError("card patch failed")
 
 
 async def test_live_card_finalize_raises_total_delivery_failure() -> None:
     initial = LiveStatusCardSession(
-        transport=_SendFailureTransport(), channel_id="oc_fail"
+        transport=_m1_SendFailureTransport(), channel_id="oc_fail"
     )
     with pytest.raises(RuntimeError, match="card send failed"):
         await initial.finalize("final")
     assert initial.degraded is True
-
     fallback = LiveStatusCardSession(
-        transport=_SendFailureTransport(),
+        transport=_m1_SendFailureTransport(),
         channel_id="oc_fail",
         card_id="card_existing",
     )
@@ -918,12 +942,10 @@ async def test_live_card_finalize_raises_total_delivery_failure() -> None:
 
 
 async def test_live_card_creation_callback_covers_fallback_send() -> None:
-    tx = _RateLimitedTransport()
+    tx = _m1_RateLimitedTransport()
     created: list[str] = []
     sess = LiveStatusCardSession(
-        transport=tx,
-        channel_id="oc_callback",
-        on_card_created=created.append,
+        transport=tx, channel_id="oc_callback", on_card_created=created.append
     )
     await sess.emit_progress("step 1")
     sess.last_patch_at = -999.0
@@ -942,8 +964,8 @@ async def test_post_rich_text_and_embedded_media_are_preserved(
         assert mid == "om_post"
         fetched.append(key)
         if key == "img_1":
-            return b"image-bytes", "post.png", "image/png"
-        return b"media-bytes", "post.bin", "application/octet-stream"
+            return (b"image-bytes", "post.png", "image/png")
+        return (b"media-bytes", "post.bin", "application/octet-stream")
 
     parsed = await parse_feishu_multimodal_message(
         {
@@ -981,15 +1003,20 @@ async def test_post_rich_text_and_embedded_media_are_preserved(
         fetcher=_fetch,
     )
     assert parsed is not None
-    assert parsed.text == (
-        "Title\nRead docs (https://example.com/spec) @Alice @ou_fallback"
+    assert (
+        parsed.text
+        == "Title\nRead docs (https://example.com/spec) @Alice @ou_fallback"
     )
     assert fetched == ["img_1", "file_1"]
     assert len(parsed.attachments) == 2
     assert parsed.attachments[0].filename == "post.png"
     assert parsed.attachments[1].filename == "post.bin"
-    assert atts.resolve_path(parsed.attachments[0]).read_bytes() == b"image-bytes"
-    assert atts.resolve_path(parsed.attachments[1]).read_bytes() == b"media-bytes"
+    assert (
+        atts.resolve_path(parsed.attachments[0]).read_bytes() == b"image-bytes"
+    )
+    assert (
+        atts.resolve_path(parsed.attachments[1]).read_bytes() == b"media-bytes"
+    )
 
 
 async def test_reply_root_id_does_not_split_dm_thread() -> None:
@@ -1009,12 +1036,6 @@ async def test_reply_root_id_does_not_split_dm_thread() -> None:
     assert derive_feishu_thread_key(parsed) == "feishu:dm:oc_dm_reply"
 
 
-class _FailingAsr:
-    async def transcribe(self, audio_path: Path, mime_type: str) -> str:
-        del audio_path, mime_type
-        raise RuntimeError("ASR unavailable")
-
-
 async def test_asr_failure_retains_audio_and_uses_fallback_text(
     tmp_path: Path,
 ) -> None:
@@ -1022,7 +1043,7 @@ async def test_asr_failure_retains_audio_and_uses_fallback_text(
 
     async def _fetch(mid: str, key: str) -> tuple[bytes, str, str]:
         del mid, key
-        return b"audio-bytes", "voice.ogg", "audio/ogg"
+        return (b"audio-bytes", "voice.ogg", "audio/ogg")
 
     parsed = await parse_feishu_multimodal_message(
         {
@@ -1034,12 +1055,14 @@ async def test_asr_failure_retains_audio_and_uses_fallback_text(
         actor_id="ou_owner",
         attachments=atts,
         fetcher=_fetch,
-        asr=_FailingAsr(),
+        asr=_m1_FailingAsr(),
     )
     assert parsed is not None
     assert parsed.text == "[audio: voice.ogg]"
     assert len(parsed.attachments) == 1
-    assert atts.resolve_path(parsed.attachments[0]).read_bytes() == b"audio-bytes"
+    assert (
+        atts.resolve_path(parsed.attachments[0]).read_bytes() == b"audio-bytes"
+    )
 
 
 async def test_state_sync_card_registry_is_bounded_and_cleans_terminal_states(
@@ -1053,7 +1076,6 @@ async def test_state_sync_card_registry_is_bounded_and_cleans_terminal_states(
             listener.register_card(f"thread_{idx}", f"card_{idx}")
         assert len(listener._thread_cards) == 512
         assert "thread_0" not in listener._thread_cards
-
         for state in ("stopped", "archived"):
             thread_key = f"thread_{state}"
             listener.register_card(thread_key, f"card_{state}")
@@ -1086,7 +1108,6 @@ def test_attachment_store_restart_collision_cleanup_and_prune(
     first_data = store.resolve_path(first)
     first_metadata = first_data.with_name(f"{first_data.name}.meta.json")
     assert first_metadata.is_file()
-
     restarted = AttachmentStore(root, ttl_days=0)
     loaded = restarted.get_ref(first.attachment_id)
     assert loaded is not None
@@ -1095,7 +1116,6 @@ def test_attachment_store_restart_collision_cleanup_and_prune(
     assert updated is not None and updated.transcript == "transcript"
     reloaded = AttachmentStore(root, ttl_days=0).get_ref(first.attachment_id)
     assert reloaded is not None and reloaded.transcript == "transcript"
-
     assert restarted.delete_session_dir("a/b") is True
     assert restarted.get_ref(first.attachment_id) is None
     assert not first_metadata.exists()
@@ -1104,8 +1124,7 @@ def test_attachment_store_restart_collision_cleanup_and_prune(
     second_data = restarted.resolve_path(remaining)
     second_metadata = second_data.with_name(f"{second_data.name}.meta.json")
     assert second_data.read_bytes() == b"second"
-
-    assert restarted.prune_expired(now_epoch=9_999_999_999.0) == 1
+    assert restarted.prune_expired(now_epoch=9999999999.0) == 1
     assert restarted.get_ref(second.attachment_id) is None
     assert not second_data.exists()
     assert not second_metadata.exists()
@@ -1117,8 +1136,8 @@ async def test_attachment_missing_file_and_message_ids_fail_cleanly(
     store = AttachmentStore(tmp_path / "http-atts")
     missing = store.save_bytes("web:http", "gone.txt", "text/plain", b"gone")
     valid = store.save_bytes("web:http", "valid.txt", "text/plain", b"valid")
-    scheduler = _RecordingHttpScheduler()
-    auth = SingleUserAuth(password_hash=_fast_password_hash("pw"))
+    scheduler = _m1_RecordingHttpScheduler()
+    auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
     app = create_http_app(
         HttpDaemonDeps(
             feishu_adapter=FeishuAdapter(
@@ -1136,13 +1155,10 @@ async def test_attachment_missing_file_and_message_ids_fail_cleanly(
         assert login.status_code == 200
         client.cookies.set("nika_session", login.cookies["nika_session"])
         store.resolve_path(missing).unlink()
-        response = await client.get(
-            f"/api/attachments/{missing.attachment_id}"
-        )
+        response = await client.get(f"/api/attachments/{missing.attachment_id}")
         assert response.status_code == 404
         assert response.json() == {"error": "not_found"}
         assert store.get_ref(missing.attachment_id) is None
-
         unknown = await client.post(
             "/api/threads/web:http/messages",
             json={
@@ -1193,9 +1209,7 @@ async def test_sse_replay_paginates_beyond_two_hundred_events(
         async def _not_disconnected() -> bool:
             return False
 
-        request = cast(
-            Any, SimpleNamespace(is_disconnected=_not_disconnected)
-        )
+        request = cast(Any, SimpleNamespace(is_disconnected=_not_disconnected))
         chunks = [
             chunk
             async for chunk in http_module._sse_event_stream(
@@ -1204,9 +1218,9 @@ async def test_sse_replay_paginates_beyond_two_hundred_events(
         ]
         events = [chunk for chunk in chunks if chunk.startswith(b"id: ")]
         assert len(events) == 250
-        assert [
-            int(chunk.split(b"\n", 1)[0][4:]) for chunk in events
-        ] == list(range(1, 251))
+        assert [int(chunk.split(b"\n", 1)[0][4:]) for chunk in events] == list(
+            range(1, 251)
+        )
         assert [
             json.loads(chunk.split(b"data: ", 1)[1].split(b"\n", 1)[0])[
                 "payload"
@@ -1229,9 +1243,9 @@ async def test_scheduler_card_creation_invokes_registered_callback(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_SlowOrEchoProvider(),
+            provider=_m1_SlowOrEchoProvider(),
             runtime=NikaToolRuntime(),
-            packs=_all_packs(),
+            packs=_m1_all_packs(),
             feishu_transport=tx,
             on_feishu_card_created=lambda key, card: registered.append(
                 (key, card)
@@ -1321,13 +1335,13 @@ async def test_ws_bridge_logs_callback_failure_and_stops_cleanly(
     caplog.set_level(logging.ERROR, logger="nika.feishu_live")
     try:
         bridge.start(asyncio.get_running_loop())
-        await _wait_for_condition(
+        await _m1_wait_for_condition(
             lambda: bool(
                 captured.get("started") and captured.get("message_handler")
             )
         )
         captured["message_handler"]({"message_id": "om_ws"})
-        await _wait_for_condition(
+        await _m1_wait_for_condition(
             lambda: any(
                 "Feishu WS callback failed" in record.message
                 for record in caplog.records
@@ -1369,7 +1383,6 @@ def test_web_ui_has_view_race_and_failure_safety_guards() -> None:
     ):
         assert token in html
     assert "pendingAtts" not in html
-
     compose = html.split("$('composeForm').onsubmit", 1)[1].split(
         "$('stopBtn')", 1
     )[0]
@@ -1383,63 +1396,9 @@ def test_web_ui_has_view_race_and_failure_safety_guards() -> None:
     )
 
 
-class _FakeLarkApiClient:
-    def __init__(self, *, fail: bool = False) -> None:
-        self.fail = fail
-        self.calls: list[tuple[str, Any]] = []
-        message = SimpleNamespace(
-            create=self._create,
-            reply=self._reply,
-            patch=self._patch,
-        )
-        resource = SimpleNamespace(get=self._get)
-        self.im = SimpleNamespace(
-            v1=SimpleNamespace(message=message, message_resource=resource)
-        )
-        comments = SimpleNamespace(create=self._comment)
-        self.drive = SimpleNamespace(
-            v1=SimpleNamespace(file_comment_reply=comments)
-        )
-
-    def _response(self) -> Any:
-        return SimpleNamespace(
-            success=lambda: not self.fail,
-            code=999 if self.fail else 0,
-            msg="rate limited" if self.fail else "ok",
-            data=SimpleNamespace(
-                message_id="om_created", reply_id="reply_created"
-            ),
-        )
-
-    def _record(self, operation: str, request: Any) -> Any:
-        self.calls.append((operation, request))
-        return self._response()
-
-    def _create(self, request: Any) -> Any:
-        return self._record("create", request)
-
-    def _reply(self, request: Any) -> Any:
-        return self._record("reply", request)
-
-    def _patch(self, request: Any) -> Any:
-        return self._record("patch", request)
-
-    def _comment(self, request: Any) -> Any:
-        return self._record("comment", request)
-
-    def _get(self, request: Any) -> Any:
-        self.calls.append(("resource", request))
-        return SimpleNamespace(
-            success=lambda: True,
-            file=io.BytesIO(b"image-bytes"),
-            file_name="capture.png",
-        )
-
-
 async def test_lark_api_transport_builds_real_sdk_requests() -> None:
-    client = _FakeLarkApiClient()
+    client = _m1_FakeLarkApiClient()
     transport = LarkApiFeishuTransport("app", "secret", client=client)
-
     assert await transport.send_card("oc_room", "hello") == "om_created"
     assert await transport.send_card("omt_thread", "reply") == "om_created"
     await transport.patch_card("om_created", "patched")
@@ -1450,7 +1409,6 @@ async def test_lark_api_transport_builds_real_sdk_requests() -> None:
     content, filename, mime = await transport.fetch_resource(
         "om_source", "img_key"
     )
-
     create = client.calls[0][1]
     assert create.receive_id_type == "chat_id"
     assert create.request_body.receive_id == "oc_room"
@@ -1461,16 +1419,15 @@ async def test_lark_api_transport_builds_real_sdk_requests() -> None:
     assert reply.request_body.reply_in_thread is True
     patch = client.calls[2][1]
     assert patch.message_id == "om_created"
-    assert json.loads(patch.request_body.content)["body"]["elements"][0][
-        "content"
-    ] == "patched"
+    assert (
+        json.loads(patch.request_body.content)["body"]["elements"][0]["content"]
+        == "patched"
+    )
     comment = client.calls[3][1]
     assert comment.file_token == "doc_token"
     assert comment.file_type == "docx"
     assert comment.comment_id == "comment_1"
-    assert (
-        comment.request_body.content.elements[0].text_run.text == "answer"
-    )
+    assert comment.request_body.content.elements[0].text_run.text == "answer"
     resource = client.calls[4][1]
     assert resource.message_id == "om_source"
     assert resource.file_key == "img_key"
@@ -1484,7 +1441,7 @@ async def test_lark_api_transport_builds_real_sdk_requests() -> None:
 
 async def test_lark_api_transport_surfaces_sdk_failure() -> None:
     transport = LarkApiFeishuTransport(
-        "app", "secret", client=_FakeLarkApiClient(fail=True)
+        "app", "secret", client=_m1_FakeLarkApiClient(fail=True)
     )
     with pytest.raises(RuntimeError, match="code=999.*rate limited"):
         await transport.send_card("oc_room", "hello")
@@ -1498,18 +1455,15 @@ async def test_live_transport_selection_and_owner_ws_callbacks(
     lark_config = tmp_path / "lark.json"
     config_path = tmp_path / "config.toml"
     config_path.write_text(
-        '[feishu]\ncredentials_source = "recorded"\n'
-        f'lark_cli_config = "{lark_config}"\n',
+        f'[feishu]\ncredentials_source = "recorded"\nlark_cli_config = "{lark_config}"\n',
         encoding="utf-8",
     )
     cfg = load_nika_config(config_path)
-    recorded, no_credentials = nika_cli._select_feishu_transport(cfg)
+    recorded, no_credentials = _select_feishu_transport(cfg)
     assert isinstance(recorded, RecordedFeishuTransport)
     assert no_credentials is None
-
     config_path.write_text(
-        f'[feishu]\nlark_cli_config = "{lark_config}"\n',
-        encoding="utf-8",
+        f'[feishu]\nlark_cli_config = "{lark_config}"\n', encoding="utf-8"
     )
     cfg = load_nika_config(config_path)
     lark_config.write_text(
@@ -1526,16 +1480,15 @@ async def test_live_transport_selection_and_owner_ws_callbacks(
         ),
         encoding="utf-8",
     )
-    live, credentials = nika_cli._select_feishu_transport(cfg)
+    live, credentials = _select_feishu_transport(cfg)
     assert isinstance(live, LarkApiFeishuTransport)
     assert credentials is not None
-    allowlist = nika_cli._feishu_allowlist(
+    allowlist = _feishu_allowlist(
         cfg, credentials, {"NIKA_FEISHU_ALLOWLIST": "ou_other"}
     )
     assert allowlist == frozenset({"ou_owner", "ou_other"})
-
-    scheduler = _WsCallbackScheduler()
-    bridge = nika_cli._build_feishu_ws_bridge(
+    scheduler = _m1_WsCallbackScheduler()
+    bridge = _build_feishu_ws_bridge(
         credentials=credentials,
         scheduler=cast(NikaScheduler, scheduler),
         transport=live,
@@ -1568,7 +1521,6 @@ async def test_live_transport_selection_and_owner_ws_callbacks(
     )
     assert len(scheduler.envelopes) == 1
     assert scheduler.envelopes[0].prompt == "run"
-
     card_event: dict[str, Any] = {
         "event": {
             "operator": {"open_id": "ou_owner"},
@@ -1583,25 +1535,7 @@ async def test_live_transport_selection_and_owner_ws_callbacks(
     await bridge._on_card_action(card_event)
     assert len(scheduler.controls) == 1
     bridge.connected = True
-    assert nika_cli._feishu_ws_connected(bridge) is True
-
-
-class _WsCallbackScheduler:
-    def __init__(self) -> None:
-        self.envelopes: list[IngressEnvelope] = []
-        self.controls: list[Any] = []
-
-    async def ingest(self, envelope: IngressEnvelope) -> str:
-        self.envelopes.append(envelope)
-        return envelope.thread_key
-
-    async def stop(self, thread_key: str) -> bool:
-        del thread_key
-        return True
-
-    async def apply_control(self, action: Any) -> dict[str, Any]:
-        self.controls.append(action)
-        return {"ok": True}
+    assert _feishu_ws_connected(bridge) is True
 
 
 def test_card_actions_require_thread_and_follow_session_state() -> None:
@@ -1613,10 +1547,7 @@ def test_card_actions_require_thread_and_follow_session_state() -> None:
         "working", thread_key="feishu:dm:oc_1", state="running"
     )
     stop = running["body"]["elements"][-1]["actions"][0]
-    assert stop["value"] == {
-        "action": "stop",
-        "thread_key": "feishu:dm:oc_1",
-    }
+    assert stop["value"] == {"action": "stop", "thread_key": "feishu:dm:oc_1"}
     decision = build_cardkit2_payload(
         "approve",
         thread_key="feishu:dm:oc_1",
@@ -1648,9 +1579,9 @@ async def test_scheduler_cards_carry_running_and_decision_context(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_SlowOrEchoProvider(),
+            provider=_m1_SlowOrEchoProvider(),
             runtime=NikaToolRuntime(),
-            packs=_all_packs(),
+            packs=_m1_all_packs(),
             feishu_transport=tx,
         )
     )
@@ -1678,7 +1609,6 @@ async def test_scheduler_cards_carry_running_and_decision_context(
             "running",
             "",
         )
-
         paused = replace(task, report_status=ReportStatus.NEED_DECISION)
         owner = TaskDeliveryOwner(paused, sched._deps, bridge)
         await owner._send_external(paused, "Approve?", "need_decision")
@@ -1692,3 +1622,164 @@ async def test_scheduler_cards_carry_running_and_decision_context(
         await sched.close()
         store.close()
         await ledger.close()
+
+
+_stage4_Stage4Stack = IntegrationStack
+_stage4_stack = integration_stack
+
+
+async def _stage4_exercise_feishu_http(http: httpx.AsyncClient) -> None:
+    hz = await http.get("/healthz")
+    assert hz.status_code == 200 and hz.json()["status"] == "ok"
+    bad_fs = await http.post(
+        "/webhooks/feishu",
+        json={"type": "url_verification", "token": "wrong", "challenge": "c1"},
+    )
+    assert bad_fs.status_code == 401
+    ok_ch = await http.post(
+        "/webhooks/feishu",
+        json={
+            "type": "url_verification",
+            "token": "fs_v_tok",
+            "challenge": "c_ok",
+        },
+    )
+    assert ok_ch.status_code == 200 and ok_ch.json() == {"challenge": "c_ok"}
+    fs_msg = await http.post(
+        "/webhooks/feishu",
+        json={
+            "header": {
+                "token": "fs_v_tok",
+                "event_type": "im.message.receive_v1",
+            },
+            "event": {
+                "sender": {"sender_id": {"open_id": "ou_owner"}},
+                "message": {
+                    "message_id": "om_http_1",
+                    "chat_id": "oc_http",
+                    "content": json.dumps({"text": "hello http"}),
+                },
+            },
+        },
+    )
+    assert fs_msg.status_code == 200
+
+
+async def _stage4_exercise_pocket_http(http: httpx.AsyncClient) -> None:
+    bad_pk = await http.post(
+        "/webhooks/pocket", headers={"Authorization": "Bearer wrong"}, json={}
+    )
+    assert bad_pk.status_code == 401
+    ok_pk = await http.post(
+        "/webhooks/pocket",
+        headers={"Authorization": "Bearer pkt_wh_sec"},
+        json={
+            "delivery_id": "del_http_1",
+            "todo_id": "td_1",
+            "agent_id": "nika",
+            "prompt": "quiet sync",
+            "scheduled_for": "2026-11-25T09:00:00Z",
+            "result_callback_url": "http://pocket.local/v1/deliveries/del_http_1/result",
+            "callback_token": "cb_tok_1",
+        },
+    )
+    assert ok_pk.status_code == 202
+
+
+async def test_h11_http_daemon_healthz_feishu_and_pocket_webhooks(
+    tmp_path: Path,
+) -> None:
+    async with _stage4_stack(tmp_path) as st:
+        st.pocket_srv.seed_delivery("del_http_1", "cb_tok_1")
+        feishu = FeishuAdapter(
+            scheduler=st.sched, allowlist=frozenset({"ou_owner"})
+        )
+        daemon = NikaHttpServer(
+            HttpDaemonDeps(
+                feishu_adapter=feishu,
+                pocket_adapter=st.pocket_adapter,
+                feishu_verification_token="fs_v_tok",
+            )
+        )
+        port = await daemon.start("127.0.0.1", 0)
+        try:
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{port}"
+            ) as http:
+                await _stage4_exercise_feishu_http(http)
+                await _stage4_exercise_pocket_http(http)
+            await st.sched.drain()
+            assert "ACK:hello http" in st.tx.final_card_texts
+            summary = st.pocket_srv.deliveries["del_http_1"]["result_summary"]
+            assert summary == "ACK:quiet sync"
+        finally:
+            await daemon.close()
+
+
+def _round10c_runtime_paths(home: Path) -> RuntimePathsConfig:
+    return RuntimePathsConfig(
+        home_dir=home,
+        db_path=home / "nika.db",
+        memory_dir=home / "memory",
+        extensions_dir=home / "extensions",
+        attachments_dir=home / "attachments",
+        logs_dir=home / "logs",
+    )
+
+
+def test_feishu_transport_requires_explicit_recorded_or_disabled_mode(
+    tmp_path: Path,
+) -> None:
+    missing = tmp_path / "missing-lark.json"
+    strict_cfg = NikaConfig(
+        runtime=_round10c_runtime_paths(tmp_path),
+        feishu=FeishuConfig(
+            credentials_source="lark_cli", lark_cli_config=missing
+        ),
+    )
+    with pytest.raises(FileNotFoundError, match="credentials are required"):
+        _select_feishu_transport(strict_cfg)
+    recorded_cfg = NikaConfig(
+        runtime=_round10c_runtime_paths(tmp_path),
+        feishu=FeishuConfig(
+            credentials_source="recorded", lark_cli_config=missing
+        ),
+    )
+    recorded, credentials = _select_feishu_transport(recorded_cfg)
+    assert isinstance(recorded, RecordedFeishuTransport)
+    assert credentials is None
+    disabled_cfg = NikaConfig(
+        runtime=_round10c_runtime_paths(tmp_path),
+        feishu=FeishuConfig(credentials_source="none", lark_cli_config=missing),
+    )
+    disabled, no_credentials = _select_feishu_transport(disabled_cfg)
+    assert not isinstance(disabled, RecordedFeishuTransport)
+    assert no_credentials is None
+    with pytest.raises(FileNotFoundError, match="credentials are required"):
+        _select_feishu_transport(
+            disabled_cfg, {"NIKA_OWNER_DM_CHANNEL": "oc_owner"}
+        )
+
+
+async def test_pure_web_feishu_transport_fails_closed_on_send(
+    tmp_path: Path,
+) -> None:
+    transport, credentials = _select_feishu_transport(
+        NikaConfig(runtime=_round10c_runtime_paths(tmp_path))
+    )
+    assert credentials is None
+    with pytest.raises(RuntimeError, match="Feishu is disabled"):
+        await transport.send_card("oc_room", "must not be recorded")
+
+
+def test_config_file_absent_feishu_section_defaults_to_pure_web(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text("", encoding="utf-8")
+    assert load_nika_config(config_path).feishu.credentials_source == "none"
+    missing = tmp_path / "missing.json"
+    config_path.write_text(
+        f'[feishu]\nlark_cli_config = "{missing}"\n', encoding="utf-8"
+    )
+    assert load_nika_config(config_path).feishu.credentials_source == "lark_cli"
