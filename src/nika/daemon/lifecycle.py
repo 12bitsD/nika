@@ -28,6 +28,7 @@ from ..config import (
     load_secrets_env,
 )
 from ..db import NikaLedger
+from ..delivery import SchedulerDeps
 from ..eval.runner import (
     build_http_client,
     build_openai_provider,
@@ -43,7 +44,7 @@ from ..feishu_live import (
 from ..http_app import NikaHttpServer
 from ..models import RoutingModelProvider
 from ..sandbox import SandboxManager
-from ..scheduler import NikaScheduler, SchedulerDeps
+from ..scheduler import NikaScheduler
 from ..schedules import ScheduleRunner
 from ..wiki_registry import WikiRegistry
 from .assembly import (

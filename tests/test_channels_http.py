@@ -11,7 +11,7 @@ import os
 import stat
 import sys
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -27,8 +27,9 @@ from nextloop import (
 )
 from support import (
     REPO_ROOT,
-    IntegrationStack,
+    asgi_http_client,
     integration_stack,
+    wait_for_condition,
 )
 
 import nika.auth as auth_module
@@ -59,7 +60,7 @@ from nika.daemon.assembly import (
 )
 from nika.daemon.lifecycle import _feishu_ws_connected
 from nika.db import NikaLedger
-from nika.delivery import TaskDeliveryOwner
+from nika.delivery import SchedulerDeps, TaskDeliveryOwner
 from nika.events import OutputEventBus
 from nika.feishu import (
     FeishuAdapter,
@@ -87,11 +88,12 @@ from nika.pocket import (
     PocketAdapter,
     PocketAdapterDeps,
 )
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
 from nika.tools import NikaToolRuntime
+from nika.webhook_ingress import _parse_ascii_uint
 
 
-class _m1_SlowOrEchoProvider:
+class _SlowOrEchoProvider:
     def __init__(self, *, hold: asyncio.Event | None = None) -> None:
         self._hold = hold
 
@@ -117,15 +119,7 @@ class _m1_SlowOrEchoProvider:
         )
 
 
-async def _m1_wait_for_condition(predicate: Callable[[], bool]) -> None:
-    for _ in range(100):
-        if predicate():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("condition was not met within one second")
-
-
-def _m1_all_packs() -> dict[SpecialistId, Any]:
+def _all_packs() -> dict[SpecialistId, Any]:
     return load_specialist_packs(
         REPO_ROOT / "specialists",
         available_tools=[
@@ -143,19 +137,19 @@ def _m1_all_packs() -> dict[SpecialistId, Any]:
     )
 
 
-class _m1_RateLimitedTransport(RecordedFeishuTransport):
+class _RateLimitedTransport(RecordedFeishuTransport):
     async def patch_card(self, card_id: str, text: str) -> None:
         del card_id, text
         raise RuntimeError("99991400 rate limit exceeded")
 
 
-def _m1_fast_password_hash(password: str) -> str:
+def _fast_password_hash(password: str) -> str:
     salt = b"\x00" * 16
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 1)
     return f"pbkdf2_sha256$1${salt.hex()}${digest.hex()}"
 
 
-class _m1_RecordingHttpScheduler:
+class _RecordingHttpScheduler:
     def __init__(self) -> None:
         self.envelopes: list[IngressEnvelope] = []
 
@@ -168,7 +162,7 @@ class _m1_RecordingHttpScheduler:
         return "task-recorded"
 
 
-def _m1_http_test_deps(
+def _http_test_deps(
     *,
     auth: SingleUserAuth | None = None,
     attachments: AttachmentStore | None = None,
@@ -180,7 +174,7 @@ def _m1_http_test_deps(
 ) -> HttpDaemonDeps:
     return HttpDaemonDeps(
         feishu_adapter=FeishuAdapter(
-            scheduler=_m1_RecordingHttpScheduler(),
+            scheduler=_RecordingHttpScheduler(),
             allowlist=frozenset({"ou_owner"}),
         ),
         pocket_adapter=pocket_adapter,
@@ -192,7 +186,7 @@ def _m1_http_test_deps(
     )
 
 
-class _m1_CloseTrackingSocket:
+class _CloseTrackingSocket:
     def __init__(self) -> None:
         self.closed = False
 
@@ -200,7 +194,7 @@ class _m1_CloseTrackingSocket:
         self.closed = True
 
 
-class _m1_SendFailureTransport(RecordedFeishuTransport):
+class _SendFailureTransport(RecordedFeishuTransport):
     async def send_card(self, channel_id: str, text: str) -> str:
         del channel_id, text
         raise RuntimeError("card send failed")
@@ -210,13 +204,13 @@ class _m1_SendFailureTransport(RecordedFeishuTransport):
         raise RuntimeError("card patch failed")
 
 
-class _m1_FailingAsr:
+class _FailingAsr:
     async def transcribe(self, audio_path: Path, mime_type: str) -> str:
         del audio_path, mime_type
         raise RuntimeError("ASR unavailable")
 
 
-class _m1_FakeLarkApiClient:
+class _FakeLarkApiClient:
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
         self.calls: list[tuple[str, Any]] = []
@@ -267,7 +261,7 @@ class _m1_FakeLarkApiClient:
         )
 
 
-class _m1_WsCallbackScheduler:
+class _WsCallbackScheduler:
     def __init__(self) -> None:
         self.envelopes: list[IngressEnvelope] = []
         self.controls: list[Any] = []
@@ -302,9 +296,9 @@ async def test_web_auth_lockout_proxy_cookie_pwa_and_large_upload(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_m1_SlowOrEchoProvider(),
+            provider=_SlowOrEchoProvider(),
             runtime=NikaToolRuntime(),
-            packs=_m1_all_packs(),
+            packs=_all_packs(),
             feishu_transport=RecordedFeishuTransport(),
             event_bus=bus,
         )
@@ -388,9 +382,9 @@ async def test_feishu_workgroup_isolation_and_multimodal_asr(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_m1_SlowOrEchoProvider(),
+            provider=_SlowOrEchoProvider(),
             runtime=NikaToolRuntime(),
-            packs=_m1_all_packs(),
+            packs=_all_packs(),
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -506,7 +500,7 @@ async def test_cardkit2_degradation_callback_and_bidirectional_web_sync(
         }
     )
     assert ctl is not None and ctl.action == ControlActionKind.DECIDE
-    rl_tx = _m1_RateLimitedTransport()
+    rl_tx = _RateLimitedTransport()
     sess = LiveStatusCardSession(transport=rl_tx, channel_id="oc_rl")
     await sess.emit_progress("step 1")
     sess.last_patch_at = -999.0
@@ -528,9 +522,9 @@ async def test_cardkit2_degradation_callback_and_bidirectional_web_sync(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_m1_SlowOrEchoProvider(hold=hold),
+            provider=_SlowOrEchoProvider(hold=hold),
             runtime=NikaToolRuntime(),
-            packs=_m1_all_packs(),
+            packs=_all_packs(),
             feishu_transport=tx,
             event_bus=bus,
         )
@@ -643,13 +637,13 @@ async def test_cardkit2_degradation_callback_and_bidirectional_web_sync(
 def test_auth_unicode_global_pruning_and_capacity() -> None:
     now = [100.0]
     auth = SingleUserAuth(
-        password_hash=_m1_fast_password_hash("pw"),
+        password_hash=_fast_password_hash("pw"),
         config=AuthConfig(
             max_failed_attempts=2, lockout_seconds=10, session_ttl_hours=1
         ),
         clock=lambda: now[0],
     )
-    assert not verify_password_hash("\ud800", _m1_fast_password_hash("pw"))
+    assert not verify_password_hash("\ud800", _fast_password_hash("pw"))
     assert auth.login("bad-ip", "\ud800").status_code == 401
     assert not auth.verify_token("toké")
     auth.logout("toké")
@@ -660,13 +654,13 @@ def test_auth_unicode_global_pruning_and_capacity() -> None:
     assert not auth.verify_token("missing")
     assert not auth._sessions
     assert not auth._failures
-    failures = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
+    failures = SingleUserAuth(password_hash=_fast_password_hash("pw"))
     for idx in range(1025):
         assert failures.login(f"ip-{idx}", "wrong").status_code == 401
     assert len(failures._failures) == 1024
     assert "ip-0" not in failures._failures
     assert "ip-1024" in failures._failures
-    sessions = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
+    sessions = SingleUserAuth(password_hash=_fast_password_hash("pw"))
     tokens = [sessions.login("ip", "pw").token for _ in range(129)]
     assert len(sessions._sessions) == 128
     assert not sessions.verify_token(tokens[0])
@@ -676,7 +670,7 @@ def test_auth_unicode_global_pruning_and_capacity() -> None:
 async def test_auth_login_async_offloads_and_rechecks_lockout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
+    auth = SingleUserAuth(password_hash=_fast_password_hash("pw"))
     real_to_thread = asyncio.to_thread
     calls = [0]
 
@@ -689,7 +683,7 @@ async def test_auth_login_async_offloads_and_rechecks_lockout(
     assert (await auth.login_async("ip", "\ud800")).status_code == 401
     assert calls[0] == 2
     locked = SingleUserAuth(
-        password_hash=_m1_fast_password_hash("pw"),
+        password_hash=_fast_password_hash("pw"),
         config=AuthConfig(max_failed_attempts=1),
     )
     release = threading.Event()
@@ -721,15 +715,13 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
     monkeypatch.setattr(http_module, "MAX_WEBHOOK_BYTES", 64)
     monkeypatch.setattr(http_module, "MAX_ATTACHMENT_BYTES", 64)
     untrusted_auth = SingleUserAuth(
-        password_hash=_m1_fast_password_hash("pw"),
+        password_hash=_fast_password_hash("pw"),
         config=AuthConfig(max_failed_attempts=1),
     )
     untrusted = create_http_app(
-        _m1_http_test_deps(auth=untrusted_auth, trusted_proxies=frozenset())
+        _http_test_deps(auth=untrusted_auth, trusted_proxies=frozenset())
     )
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=untrusted), base_url="http://test"
-    ) as client:
+    async with asgi_http_client(untrusted, base_url="http://test") as client:
         spoofed = await client.post(
             "/auth/login",
             json={"password": "bad"},
@@ -741,7 +733,7 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
         assert locked.status_code == 429
     ledger = NikaLedger(tmp_path / "http-security.db")
     bus = OutputEventBus(ledger)
-    auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
+    auth = SingleUserAuth(password_hash=_fast_password_hash("pw"))
     try:
         async with httpx.AsyncClient() as pocket_http:
             pocket = PocketAdapter(
@@ -752,16 +744,14 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                 )
             )
             app = create_http_app(
-                _m1_http_test_deps(
+                _http_test_deps(
                     auth=auth,
                     attachments=AttachmentStore(tmp_path / "bounded-atts"),
                     event_bus=bus,
                     pocket_adapter=pocket,
                 )
             )
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://test"
-            ) as client:
+            async with asgi_http_client(app, base_url="http://test") as client:
                 forwarded = await client.post(
                     "/auth/login",
                     json={"password": "bad"},
@@ -854,9 +844,9 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                     "/api/threads/web:t/history?after_seq=١"
                 )
                 assert history.status_code == 200
-                assert http_module._parse_ascii_uint("٩") is None
-                assert http_module._parse_ascii_uint("9" * 13) is None
-                assert http_module._parse_ascii_uint("12") == 12
+                assert _parse_ascii_uint("٩") is None
+                assert _parse_ascii_uint("9" * 13) is None
+                assert _parse_ascii_uint("12") == 12
     finally:
         await ledger.close()
 
@@ -868,9 +858,9 @@ async def test_http_server_close_cleans_up_on_failure_and_timeout(
     async def _failed_serve() -> None:
         raise RuntimeError("serve failed")
 
-    failed = NikaHttpServer(_m1_http_test_deps())
+    failed = NikaHttpServer(_http_test_deps())
     failed_server = SimpleNamespace(should_exit=False)
-    failed_socket = _m1_CloseTrackingSocket()
+    failed_socket = _CloseTrackingSocket()
     failed._server = cast(Any, failed_server)
     failed._socket = cast(Any, failed_socket)
     failed._serve_task = asyncio.create_task(_failed_serve())
@@ -880,9 +870,9 @@ async def test_http_server_close_cleans_up_on_failure_and_timeout(
     assert failed._serve_task is None
     assert failed._socket is None
     assert failed._server is None
-    timed_out = NikaHttpServer(_m1_http_test_deps())
+    timed_out = NikaHttpServer(_http_test_deps())
     timeout_server = SimpleNamespace(should_exit=False)
-    timeout_socket = _m1_CloseTrackingSocket()
+    timeout_socket = _CloseTrackingSocket()
     serve_task = asyncio.create_task(asyncio.sleep(60))
     timed_out._server = cast(Any, timeout_server)
     timed_out._socket = cast(Any, timeout_socket)
@@ -926,13 +916,13 @@ async def test_group_context_escapes_untrusted_speaker_and_body() -> None:
 
 async def test_live_card_finalize_raises_total_delivery_failure() -> None:
     initial = LiveStatusCardSession(
-        transport=_m1_SendFailureTransport(), channel_id="oc_fail"
+        transport=_SendFailureTransport(), channel_id="oc_fail"
     )
     with pytest.raises(RuntimeError, match="card send failed"):
         await initial.finalize("final")
     assert initial.degraded is True
     fallback = LiveStatusCardSession(
-        transport=_m1_SendFailureTransport(),
+        transport=_SendFailureTransport(),
         channel_id="oc_fail",
         card_id="card_existing",
     )
@@ -942,7 +932,7 @@ async def test_live_card_finalize_raises_total_delivery_failure() -> None:
 
 
 async def test_live_card_creation_callback_covers_fallback_send() -> None:
-    tx = _m1_RateLimitedTransport()
+    tx = _RateLimitedTransport()
     created: list[str] = []
     sess = LiveStatusCardSession(
         transport=tx, channel_id="oc_callback", on_card_created=created.append
@@ -1055,7 +1045,7 @@ async def test_asr_failure_retains_audio_and_uses_fallback_text(
         actor_id="ou_owner",
         attachments=atts,
         fetcher=_fetch,
-        asr=_m1_FailingAsr(),
+        asr=_FailingAsr(),
     )
     assert parsed is not None
     assert parsed.text == "[audio: voice.ogg]"
@@ -1136,8 +1126,8 @@ async def test_attachment_missing_file_and_message_ids_fail_cleanly(
     store = AttachmentStore(tmp_path / "http-atts")
     missing = store.save_bytes("web:http", "gone.txt", "text/plain", b"gone")
     valid = store.save_bytes("web:http", "valid.txt", "text/plain", b"valid")
-    scheduler = _m1_RecordingHttpScheduler()
-    auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
+    scheduler = _RecordingHttpScheduler()
+    auth = SingleUserAuth(password_hash=_fast_password_hash("pw"))
     app = create_http_app(
         HttpDaemonDeps(
             feishu_adapter=FeishuAdapter(
@@ -1148,9 +1138,7 @@ async def test_attachment_missing_file_and_message_ids_fail_cleanly(
             attachments=store,
         )
     )
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
+    async with asgi_http_client(app, base_url="http://test") as client:
         login = await client.post("/auth/login", json={"password": "pw"})
         assert login.status_code == 200
         client.cookies.set("nika_session", login.cookies["nika_session"])
@@ -1243,9 +1231,9 @@ async def test_scheduler_card_creation_invokes_registered_callback(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_m1_SlowOrEchoProvider(),
+            provider=_SlowOrEchoProvider(),
             runtime=NikaToolRuntime(),
-            packs=_m1_all_packs(),
+            packs=_all_packs(),
             feishu_transport=tx,
             on_feishu_card_created=lambda key, card: registered.append(
                 (key, card)
@@ -1335,13 +1323,13 @@ async def test_ws_bridge_logs_callback_failure_and_stops_cleanly(
     caplog.set_level(logging.ERROR, logger="nika.feishu_live")
     try:
         bridge.start(asyncio.get_running_loop())
-        await _m1_wait_for_condition(
+        await wait_for_condition(
             lambda: bool(
                 captured.get("started") and captured.get("message_handler")
             )
         )
         captured["message_handler"]({"message_id": "om_ws"})
-        await _m1_wait_for_condition(
+        await wait_for_condition(
             lambda: any(
                 "Feishu WS callback failed" in record.message
                 for record in caplog.records
@@ -1397,7 +1385,7 @@ def test_web_ui_has_view_race_and_failure_safety_guards() -> None:
 
 
 async def test_lark_api_transport_builds_real_sdk_requests() -> None:
-    client = _m1_FakeLarkApiClient()
+    client = _FakeLarkApiClient()
     transport = LarkApiFeishuTransport("app", "secret", client=client)
     assert await transport.send_card("oc_room", "hello") == "om_created"
     assert await transport.send_card("omt_thread", "reply") == "om_created"
@@ -1441,7 +1429,7 @@ async def test_lark_api_transport_builds_real_sdk_requests() -> None:
 
 async def test_lark_api_transport_surfaces_sdk_failure() -> None:
     transport = LarkApiFeishuTransport(
-        "app", "secret", client=_m1_FakeLarkApiClient(fail=True)
+        "app", "secret", client=_FakeLarkApiClient(fail=True)
     )
     with pytest.raises(RuntimeError, match="code=999.*rate limited"):
         await transport.send_card("oc_room", "hello")
@@ -1487,7 +1475,7 @@ async def test_live_transport_selection_and_owner_ws_callbacks(
         cfg, credentials, {"NIKA_FEISHU_ALLOWLIST": "ou_other"}
     )
     assert allowlist == frozenset({"ou_owner", "ou_other"})
-    scheduler = _m1_WsCallbackScheduler()
+    scheduler = _WsCallbackScheduler()
     bridge = _build_feishu_ws_bridge(
         credentials=credentials,
         scheduler=cast(NikaScheduler, scheduler),
@@ -1579,9 +1567,9 @@ async def test_scheduler_cards_carry_running_and_decision_context(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_m1_SlowOrEchoProvider(),
+            provider=_SlowOrEchoProvider(),
             runtime=NikaToolRuntime(),
-            packs=_m1_all_packs(),
+            packs=_all_packs(),
             feishu_transport=tx,
         )
     )
@@ -1624,11 +1612,7 @@ async def test_scheduler_cards_carry_running_and_decision_context(
         await ledger.close()
 
 
-_stage4_Stage4Stack = IntegrationStack
-_stage4_stack = integration_stack
-
-
-async def _stage4_exercise_feishu_http(http: httpx.AsyncClient) -> None:
+async def _exercise_feishu_http(http: httpx.AsyncClient) -> None:
     hz = await http.get("/healthz")
     assert hz.status_code == 200 and hz.json()["status"] == "ok"
     bad_fs = await http.post(
@@ -1665,7 +1649,7 @@ async def _stage4_exercise_feishu_http(http: httpx.AsyncClient) -> None:
     assert fs_msg.status_code == 200
 
 
-async def _stage4_exercise_pocket_http(http: httpx.AsyncClient) -> None:
+async def _exercise_pocket_http(http: httpx.AsyncClient) -> None:
     bad_pk = await http.post(
         "/webhooks/pocket", headers={"Authorization": "Bearer wrong"}, json={}
     )
@@ -1686,10 +1670,10 @@ async def _stage4_exercise_pocket_http(http: httpx.AsyncClient) -> None:
     assert ok_pk.status_code == 202
 
 
-async def test_h11_http_daemon_healthz_feishu_and_pocket_webhooks(
+async def test_starlette_asgi_healthz_feishu_and_pocket_webhooks(
     tmp_path: Path,
 ) -> None:
-    async with _stage4_stack(tmp_path) as st:
+    async with integration_stack(tmp_path) as st:
         st.pocket_srv.seed_delivery("del_http_1", "cb_tok_1")
         feishu = FeishuAdapter(
             scheduler=st.sched, allowlist=frozenset({"ou_owner"})
@@ -1706,8 +1690,8 @@ async def test_h11_http_daemon_healthz_feishu_and_pocket_webhooks(
             async with httpx.AsyncClient(
                 base_url=f"http://127.0.0.1:{port}"
             ) as http:
-                await _stage4_exercise_feishu_http(http)
-                await _stage4_exercise_pocket_http(http)
+                await _exercise_feishu_http(http)
+                await _exercise_pocket_http(http)
             await st.sched.drain()
             assert "ACK:hello http" in st.tx.final_card_texts
             summary = st.pocket_srv.deliveries["del_http_1"]["result_summary"]
@@ -1716,7 +1700,7 @@ async def test_h11_http_daemon_healthz_feishu_and_pocket_webhooks(
             await daemon.close()
 
 
-def _round10c_runtime_paths(home: Path) -> RuntimePathsConfig:
+def _runtime_paths(home: Path) -> RuntimePathsConfig:
     return RuntimePathsConfig(
         home_dir=home,
         db_path=home / "nika.db",
@@ -1732,7 +1716,7 @@ def test_feishu_transport_requires_explicit_recorded_or_disabled_mode(
 ) -> None:
     missing = tmp_path / "missing-lark.json"
     strict_cfg = NikaConfig(
-        runtime=_round10c_runtime_paths(tmp_path),
+        runtime=_runtime_paths(tmp_path),
         feishu=FeishuConfig(
             credentials_source="lark_cli", lark_cli_config=missing
         ),
@@ -1740,7 +1724,7 @@ def test_feishu_transport_requires_explicit_recorded_or_disabled_mode(
     with pytest.raises(FileNotFoundError, match="credentials are required"):
         _select_feishu_transport(strict_cfg)
     recorded_cfg = NikaConfig(
-        runtime=_round10c_runtime_paths(tmp_path),
+        runtime=_runtime_paths(tmp_path),
         feishu=FeishuConfig(
             credentials_source="recorded", lark_cli_config=missing
         ),
@@ -1749,7 +1733,7 @@ def test_feishu_transport_requires_explicit_recorded_or_disabled_mode(
     assert isinstance(recorded, RecordedFeishuTransport)
     assert credentials is None
     disabled_cfg = NikaConfig(
-        runtime=_round10c_runtime_paths(tmp_path),
+        runtime=_runtime_paths(tmp_path),
         feishu=FeishuConfig(credentials_source="none", lark_cli_config=missing),
     )
     disabled, no_credentials = _select_feishu_transport(disabled_cfg)
@@ -1765,7 +1749,7 @@ async def test_pure_web_feishu_transport_fails_closed_on_send(
     tmp_path: Path,
 ) -> None:
     transport, credentials = _select_feishu_transport(
-        NikaConfig(runtime=_round10c_runtime_paths(tmp_path))
+        NikaConfig(runtime=_runtime_paths(tmp_path))
     )
     assert credentials is None
     with pytest.raises(RuntimeError, match="Feishu is disabled"):

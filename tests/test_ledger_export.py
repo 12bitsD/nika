@@ -13,15 +13,11 @@ from typing import Any
 
 import httpx
 import pytest
-from nextloop import (
-    EventType,
-    NewEvent,
-    SQLiteEventStore,
-)
 from support import (
     REPO_ROOT,
     IntegrationStack,
     integration_stack,
+    seed_crash_states,
     write_minimal_config,
 )
 
@@ -43,72 +39,8 @@ from nika.export import _redact_secrets, _write_grouped_jsonl
 from nika.feishu import FeishuAdapter
 from nika.http_app import HttpDaemonDeps, NikaHttpServer
 
-_stage4_Stage4Stack = IntegrationStack
-_stage4_stack = integration_stack
 
-
-async def _stage4_seed_running_task(
-    ledger: NikaLedger,
-    store: SQLiteEventStore,
-    event_id: str,
-    events: list[NewEvent],
-) -> str:
-    dec = await ledger.accept_ingress(
-        IngressEnvelope(
-            event_id=event_id,
-            source=IngressSource.FEISHU,
-            thread_key=f"feishu:dm:{event_id}",
-            prompt=f"prompt {event_id}",
-            reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, f"oc_{event_id}"),
-        )
-    )
-    assert dec.task is not None
-    await ledger.set_task_status(dec.task.task_id, TaskStatus.RUNNING)
-    epoch, seq, _ = await store.attach_writer(dec.task.session_id, force=True)
-    await store.append(dec.task.session_id, epoch, seq + 1, events)
-    return dec.task.task_id
-
-
-async def _stage4_seed_crash_states(
-    ledger: NikaLedger, store: SQLiteEventStore
-) -> tuple[str, str, str]:
-    pend_id = await _stage4_seed_running_task(
-        ledger,
-        store,
-        "ev_pend",
-        [
-            NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "e1"}),
-            NewEvent(
-                EventType.FINAL_MESSAGE,
-                1,
-                1,
-                payload={
-                    "final_message_id": "fm_crash_1",
-                    "content": "RECOVERED_FINAL_OK",
-                },
-            ),
-        ],
-    )
-    mid_id = await _stage4_seed_running_task(
-        ledger,
-        store,
-        "ev_mid",
-        [NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "e2"})],
-    )
-    d_q = await ledger.accept_ingress(
-        IngressEnvelope(
-            event_id="ev_queued",
-            source=IngressSource.FEISHU,
-            thread_key="feishu:dm:oc_q",
-            prompt="queued before crash",
-            reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, "oc_q"),
-        )
-    )
-    assert d_q.task is not None
-    return (pend_id, mid_id, d_q.task.task_id)
-
-
-def _stage4_verify_cli_sync(
+def _verify_cli_sync(
     tmp_path: Path, db_path: Path, fake_tok: str
 ) -> None:
     assert callable(cli_main)
@@ -133,7 +65,7 @@ def _stage4_verify_cli_sync(
     )
 
 
-async def _stage4_check_http_fail_closed(feishu: FeishuAdapter) -> None:
+async def _check_http_fail_closed(feishu: FeishuAdapter) -> None:
     unauth = NikaHttpServer(HttpDaemonDeps(feishu_adapter=feishu))
     p0 = await unauth.start("127.0.0.1", 0)
     try:
@@ -147,11 +79,11 @@ async def _stage4_check_http_fail_closed(feishu: FeishuAdapter) -> None:
         await unauth.close()
 
 
-async def _stage4_check_http_null_root(st: _stage4_Stage4Stack) -> None:
+async def _check_http_null_root(st: IntegrationStack) -> None:
     feishu = FeishuAdapter(
         scheduler=st.sched, allowlist=frozenset({"ou_owner"})
     )
-    await _stage4_check_http_fail_closed(feishu)
+    await _check_http_fail_closed(feishu)
     srv = NikaHttpServer(
         HttpDaemonDeps(feishu_adapter=feishu, feishu_verification_token="fs_ok")
     )
@@ -194,7 +126,7 @@ async def _stage4_check_http_null_root(st: _stage4_Stage4Stack) -> None:
         await srv.close()
 
 
-async def _stage4_verify_offline_recover_and_cli_guards(
+async def _verify_offline_recover_and_cli_guards(
     tmp_path: Path, target_db: Path, ids: tuple[str, str]
 ) -> None:
     rc_rec = await asyncio.to_thread(
@@ -237,7 +169,7 @@ async def test_cli_check_backup_export_recover_and_launchd_plist(
     )
     assert rc == 0
     fake_tok = "sk-" + "redactme99" * 2
-    async with _stage4_stack(tmp_path) as st:
+    async with integration_stack(tmp_path) as st:
         await st.sched.ingest(
             IngressEnvelope(
                 event_id="ev_exp",
@@ -250,16 +182,16 @@ async def test_cli_check_backup_export_recover_and_launchd_plist(
         await st.sched.drain()
         target_db = st.db_path
     await asyncio.to_thread(
-        _stage4_verify_cli_sync, tmp_path, target_db, fake_tok
+        _verify_cli_sync, tmp_path, target_db, fake_tok
     )
 
 
 async def test_stage4_blind_review_regressions(tmp_path: Path) -> None:
-    async with _stage4_stack(tmp_path) as st:
-        await _stage4_check_http_null_root(st)
-        pend_id, _, q_id = await _stage4_seed_crash_states(st.ledger, st.store)
+    async with integration_stack(tmp_path) as st:
+        await _check_http_null_root(st)
+        pend_id, _, q_id = await seed_crash_states(st.ledger, st.store)
         target_db = st.db_path
-    await _stage4_verify_offline_recover_and_cli_guards(
+    await _verify_offline_recover_and_cli_guards(
         tmp_path, target_db, (pend_id, q_id)
     )
 
@@ -357,7 +289,7 @@ def test_maintenance_commands_db_path_fallback_and_explicit_override(
     assert explicit_out.is_file()
 
 
-def _round10c_load_spike(name: str) -> Any:
+def _load_spike(name: str) -> Any:
     spec = importlib.util.spec_from_file_location(
         name, REPO_ROOT / "scripts" / "spikes" / f"{name}.py"
     )
@@ -369,12 +301,12 @@ def _round10c_load_spike(name: str) -> Any:
 
 @pytest.fixture
 def spike_a() -> Any:
-    return _round10c_load_spike("spike_a_feishu_ws")
+    return _load_spike("spike_a_feishu_ws")
 
 
 @pytest.fixture
 def spike_b() -> Any:
-    return _round10c_load_spike("spike_b_lark_cli_auth")
+    return _load_spike("spike_b_lark_cli_auth")
 
 
 def test_redact_secrets_covers_shell_env_yaml_and_uppercase_json() -> None:

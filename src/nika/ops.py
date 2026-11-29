@@ -53,6 +53,7 @@ from .daemon.lifecycle import (
     _probe_cmd_ok,
 )
 from .db import NikaLedger
+from .delivery import SchedulerDeps
 from .eval.runner import (
     build_http_client,
     build_openai_provider,
@@ -61,7 +62,7 @@ from .eval.runner import (
 from .extensions import YomiExtensionEngine
 from .feishu import FeishuTransport
 from .packs import load_specialist_packs
-from .scheduler import NikaScheduler, SchedulerDeps
+from .scheduler import NikaScheduler
 from .tools import NikaToolRuntime
 
 

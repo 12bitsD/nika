@@ -11,6 +11,7 @@ from nextloop import ModelProvider, SQLiteEventStore
 
 from ..cli import run_cli
 from ..db import NikaLedger
+from ..delivery import SchedulerDeps
 from ..feishu import FeishuAdapter, RecordedFeishuTransport
 from ..feishu_doc import register_feishu_doc_tools
 from ..http_app import HttpDaemonDeps, NikaHttpServer
@@ -21,7 +22,7 @@ from ..pocket import (
     PocketRpcClient,
     register_pocket_tools,
 )
-from ..scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from ..scheduler import ORCHESTRATION_TOOLS, NikaScheduler
 from ..sessions import register_session_tools
 from ..tools import NikaToolRuntime
 from ..wiki import WikiMount, register_wiki_tools
