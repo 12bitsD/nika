@@ -176,6 +176,7 @@ nika/
 │   ├── export.py            轨迹导出、分组 JSONL 写入与密钥脱敏
 │   ├── daemon/              可配置 serve 运行时
 │   │   ├── __init__.py      ServeSpec、ConfiguredServeRuntime 与 serve 公共接口
+│   │   ├── command.py       CLI serve 参数到 ServeSpec 的组合适配
 │   │   ├── assembly.py      Provider、渠道、工具运行时与分身包装配
 │   │   ├── lifecycle.py     启动/关闭、SIGHUP 候选切换与优雅排空
 │   │   └── maintenance.py   后台维护与 Dreaming 引擎构建
@@ -225,12 +226,20 @@ nika/
 ├── deploy/                  macOS launchd 常驻配置模板
 ├── scripts/                 verify.sh、check_hygiene.py 与零 Mock 真模型 eval.py
 │   └── spikes/              独立、按需执行的早期实机探针
-├── tests/                   按 foundation/channels/tools/memory/ops/scheduler/cli 领域对齐
-│   └── support.py           Wave 2 测试共享 fixtures 与契约 doubles
+├── tests/                   按业务领域对齐的黑盒回归
+│   ├── conftest.py          资源泄漏检查与共享 pytest fixtures
+│   ├── support.py           Ledger/Scheduler/Provider/HTTP/TOML builders 与契约 doubles
+│   ├── test_foundation_config.py
+│   ├── test_ledger_export.py
+│   ├── test_scheduler_delivery.py
+│   ├── test_tools_wiki.py
+│   ├── test_shell_guard_sandbox.py
+│   ├── test_channels_http.py
+│   └── test_memory_dreaming_ops.py
 └── docs/                    v2 契约、升级计划、架构决策与展示素材
 ```
 
-Wave 1 过渡保留 `src/nika/eval_runner.py`、`src/nika/eval_suites_s3.py` 与 `src/nika/testing.py` 薄兼容 re-export，供未迁移的 CLI/测试导入及源码路径契约使用；Wave 2 将测试 helper 收口到 `tests/support.py` 后删除这些 shim。
+Wave 2 将测试 helper 收口到 `tests/support.py`，测试导入全面指向 canonical 模块，并删除 `src/nika/testing.py`、`src/nika/eval_runner.py`、`src/nika/eval_suites_s3.py` 三个 Wave 1 薄兼容 shim；Stage 3 源码可移植性契约直接检查 `src/nika/eval/stage3.py`。
 
 ### 核心文档索引
 
