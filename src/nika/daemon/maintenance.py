@@ -1,0 +1,157 @@
+"""Daemon maintenance: retention, housekeeping, and dreaming orchestration."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from nextloop import ModelProvider, SQLiteEventStore
+
+from ..attachments import AttachmentStore
+from ..config import NikaConfig
+from ..db import NikaLedger
+from ..dreaming import (
+    DreamingEngine,
+    DreamingProposal,
+    make_model_analyzer,
+)
+from ..models import RoutingModelProvider, configured_model_alias
+from ..trace_tools import purge_eligible_threads
+from ..wiki_registry import WikiRegistry
+
+
+def _build_dreaming_engine(
+    *,
+    cfg: NikaConfig,
+    ledger: NikaLedger,
+    store: SQLiteEventStore,
+    memory_dir: Path | None,
+    wiki_registry: WikiRegistry | None,
+    main_routing: RoutingModelProvider | None,
+    fallback_provider: ModelProvider,
+    engine_factory: Callable[..., DreamingEngine] = DreamingEngine,
+    analyzer_factory: Callable[
+        [ModelProvider], Callable[[str], Awaitable[DreamingProposal]]
+    ] = make_model_analyzer,
+) -> DreamingEngine | None:
+    if memory_dir is None:
+        return None
+    provider = fallback_provider
+    if main_routing is not None:
+        alias = (
+            "dreaming"
+            if "dreaming" in cfg.models
+            and "dreaming" not in cfg.specialists
+            else configured_model_alias(cfg, "dreaming")
+        )
+        candidate = main_routing.for_specialist("dreaming", alias)
+        if candidate.has_usable_backend():
+            provider = candidate
+    return engine_factory(
+        ledger=ledger,
+        store=store,
+        memory_dir=memory_dir,
+        analyzer=analyzer_factory(provider),
+        wiki_registry=wiki_registry,
+    )
+
+
+class _ServeMaintenance:
+    def __init__(
+        self,
+        *,
+        cfg: NikaConfig,
+        ledger: NikaLedger,
+        store: SQLiteEventStore,
+        attachments: AttachmentStore,
+        dreaming: DreamingEngine | None,
+        purge_threads: Callable[..., Awaitable[list[str]]] = (
+            purge_eligible_threads
+        ),
+    ) -> None:
+        self._cfg = cfg
+        self._ledger = ledger
+        self._store = store
+        self._attachments = attachments
+        self._dreaming = dreaming
+        self._purge_threads = purge_threads
+        self._last_housekeeping_at: datetime | None = None
+        self._last_poll_at: datetime | None = None
+        self._last_nightly_day = ""
+
+    def reconfigure(
+        self, cfg: NikaConfig, dreaming: DreamingEngine | None
+    ) -> None:
+        self._cfg = cfg
+        self._dreaming = dreaming
+
+    async def poll(self, *, now: datetime | None = None) -> None:
+        current = now or datetime.now(UTC)
+        if self._housekeeping_due(current):
+            await asyncio.to_thread(self._attachments.prune_expired)
+            await self._purge_threads(
+                self._ledger,
+                self._store,
+                self._attachments,
+                retention_days=self._cfg.runtime.archive_purge_retention_days,
+            )
+            self._last_housekeeping_at = current
+        if self._dreaming is not None:
+            await self._poll_dreaming(current)
+        self._last_poll_at = current
+
+    def _housekeeping_due(self, now: datetime) -> bool:
+        return (
+            self._last_housekeeping_at is None
+            or now - self._last_housekeeping_at >= timedelta(hours=1)
+        )
+
+    async def _poll_dreaming(self, now: datetime) -> None:
+        assert self._dreaming is not None
+        catchup = await self._dreaming.run_if_catchup_due(
+            now=now,
+            max_age_hours=self._cfg.dreaming.catchup_max_age_hours,
+        )
+        if catchup is not None:
+            return
+        undreamed = await self._ledger.list_undreamed_threads(limit=None)
+        if await self._run_nightly_if_due(now, len(undreamed)):
+            return
+        if not undreamed:
+            return
+        activities: list[datetime] = []
+        for thread in undreamed:
+            activity = datetime.fromisoformat(
+                thread.updated_at.replace("Z", "+00:00")
+            )
+            if activity.tzinfo is None:
+                activity = activity.replace(tzinfo=UTC)
+            activities.append(activity)
+        idle_for = now - max(activities)
+        if idle_for >= timedelta(
+            seconds=self._cfg.dreaming.idle_trigger_seconds
+        ):
+            await self._dreaming.run_once(now_iso=now.isoformat())
+
+    async def _run_nightly_if_due(
+        self, now: datetime, pending_threads: int
+    ) -> bool:
+        assert self._dreaming is not None
+        day = now.date().isoformat()
+        if self._last_nightly_day == day:
+            return False
+        configured = datetime.strptime(
+            self._cfg.dreaming.nightly_time, "%H:%M"
+        ).time()
+        target = datetime.combine(now.date(), configured).replace(
+            tzinfo=now.tzinfo or UTC
+        )
+        previous = self._last_poll_at
+        if now < target or (previous is not None and previous >= target):
+            return False
+        if pending_threads:
+            await self._dreaming.run_once(now_iso=now.isoformat())
+        self._last_nightly_day = day
+        return True

@@ -1,0 +1,421 @@
+"""Operational CLI commands and shared filesystem/database safeguards."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import getpass
+import json
+import os
+import signal
+import sqlite3
+import subprocess
+import tempfile
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager, suppress
+from datetime import UTC, datetime
+from importlib.metadata import version as pkg_version
+from pathlib import Path
+from typing import Any
+
+import httpx
+from nextloop import (
+    CandidateRequest,
+    ModelProvider,
+    ModelResponse,
+    SQLiteEventStore,
+)
+
+from .auth import write_auth_hash
+from .config import (
+    ensure_nika_home,
+    load_nika_config,
+    load_secrets_env,
+    validate_colima_mount_paths,
+)
+from .contracts import verify_nextloop_version
+from .daemon.assembly import (
+    ALL_DECLARED_TOOLS,
+    ConfiguredServeRuntime,
+    _build_routing_provider_graph,
+    _FailClosedTransport,
+    _select_feishu_transport,
+    _serve_available_tool_names,
+    _tool_backend_hint,
+    build_configured_serve_runtime,
+)
+from .daemon.lifecycle import (
+    _close_model_provider,
+    _memory_git_head,
+    _probe_cmd_ok,
+)
+from .db import NikaLedger
+from .eval_runner import (
+    build_http_client,
+    build_openai_provider,
+    load_provider_settings,
+)
+from .extensions import YomiExtensionEngine
+from .feishu import FeishuTransport
+from .packs import load_specialist_packs
+from .scheduler import NikaScheduler, SchedulerDeps
+from .tools import NikaToolRuntime
+
+
+class _NoopRecoveryProvider:
+    async def complete(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+    ) -> ModelResponse:
+        del request, attempt, cancel
+        raise RuntimeError("Offline recover does not invoke live LLM turns")
+
+
+@contextmanager
+def _atomic_output(target: Path, prefix: str) -> Iterator[Path]:
+    """Yield a 0o600 temp path in target.parent, then atomically replace target."""
+    if target.is_symlink():
+        raise PermissionError(f"Refusing symlink output target: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_str = tempfile.mkstemp(
+        prefix=prefix, suffix=".tmp", dir=target.parent
+    )
+    os.close(fd)
+    os.chmod(tmp_str, 0o600)
+    tmp_path = Path(tmp_str)
+    try:
+        yield tmp_path
+        if target.is_symlink():
+            raise PermissionError(f"Refusing symlink output target: {target}")
+        os.replace(tmp_path, target)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+async def _check_serve_assembly(
+    repo_root: Path,
+    cfg_path: Path,
+    db_path: Path,
+    env: Mapping[str, str],
+) -> dict[str, Any]:
+    cfg = load_nika_config(cfg_path)
+    merged_env = {
+        **load_secrets_env(cfg.runtime.home_dir / "secrets.env"),
+        **dict(env),
+    }
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    callback_http = httpx.AsyncClient(timeout=15.0)
+    configured: ConfiguredServeRuntime | None = None
+    provider: ModelProvider | None = None
+    provider_http: httpx.AsyncClient | None = None
+    try:
+        _select_feishu_transport(cfg, merged_env)
+        configured = build_configured_serve_runtime(
+            repo_root=repo_root,
+            cfg=cfg,
+            store=store,
+            ledger=ledger,
+            yomi=YomiExtensionEngine(cfg.runtime.extensions_dir),
+            env=merged_env,
+            callback_http=callback_http,
+        )
+        if cfg.providers and cfg.models:
+            provider, _ = _build_routing_provider_graph(
+                cfg, merged_env, ledger
+            )
+        else:
+            legacy_path = Path(
+                merged_env.get(
+                    "NIKA_PROVIDER_CONFIG",
+                    str(repo_root / ".local" / "eval_provider.json"),
+                )
+            )
+            settings = load_provider_settings(merged_env, legacy_path)
+            provider_http = build_http_client(settings)
+            provider = build_openai_provider(settings, provider_http)
+        available = _serve_available_tool_names(configured.runtime)
+        disabled = {
+            tool: _tool_backend_hint(tool)
+            for tool in ALL_DECLARED_TOOLS
+            if tool not in available
+        }
+        return {
+            "specialists": sorted(str(k) for k in configured.packs),
+            "tools": sorted(available),
+            "disabled_tools": disabled,
+        }
+    finally:
+        if provider is not None:
+            await _close_model_provider(provider)
+        if provider_http is not None:
+            await provider_http.aclose()
+        if configured is not None:
+            await configured.sandbox.close_all()
+        await callback_http.aclose()
+        store.close()
+        await ledger.close()
+
+
+def _resolve_check_config_path(
+    ns: argparse.Namespace, env: Mapping[str, str]
+) -> Path | None:
+    cfg_arg = str(getattr(ns, "config", "") or "")
+    if cfg_arg:
+        return Path(cfg_arg).expanduser()
+    home = env.get("NIKA_HOME", "~/.nika").strip() or "~/.nika"
+    candidate = Path(home).expanduser() / "config.toml"
+    return candidate if candidate.is_file() else None
+
+
+def _cmd_check(
+    ns: argparse.Namespace,
+    env: Mapping[str, str],
+    *,
+    mount_validator: Callable[[tuple[Path, ...]], list[str]] = (
+        validate_colima_mount_paths
+    ),
+) -> int:
+    """Validate the production serve assembly and local boot prerequisites."""
+    repo_root, db_path = Path(ns.repo_root), Path(ns.db)
+    verify_nextloop_version()
+    cfg_path = _resolve_check_config_path(ns, env)
+    mount_errors: list[str] = []
+    assembly: dict[str, Any] = {}
+    assembly_error = ""
+    if cfg_path is not None:
+        cfg = load_nika_config(cfg_path)
+        mount_errors = mount_validator(
+            (
+                *cfg.sandbox.workspace_roots,
+                cfg.sandbox.scratch_root,
+                cfg.runtime.attachments_dir,
+            )
+        )
+        try:
+            assembly = asyncio.run(
+                _check_serve_assembly(repo_root, cfg_path, db_path, env)
+            )
+        except Exception as exc:
+            assembly_error = str(exc)
+    else:
+        packs = load_specialist_packs(
+            repo_root / "specialists",
+            available_tools=ALL_DECLARED_TOOLS,
+            shared_skills_dir=repo_root / "skills",
+        )
+        assembly = {"specialists": sorted(str(k) for k in packs)}
+        asyncio.run(NikaLedger(db_path).close())
+    failed = bool(mount_errors or assembly_error)
+    payload: dict[str, Any] = {
+        "status": "error" if failed else "ok",
+        "nextloop": pkg_version("nextloop"),
+        "db": str(db_path),
+        "mount_errors": mount_errors,
+        **assembly,
+    }
+    if assembly_error:
+        payload["assembly_error"] = assembly_error
+    print(json.dumps(payload, ensure_ascii=False))
+    return 1 if failed else 0
+
+
+async def _status_db_snapshot(
+    db_path: Path, day: str
+) -> tuple[dict[str, Any], str | None]:
+    ledger = NikaLedger(db_path)
+    try:
+        usage = await ledger.daily_usage_summary(day)
+        latest_dreamed_at = await ledger.latest_dreamed_at()
+        return usage, latest_dreamed_at
+    finally:
+        await ledger.close()
+
+
+def _cmd_status(
+    ns: argparse.Namespace,
+    env: Mapping[str, str],
+    *,
+    probe_cmd: Callable[[Sequence[str]], bool] = _probe_cmd_ok,
+    memory_head: Callable[[Path | None], str] = _memory_git_head,
+) -> int:
+    """Print structured JSON runtime health: DB, usage, Docker, and memory."""
+    del env
+    cfg_path = Path(ns.config).expanduser() if ns.config else None
+    cfg = load_nika_config(cfg_path)
+    db_path = Path(ns.db).expanduser() if ns.db else cfg.runtime.db_path
+    day = datetime.now(UTC).strftime("%Y-%m-%d")
+    usage: dict[str, Any] = {"day_utc": day, "calls": 0, "est_cost_usd": 0.0}
+    latest_dreamed_at: str | None = None
+    if db_path.is_file():
+        usage, latest_dreamed_at = asyncio.run(
+            _status_db_snapshot(db_path, day)
+        )
+    mem_head = memory_head(cfg.runtime.memory_dir)
+    docker_ok = probe_cmd(["docker", "info", "--format", "{{.ID}}"])
+    alerts: list[str] = []
+    if (
+        cfg.budget.daily_warn_usd > 0
+        and float(usage.get("est_cost_usd", 0.0)) >= cfg.budget.daily_warn_usd
+    ):
+        alerts.append("daily_budget_exceeded")
+    if not docker_ok:
+        alerts.append("docker_unavailable")
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "nextloop": pkg_version("nextloop"),
+                "db_exists": db_path.is_file(),
+                "docker_ready": docker_ok,
+                "memory_head": mem_head,
+                "daily_usage": usage,
+                "latest_dreamed_at": latest_dreamed_at,
+                "alerts": alerts,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def _cmd_auth(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
+    """Initialize or reset single-user Web/PWA auth.json (0o600)."""
+    home = ensure_nika_home(Path(ns.home))
+    password = (
+        str(ns.password or "").strip()
+        or env.get("NIKA_AUTH_PASSWORD", "").strip()
+        or getpass.getpass("Nika Web password (min 8 chars): ")
+    )
+    if len(password) < 8:
+        raise ValueError("Password must be at least 8 characters")
+    auth_file = write_auth_hash(home / "auth.json", password)
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "action": str(ns.auth_action),
+                "auth_file": str(auth_file),
+            }
+        )
+    )
+    return 0
+
+
+def _cmd_reload(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
+    """Send SIGHUP to a running Nika daemon via its PID file."""
+    del env
+    pid_file = Path(ns.pid_file).expanduser()
+    if not pid_file.is_file():
+        print(json.dumps({"status": "error", "reason": "pid_file_missing"}))
+        return 1
+    pid = int(pid_file.read_text(encoding="utf-8").strip())
+    os.kill(pid, signal.SIGHUP)
+    print(json.dumps({"status": "ok", "pid": pid, "signal": "SIGHUP"}))
+    return 0
+
+
+def _resolve_db_path(raw_db: str, home_dir: Path) -> Path:
+    if raw_db.strip():
+        return Path(raw_db).expanduser().resolve()
+    cfg = load_nika_config(home_dir / "config.toml")
+    return cfg.runtime.db_path.expanduser().resolve()
+
+
+def _cmd_backup(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
+    """Run online SQLite backup, integrity_check, optional memory bundle."""
+    del env
+    db_path = _resolve_db_path(ns.db, Path(ns.home).expanduser())
+    out_path = Path(ns.out)
+    if not db_path.is_file():
+        raise FileNotFoundError(f"Source DB missing: {db_path}")
+    if out_path.is_symlink():
+        raise PermissionError(f"Refusing symlink backup target: {out_path}")
+    if db_path.resolve() == out_path.resolve():
+        raise ValueError(f"Refusing in-place self-backup: {out_path}")
+    with _atomic_output(out_path, ".nika-bak-") as tmp_path:
+        with (
+            closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as s,
+            closing(sqlite3.connect(str(tmp_path))) as dst,
+        ):
+            s.backup(dst)
+            check = dst.execute("PRAGMA integrity_check").fetchone()
+        if not (check and check[0] == "ok"):
+            raise RuntimeError(f"Backup verification failed: {check}")
+    bundle_out = ""
+    raw_mem = getattr(ns, "memory_dir", "")
+    if raw_mem:
+        mem_dir = Path(raw_mem).expanduser().resolve()
+        if (mem_dir / ".git").exists():
+            bundle_path = out_path.with_suffix(out_path.suffix + ".memory.bundle")
+            subprocess.run(
+                ["git", "bundle", "create", str(bundle_path), "--all"],
+                cwd=mem_dir,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            os.chmod(bundle_path, 0o600)
+            bundle_out = str(bundle_path)
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "backup": str(out_path),
+                "memory_bundle": bundle_out,
+            }
+        )
+    )
+    return 0
+
+
+async def _recover_offline_async(
+    repo_root: Path, db_path: Path
+) -> dict[str, int]:
+    packs = load_specialist_packs(
+        repo_root / "specialists",
+        available_tools=ALL_DECLARED_TOOLS,
+        shared_skills_dir=repo_root / "skills",
+    )
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    sched: NikaScheduler | None = None
+    try:
+        tx: FeishuTransport = _FailClosedTransport()
+        sched = NikaScheduler(
+            SchedulerDeps(
+                ledger=ledger,
+                store=store,
+                provider=_NoopRecoveryProvider(),
+                runtime=NikaToolRuntime(),
+                packs=packs,
+                feishu_transport=tx,
+            )
+        )
+        rep = await sched.recover_offline()
+    finally:
+        if sched is not None:
+            await sched.close()
+        store.close()
+        await ledger.close()
+    return {
+        "redelivered": rep.redelivered,
+        "failed_interrupted": rep.failed_interrupted,
+        "resumed_queued": rep.resumed_queued,
+    }
+
+
+def _cmd_recover(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
+    """Run offline ledger/store recovery with fail-closed provider & transport."""
+    del env
+    db_path = _resolve_db_path(ns.db, Path(ns.home).expanduser())
+    summary = asyncio.run(
+        _recover_offline_async(Path(ns.repo_root), db_path)
+    )
+    print(json.dumps({"status": "ok", "recovery": summary}))
+    return 0
