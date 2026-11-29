@@ -32,7 +32,8 @@ from .contracts import (
     TaskKind,
     TaskStatus,
 )
-from .db import ChildTaskSpec, NikaLedger, TaskRecord
+from .db import NikaLedger
+from .ledger_records import ChildTaskSpec, TaskRecord
 from .packs import SpecialistPack
 from .tools import NikaToolRuntime
 

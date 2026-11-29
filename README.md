@@ -171,7 +171,7 @@ nika recover --db "$HOME/.nika/nika.db"
 ```text
 nika/
 ├── src/nika/
-│   ├── cli.py               薄 argparse 入口、命令分发与兼容 re-export
+│   ├── cli.py               薄 argparse 入口、命令分发与 serve 测试注入点
 │   ├── ops.py               check/status/auth/reload/backup/recover 与路径解析
 │   ├── export.py            轨迹导出、分组 JSONL 写入与密钥脱敏
 │   ├── daemon/              可配置 serve 运行时
@@ -226,7 +226,7 @@ nika/
 ├── deploy/                  macOS launchd 常驻配置模板
 ├── scripts/                 verify.sh、check_hygiene.py 与零 Mock 真模型 eval.py
 │   └── spikes/              独立、按需执行的早期实机探针
-├── tests/                   按业务领域对齐的黑盒回归
+├── tests/                   7 个领域套件 + 配置接线 SSOT 契约套件
 │   ├── conftest.py          全局后台任务与子进程泄漏检查
 │   ├── support.py           共享 builders、HTTP/TOML helpers 与契约 doubles
 │   ├── test_foundation_config.py
@@ -235,11 +235,13 @@ nika/
 │   ├── test_tools_wiki.py
 │   ├── test_shell_guard_sandbox.py
 │   ├── test_channels_http.py
-│   └── test_memory_dreaming_ops.py
+│   ├── test_memory_dreaming_ops.py
+│   └── test_config_wiring_ssot.py
+│                              配置接线 SSOT 与新进程导入顺序契约
 └── docs/                    v2 契约、升级计划、架构决策与展示素材
 ```
 
-Wave 2 将测试 helper 收口到 `tests/support.py`，测试导入全面指向 canonical 模块，并删除 `src/nika/testing.py`、`src/nika/eval_runner.py`、`src/nika/eval_suites_s3.py` 三个 Wave 1 薄兼容 shim；Stage 3 源码可移植性契约直接检查 `src/nika/eval/stage3.py`。
+Wave 2 将测试 helper 收口到 `tests/support.py`，测试导入全面指向 canonical 模块，并删除 `src/nika/testing.py`、`src/nika/eval_runner.py`、`src/nika/eval_suites_s3.py` 三个 Wave 1 薄兼容 shim；最终清理进一步删除其余过渡 re-export 与适配器，并以新进程导入回归防止顺序依赖复发。Stage 3 源码可移植性契约直接检查 `src/nika/eval/stage3.py`。
 
 ### 核心文档索引
 

@@ -8,6 +8,7 @@ import httpx
 from nextloop import ModelProvider, SQLiteEventStore
 
 from ..db import NikaLedger
+from ..delivery import SchedulerDeps
 from ..feishu import FeishuAdapter, FeishuInboundEvent, RecordedFeishuTransport
 from ..feishu_doc import register_feishu_doc_tools
 from ..packs import load_specialist_packs
@@ -18,7 +19,7 @@ from ..pocket import (
     PocketWebhookRequest,
     register_pocket_tools,
 )
-from ..scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from ..scheduler import ORCHESTRATION_TOOLS, NikaScheduler
 from ..sessions import register_session_tools
 from ..tools import NikaToolRuntime
 from ..wiki import WikiMount, register_wiki_tools
