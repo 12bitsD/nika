@@ -40,18 +40,18 @@ This file defines `nika`'s product vocabulary. Execution terms (`AgentLoop`, `Tu
 
 ## Module map
 
-The canonical target layout keeps each deep module behind a small interface. Compatibility re-exports are transition mechanisms, not alternate ownership locations.
+The canonical layout keeps each deep module behind a small interface, and consumers import directly from the owning module.
 
 | Area | Canonical paths and ownership |
 |---|---|
-| Command surface | `src/nika/cli.py` is limited to argparse, dispatch, `main` / `run_cli`, and explicit compatibility re-exports. `daemon/command.py` adapts serve arguments to `ServeSpec`; `daemon/assembly.py` owns `ALL_DECLARED_TOOLS`; `ops.py` owns operations commands and path resolution; `export.py` owns trajectory export and redaction. |
+| Command surface | `src/nika/cli.py` is limited to argparse, dispatch, `main` / `run_cli`, and explicit serve test-injection seams. `daemon/command.py` adapts serve arguments to `ServeSpec`; `daemon/assembly.py` owns `ALL_DECLARED_TOOLS`; `ops.py` owns operations commands and path resolution; `export.py` owns trajectory export and redaction. |
 | Daemon | `src/nika/daemon/__init__.py` exposes the serve contract; `command.py` owns the CLI serve composition adapter; `assembly.py` wires configured runtime dependencies; `lifecycle.py` owns boot/shutdown/SIGHUP and grace-drain; `maintenance.py` owns maintenance and Dreaming construction. |
 | Persistence | `src/nika/db.py` owns `SCHEMA_SQL` and `NikaLedger`; `ledger_records.py` owns typed records, schema/approval constants, row decoders, and `ReplyTarget` codecs. |
 | Scheduling & delivery | `src/nika/scheduler.py` owns deterministic scheduling and recovery; `delivery.py` owns `SchedulerDeps`, delivery, and recovery summaries; `orchestration.py` owns reporting, atomic handoff, and blind consults. |
 | HTTP & ingress | `src/nika/http_app.py` owns ASGI routes, SSE, and server lifecycle; `webhook_ingress.py` owns bounded readers, Feishu verification, and Feishu/Pocket payload parsing. `events.py` and `web_ui.py` retain event streaming and static UI ownership. |
 | Workspace & shell safety | `src/nika/workspace.py` owns path containment, file tools, and bounded execution. `shell_guard/__init__.py` exposes host-bash validation; `policy.py`, `parser.py`, and `rules.py` own schemas/constants, parsing, and command/path rules respectively. `sandbox.py` owns ExecBackend isolation. |
 | Live evaluation | `src/nika/eval/runner.py` owns provider settings, judging, result classification, and retries; `stage1.py` through `stage4.py` own the live suites; `fixtures.py` owns shared contract fixtures; `scripts/eval.py` is the Stage 0–4 entrypoint. |
-| Tests | Seven domain suites cover foundation/config, ledger/export, scheduler/delivery, tools/wiki, shell-guard/sandbox, channels/HTTP, and memory/dreaming/ops. `tests/conftest.py` owns the autouse background-task and child-process leak check; `tests/support.py` owns shared test-only builders and contract doubles. |
+| Tests | Seven domain suites cover foundation/config, ledger/export, scheduler/delivery, tools/wiki, shell-guard/sandbox, channels/HTTP, and memory/dreaming/ops. `tests/test_config_wiring_ssot.py` adds the config-wiring SSOT contract suite, including fresh-interpreter import checks. `tests/conftest.py` owns the autouse background-task and child-process leak check; `tests/support.py` owns shared test-only builders and contract doubles. |
 | Domain modules | Contracts/configuration (`contracts.py`, `config.py`), model routing (`models.py`), tool runtime (`tools.py`), channel adapters (`feishu*.py`, `lark_tools.py`, `pocket.py`), knowledge/memory (`wiki*.py`, `memory_prefix.py`, `dreaming.py`, `sessions.py`, `trace_tools.py`, `schedules.py`), and runtime support (`attachments.py`, `extensions.py`, `mcp_bridge.py`, `packs.py`, `auth.py`) remain separate top-level modules. |
 
-Wave 2 removes the legacy `testing.py`, `eval_runner.py`, and `eval_suites_s3.py` shims. Test helpers live in `tests/support.py`, imports target canonical modules, and the source-portability regression reads `eval/stage3.py` directly.
+Wave 2 removes the legacy `testing.py`, `eval_runner.py`, and `eval_suites_s3.py` shims; final cleanup removes the remaining transitional re-exports and adapters. Test helpers live in `tests/support.py`, imports target canonical modules, fresh subprocesses guard import order, and the source-portability regression reads `eval/stage3.py` directly.
