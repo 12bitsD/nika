@@ -1,0 +1,508 @@
+==> [1/5] bits style check
+/Users/user/Projects/nika-bot-tool-disclosure/scripts/eval_tool_disclosure.py:1:1: BCS003: file exceeds 300 code lines actual=761 expected=<=300 fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/scripts/eval_tool_disclosure.py:180:5: BCS004: function forwards most parameters untouched to a single callee (tramp data) actual=6/6 params -> self._inner.execute expected=pass_constructed_object_or_inline fixable=no severity=warning confidence=high
+  prescription: pass a pre-built object or construct self._inner.execute at the caller instead of forwarding (arguments, call, cancel, session_id, step, turn)
+/Users/user/Projects/nika-bot-tool-disclosure/scripts/eval_tool_disclosure.py:391:1: BCS003: function exceeds 48 code lines actual=68 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/scripts/eval_tool_disclosure.py:461:1: BCS003: function exceeds 48 code lines actual=59 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/scripts/eval_tool_disclosure.py:528:28: BCS019: repeated domain string literal "eval.db" should be a named constant actual=eval.db expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "eval.db" (3 uses across 2 functions) into a module-level constant (e.g. `EVAL_DB = "eval.db"`) as a single source of truth
+/Users/user/Projects/nika-bot-tool-disclosure/scripts/eval_tool_disclosure.py:545:1: BCS003: function exceeds 48 code lines actual=78 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/scripts/eval_tool_disclosure.py:545:1: BCS003: function has more than ten local variables actual=14 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/scripts/eval_tool_disclosure.py:753:1: BCS003: function has more than ten local variables actual=15 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/scripts/eval_tool_disclosure.py:793:9: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/support.py:217:31: BCS004: function has more than four parameters actual=8 expected=<=6 fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/support.py:290:1: BCS003: function exceeds 48 code lines actual=50 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:94:7: BCS010: type names must use PascalCase actual=_m1_SlowOrEchoProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:146:7: BCS010: type names must use PascalCase actual=_m1_RateLimitedTransport expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:158:7: BCS010: type names must use PascalCase actual=_m1_RecordingHttpScheduler expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:195:7: BCS010: type names must use PascalCase actual=_m1_CloseTrackingSocket expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:203:7: BCS010: type names must use PascalCase actual=_m1_SendFailureTransport expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:213:7: BCS010: type names must use PascalCase actual=_m1_FailingAsr expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:219:7: BCS010: type names must use PascalCase actual=_m1_FakeLarkApiClient expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:270:7: BCS010: type names must use PascalCase actual=_m1_WsCallbackScheduler expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:288:1: BCS003: function exceeds 48 code lines actual=91 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:288:1: BCS003: function has more than ten local variables actual=19 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:381:1: BCS003: function exceeds 48 code lines actual=94 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:381:1: BCS003: function has more than ten local variables actual=11 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:481:1: BCS003: function exceeds 48 code lines actual=157 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:481:1: BCS003: function has more than ten local variables actual=27 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:717:1: BCS003: function exceeds 48 code lines actual=139 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:717:1: BCS003: function has more than ten local variables actual=27 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:957:1: BCS003: function exceeds 48 code lines actual=61 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:1100:1: BCS003: function has more than ten local variables actual=13 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:1133:1: BCS003: function exceeds 48 code lines actual=58 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:1133:1: BCS003: function has more than ten local variables actual=12 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:1276:1: BCS003: function exceeds 48 code lines actual=79 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:1276:1: BCS003: function has more than ten local variables actual=14 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:1452:1: BCS003: function exceeds 48 code lines actual=87 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:1452:1: BCS003: function has more than ten local variables actual=13 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:1571:1: BCS003: function exceeds 48 code lines actual=54 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:1571:1: BCS003: function has more than ten local variables actual=11 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_channels_http.py:1627:1: BCS010: type aliases must use PascalCase actual=_stage4_Stage4Stack expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_config_wiring_ssot.py:157:1: BCS003: function exceeds 48 code lines actual=49 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_config_wiring_ssot.py:296:1: BCS003: function exceeds 48 code lines actual=50 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_config_wiring_ssot.py:352:1: BCS003: function exceeds 48 code lines actual=60 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_config_wiring_ssot.py:352:1: BCS003: function has more than ten local variables actual=16 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_config_wiring_ssot.py:424:1: BCS003: function exceeds 48 code lines actual=55 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:89:7: BCS010: type names must use PascalCase actual=_m0_FailingProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:105:7: BCS010: type names must use PascalCase actual=_m0_DeltaFallbackProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:142:7: BCS010: type names must use PascalCase actual=_m0_ClosableDeltaProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:151:7: BCS010: type names must use PascalCase actual=_m0_NoRowConnection expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:159:7: BCS010: type names must use PascalCase actual=_m0_SerialCheckingBus expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:207:1: BCS003: function exceeds 48 code lines actual=84 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:207:1: BCS003: function has more than ten local variables actual=11 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:315:1: BCS003: function exceeds 48 code lines actual=110 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:315:1: BCS003: function has more than ten local variables actual=18 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:429:1: BCS003: function exceeds 48 code lines actual=148 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:429:1: BCS003: function has more than ten local variables actual=25 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:599:1: BCS003: function exceeds 48 code lines actual=71 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:599:1: BCS003: function has more than ten local variables actual=11 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:781:1: BCS003: function exceeds 48 code lines actual=75 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:781:1: BCS003: function has more than ten local variables actual=11 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:935:1: BCS003: function exceeds 48 code lines actual=55 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_foundation_config.py:1045:1: BCS003: function exceeds 48 code lines actual=54 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_ledger_export.py:46:1: BCS010: type aliases must use PascalCase actual=_stage4_Stage4Stack expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_ledger_export.py:308:1: BCS003: function exceeds 48 code lines actual=50 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:125:7: BCS010: type names must use PascalCase actual=_m3_StaticProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:149:1: BCS003: function exceeds 48 code lines actual=125 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:149:1: BCS003: function has more than ten local variables actual=15 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:280:1: BCS003: function exceeds 48 code lines actual=119 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:280:1: BCS003: function has more than ten local variables actual=17 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:401:1: BCS003: function exceeds 48 code lines actual=81 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:484:1: BCS003: function exceeds 48 code lines actual=87 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:484:1: BCS003: function has more than ten local variables actual=14 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:573:1: BCS003: function exceeds 48 code lines actual=71 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:573:1: BCS003: function has more than ten local variables actual=18 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:650:1: BCS003: function exceeds 48 code lines actual=141 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:650:1: BCS003: function has more than ten local variables actual=24 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:802:1: BCS003: function exceeds 48 code lines actual=56 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:860:1: BCS003: function exceeds 48 code lines actual=115 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:860:1: BCS003: function has more than ten local variables actual=14 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:981:1: BCS003: function exceeds 48 code lines actual=54 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:1041:1: BCS003: function exceeds 48 code lines actual=51 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:1041:1: BCS003: function has more than ten local variables actual=11 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:1096:1: BCS003: function exceeds 48 code lines actual=54 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:1154:1: BCS003: function exceeds 48 code lines actual=59 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:1338:1: BCS003: function exceeds 48 code lines actual=49 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:1571:7: BCS010: type names must use PascalCase actual=_m4_ServeWsDouble expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:1587:7: BCS010: type names must use PascalCase actual=_m4_DreamingMaintenanceDouble expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:1635:1: BCS003: function exceeds 48 code lines actual=180 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:1635:1: BCS003: function has more than ten local variables actual=37 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:1830:1: BCS003: function exceeds 48 code lines actual=75 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:1915:1: BCS003: function exceeds 48 code lines actual=66 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:1915:1: BCS003: function has more than ten local variables actual=14 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:2057:1: BCS003: function exceeds 48 code lines actual=71 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:2057:1: BCS003: function has more than ten local variables actual=13 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:2143:7: BCS010: type names must use PascalCase actual=_round10c_WikiReloadProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:2252:1: BCS003: function exceeds 48 code lines actual=99 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:2252:1: BCS003: function has more than ten local variables actual=18 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:2361:1: BCS003: function exceeds 48 code lines actual=131 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_memory_dreaming_ops.py:2361:1: BCS003: function has more than ten local variables actual=27 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_scheduler_delivery.py:92:7: BCS010: type names must use PascalCase actual=_stage3_Harness expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_scheduler_delivery.py:143:7: BCS010: type names must use PascalCase actual=_stage3_SuccessfulProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_scheduler_delivery.py:171:7: BCS010: type names must use PascalCase actual=_stage3_ConsultAndDepthProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_scheduler_delivery.py:197:7: BCS010: type names must use PascalCase actual=_stage3_FollowupAndHandoffProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_scheduler_delivery.py:274:7: BCS010: type names must use PascalCase actual=_stage3_ConsultIsolationAndSelfBlockProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_scheduler_delivery.py:503:1: BCS003: function exceeds 48 code lines actual=77 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_scheduler_delivery.py:503:1: BCS003: function has more than ten local variables actual=13 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_scheduler_delivery.py:670:7: BCS010: type names must use PascalCase actual=_round10b_FailingCardTransport expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_scheduler_delivery.py:703:58: BCS004: function has more than four parameters actual=5 expected=<=4 fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_scheduler_delivery.py:877:1: BCS003: function exceeds 48 code lines actual=51 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:135:13: BCS013: catch blocks must not return a forged success result actual=return expected=handle_or_rethrow fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:140:7: BCS010: type names must use PascalCase actual=_m2_PrefixCapturingProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:162:7: BCS010: type names must use PascalCase actual=_m2_ApprovalFlowProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:216:1: BCS003: function exceeds 48 code lines actual=92 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:216:1: BCS003: function has more than ten local variables actual=13 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:312:1: BCS003: function exceeds 48 code lines actual=136 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:312:1: BCS003: function has more than ten local variables actual=20 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:454:1: BCS003: function exceeds 48 code lines actual=131 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:454:1: BCS003: function has more than ten local variables actual=13 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:1085:1: BCS003: function exceeds 48 code lines actual=88 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:1085:1: BCS003: function has more than ten local variables actual=16 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:1177:1: BCS003: function exceeds 48 code lines actual=62 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:1243:1: BCS003: function exceeds 48 code lines actual=62 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:1433:7: BCS010: type names must use PascalCase actual=_m4_RecordingExecBackend expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:1472:7: BCS010: type names must use PascalCase actual=_m4_ManagedRuntimeDouble expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:1522:1: BCS003: function exceeds 48 code lines actual=122 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:1522:1: BCS003: function has more than ten local variables actual=22 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:1524:12: BCS011: environment values should be read at the boundary and passed explicitly actual=os.environ.get("NIKA_REQUIRE_DOCKER") expected=explicit_input fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:1650:1: BCS003: function exceeds 48 code lines actual=80 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:1650:1: BCS003: function has more than ten local variables actual=17 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:1732:1: BCS003: function exceeds 48 code lines actual=107 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:1732:1: BCS003: function has more than ten local variables actual=19 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:2337:20: BCS011: environment values should be read at the boundary and passed explicitly actual=workspace_module._run_bash_command( expected=explicit_input fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:2360:12: BCS011: environment values should be read at the boundary and passed explicitly actual=asyncio.create_task( expected=explicit_input fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:2361:9: BCS011: environment values should be read at the boundary and passed explicitly actual=workspace_module._run_bash_command( expected=explicit_input fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:2725:5: BCS011: environment values should be read at the boundary and passed explicitly actual=register_workspace_tools( expected=explicit_input fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:2729:21: BCS011: environment values should be read at the boundary and passed explicitly actual=os.environ.get("PATH", "/usr/bin:/bin") expected=explicit_input fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:2736:7: BCS010: type names must use PascalCase actual=_round10a_ManagedRuntimeDouble expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:2769:7: BCS010: type names must use PascalCase actual=_round10a_ReadBackFailureStore expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:3627:1: BCS003: function exceeds 48 code lines actual=49 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:3627:1: BCS003: function has more than ten local variables actual=11 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:4008:1: BCS003: function exceeds 48 code lines actual=56 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_shell_guard_sandbox.py:4075:12: BCS011: environment values should be read at the boundary and passed explicitly actual=os.environ.get("NIKA_REQUIRE_DOCKER") expected=explicit_input fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tool_disclosure.py:105:19: BCS004: function has more than four parameters actual=8 expected=<=6 fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tool_disclosure.py:570:1: BCS003: function exceeds 48 code lines actual=69 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tool_disclosure.py:570:1: BCS003: function has more than ten local variables actual=14 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tool_disclosure.py:641:1: BCS003: function exceeds 48 code lines actual=51 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tool_disclosure.py:710:1: BCS003: function exceeds 48 code lines actual=77 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tool_disclosure.py:710:1: BCS003: function has more than ten local variables actual=17 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tool_disclosure.py:938:1: BCS003: function exceeds 48 code lines actual=63 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tool_disclosure.py:938:1: BCS003: function has more than ten local variables actual=12 expected=<=10 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tool_disclosure.py:1381:1: BCS003: function exceeds 48 code lines actual=56 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tool_disclosure.py:1734:1: BCS003: function exceeds 48 code lines actual=68 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tools_wiki.py:103:7: BCS010: type names must use PascalCase actual=_stage1_SlowProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tools_wiki.py:117:7: BCS010: type names must use PascalCase actual=_stage1_TestHarness expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tools_wiki.py:186:7: BCS010: type names must use PascalCase actual=_stage1_RoutingTestProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tools_wiki.py:865:7: BCS010: type names must use PascalCase actual=_stage2_EchoProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tools_wiki.py:882:7: BCS010: type names must use PascalCase actual=_stage2_PocketTestHarness expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tools_wiki.py:950:7: BCS010: type names must use PascalCase actual=_stage2_NaturalLockSummaryProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tools_wiki.py:976:7: BCS010: type names must use PascalCase actual=_stage2_FlakyFeishuTransport expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tools_wiki.py:988:7: BCS010: type names must use PascalCase actual=_stage2_EscalationFailureTransport expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tools_wiki.py:1058:5: BCS011: environment values should be read at the boundary and passed explicitly actual=(ws / "test_env.py").write_text( expected=explicit_input fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tools_wiki.py:1510:7: BCS010: type names must use PascalCase actual=_round9a_ImmediateProvider expected=PascalCase fixable=no severity=warning confidence=high
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tools_wiki.py:1518:1: BCS003: function exceeds 48 code lines actual=64 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tools_wiki.py:1645:1: BCS003: function exceeds 48 code lines actual=130 expected=<=48 fixable=no severity=warning confidence=low
+/Users/user/Projects/nika-bot-tool-disclosure/tests/test_tools_wiki.py:1645:1: BCS003: function has more than ten local variables actual=22 expected=<=10 fixable=no severity=warning confidence=low
+nika/attachments.py:188:19: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=session_key: str, filename: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `session_key` and `filename` to enforce keyword-only arguments
+nika/auth.py:194:54: BCS019: repeated domain string literal "too_many_attempts" should be a named constant actual=too_many_attempts expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "too_many_attempts" (3 uses across 2 functions) into a module-level constant (e.g. `TOO_MANY_ATTEMPTS = "too_many_attempts"`) as a single source of truth
+nika/cli.py:166:1: BCS004: function forwards most parameters untouched to a single callee (tramp data) actual=7/7 params -> _build_dreaming_engine_impl expected=pass_constructed_object_or_inline fixable=no severity=warning confidence=high
+  prescription: pass a pre-built object or construct _build_dreaming_engine_impl at the caller instead of forwarding (cfg, fallback_provider, ledger, main_routing, memory_dir, store, wiki_registry)
+nika/cli.py:166:27: BCS004: function has more than four parameters actual=7 expected=<=6 fixable=no severity=warning confidence=high
+nika/cli.py:233:1: BCS003: function has more than ten local variables actual=13 expected=<=10 fixable=no severity=warning confidence=low
+nika/config.py:1:1: BCS003: file exceeds 300 code lines actual=475 expected=<=300 fixable=no severity=warning confidence=high
+nika/daemon/assembly.py:1:1: BCS003: file exceeds 300 code lines actual=510 expected=<=300 fixable=no severity=warning confidence=high
+nika/daemon/assembly.py:150:28: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=doc_token: str, comment_id: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `doc_token` and `comment_id` to enforce keyword-only arguments
+nika/daemon/assembly.py:183:21: BCS019: repeated domain string literal "NIKA_FEISHU_ALLOWLIST" should be a named constant actual=NIKA_FEISHU_ALLOWLIST expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "NIKA_FEISHU_ALLOWLIST" (3 uses across 3 functions) into a module-level constant (e.g. `NIKA_FEISHU_ALLOWLIST = "NIKA_FEISHU_ALLOWLIST"`) as a single source of truth
+nika/daemon/assembly.py:209:5: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/daemon/assembly.py:253:1: BCS003: function exceeds 48 code lines actual=57 expected=<=48 fixable=no severity=warning confidence=low
+nika/daemon/assembly.py:253:28: BCS004: function has more than four parameters actual=7 expected=<=6 fixable=no severity=warning confidence=high
+nika/daemon/assembly.py:315:26: BCS004: function has more than four parameters actual=7 expected=<=6 fixable=no severity=warning confidence=high
+nika/daemon/assembly.py:344:1: BCS004: function forwards most parameters untouched to a single callee (tramp data) actual=5/9 params -> HttpDaemonDeps expected=pass_constructed_object_or_inline fixable=no severity=warning confidence=high
+  prescription: pass a pre-built object or construct HttpDaemonDeps at the caller instead of forwarding (attachments, auth, bus, ledger, status_provider)
+nika/daemon/assembly.py:344:22: BCS004: function has more than four parameters actual=9 expected=<=6 fixable=no severity=warning confidence=high
+nika/daemon/assembly.py:470:33: BCS004: function has more than four parameters actual=10 expected=<=6 fixable=no severity=warning confidence=high
+nika/daemon/assembly.py:536:1: BCS003: function exceeds 48 code lines actual=50 expected=<=48 fixable=no severity=warning confidence=low
+nika/daemon/assembly.py:536:1: BCS003: function has more than ten local variables actual=15 expected=<=10 fixable=no severity=warning confidence=low
+nika/daemon/assembly.py:628:1: BCS004: function forwards most parameters untouched to a single callee (tramp data) actual=7/9 params -> _assemble_serve_tool_runtime expected=pass_constructed_object_or_inline fixable=no severity=warning confidence=high
+  prescription: pass a pre-built object or construct _assemble_serve_tool_runtime at the caller instead of forwarding (callback_http, env, feishu_doc_transport, lark_cli_available, ledger, store, yomi)
+nika/daemon/assembly.py:628:35: BCS004: function has more than four parameters actual=9 expected=<=6 fixable=no severity=warning confidence=high
+nika/daemon/lifecycle.py:1:1: BCS003: file exceeds 300 code lines actual=556 expected=<=300 fixable=no severity=warning confidence=high
+nika/daemon/lifecycle.py:225:9: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/daemon/lifecycle.py:284:9: BCS013: catch blocks must not return a forged success result actual=return expected=handle_or_rethrow fixable=no severity=warning confidence=low
+nika/daemon/lifecycle.py:335:1: BCS003: function exceeds 48 code lines actual=327 expected=<=48 fixable=no severity=warning confidence=low
+nika/daemon/lifecycle.py:335:1: BCS003: function has more than ten local variables actual=60 expected=<=10 fixable=no severity=warning confidence=low
+nika/daemon/lifecycle.py:505:21: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/daemon/lifecycle.py:521:13: BCS003: function exceeds 48 code lines actual=102 expected=<=48 fixable=no severity=warning confidence=low
+nika/daemon/lifecycle.py:521:13: BCS003: function has more than ten local variables actual=21 expected=<=10 fixable=no severity=warning confidence=low
+nika/daemon/lifecycle.py:583:21: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/daemon/lifecycle.py:597:25: BCS013: catch blocks must not return a forged success result actual=return expected=handle_or_rethrow fixable=no severity=warning confidence=low
+nika/daemon/maintenance.py:25:27: BCS004: function has more than four parameters actual=9 expected=<=6 fixable=no severity=warning confidence=high
+nika/db.py:1:1: BCS003: file exceeds 300 code lines actual=886 expected=<=300 fixable=no severity=warning confidence=high
+nika/db.py:440:35: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=thread_key: str, task_id: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `thread_key` and `task_id` to enforce keyword-only arguments
+nika/db.py:464:37: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=task_id: str, now: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `task_id` and `now` to enforce keyword-only arguments
+nika/db.py:526:9: BCS018: instance method never uses self/this and belongs outside the class (pseudo-OO) actual=NikaLedger._resolve_initial_specialist expected=cohesive_encapsulated_class fixable=no severity=warning confidence=high
+  prescription: extract as a module-level function, or move it onto the object it actually manipulates (or mark @staticmethod if intentional)
+nika/db.py:586:29: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=active_id: str, now: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `active_id` and `now` to enforce keyword-only arguments
+nika/db.py:737:31: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=task_id: str, final_message_id: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `task_id` and `final_message_id` to enforce keyword-only arguments
+nika/db.py:793:31: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=task_id: str, final_message_id: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `task_id` and `final_message_id` to enforce keyword-only arguments
+nika/delivery.py:122:5: BCS003: function exceeds 48 code lines actual=59 expected=<=48 fixable=no severity=warning confidence=low
+nika/delivery.py:198:13: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/delivery.py:232:29: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=text: str, alert_reason: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `text` and `alert_reason` to enforce keyword-only arguments
+nika/dreaming.py:1:1: BCS003: file exceeds 300 code lines actual=381 expected=<=300 fixable=no severity=warning confidence=high
+nika/dreaming.py:276:1: BCS003: function has more than ten local variables actual=11 expected=<=10 fixable=no severity=warning confidence=low
+nika/eval/fixtures.py:114:19: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=event_id: str, event_date: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `event_id` and `event_date` to enforce keyword-only arguments
+nika/eval/fixtures.py:143:22: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=delivery_id: str, callback_token: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `delivery_id` and `callback_token` to enforce keyword-only arguments
+nika/eval/fixtures.py:184:23: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=path: str, auth: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `path` and `auth` to enforce keyword-only arguments
+nika/eval/fixtures.py:201:32: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=did: str, auth: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `did` and `auth` to enforce keyword-only arguments
+nika/eval/fixtures.py:284:23: BCS019: repeated domain string literal "todo.toggle" should be a named constant actual=todo.toggle expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "todo.toggle" (3 uses across 2 functions) into a module-level constant (e.g. `TODO_TOGGLE = "todo.toggle"`) as a single source of truth
+nika/eval/fixtures.py:284:50: BCS019: repeated domain string literal "todo.delete" should be a named constant actual=todo.delete expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "todo.delete" (3 uses across 2 functions) into a module-level constant (e.g. `TODO_DELETE = "todo.delete"`) as a single source of truth
+nika/eval/runner.py:234:20: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=feature: str, case_id: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `feature` and `case_id` to enforce keyword-only arguments
+nika/eval/runner.py:258:30: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=feature: str, case_id: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `feature` and `case_id` to enforce keyword-only arguments
+nika/eval/runner.py:288:23: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=feat: str, cid: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `feat` and `cid` to enforce keyword-only arguments
+nika/eval/stage1.py:141:1: BCS003: function has more than ten local variables actual=11 expected=<=10 fixable=no severity=warning confidence=low
+nika/eval/stage2.py:1:1: BCS003: file exceeds 300 code lines actual=308 expected=<=300 fixable=no severity=warning confidence=high
+nika/eval/stage2.py:238:30: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=did: str, cbk: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `did` and `cbk` to enforce keyword-only arguments
+nika/eval/stage2.py:256:1: BCS003: function exceeds 48 code lines actual=49 expected=<=48 fixable=no severity=warning confidence=low
+nika/eval/stage3.py:1:1: BCS003: file exceeds 300 code lines actual=347 expected=<=300 fixable=no severity=warning confidence=high
+nika/eval/stage3.py:147:13: BCS019: repeated domain string literal "discount.py" should be a named constant actual=discount.py expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "discount.py" (3 uses across 3 functions) into a module-level constant (e.g. `DISCOUNT_PY = "discount.py"`) as a single source of truth
+nika/eval/stage3.py:156:13: BCS019: repeated domain string literal "test_discount.py" should be a named constant actual=test_discount.py expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "test_discount.py" (3 uses across 2 functions) into a module-level constant (e.g. `TEST_DISCOUNT_PY = "test_discount.py"`) as a single source of truth
+nika/eval/stage3.py:198:1: BCS003: function has more than ten local variables actual=11 expected=<=10 fixable=no severity=warning confidence=low
+nika/eval/stage4.py:96:34: BCS019: repeated domain string literal "http://pocket.local" should be a named constant actual=http://pocket.local expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "http://pocket.local" (3 uses across 3 functions) into a module-level constant (e.g. `HTTP_POCKET_LOCAL = "http://pocket.local"`) as a single source of truth
+nika/events.py:58:5: BCS004: function forwards most parameters untouched to a single callee (tramp data) actual=5/6 params -> self._ledger.append_output_event expected=pass_constructed_object_or_inline fixable=no severity=warning confidence=high
+  prescription: pass a pre-built object or construct self._ledger.append_output_event at the caller instead of forwarding (kind, payload, session_id, specialist, task_id)
+nika/events.py:123:5: BCS003: function has more than ten local variables actual=13 expected=<=10 fixable=no severity=warning confidence=low
+nika/events.py:175:17: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/extensions.py:207:24: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=session_id: str, specialist: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `session_id` and `specialist` to enforce keyword-only arguments
+nika/feishu.py:1:1: BCS003: file exceeds 300 code lines actual=608 expected=<=300 fixable=no severity=warning confidence=high
+nika/feishu.py:82:28: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=doc_token: str, comment_id: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `doc_token` and `comment_id` to enforce keyword-only arguments
+nika/feishu.py:150:25: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=state: str, thread_key: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `state` and `thread_key` to enforce keyword-only arguments
+nika/feishu.py:229:5: BCS003: function exceeds 48 code lines actual=52 expected=<=48 fixable=no severity=warning confidence=low
+nika/feishu.py:229:5: BCS004: function forwards most parameters untouched to a single callee (tramp data) actual=4/5 params -> build_cardkit2_payload expected=pass_constructed_object_or_inline fixable=no severity=warning confidence=high
+  prescription: pass a pre-built object or construct build_cardkit2_payload at the caller instead of forwarding (approval_id, state, text, thread_key)
+nika/feishu.py:288:5: BCS004: function forwards most parameters untouched to a single callee (tramp data) actual=4/5 params -> build_cardkit2_payload expected=pass_constructed_object_or_inline fixable=no severity=warning confidence=high
+  prescription: pass a pre-built object or construct build_cardkit2_payload at the caller instead of forwarding (approval_id, state, text, thread_key)
+nika/feishu.py:324:28: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=doc_token: str, comment_id: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `doc_token` and `comment_id` to enforce keyword-only arguments
+nika/feishu.py:440:28: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=doc_token: str, comment_id: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `doc_token` and `comment_id` to enforce keyword-only arguments
+nika/feishu.py:471:25: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=text: str, state: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `text` and `state` to enforce keyword-only arguments
+nika/feishu.py:486:26: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=text: str, state: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `text` and `state` to enforce keyword-only arguments
+nika/feishu.py:515:17: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/feishu.py:525:17: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/feishu.py:547:21: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/feishu.py:558:13: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/feishu_doc.py:1:1: BCS003: file exceeds 300 code lines actual=369 expected=<=300 fixable=no severity=warning confidence=high
+nika/feishu_doc.py:179:17: BCS019: repeated domain string literal "--doc" should be a named constant actual=--doc expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "--doc" (3 uses across 3 functions) into a module-level constant (e.g. `DOC = "--doc"`) as a single source of truth
+nika/feishu_doc.py:183:17: BCS019: repeated domain string literal "--as" should be a named constant actual=--as expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "--as" (3 uses across 3 functions) into a module-level constant (e.g. `AS = "--as"`) as a single source of truth
+nika/feishu_doc.py:333:1: BCS003: function has more than ten local variables actual=13 expected=<=10 fixable=no severity=warning confidence=low
+nika/feishu_doc.py:436:9: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/feishu_live.py:1:1: BCS003: file exceeds 300 code lines actual=682 expected=<=300 fixable=no severity=warning confidence=high
+nika/feishu_live.py:161:1: BCS004: parameters repeatedly travel together across functions (data clump) actual=(asr, attachments, fetcher) in 3 functions expected=group_into_value_object fixable=no severity=warning confidence=high
+  prescription: group co-occurring parameters (asr, attachments, fetcher) used by parse_feishu_multimodal_message, _extract_media_and_text, _save_standalone_media into a frozen dataclass/struct
+nika/feishu_live.py:212:5: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/feishu_live.py:241:1: BCS004: parameters repeatedly travel together across functions (data clump) actual=(attachments, fetcher, mid, parsed) in 3 functions expected=group_into_value_object fixable=no severity=warning confidence=high
+  prescription: group co-occurring parameters (attachments, fetcher, mid, parsed) used by _save_post_media, _extract_media_and_text, _save_standalone_media into a frozen dataclass/struct
+nika/feishu_live.py:298:1: BCS003: function has more than ten local variables actual=12 expected=<=10 fixable=no severity=warning confidence=low
+nika/feishu_live.py:424:17: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/feishu_live.py:481:33: BCS019: repeated default/config value `timeout=5` lacks a single source of truth actual=timeout=5 expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: define a shared default constant for `timeout` (5, 4 uses across 3 functions) instead of repeating the literal
+nika/feishu_live.py:487:5: BCS003: function exceeds 48 code lines actual=56 expected=<=48 fixable=no severity=warning confidence=low
+nika/feishu_live.py:487:5: BCS003: function has more than ten local variables actual=11 expected=<=10 fixable=no severity=warning confidence=low
+nika/feishu_live.py:496:13: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/feishu_live.py:498:17: BCS013: catch blocks must not return a forged success result actual=return expected=handle_or_rethrow fixable=no severity=warning confidence=low
+nika/feishu_live.py:734:17: BCS013: catch blocks must not return a forged success result actual=return expected=handle_or_rethrow fixable=no severity=warning confidence=low
+nika/http_app.py:1:1: BCS003: file exceeds 300 code lines actual=593 expected=<=300 fixable=no severity=warning confidence=high
+nika/http_app.py:156:39: BCS019: repeated domain string literal "unauthorized" should be a named constant actual=unauthorized expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "unauthorized" (3 uses across 3 functions) into a module-level constant (e.g. `UNAUTHORIZED = "unauthorized"`) as a single source of truth
+nika/http_app.py:185:33: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=last_seq: int, max_events: int expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `last_seq` and `max_events` to enforce keyword-only arguments
+nika/http_app.py:210:28: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=after_seq: int, max_events: int expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `after_seq` and `max_events` to enforce keyword-only arguments
+nika/http_app.py:210:28: BCS004: function has more than four parameters actual=5 expected=<=4 fixable=no severity=warning confidence=high
+nika/http_app.py:246:43: BCS019: repeated domain string literal "payload_too_large" should be a named constant actual=payload_too_large expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "payload_too_large" (6 uses across 5 functions) into a module-level constant (e.g. `PAYLOAD_TOO_LARGE = "payload_too_large"`) as a single source of truth
+nika/http_app.py:249:43: BCS019: repeated domain string literal "invalid_json" should be a named constant actual=invalid_json expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "invalid_json" (4 uses across 4 functions) into a module-level constant (e.g. `INVALID_JSON = "invalid_json"`) as a single source of truth
+nika/http_app.py:368:23: BCS019: repeated domain string literal "attachments_unavailable" should be a named constant actual=attachments_unavailable expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "attachments_unavailable" (3 uses across 3 functions) into a module-level constant (e.g. `ATTACHMENTS_UNAVAILABLE = "attachments_unavailable"`) as a single source of truth
+nika/http_app.py:429:1: BCS003: function exceeds 48 code lines actual=118 expected=<=48 fixable=no severity=warning confidence=low
+nika/http_app.py:429:1: BCS003: function has more than ten local variables actual=14 expected=<=10 fixable=no severity=warning confidence=low
+nika/http_app.py:594:1: BCS003: function exceeds 48 code lines actual=60 expected=<=48 fixable=no severity=warning confidence=low
+nika/http_app.py:758:17: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/lark_tools.py:1:1: BCS003: file exceeds 300 code lines actual=450 expected=<=300 fixable=no severity=warning confidence=high
+nika/lark_tools.py:93:11: BCS011: environment values should be read at the boundary and passed explicitly actual=dict(os.environ) expected=explicit_input fixable=no severity=warning confidence=high
+nika/lark_tools.py:113:22: BCS019: repeated domain string literal "--as" should be a named constant actual=--as expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "--as" (6 uses across 6 functions) into a module-level constant (e.g. `AS = "--as"`) as a single source of truth
+nika/lark_tools.py:147:1: BCS003: cognitive complexity exceeds fifteen (cognitive_v1 shadow) actual=16 expected=<=15 fixable=no severity=warning confidence=high
+  hotspots: if@L159(+3), if@L162(+3), if@L164(+3)
+nika/lark_tools.py:230:5: BCS005: collapsible nested if statements actual=nested_if expected=combined_condition fixable=no severity=warning confidence=high
+nika/lark_tools.py:420:31: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=expected_text: str, identity: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `expected_text` and `identity` to enforce keyword-only arguments
+nika/lark_tools.py:469:1: BCS003: function exceeds 48 code lines actual=69 expected=<=48 fixable=no severity=warning confidence=low
+nika/models.py:225:5: BCS004: parameters repeatedly travel together across functions (data clump) actual=(attempt, cancel, emit, request) in 4 functions expected=group_into_value_object fixable=no severity=warning confidence=high
+  prescription: group co-occurring parameters (attempt, cancel, emit, request) used by _invoke, _run_with_fallback, complete, complete_with_preview into a frozen dataclass/struct
+nika/ops.py:1:1: BCS003: file exceeds 300 code lines actual=353 expected=<=300 fixable=no severity=warning confidence=high
+nika/ops.py:125:1: BCS003: function exceeds 48 code lines actual=61 expected=<=48 fixable=no severity=warning confidence=low
+nika/ops.py:125:1: BCS003: function has more than ten local variables actual=12 expected=<=10 fixable=no severity=warning confidence=low
+nika/ops.py:198:1: BCS003: function exceeds 48 code lines actual=52 expected=<=48 fixable=no severity=warning confidence=low
+nika/ops.py:198:5: BCS014: unused private function actual=_cmd_check expected=used_or_deleted fixable=no severity=warning confidence=high
+nika/ops.py:229:9: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/ops.py:265:5: BCS014: unused private function actual=_cmd_status expected=used_or_deleted fixable=no severity=warning confidence=high
+nika/packs.py:65:23: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=full_prompt: str, compaction_prompt: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `full_prompt` and `compaction_prompt` to enforce keyword-only arguments
+nika/packs.py:97:23: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=red_lines: str, compaction_prompt: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `red_lines` and `compaction_prompt` to enforce keyword-only arguments
+nika/pocket.py:1:1: BCS003: file exceeds 300 code lines actual=347 expected=<=300 fixable=no severity=warning confidence=high
+nika/pocket.py:125:17: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=base_url: str, token: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `base_url` and `token` to enforce keyword-only arguments
+nika/pocket.py:442:17: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/proc.py:118:1: BCS003: function exceeds 48 code lines actual=52 expected=<=48 fixable=no severity=warning confidence=low
+nika/proc.py:118:30: BCS004: function has more than four parameters actual=7 expected=<=6 fixable=no severity=warning confidence=high
+nika/sandbox.py:1:1: BCS003: file exceeds 300 code lines actual=608 expected=<=300 fixable=no severity=warning confidence=high
+nika/sandbox.py:85:1: BCS004: function forwards most parameters untouched to a single callee (tramp data) actual=4/5 params -> run_bounded_process expected=pass_constructed_object_or_inline fixable=no severity=warning confidence=high
+  prescription: pass a pre-built object or construct run_bounded_process at the caller instead of forwarding (argv, cancel, cwd, env)
+nika/sandbox.py:217:14: BCS019: repeated domain string literal "/bin/sh" should be a named constant actual=/bin/sh expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "/bin/sh" (4 uses across 4 functions) into a module-level constant (e.g. `BIN_SH = "/bin/sh"`) as a single source of truth
+nika/sandbox.py:217:25: BCS019: repeated domain string literal "-lc" should be a named constant actual=-lc expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "-lc" (4 uses across 4 functions) into a module-level constant (e.g. `LC = "-lc"`) as a single source of truth
+nika/sandbox.py:296:25: BCS019: repeated default/config value `max_seconds=10` lacks a single source of truth actual=max_seconds=10 expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: define a shared default constant for `max_seconds` (10, 4 uses across 4 functions) instead of repeating the literal
+nika/sandbox.py:457:1: BCS003: cognitive complexity exceeds fifteen (cognitive_v1 shadow) actual=21 expected=<=15 fixable=no severity=warning confidence=high
+  hotspots: ternary@L473(+4), if@L469(+3), for@L471(+3)
+nika/sandbox.py:571:13: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/sandbox.py:652:1: BCS003: function exceeds 48 code lines actual=86 expected=<=48 fixable=no severity=warning confidence=low
+nika/sandbox.py:652:1: BCS003: function has more than ten local variables actual=15 expected=<=10 fixable=no severity=warning confidence=low
+nika/sandbox.py:717:15: BCS011: environment values should be read at the boundary and passed explicitly actual=_sanitize_env(os.environ) expected=explicit_input fixable=no severity=warning confidence=high
+nika/scheduler.py:1:1: BCS003: file exceeds 300 code lines actual=840 expected=<=300 fixable=no severity=warning confidence=high
+nika/scheduler.py:382:5: BCS003: function exceeds 48 code lines actual=70 expected=<=48 fixable=no severity=warning confidence=low
+nika/scheduler.py:382:5: BCS003: function has more than ten local variables actual=14 expected=<=10 fixable=no severity=warning confidence=low
+nika/scheduler.py:538:35: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=task_id: str, error: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `task_id` and `error` to enforce keyword-only arguments
+nika/scheduler.py:551:9: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/scheduler.py:554:5: BCS003: function exceeds 48 code lines actual=55 expected=<=48 fixable=no severity=warning confidence=low
+nika/scheduler.py:700:9: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/scheduler.py:872:5: BCS003: function exceeds 48 code lines actual=56 expected=<=48 fixable=no severity=warning confidence=low
+nika/schedules.py:35:1: BCS003: cognitive complexity exceeds fifteen (cognitive_v1 shadow) actual=16 expected=<=15 fixable=no severity=warning confidence=high
+  hotspots: if@L45(+3), if@L39(+2), if@L42(+2)
+nika/schedules.py:129:43: BCS019: repeated domain string literal "+00:00" should be a named constant actual=+00:00 expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "+00:00" (6 uses across 2 functions) into a module-level constant (e.g. `00_00 = "+00:00"`) as a single source of truth
+nika/schedules.py:159:13: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/shell_guard/parser.py:59:1: BCS003: cognitive complexity exceeds fifteen (cognitive_v1 shadow) actual=19 expected=<=15 fixable=no severity=warning confidence=high
+  hotspots: if@L77(+3), if@L83(+3), if@L66(+2)
+nika/shell_guard/parser.py:94:1: BCS003: cognitive complexity exceeds fifteen (cognitive_v1 shadow) actual=16 expected=<=15 fixable=no severity=warning confidence=high
+  hotspots: if@L102(+3), if@L108(+3), if@L98(+2)
+nika/shell_guard/policy.py:1:1: BCS003: file exceeds 300 code lines actual=517 expected=<=300 fixable=no severity=warning confidence=high
+nika/tool_compact.py:233:5: BCS004: function forwards most parameters untouched to a single callee (tramp data) actual=6/6 params -> self._inner.execute expected=pass_constructed_object_or_inline fixable=no severity=warning confidence=high
+  prescription: pass a pre-built object or construct self._inner.execute at the caller instead of forwarding (arguments, call, cancel, session_id, step, turn)
+nika/tools.py:1:1: BCS003: file exceeds 300 code lines actual=656 expected=<=300 fixable=no severity=warning confidence=high
+nika/tools.py:92:28: BCS004: function has more than four parameters actual=5 expected=<=4 fixable=no severity=warning confidence=high
+nika/tools.py:196:5: BCS003: function has more than ten local variables actual=15 expected=<=10 fixable=no severity=warning confidence=low
+nika/tools.py:453:5: BCS003: function has more than ten local variables actual=12 expected=<=10 fixable=no severity=warning confidence=low
+nika/wiki.py:1:1: BCS003: file exceeds 300 code lines actual=374 expected=<=300 fixable=no severity=warning confidence=high
+nika/wiki.py:60:14: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=pos: int, total: int expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `pos` and `total` to enforce keyword-only arguments
+nika/wiki.py:154:18: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=repo_filter: str, query: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `repo_filter` and `query` to enforce keyword-only arguments
+nika/wiki.py:210:5: BCS013: catch-all handlers must rethrow or translate at a system boundary actual=unrestricted_catch_all expected=rethrow_or_translate fixable=no severity=warning confidence=low
+nika/wiki.py:226:17: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=repo_name: str, rev: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `repo_name` and `rev` to enforce keyword-only arguments
+nika/wiki.py:375:26: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=action: str, repo_name: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `action` and `repo_name` to enforce keyword-only arguments
+nika/wiki_registry.py:1:1: BCS003: file exceeds 300 code lines actual=569 expected=<=300 fixable=no severity=warning confidence=high
+nika/wiki_registry.py:140:21: BCS019: repeated domain string literal "INDEX.md" should be a named constant actual=INDEX.md expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "INDEX.md" (8 uses across 5 functions) into a module-level constant (e.g. `INDEX_MD = "INDEX.md"`) as a single source of truth
+nika/wiki_registry.py:187:1: BCS003: cognitive complexity exceeds fifteen (cognitive_v1 shadow) actual=16 expected=<=15 fixable=no severity=warning confidence=high
+  hotspots: if@L197(+3), if@L201(+3), if@L192(+2)
+nika/wiki_registry.py:216:44: BCS019: repeated domain string literal "%Y-%m-%d" should be a named constant actual=%Y-%m-%d expected=named_module_constant fixable=no severity=warning confidence=high
+  prescription: extract "%Y-%m-%d" (3 uses across 3 functions) into a module-level constant (e.g. `Y_M_D = "%Y-%m-%d"`) as a single source of truth
+nika/wiki_registry.py:281:5: BCS003: function has more than ten local variables actual=13 expected=<=10 fixable=no severity=warning confidence=low
+nika/wiki_registry.py:281:9: BCS018: instance method never uses self/this and belongs outside the class (pseudo-OO) actual=WikiRegistry._scan_repo expected=cohesive_encapsulated_class fixable=no severity=warning confidence=high
+  prescription: extract as a module-level function, or move it onto the object it actually manipulates (or mark @staticmethod if intentional)
+nika/wiki_registry.py:345:9: BCS018: instance method never uses self/this and belongs outside the class (pseudo-OO) actual=WikiRegistry._enforce_write_boundary expected=cohesive_encapsulated_class fixable=no severity=warning confidence=high
+  prescription: extract as a module-level function, or move it onto the object it actually manipulates (or mark @staticmethod if intentional)
+nika/wiki_registry.py:375:9: BCS018: instance method never uses self/this and belongs outside the class (pseudo-OO) actual=WikiRegistry._validate_and_postprocess expected=cohesive_encapsulated_class fixable=no severity=warning confidence=high
+  prescription: extract as a module-level function, or move it onto the object it actually manipulates (or mark @staticmethod if intentional)
+nika/wiki_registry.py:401:5: BCS003: function exceeds 48 code lines actual=52 expected=<=48 fixable=no severity=warning confidence=low
+nika/wiki_registry.py:401:5: BCS003: function has more than ten local variables actual=12 expected=<=10 fixable=no severity=warning confidence=low
+nika/wiki_registry.py:401:30: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=repo: str, rel_path: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `repo` and `rel_path` to enforce keyword-only arguments
+nika/wiki_registry.py:456:20: BCS004: function has more than four parameters actual=7 expected=<=6 fixable=no severity=warning confidence=high
+nika/wiki_registry.py:512:1: BCS004: function mutates multiple output container parameters instead of returning a value actual=backlog, orphans, stale, titles expected=return_structured_result fixable=no severity=warning confidence=high
+  prescription: return a frozen dataclass/struct containing (backlog, orphans, stale, titles) instead of mutating caller containers
+nika/wiki_registry.py:512:21: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=rel: str, text: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `rel` and `text` to enforce keyword-only arguments
+nika/wiki_registry.py:512:21: BCS004: function has more than four parameters actual=9 expected=<=6 fixable=no severity=warning confidence=high
+nika/wiki_registry.py:542:1: BCS003: function has more than ten local variables actual=14 expected=<=10 fixable=no severity=warning confidence=low
+nika/workspace.py:1:1: BCS003: file exceeds 300 code lines actual=350 expected=<=300 fixable=no severity=warning confidence=high
+nika/workspace.py:192:16: BCS004: adjacent positional parameters share the same primitive type (easy to swap at call sites) actual=old_text: str, new_text: str expected=keyword_only_or_named_options fixable=no severity=warning confidence=high
+  prescription: insert `*` before `old_text` and `new_text` to enforce keyword-only arguments
+hint: prefer refactoring; if unavoidable, register bits:prove(BCS003[, test=name]): <minimal reason>; <concrete risk> (budget: 1 per change)
+hint: prefer refactoring; if unavoidable, register bits:prove(BCS004[, test=name]): <minimal reason>; <concrete risk> (budget: 1 per change)
+hint: prefer refactoring; if unavoidable, register bits:prove(BCS005[, test=name]): <minimal reason>; <concrete risk> (budget: 1 per change)
+hint: prefer refactoring; if unavoidable, register bits:prove(BCS011[, test=name]): <minimal reason>; <concrete risk> (budget: 1 per change)
+hint: prefer refactoring; if unavoidable, register bits:prove(BCS014[, test=name]): <minimal reason>; <concrete risk> (budget: 1 per change)
+hint: prefer refactoring; if unavoidable, register bits:prove(BCS018[, test=name]): <minimal reason>; <concrete risk> (budget: 1 per change)
+hint: prefer refactoring; if unavoidable, register bits:prove(BCS019[, test=name]): <minimal reason>; <concrete risk> (budget: 1 per change)
+Scanned: 73 files
+Violations: 0
+Warnings: 346
+Improving: 0
+Fixable: 0
+Suppressed: 0
+Skipped (unsupported): 0
+Scan errors: 0
+Result: WARNING
+==> [2/5] ruff check
+All checks passed!
+==> [3/5] mypy --strict
+Success: no issues found in 77 source files
+==> [4/5] pytest
+============================= test session starts ==============================
+platform darwin -- Python 3.11.18, pytest-9.2.0, pluggy-1.7.0
+cachedir: .local/cache/pytest
+rootdir: /Users/user/Projects/nika-bot-tool-disclosure
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.16.0, asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collected 631 items
+
+tests/test_channels_http.py .............................                [  4%]
+tests/test_config_wiring_ssot.py ...........                             [  6%]
+tests/test_foundation_config.py ........................................ [ 12%]
+...                                                                      [ 13%]
+tests/test_ledger_export.py ..............                               [ 15%]
+tests/test_memory_dreaming_ops.py ....................................   [ 21%]
+tests/test_scheduler_delivery.py ..............................          [ 25%]
+tests/test_shell_guard_sandbox.py ...................................... [ 31%]
+........................................................................ [ 43%]
+........................................................................ [ 54%]
+........................................................................ [ 66%]
+........................................................................ [ 77%]
+.................................                                        [ 82%]
+tests/test_tool_disclosure.py .......................................... [ 89%]
+......                                                                   [ 90%]
+tests/test_tools_wiki.py ............................................... [ 97%]
+..............                                                           [100%]
+
+=============================== warnings summary ===============================
+../nika-bot/.venv/lib/python3.11/site-packages/lark_oapi/ws/pb/google/__init__.py:2
+  /Users/user/Projects/nika-bot/.venv/lib/python3.11/site-packages/lark_oapi/ws/pb/google/__init__.py:2: DeprecationWarning: pkg_resources is deprecated as an API. See https://setuptools.pypa.io/en/latest/pkg_resources.html
+    __import__('pkg_resources').declare_namespace(__name__)
+
+../nika-bot/.venv/lib/python3.11/site-packages/lark_oapi/ws/pb/google/__init__.py:2
+  /Users/user/Projects/nika-bot/.venv/lib/python3.11/site-packages/lark_oapi/ws/pb/google/__init__.py:2: DeprecationWarning: Deprecated call to `pkg_resources.declare_namespace('lark_oapi.ws.pb.google')`.
+  Implementing implicit namespace packages (as specified in PEP 420) is preferred to `pkg_resources.declare_namespace`. See https://setuptools.pypa.io/en/latest/references/keywords.html#keyword-namespace-packages
+    __import__('pkg_resources').declare_namespace(__name__)
+
+../nika-bot/.venv/lib/python3.11/site-packages/pkg_resources/__init__.py:2559
+  /Users/user/Projects/nika-bot/.venv/lib/python3.11/site-packages/pkg_resources/__init__.py:2559: DeprecationWarning: Deprecated call to `pkg_resources.declare_namespace('lark_oapi.ws.pb')`.
+  Implementing implicit namespace packages (as specified in PEP 420) is preferred to `pkg_resources.declare_namespace`. See https://setuptools.pypa.io/en/latest/references/keywords.html#keyword-namespace-packages
+    declare_namespace(parent)
+
+../nika-bot/.venv/lib/python3.11/site-packages/pkg_resources/__init__.py:2559
+  /Users/user/Projects/nika-bot/.venv/lib/python3.11/site-packages/pkg_resources/__init__.py:2559: DeprecationWarning: Deprecated call to `pkg_resources.declare_namespace('lark_oapi.ws')`.
+  Implementing implicit namespace packages (as specified in PEP 420) is preferred to `pkg_resources.declare_namespace`. See https://setuptools.pypa.io/en/latest/references/keywords.html#keyword-namespace-packages
+    declare_namespace(parent)
+
+../nika-bot/.venv/lib/python3.11/site-packages/pkg_resources/__init__.py:2559
+  /Users/user/Projects/nika-bot/.venv/lib/python3.11/site-packages/pkg_resources/__init__.py:2559: DeprecationWarning: Deprecated call to `pkg_resources.declare_namespace('lark_oapi')`.
+  Implementing implicit namespace packages (as specified in PEP 420) is preferred to `pkg_resources.declare_namespace`. See https://setuptools.pypa.io/en/latest/references/keywords.html#keyword-namespace-packages
+    declare_namespace(parent)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================= 631 passed, 5 warnings in 25.10s =======================
+==> [5/5] dead-code & hygiene check
+HYGIENE_OK: zero dead public symbols, zero secret/endpoint leaks
+VERIFY_ALL_GREEN

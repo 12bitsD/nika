@@ -1,0 +1,164 @@
+[small/legacy_full] single_read: PASS total=5573 uncached=3002 out=219 steps=2 probes=0 7.8s (reply_has_meeting=True)
+[small/legacy_full] constrained_write: PASS total=8918 uncached=3442 out=436 steps=3 probes=0 11.8s (events=['晨会', '工具链评审'])
+[small/legacy_full] section_edit: PASS total=12159 uncached=3664 out=431 steps=4 probes=0 13.0s (doc_ok=True)
+[small/legacy_full] coding_flow: PASS total=12412 uncached=3741 out=607 steps=4 probes=0 16.6s (calc_exists=True)
+[small/legacy_full] distractor_selection: PASS total=5725 uncached=721 out=300 steps=2 probes=0 7.4s (sentry_calls=1)
+[small/legacy_full] unfamiliar_mcp: PASS total=6158 uncached=907 out=547 steps=2 probes=0 20.2s (refund_args={'amount_cents': 19950, 'currency': 'CNY', 'note': '已核实开箱视频', 'order_id': 'ORD-2026-889', 'reason_code': 'quality_issue'})
+[small/clean_eager] single_read: PASS total=6178 uncached=3212 out=278 steps=2 probes=0 8.0s (reply_has_meeting=True)
+[small/clean_eager] section_edit: PASS total=16898 uncached=1528 out=586 steps=5 probes=0 16.5s (doc_ok=True)
+[small/legacy_full] knowledge_flow: PASS total=16346 uncached=2301 out=941 steps=5 probes=0 36.6s (file=True rev=True)
+[small/clean_eager] coding_flow: PASS total=13516 uncached=1356 out=736 steps=4 probes=0 18.5s (calc_exists=True)
+[small/legacy_full] multi_turn_warm: PASS total=27025 uncached=5786 out=1079 steps=9 probes=0 32.6s (events=['晨会', '2027 季度规划', '一对一沟通'])
+[small/clean_eager] constrained_write: PASS total=11464 uncached=4311 out=1105 steps=3 probes=0 28.0s (events=['晨会', '工具链评审'])
+[small/clean_eager] distractor_selection: PASS total=6352 uncached=612 out=364 steps=2 probes=0 10.5s (sentry_calls=1)
+[small/all_deferred] single_read: PASS total=7565 uncached=3126 out=407 steps=3 probes=1 10.5s (reply_has_meeting=True)
+[small/clean_eager] unfamiliar_mcp: PASS total=6651 uncached=645 out=630 steps=2 probes=0 18.4s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'currency': 'CNY', 'reason_code': 'quality_issue', 'note': '已核实开箱视频'})
+[small/clean_eager] knowledge_flow: PASS total=21671 uncached=1935 out=920 steps=6 probes=0 36.0s (file=True rev=True)
+[small/all_deferred] constrained_write: PASS total=10844 uncached=1820 out=624 steps=4 probes=1 17.6s (events=['晨会', '工具链评审'])
+[small/all_deferred] coding_flow: PASS total=9509 uncached=1682 out=435 steps=4 probes=0 12.4s (calc_exists=True)
+[small/all_deferred] section_edit: PASS total=16233 uncached=2226 out=903 steps=6 probes=1 23.8s (doc_ok=True)
+[small/all_deferred] unfamiliar_mcp: PASS total=7544 uncached=1184 out=648 steps=3 probes=1 23.3s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'reason_code': 'quality_issue', 'currency': 'CNY', 'note': '已核实开箱视频'})
+[small/all_deferred] distractor_selection: PASS total=7243 uncached=1371 out=496 steps=3 probes=1 15.2s (sentry_calls=1)
+[small/clean_eager] multi_turn_warm: PASS total=35253 uncached=4268 out=1753 steps=10 probes=0 47.5s (events=['晨会', '2027 季度规划', '一对一沟通'])
+[small/core_pinned] single_read: PASS total=7937 uncached=3219 out=350 steps=3 probes=1 10.5s (reply_has_meeting=True)
+[small/core_pinned] constrained_write: PASS total=11111 uncached=1572 out=467 steps=4 probes=1 13.6s (events=['晨会', '工具链评审'])
+[small/core_pinned] section_edit: PASS total=15329 uncached=2138 out=759 steps=5 probes=2 19.7s (doc_ok=True)
+[small/core_pinned] coding_flow: PASS total=11237 uncached=1342 out=823 steps=4 probes=0 22.3s (calc_exists=True)
+[small/all_deferred] multi_turn_warm: PASS total=29233 uncached=6623 out=1442 steps=11 probes=1 45.4s (events=['晨会', '2027 季度规划', '一对一沟通'])
+[small/all_deferred] knowledge_flow: PASS total=22592 uncached=5121 out=1679 steps=7 probes=1 59.5s (file=True rev=True)
+[medium/legacy_full] single_read: PASS total=6962 uncached=3694 out=244 steps=2 probes=0 9.2s (reply_has_meeting=True)
+[small/core_pinned] unfamiliar_mcp: PASS total=8110 uncached=1120 out=606 steps=3 probes=1 23.9s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'reason_code': 'quality_issue', 'currency': 'CNY', 'note': '已核实开箱视频'})
+[small/core_pinned] distractor_selection: PASS total=7481 uncached=747 out=350 steps=3 probes=1 11.1s (sentry_calls=1)
+[medium/legacy_full] constrained_write: PASS total=11322 uncached=4359 out=579 steps=3 probes=0 13.6s (events=['晨会', '工具链评审'])
+[medium/legacy_full] section_edit: PASS total=15074 uncached=4476 out=518 steps=4 probes=0 14.6s (doc_ok=True)
+[small/core_pinned] knowledge_flow: PASS total=21867 uncached=4565 out=1174 steps=7 probes=1 47.9s (file=True rev=True)
+[medium/legacy_full] coding_flow: PASS total=15416 uncached=4618 out=718 steps=4 probes=0 18.4s (calc_exists=True)
+[medium/legacy_full] unfamiliar_mcp: PASS total=7539 uncached=3954 out=561 steps=2 probes=0 13.5s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'currency': 'CNY', 'reason_code': 'quality_issue', 'note': '已核实开箱视频'})
+[medium/legacy_full] distractor_selection: PASS total=7019 uncached=683 out=288 steps=2 probes=0 8.9s (sentry_calls=1)
+[medium/legacy_full] knowledge_flow: PASS total=20170 uncached=5016 out=1042 steps=5 probes=0 29.2s (file=True rev=True)
+[medium/clean_eager] constrained_write: PASS total=12769 uncached=4421 out=620 steps=3 probes=0 13.3s (events=['晨会', '工具链评审'])
+[medium/clean_eager] single_read: PASS total=8231 uncached=4124 out=411 steps=2 probes=0 14.7s (reply_has_meeting=True)
+[small/core_pinned] multi_turn_warm: PASS total=41455 uncached=7659 out=1876 steps=14 probes=2 54.1s (events=['晨会', '2027 季度规划', '一对一沟通'])
+[medium/clean_eager] unfamiliar_mcp: PASS total=8139 uncached=4035 out=408 steps=2 probes=0 8.7s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'currency': 'CNY', 'reason_code': 'quality_issue', 'note': '已核实开箱视频'})
+[medium/clean_eager] section_edit: PASS total=21967 uncached=5088 out=751 steps=5 probes=0 20.7s (doc_ok=True)
+[medium/clean_eager] coding_flow: PASS total=16780 uncached=1396 out=600 steps=4 probes=0 16.3s (calc_exists=True)
+[medium/clean_eager] distractor_selection: PASS total=7993 uncached=633 out=304 steps=2 probes=0 8.1s (sentry_calls=1)
+[medium/legacy_full] multi_turn_warm: PASS total=33332 uncached=6864 out=1268 steps=9 probes=0 45.5s (events=['晨会', '2027 季度规划', '一对一沟通'])
+[medium/all_deferred] single_read: PASS total=9063 uncached=3642 out=381 steps=3 probes=1 15.9s (reply_has_meeting=True)
+[medium/all_deferred] section_edit: PASS total=15058 uncached=4062 out=580 steps=5 probes=1 16.8s (doc_ok=True)
+[medium/all_deferred] constrained_write: PASS total=13358 uncached=4144 out=814 steps=4 probes=1 18.8s (events=['晨会', '工具链评审'])
+[medium/clean_eager] knowledge_flow: PASS total=29849 uncached=4054 out=1603 steps=6 probes=0 44.7s (file=True rev=True)
+[medium/all_deferred] coding_flow: PASS total=12426 uncached=1296 out=714 steps=4 probes=0 19.3s (calc_exists=True)
+[medium/all_deferred] unfamiliar_mcp: PASS total=8867 uncached=3328 out=499 steps=3 probes=1 13.4s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'reason_code': 'quality_issue', 'currency': 'CNY', 'note': '已核实开箱视频'})
+[medium/all_deferred] distractor_selection: PASS total=5538 uncached=537 out=297 steps=2 probes=0 9.5s (sentry_calls=1)
+[medium/core_pinned] constrained_write: PASS total=13310 uncached=4383 out=527 steps=4 probes=1 12.3s (events=['晨会', '工具链评审'])
+[medium/core_pinned] single_read: PASS total=9560 uncached=3830 out=354 steps=3 probes=1 14.1s (reply_has_meeting=True)
+[medium/all_deferred] knowledge_flow: PASS total=34353 uncached=3397 out=1388 steps=9 probes=3 40.2s (file=True rev=True)
+[medium/core_pinned] section_edit: PASS total=16453 uncached=4329 out=700 steps=5 probes=1 24.6s (doc_ok=True)
+[medium/core_pinned] coding_flow: PASS total=13096 uncached=1599 out=745 steps=4 probes=0 19.3s (calc_exists=True)
+[medium/core_pinned] distractor_selection: PASS total=6054 uncached=991 out=359 steps=2 probes=0 11.2s (sentry_calls=1)
+[medium/core_pinned] unfamiliar_mcp: PASS total=11451 uncached=2170 out=1217 steps=3 probes=1 28.3s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'reason_code': 'quality_issue', 'currency': 'CNY', 'note': '已核实开箱视频'})
+[large/legacy_full] single_read: PASS total=12117 uncached=6207 out=198 steps=2 probes=0 7.6s (reply_has_meeting=True)
+[medium/core_pinned] knowledge_flow: PASS total=35529 uncached=3786 out=1503 steps=9 probes=1 40.6s (file=True rev=True)
+[medium/clean_eager] multi_turn_warm: PASS total=51315 uncached=9772 out=2903 steps=11 probes=0 97.6s (events=['晨会', '2027 季度规划', '一对一沟通'])
+[large/legacy_full] constrained_write: PASS total=18846 uncached=6642 out=444 steps=3 probes=0 17.1s (events=['晨会', '工具链评审'])
+[large/legacy_full] section_edit: PASS total=25663 uncached=1258 out=549 steps=4 probes=0 22.4s (doc_ok=True)
+[medium/all_deferred] multi_turn_warm: PASS total=51226 uncached=13068 out=2206 steps=15 probes=3 87.4s (events=['晨会', '2027 季度规划', '一对一沟通'])
+[large/legacy_full] unfamiliar_mcp: PASS total=12519 uncached=640 out=455 steps=2 probes=0 13.2s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'currency': 'CNY', 'reason_code': 'quality_issue', 'note': '已核实开箱视频'})
+[large/legacy_full] coding_flow: PASS total=25610 uncached=1402 out=688 steps=4 probes=0 25.8s (calc_exists=True)
+[large/legacy_full] distractor_selection: PASS total=12450 uncached=6360 out=378 steps=2 probes=0 10.2s (sentry_calls=1)
+[large/clean_eager] single_read: PASS total=12626 uncached=6519 out=395 steps=2 probes=0 11.8s (reply_has_meeting=True)
+[large/legacy_full] knowledge_flow: PASS total=33300 uncached=1951 out=1109 steps=5 probes=0 39.9s (file=True rev=True)
+[medium/core_pinned] multi_turn_warm: PASS total=41574 uncached=8225 out=1765 steps=12 probes=1 68.1s (events=['晨会', '2027 季度规划', '一对一沟通'])
+[large/clean_eager] constrained_write: PASS total=19168 uncached=4915 out=477 steps=3 probes=0 19.6s (events=['晨会', '工具链评审'])
+[large/legacy_full] multi_turn_warm: PASS total=57163 uncached=9150 out=1309 steps=9 probes=0 35.6s (events=['晨会', '2027 季度规划', '一对一沟通'])
+[large/clean_eager] unfamiliar_mcp: PASS total=12710 uncached=812 out=474 steps=2 probes=0 14.7s (refund_args={'amount_cents': 19950, 'currency': 'CNY', 'note': '已核实开箱视频', 'order_id': 'ORD-2026-889', 'reason_code': 'quality_issue'})
+[large/clean_eager] section_edit: PASS total=26228 uncached=1693 out=679 steps=4 probes=0 27.2s (doc_ok=True)
+[large/clean_eager] distractor_selection: PASS total=12517 uncached=4445 out=344 steps=2 probes=0 9.8s (sentry_calls=1)
+[large/clean_eager] coding_flow: PASS total=25775 uncached=1306 out=613 steps=4 probes=0 26.5s (calc_exists=True)
+[large/all_deferred] single_read: PASS total=12990 uncached=4806 out=456 steps=3 probes=1 14.6s (reply_has_meeting=True)
+[large/clean_eager] knowledge_flow: PASS total=41052 uncached=2323 out=1097 steps=6 probes=0 41.9s (file=True rev=True)
+[large/all_deferred] constrained_write: PASS total=17802 uncached=4727 out=643 steps=4 probes=1 25.9s (events=['晨会', '工具链评审'])
+[large/all_deferred] unfamiliar_mcp: FAIL total=4264 uncached=3731 out=533 steps=1 probes=0 16.0s (refund_args=none)
+[large/all_deferred] section_edit: PASS total=26732 uncached=4490 out=738 steps=6 probes=2 34.9s (doc_ok=True)
+[large/all_deferred] distractor_selection: PASS total=8230 uncached=3135 out=391 steps=2 probes=0 10.3s (sentry_calls=1)
+[large/clean_eager] multi_turn_warm: PASS total=67119 uncached=21266 out=2173 steps=10 probes=0 58.7s (events=['晨会', '2027 季度规划', '一对一沟通'])
+[large/all_deferred] coding_flow: PASS total=21926 uncached=1622 out=816 steps=5 probes=1 34.8s (calc_exists=True)
+[large/core_pinned] single_read: PASS total=13352 uncached=4902 out=386 steps=3 probes=1 13.1s (reply_has_meeting=True)
+[large/all_deferred] knowledge_flow: PASS total=28545 uncached=5320 out=1385 steps=6 probes=1 51.3s (file=True rev=True)
+[large/core_pinned] constrained_write: PASS total=18932 uncached=5469 out=695 steps=4 probes=1 25.1s (events=['晨会', '工具链评审'])
+[large/core_pinned] unfamiliar_mcp: PASS total=13046 uncached=1155 out=467 steps=3 probes=1 15.1s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'reason_code': 'quality_issue', 'currency': 'CNY', 'note': '已核实开箱视频'})
+[large/core_pinned] section_edit: PASS total=22338 uncached=5598 out=612 steps=5 probes=1 27.0s (doc_ok=True)
+[large/all_deferred] multi_turn_warm: PASS total=54276 uncached=12219 out=1737 steps=12 probes=1 49.3s (events=['晨会', '2027 季度规划', '一对一沟通'])
+[large/core_pinned] coding_flow: PASS total=17909 uncached=1327 out=790 steps=4 probes=0 30.8s (calc_exists=True)
+[large/core_pinned] distractor_selection: PASS total=13195 uncached=4567 out=564 steps=3 probes=1 16.2s (sentry_calls=1)
+[large/core_pinned] knowledge_flow: PASS total=35727 uncached=6618 out=1557 steps=7 probes=1 59.7s (file=True rev=True)
+[large/core_pinned] multi_turn_warm: PASS total=55700 uncached=8821 out=1519 steps=12 probes=1 42.8s (events=['晨会', '2027 季度规划', '一对一沟通'])
+
+## 1. 按规模 × 策略汇总
+| 规模 | 策略 | 通过 | 工具定义字节 | 输入token | 未缓存输入 | 输出token | 总token | 模型步数 | 探测次数 | 平均耗时 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| small | legacy_full | 8/8 | 7394 | 89756 | 23564 | 4560 | 94316 | 31 | 0 | 18.3s |
+| small | clean_eager | 8/8 | 8864 | 111611 | 17867 | 6372 | 117983 | 34 | 0 | 22.9s |
+| small | all_deferred | 8/8 | 4761 | 104129 | 23153 | 6634 | 110763 | 41 | 7 | 26.0s |
+| small | core_pinned | 8/8 | 5618 | 118122 | 22362 | 6405 | 124527 | 43 | 9 | 25.4s |
+| medium | legacy_full | 8/8 | 10316 | 111616 | 33664 | 5218 | 116834 | 31 | 0 | 19.1s |
+| medium | clean_eager | 8/8 | 12890 | 149443 | 33523 | 7600 | 157043 | 35 | 0 | 28.0s |
+| medium | all_deferred | 8/8 | 7085 | 143010 | 33474 | 6879 | 149889 | 45 | 10 | 27.7s |
+| medium | core_pinned | 8/8 | 7942 | 139857 | 29313 | 7170 | 147027 | 42 | 6 | 27.3s |
+| large | legacy_full | 8/8 | 22090 | 192538 | 33610 | 5130 | 197668 | 31 | 0 | 21.5s |
+| large | clean_eager | 8/8 | 23804 | 210943 | 43279 | 6252 | 217195 | 33 | 0 | 26.3s |
+| large | all_deferred | 7/8 | 12659 | 168066 | 40050 | 6699 | 174765 | 39 | 7 | 29.6s |
+| large | core_pinned | 8/8 | 13516 | 183609 | 38457 | 6590 | 190199 | 41 | 7 | 28.7s |
+
+## 2. 分场景总 token（small / medium / large）
+| 场景 | 策略 | 通过 | 总token (S/M/L) | 探测次数 |
+|---|---|---|---|---|
+| single_read | legacy_full | 3/3 | 5573 / 6962 / 12117 | 0 |
+| single_read | clean_eager | 3/3 | 6178 / 8231 / 12626 | 0 |
+| single_read | all_deferred | 3/3 | 7565 / 9063 / 12990 | 3 |
+| single_read | core_pinned | 3/3 | 7937 / 9560 / 13352 | 3 |
+| constrained_write | legacy_full | 3/3 | 8918 / 11322 / 18846 | 0 |
+| constrained_write | clean_eager | 3/3 | 11464 / 12769 / 19168 | 0 |
+| constrained_write | all_deferred | 3/3 | 10844 / 13358 / 17802 | 3 |
+| constrained_write | core_pinned | 3/3 | 11111 / 13310 / 18932 | 3 |
+| section_edit | legacy_full | 3/3 | 12159 / 15074 / 25663 | 0 |
+| section_edit | clean_eager | 3/3 | 16898 / 21967 / 26228 | 0 |
+| section_edit | all_deferred | 3/3 | 16233 / 15058 / 26732 | 4 |
+| section_edit | core_pinned | 3/3 | 15329 / 16453 / 22338 | 4 |
+| knowledge_flow | legacy_full | 3/3 | 16346 / 20170 / 33300 | 0 |
+| knowledge_flow | clean_eager | 3/3 | 21671 / 29849 / 41052 | 0 |
+| knowledge_flow | all_deferred | 3/3 | 22592 / 34353 / 28545 | 5 |
+| knowledge_flow | core_pinned | 3/3 | 21867 / 35529 / 35727 | 3 |
+| coding_flow | legacy_full | 3/3 | 12412 / 15416 / 25610 | 0 |
+| coding_flow | clean_eager | 3/3 | 13516 / 16780 / 25775 | 0 |
+| coding_flow | all_deferred | 3/3 | 9509 / 12426 / 21926 | 1 |
+| coding_flow | core_pinned | 3/3 | 11237 / 13096 / 17909 | 0 |
+| unfamiliar_mcp | legacy_full | 3/3 | 6158 / 7539 / 12519 | 0 |
+| unfamiliar_mcp | clean_eager | 3/3 | 6651 / 8139 / 12710 | 0 |
+| unfamiliar_mcp | all_deferred | 2/3 | 7544 / 8867 / 4264 | 2 |
+| unfamiliar_mcp | core_pinned | 3/3 | 8110 / 11451 / 13046 | 3 |
+| multi_turn_warm | legacy_full | 3/3 | 27025 / 33332 / 57163 | 0 |
+| multi_turn_warm | clean_eager | 3/3 | 35253 / 51315 / 67119 | 0 |
+| multi_turn_warm | all_deferred | 3/3 | 29233 / 51226 / 54276 | 5 |
+| multi_turn_warm | core_pinned | 3/3 | 41455 / 41574 / 55700 | 4 |
+| distractor_selection | legacy_full | 3/3 | 5725 / 7019 / 12450 | 0 |
+| distractor_selection | clean_eager | 3/3 | 6352 / 7993 / 12517 | 0 |
+| distractor_selection | all_deferred | 3/3 | 7243 / 5538 / 8230 | 1 |
+| distractor_selection | core_pinned | 3/3 | 7481 / 6054 / 13195 | 2 |
+
+## 3. 同话题三轮连续任务（multi_turn_warm）逐轮总 token
+| 规模 | 策略 | 第1轮 | 第2轮 | 第3轮 | 三轮合计 |
+|---|---|---|---|---|---|
+| small | legacy_full | 8701 | 9269 | 9055 | 27025 |
+| small | clean_eager | 9723 | 15477 | 10053 | 35253 |
+| small | all_deferred | 10202 | 7969 | 11062 | 29233 |
+| small | core_pinned | 11109 | 18663 | 11683 | 41455 |
+| medium | legacy_full | 10713 | 11328 | 11291 | 33332 |
+| medium | clean_eager | 18234 | 19386 | 13695 | 51315 |
+| medium | all_deferred | 12493 | 25537 | 13196 | 51226 |
+| medium | core_pinned | 13069 | 14173 | 14332 | 41574 |
+| large | legacy_full | 18656 | 19342 | 19165 | 57163 |
+| large | clean_eager | 27077 | 20232 | 19810 | 67119 |
+| large | all_deferred | 17898 | 18531 | 17847 | 54276 |
+| large | core_pinned | 18209 | 18764 | 18727 | 55700 |

@@ -1,0 +1,104 @@
+<verify title="Nika 工具定义精简与按需加载验证报告">
+  <p>常规检查与 3 轮 Bits v0.6.1 双重评审治理已在 <code>feat/tool-disclosure</code> 工作树全部通过（HEAD <code>e74ea4c</code>）：<code>242 passed</code>，<code>mypy --strict</code> 无报错，<code>ruff check</code> 通过，bits 0.6.1 检查 0 违规，死代码与密钥泄漏检查 <code>HYGIENE_OK</code>。</p>
+
+  <claim id="governance-3-rounds" judge="agent" from="feat/tool-disclosure @ e74ea4c (bits 0.6.1 + kimi-k3.1-pro)" capturedAt="2026-11-29T00:00:00Z">
+    <title>3 轮「带上下文主 Agent + 零上下文独立 Subagent」评审治理完成，24 项确认问题全部修复</title>
+    <result>3 轮双路评审结合上下文核验后，共修复 <code>24</code> 项确认问题（9 + 9 + 6），拒绝或划出范围 <code>5</code> 项；回归测试从 <code>224</code> 增至 <code>242</code>；终审真实模型冒烟 <code>8/8</code> 通过</result>
+    <table>
+      <tr><th>轮次</th><th>提交</th><th>核验后修复</th><th>关键修复内容</th><th>验证</th></tr>
+      <tr><td>Round 1</td><td><code>6699c94</code></td><td><code>9</code> 项修复 / 3 项不改</td><td>飞书文档整篇 overwrite 改为 H2 局部块替换/追加；对象型 default/const/enum 不被误裁；空参与 refer 探测防误执行；盲审默认拒绝写扩展；动作选填提示去重；TOML 类型强校验；删死代码与缓存校验器；bits.toml 锁 0.6.1</td><td><code>231 passed</code></td></tr>
+      <tr><td>Round 2</td><td><code>9df7a9a</code></td><td><code>9</code> 项修复 / 2 项不改</td><td>pinned 未授权工具幻觉调用 KeyError；按需工具类型错误纳入整批 validate；零参工具空参可执行；prefix LRU 淘汰与工具会话状态解耦；扩展重名保护；离线恢复隔离；PATH 显式传参；布尔子 Schema 保留；收紧评测断言</td><td><code>238 passed</code> + 真实冒烟 <code>16/16</code></td></tr>
+      <tr><td>Round 3</td><td><code>e74ea4c</code></td><td><code>6</code> 项修复 / 0 项不改</td><td>常驻多动作工具嵌套参数纳入整批校验；飞书章节表格 excerpt 使用 top-block-id 锚点且缺失即拒绝；内置 tool_manage 先于扩展注册防重名崩溃；飞书写入严格要求 success 且无 warnings；清理冗余参数与闭包局部变量</td><td><code>242 passed</code> + 真实冒烟 <code>8/8</code></td></tr>
+    </table>
+    <p>未改项均经带上下文核验：生产 MCP stdio 接线属 round6 范围；编排工具 handler 已有最终角色硬校验，不重复维护映射；tool_manage 调用已实时更新内存，SIGHUP 仅负责 disclosure 策略；55 字符英文描述未触发截断，不引入启发式关键词抽取；独立评测脚本不为凑 300 行机械拆分。剩余 2 条核心模块 bits 警告为 nextloop ToolRuntime.execute 协议签名转发与 tool_disclosure.py 内聚模块 381 行。</p>
+    <output src="evidence/verify_round3.txt"/>
+    <output src="evidence/smoke_round3.txt"/>
+  </claim>
+
+  <claim id="abstraction-refactor" judge="agent" from="feat/tool-disclosure post-governance abstraction pass" capturedAt="2026-11-29T00:00:00Z">
+    <title>模块拆分与深接口抽象重构完成，行为零变化</title>
+    <result>新增纯契约模块 <code>tool_actions.py</code>（282 行，0 警告）；<code>tool_disclosure.py</code> 从 467 行降至 <code>254</code> 行（0 警告）；<code>cli.py</code> 11 参数警告消除；<code>243 passed</code> + 真实模型冒烟 <code>8/8</code> 通过</result>
+    <p>1）<code>tool_actions.py</code> 以 2 个数据类 + 7 个纯函数承载全部多动作契约、缺必填/选填计算、内联渲染与缓存校验；2）<code>NikaToolRuntime.register(..., actions=...)</code> 让各工具自带动作契约，删除调度器集中总表 <code>BUILTIN_ACTION_SCHEMAS</code>，并由 <code>present_for_session(inner, identity, mode)</code> 统一完成会话策略冻结与包装器装配；3）<code>cli.py</code> 以冻结值对象 <code>_ToolAssembly</code> 收敛启动依赖，消除长参数转发。5 个工具展示相关模块仅剩 1 条 nextloop 协议签名强制的 execute 转发警告。</p>
+    <output src="evidence/verify_refactor.txt"/>
+    <output src="evidence/smoke_refactor.txt"/>
+  </claim>
+
+  <claim id="rebase-v2-clean" judge="agent" from="feat/tool-disclosure rebased onto origin/review/v2-clean @ b574e6e" capturedAt="2026-11-29T00:00:00Z">
+    <title>已 rebase 到 origin/review/v2-clean（b574e6e），14 处冲突全部解决</title>
+    <result>合并后 <code>631 passed</code>，mypy strict 77 文件无报错，ruff / bits 0 违规 / hygiene 全绿；真实模型冒烟全部通过</result>
+    <p>以 review/v2-clean 的 daemon/assembly.py、daemon/lifecycle.py、delivery.py、OutermostToolRuntime、markdown_sections.py、proc.py 为底座：1）工具压缩/按需加载挂在 wrap_outermost 之后，自动覆盖 MCP 工具规模计算；2）会话冻结的工具范围、策略与提示去重接入 handoff_sessions_from，SIGHUP 换 runtime 不丢会话状态；3）飞书文档传输合并为 LarkCliFeishuDocTransport（--jq 原文读取防伪造 JSON + 局部 block_replace/append + revision_id + 鉴权错误翻译）；4）编码评测场景对齐 shell_guard 的 python -m pytest 约束。</p>
+    <output src="evidence/verify_rebase.txt"/>
+    <output src="evidence/smoke_rebase.txt"/>
+    <output src="evidence/smoke_rebase_coding.txt"/>
+  </claim>
+
+  <claim id="catalog-size" judge="agent" from="feat/tool-disclosure worktree @ 30c49eb + eval fixture fix" capturedAt="2026-11-28T18:48:58Z">
+    <title>顶层工具定义体积缩减 38%～46%，且会话内清单逐字节不变</title>
+    <result>main 角色工具定义从 <code>5703B</code> 降至 <code>3073B</code>（<code>reduction=46.1%</code>），连续两次读取 catalog 完全一致</result>
+    <table>
+      <tr><th>角色</th><th>工具数</th><th>完整定义字节</th><th>极简定义字节</th><th>缩减比例</th></tr>
+      <tr><td>main</td><td><code>11</code></td><td><code>5703B</code></td><td><code>3073B</code></td><td><code>46.1%</code></td></tr>
+      <tr><td>coder</td><td><code>9</code></td><td><code>4132B</code></td><td><code>2482B</code></td><td><code>39.9%</code></td></tr>
+      <tr><td>doc_research</td><td><code>9</code></td><td><code>4520B</code></td><td><code>2517B</code></td><td><code>44.3%</code></td></tr>
+      <tr><td>eval</td><td><code>5</code></td><td><code>2286B</code></td><td><code>1413B</code></td><td><code>38.2%</code></td></tr>
+      <tr><td>top_talent</td><td><code>8</code></td><td><code>3547B</code></td><td><code>2198B</code></td><td><code>38.0%</code></td></tr>
+    </table>
+    <output src="evidence/catalog_bytes.txt"/>
+  </claim>
+
+  <claim id="review-security-fixes" judge="agent" from="feat/tool-disclosure worktree @ 30c49eb + eval fixture fix" capturedAt="2026-11-28T18:48:58Z">
+    <title>独立评审发现的 7 项严重与重要问题已全部修复并有回归测试</title>
+    <result><code>217 passed</code>，包含常驻工具参数白名单、默认角色对齐、revoke 持久化、会话快照冻结等回归测试</result>
+    <p>已修复：常驻工具绕过 JSON Schema 与子命令白名单校验；部分内置工具默认角色超出 pack.toml；LarkCliDocStore 缺少 revision_id 与 reference_map；revoke 无法覆盖 pack 默认授权；调度工具启动时授权丢失；暂停会话恢复时吃到新授权；评测脚本可能调用真实 lark-cli。</p>
+    <output src="evidence/verify.txt"/>
+  </claim>
+
+  <claim id="matrix-120" judge="agent" from="feat/tool-disclosure worktree @ 30c49eb + matrix benchmark (kimi-k3.1-pro)" capturedAt="2026-11-28T19:28:13Z">
+    <title>5 种策略 × 3 种规模 × 8 类场景共 120 次真实调用对比（119/120 通过）</title>
+    <result>120 次调用通过 <code>119/120</code>；45 个工具时 all_deferred 总 token 下降 <code>-11.6%</code>，compact_eager 下降 <code>-3.6%</code>；25 个工具以内按需加载反而更费 token</result>
+    <table>
+      <tr><th>规模</th><th>策略</th><th>通过</th><th>工具定义字节</th><th>总 token</th><th>相对旧基线</th><th>探测次数</th></tr>
+      <tr><td>small（17 工具）</td><td>legacy_full（旧基线）</td><td><code>8/8</code></td><td><code>7394</code></td><td><code>94316</code></td><td><code>0.0%</code></td><td><code>0</code></td></tr>
+      <tr><td>small（17 工具）</td><td>clean_eager（全字段说明）</td><td><code>8/8</code></td><td><code>8864</code></td><td><code>117983</code></td><td><code>+25.1%</code></td><td><code>0</code></td></tr>
+      <tr><td>small（17 工具）</td><td>compact_eager（仅约束说明）</td><td><code>8/8</code></td><td><code>7528</code></td><td><code>99121</code></td><td><code>+5.1%</code></td><td><code>0</code></td></tr>
+      <tr><td>small（17 工具）</td><td>core_pinned（基础常驻）</td><td><code>8/8</code></td><td><code>5618</code></td><td><code>124527</code></td><td><code>+32.0%</code></td><td><code>9</code></td></tr>
+      <tr><td>small（17 工具）</td><td>all_deferred（全部按需）</td><td><code>8/8</code></td><td><code>4761</code></td><td><code>110763</code></td><td><code>+17.4%</code></td><td><code>7</code></td></tr>
+      <tr><td>medium（25 工具）</td><td>legacy_full</td><td><code>8/8</code></td><td><code>10316</code></td><td><code>116834</code></td><td><code>0.0%</code></td><td><code>0</code></td></tr>
+      <tr><td>medium（25 工具）</td><td>clean_eager</td><td><code>8/8</code></td><td><code>12890</code></td><td><code>157043</code></td><td><code>+34.4%</code></td><td><code>0</code></td></tr>
+      <tr><td>medium（25 工具）</td><td>compact_eager</td><td><code>8/8</code></td><td><code>10850</code></td><td><code>164366</code></td><td><code>+40.7%</code></td><td><code>0</code></td></tr>
+      <tr><td>medium（25 工具）</td><td>core_pinned</td><td><code>8/8</code></td><td><code>7942</code></td><td><code>147027</code></td><td><code>+25.8%</code></td><td><code>6</code></td></tr>
+      <tr><td>medium（25 工具）</td><td>all_deferred</td><td><code>8/8</code></td><td><code>7085</code></td><td><code>149889</code></td><td><code>+28.3%</code></td><td><code>10</code></td></tr>
+      <tr><td>large（45 工具）</td><td>legacy_full</td><td><code>8/8</code></td><td><code>22090</code></td><td><code>197668</code></td><td><code>0.0%</code></td><td><code>0</code></td></tr>
+      <tr><td>large（45 工具）</td><td>clean_eager</td><td><code>8/8</code></td><td><code>23804</code></td><td><code>217195</code></td><td><code>+9.9%</code></td><td><code>0</code></td></tr>
+      <tr><td>large（45 工具）</td><td>compact_eager</td><td><code>8/8</code></td><td><code>18904</code></td><td><code>190509</code></td><td><code>-3.6%</code></td><td><code>0</code></td></tr>
+      <tr><td>large（45 工具）</td><td>core_pinned</td><td><code>8/8</code></td><td><code>13516</code></td><td><code>190199</code></td><td><code>-3.8%</code></td><td><code>7</code></td></tr>
+      <tr><td>large（45 工具）</td><td>all_deferred</td><td><code>7/8</code></td><td><code>12659</code></td><td><code>174765</code></td><td><code>-11.6%</code></td><td><code>7</code></td></tr>
+    </table>
+    <p>关键发现：① 给每个自解释字段都写中文说明（clean_eager）反而比旧基线多耗 10%～34%；只保留单位/格式/默认值等约束说明（compact_eager）在 45 个工具下单步只读省 11.1%、约束写入省 10.5%。② 基础工具常驻（core_pinned）在编码任务省 30.1%（17909 vs 25610）且 0 次探测。③ 唯一失败发生在 45 工具全按需的陌生退款工具上：英文短说明缺少中文“退款”关键词，模型未识别出该工具。（注：本轮 120 次实验执行时该策略名为 lean_eager，与 compact_eager 为同一套裁剪逻辑，原始日志保留旧名。）</p>
+    <output src="evidence/strategy_analysis.txt"/>
+  </claim>
+
+  <claim id="auto-impl" judge="agent" from="feat/tool-disclosure worktree @ 30c49eb + compact/auto implementation (kimi-k3.1-pro)" capturedAt="2026-11-29T00:00:00Z">
+    <title>Compact + auto 策略已落地，最终代码真实模型冒烟验证 8/8 通过</title>
+    <result>224 个测试全绿；最终代码在真实模型下 8/8 通过，45 工具时 core_pinned 编码任务 <code>17588</code> token、0 次探测</result>
+    <p>已落地：1）新增 <code>src/nika/tool_compact.py</code>（工具定义压缩与按规模选策略），删除内置工具自解释字段冗余说明，仅保留单位、格式、默认值、动作限定与回读约束说明；配合 <code>src/nika/tool_disclosure.py</code>（按需展开字段）与 <code>src/nika/tool_admin.py</code>（角色工具开通与常驻管理）；2）<code>[runtime] tool_disclosure</code> 默认 <code>auto</code>（&lt;30 工具且 &lt;12KB 走压缩全量 Compact Full，达到任一阈值自动切到基础 5 工具常驻 + 其余按需 Pinned Deferred）；3）两轮评审发现的动态并发调整器丢失、热加载不生效、旧会话策略漂移、场景约束说明误删、评测脚本叠加包装问题已全部修复；4）词汇定义见 <code>CONTEXT.md</code>，决策与实验依据见 <code>docs/adr/0003-tool-compaction-disclosure.md</code>。</p>
+    <table>
+      <tr><th>规模</th><th>策略</th><th>场景</th><th>结果</th><th>总 token</th><th>探测次数</th></tr>
+      <tr><td>small</td><td>compact_eager</td><td>coding_flow</td><td><code>PASS</code></td><td><code>12555</code></td><td><code>0</code></td></tr>
+      <tr><td>small</td><td>compact_eager</td><td>unfamiliar_mcp</td><td><code>PASS</code></td><td><code>6058</code></td><td><code>0</code></td></tr>
+      <tr><td>small</td><td>core_pinned</td><td>coding_flow</td><td><code>PASS</code></td><td><code>10338</code></td><td><code>0</code></td></tr>
+      <tr><td>small</td><td>core_pinned</td><td>unfamiliar_mcp</td><td><code>PASS</code></td><td><code>7693</code></td><td><code>1</code></td></tr>
+      <tr><td>large</td><td>compact_eager</td><td>coding_flow</td><td><code>PASS</code></td><td><code>23306</code></td><td><code>0</code></td></tr>
+      <tr><td>large</td><td>compact_eager</td><td>unfamiliar_mcp</td><td><code>PASS</code></td><td><code>11551</code></td><td><code>0</code></td></tr>
+      <tr><td>large</td><td>core_pinned</td><td>coding_flow</td><td><code>PASS</code></td><td><code>17588</code></td><td><code>0</code></td></tr>
+      <tr><td>large</td><td>core_pinned</td><td>unfamiliar_mcp</td><td><code>PASS</code></td><td><code>13252</code></td><td><code>1</code></td></tr>
+    </table>
+    <output src="evidence/final_smoke.txt"/>
+  </claim>
+
+  <gap id="artideck-preview">
+    <title>Artideck 本地预览链接与在线 Check</title>
+    <why>本地 Artideck 服务连续两次启动超时（E_COMMAND_FAILED: The operation was aborted due to timeout），无法启动预览服务及运行在线 adeck check。</why>
+    <needs>在本机恢复 Artideck 服务后，打开 /Users/user/Projects/nika-bot-tool-disclosure/.artideck/artifacts/verify/tool-disclosure/verify.xml</needs>
+  </gap>
+</verify>
