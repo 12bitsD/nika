@@ -17,7 +17,7 @@
 | HTTP 与 Webhook | `http_app.py` 保留 Starlette routes、SSE、`HttpDaemonDeps`、`create_http_app` 与 `NikaHttpServer`；`webhook_ingress.py` 负责有界 body/multipart 读取、飞书签名/token 校验与 Feishu/Pocket payload 解析。 |
 | Workspace 与 Shell Guard | `workspace.py` 保留 WorkspaceMount、路径解析、文件工具与有界 bash；`shell_guard/__init__.py` 暴露 `validate_host_bash`，`policy.py` 负责选项 Schema/常量，`parser.py` 负责 shell 词法/glob/重定向/选项解析，`rules.py` 负责 git/pytest/cp/mv/ln/env/path 规则。 |
 | 真模型 Eval | `eval/runner.py` 负责 Provider 配置、裁判、错误分类与有界重试；`eval/stage1.py` 至 `stage4.py` 负责各阶段套件；`eval/fixtures.py` 负责共享契约 fixtures；`scripts/eval.py` 仅负责 Stage 0–4 CLI 编排。 |
-| 测试 | 七个领域套件分别覆盖 foundation/config、ledger/export、scheduler/delivery、tools/wiki、shell-guard/sandbox、channels/HTTP、memory/dreaming/ops；`tests/conftest.py` 负责共享 pytest fixtures 与泄漏检查，`tests/support.py` 负责 test-only builders 与契约 doubles。 |
+| 测试 | 七个领域套件分别覆盖 foundation/config、ledger/export、scheduler/delivery、tools/wiki、shell-guard/sandbox、channels/HTTP、memory/dreaming/ops；`tests/conftest.py` 仅负责全局后台任务与子进程泄漏检查，`tests/support.py` 负责共享 test-only builders、HTTP/TOML helpers 与契约 doubles。 |
 
 Wave 2 对齐测试导入并删除 `testing.py`、`eval_runner.py`、`eval_suites_s3.py` 三个薄 shim；Stage 3 可移植性契约直接检查 `eval/stage3.py`。`verify.sh`、`check_hygiene.py` 与 Ruff/mypy 必须继续覆盖全部 `src`、`tests`、`scripts` 路径；`.DS_Store`、`.local/` 与 `.tower/` 不得进入提交。
 

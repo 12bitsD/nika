@@ -227,8 +227,8 @@ nika/
 ├── scripts/                 verify.sh、check_hygiene.py 与零 Mock 真模型 eval.py
 │   └── spikes/              独立、按需执行的早期实机探针
 ├── tests/                   按业务领域对齐的黑盒回归
-│   ├── conftest.py          资源泄漏检查与共享 pytest fixtures
-│   ├── support.py           Ledger/Scheduler/Provider/HTTP/TOML builders 与契约 doubles
+│   ├── conftest.py          全局后台任务与子进程泄漏检查
+│   ├── support.py           共享 builders、HTTP/TOML helpers 与契约 doubles
 │   ├── test_foundation_config.py
 │   ├── test_ledger_export.py
 │   ├── test_scheduler_delivery.py

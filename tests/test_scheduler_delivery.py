@@ -45,7 +45,7 @@ from support import (
     register_integration_tools,
 )
 from support import SchedulerStack as _round10b_Stack
-from support import integration_stack as _stage4_stage4_stack
+from support import integration_stack as _stage4_stack
 from support import scheduler_stack as _round10b_stack
 
 from nika.attachments import AttachmentStore
@@ -97,7 +97,7 @@ class _stage3_Harness:
 
 
 @asynccontextmanager
-async def _stage3_stage3_harness(
+async def _stage3_harness(
     tmp_path: Path, provider: ModelProvider
 ) -> AsyncIterator[_stage3_Harness]:
     storage = build_ledger_store(tmp_path / "nika.db")
@@ -326,7 +326,7 @@ async def _stage3_noop_tool(
 async def test_drain_surfaces_background_runner_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async with _stage3_stage3_harness(
+    async with _stage3_harness(
         tmp_path, _stage3_SuccessfulProvider()
     ) as h:
 
@@ -386,7 +386,7 @@ async def test_consult_peer_clean_context_and_depth1_hard_cap(
     tmp_path: Path,
 ) -> None:
     provider = _stage3_ConsultAndDepthProvider()
-    async with _stage3_stage3_harness(tmp_path, provider) as h:
+    async with _stage3_harness(tmp_path, provider) as h:
         await h.feishu.handle_event(
             FeishuInboundEvent(
                 "om_secret_chat",
@@ -413,7 +413,7 @@ async def test_thread_1hop_followup_and_handoff_back_to_main(
     tmp_path: Path,
 ) -> None:
     provider = _stage3_FollowupAndHandoffProvider()
-    async with _stage3_stage3_harness(tmp_path, provider) as h:
+    async with _stage3_harness(tmp_path, provider) as h:
         await h.feishu.handle_event(
             FeishuInboundEvent(
                 "om_1", "ou_owner", "oc_1", thread_id="omt_h", text="修代码"
@@ -446,7 +446,7 @@ async def test_thread_1hop_followup_and_handoff_back_to_main(
 
 async def test_stage3_blind_review_regressions(tmp_path: Path) -> None:
     provider = _stage3_ConsultIsolationAndSelfBlockProvider()
-    async with _stage3_stage3_harness(tmp_path, provider) as h:
+    async with _stage3_harness(tmp_path, provider) as h:
         await h.feishu.handle_event(
             FeishuInboundEvent(
                 "om_ro", "ou_owner", "oc_r", thread_id="omt_r1", text="ro_check"
@@ -645,7 +645,7 @@ async def _stage4_seed_crash_states(
 async def test_crash_recovery_redelivers_unwedges_and_resumes_queued(
     tmp_path: Path,
 ) -> None:
-    async with _stage4_stage4_stack(tmp_path) as st:
+    async with _stage4_stack(tmp_path) as st:
         pend_id, mid_id, q_id = await _stage4_seed_crash_states(
             st.ledger, st.store
         )

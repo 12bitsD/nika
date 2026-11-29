@@ -44,7 +44,7 @@ from nika.feishu import FeishuAdapter
 from nika.http_app import HttpDaemonDeps, NikaHttpServer
 
 _stage4_Stage4Stack = IntegrationStack
-_stage4_stage4_stack = integration_stack
+_stage4_stack = integration_stack
 
 
 async def _stage4_seed_running_task(
@@ -237,7 +237,7 @@ async def test_cli_check_backup_export_recover_and_launchd_plist(
     )
     assert rc == 0
     fake_tok = "sk-" + "redactme99" * 2
-    async with _stage4_stage4_stack(tmp_path) as st:
+    async with _stage4_stack(tmp_path) as st:
         await st.sched.ingest(
             IngressEnvelope(
                 event_id="ev_exp",
@@ -255,7 +255,7 @@ async def test_cli_check_backup_export_recover_and_launchd_plist(
 
 
 async def test_stage4_blind_review_regressions(tmp_path: Path) -> None:
-    async with _stage4_stage4_stack(tmp_path) as st:
+    async with _stage4_stack(tmp_path) as st:
         await _stage4_check_http_null_root(st)
         pend_id, _, q_id = await _stage4_seed_crash_states(st.ledger, st.store)
         target_db = st.db_path
