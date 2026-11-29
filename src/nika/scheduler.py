@@ -39,6 +39,7 @@ from nextloop import (
 )
 from nextloop.execute.result_read import with_result_reads
 
+from .contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from .contracts import (
     ControlAction,
     ControlActionKind,
@@ -54,10 +55,19 @@ from .contracts import (
     verify_nextloop_version,
 )
 from .delivery import (
-    RecoverySummary,
-    SchedulerDeps,
-    TaskDeliveryOwner,
-    _decision_validation_error,
+    RecoverySummary as RecoverySummary,
+)
+from .delivery import (
+    SchedulerDeps as SchedulerDeps,
+)
+from .delivery import (
+    TaskDeliveryOwner as TaskDeliveryOwner,
+)
+from .delivery import (
+    _append_missing_receipts as _append_missing_receipts,
+)
+from .delivery import (
+    _decision_validation_error as _decision_validation_error,
 )
 from .events import UnifiedPreviewBridge
 from .feishu import LiveStatusCardSession, PreviewProgressBridge
@@ -73,14 +83,14 @@ from .orchestration import (
 )
 from .packs import SpecialistPack
 from .sessions import iter_surface_messages
+from .tool_compact import normalize_disclosure_mode
 from .tools import OutermostToolRuntime
 
-ORCHESTRATION_TOOLS = ("dispatch_task", "report_task", "consult_peer")
 _COMPLETED_PREFIX_LIMIT = 256
 
 SKILL_VIEW_SPEC = ToolSpec(
     name="skill_view",
-    description="Load instructions for an available Skill",
+    description="加载指定操作说明书的完整内容",
     parameters={
         "type": "object",
         "properties": {"name": {"type": "string"}},
@@ -93,11 +103,7 @@ SKILL_VIEW_SPEC = ToolSpec(
 
 DISPATCH_TOOL_SPEC = ToolSpec(
     name="dispatch_task",
-    description=(
-        "Dispatch a heavy multi-step task to a specialist "
-        "('coder', 'doc_research', 'eval', 'top_talent') with "
-        "complete goal and constraints."
-    ),
+    description="将多步骤重任务派发给专职角色执行",
     parameters={
         "type": "object",
         "properties": {
@@ -105,7 +111,11 @@ DISPATCH_TOOL_SPEC = ToolSpec(
                 "type": "string",
                 "enum": ["coder", "doc_research", "eval", "top_talent"],
             },
-            "goal": {"type": "string", "minLength": 1},
+            "goal": {
+                "type": "string",
+                "minLength": 1,
+                "description": "完整目标、验收条件与禁止项",
+            },
         },
         "required": ["specialist", "goal"],
         "additionalProperties": False,
@@ -146,6 +156,7 @@ class NikaScheduler:
 
     def _release_prefix(self, session_id: str) -> None:
         self._prefixes.release(session_id)
+        self._deps.runtime.release_session_state(session_id)
         self._live_prefix_sessions.discard(session_id)
         if session_id in self._completed_prefix_sessions:
             self._completed_prefix_sessions = deque(
@@ -161,7 +172,8 @@ class NikaScheduler:
         self._completed_prefix_sessions.append(session_id)
         if len(self._completed_prefix_sessions) > _COMPLETED_PREFIX_LIMIT:
             oldest = self._completed_prefix_sessions.popleft()
-            self._release_prefix(oldest)
+            if oldest not in self._live_prefix_sessions:
+                self._prefixes.release(oldest)
 
     def set_provider(self, provider: ModelProvider) -> None:
         """Swap the ModelProvider used by subsequent turns (tests/hot-swap)."""
@@ -173,11 +185,15 @@ class NikaScheduler:
         """Swap specialist-aware routing used by subsequent turns."""
         self._deps.provider_resolver = resolver
 
+    def set_tool_disclosure(self, mode: str | bool) -> None:
+        """Update disclosure mode for new sessions on config reload."""
+        self._deps.tool_disclosure = normalize_disclosure_mode(mode)
+
     def _register_orchestration_tools(self) -> None:
         existing = {spec.name for spec in self._deps.runtime.catalog()}
         if "dispatch_task" not in existing:
             self._deps.runtime.register(
-                DISPATCH_TOOL_SPEC, self._handle_dispatch_tool
+                DISPATCH_TOOL_SPEC, self._handle_dispatch_tool, roles=["main"]
             )
         register_specialist_orchestration(
             self._deps.runtime,
@@ -354,6 +370,8 @@ class NikaScheduler:
         prev_sid = await self._deps.ledger.get_thread_last_session(thread_key)
         if not prev_sid or prev_sid == current_session_id:
             return ()
+        if prev_sid not in self._live_prefix_sessions:
+            self._release_prefix(prev_sid)
         events = await self._deps.store.load_surface(prev_sid)
         msgs = [
             Message(role=role, content=content)
@@ -426,12 +444,13 @@ class NikaScheduler:
             if mcp_configs
             else ()
         )
-        return (
-            self._deps.runtime.wrap_outermost(
-                wrapped, identity, managed_runtimes=managed
-            ),
-            loop_cfg,
+        outer = self._deps.runtime.wrap_outermost(
+            wrapped, identity, managed_runtimes=managed
         )
+        presented = self._deps.runtime.present_for_session(
+            outer, identity, self._deps.tool_disclosure
+        )
+        return presented, loop_cfg
 
     async def _drain_initial_prompt(
         self, task: TaskRecord, resume_input: str | None
@@ -526,9 +545,9 @@ class NikaScheduler:
         if latest is None:
             return
         try:
-            await TaskDeliveryOwner(
-                latest, self._deps, bridge
-            ).notify_failure(error)
+            await TaskDeliveryOwner(latest, self._deps, bridge).notify_failure(
+                error
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to notify task failure %s: %s", task_id, exc)
 
@@ -736,9 +755,7 @@ class NikaScheduler:
         remaining = await self._deps.ledger.list_unfinished_tasks()
         queued = [t for t in remaining if t.status == TaskStatus.QUEUED]
         if resume_queued:
-            resumed = sum(
-                [await self._resume_queued_online(t) for t in queued]
-            )
+            resumed = sum([await self._resume_queued_online(t) for t in queued])
             return RecoverySummary(redelivered, failed_int, resumed)
         orphans = sum([await self._fail_orphan_consult(t) for t in queued])
         return RecoverySummary(redelivered, failed_int + orphans, 0)
@@ -886,8 +903,7 @@ class NikaScheduler:
         resumed = await self._ingest(
             IngressEnvelope(
                 event_id=(
-                    f"decide:{action.source}:{active.task_id}:"
-                    f"{approval_id}"
+                    f"decide:{action.source}:{active.task_id}:{approval_id}"
                 ),
                 source=action.source,
                 thread_key=action.thread_key,

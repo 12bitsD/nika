@@ -326,10 +326,7 @@ def _build_cli_args(
 
 LARK_READ_SPEC = ToolSpec(
     name="lark_read",
-    description=(
-        "Read-only lark-cli query/search across Feishu IM, docs, wiki, "
-        "calendar, tasks, and mail. Rejects any mutating or destructive call."
-    ),
+    description="以只读方式查询飞书消息、文档、知识库、日历、任务和邮件",
     parameters={
         "type": "object",
         "properties": {
@@ -337,10 +334,12 @@ LARK_READ_SPEC = ToolSpec(
                 "type": "array",
                 "items": {"type": "string", "minLength": 1},
                 "minItems": 1,
+                "description": "lark-cli 只读命令参数数组",
             },
             "identity": {
                 "type": "string",
                 "enum": ["user", "bot", "auto"],
+                "description": "调用身份，默认 user",
             },
         },
         "required": ["args"],
@@ -352,13 +351,7 @@ LARK_READ_SPEC = ToolSpec(
 
 LARK_FULL_SPEC = ToolSpec(
     name="lark_full",
-    description=(
-        "Full lark-cli business suite for doc_research (docs, comments, wiki, "
-        "base, sheets, slides, calendar, tasks, mail, minutes). High-risk "
-        "writes require a server-side owner approval grant issued after "
-        "need_decision confirmation; doc writes verify via verify_args + "
-        "expected_text read-back."
-    ),
+    description="执行飞书文档、表格、日历等读写命令，高危写操作需授权",
     parameters={
         "type": "object",
         "properties": {
@@ -366,16 +359,22 @@ LARK_FULL_SPEC = ToolSpec(
                 "type": "array",
                 "items": {"type": "string", "minLength": 1},
                 "minItems": 1,
+                "description": "lark-cli 命令参数数组",
             },
             "identity": {
                 "type": "string",
                 "enum": ["user", "bot", "auto"],
+                "description": "调用身份，默认 user",
             },
             "verify_args": {
                 "type": "array",
                 "items": {"type": "string", "minLength": 1},
+                "description": "写入后用于回读校验的只读命令",
             },
-            "expected_text": {"type": "string"},
+            "expected_text": {
+                "type": "string",
+                "description": "回读结果中必须包含的文本",
+            },
         },
         "required": ["args"],
         "additionalProperties": False,

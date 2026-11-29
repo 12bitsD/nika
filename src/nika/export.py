@@ -12,8 +12,7 @@ from typing import Any
 
 from nextloop import SQLiteEventStore
 
-from .db import NikaLedger
-from .ledger_records import TaskRecord
+from .db import NikaLedger, TaskRecord
 from .ops import _atomic_output, _resolve_db_path
 from .sessions import iter_surface_messages
 

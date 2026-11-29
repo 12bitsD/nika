@@ -16,7 +16,7 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +30,7 @@ from nextloop import (
     ToolSpec,
 )
 
+from .contracts import ORCHESTRATION_TOOLS
 from .proc import run_bounded_process
 from .tools import NikaToolRuntime
 
@@ -95,6 +96,28 @@ def _read_tool_spec(entry: Path) -> ToolSpec:
         mode=ToolExecutionMode.EXCLUSIVE,
         effect=ToolEffect.NON_IDEMPOTENT,
     )
+
+
+def _extension_handler(
+    runner_path: Path, timeout: float
+) -> Callable[[Mapping[str, Any], ToolContext], Awaitable[Completed]]:
+    async def _invoke(args: Mapping[str, Any], ctx: ToolContext) -> Completed:
+        payload = json.dumps(
+            {"arguments": dict(args), "session_id": ctx.session_id},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        rc, out, err, timed_out = await _exec_hook_script(
+            runner_path, payload, timeout
+        )
+        if timed_out:
+            return Completed(err, is_error=True)
+        if out and err:
+            combined = f"{out}\n[stderr]\n{err}"
+        else:
+            combined = out or err or f"(exit {rc})"
+        return Completed(combined, is_error=(rc != 0))
+
+    return _invoke
 
 
 class YomiExtensionEngine:
@@ -233,31 +256,18 @@ class YomiExtensionEngine:
     def register_dynamic_tools(self, runtime: NikaToolRuntime) -> list[str]:
         """Register all discovered executable custom tools onto runtime."""
         registered: list[str] = []
+        taken = {s.name for s in runtime.catalog()} | set(ORCHESTRATION_TOOLS)
         for spec, runner_path in self.discover_tools_sync():
-            timeout = self._tool_timeout
-
-            async def _invoke(
-                args: Mapping[str, Any],
-                ctx: ToolContext,
-                *,
-                _runner: Path = runner_path,
-                _t: float = timeout,
-            ) -> Completed:
-                payload = json.dumps(
-                    {"arguments": dict(args), "session_id": ctx.session_id},
-                    ensure_ascii=False,
-                ).encode("utf-8")
-                rc, out, err, timed_out = await _exec_hook_script(
-                    _runner, payload, _t
+            if spec.name in taken:
+                logger.warning(
+                    "Skipping extension tool %s: name is reserved or already "
+                    "registered",
+                    spec.name,
                 )
-                if timed_out:
-                    return Completed(err, is_error=True)
-                if out and err:
-                    combined = f"{out}\n[stderr]\n{err}"
-                else:
-                    combined = out or err or f"(exit {rc})"
-                return Completed(combined, is_error=(rc != 0))
-
-            runtime.register(spec, _invoke)
+                continue
+            taken.add(spec.name)
+            runtime.register(
+                spec, _extension_handler(runner_path, self._tool_timeout)
+            )
             registered.append(spec.name)
         return registered

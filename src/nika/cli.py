@@ -1,4 +1,4 @@
-"""Nika's thin argparse entrypoint and command dispatch."""
+"""Nika's thin argparse entrypoint and Wave-1 compatibility interface."""
 
 from __future__ import annotations
 
@@ -7,11 +7,26 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from nextloop import ModelProvider, SQLiteEventStore
+
+from .attachments import AttachmentStore
+from .config import (
+    NikaConfig,
+)
 from .config import (
     load_nika_config as load_nika_config,
 )
 from .config import (
     validate_colima_mount_paths as validate_colima_mount_paths,
+)
+from .daemon.assembly import (
+    ALL_DECLARED_TOOLS as ALL_DECLARED_TOOLS,
+)
+from .daemon.assembly import (
+    _assemble_serve_tool_runtime as _assemble_serve_tool_runtime,
+)
+from .daemon.assembly import (
+    _build_feishu_ws_bridge as _build_feishu_ws_bridge,
 )
 from .daemon.assembly import (
     _build_routing_provider_graph as _build_routing_provider_graph,
@@ -20,10 +35,28 @@ from .daemon.assembly import (
     _configured_ws_bridge as _configured_ws_bridge,
 )
 from .daemon.assembly import (
+    _feishu_allowlist as _feishu_allowlist,
+)
+from .daemon.assembly import (
     _lark_cli_available as _lark_cli_available,
 )
 from .daemon.assembly import (
+    _load_serve_packs as _load_serve_packs,
+)
+from .daemon.assembly import (
+    _register_configured_pocket_tools as _register_configured_pocket_tools,
+)
+from .daemon.assembly import (
+    _register_configured_wiki_tools as _register_configured_wiki_tools,
+)
+from .daemon.assembly import (
     _select_feishu_transport as _select_feishu_transport,
+)
+from .daemon.assembly import (
+    _serve_available_tool_names as _serve_available_tool_names,
+)
+from .daemon.assembly import (
+    _serve_specialist_tools as _serve_specialist_tools,
 )
 from .daemon.assembly import (
     build_configured_serve_runtime as _build_configured_serve_runtime,
@@ -36,10 +69,16 @@ from .daemon.lifecycle import (
     _ServeHooks,
 )
 from .daemon.lifecycle import (
+    _feishu_ws_connected as _feishu_ws_connected,
+)
+from .daemon.lifecycle import (
     _memory_git_head as _memory_git_head,
 )
 from .daemon.lifecycle import (
     _probe_cmd_ok as _probe_cmd_ok,
+)
+from .daemon.lifecycle import (
+    _remove_owned_pid as _remove_owned_pid,
 )
 from .daemon.lifecycle import (
     _wait_stop_signal as _wait_stop_signal,
@@ -47,9 +86,31 @@ from .daemon.lifecycle import (
 from .daemon.lifecycle import (
     serve_async as _serve_async_impl,
 )
-from .daemon.maintenance import _build_dreaming_engine, _ServeMaintenance
+from .daemon.maintenance import (
+    _build_dreaming_engine as _build_dreaming_engine_impl,
+)
+from .daemon.maintenance import (
+    _ServeMaintenance as _ServeMaintenanceBase,
+)
+from .db import NikaLedger
+from .dreaming import (
+    DreamingEngine as DreamingEngine,
+)
+from .dreaming import (
+    make_model_analyzer as make_model_analyzer,
+)
 from .export import (
     _cmd_export as _cmd_export,
+)
+from .export import (
+    _redact_secrets as _redact_secrets,
+)
+from .export import (
+    _write_grouped_jsonl as _write_grouped_jsonl,
+)
+from .models import RoutingModelProvider
+from .ops import (
+    _atomic_output as _atomic_output,
 )
 from .ops import (
     _CliEnv as _CliEnv,
@@ -72,8 +133,57 @@ from .ops import (
 from .ops import (
     _cmd_status as _cmd_status_impl,
 )
+from .ops import (
+    _resolve_db_path as _resolve_db_path,
+)
+from .trace_tools import purge_eligible_threads as purge_eligible_threads
+from .wiki_registry import WikiRegistry
 
+_ServeSpec = ServeSpec
 _CliHandler = Callable[[argparse.Namespace, Mapping[str, str]], int]
+
+
+class _ServeMaintenance(_ServeMaintenanceBase):
+    def __init__(
+        self,
+        *,
+        cfg: NikaConfig,
+        ledger: NikaLedger,
+        store: SQLiteEventStore,
+        attachments: AttachmentStore,
+        dreaming: DreamingEngine | None,
+    ) -> None:
+        super().__init__(
+            cfg=cfg,
+            ledger=ledger,
+            store=store,
+            attachments=attachments,
+            dreaming=dreaming,
+            purge_threads=purge_eligible_threads,
+        )
+
+
+def _build_dreaming_engine(
+    *,
+    cfg: NikaConfig,
+    ledger: NikaLedger,
+    store: SQLiteEventStore,
+    memory_dir: Path | None,
+    wiki_registry: WikiRegistry | None,
+    main_routing: RoutingModelProvider | None,
+    fallback_provider: ModelProvider,
+) -> DreamingEngine | None:
+    return _build_dreaming_engine_impl(
+        cfg=cfg,
+        ledger=ledger,
+        store=store,
+        memory_dir=memory_dir,
+        wiki_registry=wiki_registry,
+        main_routing=main_routing,
+        fallback_provider=fallback_provider,
+        engine_factory=DreamingEngine,
+        analyzer_factory=make_model_analyzer,
+    )
 
 
 def _serve_hooks() -> _ServeHooks:
@@ -92,7 +202,7 @@ def _serve_hooks() -> _ServeHooks:
     )
 
 
-async def _serve_async(spec: ServeSpec, env: Mapping[str, str]) -> int:
+async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
     return await _serve_async_impl(spec, env, hooks=_serve_hooks())
 
 
@@ -112,7 +222,12 @@ def _cmd_status(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
 
 
 def _cmd_serve(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
-    return _cmd_serve_impl(ns, env, serve_runner=_serve_async)
+    return _cmd_serve_impl(
+        ns,
+        env,
+        serve_runner=_serve_async,
+        db_path_resolver=_resolve_db_path,
+    )
 
 
 def _build_parser(env: Mapping[str, str]) -> argparse.ArgumentParser:

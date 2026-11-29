@@ -64,6 +64,12 @@ from ..sandbox import (
 from ..scheduler import DISPATCH_TOOL_SPEC, ORCHESTRATION_TOOLS, NikaScheduler
 from ..schedules import SCHEDULE_CTL_SPEC, register_schedule_tools
 from ..sessions import SESSION_CTL_SPEC, register_session_tools
+from ..tool_admin import (
+    TOOL_MANAGE_SPEC,
+    ToolGrantStore,
+    apply_tool_grants,
+    register_tool_admin,
+)
 from ..tools import NikaToolRuntime
 from ..trace_tools import SEARCH_TRACE_SPEC, register_trace_tools
 from ..wiki import (
@@ -110,6 +116,7 @@ _DECLARED_TOOL_SPECS = (
     DISPATCH_TOOL_SPEC,
     REPORT_TASK_SPEC,
     CONSULT_PEER_SPEC,
+    TOOL_MANAGE_SPEC,
 )
 ALL_DECLARED_TOOLS = tuple(spec.name for spec in _DECLARED_TOOL_SPECS)
 
@@ -493,6 +500,7 @@ def _assemble_serve_tool_runtime(
                 roots=cfg.sandbox.workspace_roots,
                 scratch_roots=(cfg.sandbox.scratch_root,),
             ),
+            base_env={"PATH": env.get("PATH", "/usr/bin:/bin")},
         )
     _register_configured_wiki_tools(runtime, cfg, wiki_registry)
     _register_configured_feishu_doc_tools(
@@ -501,9 +509,17 @@ def _assemble_serve_tool_runtime(
         transport=feishu_doc_transport,
     )
     _register_configured_pocket_tools(runtime, env, callback_http)
+    grant_store = ToolGrantStore(cfg.runtime.home_dir / "tool_grants.toml")
+    register_tool_admin(runtime, store=grant_store)
     yomi.bind_runtime(runtime)
     yomi.register_dynamic_tools(runtime)
     return runtime
+
+
+def _apply_boot_grants(runtime: NikaToolRuntime, cfg: NikaConfig) -> None:
+    """Apply persisted grants after all tools (including orchestration) register."""
+    store = ToolGrantStore(cfg.runtime.home_dir / "tool_grants.toml")
+    apply_tool_grants(runtime, store)
 
 
 def _serve_available_tool_names(runtime: NikaToolRuntime) -> frozenset[str]:

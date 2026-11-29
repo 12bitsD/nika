@@ -15,6 +15,7 @@ import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
+from types import MappingProxyType
 from typing import Any, Protocol
 
 import jsonschema  # type: ignore[import-untyped]
@@ -31,7 +32,19 @@ from nextloop import (
 )
 from nextloop.execute.tools import ToolHandler, validate_calls
 
-from .contracts import SessionIdentity, TaskKind
+from .contracts import (
+    CONSULT_FORBIDDEN_TOOLS,
+    CONSULT_GUARDED_TOOLS,
+    SessionIdentity,
+    TaskKind,
+)
+from .tool_actions import ActionSchema
+from .tool_compact import (
+    DEFAULT_CORE_PINNED,
+    CompactToolRuntime,
+    select_disclosure_strategy,
+)
+from .tool_disclosure import DisclosureToolRuntime
 
 SpecRefiner = Callable[[ToolSpec, Mapping[str, Any]], ToolSpec]
 PreToolHook = Callable[
@@ -49,6 +62,16 @@ class ManagedToolRuntime(ToolRuntime, Protocol):
     async def start(self) -> None: ...
 
     async def close(self) -> None: ...
+
+
+def _consult_allowed(parent: NikaToolRuntime, spec: ToolSpec) -> bool:
+    if spec.name in CONSULT_FORBIDDEN_TOOLS:
+        return False
+    return (
+        spec.effect == ToolEffect.READ_ONLY
+        or spec.name in CONSULT_GUARDED_TOOLS
+        or parent.has_refiner(spec.name)
+    )
 
 
 def _apply_refiners(
@@ -95,19 +118,18 @@ class ScopedToolRuntime:
         parent: NikaToolRuntime,
         identity: SessionIdentity,
         allowed_tools: frozenset[str],
+        *,
+        visible_names: frozenset[str] | None = None,
     ) -> None:
         self._parent = parent
         self._identity = identity
+        names = (
+            visible_names
+            if visible_names is not None
+            else parent.effective_tools(identity, allowed_tools)
+        )
         self._visible: dict[str, ToolSpec] = {
-            spec.name: spec
-            for spec in parent.catalog()
-            if spec.name in allowed_tools
-            and (
-                identity.kind != TaskKind.CONSULT
-                or spec.effect == ToolEffect.READ_ONLY
-                or spec.name in _CONSULT_ORCHESTRATION_TOOLS
-                or parent.has_refiner(spec.name)
-            )
+            spec.name: spec for spec in parent.catalog() if spec.name in names
         }
 
     def catalog(self) -> Sequence[ToolSpec]:
@@ -174,10 +196,19 @@ class NikaToolRuntime:
     def __init__(self) -> None:
         self._registry = ToolRegistry()
         self._refiners: dict[str, SpecRefiner] = {}
+        self._actions: dict[str, ActionSchema] = {}
         self._sessions: dict[str, SessionIdentity] = {}
         self._wiki_receipts: dict[str, list[str]] = {}
         self._cloud_locked: set[str] = set()
         self._approvals: dict[str, dict[str, int]] = {}
+        self._roles: dict[str, frozenset[str]] = {}
+        self._revoked: dict[str, set[str]] = {}
+        self._pinned: dict[str, set[str]] = {}
+        self._disclosure_hints: dict[str, set[tuple[str, str]]] = {}
+        self._session_scopes: dict[
+            str, tuple[frozenset[str], frozenset[str]]
+        ] = {}
+        self._session_strategies: dict[str, str] = {}
         self._pre_tool_hook: PreToolHook | None = None
         self._session_successors: dict[str, NikaToolRuntime] = {}
 
@@ -191,12 +222,151 @@ class NikaToolRuntime:
         handler: ToolHandler,
         *,
         refiner: SpecRefiner | None = None,
+        roles: Iterable[str] = (),
+        actions: ActionSchema | None = None,
     ) -> None:
-        """Register a tool handler with an optional dynamic ToolSpec refiner."""
+        """Register a tool handler with optional refiner, roles, and actions."""
         jsonschema.Draft202012Validator.check_schema(spec.parameters)
         self._registry.register(spec, handler)
         if refiner is not None:
             self._refiners[spec.name] = refiner
+        if actions is not None:
+            self._actions[spec.name] = actions
+        self._roles[spec.name] = frozenset(
+            str(r).strip() for r in roles if str(r).strip()
+        )
+
+    def action_schemas(self) -> Mapping[str, ActionSchema]:
+        """Return registered multi-action parameter contracts per tool name."""
+        return MappingProxyType(dict(self._actions))
+
+    def roles_map(self) -> Mapping[str, frozenset[str]]:
+        """Return registered role grants per tool name."""
+        return MappingProxyType(dict(self._roles))
+
+    def grant_role(self, tool_name: str, role: str) -> None:
+        """Grant a registered tool to a role for newly created scopes."""
+        cleaned = role.strip()
+        if not cleaned:
+            raise ValueError("role must be non-empty")
+        if tool_name not in self._roles:
+            raise KeyError(f"Unknown tool: {tool_name}")
+        self._revoked.get(tool_name, set()).discard(cleaned)
+        self._roles[tool_name] = self._roles[tool_name] | {cleaned}
+
+    def revoke_role(self, tool_name: str, role: str) -> None:
+        """Explicitly revoke a tool from a role, overriding pack defaults."""
+        cleaned = role.strip()
+        if not cleaned:
+            raise ValueError("role must be non-empty")
+        if tool_name not in self._roles:
+            raise KeyError(f"Unknown tool: {tool_name}")
+        self._roles[tool_name] = self._roles[tool_name] - {cleaned}
+        self._revoked.setdefault(tool_name, set()).add(cleaned)
+        self.unpin_role(tool_name, cleaned)
+
+    def effective_tools(
+        self, identity: SessionIdentity, allowed_tools: frozenset[str]
+    ) -> frozenset[str]:
+        """Compute visible tool names honoring consult and revoke guards."""
+        role_key = str(identity.specialist)
+        is_consult = identity.kind == TaskKind.CONSULT
+        return frozenset(
+            spec.name
+            for spec in self.catalog()
+            if (not is_consult or _consult_allowed(self, spec))
+            and role_key not in self._revoked.get(spec.name, set())
+            and (
+                spec.name in allowed_tools
+                or role_key in self._roles.get(spec.name, frozenset())
+            )
+        )
+
+    def pin_role(self, tool_name: str, role: str) -> None:
+        """Keep a tool's full parameter schema eager for a role."""
+        cleaned = role.strip()
+        if not cleaned:
+            raise ValueError("role must be non-empty")
+        if tool_name not in self._roles:
+            raise KeyError(f"Unknown tool: {tool_name}")
+        self._pinned.setdefault(tool_name, set()).add(cleaned)
+
+    def unpin_role(self, tool_name: str, role: str) -> None:
+        """Return a tool to on-demand schema loading for a role."""
+        roles = self._pinned.get(tool_name)
+        if roles is not None:
+            roles.discard(role.strip())
+
+    def pinned_for(self, role: str) -> frozenset[str]:
+        """Return tool names pinned as eager for one role."""
+        return frozenset(
+            name for name, roles in self._pinned.items() if role in roles
+        )
+
+    def disclosure_hints(self) -> dict[str, set[tuple[str, str]]]:
+        """Return shared per-session optional-parameter hint dedup state."""
+        return self._disclosure_hints
+
+    def release_session_state(self, session_id: str) -> None:
+        """Drop frozen tool snapshot and hint state when a session closes."""
+        successor = self._session_successor(session_id)
+        if successor is not None:
+            successor.release_session_state(session_id)
+            return
+        self._disclosure_hints.pop(session_id, None)
+        self._session_scopes.pop(session_id, None)
+        self._session_strategies.pop(session_id, None)
+
+    def resolve_session_strategy(
+        self, session_id: str, specs: Sequence[ToolSpec], mode: str | bool
+    ) -> str:
+        """Freeze the disclosure strategy for a session on first use."""
+        successor = self._session_successor(session_id)
+        if successor is not None:
+            return successor.resolve_session_strategy(session_id, specs, mode)
+        existing = self._session_strategies.get(session_id)
+        if existing is not None:
+            return existing
+        strategy = select_disclosure_strategy(specs, mode)
+        self._session_strategies[session_id] = strategy
+        return strategy
+
+    def present_for_session(
+        self, inner: ToolRuntime, identity: SessionIdentity, mode: str | bool
+    ) -> ToolRuntime:
+        """Wrap a session-scoped runtime with its frozen presentation strategy."""
+        successor = self._session_successor(identity.session_id)
+        if successor is not None:
+            return successor.present_for_session(inner, identity, mode)
+        strategy = self.resolve_session_strategy(
+            identity.session_id, inner.catalog(), mode
+        )
+        if strategy == "compact":
+            return CompactToolRuntime(inner, refine=self.refine_calls)
+        if strategy == "pinned_disclosure":
+            return DisclosureToolRuntime(
+                inner,
+                pinned=DEFAULT_CORE_PINNED | self.pinned_for_session(identity),
+                action_schemas=self._actions,
+                hinted=self._disclosure_hints,
+                refine=self.refine_calls,
+            )
+        return inner
+
+    def pinned_for_session(self, identity: SessionIdentity) -> frozenset[str]:
+        """Return the frozen eager-pin set for an existing or new session."""
+        successor = self._session_successor(identity.session_id)
+        if successor is not None:
+            return successor.pinned_for_session(identity)
+        existing = self._session_scopes.get(identity.session_id)
+        if existing is not None:
+            return existing[1]
+        forbidden = (
+            CONSULT_FORBIDDEN_TOOLS
+            if identity.kind == TaskKind.CONSULT
+            else frozenset()
+        )
+        return self.pinned_for(str(identity.specialist)) - forbidden
 
     def refine_calls(
         self, validated: tuple[ValidatedCall, ...]
@@ -264,10 +434,21 @@ class NikaToolRuntime:
             is_error=True,
         )
 
-    def _session_successor(
-        self, session_id: str
-    ) -> NikaToolRuntime | None:
+    def _session_successor(self, session_id: str) -> NikaToolRuntime | None:
         return self._session_successors.get(session_id)
+
+    def _inherit_presentation_state(
+        self, previous: NikaToolRuntime, session_id: str
+    ) -> None:
+        scope = previous._session_scopes.pop(session_id, None)
+        if scope is not None:
+            self._session_scopes.setdefault(session_id, scope)
+        strategy = previous._session_strategies.pop(session_id, None)
+        if strategy is not None:
+            self._session_strategies.setdefault(session_id, strategy)
+        hints = previous._disclosure_hints.pop(session_id, None)
+        if hints:
+            self._disclosure_hints.setdefault(session_id, set()).update(hints)
 
     def handoff_sessions_from(
         self,
@@ -285,12 +466,16 @@ class NikaToolRuntime:
                 | previous._approvals.keys()
                 | previous._wiki_receipts.keys()
                 | previous._cloud_locked
+                | previous._session_scopes.keys()
+                | previous._session_strategies.keys()
+                | previous._disclosure_hints.keys()
             )
         )
         for session_id in ids:
             identity = previous._sessions.pop(session_id, None)
             if identity is not None and session_id not in self._sessions:
                 self._sessions[session_id] = identity
+            self._inherit_presentation_state(previous, session_id)
             receipts = previous._wiki_receipts.pop(session_id, [])
             if receipts:
                 self._wiki_receipts[session_id] = [
@@ -448,9 +633,17 @@ class NikaToolRuntime:
     def scope(
         self, identity: SessionIdentity, allowed_tools: frozenset[str]
     ) -> ScopedToolRuntime:
-        """Bind session identity and return an allowlist-scoped runtime view."""
+        """Bind session identity and return a frozen session-scoped view."""
         self.bind_session(identity)
-        return ScopedToolRuntime(self, identity, allowed_tools)
+        snapshot = self._session_scopes.get(identity.session_id)
+        if snapshot is None:
+            visible = self.effective_tools(identity, allowed_tools)
+            pinned = self.pinned_for_session(identity) & visible
+            snapshot = (visible, pinned)
+            self._session_scopes[identity.session_id] = snapshot
+        return ScopedToolRuntime(
+            self, identity, allowed_tools, visible_names=snapshot[0]
+        )
 
     async def invoke_direct(
         self,
@@ -510,9 +703,7 @@ class OutermostToolRuntime:
             return False
         if runtime is not self._inner:
             return True
-        if spec.name in _CONSULT_ORCHESTRATION_TOOLS:
-            return False
-        return not self._parent.has_refiner(spec.name)
+        return not _consult_allowed(self._parent, spec)
 
     def _find_tool_spec(self, name: str) -> ToolSpec | None:
         spec = self._specs.get(name)
