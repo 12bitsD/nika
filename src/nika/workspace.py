@@ -185,12 +185,17 @@ _BASH_FD_REDIRECTS = frozenset({">&", "<&"})
 class _OptionSpec:
     boolean: frozenset[str] = frozenset()
     values: frozenset[str] = frozenset()
+    optional_values: frozenset[str] = frozenset()
 
 
 def _options(
-    boolean: Iterable[str] = (), values: Iterable[str] = ()
+    boolean: Iterable[str] = (),
+    values: Iterable[str] = (),
+    optional_values: Iterable[str] = (),
 ) -> _OptionSpec:
-    return _OptionSpec(frozenset(boolean), frozenset(values))
+    return _OptionSpec(
+        frozenset(boolean), frozenset(values), frozenset(optional_values)
+    )
 
 
 _COMMAND_OPTIONS = {
@@ -232,6 +237,8 @@ _COMMAND_OPTIONS = {
             "-n",
         }
     ),
+    "true": _options(),
+    "false": _options(),
     "basename": _options({"-a", "-z", "--multiple", "--zero"}, {"-s", "--suffix"}),
     "dirname": _options({"-z", "--zero"}),
     "ls": _options(
@@ -251,7 +258,7 @@ _COMMAND_OPTIONS = {
             "-A",
             "-G",
         },
-        {"--color"},
+        optional_values={"--color"},
     ),
     "cat": _options(
         {"-n", "-b", "-E", "-T", "-s", "-u", "-v", "-A", "-e", "-t"}
@@ -317,11 +324,11 @@ _COMMAND_OPTIONS = {
             "-A",
             "-B",
             "-C",
-            "--color",
             "--include",
             "--exclude",
             "--exclude-dir",
         },
+        optional_values={"--color"},
     ),
     "find": _options(
         {
@@ -341,6 +348,10 @@ _COMMAND_OPTIONS = {
             "-true",
             "-false",
             "-not",
+            "-o",
+            "-or",
+            "-a",
+            "-and",
             "!",
         },
         {
@@ -417,7 +428,7 @@ _COMMAND_OPTIONS = {
 _COMMAND_OPTIONS["["] = _COMMAND_OPTIONS["test"]
 _BASH_ALLOWED_EXECUTABLES = frozenset(_COMMAND_OPTIONS) | {"git"}
 _BASH_WRITE_ALL_OPERANDS = frozenset({"mkdir", "rm", "rmdir", "touch"})
-_BASH_WRITE_LAST_OPERAND = frozenset({"cp", "ln", "mv"})
+_BASH_WRITE_LAST_OPERAND = frozenset({"ln", "mv"})
 _BASH_GIT_SAFE_CONFIG_KEYS = frozenset({"color.ui", "safe.directory"})
 _GIT_REFLOG_SAFE_ACTIONS = frozenset({"show", "exists", "list"})
 _GIT_REFLOG_SAFE_OPTIONS = frozenset(
@@ -620,8 +631,9 @@ _GIT_SUBCOMMAND_OPTIONS = {
             "--full-name",
             "--recurse-submodules",
             "--error-unmatch",
+            "--exclude-standard",
         },
-        {"--exclude", "--exclude-standard", "--exclude-per-directory", "--exclude-from", "--with-tree"},
+        {"--exclude", "--exclude-per-directory", "--exclude-from", "--with-tree"},
     ),
     "blame": _options(
         {
@@ -817,7 +829,7 @@ def _next_long_value(
     token: str, spec: _OptionSpec, index: int
 ) -> tuple[int, str | None]:
     name, separator, value = token.partition("=")
-    if not separator or name not in spec.values:
+    if not separator or name not in spec.values | spec.optional_values:
         return index, f"Unknown option: {token}"
     error = _option_value_error(value)
     if error is not None:
@@ -836,6 +848,9 @@ def _parse_options(
             operands.extend(args[index + 1 :])
             return _ParsedOptions(tuple(operands))
         if token in spec.boolean:
+            index += 1
+            continue
+        if token in spec.optional_values:
             index += 1
             continue
         if token in spec.values:
@@ -872,6 +887,31 @@ def _bash_write_last_error(
 ) -> str | None:
     if operands:
         return _bash_write_target_error(operands[-1], guard)
+    return None
+
+
+def _bash_cp_error(operands: Sequence[str], guard: _BashGuard) -> str | None:
+    if not operands:
+        return None
+    destination = operands[-1]
+    error = _bash_write_target_error(destination, guard)
+    if error is not None:
+        return error
+    lexical = Path(destination).expanduser()
+    resolved = (
+        lexical if lexical.is_absolute() else guard.cwd / lexical
+    ).resolve()
+    if not resolved.is_dir():
+        if len(operands) > 2:
+            return "cp with multiple sources requires a directory destination"
+        return None
+    for source in operands[:-1]:
+        if source in {".", ".."} or source.endswith("/."):
+            return "Directory copy source form is not allowlisted"
+        child = resolved / Path(source).name
+        error = _bash_write_target_error(str(child), guard)
+        if error is not None:
+            return error
     return None
 
 
@@ -1053,6 +1093,8 @@ def _bash_parsed_command_error(
         return parsed.error
     if executable in _BASH_WRITE_ALL_OPERANDS:
         return _bash_write_all_error(parsed.operands, guard)
+    if executable == "cp":
+        return _bash_cp_error(parsed.operands, guard)
     if executable in _BASH_WRITE_LAST_OPERAND:
         return _bash_write_last_error(parsed.operands, guard)
     return None
@@ -1195,7 +1237,7 @@ def _bash_commands_error(
 
 def _has_unquoted_glob(command: str) -> bool:
     unquoted = _BASH_QUOTED_OR_ESCAPED_RE.sub("", command)
-    return "*" in unquoted or "?" in unquoted
+    return any(char in unquoted for char in ("*", "?", "[", "]"))
 
 
 def _validate_bash_command(

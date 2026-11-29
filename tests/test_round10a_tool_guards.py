@@ -1287,3 +1287,157 @@ def test_host_bash_file_mutations_reject_symlink_and_source_escapes(
             command, workspace, (workspace,), (denied,)
         )
         assert error is not None, command
+
+
+@pytest.mark.parametrize(
+    "verb", ["cp notes.txt", "mv notes.txt", "ln notes.txt", "rm -f", "touch", "cat"]
+)
+@pytest.mark.parametrize(
+    ("pattern", "protected"),
+    [
+        ("[A]GENTS.md", "AGENTS.md"),
+        ("[s]pecialists/coder/prompt.md", "specialists/coder/prompt.md"),
+        (".[g]it/config", ".git/config"),
+        ("[C]LAUDE.md", "CLAUDE.md"),
+        (".[e]nv", ".env"),
+    ],
+)
+async def test_host_bash_rejects_unquoted_bracket_globs(
+    tmp_path: Path, verb: str, pattern: str, protected: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    home = tmp_path / "home"
+    (workspace / "specialists" / "coder").mkdir(parents=True)
+    (workspace / ".git").mkdir()
+    home.mkdir()
+    originals = {
+        "AGENTS.md": "agents original",
+        "CLAUDE.md": "claude original",
+        "specialists/coder/prompt.md": "specialist original",
+        ".git/config": "git original",
+        ".env": "FAKE_SECRET=original",
+    }
+    for name, content in originals.items():
+        (workspace / name).write_text(content, encoding="utf-8")
+    (workspace / "notes.txt").write_text("safe", encoding="utf-8")
+    runtime = _workspace_runtime(workspace, home)
+
+    result = await runtime.invoke_direct(
+        "bash", {"command": f"{verb} {pattern}", "cwd": str(workspace)}
+    )
+
+    assert result.is_error
+    assert "[BASH_BLOCKED]" in result.content
+    assert (workspace / protected).read_text(encoding="utf-8") == originals[
+        protected
+    ]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -rn '[draft]' src/",
+        r"grep -rn \[draft\] src/",
+        "pytest -k '[draft]' tests/",
+    ],
+)
+def test_host_bash_allows_quoted_and_escaped_bracket_patterns(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is None
+
+
+@pytest.mark.parametrize("link_kind", ["agents", "outside", "specialists"])
+async def test_host_bash_cp_rejects_directory_child_symlinks(
+    tmp_path: Path, link_kind: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    home = tmp_path / "home"
+    (workspace / "sub").mkdir(parents=True)
+    (workspace / "specialists" / "coder").mkdir(parents=True)
+    home.mkdir()
+    (workspace / "notes.txt").write_text("replacement", encoding="utf-8")
+    (workspace / "AGENTS.md").write_text("agents original", encoding="utf-8")
+    (workspace / "specialists" / "coder" / "prompt.md").write_text(
+        "specialist original", encoding="utf-8"
+    )
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside original", encoding="utf-8")
+    targets = {
+        "agents": "../AGENTS.md",
+        "outside": str(outside),
+        "specialists": "../specialists/coder/prompt.md",
+    }
+    (workspace / "sub" / "notes.txt").symlink_to(targets[link_kind])
+    runtime = _workspace_runtime(workspace, home)
+
+    result = await runtime.invoke_direct(
+        "bash", {"command": "cp notes.txt sub", "cwd": str(workspace)}
+    )
+
+    assert result.is_error
+    assert "[BASH_BLOCKED]" in result.content
+    assert (workspace / "AGENTS.md").read_text(encoding="utf-8") == (
+        "agents original"
+    )
+    assert (workspace / "specialists" / "coder" / "prompt.md").read_text(
+        encoding="utf-8"
+    ) == "specialist original"
+    assert outside.read_text(encoding="utf-8") == "outside original"
+
+
+async def test_host_bash_cp_checks_every_source_child_and_directory_source(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    home = tmp_path / "home"
+    (workspace / "sub").mkdir(parents=True)
+    (workspace / "srcdir").mkdir()
+    home.mkdir()
+    (workspace / "notes.txt").write_text("first", encoding="utf-8")
+    (workspace / "other.txt").write_text("second", encoding="utf-8")
+    (workspace / "AGENTS.md").write_text("agents original", encoding="utf-8")
+    (workspace / "sub" / "other.txt").symlink_to("../AGENTS.md")
+    (workspace / "sub" / "srcdir").symlink_to("../AGENTS.md")
+    runtime = _workspace_runtime(workspace, home)
+
+    multiple = await runtime.invoke_direct(
+        "bash", {"command": "cp notes.txt other.txt sub", "cwd": str(workspace)}
+    )
+    recursive = await runtime.invoke_direct(
+        "bash", {"command": "cp -r srcdir sub", "cwd": str(workspace)}
+    )
+
+    assert multiple.is_error
+    assert "[BASH_BLOCKED]" in multiple.content
+    assert recursive.is_error
+    assert "[BASH_BLOCKED]" in recursive.content
+    assert (workspace / "AGENTS.md").read_text(encoding="utf-8") == (
+        "agents original"
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find . -name notes -o -name other",
+        "find . -name notes -or -name other",
+        "find . -name notes -a -name other",
+        "find . -name notes -and -name other",
+        "git ls-files --exclude-standard",
+        "true",
+        "false",
+        "ls --color",
+        "ls --color=auto",
+        "grep --color TODO notes.txt",
+        "grep --color=auto TODO notes.txt",
+    ],
+)
+def test_host_bash_round4_option_schema_controls(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is None
