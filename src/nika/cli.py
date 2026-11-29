@@ -135,20 +135,26 @@ REDACT_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SECRET_KEY_PATTERN = (
+    r"(?:[A-Za-z_][A-Za-z0-9_]*"
+    r"(?:_API_KEY|_SECRET|_SECRET_KEY|_TOKEN|_PASSWORD|_ENCRYPT_KEY)"
+    r"|token|access_token|refresh_token|callback_token|verification_token"
+    r"|encrypt_key|api_key|secret|app_secret|client_secret|password"
+    r"|accessToken|refreshToken|callbackToken|verificationToken|encryptKey"
+    r"|apiKey|appSecret|clientSecret)"
+)
+
 REDACT_KV_RE = re.compile(
-    r'("(?:token|access_token|refresh_token|callback_token'
-    r"|verification_token|encrypt_key|api_key|secret|app_secret"
-    r'|client_secret|password)"\s*:\s*")([^"]+)(")',
+    rf'("{_SECRET_KEY_PATTERN}"\s*:\s*")((?:\\.|[^"\\])*)(")',
     re.IGNORECASE,
 )
 
 REDACT_ENV_KV_RE = re.compile(
-    r"(?P<prefix>(?<![A-Za-z0-9_])(?:export\s+)?(?P<quote>[\"']?)"
-    r"(?:[A-Za-z_][A-Za-z0-9_]*(?:_API_KEY|_SECRET|_SECRET_KEY|_TOKEN|_PASSWORD)"
-    r"|token|access_token|refresh_token|callback_token|verification_token"
-    r"|encrypt_key|api_key|secret|app_secret|client_secret|password)"
+    rf"(?P<prefix>(?<![A-Za-z0-9_])(?:export\s+)?(?P<quote>[\"']?)"
+    rf"{_SECRET_KEY_PATTERN}"
     r"(?P=quote))(?P<spacing>\s*(?:=|:)\s*)"
-    r"(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;#]+)",
+    r"(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"
+    r"|[^\s,;#\"'\]\}]+)",
     re.IGNORECASE,
 )
 
@@ -240,6 +246,7 @@ def _redact_secrets(text: str) -> str:
     """Scrub bearer tokens and JSON, shell, env, or YAML secret fields."""
     step1 = REDACT_TOKEN_RE.sub("[REDACTED]", text)
     step2 = REDACT_KV_RE.sub(r"\1[REDACTED]\3", step1)
+
     def _replace_env_secret(match: re.Match[str]) -> str:
         value = match.group("value")
         redacted = (
@@ -356,9 +363,7 @@ def _resolve_check_config_path(
     cfg_arg = str(getattr(ns, "config", "") or "")
     if cfg_arg:
         return Path(cfg_arg).expanduser()
-    home = env.get("NIKA_HOME", "").strip()
-    if not home:
-        return None
+    home = env.get("NIKA_HOME", "~/.nika").strip() or "~/.nika"
     candidate = Path(home).expanduser() / "config.toml"
     return candidate if candidate.is_file() else None
 
@@ -1736,6 +1741,7 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
                         return
                     assert next_provider is not None
                     deps = sched._deps
+                    next_configured.runtime.handoff_sessions_from(deps.runtime)
                     deps.runtime = next_configured.runtime
                     deps.packs = next_configured.packs
                     deps.specialist_tools = next_configured.specialist_tools

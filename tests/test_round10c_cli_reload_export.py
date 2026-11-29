@@ -10,6 +10,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from nextloop import (
+    CandidateRequest,
+    FinishReason,
+    ModelResponse,
+    ToolCall,
+)
 
 from nika import cli as nika_cli
 from nika.config import (
@@ -19,11 +25,23 @@ from nika.config import (
     ensure_nika_home,
     load_nika_config,
 )
+from nika.contracts import (
+    IngressEnvelope,
+    IngressSource,
+    ReplyKind,
+    ReplyTarget,
+    SessionIdentity,
+    SpecialistId,
+    TaskKind,
+    TaskStatus,
+)
 from nika.feishu import RecordedFeishuTransport
 from nika.http_app import NikaHttpServer
 from nika.models import RoutingModelProvider
 from nika.sandbox import SandboxManager
 from nika.scheduler import NikaScheduler, SchedulerDeps
+from nika.testing import init_git_repo
+from nika.tools import NikaToolRuntime
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -65,6 +83,89 @@ async def _wait_until(predicate: Any) -> None:
             return
         await asyncio.sleep(0.01)
     raise AssertionError("Timed out waiting for serve lifecycle state")
+
+
+class _WikiReloadProvider:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.allow_tool_call = asyncio.Event()
+        self.calls = 0
+        self.closed = False
+
+    async def complete(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+    ) -> ModelResponse:
+        del request, attempt, cancel
+        self.calls += 1
+        if self.calls == 1:
+            self.started.set()
+            await self.allow_tool_call.wait()
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "wiki_reload_write",
+                        "wiki_propose_or_write",
+                        json.dumps(
+                            {
+                                "repo": "work",
+                                "path": "notes/reload.md",
+                                "content": "# Reload receipt\n",
+                            }
+                        ),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        return ModelResponse(
+            content="Wiki saved", finish_reason=FinishReason.STOP
+        )
+
+    def for_specialist(self, _specialist: str, _alias: str) -> Any:
+        return self
+
+    def has_usable_backend(self) -> bool:
+        return True
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def test_runtime_handoff_forwards_state_across_successors() -> None:
+    previous = NikaToolRuntime()
+    middle = NikaToolRuntime()
+    current = NikaToolRuntime()
+    identity = SessionIdentity(
+        session_id="reload_session",
+        task_id="reload_task",
+        specialist=SpecialistId.MAIN,
+        kind=TaskKind.INGRESS,
+        depth=0,
+    )
+    previous.bind_session(identity)
+    previous.grant_approval(identity.session_id, "wiki_curate")
+    previous.record_wiki_receipt(identity.session_id, "rev-before")
+    previous.record_cloud_locked(identity.session_id)
+
+    middle.handoff_sessions_from(previous)
+    current.handoff_sessions_from(middle)
+    previous.record_wiki_receipt(identity.session_id, "rev-after")
+
+    assert current.get_identity(identity.session_id) == identity
+    assert previous.get_wiki_receipts(identity.session_id) == (
+        "rev-before",
+        "rev-after",
+    )
+    assert current.is_cloud_locked(identity.session_id) is True
+    assert current.consume_approval(identity.session_id, "wiki_curate") is True
+    assert current.pop_wiki_receipts(identity.session_id) == (
+        "rev-before",
+        "rev-after",
+    )
+    assert current.pop_cloud_locked(identity.session_id) is True
 
 
 def test_feishu_transport_requires_explicit_recorded_or_disabled_mode(
@@ -164,6 +265,49 @@ def test_redact_secrets_covers_shell_env_yaml_and_uppercase_json() -> None:
     assert redacted.count("[REDACTED]") >= len(secrets)
     decoded = json.loads(redacted.splitlines()[-1])
     assert decoded == {"SOME_TOKEN": "[REDACTED]", "safe": "visible"}
+
+
+def test_redact_lark_config_camel_case_and_escaped_json_secrets() -> None:
+    payload = {
+        "appId": "cli_keep_this_identifier",
+        "appSecret": "lark-app-secret",
+        "accessToken": "lark-access-token",
+        "refreshToken": "lark-refresh-token",
+        "callbackToken": "lark-callback-token",
+        "verificationToken": "lark-verification-token",
+        "encryptKey": "lark-encrypt-key",
+        "apiKey": "lark-api-key",
+        "clientSecret": "lark-client-secret",
+        "password": 'p"ass"word',
+    }
+
+    redacted = nika_cli._redact_secrets(json.dumps(payload))
+    parsed = json.loads(redacted)
+
+    assert parsed["appId"] == payload["appId"]
+    for key, value in payload.items():
+        if key != "appId":
+            assert parsed[key] == "[REDACTED]", key
+            assert str(value) not in redacted
+
+
+def test_redact_env_encrypt_key_and_embedded_json_assignment() -> None:
+    raw = "\n".join(
+        (
+            "NIKA_FEISHU_ENCRYPT_KEY=feishu-encrypt-secret",
+            "callbackToken=camel-secret",
+            json.dumps({"text": "TOKEN=hello"}),
+        )
+    )
+
+    redacted = nika_cli._redact_secrets(raw)
+    lines = redacted.splitlines()
+
+    assert lines[0] == "NIKA_FEISHU_ENCRYPT_KEY=[REDACTED]"
+    assert lines[1] == "callbackToken=[REDACTED]"
+    assert json.loads(lines[2]) == {"text": "TOKEN=[REDACTED]"}
+    assert "feishu-encrypt-secret" not in redacted
+    assert "camel-secret" not in redacted
 
 
 def test_grouped_export_rejects_specialist_path_traversal(
@@ -271,6 +415,55 @@ credentials_source = "none"
     assert "pocket" in failed["assembly_error"]
 
 
+def test_check_without_config_uses_nika_home_production_assembly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "default-check-home"
+    home.mkdir()
+    (home / "config.toml").write_text(
+        f"""
+[runtime]
+home_dir = "{home}"
+db_path = "{home / "check.db"}"
+memory_dir = "{home / "memory"}"
+extensions_dir = "{home / "extensions"}"
+attachments_dir = "{home / "attachments"}"
+[providers.primary]
+protocol = "openai"
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = "ROUND10C_MODEL_KEY"
+[models.fast]
+provider = "primary"
+model_id = "test-model"
+[feishu]
+lark_cli_config = "{home / "missing-lark.json"}"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(nika_cli, "validate_colima_mount_paths", lambda _p: [])
+
+    rc = nika_cli.run_cli(
+        [
+            "check",
+            "--repo-root",
+            str(REPO_ROOT),
+            "--db",
+            str(home / "check.db"),
+        ],
+        env_override={
+            "NIKA_HOME": str(home),
+            "ROUND10C_MODEL_KEY": "key",
+        },
+    )
+
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "error"
+    assert "credentials are required" in payload["assembly_error"]
+
+
 def _write_reload_config(
     path: Path,
     home: Path,
@@ -320,6 +513,145 @@ command = ["{mcp_name}-command"]
 """,
         encoding="utf-8",
     )
+
+
+async def test_sighup_forwards_late_wiki_receipt_to_delivery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "reload-wiki-home"
+    home.mkdir()
+    work = home / "work"
+    init_git_repo(work, {"seed.md": "# Seed\n"})
+    (home / "memory").mkdir()
+    (home / "config.toml").write_text(
+        f"""
+[runtime]
+home_dir = "{home}"
+db_path = "{home / "serve.db"}"
+memory_dir = "{home / "memory"}"
+extensions_dir = "{home / "extensions"}"
+attachments_dir = "{home / "attachments"}"
+[providers.primary]
+protocol = "openai"
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = "ROUND10C_RELOAD_KEY"
+[models.fast]
+provider = "primary"
+model_id = "m-fast"
+[specialists.main]
+model = "fast"
+sandbox_profile = "none"
+tools = ["wiki_propose_or_write"]
+[wiki.work]
+root_path = "{work}"
+[sandbox]
+workspace_roots = ["{home}"]
+[feishu]
+credentials_source = "recorded"
+""",
+        encoding="utf-8",
+    )
+    (home / "secrets.env").write_text(
+        "ROUND10C_RELOAD_KEY=secret\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(nika_cli, "_probe_cmd_ok", lambda _argv: True)
+    monkeypatch.setattr(nika_cli, "_memory_git_head", lambda _path: "")
+    monkeypatch.setattr(nika_cli, "_lark_cli_available", lambda: False)
+
+    provider = _WikiReloadProvider()
+    replacement = _WikiReloadProvider()
+    providers = iter((provider, replacement))
+
+    def _provider_factory(*_args: Any) -> tuple[Any, None]:
+        return next(providers), None
+
+    monkeypatch.setattr(
+        nika_cli, "_build_routing_provider_graph", _provider_factory
+    )
+    tx = RecordedFeishuTransport()
+    monkeypatch.setattr(
+        nika_cli,
+        "_select_feishu_transport",
+        lambda _cfg, _env=None: (tx, None),
+    )
+    stop_event = asyncio.Event()
+
+    async def _wait_for_test_stop() -> None:
+        await stop_event.wait()
+
+    monkeypatch.setattr(nika_cli, "_wait_stop_signal", _wait_for_test_stop)
+    started_servers: list[NikaHttpServer] = []
+
+    async def _fake_start(
+        self: NikaHttpServer, host: str = "127.0.0.1", port: int = 8787
+    ) -> int:
+        del host
+        started_servers.append(self)
+        return port
+
+    monkeypatch.setattr(NikaHttpServer, "start", _fake_start)
+    schedulers: list[NikaScheduler] = []
+    real_scheduler_init = NikaScheduler.__init__
+
+    def _record_scheduler(self: NikaScheduler, deps: SchedulerDeps) -> None:
+        real_scheduler_init(self, deps)
+        schedulers.append(self)
+
+    monkeypatch.setattr(NikaScheduler, "__init__", _record_scheduler)
+    spec = nika_cli._ServeSpec(
+        repo=REPO_ROOT,
+        db_path=home / "serve.db",
+        cfg_path=home / "legacy-provider.json",
+        home_dir=home,
+        extensions_dir=home / "extensions",
+        host="127.0.0.1",
+        port=0,
+    )
+    serve_task = asyncio.create_task(nika_cli._serve_async(spec, {}))
+    try:
+        await _wait_until(
+            lambda: bool(schedulers) and bool(started_servers)
+        )
+        scheduler = schedulers[0]
+        first_runtime = scheduler._deps.runtime
+        task_id = await scheduler.ingest(
+            IngressEnvelope(
+                event_id="ev_wiki_reload",
+                source=IngressSource.FEISHU,
+                thread_key="feishu:dm:oc_wiki_reload",
+                prompt="Write the reload note",
+                reply_target=ReplyTarget(
+                    ReplyKind.FEISHU_CARD, "oc_wiki_reload"
+                ),
+            )
+        )
+        await asyncio.wait_for(provider.started.wait(), timeout=3.0)
+        os.kill(os.getpid(), signal.SIGHUP)
+        await _wait_until(
+            lambda: scheduler._deps.runtime is not first_runtime
+        )
+        assert provider.closed is False
+
+        provider.allow_tool_call.set()
+        await scheduler.drain()
+        await _wait_until(lambda: provider.closed)
+
+        task = await scheduler._deps.ledger.get_task(task_id)
+        assert task is not None and task.status == TaskStatus.DONE
+        summary = task.summary or ""
+        assert "notes/reload.md" in summary
+        assert "rev " in summary
+        delivered = tx.final_card_texts[-1]
+        assert "Wiki saved" in delivered
+        assert "notes/reload.md" in delivered
+        assert "rev " in delivered
+        assert first_runtime.get_wiki_receipts(task.session_id) == ()
+        assert scheduler._deps.runtime.get_wiki_receipts(task.session_id) == ()
+    finally:
+        provider.allow_tool_call.set()
+        stop_event.set()
+        assert await asyncio.wait_for(serve_task, timeout=10.0) == 0
 
 
 async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
