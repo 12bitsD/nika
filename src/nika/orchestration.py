@@ -5,7 +5,9 @@ Spec / Ownership:
   done / need_decision / blocked / handoff (capped at 1 handoff per event;
   consult children may only report done).
 - consult_peer: lets allowed depth=0 callers trigger a read-only, isolated,
-  idempotent blind peer review (depth=1 cap, no self-consult).
+  idempotent blind peer review (depth=1 cap, no self-consult). The name denylist
+  is backed by refined ToolEffect guards for native, dynamic, and MCP runtimes;
+  lifecycle tools retain their own depth/status invariants.
 - Invariant failures raise ValueError and flow through ToolRegistry.execute.
 """
 
