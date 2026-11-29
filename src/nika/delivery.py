@@ -56,6 +56,7 @@ class SchedulerDeps:
     on_feishu_card_created: Callable[[str, str], None] | None = None
     specialist_tools: Mapping[str, frozenset[str]] | None = None
     specialist_mcp_configs: Mapping[str, Sequence[ToolConfig]] | None = None
+    tool_disclosure: str | bool = "auto"
 
 
 @dataclass(frozen=True)
@@ -169,9 +170,7 @@ class TaskDeliveryOwner:
             latest.task_id, message.final_message_id, text
         )
         thread = await self._deps.ledger.get_thread(latest.thread_key)
-        source = getattr(
-            thread, "source", latest.thread_key.split(":", 1)[0]
-        )
+        source = getattr(thread, "source", latest.thread_key.split(":", 1)[0])
         await self._deps.ledger.upsert_trace_fts(
             session_id=latest.session_id,
             thread_key=latest.thread_key,
@@ -199,9 +198,7 @@ class TaskDeliveryOwner:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to emit task error event: %s", exc)
         if self._task.kind != TaskKind.CONSULT:
-            await self._send_external(
-                self._task, text, "failed", failure=True
-            )
+            await self._send_external(self._task, text, "failed", failure=True)
 
     async def _send_feishu_card(
         self,
@@ -230,9 +227,7 @@ class TaskDeliveryOwner:
                 approval_id=approval_id,
             )
         else:
-            await self._deps.feishu_transport.send_card(
-                target.channel_id, text
-            )
+            await self._deps.feishu_transport.send_card(target.channel_id, text)
 
     async def _send_external(
         self,

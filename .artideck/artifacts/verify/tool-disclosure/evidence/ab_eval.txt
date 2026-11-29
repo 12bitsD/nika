@@ -1,0 +1,31 @@
+[current/baseline] pocket_schedule: PASS total=9030 in=8248 cached=4704 out=782 steps=3 tools=2 (events=['晨会', '工具链评审'])
+[current/baseline] feishu_section: PASS total=15020 in=14291 cached=10416 out=729 steps=5 tools=4 (doc_ok=True)
+[current/baseline] wiki_upsert: PASS total=12013 in=11156 cached=7392 out=857 steps=4 tools=3 (file=True reply_has_rev=True)
+[current/baseline] code_fix: PASS total=12395 in=10379 cached=7056 out=2016 steps=5 tools=4 (calc_exists=True)
+[current/baseline] schedule_reminder: PASS total=5148 in=4859 cached=4032 out=289 steps=2 tools=1 (schedules=1)
+[current/baseline] session_recall: PASS total=4881 in=4719 cached=2016 out=162 steps=2 tools=1 (reply_nonempty)
+[current/disclosure] pocket_schedule: PASS total=9340 in=8807 cached=5712 out=533 steps=4 tools=3 (events=['晨会', '工具链评审'])
+[current/disclosure] feishu_section: PASS total=10977 in=10397 cached=7056 out=580 steps=5 tools=4 (doc_ok=True)
+[current/disclosure] wiki_upsert: PASS total=15384 in=14267 cached=10080 out=1117 steps=6 tools=6 (file=True reply_has_rev=True)
+[current/disclosure] code_fix: PASS total=15735 in=13512 cached=9072 out=2223 steps=7 tools=6 (calc_exists=True)
+[current/disclosure] schedule_reminder: PASS total=7073 in=6297 cached=4704 out=776 steps=3 tools=2 (schedules=1)
+[current/disclosure] session_recall: PASS total=6337 in=5913 cached=3360 out=424 steps=3 tools=2 (reply_nonempty)
+[expanded/baseline] pocket_schedule: PASS total=15188 in=14083 cached=12768 out=1105 steps=3 tools=2 (events=['晨会', '工具链评审'])
+[expanded/baseline] feishu_section: PASS total=18315 in=17853 cached=12768 out=462 steps=4 tools=3 (doc_ok=True)
+[expanded/baseline] wiki_upsert: PASS total=25835 in=24579 cached=22512 out=1256 steps=5 tools=5 (file=True reply_has_rev=True)
+[expanded/baseline] code_fix: PASS total=18825 in=18061 cached=16800 out=764 steps=4 tools=3 (calc_exists=True)
+[expanded/baseline] schedule_reminder: PASS total=8777 in=8472 cached=8064 out=305 steps=2 tools=1 (schedules=1)
+[expanded/baseline] session_recall: PASS total=8543 in=8337 cached=8064 out=206 steps=2 tools=1 (reply_nonempty)
+[expanded/disclosure] pocket_schedule: PASS total=13800 in=13149 cached=9072 out=651 steps=4 tools=3 (events=['晨会', '工具链评审'])
+[expanded/disclosure] feishu_section: PASS total=16250 in=15647 cached=11424 out=603 steps=5 tools=4 (doc_ok=True)
+[expanded/disclosure] wiki_upsert: PASS total=25559 in=24263 cached=18816 out=1296 steps=7 tools=7 (file=True reply_has_rev=True)
+[expanded/disclosure] code_fix: PASS total=13924 in=12909 cached=11088 out=1015 steps=4 tools=3 (calc_exists=True)
+[expanded/disclosure] schedule_reminder: PASS total=9642 in=9157 cached=7728 out=485 steps=3 tools=2 (schedules=1)
+[expanded/disclosure] session_recall: PASS total=9224 in=8923 cached=5376 out=301 steps=3 tools=2 (reply_nonempty)
+
+| 规模 | 方案 | 通过 | 工具定义字节 | 输入token | 缓存命中 | 未缓存输入 | 输出token | 总token | 模型步数 | 工具调用 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| current / baseline | 6/6 | 6460 | 53652 | 35616 | 18036 | 4835 | 58487 | 21 | 15 |
+| current / disclosure | 6/6 | 3384 | 59193 | 39984 | 19209 | 5653 | 64846 | 28 | 23 |
+| expanded / baseline | 6/6 | 14963 | 91385 | 80976 | 10409 | 4098 | 95483 | 20 | 15 |
+| expanded / disclosure | 6/6 | 8024 | 84048 | 63504 | 20544 | 4351 | 88399 | 26 | 21 |

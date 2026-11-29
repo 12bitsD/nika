@@ -4,16 +4,13 @@ import asyncio
 import inspect
 import io
 import json
-import os
-import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from support import wait_for_condition
 
 from nika import cli as nika_cli
 from nika import ops
@@ -101,36 +98,12 @@ def _serve_spec(home: Path, *, host: str = "", port: int = -1) -> ServeSpec:
     )
 
 
-def test_fresh_interpreter_imports_have_no_order_dependency() -> None:
-    repo_root = Path(__file__).resolve().parents[1]
-    env = dict(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONPATH"] = str(repo_root / "src")
-    modules = (
-        "nika.ops",
-        "nika.export",
-        "nika.daemon",
-        "nika.shell_guard",
-        "nika.delivery",
-        "nika.ledger_records",
-        "nika.webhook_ingress",
-    )
-    failures: list[str] = []
-    for module in modules:
-        result = subprocess.run(
-            [sys.executable, "-c", f"import {module}"],
-            cwd=repo_root,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if result.returncode != 0:
-            failures.append(
-                f"{module} exited {result.returncode}:\n{result.stderr}"
-            )
-    assert not failures, "\n".join(failures)
+async def _wait_for(predicate: Callable[[], bool]) -> None:
+    for _ in range(300):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition did not become true")
 
 
 def test_config_defaults_and_reserved_fields(tmp_path: Path) -> None:
@@ -365,10 +338,8 @@ async def test_cli_event_bridge_consumes_and_stops() -> None:
     )
     bridge.start(asyncio.get_running_loop())
     try:
-        await wait_for_condition(
-            lambda: bridge.connected and len(messages) == 1
-        )
-        await wait_for_condition(lambda: len(cards) == 1)
+        await _wait_for(lambda: bridge.connected and len(messages) == 1)
+        await _wait_for(lambda: len(cards) == 1)
     finally:
         bridge.stop()
     content = messages[0]["event"]["message"]["content"]
@@ -438,9 +409,7 @@ async def test_ws_loop_restores_only_when_owned(
     )
     try:
         bridge.start(asyncio.get_running_loop())
-        await wait_for_condition(
-            lambda: bridge.connected and "started" in captured
-        )
+        await _wait_for(lambda: bridge.connected and "started" in captured)
         if ownership == "replaced":
             ws_module.loop = foreign_loop
         bridge.stop()

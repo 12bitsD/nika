@@ -1,0 +1,5 @@
+coder: tools=9 eager=4132B minimal=2482B reduction=39.9%
+doc_research: tools=9 eager=4520B minimal=2517B reduction=44.3%
+eval: tools=5 eager=2286B minimal=1413B reduction=38.2%
+main: tools=11 eager=5703B minimal=3073B reduction=46.1%
+top_talent: tools=8 eager=3547B minimal=2198B reduction=38.0%

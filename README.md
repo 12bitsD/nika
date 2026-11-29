@@ -31,7 +31,7 @@ Nika 的出发点很朴素：**只面向单一用户的真实工作，把确定�
 
 ## 怎么工作
 
-Nika 围绕「一个人怎么和自己的主参谋及专职分身顺手配合」设计了 4 个核心机制：
+Nika 围绕「一个人怎么和自己的主参谋及专职分身顺手配合」设计了 5 个核心机制：
 
 ### 1. 单一入口进门，确定性 7 表账本 + 1 跳直达分身
 对外永远只有一个 Nika，不拆一堆 IM 账号。所有入站事件经薄适配器归一化后写入单库 WAL 模式的 `nika.db`。Nika 拥有 7 张表（含 1 张 FTS5 虚表），绝不改写 `nextloop` 自有事件表：
@@ -50,9 +50,13 @@ Nika 围绕「一个人怎么和自己的主参谋及专职分身顺手配合」
 ### 3. 原生打通飞书、Pocket 与可插拔 Wiki Registry（默认静默）
 - **Wiki Registry**：通过 `~/.nika/config.toml` 的 `[wiki.<name>]` 挂载 `0h`、`WorkWiki` 或更多现有 Git 仓，不另造第三套私有 Wiki 或 Vector DB；`wiki_locate` 先定位页面与 H2 大纲，`wiki_read` 精准读取，`wiki_propose_or_write` 遵守各仓 draft/proposed、validator 与保护路径规则，并返回真实 `rev <short_sha>` 回执；
 - **Pocket 双向极简接入**：不包 MCP，给 `main` 配原生 `pocket(method, params)` HTTP 工具直连 `/v1/rpc/{method}`（只读并行、写操作自动带幂等 `request_id` 独占执行）；撞到手机端本机锁 `409 CLOUD_LOCKED` 立即停手如实告知；入站 `/webhooks/pocket` 落库即回 `202 Accepted`，跑完默认静默回写摘要，仅在要求提醒或异常卡住时才推飞书；
-- **飞书业务与文档锚点**：`lark_read` / `lark_full` 复用本机 `lark-cli` 双身份并区分只读/完整业务权限；`feishu_doc` 在评论触发时利用锚点上下文，按二级标题局部替换正文并在写后强制回读核验。
+- **飞书业务与文档锚点**：`lark_read` / `lark_full` 复用本机 `lark-cli` 双身份并区分只读/完整业务权限；`feishu_doc` 在评论触发时利用锚点上下文，按二级标题做局部块更新并在写后强制回读核验，不整篇覆盖文档。
 
-### 4. 崩溃可恢复、双端可观测、可离线进化
+### 4. 克制的工具上下文与角色自主授权
+- **按需提供工具说明**：裁掉模型一看字段名就懂的冗余描述，只保留格式、单位、默认值等关键约束；工具少时直接下发，工具变多时自动切为「常用工具常驻、其余用时再查参数」，减少上下文开销；
+- **角色自主开通工具**：`main` 可通过 `tool_manage` 查看、开通或常驻工具，保存后对新的会话立即生效，无需重启服务。
+
+### 5. 崩溃可恢复、双端可观测、可离线进化
 - **启动自愈（`recover()`）**：复用 `nextloop` 事件日志重投进程崩溃前尚未确认的 `FinalMessage`；没有可重投终态消息的 `running` 任务标为 `interrupted` 并释放线程活动锁，交付结果未知则标为 `blocked`，持久化 `queued` 任务自动拉起；
 - **Starlette + uvicorn ASGI**：同一服务承载飞书/Pocket Webhook、响应式 Web/PWA、单用户 Cookie 鉴权、附件、`/api/status` 与会话 API；SSE 支持心跳和 `Last-Event-ID` 断点续传，飞书 Webhook 默认 Fail-Closed 鉴权并校验 300 秒签名窗口；
 - **极简运维与离线 RSI**：提供 `nika check / status / auth init|reset / reload / backup / export / recover / serve`。热备走临时文件 `0600` 原子替换，轨迹导出按分身自动脱敏密钥，方便独立 RSI 仓库离线迭代只读分身包。
@@ -69,7 +73,7 @@ Nika 围绕「一个人怎么和自己的主参谋及专职分身顺手配合」
 
 | 分身 | 角色定位 | 典型 v2 工具 | 边界 |
 | --- | --- | --- | --- |
-| **`main`** | 主参谋（唯一对外入口） | `search_trace`、`wiki_locate` / `wiki_read` / `wiki_propose_or_write`、`lark_read`、`pocket`、`schedule_ctl`、`session_ctl`、`dispatch_task`、`consult_peer` | 默认无 shell；轻活秒回，重活派单 |
+| **`main`** | 主参谋（唯一对外入口） | `search_trace`、`wiki_locate` / `wiki_read` / `wiki_propose_or_write`、`lark_read`、`pocket`、`schedule_ctl`、`session_ctl`、`tool_manage`、`dispatch_task`、`consult_peer` | 默认无 shell；轻活秒回，重活派单 |
 | **`top_talent`** | Day-1 探索先锋 & 盲审官 | `read`、`write`、`edit`、`grep`、`bash`、`report_task` | 探索与写入限定于配置的 scratch/沙箱边界，默认无 Wiki 写权限 |
 | **`coder`** | 工程研发分身 | `read`、`write`、`edit`、`grep`、`bash`、`sandbox_bash`、`git_host_push`、`consult_peer`、`report_task` | 改码后须实跑测试；容器不持 SSH 密钥，宿主机 push 须 `need_decision` 批准 |
 | **`doc_research`** | 文献研究员 & 主笔 | `search_trace`、Wiki Registry 三工具、`read`、`grep`、`lark_full`、`feishu_doc`、`consult_peer`、`report_task` | 默认无 shell；删除、整篇覆盖、改权限等高危操作受拍板与回读护栏约束 |
@@ -171,7 +175,7 @@ nika recover --db "$HOME/.nika/nika.db"
 ```text
 nika/
 ├── src/nika/
-│   ├── cli.py               薄 argparse 入口、命令分发与 serve 测试注入点
+│   ├── cli.py               薄 argparse 入口、命令分发与兼容 re-export
 │   ├── ops.py               check/status/auth/reload/backup/recover 与路径解析
 │   ├── export.py            轨迹导出、分组 JSONL 写入与密钥脱敏
 │   ├── daemon/              可配置 serve 运行时
@@ -186,6 +190,11 @@ nika/
 │   ├── ledger_records.py    任务/线程/日程记录、行解码与 ReplyTarget JSON 编解码
 │   ├── scheduler.py         确定性调度、分身路由、单卡进度桥接、/stop 与 recover()
 │   ├── delivery.py          SchedulerDeps、任务交付与恢复摘要
+│   ├── tools.py             工具注册、会话范围冻结、盲审隔离与展示策略装配
+│   ├── tool_actions.py      多动作工具参数契约、内联渲染与校验
+│   ├── tool_compact.py      工具定义压缩与按规模自动选择展示策略
+│   ├── tool_disclosure.py   按需工具运行时包装与每会话提示去重
+│   ├── tool_admin.py        tool_manage 角色授权与 tool_grants.toml 持久化
 │   ├── orchestration.py     report_task、原子 handoff 与只读 depth=1 consult_peer
 │   ├── models.py            多 Provider/模型路由、Fallback 与 Token 成本记账
 │   ├── http_app.py          Starlette 路由、Web/PWA、Cookie Auth 与 SSE
@@ -226,7 +235,7 @@ nika/
 ├── deploy/                  macOS launchd 常驻配置模板
 ├── scripts/                 verify.sh、check_hygiene.py 与零 Mock 真模型 eval.py
 │   └── spikes/              独立、按需执行的早期实机探针
-├── tests/                   7 个领域套件 + 配置接线 SSOT 契约套件
+├── tests/                   按业务领域对齐的黑盒回归
 │   ├── conftest.py          全局后台任务与子进程泄漏检查
 │   ├── support.py           共享 builders、HTTP/TOML helpers 与契约 doubles
 │   ├── test_foundation_config.py
@@ -236,17 +245,18 @@ nika/
 │   ├── test_shell_guard_sandbox.py
 │   ├── test_channels_http.py
 │   ├── test_memory_dreaming_ops.py
-│   └── test_config_wiring_ssot.py
-│                              配置接线 SSOT 与新进程导入顺序契约
+│   └── test_tool_disclosure.py
 └── docs/                    v2 契约、升级计划、架构决策与展示素材
 ```
 
-Wave 2 将测试 helper 收口到 `tests/support.py`，测试导入全面指向 canonical 模块，并删除 `src/nika/testing.py`、`src/nika/eval_runner.py`、`src/nika/eval_suites_s3.py` 三个 Wave 1 薄兼容 shim；最终清理进一步删除其余过渡 re-export 与适配器，并以新进程导入回归防止顺序依赖复发。Stage 3 源码可移植性契约直接检查 `src/nika/eval/stage3.py`。
+Wave 2 将测试 helper 收口到 `tests/support.py`，测试导入全面指向 canonical 模块，并删除 `src/nika/testing.py`、`src/nika/eval_runner.py`、`src/nika/eval_suites_s3.py` 三个 Wave 1 薄兼容 shim；Stage 3 源码可移植性契约直接检查 `src/nika/eval/stage3.py`。
 
 ### 核心文档索引
 
 - [`VISION.md`](VISION.md) — 产品目标、克制原则与能力边界
 - [`docs/architecture/v2-contracts.md`](docs/architecture/v2-contracts.md) — v2 统一配置、冻结前缀与安全边界契约
+- [`docs/adr/0003-tool-compaction-disclosure.md`](docs/adr/0003-tool-compaction-disclosure.md) — 工具定义压缩、按需加载与角色授权的决策依据
+- [`docs/architecture/nextloop-adapter.md`](docs/architecture/nextloop-adapter.md) — 与 `nextloop` 的接口契约及工具扩展开发指南
 - [`docs/architecture/v2-upgrade-plan.md`](docs/architecture/v2-upgrade-plan.md) — M0–M4 模块切分与验证闭环
 - [`docs/design/harness.md`](docs/design/harness.md) — 早期四层调度、统一信封与 Pocket 静默边界设计背景
 - [`docs/design/agentwiki.md`](docs/design/agentwiki.md) · [`docs/design/proactive-and-feishu.md`](docs/design/proactive-and-feishu.md) — Wiki 检索回执、评论锚点与原位状态卡设计背景

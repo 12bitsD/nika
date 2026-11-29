@@ -39,6 +39,7 @@ from .contracts import (
     ReplyTarget,
 )
 from .feishu import FeishuTransport, StopAndIngestTarget
+from .tool_actions import ActionSchema, ActionSpec
 from .tools import NikaToolRuntime
 
 POCKET_READ_METHODS = ("event.list", "todo.list")
@@ -176,20 +177,90 @@ class PocketRpcClient:
         )
 
 
+POCKET_ACTION_SCHEMA = ActionSchema(
+    field="method",
+    nested_field="params",
+    actions={
+        "event.list": ActionSpec(
+            required=("start_date", "end_date"),
+            properties={
+                "start_date": {
+                    "type": "string",
+                    "description": "开始日期 YYYY-MM-DD",
+                },
+                "end_date": {
+                    "type": "string",
+                    "description": "结束日期 YYYY-MM-DD",
+                },
+            },
+        ),
+        "event.set": ActionSpec(
+            required=("event_date", "start_hhmm", "end_hhmm", "title"),
+            properties={
+                "event_date": {
+                    "type": "string",
+                    "description": "日期 YYYY-MM-DD",
+                },
+                "start_hhmm": {
+                    "type": "string",
+                    "description": "开始时间 HH:MM",
+                },
+                "end_hhmm": {"type": "string", "description": "结束时间 HH:MM"},
+                "title": {"type": "string", "description": "日程标题"},
+                "event_id": {
+                    "type": "string",
+                    "description": "已有日程 ID（传入则更新）",
+                },
+            },
+        ),
+        "event.delete": ActionSpec(
+            required=("event_id",),
+            properties={
+                "event_id": {"type": "string", "description": "日程 ID"}
+            },
+        ),
+        "todo.list": ActionSpec(),
+        "todo.set": ActionSpec(
+            required=("text",),
+            properties={
+                "text": {"type": "string", "description": "待办内容"},
+                "todo_id": {
+                    "type": "string",
+                    "description": "已有待办 ID（传入则更新）",
+                },
+                "done": {"type": "boolean", "description": "是否已完成"},
+            },
+        ),
+        "todo.toggle": ActionSpec(
+            required=("todo_id",),
+            properties={
+                "todo_id": {"type": "string", "description": "待办 ID"}
+            },
+        ),
+        "todo.delete": ActionSpec(
+            required=("todo_id",),
+            properties={
+                "todo_id": {"type": "string", "description": "待办 ID"}
+            },
+        ),
+    },
+)
+
 POCKET_TOOL_SPEC = ToolSpec(
     name="pocket",
-    description=(
-        "Call Pocket RPC: event.list(start_date, end_date), "
-        "event.set(event_date, start_hhmm, end_hhmm, title, event_id?), "
-        "event.delete(event_id), todo.list(), todo.set(text, todo_id?, done?), "
-        "todo.toggle(todo_id), todo.delete(todo_id). Check event.list before "
-        "event.set; on 409 CLOUD_LOCKED stop without retrying."
-    ),
+    description="查询或修改 Pocket 日程与待办事项",
     parameters={
         "type": "object",
         "properties": {
-            "method": {"type": "string", "enum": list(POCKET_METHODS)},
-            "params": {"type": "object"},
+            "method": {
+                "type": "string",
+                "enum": list(POCKET_METHODS),
+                "description": "要调用的子命令",
+            },
+            "params": {
+                "type": "object",
+                "description": "子命令参数；写日程前先查冲突，409 CLOUD_LOCKED 时停止重试",
+            },
         },
         "required": ["method"],
         "additionalProperties": False,
@@ -231,7 +302,11 @@ def register_pocket_tools(
         return outcome
 
     runtime.register(
-        POCKET_TOOL_SPEC, _handle_pocket, refiner=_refine_pocket_spec
+        POCKET_TOOL_SPEC,
+        _handle_pocket,
+        refiner=_refine_pocket_spec,
+        roles=["main"],
+        actions=POCKET_ACTION_SCHEMA,
     )
 
 
@@ -301,9 +376,7 @@ class PocketAdapter:
             provided.encode("utf-8"), self._secret.encode("utf-8")
         )
 
-    async def accept_verified_webhook(
-        self, req: PocketWebhookRequest
-    ) -> bool:
+    async def accept_verified_webhook(self, req: PocketWebhookRequest) -> bool:
         """Validate callback origin and ingest an already-authenticated webhook."""
         if self._scheduler is None:
             raise RuntimeError("PocketAdapter scheduler is not bound")

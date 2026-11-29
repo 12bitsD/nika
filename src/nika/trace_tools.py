@@ -30,16 +30,18 @@ from .tools import NikaToolRuntime
 
 SEARCH_TRACE_SPEC = ToolSpec(
     name="search_trace",
-    description=(
-        "Full-text search past conversation traces across Feishu, Web, "
-        "Cron, and Pocket sessions (powered by Nika's independent FTS5)."
-    ),
+    description="全文搜索历史会话记录",
     parameters={
         "type": "object",
         "properties": {
             "query": {"type": "string", "minLength": 1},
             "source": {"type": "string"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 30},
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 30,
+                "description": "返回条数（1-30，默认 10）",
+            },
         },
         "required": ["query"],
         "additionalProperties": False,
@@ -49,9 +51,7 @@ SEARCH_TRACE_SPEC = ToolSpec(
 )
 
 
-def register_trace_tools(
-    runtime: NikaToolRuntime, ledger: NikaLedger
-) -> None:
+def register_trace_tools(runtime: NikaToolRuntime, ledger: NikaLedger) -> None:
     """Register 'search_trace' onto runtime."""
 
     async def _handle(args: Mapping[str, Any], _ctx: ToolContext) -> Completed:
