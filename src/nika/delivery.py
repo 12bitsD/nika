@@ -24,6 +24,7 @@ from .db import NikaLedger
 from .events import OutputEventBus, UnifiedPreviewBridge
 from .feishu import (
     ActionCardTransport,
+    CardState,
     FeishuTransport,
     PreviewProgressBridge,
 )
@@ -210,10 +211,10 @@ class TaskDeliveryOwner:
         *,
         failure: bool,
     ) -> None:
-        state = "error" if failure else "final"
+        state = CardState.ERROR if failure else CardState.FINAL
         approval_id = ""
         if not failure and task.report_status == ReportStatus.NEED_DECISION:
-            state = "need_decision"
+            state = CardState.NEED_DECISION
             approval_id = task.task_id
         card_bridge = self._card_bridge()
         if card_bridge is not None:

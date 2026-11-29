@@ -24,6 +24,7 @@ from nextloop import (
     ToolSpec,
 )
 
+from .contracts import ApprovalScope
 from .proc import run_bounded_process
 from .tools import NikaToolRuntime
 
@@ -70,6 +71,8 @@ _RAW_API_VALUE_OPTIONS = frozenset(
 )
 _RAW_API_BOOLEAN_OPTIONS = frozenset({"--json", "-v", "--verbose"})
 _LARK_CLI_MAX_OUTPUT_BYTES = 8 * 1024 * 1024
+_LARK_RESULT_RENDER_CAP = 16_000
+_LARK_ERROR_RAW_CAP = 2000
 
 
 @dataclass(frozen=True)
@@ -230,11 +233,7 @@ def _is_high_risk_command(args: Sequence[str]) -> bool:
     tokens: set[str] = set()
     for arg in args:
         normalized = (
-            arg.lower()
-            .strip()
-            .lstrip("+")
-            .replace("-", "_")
-            .replace(".", "_")
+            arg.lower().strip().lstrip("+").replace("-", "_").replace(".", "_")
         )
         tokens.add(normalized)
         tokens.update(part for part in normalized.split("_") if part)
@@ -270,7 +269,7 @@ def _parse_lark_response(res: CliResult) -> tuple[bool, dict[str, Any]]:
         parsed = json.loads(raw)
         if not isinstance(parsed, dict):
             return False, {
-                "raw": raw[:2000],
+                "raw": raw[:_LARK_ERROR_RAW_CAP],
                 "returncode": res.returncode,
                 "parse_error": "Expected JSON object",
             }
@@ -278,12 +277,12 @@ def _parse_lark_response(res: CliResult) -> tuple[bool, dict[str, Any]]:
         return ok, parsed
     except ValueError as exc:
         return False, {
-            "raw": raw[:2000],
+            "raw": raw[:_LARK_ERROR_RAW_CAP],
             "returncode": res.returncode,
             "parse_error": str(exc),
         }
     return res.returncode == 0, {
-        "raw": raw[:2000],
+        "raw": raw[:_LARK_ERROR_RAW_CAP],
         "returncode": res.returncode,
     }
 
@@ -301,16 +300,11 @@ def _format_auth_failure(parsed: Mapping[str, Any]) -> str | None:
         err.get("hint")
         or "Run `lark-cli auth login --recommend` on host to renew User token."
     )
-    return (
-        f"[LARK_AUTH_REQUIRED:{subtype}] {msg}\n"
-        f"Renewal action: {hint}"
-    )
+    return f"[LARK_AUTH_REQUIRED:{subtype}] {msg}\nRenewal action: {hint}"
 
 
 def _has_identity_arg(cmd: Sequence[str]) -> bool:
-    return any(
-        token == "--as" or token.startswith("--as=") for token in cmd
-    )
+    return any(token == "--as" or token.startswith("--as=") for token in cmd)
 
 
 def _build_cli_args(
@@ -497,7 +491,8 @@ def register_lark_cli_tools(
         if auth_err is not None:
             return Completed(auth_err, is_error=True)
         return Completed(
-            json.dumps(parsed, ensure_ascii=False)[:16_000], is_error=not ok
+            json.dumps(parsed, ensure_ascii=False)[:_LARK_RESULT_RENDER_CAP],
+            is_error=not ok,
         )
 
     async def handle_lark_full(
@@ -513,7 +508,7 @@ def register_lark_cli_tools(
                 is_error=True,
             )
         if _is_high_risk_command(cmd) and not runtime.consume_approval(
-            ctx.session_id, "lark_high_risk"
+            ctx.session_id, ApprovalScope.LARK_HIGH_RISK
         ):
             return Completed(
                 "[NEED_DECISION] High-risk Feishu write blocked "
@@ -528,7 +523,10 @@ def register_lark_cli_tools(
             return Completed(auth_err, is_error=True)
         if not ok:
             return Completed(
-                json.dumps(parsed, ensure_ascii=False)[:16_000], is_error=True
+                json.dumps(parsed, ensure_ascii=False)[
+                    :_LARK_RESULT_RENDER_CAP
+                ],
+                is_error=True,
             )
         if verify_cmd:
             fallback = str(args.get("identity") or "user").strip().lower()
@@ -538,7 +536,9 @@ def register_lark_cli_tools(
             )
             if err is not None:
                 return _lark_verification_failure(cmd, err)
-        return Completed(json.dumps(parsed, ensure_ascii=False)[:16_000])
+        return Completed(
+            json.dumps(parsed, ensure_ascii=False)[:_LARK_RESULT_RENDER_CAP]
+        )
 
     runtime.register(LARK_READ_SPEC, handle_lark_read)
     runtime.register(

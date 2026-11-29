@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib.metadata import version as pkg_version
 from pathlib import Path
@@ -28,7 +29,9 @@ from nextloop import (
 
 from .auth import write_auth_hash
 from .config import (
+    HomeLayout,
     ensure_nika_home,
+    home_layout,
     load_nika_config,
     load_secrets_env,
     validate_colima_mount_paths,
@@ -50,7 +53,7 @@ from .daemon.lifecycle import (
     _probe_cmd_ok,
 )
 from .db import NikaLedger
-from .eval_runner import (
+from .eval.runner import (
     build_http_client,
     build_openai_provider,
     load_provider_settings,
@@ -60,6 +63,28 @@ from .feishu import FeishuTransport
 from .packs import load_specialist_packs
 from .scheduler import NikaScheduler, SchedulerDeps
 from .tools import NikaToolRuntime
+
+
+@dataclass(frozen=True)
+class _CliEnv:
+    values: Mapping[str, str]
+
+    @property
+    def home(self) -> HomeLayout:
+        raw = self.values.get("NIKA_HOME", "~/.nika").strip() or "~/.nika"
+        return home_layout(raw)
+
+    @property
+    def db_path(self) -> str:
+        return self.values.get("NIKA_DB_PATH", "").strip()
+
+    @property
+    def provider_config(self) -> str:
+        return self.values.get("NIKA_PROVIDER_CONFIG", "").strip()
+
+    @property
+    def auth_password(self) -> str:
+        return self.values.get("NIKA_AUTH_PASSWORD", "").strip()
 
 
 class _NoopRecoveryProvider:
@@ -105,7 +130,7 @@ async def _check_serve_assembly(
 ) -> dict[str, Any]:
     cfg = load_nika_config(cfg_path)
     merged_env = {
-        **load_secrets_env(cfg.runtime.home_dir / "secrets.env"),
+        **load_secrets_env(home_layout(cfg.runtime.home_dir).secrets_path),
         **dict(env),
     }
     ledger = NikaLedger(db_path)
@@ -131,10 +156,8 @@ async def _check_serve_assembly(
             )
         else:
             legacy_path = Path(
-                merged_env.get(
-                    "NIKA_PROVIDER_CONFIG",
-                    str(repo_root / ".local" / "eval_provider.json"),
-                )
+                _CliEnv(merged_env).provider_config
+                or str(repo_root / ".local" / "eval_provider.json")
             )
             settings = load_provider_settings(merged_env, legacy_path)
             provider_http = build_http_client(settings)
@@ -168,8 +191,7 @@ def _resolve_check_config_path(
     cfg_arg = str(getattr(ns, "config", "") or "")
     if cfg_arg:
         return Path(cfg_arg).expanduser()
-    home = env.get("NIKA_HOME", "~/.nika").strip() or "~/.nika"
-    candidate = Path(home).expanduser() / "config.toml"
+    candidate = _CliEnv(env).home.config_path
     return candidate if candidate.is_file() else None
 
 
@@ -182,9 +204,12 @@ def _cmd_check(
     ),
 ) -> int:
     """Validate the production serve assembly and local boot prerequisites."""
-    repo_root, db_path = Path(ns.repo_root), Path(ns.db)
+    repo_root = Path(ns.repo_root)
     verify_nextloop_version()
     cfg_path = _resolve_check_config_path(ns, env)
+    db_path = _resolve_db_path(
+        str(ns.db), _CliEnv(env).home.root, env, config_path=cfg_path
+    )
     mount_errors: list[str] = []
     assembly: dict[str, Any] = {}
     assembly_error = ""
@@ -289,7 +314,7 @@ def _cmd_auth(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     home = ensure_nika_home(Path(ns.home))
     password = (
         str(ns.password or "").strip()
-        or env.get("NIKA_AUTH_PASSWORD", "").strip()
+        or _CliEnv(env).auth_password
         or getpass.getpass("Nika Web password (min 8 chars): ")
     )
     if len(password) < 8:
@@ -320,10 +345,20 @@ def _cmd_reload(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     return 0
 
 
-def _resolve_db_path(raw_db: str, home_dir: Path) -> Path:
+def _resolve_db_path(
+    raw_db: str,
+    home_dir: Path,
+    env: Mapping[str, str] | None = None,
+    *,
+    config_path: Path | None = None,
+) -> Path:
     if raw_db.strip():
         return Path(raw_db).expanduser().resolve()
-    cfg = load_nika_config(home_dir / "config.toml")
+    env_db = _CliEnv(env or {}).db_path
+    if env_db:
+        return Path(env_db).expanduser().resolve()
+    home = home_layout(home_dir)
+    cfg = load_nika_config(config_path or home.config_path)
     return cfg.runtime.db_path.expanduser().resolve()
 
 

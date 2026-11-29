@@ -24,6 +24,7 @@ from .db import NikaLedger
 from .feishu import PreviewProgressBridge
 
 _SUBSCRIBER_QUEUE_MAX = 256
+_SSE_REPLAY_PAGE_SIZE = 200
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +81,11 @@ class OutputEventBus:
         return event
 
     async def replay(
-        self, thread_key: str, *, after_seq: int = 0, limit: int = 200
+        self,
+        thread_key: str,
+        *,
+        after_seq: int = 0,
+        limit: int = _SSE_REPLAY_PAGE_SIZE,
     ) -> tuple[OutputEvent, ...]:
         """Fetch persisted events strictly after after_seq for SSE resume."""
         return await self._ledger.list_output_events(

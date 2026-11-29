@@ -10,6 +10,7 @@ from enum import StrEnum
 from typing import Any
 
 from .contracts import (
+    ApprovalScope,
     OutputEvent,
     OutputEventKind,
     ReplyKind,
@@ -22,9 +23,7 @@ from .contracts import (
 )
 
 SCHEMA_VERSION = 3
-APPROVAL_SCOPES = frozenset(
-    {"git_host_push", "lark_high_risk", "host_approved", "wiki_curate"}
-)
+APPROVAL_SCOPES = frozenset(ApprovalScope)
 
 _APPROVAL_DENIAL_PATTERNS = (
     (
@@ -34,7 +33,7 @@ _APPROVAL_DENIAL_PATTERNS = (
             r"report_task\(status='need_decision'\) before retrying\.",
             re.DOTALL,
         ),
-        "lark_high_risk",
+        ApprovalScope.LARK_HIGH_RISK,
     ),
     (
         re.compile(
@@ -43,21 +42,21 @@ _APPROVAL_DENIAL_PATTERNS = (
             r"confirmation\.",
             re.DOTALL,
         ),
-        "git_host_push",
+        ApprovalScope.GIT_HOST_PUSH,
     ),
     (
         re.compile(
             r"\[NEED_DECISION\] host_approved command requires explicit "
             r"owner approval before execution\."
         ),
-        "host_approved",
+        ApprovalScope.HOST_APPROVED,
     ),
     (
         re.compile(
             r"Unauthorized write outside '[^']+' in repo '[^']+': .+",
             re.DOTALL,
         ),
-        "wiki_curate",
+        ApprovalScope.WIKI_CURATE,
     ),
     (
         re.compile(
@@ -65,7 +64,7 @@ _APPROVAL_DENIAL_PATTERNS = (
             r"authorization: .+",
             re.DOTALL,
         ),
-        "wiki_curate",
+        ApprovalScope.WIKI_CURATE,
     ),
 )
 

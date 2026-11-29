@@ -1,9 +1,10 @@
 """Core domain enums, immutable value objects, and nextloop version gate.
 
 Spec / Ownership:
-- Single source of truth for IngressSource, ReplyKind, TaskKind, SpecialistId,
-  TaskStatus, ReportStatus, ReplyTarget, IngressEnvelope, SessionIdentity,
-  AttachmentRef, SpeakerContext, ControlAction, and OutputEvent.
+- Single source of truth for IngressSource, ApprovalScope, StateSyncState,
+  ReplyKind, TaskKind, SpecialistId, TaskStatus, ReportStatus, ReplyTarget,
+  IngressEnvelope, SessionIdentity, AttachmentRef, SpeakerContext,
+  ControlAction, and OutputEvent.
 - Normalizes string whitespace and enforces structural invariants at
   construction time so downstream ledger/scheduler code never re-validates.
 """
@@ -71,6 +72,21 @@ class IngressSource(StrEnum):
     CRON = "cron"
     POCKET = "pocket"
     MCP = "mcp"
+
+
+class ApprovalScope(StrEnum):
+    GIT_HOST_PUSH = "git_host_push"
+    LARK_HIGH_RISK = "lark_high_risk"
+    HOST_APPROVED = "host_approved"
+    WIKI_CURATE = "wiki_curate"
+
+
+class StateSyncState(StrEnum):
+    STOPPED = "stopped"
+    DECIDED = "decided"
+    STEERED = "steered"
+    INTERRUPTED = "interrupted"
+    ARCHIVED = "archived"
 
 
 class ReplyKind(StrEnum):
