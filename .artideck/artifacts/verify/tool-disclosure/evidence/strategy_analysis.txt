@@ -1,0 +1,31 @@
+Total live runs parsed: 120 (passed 119/120)
+
+| 规模 | 策略 | 通过 | 工具定义字节 | 总token | 相对旧基线 | 未缓存输入 | 输出token | 步数 | 探测次数 |
+|---|---|---|---|---|---|---|---|---|---|
+| small | legacy_full | 8/8 | 7394 | 94316 | 0.0% | 23564 | 4560 | 31 | 0 |
+| small | clean_eager | 8/8 | 8864 | 117983 | +25.1% | 17867 | 6372 | 34 | 0 |
+| small | lean_eager | 8/8 | 7528 | 99121 | +5.1% | 29713 | 6240 | 31 | 0 |
+| small | core_pinned | 8/8 | 5618 | 124527 | +32.0% | 22362 | 6405 | 43 | 9 |
+| small | all_deferred | 8/8 | 4761 | 110763 | +17.4% | 23153 | 6634 | 41 | 7 |
+
+| medium | legacy_full | 8/8 | 10316 | 116834 | 0.0% | 33664 | 5218 | 31 | 0 |
+| medium | clean_eager | 8/8 | 12890 | 157043 | +34.4% | 33523 | 7600 | 35 | 0 |
+| medium | lean_eager | 8/8 | 10850 | 164366 | +40.7% | 31062 | 6968 | 40 | 0 |
+| medium | core_pinned | 8/8 | 7942 | 147027 | +25.8% | 29313 | 7170 | 42 | 6 |
+| medium | all_deferred | 8/8 | 7085 | 149889 | +28.3% | 33474 | 6879 | 45 | 10 |
+
+| large | legacy_full | 8/8 | 22090 | 197668 | 0.0% | 33610 | 5130 | 31 | 0 |
+| large | clean_eager | 8/8 | 23804 | 217195 | +9.9% | 43279 | 6252 | 33 | 0 |
+| large | lean_eager | 8/8 | 18904 | 190509 | -3.6% | 36594 | 6411 | 33 | 0 |
+| large | core_pinned | 8/8 | 13516 | 190199 | -3.8% | 38457 | 6590 | 41 | 7 |
+| large | all_deferred | 7/8 | 12659 | 174765 | -11.6% | 40050 | 6699 | 39 | 7 |
+
+## 各场景在 large(45 工具) 下的最优策略（按总 token）
+- single_read: 最优=lean_eager (10777, 省 11.1%) || legacy_full=12117(OK) | clean_eager=12626(OK) | lean_eager=10777(OK) | core_pinned=13352(OK) | all_deferred=12990(OK)
+- constrained_write: 最优=lean_eager (16869, 省 10.5%) || legacy_full=18846(OK) | clean_eager=19168(OK) | lean_eager=16869(OK) | core_pinned=18932(OK) | all_deferred=17802(OK)
+- section_edit: 最优=core_pinned (22338, 省 13.0%) || legacy_full=25663(OK) | clean_eager=26228(OK) | lean_eager=23318(OK) | core_pinned=22338(OK) | all_deferred=26732(OK)
+- knowledge_flow: 最优=all_deferred (28545, 省 14.3%) || legacy_full=33300(OK) | clean_eager=41052(OK) | lean_eager=36470(OK) | core_pinned=35727(OK) | all_deferred=28545(OK)
+- coding_flow: 最优=core_pinned (17909, 省 30.1%) || legacy_full=25610(OK) | clean_eager=25775(OK) | lean_eager=22853(OK) | core_pinned=17909(OK) | all_deferred=21926(OK)
+- unfamiliar_mcp: 最优=all_deferred (4264, 省 65.9%) || legacy_full=12519(OK) | clean_eager=12710(OK) | lean_eager=11011(OK) | core_pinned=13046(OK) | all_deferred=4264(FAIL)
+- multi_turn_warm: 最优=all_deferred (54276, 省 5.1%) || legacy_full=57163(OK) | clean_eager=67119(OK) | lean_eager=58446(OK) | core_pinned=55700(OK) | all_deferred=54276(OK)
+- distractor_selection: 最优=all_deferred (8230, 省 33.9%) || legacy_full=12450(OK) | clean_eager=12517(OK) | lean_eager=10765(OK) | core_pinned=13195(OK) | all_deferred=8230(OK)

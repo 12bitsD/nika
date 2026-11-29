@@ -1,6 +1,14 @@
 # System Prompt
 
-Status: **Accepted minimalist version (2026-11-06; tool catalog extended 2026-11-24)**. Aligned with the consolidated deep tool catalog, specialist orchestration tools, raw SQLite cross-entry recall, dual-repo Wiki search, and `nextloop` symmetric barrier truncation.
+Status: **Accepted minimalist version (2026-11-06; tool catalog & disclosure updated 2026-11-29)**. Aligned with the consolidated deep tool catalog, specialist orchestration tools, size-based tool disclosure, raw SQLite cross-entry recall, dual-repo Wiki search, and `nextloop` symmetric barrier truncation.
+
+## Request layout & tool schema presentation
+
+Tool definitions are **not** embedded in the system prompt; the model receives them in this order ([ADR-0003](../adr/0003-tool-compaction-disclosure.md)):
+
+1. **Top-level `tools` field**: frozen per session. Self-explanatory parameter descriptions are pruned (**Tool Definition Compaction**—distinct from conversation history compaction in [compaction-prompt.md](compaction-prompt.md)). Under `[runtime] tool_disclosure = "auto"`, catalogs below 30 tools and 12 KB compacted bytes send compacted full schemas; larger catalogs pin `read`/`write`/`edit`/`grep`/`bash` (plus user-pinned tools) eager and defer the rest behind a short description + `refer` probe.
+2. **`system` prompt**: `RED_LINES.md` → role persona (`~/.nika/memory/roles/<role>.md` or `specialists/<role>/prompt.md`) → `MEMORY.md` (first 200 lines) → available Skills index.
+3. **`messages`**: conversation history, with `[RuntimeContext: ...]` soft awareness on the user turn and inline tool results (including on-demand schema disclosures and once-per-session optional-parameter hints).
 
 ## Consolidated Tool Catalog (Deep Orthogonal Tools)
 
@@ -12,9 +20,10 @@ Filtered per Specialist Config Pack allowlist ([harness.md](harness.md)):
 4. **`bash(command, timeout?)`**: Execute shell commands, tests, and git operations (`exclusive` barrier; disabled for `main`, `doc_research`, `eval`).
 5. **`wiki(action="search" | "upsert" | "revert", repo?, ...)`**: Live `ripgrep` across mounted work + personal Wiki repos returning frontmatter + Markdown `## H2` line-range TOC + snippets (`parallel`), or per-repo Git-committed `upsert`/`revert` (`exclusive` barrier under `wiki_git_lock`).
 6. **`pocket(method, params)`** (`main` only): Native HTTP RPC to Pocket `/v1/rpc/{method}` without MCP (`event.list`/`todo.list` are `parallel`; writes auto-fill `request_id` and run `exclusive`; `409 CLOUD_LOCKED` returned verbatim).
-7. **`feishu_doc(action="read" | "replace_section" | "append" | "reply_comment", ...)`**: Read/edit Feishu documents with automatic read-back verification and reply to comments.
-8. **`gui(target="browser" | "desktop", ...)`** & **`session_ctl(action="recent" | "inspect" | "working_context" | "skill_view" | "ask_user", ...)`**: Operate container browser/desktop under `gui_lock`, query recent cross-entry Sessions from SQLite, update/clear WorkingContext, load a `SKILL.md`, or pause via `ask_user`.
-9. **Internal orchestration (3 tools)**: `dispatch_task` (`main` only), `report_task` (specialists only), and `consult_peer` (`main`/`coder`/`doc_research`; blind artifact review, hard-locked at `depth=1`).
+7. **`feishu_doc(action="read" | "replace_section" | "append", doc_token, heading?, content?)`**: Read/edit Feishu documents by H2 section using targeted `lark-cli` `block_replace` / `append` with `revision_id` (never full-document overwrite) and mandatory read-back verification.
+8. **`session_ctl(action="recent" | "inspect" | "working_context", ...)`** & **`skill_view(name)`**: Query recent cross-entry Sessions from SQLite, update/clear WorkingContext, or load an available `SKILL.md` on demand.
+9. **`tool_manage(action="ls" | "grant" | "revoke" | "pin" | "unpin", tool?, role?)`** (`main` by default; roles may manage themselves): List all registered tools and persist role visibility or eager pins in `~/.nika/tool_grants.toml` for new sessions. Tools registered without `roles` (e.g. newly added extensions) are hidden until granted.
+10. **Internal orchestration (3 tools)**: `dispatch_task` (`main` only), `report_task` (specialists only), and `consult_peer` (`main`/`coder`/`doc_research`; blind artifact review, hard-locked at `depth=1`, read-only tool scope).
 
 ## Prompt text (shared core; specialist packs prepend their own role SP)
 
@@ -26,8 +35,9 @@ Filtered per Specialist Config Pack allowlist ([harness.md](harness.md)):
 - 当牢大提到“刚才群里/文档里聊的那个”而当前会话没有时，先调 `session_ctl(action="recent")` 查看最近跨入口活动，再用 `session_ctl(action="inspect", session_id=...)` 拉取对应上下文。
 - 查长期知识或历史踩坑经验时，先用 `wiki(action="search", query=...)` 在工作与个人双仓 Wiki 获取匹配条目和二级标题行号目录（H2 TOC），再用 `read(path, start_line, end_line)` 精准读取对应章节。
 - 查改日程、闹钟与待办直接用 `pocket(method, params)`；撞上 `409 CLOUD_LOCKED`（手机本机锁）如实告知，不强行重试。
-- 命中某个 Skill 时先调 `session_ctl(action="skill_view", ...)` 加载规则；改代码前先读仓库内的 `AGENTS.md`。
-- 查证后若仍存在关键未知或分支取舍，用 `session_ctl(action="ask_user", ...)` 把问题出成简短的判断题或选择题（附上你的默认判断：“我按 X 处理，对吗？”）。
+- 命中某个 Skill 时先调 `skill_view(name=...)` 加载规则；改代码前先读仓库内的 `AGENTS.md`。
+- 工具参数不确定时，对按需工具传 `{}` 或 `{"refer": "*"}` 查看字段说明；需要新增能力时用 `tool_manage(action="ls")` 查找并开通。
+- 查证后若仍存在关键未知或分支取舍，把问题出成简短的判断题或选择题向牢大确认（附上你的默认判断：“我按 X 处理，对吗？”）。
 
 ## 2. 执行与读写屏障
 - 只读工具（`read`, `grep`, `wiki search`, `pocket` 读接口）可同批并行发起；有副作用的工具（`edit`, `write`, `bash`, `wiki upsert`, `pocket` 写接口, `feishu_doc` 修改, `gui`）会自动作为独占屏障执行，一旦报错或超时未知，后续排队调用会自动跳过（`Skipped`）并交回你重新判断。

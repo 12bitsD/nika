@@ -10,11 +10,10 @@ from nextloop import ModelProvider, SQLiteEventStore
 
 from ..contracts import SpecialistId, TaskKind
 from ..db import NikaLedger
-from ..delivery import SchedulerDeps
 from ..feishu import FeishuAdapter, FeishuInboundEvent, RecordedFeishuTransport
 from ..feishu_doc import register_feishu_doc_tools
 from ..packs import load_specialist_packs
-from ..scheduler import ORCHESTRATION_TOOLS, NikaScheduler
+from ..scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from ..sessions import register_session_tools
 from ..tools import NikaToolRuntime
 from ..wiki import WikiMount, git_head_sha, register_wiki_tools

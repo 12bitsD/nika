@@ -22,6 +22,27 @@ from nextloop import API_VERSION, EVENT_SCHEMA_VERSION, HarnessError
 EXPECTED_NEXTLOOP_API = "1.1.0rc1"
 EXPECTED_EVENT_SCHEMA = "1.1"
 
+CONSULT_FORBIDDEN_TOOLS = frozenset(
+    {
+        "write",
+        "edit",
+        "bash",
+        "sandbox_bash",
+        "git_host_push",
+        "pocket",
+        "lark_full",
+        "wiki_propose_or_write",
+        "schedule_ctl",
+        "session_ctl",
+        "dispatch_task",
+        "tool_manage",
+    }
+)
+CONSULT_GUARDED_TOOLS = frozenset(
+    {"wiki", "feishu_doc", "report_task", "consult_peer"}
+)
+ORCHESTRATION_TOOLS = ("dispatch_task", "report_task", "consult_peer")
+
 AttachmentKind = Literal["image", "audio", "file"]
 OutputEventKind = Literal[
     "step",

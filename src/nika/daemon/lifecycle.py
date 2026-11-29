@@ -28,7 +28,6 @@ from ..config import (
     load_secrets_env,
 )
 from ..db import NikaLedger
-from ..delivery import SchedulerDeps
 from ..eval.runner import (
     build_http_client,
     build_openai_provider,
@@ -44,11 +43,12 @@ from ..feishu_live import (
 from ..http_app import NikaHttpServer
 from ..models import RoutingModelProvider
 from ..sandbox import SandboxManager
-from ..scheduler import NikaScheduler
+from ..scheduler import NikaScheduler, SchedulerDeps
 from ..schedules import ScheduleRunner
 from ..wiki_registry import WikiRegistry
 from .assembly import (
     ConfiguredServeRuntime,
+    _apply_boot_grants,
     _build_optional_pocket,
     _build_routing_provider_graph,
     _build_serve_http,
@@ -460,8 +460,10 @@ async def serve_async(
                     red_lines=red_lines,
                     specialist_tools=specialist_tools,
                     specialist_mcp_configs=specialist_mcp_configs,
+                    tool_disclosure=cfg.runtime.tool_disclosure,
                 )
             )
+            _apply_boot_grants(runtime, cfg)
             schedule_runner = ScheduleRunner(
                 ledger,
                 sched.ingest,
@@ -603,6 +605,8 @@ async def serve_async(
                         next_configured.specialist_mcp_configs
                     )
                     sched._register_orchestration_tools()
+                    _apply_boot_grants(deps.runtime, next_cfg)
+                    sched.set_tool_disclosure(next_cfg.runtime.tool_disclosure)
                     resources.active_provider = next_provider
                     resources.provider_http = next_http
                     resources.sandbox = next_configured.sandbox

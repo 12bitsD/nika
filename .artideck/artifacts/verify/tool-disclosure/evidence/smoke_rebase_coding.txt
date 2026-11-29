@@ -1,0 +1,25 @@
+[small/core_pinned] coding_flow: PASS total=15021 uncached=4207 out=1406 steps=5 probes=0 59.2s (calc_assert=True err=)
+[large/core_pinned] coding_flow: PASS total=23723 uncached=6175 out=1756 steps=5 probes=0 59.9s (calc_assert=True err=)
+[large/compact_eager] coding_flow: PASS total=53997 uncached=3212 out=1729 steps=9 probes=0 62.6s (calc_assert=True err=)
+[small/compact_eager] coding_flow: PASS total=30914 uncached=5799 out=1931 steps=8 probes=0 77.5s (calc_assert=True err=)
+
+## 1. 按规模 × 策略汇总
+| 规模 | 策略 | 通过 | 工具定义字节 | 输入token | 未缓存输入 | 输出token | 总token | 模型步数 | 探测次数 | 平均耗时 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| small | compact_eager | 1/1 | 7645 | 28983 | 5799 | 1931 | 30914 | 8 | 0 | 77.5s |
+| small | core_pinned | 1/1 | 5214 | 13615 | 4207 | 1406 | 15021 | 5 | 0 | 59.2s |
+| large | compact_eager | 1/1 | 18094 | 52268 | 3212 | 1729 | 53997 | 9 | 0 | 62.6s |
+| large | core_pinned | 1/1 | 12238 | 21967 | 6175 | 1756 | 23723 | 5 | 0 | 59.9s |
+
+## 2. 分场景总 token（small / medium / large）
+| 场景 | 策略 | 通过 | 总token (S/M/L) | 探测次数 |
+|---|---|---|---|---|
+| coding_flow | legacy_full | 0/0 | - / - / - | 0 |
+| coding_flow | clean_eager | 0/0 | - / - / - | 0 |
+| coding_flow | compact_eager | 2/2 | 30914 / - / 53997 | 0 |
+| coding_flow | all_deferred | 0/0 | - / - / - | 0 |
+| coding_flow | core_pinned | 2/2 | 15021 / - / 23723 | 0 |
+
+## 3. 同话题三轮连续任务（multi_turn_warm）逐轮总 token
+| 规模 | 策略 | 第1轮 | 第2轮 | 第3轮 | 三轮合计 |
+|---|---|---|---|---|---|

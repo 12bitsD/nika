@@ -288,7 +288,7 @@ async def _run_bash_command(
 
 WRITE_SPEC = ToolSpec(
     name="write",
-    description="Create or overwrite a file inside the allowed workspace.",
+    description="在工作区内新建或覆盖文件",
     parameters={
         "type": "object",
         "properties": {
@@ -304,7 +304,7 @@ WRITE_SPEC = ToolSpec(
 
 EDIT_SPEC = ToolSpec(
     name="edit",
-    description="Replace an exact unique text block in a workspace file.",
+    description="替换工作区文件中唯一匹配的文本块",
     parameters={
         "type": "object",
         "properties": {
@@ -321,12 +321,15 @@ EDIT_SPEC = ToolSpec(
 
 GREP_SPEC = ToolSpec(
     name="grep",
-    description="Search regex pattern across allowed workspace files.",
+    description="在工作区文件中使用正则表达式搜索内容",
     parameters={
         "type": "object",
         "properties": {
             "pattern": {"type": "string", "minLength": 1},
-            "path": {"type": "string"},
+            "path": {
+                "type": "string",
+                "description": "搜索起点文件或目录，默认工作区根目录",
+            },
         },
         "required": ["pattern"],
         "additionalProperties": False,
@@ -337,16 +340,20 @@ GREP_SPEC = ToolSpec(
 
 BASH_SPEC = ToolSpec(
     name="bash",
-    description="Run a shell command in an isolated process group inside workspace.",
+    description="在工作区内执行 shell 命令",
     parameters={
         "type": "object",
         "properties": {
             "command": {"type": "string", "minLength": 1},
-            "cwd": {"type": "string"},
+            "cwd": {
+                "type": "string",
+                "description": "执行目录，默认工作区根目录",
+            },
             "timeout_seconds": {
                 "type": ["number", "null"],
                 "minimum": 0.1,
                 "maximum": 300,
+                "description": "超时秒数（0.1-300，默认 30）",
             },
         },
         "required": ["command"],
@@ -433,7 +440,9 @@ def register_workspace_tools(
         base_env if base_env is not None else {"PATH": "/usr/bin:/bin"}
     )
     toolset = _WorkspaceToolSet(runtime, mount, clean_env)
-    runtime.register(WRITE_SPEC, toolset.write)
-    runtime.register(EDIT_SPEC, toolset.edit)
-    runtime.register(GREP_SPEC, toolset.grep)
-    runtime.register(BASH_SPEC, toolset.bash)
+    fs_roles = ["coder", "top_talent"]
+    read_roles = ["main", "coder", "doc_research", "eval", "top_talent"]
+    runtime.register(WRITE_SPEC, toolset.write, roles=fs_roles)
+    runtime.register(EDIT_SPEC, toolset.edit, roles=fs_roles)
+    runtime.register(GREP_SPEC, toolset.grep, roles=read_roles)
+    runtime.register(BASH_SPEC, toolset.bash, roles=fs_roles)

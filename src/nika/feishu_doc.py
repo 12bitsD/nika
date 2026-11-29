@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, NoReturn, Protocol
@@ -34,6 +35,7 @@ from .lark_tools import (
     _parse_lark_response,
 )
 from .markdown_sections import find_h2_indices as _find_h2_indices
+from .tool_actions import ActionSchema, ActionSpec
 from .tools import NikaToolRuntime
 
 
@@ -83,13 +85,91 @@ def _decode_lark_doc_markdown(result: CliResult) -> str:
     _raise_lark_cli_doc_error(result, payload)
 
 
+@dataclass(frozen=True)
+class _SectionChange:
+    kind: str
+    title: str
+    body: str
+
+    @property
+    def markdown(self) -> str:
+        if self.body:
+            return f"## {self.title}\n{self.body}"
+        return f"## {self.title}"
+
+
+def _diff_sections(before: str, after: str) -> _SectionChange:
+    pre_before, secs_before = _parse_h2_blocks(before)
+    pre_after, secs_after = _parse_h2_blocks(after)
+    if pre_before != pre_after:
+        raise ValueError(
+            "Only H2 section edits are supported (preamble changed)"
+        )
+    if (
+        len(secs_after) == len(secs_before) + 1
+        and secs_after[: len(secs_before)] == secs_before
+    ):
+        title, body = secs_after[-1]
+        return _SectionChange(kind="append", title=title, body=body)
+    if len(secs_before) != len(secs_after):
+        raise ValueError("Only single H2 replacement or append is supported")
+    changed = [
+        _SectionChange(kind="replace", title=new_title, body=new_body)
+        for (old_title, old_body), (new_title, new_body) in zip(
+            secs_before, secs_after, strict=True
+        )
+        if old_title == new_title and old_body != new_body
+    ]
+    if len(changed) != 1:
+        raise ValueError("Expected exactly one changed H2 section")
+    return changed[0]
+
+
+def _block_id(elem: ET.Element) -> str:
+    return elem.attrib.get("block-id") or elem.attrib.get("id") or ""
+
+
+def _top_block_anchor(elem: ET.Element) -> str:
+    direct = _block_id(elem)
+    if direct:
+        return direct
+    if elem.tag == "excerpt":
+        return str(elem.attrib.get("top-block-id", ""))
+    return ""
+
+
+def _parse_xml_blocks(content: str) -> list[ET.Element]:
+    try:
+        wrapper = ET.fromstring(f"<root>{content}</root>")
+    except ET.ParseError as exc:
+        raise RuntimeError(f"lark-cli returned invalid XML: {exc}") from exc
+    if len(wrapper) == 1 and wrapper[0].tag == "fragment":
+        return list(wrapper[0])
+    return list(wrapper)
+
+
+def _check_update_result(result: CliResult) -> None:
+    ok, parsed = _parse_lark_response(result)
+    if result.returncode != 0 or not ok:
+        _raise_lark_cli_doc_error(result, parsed)
+    data = parsed.get("data")
+    status = str(data.get("result", "")) if isinstance(data, Mapping) else ""
+    warnings = data.get("warnings") if isinstance(data, Mapping) else None
+    if status != "success" or warnings:
+        detail = json.dumps(parsed, ensure_ascii=False)[:1000]
+        raise RuntimeError(
+            f"lark-cli update not clean ({status or 'missing_result'}): {detail}"
+        )
+
+
 class LarkCliFeishuDocTransport:
-    """Production Feishu Markdown transport using bounded lark-cli commands."""
+    """Production Feishu transport applying targeted H2 block edits via lark-cli."""
 
     def __init__(
         self, *, runner: LarkCliDocRunner = _default_lark_cli_runner
     ) -> None:
         self._runner = runner
+        self._snapshots: dict[str, str] = {}
 
     async def read_doc(self, doc_token: str) -> str:
         result = await self._runner(
@@ -107,29 +187,100 @@ class LarkCliFeishuDocTransport:
             ),
             None,
         )
-        return _decode_lark_doc_markdown(result)
+        content = _decode_lark_doc_markdown(result)
+        self._snapshots[doc_token] = content
+        return content
 
-    async def write_doc(self, doc_token: str, markdown: str) -> None:
+    async def _fetch_xml_slice(
+        self, doc_token: str, scope_args: Sequence[str]
+    ) -> tuple[list[ET.Element], int]:
         result = await self._runner(
             (
                 "docs",
-                "+update",
+                "+fetch",
                 "--doc",
                 doc_token,
-                "--command",
-                "overwrite",
-                "--doc-format",
-                "markdown",
-                "--content",
-                "-",
+                *scope_args,
+                "--detail",
+                "with-ids",
                 "--as",
                 "user",
             ),
-            markdown.encode("utf-8"),
+            None,
         )
         ok, parsed = _parse_lark_response(result)
         if result.returncode != 0 or not ok:
             _raise_lark_cli_doc_error(result, parsed)
+        data = parsed.get("data")
+        doc = data.get("document") if isinstance(data, Mapping) else None
+        rev = doc.get("revision_id") if isinstance(doc, Mapping) else None
+        content = doc.get("content") if isinstance(doc, Mapping) else None
+        if not isinstance(rev, int) or rev < 0 or not isinstance(content, str):
+            raise RuntimeError("lark-cli slice returned no revision or content")
+        return _parse_xml_blocks(content), rev
+
+    async def _resolve_section_span(
+        self, doc_token: str, title: str
+    ) -> tuple[str, str, int]:
+        outline, rev = await self._fetch_xml_slice(
+            doc_token, ("--scope", "outline", "--max-depth", "2")
+        )
+        matches = [
+            block_id
+            for block in outline
+            for elem in block.iter("h2")
+            if _normalize_heading("".join(elem.itertext())) == title
+            and (block_id := _block_id(elem))
+        ]
+        if len(matches) != 1:
+            raise RuntimeError(
+                f"Cannot uniquely locate H2 block '## {title}' in {doc_token}"
+            )
+        start_id = matches[0]
+        children, _ = await self._fetch_xml_slice(
+            doc_token, ("--scope", "section", "--start-block-id", start_id)
+        )
+        anchors = [_top_block_anchor(child) for child in children]
+        if not anchors or not all(anchors) or anchors[0] != start_id:
+            raise RuntimeError(
+                f"Unanchored or unexpected section slice for block {start_id}"
+            )
+        return start_id, anchors[-1], rev
+
+    async def write_doc(self, doc_token: str, markdown: str) -> None:
+        if doc_token not in self._snapshots:
+            await self.read_doc(doc_token)
+        before = self._snapshots[doc_token]
+        if markdown.strip() == before.strip():
+            return
+        change = _diff_sections(before, markdown)
+        cmd = [
+            "docs",
+            "+update",
+            "--doc",
+            doc_token,
+            "--command",
+            "append" if change.kind == "append" else "block_replace",
+            "--doc-format",
+            "markdown",
+        ]
+        if change.kind == "replace":
+            start_id, end_id, rev = await self._resolve_section_span(
+                doc_token, change.title
+            )
+            cmd.extend(
+                [
+                    "--start-block-id",
+                    start_id,
+                    "--end-block-id",
+                    end_id,
+                    "--revision-id",
+                    str(rev),
+                ]
+            )
+        cmd.extend(["--content", "-", "--as", "user"])
+        result = await self._runner(cmd, change.markdown.encode("utf-8"))
+        _check_update_result(result)
 
 
 @dataclass(frozen=True)
@@ -211,23 +362,44 @@ def _build_section_update(before_md: str, edit: _DocEdit) -> str:
     return "\n".join(updated) + "\n"
 
 
+_EDIT_PROPS: dict[str, dict[str, Any]] = {
+    "heading": {
+        "type": "string",
+        "description": "二级标题名称（不含 ## 前缀）",
+    },
+    "content": {"type": "string", "description": "章节正文（不含标题行）"},
+}
+
+FEISHU_DOC_ACTION_SCHEMA = ActionSchema(
+    field="action",
+    actions={
+        "read": ActionSpec(),
+        "replace_section": ActionSpec(
+            required=("heading", "content"), properties=_EDIT_PROPS
+        ),
+        "append": ActionSpec(
+            required=("heading", "content"), properties=_EDIT_PROPS
+        ),
+    },
+)
+
 FEISHU_DOC_SPEC = ToolSpec(
     name="feishu_doc",
-    description=(
-        "Read or edit a Feishu document by H2 section ('read', "
-        "'replace_section', 'append') with read-back check. Omit the "
-        "'## ' heading line in content; leave neighboring sections untouched."
-    ),
+    description="按二级标题读取或局部修改飞书文档",
     parameters={
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
                 "enum": ["read", "replace_section", "append"],
+                "description": "读取、替换指定章节或追加新章节",
             },
             "doc_token": {"type": "string", "minLength": 1},
             "heading": {"type": "string"},
-            "content": {"type": "string"},
+            "content": {
+                "type": "string",
+                "description": "章节正文（不含标题行）",
+            },
         },
         "required": ["action", "doc_token"],
         "additionalProperties": False,
@@ -303,4 +475,10 @@ def register_feishu_doc_tools(
         lock = doc_locks.setdefault(token, asyncio.Lock())
         return await _mutate_doc_locked(store, lock, token, edit)
 
-    runtime.register(FEISHU_DOC_SPEC, _handle_doc, refiner=_refine_doc_spec)
+    runtime.register(
+        FEISHU_DOC_SPEC,
+        _handle_doc,
+        refiner=_refine_doc_spec,
+        roles=["main", "doc_research"],
+        actions=FEISHU_DOC_ACTION_SCHEMA,
+    )

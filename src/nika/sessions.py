@@ -30,6 +30,7 @@ from nextloop.events.project import (
 )
 
 from .db import NikaLedger
+from .tool_actions import ActionSchema, ActionSpec
 from .tools import NikaToolRuntime
 
 
@@ -144,20 +145,53 @@ def _update_working_context(content: str) -> Completed:
     return Completed("WorkingContext updated.", additional_messages=(msg,))
 
 
+SESSION_CTL_ACTION_SCHEMA = ActionSchema(
+    field="action",
+    actions={
+        "recent": ActionSpec(
+            properties={
+                "limit": {
+                    "type": "integer",
+                    "description": "返回条数（1-20，默认 5）",
+                }
+            }
+        ),
+        "inspect": ActionSpec(
+            required=("session_id",),
+            properties={
+                "session_id": {"type": "string", "description": "目标会话 ID"},
+                "last_turns": {
+                    "type": "integer",
+                    "description": "最近轮数（1-10，默认 2）",
+                },
+            },
+        ),
+        "working_context": ActionSpec(
+            properties={
+                "content": {
+                    "type": "string",
+                    "description": "工作上下文内容，留空则清除",
+                }
+            }
+        ),
+    },
+)
+
 SESSION_CTL_SPEC = ToolSpec(
     name="session_ctl",
-    description=(
-        "Recall recent cross-entry sessions ('recent' / 'inspect') "
-        "or set/clear 'working_context'."
-    ),
+    description="查询近期会话记录或设置当前会话的工作上下文",
     parameters={
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
                 "enum": ["recent", "inspect", "working_context"],
+                "description": "recent 查列表，inspect 看详情，working_context 设上下文",
             },
-            "session_id": {"type": "string"},
+            "session_id": {
+                "type": "string",
+                "description": "inspect 时的目标会话 ID",
+            },
             "limit": {"type": "integer", "minimum": 1, "maximum": 20},
             "last_turns": {"type": "integer", "minimum": 1, "maximum": 10},
             "content": {"type": "string"},
@@ -202,5 +236,9 @@ def register_session_tools(
         return _update_working_context(str(args.get("content", "")))
 
     runtime.register(
-        SESSION_CTL_SPEC, _handle_session_ctl, refiner=_refine_session_spec
+        SESSION_CTL_SPEC,
+        _handle_session_ctl,
+        refiner=_refine_session_spec,
+        roles=["main"],
+        actions=SESSION_CTL_ACTION_SCHEMA,
     )

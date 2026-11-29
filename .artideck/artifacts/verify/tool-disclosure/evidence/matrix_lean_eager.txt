@@ -1,0 +1,82 @@
+[small/lean_eager] unfamiliar_mcp: PASS total=5857 uncached=3107 out=398 steps=2 probes=0 11.5s (refund_args={'amount_cents': 19950, 'currency': 'CNY', 'note': '已核实开箱视频', 'order_id': 'ORD-2026-889', 'reason_code': 'quality_issue'})
+[small/lean_eager] single_read: PASS total=5953 uncached=3194 out=407 steps=2 probes=0 12.7s (reply_has_meeting=True)
+[small/lean_eager] section_edit: PASS total=12064 uncached=3834 out=502 steps=4 probes=0 13.5s (doc_ok=True)
+[small/lean_eager] constrained_write: PASS total=9985 uncached=3806 out=803 steps=3 probes=0 20.5s (events=['晨会', '工具链评审'])
+[small/lean_eager] coding_flow: PASS total=12695 uncached=3880 out=751 steps=4 probes=0 20.7s (calc_exists=True)
+[small/lean_eager] distractor_selection: PASS total=5920 uncached=809 out=407 steps=2 probes=0 10.6s (sentry_calls=1)
+[medium/lean_eager] single_read: PASS total=7244 uncached=3922 out=298 steps=2 probes=0 11.8s (reply_has_meeting=True)
+[medium/lean_eager] section_edit: PASS total=19673 uncached=5248 out=649 steps=5 probes=0 20.3s (doc_ok=True)
+[medium/lean_eager] coding_flow: PASS total=15209 uncached=1538 out=567 steps=4 probes=0 16.5s (calc_exists=True)
+[small/lean_eager] knowledge_flow: PASS total=17828 uncached=4614 out=1118 steps=5 probes=0 42.4s (file=True rev=True)
+[medium/lean_eager] distractor_selection: PASS total=7149 uncached=837 out=264 steps=2 probes=0 6.3s (sentry_calls=1)
+[medium/lean_eager] knowledge_flow: PASS total=25702 uncached=2698 out=1164 steps=6 probes=0 31.2s (file=True rev=True)
+[large/lean_eager] single_read: PASS total=10777 uncached=5441 out=296 steps=2 probes=0 10.3s (reply_has_meeting=True)
+[medium/lean_eager] unfamiliar_mcp: PASS total=15935 uncached=1977 out=854 steps=4 probes=0 21.5s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'currency': 'CNY', 'reason_code': 'quality_issue', 'note': '已核实开箱视频'})
+[small/lean_eager] multi_turn_warm: PASS total=28819 uncached=6469 out=1854 steps=9 probes=0 53.1s (events=['晨会', '2027 季度规划', '一对一沟通'])
+[large/lean_eager] constrained_write: PASS total=16869 uncached=5859 out=594 steps=3 probes=0 20.2s (events=['晨会', '工具链评审'])
+[medium/lean_eager] constrained_write: PASS total=37123 uncached=7337 out=1226 steps=8 probes=0 62.7s (events=['晨会', '工具链评审'])
+[large/lean_eager] unfamiliar_mcp: PASS total=11011 uncached=466 out=465 steps=2 probes=0 11.9s (refund_args={'amount_cents': 19950, 'currency': 'CNY', 'note': '已核实开箱视频', 'order_id': 'ORD-2026-889', 'reason_code': 'quality_issue'})
+[large/lean_eager] section_edit: PASS total=23318 uncached=1444 out=706 steps=4 probes=0 28.1s (doc_ok=True)
+[large/lean_eager] coding_flow: PASS total=22853 uncached=1237 out=784 steps=4 probes=0 26.9s (calc_exists=True)
+[large/lean_eager] distractor_selection: PASS total=10765 uncached=5411 out=314 steps=2 probes=0 8.9s (sentry_calls=1)
+[medium/lean_eager] multi_turn_warm: PASS total=36331 uncached=7505 out=1946 steps=9 probes=0 66.1s (events=['晨会', '2027 季度规划', '一对一沟通'])
+[large/lean_eager] knowledge_flow: PASS total=36470 uncached=2646 out=1232 steps=6 probes=0 45.4s (file=True rev=True)
+[large/lean_eager] multi_turn_warm: PASS total=58446 uncached=14090 out=2020 steps=10 probes=0 53.3s (events=['晨会', '2027 季度规划', '一对一沟通'])
+
+## 1. 按规模 × 策略汇总
+| 规模 | 策略 | 通过 | 工具定义字节 | 输入token | 未缓存输入 | 输出token | 总token | 模型步数 | 探测次数 | 平均耗时 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| small | lean_eager | 8/8 | 7528 | 92881 | 29713 | 6240 | 99121 | 31 | 0 | 23.1s |
+| medium | lean_eager | 8/8 | 10850 | 157398 | 31062 | 6968 | 164366 | 40 | 0 | 29.6s |
+| large | lean_eager | 8/8 | 18904 | 184098 | 36594 | 6411 | 190509 | 33 | 0 | 25.6s |
+
+## 2. 分场景总 token（small / medium / large）
+| 场景 | 策略 | 通过 | 总token (S/M/L) | 探测次数 |
+|---|---|---|---|---|
+| single_read | legacy_full | 0/0 | - / - / - | 0 |
+| single_read | clean_eager | 0/0 | - / - / - | 0 |
+| single_read | lean_eager | 3/3 | 5953 / 7244 / 10777 | 0 |
+| single_read | all_deferred | 0/0 | - / - / - | 0 |
+| single_read | core_pinned | 0/0 | - / - / - | 0 |
+| constrained_write | legacy_full | 0/0 | - / - / - | 0 |
+| constrained_write | clean_eager | 0/0 | - / - / - | 0 |
+| constrained_write | lean_eager | 3/3 | 9985 / 37123 / 16869 | 0 |
+| constrained_write | all_deferred | 0/0 | - / - / - | 0 |
+| constrained_write | core_pinned | 0/0 | - / - / - | 0 |
+| section_edit | legacy_full | 0/0 | - / - / - | 0 |
+| section_edit | clean_eager | 0/0 | - / - / - | 0 |
+| section_edit | lean_eager | 3/3 | 12064 / 19673 / 23318 | 0 |
+| section_edit | all_deferred | 0/0 | - / - / - | 0 |
+| section_edit | core_pinned | 0/0 | - / - / - | 0 |
+| knowledge_flow | legacy_full | 0/0 | - / - / - | 0 |
+| knowledge_flow | clean_eager | 0/0 | - / - / - | 0 |
+| knowledge_flow | lean_eager | 3/3 | 17828 / 25702 / 36470 | 0 |
+| knowledge_flow | all_deferred | 0/0 | - / - / - | 0 |
+| knowledge_flow | core_pinned | 0/0 | - / - / - | 0 |
+| coding_flow | legacy_full | 0/0 | - / - / - | 0 |
+| coding_flow | clean_eager | 0/0 | - / - / - | 0 |
+| coding_flow | lean_eager | 3/3 | 12695 / 15209 / 22853 | 0 |
+| coding_flow | all_deferred | 0/0 | - / - / - | 0 |
+| coding_flow | core_pinned | 0/0 | - / - / - | 0 |
+| unfamiliar_mcp | legacy_full | 0/0 | - / - / - | 0 |
+| unfamiliar_mcp | clean_eager | 0/0 | - / - / - | 0 |
+| unfamiliar_mcp | lean_eager | 3/3 | 5857 / 15935 / 11011 | 0 |
+| unfamiliar_mcp | all_deferred | 0/0 | - / - / - | 0 |
+| unfamiliar_mcp | core_pinned | 0/0 | - / - / - | 0 |
+| multi_turn_warm | legacy_full | 0/0 | - / - / - | 0 |
+| multi_turn_warm | clean_eager | 0/0 | - / - / - | 0 |
+| multi_turn_warm | lean_eager | 3/3 | 28819 / 36331 / 58446 | 0 |
+| multi_turn_warm | all_deferred | 0/0 | - / - / - | 0 |
+| multi_turn_warm | core_pinned | 0/0 | - / - / - | 0 |
+| distractor_selection | legacy_full | 0/0 | - / - / - | 0 |
+| distractor_selection | clean_eager | 0/0 | - / - / - | 0 |
+| distractor_selection | lean_eager | 3/3 | 5920 / 7149 / 10765 | 0 |
+| distractor_selection | all_deferred | 0/0 | - / - / - | 0 |
+| distractor_selection | core_pinned | 0/0 | - / - / - | 0 |
+
+## 3. 同话题三轮连续任务（multi_turn_warm）逐轮总 token
+| 规模 | 策略 | 第1轮 | 第2轮 | 第3轮 | 三轮合计 |
+|---|---|---|---|---|---|
+| small | lean_eager | 9221 | 9808 | 9790 | 28819 |
+| medium | lean_eager | 12176 | 12277 | 11878 | 36331 |
+| large | lean_eager | 16877 | 24259 | 17310 | 58446 |

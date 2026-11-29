@@ -1,0 +1,52 @@
+[small/compact_eager] unfamiliar_mcp: PASS total=5884 uncached=3182 out=350 steps=2 probes=0 7.8s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'currency': 'CNY', 'reason_code': 'quality_issue', 'note': '已核实开箱视频'})
+[small/compact_eager] constrained_write: PASS total=9319 uncached=3734 out=545 steps=3 probes=0 11.1s (events=[{'event_id': 'ev_1', 'event_date': '2026-11-30', 'start_hhmm': '09:00', 'end_hhmm': '10:00', 'title': '晨会'}, {'event_id': 'ev_2', 'event_date': '2026-11-30', 'start_hhmm': '14:00', 'end_hhmm': '15:00', 'title': '工具链评审'}])
+[small/compact_eager] coding_flow: PASS total=12395 uncached=3711 out=620 steps=4 probes=0 16.1s (calc_assert=True err=)
+[small/core_pinned] constrained_write: PASS total=11050 uncached=3495 out=499 steps=4 probes=1 10.5s (events=[{'event_id': 'ev_1', 'event_date': '2026-11-30', 'start_hhmm': '09:00', 'end_hhmm': '10:00', 'title': '晨会'}, {'event_id': 'ev_2', 'event_date': '2026-11-30', 'start_hhmm': '14:00', 'end_hhmm': '15:00', 'title': '工具链评审'}])
+[small/compact_eager] knowledge_flow: PASS total=17259 uncached=4670 out=1165 steps=5 probes=0 27.3s (wiki_body=True rev=True)
+[small/core_pinned] coding_flow: PASS total=10144 uncached=3231 out=529 steps=4 probes=0 14.8s (calc_assert=True err=)
+[small/core_pinned] unfamiliar_mcp: PASS total=7754 uncached=812 out=558 steps=3 probes=1 14.1s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'reason_code': 'quality_issue', 'currency': 'CNY', 'note': '已核实开箱视频'})
+[large/compact_eager] constrained_write: PASS total=17265 uncached=6241 out=608 steps=3 probes=0 14.9s (events=[{'event_id': 'ev_1', 'event_date': '2026-11-30', 'start_hhmm': '09:00', 'end_hhmm': '10:00', 'title': '晨会'}, {'event_id': 'ev_2', 'event_date': '2026-11-30', 'start_hhmm': '14:00', 'end_hhmm': '15:00', 'title': '工具链评审'}])
+[small/core_pinned] knowledge_flow: PASS total=27806 uncached=3495 out=1463 steps=8 probes=3 32.7s (wiki_body=True rev=True)
+[large/compact_eager] coding_flow: PASS total=22716 uncached=1297 out=587 steps=4 probes=0 15.6s (calc_assert=True err=)
+[large/compact_eager] unfamiliar_mcp: PASS total=10986 uncached=5635 out=311 steps=2 probes=0 6.8s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'currency': 'CNY', 'reason_code': 'quality_issue', 'note': '已核实开箱视频'})
+[large/compact_eager] knowledge_flow: PASS total=36621 uncached=7618 out=1115 steps=6 probes=0 28.3s (wiki_body=True rev=True)
+[large/core_pinned] constrained_write: PASS total=18280 uncached=5318 out=530 steps=4 probes=1 16.4s (events=[{'event_id': 'ev_1', 'event_date': '2026-11-30', 'start_hhmm': '09:00', 'end_hhmm': '10:00', 'title': '晨会'}, {'event_id': 'ev_2', 'event_date': '2026-11-30', 'start_hhmm': '14:00', 'end_hhmm': '15:00', 'title': '工具链评审'}])
+[large/core_pinned] coding_flow: PASS total=17827 uncached=5009 out=722 steps=4 probes=0 19.1s (calc_assert=True err=)
+[large/core_pinned] unfamiliar_mcp: PASS total=13148 uncached=4853 out=567 steps=3 probes=1 13.2s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'reason_code': 'quality_issue', 'currency': 'CNY', 'note': '已核实开箱视频'})
+[large/core_pinned] knowledge_flow: PASS total=34440 uncached=6860 out=1372 steps=7 probes=1 35.6s (wiki_body=True rev=True)
+
+## 1. 按规模 × 策略汇总
+| 规模 | 策略 | 通过 | 工具定义字节 | 输入token | 未缓存输入 | 输出token | 总token | 模型步数 | 探测次数 | 平均耗时 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| small | compact_eager | 4/4 | 7798 | 42177 | 15297 | 2680 | 44857 | 14 | 0 | 15.6s |
+| small | core_pinned | 4/4 | 5362 | 53705 | 11033 | 3049 | 56754 | 19 | 5 | 18.0s |
+| large | compact_eager | 4/4 | 19434 | 84967 | 20791 | 2621 | 87588 | 15 | 0 | 16.4s |
+| large | core_pinned | 4/4 | 13260 | 80504 | 22040 | 3191 | 83695 | 18 | 3 | 21.1s |
+
+## 2. 分场景总 token（small / medium / large）
+| 场景 | 策略 | 通过 | 总token (S/M/L) | 探测次数 |
+|---|---|---|---|---|
+| constrained_write | legacy_full | 0/0 | - / - / - | 0 |
+| constrained_write | clean_eager | 0/0 | - / - / - | 0 |
+| constrained_write | compact_eager | 2/2 | 9319 / - / 17265 | 0 |
+| constrained_write | all_deferred | 0/0 | - / - / - | 0 |
+| constrained_write | core_pinned | 2/2 | 11050 / - / 18280 | 2 |
+| knowledge_flow | legacy_full | 0/0 | - / - / - | 0 |
+| knowledge_flow | clean_eager | 0/0 | - / - / - | 0 |
+| knowledge_flow | compact_eager | 2/2 | 17259 / - / 36621 | 0 |
+| knowledge_flow | all_deferred | 0/0 | - / - / - | 0 |
+| knowledge_flow | core_pinned | 2/2 | 27806 / - / 34440 | 4 |
+| coding_flow | legacy_full | 0/0 | - / - / - | 0 |
+| coding_flow | clean_eager | 0/0 | - / - / - | 0 |
+| coding_flow | compact_eager | 2/2 | 12395 / - / 22716 | 0 |
+| coding_flow | all_deferred | 0/0 | - / - / - | 0 |
+| coding_flow | core_pinned | 2/2 | 10144 / - / 17827 | 0 |
+| unfamiliar_mcp | legacy_full | 0/0 | - / - / - | 0 |
+| unfamiliar_mcp | clean_eager | 0/0 | - / - / - | 0 |
+| unfamiliar_mcp | compact_eager | 2/2 | 5884 / - / 10986 | 0 |
+| unfamiliar_mcp | all_deferred | 0/0 | - / - / - | 0 |
+| unfamiliar_mcp | core_pinned | 2/2 | 7754 / - / 13148 | 2 |
+
+## 3. 同话题三轮连续任务（multi_turn_warm）逐轮总 token
+| 规模 | 策略 | 第1轮 | 第2轮 | 第3轮 | 三轮合计 |
+|---|---|---|---|---|---|

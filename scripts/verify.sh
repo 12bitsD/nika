@@ -36,7 +36,7 @@ fi
 export PYTHONPATH="$ROOT/src:$NEXTLOOP_SRC${PYTHONPATH:+:$PYTHONPATH}"
 
 echo "==> [1/5] bits style check"
-"$BITS_BIN" style check src tests scripts/check_hygiene.py scripts/eval.py
+"$BITS_BIN" style check src tests scripts/check_hygiene.py scripts/eval.py scripts/eval_tool_disclosure.py
 
 echo "==> [2/5] ruff check"
 "$VENV_BIN/ruff" check src tests scripts
