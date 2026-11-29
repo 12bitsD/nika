@@ -1,77 +1,148 @@
+"""Feishu document H2-section reader/editor with mandatory read-back check.
+
+Spec / Ownership:
+- Owns fence-aware H2 Markdown parsing/rendering, per-document write locking,
+  consult read-only guard, and post-write read-back verification.
+- LarkCliFeishuDocTransport translates bounded lark-cli responses and auth
+  failures at the production transport boundary.
+- Invariant failures raise ValueError and flow through ToolRegistry.execute.
+"""
+
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
-from dataclasses import replace
-from typing import Any, Protocol
+import json
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, NoReturn, Protocol
 
 from nextloop import (
     Completed,
     ToolContext,
     ToolEffect,
     ToolExecutionMode,
+    ToolOutcome,
     ToolSpec,
+    UncertainSettled,
 )
 
 from .contracts import TaskKind
-from .tools import NikaToolRuntime, opt_str, req_str
+from .lark_tools import (
+    CliResult,
+    _default_lark_cli_runner,
+    _format_auth_failure,
+    _parse_lark_response,
+)
+from .markdown_sections import find_h2_indices as _find_h2_indices
+from .tools import NikaToolRuntime
 
 
 class FeishuDocTransport(Protocol):
+    """Transport boundary for reading and overwriting Feishu Markdown docs."""
+
     async def read_doc(self, doc_token: str) -> str: ...
     async def write_doc(self, doc_token: str, markdown: str) -> None: ...
 
 
-class InMemoryFeishuDocStore:
-    def __init__(self, docs: Mapping[str, str] | None = None) -> None:
-        self._docs: dict[str, str] = dict(docs or {})
-        self._drop = False
+LarkCliDocRunner = Callable[[Sequence[str], bytes | None], Awaitable[CliResult]]
 
-    def drop_writes(self) -> None:
-        self._drop = True
+
+def _raise_lark_cli_doc_error(
+    result: CliResult, payload: Mapping[str, Any] | str | None
+) -> NoReturn:
+    if isinstance(payload, Mapping):
+        auth_error = _format_auth_failure(payload)
+        if auth_error is not None:
+            raise RuntimeError(auth_error)
+    if result.returncode == 3:
+        raise RuntimeError(
+            "[LARK_AUTH_REQUIRED] lark-cli user authentication is missing "
+            "or expired. Run `lark-cli auth login --recommend` on the host."
+        )
+    if isinstance(payload, Mapping):
+        detail = json.dumps(payload, ensure_ascii=False)
+    else:
+        detail = payload or result.stdout or result.stderr
+    raise RuntimeError(
+        f"lark-cli document command failed (exit {result.returncode}): "
+        f"{detail[:2000]}"
+    )
+
+
+def _parse_lark_json(raw: str) -> tuple[Any, bool]:
+    try:
+        return json.loads(raw), True
+    except ValueError:
+        return None, False
+
+
+def _decode_lark_doc_markdown(result: CliResult) -> str:
+    if result.returncode == 0:
+        return result.stdout
+    payload, _ = _parse_lark_json(result.stdout or result.stderr)
+    _raise_lark_cli_doc_error(result, payload)
+
+
+class LarkCliFeishuDocTransport:
+    """Production Feishu Markdown transport using bounded lark-cli commands."""
+
+    def __init__(
+        self, *, runner: LarkCliDocRunner = _default_lark_cli_runner
+    ) -> None:
+        self._runner = runner
 
     async def read_doc(self, doc_token: str) -> str:
-        if doc_token not in self._docs:
-            raise KeyError(f"Document not found: {doc_token}")
-        return self._docs[doc_token]
+        result = await self._runner(
+            (
+                "docs",
+                "+fetch",
+                "--doc",
+                doc_token,
+                "--doc-format",
+                "markdown",
+                "--as",
+                "user",
+                "--jq",
+                ".data.document.content",
+            ),
+            None,
+        )
+        return _decode_lark_doc_markdown(result)
 
     async def write_doc(self, doc_token: str, markdown: str) -> None:
-        if doc_token not in self._docs:
-            raise KeyError(f"Document not found: {doc_token}")
-        if not self._drop:
-            self._docs[doc_token] = markdown
+        result = await self._runner(
+            (
+                "docs",
+                "+update",
+                "--doc",
+                doc_token,
+                "--command",
+                "overwrite",
+                "--doc-format",
+                "markdown",
+                "--content",
+                "-",
+                "--as",
+                "user",
+            ),
+            markdown.encode("utf-8"),
+        )
+        ok, parsed = _parse_lark_response(result)
+        if result.returncode != 0 or not ok:
+            _raise_lark_cli_doc_error(result, parsed)
+
+
+@dataclass(frozen=True)
+class _DocEdit:
+    """Validated H2 section mutation payload for a single Feishu document."""
+
+    action: str
+    heading: str
+    content: str
 
 
 def _normalize_heading(raw: str) -> str:
     return raw.strip().lstrip("#").strip()
-
-
-def _fence_marker(stripped: str) -> str | None:
-    if stripped.startswith("```"):
-        return "```"
-    if stripped.startswith("~~~"):
-        return "~~~"
-    return None
-
-
-def _next_fence_state(active: str | None, line: str) -> str | None:
-    marker = _fence_marker(line.lstrip())
-    if marker is None:
-        return active
-    if active is None:
-        return marker
-    return None if marker == active else active
-
-
-def _find_h2_indices(lines: Sequence[str]) -> list[int]:
-    indices: list[int] = []
-    fence: str | None = None
-    for idx, line in enumerate(lines):
-        prev_fence = fence
-        fence = _next_fence_state(fence, line)
-        if prev_fence is None and fence is None and line.startswith("## "):
-            indices.append(idx)
-    return indices
 
 
 def _parse_h2_blocks(markdown: str) -> tuple[str, list[tuple[str, str]]]:
@@ -99,6 +170,7 @@ def _render_h2_blocks(preamble: str, sections: list[tuple[str, str]]) -> str:
 
 
 def _format_doc_read(markdown: str) -> str:
+    """Format doc with H2 table of contents and 1-indexed line numbers."""
     _, sections = _parse_h2_blocks(markdown)
     toc = ", ".join(title for title, _ in sections) or "(none)"
     numbered = "\n".join(
@@ -107,22 +179,36 @@ def _format_doc_read(markdown: str) -> str:
     return f"[H2 Sections: {toc}]\n{numbered}"
 
 
-def _build_section_update(
-    before_md: str, action: str, heading: str, content: str
-) -> tuple[str | None, str | None]:
-    clean_h = _normalize_heading(heading)
-    clean_body = content.strip()
+def _build_section_update(before_md: str, edit: _DocEdit) -> str:
+    """Compute updated Markdown for append or unique H2 section replacement."""
+    clean_h = _normalize_heading(edit.heading)
     if not clean_h:
-        return None, "heading is required"
+        raise ValueError("heading is required")
+    clean_body = edit.content.strip()
     preamble, sections = _parse_h2_blocks(before_md)
-    if action == "append":
+    if edit.action == "append":
+        if any(title == clean_h for title, _ in sections):
+            raise ValueError(f"Section '## {clean_h}' already exists")
         sections.append((clean_h, clean_body))
-        return _render_h2_blocks(preamble, sections), None
+        return _render_h2_blocks(preamble, sections)
     matches = [i for i, (t, _) in enumerate(sections) if t == clean_h]
     if len(matches) != 1:
-        return None, f"Section '## {clean_h}' not uniquely found"
-    sections[matches[0]] = (clean_h, clean_body)
-    return _render_h2_blocks(preamble, sections), None
+        raise ValueError(f"Section '## {clean_h}' not uniquely found")
+    lines = before_md.splitlines()
+    h2_indices = _find_h2_indices(lines)
+    start = h2_indices[matches[0]]
+    end = (
+        h2_indices[matches[0] + 1]
+        if matches[0] + 1 < len(h2_indices)
+        else len(lines)
+    )
+    old_span = lines[start:end]
+    trailing_blank: list[str] = []
+    while len(old_span) > 1 and not old_span[-1].strip():
+        trailing_blank.insert(0, old_span.pop())
+    replacement = [f"## {clean_h}", *clean_body.splitlines()]
+    updated = [*lines[:start], *replacement, *trailing_blank, *lines[end:]]
+    return "\n".join(updated) + "\n"
 
 
 FEISHU_DOC_SPEC = ToolSpec(
@@ -139,7 +225,7 @@ FEISHU_DOC_SPEC = ToolSpec(
                 "type": "string",
                 "enum": ["read", "replace_section", "append"],
             },
-            "doc_token": {"type": "string"},
+            "doc_token": {"type": "string", "minLength": 1},
             "heading": {"type": "string"},
             "content": {"type": "string"},
         },
@@ -152,6 +238,7 @@ FEISHU_DOC_SPEC = ToolSpec(
 
 
 def _refine_doc_spec(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
+    """Downgrade read actions to PARALLEL/READ_ONLY for concurrent execution."""
     if args.get("action") == "read":
         return replace(
             spec,
@@ -165,60 +252,55 @@ async def _mutate_doc_locked(
     store: FeishuDocTransport,
     lock: asyncio.Lock,
     token: str,
-    spec: tuple[str, str, str],
-) -> Completed:
-    action, heading, content = spec
+    edit: _DocEdit,
+) -> ToolOutcome:
+    """Serialize read -> patch -> write -> mandatory read-back on one doc."""
     async with lock:
         before_md = await store.read_doc(token)
-        expected_md, err = _build_section_update(
-            before_md, action, heading, content
-        )
-        if err is not None or expected_md is None:
-            return Completed(err or "invalid doc edit", is_error=True)
+        expected_md = _build_section_update(before_md, edit)
         await store.write_doc(token, expected_md)
-        after_md = await store.read_doc(token)
-        if after_md.strip() != expected_md.strip():
-            return Completed(
-                f"Mandatory read-back verification failed on {token}",
-                is_error=True,
+        try:
+            after_md = await store.read_doc(token)
+        except Exception as exc:
+            return UncertainSettled(
+                f"Write to {token} may have persisted; mandatory read-back "
+                f"verification failed: {exc}. Query current state before retrying."
             )
+        if after_md.strip() != expected_md.strip():
+            return UncertainSettled(
+                f"Write to {token} may have persisted; mandatory read-back "
+                "verification mismatched. Query current state before retrying."
+            )
+    clean_h = _normalize_heading(edit.heading)
     return Completed(
-        f"Updated {token} section '## {_normalize_heading(heading)}' (read-back verified)"
+        f"Updated {token} section '## {clean_h}' (read-back verified)"
     )
 
 
 def register_feishu_doc_tools(
     runtime: NikaToolRuntime, store: FeishuDocTransport
 ) -> None:
+    """Register 'feishu_doc' tool with per-token write locking onto runtime."""
     doc_locks: dict[str, asyncio.Lock] = {}
 
     async def _handle_doc(
         args: Mapping[str, Any], ctx: ToolContext
-    ) -> Completed:
-        action = req_str(args, "action") or ""
-        token = (req_str(args, "doc_token") or "").strip()
+    ) -> ToolOutcome:
+        action = str(args["action"])
+        token = str(args["doc_token"]).strip()
         if not token:
-            return Completed(
-                "doc_token must be a non-empty string", is_error=True
-            )
+            raise ValueError("doc_token must be a non-empty string")
         if action == "read":
             return Completed(_format_doc_read(await store.read_doc(token)))
         ident = runtime.get_identity(ctx.session_id)
         if ident is not None and ident.kind == TaskKind.CONSULT:
-            return Completed("Consult peer review is read-only", is_error=True)
-        heading = req_str(args, "heading")
-        content = (
-            req_str(args, "content")
-            if "content" in args
-            else opt_str(args, "content")
+            raise PermissionError("Consult peer review is read-only")
+        edit = _DocEdit(
+            action=action,
+            heading=str(args.get("heading", "")),
+            content=str(args.get("content", "")),
         )
-        if heading is None or content is None:
-            return Completed(
-                "heading and content must be strings", is_error=True
-            )
         lock = doc_locks.setdefault(token, asyncio.Lock())
-        return await _mutate_doc_locked(
-            store, lock, token, (action, heading, content)
-        )
+        return await _mutate_doc_locked(store, lock, token, edit)
 
     runtime.register(FEISHU_DOC_SPEC, _handle_doc, refiner=_refine_doc_spec)

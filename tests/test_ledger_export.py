@@ -1,0 +1,609 @@
+"""Ledger Export regression scenarios consolidated from Rounds 1-10."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import plistlib
+import sqlite3
+import stat
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from support import (
+    REPO_ROOT,
+    IntegrationStack,
+    integration_stack,
+    seed_crash_states,
+    write_minimal_config,
+)
+
+from nika import cli as nika_cli
+from nika.cli import main as cli_main
+from nika.cli import run_cli
+from nika.config import (
+    ensure_nika_home,
+)
+from nika.contracts import (
+    IngressEnvelope,
+    IngressSource,
+    ReplyKind,
+    ReplyTarget,
+    TaskStatus,
+)
+from nika.db import NikaLedger
+from nika.export import _redact_secrets, _write_grouped_jsonl
+from nika.feishu import FeishuAdapter
+from nika.http_app import HttpDaemonDeps, NikaHttpServer
+
+
+def _verify_cli_sync(
+    tmp_path: Path, db_path: Path, fake_tok: str
+) -> None:
+    assert callable(cli_main)
+    bak_path = tmp_path / "backup.db"
+    assert (
+        run_cli(["backup", "--db", str(db_path), "--out", str(bak_path)]) == 0
+    )
+    with sqlite3.connect(str(bak_path)) as bconn:
+        cnt = bconn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+        assert cnt == 1
+    exp_dir = tmp_path / "exports"
+    assert run_cli(["export", "--db", str(db_path), "--out", str(exp_dir)]) == 0
+    exported_raw = (exp_dir / "main.jsonl").read_text(encoding="utf-8")
+    assert fake_tok not in exported_raw and "[REDACTED]" in exported_raw
+    row = json.loads(exported_raw.splitlines()[0])
+    assert row["specialist"] == "main" and len(row["messages"]) >= 2
+    assert (
+        run_cli(
+            ["recover", "--db", str(db_path), "--repo-root", str(REPO_ROOT)]
+        )
+        == 0
+    )
+
+
+async def _check_http_fail_closed(feishu: FeishuAdapter) -> None:
+    unauth = NikaHttpServer(HttpDaemonDeps(feishu_adapter=feishu))
+    p0 = await unauth.start("127.0.0.1", 0)
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{p0}") as h0:
+            r0 = await h0.post(
+                "/webhooks/feishu",
+                json={"type": "url_verification", "challenge": "x"},
+            )
+            assert r0.status_code == 401
+    finally:
+        await unauth.close()
+
+
+async def _check_http_null_root(st: IntegrationStack) -> None:
+    feishu = FeishuAdapter(
+        scheduler=st.sched, allowlist=frozenset({"ou_owner"})
+    )
+    await _check_http_fail_closed(feishu)
+    srv = NikaHttpServer(
+        HttpDaemonDeps(feishu_adapter=feishu, feishu_verification_token="fs_ok")
+    )
+    p1 = await srv.start("127.0.0.1", 0)
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{p1}") as h1:
+            bad_utf = await h1.post(
+                "/webhooks/feishu",
+                json={
+                    "type": "url_verification",
+                    "token": "坏token",
+                    "challenge": "c",
+                },
+            )
+            assert bad_utf.status_code == 401
+            ok_null = await h1.post(
+                "/webhooks/feishu",
+                json={
+                    "header": {"token": "fs_ok"},
+                    "event": {
+                        "sender": {"sender_id": {"open_id": "ou_owner"}},
+                        "message": {
+                            "message_id": "om_null_root",
+                            "chat_id": "oc_dm_real",
+                            "root_id": None,
+                            "content": json.dumps(
+                                {
+                                    "text": 'cfg {"callback_token":"cbt_9988776655"}'
+                                }
+                            ),
+                        },
+                    },
+                },
+            )
+            assert ok_null.status_code == 200
+        await st.sched.drain()
+        dm_tasks = await st.ledger.list_tasks_for_thread("feishu:dm:oc_dm_real")
+        assert len(dm_tasks) == 1
+    finally:
+        await srv.close()
+
+
+async def _verify_offline_recover_and_cli_guards(
+    tmp_path: Path, target_db: Path, ids: tuple[str, str]
+) -> None:
+    rc_rec = await asyncio.to_thread(
+        run_cli,
+        ["recover", "--db", str(target_db), "--repo-root", str(REPO_ROOT)],
+    )
+    assert rc_rec == 0
+    check_ledger = NikaLedger(target_db)
+    try:
+        q_after = await check_ledger.get_task(ids[1])
+        p_after = await check_ledger.get_task(ids[0])
+        assert q_after is not None and q_after.status == TaskStatus.QUEUED
+        assert p_after is not None and p_after.status == TaskStatus.BLOCKED
+    finally:
+        await check_ledger.close()
+    sym_out = tmp_path / "sym_bak.db"
+    sym_out.symlink_to(tmp_path / "real_target.db")
+    with pytest.raises(PermissionError):
+        await asyncio.to_thread(
+            run_cli, ["backup", "--db", str(target_db), "--out", str(sym_out)]
+        )
+    exp2 = tmp_path / "exp2"
+    await asyncio.to_thread(
+        run_cli, ["export", "--db", str(target_db), "--out", str(exp2)]
+    )
+    raw_jsonl = (exp2 / "main.jsonl").read_text(encoding="utf-8")
+    assert "cbt_9988776655" not in raw_jsonl
+
+
+async def test_cli_check_backup_export_recover_and_launchd_plist(
+    tmp_path: Path,
+) -> None:
+    plist_path = REPO_ROOT / "deploy" / "com.nika.daemon.plist"
+    plist_data = plistlib.loads(plist_path.read_bytes())
+    assert plist_data["Label"] == "com.nika.daemon"
+    assert plist_data["KeepAlive"] is True
+    db_check = tmp_path / "chk.db"
+    rc = await asyncio.to_thread(
+        run_cli, ["check", "--repo-root", str(REPO_ROOT), "--db", str(db_check)]
+    )
+    assert rc == 0
+    fake_tok = "sk-" + "redactme99" * 2
+    async with integration_stack(tmp_path) as st:
+        await st.sched.ingest(
+            IngressEnvelope(
+                event_id="ev_exp",
+                source=IngressSource.FEISHU,
+                thread_key="feishu:dm:oc_exp",
+                prompt=f"my token is {fake_tok}",
+                reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, "oc_exp"),
+            )
+        )
+        await st.sched.drain()
+        target_db = st.db_path
+    await asyncio.to_thread(
+        _verify_cli_sync, tmp_path, target_db, fake_tok
+    )
+
+
+async def test_stage4_blind_review_regressions(tmp_path: Path) -> None:
+    async with integration_stack(tmp_path) as st:
+        await _check_http_null_root(st)
+        pend_id, _, q_id = await seed_crash_states(st.ledger, st.store)
+        target_db = st.db_path
+    await _verify_offline_recover_and_cli_guards(
+        tmp_path, target_db, (pend_id, q_id)
+    )
+
+
+def test_serve_db_path_uses_runtime_config_and_explicit_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "serve-home"
+    home.mkdir()
+    configured = home / "configured.db"
+    explicit = tmp_path / "explicit.db"
+    write_minimal_config(home / "config.toml", home, db_path=configured)
+    captured: list[Path] = []
+
+    async def _fake_serve(spec: object, env: object) -> int:
+        del env
+        captured.append(spec.db_path)  # type: ignore[attr-defined]
+        return 0
+
+    monkeypatch.setattr(nika_cli, "_serve_async", _fake_serve)
+    assert (
+        nika_cli.run_cli(["serve"], env_override={"NIKA_HOME": str(home)}) == 0
+    )
+    assert (
+        nika_cli.run_cli(
+            ["serve", "--db", str(explicit)],
+            env_override={"NIKA_HOME": str(home)},
+        )
+        == 0
+    )
+    env_db = tmp_path / "environment.db"
+    assert (
+        nika_cli.run_cli(
+            ["serve"],
+            env_override={"NIKA_HOME": str(home), "NIKA_DB_PATH": str(env_db)},
+        )
+        == 0
+    )
+    assert captured == [
+        configured.resolve(),
+        explicit.resolve(),
+        env_db.resolve(),
+    ]
+
+
+def test_maintenance_commands_db_path_fallback_and_explicit_override(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "maintenance-home"
+    home.mkdir()
+    configured = home / "configured.db"
+    write_minimal_config(home / "config.toml", home, db_path=configured)
+    asyncio.run(NikaLedger(configured).close())
+    backup_out = tmp_path / "backup.db"
+    assert (
+        nika_cli.run_cli(
+            ["backup", "--home", str(home), "--out", str(backup_out)],
+            env_override={},
+        )
+        == 0
+    )
+    assert backup_out.is_file()
+    assert (
+        nika_cli.run_cli(
+            ["export", "--home", str(home), "--out", str(tmp_path / "exports")],
+            env_override={},
+        )
+        == 0
+    )
+    assert (
+        nika_cli.run_cli(
+            ["recover", "--home", str(home), "--repo-root", str(REPO_ROOT)],
+            env_override={},
+        )
+        == 0
+    )
+    explicit = tmp_path / "explicit.db"
+    asyncio.run(NikaLedger(explicit).close())
+    explicit_out = tmp_path / "explicit-backup.db"
+    assert (
+        nika_cli.run_cli(
+            [
+                "backup",
+                "--home",
+                str(home),
+                "--db",
+                str(explicit),
+                "--out",
+                str(explicit_out),
+            ],
+            env_override={},
+        )
+        == 0
+    )
+    assert explicit_out.is_file()
+
+
+def _load_spike(name: str) -> Any:
+    spec = importlib.util.spec_from_file_location(
+        name, REPO_ROOT / "scripts" / "spikes" / f"{name}.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def spike_a() -> Any:
+    return _load_spike("spike_a_feishu_ws")
+
+
+@pytest.fixture
+def spike_b() -> Any:
+    return _load_spike("spike_b_lark_cli_auth")
+
+
+def test_redact_secrets_covers_shell_env_yaml_and_uppercase_json() -> None:
+    secrets = {
+        "FEISHU_APP_SECRET": "fs-secret",
+        "NIKA_POCKET_TOKEN": "pocket-secret",
+        "callback_token": "callback-secret",
+        "OTHER_API_KEY": "api-secret",
+        "YAML_PASSWORD": "yaml-secret",
+        "SOME_TOKEN": "json-secret",
+    }
+    raw = "\n".join(
+        (
+            f"FEISHU_APP_SECRET={secrets['FEISHU_APP_SECRET']}",
+            f'''export NIKA_POCKET_TOKEN="{secrets["NIKA_POCKET_TOKEN"]}"''',
+            f"callback_token: {secrets['callback_token']}",
+            f"OTHER_API_KEY = '{secrets['OTHER_API_KEY']}'",
+            f"YAML_PASSWORD: {secrets['YAML_PASSWORD']}",
+            "public_value=visible",
+            json.dumps(
+                {"SOME_TOKEN": secrets["SOME_TOKEN"], "safe": "visible"}
+            ),
+        )
+    )
+    redacted = _redact_secrets(raw)
+    for secret in secrets.values():
+        assert secret not in redacted
+    assert "public_value=visible" in redacted
+    assert '"safe": "visible"' in redacted
+    assert redacted.count("[REDACTED]") >= len(secrets)
+    decoded = json.loads(redacted.splitlines()[-1])
+    assert decoded == {"SOME_TOKEN": "[REDACTED]", "safe": "visible"}
+
+
+def test_redact_lark_config_camel_case_and_escaped_json_secrets() -> None:
+    payload = {
+        "appId": "cli_keep_this_identifier",
+        "appSecret": "lark-app-secret",
+        "accessToken": "lark-access-token",
+        "refreshToken": "lark-refresh-token",
+        "callbackToken": "lark-callback-token",
+        "verificationToken": "lark-verification-token",
+        "encryptKey": "lark-encrypt-key",
+        "apiKey": "lark-api-key",
+        "clientSecret": "lark-client-secret",
+        "password": 'p"ass"word',
+    }
+    redacted = _redact_secrets(json.dumps(payload))
+    parsed = json.loads(redacted)
+    assert parsed["appId"] == payload["appId"]
+    for key, value in payload.items():
+        if key != "appId":
+            assert parsed[key] == "[REDACTED]", key
+            assert str(value) not in redacted
+
+
+def test_redact_env_encrypt_key_and_embedded_json_assignment() -> None:
+    raw = "\n".join(
+        (
+            "NIKA_FEISHU_ENCRYPT_KEY=feishu-encrypt-secret",
+            "callbackToken=camel-secret",
+            "password: my secret phrase",
+            "FEISHU_APP_SECRET=my secret value",
+            "DOTENV_TOKEN=multi word secret # keep-this-comment",
+            json.dumps({"text": "TOKEN=hello"}),
+        )
+    )
+    redacted = _redact_secrets(raw)
+    lines = redacted.splitlines()
+    assert lines[0] == "NIKA_FEISHU_ENCRYPT_KEY=[REDACTED]"
+    assert lines[1] == "callbackToken=[REDACTED]"
+    assert lines[2] == "password: [REDACTED]"
+    assert lines[3] == "FEISHU_APP_SECRET=[REDACTED]"
+    assert lines[4] == "DOTENV_TOKEN=[REDACTED] # keep-this-comment"
+    assert json.loads(lines[5]) == {"text": "TOKEN=[REDACTED]"}
+    assert "feishu-encrypt-secret" not in redacted
+    assert "camel-secret" not in redacted
+    assert "my secret phrase" not in redacted
+    assert "my secret value" not in redacted
+    assert "multi word secret" not in redacted
+
+
+def test_redact_unquoted_secret_allows_literal_hash() -> None:
+    raw = "\n".join(
+        (
+            "PASSWORD=p@ss#w0rd!",
+            "FEISHU_APP_SECRET=abc#def # trailing comment",
+            "DOTENV_TOKEN=multi word secret # keep-this-comment",
+            json.dumps({"text": "TOKEN=hello#world"}),
+        )
+    )
+    redacted = _redact_secrets(raw)
+    lines = redacted.splitlines()
+    assert lines[0] == "PASSWORD=[REDACTED]"
+    assert lines[1] == "FEISHU_APP_SECRET=[REDACTED] # trailing comment"
+    assert lines[2] == "DOTENV_TOKEN=[REDACTED] # keep-this-comment"
+    assert json.loads(lines[3]) == {"text": "TOKEN=[REDACTED]"}
+    for secret in ("p@ss#w0rd!", "abc#def", "multi word secret", "hello#world"):
+        assert secret not in redacted
+
+
+def test_grouped_export_rejects_specialist_path_traversal(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "exports"
+    for specialist in ("/tmp/x", "../../x", "../x", "a/b", "", ".", ".."):
+        with pytest.raises(ValueError, match="Unsafe specialist name"):
+            _write_grouped_jsonl(
+                out_dir, [{"specialist": specialist, "task_id": "task"}]
+            )
+        assert list(out_dir.iterdir()) == []
+    counts = _write_grouped_jsonl(
+        out_dir, [{"specialist": "main", "task_id": "task"}]
+    )
+    assert counts == {"main": 1}
+    assert (out_dir / "main.jsonl").is_file()
+
+
+def test_ensure_nika_home_enforces_private_permissions(tmp_path: Path) -> None:
+    home = tmp_path / ".nika"
+    (home / "extensions" / "hooks").mkdir(parents=True)
+    home.chmod(493)
+    (home / "extensions").chmod(493)
+    (home / "extensions" / "hooks").chmod(493)
+    ensured = ensure_nika_home(home)
+    managed = (
+        ensured,
+        ensured / "attachments",
+        ensured / "extensions",
+        ensured / "extensions" / "hooks",
+        ensured / "extensions" / "tools",
+        ensured / "logs",
+        ensured / "scratch",
+    )
+    for path in managed:
+        assert stat.S_IMODE(path.stat().st_mode) == 448
+
+
+def test_check_uses_production_runtime_and_reports_missing_backends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "check-home"
+    home.mkdir()
+    config_path = home / "config.toml"
+    config_path.write_text(
+        f'''\n[runtime]\nhome_dir = "{home}"\ndb_path = "{home / "check.db"}"\nmemory_dir = "{home / "memory"}"\nextensions_dir = "{home / "extensions"}"\nattachments_dir = "{home / "attachments"}"\n[providers.primary]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:9/v1"\napi_key_env = "ROUND10C_MODEL_KEY"\n[models.fast]\nprovider = "primary"\nmodel_id = "test-model"\n[specialists.main]\nmodel = "fast"\ntools = ["session_ctl"]\n[feishu]\ncredentials_source = "none"\n''',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(nika_cli, "validate_colima_mount_paths", lambda _p: [])
+    argv = [
+        "check",
+        "--repo-root",
+        str(REPO_ROOT),
+        "--db",
+        str(home / "check.db"),
+        "--config",
+        str(config_path),
+    ]
+    assert (
+        nika_cli.run_cli(argv, env_override={"ROUND10C_MODEL_KEY": "key"}) == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok"
+    assert "pocket" in payload["disabled_tools"]
+    assert "bash" in payload["disabled_tools"]
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8").replace(
+            'tools = ["session_ctl"]', 'tools = ["session_ctl", "pocket"]'
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        nika_cli.run_cli(argv, env_override={"ROUND10C_MODEL_KEY": "key"}) == 1
+    )
+    failed = json.loads(capsys.readouterr().out)
+    assert failed["status"] == "error"
+    assert "NIKA_POCKET_BASE_URL" in failed["assembly_error"]
+    assert "pocket" in failed["assembly_error"]
+
+
+def test_check_without_config_uses_nika_home_production_assembly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "default-check-home"
+    home.mkdir()
+    (home / "config.toml").write_text(
+        f'''\n[runtime]\nhome_dir = "{home}"\ndb_path = "{home / "check.db"}"\nmemory_dir = "{home / "memory"}"\nextensions_dir = "{home / "extensions"}"\nattachments_dir = "{home / "attachments"}"\n[providers.primary]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:9/v1"\napi_key_env = "ROUND10C_MODEL_KEY"\n[models.fast]\nprovider = "primary"\nmodel_id = "test-model"\n[feishu]\nlark_cli_config = "{home / "missing-lark.json"}"\n''',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(nika_cli, "validate_colima_mount_paths", lambda _p: [])
+    rc = nika_cli.run_cli(
+        [
+            "check",
+            "--repo-root",
+            str(REPO_ROOT),
+            "--db",
+            str(home / "check.db"),
+        ],
+        env_override={"NIKA_HOME": str(home), "ROUND10C_MODEL_KEY": "key"},
+    )
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "error"
+    assert "credentials are required" in payload["assembly_error"]
+
+
+def test_spike_a_exit_status_reflects_failed_probe(
+    monkeypatch: pytest.MonkeyPatch, spike_a: Any
+) -> None:
+    monkeypatch.setattr(
+        spike_a, "_load_local_lark_app", lambda: ("app", "secret")
+    )
+
+    def _run(args: list[str], timeout: float = 10.0) -> dict[str, Any]:
+        del timeout
+        if args[:2] == ["event", "list"]:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({"events": [{"key": "docs.comment"}]}),
+                "stderr": "",
+                "elapsed_ms": 1.0,
+            }
+        return {
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "[event] ready",
+            "elapsed_ms": 1.0,
+        }
+
+    healthy = {
+        "available": True,
+        "has_cardkit_v1_api": True,
+        "ws_connect_ok": True,
+        "thread_to_asyncio_bridge_ok": True,
+    }
+    monkeypatch.setattr(spike_a, "_run_lark_cli", _run)
+    monkeypatch.setattr(spike_a, "_probe_lark_oapi_ws", lambda _a, _s: healthy)
+    monkeypatch.setattr(
+        spike_a,
+        "_probe_card_throttle_degradation",
+        lambda: {"degraded_without_abort": True},
+    )
+    assert spike_a._main() == 0
+    monkeypatch.setattr(
+        spike_a,
+        "_probe_lark_oapi_ws",
+        lambda _a, _s: {**healthy, "ws_connect_ok": False},
+    )
+    assert spike_a._main() == 1
+
+
+def test_spike_b_exit_status_reflects_auth_and_scope_failures(
+    monkeypatch: pytest.MonkeyPatch, spike_b: Any
+) -> None:
+    scopes = "im:message:readonly im:message.reactions:write_only docx:document:readonly docx:document:write_only docs:document.comment:read wiki:node:read base:app:read sheets:spreadsheet:read slides:presentation:read minutes:minutes.basic:read task:task:read mail:user_mailbox.message:modify offline_access"
+
+    def _run(
+        args: list[str], env_override: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        if env_override and "HOME" in env_override:
+            return {"returncode": 3, "stdout": "", "stderr": "auth required"}
+        if args[:2] == ["auth", "status"]:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps(
+                    {
+                        "identities": {
+                            "bot": {"available": True},
+                            "user": {
+                                "available": True,
+                                "scope": scopes,
+                                "tokenStatus": "valid",
+                            },
+                        }
+                    }
+                ),
+                "stderr": "",
+            }
+        return {"returncode": 0, "stdout": '{"ok": true}', "stderr": ""}
+
+    monkeypatch.setattr(spike_b, "_run", _run)
+    assert spike_b._main() == 0
+    original_run = _run
+
+    def _missing_scope(
+        args: list[str], env_override: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        result = original_run(args, env_override)
+        if args[:2] == ["auth", "status"]:
+            payload = json.loads(result["stdout"])
+            payload["identities"]["user"]["scope"] = "offline_access"
+            result["stdout"] = json.dumps(payload)
+        return result
+
+    monkeypatch.setattr(spike_b, "_run", _missing_scope)
+    assert spike_b._main() == 1

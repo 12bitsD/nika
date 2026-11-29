@@ -1,407 +1,174 @@
+"""Nika's thin argparse entrypoint and command dispatch."""
+
 from __future__ import annotations
 
 import argparse
-import asyncio
-import json
 import os
-import re
-import signal
-import sqlite3
-import tempfile
-from collections.abc import Mapping, Sequence
-from contextlib import closing, suppress
-from importlib.metadata import version as pkg_version
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
 
-import httpx
-from nextloop import (
-    CandidateRequest,
-    Event,
-    ModelResponse,
-    SQLiteEventStore,
+from .config import (
+    load_nika_config as load_nika_config,
 )
-from nextloop.events.codec import message_from_data
-
-from .contracts import verify_nextloop_version
-from .db import NikaLedger, TaskRecord
-from .eval_runner import (
-    build_http_client,
-    build_openai_provider,
-    load_provider_settings,
+from .config import (
+    validate_colima_mount_paths as validate_colima_mount_paths,
 )
-from .feishu import FeishuAdapter, FeishuTransport, RecordedFeishuTransport
-from .http_app import HttpDaemonDeps, NikaHttpServer
-from .packs import load_specialist_packs
-from .pocket import PocketAdapter, PocketAdapterDeps
-from .scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
-from .sessions import register_session_tools
-from .tools import NikaToolRuntime
-
-ALL_DECLARED_TOOLS = (
-    "wiki",
-    "read",
-    "write",
-    "edit",
-    "grep",
-    "bash",
-    "feishu_doc",
-    "pocket",
-    "session_ctl",
-    *ORCHESTRATION_TOOLS,
+from .daemon.assembly import (
+    _build_routing_provider_graph as _build_routing_provider_graph,
+)
+from .daemon.assembly import (
+    _configured_ws_bridge as _configured_ws_bridge,
+)
+from .daemon.assembly import (
+    _lark_cli_available as _lark_cli_available,
+)
+from .daemon.assembly import (
+    _select_feishu_transport as _select_feishu_transport,
+)
+from .daemon.assembly import (
+    build_configured_serve_runtime as _build_configured_serve_runtime,
+)
+from .daemon.command import (
+    cmd_serve as _cmd_serve_impl,
+)
+from .daemon.lifecycle import (
+    ServeSpec,
+    _ServeHooks,
+)
+from .daemon.lifecycle import (
+    _memory_git_head as _memory_git_head,
+)
+from .daemon.lifecycle import (
+    _probe_cmd_ok as _probe_cmd_ok,
+)
+from .daemon.lifecycle import (
+    _wait_stop_signal as _wait_stop_signal,
+)
+from .daemon.lifecycle import (
+    serve_async as _serve_async_impl,
+)
+from .daemon.maintenance import _build_dreaming_engine, _ServeMaintenance
+from .export import (
+    _cmd_export as _cmd_export,
+)
+from .ops import (
+    _CliEnv as _CliEnv,
+)
+from .ops import (
+    _cmd_auth as _cmd_auth,
+)
+from .ops import (
+    _cmd_backup as _cmd_backup,
+)
+from .ops import (
+    _cmd_check as _cmd_check_impl,
+)
+from .ops import (
+    _cmd_recover as _cmd_recover,
+)
+from .ops import (
+    _cmd_reload as _cmd_reload,
+)
+from .ops import (
+    _cmd_status as _cmd_status_impl,
 )
 
-REDACT_TOKEN_RE = re.compile(
-    r"(sk-[A-Za-z0-9_-]{12,}"
-    r"|(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"
-    r"|gh[pousr]_[A-Za-z0-9_]{16,}"
-    r"|github_pat_[A-Za-z0-9_]{16,}"
-    r"|xox[baprs]-[A-Za-z0-9-]{12,}"
-    r"|AIza[0-9A-Za-z_-]{30,})",
-    re.IGNORECASE,
-)
-
-REDACT_KV_RE = re.compile(
-    r'("(?:token|access_token|refresh_token|callback_token'
-    r"|verification_token|encrypt_key|api_key|secret|app_secret"
-    r'|client_secret|password)"\s*:\s*")([^"]+)(")',
-    re.IGNORECASE,
-)
+_CliHandler = Callable[[argparse.Namespace, Mapping[str, str]], int]
 
 
-class _NoopRecoveryProvider:
-    async def complete(
-        self,
-        request: CandidateRequest,
-        *,
-        attempt: int,
-        cancel: asyncio.Event,
-    ) -> ModelResponse:
-        del request, attempt, cancel
-        raise RuntimeError("Offline recover does not invoke live LLM turns")
-
-
-class _FailClosedTransport:
-    async def send_card(self, channel_id: str, text: str) -> str:
-        del channel_id, text
-        raise RuntimeError("Offline recover has no live outbound transport")
-
-    async def patch_card(self, card_id: str, text: str) -> None:
-        del card_id, text
-        raise RuntimeError("Offline recover has no live outbound transport")
-
-    async def reply_comment(
-        self, doc_token: str, comment_id: str, text: str
-    ) -> str:
-        del doc_token, comment_id, text
-        raise RuntimeError("Offline recover has no live outbound transport")
-
-
-def _redact_secrets(text: str) -> str:
-    step1 = REDACT_TOKEN_RE.sub("[REDACTED]", text)
-    return REDACT_KV_RE.sub(r"\1[REDACTED]\3", step1)
-
-
-def _cmd_check(repo_root: Path, db_path: Path) -> int:
-    verify_nextloop_version()
-    packs = load_specialist_packs(
-        repo_root / "specialists",
-        available_tools=ALL_DECLARED_TOOLS,
-        shared_skills_dir=repo_root / "skills",
-    )
-    ledger = NikaLedger(db_path)
-    asyncio.run(ledger.close())
-    print(
-        json.dumps(
-            {
-                "status": "ok",
-                "nextloop": pkg_version("nextloop"),
-                "specialists": sorted(k.value for k in packs),
-                "db": str(db_path),
-            },
-            ensure_ascii=False,
-        )
-    )
-    return 0
-
-
-def _validate_backup_paths(db_path: Path, out_path: Path) -> None:
-    if out_path.is_symlink():
-        raise PermissionError(f"Refusing symlink backup target: {out_path}")
-    if not db_path.is_file():
-        raise FileNotFoundError(f"Source DB missing: {db_path}")
-    if db_path.resolve() == out_path.resolve():
-        raise ValueError(f"Refusing in-place self-backup: {out_path}")
-
-
-def _cmd_backup(db_path: Path, out_path: Path) -> int:
-    _validate_backup_paths(db_path, out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_str = tempfile.mkstemp(
-        prefix=".nika-bak-", suffix=".tmp", dir=out_path.parent
-    )
-    os.close(fd)
-    os.chmod(tmp_str, 0o600)
-    try:
-        with (
-            closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as s,
-            closing(sqlite3.connect(tmp_str)) as dst,
-        ):
-            s.backup(dst)
-            check = dst.execute("PRAGMA integrity_check").fetchone()
-        if not (check and check[0] == "ok") or out_path.is_symlink():
-            raise RuntimeError(f"Backup verification failed: {check}")
-        os.replace(tmp_str, out_path)
-    except BaseException:
-        with suppress(OSError):
-            os.unlink(tmp_str)
-        raise
-    print(json.dumps({"status": "ok", "backup": str(out_path)}))
-    return 0
-
-
-def _event_to_export_msg(ev: Event) -> dict[str, Any] | None:
-    raw_msg = ev.payload.get("message")
-    if not isinstance(raw_msg, Mapping):
-        return None
-    msg = message_from_data(raw_msg)
-    body = _redact_secrets(msg.content or "")
-    return {"role": msg.role, "content": body}
-
-
-async def _export_task_row(
-    store: SQLiteEventStore, task: TaskRecord
-) -> dict[str, Any]:
-    events = await store.load_surface(task.session_id)
-    msgs = [
-        m for m in (_event_to_export_msg(ev) for ev in events) if m is not None
-    ]
-    return {
-        "task_id": task.task_id,
-        "session_id": task.session_id,
-        "specialist": task.specialist.value,
-        "status": task.status.value,
-        "report_status": task.report_status.value if task.report_status else "",
-        "messages": msgs,
-    }
-
-
-def _write_single_jsonl(
-    out_dir: Path, spec: str, lines: list[str]
-) -> tuple[str, int]:
-    target = out_dir / f"{spec}.jsonl"
-    if target.is_symlink():
-        raise PermissionError(f"Refusing symlink export target: {target}")
-    fd, tmp_str = tempfile.mkstemp(
-        prefix=f".{spec}-", suffix=".tmp", dir=out_dir
-    )
-    os.close(fd)
-    os.chmod(tmp_str, 0o600)
-    try:
-        Path(tmp_str).write_text("\n".join(lines) + "\n", encoding="utf-8")
-        os.replace(tmp_str, target)
-    except BaseException:
-        with suppress(OSError):
-            os.unlink(tmp_str)
-        raise
-    return spec, len(lines)
-
-
-def _write_grouped_jsonl(
-    out_dir: Path, rows: Sequence[dict[str, Any]]
-) -> dict[str, int]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    grouped: dict[str, list[str]] = {}
-    for row in rows:
-        grouped.setdefault(str(row["specialist"]), []).append(
-            json.dumps(row, ensure_ascii=False)
-        )
-    return dict(
-        _write_single_jsonl(out_dir, s, lns) for s, lns in grouped.items()
+def _serve_hooks() -> _ServeHooks:
+    return _ServeHooks(
+        load_config=load_nika_config,
+        build_runtime=_build_configured_serve_runtime,
+        select_transport=_select_feishu_transport,
+        build_provider_graph=_build_routing_provider_graph,
+        build_dreaming=_build_dreaming_engine,
+        configure_ws=_configured_ws_bridge,
+        maintenance_type=_ServeMaintenance,
+        probe_cmd=_probe_cmd_ok,
+        memory_head=_memory_git_head,
+        lark_cli_available=_lark_cli_available,
+        wait_stop=_wait_stop_signal,
     )
 
 
-async def _export_async(db_path: Path, out_dir: Path) -> dict[str, int]:
-    ledger = NikaLedger(db_path)
-    store = SQLiteEventStore(str(db_path))
-    try:
-        tasks = await ledger.list_settled_tasks()
-        rows = [await _export_task_row(store, t) for t in tasks]
-    finally:
-        store.close()
-        await ledger.close()
-    return await asyncio.to_thread(_write_grouped_jsonl, out_dir, rows)
+async def _serve_async(spec: ServeSpec, env: Mapping[str, str]) -> int:
+    return await _serve_async_impl(spec, env, hooks=_serve_hooks())
 
 
-async def _recover_offline_async(
-    repo_root: Path, db_path: Path
-) -> dict[str, int]:
-    ledger = NikaLedger(db_path)
-    store = SQLiteEventStore(str(db_path))
-    packs = load_specialist_packs(
-        repo_root / "specialists",
-        available_tools=ALL_DECLARED_TOOLS,
-        shared_skills_dir=repo_root / "skills",
-    )
-    tx: FeishuTransport = _FailClosedTransport()
-    sched = NikaScheduler(
-        SchedulerDeps(
-            ledger=ledger,
-            store=store,
-            provider=_NoopRecoveryProvider(),
-            runtime=NikaToolRuntime(),
-            packs=packs,
-            feishu_transport=tx,
-        )
-    )
-    try:
-        rep = await sched.recover_offline()
-        await sched.close()
-    finally:
-        store.close()
-        await ledger.close()
-    return {
-        "redelivered": rep.redelivered,
-        "failed_interrupted": rep.failed_interrupted,
-        "resumed_queued": rep.resumed_queued,
-    }
-
-
-def _build_optional_pocket(
-    env: Mapping[str, str],
-    http_client: httpx.AsyncClient,
-    tx: FeishuTransport,
-) -> PocketAdapter | None:
-    secret = env.get("NIKA_POCKET_WEBHOOK_SECRET", "").strip()
-    if not secret:
-        return None
-    return PocketAdapter(
-        PocketAdapterDeps(
-            webhook_secret=secret,
-            http_client=http_client,
-            feishu_transport=tx,
-            owner_dm_channel=env.get("NIKA_OWNER_DM_CHANNEL", ""),
-            allowed_callback_origin=env.get("NIKA_POCKET_CALLBACK_ORIGIN", ""),
-        )
+def _cmd_check(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
+    return _cmd_check_impl(
+        ns, env, mount_validator=validate_colima_mount_paths
     )
 
 
-def _build_serve_http(
-    sched: NikaScheduler,
-    pocket_adapter: PocketAdapter | None,
-    env: Mapping[str, str],
-) -> NikaHttpServer:
-    if pocket_adapter is not None:
-        pocket_adapter.bind_scheduler(sched)
-    raw_allow = env.get("NIKA_FEISHU_ALLOWLIST", "")
-    allow = frozenset(x.strip() for x in raw_allow.split(",") if x.strip())
-    return NikaHttpServer(
-        HttpDaemonDeps(
-            feishu_adapter=FeishuAdapter(scheduler=sched, allowlist=allow),
-            pocket_adapter=pocket_adapter,
-            feishu_verification_token=env.get("NIKA_FEISHU_VERIFY_TOKEN", ""),
-            feishu_encrypt_key=env.get("NIKA_FEISHU_ENCRYPT_KEY", ""),
-        )
+def _cmd_status(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
+    return _cmd_status_impl(
+        ns,
+        env,
+        probe_cmd=_probe_cmd_ok,
+        memory_head=_memory_git_head,
     )
 
 
-async def _wait_stop_signal() -> None:
-    stop_ev = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop_ev.set)
-    await stop_ev.wait()
-
-
-async def _serve_with_provider(
-    ns: argparse.Namespace,
-    paths: tuple[Path, Path],
-    env: Mapping[str, str],
-    clients: tuple[Any, httpx.AsyncClient],
-) -> int:
-    ledger = NikaLedger(paths[1])
-    store = SQLiteEventStore(str(paths[1]))
-    runtime = NikaToolRuntime()
-    register_session_tools(runtime, store, ledger)
-    tx = RecordedFeishuTransport()
-    p_adapter = _build_optional_pocket(env, clients[1], tx)
-    packs = load_specialist_packs(
-        paths[0] / "specialists",
-        available_tools=ALL_DECLARED_TOOLS,
-        shared_skills_dir=paths[0] / "skills",
-    )
-    sched = NikaScheduler(
-        SchedulerDeps(
-            ledger=ledger,
-            store=store,
-            provider=clients[0],
-            runtime=runtime,
-            packs=packs,
-            feishu_transport=tx,
-            shared_skills_dir=paths[0] / "skills",
-            pocket_callback_sender=(
-                p_adapter.deliver_callback if p_adapter else None
-            ),
-        )
-    )
-    server = _build_serve_http(sched, p_adapter, env)
-    try:
-        await sched.recover()
-        bound = await server.start(ns.host, int(ns.port))
-        print(json.dumps({"status": "serving", "port": bound}), flush=True)
-        await _wait_stop_signal()
-    finally:
-        await server.close()
-        await sched.close()
-        store.close()
-        await ledger.close()
-    return 0
-
-
-async def _serve_async(
-    ns: argparse.Namespace,
-    paths: tuple[Path, Path, Path],
-    env: Mapping[str, str],
-) -> int:
-    repo, db_path, cfg_path = paths
-    settings = load_provider_settings(env, cfg_path)
-    async with (
-        build_http_client(settings) as p_http,
-        httpx.AsyncClient(timeout=15.0) as cb_http,
-    ):
-        provider = build_openai_provider(settings, p_http)
-        return await _serve_with_provider(
-            ns, (repo, db_path), env, (provider, cb_http)
-        )
+def _cmd_serve(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
+    return _cmd_serve_impl(ns, env, serve_runner=_serve_async)
 
 
 def _build_parser(env: Mapping[str, str]) -> argparse.ArgumentParser:
+    """Build single-source argparse subcommands bound directly to handlers."""
     default_repo = str(Path(__file__).resolve().parents[2])
-    default_db = env.get("NIKA_DB_PATH", ".local/nika.db")
+    cli_env = _CliEnv(env)
+    home = cli_env.home
     parser = argparse.ArgumentParser(prog="nika")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_chk = sub.add_parser("check")
     p_chk.add_argument("--repo-root", default=default_repo)
-    p_chk.add_argument("--db", default=default_db)
+    p_chk.add_argument("--db", default="")
+    p_chk.add_argument("--config", default="")
+    p_chk.set_defaults(handler=_cmd_check)
+
+    p_st = sub.add_parser("status")
+    p_st.add_argument("--config", default="")
+    p_st.add_argument("--db", default="")
+    p_st.set_defaults(handler=_cmd_status)
+
+    p_auth = sub.add_parser("auth")
+    p_auth.add_argument("auth_action", choices=["init", "reset"])
+    p_auth.add_argument("--home", default=str(home.root))
+    p_auth.add_argument("--password", default="")
+    p_auth.set_defaults(handler=_cmd_auth)
+
+    p_rel = sub.add_parser("reload")
+    p_rel.add_argument("--pid-file", default=str(home.pid_path))
+    p_rel.set_defaults(handler=_cmd_reload)
 
     p_bak = sub.add_parser("backup")
-    p_bak.add_argument("--db", required=True)
+    p_bak.add_argument("--db", default="")
+    p_bak.add_argument("--home", default=str(home.root))
     p_bak.add_argument("--out", required=True)
+    p_bak.add_argument("--memory-dir", default="")
+    p_bak.set_defaults(handler=_cmd_backup)
 
     p_exp = sub.add_parser("export")
-    p_exp.add_argument("--db", required=True)
+    p_exp.add_argument("--db", default="")
+    p_exp.add_argument("--home", default=str(home.root))
     p_exp.add_argument("--out", required=True)
+    p_exp.set_defaults(handler=_cmd_export)
 
     p_rec = sub.add_parser("recover")
     p_rec.add_argument("--repo-root", default=default_repo)
-    p_rec.add_argument("--db", required=True)
+    p_rec.add_argument("--db", default="")
+    p_rec.add_argument("--home", default=str(home.root))
+    p_rec.set_defaults(handler=_cmd_recover)
 
     p_srv = sub.add_parser("serve")
     p_srv.add_argument("--repo-root", default=default_repo)
-    p_srv.add_argument("--db", default=default_db)
-    p_srv.add_argument("--host", default="127.0.0.1")
-    p_srv.add_argument("--port", type=int, default=8787)
+    p_srv.add_argument("--db", default=cli_env.db_path)
+    p_srv.add_argument("--host", default=None)
+    p_srv.add_argument("--port", type=int, default=None)
+    p_srv.set_defaults(handler=_cmd_serve)
     return parser
 
 
@@ -409,30 +176,11 @@ def run_cli(
     argv: Sequence[str] | None = None,
     env_override: Mapping[str, str] | None = None,
 ) -> int:
+    """CLI entrypoint: read env once, parse args, invoke bound subcommand."""
     env = dict(os.environ) if env_override is None else dict(env_override)
     ns = _build_parser(env).parse_args(list(argv) if argv is not None else None)
-    if ns.cmd == "check":
-        return _cmd_check(Path(ns.repo_root), Path(ns.db))
-    if ns.cmd == "backup":
-        return _cmd_backup(Path(ns.db), Path(ns.out))
-    if ns.cmd == "export":
-        counts = asyncio.run(_export_async(Path(ns.db), Path(ns.out)))
-        print(json.dumps({"status": "ok", "exported": counts}))
-        return 0
-    if ns.cmd == "recover":
-        summary = asyncio.run(
-            _recover_offline_async(Path(ns.repo_root), Path(ns.db))
-        )
-        print(json.dumps({"status": "ok", "recovery": summary}))
-        return 0
-    repo = Path(ns.repo_root).resolve()
-    db_path = Path(ns.db).resolve()
-    cfg_path = Path(
-        env.get(
-            "NIKA_PROVIDER_CONFIG", str(repo / ".local" / "eval_provider.json")
-        )
-    )
-    return asyncio.run(_serve_async(ns, (repo, db_path, cfg_path), env))
+    handler: _CliHandler = ns.handler
+    return handler(ns, env)
 
 
 def main() -> None:

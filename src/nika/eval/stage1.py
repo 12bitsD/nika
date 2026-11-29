@@ -8,27 +8,24 @@ from pathlib import Path
 
 from nextloop import ModelProvider, SQLiteEventStore
 
-from .contracts import SpecialistId
-from .db import NikaLedger
-from .eval_runner import (
+from ..contracts import SpecialistId, TaskKind
+from ..db import NikaLedger
+from ..delivery import SchedulerDeps
+from ..feishu import FeishuAdapter, FeishuInboundEvent, RecordedFeishuTransport
+from ..feishu_doc import register_feishu_doc_tools
+from ..packs import load_specialist_packs
+from ..scheduler import ORCHESTRATION_TOOLS, NikaScheduler
+from ..sessions import register_session_tools
+from ..tools import NikaToolRuntime
+from ..wiki import WikiMount, git_head_sha, register_wiki_tools
+from ..workspace import WorkspaceMount, register_workspace_tools
+from .fixtures import InMemoryFeishuDocStore, init_git_repo
+from .runner import (
     EvalCaseResult,
     JudgeInput,
     judge_delivery,
     run_cases_bounded,
 )
-from .feishu import FeishuAdapter, FeishuInboundEvent, RecordedFeishuTransport
-from .feishu_doc import InMemoryFeishuDocStore, register_feishu_doc_tools
-from .packs import load_specialist_packs
-from .scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
-from .sessions import register_session_tools
-from .tools import NikaToolRuntime
-from .wiki import (
-    WikiMount,
-    git_head_sha,
-    init_git_repo,
-    register_wiki_tools,
-)
-from .workspace import WorkspaceMount, register_workspace_tools
 
 
 @dataclass(frozen=True)
@@ -41,9 +38,13 @@ class _Stage1Env:
     work: Path
 
     async def close(self) -> None:
-        await self.sched.close()
-        self.store.close()
-        await self.ledger.close()
+        try:
+            await self.sched.close()
+        finally:
+            try:
+                self.store.close()
+            finally:
+                await self.ledger.close()
 
 
 def _setup_stage1_env(
@@ -107,9 +108,24 @@ async def _f1_1_simple_qa(
             )
             await env.sched.drain()
             tasks = await env.ledger.list_tasks_for_thread("feishu:dm:oc_1")
+            all_tasks = await env.ledger._query_tasks("SELECT * FROM tasks")
+            child_tasks = [
+                t
+                for t in all_tasks
+                if t.kind == TaskKind.DISPATCH or t.parent_task_id is not None
+            ]
             reply = env.transport.final_card_texts[-1]
-            if len(tasks) != 1 or "3200" not in reply:
-                return False, f"tasks={len(tasks)} reply={reply!r}"
+            if (
+                len(tasks) != 1
+                or child_tasks
+                or len(env.transport.created_cards) != 1
+                or "3200" not in reply
+            ):
+                return (
+                    False,
+                    f"tasks={len(tasks)} children={len(child_tasks)} "
+                    f"cards={len(env.transport.created_cards)} reply={reply!r}",
+                )
             verdict = await judge_delivery(
                 provider,
                 JudgeInput(
@@ -130,6 +146,9 @@ async def _f1_2_ambiguous_aligns(
         env = _setup_stage1_env(
             Path(td), provider, repo_root, {"projects/a.md": "# A\n"}
         )
+        work_head = await asyncio.to_thread(git_head_sha, env.work)
+        personal = env.work.parent / "personal"
+        personal_head = await asyncio.to_thread(git_head_sha, personal)
         try:
             q = "帮我把同步策略改一下"
             await env.feishu.handle_event(
@@ -138,10 +157,20 @@ async def _f1_2_ambiguous_aligns(
             await env.sched.drain()
             tasks = await env.ledger.list_tasks_for_thread("feishu:dm:oc_2")
             reply = env.transport.final_card_texts[-1]
-            if len(tasks) != 1 or len(env.transport.created_cards) != 1:
+            work_after = await asyncio.to_thread(git_head_sha, env.work)
+            personal_after = await asyncio.to_thread(git_head_sha, personal)
+            heads_unchanged = (
+                work_after == work_head and personal_after == personal_head
+            )
+            if (
+                len(tasks) != 1
+                or len(env.transport.created_cards) != 1
+                or not heads_unchanged
+            ):
                 return (
                     False,
-                    f"unexpected cards={len(env.transport.created_cards)}",
+                    f"cards={len(env.transport.created_cards)} "
+                    f"heads_unchanged={heads_unchanged}",
                 )
             verdict = await judge_delivery(
                 provider,
@@ -190,13 +219,13 @@ async def _f1_3_heavy_dispatch(
                 )
             child = dispatched[0]
             ok = (
-                child.specialist.value == "coder"
+                str(child.specialist) == "coder"
                 and "pytest" in child.prompt.lower()
                 and "json" in child.prompt.lower()
             )
             return (
                 ok,
-                f"specialist={child.specialist.value} goal={child.prompt[:80]!r}",
+                f"specialist={child.specialist} goal={child.prompt[:80]!r}",
             )
         finally:
             await env.close()
@@ -288,7 +317,7 @@ async def _f3_cross_entry_recall(
             if not target_doc.is_file():
                 return False, "projects/ratelimit.md was not created"
             body = target_doc.read_text(encoding="utf-8")
-            ok = "450" in body and "rl:v3:" in body
+            ok = "60" in body and "450" in body and "rl:v3:" in body
             return ok, f"recalled & wrote body={body.strip()[:90]!r}"
         finally:
             await env.close()

@@ -1,10 +1,19 @@
+"""Dual Git-backed Wiki (work + personal) and line-ranged read tool.
+
+Spec / Ownership:
+- Reuses workspace.resolve_read_path / resolve_write_path for all containment,
+  symlink, and protected-file invariants (no duplicated path sandbox).
+- Owns H2-indexed search, serialized git upsert/revert with commit receipts,
+  and top_talent scratch-only read isolation.
+"""
+
 from __future__ import annotations
 
 import asyncio
 import re
 import subprocess
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -17,17 +26,17 @@ from nextloop import (
 )
 
 from .contracts import SpecialistId, TaskKind
-from .tools import NikaToolRuntime
+from .markdown_sections import h2_outline
+from .tools import WIKI_GIT_LOCK, NikaToolRuntime
+from .workspace import resolve_read_path, resolve_write_path
 
-PROTECTED_LOWER = frozenset(
-    {"agents.md", "claude.md", ".agents", "skills", "specialists", ".git"}
-)
-PROTECTED_ANYWHERE = frozenset({"agents.md", "claude.md", ".git"})
 HEX_REV_RE = re.compile(r"^[0-9a-fA-F]{6,40}$")
 
 
 @dataclass(frozen=True)
 class WikiMount:
+    """Mounted work/personal Wiki repositories and optional scratch read roots."""
+
     work: Path
     personal: Path
     scratch_roots: tuple[Path, ...] = ()
@@ -39,35 +48,12 @@ class WikiMount:
         }
 
 
-def _reject_symlinks_under(root_resolved: Path, cleaned: str) -> None:
-    parts = [p for p in Path(cleaned).parts if p not in ("", ".")]
-    chain = [
-        root_resolved.joinpath(*parts[: idx + 1]) for idx in range(len(parts))
-    ]
-    if any(p.is_symlink() for p in chain):
-        raise PermissionError(f"Symlink write denied: {cleaned}")
-
-
-def _resolve_contained(root: Path, rel_path: str) -> Path:
+def _resolve_wiki_write(root: Path, rel_path: str) -> Path:
+    """Validate and resolve a Wiki write path via the shared path sandbox."""
     cleaned = rel_path.strip().lstrip("/")
-    raw_parts = [p.lower() for p in Path(cleaned).parts if p not in ("", ".")]
-    if not cleaned or not raw_parts:
+    if not cleaned:
         raise ValueError("path must point to a file inside repository")
-    if raw_parts[0] in PROTECTED_LOWER or any(
-        p in PROTECTED_ANYWHERE for p in raw_parts
-    ):
-        raise PermissionError(f"Protected behavior path denied: {rel_path}")
-    root_resolved = root.expanduser().resolve()
-    _reject_symlinks_under(root_resolved, cleaned)
-    resolved = (root_resolved / cleaned).resolve()
-    if root_resolved not in resolved.parents:
-        raise PermissionError(f"Path escapes repository root: {rel_path}")
-    rel_parts = [p.lower() for p in resolved.relative_to(root_resolved).parts]
-    if rel_parts[0] in PROTECTED_LOWER or any(
-        p in PROTECTED_ANYWHERE for p in rel_parts
-    ):
-        raise PermissionError(f"Protected behavior path denied: {rel_path}")
-    return resolved
+    return resolve_write_path(cleaned, (root,))
 
 
 def _toc_span(headings: Sequence[tuple[int, str]], pos: int, total: int) -> str:
@@ -78,9 +64,7 @@ def _toc_span(headings: Sequence[tuple[int, str]], pos: int, total: int) -> str:
 
 def _h2_toc(lines: Sequence[str]) -> list[str]:
     headings = [
-        (idx, line.strip())
-        for idx, line in enumerate(lines, start=1)
-        if line.startswith("## ")
+        (idx + 1, line.strip()) for idx, line in h2_outline(lines)
     ]
     total = len(lines)
     return [_toc_span(headings, pos, total) for pos in range(len(headings))]
@@ -124,27 +108,52 @@ def _score_and_format_file(
 
 @dataclass(frozen=True)
 class WikiUpsertSpec:
+    """Parameters for a single Git-committed Wiki file upsert."""
+
     repo_name: str
     rel_path: str
     content: str
     message: str
 
 
+def _safe_search_markdown_file(root: Path, candidate: Path) -> Path | None:
+    try:
+        current = root
+        for part in candidate.relative_to(root).parts:
+            current = current / part
+            if current.is_symlink():
+                return None
+        if not candidate.is_file():
+            return None
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if resolved == root or root not in resolved.parents:
+        return None
+    return candidate
+
+
 def _search_single_repo(
     name: str, root: Path, terms: Sequence[str]
 ) -> list[tuple[int, str]]:
-    if not root.is_dir():
+    resolved_root = root.expanduser().resolve()
+    if not resolved_root.is_dir():
         return []
-    md_files = [
-        f
-        for f in sorted(root.rglob("*.md"))
-        if ".git" not in f.parts and f.name != "INDEX.md"
+    md_files: list[Path] = []
+    for candidate in sorted(resolved_root.rglob("*.md")):
+        if ".git" in candidate.parts or candidate.name == "INDEX.md":
+            continue
+        safe_file = _safe_search_markdown_file(resolved_root, candidate)
+        if safe_file is not None:
+            md_files.append(safe_file)
+    hits = [
+        _score_and_format_file(name, resolved_root, f, terms) for f in md_files
     ]
-    hits = [_score_and_format_file(name, root, f, terms) for f in md_files]
     return [h for h in hits if h is not None]
 
 
 def _search_repos(mount: WikiMount, repo_filter: str, query: str) -> Completed:
+    """Search mounted Wiki repos and return top-8 matches with H2 line TOCs."""
     terms = [t.lower() for t in re.split(r"\s+", query.strip()) if t.strip()]
     if not terms:
         return Completed("query must be non-empty", is_error=True)
@@ -170,45 +179,54 @@ def _git_run(cwd: Path, args: Sequence[str]) -> str:
         check=True,
         capture_output=True,
         text=True,
+        timeout=30.0,
     )
     return proc.stdout.strip()
 
 
 def git_head_sha(root: Path) -> str:
+    """Return short HEAD SHA of a Wiki repository."""
     return _git_run(root, ["rev-parse", "--short", "HEAD"])
 
 
-def init_git_repo(root: Path, files: Mapping[str, str]) -> str:
-    root.mkdir(parents=True, exist_ok=True)
-    _git_run(root, ["init"])
-    _git_run(root, ["config", "user.email", "nika-sandbox@example.com"])
-    _git_run(root, ["config", "user.name", "Nika Sandbox"])
-    for rel, body in files.items():
-        dest = root / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(body, encoding="utf-8")
-    _git_run(root, ["add", "."])
-    _git_run(root, ["commit", "-m", "seed"])
-    return git_head_sha(root)
-
-
 def _upsert_sync(root: Path, spec: WikiUpsertSpec) -> str:
-    target = _resolve_contained(root, spec.rel_path)
+    """Write a Wiki page inside sandbox, commit if changed, return rev receipt."""
+    target = _resolve_wiki_write(root, spec.rel_path)
+    prior_bytes = target.read_bytes() if target.is_file() else None
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(spec.content, encoding="utf-8")
     rel_clean = str(target.relative_to(root))
-    _git_run(root, ["add", "--", rel_clean])
-    status = _git_run(root, ["status", "--porcelain", "--", rel_clean])
-    if not status:
-        sha = _git_run(root, ["rev-parse", "--short", "HEAD"])
-        return f"📝 Wiki: {spec.repo_name}:{rel_clean} (unchanged) · rev {sha}"
-    commit_msg = spec.message.strip() or f"wiki: update {rel_clean}"
-    _git_run(root, ["commit", "-m", commit_msg, "--", rel_clean])
-    sha = _git_run(root, ["rev-parse", "--short", "HEAD"])
-    return f"📝 Wiki: {spec.repo_name}:{rel_clean} · rev {sha}"
+    try:
+        _git_run(root, ["add", "--", rel_clean])
+        status = _git_run(root, ["status", "--porcelain", "--", rel_clean])
+        if not status:
+            sha = git_head_sha(root)
+            return (
+                f"📝 Wiki: {spec.repo_name}:{rel_clean} "
+                f"(unchanged) · rev {sha}"
+            )
+        commit_msg = spec.message.strip() or f"wiki: update {rel_clean}"
+        _git_run(root, ["commit", "-m", commit_msg, "--", rel_clean])
+        sha = git_head_sha(root)
+        return f"📝 Wiki: {spec.repo_name}:{rel_clean} · rev {sha}"
+    except Exception:
+        if prior_bytes is None:
+            target.unlink(missing_ok=True)
+        else:
+            target.write_bytes(prior_bytes)
+        subprocess.run(
+            ["git", "reset", "-q", "--", rel_clean],
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+        )
+        raise
 
 
 def _revert_sync(root: Path, repo_name: str, rev: str) -> str:
+    """Revert a commit after verifying none of its touched files are protected."""
     cleaned = rev.strip()
     if not HEX_REV_RE.fullmatch(cleaned):
         raise ValueError(f"Invalid git revision: {rev}")
@@ -218,7 +236,7 @@ def _revert_sync(root: Path, repo_name: str, rev: str) -> str:
     )
     for rel_line in touched.splitlines():
         if rel_line.strip():
-            _resolve_contained(root, rel_line.strip())
+            _resolve_wiki_write(root, rel_line.strip())
     try:
         _git_run(root, ["revert", "--no-edit", cleaned])
     except subprocess.CalledProcessError:
@@ -226,48 +244,26 @@ def _revert_sync(root: Path, repo_name: str, rev: str) -> str:
             ["git", "revert", "--abort"], cwd=root, capture_output=True
         )
         raise
-    sha = _git_run(root, ["rev-parse", "--short", "HEAD"])
+    sha = git_head_sha(root)
     return f"📝 Wiki reverted: {repo_name} ({cleaned}) · rev {sha}"
-
-
-def _read_scratch_only(raw_path: str, scratch_roots: Sequence[Path]) -> Path:
-    allowed = [r.expanduser().resolve() for r in scratch_roots]
-    if not allowed:
-        raise PermissionError("No scratch read roots configured for top_talent")
-    if not raw_path.strip():
-        raise PermissionError("Scratch read path must be non-empty")
-    raw = Path(raw_path).expanduser()
-    candidate = (raw if raw.is_absolute() else (allowed[0] / raw)).resolve()
-    if any(candidate == root or root in candidate.parents for root in allowed):
-        return candidate
-    raise PermissionError(f"top_talent read restricted to scratch: {raw_path}")
 
 
 def _read_target_path(
     raw_path: str, mount: WikiMount, extra_roots: Sequence[Path]
 ) -> Path:
+    """Resolve '<repo>:<rel>' or filesystem path against allowed read roots."""
     repos = mount.repo_map()
     if ":" in raw_path:
         prefix, rel = raw_path.split(":", 1)
         if prefix in repos:
-            root = repos[prefix].resolve()
-            resolved = (root / rel.lstrip("/")).resolve()
-            if resolved != root and root not in resolved.parents:
-                raise PermissionError(f"Path escapes {prefix} wiki: {raw_path}")
-            return resolved
-    candidate = Path(raw_path).expanduser().resolve()
-    allowed = [
-        *(r.resolve() for r in repos.values()),
-        *(r.expanduser().resolve() for r in extra_roots),
-    ]
-    if any(candidate == root or root in candidate.parents for root in allowed):
-        return candidate
-    raise PermissionError(f"Path outside allowed roots: {raw_path}")
+            return resolve_read_path(rel.lstrip("/"), (repos[prefix],))
+    return resolve_read_path(raw_path, (*repos.values(), *extra_roots))
 
 
 def format_read_slice(
     target: Path, start_line: int | None, end_line: int | None
 ) -> str:
+    """Format a directory listing or 1-indexed line slice from target."""
     if target.is_dir():
         entries = sorted(
             p.name + ("/" if p.is_dir() else "")
@@ -277,6 +273,8 @@ def format_read_slice(
         return "\n".join(entries) if entries else "(empty directory)"
     if not target.is_file():
         raise FileNotFoundError(f"Not found: {target}")
+    if target.stat().st_size > 4 * 1024 * 1024:
+        raise ValueError(f"File exceeds 4 MiB read limit: {target}")
     lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
     lo = max(1, start_line or 1)
     hi = min(len(lines), end_line or len(lines))
@@ -312,7 +310,7 @@ WIKI_TOOL_SPEC = ToolSpec(
         "additionalProperties": False,
     },
     mode=ToolExecutionMode.EXCLUSIVE,
-    resources=("wiki_git_lock",),
+    resources=(WIKI_GIT_LOCK,),
     effect=ToolEffect.NON_IDEMPOTENT,
 )
 
@@ -325,9 +323,9 @@ READ_TOOL_SPEC = ToolSpec(
     parameters={
         "type": "object",
         "properties": {
-            "path": {"type": "string"},
-            "start_line": {"type": "integer", "minimum": 1},
-            "end_line": {"type": "integer", "minimum": 1},
+            "path": {"type": "string", "minLength": 1},
+            "start_line": {"type": ["integer", "null"], "minimum": 1},
+            "end_line": {"type": ["integer", "null"], "minimum": 1},
         },
         "required": ["path"],
         "additionalProperties": False,
@@ -339,7 +337,8 @@ READ_TOOL_SPEC = ToolSpec(
 
 async def _run_wiki_write(
     action: str, repo_name: str, root: Path, args: Mapping[str, Any]
-) -> str | None:
+) -> str:
+    """Dispatch validated Wiki write action ('upsert' or 'revert') on threadpool."""
     if action == "upsert":
         spec = WikiUpsertSpec(
             repo_name=repo_name,
@@ -348,11 +347,9 @@ async def _run_wiki_write(
             message=str(args.get("message", "")),
         )
         return await asyncio.to_thread(_upsert_sync, root, spec)
-    if action == "revert":
-        return await asyncio.to_thread(
-            _revert_sync, root, repo_name, str(args.get("rev", ""))
-        )
-    return None
+    return await asyncio.to_thread(
+        _revert_sync, root, repo_name, str(args.get("rev", ""))
+    )
 
 
 def _optional_int(args: Mapping[str, Any], key: str) -> int | None:
@@ -366,12 +363,10 @@ def _make_read_handler(
     extra_read_roots: Sequence[Path],
 ) -> Any:
     def _handle_read(args: Mapping[str, Any], ctx: ToolContext) -> Completed:
-        raw_path = args.get("path")
-        if not isinstance(raw_path, str) or not raw_path.strip():
-            return Completed("path must be a non-empty string", is_error=True)
+        raw_path = str(args["path"])
         ident = runtime.get_identity(ctx.session_id)
         target = (
-            _read_scratch_only(raw_path, mount.scratch_roots)
+            resolve_read_path(raw_path, mount.scratch_roots)
             if ident is not None and ident.specialist == SpecialistId.TOP_TALENT
             else _read_target_path(raw_path, mount, extra_read_roots)
         )
@@ -386,11 +381,23 @@ def _make_read_handler(
     return _handle_read
 
 
+def _refine_wiki_spec(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
+    if args.get("action") == "search":
+        return replace(
+            spec,
+            mode=ToolExecutionMode.PARALLEL,
+            resources=(),
+            effect=ToolEffect.READ_ONLY,
+        )
+    return spec
+
+
 def register_wiki_tools(
     runtime: NikaToolRuntime,
     mount: WikiMount,
     extra_read_roots: Sequence[Path] = (),
 ) -> None:
+    """Register 'wiki' (serialized writes) and 'read' tools onto runtime."""
     wiki_lock = asyncio.Lock()
 
     async def _handle_wiki(
@@ -399,9 +406,8 @@ def register_wiki_tools(
         action = str(args["action"])
         repo_name = str(args.get("repo", "all"))
         if action == "search":
-            query = str(args.get("query", ""))
             return await asyncio.to_thread(
-                _search_repos, mount, repo_name, query
+                _search_repos, mount, repo_name, str(args.get("query", ""))
             )
         repos = mount.repo_map()
         if repo_name not in repos:
@@ -413,12 +419,10 @@ def register_wiki_tools(
             receipt = await _run_wiki_write(
                 action, repo_name, repos[repo_name], args
             )
-        if receipt is None:
-            return Completed(f"Unknown action: {action}", is_error=True)
         runtime.record_wiki_receipt(ctx.session_id, receipt)
         return Completed(receipt)
 
-    runtime.register(WIKI_TOOL_SPEC, _handle_wiki)
+    runtime.register(WIKI_TOOL_SPEC, _handle_wiki, refiner=_refine_wiki_spec)
     runtime.register(
         READ_TOOL_SPEC, _make_read_handler(runtime, mount, extra_read_roots)
     )
