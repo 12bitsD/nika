@@ -323,10 +323,9 @@ class DockerPersistentBackend:
         quoted_pid_file = shlex.quote(pid_file)
         cleanup_script = (
             f"pid=$(cat {quoted_pid_file} 2>/dev/null || true); "
-            'if [ -n "$pid" ]; then '
-            'kill -KILL -- "-$pid" 2>/dev/null || '
+            "case \"$pid\" in ''|*[!0-9]*) exit 0;; esac; "
+            'kill -KILL "-$pid" 2>/dev/null || '
             'kill -KILL "$pid" 2>/dev/null || true; '
-            "fi; "
             f"rm -f {quoted_pid_file}"
         )
         await _run_subproc(

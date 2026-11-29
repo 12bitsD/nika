@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
+import subprocess
 import sys
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -1441,3 +1444,156 @@ def test_host_bash_round4_option_schema_controls(
     error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
 
     assert error is None
+
+
+def _process_group_members(pgid: int) -> list[tuple[int, str]]:
+    output = subprocess.check_output(
+        ["ps", "-eo", "pid,pgid,args"], text=True
+    )
+    members: list[tuple[int, str]] = []
+    for line in output.splitlines()[1:]:
+        parts = line.split(None, 2)
+        if len(parts) != 3 or not parts[0].isdigit():
+            continue
+        if int(parts[1]) == pgid:
+            members.append((int(parts[0]), parts[2]))
+    return members
+
+
+async def test_dash_cleanup_kills_entire_process_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_file = tmp_path / "leader.pid"
+    leader_script = f"printf '%s' \"$$\" > {pid_file}; sleep 60 & sleep 60"
+    leader = await asyncio.to_thread(
+        subprocess.Popen,
+        ["/bin/dash", "-lc", leader_script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        preexec_fn=os.setsid,
+    )
+    try:
+        for _ in range(100):
+            member_count = len(_process_group_members(leader.pid))
+            has_leader_and_sleeps = pid_file.exists() and member_count >= 2
+            if has_leader_and_sleeps:
+                break
+            await asyncio.sleep(0.02)
+        else:
+            raise AssertionError("session leader and two sleeps did not start")
+        commands: list[list[str]] = []
+
+        async def _fake_run(
+            argv: Sequence[str], **_kwargs: Any
+        ) -> sandbox_module.ExecResult:
+            commands.append(list(argv))
+            return sandbox_module.ExecResult("", "", 0)
+
+        monkeypatch.setattr(sandbox_module, "_run_subproc", _fake_run)
+        backend = DockerPersistentBackend(
+            profile_name="dash-check",
+            image="image:test",
+            mounts=(),
+            home_root=tmp_path,
+        )
+        await backend._terminate_exec(str(pid_file))
+        cleanup_script = commands[0][-1]
+        completed = await asyncio.to_thread(
+            subprocess.run,
+            ["/bin/dash", "-lc", cleanup_script],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        await asyncio.sleep(0.05)
+        survivors = [
+            (pid, command)
+            for pid, command in _process_group_members(leader.pid)
+            if "sleep 60" in command
+        ]
+        assert survivors == []
+    finally:
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(leader.pid, signal.SIGKILL)
+        await asyncio.to_thread(leader.wait, timeout=2)
+
+
+def _docker_available_for_round5() -> bool:
+    try:
+        result = subprocess.run(
+            ["docker", "info"], capture_output=True, timeout=5, check=False
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _docker_sleep_survivors(container_name: str) -> list[str]:
+    script = (
+        "for p in /proc/[0-9]*; do "
+        'if [ -r "$p/stat" ] && [ -r "$p/comm" ]; then '
+        'read -r pid name state rest < "$p/stat"; '
+        'comm=$(cat "$p/comm"); '
+        'cmd=$(tr \'\\000\' \' \' < "$p/cmdline"); '
+        'if [ "$comm" = "sleep" ] && [ "$state" != "Z" ]; then '
+        'case "$cmd" in *"sleep 60"*) '
+        'printf \'%s %s %s\\n\' "${p##*/}" "$state" "$cmd";; esac; '
+        "fi; fi; done"
+    )
+    result = subprocess.run(
+        ["docker", "exec", container_name, "/bin/sh", "-lc", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.splitlines()
+
+
+@pytest.mark.parametrize(
+    "interruption", ["timeout", "cancel_event", "cancelled_error"]
+)
+async def test_real_docker_timeout_and_cancellation_leave_no_sleep_processes(
+    interruption: str,
+) -> None:
+    if not _docker_available_for_round5():
+        if os.environ.get("NIKA_REQUIRE_DOCKER") == "1":
+            pytest.fail("Docker required by NIKA_REQUIRE_DOCKER=1")
+        pytest.skip("Docker unavailable")
+    backend = DockerPersistentBackend(
+        profile_name=f"r5-{interruption}",
+        image="python:3.11-slim-bookworm",
+        mounts=(),
+        home_root=Path.home(),
+    )
+    try:
+        if interruption == "timeout":
+            result = await backend.execute(
+                "sleep 60 & sleep 60", max_seconds=0.5
+            )
+            assert result.timed_out
+        elif interruption == "cancel_event":
+            cancel = asyncio.Event()
+            task = asyncio.create_task(
+                backend.execute(
+                    "sleep 60 & sleep 60", max_seconds=30, cancel=cancel
+                )
+            )
+            await asyncio.sleep(0.5)
+            cancel.set()
+            result = await task
+            assert result.cancelled
+        else:
+            task = asyncio.create_task(
+                backend.execute("sleep 60 & sleep 60", max_seconds=30)
+            )
+            await asyncio.sleep(0.5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await asyncio.sleep(0.1)
+        assert _docker_sleep_survivors(backend.container_name) == []
+    finally:
+        await backend.close()
