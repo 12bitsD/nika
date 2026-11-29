@@ -134,14 +134,14 @@ class _WikiReloadProvider:
         self.closed = True
 
 
-def test_runtime_handoff_forwards_state_across_successors() -> None:
+async def test_runtime_handoff_forwards_state_across_successors() -> None:
     previous = NikaToolRuntime()
     middle = NikaToolRuntime()
     current = NikaToolRuntime()
     identity = SessionIdentity(
         session_id="reload_session",
         task_id="reload_task",
-        specialist=SpecialistId.MAIN,
+        specialist=SpecialistId.CODER,
         kind=TaskKind.INGRESS,
         depth=0,
     )
@@ -150,9 +150,28 @@ def test_runtime_handoff_forwards_state_across_successors() -> None:
     previous.record_wiki_receipt(identity.session_id, "rev-before")
     previous.record_cloud_locked(identity.session_id)
 
+    hook_specialists: list[str] = []
+
+    async def _hook(
+        _tool: str,
+        _arguments: Any,
+        _session: str,
+        specialist: str,
+    ) -> tuple[bool, str]:
+        hook_specialists.append(specialist)
+        return True, ""
+
+    previous.set_pre_tool_hook(_hook)
+    hook_call = ToolCall("hook_call", "demo", "{}")
     middle.handoff_sessions_from(previous)
+    await previous.run_pre_tool_hook(hook_call, {}, identity.session_id)
+    middle.set_pre_tool_hook(_hook)
     current.handoff_sessions_from(middle)
+    await previous.run_pre_tool_hook(hook_call, {}, identity.session_id)
+    await middle.run_pre_tool_hook(hook_call, {}, identity.session_id)
     previous.record_wiki_receipt(identity.session_id, "rev-after")
+
+    assert hook_specialists == ["coder", "coder", "coder"]
 
     assert current.get_identity(identity.session_id) == identity
     assert previous.get_wiki_receipts(identity.session_id) == (
@@ -296,6 +315,9 @@ def test_redact_env_encrypt_key_and_embedded_json_assignment() -> None:
         (
             "NIKA_FEISHU_ENCRYPT_KEY=feishu-encrypt-secret",
             "callbackToken=camel-secret",
+            "password: my secret phrase",
+            "FEISHU_APP_SECRET=my secret value",
+            "DOTENV_TOKEN=multi word secret # keep-this-comment",
             json.dumps({"text": "TOKEN=hello"}),
         )
     )
@@ -305,9 +327,15 @@ def test_redact_env_encrypt_key_and_embedded_json_assignment() -> None:
 
     assert lines[0] == "NIKA_FEISHU_ENCRYPT_KEY=[REDACTED]"
     assert lines[1] == "callbackToken=[REDACTED]"
-    assert json.loads(lines[2]) == {"text": "TOKEN=[REDACTED]"}
+    assert lines[2] == "password: [REDACTED]"
+    assert lines[3] == "FEISHU_APP_SECRET=[REDACTED]"
+    assert lines[4] == "DOTENV_TOKEN=[REDACTED] # keep-this-comment"
+    assert json.loads(lines[5]) == {"text": "TOKEN=[REDACTED]"}
     assert "feishu-encrypt-secret" not in redacted
     assert "camel-secret" not in redacted
+    assert "my secret phrase" not in redacted
+    assert "my secret value" not in redacted
+    assert "multi word secret" not in redacted
 
 
 def test_grouped_export_rejects_specialist_path_traversal(

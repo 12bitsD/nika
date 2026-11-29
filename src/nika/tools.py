@@ -251,7 +251,7 @@ class NikaToolRuntime:
         """Run the configured hook and return its veto, if any."""
         if self._pre_tool_hook is None:
             return None
-        ident = self._sessions.get(session_id)
+        ident = self.get_identity(session_id)
         spec_name = str(ident.specialist) if ident is not None else ""
         allowed, reason = await self._pre_tool_hook(
             call.name, arguments, session_id, spec_name
