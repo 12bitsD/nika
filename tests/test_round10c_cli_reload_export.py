@@ -338,6 +338,27 @@ def test_redact_env_encrypt_key_and_embedded_json_assignment() -> None:
     assert "multi word secret" not in redacted
 
 
+def test_redact_unquoted_secret_allows_literal_hash() -> None:
+    raw = "\n".join(
+        (
+            "PASSWORD=p@ss#w0rd!",
+            "FEISHU_APP_SECRET=abc#def # trailing comment",
+            "DOTENV_TOKEN=multi word secret # keep-this-comment",
+            json.dumps({"text": "TOKEN=hello#world"}),
+        )
+    )
+
+    redacted = nika_cli._redact_secrets(raw)
+    lines = redacted.splitlines()
+
+    assert lines[0] == "PASSWORD=[REDACTED]"
+    assert lines[1] == "FEISHU_APP_SECRET=[REDACTED] # trailing comment"
+    assert lines[2] == "DOTENV_TOKEN=[REDACTED] # keep-this-comment"
+    assert json.loads(lines[3]) == {"text": "TOKEN=[REDACTED]"}
+    for secret in ("p@ss#w0rd!", "abc#def", "multi word secret", "hello#world"):
+        assert secret not in redacted
+
+
 def test_grouped_export_rejects_specialist_path_traversal(
     tmp_path: Path,
 ) -> None:

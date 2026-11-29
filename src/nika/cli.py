@@ -154,7 +154,7 @@ REDACT_ENV_KV_RE = re.compile(
     rf"{_SECRET_KEY_PATTERN}"
     r"(?P=quote))(?P<spacing>\s*(?:=|:)\s*)"
     r"(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"
-    r"|[^\r\n,;#\"'\]\}]+?(?=\s+#|\r?$|[\"'\]\},;]))",
+    r"|[^\r\n,;\"'\]\}]+?(?=\s+#|\r?$|[\"'\]\},;]))",
     re.IGNORECASE | re.MULTILINE,
 )
 
