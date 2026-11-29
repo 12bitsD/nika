@@ -123,7 +123,17 @@ def _main() -> int:
         },
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0
+    checks = (
+        report["auth_status_ok"],
+        report["bot_ready"],
+        report["user_ready"],
+        all(required_scope_groups.values()),
+        report["live_bot_probe_ok"],
+        report["live_user_probe_ok"],
+        expired_probe["returncode"] != 0,
+        not unauth_user_probe or unauth_user_probe.get("returncode") != 0,
+    )
+    return 0 if all(checks) else 1
 
 
 if __name__ == "__main__":

@@ -39,7 +39,7 @@ class AuthConfig:
 
 @dataclass(frozen=True)
 class FeishuConfig:
-    credentials_source: str = "lark_cli"
+    credentials_source: str = "none"
     lark_cli_config: Path = Path("~/.lark-cli/config.json")
     owner_open_id: str = ""
     ws_transport: str = "lark_oapi"
@@ -164,14 +164,18 @@ def ensure_nika_home(home_dir: Path) -> Path:
     """Create standard ~/.nika/ subdirectories with private permissions."""
     root = home_dir.expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
+    root.chmod(0o700)
     for sub in (
         "attachments",
+        "extensions",
         "extensions/hooks",
         "extensions/tools",
         "logs",
         "scratch",
     ):
-        (root / sub).mkdir(parents=True, exist_ok=True)
+        path = root / sub
+        path.mkdir(parents=True, exist_ok=True)
+        path.chmod(0o700)
     return root
 
 
@@ -401,7 +405,11 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
     return NikaConfig(
         runtime=runtime,
         auth=_parse_auth(_section(raw, "auth")),
-        feishu=_parse_feishu(_section(raw, "feishu")),
+        feishu=(
+            _parse_feishu(_section(raw, "feishu"))
+            if "feishu" in raw
+            else FeishuConfig()
+        ),
         providers=_parse_providers(_section(raw, "providers")),
         models=_parse_models(_section(raw, "models")),
         asr=AsrConfig(

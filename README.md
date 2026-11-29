@@ -115,9 +115,13 @@ model_id = "replace-with-your-model-id"
 model = "fast"
 sandbox_profile = "none"
 tools = ["search_trace", "schedule_ctl", "session_ctl", "dispatch_task", "consult_peer"]
+
+# 纯 Web/PWA 启动；接入飞书时改为 lark_cli 并配置凭据。
+[feishu]
+credentials_source = "none"
 ```
 
-将 `OPENAI_API_KEY` 放入权限为 `0600` 的 `~/.nika/secrets.env`，或注入进程环境。飞书默认复用 `~/.lark-cli/config.json`；Wiki、其他分身路由、Colima 沙箱与 MCP 的完整配置见 [`docs/architecture/v2-contracts.md`](docs/architecture/v2-contracts.md)。
+将 `OPENAI_API_KEY` 放入权限为 `0600` 的 `~/.nika/secrets.env`，或注入进程环境。上述最小配置可在无飞书、Wiki、Pocket、Workspace 后端的纯 Web 环境启动；未配置后端对应的分身工具与 Skill 会自动裁减，`nika check` 的 `disabled_tools` 会列出开启方式。需要这些能力时，再配置 `[wiki.<name>]`、`sandbox.workspace_roots`、`NIKA_POCKET_BASE_URL` + `NIKA_POCKET_TOKEN`，并将飞书改为 `credentials_source = "lark_cli"` 以复用 `~/.lark-cli/config.json`；只有本地开发/测试才应显式使用 `recorded`。若 `[specialists.<name>].tools` 显式请求了缺失后端，`check` 与 `serve` 会一起 fail-fast，并指出需要补充的配置。完整配置见 [`docs/architecture/v2-contracts.md`](docs/architecture/v2-contracts.md)。
 
 ```sh
 # 4. 自检 nextloop、5 个分身包、SQLite WAL 建表与 Colima 挂载约束
@@ -144,7 +148,7 @@ python scripts/eval.py --stage 4
 
 ## 运维与目录结构
 
-完整 CLI 为 `check`、`status`、`auth init|reset`、`reload`、`backup`、`export`、`recover`、`serve`。`reload` 通过 `~/.nika/nika.pid` 向守护进程发送 `SIGHUP`，热加载模型 Provider 与角色路由；其他结构性配置变更应重启服务。
+完整 CLI 为 `check`、`status`、`auth init|reset`、`reload`、`backup`、`export`、`recover`、`serve`。`reload` 通过 `~/.nika/nika.pid` 向守护进程发送 `SIGHUP`，热加载模型 Provider 与角色路由、Wiki Registry、分身工具/MCP 配置及 Sandbox Profile/Runtime；被替换的 Provider、HTTP client 与 Sandbox 会等待原在途任务结束后关闭。其他结构性配置变更应重启服务。
 
 ```sh
 # 查看 DB、当日用量、Docker、Memory 与 Dreaming 状态

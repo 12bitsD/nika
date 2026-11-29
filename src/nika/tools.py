@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any, Protocol
@@ -178,6 +178,7 @@ class NikaToolRuntime:
         self._cloud_locked: set[str] = set()
         self._approvals: dict[str, dict[str, int]] = {}
         self._pre_tool_hook: PreToolHook | None = None
+        self._session_successors: dict[str, NikaToolRuntime] = {}
 
     def set_pre_tool_hook(self, hook: PreToolHook | None) -> None:
         """Attach an async pre_tool_use hook (returns (allowed, reason))."""
@@ -250,7 +251,7 @@ class NikaToolRuntime:
         """Run the configured hook and return its veto, if any."""
         if self._pre_tool_hook is None:
             return None
-        ident = self._sessions.get(session_id)
+        ident = self.get_identity(session_id)
         spec_name = str(ident.specialist) if ident is not None else ""
         allowed, reason = await self._pre_tool_hook(
             call.name, arguments, session_id, spec_name
@@ -262,36 +263,106 @@ class NikaToolRuntime:
             is_error=True,
         )
 
+    def _session_successor(
+        self, session_id: str
+    ) -> NikaToolRuntime | None:
+        return self._session_successors.get(session_id)
+
+    def handoff_sessions_from(
+        self,
+        previous: NikaToolRuntime,
+        session_ids: Iterable[str] | None = None,
+    ) -> None:
+        """Move session state and forward late writes from a replaced runtime."""
+        if previous is self:
+            return
+        ids = (
+            set(session_ids)
+            if session_ids is not None
+            else set(
+                previous._sessions.keys()
+                | previous._approvals.keys()
+                | previous._wiki_receipts.keys()
+                | previous._cloud_locked
+            )
+        )
+        for session_id in ids:
+            identity = previous._sessions.pop(session_id, None)
+            if identity is not None and session_id not in self._sessions:
+                self._sessions[session_id] = identity
+            receipts = previous._wiki_receipts.pop(session_id, [])
+            if receipts:
+                self._wiki_receipts[session_id] = [
+                    *receipts,
+                    *self._wiki_receipts.get(session_id, []),
+                ]
+            if session_id in previous._cloud_locked:
+                self._cloud_locked.add(session_id)
+                previous._cloud_locked.discard(session_id)
+            grants = previous._approvals.pop(session_id, {})
+            if grants:
+                target = self._approvals.setdefault(session_id, {})
+                for scope, uses in grants.items():
+                    target[scope] = target.get(scope, 0) + uses
+            previous._session_successors[session_id] = self
+
     def bind_session(self, identity: SessionIdentity) -> None:
         """Bind a SessionIdentity for handler role/kind/depth lookups."""
+        successor = self._session_successor(identity.session_id)
+        if successor is not None:
+            successor.bind_session(identity)
+            return
         self._sessions[identity.session_id] = identity
 
     def get_identity(self, session_id: str) -> SessionIdentity | None:
         """Look up the active SessionIdentity for a running session."""
+        successor = self._session_successor(session_id)
+        if successor is not None:
+            return successor.get_identity(session_id)
         return self._sessions.get(session_id)
 
     def record_wiki_receipt(self, session_id: str, receipt: str) -> None:
         """Record a Git commit receipt to guarantee delivery attachment."""
+        successor = self._session_successor(session_id)
+        if successor is not None:
+            successor.record_wiki_receipt(session_id, receipt)
+            return
         self._wiki_receipts.setdefault(session_id, []).append(receipt)
 
     def get_wiki_receipts(self, session_id: str) -> tuple[str, ...]:
         """Inspect recorded Wiki receipts without consuming them (retry-safe)."""
+        successor = self._session_successor(session_id)
+        if successor is not None:
+            return successor.get_wiki_receipts(session_id)
         return tuple(self._wiki_receipts.get(session_id, ()))
 
     def pop_wiki_receipts(self, session_id: str) -> tuple[str, ...]:
         """Drain recorded Wiki receipts for a session after settled delivery."""
+        successor = self._session_successor(session_id)
+        if successor is not None:
+            return successor.pop_wiki_receipts(session_id)
         return tuple(self._wiki_receipts.pop(session_id, ()))
 
     def record_cloud_locked(self, session_id: str) -> None:
         """Mark that a Pocket 409 CLOUD_LOCKED occurred in this session."""
+        successor = self._session_successor(session_id)
+        if successor is not None:
+            successor.record_cloud_locked(session_id)
+            return
         self._cloud_locked.add(session_id)
 
     def is_cloud_locked(self, session_id: str) -> bool:
         """Check Pocket 409 CLOUD_LOCKED flag without consuming it (retry-safe)."""
+        successor = self._session_successor(session_id)
+        if successor is not None:
+            return successor.is_cloud_locked(session_id)
         return session_id in self._cloud_locked
 
     def pop_cloud_locked(self, session_id: str) -> bool:
         """Consume and return whether this session hit Pocket 409 CLOUD_LOCKED."""
+        successor = self._session_successor(session_id)
+        if successor is not None:
+            return successor.pop_cloud_locked(session_id)
         if session_id in self._cloud_locked:
             self._cloud_locked.discard(session_id)
             return True
@@ -301,6 +372,10 @@ class NikaToolRuntime:
         self, session_id: str, scope: str, *, uses: int = 1
     ) -> None:
         """Grant server-side approval uses for one session and action scope."""
+        successor = self._session_successor(session_id)
+        if successor is not None:
+            successor.grant_approval(session_id, scope, uses=uses)
+            return
         normalized_scope = scope.strip()
         if not normalized_scope:
             raise ValueError("Approval scope must be non-empty")
@@ -311,12 +386,18 @@ class NikaToolRuntime:
 
     def has_approval(self, session_id: str, scope: str) -> bool:
         """Check exact-scope or wildcard approval without consuming it."""
+        successor = self._session_successor(session_id)
+        if successor is not None:
+            return successor.has_approval(session_id, scope)
         normalized_scope = scope.strip()
         grants = self._approvals.get(session_id, {})
         return grants.get(normalized_scope, 0) > 0 or grants.get("*", 0) > 0
 
     def consume_approval(self, session_id: str, scope: str) -> bool:
         """Consume one exact-scope approval use, falling back to wildcard."""
+        successor = self._session_successor(session_id)
+        if successor is not None:
+            return successor.consume_approval(session_id, scope)
         normalized_scope = scope.strip()
         grants = self._approvals.get(session_id)
         if not grants:
@@ -336,11 +417,19 @@ class NikaToolRuntime:
 
     def cleanup_execution(self, session_id: str) -> None:
         """Release execution state while preserving delivery recovery state."""
+        successor = self._session_successor(session_id)
+        if successor is not None:
+            successor.cleanup_execution(session_id)
+            return
         self._sessions.pop(session_id, None)
         self._approvals.pop(session_id, None)
 
     def cleanup_session(self, session_id: str) -> None:
         """Release all per-session state after a terminal outcome."""
+        successor = self._session_successor(session_id)
+        if successor is not None:
+            successor.cleanup_session(session_id)
+            return
         self.cleanup_execution(session_id)
         self._wiki_receipts.pop(session_id, None)
         self._cloud_locked.discard(session_id)

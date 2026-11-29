@@ -10,9 +10,7 @@ import pytest
 from nextloop import (
     CandidateRequest,
     FinishReason,
-    HarnessError,
     ModelResponse,
-    SkillError,
     SkillRegistry,
     SQLiteEventStore,
 )
@@ -22,8 +20,10 @@ from nika.config import (
     NikaConfig,
     RuntimePathsConfig,
     SandboxConfig,
+    SpecialistRouteConfig,
     WikiRepoConfig,
 )
+from nika.contracts import SessionIdentity, SpecialistId, TaskKind
 from nika.db import NikaLedger
 from nika.extensions import YomiExtensionEngine
 from nika.feishu import RecordedFeishuTransport
@@ -282,6 +282,30 @@ async def test_production_runtime_covers_packs_skills_and_invokes_tools(
             assert doc_result.is_error is False
             assert "## Target" in doc_result.content
             assert pocket_result.is_error is False
+
+            runtime.bind_session(
+                SessionIdentity(
+                    session_id="top_talent_scratch",
+                    task_id="task_top_talent_scratch",
+                    specialist=SpecialistId.TOP_TALENT,
+                    kind=TaskKind.INGRESS,
+                    depth=0,
+                )
+            )
+            scratch_write = await runtime.invoke_direct(
+                "write",
+                {"path": str(scratch / "allowed.txt"), "content": "scratch"},
+                session_id="top_talent_scratch",
+            )
+            workspace_write = await runtime.invoke_direct(
+                "write",
+                {"path": str(workspace / "denied.txt"), "content": "no"},
+                session_id="top_talent_scratch",
+            )
+            assert scratch_write.is_error is False
+            assert (scratch / "allowed.txt").read_text() == "scratch"
+            assert workspace_write.is_error is True
+            assert not (workspace / "denied.txt").exists()
     finally:
         if scheduler is not None:
             await scheduler.close()
@@ -401,14 +425,19 @@ def test_maintenance_commands_db_path_fallback_and_explicit_override(
     assert explicit_out.is_file()
 
 
-def test_serve_skill_validation_rejects_unregistered_handlers() -> None:
-    with pytest.raises(SkillError, match="missing required Tool") as caught:
-        nika_cli._load_serve_packs(REPO_ROOT, NikaToolRuntime())
+def test_serve_packs_and_skills_narrow_to_available_capabilities() -> None:
+    runtime = NikaToolRuntime()
 
-    assert "feishu_doc" in str(caught.value)
+    packs = nika_cli._load_serve_packs(REPO_ROOT, runtime)
+
+    available = nika_cli._serve_available_tool_names(runtime)
+    for pack in packs.values():
+        assert pack.tools <= available
+        assert pack.skills == ()
+        assert pack.skill_registry is None
 
 
-def test_serve_pack_validation_rejects_unregistered_handlers(
+def test_explicit_route_tools_report_missing_backend_configuration(
     tmp_path: Path,
 ) -> None:
     runtime = NikaToolRuntime()
@@ -417,11 +446,28 @@ def test_serve_pack_validation_rejects_unregistered_handlers(
         WikiMount(work=tmp_path / "work", personal=tmp_path / "personal"),
     )
     register_feishu_doc_tools(runtime, InMemoryFeishuDocStore())
+    cfg = NikaConfig(
+        runtime=RuntimePathsConfig(
+            home_dir=tmp_path,
+            db_path=tmp_path / "nika.db",
+            memory_dir=tmp_path / "memory",
+            extensions_dir=tmp_path / "extensions",
+            attachments_dir=tmp_path / "attachments",
+            logs_dir=tmp_path / "logs",
+        ),
+        specialists={
+            "coder": SpecialistRouteConfig(
+                name="coder", tools=("read", "write", "bash")
+            )
+        },
+    )
 
-    with pytest.raises(HarnessError, match="unknown tools") as caught:
-        nika_cli._load_serve_packs(REPO_ROOT, runtime)
+    packs = nika_cli._load_serve_packs(REPO_ROOT, runtime, cfg)
+    with pytest.raises(ValueError, match="sandbox.workspace_roots") as caught:
+        nika_cli._serve_specialist_tools(cfg, runtime)
 
-    assert "bash" in str(caught.value)
+    assert "write" in str(caught.value) and "bash" in str(caught.value)
+    assert packs
 
 
 @pytest.mark.parametrize("operation", ["read", "write"])
