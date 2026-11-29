@@ -14,7 +14,7 @@ import asyncio
 import math
 import re
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -181,94 +181,243 @@ _BASH_SEPARATORS = frozenset({";", "&&", "||", "&", "|", "|&"})
 _BASH_WRITE_REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
 _BASH_READ_REDIRECTS = frozenset({"<"})
 _BASH_FD_REDIRECTS = frozenset({">&", "<&"})
-_BASH_ALLOWED_EXECUTABLES = frozenset(
-    {
-        "[",
-        "base64",
-        "basename",
-        "cal",
-        "cat",
-        "cd",
-        "chmod",
-        "chown",
-        "cmp",
-        "cp",
-        "cut",
-        "date",
-        "dd",
-        "diff",
-        "dirname",
-        "du",
-        "echo",
-        "env",
-        "false",
-        "file",
-        "find",
-        "git",
-        "grep",
-        "head",
-        "hostname",
-        "id",
-        "install",
-        "jobs",
-        "jq",
-        "ln",
-        "ls",
-        "md5",
-        "mkdir",
-        "mv",
-        "printf",
-        "ps",
-        "pwd",
-        "pytest",
-        "readlink",
-        "realpath",
-        "rm",
-        "rmdir",
-        "seq",
-        "shasum",
-        "sleep",
-        "stat",
-        "tail",
-        "tee",
-        "test",
-        "touch",
-        "tr",
-        "true",
-        "truncate",
-        "umask",
-        "uname",
-        "uniq",
-        "wc",
-        "which",
-        "whoami",
-        "yes",
-    }
-)
-_BASH_WRITE_ALL_OPERANDS = frozenset(
-    {"chmod", "chown", "mkdir", "rm", "rmdir", "tee", "touch", "truncate"}
-)
-_BASH_WRITE_LAST_OPERAND = frozenset({"cp", "install", "ln", "mv", "uniq"})
-_BASH_WRITE_VALUELESS_OPTIONS = frozenset(
-    {
-        "--",
-        "-L",
-        "-P",
-        "-R",
-        "-a",
-        "-d",
-        "-f",
-        "-i",
-        "-n",
-        "-p",
-        "-r",
-        "-rf",
-        "-s",
-        "-u",
-        "-v",
-    }
-)
-_BASH_WRITE_OPTIONS_WITH_VALUES = frozenset({"-m", "-s", "--mode", "--size"})
+@dataclass(frozen=True)
+class _OptionSpec:
+    boolean: frozenset[str] = frozenset()
+    values: frozenset[str] = frozenset()
+
+
+def _options(
+    boolean: Iterable[str] = (), values: Iterable[str] = ()
+) -> _OptionSpec:
+    return _OptionSpec(frozenset(boolean), frozenset(values))
+
+
+_COMMAND_OPTIONS = {
+    "echo": _options({"-n", "-e", "-E"}),
+    "printf": _options(),
+    "pwd": _options({"-L", "-P"}),
+    "cd": _options({"-L", "-P"}),
+    "test": _options(
+        {
+            "-e",
+            "-f",
+            "-d",
+            "-r",
+            "-w",
+            "-x",
+            "-s",
+            "-L",
+            "-h",
+            "-p",
+            "-S",
+            "-b",
+            "-c",
+            "-u",
+            "-g",
+            "-k",
+            "-O",
+            "-G",
+            "-N",
+            "-nt",
+            "-ot",
+            "-ef",
+            "-eq",
+            "-ne",
+            "-lt",
+            "-le",
+            "-gt",
+            "-ge",
+            "-z",
+            "-n",
+        }
+    ),
+    "basename": _options({"-a", "-z", "--multiple", "--zero"}, {"-s", "--suffix"}),
+    "dirname": _options({"-z", "--zero"}),
+    "ls": _options(
+        {
+            "-l",
+            "-a",
+            "-la",
+            "-al",
+            "-1",
+            "-R",
+            "-h",
+            "-t",
+            "-S",
+            "-r",
+            "-F",
+            "-p",
+            "-A",
+            "-G",
+        },
+        {"--color"},
+    ),
+    "cat": _options(
+        {"-n", "-b", "-E", "-T", "-s", "-u", "-v", "-A", "-e", "-t"}
+    ),
+    "head": _options(
+        {"-q", "-v", "-z", "--quiet", "--silent", "--verbose", "--zero-terminated"},
+        {"-n", "-c", "--lines", "--bytes"},
+    ),
+    "tail": _options(
+        {
+            "-q",
+            "-v",
+            "-z",
+            "-f",
+            "-F",
+            "--quiet",
+            "--silent",
+            "--verbose",
+            "--zero-terminated",
+            "--follow",
+            "--retry",
+        },
+        {
+            "-n",
+            "-c",
+            "--lines",
+            "--bytes",
+            "--pid",
+            "--max-unchanged-stats",
+            "--sleep-interval",
+        },
+    ),
+    "wc": _options({"-l", "-w", "-c", "-m", "-L"}),
+    "grep": _options(
+        {
+            "-r",
+            "-R",
+            "-n",
+            "-rn",
+            "-i",
+            "-v",
+            "-l",
+            "-L",
+            "-c",
+            "-o",
+            "-h",
+            "-H",
+            "-q",
+            "-s",
+            "-F",
+            "-E",
+            "-G",
+            "-P",
+            "-x",
+            "-w",
+            "-z",
+            "--null",
+        },
+        {
+            "-e",
+            "-f",
+            "-m",
+            "-A",
+            "-B",
+            "-C",
+            "--color",
+            "--include",
+            "--exclude",
+            "--exclude-dir",
+        },
+    ),
+    "find": _options(
+        {
+            "-print",
+            "-print0",
+            "-empty",
+            "-prune",
+            "-xdev",
+            "-mount",
+            "-follow",
+            "-L",
+            "-H",
+            "-P",
+            "-depth",
+            "-d",
+            "-s",
+            "-true",
+            "-false",
+            "-not",
+            "!",
+        },
+        {
+            "-name",
+            "-iname",
+            "-path",
+            "-ipath",
+            "-regex",
+            "-iregex",
+            "-type",
+            "-perm",
+            "-links",
+            "-user",
+            "-group",
+            "-size",
+            "-mtime",
+            "-mmin",
+            "-newer",
+            "-maxdepth",
+            "-mindepth",
+        },
+    ),
+    "readlink": _options({"-f", "-e", "-m", "-n", "-q", "-v", "-s", "-z"}),
+    "realpath": _options(
+        {"-f", "-e", "-m", "-n", "-q", "-v", "-s", "-z"},
+        {"--relative-to", "--relative-base"},
+    ),
+    "du": _options(
+        {"-h", "-k", "-m", "-g", "-s", "-a", "-c", "-x", "-L", "-P"},
+        {"-B", "--block-size", "--max-depth", "--exclude"},
+    ),
+    "mkdir": _options({"-p", "-v"}, {"-m", "--mode"}),
+    "rm": _options({"-f", "-r", "-R", "-rf", "-fr", "-d", "-i", "-I", "-v"}),
+    "rmdir": _options({"-p", "-v", "--ignore-fail-on-non-empty"}),
+    "cp": _options(
+        {"-r", "-R", "-a", "-f", "-i", "-n", "-p", "-P", "-L", "-s", "-u", "-v"}
+    ),
+    "mv": _options(
+        {"-r", "-R", "-a", "-f", "-i", "-n", "-p", "-P", "-L", "-s", "-u", "-v"}
+    ),
+    "touch": _options({"-a", "-m", "-c", "-f", "-h"}, {"-r", "--reference", "-d", "-t"}),
+    "ln": _options({"-s", "-f", "-i", "-n", "-v", "-L", "-P"}),
+    "pytest": _options(
+        {
+            "-q",
+            "-v",
+            "-s",
+            "-x",
+            "--exitfirst",
+            "--collect-only",
+            "--co",
+            "--version",
+            "--help",
+            "--disable-warnings",
+            "--continue-on-collection-errors",
+            "--no-header",
+            "--no-summary",
+            "-ra",
+            "-rA",
+            "-rN",
+            "-rX",
+            "-rx",
+            "-rw",
+            "-rf",
+            "-rE",
+            "-rp",
+            "-rP",
+            "-rB",
+            "-rC",
+        },
+        {"-k", "-m", "--tb", "--maxfail", "--rootdir", "--capture", "--color", "--deselect", "--ignore"},
+    ),
+}
+_COMMAND_OPTIONS["["] = _COMMAND_OPTIONS["test"]
+_BASH_ALLOWED_EXECUTABLES = frozenset(_COMMAND_OPTIONS) | {"git"}
+_BASH_WRITE_ALL_OPERANDS = frozenset({"mkdir", "rm", "rmdir", "touch"})
+_BASH_WRITE_LAST_OPERAND = frozenset({"cp", "ln", "mv"})
 _BASH_GIT_SAFE_CONFIG_KEYS = frozenset({"color.ui", "safe.directory"})
 _GIT_REFLOG_SAFE_ACTIONS = frozenset({"show", "exists", "list"})
 _GIT_REFLOG_SAFE_OPTIONS = frozenset(
@@ -320,17 +469,196 @@ _BASH_GIT_READ_ONLY = frozenset(
         "status",
     }
 )
-_BASH_GIT_VALUE_OPTIONS = frozenset(
-    {
-        "-C",
-        "-c",
-        "--config-env",
-        "--exec-path",
-        "--git-dir",
-        "--namespace",
-        "--work-tree",
-    }
+_GIT_GLOBAL_OPTIONS = _options(
+    {"-P", "--no-pager", "--version", "--help", "--no-replace-objects", "--no-optional-locks"},
+    {"-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace"},
 )
+_GIT_LOG_OPTIONS = _options(
+    {
+        "--all",
+        "--all-match",
+        "--author-date-order",
+        "--abbrev-commit",
+        "--basic-regexp",
+        "--cached",
+        "--staged",
+        "--color",
+        "--date-order",
+        "--decorate",
+        "--extended-regexp",
+        "--first-parent",
+        "--fixed-strings",
+        "--follow",
+        "--no-follow",
+        "--graph",
+        "--invert-grep",
+        "--log-size",
+        "--name-only",
+        "--name-status",
+        "--no-abbrev-commit",
+        "--no-color",
+        "--no-patch",
+        "--no-renames",
+        "--numstat",
+        "--oneline",
+        "--patch",
+        "--perl-regexp",
+        "--regexp-ignore-case",
+        "--relative-date",
+        "--reverse",
+        "--root",
+        "--shortstat",
+        "--stat",
+        "--summary",
+        "--topo-order",
+    },
+    {
+        "--abbrev",
+        "--after",
+        "--author",
+        "--before",
+        "--branches",
+        "--color",
+        "--committer",
+        "--date",
+        "--decorate",
+        "--exclude",
+        "--format",
+        "--glob",
+        "--grep",
+        "--max-count",
+        "-n",
+        "--pretty",
+        "--remotes",
+        "--skip",
+        "--tags",
+        "--unified",
+        "-U",
+        "-S",
+        "-G",
+        "--since",
+        "--until",
+    },
+)
+_GIT_SUBCOMMAND_OPTIONS = {
+    "status": _options(
+        {"-s", "--short", "-b", "--branch", "--ignored", "--show-stash", "--no-renames"},
+        {"--porcelain", "--untracked-files", "--ignore-submodules", "--find-renames"},
+    ),
+    "diff": _GIT_LOG_OPTIONS,
+    "log": _GIT_LOG_OPTIONS,
+    "show": _GIT_LOG_OPTIONS,
+    "shortlog": _options(
+        _GIT_LOG_OPTIONS.boolean | {"-e", "--email", "-n", "--numbered", "-s", "--summary"},
+        _GIT_LOG_OPTIONS.values | {"-w"},
+    ),
+    "grep": _options(
+        {
+            "-n",
+            "-i",
+            "-v",
+            "-l",
+            "-L",
+            "-c",
+            "-h",
+            "-H",
+            "-q",
+            "-F",
+            "-E",
+            "-G",
+            "-P",
+            "-x",
+            "-w",
+            "--cached",
+            "--no-index",
+            "--untracked",
+            "--recurse-submodules",
+        },
+        {"-e", "-f", "-m", "-A", "-B", "-C", "--include", "--exclude", "--exclude-dir", "--threads"},
+    ),
+    "rev-parse": _options(
+        {
+            "--verify",
+            "--quiet",
+            "--short",
+            "--abbrev-ref",
+            "--symbolic",
+            "--symbolic-full-name",
+            "--show-toplevel",
+            "--show-prefix",
+            "--show-cdup",
+            "--is-inside-work-tree",
+            "--is-inside-git-dir",
+            "--is-bare-repository",
+            "--is-shallow-repository",
+            "--local-env-vars",
+        },
+        {"--abbrev", "--default", "--disambiguate", "--since", "--until"},
+    ),
+    "ls-files": _options(
+        {
+            "-c",
+            "--cached",
+            "-d",
+            "--deleted",
+            "-m",
+            "--modified",
+            "-o",
+            "--others",
+            "-i",
+            "--ignored",
+            "-s",
+            "--stage",
+            "-u",
+            "--unmerged",
+            "-k",
+            "--killed",
+            "-z",
+            "-t",
+            "-v",
+            "-f",
+            "--full-name",
+            "--recurse-submodules",
+            "--error-unmatch",
+        },
+        {"--exclude", "--exclude-standard", "--exclude-per-directory", "--exclude-from", "--with-tree"},
+    ),
+    "blame": _options(
+        {
+            "-l",
+            "-t",
+            "-f",
+            "-n",
+            "--porcelain",
+            "--line-porcelain",
+            "--incremental",
+            "-b",
+            "-s",
+            "-w",
+            "-M",
+            "-C",
+            "--root",
+            "--show-name",
+            "--show-number",
+            "--show-email",
+            "--show-stats",
+        },
+        {"-L", "--date", "--contents"},
+    ),
+    "describe": _options(
+        {
+            "--all",
+            "--tags",
+            "--contains",
+            "--exact-match",
+            "--debug",
+            "--long",
+            "--always",
+            "--first-parent",
+        },
+        {"--abbrev", "--candidates", "--match", "--exclude", "--dirty", "--broken"},
+    ),
+}
 _BASH_SECRET_FILENAMES = frozenset(
     {".env", ".netrc", ".pgpass", "id_dsa", "id_ecdsa", "id_ed25519", "id_rsa"}
 )
@@ -462,30 +790,76 @@ def _bash_write_target_error(raw_target: str, guard: _BashGuard) -> str | None:
     return None
 
 
-def _bash_write_operands(args: Sequence[str]) -> tuple[list[str], str | None]:
+@dataclass(frozen=True)
+class _ParsedOptions:
+    operands: tuple[str, ...]
+    error: str | None = None
+
+
+def _option_value_error(value: str) -> str | None:
+    if not value:
+        return "Option values must be non-empty"
+    return None
+
+
+def _next_separate_value(
+    args: Sequence[str], index: int
+) -> tuple[int, str | None]:
+    if index + 1 >= len(args):
+        return index, f"Missing value after {args[index]}"
+    error = _option_value_error(args[index + 1])
+    if error is not None:
+        return index, error
+    return index + 2, None
+
+
+def _next_long_value(
+    token: str, spec: _OptionSpec, index: int
+) -> tuple[int, str | None]:
+    name, separator, value = token.partition("=")
+    if not separator or name not in spec.values:
+        return index, f"Unknown option: {token}"
+    error = _option_value_error(value)
+    if error is not None:
+        return index, error
+    return index + 1, None
+
+
+def _parse_options(
+    args: Sequence[str], spec: _OptionSpec, *, start: int = 1
+) -> _ParsedOptions:
     operands: list[str] = []
-    index = 1
+    index = start
     while index < len(args):
         token = args[index]
-        if token in _BASH_WRITE_OPTIONS_WITH_VALUES:
-            if index + 1 >= len(args):
-                return [], f"Missing value for write option: {token}"
-            index += 2
-            continue
-        if token in _BASH_WRITE_VALUELESS_OPTIONS:
+        if token == "--":
+            operands.extend(args[index + 1 :])
+            return _ParsedOptions(tuple(operands))
+        if token in spec.boolean:
             index += 1
             continue
+        if token in spec.values:
+            next_index, error = _next_separate_value(args, index)
+            if error is not None:
+                return _ParsedOptions((), error)
+            index = next_index
+            continue
+        if token.startswith("--"):
+            next_index, error = _next_long_value(token, spec, index)
+            if error is not None:
+                return _ParsedOptions((), error)
+            index = next_index
+            continue
         if token.startswith("-"):
-            return [], f"Write command option is not allowlisted: {token}"
+            return _ParsedOptions((), f"Unknown or attached option: {token}")
         operands.append(token)
         index += 1
-    return operands, None
+    return _ParsedOptions(tuple(operands))
 
 
-def _bash_write_all_error(args: Sequence[str], guard: _BashGuard) -> str | None:
-    operands, error = _bash_write_operands(args)
-    if error is not None:
-        return error
+def _bash_write_all_error(
+    operands: Sequence[str], guard: _BashGuard
+) -> str | None:
     for operand in operands:
         error = _bash_write_target_error(operand, guard)
         if error is not None:
@@ -494,22 +868,10 @@ def _bash_write_all_error(args: Sequence[str], guard: _BashGuard) -> str | None:
 
 
 def _bash_write_last_error(
-    args: Sequence[str], guard: _BashGuard
+    operands: Sequence[str], guard: _BashGuard
 ) -> str | None:
-    operands, error = _bash_write_operands(args)
-    if error is not None:
-        return error
     if operands:
         return _bash_write_target_error(operands[-1], guard)
-    return None
-
-
-def _dd_bash_error(args: Sequence[str], guard: _BashGuard) -> str | None:
-    for token in args[1:]:
-        if token.startswith("of="):
-            error = _bash_write_target_error(token.split("=", 1)[1], guard)
-            if error is not None:
-                return error
     return None
 
 
@@ -537,24 +899,28 @@ def _bash_redirect_error(
     return None
 
 
-def _git_subcommand(args: Sequence[str]) -> str | None:
+def _git_global_args(args: Sequence[str]) -> _ParsedOptions:
     index = 1
     while index < len(args):
         token = args[index]
-        if token in _BASH_GIT_VALUE_OPTIONS:
-            index += 2
-            continue
-        if token.startswith("-"):
+        if token in _GIT_GLOBAL_OPTIONS.boolean:
             index += 1
             continue
-        return token.lower()
-    return None
-
-
-def _python_bash_error(args: Sequence[str]) -> str | None:
-    if len(args) >= 3 and args[1] == "-m" and args[2] == "pytest":
-        return None
-    return "Python is restricted to `python -m pytest` in host bash"
+        if token in _GIT_GLOBAL_OPTIONS.values:
+            if index + 1 >= len(args):
+                return _ParsedOptions((), f"Missing value after {token}")
+            index += 2
+            continue
+        if token.startswith("--"):
+            name, separator, _ = token.partition("=")
+            if separator and name in _GIT_GLOBAL_OPTIONS.values:
+                index += 1
+                continue
+            return _ParsedOptions((), f"Unknown git global option: {token}")
+        if token.startswith("-"):
+            return _ParsedOptions((), f"Unknown or attached git option: {token}")
+        return _ParsedOptions(tuple(args[index:]))
+    return _ParsedOptions(())
 
 
 def _git_executable_option_error(token: str) -> str | None:
@@ -594,7 +960,7 @@ def _git_config_error(args: Sequence[str]) -> str | None:
 
 def _git_reflog_action(args: Sequence[str]) -> str | None:
     found = False
-    for token in args[1:]:
+    for token in args:
         if token == "reflog" and not found:
             found = True
             continue
@@ -605,7 +971,7 @@ def _git_reflog_action(args: Sequence[str]) -> str | None:
 
 def _git_reflog_options_error(args: Sequence[str]) -> str | None:
     found = False
-    for token in args[1:]:
+    for token in args:
         if token == "reflog" and not found:
             found = True
             continue
@@ -628,33 +994,23 @@ def _git_bash_error(args: Sequence[str]) -> str | None:
     error = _git_config_error(args)
     if error is not None:
         return error
-    subcommand = _git_subcommand(args)
+    parsed = _git_global_args(args)
+    if parsed.error is not None:
+        return parsed.error
+    if not parsed.operands:
+        return None
+    subcommand = parsed.operands[0].lower()
     if subcommand == "push":
         return (
             "[NEED_DECISION] Host `git push` must use git_host_push "
             "with explicit owner approval"
         )
-    if subcommand is not None and subcommand not in _BASH_GIT_READ_ONLY:
+    if subcommand not in _BASH_GIT_READ_ONLY:
         return f"Git command may mutate .git and is denied: {subcommand}"
     if subcommand == "reflog":
-        return _git_reflog_error(args)
-    return None
-
-
-def _find_bash_error(args: Sequence[str]) -> str | None:
-    forbidden = {
-        "-delete",
-        "-exec",
-        "-execdir",
-        "-fls",
-        "-fprintf",
-        "-fprint",
-        "-ok",
-        "-okdir",
-    }
-    if any(token in forbidden for token in args[1:]):
-        return "find command execution, deletion, and file output are denied"
-    return None
+        return _git_reflog_error(parsed.operands)
+    spec = _GIT_SUBCOMMAND_OPTIONS[subcommand]
+    return _parse_options(parsed.operands[1:], spec, start=0).error
 
 
 def _bash_env_assignment_error(token: str) -> str | None:
@@ -674,14 +1030,31 @@ def _bash_leading_assignments_error(args: Sequence[str]) -> str | None:
     return None
 
 
-def _env_bash_error(args: Sequence[str]) -> str | None:
-    assignment = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-    for token in args[1:]:
-        if not assignment.match(token):
-            return "env options and wrapped commands are denied in host bash"
-        error = _bash_env_assignment_error(token)
-        if error is not None:
-            return error
+def _python_command(
+    args: Sequence[str],
+) -> tuple[str, Sequence[str], str | None]:
+    executable = Path(args[0]).name.lower()
+    if not executable.startswith("python"):
+        return executable, args, None
+    if len(args) < 3 or args[1] != "-m" or args[2] != "pytest":
+        return (
+            executable,
+            args,
+            "Python is restricted to `python -m pytest` in host bash",
+        )
+    return "pytest", ("pytest", *args[3:]), None
+
+
+def _bash_parsed_command_error(
+    executable: str, args: Sequence[str], guard: _BashGuard
+) -> str | None:
+    parsed = _parse_options(args, _COMMAND_OPTIONS[executable])
+    if parsed.error is not None:
+        return parsed.error
+    if executable in _BASH_WRITE_ALL_OPERANDS:
+        return _bash_write_all_error(parsed.operands, guard)
+    if executable in _BASH_WRITE_LAST_OPERAND:
+        return _bash_write_last_error(parsed.operands, guard)
     return None
 
 
@@ -690,27 +1063,17 @@ def _bash_simple_command_error(
 ) -> str | None:
     if not args:
         return None
-    executable = Path(args[0]).name.lower()
-    if executable.startswith("python"):
-        return _python_bash_error(args)
+    executable, command_args, error = _python_command(args)
+    if error is not None:
+        return error
     if executable not in _BASH_ALLOWED_EXECUTABLES:
         return (
             f"Executable is not allowlisted for host bash: {args[0]}; "
             "use sandbox_bash or dedicated read/write/edit/grep tools"
         )
     if executable == "git":
-        return _git_bash_error(args)
-    if executable == "find":
-        return _find_bash_error(args)
-    if executable == "env":
-        return _env_bash_error(args)
-    if executable in _BASH_WRITE_ALL_OPERANDS:
-        return _bash_write_all_error(args, guard)
-    if executable in _BASH_WRITE_LAST_OPERAND:
-        return _bash_write_last_error(args, guard)
-    if executable == "dd":
-        return _dd_bash_error(args, guard)
-    return None
+        return _git_bash_error(command_args)
+    return _bash_parsed_command_error(executable, command_args, guard)
 
 
 @dataclass(frozen=True)

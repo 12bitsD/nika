@@ -841,10 +841,6 @@ def test_host_bash_fails_closed_on_unproven_executables(
         "cp notes.txt denied/out",
         "mv notes.txt denied/out",
         "ln notes.txt denied/out",
-        "install notes.txt denied/out",
-        "dd if=notes.txt of=denied/out",
-        "tee denied/out",
-        "truncate -s 0 denied/out",
         "touch denied/out",
         "mkdir denied/subdir",
         "rm -f denied/out",
@@ -867,10 +863,6 @@ def test_host_bash_write_destinations_use_write_containment(
         "cp notes.txt copy.txt",
         "mv copy.txt moved.txt",
         "ln moved.txt linked.txt",
-        "install moved.txt installed.txt",
-        "dd if=notes.txt of=dd.txt",
-        "tee tee.txt",
-        "truncate -s 0 tee.txt",
         "touch touched.txt",
         "mkdir -p subdir",
         "rm -f touched.txt",
@@ -995,7 +987,7 @@ def test_host_bash_rejects_executable_environment_hijacking(
 
 
 @pytest.mark.parametrize(
-    "command", ["LC_ALL=C git status", "env LC_ALL=C", "TZ=UTC date"]
+    "command", ["LC_ALL=C git status", "TZ=UTC printf ok"]
 )
 def test_host_bash_allows_safe_locale_environment_assignments(
     tmp_path: Path, command: str
@@ -1102,3 +1094,196 @@ async def test_consult_dynamic_doc_read_and_unknown_tool_fallback(
     assert unknown_result.is_error
     assert "missing_tool" in unknown_result.content
     store.close()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "base64",
+        "cal",
+        "chmod",
+        "chown",
+        "cmp",
+        "cut",
+        "date",
+        "dd",
+        "diff",
+        "env",
+        "file",
+        "hostname",
+        "id",
+        "install",
+        "jobs",
+        "jq",
+        "md5",
+        "ps",
+        "seq",
+        "shasum",
+        "sleep",
+        "stat",
+        "tee",
+        "tr",
+        "truncate",
+        "umask",
+        "uname",
+        "uniq",
+        "which",
+        "whoami",
+        "yes",
+    ],
+)
+def test_host_bash_dropped_executables_fail_at_boundary(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is not None
+    assert "not allowlisted" in error
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["base64 -oAGENTS.md", "base64 -i/path", "file -f/path"],
+)
+def test_host_bash_attached_operands_fail_at_executable_boundary(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is not None
+    assert "not allowlisted" in error
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git grep -O'echo PWNED > AGENTS.md' -- notes",
+        "git grep -O./pwn.sh -- notes",
+        "git grep --open-files-in-pager='echo PWNED > AGENTS.md' -- notes",
+        "git grep --open-files-in-p='git push' -- notes",
+        "git grep -O'git push' -- notes",
+    ],
+)
+async def test_host_bash_git_grep_pagers_never_execute(
+    tmp_path: Path, command: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    home = tmp_path / "home"
+    workspace.mkdir()
+    home.mkdir()
+    runtime = _workspace_runtime(workspace, home)
+
+    result = await runtime.invoke_direct(
+        "bash", {"command": command, "cwd": str(workspace)}
+    )
+
+    assert result.is_error
+    assert "[BASH_BLOCKED]" in result.content
+    assert not (workspace / "AGENTS.md").exists()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "head -n5 notes.txt",
+        "tail -n5 notes.txt",
+        "grep -f./patterns notes.txt",
+        "git -C. status",
+        "git log -n5",
+        "find -n5",
+    ],
+)
+def test_host_bash_attached_short_option_operands_are_rejected(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "head -n 5 notes.txt",
+        "tail -n 5 notes.txt",
+        "tail -f notes.txt",
+        "grep -rn 'TODO.*' src/",
+        "git -C . status --short",
+        "git -P log --grep='fix?'",
+        "git --no-pager log --oneline -n 1",
+        "pytest -k 'test_foo*' -x -q -v -s --tb short "
+        "-m smoke --maxfail 1 tests/",
+    ],
+)
+def test_host_bash_explicit_safe_options_are_allowed(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest -p myplugin tests/",
+        "pytest --basetemp=/tmp/results tests/",
+        "pytest --basetemp=denied tests/",
+        "pytest --result-log=results.txt tests/",
+        "pytest --junitxml=results.xml tests/",
+        "pytest -o cache_dir=denied tests/",
+        "pytest --confcutdir=denied tests/",
+        "python -m pytest --basetemp=denied tests/",
+    ],
+)
+def test_host_bash_pytest_plugin_and_output_paths_fail_closed(
+    tmp_path: Path, command: str
+) -> None:
+    denied = tmp_path / "denied"
+    denied.mkdir()
+
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), (denied,))
+
+    assert error is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["ls --unknown", "cat --unknown", "find --unknown", "git log --unknown"],
+)
+def test_host_bash_unknown_flags_fail_closed(
+    tmp_path: Path, command: str
+) -> None:
+    error = _validate_bash_command(command, tmp_path, (tmp_path,), ())
+
+    assert error is not None
+
+
+def test_host_bash_file_mutations_reject_symlink_and_source_escapes(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    denied = workspace / "denied"
+    workspace.mkdir()
+    outside.mkdir()
+    denied.mkdir()
+    (workspace / "notes.txt").write_text("safe", encoding="utf-8")
+    (workspace / "link").symlink_to(outside, target_is_directory=True)
+    commands = [
+        "cp /etc/passwd copy.txt",
+        "cp notes.txt /tmp/outside.txt",
+        "cp notes.txt link/out.txt",
+        "mv notes.txt ../outside.txt",
+        "ln notes.txt link/out.txt",
+        "mkdir link/subdir",
+        "rm -rf link",
+        "touch ../outside.txt",
+        "rmdir denied",
+    ]
+
+    for command in commands:
+        error = _validate_bash_command(
+            command, workspace, (workspace,), (denied,)
+        )
+        assert error is not None, command
