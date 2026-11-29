@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Audit all source, test, and script Python files for dead code and leaks."""
+
 from __future__ import annotations
 
 import ast
