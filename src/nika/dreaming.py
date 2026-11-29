@@ -31,6 +31,7 @@ from nextloop import (
     utc_now,
 )
 
+from .config import DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS
 from .db import NikaLedger
 from .memory_prefix import MAX_MEMORY_MD_LINES
 from .sessions import iter_surface_messages
@@ -38,9 +39,8 @@ from .wiki_registry import WikiRegistry
 
 logger = logging.getLogger(__name__)
 
-_UNTRUSTED_CLOSING_RE = re.compile(
-    r"</\s*untrusted_data\s*>", re.IGNORECASE
-)
+_TOOL_TRACE_CONTENT_CAP = 1200
+_UNTRUSTED_CLOSING_RE = re.compile(r"</\s*untrusted_data\s*>", re.IGNORECASE)
 _DANGEROUS_INJECTION_PATTERNS = (
     re.compile(r"ignore\s+(all\s+)?(previous|prior)\s+instructions", re.I),
     re.compile(r"(wipe|clear|delete|reset|truncate)\s+memory\.md", re.I),
@@ -84,9 +84,7 @@ class DreamingRunResult:
 def format_untrusted_trace_block(source_label: str, text: str) -> str:
     """Wrap external/tool/non-owner trace content in an unbreakable data tag."""
     safe_label = re.sub(r"[^a-zA-Z0-9_.:-]", "_", source_label)[:48]
-    safe_body = _UNTRUSTED_CLOSING_RE.sub(
-        "&lt;/untrusted_data&gt;", text
-    )
+    safe_body = _UNTRUSTED_CLOSING_RE.sub("&lt;/untrusted_data&gt;", text)
     return (
         f'<untrusted_data source="{safe_label}">\n'
         f"{safe_body.strip()}\n"
@@ -103,7 +101,7 @@ def should_run_catchup(
     now: datetime,
     *,
     has_new_traces: bool,
-    max_age_hours: int = 24,
+    max_age_hours: int = DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS,
 ) -> bool:
     """Return True if macOS sleep missed a Dreaming window and traces exist."""
     if not has_new_traces:
@@ -134,13 +132,13 @@ async def export_session_trace_for_dreaming(
                 tool_name = str(
                     raw_msg.get("name") or ev.payload.get("name") or "tool"
                 )
-                raw = str(raw_msg.get("content", ""))[:1200]
+                raw = str(raw_msg.get("content", ""))[:_TOOL_TRACE_CONTENT_CAP]
             else:
                 tool_name = str(ev.payload.get("name", "tool"))
-                raw = str(ev.payload.get("content", ""))[:1200]
-            lines.append(
-                format_untrusted_trace_block(f"tool:{tool_name}", raw)
-            )
+                raw = str(ev.payload.get("content", ""))[
+                    :_TOOL_TRACE_CONTENT_CAP
+                ]
+            lines.append(format_untrusted_trace_block(f"tool:{tool_name}", raw))
     return "\n".join(lines)
 
 
@@ -392,7 +390,10 @@ class DreamingEngine:
         return self._last_run_at
 
     async def run_if_catchup_due(
-        self, *, now: datetime, max_age_hours: int = 24
+        self,
+        *,
+        now: datetime,
+        max_age_hours: int = DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS,
     ) -> DreamingRunResult | None:
         """Run Dreaming once if sleep Catch-up window elapsed with new traces."""
         effective_last_run = self._last_run_at
@@ -410,9 +411,7 @@ class DreamingEngine:
             return None
         return await self.run_once(now_iso=now.isoformat())
 
-    async def _build_trace_bundle(
-        self, threads: Sequence[object]
-    ) -> str:
+    async def _build_trace_bundle(self, threads: Sequence[object]) -> str:
         blocks: list[str] = []
         for th in threads:
             sid = getattr(th, "last_session_id", None)

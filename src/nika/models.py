@@ -26,7 +26,7 @@ from nextloop import (
     ProviderError,
 )
 
-from .config import ModelEntry, NikaConfig, ProviderEntry
+from .config import DEFAULT_MODEL_ALIAS, ModelEntry, NikaConfig, ProviderEntry
 
 
 @dataclass(frozen=True)
@@ -85,9 +85,9 @@ def configured_model_alias(config: NikaConfig, specialist: str) -> str:
     main_route = config.specialists.get("main")
     if main_route is not None and main_route.model in config.models:
         return main_route.model
-    if "fast" in config.models:
-        return "fast"
-    return next(iter(config.models), "fast")
+    if DEFAULT_MODEL_ALIAS in config.models:
+        return DEFAULT_MODEL_ALIAS
+    return next(iter(config.models), DEFAULT_MODEL_ALIAS)
 
 
 class RoutingModelProvider:
@@ -99,7 +99,7 @@ class RoutingModelProvider:
         models: Mapping[str, ModelEntry],
         backends: Mapping[str, ModelProvider],
         specialist: str = "main",
-        model_alias: str = "fast",
+        model_alias: str = DEFAULT_MODEL_ALIAS,
         usage_recorder: UsageRecorder | None = None,
         daily_warn_usd: float = 0.0,
         budget_alert: BudgetAlertCallback | None = None,

@@ -20,6 +20,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
 
 import lark_oapi as lark  # type: ignore[import-untyped]
@@ -27,6 +28,7 @@ import lark_oapi.api.drive.v1 as drive_v1  # type: ignore
 import lark_oapi.api.im.v1 as im_v1  # type: ignore[import-untyped]
 from nextloop import PreviewEvent, PreviewKind
 
+from .attachments import DEFAULT_ATTACHMENT_MIME_TYPE
 from .contracts import (
     AttachmentRef,
     IngressEnvelope,
@@ -37,6 +39,14 @@ from .contracts import (
 )
 
 CARD_THROTTLE_SECONDS = 2.0
+
+
+class CardState(StrEnum):
+    RUNNING = "running"
+    NEED_DECISION = "need_decision"
+    FINAL = "final"
+    ERROR = "error"
+
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +92,7 @@ class ActionCardTransport(Protocol):
         text: str,
         *,
         thread_key: str = "",
-        state: str = "running",
+        state: str = CardState.RUNNING,
         approval_id: str = "",
     ) -> str: ...
 
@@ -92,7 +102,7 @@ class ActionCardTransport(Protocol):
         text: str,
         *,
         thread_key: str = "",
-        state: str = "running",
+        state: str = CardState.RUNNING,
         approval_id: str = "",
     ) -> None: ...
 
@@ -102,7 +112,7 @@ def build_cardkit2_payload(
     *,
     steps: Sequence[str] = (),
     thread_key: str = "",
-    state: str = "running",
+    state: str = CardState.RUNNING,
     approval_id: str = "",
 ) -> dict[str, Any]:
     """Build a CardKit 2.0 interactive card with collapsible steps & actions."""
@@ -142,7 +152,7 @@ def _card_action_buttons(
 ) -> list[dict[str, Any]]:
     if not thread_key.strip():
         return []
-    if state == "running":
+    if state == CardState.RUNNING:
         return [
             {
                 "tag": "button",
@@ -151,7 +161,7 @@ def _card_action_buttons(
                 "value": {"action": "stop", "thread_key": thread_key},
             }
         ]
-    if state == "need_decision":
+    if state == CardState.NEED_DECISION:
         return [
             {
                 "tag": "button",
@@ -222,7 +232,7 @@ class LarkApiFeishuTransport:
         text: str,
         *,
         thread_key: str = "",
-        state: str = "running",
+        state: str = CardState.RUNNING,
         approval_id: str = "",
     ) -> str:
         card = json.dumps(
@@ -281,7 +291,7 @@ class LarkApiFeishuTransport:
         text: str,
         *,
         thread_key: str = "",
-        state: str = "running",
+        state: str = CardState.RUNNING,
         approval_id: str = "",
     ) -> None:
         card = json.dumps(
@@ -376,7 +386,7 @@ class LarkApiFeishuTransport:
         mime_type = mimetypes.guess_type(filename)[0] or (
             "image/png"
             if file_key.startswith("img_")
-            else "application/octet-stream"
+            else DEFAULT_ATTACHMENT_MIME_TYPE
         )
         return content, filename, mime_type
 
@@ -405,7 +415,7 @@ class RecordedFeishuTransport:
         text: str,
         *,
         thread_key: str = "",
-        state: str = "running",
+        state: str = CardState.RUNNING,
         approval_id: str = "",
     ) -> str:
         self.action_card_states.append(
@@ -419,7 +429,7 @@ class RecordedFeishuTransport:
         text: str,
         *,
         thread_key: str = "",
-        state: str = "running",
+        state: str = CardState.RUNNING,
         approval_id: str = "",
     ) -> None:
         self.action_card_states.append(
@@ -497,7 +507,9 @@ class LiveStatusCardSession:
             if self.card_id is None:
                 try:
                     await self._set_card_id(
-                        await self._send_card(status_line, "running", "")
+                        await self._send_card(
+                            status_line, CardState.RUNNING, ""
+                        )
                     )
                     self.last_patch_at = now
                 except Exception as exc:  # noqa: BLE001
@@ -506,7 +518,9 @@ class LiveStatusCardSession:
                 return self.card_id or ""
             if now - self.last_patch_at >= CARD_THROTTLE_SECONDS:
                 try:
-                    await self._patch_card(status_line, "running", "")
+                    await self._patch_card(
+                        status_line, CardState.RUNNING, ""
+                    )
                     self.last_patch_at = now
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Card patch rate-limited/degraded: %s", exc)
@@ -517,7 +531,7 @@ class LiveStatusCardSession:
         self,
         final_text: str,
         *,
-        state: str = "final",
+        state: str = CardState.FINAL,
         approval_id: str = "",
     ) -> str:
         async with self._lock:

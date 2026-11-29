@@ -113,6 +113,9 @@ from .ops import (
     _atomic_output as _atomic_output,
 )
 from .ops import (
+    _CliEnv as _CliEnv,
+)
+from .ops import (
     _cmd_auth as _cmd_auth,
 )
 from .ops import (
@@ -230,13 +233,14 @@ def _cmd_serve(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
 def _build_parser(env: Mapping[str, str]) -> argparse.ArgumentParser:
     """Build single-source argparse subcommands bound directly to handlers."""
     default_repo = str(Path(__file__).resolve().parents[2])
-    default_db = env.get("NIKA_DB_PATH", ".local/nika.db")
+    cli_env = _CliEnv(env)
+    home = cli_env.home
     parser = argparse.ArgumentParser(prog="nika")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_chk = sub.add_parser("check")
     p_chk.add_argument("--repo-root", default=default_repo)
-    p_chk.add_argument("--db", default=default_db)
+    p_chk.add_argument("--db", default="")
     p_chk.add_argument("--config", default="")
     p_chk.set_defaults(handler=_cmd_check)
 
@@ -247,41 +251,38 @@ def _build_parser(env: Mapping[str, str]) -> argparse.ArgumentParser:
 
     p_auth = sub.add_parser("auth")
     p_auth.add_argument("auth_action", choices=["init", "reset"])
-    p_auth.add_argument("--home", default=env.get("NIKA_HOME", "~/.nika"))
+    p_auth.add_argument("--home", default=str(home.root))
     p_auth.add_argument("--password", default="")
     p_auth.set_defaults(handler=_cmd_auth)
 
     p_rel = sub.add_parser("reload")
-    p_rel.add_argument(
-        "--pid-file",
-        default=str(Path(env.get("NIKA_HOME", "~/.nika")) / "nika.pid"),
-    )
+    p_rel.add_argument("--pid-file", default=str(home.pid_path))
     p_rel.set_defaults(handler=_cmd_reload)
 
     p_bak = sub.add_parser("backup")
     p_bak.add_argument("--db", default="")
-    p_bak.add_argument("--home", default=env.get("NIKA_HOME", "~/.nika"))
+    p_bak.add_argument("--home", default=str(home.root))
     p_bak.add_argument("--out", required=True)
     p_bak.add_argument("--memory-dir", default="")
     p_bak.set_defaults(handler=_cmd_backup)
 
     p_exp = sub.add_parser("export")
     p_exp.add_argument("--db", default="")
-    p_exp.add_argument("--home", default=env.get("NIKA_HOME", "~/.nika"))
+    p_exp.add_argument("--home", default=str(home.root))
     p_exp.add_argument("--out", required=True)
     p_exp.set_defaults(handler=_cmd_export)
 
     p_rec = sub.add_parser("recover")
     p_rec.add_argument("--repo-root", default=default_repo)
     p_rec.add_argument("--db", default="")
-    p_rec.add_argument("--home", default=env.get("NIKA_HOME", "~/.nika"))
+    p_rec.add_argument("--home", default=str(home.root))
     p_rec.set_defaults(handler=_cmd_recover)
 
     p_srv = sub.add_parser("serve")
     p_srv.add_argument("--repo-root", default=default_repo)
-    p_srv.add_argument("--db", default=env.get("NIKA_DB_PATH", ""))
-    p_srv.add_argument("--host", default="127.0.0.1")
-    p_srv.add_argument("--port", type=int, default=8787)
+    p_srv.add_argument("--db", default=cli_env.db_path)
+    p_srv.add_argument("--host", default=None)
+    p_srv.add_argument("--port", type=int, default=None)
     p_srv.set_defaults(handler=_cmd_serve)
     return parser
 

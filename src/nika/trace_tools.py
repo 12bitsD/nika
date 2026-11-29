@@ -24,6 +24,7 @@ from nextloop import (
 )
 
 from .attachments import AttachmentStore
+from .config import DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS
 from .db import NikaLedger
 from .tools import NikaToolRuntime
 
@@ -90,7 +91,7 @@ async def purge_eligible_threads(
     store: EventStore,
     attachments: AttachmentStore | None = None,
     *,
-    retention_days: int = 30,
+    retention_days: int = DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS,
 ) -> list[str]:
     """Execute Contract 3.3 Stage-2 safe physical purge via store.delete_session."""
     eligible = await ledger.list_purgeable_threads(

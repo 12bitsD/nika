@@ -35,6 +35,7 @@ from .config import (
     SandboxProfileConfig,
     validate_colima_mount_paths,
 )
+from .contracts import ApprovalScope
 from .proc import run_bounded_process
 from .tools import NikaToolRuntime
 from .workspace import _sanitize_env, resolve_read_path
@@ -42,7 +43,7 @@ from .workspace import _sanitize_env, resolve_read_path
 _SAFE_CNAME_RE = re.compile(r"[^a-zA-Z0-9_.-]")
 _REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _GIT_REF_FORBIDDEN_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
-_SUBPROCESS_OUTPUT_LIMIT = 64 * 1024
+_DEFAULT_EXEC_TIMEOUT_SECONDS = 30.0
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +74,7 @@ class ExecBackend(Protocol):
         command: str,
         *,
         cwd: str = "",
-        max_seconds: float = 30.0,
+        max_seconds: float = _DEFAULT_EXEC_TIMEOUT_SECONDS,
         cancel: asyncio.Event | None = None,
         approved: bool = False,
     ) -> ExecResult: ...
@@ -84,7 +85,7 @@ class ExecBackend(Protocol):
 async def _run_subproc(
     argv: Sequence[str],
     *,
-    max_seconds: float = 30.0,
+    max_seconds: float = _DEFAULT_EXEC_TIMEOUT_SECONDS,
     cancel: asyncio.Event | None = None,
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
@@ -95,7 +96,6 @@ async def _run_subproc(
         env=env,
         max_seconds=max_seconds,
         cancel=cancel,
-        max_output_bytes=_SUBPROCESS_OUTPUT_LIMIT,
     )
     if result.cancelled:
         return ExecResult("", "Command cancelled", -1, cancelled=True)
@@ -147,14 +147,12 @@ class NoneExecBackend:
         command: str,
         *,
         cwd: str = "",
-        max_seconds: float = 30.0,
+        max_seconds: float = _DEFAULT_EXEC_TIMEOUT_SECONDS,
         cancel: asyncio.Event | None = None,
         approved: bool = False,
     ) -> ExecResult:
         del command, cwd, max_seconds, cancel, approved
-        raise PermissionError(
-            "Sandbox profile 'none' forbids shell execution."
-        )
+        raise PermissionError("Sandbox profile 'none' forbids shell execution.")
 
     async def close(self) -> None:
         return None
@@ -168,7 +166,7 @@ class DeviceLinkBackend:
         command: str,
         *,
         cwd: str = "",
-        max_seconds: float = 30.0,
+        max_seconds: float = _DEFAULT_EXEC_TIMEOUT_SECONDS,
         cancel: asyncio.Event | None = None,
         approved: bool = False,
     ) -> ExecResult:
@@ -196,7 +194,7 @@ class HostApprovedBackend:
         command: str,
         *,
         cwd: str = "",
-        max_seconds: float = 30.0,
+        max_seconds: float = _DEFAULT_EXEC_TIMEOUT_SECONDS,
         cancel: asyncio.Event | None = None,
         approved: bool = False,
     ) -> ExecResult:
@@ -345,7 +343,7 @@ class DockerPersistentBackend:
         command: str,
         *,
         cwd: str = "",
-        max_seconds: float = 30.0,
+        max_seconds: float = _DEFAULT_EXEC_TIMEOUT_SECONDS,
         cancel: asyncio.Event | None = None,
         approved: bool = False,
     ) -> ExecResult:
@@ -355,7 +353,7 @@ class DockerPersistentBackend:
         pid_file = f"/tmp/nika-exec-{new_id('e')[-12:]}.pid"
         quoted_pid_file = shlex.quote(pid_file)
         session_script = (
-            f'printf \'%s\' "$$" > {quoted_pid_file} ; '
+            f"printf '%s' \"$$\" > {quoted_pid_file} ; "
             f"exec /bin/sh -lc {shlex.quote(command)}"
         )
         exec_script = (
@@ -411,7 +409,7 @@ class DockerEphemeralBackend:
         command: str,
         *,
         cwd: str = "",
-        max_seconds: float = 30.0,
+        max_seconds: float = _DEFAULT_EXEC_TIMEOUT_SECONDS,
         cancel: asyncio.Event | None = None,
         approved: bool = False,
     ) -> ExecResult:
@@ -672,11 +670,15 @@ def register_sandbox_tools(
             backend, HostApprovedBackend
         )
         if requires_host_approval:
-            approved = runtime.consume_approval(ctx.session_id, "host_approved")
+            approved = runtime.consume_approval(
+                ctx.session_id, ApprovalScope.HOST_APPROVED
+            )
         res = await backend.execute(
             str(args["command"]),
             cwd=str(args.get("cwd", "")),
-            max_seconds=float(args.get("timeout_seconds", 30.0)),
+            max_seconds=float(
+                args.get("timeout_seconds", _DEFAULT_EXEC_TIMEOUT_SECONDS)
+            ),
             cancel=ctx.cancel,
             approved=approved,
         )
@@ -703,7 +705,9 @@ def register_sandbox_tools(
         if not _valid_git_ref(branch):
             return Completed(f"Invalid git ref: {branch}", is_error=True)
         target = resolve_read_path(repo_raw, roots)
-        if not runtime.consume_approval(ctx.session_id, "git_host_push"):
+        if not runtime.consume_approval(
+            ctx.session_id, ApprovalScope.GIT_HOST_PUSH
+        ):
             return Completed(
                 f"[NEED_DECISION] git_host_push to {remote}/{branch} for "
                 f"'{repo_raw}' requires a server-side owner approval grant "

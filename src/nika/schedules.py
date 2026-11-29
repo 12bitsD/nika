@@ -24,7 +24,7 @@ from nextloop import (
     utc_now,
 )
 
-from .contracts import IngressEnvelope, ReplyKind, ReplyTarget
+from .contracts import IngressEnvelope, IngressSource, ReplyKind, ReplyTarget
 from .db import NikaLedger, ScheduleRecord
 from .tools import NikaToolRuntime
 
@@ -244,7 +244,9 @@ def register_schedule_tools(
             expr=expr,
             prompt=prompt,
             next_run_at=next_run,
-            target_source=str(args.get("target_source", "feishu_dm")),
+            target_source=str(
+                args.get("target_source", IngressSource.FEISHU_DM)
+            ),
         )
         return Completed(
             f"Created schedule {created.schedule_id} "
