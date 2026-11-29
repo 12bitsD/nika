@@ -2,6 +2,7 @@
 exclude = [
   "**/.venv/**",
   "**/.local/**",
+  "**/.tower/**",
   "**/__pycache__/**",
   "**/.pytest_cache/**",
   "**/dist/**",

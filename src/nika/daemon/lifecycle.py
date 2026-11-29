@@ -1,0 +1,666 @@
+"""Daemon boot, health, SIGHUP reload, retirement, and shutdown lifecycle."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import logging
+import os
+import signal
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+import httpx
+from nextloop import ModelProvider, SQLiteEventStore
+
+from ..attachments import AttachmentStore
+from ..auth import SingleUserAuth
+from ..config import (
+    NikaConfig,
+    ensure_nika_home,
+    home_layout,
+    load_nika_config,
+    load_secrets_env,
+)
+from ..db import NikaLedger
+from ..delivery import SchedulerDeps
+from ..eval.runner import (
+    build_http_client,
+    build_openai_provider,
+    load_provider_settings,
+)
+from ..events import OutputEventBus
+from ..extensions import YomiExtensionEngine
+from ..feishu_live import (
+    FeishuCliEventBridge,
+    FeishuStateSyncListener,
+    FeishuWsBridge,
+)
+from ..http_app import NikaHttpServer
+from ..models import RoutingModelProvider
+from ..sandbox import SandboxManager
+from ..scheduler import NikaScheduler
+from ..schedules import ScheduleRunner
+from ..wiki_registry import WikiRegistry
+from .assembly import (
+    ConfiguredServeRuntime,
+    _build_optional_pocket,
+    _build_routing_provider_graph,
+    _build_serve_http,
+    _configured_ws_bridge,
+    _feishu_allowlist,
+    _lark_cli_available,
+    _select_feishu_transport,
+    build_configured_serve_runtime,
+)
+from .maintenance import _build_dreaming_engine, _ServeMaintenance
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ServeSpec:
+    """Resolved paths and bind address for `nika serve`."""
+
+    repo: Path
+    db_path: Path
+    cfg_path: Path
+    home_dir: Path
+    extensions_dir: Path
+    host: str
+    port: int
+
+
+async def _wait_stop_signal() -> None:
+    stop_ev = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop_ev.set)
+    try:
+        await stop_ev.wait()
+    finally:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.remove_signal_handler(sig)
+
+
+def _probe_cmd_ok(argv: Sequence[str]) -> bool:
+    try:
+        proc = subprocess.run(
+            list(argv), capture_output=True, text=True, timeout=5
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _memory_git_head(mem_dir: Path | None) -> str:
+    if mem_dir is None or not (mem_dir / ".git").exists():
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=mem_dir,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+@dataclass(frozen=True)
+class _ServeHooks:
+    load_config: Callable[..., Any] = load_nika_config
+    build_runtime: Callable[..., Any] = build_configured_serve_runtime
+    select_transport: Callable[..., Any] = _select_feishu_transport
+    build_provider_graph: Callable[..., Any] = _build_routing_provider_graph
+    build_dreaming: Callable[..., Any] = _build_dreaming_engine
+    configure_ws: Callable[..., Any] = _configured_ws_bridge
+    maintenance_type: Callable[..., Any] = _ServeMaintenance
+    probe_cmd: Callable[..., Any] = _probe_cmd_ok
+    memory_head: Callable[..., Any] = _memory_git_head
+    lark_cli_available: Callable[..., Any] = _lark_cli_available
+    wait_stop: Callable[..., Any] = _wait_stop_signal
+
+
+@dataclass
+class _ServeResources:
+    clients: list[httpx.AsyncClient] = field(default_factory=list)
+    ledger: NikaLedger | None = None
+    store: SQLiteEventStore | None = None
+    sched: NikaScheduler | None = None
+    server: NikaHttpServer | None = None
+    listener: FeishuStateSyncListener | None = None
+    ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
+    sandbox: SandboxManager | None = None
+    yomi: YomiExtensionEngine | None = None
+    poll_task: asyncio.Task[None] | None = None
+    hup_registered: bool = False
+    active_provider: ModelProvider | None = None
+    provider_http: httpx.AsyncClient | None = None
+    provider_cleanup_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    config_reload_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+
+
+def _load_serve_assets(
+    spec: ServeSpec, cfg: NikaConfig
+) -> tuple[SingleUserAuth | None, str, Path | None, WikiRegistry | None]:
+    home = home_layout(spec.home_dir)
+    ensure_nika_home(home.root)
+    auth = (
+        SingleUserAuth.from_file(home.auth_path, config=cfg.auth)
+        if home.auth_path.is_file()
+        else None
+    )
+    rl_path = spec.repo / "specialists" / "_shared" / "RED_LINES.md"
+    red_lines = rl_path.read_text(encoding="utf-8") if rl_path.is_file() else ""
+    mem_dir = (
+        cfg.runtime.memory_dir if cfg.runtime.memory_dir.is_dir() else None
+    )
+    wiki_reg = WikiRegistry(cfg.wikis) if cfg.wikis else None
+    home.pid_path.write_text(str(os.getpid()), encoding="utf-8")
+    return auth, red_lines, mem_dir, wiki_reg
+
+
+async def _close_model_provider(provider: ModelProvider) -> None:
+    close_fn = getattr(provider, "close", None)
+    if close_fn is None:
+        close_fn = getattr(provider, "aclose", None)
+    if close_fn is None:
+        return
+    result = close_fn()
+    if inspect.isawaitable(result):
+        await result
+
+
+async def _close_replaced_provider(
+    provider: ModelProvider | None, client: httpx.AsyncClient | None
+) -> None:
+    try:
+        if provider is not None:
+            await _close_model_provider(provider)
+    finally:
+        if client is not None:
+            await client.aclose()
+
+
+async def _retire_serve_runtime(
+    provider: ModelProvider | None,
+    client: httpx.AsyncClient | None,
+    wait_for: Sequence[asyncio.Task[None]],
+    sandbox: SandboxManager | None,
+) -> None:
+    try:
+        if wait_for:
+            await asyncio.gather(*wait_for, return_exceptions=True)
+        await _close_replaced_provider(provider, client)
+    finally:
+        if sandbox is not None:
+            await sandbox.close_all()
+
+
+def _track_replaced_provider(
+    resources: _ServeResources,
+    provider: ModelProvider | None,
+    client: httpx.AsyncClient | None,
+    *,
+    wait_for: Sequence[asyncio.Task[None]] = (),
+    sandbox: SandboxManager | None = None,
+) -> None:
+    if provider is None and client is None and sandbox is None:
+        return
+    if client is not None:
+        with suppress(ValueError):
+            resources.clients.remove(client)
+
+    async def _cleanup() -> None:
+        try:
+            await _retire_serve_runtime(provider, client, wait_for, sandbox)
+        except Exception:
+            logger.exception("Failed to retire replaced serve runtime")
+
+    task = asyncio.create_task(_cleanup())
+    resources.provider_cleanup_tasks.add(task)
+    task.add_done_callback(resources.provider_cleanup_tasks.discard)
+
+
+async def _stop_serve_background(
+    resources: _ServeResources, loop: asyncio.AbstractEventLoop
+) -> None:
+    if resources.hup_registered:
+        loop.remove_signal_handler(signal.SIGHUP)
+    if resources.poll_task is not None:
+        resources.poll_task.cancel()
+        await asyncio.gather(resources.poll_task, return_exceptions=True)
+    if resources.ws_bridge is not None:
+        await asyncio.to_thread(resources.ws_bridge.stop)
+    if resources.listener is not None:
+        await resources.listener.stop()
+    for task in tuple(resources.config_reload_tasks):
+        task.cancel()
+    if resources.config_reload_tasks:
+        await asyncio.gather(
+            *tuple(resources.config_reload_tasks), return_exceptions=True
+        )
+
+
+async def _close_serve_runtime(resources: _ServeResources, port: int) -> None:
+    if resources.yomi is not None:
+        await resources.yomi.run_lifecycle_hook("daemon_down", {"port": port})
+    if resources.server is not None:
+        await resources.server.close()
+    if resources.sched is not None:
+        await resources.sched.close()
+    if resources.sandbox is not None:
+        await resources.sandbox.close_all()
+    if resources.active_provider is not None:
+        await _close_model_provider(resources.active_provider)
+    if resources.provider_cleanup_tasks:
+        await asyncio.gather(
+            *tuple(resources.provider_cleanup_tasks), return_exceptions=True
+        )
+
+
+async def _close_serve_storage(resources: _ServeResources) -> None:
+    if resources.store is not None:
+        resources.store.close()
+    if resources.ledger is not None:
+        await resources.ledger.close()
+    for client in reversed(resources.clients):
+        await client.aclose()
+
+
+def _remove_owned_pid(home_dir: Path) -> None:
+    pid_file = home_layout(home_dir).pid_path
+    try:
+        owner = pid_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return
+    if owner == str(os.getpid()):
+        with suppress(OSError):
+            pid_file.unlink()
+
+
+async def _shutdown_serve(
+    resources: _ServeResources,
+    loop: asyncio.AbstractEventLoop,
+    spec: ServeSpec,
+) -> None:
+    await _stop_serve_background(resources, loop)
+    await _close_serve_runtime(resources, spec.port)
+    await _close_serve_storage(resources)
+    _remove_owned_pid(spec.home_dir)
+
+
+async def _refresh_status_health(
+    status_state: dict[str, Any],
+    mem_dir: Path | None,
+    ledger: NikaLedger,
+    *,
+    probe_cmd: Callable[[Sequence[str]], bool] = _probe_cmd_ok,
+    memory_head: Callable[[Path | None], str] = _memory_git_head,
+) -> None:
+    docker_ready, memory_head_value, latest_dreamed_at = await asyncio.gather(
+        asyncio.to_thread(probe_cmd, ["docker", "info", "--format", "{{.ID}}"]),
+        asyncio.to_thread(memory_head, mem_dir),
+        ledger.latest_dreamed_at(),
+    )
+    status_state.update(
+        docker_ready=docker_ready,
+        memory_head=memory_head_value,
+        latest_dreamed_at=latest_dreamed_at,
+    )
+
+
+def _feishu_ws_connected(
+    bridge: FeishuCliEventBridge | FeishuWsBridge | None,
+) -> bool:
+    return bridge is not None and bridge.connected
+
+
+def _resolve_serve_spec(spec: ServeSpec, cfg: NikaConfig) -> ServeSpec:
+    return replace(
+        spec,
+        host=spec.host or cfg.runtime.host,
+        port=spec.port if spec.port >= 0 else cfg.runtime.port,
+    )
+
+
+async def serve_async(
+    base_spec: ServeSpec,
+    env: Mapping[str, str],
+    *,
+    hooks: _ServeHooks | None = None,
+) -> int:
+    """Boot clients, ledger, packs, recovery, and HTTP daemon until stopped."""
+    runtime_hooks = hooks or _ServeHooks()
+    home = home_layout(base_spec.home_dir)
+    cfg = runtime_hooks.load_config(home.config_path)
+    spec = _resolve_serve_spec(base_spec, cfg)
+    auth, red_lines, mem_dir, wiki_reg = await asyncio.to_thread(
+        _load_serve_assets, spec, cfg
+    )
+    clients: list[httpx.AsyncClient] = []
+    resources = _ServeResources(clients=clients)
+    loop = asyncio.get_running_loop()
+    try:
+        merged_env = {
+            **load_secrets_env(home.secrets_path),
+            **dict(env),
+        }
+        use_routing = bool(cfg.providers and cfg.models)
+        settings = (
+            None
+            if use_routing
+            else load_provider_settings(merged_env, spec.cfg_path)
+        )
+        cb_http = httpx.AsyncClient(timeout=15.0)
+        clients.append(cb_http)
+        provider_http: httpx.AsyncClient | None = None
+        if settings is not None:
+            provider_http = build_http_client(settings)
+            clients.append(provider_http)
+
+        ledger = NikaLedger(spec.db_path)
+        resources.ledger = ledger
+        store: SQLiteEventStore | None = None
+        sched: NikaScheduler | None = None
+        server: NikaHttpServer | None = None
+        listener: FeishuStateSyncListener | None = None
+        ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
+        sandbox: SandboxManager | None = None
+        yomi: YomiExtensionEngine | None = None
+        poll_task: asyncio.Task[None] | None = None
+        hup_registered = False
+        try:
+            store = SQLiteEventStore(str(spec.db_path))
+            bus = OutputEventBus(ledger)
+            atts = AttachmentStore(
+                cfg.runtime.attachments_dir,
+                ttl_days=cfg.runtime.attachments_ttl_days,
+            )
+            tx, feishu_credentials = runtime_hooks.select_transport(
+                cfg, merged_env
+            )
+            allowlist = _feishu_allowlist(cfg, feishu_credentials, merged_env)
+            listener = FeishuStateSyncListener(bus=bus, transport=tx)
+            yomi = YomiExtensionEngine(spec.extensions_dir)
+            status_state: dict[str, Any] = {
+                "latest_dreamed_at": None,
+                "docker_ready": False,
+                "memory_head": "",
+                "config_reloads": 0,
+                "feishu_live": feishu_credentials is not None,
+            }
+            configured = runtime_hooks.build_runtime(
+                repo_root=spec.repo,
+                cfg=cfg,
+                store=store,
+                ledger=ledger,
+                yomi=yomi,
+                env=merged_env,
+                callback_http=cb_http,
+                lark_cli_available=runtime_hooks.lark_cli_available(),
+            )
+            sandbox = configured.sandbox
+            resources.sandbox = sandbox
+            wiki_reg = configured.wiki_registry
+            runtime = configured.runtime
+            packs = configured.packs
+            specialist_tools = configured.specialist_tools
+            specialist_mcp_configs = configured.specialist_mcp_configs
+            await yomi.run_lifecycle_hook("daemon_up", {"port": spec.port})
+
+            p_adapter = _build_optional_pocket(merged_env, cb_http, tx)
+            provider_resolver: Callable[[str], ModelProvider] | None = None
+            main_routing: RoutingModelProvider | None = None
+            if use_routing:
+                main_routing, provider_resolver = (
+                    runtime_hooks.build_provider_graph(cfg, merged_env, ledger)
+                )
+                resources.active_provider = main_routing
+            else:
+                assert settings is not None and provider_http is not None
+                resources.active_provider = build_openai_provider(
+                    settings, provider_http
+                )
+                resources.provider_http = provider_http
+            assert resources.active_provider is not None
+            dreaming = runtime_hooks.build_dreaming(
+                cfg=cfg,
+                ledger=ledger,
+                store=store,
+                memory_dir=mem_dir,
+                wiki_registry=wiki_reg,
+                main_routing=main_routing,
+                fallback_provider=resources.active_provider,
+            )
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=ledger,
+                    store=store,
+                    provider=resources.active_provider,
+                    provider_resolver=provider_resolver,
+                    runtime=runtime,
+                    packs=packs,
+                    feishu_transport=tx,
+                    on_feishu_card_created=listener.register_card,
+                    shared_skills_dir=spec.repo / "skills",
+                    pocket_callback_sender=(
+                        p_adapter.deliver_callback if p_adapter else None
+                    ),
+                    event_bus=bus,
+                    memory_dir=mem_dir,
+                    red_lines=red_lines,
+                    specialist_tools=specialist_tools,
+                    specialist_mcp_configs=specialist_mcp_configs,
+                )
+            )
+            schedule_runner = ScheduleRunner(
+                ledger,
+                sched.ingest,
+                owner_dm_channel=merged_env.get("NIKA_OWNER_DM_CHANNEL", ""),
+            )
+            ws_bridge = runtime_hooks.configure_ws(
+                cfg=cfg,
+                credentials=feishu_credentials,
+                scheduler=sched,
+                transport=tx,
+                attachments=atts,
+                allowlist=allowlist,
+                env=merged_env,
+            )
+            maintenance = runtime_hooks.maintenance_type(
+                cfg=cfg,
+                ledger=ledger,
+                store=store,
+                attachments=atts,
+                dreaming=dreaming,
+            )
+            reload_lock = asyncio.Lock()
+
+            async def _poll_schedules() -> None:
+                while True:
+                    try:
+                        await schedule_runner.poll_due()
+                        await _refresh_status_health(
+                            status_state,
+                            mem_dir,
+                            ledger,
+                            probe_cmd=runtime_hooks.probe_cmd,
+                            memory_head=runtime_hooks.memory_head,
+                        )
+                        async with reload_lock:
+                            await maintenance.poll()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("Schedule polling failed")
+                    await asyncio.sleep(30.0)
+
+            def _status_provider() -> dict[str, Any]:
+                return {
+                    "status": "ok",
+                    "db": str(spec.db_path),
+                    "db_ready": True,
+                    "feishu_ws": _feishu_ws_connected(ws_bridge),
+                    "schedule_runner_running": bool(
+                        poll_task is not None and not poll_task.done()
+                    ),
+                    **status_state,
+                }
+
+            async def _reload_config_async() -> None:
+                assert sched is not None
+                async with reload_lock:
+                    previous_provider = resources.active_provider
+                    previous_http = resources.provider_http
+                    previous_sandbox = resources.sandbox
+                    previous_tasks = tuple(sched._bg_tasks)
+                    next_provider: ModelProvider | None = None
+                    next_http: httpx.AsyncClient | None = None
+                    next_configured: ConfiguredServeRuntime | None = None
+                    try:
+                        next_cfg = runtime_hooks.load_config(home.config_path)
+                        next_env = {
+                            **load_secrets_env(home.secrets_path),
+                            **dict(env),
+                        }
+                        next_configured = runtime_hooks.build_runtime(
+                            repo_root=spec.repo,
+                            cfg=next_cfg,
+                            store=store,
+                            ledger=ledger,
+                            yomi=yomi,
+                            env=next_env,
+                            callback_http=cb_http,
+                            lark_cli_available=(
+                                runtime_hooks.lark_cli_available()
+                            ),
+                        )
+                        next_resolver: Callable[[str], ModelProvider] | None = (
+                            None
+                        )
+                        if next_cfg.providers and next_cfg.models:
+                            next_provider, next_resolver = (
+                                runtime_hooks.build_provider_graph(
+                                    next_cfg, next_env, ledger
+                                )
+                            )
+                        else:
+                            next_settings = load_provider_settings(
+                                next_env, spec.cfg_path
+                            )
+                            next_http = build_http_client(next_settings)
+                            clients.append(next_http)
+                            next_provider = build_openai_provider(
+                                next_settings, next_http
+                            )
+                        assert next_provider is not None
+                        next_dreaming = runtime_hooks.build_dreaming(
+                            cfg=next_cfg,
+                            ledger=ledger,
+                            store=store,
+                            memory_dir=mem_dir,
+                            wiki_registry=next_configured.wiki_registry,
+                            main_routing=(
+                                next_provider
+                                if isinstance(
+                                    next_provider, RoutingModelProvider
+                                )
+                                else None
+                            ),
+                            fallback_provider=next_provider,
+                        )
+                    except Exception:
+                        _track_replaced_provider(
+                            resources,
+                            next_provider,
+                            next_http,
+                            sandbox=(
+                                next_configured.sandbox
+                                if next_configured is not None
+                                else None
+                            ),
+                        )
+                        logger.exception(
+                            "Failed to reload Nika config; keeping current"
+                        )
+                        return
+                    assert next_provider is not None
+                    deps = sched._deps
+                    next_configured.runtime.handoff_sessions_from(deps.runtime)
+                    deps.runtime = next_configured.runtime
+                    deps.packs = next_configured.packs
+                    deps.specialist_tools = next_configured.specialist_tools
+                    deps.specialist_mcp_configs = (
+                        next_configured.specialist_mcp_configs
+                    )
+                    sched._register_orchestration_tools()
+                    resources.active_provider = next_provider
+                    resources.provider_http = next_http
+                    resources.sandbox = next_configured.sandbox
+                    sched.set_provider(next_provider)
+                    sched.set_provider_resolver(next_resolver)
+                    maintenance.reconfigure(next_cfg, next_dreaming)
+                    _track_replaced_provider(
+                        resources,
+                        previous_provider,
+                        previous_http,
+                        wait_for=previous_tasks,
+                        sandbox=previous_sandbox,
+                    )
+                    status_state["config_reloads"] += 1
+
+            def _reload_config() -> None:
+                task = asyncio.create_task(_reload_config_async())
+                resources.config_reload_tasks.add(task)
+                task.add_done_callback(resources.config_reload_tasks.discard)
+
+            await _refresh_status_health(
+                status_state,
+                mem_dir,
+                ledger,
+                probe_cmd=runtime_hooks.probe_cmd,
+                memory_head=runtime_hooks.memory_head,
+            )
+            server = _build_serve_http(
+                sched,
+                p_adapter,
+                merged_env,
+                bus=bus,
+                ledger=ledger,
+                auth=auth,
+                attachments=atts,
+                status_provider=_status_provider,
+                feishu_allowlist=allowlist,
+            )
+            listener.start()
+            loop.add_signal_handler(signal.SIGHUP, _reload_config)
+            hup_registered = True
+            await sched.recover()
+            bound = await server.start(spec.host, spec.port)
+            if ws_bridge is not None:
+                ws_bridge.start(loop)
+            poll_task = asyncio.create_task(_poll_schedules())
+            print(json.dumps({"status": "serving", "port": bound}), flush=True)
+            await runtime_hooks.wait_stop()
+        finally:
+            resources.ledger = ledger
+            resources.store = store
+            resources.sched = sched
+            resources.server = server
+            resources.listener = listener
+            resources.ws_bridge = ws_bridge
+            resources.yomi = yomi
+            resources.poll_task = poll_task
+            resources.hup_registered = hup_registered
+    finally:
+        await _shutdown_serve(resources, loop, spec)
+    return 0

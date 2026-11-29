@@ -1,0 +1,1234 @@
+"""Scheduler Delivery regression scenarios consolidated from Rounds 1-10."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sqlite3
+import stat
+from collections.abc import (
+    AsyncIterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+from nextloop import (
+    CandidateRequest,
+    Completed,
+    EventType,
+    FinalMessage,
+    FinishReason,
+    LoopConfig,
+    ModelProvider,
+    ModelResponse,
+    NewEvent,
+    SQLiteEventStore,
+    ToolCall,
+    ToolConfig,
+    ToolContext,
+    ToolEffect,
+    ToolExecutionMode,
+    ToolSpec,
+    TurnOutcome,
+    TurnStatus,
+)
+from support import (
+    LocalPocketContractServer,
+    SchedulerStack,
+    build_ledger_store,
+    integration_stack,
+    load_integration_packs,
+    pocket_http_client,
+    register_integration_tools,
+    scheduler_stack,
+    seed_crash_states,
+)
+
+from nika.attachments import AttachmentStore
+from nika.config import WikiRepoConfig
+from nika.contracts import (
+    ControlAction,
+    ControlActionKind,
+    IngressEnvelope,
+    OutputEvent,
+    ReplyKind,
+    ReplyTarget,
+    ReportStatus,
+    SessionIdentity,
+    SpecialistId,
+    TaskKind,
+    TaskStatus,
+)
+from nika.db import NikaLedger
+from nika.delivery import SchedulerDeps, TaskDeliveryOwner
+from nika.events import OutputEventBus
+from nika.feishu import (
+    FeishuAdapter,
+    FeishuInboundEvent,
+    LiveStatusCardSession,
+    PreviewProgressBridge,
+    RecordedFeishuTransport,
+)
+from nika.feishu_live import FeishuStateSyncListener
+from nika.lark_tools import CliResult, register_lark_cli_tools
+from nika.ledger_records import ChildTaskSpec, TaskRecord
+from nika.orchestration import CONSULT_FORBIDDEN_TOOLS, _require_consult_args
+from nika.packs import SpecialistPack
+from nika.pocket import (
+    PocketCallbackNotice,
+)
+from nika.scheduler import NikaScheduler
+from nika.tools import NikaToolRuntime, OutermostToolRuntime
+from nika.trace_tools import purge_eligible_threads
+from nika.wiki_registry import WikiRegistry
+
+
+@dataclass
+class _Harness:
+    ledger: NikaLedger
+    sched: NikaScheduler
+    feishu: FeishuAdapter
+    tx: RecordedFeishuTransport
+
+
+@asynccontextmanager
+async def _harness(
+    tmp_path: Path, provider: ModelProvider
+) -> AsyncIterator[_Harness]:
+    storage = build_ledger_store(tmp_path / "nika.db")
+    ledger = storage.ledger
+    store = storage.store
+    try:
+        tx = RecordedFeishuTransport()
+        runtime = NikaToolRuntime()
+        srv = LocalPocketContractServer(agent_token="tok")
+        async with pocket_http_client(srv) as client:
+            register_integration_tools(
+                tmp_path,
+                runtime,
+                store,
+                ledger,
+                client=client,
+                isolated_mounts=True,
+            )
+            packs = load_integration_packs(runtime)
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=ledger,
+                    store=store,
+                    provider=provider,
+                    runtime=runtime,
+                    packs=packs,
+                    feishu_transport=tx,
+                )
+            )
+            feishu = FeishuAdapter(
+                scheduler=sched, allowlist=frozenset({"ou_owner"})
+            )
+            try:
+                yield _Harness(
+                    ledger=ledger, sched=sched, feishu=feishu, tx=tx
+                )
+            finally:
+                await sched.close()
+    finally:
+        await storage.close()
+
+
+class _SuccessfulProvider:
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del request, attempt, cancel
+        return ModelResponse(content="ok", finish_reason=FinishReason.STOP)
+
+
+def _coder_consult_step(request: CandidateRequest) -> ModelResponse:
+    tool_msgs = [m.content or "" for m in request.messages if m.role == "tool"]
+    if not tool_msgs:
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "nested_bad",
+                    "consult_peer",
+                    '{"specialist":"eval","artifact":"x","question":"y"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+    assert any("depth >= 1" in tm for tm in tool_msgs)
+    return ModelResponse(
+        content="BLIND_VERDICT: drop AbstractFactory, use plain dict.",
+        finish_reason=FinishReason.STOP,
+    )
+
+
+class _ConsultAndDepthProvider:
+    def __init__(self) -> None:
+        self.consult_messages: list[tuple[str, ...]] = []
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_prompt = request.messages[0].content or ""
+        if "你是 coder" in sys_prompt:
+            self.consult_messages.append(
+                tuple(m.content or "" for m in request.messages[1:])
+            )
+            return _coder_consult_step(request)
+        if not any(m.role == "tool" for m in request.messages):
+            args_json = '{"specialist":"coder","artifact":"class AbstractFactory: pass","question":"too complex?"}'
+            return ModelResponse(
+                tool_calls=(ToolCall("cp_1", "consult_peer", args_json),),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        return ModelResponse(
+            content="Adopted peer verdict: use plain dict.",
+            finish_reason=FinishReason.STOP,
+        )
+
+
+class _FollowupAndHandoffProvider:
+    def __init__(self) -> None:
+        self.specialists_called: list[str] = []
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        user_p = request.messages[-1].content or ""
+        is_coder = "你是 coder" in sys_p
+        self.specialists_called.append("coder" if is_coder else "main")
+        if not is_coder:
+            if "修代码" in user_p:
+                return ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            "d_c",
+                            "dispatch_task",
+                            '{"specialist":"coder","goal":"fix module"}',
+                        ),
+                    ),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            return ModelResponse(
+                content="main handled alarm", finish_reason=FinishReason.STOP
+            )
+        if "闹钟" in user_p:
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "r_ho",
+                        "report_task",
+                        '{"status":"handoff","summary":"alarm for main"}',
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "r_ok",
+                    "report_task",
+                    '{"status":"done","summary":"coder fixed it"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+def _coder_self_consult_step(
+    tool_msgs: list[str],
+) -> tuple[ModelResponse, str]:
+    if not tool_msgs:
+        args_json = '{"specialist":"coder","artifact":"x","question":"y"}'
+        return (
+            ModelResponse(
+                tool_calls=(ToolCall("self_cp", "consult_peer", args_json),),
+                finish_reason=FinishReason.TOOL_CALLS,
+            ),
+            "",
+        )
+    return (
+        ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "r_done",
+                    "report_task",
+                    '{"status":"done","summary":"checked"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        ),
+        tool_msgs[-1],
+    )
+
+
+class _ConsultIsolationAndSelfBlockProvider:
+    def __init__(self) -> None:
+        self.consult_tool_names: tuple[str, ...] = ()
+        self.self_consult_err: str = ""
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        user_p = request.messages[-1].content or ""
+        tool_msgs = [
+            m.content or "" for m in request.messages if m.role == "tool"
+        ]
+        if "你是 coder" in sys_p and "[Peer Review Question]" in user_p:
+            self.consult_tool_names = tuple(t.name for t in request.tools)
+            return ModelResponse(
+                content="read-only peer ok", finish_reason=FinishReason.STOP
+            )
+        if "你是 coder" in sys_p:
+            resp, err = _coder_self_consult_step(tool_msgs)
+            if err:
+                self.self_consult_err = err
+            return resp
+        if "self_test" in user_p:
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "d_self",
+                        "dispatch_task",
+                        '{"specialist":"coder","goal":"try self consult"}',
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if not tool_msgs:
+            args_json = (
+                '{"specialist":"coder","artifact":"a=1","question":"ok?"}'
+            )
+            return ModelResponse(
+                tool_calls=(ToolCall("cp_ro", "consult_peer", args_json),),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        return ModelResponse(content="done", finish_reason=FinishReason.STOP)
+
+
+async def _noop_tool(
+    args: Mapping[str, Any], ctx: ToolContext
+) -> Completed:
+    return Completed("ok")
+
+
+async def test_drain_surfaces_background_runner_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _harness(
+        tmp_path, _SuccessfulProvider()
+    ) as h:
+
+        async def _crash_loop_run(ctx: Any) -> Any:
+            del ctx
+            raise RuntimeError("runner exploded")
+
+        monkeypatch.setattr(h.sched._loop, "run", _crash_loop_run)
+        await h.feishu.handle_event(
+            FeishuInboundEvent(
+                "om_crash",
+                "ou_owner",
+                "oc_crash",
+                thread_id="omt_crash",
+                text="trigger runner crash",
+            )
+        )
+        with pytest.raises(RuntimeError, match="runner exploded"):
+            await h.sched.drain()
+        tasks = await h.ledger.list_tasks_for_thread("feishu:thread:omt_crash")
+        assert len(tasks) == 1
+        assert tasks[0].status == TaskStatus.FAILED
+
+
+async def test_all_five_specialist_packs_load_and_enforce_scopes(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "nika.db")
+    runtime = NikaToolRuntime()
+    srv = LocalPocketContractServer(agent_token="tok")
+    async with pocket_http_client(srv) as client:
+        register_integration_tools(
+            tmp_path,
+            runtime,
+            storage.store,
+            storage.ledger,
+            client=client,
+            isolated_mounts=True,
+        )
+        packs = load_integration_packs(runtime)
+        assert set(packs.keys()) == {
+            SpecialistId.MAIN,
+            SpecialistId.TOP_TALENT,
+            SpecialistId.CODER,
+            SpecialistId.DOC_RESEARCH,
+            SpecialistId.EVAL,
+        }
+        assert "bash" not in packs[SpecialistId.MAIN].tools
+        assert "bash" not in packs[SpecialistId.DOC_RESEARCH].tools
+        assert "write" not in packs[SpecialistId.EVAL].tools
+        assert "wiki" not in packs[SpecialistId.TOP_TALENT].tools
+        assert "bash" in packs[SpecialistId.CODER].tools
+    await storage.close()
+
+
+async def test_consult_peer_clean_context_and_depth1_hard_cap(
+    tmp_path: Path,
+) -> None:
+    provider = _ConsultAndDepthProvider()
+    async with _harness(tmp_path, provider) as h:
+        await h.feishu.handle_event(
+            FeishuInboundEvent(
+                "om_secret_chat",
+                "ou_owner",
+                "oc_c",
+                thread_id="omt_c",
+                text="PRIVATE_CHAT_TOKEN_991: review my design",
+            )
+        )
+        await h.sched.drain()
+        assert len(provider.consult_messages) == 2
+        peer_seen = "\n".join(provider.consult_messages[0])
+        assert "AbstractFactory" in peer_seen
+        assert all(
+            "PRIVATE_CHAT_TOKEN_991" not in "\n".join(m)
+            for m in provider.consult_messages
+        )
+        tasks = await h.ledger.list_tasks_for_thread("feishu:thread:omt_c")
+        consults = [t for t in tasks if t.kind == TaskKind.CONSULT]
+        assert len(consults) == 1 and consults[0].depth == 1
+
+
+async def test_thread_1hop_followup_and_handoff_back_to_main(
+    tmp_path: Path,
+) -> None:
+    provider = _FollowupAndHandoffProvider()
+    async with _harness(tmp_path, provider) as h:
+        await h.feishu.handle_event(
+            FeishuInboundEvent(
+                "om_1", "ou_owner", "oc_1", thread_id="omt_h", text="修代码"
+            )
+        )
+        await h.sched.drain()
+        assert provider.specialists_called == ["main", "coder"]
+        provider.specialists_called.clear()
+        await h.feishu.handle_event(
+            FeishuInboundEvent(
+                "om_2", "ou_owner", "oc_1", thread_id="omt_h", text="再补个断言"
+            )
+        )
+        await h.sched.drain()
+        assert provider.specialists_called == ["coder"]
+        provider.specialists_called.clear()
+        await h.feishu.handle_event(
+            FeishuInboundEvent(
+                "om_3",
+                "ou_owner",
+                "oc_1",
+                thread_id="omt_h",
+                text="顺便定个明早闹钟",
+            )
+        )
+        await h.sched.drain()
+        assert provider.specialists_called == ["coder", "main"]
+        assert "main handled alarm" in h.tx.final_card_texts[-1]
+
+
+async def test_stage3_blind_review_regressions(tmp_path: Path) -> None:
+    provider = _ConsultIsolationAndSelfBlockProvider()
+    async with _harness(tmp_path, provider) as h:
+        await h.feishu.handle_event(
+            FeishuInboundEvent(
+                "om_ro", "ou_owner", "oc_r", thread_id="omt_r1", text="ro_check"
+            )
+        )
+        await h.sched.drain()
+        assert "write" not in provider.consult_tool_names
+        assert "edit" not in provider.consult_tool_names
+        assert "bash" not in provider.consult_tool_names
+        assert "read" in provider.consult_tool_names
+        await h.feishu.handle_event(
+            FeishuInboundEvent(
+                "om_sc",
+                "ou_owner",
+                "oc_r",
+                thread_id="omt_r2",
+                text="self_test",
+            )
+        )
+        await h.sched.drain()
+        assert "itself" in provider.self_consult_err
+
+
+async def test_atomic_handoff_child_and_null_origin_cap(tmp_path: Path) -> None:
+    ledger = NikaLedger(tmp_path / "nika.db")
+    try:
+        root = await ledger.create_child_task(
+            ChildTaskSpec(
+                parent_task_id="synthetic_root",
+                origin_event_id=None,
+                origin_call_id="c0",
+                thread_key="feishu:thread:omt_atomic",
+                kind=TaskKind.DISPATCH,
+                specialist=SpecialistId.CODER,
+                depth=0,
+                prompt="alarm task",
+                reply_target=None,
+            )
+        )
+        await ledger.record_report(
+            root.task_id, ReportStatus.HANDOFF, "reroute to main"
+        )
+        await ledger.settle_delivered(root.task_id, "fm_ho", "reroute to main")
+        active = await ledger.get_active_task("feishu:thread:omt_atomic")
+        ho_child = await ledger.get_handoff_child(root.task_id)
+        assert active is not None and ho_child is not None
+        assert active.task_id == ho_child.task_id
+        assert ho_child.specialist == SpecialistId.MAIN
+        assert ho_child.status == TaskStatus.QUEUED
+        assert ho_child.origin_event_id == "synthetic_root"
+        assert await ledger.count_handoffs(ho_child.origin_event_id) == 1
+    finally:
+        await ledger.close()
+
+
+async def test_consult_excludes_v2_mutations_and_accepts_string_pack_keys(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "consult-v2.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    runtime = NikaToolRuntime()
+    for name in ("read", *CONSULT_FORBIDDEN_TOOLS):
+        runtime.register(
+            ToolSpec(
+                name=name,
+                description=name,
+                parameters={"type": "object", "properties": {}},
+                mode=ToolExecutionMode.PARALLEL,
+                effect=ToolEffect.READ_ONLY,
+            ),
+            _noop_tool,
+        )
+    pack = SpecialistPack(
+        specialist=SpecialistId.CODER,
+        loop_config=LoopConfig(system_prompt="coder"),
+        tools=frozenset(("read", *CONSULT_FORBIDDEN_TOOLS)),
+        skills=(),
+    )
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=_ConsultIsolationAndSelfBlockProvider(),
+            runtime=runtime,
+            packs={SpecialistId.CODER: pack},
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    try:
+        task = await ledger.create_child_task(
+            ChildTaskSpec(
+                parent_task_id="parent_v2",
+                origin_event_id="parent_v2",
+                origin_call_id="review_v2",
+                thread_key="web:consult_v2",
+                kind=TaskKind.CONSULT,
+                specialist=SpecialistId.CODER,
+                depth=1,
+                prompt="review only",
+            )
+        )
+        scoped, _ = sched._assemble_runtime_and_config(task, pack, ())
+        visible = {spec.name for spec in scoped.catalog()}
+        assert "read" in visible
+        assert visible.isdisjoint(CONSULT_FORBIDDEN_TOOLS)
+        assert {
+            "sandbox_bash",
+            "git_host_push",
+            "lark_full",
+            "wiki_propose_or_write",
+            "schedule_ctl",
+        }.issubset(CONSULT_FORBIDDEN_TOOLS)
+        ident = SessionIdentity(
+            session_id="sess_string_keys",
+            task_id="task_string_keys",
+            specialist=SpecialistId.MAIN,
+            kind=TaskKind.INGRESS,
+        )
+        _, target, prompt = _require_consult_args(
+            ident,
+            {"specialist": "coder", "artifact": "code", "question": "safe?"},
+            {"coder": pack},
+        )
+        assert target == SpecialistId.CODER
+        assert "code" in prompt and "safe?" in prompt
+    finally:
+        try:
+            await sched.close()
+        finally:
+            store.close()
+            await ledger.close()
+
+
+async def test_crash_recovery_redelivers_unwedges_and_resumes_queued(
+    tmp_path: Path,
+) -> None:
+    async with integration_stack(tmp_path) as st:
+        pend_id, mid_id, q_id = await seed_crash_states(
+            st.ledger, st.store
+        )
+        report = await st.sched.recover()
+        await st.sched.drain()
+        assert (
+            report.redelivered,
+            report.failed_interrupted,
+            report.resumed_queued,
+        ) == (1, 1, 1)
+        t_pend = await st.ledger.get_task(pend_id)
+        t_mid = await st.ledger.get_task(mid_id)
+        t_q = await st.ledger.get_task(q_id)
+        assert t_pend is not None and t_pend.status == TaskStatus.DONE
+        assert t_mid is not None and t_mid.status == TaskStatus.INTERRUPTED
+        assert await st.ledger.get_active_task("feishu:dm:ev_mid") is None
+        assert t_q is not None and t_q.status == TaskStatus.DONE
+        assert any("RECOVERED_FINAL_OK" in t for t in st.tx.final_card_texts)
+        assert any(
+            "ACK:queued before crash" in t for t in st.tx.final_card_texts
+        )
+
+
+class _FailingCardTransport(RecordedFeishuTransport):
+    async def send_card(self, channel_id: str, text: str) -> str:
+        del channel_id, text
+        raise RuntimeError("send unavailable")
+
+    async def patch_card(self, card_id: str, text: str) -> None:
+        del card_id, text
+        raise RuntimeError("patch unavailable")
+
+
+async def _ingress(
+    ledger: NikaLedger,
+    *,
+    event_id: str = "feishu:om_task",
+    thread_key: str = "feishu:dm:oc_task",
+    reply_target: ReplyTarget | None = None,
+) -> TaskRecord:
+    decision = await ledger.accept_ingress(
+        IngressEnvelope(
+            event_id=event_id,
+            source="pocket"
+            if thread_key.startswith("pocket:")
+            else "feishu_dm",
+            thread_key=thread_key,
+            prompt="perform the requested operation",
+            reply_target=reply_target
+            or ReplyTarget(ReplyKind.FEISHU_CARD, "oc_task"),
+        )
+    )
+    assert decision.task is not None
+    return decision.task
+
+
+async def _assert_real_denial_grants_exact_scope(
+    st: SchedulerStack,
+    task: TaskRecord,
+    denial: str,
+    scope: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await st.ledger.record_report(
+        task.task_id, ReportStatus.NEED_DECISION, denial
+    )
+    await st.ledger.set_task_status(task.task_id, TaskStatus.NEED_DECISION)
+    monkeypatch.setattr(st.sched, "_spawn_runner", lambda *args: None)
+    result = await st.sched.apply_control(
+        ControlAction(
+            action=ControlActionKind.DECIDE,
+            thread_key=task.thread_key,
+            source="web",
+            decision="approve",
+            approval_id=task.task_id,
+        )
+    )
+    assert result["ok"] is True
+    assert st.runtime._approvals.get(task.session_id) == {scope: 1}
+    resumed = await st.ledger.get_task(task.task_id)
+    assert resumed is not None and resumed.pending_approval_scope == ""
+    await st.ledger.set_task_status(task.task_id, TaskStatus.NEED_DECISION)
+    repaused = await st.ledger.get_task(task.task_id)
+    assert repaused is not None and repaused.pending_approval_scope == ""
+    assert st.runtime.consume_approval(task.session_id, scope)
+    assert not st.runtime.consume_approval(task.session_id, scope)
+
+
+def _real_wiki_denial(
+    root: Path,
+    rel_path: str,
+    default_write_dir: str,
+    existing_content: str = "",
+) -> str:
+    root.mkdir(parents=True, exist_ok=True)
+    if existing_content:
+        (root / rel_path).write_text(existing_content, encoding="utf-8")
+    registry = WikiRegistry(
+        {
+            "personal": WikiRepoConfig(
+                name="personal",
+                root_path=root,
+                default_write_dir=default_write_dir,
+            )
+        }
+    )
+    with pytest.raises(PermissionError) as caught:
+        registry.propose_or_write_sync("personal", rel_path, "replacement")
+    return str(caught.value)
+
+
+async def test_final_card_failure_is_raised_and_delivery_remains_recoverable(
+    tmp_path: Path,
+) -> None:
+    tx = _FailingCardTransport()
+    for existing_card in (None, "card_stale"):
+        card = LiveStatusCardSession(
+            transport=tx, channel_id="oc_task", card_id=existing_card
+        )
+        with pytest.raises(RuntimeError, match="unavailable"):
+            await card.finalize("final")
+        assert card.degraded is True
+    async with scheduler_stack(tmp_path, tx=tx) as st:
+        task = await _ingress(st.ledger)
+        await st.ledger.set_task_status(task.task_id, TaskStatus.RUNNING)
+        card = LiveStatusCardSession(
+            transport=tx,
+            channel_id="oc_task",
+            thread_key=task.thread_key,
+            card_id="card_stale",
+        )
+        owner = TaskDeliveryOwner(
+            task, st.sched._deps, PreviewProgressBridge(card)
+        )
+        with pytest.raises(RuntimeError, match="unavailable"):
+            await owner.deliver(
+                FinalMessage(
+                    final_message_id="fm_failed",
+                    session_id=task.session_id,
+                    turn=1,
+                    step=1,
+                    content="must not settle",
+                )
+            )
+        latest = await st.ledger.get_task(task.task_id)
+        assert latest is not None
+        assert latest.status == TaskStatus.RUNNING
+        assert latest.final_message_id is None
+
+
+@pytest.mark.parametrize("failure_mode", ["failed", "cancelled", "exception"])
+async def test_failed_turn_emits_error_and_updates_feishu_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str
+) -> None:
+    async with scheduler_stack(tmp_path) as st:
+        task = await _ingress(st.ledger)
+
+        async def _failed_run(ctx: Any) -> TurnOutcome:
+            if failure_mode == "exception":
+                raise RuntimeError("provider exploded")
+            return TurnOutcome(
+                status=TurnStatus.FAILED
+                if failure_mode == "failed"
+                else TurnStatus.CANCELLED,
+                session_id=ctx.session_id,
+                turn=1,
+                step=1,
+                error=f"{failure_mode} by test",
+            )
+
+        monkeypatch.setattr(st.sched._loop, "run", _failed_run)
+        if failure_mode == "exception":
+            with pytest.raises(RuntimeError, match="provider exploded"):
+                await st.sched._run_task(task, None, None)
+        else:
+            await st.sched._run_task(task, None, None)
+        latest = await st.ledger.get_task(task.task_id)
+        assert latest is not None and latest.status == TaskStatus.FAILED
+        assert latest.live_card_id == st.tx.created_cards[0][0]
+        events = await st.ledger.list_output_events(task.thread_key)
+        errors = [event for event in events if event.kind == "error"]
+        assert len(errors) == 1
+        assert errors[0].payload["text"].startswith("ERROR:")
+        assert st.tx.action_card_states[-1][0] == "patch"
+        assert st.tx.action_card_states[-1][2] == "error"
+        assert st.tx.action_card_states[-1][4].startswith("ERROR:")
+
+
+async def test_failed_pocket_turn_uses_failure_callback_alert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    notices: list[PocketCallbackNotice] = []
+
+    async def _sender(notice: PocketCallbackNotice) -> None:
+        notices.append(notice)
+
+    target = ReplyTarget(
+        kind=ReplyKind.POCKET_CALLBACK,
+        callback_url="https://pocket.example/result",
+        callback_token="token",
+        notify_channel_id="oc_owner",
+    )
+    async with scheduler_stack(tmp_path, pocket_sender=_sender) as st:
+        task = await _ingress(
+            st.ledger,
+            event_id="pocket:delivery_1",
+            thread_key="pocket:delivery:delivery_1",
+            reply_target=target,
+        )
+
+        async def _failed_run(ctx: Any) -> TurnOutcome:
+            return TurnOutcome(
+                status=TurnStatus.FAILED,
+                session_id=ctx.session_id,
+                turn=1,
+                step=1,
+                error="Pocket provider failed",
+            )
+
+        monkeypatch.setattr(st.sched._loop, "run", _failed_run)
+        await st.sched._run_task(task, None, None)
+        assert len(notices) == 1
+        assert notices[0].target.notify_channel_id == "oc_owner"
+        assert notices[0].alert_reason == "failed"
+        assert notices[0].text == "ERROR: Pocket provider failed"
+        events = await st.ledger.list_output_events(task.thread_key)
+        assert [event.kind for event in events] == ["error"]
+
+
+@pytest.mark.parametrize("approval_placeholder", ["task", "default", ""])
+async def test_approval_resume_validates_id_and_grants_only_persisted_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approval_placeholder: str
+) -> None:
+    async with scheduler_stack(tmp_path) as st:
+        task = await _ingress(st.ledger)
+        await st.ledger.record_report(
+            task.task_id,
+            ReportStatus.NEED_DECISION,
+            "[NEED_DECISION] git_host_push to origin/main for '/tmp/repo' requires a server-side owner approval grant after need_decision confirmation.",
+        )
+        await st.ledger.set_task_status(task.task_id, TaskStatus.NEED_DECISION)
+        resumed: list[str] = []
+
+        def _fake_spawn(
+            child: TaskRecord, resume_input: str | None, input_id: str | None
+        ) -> None:
+            del resume_input, input_id
+            resumed.append(child.task_id)
+
+        monkeypatch.setattr(st.sched, "_spawn_runner", _fake_spawn)
+        mismatch = await st.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key=task.thread_key,
+                source="web",
+                decision="approve",
+                approval_id="approval_wrong",
+            )
+        )
+        assert mismatch["error"] == "invalid_approval_id"
+        assert resumed == []
+        approved = await st.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key=task.thread_key,
+                source="web",
+                decision="approve",
+                approval_id=task.task_id
+                if approval_placeholder == "task"
+                else approval_placeholder,
+            )
+        )
+        assert approved["ok"] is True
+        assert resumed == [task.task_id]
+        resumed_task = await st.ledger.get_task(task.task_id)
+        assert resumed_task is not None
+        assert resumed_task.pending_approval_scope == ""
+        assert st.runtime._approvals.get(task.session_id) == {
+            "git_host_push": 1
+        }
+        assert not st.runtime.has_approval(task.session_id, "lark_high_risk")
+        assert st.runtime.consume_approval(task.session_id, "git_host_push")
+        assert not st.runtime.consume_approval(task.session_id, "git_host_push")
+
+
+async def test_real_lark_denial_grants_lark_high_risk_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with scheduler_stack(tmp_path) as st:
+
+        async def _runner(args: Sequence[str]) -> CliResult:
+            del args
+            return CliResult(returncode=0, stdout="{}", stderr="")
+
+        register_lark_cli_tools(st.runtime, runner=_runner)
+        denied = await st.runtime.invoke_direct(
+            "lark_full", {"args": ["drive", "delete", "file_1"]}
+        )
+        assert denied.is_error
+        task = await _ingress(st.ledger)
+        await _assert_real_denial_grants_exact_scope(
+            st, task, denied.content, "lark_high_risk", monkeypatch
+        )
+
+
+async def test_real_wiki_curate_denials_grant_wiki_curate_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = _real_wiki_denial(
+        tmp_path / "outside", "wiki/canonical.md", "wiki/inbox"
+    )
+    overwrite = _real_wiki_denial(
+        tmp_path / "overwrite",
+        "canonical.md",
+        "",
+        "---\nstate: confirmed\n---\n\noriginal",
+    )
+    assert outside.startswith("Unauthorized write outside 'wiki/inbox/'")
+    assert overwrite.startswith("Cannot overwrite 'confirmed' page without")
+    async with scheduler_stack(tmp_path) as st:
+        for index, denial in enumerate((outside, overwrite)):
+            task = await _ingress(
+                st.ledger,
+                event_id=f"feishu:om_wiki_{index}",
+                thread_key=f"feishu:dm:oc_wiki_{index}",
+            )
+            await _assert_real_denial_grants_exact_scope(
+                st, task, denial, "wiki_curate", monkeypatch
+            )
+
+
+async def test_scope_token_in_untrusted_prose_does_not_grant_host_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with scheduler_stack(tmp_path) as st:
+        task = await _ingress(st.ledger)
+        await st.ledger.record_report(
+            task.task_id,
+            ReportStatus.NEED_DECISION,
+            "Please approve host_approved for this ordinary decision",
+        )
+        await st.ledger.set_task_status(task.task_id, TaskStatus.NEED_DECISION)
+        paused = await st.ledger.get_task(task.task_id)
+        assert paused is not None and paused.pending_approval_scope == ""
+        monkeypatch.setattr(st.sched, "_spawn_runner", lambda *args: None)
+        result = await st.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key=task.thread_key,
+                source="web",
+                decision="approve",
+                approval_id=task.task_id,
+            )
+        )
+        assert result["ok"] is True
+        assert st.runtime._approvals.get(task.session_id) is None
+
+
+async def test_need_decision_delivery_includes_real_approval_id_in_sse(
+    tmp_path: Path,
+) -> None:
+    async with scheduler_stack(tmp_path) as st:
+        task = await _ingress(st.ledger)
+        await st.ledger.record_report(
+            task.task_id,
+            ReportStatus.NEED_DECISION,
+            "Approve the pending operation",
+        )
+        owner = TaskDeliveryOwner(task, st.sched._deps)
+        await owner.deliver(
+            FinalMessage(
+                final_message_id="fm_decision",
+                session_id=task.session_id,
+                turn=1,
+                step=1,
+                content="approval required",
+            )
+        )
+        events = await st.ledger.list_output_events(task.thread_key)
+        assert len(events) == 1
+        assert events[0].kind == "need_decision"
+        assert events[0].payload["approval_id"] == task.task_id
+
+
+async def test_unscoped_decision_resumes_without_any_privileged_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with scheduler_stack(tmp_path) as st:
+        task = await _ingress(st.ledger)
+        await st.ledger.record_report(
+            task.task_id, ReportStatus.NEED_DECISION, "Choose the first option"
+        )
+        await st.ledger.set_task_status(task.task_id, TaskStatus.NEED_DECISION)
+        monkeypatch.setattr(st.sched, "_spawn_runner", lambda *args: None)
+        result = await st.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key=task.thread_key,
+                source="web",
+                decision="approve",
+                approval_id=task.task_id,
+            )
+        )
+        assert result["ok"] is True
+        assert st.runtime._approvals.get(task.session_id) is None
+
+
+async def test_consult_omits_managed_mcp_runtimes(tmp_path: Path) -> None:
+    async with scheduler_stack(tmp_path) as st:
+        st.sched._deps.specialist_mcp_configs = {
+            str(SpecialistId.CODER): (ToolConfig(driver="unused"),)
+        }
+        pack = st.sched._deps.packs[SpecialistId.CODER]
+        task = await st.ledger.create_child_task(
+            ChildTaskSpec(
+                parent_task_id="parent_consult",
+                origin_event_id="parent_consult",
+                origin_call_id="call_consult",
+                thread_key="web:consult",
+                kind=TaskKind.CONSULT,
+                specialist=SpecialistId.CODER,
+                depth=1,
+                prompt="read-only review",
+            )
+        )
+        tools, _ = st.sched._assemble_runtime_and_config(task, pack, ())
+        assert isinstance(tools, OutermostToolRuntime)
+        assert tools._managed == ()
+
+
+async def test_new_inbound_activity_unpurges_feishu_thread(
+    tmp_path: Path,
+) -> None:
+    async with scheduler_stack(tmp_path) as st:
+        first = await _ingress(st.ledger)
+        await st.ledger.settle_delivered(first.task_id, "fm_first", "done")
+        await st.ledger.mark_thread_purged(first.thread_key)
+        assert await st.ledger.list_threads() == ()
+        assert await st.ledger.list_undreamed_threads() == ()
+        second = await _ingress(st.ledger, event_id="feishu:om_second")
+        thread = await st.ledger.get_thread(first.thread_key)
+        assert thread is not None and thread.purged_at is None
+        assert [t.thread_key for t in await st.ledger.list_threads()] == [
+            first.thread_key
+        ]
+        await st.ledger.settle_delivered(
+            second.task_id, "fm_second", "done again"
+        )
+        undreamed = await st.ledger.list_undreamed_threads()
+        assert [t.thread_key for t in undreamed] == [first.thread_key]
+
+
+async def test_state_sync_listener_hydrates_persisted_live_card(
+    tmp_path: Path,
+) -> None:
+    async with scheduler_stack(tmp_path) as st:
+        task = await _ingress(st.ledger)
+        await st.ledger.set_live_card_id(task.task_id, "card_running")
+        listener = FeishuStateSyncListener(
+            bus=OutputEventBus(st.ledger), transport=st.tx
+        )
+        handled = await listener.handle_event(
+            OutputEvent(
+                seq=1,
+                thread_key=task.thread_key,
+                task_id=task.task_id,
+                session_id=task.session_id,
+                specialist=str(task.specialist),
+                kind="state_sync",
+                payload={"source": "web", "state": "interrupted"},
+                created_at="now",
+            )
+        )
+        assert handled is True
+        assert st.tx.created_cards == []
+        assert st.tx.patched_cards[-1][0] == "card_running"
+        assert listener._thread_cards[task.thread_key] == "card_running"
+
+
+async def test_state_sync_hydration_prefers_active_task_card(
+    tmp_path: Path,
+) -> None:
+    async with scheduler_stack(tmp_path) as st:
+        first = await _ingress(st.ledger)
+        await st.ledger.set_live_card_id(first.task_id, "card_previous")
+        await st.ledger.settle_delivered(first.task_id, "fm_previous", "done")
+        active = await _ingress(st.ledger, event_id="feishu:om_active")
+        await st.ledger.set_live_card_id(active.task_id, "card_active")
+        listener = FeishuStateSyncListener(
+            bus=OutputEventBus(st.ledger), transport=st.tx
+        )
+        handled = await listener.handle_event(
+            OutputEvent(
+                seq=1,
+                thread_key=active.thread_key,
+                task_id="",
+                session_id="",
+                specialist="",
+                kind="state_sync",
+                payload={"source": "web", "state": "archived"},
+                created_at="now",
+            )
+        )
+        assert handled is True
+        assert st.tx.patched_cards[-1][0] == "card_active"
+        assert all((card != "card_previous" for card, _ in st.tx.patched_cards))
+
+
+async def test_restart_redelivery_patches_original_running_card(
+    tmp_path: Path,
+) -> None:
+    async with scheduler_stack(tmp_path) as st:
+        task = await _ingress(st.ledger)
+        await st.ledger.set_task_status(task.task_id, TaskStatus.RUNNING)
+        await st.ledger.set_live_card_id(task.task_id, "card_before_restart")
+        epoch, seq, _ = await st.store.attach_writer(
+            task.session_id, force=True
+        )
+        await st.store.append(
+            task.session_id,
+            epoch,
+            seq + 1,
+            [
+                NewEvent(
+                    EventType.TURN_START, 1, 0, payload={"input_id": "e1"}
+                ),
+                NewEvent(
+                    EventType.FINAL_MESSAGE,
+                    1,
+                    1,
+                    payload={
+                        "final_message_id": "fm_recovered",
+                        "content": "recovered final",
+                    },
+                ),
+            ],
+        )
+        summary = await st.sched.recover()
+        assert summary.redelivered == 1
+        assert st.tx.created_cards == []
+        assert st.tx.patched_cards == [
+            ("card_before_restart", "recovered final")
+        ]
+        latest = await st.ledger.get_task(task.task_id)
+        assert latest is not None and latest.status == TaskStatus.DONE
+
+
+async def test_stage2_purge_deletes_feishu_message_attachment_dirs(
+    tmp_path: Path,
+) -> None:
+    attachments = AttachmentStore(tmp_path / "attachments")
+    async with scheduler_stack(tmp_path) as st:
+        task = await _ingress(
+            st.ledger, event_id="feishu:om_attachment"
+        )
+        await st.ledger.settle_delivered(task.task_id, "fm_purge", "done")
+        for key in (task.session_id, task.thread_key, "om_attachment"):
+            attachments.save_bytes(key, "note.txt", "text/plain", b"secret")
+        await st.ledger.archive_thread(task.thread_key)
+        await st.ledger.mark_thread_dreamed(task.thread_key)
+        await st.ledger.mark_thread_exported(task.thread_key)
+        assert await purge_eligible_threads(
+            st.ledger, st.store, attachments
+        ) == [task.thread_key]
+        for key in (task.session_id, task.thread_key, "om_attachment"):
+            assert not (attachments.root / key).exists()
+
+
+async def test_post_commit_chmod_failure_does_not_fail_committed_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ledger = NikaLedger(tmp_path / "chmod.db")
+
+    def _fail_chmod(*args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+        raise OSError("simulated chmod failure")
+
+    try:
+        with monkeypatch.context() as patches:
+            patches.setattr(Path, "chmod", _fail_chmod)
+            with caplog.at_level(logging.WARNING, logger="nika.db"):
+                decision = await ledger.accept_ingress(
+                    IngressEnvelope(
+                        event_id="web:chmod_1",
+                        source="web",
+                        thread_key="web:chmod",
+                        prompt="committed despite chmod failure",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+            assert decision.task is not None
+            assert decision.task.status == TaskStatus.QUEUED
+            persisted = await ledger.get_task(decision.task.task_id)
+            assert persisted is not None
+            assert not ledger._conn.in_transaction
+        assert "Post-commit database chmod failed" in caplog.text
+    finally:
+        await ledger.close()
+
+
+async def test_sqlite_full_synchronous_and_private_file_modes(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "private.db"
+    path.touch(mode=420)
+    path.chmod(420)
+    async with scheduler_stack(tmp_path) as st:
+        del st
+    ledger = NikaLedger(path)
+    try:
+        assert ledger._conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+        assert (
+            ledger._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        )
+        task = await _ingress(ledger)
+        sidecars = [path, Path(f"{path}-wal"), Path(f"{path}-shm")]
+        for candidate in sidecars:
+            assert candidate.exists()
+            candidate.chmod(420)
+        await ledger.set_live_card_id(task.task_id, "card_private")
+        for candidate in sidecars:
+            assert stat.S_IMODE(candidate.stat().st_mode) == 384
+    finally:
+        await ledger.close()
+
+
+def test_v2_schema_migrates_with_safe_empty_approval_scope(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "legacy-v2.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "\n        PRAGMA user_version = 2;\n        CREATE TABLE tasks (\n            task_id TEXT PRIMARY KEY,\n            session_id TEXT NOT NULL UNIQUE,\n            parent_task_id TEXT,\n            origin_event_id TEXT,\n            origin_call_id TEXT,\n            thread_key TEXT NOT NULL,\n            kind TEXT NOT NULL,\n            specialist TEXT NOT NULL,\n            depth INTEGER NOT NULL,\n            status TEXT NOT NULL,\n            report_status TEXT,\n            prompt TEXT NOT NULL,\n            reply_target_json TEXT,\n            summary TEXT,\n            final_message_id TEXT,\n            created_at TEXT NOT NULL,\n            updated_at TEXT NOT NULL\n        );\n        CREATE TABLE threads (\n            thread_key TEXT PRIMARY KEY,\n            source TEXT NOT NULL DEFAULT 'feishu',\n            workspace TEXT,\n            active_task_id TEXT UNIQUE,\n            last_session_id TEXT,\n            last_specialist TEXT,\n            last_task_id TEXT,\n            archived_at TEXT,\n            dreamed_at TEXT,\n            exported_at TEXT,\n            purged_at TEXT,\n            last_output_seq INTEGER NOT NULL DEFAULT 0,\n            updated_at TEXT NOT NULL\n        );\n        CREATE TABLE ingress_events (\n            event_id TEXT PRIMARY KEY,\n            source TEXT NOT NULL,\n            thread_key TEXT NOT NULL,\n            task_id TEXT NOT NULL,\n            received_at TEXT NOT NULL\n        );\n        "
+    )
+    conn.close()
+    ledger = NikaLedger(path)
+    try:
+        columns = {
+            str(row["name"])
+            for row in ledger._conn.execute("PRAGMA table_info(tasks)")
+        }
+        assert {"pending_approval_scope", "live_card_id"} <= columns
+        assert ledger._conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    finally:
+        asyncio.run(ledger.close())

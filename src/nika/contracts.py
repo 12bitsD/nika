@@ -1,15 +1,37 @@
+"""Core domain enums, immutable value objects, and nextloop version gate.
+
+Spec / Ownership:
+- Single source of truth for IngressSource, ApprovalScope, StateSyncState,
+  ReplyKind, TaskKind, SpecialistId, TaskStatus, ReportStatus, ReplyTarget,
+  IngressEnvelope, SessionIdentity, AttachmentRef, SpeakerContext,
+  ControlAction, and OutputEvent.
+- Normalizes string whitespace and enforces structural invariants at
+  construction time so downstream ledger/scheduler code never re-validates.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 from nextloop import API_VERSION, EVENT_SCHEMA_VERSION, HarnessError
 
 EXPECTED_NEXTLOOP_API = "1.1.0rc1"
 EXPECTED_EVENT_SCHEMA = "1.1"
+
+AttachmentKind = Literal["image", "audio", "file"]
+OutputEventKind = Literal[
+    "step",
+    "text_delta",
+    "attachment",
+    "need_decision",
+    "state_sync",
+    "final",
+    "error",
+]
 
 
 def verify_nextloop_version(
@@ -43,13 +65,36 @@ def _normalize_optional(obj: object, attr: str) -> None:
 
 class IngressSource(StrEnum):
     FEISHU = "feishu"
+    FEISHU_DM = "feishu_dm"
+    FEISHU_THREAD = "feishu_thread"
+    FEISHU_COMMENT = "feishu_comment"
+    WEB = "web"
+    CRON = "cron"
     POCKET = "pocket"
+    MCP = "mcp"
+
+
+class ApprovalScope(StrEnum):
+    GIT_HOST_PUSH = "git_host_push"
+    LARK_HIGH_RISK = "lark_high_risk"
+    HOST_APPROVED = "host_approved"
+    WIKI_CURATE = "wiki_curate"
+
+
+class StateSyncState(StrEnum):
+    STOPPED = "stopped"
+    DECIDED = "decided"
+    STEERED = "steered"
+    INTERRUPTED = "interrupted"
+    ARCHIVED = "archived"
 
 
 class ReplyKind(StrEnum):
     FEISHU_CARD = "feishu_card"
     FEISHU_COMMENT = "feishu_comment"
+    WEB_ONLY = "web_only"
     POCKET_CALLBACK = "pocket_callback"
+    CRON_NOTIFY = "cron_notify"
 
 
 class TaskKind(StrEnum):
@@ -71,6 +116,7 @@ class TaskStatus(StrEnum):
     RUNNING = "running"
     NEED_DECISION = "need_decision"
     BLOCKED = "blocked"
+    INTERRUPTED = "interrupted"
     DONE = "done"
     FAILED = "failed"
 
@@ -83,6 +129,70 @@ class ReportStatus(StrEnum):
     DISPATCHED = "dispatched"
 
 
+class ControlActionKind(StrEnum):
+    SEND = "send"
+    STEER = "steer"
+    STOP = "stop"
+    DECIDE = "decide"
+    ARCHIVE = "archive"
+
+
+def normalize_source(raw: IngressSource | str) -> str:
+    """Normalize an extensible ingress source identifier."""
+    cleaned = str(raw).strip().lower()
+    if not cleaned:
+        raise ValueError("source must be non-empty")
+    return cleaned
+
+
+def parse_specialist(raw: SpecialistId | str) -> SpecialistId | str:
+    """Return built-in SpecialistId when known, or normalized custom role."""
+    if isinstance(raw, SpecialistId):
+        return raw
+    cleaned = str(raw).strip()
+    if not cleaned:
+        raise ValueError("specialist must be non-empty")
+    try:
+        return SpecialistId(cleaned)
+    except ValueError:
+        return cleaned
+
+
+@dataclass(frozen=True)
+class AttachmentRef:
+    """Normalized inbound or outbound attachment metadata."""
+
+    attachment_id: str
+    kind: AttachmentKind
+    filename: str
+    mime_type: str
+    size_bytes: int
+    local_path: str
+    transcript: str = ""
+
+    def __post_init__(self) -> None:
+        _normalize_required(self, "attachment_id")
+        _normalize_required(self, "filename")
+        _normalize_required(self, "mime_type")
+        _normalize_required(self, "local_path")
+        _normalize_optional(self, "transcript")
+        if self.size_bytes < 0:
+            raise ValueError("size_bytes must be non-negative")
+
+
+@dataclass(frozen=True)
+class SpeakerContext:
+    """Authenticated speaker identity used for allowlist and group isolation."""
+
+    actor_id: str
+    is_owner: bool = True
+    display_name: str = ""
+
+    def __post_init__(self) -> None:
+        _normalize_required(self, "actor_id")
+        _normalize_optional(self, "display_name")
+
+
 @dataclass(frozen=True)
 class ReplyTarget:
     kind: ReplyKind
@@ -90,51 +200,135 @@ class ReplyTarget:
     callback_url: str = ""
     callback_token: str = field(default="", repr=False)
     notify_channel_id: str = ""
+    chat_id: str = ""
+    root_message_id: str = ""
+    thread_id: str = ""
+    card_id: str = ""
+    doc_token: str = ""
+    comment_id: str = ""
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        _normalize_optional(self, "channel_id")
-        _normalize_optional(self, "callback_url")
-        _normalize_optional(self, "callback_token")
-        _normalize_optional(self, "notify_channel_id")
+        for attr in (
+            "channel_id",
+            "callback_url",
+            "callback_token",
+            "notify_channel_id",
+            "chat_id",
+            "root_message_id",
+            "thread_id",
+            "card_id",
+            "doc_token",
+            "comment_id",
+        ):
+            _normalize_optional(self, attr)
         object.__setattr__(
             self, "metadata", MappingProxyType(dict(self.metadata))
         )
         if self.kind in (ReplyKind.FEISHU_CARD, ReplyKind.FEISHU_COMMENT):
+            if not self.channel_id:
+                fallback = (
+                    self.doc_token
+                    if self.kind == ReplyKind.FEISHU_COMMENT
+                    else (self.thread_id or self.chat_id)
+                )
+                if fallback:
+                    object.__setattr__(self, "channel_id", fallback)
             _normalize_required(self, "channel_id")
         elif self.kind == ReplyKind.POCKET_CALLBACK:
             _normalize_required(self, "callback_url")
             _normalize_required(self, "callback_token")
-        else:
+        elif self.kind not in (ReplyKind.WEB_ONLY, ReplyKind.CRON_NOTIFY):
             raise ValueError(f"Unsupported reply kind: {self.kind}")
 
 
 @dataclass(frozen=True)
 class IngressEnvelope:
     event_id: str
-    source: IngressSource
+    source: IngressSource | str
     thread_key: str
     prompt: str
     reply_target: ReplyTarget
     actor_id: str = ""
+    speaker: SpeakerContext | None = None
+    attachments: tuple[AttachmentRef, ...] = ()
+    requested_specialist: str | None = None
+    requested_workspace: str | None = None
 
     def __post_init__(self) -> None:
         _normalize_required(self, "event_id")
         _normalize_required(self, "thread_key")
         _normalize_required(self, "prompt")
         _normalize_optional(self, "actor_id")
+        if not isinstance(self.source, IngressSource):
+            norm = normalize_source(self.source)
+            try:
+                object.__setattr__(self, "source", IngressSource(norm))
+            except ValueError:
+                object.__setattr__(self, "source", norm)
+        if self.requested_specialist is not None:
+            cleaned_spec = self.requested_specialist.strip()
+            object.__setattr__(
+                self, "requested_specialist", cleaned_spec or None
+            )
+        if self.requested_workspace is not None:
+            cleaned_ws = self.requested_workspace.strip()
+            object.__setattr__(self, "requested_workspace", cleaned_ws or None)
+
+
+@dataclass(frozen=True)
+class ControlAction:
+    """Unified control operation across Feishu, Web, Pocket, and Cron."""
+
+    action: ControlActionKind
+    thread_key: str
+    source: str
+    actor_id: str = ""
+    text: str = ""
+    approval_id: str = ""
+    decision: str = ""
+
+    def __post_init__(self) -> None:
+        _normalize_required(self, "thread_key")
+        object.__setattr__(self, "source", normalize_source(self.source))
+        _normalize_optional(self, "actor_id")
+        _normalize_optional(self, "text")
+        _normalize_optional(self, "approval_id")
+        _normalize_optional(self, "decision")
+
+
+@dataclass(frozen=True)
+class OutputEvent:
+    """Monotonically sequenced real-time output event for SSE and card sync."""
+
+    seq: int
+    thread_key: str
+    task_id: str
+    session_id: str
+    specialist: str
+    kind: OutputEventKind
+    payload: Mapping[str, Any]
+    created_at: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "payload", MappingProxyType(dict(self.payload))
+        )
 
 
 @dataclass(frozen=True)
 class SessionIdentity:
     session_id: str
     task_id: str
-    specialist: SpecialistId
+    specialist: SpecialistId | str
     kind: TaskKind
     depth: int = 0
 
     def __post_init__(self) -> None:
         _normalize_required(self, "session_id")
         _normalize_required(self, "task_id")
+        object.__setattr__(
+            self, "specialist", parse_specialist(self.specialist)
+        )
         if self.depth not in (0, 1):
             raise ValueError(f"depth must be 0 or 1, got {self.depth}")

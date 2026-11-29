@@ -1,0 +1,532 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+from nextloop import (
+    CandidateRequest,
+    EventType,
+    FinishReason,
+    LoopConfig,
+    ModelResponse,
+    NewEvent,
+    SQLiteEventStore,
+)
+
+from nika.contracts import (
+    IngressEnvelope,
+    IngressSource,
+    ReplyKind,
+    ReplyTarget,
+    SpecialistId,
+    TaskStatus,
+)
+from nika.db import NikaLedger
+from nika.delivery import SchedulerDeps
+from nika.eval.fixtures import (
+    InMemoryFeishuDocStore,
+    LocalPocketContractServer,
+    init_git_repo,
+)
+from nika.events import OutputEventBus
+from nika.feishu import RecordedFeishuTransport
+from nika.feishu_doc import register_feishu_doc_tools
+from nika.packs import SpecialistPack, load_specialist_packs
+from nika.pocket import (
+    PocketAdapter,
+    PocketAdapterDeps,
+    PocketCallbackNotice,
+    PocketRpcClient,
+    register_pocket_tools,
+)
+from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
+from nika.sessions import register_session_tools
+from nika.tools import NikaToolRuntime
+from nika.wiki import WikiMount, register_wiki_tools
+from nika.workspace import WorkspaceMount, register_workspace_tools
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class StaticModelProvider:
+    def __init__(self, *responses: ModelResponse | str) -> None:
+        self._responses = list(responses)
+        self.requests: list[CandidateRequest] = []
+
+    async def complete(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+    ) -> ModelResponse:
+        del attempt, cancel
+        self.requests.append(request)
+        if not self._responses:
+            return ModelResponse(content="ok", finish_reason=FinishReason.STOP)
+        response = self._responses.pop(0)
+        if isinstance(response, str):
+            return ModelResponse(
+                content=response, finish_reason=FinishReason.STOP
+            )
+        return response
+
+
+class ScriptedModelProvider(StaticModelProvider):
+    def __init__(
+        self,
+        responses: Sequence[ModelResponse | str],
+        on_call: Callable[[int], None] | None = None,
+    ) -> None:
+        super().__init__(*responses)
+        self._on_call = on_call
+
+    async def complete(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+    ) -> ModelResponse:
+        del attempt
+        self.requests.append(request)
+        if self._on_call is not None:
+            self._on_call(len(self.requests))
+        if cancel.is_set():
+            return ModelResponse(finish_reason=FinishReason.CANCELLED)
+        if not self._responses:
+            return ModelResponse(content="ok", finish_reason=FinishReason.STOP)
+        response = self._responses.pop(0)
+        if isinstance(response, str):
+            return ModelResponse(
+                content=response, finish_reason=FinishReason.STOP
+            )
+        return response
+
+
+class AckModelProvider:
+    async def complete(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+    ) -> ModelResponse:
+        del attempt, cancel
+        last = request.messages[-1].content or ""
+        return ModelResponse(
+            content=f"ACK:{last[:40]}", finish_reason=FinishReason.STOP
+        )
+
+
+@dataclass
+class LedgerStore:
+    path: Path
+    ledger: NikaLedger
+    store: SQLiteEventStore
+
+    async def close(self) -> None:
+        self.store.close()
+        await self.ledger.close()
+
+
+def build_ledger_store(path: Path) -> LedgerStore:
+    return LedgerStore(path, NikaLedger(path), SQLiteEventStore(str(path)))
+
+
+def make_minimal_packs(
+    *specialists: SpecialistId,
+) -> dict[SpecialistId, SpecialistPack]:
+    selected = specialists or (SpecialistId.MAIN, SpecialistId.CODER)
+    return {
+        specialist: SpecialistPack(
+            specialist=specialist,
+            tools=frozenset(),
+            skills=(),
+            loop_config=LoopConfig(system_prompt=str(specialist)),
+        )
+        for specialist in selected
+    }
+
+
+def make_scheduler_deps(
+    storage: LedgerStore,
+    provider: object,
+    runtime: NikaToolRuntime,
+    *,
+    packs: dict[SpecialistId, SpecialistPack] | None = None,
+    feishu_transport: RecordedFeishuTransport | None = None,
+    pocket_callback_sender: Callable[[PocketCallbackNotice], Awaitable[None]]
+    | None = None,
+) -> SchedulerDeps:
+    return SchedulerDeps(
+        ledger=storage.ledger,
+        store=storage.store,
+        provider=provider,  # type: ignore[arg-type]
+        runtime=runtime,
+        packs=packs if packs is not None else make_minimal_packs(),
+        feishu_transport=feishu_transport or RecordedFeishuTransport(),
+        pocket_callback_sender=pocket_callback_sender,
+        event_bus=OutputEventBus(storage.ledger),
+    )
+
+
+@dataclass
+class SchedulerStack:
+    storage: LedgerStore
+    runtime: NikaToolRuntime
+    tx: RecordedFeishuTransport
+    sched: NikaScheduler
+
+    @property
+    def ledger(self) -> NikaLedger:
+        return self.storage.ledger
+
+    @property
+    def store(self) -> SQLiteEventStore:
+        return self.storage.store
+
+
+@asynccontextmanager
+async def scheduler_stack(
+    tmp_path: Path,
+    *,
+    provider: object | None = None,
+    tx: RecordedFeishuTransport | None = None,
+    pocket_sender: Callable[[PocketCallbackNotice], Awaitable[None]]
+    | None = None,
+) -> AsyncIterator[SchedulerStack]:
+    storage = build_ledger_store(tmp_path / "scheduler.db")
+    runtime = NikaToolRuntime()
+    transport = tx or RecordedFeishuTransport()
+    deps = make_scheduler_deps(
+        storage,
+        provider or StaticModelProvider(),
+        runtime,
+        feishu_transport=transport,
+        pocket_callback_sender=pocket_sender,
+    )
+    sched = NikaScheduler(deps)
+    try:
+        yield SchedulerStack(storage, runtime, transport, sched)
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+def register_integration_tools(
+    tmp_path: Path,
+    runtime: NikaToolRuntime,
+    store: SQLiteEventStore,
+    ledger: NikaLedger,
+    *,
+    client: httpx.AsyncClient | None = None,
+    isolated_mounts: bool = False,
+    work_files: Mapping[str, str] | None = None,
+    personal_files: Mapping[str, str] | None = None,
+) -> None:
+    init_git_repo(tmp_path / "work", work_files or {"a.md": "# A\n"})
+    init_git_repo(tmp_path / "personal", personal_files or {"b.md": "# B\n"})
+    scratch = tmp_path / "scratch"
+    workspace = tmp_path / "ws"
+    if isolated_mounts:
+        scratch.mkdir(exist_ok=True)
+        workspace.mkdir(exist_ok=True)
+    register_wiki_tools(
+        runtime,
+        WikiMount(
+            tmp_path / "work",
+            tmp_path / "personal",
+            scratch_roots=(scratch,) if isolated_mounts else (),
+        ),
+        extra_read_roots=(workspace, scratch) if isolated_mounts else (),
+    )
+    register_session_tools(runtime, store, ledger)
+    register_workspace_tools(
+        runtime,
+        WorkspaceMount(
+            roots=(workspace,) if isolated_mounts else (tmp_path,),
+            scratch_roots=(scratch,) if isolated_mounts else (),
+            denied_write_roots=(
+                (tmp_path / "work", tmp_path / "personal")
+                if isolated_mounts
+                else ()
+            ),
+        ),
+    )
+    register_feishu_doc_tools(runtime, InMemoryFeishuDocStore())
+    if client is not None:
+        register_pocket_tools(
+            runtime, PocketRpcClient("http://pocket.local", "tok", client)
+        )
+
+
+def load_integration_packs(
+    runtime: NikaToolRuntime, *, extra_tools: Sequence[str] = ()
+) -> dict[SpecialistId, SpecialistPack]:
+    return load_specialist_packs(
+        REPO_ROOT / "specialists",
+        available_tools=[
+            *(spec.name for spec in runtime.catalog()),
+            *extra_tools,
+            *ORCHESTRATION_TOOLS,
+        ],
+        shared_skills_dir=REPO_ROOT / "skills",
+    )
+
+
+@dataclass
+class IntegrationStack:
+    db_path: Path
+    ledger: NikaLedger
+    store: SQLiteEventStore
+    tx: RecordedFeishuTransport
+    pocket_srv: LocalPocketContractServer
+    pocket_adapter: PocketAdapter
+    sched: NikaScheduler
+
+
+@asynccontextmanager
+async def integration_stack(tmp_path: Path) -> AsyncIterator[IntegrationStack]:
+    storage = build_ledger_store(tmp_path / "nika.db")
+    try:
+        tx = RecordedFeishuTransport()
+        srv = LocalPocketContractServer(agent_token="tok")
+        async with pocket_http_client(srv) as client:
+            runtime = NikaToolRuntime()
+            register_integration_tools(
+                tmp_path,
+                runtime,
+                storage.store,
+                storage.ledger,
+                client=client,
+                isolated_mounts=True,
+            )
+            adapter = PocketAdapter(
+                PocketAdapterDeps(
+                    webhook_secret="pkt_wh_sec",
+                    http_client=client,
+                    feishu_transport=tx,
+                    owner_dm_channel="oc_owner",
+                    allowed_callback_origin="http://pocket.local",
+                )
+            )
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=storage.ledger,
+                    store=storage.store,
+                    provider=AckModelProvider(),
+                    runtime=runtime,
+                    packs=load_integration_packs(runtime),
+                    feishu_transport=tx,
+                    pocket_callback_sender=adapter.deliver_callback,
+                )
+            )
+            adapter.bind_scheduler(sched)
+            try:
+                yield IntegrationStack(
+                    db_path=storage.path,
+                    ledger=storage.ledger,
+                    store=storage.store,
+                    tx=tx,
+                    pocket_srv=srv,
+                    pocket_adapter=adapter,
+                    sched=sched,
+                )
+            finally:
+                await sched.close()
+    finally:
+        await storage.close()
+
+
+@asynccontextmanager
+async def pocket_http_client(
+    server: LocalPocketContractServer,
+) -> AsyncIterator[httpx.AsyncClient]:
+    async with httpx.AsyncClient(
+        transport=server.asgi_transport(), base_url="http://pocket.local"
+    ) as client:
+        yield client
+
+
+@asynccontextmanager
+async def asgi_http_client(
+    app: object, *, base_url: str = "http://test.local"
+) -> AsyncIterator[httpx.AsyncClient]:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),  # type: ignore[arg-type]
+        base_url=base_url,
+    ) as client:
+        yield client
+
+
+def minimal_config_toml(
+    home: Path,
+    *,
+    db_path: Path | None = None,
+    recorded: bool = False,
+    feishu_extra: str = "",
+) -> str:
+    source = "recorded" if recorded else "none"
+    return f"""[runtime]
+home_dir = "{home}"
+db_path = "{db_path or home / "nika.db"}"
+memory_dir = "{home / "memory"}"
+extensions_dir = "{home / "extensions"}"
+attachments_dir = "{home / "attachments"}"
+[feishu]
+credentials_source = "{source}"
+{feishu_extra}"""
+
+
+def write_minimal_config(
+    path: Path,
+    home: Path,
+    *,
+    db_path: Path | None = None,
+    recorded: bool = False,
+    feishu_extra: str = "",
+    extra: str = "",
+) -> None:
+    path.write_text(
+        minimal_config_toml(
+            home,
+            db_path=db_path,
+            recorded=recorded,
+            feishu_extra=feishu_extra,
+        )
+        + extra,
+        encoding="utf-8",
+    )
+
+
+async def wait_for_condition(
+    predicate: Callable[[], bool], *, attempts: int = 300
+) -> None:
+    for _ in range(attempts):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("Timed out waiting for asynchronous condition")
+
+
+async def seed_running_task(
+    ledger: NikaLedger,
+    store: SQLiteEventStore,
+    event_id: str,
+    events: list[NewEvent],
+) -> str:
+    dec = await ledger.accept_ingress(
+        IngressEnvelope(
+            event_id=event_id,
+            source=IngressSource.FEISHU,
+            thread_key=f"feishu:dm:{event_id}",
+            prompt=f"prompt {event_id}",
+            reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, f"oc_{event_id}"),
+        )
+    )
+    assert dec.task is not None
+    await ledger.set_task_status(dec.task.task_id, TaskStatus.RUNNING)
+    epoch, seq, _ = await store.attach_writer(dec.task.session_id, force=True)
+    await store.append(dec.task.session_id, epoch, seq + 1, events)
+    return dec.task.task_id
+
+
+async def seed_crash_states(
+    ledger: NikaLedger, store: SQLiteEventStore
+) -> tuple[str, str, str]:
+    pend_id = await seed_running_task(
+        ledger,
+        store,
+        "ev_pend",
+        [
+            NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "e1"}),
+            NewEvent(
+                EventType.FINAL_MESSAGE,
+                1,
+                1,
+                payload={
+                    "final_message_id": "fm_crash_1",
+                    "content": "RECOVERED_FINAL_OK",
+                },
+            ),
+        ],
+    )
+    mid_id = await seed_running_task(
+        ledger,
+        store,
+        "ev_mid",
+        [NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "e2"})],
+    )
+    d_q = await ledger.accept_ingress(
+        IngressEnvelope(
+            event_id="ev_queued",
+            source=IngressSource.FEISHU,
+            thread_key="feishu:dm:oc_q",
+            prompt="queued before crash",
+            reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, "oc_q"),
+        )
+    )
+    assert d_q.task is not None
+    return (pend_id, mid_id, d_q.task.task_id)
+
+
+async def seed_dreamed_db(db_path: Path, event_id: str) -> str:
+    ledger = NikaLedger(db_path)
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id=event_id,
+                source="web",
+                thread_key=f"web:{event_id}",
+                prompt="seed status",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        await ledger.settle_delivered(dec.task.task_id, "fm_status", "Done.")
+        await ledger.mark_thread_dreamed(f"web:{event_id}")
+        latest = await ledger.latest_dreamed_at()
+        assert latest is not None
+        return latest
+    finally:
+        await ledger.close()
+
+
+__all__ = [
+    "AckModelProvider",
+    "InMemoryFeishuDocStore",
+    "IntegrationStack",
+    "LedgerStore",
+    "LocalPocketContractServer",
+    "REPO_ROOT",
+    "SchedulerStack",
+    "ScriptedModelProvider",
+    "StaticModelProvider",
+    "asgi_http_client",
+    "build_ledger_store",
+    "init_git_repo",
+    "integration_stack",
+    "load_integration_packs",
+    "make_minimal_packs",
+    "make_scheduler_deps",
+    "minimal_config_toml",
+    "pocket_http_client",
+    "register_integration_tools",
+    "scheduler_stack",
+    "seed_crash_states",
+    "seed_dreamed_db",
+    "seed_running_task",
+    "wait_for_condition",
+    "write_minimal_config",
+]
