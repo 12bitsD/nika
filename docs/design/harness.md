@@ -80,13 +80,21 @@ One public Nika identity; no separate IM bot accounts per specialist.
 
 ## 5. Outbound capability channels (including native `pocket` RPC)
 
-All model-initiated actions flow through `NikaToolRuntime` (allowlist per specialist, whole-batch schema validation, `parallel` vs `exclusive` barriers):
+All model-initiated actions flow through `NikaToolRuntime` (role visibility + specialist pack allowlist, whole-batch schema validation, `parallel` vs `exclusive` barriers):
 
+- **Tool presentation layer (`tool_actions.py` + `tool_compact.py` + `tool_disclosure.py`, assembled by `NikaToolRuntime.present_for_session`; [ADR-0003](../adr/0003-tool-compaction-disclosure.md)):**
+  - Tool definitions travel in the request's top-level `tools` field (ahead of `system` and `messages`), byte-frozen when a session scope is first created.
+  - **Tool Definition Compaction** strips self-explanatory field descriptions while keeping constraint-bearing docs (units, formats, defaults, action qualifiers) and preserving instance values (`default` / `const` / `enum` / `examples`) and boolean subschemas verbatim.
+  - `[runtime] tool_disclosure = "auto"` (default): below **30 visible tools** and **12 KB** compacted bytes, Nika sends **Compact Full** schemas in one step; reaching either threshold switches to **Pinned Deferred** (`read`/`write`/`edit`/`grep`/`bash` plus user-pinned tools eager, the rest exposing `name` + ≤60-char description + `refer`).
+  - Deferred empty/`refer`/missing-required calls return compact field schemas inline as normal tool results without consuming protocol-correction budget (parameterless tools execute on `{}`). Complete calls (pinned or deferred) are type-checked during whole-batch `validate()` before any side effect runs; successful deferred calls append a once-per-session hint for unfilled optional parameters of the selected action.
+- **Role tool grants (`tool_admin.py` — `tool_manage`):**
+  - Tools registered without `roles` are hidden from every role until granted. `tool_manage` (`ls` / `grant` / `revoke` / `pin` / `unpin`, default role `main`; non-main roles may manage themselves) persists overrides atomically (`0600`, symlink-denied, fail-closed on malformed entries) in `~/.nika/tool_grants.toml` and applies them to newly created session scopes. SIGHUP reloads `[runtime] tool_disclosure` for new sessions only.
+  - `TaskKind.CONSULT` sessions fail closed to `READ_ONLY` tools plus internally guarded `wiki` / `feishu_doc` / `report_task` / `consult_peer`, so granted mutating extensions cannot write during blind peer review.
 - **Channel ① — Native tools:**
   - **Dual-repo Wiki (`wiki`):** Nika mounts the user's two existing Git-backed knowledge repositories directly—a **work Wiki** (`workwiki`) and a **personal Wiki** (`0h`)—with zero migration and **no third private Wiki schema**. `wiki(action="search")` runs `ripgrep` across both repos and returns matched snippets + `## H2` line ranges for targeted `read`; `upsert` / `revert` issue native Git commits / reverts per repo under `wiki_git_lock`, emitting a one-line `repo:path@short_sha` receipt.
   - **Local workspace:** `read`, `edit`, `write`, `grep`, `bash`.
   - **Pocket (`pocket(method, params)`, `main` only):** Direct HTTP `POST {POCKET_URL}/v1/rpc/{method}` with a scoped agent token—**no MCP wrapper**. Read methods (`event.list`, `todo.list`) are `parallel`; mutating methods auto-generate `request_id` and run as `exclusive`. `409 CLOUD_LOCKED` (phone-local lock) is returned verbatim to the model.
-- **Channel ② — MCP / HTTP plugins:** `feishu_doc` (mandatory read-back verification) and standard third-party MCP servers configured in `nextloop`.
+- **Channel ② — MCP / HTTP plugins:** `feishu_doc` (targeted H2 `block_replace` / `append` via `lark-cli` with `revision_id` optimistic locking—never full-document `overwrite`—plus mandatory read-back verification), Yomi filesystem extension tools (reserved built-in/orchestration names rejected), and standard third-party MCP servers configured in `nextloop`.
 - **Channel ③ — Device Link (deferred):** Cross-Pod / Mac / Windows / Linux node control is developed as a standalone protocol and repository first (device naming, `alive / missed`, remote Exec, `≤500MB` file transfer). Nika's tool bridge is designed only after Device Link ships.
 
 ## 6. Settled operational & edge-case contracts (2026-11-24)

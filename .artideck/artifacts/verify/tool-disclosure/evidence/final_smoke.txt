@@ -1,0 +1,34 @@
+[small/core_pinned] coding_flow: PASS total=10338 uncached=3017 out=601 steps=4 probes=0 13.6s (calc_exists=True)
+[small/compact_eager] unfamiliar_mcp: PASS total=6058 uncached=898 out=456 steps=2 probes=0 15.8s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'currency': 'CNY', 'reason_code': 'quality_issue', 'note': '已核实开箱视频'})
+[small/compact_eager] coding_flow: PASS total=12555 uncached=1363 out=776 steps=4 probes=0 20.2s (calc_exists=True)
+[small/core_pinned] unfamiliar_mcp: PASS total=7693 uncached=2820 out=505 steps=3 probes=1 21.2s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'reason_code': 'quality_issue', 'currency': 'CNY', 'note': '已核实开箱视频'})
+[large/compact_eager] unfamiliar_mcp: PASS total=11551 uncached=845 out=626 steps=2 probes=0 17.9s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'currency': 'CNY', 'reason_code': 'quality_issue', 'note': '已核实开箱视频'})
+[large/compact_eager] coding_flow: PASS total=23306 uncached=6488 out=690 steps=4 probes=0 26.6s (calc_exists=True)
+[large/core_pinned] unfamiliar_mcp: PASS total=13252 uncached=4896 out=628 steps=3 probes=1 19.1s (refund_args={'order_id': 'ORD-2026-889', 'amount_cents': 19950, 'reason_code': 'quality_issue', 'currency': 'CNY', 'note': '已核实开箱视频'})
+[large/core_pinned] coding_flow: PASS total=17588 uncached=5190 out=638 steps=4 probes=0 21.7s (calc_exists=True)
+
+## 1. 按规模 × 策略汇总
+| 规模 | 策略 | 通过 | 工具定义字节 | 输入token | 未缓存输入 | 输出token | 总token | 模型步数 | 探测次数 | 平均耗时 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| small | compact_eager | 2/2 | 7798 | 17381 | 2261 | 1232 | 18613 | 6 | 0 | 18.0s |
+| small | core_pinned | 2/2 | 5362 | 16925 | 5837 | 1106 | 18031 | 7 | 1 | 17.4s |
+| large | compact_eager | 2/2 | 19434 | 33541 | 7333 | 1316 | 34857 | 6 | 0 | 22.2s |
+| large | core_pinned | 2/2 | 13260 | 29574 | 10086 | 1266 | 30840 | 7 | 1 | 20.4s |
+
+## 2. 分场景总 token（small / medium / large）
+| 场景 | 策略 | 通过 | 总token (S/M/L) | 探测次数 |
+|---|---|---|---|---|
+| coding_flow | legacy_full | 0/0 | - / - / - | 0 |
+| coding_flow | clean_eager | 0/0 | - / - / - | 0 |
+| coding_flow | compact_eager | 2/2 | 12555 / - / 23306 | 0 |
+| coding_flow | all_deferred | 0/0 | - / - / - | 0 |
+| coding_flow | core_pinned | 2/2 | 10338 / - / 17588 | 0 |
+| unfamiliar_mcp | legacy_full | 0/0 | - / - / - | 0 |
+| unfamiliar_mcp | clean_eager | 0/0 | - / - / - | 0 |
+| unfamiliar_mcp | compact_eager | 2/2 | 6058 / - / 11551 | 0 |
+| unfamiliar_mcp | all_deferred | 0/0 | - / - / - | 0 |
+| unfamiliar_mcp | core_pinned | 2/2 | 7693 / - / 13252 | 2 |
+
+## 3. 同话题三轮连续任务（multi_turn_warm）逐轮总 token
+| 规模 | 策略 | 第1轮 | 第2轮 | 第3轮 | 三轮合计 |
+|---|---|---|---|---|---|
