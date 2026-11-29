@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -122,14 +123,30 @@ async def test_workspace_bash_strips_secrets_and_kills_process_group(
     register_workspace_tools(
         runtime, WorkspaceMount(roots=(ws,)), base_env=fake_env
     )
-    env_out = await runtime.invoke_direct("bash", {"command": "env"})
-    assert "SAFE_KEY=ok_visible" in env_out.content
-    assert "secret_1" not in env_out.content
-    assert "secret_2" not in env_out.content
-    assert "secret_3" not in env_out.content
+    (ws / "test_env.py").write_text(
+        "import os\n"
+        "def test_sanitized_environment():\n"
+        "    assert os.environ['SAFE_KEY'] == 'ok_visible'\n"
+        "    assert 'NIKA_API_KEY' not in os.environ\n"
+        "    assert 'FEISHU_APP_SECRET' not in os.environ\n"
+        "    assert 'POCKET_TOKEN' not in os.environ\n",
+        encoding="utf-8",
+    )
+    env_out = await runtime.invoke_direct(
+        "bash",
+        {
+            "command": f"{sys.executable} -m pytest -q test_env.py",
+            "cwd": str(ws),
+        },
+    )
+    assert env_out.is_error is False
 
+    (ws / "notes.txt").write_text("follow me\n", encoding="utf-8")
     pid_file = ws / "grandchild.pid"
-    cmd = f"/bin/sleep 30 & echo $! > {pid_file}; /bin/sleep 30"
+    cmd = (
+        f"tail -f {ws / 'notes.txt'} & echo $! > {pid_file}; "
+        f"tail -f {ws / 'notes.txt'}"
+    )
     timed_out = await runtime.invoke_direct(
         "bash", {"command": cmd, "timeout_seconds": 0.35}
     )
@@ -165,16 +182,26 @@ async def test_feishu_doc_replace_section_and_mandatory_readback() -> None:
     assert "## Risks\nkeep risks" in updated
 
     doc_store.drop_writes()
-    failed = await runtime.invoke_direct(
-        "feishu_doc",
+    scoped = runtime.scope(
+        SessionIdentity(
+            "doc_drop", "task_drop", SpecialistId.CODER, TaskKind.DISPATCH
+        ),
+        frozenset({"feishu_doc"}),
+    )
+    failed = await scoped.execute(
+        ToolCall("drop_write", "feishu_doc", "{}"),
         {
             "action": "replace_section",
             "doc_token": "doc_1",
             "heading": "Rollout",
             "content": "silent drop attempt",
         },
+        session_id="doc_drop",
+        turn=1,
+        step=1,
+        cancel=asyncio.Event(),
     )
-    assert failed.is_error is True
+    assert isinstance(failed, UncertainSettled)
     assert "read-back" in failed.content.lower()
 
 

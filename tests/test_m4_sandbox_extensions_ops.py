@@ -630,6 +630,7 @@ root_path = "{home / "work"}"
 [wiki.personal]
 root_path = "{home / "personal"}"
 [feishu]
+credentials_source = "recorded"
 lark_cli_config = "{home}/missing-lark.json"
 [mcp.demo]
 command = ["test-mcp-not-started"]
@@ -929,7 +930,8 @@ async def test_serve_legacy_eval_provider_fallback(
         f'[wiki.work]\nroot_path = "{home / "work"}"\n'
         f'[wiki.personal]\nroot_path = "{home / "personal"}"\n'
         f'[sandbox]\nworkspace_roots = ["{home}"]\n'
-        f'[feishu]\nlark_cli_config = "{home}/missing-lark.json"\n',
+        f'[feishu]\ncredentials_source = "recorded"\n'
+        f'lark_cli_config = "{home}/missing-lark.json"\n',
         encoding="utf-8",
     )
     legacy_path = home / "eval_provider.json"
@@ -1406,9 +1408,12 @@ async def test_ephemeral_docker_revalidates_mounts_and_sets_resources(
     result = await backend.execute("echo ok")
     assert result.returncode == 0
     assert len(validations) == 1
-    assert len(commands) == 1
+    assert len(commands) == 2
     assert "--memory=1g" in commands[0]
     assert "--cpus=2" in commands[0]
+    assert "--name" in commands[0]
+    container_name = commands[0][commands[0].index("--name") + 1]
+    assert commands[1] == ["docker", "rm", "-f", container_name]
 
 
 def test_sandbox_manager_from_config_builds_docker_profiles(
