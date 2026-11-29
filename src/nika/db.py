@@ -1227,7 +1227,7 @@ class NikaLedger:
         expr: str,
         prompt: str,
         next_run_at: str,
-        target_source: str = "feishu_dm",
+        target_source: str = IngressSource.FEISHU_DM,
     ) -> ScheduleRecord:
         """Insert a local once/cron reminder or inspection schedule."""
 

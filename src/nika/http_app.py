@@ -34,7 +34,12 @@ from starlette.responses import (
 )
 from starlette.routing import Route
 
-from .attachments import MAX_ATTACHMENT_BYTES, AttachmentStore
+from .attachments import (
+    DEFAULT_ATTACHMENT_MIME_TYPE,
+    DEFAULT_UPLOAD_FILENAME,
+    MAX_ATTACHMENT_BYTES,
+    AttachmentStore,
+)
 from .auth import SESSION_COOKIE_NAME, SingleUserAuth, is_https_request
 from .contracts import (
     ControlAction,
@@ -47,7 +52,7 @@ from .contracts import (
     TaskStatus,
 )
 from .db import NikaLedger
-from .events import OutputEventBus
+from .events import _SSE_REPLAY_PAGE_SIZE, OutputEventBus
 from .feishu import FeishuAdapter
 from .pocket import PocketAdapter
 from .scheduler import NikaScheduler
@@ -215,7 +220,7 @@ async def _sse_event_stream(
     async with bus.subscribe(thread_key) as queue:
         while True:
             page = await bus.replay(
-                thread_key, after_seq=last_seq, limit=200
+                thread_key, after_seq=last_seq, limit=_SSE_REPLAY_PAGE_SIZE
             )
             for ev in page:
                 last_seq = ev.seq
@@ -223,7 +228,7 @@ async def _sse_event_stream(
                 yield _format_sse_event(ev.seq, _event_wire_dict(ev))
                 if max_events and sent >= max_events:
                     return
-            if len(page) < 200:
+            if len(page) < _SSE_REPLAY_PAGE_SIZE:
                 break
         remaining = max_events - sent if max_events else 0
         async for chunk in _live_sse_event_stream(
@@ -556,10 +561,13 @@ async def _store_attachment_form(
     if len(content) > MAX_ATTACHMENT_BYTES:
         return JSONResponse({"error": "payload_too_large"}, status_code=413)
     sess_key = str(form.get("session_key", "web"))
-    filename = str(getattr(file_obj, "filename", "upload.bin") or "upload.bin")
+    filename = str(
+        getattr(file_obj, "filename", DEFAULT_UPLOAD_FILENAME)
+        or DEFAULT_UPLOAD_FILENAME
+    )
     mime = str(
-        getattr(file_obj, "content_type", "application/octet-stream")
-        or "application/octet-stream"
+        getattr(file_obj, "content_type", DEFAULT_ATTACHMENT_MIME_TYPE)
+        or DEFAULT_ATTACHMENT_MIME_TYPE
     )
     if deps.attachments is None:
         return JSONResponse(
@@ -701,7 +709,7 @@ class NikaHttpServer:
         """Expose underlying Starlette ASGI app for in-process testing."""
         return self._app
 
-    async def start(self, host: str = "127.0.0.1", port: int = 8787) -> int:
+    async def start(self, host: str, port: int) -> int:
         """Bind TCP socket, launch uvicorn on current loop, return bound port."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
