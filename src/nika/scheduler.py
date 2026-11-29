@@ -1,4 +1,4 @@
-"""Task scheduler, delivery owner, dispatch_task tool, and crash recovery.
+"""Task scheduler, dispatch_task tool, and crash recovery.
 
 Spec / Ownership:
 - Ingress chain: accept_ingress -> exhaustive match on IngressAction
@@ -15,21 +15,17 @@ import asyncio
 import logging
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
-from pathlib import Path
+from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any, assert_never
 
 from nextloop import (
     AgentLoop,
     Completed,
     CompositeToolRuntime,
-    EventStore,
-    FinalMessage,
     LoopConfig,
     Message,
     ModelProvider,
-    ToolConfig,
     ToolContext,
     ToolEffect,
     ToolExecutionMode,
@@ -47,7 +43,6 @@ from .contracts import (
     ControlAction,
     ControlActionKind,
     IngressEnvelope,
-    OutputEventKind,
     ReplyKind,
     ReplyTarget,
     ReportStatus,
@@ -57,20 +52,24 @@ from .contracts import (
     TaskStatus,
     verify_nextloop_version,
 )
-from .db import (
-    APPROVAL_SCOPES,
-    ChildTaskSpec,
-    IngressAction,
-    NikaLedger,
-    TaskRecord,
+from .delivery import (
+    RecoverySummary as RecoverySummary,
 )
-from .events import OutputEventBus, UnifiedPreviewBridge
-from .feishu import (
-    ActionCardTransport,
-    FeishuTransport,
-    LiveStatusCardSession,
-    PreviewProgressBridge,
+from .delivery import (
+    SchedulerDeps as SchedulerDeps,
 )
+from .delivery import (
+    TaskDeliveryOwner as TaskDeliveryOwner,
+)
+from .delivery import (
+    _append_missing_receipts as _append_missing_receipts,
+)
+from .delivery import (
+    _decision_validation_error as _decision_validation_error,
+)
+from .events import UnifiedPreviewBridge
+from .feishu import LiveStatusCardSession, PreviewProgressBridge
+from .ledger_records import ChildTaskSpec, IngressAction, TaskRecord
 from .memory_prefix import (
     FrozenPrefixAssembler,
     SoftAwareness,
@@ -81,9 +80,8 @@ from .orchestration import (
     register_specialist_orchestration,
 )
 from .packs import SpecialistPack
-from .pocket import PocketCallbackNotice
 from .sessions import iter_surface_messages
-from .tools import NikaToolRuntime, OutermostToolRuntime
+from .tools import OutermostToolRuntime
 
 ORCHESTRATION_TOOLS = ("dispatch_task", "report_task", "consult_peer")
 _COMPLETED_PREFIX_LIMIT = 256
@@ -127,37 +125,6 @@ DISPATCH_TOOL_SPEC = ToolSpec(
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class SchedulerDeps:
-    """Injected runtime dependencies for NikaScheduler."""
-
-    ledger: NikaLedger
-    store: EventStore
-    provider: ModelProvider
-    runtime: NikaToolRuntime
-    packs: Mapping[Any, SpecialistPack]
-    feishu_transport: FeishuTransport
-    shared_skills_dir: Path | None = None
-    pocket_callback_sender: Callable[[PocketCallbackNotice], Any] | None = None
-    event_bus: OutputEventBus | None = None
-    memory_dir: Path | None = None
-    red_lines: str = ""
-    clock: Callable[[], float] = time.monotonic
-    provider_resolver: Callable[[str], ModelProvider] | None = None
-    on_feishu_card_created: Callable[[str, str], None] | None = None
-    specialist_tools: Mapping[str, frozenset[str]] | None = None
-    specialist_mcp_configs: Mapping[str, Sequence[ToolConfig]] | None = None
-
-
-@dataclass(frozen=True)
-class RecoverySummary:
-    """Counts produced by online or offline startup recovery."""
-
-    redelivered: int
-    failed_interrupted: int
-    resumed_queued: int
-
-
 def _lookup_pack(
     packs: Mapping[Any, SpecialistPack],
     specialist: SpecialistId | str,
@@ -165,207 +132,6 @@ def _lookup_pack(
     by_str: Mapping[Any, SpecialistPack] = packs
     found = by_str.get(specialist)
     return found if found is not None else by_str.get(str(specialist))
-
-
-def _append_missing_receipts(text: str, receipts: Sequence[str]) -> str:
-    """Guarantee Wiki commit receipts appear in the delivered reply."""
-    missing = [rec for rec in receipts if rec not in text]
-    return "\n\n".join([text.rstrip(), *missing]) if missing else text
-
-
-def _decision_validation_error(
-    action: ControlAction, active: TaskRecord | None
-) -> dict[str, Any] | None:
-    if action.decision.lower() not in ("approve", "reject"):
-        return {
-            "ok": False,
-            "action": "decide",
-            "error": "invalid_decision",
-        }
-    if active is None or active.status != TaskStatus.NEED_DECISION:
-        return {"ok": False, "action": "decide"}
-    if action.approval_id not in ("", "default", active.task_id):
-        return {
-            "ok": False,
-            "action": "decide",
-            "error": "invalid_approval_id",
-        }
-    scope = active.pending_approval_scope
-    if scope and scope not in APPROVAL_SCOPES:
-        return {
-            "ok": False,
-            "action": "decide",
-            "error": "invalid_approval_scope",
-        }
-    return None
-
-
-class TaskDeliveryOwner:
-    """Single-flight delivery sink bridging nextloop FinalMessage to channels."""
-
-    def __init__(
-        self,
-        task: TaskRecord,
-        deps: SchedulerDeps,
-        bridge: PreviewProgressBridge | UnifiedPreviewBridge | None = None,
-    ) -> None:
-        self._task = task
-        self._deps = deps
-        self._bridge = bridge
-
-    def _card_bridge(self) -> PreviewProgressBridge | None:
-        if isinstance(self._bridge, UnifiedPreviewBridge):
-            return self._bridge.card_bridge
-        return self._bridge
-
-    async def deliver(self, message: FinalMessage) -> None:
-        """Flush progress card, append receipts, send externally, and settle DB."""
-        if self._bridge is not None:
-            await self._bridge.flush()
-        latest = await self._deps.ledger.get_task(self._task.task_id)
-        if latest is None:
-            raise LookupError(f"Task missing on delivery: {self._task.task_id}")
-        receipts = self._deps.runtime.get_wiki_receipts(latest.session_id)
-        locked = self._deps.runtime.is_cloud_locked(latest.session_id)
-        if locked:
-            alert_reason = "cloud_locked"
-        elif latest.report_status in (
-            ReportStatus.NEED_DECISION,
-            ReportStatus.BLOCKED,
-        ):
-            alert_reason = latest.report_status.value
-        else:
-            alert_reason = ""
-        text = _append_missing_receipts(
-            latest.summary or message.content, receipts
-        )
-        suppress_external = latest.kind == TaskKind.CONSULT or (
-            latest.report_status
-            in (ReportStatus.HANDOFF, ReportStatus.DISPATCHED)
-        )
-        if not suppress_external:
-            await self._send_external(latest, text, alert_reason)
-            if self._deps.event_bus is not None:
-                ev_kind: OutputEventKind = (
-                    "need_decision"
-                    if latest.report_status == ReportStatus.NEED_DECISION
-                    else "final"
-                )
-                payload: dict[str, Any] = {
-                    "text": text,
-                    "final_message_id": message.final_message_id,
-                    "alert_reason": alert_reason,
-                    "approval_id": latest.task_id,
-                }
-                await self._deps.event_bus.emit(
-                    thread_key=latest.thread_key,
-                    task_id=latest.task_id,
-                    session_id=latest.session_id,
-                    specialist=str(latest.specialist),
-                    kind=ev_kind,
-                    payload=payload,
-                )
-        await self._deps.ledger.settle_delivered(
-            latest.task_id, message.final_message_id, text
-        )
-        thread = await self._deps.ledger.get_thread(latest.thread_key)
-        source = getattr(
-            thread, "source", latest.thread_key.split(":", 1)[0]
-        )
-        await self._deps.ledger.upsert_trace_fts(
-            session_id=latest.session_id,
-            thread_key=latest.thread_key,
-            source=source,
-            specialist=str(latest.specialist),
-            content=f"USER: {latest.prompt}\nAGENT: {text}",
-        )
-        self._deps.runtime.pop_wiki_receipts(latest.session_id)
-        self._deps.runtime.pop_cloud_locked(latest.session_id)
-
-    async def notify_failure(self, error: str) -> None:
-        """Emit and deliver a terminal failure without settling the task."""
-        detail = error.strip() or "turn failed"
-        text = f"ERROR: {detail}"
-        if self._deps.event_bus is not None:
-            try:
-                await self._deps.event_bus.emit(
-                    thread_key=self._task.thread_key,
-                    task_id=self._task.task_id,
-                    session_id=self._task.session_id,
-                    specialist=str(self._task.specialist),
-                    kind="error",
-                    payload={"text": text, "error": detail},
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to emit task error event: %s", exc)
-        if self._task.kind != TaskKind.CONSULT:
-            await self._send_external(
-                self._task, text, "failed", failure=True
-            )
-
-    async def _send_feishu_card(
-        self,
-        task: TaskRecord,
-        target: ReplyTarget,
-        text: str,
-        *,
-        failure: bool,
-    ) -> None:
-        state = "error" if failure else "final"
-        approval_id = ""
-        if not failure and task.report_status == ReportStatus.NEED_DECISION:
-            state = "need_decision"
-            approval_id = task.task_id
-        card_bridge = self._card_bridge()
-        if card_bridge is not None:
-            await card_bridge.card.finalize(
-                text, state=state, approval_id=approval_id
-            )
-        elif isinstance(self._deps.feishu_transport, ActionCardTransport):
-            await self._deps.feishu_transport.send_action_card(
-                target.channel_id,
-                text,
-                thread_key=task.thread_key,
-                state=state,
-                approval_id=approval_id,
-            )
-        else:
-            await self._deps.feishu_transport.send_card(
-                target.channel_id, text
-            )
-
-    async def _send_external(
-        self,
-        task: TaskRecord,
-        text: str,
-        alert_reason: str,
-        *,
-        failure: bool = False,
-    ) -> None:
-        target = task.reply_target
-        if target is None:
-            return
-        if target.kind == ReplyKind.FEISHU_CARD:
-            await self._send_feishu_card(task, target, text, failure=failure)
-        elif target.kind == ReplyKind.FEISHU_COMMENT:
-            cid = str(target.metadata.get("comment_id", "")).strip()
-            if not cid:
-                raise ValueError(
-                    f"Missing comment_id on FEISHU_COMMENT task {task.task_id}"
-                )
-            await self._deps.feishu_transport.reply_comment(
-                target.channel_id, cid, text
-            )
-        elif target.kind == ReplyKind.POCKET_CALLBACK:
-            if self._deps.pocket_callback_sender is None:
-                logger.warning(
-                    "Skipping Pocket callback for %s: no sender configured",
-                    task.task_id,
-                )
-                return
-            await self._deps.pocket_callback_sender(
-                PocketCallbackNotice(target, text, alert_reason)
-            )
 
 
 class NikaScheduler:
