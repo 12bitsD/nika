@@ -25,7 +25,8 @@ from nextloop import (
 )
 
 from .contracts import IngressEnvelope, IngressSource, ReplyKind, ReplyTarget
-from .db import NikaLedger, ScheduleRecord
+from .db import NikaLedger
+from .ledger_records import ScheduleRecord
 from .tools import NikaToolRuntime
 
 logger = logging.getLogger(__name__)

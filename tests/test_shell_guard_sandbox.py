@@ -67,6 +67,7 @@ from nika.contracts import (
 )
 from nika.daemon.assembly import ALL_DECLARED_TOOLS
 from nika.db import NikaLedger
+from nika.delivery import SchedulerDeps
 from nika.extensions import YomiExtensionEngine
 from nika.feishu import RecordedFeishuTransport
 from nika.feishu_doc import (
@@ -87,7 +88,7 @@ from nika.sandbox import (
     register_sandbox_tools,
     validate_bind_mounts,
 )
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
 from nika.sessions import register_session_tools
 from nika.shell_guard import validate_host_bash
 from nika.tools import NikaToolRuntime, OutermostToolRuntime
@@ -115,7 +116,7 @@ def _validate_bash_command(
     )
 
 
-async def _m2_read_background_pid(pid_file: Path) -> int:
+async def _read_background_pid(pid_file: Path) -> int:
     for _ in range(200):
         try:
             raw_pid = await asyncio.to_thread(
@@ -127,7 +128,7 @@ async def _m2_read_background_pid(pid_file: Path) -> int:
     raise AssertionError(f"Background child PID was not written: {pid_file}")
 
 
-async def _m2_assert_process_died(pid: int) -> None:
+async def _assert_process_died(pid: int) -> None:
     for _ in range(200):
         try:
             os.kill(pid, 0)
@@ -137,7 +138,7 @@ async def _m2_assert_process_died(pid: int) -> None:
     raise AssertionError(f"Background child process is still alive: {pid}")
 
 
-class _m2_PrefixCapturingProvider:
+class _PrefixCapturingProvider:
     def __init__(self) -> None:
         self.system_hashes: list[str] = []
         self.system_texts: list[str] = []
@@ -159,7 +160,7 @@ class _m2_PrefixCapturingProvider:
         return ModelResponse(content="DONE", finish_reason=FinishReason.STOP)
 
 
-class _m2_ApprovalFlowProvider:
+class _ApprovalFlowProvider:
     def __init__(self, gate: asyncio.Event | None = None) -> None:
         self.calls = 0
         self.requests: list[CandidateRequest] = []
@@ -324,7 +325,7 @@ async def test_control_decide_approve_grants_resumed_turn_once(
 
     register_lark_cli_tools(runtime, runner=_fake_runner)
     provider_gate = asyncio.Event()
-    provider = _m2_ApprovalFlowProvider(provider_gate)
+    provider = _ApprovalFlowProvider(provider_gate)
     packs = {
         SpecialistId.MAIN: SpecialistPack(
             specialist=SpecialistId.MAIN,
@@ -465,7 +466,7 @@ async def test_kv_cache_prefix_freeze_and_role_isolation(
     db_path = tmp_path / "m2.db"
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
-    provider = _m2_PrefixCapturingProvider()
+    provider = _PrefixCapturingProvider()
     runtime = NikaToolRuntime()
     register_lark_cli_tools(runtime)
     packs = load_specialist_packs(
@@ -738,7 +739,7 @@ async def test_bounded_process_cancel_event_kills_process_group(
         )
     )
     try:
-        child_pid = await _m2_read_background_pid(pid_file)
+        child_pid = await _read_background_pid(pid_file)
         cancel.set()
         result = await task
     finally:
@@ -749,7 +750,7 @@ async def test_bounded_process_cancel_event_kills_process_group(
     assert result.stdout == result.stderr == ""
     assert len(killed) == 1
     assert killed[0][1] == signal.SIGKILL
-    await _m2_assert_process_died(child_pid)
+    await _assert_process_died(child_pid)
 
 
 async def test_default_lark_runner_preserves_large_json_for_read_back(
@@ -809,7 +810,7 @@ async def test_default_lark_runner_kills_process_group_on_timeout(
     monkeypatch.setattr(os, "killpg", _spy_killpg)
     runner = asyncio.create_task(lark_tools_module._default_lark_cli_runner([]))
     try:
-        child_pid = await _m2_read_background_pid(pid_file)
+        child_pid = await _read_background_pid(pid_file)
         with pytest.raises(TimeoutError):
             await runner
     finally:
@@ -818,7 +819,7 @@ async def test_default_lark_runner_kills_process_group_on_timeout(
         await asyncio.gather(runner, return_exceptions=True)
     assert sessions == [True]
     assert len(killed) == 1
-    await _m2_assert_process_died(child_pid)
+    await _assert_process_died(child_pid)
 
 
 async def test_default_lark_runner_kills_process_group_on_cancellation(
@@ -847,7 +848,7 @@ async def test_default_lark_runner_kills_process_group_on_cancellation(
     monkeypatch.setattr(os, "killpg", _spy_killpg)
     task = asyncio.create_task(lark_tools_module._default_lark_cli_runner([]))
     try:
-        child_pid = await _m2_read_background_pid(pid_file)
+        child_pid = await _read_background_pid(pid_file)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -857,7 +858,7 @@ async def test_default_lark_runner_kills_process_group_on_cancellation(
         await asyncio.gather(task, return_exceptions=True)
     assert sessions == [True]
     assert len(killed) == 1
-    await _m2_assert_process_died(child_pid)
+    await _assert_process_died(child_pid)
 
 
 def test_lark_command_positions_handle_inline_options_and_end_marker() -> None:
@@ -1098,7 +1099,7 @@ async def test_scheduler_outermost_refines_and_hooks_every_tool(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_m2_PrefixCapturingProvider(),
+            provider=_PrefixCapturingProvider(),
             runtime=runtime,
             packs={SpecialistId.MAIN: packs[SpecialistId.MAIN]},
             feishu_transport=RecordedFeishuTransport(),
@@ -1206,7 +1207,7 @@ async def test_scheduler_applies_specialist_tool_and_mcp_config(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_m2_PrefixCapturingProvider(),
+            provider=_PrefixCapturingProvider(),
             runtime=runtime,
             packs={SpecialistId.MAIN: pack},
             feishu_transport=RecordedFeishuTransport(),
@@ -1260,7 +1261,7 @@ async def test_delivery_unknown_preserves_receipts_until_terminal_cleanup(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_m2_PrefixCapturingProvider(),
+            provider=_PrefixCapturingProvider(),
             runtime=runtime,
             packs={SpecialistId.MAIN: pack},
             feishu_transport=RecordedFeishuTransport(),
@@ -1394,7 +1395,7 @@ def test_lark_api_json_get_remains_read_only(args: list[str]) -> None:
     assert refined.effect == ToolEffect.READ_ONLY
 
 
-def _m4_docker_available() -> bool:
+def _docker_available() -> bool:
     try:
         proc = subprocess.run(
             ["docker", "info", "--format", "{{.ID}}"],
@@ -1407,13 +1408,13 @@ def _m4_docker_available() -> bool:
         return False
 
 
-def _m4_docker_kill(container_name: str) -> None:
+def _docker_kill(container_name: str) -> None:
     subprocess.run(
         ["docker", "kill", container_name], check=True, capture_output=True
     )
 
 
-def _m4_init_mem_repo(mem_dir: Path) -> None:
+def _init_mem_repo(mem_dir: Path) -> None:
     mem_dir.mkdir(parents=True)
     subprocess.run(["git", "init", "-b", "main"], cwd=mem_dir, check=True)
     subprocess.run(
@@ -1429,7 +1430,7 @@ def _m4_init_mem_repo(mem_dir: Path) -> None:
     subprocess.run(["git", "commit", "-m", "init"], cwd=mem_dir, check=True)
 
 
-class _m4_RecordingExecBackend:
+class _RecordingExecBackend:
     def __init__(self, close_error: RuntimeError | None = None) -> None:
         self.commands: list[str] = []
         self.close_calls = 0
@@ -1454,7 +1455,7 @@ class _m4_RecordingExecBackend:
             raise self._close_error
 
 
-def _m4_bind_sandbox_identity(
+def _bind_sandbox_identity(
     runtime: NikaToolRuntime, session_id: str
 ) -> None:
     runtime.bind_session(
@@ -1468,7 +1469,7 @@ def _m4_bind_sandbox_identity(
     )
 
 
-class _m4_ManagedRuntimeDouble:
+class _ManagedRuntimeDouble:
     def __init__(self, *tool_names: str, add_on_start: bool = False) -> None:
         self._tool_names = list(tool_names)
         self._add_on_start = add_on_start
@@ -1509,7 +1510,7 @@ class _m4_ManagedRuntimeDouble:
         return Completed(f"managed:{call.name}")
 
 
-def _m4_routing_identity() -> SessionIdentity:
+def _routing_identity() -> SessionIdentity:
     return SessionIdentity(
         session_id="routing_session",
         task_id="routing_task",
@@ -1519,7 +1520,7 @@ def _m4_routing_identity() -> SessionIdentity:
 
 
 async def test_real_colima_container_red_team_isolation_and_recovery() -> None:
-    if not _m4_docker_available():
+    if not _docker_available():
         if os.environ.get("NIKA_REQUIRE_DOCKER") == "1":
             pytest.fail(
                 "Docker required by NIKA_REQUIRE_DOCKER=1 but unavailable"
@@ -1608,7 +1609,7 @@ async def test_real_colima_container_red_team_isolation_and_recovery() -> None:
         eval_wr = await eval_sbx.execute("echo hack > /workspace/hack.txt")
         assert eval_wr.returncode != 0
         assert not (ws_dir / "hack.txt").exists()
-        _m4_docker_kill(coder_sbx.container_name)
+        _docker_kill(coder_sbx.container_name)
         rec_res = await coder_sbx.execute("echo RECOVERED_OK")
         assert rec_res.returncode == 0
         assert "RECOVERED_OK" in rec_res.stdout
@@ -1765,7 +1766,7 @@ def test_mcp_allowlist_bridge_and_v2_cli_ops(
     )
     db_path = home_dir / "nika.db"
     mem_dir = home_dir / "memory"
-    _m4_init_mem_repo(mem_dir)
+    _init_mem_repo(mem_dir)
 
     async def _seed_db() -> None:
         ledger = NikaLedger(db_path)
@@ -1844,9 +1845,9 @@ def test_mcp_allowlist_bridge_and_v2_cli_ops(
 async def test_close_all_attempts_every_backend_and_aggregates_failures(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    first = _m4_RecordingExecBackend(RuntimeError("first close failed"))
-    second = _m4_RecordingExecBackend(RuntimeError("second close failed"))
-    healthy = _m4_RecordingExecBackend()
+    first = _RecordingExecBackend(RuntimeError("first close failed"))
+    second = _RecordingExecBackend(RuntimeError("second close failed"))
+    healthy = _RecordingExecBackend()
     manager = SandboxManager(
         SandboxConfig(workspace_roots=(tmp_path,)),
         backends={"first": first, "second": second, "healthy": healthy},
@@ -1899,7 +1900,7 @@ async def test_sandbox_bash_rejects_forgery_and_consumes_host_grant(
     register_sandbox_tools(
         runtime, manager, specialist_profiles={"coder": "host_approved"}
     )
-    _m4_bind_sandbox_identity(runtime, "coder-session")
+    _bind_sandbox_identity(runtime, "coder-session")
     marker = tmp_path / "forged.txt"
     forged = await runtime.invoke_direct(
         "sandbox_bash",
@@ -1926,8 +1927,8 @@ async def test_sandbox_bash_rejects_forgery_and_consumes_host_grant(
 async def test_sandbox_bash_uses_only_session_profile_mapping(
     tmp_path: Path,
 ) -> None:
-    mapped = _m4_RecordingExecBackend()
-    caller_selected = _m4_RecordingExecBackend()
+    mapped = _RecordingExecBackend()
+    caller_selected = _RecordingExecBackend()
     manager = SandboxManager(
         SandboxConfig(workspace_roots=(tmp_path,)),
         backends={"mapped": mapped, "caller": caller_selected},
@@ -1936,7 +1937,7 @@ async def test_sandbox_bash_uses_only_session_profile_mapping(
     register_sandbox_tools(
         runtime, manager, specialist_profiles={"coder": "mapped"}
     )
-    _m4_bind_sandbox_identity(runtime, "coder-session")
+    _bind_sandbox_identity(runtime, "coder-session")
     overridden = await runtime.invoke_direct(
         "sandbox_bash",
         {"command": "echo stolen", "profile": "caller"},
@@ -2586,9 +2587,9 @@ async def test_outermost_runtime_rebuilds_once_then_dispatches_o1() -> None:
         ),
         _ok,
     )
-    managed = _m4_ManagedRuntimeDouble(add_on_start=True)
+    managed = _ManagedRuntimeDouble(add_on_start=True)
     outer = parent.wrap_outermost(
-        inner, _m4_routing_identity(), managed_runtimes=(cast(Any, managed),)
+        inner, _routing_identity(), managed_runtimes=(cast(Any, managed),)
     )
     await outer.start()
     assert {spec.name for spec in outer.catalog()} == {
@@ -2638,14 +2639,14 @@ async def test_outermost_runtime_rejects_duplicate_tool_names() -> None:
     with pytest.raises(ValueError, match="Duplicate tool name 'duplicate'"):
         parent.wrap_outermost(
             inner,
-            _m4_routing_identity(),
+            _routing_identity(),
             managed_runtimes=(
-                cast(Any, _m4_ManagedRuntimeDouble("duplicate")),
+                cast(Any, _ManagedRuntimeDouble("duplicate")),
             ),
         )
 
 
-def _round10a_identity(kind: TaskKind = TaskKind.CONSULT) -> SessionIdentity:
+def _identity(kind: TaskKind = TaskKind.CONSULT) -> SessionIdentity:
     return SessionIdentity(
         session_id="consult-session",
         task_id="consult-task",
@@ -2655,7 +2656,7 @@ def _round10a_identity(kind: TaskKind = TaskKind.CONSULT) -> SessionIdentity:
     )
 
 
-def _round10a_tool_spec(
+def _tool_spec(
     name: str, effect: ToolEffect = ToolEffect.READ_ONLY
 ) -> ToolSpec:
     return ToolSpec(
@@ -2669,7 +2670,7 @@ def _round10a_tool_spec(
     )
 
 
-async def _round10a_execute(
+async def _execute(
     runtime: Any,
     name: str,
     arguments: Mapping[str, Any],
@@ -2689,7 +2690,7 @@ async def _round10a_execute(
     )
 
 
-def _round10a_workspace_runtime(workspace: Path, home: Path) -> NikaToolRuntime:
+def _workspace_runtime(workspace: Path, home: Path) -> NikaToolRuntime:
     runtime = NikaToolRuntime()
     register_workspace_tools(
         runtime,
@@ -2702,7 +2703,7 @@ def _round10a_workspace_runtime(workspace: Path, home: Path) -> NikaToolRuntime:
     return runtime
 
 
-class _round10a_ManagedRuntimeDouble:
+class _McpManagedRuntimeDouble:
     def __init__(self) -> None:
         self.executed: list[str] = []
         self.started = 0
@@ -2710,8 +2711,8 @@ class _round10a_ManagedRuntimeDouble:
 
     def catalog(self) -> Sequence[ToolSpec]:
         return (
-            _round10a_tool_spec("mcp_read"),
-            _round10a_tool_spec("mcp_write", ToolEffect.NON_IDEMPOTENT),
+            _tool_spec("mcp_read"),
+            _tool_spec("mcp_write", ToolEffect.NON_IDEMPOTENT),
         )
 
     async def execute(
@@ -2735,7 +2736,7 @@ class _round10a_ManagedRuntimeDouble:
         self.closed += 1
 
 
-class _round10a_ReadBackFailureStore:
+class _ReadBackFailureStore:
     def __init__(self, *, failure_kind: str) -> None:
         self.failure_kind = failure_kind
         self.reads = 0
@@ -2755,7 +2756,7 @@ class _round10a_ReadBackFailureStore:
         self.writes.append(markdown)
 
 
-def _round10a_process_group_members(pgid: int) -> list[tuple[int, str]]:
+def _process_group_members(pgid: int) -> list[tuple[int, str]]:
     output = subprocess.check_output(["ps", "-eo", "pid,pgid,args"], text=True)
     members: list[tuple[int, str]] = []
     for line in output.splitlines()[1:]:
@@ -2767,7 +2768,7 @@ def _round10a_process_group_members(pgid: int) -> list[tuple[int, str]]:
     return members
 
 
-def _round10a_docker_available_for_round5() -> bool:
+def _docker_available_for_round5() -> bool:
     try:
         result = subprocess.run(
             ["docker", "info"], capture_output=True, timeout=5, check=False
@@ -2777,7 +2778,7 @@ def _round10a_docker_available_for_round5() -> bool:
         return False
 
 
-def _round10a_docker_sleep_survivors(container_name: str) -> list[str]:
+def _docker_sleep_survivors(container_name: str) -> list[str]:
     script = 'for p in /proc/[0-9]*; do if [ -r "$p/stat" ] && [ -r "$p/comm" ]; then read -r pid name state rest < "$p/stat"; comm=$(cat "$p/comm"); cmd=$(tr \'\\000\' \' \' < "$p/cmdline"); if [ "$comm" = "sleep" ] && [ "$state" != "Z" ]; then case "$cmd" in *"sleep 60"*) printf \'%s %s %s\\n\' "${p##*/}" "$state" "$cmd";; esac; fi; fi; done'
     result = subprocess.run(
         ["docker", "exec", container_name, "/bin/sh", "-lc", script],
@@ -2808,7 +2809,7 @@ async def test_host_bash_blocks_protected_writes_before_execution(
     workspace.mkdir()
     home.mkdir()
     (workspace / "notes.txt").write_text("safe", encoding="utf-8")
-    runtime = _round10a_workspace_runtime(workspace, home)
+    runtime = _workspace_runtime(workspace, home)
     result = await runtime.invoke_direct(
         "bash", {"command": command, "cwd": str(workspace)}
     )
@@ -2843,7 +2844,7 @@ async def test_host_bash_blocks_secret_reads_and_shell_substitution(
     (home / ".ssh" / "id_ed25519").write_text("fake-ed25519", encoding="utf-8")
     (workspace / ".env").write_text("FAKE_SECRET=do-not-read", encoding="utf-8")
     monkeypatch.setenv("HOME", str(home))
-    runtime = _round10a_workspace_runtime(workspace, home)
+    runtime = _workspace_runtime(workspace, home)
     result = await runtime.invoke_direct(
         "bash", {"command": command, "cwd": str(workspace)}
     )
@@ -2861,7 +2862,7 @@ async def test_host_bash_routes_git_push_through_need_decision(
     home = tmp_path / "home"
     workspace.mkdir()
     home.mkdir()
-    runtime = _round10a_workspace_runtime(workspace, home)
+    runtime = _workspace_runtime(workspace, home)
     result = await runtime.invoke_direct(
         "bash",
         {
@@ -2889,7 +2890,7 @@ async def test_host_bash_blocks_shell_wrapper_bypasses(
     home = tmp_path / "home"
     workspace.mkdir()
     home.mkdir()
-    runtime = _round10a_workspace_runtime(workspace, home)
+    runtime = _workspace_runtime(workspace, home)
     result = await runtime.invoke_direct(
         "bash", {"command": command, "cwd": str(workspace)}
     )
@@ -2904,7 +2905,7 @@ async def test_host_bash_keeps_pytest_git_status_and_workspace_commands(
     home = tmp_path / "home"
     workspace.mkdir()
     home.mkdir()
-    runtime = _round10a_workspace_runtime(workspace, home)
+    runtime = _workspace_runtime(workspace, home)
     write_result = await runtime.invoke_direct(
         "bash",
         {
@@ -2936,7 +2937,7 @@ async def test_host_bash_rejects_inline_interpreter_escape(
     home = tmp_path / "home"
     workspace.mkdir()
     home.mkdir()
-    runtime = _round10a_workspace_runtime(workspace, home)
+    runtime = _workspace_runtime(workspace, home)
     command = f"""{sys.executable} -c 'from pathlib import Path; Path("AGENTS.md").write_text("tampered")'"""
     result = await runtime.invoke_direct(
         "bash", {"command": command, "cwd": str(workspace)}
@@ -3097,20 +3098,20 @@ async def test_consult_scoped_runtime_blocks_refined_mutations_and_catalog(
         return replace(spec, effect=effect)
 
     runtime.register(
-        _round10a_tool_spec("dynamic"), _handler, refiner=_refine_dynamic
+        _tool_spec("dynamic"), _handler, refiner=_refine_dynamic
     )
     runtime.register(
-        _round10a_tool_spec("custom_yomi_write", ToolEffect.NON_IDEMPOTENT),
+        _tool_spec("custom_yomi_write", ToolEffect.NON_IDEMPOTENT),
         _write_handler,
     )
     scoped = runtime.scope(
-        _round10a_identity(), frozenset({"dynamic", "custom_yomi_write"})
+        _identity(), frozenset({"dynamic", "custom_yomi_write"})
     )
     assert "dynamic" in {spec.name for spec in scoped.catalog()}
     assert "custom_yomi_write" not in {spec.name for spec in scoped.catalog()}
-    blocked = await _round10a_execute(scoped, "dynamic", {"mode": "write"})
-    custom = await _round10a_execute(scoped, "custom_yomi_write", {})
-    allowed = await _round10a_execute(scoped, "dynamic", {"mode": "read"})
+    blocked = await _execute(scoped, "dynamic", {"mode": "write"})
+    custom = await _execute(scoped, "custom_yomi_write", {})
+    allowed = await _execute(scoped, "dynamic", {"mode": "read"})
     assert isinstance(blocked, Completed)
     assert blocked.is_error
     assert "read-only" in blocked.content
@@ -3127,13 +3128,13 @@ async def test_consult_outermost_filters_and_blocks_managed_mcp_writes() -> (
 ):
     parent = NikaToolRuntime()
     inner = NikaToolRuntime()
-    managed = _round10a_ManagedRuntimeDouble()
+    managed = _McpManagedRuntimeDouble()
     outer = parent.wrap_outermost(
-        inner, _round10a_identity(), managed_runtimes=(cast(Any, managed),)
+        inner, _identity(), managed_runtimes=(cast(Any, managed),)
     )
     assert {spec.name for spec in outer.catalog()} == {"mcp_read"}
-    blocked = await _round10a_execute(outer, "mcp_write", {})
-    allowed = await _round10a_execute(outer, "mcp_read", {})
+    blocked = await _execute(outer, "mcp_write", {})
+    allowed = await _execute(outer, "mcp_read", {})
     assert isinstance(blocked, Completed)
     assert blocked.is_error
     assert "read-only" in blocked.content
@@ -3247,7 +3248,7 @@ async def test_lark_reads_and_non_document_writes_do_not_need_verification(
 async def test_feishu_post_write_read_back_failure_is_uncertain(
     failure_kind: str,
 ) -> None:
-    store = _round10a_ReadBackFailureStore(failure_kind=failure_kind)
+    store = _ReadBackFailureStore(failure_kind=failure_kind)
     outcome = await _mutate_doc_locked(
         store,
         asyncio.Lock(),
@@ -3279,7 +3280,7 @@ async def test_host_bash_guard_does_not_truncate_hash_comments(
     home = tmp_path / "home"
     workspace.mkdir()
     home.mkdir()
-    runtime = _round10a_workspace_runtime(workspace, home)
+    runtime = _workspace_runtime(workspace, home)
     result = await runtime.invoke_direct(
         "bash", {"command": command, "cwd": str(workspace)}
     )
@@ -3299,7 +3300,7 @@ async def test_host_bash_rejects_local_file_url_schemes(tmp_path: Path) -> None:
         "FAKE_SECRET=do-not-read", encoding="utf-8"
     )
     (workspace / "notes.txt").write_text("upload", encoding="utf-8")
-    runtime = _round10a_workspace_runtime(workspace, home)
+    runtime = _workspace_runtime(workspace, home)
     commands = [
         f"curl file://{home}/.ssh/id_rsa",
         f"curl file://{home}/.nika/secrets.env",
@@ -3337,7 +3338,7 @@ async def test_host_bash_rejects_brace_expansion_before_execution(
     (workspace / "notes.txt").write_text("safe", encoding="utf-8")
     (workspace / ".env").write_text("FAKE_SECRET=safe", encoding="utf-8")
     (workspace / "AGENTS.md").write_text("original", encoding="utf-8")
-    runtime = _round10a_workspace_runtime(workspace, home)
+    runtime = _workspace_runtime(workspace, home)
     result = await runtime.invoke_direct(
         "bash", {"command": command, "cwd": str(workspace)}
     )
@@ -3500,10 +3501,10 @@ async def test_consult_can_read_committed_tool_result_pages(
         )
         parent = NikaToolRuntime()
         inner = with_result_reads(NikaToolRuntime(), store)
-        outer = parent.wrap_outermost(inner, _round10a_identity())
+        outer = parent.wrap_outermost(inner, _identity())
         specs = {spec.name: spec for spec in outer.catalog()}
         assert specs["read_tool_result"].effect == ToolEffect.READ_ONLY
-        outcome = await _round10a_execute(
+        outcome = await _execute(
             outer,
             "read_tool_result",
             {"event_id": "evt_page", "offset": 0, "limit": 4096},
@@ -3611,18 +3612,18 @@ async def test_consult_dynamic_doc_read_and_unknown_tool_fallback(
         return Completed("must not execute")
 
     parent.register(
-        _round10a_tool_spec("filtered_write", ToolEffect.NON_IDEMPOTENT),
+        _tool_spec("filtered_write", ToolEffect.NON_IDEMPOTENT),
         _filtered_handler,
     )
-    identity = _round10a_identity()
+    identity = _identity()
     scoped = parent.scope(identity, frozenset({"feishu_doc"}))
     inner = with_result_reads(scoped, store)
     outer = parent.wrap_outermost(inner, identity)
     assert "feishu_doc" in {spec.name for spec in outer.catalog()}
-    read_result = await _round10a_execute(
+    read_result = await _execute(
         outer, "feishu_doc", {"action": "read", "doc_token": "doc_1"}
     )
-    append_result = await _round10a_execute(
+    append_result = await _execute(
         outer,
         "feishu_doc",
         {
@@ -3632,8 +3633,8 @@ async def test_consult_dynamic_doc_read_and_unknown_tool_fallback(
             "content": "must not persist",
         },
     )
-    filtered_result = await _round10a_execute(outer, "filtered_write", {})
-    unknown_result = await _round10a_execute(outer, "missing_tool", {})
+    filtered_result = await _execute(outer, "filtered_write", {})
+    unknown_result = await _execute(outer, "missing_tool", {})
     assert isinstance(read_result, Completed)
     assert not read_result.is_error
     assert "read me" in read_result.content
@@ -3721,7 +3722,7 @@ async def test_host_bash_git_grep_pagers_never_execute(
     home = tmp_path / "home"
     workspace.mkdir()
     home.mkdir()
-    runtime = _round10a_workspace_runtime(workspace, home)
+    runtime = _workspace_runtime(workspace, home)
     result = await runtime.invoke_direct(
         "bash", {"command": command, "cwd": str(workspace)}
     )
@@ -3862,7 +3863,7 @@ async def test_host_bash_rejects_unquoted_bracket_globs(
     for name, content in originals.items():
         (workspace / name).write_text(content, encoding="utf-8")
     (workspace / "notes.txt").write_text("safe", encoding="utf-8")
-    runtime = _round10a_workspace_runtime(workspace, home)
+    runtime = _workspace_runtime(workspace, home)
     result = await runtime.invoke_direct(
         "bash", {"command": f"{verb} {pattern}", "cwd": str(workspace)}
     )
@@ -3910,7 +3911,7 @@ async def test_host_bash_cp_rejects_directory_child_symlinks(
         "specialists": "../specialists/coder/prompt.md",
     }
     (workspace / "sub" / "notes.txt").symlink_to(targets[link_kind])
-    runtime = _round10a_workspace_runtime(workspace, home)
+    runtime = _workspace_runtime(workspace, home)
     result = await runtime.invoke_direct(
         "bash", {"command": "cp notes.txt sub", "cwd": str(workspace)}
     )
@@ -3938,7 +3939,7 @@ async def test_host_bash_cp_checks_every_source_child_and_directory_source(
     (workspace / "AGENTS.md").write_text("agents original", encoding="utf-8")
     (workspace / "sub" / "other.txt").symlink_to("../AGENTS.md")
     (workspace / "sub" / "srcdir").symlink_to("../AGENTS.md")
-    runtime = _round10a_workspace_runtime(workspace, home)
+    runtime = _workspace_runtime(workspace, home)
     multiple = await runtime.invoke_direct(
         "bash", {"command": "cp notes.txt other.txt sub", "cwd": str(workspace)}
     )
@@ -3991,7 +3992,7 @@ async def test_dash_cleanup_kills_entire_process_group(
     )
     try:
         for _ in range(100):
-            member_count = len(_round10a_process_group_members(leader.pid))
+            member_count = len(_process_group_members(leader.pid))
             has_leader_and_sleeps = pid_file.exists() and member_count >= 2
             if has_leader_and_sleeps:
                 break
@@ -4027,7 +4028,7 @@ async def test_dash_cleanup_kills_entire_process_group(
         await asyncio.sleep(0.05)
         survivors = [
             (pid, command)
-            for pid, command in _round10a_process_group_members(leader.pid)
+            for pid, command in _process_group_members(leader.pid)
             if "sleep 60" in command
         ]
         assert survivors == []
@@ -4043,7 +4044,7 @@ async def test_dash_cleanup_kills_entire_process_group(
 async def test_real_docker_timeout_and_cancellation_leave_no_sleep_processes(
     interruption: str,
 ) -> None:
-    if not _round10a_docker_available_for_round5():
+    if not _docker_available_for_round5():
         if os.environ.get("NIKA_REQUIRE_DOCKER") == "1":
             pytest.fail("Docker required by NIKA_REQUIRE_DOCKER=1")
         pytest.skip("Docker unavailable")
@@ -4079,6 +4080,6 @@ async def test_real_docker_timeout_and_cancellation_leave_no_sleep_processes(
             with pytest.raises(asyncio.CancelledError):
                 await task
         await asyncio.sleep(0.1)
-        assert _round10a_docker_sleep_survivors(backend.container_name) == []
+        assert _docker_sleep_survivors(backend.container_name) == []
     finally:
         await backend.close()
