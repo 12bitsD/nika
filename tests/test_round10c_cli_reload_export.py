@@ -347,11 +347,13 @@ async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
         await stop_event.wait()
 
     monkeypatch.setattr(nika_cli, "_wait_stop_signal", _wait_for_test_stop)
+    started_servers: list[NikaHttpServer] = []
 
     async def _fake_start(
         self: NikaHttpServer, host: str = "127.0.0.1", port: int = 8787
     ) -> int:
-        del self, host
+        del host
+        started_servers.append(self)
         return port
 
     monkeypatch.setattr(NikaHttpServer, "start", _fake_start)
@@ -417,7 +419,9 @@ async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
     blocker = asyncio.Event()
     blocked_task: asyncio.Task[None] | None = None
     try:
-        await _wait_until(lambda: bool(schedulers))
+        await _wait_until(
+            lambda: bool(schedulers) and bool(started_servers)
+        )
         deps = schedulers[0]._deps
         first_provider = deps.provider
         first_runtime = deps.runtime

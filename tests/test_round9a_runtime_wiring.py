@@ -285,8 +285,8 @@ async def test_production_runtime_covers_packs_skills_and_invokes_tools(
 
             runtime.bind_session(
                 SessionIdentity(
-                    session_id="top-talent-scratch",
-                    task_id="task-top-talent-scratch",
+                    session_id="top_talent_scratch",
+                    task_id="task_top_talent_scratch",
                     specialist=SpecialistId.TOP_TALENT,
                     kind=TaskKind.INGRESS,
                     depth=0,
@@ -295,12 +295,12 @@ async def test_production_runtime_covers_packs_skills_and_invokes_tools(
             scratch_write = await runtime.invoke_direct(
                 "write",
                 {"path": str(scratch / "allowed.txt"), "content": "scratch"},
-                session_id="top-talent-scratch",
+                session_id="top_talent_scratch",
             )
             workspace_write = await runtime.invoke_direct(
                 "write",
                 {"path": str(workspace / "denied.txt"), "content": "no"},
-                session_id="top-talent-scratch",
+                session_id="top_talent_scratch",
             )
             assert scratch_write.is_error is False
             assert (scratch / "allowed.txt").read_text() == "scratch"
