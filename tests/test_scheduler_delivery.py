@@ -39,15 +39,14 @@ from nextloop import (
 )
 from support import (
     LocalPocketContractServer,
-    SchedulerStack,
     build_ledger_store,
-    integration_stack,
     load_integration_packs,
     pocket_http_client,
     register_integration_tools,
-    scheduler_stack,
-    seed_crash_states,
 )
+from support import SchedulerStack as _round10b_Stack
+from support import integration_stack as _stage4_stack
+from support import scheduler_stack as _round10b_stack
 
 from nika.attachments import AttachmentStore
 from nika.config import WikiRepoConfig
@@ -55,6 +54,7 @@ from nika.contracts import (
     ControlAction,
     ControlActionKind,
     IngressEnvelope,
+    IngressSource,
     OutputEvent,
     ReplyKind,
     ReplyTarget,
@@ -65,7 +65,7 @@ from nika.contracts import (
     TaskStatus,
 )
 from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps, TaskDeliveryOwner
+from nika.delivery import TaskDeliveryOwner
 from nika.events import OutputEventBus
 from nika.feishu import (
     FeishuAdapter,
@@ -82,14 +82,14 @@ from nika.packs import SpecialistPack
 from nika.pocket import (
     PocketCallbackNotice,
 )
-from nika.scheduler import NikaScheduler
+from nika.scheduler import NikaScheduler, SchedulerDeps
 from nika.tools import NikaToolRuntime, OutermostToolRuntime
 from nika.trace_tools import purge_eligible_threads
 from nika.wiki_registry import WikiRegistry
 
 
 @dataclass
-class _Harness:
+class _stage3_Harness:
     ledger: NikaLedger
     sched: NikaScheduler
     feishu: FeishuAdapter
@@ -97,9 +97,9 @@ class _Harness:
 
 
 @asynccontextmanager
-async def _harness(
+async def _stage3_harness(
     tmp_path: Path, provider: ModelProvider
-) -> AsyncIterator[_Harness]:
+) -> AsyncIterator[_stage3_Harness]:
     storage = build_ledger_store(tmp_path / "nika.db")
     ledger = storage.ledger
     store = storage.store
@@ -131,7 +131,7 @@ async def _harness(
                 scheduler=sched, allowlist=frozenset({"ou_owner"})
             )
             try:
-                yield _Harness(
+                yield _stage3_Harness(
                     ledger=ledger, sched=sched, feishu=feishu, tx=tx
                 )
             finally:
@@ -140,7 +140,7 @@ async def _harness(
         await storage.close()
 
 
-class _SuccessfulProvider:
+class _stage3_SuccessfulProvider:
     async def complete(
         self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
     ) -> ModelResponse:
@@ -148,7 +148,7 @@ class _SuccessfulProvider:
         return ModelResponse(content="ok", finish_reason=FinishReason.STOP)
 
 
-def _coder_consult_step(request: CandidateRequest) -> ModelResponse:
+def _stage3_coder_consult_step(request: CandidateRequest) -> ModelResponse:
     tool_msgs = [m.content or "" for m in request.messages if m.role == "tool"]
     if not tool_msgs:
         return ModelResponse(
@@ -168,7 +168,7 @@ def _coder_consult_step(request: CandidateRequest) -> ModelResponse:
     )
 
 
-class _ConsultAndDepthProvider:
+class _stage3_ConsultAndDepthProvider:
     def __init__(self) -> None:
         self.consult_messages: list[tuple[str, ...]] = []
 
@@ -181,7 +181,7 @@ class _ConsultAndDepthProvider:
             self.consult_messages.append(
                 tuple(m.content or "" for m in request.messages[1:])
             )
-            return _coder_consult_step(request)
+            return _stage3_coder_consult_step(request)
         if not any(m.role == "tool" for m in request.messages):
             args_json = '{"specialist":"coder","artifact":"class AbstractFactory: pass","question":"too complex?"}'
             return ModelResponse(
@@ -194,7 +194,7 @@ class _ConsultAndDepthProvider:
         )
 
 
-class _FollowupAndHandoffProvider:
+class _stage3_FollowupAndHandoffProvider:
     def __init__(self) -> None:
         self.specialists_called: list[str] = []
 
@@ -244,7 +244,7 @@ class _FollowupAndHandoffProvider:
         )
 
 
-def _coder_self_consult_step(
+def _stage3_coder_self_consult_step(
     tool_msgs: list[str],
 ) -> tuple[ModelResponse, str]:
     if not tool_msgs:
@@ -271,7 +271,7 @@ def _coder_self_consult_step(
     )
 
 
-class _ConsultIsolationAndSelfBlockProvider:
+class _stage3_ConsultIsolationAndSelfBlockProvider:
     def __init__(self) -> None:
         self.consult_tool_names: tuple[str, ...] = ()
         self.self_consult_err: str = ""
@@ -291,7 +291,7 @@ class _ConsultIsolationAndSelfBlockProvider:
                 content="read-only peer ok", finish_reason=FinishReason.STOP
             )
         if "你是 coder" in sys_p:
-            resp, err = _coder_self_consult_step(tool_msgs)
+            resp, err = _stage3_coder_self_consult_step(tool_msgs)
             if err:
                 self.self_consult_err = err
             return resp
@@ -317,7 +317,7 @@ class _ConsultIsolationAndSelfBlockProvider:
         return ModelResponse(content="done", finish_reason=FinishReason.STOP)
 
 
-async def _noop_tool(
+async def _stage3_noop_tool(
     args: Mapping[str, Any], ctx: ToolContext
 ) -> Completed:
     return Completed("ok")
@@ -326,9 +326,7 @@ async def _noop_tool(
 async def test_drain_surfaces_background_runner_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async with _harness(
-        tmp_path, _SuccessfulProvider()
-    ) as h:
+    async with _stage3_harness(tmp_path, _stage3_SuccessfulProvider()) as h:
 
         async def _crash_loop_run(ctx: Any) -> Any:
             del ctx
@@ -385,8 +383,8 @@ async def test_all_five_specialist_packs_load_and_enforce_scopes(
 async def test_consult_peer_clean_context_and_depth1_hard_cap(
     tmp_path: Path,
 ) -> None:
-    provider = _ConsultAndDepthProvider()
-    async with _harness(tmp_path, provider) as h:
+    provider = _stage3_ConsultAndDepthProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
         await h.feishu.handle_event(
             FeishuInboundEvent(
                 "om_secret_chat",
@@ -412,8 +410,8 @@ async def test_consult_peer_clean_context_and_depth1_hard_cap(
 async def test_thread_1hop_followup_and_handoff_back_to_main(
     tmp_path: Path,
 ) -> None:
-    provider = _FollowupAndHandoffProvider()
-    async with _harness(tmp_path, provider) as h:
+    provider = _stage3_FollowupAndHandoffProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
         await h.feishu.handle_event(
             FeishuInboundEvent(
                 "om_1", "ou_owner", "oc_1", thread_id="omt_h", text="修代码"
@@ -445,8 +443,8 @@ async def test_thread_1hop_followup_and_handoff_back_to_main(
 
 
 async def test_stage3_blind_review_regressions(tmp_path: Path) -> None:
-    provider = _ConsultIsolationAndSelfBlockProvider()
-    async with _harness(tmp_path, provider) as h:
+    provider = _stage3_ConsultIsolationAndSelfBlockProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
         await h.feishu.handle_event(
             FeishuInboundEvent(
                 "om_ro", "ou_owner", "oc_r", thread_id="omt_r1", text="ro_check"
@@ -518,7 +516,7 @@ async def test_consult_excludes_v2_mutations_and_accepts_string_pack_keys(
                 mode=ToolExecutionMode.PARALLEL,
                 effect=ToolEffect.READ_ONLY,
             ),
-            _noop_tool,
+            _stage3_noop_tool,
         )
     pack = SpecialistPack(
         specialist=SpecialistId.CODER,
@@ -530,7 +528,7 @@ async def test_consult_excludes_v2_mutations_and_accepts_string_pack_keys(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_ConsultIsolationAndSelfBlockProvider(),
+            provider=_stage3_ConsultIsolationAndSelfBlockProvider(),
             runtime=runtime,
             packs={SpecialistId.CODER: pack},
             feishu_transport=RecordedFeishuTransport(),
@@ -581,11 +579,72 @@ async def test_consult_excludes_v2_mutations_and_accepts_string_pack_keys(
             await ledger.close()
 
 
+async def _stage4_seed_running_task(
+    ledger: NikaLedger,
+    store: SQLiteEventStore,
+    event_id: str,
+    events: list[NewEvent],
+) -> str:
+    dec = await ledger.accept_ingress(
+        IngressEnvelope(
+            event_id=event_id,
+            source=IngressSource.FEISHU,
+            thread_key=f"feishu:dm:{event_id}",
+            prompt=f"prompt {event_id}",
+            reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, f"oc_{event_id}"),
+        )
+    )
+    assert dec.task is not None
+    await ledger.set_task_status(dec.task.task_id, TaskStatus.RUNNING)
+    epoch, seq, _ = await store.attach_writer(dec.task.session_id, force=True)
+    await store.append(dec.task.session_id, epoch, seq + 1, events)
+    return dec.task.task_id
+
+
+async def _stage4_seed_crash_states(
+    ledger: NikaLedger, store: SQLiteEventStore
+) -> tuple[str, str, str]:
+    pend_id = await _stage4_seed_running_task(
+        ledger,
+        store,
+        "ev_pend",
+        [
+            NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "e1"}),
+            NewEvent(
+                EventType.FINAL_MESSAGE,
+                1,
+                1,
+                payload={
+                    "final_message_id": "fm_crash_1",
+                    "content": "RECOVERED_FINAL_OK",
+                },
+            ),
+        ],
+    )
+    mid_id = await _stage4_seed_running_task(
+        ledger,
+        store,
+        "ev_mid",
+        [NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "e2"})],
+    )
+    d_q = await ledger.accept_ingress(
+        IngressEnvelope(
+            event_id="ev_queued",
+            source=IngressSource.FEISHU,
+            thread_key="feishu:dm:oc_q",
+            prompt="queued before crash",
+            reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, "oc_q"),
+        )
+    )
+    assert d_q.task is not None
+    return (pend_id, mid_id, d_q.task.task_id)
+
+
 async def test_crash_recovery_redelivers_unwedges_and_resumes_queued(
     tmp_path: Path,
 ) -> None:
-    async with integration_stack(tmp_path) as st:
-        pend_id, mid_id, q_id = await seed_crash_states(
+    async with _stage4_stack(tmp_path) as st:
+        pend_id, mid_id, q_id = await _stage4_seed_crash_states(
             st.ledger, st.store
         )
         report = await st.sched.recover()
@@ -608,7 +667,7 @@ async def test_crash_recovery_redelivers_unwedges_and_resumes_queued(
         )
 
 
-class _FailingCardTransport(RecordedFeishuTransport):
+class _round10b_FailingCardTransport(RecordedFeishuTransport):
     async def send_card(self, channel_id: str, text: str) -> str:
         del channel_id, text
         raise RuntimeError("send unavailable")
@@ -618,7 +677,7 @@ class _FailingCardTransport(RecordedFeishuTransport):
         raise RuntimeError("patch unavailable")
 
 
-async def _ingress(
+async def _round10b_ingress(
     ledger: NikaLedger,
     *,
     event_id: str = "feishu:om_task",
@@ -641,8 +700,8 @@ async def _ingress(
     return decision.task
 
 
-async def _assert_real_denial_grants_exact_scope(
-    st: SchedulerStack,
+async def _round10b_assert_real_denial_grants_exact_scope(
+    st: _round10b_Stack,
     task: TaskRecord,
     denial: str,
     scope: str,
@@ -673,7 +732,7 @@ async def _assert_real_denial_grants_exact_scope(
     assert not st.runtime.consume_approval(task.session_id, scope)
 
 
-def _real_wiki_denial(
+def _round10b_real_wiki_denial(
     root: Path,
     rel_path: str,
     default_write_dir: str,
@@ -699,7 +758,7 @@ def _real_wiki_denial(
 async def test_final_card_failure_is_raised_and_delivery_remains_recoverable(
     tmp_path: Path,
 ) -> None:
-    tx = _FailingCardTransport()
+    tx = _round10b_FailingCardTransport()
     for existing_card in (None, "card_stale"):
         card = LiveStatusCardSession(
             transport=tx, channel_id="oc_task", card_id=existing_card
@@ -707,8 +766,8 @@ async def test_final_card_failure_is_raised_and_delivery_remains_recoverable(
         with pytest.raises(RuntimeError, match="unavailable"):
             await card.finalize("final")
         assert card.degraded is True
-    async with scheduler_stack(tmp_path, tx=tx) as st:
-        task = await _ingress(st.ledger)
+    async with _round10b_stack(tmp_path, tx=tx) as st:
+        task = await _round10b_ingress(st.ledger)
         await st.ledger.set_task_status(task.task_id, TaskStatus.RUNNING)
         card = LiveStatusCardSession(
             transport=tx,
@@ -739,8 +798,8 @@ async def test_final_card_failure_is_raised_and_delivery_remains_recoverable(
 async def test_failed_turn_emits_error_and_updates_feishu_card(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str
 ) -> None:
-    async with scheduler_stack(tmp_path) as st:
-        task = await _ingress(st.ledger)
+    async with _round10b_stack(tmp_path) as st:
+        task = await _round10b_ingress(st.ledger)
 
         async def _failed_run(ctx: Any) -> TurnOutcome:
             if failure_mode == "exception":
@@ -787,8 +846,8 @@ async def test_failed_pocket_turn_uses_failure_callback_alert(
         callback_token="token",
         notify_channel_id="oc_owner",
     )
-    async with scheduler_stack(tmp_path, pocket_sender=_sender) as st:
-        task = await _ingress(
+    async with _round10b_stack(tmp_path, pocket_sender=_sender) as st:
+        task = await _round10b_ingress(
             st.ledger,
             event_id="pocket:delivery_1",
             thread_key="pocket:delivery:delivery_1",
@@ -818,8 +877,8 @@ async def test_failed_pocket_turn_uses_failure_callback_alert(
 async def test_approval_resume_validates_id_and_grants_only_persisted_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approval_placeholder: str
 ) -> None:
-    async with scheduler_stack(tmp_path) as st:
-        task = await _ingress(st.ledger)
+    async with _round10b_stack(tmp_path) as st:
+        task = await _round10b_ingress(st.ledger)
         await st.ledger.record_report(
             task.task_id,
             ReportStatus.NEED_DECISION,
@@ -873,7 +932,7 @@ async def test_approval_resume_validates_id_and_grants_only_persisted_scope(
 async def test_real_lark_denial_grants_lark_high_risk_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async with scheduler_stack(tmp_path) as st:
+    async with _round10b_stack(tmp_path) as st:
 
         async def _runner(args: Sequence[str]) -> CliResult:
             del args
@@ -884,8 +943,8 @@ async def test_real_lark_denial_grants_lark_high_risk_once(
             "lark_full", {"args": ["drive", "delete", "file_1"]}
         )
         assert denied.is_error
-        task = await _ingress(st.ledger)
-        await _assert_real_denial_grants_exact_scope(
+        task = await _round10b_ingress(st.ledger)
+        await _round10b_assert_real_denial_grants_exact_scope(
             st, task, denied.content, "lark_high_risk", monkeypatch
         )
 
@@ -893,10 +952,10 @@ async def test_real_lark_denial_grants_lark_high_risk_once(
 async def test_real_wiki_curate_denials_grant_wiki_curate_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    outside = _real_wiki_denial(
+    outside = _round10b_real_wiki_denial(
         tmp_path / "outside", "wiki/canonical.md", "wiki/inbox"
     )
-    overwrite = _real_wiki_denial(
+    overwrite = _round10b_real_wiki_denial(
         tmp_path / "overwrite",
         "canonical.md",
         "",
@@ -904,14 +963,14 @@ async def test_real_wiki_curate_denials_grant_wiki_curate_once(
     )
     assert outside.startswith("Unauthorized write outside 'wiki/inbox/'")
     assert overwrite.startswith("Cannot overwrite 'confirmed' page without")
-    async with scheduler_stack(tmp_path) as st:
+    async with _round10b_stack(tmp_path) as st:
         for index, denial in enumerate((outside, overwrite)):
-            task = await _ingress(
+            task = await _round10b_ingress(
                 st.ledger,
                 event_id=f"feishu:om_wiki_{index}",
                 thread_key=f"feishu:dm:oc_wiki_{index}",
             )
-            await _assert_real_denial_grants_exact_scope(
+            await _round10b_assert_real_denial_grants_exact_scope(
                 st, task, denial, "wiki_curate", monkeypatch
             )
 
@@ -919,8 +978,8 @@ async def test_real_wiki_curate_denials_grant_wiki_curate_once(
 async def test_scope_token_in_untrusted_prose_does_not_grant_host_access(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async with scheduler_stack(tmp_path) as st:
-        task = await _ingress(st.ledger)
+    async with _round10b_stack(tmp_path) as st:
+        task = await _round10b_ingress(st.ledger)
         await st.ledger.record_report(
             task.task_id,
             ReportStatus.NEED_DECISION,
@@ -946,8 +1005,8 @@ async def test_scope_token_in_untrusted_prose_does_not_grant_host_access(
 async def test_need_decision_delivery_includes_real_approval_id_in_sse(
     tmp_path: Path,
 ) -> None:
-    async with scheduler_stack(tmp_path) as st:
-        task = await _ingress(st.ledger)
+    async with _round10b_stack(tmp_path) as st:
+        task = await _round10b_ingress(st.ledger)
         await st.ledger.record_report(
             task.task_id,
             ReportStatus.NEED_DECISION,
@@ -972,8 +1031,8 @@ async def test_need_decision_delivery_includes_real_approval_id_in_sse(
 async def test_unscoped_decision_resumes_without_any_privileged_grant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async with scheduler_stack(tmp_path) as st:
-        task = await _ingress(st.ledger)
+    async with _round10b_stack(tmp_path) as st:
+        task = await _round10b_ingress(st.ledger)
         await st.ledger.record_report(
             task.task_id, ReportStatus.NEED_DECISION, "Choose the first option"
         )
@@ -993,10 +1052,11 @@ async def test_unscoped_decision_resumes_without_any_privileged_grant(
 
 
 async def test_consult_omits_managed_mcp_runtimes(tmp_path: Path) -> None:
-    async with scheduler_stack(tmp_path) as st:
+    async with _round10b_stack(tmp_path) as st:
         st.sched._deps.specialist_mcp_configs = {
             str(SpecialistId.CODER): (ToolConfig(driver="unused"),)
         }
+        st.sched.set_tool_disclosure("off")
         pack = st.sched._deps.packs[SpecialistId.CODER]
         task = await st.ledger.create_child_task(
             ChildTaskSpec(
@@ -1018,13 +1078,13 @@ async def test_consult_omits_managed_mcp_runtimes(tmp_path: Path) -> None:
 async def test_new_inbound_activity_unpurges_feishu_thread(
     tmp_path: Path,
 ) -> None:
-    async with scheduler_stack(tmp_path) as st:
-        first = await _ingress(st.ledger)
+    async with _round10b_stack(tmp_path) as st:
+        first = await _round10b_ingress(st.ledger)
         await st.ledger.settle_delivered(first.task_id, "fm_first", "done")
         await st.ledger.mark_thread_purged(first.thread_key)
         assert await st.ledger.list_threads() == ()
         assert await st.ledger.list_undreamed_threads() == ()
-        second = await _ingress(st.ledger, event_id="feishu:om_second")
+        second = await _round10b_ingress(st.ledger, event_id="feishu:om_second")
         thread = await st.ledger.get_thread(first.thread_key)
         assert thread is not None and thread.purged_at is None
         assert [t.thread_key for t in await st.ledger.list_threads()] == [
@@ -1040,8 +1100,8 @@ async def test_new_inbound_activity_unpurges_feishu_thread(
 async def test_state_sync_listener_hydrates_persisted_live_card(
     tmp_path: Path,
 ) -> None:
-    async with scheduler_stack(tmp_path) as st:
-        task = await _ingress(st.ledger)
+    async with _round10b_stack(tmp_path) as st:
+        task = await _round10b_ingress(st.ledger)
         await st.ledger.set_live_card_id(task.task_id, "card_running")
         listener = FeishuStateSyncListener(
             bus=OutputEventBus(st.ledger), transport=st.tx
@@ -1067,11 +1127,11 @@ async def test_state_sync_listener_hydrates_persisted_live_card(
 async def test_state_sync_hydration_prefers_active_task_card(
     tmp_path: Path,
 ) -> None:
-    async with scheduler_stack(tmp_path) as st:
-        first = await _ingress(st.ledger)
+    async with _round10b_stack(tmp_path) as st:
+        first = await _round10b_ingress(st.ledger)
         await st.ledger.set_live_card_id(first.task_id, "card_previous")
         await st.ledger.settle_delivered(first.task_id, "fm_previous", "done")
-        active = await _ingress(st.ledger, event_id="feishu:om_active")
+        active = await _round10b_ingress(st.ledger, event_id="feishu:om_active")
         await st.ledger.set_live_card_id(active.task_id, "card_active")
         listener = FeishuStateSyncListener(
             bus=OutputEventBus(st.ledger), transport=st.tx
@@ -1096,8 +1156,8 @@ async def test_state_sync_hydration_prefers_active_task_card(
 async def test_restart_redelivery_patches_original_running_card(
     tmp_path: Path,
 ) -> None:
-    async with scheduler_stack(tmp_path) as st:
-        task = await _ingress(st.ledger)
+    async with _round10b_stack(tmp_path) as st:
+        task = await _round10b_ingress(st.ledger)
         await st.ledger.set_task_status(task.task_id, TaskStatus.RUNNING)
         await st.ledger.set_live_card_id(task.task_id, "card_before_restart")
         epoch, seq, _ = await st.store.attach_writer(
@@ -1136,8 +1196,8 @@ async def test_stage2_purge_deletes_feishu_message_attachment_dirs(
     tmp_path: Path,
 ) -> None:
     attachments = AttachmentStore(tmp_path / "attachments")
-    async with scheduler_stack(tmp_path) as st:
-        task = await _ingress(
+    async with _round10b_stack(tmp_path) as st:
+        task = await _round10b_ingress(
             st.ledger, event_id="feishu:om_attachment"
         )
         await st.ledger.settle_delivered(task.task_id, "fm_purge", "done")
@@ -1193,7 +1253,7 @@ async def test_sqlite_full_synchronous_and_private_file_modes(
     path = tmp_path / "private.db"
     path.touch(mode=420)
     path.chmod(420)
-    async with scheduler_stack(tmp_path) as st:
+    async with _round10b_stack(tmp_path) as st:
         del st
     ledger = NikaLedger(path)
     try:
@@ -1201,7 +1261,7 @@ async def test_sqlite_full_synchronous_and_private_file_modes(
         assert (
             ledger._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         )
-        task = await _ingress(ledger)
+        task = await _round10b_ingress(ledger)
         sidecars = [path, Path(f"{path}-wal"), Path(f"{path}-shm")]
         for candidate in sidecars:
             assert candidate.exists()
