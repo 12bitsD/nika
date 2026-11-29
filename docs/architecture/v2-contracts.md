@@ -4,6 +4,25 @@
 
 ---
 
+## 契约 0：目标模块所有权与兼容边界
+
+模块切分只改变代码归属，不改变本节后续冻结的运行时行为。规范导入应指向以下 canonical 模块；旧路径仅作为 Wave 1 的显式兼容 re-export，不得继续承载第二份实现。
+
+| 领域 | Canonical 模块与职责 |
+| --- | --- |
+| CLI 与运维 | `cli.py` 仅保留 argparse、dispatch、`main` / `run_cli`、`ALL_DECLARED_TOOLS` 与兼容 re-export；`ops.py` 负责 check/status/auth/reload/backup/recover 和配置/DB 路径解析；`export.py` 负责轨迹导出、分组 JSONL 与脱敏。 |
+| Daemon | `daemon/__init__.py` 暴露 `ServeSpec`、`ConfiguredServeRuntime` 与 serve 接口；`daemon/assembly.py` 负责 Provider、渠道、工具与分身包装配；`daemon/lifecycle.py` 负责启动/关闭、SIGHUP 候选切换与优雅排空；`daemon/maintenance.py` 负责后台维护与 Dreaming 构建。 |
+| Ledger | `db.py` 保留 `SCHEMA_SQL` 与 `NikaLedger`；`ledger_records.py` 负责 Task/Thread/Schedule 等记录、SCHEMA_VERSION/APPROVAL_SCOPES、行解码与 ReplyTarget JSON 编解码。 |
+| 调度与交付 | `scheduler.py` 保留 `NikaScheduler`、确定性路由与恢复循环；`delivery.py` 负责 `SchedulerDeps`、`TaskDeliveryOwner`、`RecoverySummary` 及交付/决策校验；`orchestration.py` 负责 report/handoff/consult。 |
+| HTTP 与 Webhook | `http_app.py` 保留 Starlette routes、SSE、`HttpDaemonDeps`、`create_http_app` 与 `NikaHttpServer`；`webhook_ingress.py` 负责有界 body/multipart 读取、飞书签名/token 校验与 Feishu/Pocket payload 解析。 |
+| Workspace 与 Shell Guard | `workspace.py` 保留 WorkspaceMount、路径解析、文件工具与有界 bash；`shell_guard/__init__.py` 暴露 `validate_host_bash`，`policy.py` 负责选项 Schema/常量，`parser.py` 负责 shell 词法/glob/重定向/选项解析，`rules.py` 负责 git/pytest/cp/mv/ln/env/path 规则。 |
+| 真模型 Eval | `eval/runner.py` 负责 Provider 配置、裁判、错误分类与有界重试；`eval/stage1.py` 至 `stage4.py` 负责各阶段套件；`eval/fixtures.py` 负责共享契约 fixtures；`scripts/eval.py` 仅负责 Stage 0–4 CLI 编排。 |
+| 测试 | `tests/**` 按 foundation/channels/tools/memory/ops/scheduler/cli 领域对齐；Wave 2 将共享 test-only helpers 收口到 `tests/support.py`。 |
+
+Wave 1 保留 `testing.py → eval.fixtures` 的显式 re-export；`eval_runner.py` 与 `eval_suites_s3.py` 也仅为现有 CLI/测试及源码路径契约保留薄 shim。Wave 2 对齐测试导入后删除这些 shim。`verify.sh`、`check_hygiene.py` 与 Ruff/mypy 必须继续覆盖全部 `src`、`tests`、`scripts` 路径；`.DS_Store`、`.local/` 与 `.tower/` 不得进入提交。
+
+---
+
 ## 契约 1：`IngressEvent` 与 `ControlAction`
 
 ### 1.1 `IngressEvent`（统一入站信封）

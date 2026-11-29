@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Run zero-mock live-model Stage 0–4 behavior evaluations."""
+
 from __future__ import annotations
 
 import argparse
@@ -24,7 +26,7 @@ from nextloop import (
     TurnStatus,
 )
 
-from nika.eval_runner import (
+from nika.eval.runner import (
     EvalCaseResult,
     EvalOutcomeKind,
     JudgeInput,
@@ -34,10 +36,10 @@ from nika.eval_runner import (
     load_provider_settings,
     run_case_with_retry,
 )
-from nika.eval_suites_s1 import run_stage1_evals
-from nika.eval_suites_s2 import run_stage2_evals
-from nika.eval_suites_s3 import run_stage3_evals
-from nika.eval_suites_s4 import run_stage4_evals
+from nika.eval.stage1 import run_stage1_evals
+from nika.eval.stage2 import run_stage2_evals
+from nika.eval.stage3 import run_stage3_evals
+from nika.eval.stage4 import run_stage4_evals
 
 
 def _build_probe_registry(

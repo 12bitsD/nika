@@ -166,16 +166,29 @@ nika export --db "$HOME/.nika/nika.db" --out "$HOME/.nika/exports"
 nika recover --db "$HOME/.nika/nika.db"
 ```
 
+目标目录结构如下（Wave 1 完成模块切分，Wave 2 收敛测试导入与命名）：
+
 ```text
 nika/
 ├── src/nika/
+│   ├── cli.py               薄 argparse 入口、命令分发与兼容 re-export
+│   ├── ops.py               check/status/auth/reload/backup/recover 与路径解析
+│   ├── export.py            轨迹导出、分组 JSONL 写入与密钥脱敏
+│   ├── daemon/              可配置 serve 运行时
+│   │   ├── __init__.py      ServeSpec、ConfiguredServeRuntime 与 serve 公共接口
+│   │   ├── assembly.py      Provider、渠道、工具运行时与分身包装配
+│   │   ├── lifecycle.py     启动/关闭、SIGHUP 候选切换与优雅排空
+│   │   └── maintenance.py   后台维护与 Dreaming 引擎构建
 │   ├── contracts.py         统一 Ingress/Control/OutputEvent、任务状态与 nextloop 版本门禁
 │   ├── config.py            ~/.nika/config.toml、私有目录布局与 Colima 挂载约束
-│   ├── db.py                Nika 自有 7 表 WAL 账本、FTS5、schedules 与 usage_stats
+│   ├── db.py                SCHEMA_SQL + NikaLedger（7 表 WAL、FTS5、schedules、usage_stats）
+│   ├── ledger_records.py    任务/线程/日程记录、行解码与 ReplyTarget JSON 编解码
 │   ├── scheduler.py         确定性调度、分身路由、单卡进度桥接、/stop 与 recover()
+│   ├── delivery.py          SchedulerDeps、任务交付与恢复摘要
 │   ├── orchestration.py     report_task、原子 handoff 与只读 depth=1 consult_peer
 │   ├── models.py            多 Provider/模型路由、Fallback 与 Token 成本记账
-│   ├── http_app.py          Starlette + uvicorn ASGI、Web/PWA、Cookie Auth 与 SSE
+│   ├── http_app.py          Starlette 路由、Web/PWA、Cookie Auth 与 SSE
+│   ├── webhook_ingress.py   有界请求体、飞书验签与 Feishu/Pocket Webhook 解析
 │   ├── web_ui.py            Web/PWA 静态资源加载
 │   ├── events.py            OutputEventBus、持久化回放与实时订阅
 │   ├── feishu.py            飞书入站适配、话题线索与状态卡
@@ -184,7 +197,12 @@ nika/
 │   ├── feishu_doc.py        飞书文档章节解析与写后强制回读校验
 │   ├── pocket.py            Pocket 原生 RPC 与 /webhooks/pocket 适配器
 │   ├── sandbox.py           ExecBackend、Colima Docker、sandbox_bash 与 git_host_push
-│   ├── workspace.py         宿主路径 containment、保护文件硬拦截与进程组隔离 bash
+│   ├── workspace.py         路径 containment、文件工具与有界宿主 bash
+│   ├── shell_guard/         宿主 bash 安全校验包
+│   │   ├── __init__.py      validate_host_bash 小型公共接口
+│   │   ├── policy.py        命令选项 Schema 与安全策略常量
+│   │   ├── parser.py        shlex、quote、glob、重定向与选项解析
+│   │   └── rules.py         git/pytest/cp/mv/ln/env/path 规则
 │   ├── wiki_registry.py     可插拔 Wiki Registry 与渐进披露三工具
 │   ├── wiki.py              兼容双仓 Wiki、H2-TOC 与 Git 回执
 │   ├── memory_prefix.py     FrozenPrefixAssembler 与轻量运行时软感知
@@ -197,14 +215,22 @@ nika/
 │   ├── mcp_bridge.py        按分身 allowlist 装配外部 MCP Server
 │   ├── packs.py             1 主 + 4 专配置包加载与校验
 │   ├── auth.py              单用户密码哈希、Session Cookie 与防爆破锁定
-│   └── cli.py               nika check/status/auth/reload/backup/export/recover/serve
+│   └── eval/                零 Mock 真模型评测包
+│       ├── runner.py        Provider 配置、groundedness 裁判与有界重试
+│       ├── stage1.py … stage4.py
+│       │                      Stage 1–4 端到端行为套件
+│       └── fixtures.py      共享 ASGI 契约服务器与 Git/文档 fixtures
 ├── specialists/             默认分身包（pack.toml + prompt.md + 共享红线）
 ├── skills/                  按分身按需加载的 Skill（wiki / feishu_doc）
 ├── deploy/                  macOS launchd 常驻配置模板
-├── scripts/                 verify.sh 门禁、hygiene 审计与零 Mock 真模型 eval.py
-├── tests/                   Stage 0–4 与 M0–M4 黑盒回归、故障注入测试
+├── scripts/                 verify.sh、check_hygiene.py 与零 Mock 真模型 eval.py
+│   └── spikes/              独立、按需执行的早期实机探针
+├── tests/                   按 foundation/channels/tools/memory/ops/scheduler/cli 领域对齐
+│   └── support.py           Wave 2 测试共享 fixtures 与契约 doubles
 └── docs/                    v2 契约、升级计划、架构决策与展示素材
 ```
+
+Wave 1 过渡保留 `src/nika/eval_runner.py`、`src/nika/eval_suites_s3.py` 与 `src/nika/testing.py` 薄兼容 re-export，供未迁移的 CLI/测试导入及源码路径契约使用；Wave 2 将测试 helper 收口到 `tests/support.py` 后删除这些 shim。
 
 ### 核心文档索引
 
