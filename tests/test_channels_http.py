@@ -1625,7 +1625,7 @@ async def test_scheduler_cards_carry_running_and_decision_context(
 
 
 _stage4_Stage4Stack = IntegrationStack
-_stage4_stage4_stack = integration_stack
+_stage4_stack = integration_stack
 
 
 async def _stage4_exercise_feishu_http(http: httpx.AsyncClient) -> None:
@@ -1689,7 +1689,7 @@ async def _stage4_exercise_pocket_http(http: httpx.AsyncClient) -> None:
 async def test_h11_http_daemon_healthz_feishu_and_pocket_webhooks(
     tmp_path: Path,
 ) -> None:
-    async with _stage4_stage4_stack(tmp_path) as st:
+    async with _stage4_stack(tmp_path) as st:
         st.pocket_srv.seed_delivery("del_http_1", "cb_tok_1")
         feishu = FeishuAdapter(
             scheduler=st.sched, allowlist=frozenset({"ou_owner"})
