@@ -7,33 +7,33 @@ from pathlib import Path
 import httpx
 from nextloop import ModelProvider, SQLiteEventStore
 
-from .db import NikaLedger
-from .eval_runner import (
-    EvalCaseResult,
-    JudgeInput,
-    judge_delivery,
-    run_cases_bounded,
-)
-from .feishu import FeishuAdapter, FeishuInboundEvent, RecordedFeishuTransport
-from .feishu_doc import register_feishu_doc_tools
-from .packs import load_specialist_packs
-from .pocket import (
+from ..db import NikaLedger
+from ..feishu import FeishuAdapter, FeishuInboundEvent, RecordedFeishuTransport
+from ..feishu_doc import register_feishu_doc_tools
+from ..packs import load_specialist_packs
+from ..pocket import (
     PocketAdapter,
     PocketAdapterDeps,
     PocketRpcClient,
     PocketWebhookRequest,
     register_pocket_tools,
 )
-from .scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
-from .sessions import register_session_tools
-from .testing import (
+from ..scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from ..sessions import register_session_tools
+from ..tools import NikaToolRuntime
+from ..wiki import WikiMount, register_wiki_tools
+from ..workspace import WorkspaceMount, register_workspace_tools
+from .fixtures import (
     InMemoryFeishuDocStore,
     LocalPocketContractServer,
     init_git_repo,
 )
-from .tools import NikaToolRuntime
-from .wiki import WikiMount, register_wiki_tools
-from .workspace import WorkspaceMount, register_workspace_tools
+from .runner import (
+    EvalCaseResult,
+    JudgeInput,
+    judge_delivery,
+    run_cases_bounded,
+)
 
 SEED_PRD = (
     "# Service PRD\n\n## Overview\nkeep overview\n\n"

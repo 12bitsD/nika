@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Run style, lint, strict typing, tests, and hygiene across the full repository.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

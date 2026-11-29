@@ -16,7 +16,7 @@
 - **SQLite 硬编码约束**：`src/nika/db.py` 把 `ingress_events.source`（仅 `feishu`/`pocket`）、`tasks.specialist`（写死 5 个枚举）、`tasks.status`（缺少 `interrupted`）锁死在 DDL `CHECK` 中，阻碍零改代码扩展入口与分身。
 - **手搓 `h11` 服务端**：`src/nika/http_app.py` 仅支持 `Connection: close`、1 MiB 请求体上限与 15s 超时，无法支撑 Web/PWA 静态资源、大附件上传与多路长连接 SSE/WS。
 - **流式能力被截断**：`nextloop 1.1.0rc1` 原生支持 token 级 `PreviewKind.DELTA`，但现有 `PreviewProgressBridge` 丢弃了所有 `DELTA` 事件，只转了 `step > 1` 的 `ATTEMPT_STARTED`。
-- **模型配置耦合在评测模块**：`src/nika/cli.py` 仍复用 `eval_runner.py` 的单一 `NIKA_EVAL_*` 配置，缺少多 Provider 路由、Fallback 与用量统计。
+- **模型配置耦合在评测模块**：`src/nika/cli.py` 仍复用 `eval/runner.py` 的单一 `NIKA_EVAL_*` 配置，缺少多 Provider 路由、Fallback 与用量统计。
 - **双仓 Wiki 工具过浅**：`src/nika/wiki.py` 未接入 `0h` 的 `scripts/wiki.py validate && index` 与 `draft` 边界，也未接入 `WorkWiki` 的 `scripts/before-read.py --sync` 与 `state=proposed` 边界。
 
 ---

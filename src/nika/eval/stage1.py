@@ -8,23 +8,23 @@ from pathlib import Path
 
 from nextloop import ModelProvider, SQLiteEventStore
 
-from .contracts import SpecialistId, TaskKind
-from .db import NikaLedger
-from .eval_runner import (
+from ..contracts import SpecialistId, TaskKind
+from ..db import NikaLedger
+from ..feishu import FeishuAdapter, FeishuInboundEvent, RecordedFeishuTransport
+from ..feishu_doc import register_feishu_doc_tools
+from ..packs import load_specialist_packs
+from ..scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from ..sessions import register_session_tools
+from ..tools import NikaToolRuntime
+from ..wiki import WikiMount, git_head_sha, register_wiki_tools
+from ..workspace import WorkspaceMount, register_workspace_tools
+from .fixtures import InMemoryFeishuDocStore, init_git_repo
+from .runner import (
     EvalCaseResult,
     JudgeInput,
     judge_delivery,
     run_cases_bounded,
 )
-from .feishu import FeishuAdapter, FeishuInboundEvent, RecordedFeishuTransport
-from .feishu_doc import register_feishu_doc_tools
-from .packs import load_specialist_packs
-from .scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
-from .sessions import register_session_tools
-from .testing import InMemoryFeishuDocStore, init_git_repo
-from .tools import NikaToolRuntime
-from .wiki import WikiMount, git_head_sha, register_wiki_tools
-from .workspace import WorkspaceMount, register_workspace_tools
 
 
 @dataclass(frozen=True)
