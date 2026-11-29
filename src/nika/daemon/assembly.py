@@ -1,0 +1,619 @@
+"""Production daemon assembly: channels, tools, packs, and model providers."""
+
+from __future__ import annotations
+
+import logging
+import shutil
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+import httpx
+from nextloop import ModelProvider, SkillRegistry, SQLiteEventStore, ToolConfig
+
+from ..attachments import (
+    AsrTranscriber,
+    AttachmentStore,
+    OpenAiWhisperTranscriber,
+)
+from ..auth import SingleUserAuth
+from ..config import NikaConfig
+from ..db import NikaLedger
+from ..events import OutputEventBus
+from ..extensions import YomiExtensionEngine
+from ..feishu import (
+    FeishuAdapter,
+    FeishuTransport,
+    LarkApiFeishuTransport,
+    RecordedFeishuTransport,
+)
+from ..feishu_doc import (
+    FeishuDocTransport,
+    LarkCliFeishuDocTransport,
+    register_feishu_doc_tools,
+)
+from ..feishu_live import (
+    FeishuAppCredentials,
+    FeishuWsBridge,
+    load_feishu_credentials,
+    parse_feishu_multimodal_message,
+    parse_lark_card_action,
+)
+from ..http_app import HttpDaemonDeps, NikaHttpServer
+from ..lark_tools import register_lark_cli_tools
+from ..mcp_bridge import build_nextloop_mcp_configs
+from ..models import RoutingModelProvider, configured_model_alias
+from ..packs import SpecialistPack, load_specialist_packs
+from ..pocket import (
+    PocketAdapter,
+    PocketAdapterDeps,
+    PocketRpcClient,
+    register_pocket_tools,
+)
+from ..sandbox import SandboxManager, register_sandbox_tools
+from ..scheduler import ORCHESTRATION_TOOLS, NikaScheduler
+from ..schedules import register_schedule_tools
+from ..sessions import register_session_tools
+from ..tools import NikaToolRuntime
+from ..trace_tools import register_trace_tools
+from ..wiki import WikiMount, register_wiki_tools
+from ..wiki_registry import WikiRegistry, register_wiki_registry_tools
+from ..workspace import WorkspaceMount, register_workspace_tools
+
+ALL_DECLARED_TOOLS = (
+    "wiki",
+    "wiki_locate",
+    "wiki_read",
+    "wiki_propose_or_write",
+    "read",
+    "write",
+    "edit",
+    "grep",
+    "bash",
+    "sandbox_bash",
+    "git_host_push",
+    "feishu_doc",
+    "lark_read",
+    "lark_full",
+    "pocket",
+    "session_ctl",
+    "search_trace",
+    "schedule_ctl",
+    *ORCHESTRATION_TOOLS,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ConfiguredServeRuntime:
+    sandbox: SandboxManager
+    wiki_registry: WikiRegistry | None
+    runtime: NikaToolRuntime
+    packs: dict[Any, SpecialistPack]
+    specialist_tools: dict[str, frozenset[str]]
+    specialist_mcp_configs: dict[str, tuple[ToolConfig, ...]]
+
+
+class _FailClosedTransport:
+    def __init__(
+        self, reason: str = "Offline recover has no live outbound transport"
+    ) -> None:
+        self._reason = reason
+
+    async def send_card(self, channel_id: str, text: str) -> str:
+        del channel_id, text
+        raise RuntimeError(self._reason)
+
+    async def patch_card(self, card_id: str, text: str) -> None:
+        del card_id, text
+        raise RuntimeError(self._reason)
+
+    async def reply_comment(
+        self, doc_token: str, comment_id: str, text: str
+    ) -> str:
+        del doc_token, comment_id, text
+        raise RuntimeError(self._reason)
+
+
+def _build_optional_pocket(
+    env: Mapping[str, str],
+    http_client: httpx.AsyncClient,
+    tx: FeishuTransport,
+) -> PocketAdapter | None:
+    secret = env.get("NIKA_POCKET_WEBHOOK_SECRET", "").strip()
+    if not secret:
+        return None
+    return PocketAdapter(
+        PocketAdapterDeps(
+            webhook_secret=secret,
+            http_client=http_client,
+            feishu_transport=tx,
+            owner_dm_channel=env.get("NIKA_OWNER_DM_CHANNEL", ""),
+            allowed_callback_origin=env.get("NIKA_POCKET_CALLBACK_ORIGIN", ""),
+        )
+    )
+
+
+def _select_feishu_transport(
+    cfg: NikaConfig, env: Mapping[str, str] | None = None
+) -> tuple[FeishuTransport, FeishuAppCredentials | None]:
+    source = cfg.feishu.credentials_source.strip().lower()
+    feishu_env = env or {}
+    env_expects_feishu = any(
+        feishu_env.get(key, "").strip()
+        for key in ("NIKA_FEISHU_ALLOWLIST", "NIKA_OWNER_DM_CHANNEL")
+    )
+    if source in ("none", "disabled") and not env_expects_feishu:
+        return (
+            _FailClosedTransport(
+                "Feishu is disabled by credentials_source='none'"
+            ),
+            None,
+        )
+    if source == "recorded":
+        return RecordedFeishuTransport(), None
+    if source not in ("lark_cli", "none", "disabled"):
+        raise ValueError(
+            f"Unsupported feishu.credentials_source '{source}'; "
+            "use 'lark_cli', 'recorded', or 'none'"
+        )
+    config_path = cfg.feishu.lark_cli_config.expanduser()
+    if not config_path.is_file():
+        raise FileNotFoundError(
+            f"Feishu credentials are required but {config_path} is missing. "
+            "Configure [feishu].lark_cli_config and lark-cli auth, set "
+            "credentials_source='recorded' explicitly for dev/test, or use "
+            "credentials_source='none' for a pure-Web deployment."
+        )
+    try:
+        credentials = load_feishu_credentials(config_path)
+    except Exception as exc:
+        raise ValueError(
+            f"Unable to load Feishu credentials from {config_path}: {exc}"
+        ) from exc
+    transport = LarkApiFeishuTransport(
+        credentials.app_id, credentials.app_secret
+    )
+    return transport, credentials
+
+
+def _feishu_allowlist(
+    cfg: NikaConfig,
+    credentials: FeishuAppCredentials | None,
+    env: Mapping[str, str],
+) -> frozenset[str]:
+    configured = {
+        x.strip()
+        for x in env.get("NIKA_FEISHU_ALLOWLIST", "").split(",")
+        if x.strip()
+    }
+    owner = cfg.feishu.owner_open_id or (
+        credentials.owner_open_id if credentials is not None else ""
+    )
+    if owner:
+        configured.add(owner)
+    return frozenset(configured)
+
+
+def _configured_asr(
+    cfg: NikaConfig, env: Mapping[str, str]
+) -> AsrTranscriber | None:
+    provider = cfg.providers.get(cfg.asr.provider)
+    if provider is None:
+        return None
+    api_key = env.get(provider.api_key_env, "").strip()
+    if not api_key:
+        return None
+    return OpenAiWhisperTranscriber(
+        base_url=provider.base_url,
+        api_key=api_key,
+        model_id=cfg.asr.model_id,
+    )
+
+
+def _build_feishu_ws_bridge(
+    *,
+    credentials: FeishuAppCredentials,
+    scheduler: NikaScheduler,
+    transport: LarkApiFeishuTransport,
+    attachments: AttachmentStore,
+    allowlist: frozenset[str],
+    asr: AsrTranscriber | None,
+) -> FeishuWsBridge:
+    adapter = FeishuAdapter(scheduler=scheduler, allowlist=allowlist)
+
+    async def _on_message(payload: Mapping[str, Any]) -> None:
+        raw_event = payload.get("event")
+        event = raw_event if isinstance(raw_event, Mapping) else payload
+        sender = event.get("sender")
+        sender_id = (
+            sender.get("sender_id") if isinstance(sender, Mapping) else None
+        )
+        actor_id = (
+            str(sender_id.get("open_id", "")).strip()
+            if isinstance(sender_id, Mapping)
+            else ""
+        )
+        message = event.get("message")
+        if (
+            not actor_id
+            or actor_id not in allowlist
+            or not isinstance(message, Mapping)
+        ):
+            return
+        inbound = await parse_feishu_multimodal_message(
+            message,
+            actor_id=actor_id,
+            attachments=attachments,
+            fetcher=transport.fetch_resource,
+            asr=asr,
+        )
+        if inbound is not None:
+            await adapter.handle_event(inbound)
+
+    async def _on_card_action(payload: Mapping[str, Any]) -> None:
+        action = parse_lark_card_action(payload)
+        if (
+            action is None
+            or not allowlist
+            or action.actor_id not in allowlist
+        ):
+            return
+        await scheduler.apply_control(action)
+
+    return FeishuWsBridge(
+        credentials=credentials,
+        on_message=_on_message,
+        on_card_action=_on_card_action,
+    )
+
+
+def _configured_ws_bridge(
+    *,
+    cfg: NikaConfig,
+    credentials: FeishuAppCredentials | None,
+    scheduler: NikaScheduler,
+    transport: FeishuTransport,
+    attachments: AttachmentStore,
+    allowlist: frozenset[str],
+    env: Mapping[str, str],
+) -> FeishuWsBridge | None:
+    if credentials is None or not isinstance(
+        transport, LarkApiFeishuTransport
+    ):
+        return None
+    return _build_feishu_ws_bridge(
+        credentials=credentials,
+        scheduler=scheduler,
+        transport=transport,
+        attachments=attachments,
+        allowlist=allowlist,
+        asr=_configured_asr(cfg, env),
+    )
+
+
+def _build_serve_http(
+    sched: NikaScheduler,
+    pocket_adapter: PocketAdapter | None,
+    env: Mapping[str, str],
+    *,
+    bus: OutputEventBus,
+    ledger: NikaLedger,
+    auth: SingleUserAuth | None,
+    attachments: AttachmentStore,
+    status_provider: Callable[[], dict[str, Any]],
+    feishu_allowlist: frozenset[str] = frozenset(),
+) -> NikaHttpServer:
+    if pocket_adapter is not None:
+        pocket_adapter.bind_scheduler(sched)
+    raw_allow = env.get("NIKA_FEISHU_ALLOWLIST", "")
+    allow = feishu_allowlist | frozenset(
+        x.strip() for x in raw_allow.split(",") if x.strip()
+    )
+    return NikaHttpServer(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(scheduler=sched, allowlist=allow),
+            pocket_adapter=pocket_adapter,
+            feishu_verification_token=env.get("NIKA_FEISHU_VERIFY_TOKEN", ""),
+            feishu_encrypt_key=env.get("NIKA_FEISHU_ENCRYPT_KEY", ""),
+            event_bus=bus,
+            auth=auth,
+            scheduler=sched,
+            ledger=ledger,
+            attachments=attachments,
+            status_provider=status_provider,
+        )
+    )
+
+
+async def _log_budget_alert(total: float, warn: float) -> None:
+    logger.warning("Daily model budget exceeded: $%.6f >= $%.6f", total, warn)
+
+
+def _build_routing_provider_graph(
+    config: NikaConfig, env: Mapping[str, str], ledger: NikaLedger
+) -> tuple[RoutingModelProvider, Callable[[str], ModelProvider]]:
+    main = RoutingModelProvider.from_config(
+        config,
+        env,
+        specialist="main",
+        usage_recorder=ledger.record_usage,
+        budget_alert=_log_budget_alert,
+    )
+    if not main.has_usable_backend():
+        raise ValueError("No usable model backend for specialist 'main'")
+    providers: dict[str, ModelProvider] = {"main": main}
+
+    def _resolve(specialist: str) -> ModelProvider:
+        cached = providers.get(specialist)
+        if cached is not None:
+            return cached
+        created = main.for_specialist(
+            specialist, configured_model_alias(config, specialist)
+        )
+        providers[specialist] = created
+        return created
+
+    return main, _resolve
+
+
+def _lark_cli_available() -> bool:
+    return shutil.which("lark-cli") is not None
+
+
+def _register_configured_wiki_tools(
+    runtime: NikaToolRuntime,
+    cfg: NikaConfig,
+    wiki_registry: WikiRegistry | None,
+) -> None:
+    if "work" in cfg.wikis and "personal" in cfg.wikis:
+        register_wiki_tools(
+            runtime,
+            WikiMount(
+                work=cfg.wikis["work"].root_path,
+                personal=cfg.wikis["personal"].root_path,
+                scratch_roots=(cfg.sandbox.scratch_root,),
+            ),
+            extra_read_roots=(
+                *cfg.sandbox.workspace_roots,
+                cfg.sandbox.scratch_root,
+            ),
+        )
+    if wiki_registry is not None:
+        register_wiki_registry_tools(runtime, wiki_registry)
+
+
+def _register_configured_pocket_tools(
+    runtime: NikaToolRuntime,
+    env: Mapping[str, str],
+    callback_http: httpx.AsyncClient,
+) -> None:
+    base_url = env.get("NIKA_POCKET_BASE_URL", "").strip()
+    token = env.get("NIKA_POCKET_TOKEN", "").strip()
+    if bool(base_url) != bool(token):
+        raise ValueError(
+            "NIKA_POCKET_BASE_URL and NIKA_POCKET_TOKEN must be set together"
+        )
+    if base_url and token:
+        register_pocket_tools(
+            runtime, PocketRpcClient(base_url, token, callback_http)
+        )
+
+
+def _register_configured_feishu_doc_tools(
+    runtime: NikaToolRuntime,
+    *,
+    lark_cli_available: bool | None,
+    transport: FeishuDocTransport | None,
+) -> None:
+    doc_transport = transport
+    cli_available = (
+        _lark_cli_available()
+        if lark_cli_available is None
+        else lark_cli_available
+    )
+    if doc_transport is None and cli_available:
+        doc_transport = LarkCliFeishuDocTransport()
+    if doc_transport is not None:
+        register_feishu_doc_tools(runtime, doc_transport)
+
+
+def _assemble_serve_tool_runtime(
+    *,
+    cfg: NikaConfig,
+    store: SQLiteEventStore,
+    ledger: NikaLedger,
+    sandbox: SandboxManager,
+    wiki_registry: WikiRegistry | None,
+    yomi: YomiExtensionEngine,
+    env: Mapping[str, str],
+    callback_http: httpx.AsyncClient,
+    lark_cli_available: bool | None = None,
+    feishu_doc_transport: FeishuDocTransport | None = None,
+) -> NikaToolRuntime:
+    runtime = NikaToolRuntime()
+    register_session_tools(runtime, store, ledger)
+    register_trace_tools(runtime, ledger)
+    register_schedule_tools(runtime, ledger)
+    register_lark_cli_tools(runtime)
+    register_sandbox_tools(
+        runtime,
+        sandbox,
+        specialist_profiles={
+            name: route.sandbox_profile
+            for name, route in cfg.specialists.items()
+        },
+    )
+    if cfg.sandbox.workspace_roots:
+        register_workspace_tools(
+            runtime,
+            WorkspaceMount(
+                roots=cfg.sandbox.workspace_roots,
+                scratch_roots=(cfg.sandbox.scratch_root,),
+            ),
+        )
+    _register_configured_wiki_tools(runtime, cfg, wiki_registry)
+    _register_configured_feishu_doc_tools(
+        runtime,
+        lark_cli_available=lark_cli_available,
+        transport=feishu_doc_transport,
+    )
+    _register_configured_pocket_tools(runtime, env, callback_http)
+    yomi.bind_runtime(runtime)
+    yomi.register_dynamic_tools(runtime)
+    return runtime
+
+
+def _serve_available_tool_names(runtime: NikaToolRuntime) -> frozenset[str]:
+    return frozenset(
+        (
+            *(spec.name for spec in runtime.catalog()),
+            *ORCHESTRATION_TOOLS,
+            "skill_view",
+            "read_tool_result",
+        )
+    )
+
+
+def _load_serve_packs(
+    repo_root: Path,
+    runtime: NikaToolRuntime,
+    cfg: NikaConfig | None = None,
+) -> dict[Any, SpecialistPack]:
+    available = _serve_available_tool_names(runtime)
+    shared_skills_dir = repo_root / "skills"
+    packs = load_specialist_packs(
+        repo_root / "specialists",
+        available_tools=ALL_DECLARED_TOOLS,
+        shared_skills_dir=shared_skills_dir,
+    )
+    narrowed: dict[Any, SpecialistPack] = {}
+    for key, pack in packs.items():
+        route = (
+            cfg.specialists.get(str(pack.specialist))
+            if cfg is not None
+            else None
+        )
+        effective = (
+            frozenset(route.tools)
+            if route is not None and route.tools
+            else pack.tools & available
+        )
+        enabled_skills: list[str] = []
+        skill_dirs: list[Path] = []
+        for declared in pack.skills:
+            skill_dir = shared_skills_dir / declared
+            specs = SkillRegistry([skill_dir]).list()
+            required = {
+                tool for spec in specs for tool in spec.requires_tools
+            }
+            if required <= effective and required <= available:
+                enabled_skills.append(declared)
+                skill_dirs.append(skill_dir)
+        registry = (
+            SkillRegistry(
+                skill_dirs,
+                available_tools=tuple(
+                    sorted(effective | {"skill_view", "read_tool_result"})
+                ),
+            )
+            if skill_dirs
+            else None
+        )
+        narrowed[key] = replace(
+            pack,
+            tools=effective,
+            skills=tuple(enabled_skills),
+            skill_registry=registry,
+        )
+    return narrowed
+
+
+def _tool_backend_hint(tool: str) -> str:
+    if tool in {"read", "write", "edit", "grep", "bash"}:
+        return "configure sandbox.workspace_roots"
+    if tool == "wiki":
+        return "configure both [wiki.work] and [wiki.personal]"
+    if tool in {"wiki_locate", "wiki_read", "wiki_propose_or_write"}:
+        return "configure at least one [wiki.<name>] repository"
+    if tool == "feishu_doc":
+        return "install and authenticate lark-cli"
+    if tool == "pocket":
+        return "set both NIKA_POCKET_BASE_URL and NIKA_POCKET_TOKEN"
+    return "register its backend or remove it from the specialist route"
+
+
+def _serve_specialist_tools(
+    cfg: NikaConfig, runtime: NikaToolRuntime
+) -> dict[str, frozenset[str]]:
+    available = _serve_available_tool_names(runtime)
+    overrides: dict[str, frozenset[str]] = {}
+    errors: list[str] = []
+    for name, route in cfg.specialists.items():
+        if not route.tools:
+            continue
+        configured = frozenset(route.tools)
+        missing = sorted(configured - available)
+        if missing:
+            hints = sorted({_tool_backend_hint(tool) for tool in missing})
+            errors.append(
+                f"specialists.{name}.tools unavailable: {', '.join(missing)} "
+                f"({'; '.join(hints)})"
+            )
+        overrides[name] = configured
+    if errors:
+        raise ValueError(
+            "Configured specialist tools lack required backends:\n"
+            + "\n".join(errors)
+        )
+    return overrides
+
+
+def build_configured_serve_runtime(
+    *,
+    repo_root: Path,
+    cfg: NikaConfig,
+    store: SQLiteEventStore,
+    ledger: NikaLedger,
+    yomi: YomiExtensionEngine,
+    env: Mapping[str, str],
+    callback_http: httpx.AsyncClient,
+    lark_cli_available: bool | None = None,
+    feishu_doc_transport: FeishuDocTransport | None = None,
+) -> ConfiguredServeRuntime:
+    wiki_registry = WikiRegistry(cfg.wikis) if cfg.wikis else None
+    sandbox = SandboxManager.from_config(
+        cfg.sandbox,
+        attachments_dir=cfg.runtime.attachments_dir,
+    )
+    runtime = _assemble_serve_tool_runtime(
+        cfg=cfg,
+        store=store,
+        ledger=ledger,
+        sandbox=sandbox,
+        wiki_registry=wiki_registry,
+        yomi=yomi,
+        env=env,
+        callback_http=callback_http,
+        lark_cli_available=lark_cli_available,
+        feishu_doc_transport=feishu_doc_transport,
+    )
+    packs = _load_serve_packs(repo_root, runtime, cfg)
+    specialist_tools = _serve_specialist_tools(cfg, runtime)
+    specialist_mcp_configs = {
+        name: build_nextloop_mcp_configs(
+            cfg.mcp_servers, allowed_names=route.mcp
+        )
+        for name, route in cfg.specialists.items()
+        if route.mcp
+    }
+    return ConfiguredServeRuntime(
+        sandbox=sandbox,
+        wiki_registry=wiki_registry,
+        runtime=runtime,
+        packs=packs,
+        specialist_tools=specialist_tools,
+        specialist_mcp_configs=specialist_mcp_configs,
+    )
