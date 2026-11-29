@@ -41,6 +41,7 @@ PreToolHook = Callable[
 _PRE_TOOL_HOOK_ACTIVE: ContextVar[bool] = ContextVar(
     "nika_pre_tool_hook_active", default=False
 )
+WIKI_GIT_LOCK = "wiki_git_lock"
 _CONSULT_ORCHESTRATION_TOOLS = frozenset({"consult_peer", "report_task"})
 
 

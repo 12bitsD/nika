@@ -31,10 +31,10 @@ from nextloop import (
 )
 
 from .config import WikiRepoConfig
-from .contracts import TaskKind
+from .contracts import ApprovalScope, TaskKind
 from .markdown_sections import extract_h2_section as _extract_section
 from .markdown_sections import h2_outline as _shared_h2_outline
-from .tools import NikaToolRuntime
+from .tools import WIKI_GIT_LOCK, NikaToolRuntime
 from .workspace import resolve_read_path, resolve_write_path
 
 _STATE_RE = re.compile(r"^state:\s*(.+?)\s*$", re.MULTILINE)
@@ -649,7 +649,7 @@ WIKI_PROPOSE_SPEC = ToolSpec(
         "additionalProperties": False,
     },
     mode=ToolExecutionMode.EXCLUSIVE,
-    resources=("wiki_git_lock",),
+    resources=(WIKI_GIT_LOCK,),
     effect=ToolEffect.NON_IDEMPOTENT,
 )
 
@@ -688,7 +688,7 @@ def register_wiki_registry_tools(
             curate_authorized = False
             if registry.requires_curate(repo, path):
                 curate_authorized = runtime.consume_approval(
-                    ctx.session_id, "wiki_curate"
+                    ctx.session_id, ApprovalScope.WIKI_CURATE
                 )
             receipt = await asyncio.to_thread(
                 registry.propose_or_write_sync,

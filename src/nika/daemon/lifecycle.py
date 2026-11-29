@@ -11,7 +11,7 @@ import signal
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -23,18 +23,23 @@ from ..auth import SingleUserAuth
 from ..config import (
     NikaConfig,
     ensure_nika_home,
+    home_layout,
     load_nika_config,
     load_secrets_env,
 )
 from ..db import NikaLedger
-from ..eval_runner import (
+from ..eval.runner import (
     build_http_client,
     build_openai_provider,
     load_provider_settings,
 )
 from ..events import OutputEventBus
 from ..extensions import YomiExtensionEngine
-from ..feishu_live import FeishuStateSyncListener, FeishuWsBridge
+from ..feishu_live import (
+    FeishuCliEventBridge,
+    FeishuStateSyncListener,
+    FeishuWsBridge,
+)
 from ..http_app import NikaHttpServer
 from ..models import RoutingModelProvider
 from ..sandbox import SandboxManager
@@ -131,34 +136,34 @@ class _ServeResources:
     sched: NikaScheduler | None = None
     server: NikaHttpServer | None = None
     listener: FeishuStateSyncListener | None = None
-    ws_bridge: FeishuWsBridge | None = None
+    ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
     sandbox: SandboxManager | None = None
     yomi: YomiExtensionEngine | None = None
     poll_task: asyncio.Task[None] | None = None
     hup_registered: bool = False
     active_provider: ModelProvider | None = None
     provider_http: httpx.AsyncClient | None = None
-    provider_cleanup_tasks: set[asyncio.Task[None]] = field(
-        default_factory=set
-    )
-    config_reload_tasks: set[asyncio.Task[None]] = field(
-        default_factory=set
-    )
+    provider_cleanup_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    config_reload_tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
 
 def _load_serve_assets(
     spec: ServeSpec, cfg: NikaConfig
 ) -> tuple[SingleUserAuth | None, str, Path | None, WikiRegistry | None]:
-    home_dir = ensure_nika_home(spec.home_dir)
-    auth_file = home_dir / "auth.json"
-    auth = SingleUserAuth.from_file(auth_file) if auth_file.is_file() else None
+    home = home_layout(spec.home_dir)
+    ensure_nika_home(home.root)
+    auth = (
+        SingleUserAuth.from_file(home.auth_path, config=cfg.auth)
+        if home.auth_path.is_file()
+        else None
+    )
     rl_path = spec.repo / "specialists" / "_shared" / "RED_LINES.md"
     red_lines = rl_path.read_text(encoding="utf-8") if rl_path.is_file() else ""
     mem_dir = (
         cfg.runtime.memory_dir if cfg.runtime.memory_dir.is_dir() else None
     )
     wiki_reg = WikiRegistry(cfg.wikis) if cfg.wikis else None
-    (home_dir / "nika.pid").write_text(str(os.getpid()), encoding="utf-8")
+    home.pid_path.write_text(str(os.getpid()), encoding="utf-8")
     return auth, red_lines, mem_dir, wiki_reg
 
 
@@ -271,7 +276,7 @@ async def _close_serve_storage(resources: _ServeResources) -> None:
 
 
 def _remove_owned_pid(home_dir: Path) -> None:
-    pid_file = home_dir / "nika.pid"
+    pid_file = home_layout(home_dir).pid_path
     try:
         owner = pid_file.read_text(encoding="utf-8").strip()
     except OSError:
@@ -301,9 +306,7 @@ async def _refresh_status_health(
     memory_head: Callable[[Path | None], str] = _memory_git_head,
 ) -> None:
     docker_ready, memory_head_value, latest_dreamed_at = await asyncio.gather(
-        asyncio.to_thread(
-            probe_cmd, ["docker", "info", "--format", "{{.ID}}"]
-        ),
+        asyncio.to_thread(probe_cmd, ["docker", "info", "--format", "{{.ID}}"]),
         asyncio.to_thread(memory_head, mem_dir),
         ledger.latest_dreamed_at(),
     )
@@ -314,19 +317,31 @@ async def _refresh_status_health(
     )
 
 
-def _feishu_ws_connected(bridge: FeishuWsBridge | None) -> bool:
+def _feishu_ws_connected(
+    bridge: FeishuCliEventBridge | FeishuWsBridge | None,
+) -> bool:
     return bridge is not None and bridge.connected
 
 
+def _resolve_serve_spec(spec: ServeSpec, cfg: NikaConfig) -> ServeSpec:
+    return replace(
+        spec,
+        host=spec.host or cfg.runtime.host,
+        port=spec.port if spec.port >= 0 else cfg.runtime.port,
+    )
+
+
 async def serve_async(
-    spec: ServeSpec,
+    base_spec: ServeSpec,
     env: Mapping[str, str],
     *,
     hooks: _ServeHooks | None = None,
 ) -> int:
     """Boot clients, ledger, packs, recovery, and HTTP daemon until stopped."""
     runtime_hooks = hooks or _ServeHooks()
-    cfg = runtime_hooks.load_config(spec.home_dir / "config.toml")
+    home = home_layout(base_spec.home_dir)
+    cfg = runtime_hooks.load_config(home.config_path)
+    spec = _resolve_serve_spec(base_spec, cfg)
     auth, red_lines, mem_dir, wiki_reg = await asyncio.to_thread(
         _load_serve_assets, spec, cfg
     )
@@ -335,7 +350,7 @@ async def serve_async(
     loop = asyncio.get_running_loop()
     try:
         merged_env = {
-            **load_secrets_env(spec.home_dir / "secrets.env"),
+            **load_secrets_env(home.secrets_path),
             **dict(env),
         }
         use_routing = bool(cfg.providers and cfg.models)
@@ -357,7 +372,7 @@ async def serve_async(
         sched: NikaScheduler | None = None
         server: NikaHttpServer | None = None
         listener: FeishuStateSyncListener | None = None
-        ws_bridge: FeishuWsBridge | None = None
+        ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
         sandbox: SandboxManager | None = None
         yomi: YomiExtensionEngine | None = None
         poll_task: asyncio.Task[None] | None = None
@@ -511,11 +526,9 @@ async def serve_async(
                     next_http: httpx.AsyncClient | None = None
                     next_configured: ConfiguredServeRuntime | None = None
                     try:
-                        next_cfg = runtime_hooks.load_config(
-                            spec.home_dir / "config.toml"
-                        )
+                        next_cfg = runtime_hooks.load_config(home.config_path)
                         next_env = {
-                            **load_secrets_env(spec.home_dir / "secrets.env"),
+                            **load_secrets_env(home.secrets_path),
                             **dict(env),
                         }
                         next_configured = runtime_hooks.build_runtime(

@@ -13,7 +13,66 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
+
+
+@dataclass(frozen=True)
+class HomeLayout:
+    root: Path
+
+    @property
+    def config_path(self) -> Path:
+        return self.root / "config.toml"
+
+    @property
+    def secrets_path(self) -> Path:
+        return self.root / "secrets.env"
+
+    @property
+    def auth_path(self) -> Path:
+        return self.root / "auth.json"
+
+    @property
+    def pid_path(self) -> Path:
+        return self.root / "nika.pid"
+
+
+def home_layout(home_dir: str | Path = "~/.nika") -> HomeLayout:
+    return HomeLayout(Path(home_dir).expanduser())
+
+
+RESERVED_CONFIG_FIELDS: Mapping[str, str] = MappingProxyType(
+    {
+        "runtime.logs_dir": (
+            "Reserved for a future file log sink; daemon logs currently use stderr."
+        ),
+        "models.*.vision": (
+            "Reserved for multimodal model selection; provider requests do not "
+            "currently consume this flag."
+        ),
+        "sandbox.profiles.*.approval_tier": (
+            "Reserved for profile-level approval policy; host_approved remains "
+            "the enforced approval tier."
+        ),
+        "wiki.*.scope": (
+            "Reserved descriptive metadata; registry queries currently use "
+            "root_path and the configured hooks."
+        ),
+        "wiki.*.protocol_file": (
+            "Reserved for future protocol loading; the registry does not inject "
+            "this file into prompts."
+        ),
+    }
+)
+
+
+DEFAULT_ATTACHMENT_TTL_DAYS = 14
+DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS = 30
+DEFAULT_ASR_MODEL_ID = "whisper-1"
+DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS = 24
+DEFAULT_MODEL_ALIAS = "fast"
+DEFAULT_LARK_CLI_CONFIG = Path("~/.lark-cli/config.json")
 
 
 @dataclass(frozen=True)
@@ -24,8 +83,8 @@ class RuntimePathsConfig:
     extensions_dir: Path
     attachments_dir: Path
     logs_dir: Path
-    attachments_ttl_days: int = 14
-    archive_purge_retention_days: int = 30
+    attachments_ttl_days: int = DEFAULT_ATTACHMENT_TTL_DAYS
+    archive_purge_retention_days: int = DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS
     host: str = "127.0.0.1"
     port: int = 8787
 
@@ -40,7 +99,7 @@ class AuthConfig:
 @dataclass(frozen=True)
 class FeishuConfig:
     credentials_source: str = "none"
-    lark_cli_config: Path = Path("~/.lark-cli/config.json")
+    lark_cli_config: Path = DEFAULT_LARK_CLI_CONFIG
     owner_open_id: str = ""
     ws_transport: str = "lark_oapi"
 
@@ -68,7 +127,7 @@ class ModelEntry:
 @dataclass(frozen=True)
 class AsrConfig:
     provider: str = ""
-    model_id: str = "whisper-1"
+    model_id: str = DEFAULT_ASR_MODEL_ID
 
 
 @dataclass(frozen=True)
@@ -80,7 +139,7 @@ class BudgetConfig:
 class DreamingConfig:
     idle_trigger_seconds: int = 300
     nightly_time: str = "03:00"
-    catchup_max_age_hours: int = 24
+    catchup_max_age_hours: int = DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS
 
 
 @dataclass(frozen=True)
@@ -118,7 +177,7 @@ class SandboxConfig:
 @dataclass(frozen=True)
 class SpecialistRouteConfig:
     name: str
-    model: str = "fast"
+    model: str = DEFAULT_MODEL_ALIAS
     sandbox_profile: str = "none"
     tools: tuple[str, ...] = ()
     mcp: tuple[str, ...] = ()
@@ -225,78 +284,120 @@ def validate_colima_mount_paths(
 
 def _parse_runtime(raw: Mapping[str, Any]) -> RuntimePathsConfig:
     home = _expand(raw.get("home_dir", "~/.nika"))
+    defaults = RuntimePathsConfig(
+        home_dir=home,
+        db_path=home / "nika.db",
+        memory_dir=home / "memory",
+        extensions_dir=home / "extensions",
+        attachments_dir=home / "attachments",
+        logs_dir=home / "logs",
+    )
     return RuntimePathsConfig(
         home_dir=home,
-        db_path=_expand(raw.get("db_path", str(home / "nika.db"))),
-        memory_dir=_expand(raw.get("memory_dir", str(home / "memory"))),
+        db_path=_expand(raw.get("db_path", defaults.db_path)),
+        memory_dir=_expand(raw.get("memory_dir", defaults.memory_dir)),
         extensions_dir=_expand(
-            raw.get("extensions_dir", str(home / "extensions"))
+            raw.get("extensions_dir", defaults.extensions_dir)
         ),
         attachments_dir=_expand(
-            raw.get("attachments_dir", str(home / "attachments"))
+            raw.get("attachments_dir", defaults.attachments_dir)
         ),
-        logs_dir=_expand(raw.get("logs_dir", str(home / "logs"))),
-        attachments_ttl_days=int(raw.get("attachments_ttl_days", 14)),
+        logs_dir=_expand(raw.get("logs_dir", defaults.logs_dir)),
+        attachments_ttl_days=int(
+            raw.get("attachments_ttl_days", defaults.attachments_ttl_days)
+        ),
         archive_purge_retention_days=int(
-            raw.get("archive_purge_retention_days", 30)
+            raw.get(
+                "archive_purge_retention_days",
+                defaults.archive_purge_retention_days,
+            )
         ),
-        host=str(raw.get("host", "127.0.0.1")).strip(),
-        port=int(raw.get("port", 8787)),
+        host=str(raw.get("host", defaults.host)).strip(),
+        port=int(raw.get("port", defaults.port)),
     )
 
 
 def _parse_providers(raw: Mapping[str, Any]) -> dict[str, ProviderEntry]:
+    defaults = ProviderEntry(
+        name="", protocol="openai", base_url="", api_key_env=""
+    )
     out: dict[str, ProviderEntry] = {}
     for name, cfg in raw.items():
         if not isinstance(cfg, Mapping):
             continue
         out[str(name)] = ProviderEntry(
             name=str(name),
-            protocol=str(cfg.get("protocol", "openai")).strip().lower(),
-            base_url=str(cfg.get("base_url", "")).strip(),
-            api_key_env=str(cfg.get("api_key_env", "")).strip(),
-            timeout_seconds=float(cfg.get("timeout_seconds", 90.0)),
+            protocol=str(cfg.get("protocol", defaults.protocol))
+            .strip()
+            .lower(),
+            base_url=str(cfg.get("base_url", defaults.base_url)).strip(),
+            api_key_env=str(
+                cfg.get("api_key_env", defaults.api_key_env)
+            ).strip(),
+            timeout_seconds=float(
+                cfg.get("timeout_seconds", defaults.timeout_seconds)
+            ),
         )
     return out
 
 
 def _parse_models(raw: Mapping[str, Any]) -> dict[str, ModelEntry]:
+    defaults = ModelEntry(alias="", provider="", model_id="")
     out: dict[str, ModelEntry] = {}
     for alias, cfg in raw.items():
         if not isinstance(cfg, Mapping):
             continue
         out[str(alias)] = ModelEntry(
             alias=str(alias),
-            provider=str(cfg.get("provider", "")).strip(),
-            model_id=str(cfg.get("model_id", "")).strip(),
-            fallback=str(cfg.get("fallback", "")).strip(),
-            vision=bool(cfg.get("vision", False)),
-            input_cost_per_1m=float(cfg.get("input_cost_per_1m", 0.0)),
-            output_cost_per_1m=float(cfg.get("output_cost_per_1m", 0.0)),
+            provider=str(cfg.get("provider", defaults.provider)).strip(),
+            model_id=str(cfg.get("model_id", defaults.model_id)).strip(),
+            fallback=str(cfg.get("fallback", defaults.fallback)).strip(),
+            vision=bool(cfg.get("vision", defaults.vision)),
+            input_cost_per_1m=float(
+                cfg.get("input_cost_per_1m", defaults.input_cost_per_1m)
+            ),
+            output_cost_per_1m=float(
+                cfg.get("output_cost_per_1m", defaults.output_cost_per_1m)
+            ),
         )
     return out
 
 
 def _parse_wikis(raw: Mapping[str, Any]) -> dict[str, WikiRepoConfig]:
+    defaults = WikiRepoConfig(name="", root_path=Path(""))
     out: dict[str, WikiRepoConfig] = {}
     for name, cfg in raw.items():
         if not isinstance(cfg, Mapping):
             continue
         out[str(name)] = WikiRepoConfig(
             name=str(name),
-            root_path=_expand(str(cfg.get("root_path", ""))),
-            scope=str(cfg.get("scope", "")).strip(),
-            protocol_file=str(cfg.get("protocol_file", "")).strip(),
-            pre_read_hook=_str_tuple(cfg.get("pre_read_hook")),
-            default_write_dir=str(cfg.get("default_write_dir", "")).strip(),
-            default_state=str(cfg.get("default_state", "draft")).strip(),
-            validate_cmd=_str_tuple(cfg.get("validate_cmd")),
-            post_write_cmd=_str_tuple(cfg.get("post_write_cmd")),
+            root_path=_expand(str(cfg.get("root_path", defaults.root_path))),
+            scope=str(cfg.get("scope", defaults.scope)).strip(),
+            protocol_file=str(
+                cfg.get("protocol_file", defaults.protocol_file)
+            ).strip(),
+            pre_read_hook=_str_tuple(
+                cfg.get("pre_read_hook", list(defaults.pre_read_hook))
+            ),
+            default_write_dir=str(
+                cfg.get("default_write_dir", defaults.default_write_dir)
+            ).strip(),
+            default_state=str(
+                cfg.get("default_state", defaults.default_state)
+            ).strip(),
+            validate_cmd=_str_tuple(
+                cfg.get("validate_cmd", list(defaults.validate_cmd))
+            ),
+            post_write_cmd=_str_tuple(
+                cfg.get("post_write_cmd", list(defaults.post_write_cmd))
+            ),
         )
     return out
 
 
 def _parse_sandbox(raw: Mapping[str, Any], home_dir: Path) -> SandboxConfig:
+    defaults = SandboxConfig(scratch_root=home_dir / "scratch")
+    profile_defaults = SandboxProfileConfig(name="")
     raw_profiles = raw.get("profiles")
     profiles: dict[str, SandboxProfileConfig] = {}
     if isinstance(raw_profiles, Mapping):
@@ -305,20 +406,36 @@ def _parse_sandbox(raw: Mapping[str, Any], home_dir: Path) -> SandboxConfig:
                 continue
             profiles[str(name)] = SandboxProfileConfig(
                 name=str(name),
-                backend=str(pcfg.get("backend", "none")).strip(),
-                mounts=_str_tuple(pcfg.get("mounts")),
-                network=str(pcfg.get("network", "default")).strip(),
-                approval_tier=str(pcfg.get("approval_tier", "safe")).strip(),
+                backend=str(
+                    pcfg.get("backend", profile_defaults.backend)
+                ).strip(),
+                mounts=_str_tuple(
+                    pcfg.get("mounts", list(profile_defaults.mounts))
+                ),
+                network=str(
+                    pcfg.get("network", profile_defaults.network)
+                ).strip(),
+                approval_tier=str(
+                    pcfg.get("approval_tier", profile_defaults.approval_tier)
+                ).strip(),
             )
-    ws_roots = tuple(_expand(p) for p in _str_tuple(raw.get("workspace_roots")))
-    denied = tuple(_expand(p) for p in _str_tuple(raw.get("denied_host_paths")))
+    ws_roots = tuple(
+        _expand(p)
+        for p in _str_tuple(
+            raw.get("workspace_roots", list(defaults.workspace_roots))
+        )
+    )
+    denied = tuple(
+        _expand(p)
+        for p in _str_tuple(
+            raw.get("denied_host_paths", list(defaults.denied_host_paths))
+        )
+    )
     return SandboxConfig(
-        image=str(raw.get("image", "python:3.11-slim-bookworm")).strip(),
+        image=str(raw.get("image", defaults.image)).strip(),
         workspace_roots=ws_roots,
-        scratch_root=_expand(
-            raw.get("scratch_root", str(home_dir / "scratch"))
-        ),
-        proxy_url=str(raw.get("proxy_url", "")).strip(),
+        scratch_root=_expand(raw.get("scratch_root", defaults.scratch_root)),
+        proxy_url=str(raw.get("proxy_url", defaults.proxy_url)).strip(),
         denied_host_paths=denied,
         profiles=profiles,
     )
@@ -327,16 +444,19 @@ def _parse_sandbox(raw: Mapping[str, Any], home_dir: Path) -> SandboxConfig:
 def _parse_specialists(
     raw: Mapping[str, Any],
 ) -> dict[str, SpecialistRouteConfig]:
+    defaults = SpecialistRouteConfig(name="")
     out: dict[str, SpecialistRouteConfig] = {}
     for name, cfg in raw.items():
         if not isinstance(cfg, Mapping):
             continue
         out[str(name)] = SpecialistRouteConfig(
             name=str(name),
-            model=str(cfg.get("model", "fast")).strip(),
-            sandbox_profile=str(cfg.get("sandbox_profile", "none")).strip(),
-            tools=_str_tuple(cfg.get("tools")),
-            mcp=_str_tuple(cfg.get("mcp")),
+            model=str(cfg.get("model", defaults.model)).strip(),
+            sandbox_profile=str(
+                cfg.get("sandbox_profile", defaults.sandbox_profile)
+            ).strip(),
+            tools=_str_tuple(cfg.get("tools", list(defaults.tools))),
+            mcp=_str_tuple(cfg.get("mcp", list(defaults.mcp))),
         )
     return out
 
@@ -344,16 +464,19 @@ def _parse_specialists(
 def _parse_mcp_servers(
     raw: Mapping[str, Any],
 ) -> dict[str, McpServerConfig]:
+    defaults = McpServerConfig(name="")
     out: dict[str, McpServerConfig] = {}
     for name, cfg in raw.items():
         if not isinstance(cfg, Mapping):
             continue
-        raw_target = cfg.get("target")
+        raw_target = cfg.get("target", defaults.target)
         out[str(name)] = McpServerConfig(
             name=str(name),
-            command=_str_tuple(cfg.get("command")),
+            command=_str_tuple(cfg.get("command", list(defaults.command))),
             target=str(raw_target).strip() if raw_target else None,
-            timeout_seconds=float(cfg.get("timeout_seconds", 30.0)),
+            timeout_seconds=float(
+                cfg.get("timeout_seconds", defaults.timeout_seconds)
+            ),
         )
     return out
 
@@ -364,43 +487,64 @@ def _section(raw: Mapping[str, Any], key: str) -> Mapping[str, Any]:
 
 
 def _parse_auth(raw: Mapping[str, Any]) -> AuthConfig:
+    defaults = AuthConfig()
     return AuthConfig(
-        session_ttl_hours=int(raw.get("session_ttl_hours", 168)),
-        max_failed_attempts=int(raw.get("max_failed_attempts", 5)),
-        lockout_seconds=int(raw.get("lockout_seconds", 300)),
+        session_ttl_hours=int(
+            raw.get("session_ttl_hours", defaults.session_ttl_hours)
+        ),
+        max_failed_attempts=int(
+            raw.get("max_failed_attempts", defaults.max_failed_attempts)
+        ),
+        lockout_seconds=int(
+            raw.get("lockout_seconds", defaults.lockout_seconds)
+        ),
     )
 
 
 def _parse_feishu(raw: Mapping[str, Any]) -> FeishuConfig:
+    defaults = FeishuConfig()
     return FeishuConfig(
         credentials_source=str(
             raw.get("credentials_source", "lark_cli")
         ).strip(),
         lark_cli_config=_expand(
-            raw.get("lark_cli_config", "~/.lark-cli/config.json")
+            raw.get("lark_cli_config", defaults.lark_cli_config)
         ),
-        owner_open_id=str(raw.get("owner_open_id", "")).strip(),
-        ws_transport=str(raw.get("ws_transport", "lark_oapi")).strip(),
+        owner_open_id=str(
+            raw.get("owner_open_id", defaults.owner_open_id)
+        ).strip(),
+        ws_transport=str(
+            raw.get("ws_transport", defaults.ws_transport)
+        ).strip(),
     )
 
 
 def _parse_dreaming(raw: Mapping[str, Any]) -> DreamingConfig:
+    defaults = DreamingConfig()
     return DreamingConfig(
-        idle_trigger_seconds=int(raw.get("idle_trigger_seconds", 300)),
-        nightly_time=str(raw.get("nightly_time", "03:00")).strip(),
-        catchup_max_age_hours=int(raw.get("catchup_max_age_hours", 24)),
+        idle_trigger_seconds=int(
+            raw.get("idle_trigger_seconds", defaults.idle_trigger_seconds)
+        ),
+        nightly_time=str(
+            raw.get("nightly_time", defaults.nightly_time)
+        ).strip(),
+        catchup_max_age_hours=int(
+            raw.get("catchup_max_age_hours", defaults.catchup_max_age_hours)
+        ),
     )
 
 
 def load_nika_config(path: Path | None = None) -> NikaConfig:
     """Load ~/.nika/config.toml or return safe defaults when absent."""
-    target = (path or Path("~/.nika/config.toml")).expanduser()
+    target = (path or home_layout().config_path).expanduser()
     raw: dict[str, Any] = {}
     if target.is_file():
         with target.open("rb") as fp:
             raw = tomllib.load(fp)
     runtime = _parse_runtime(_section(raw, "runtime"))
+    asr_defaults = AsrConfig()
     asr_raw = _section(raw, "asr")
+    budget_defaults = BudgetConfig()
     budget_raw = _section(raw, "budget")
     return NikaConfig(
         runtime=runtime,
@@ -413,11 +557,17 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
         providers=_parse_providers(_section(raw, "providers")),
         models=_parse_models(_section(raw, "models")),
         asr=AsrConfig(
-            provider=str(asr_raw.get("provider", "")).strip(),
-            model_id=str(asr_raw.get("model_id", "whisper-1")).strip(),
+            provider=str(
+                asr_raw.get("provider", asr_defaults.provider)
+            ).strip(),
+            model_id=str(
+                asr_raw.get("model_id", asr_defaults.model_id)
+            ).strip(),
         ),
         budget=BudgetConfig(
-            daily_warn_usd=float(budget_raw.get("daily_warn_usd", 10.0))
+            daily_warn_usd=float(
+                budget_raw.get("daily_warn_usd", budget_defaults.daily_warn_usd)
+            )
         ),
         dreaming=_parse_dreaming(_section(raw, "dreaming")),
         wikis=_parse_wikis(_section(raw, "wiki")),

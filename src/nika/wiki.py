@@ -27,7 +27,7 @@ from nextloop import (
 
 from .contracts import SpecialistId, TaskKind
 from .markdown_sections import h2_outline
-from .tools import NikaToolRuntime
+from .tools import WIKI_GIT_LOCK, NikaToolRuntime
 from .workspace import resolve_read_path, resolve_write_path
 
 HEX_REV_RE = re.compile(r"^[0-9a-fA-F]{6,40}$")
@@ -310,7 +310,7 @@ WIKI_TOOL_SPEC = ToolSpec(
         "additionalProperties": False,
     },
     mode=ToolExecutionMode.EXCLUSIVE,
-    resources=("wiki_git_lock",),
+    resources=(WIKI_GIT_LOCK,),
     effect=ToolEffect.NON_IDEMPOTENT,
 )
 

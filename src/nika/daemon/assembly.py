@@ -29,59 +29,89 @@ from ..feishu import (
     RecordedFeishuTransport,
 )
 from ..feishu_doc import (
+    FEISHU_DOC_SPEC,
     FeishuDocTransport,
     LarkCliFeishuDocTransport,
     register_feishu_doc_tools,
 )
 from ..feishu_live import (
     FeishuAppCredentials,
+    FeishuCliEventBridge,
     FeishuWsBridge,
     load_feishu_credentials,
     parse_feishu_multimodal_message,
     parse_lark_card_action,
 )
 from ..http_app import HttpDaemonDeps, NikaHttpServer
-from ..lark_tools import register_lark_cli_tools
+from ..lark_tools import LARK_FULL_SPEC, LARK_READ_SPEC, register_lark_cli_tools
 from ..mcp_bridge import build_nextloop_mcp_configs
 from ..models import RoutingModelProvider, configured_model_alias
+from ..orchestration import CONSULT_PEER_SPEC, REPORT_TASK_SPEC
 from ..packs import SpecialistPack, load_specialist_packs
 from ..pocket import (
+    POCKET_TOOL_SPEC,
     PocketAdapter,
     PocketAdapterDeps,
     PocketRpcClient,
     register_pocket_tools,
 )
-from ..sandbox import SandboxManager, register_sandbox_tools
-from ..scheduler import ORCHESTRATION_TOOLS, NikaScheduler
-from ..schedules import register_schedule_tools
-from ..sessions import register_session_tools
-from ..tools import NikaToolRuntime
-from ..trace_tools import register_trace_tools
-from ..wiki import WikiMount, register_wiki_tools
-from ..wiki_registry import WikiRegistry, register_wiki_registry_tools
-from ..workspace import WorkspaceMount, register_workspace_tools
-
-ALL_DECLARED_TOOLS = (
-    "wiki",
-    "wiki_locate",
-    "wiki_read",
-    "wiki_propose_or_write",
-    "read",
-    "write",
-    "edit",
-    "grep",
-    "bash",
-    "sandbox_bash",
-    "git_host_push",
-    "feishu_doc",
-    "lark_read",
-    "lark_full",
-    "pocket",
-    "session_ctl",
-    "search_trace",
-    "schedule_ctl",
-    *ORCHESTRATION_TOOLS,
+from ..sandbox import (
+    GIT_HOST_PUSH_SPEC,
+    SANDBOX_BASH_SPEC,
+    SandboxManager,
+    register_sandbox_tools,
 )
+from ..scheduler import DISPATCH_TOOL_SPEC, ORCHESTRATION_TOOLS, NikaScheduler
+from ..schedules import SCHEDULE_CTL_SPEC, register_schedule_tools
+from ..sessions import SESSION_CTL_SPEC, register_session_tools
+from ..tools import NikaToolRuntime
+from ..trace_tools import SEARCH_TRACE_SPEC, register_trace_tools
+from ..wiki import (
+    READ_TOOL_SPEC,
+    WIKI_TOOL_SPEC,
+    WikiMount,
+    register_wiki_tools,
+)
+from ..wiki_registry import (
+    WIKI_LOCATE_SPEC,
+    WIKI_PROPOSE_SPEC,
+    WIKI_READ_SPEC,
+    WikiRegistry,
+    register_wiki_registry_tools,
+)
+from ..workspace import (
+    BASH_SPEC,
+    EDIT_SPEC,
+    GREP_SPEC,
+    WRITE_SPEC,
+    WorkspaceMount,
+    register_workspace_tools,
+)
+
+_DECLARED_TOOL_SPECS = (
+    WIKI_TOOL_SPEC,
+    WIKI_LOCATE_SPEC,
+    WIKI_READ_SPEC,
+    WIKI_PROPOSE_SPEC,
+    READ_TOOL_SPEC,
+    WRITE_SPEC,
+    EDIT_SPEC,
+    GREP_SPEC,
+    BASH_SPEC,
+    SANDBOX_BASH_SPEC,
+    GIT_HOST_PUSH_SPEC,
+    FEISHU_DOC_SPEC,
+    LARK_READ_SPEC,
+    LARK_FULL_SPEC,
+    POCKET_TOOL_SPEC,
+    SESSION_CTL_SPEC,
+    SEARCH_TRACE_SPEC,
+    SCHEDULE_CTL_SPEC,
+    DISPATCH_TOOL_SPEC,
+    REPORT_TASK_SPEC,
+    CONSULT_PEER_SPEC,
+)
+ALL_DECLARED_TOOLS = tuple(spec.name for spec in _DECLARED_TOOL_SPECS)
 
 logger = logging.getLogger(__name__)
 
@@ -221,7 +251,8 @@ def _build_feishu_ws_bridge(
     attachments: AttachmentStore,
     allowlist: frozenset[str],
     asr: AsrTranscriber | None,
-) -> FeishuWsBridge:
+    ws_transport: str = "lark_oapi",
+) -> FeishuWsBridge | FeishuCliEventBridge:
     adapter = FeishuAdapter(scheduler=scheduler, allowlist=allowlist)
 
     async def _on_message(payload: Mapping[str, Any]) -> None:
@@ -255,14 +286,18 @@ def _build_feishu_ws_bridge(
 
     async def _on_card_action(payload: Mapping[str, Any]) -> None:
         action = parse_lark_card_action(payload)
-        if (
-            action is None
-            or not allowlist
-            or action.actor_id not in allowlist
-        ):
+        if action is None or not allowlist or action.actor_id not in allowlist:
             return
         await scheduler.apply_control(action)
 
+    transport_kind = ws_transport.strip().lower()
+    if transport_kind == "lark_cli_event":
+        return FeishuCliEventBridge(
+            on_message=_on_message,
+            on_card_action=_on_card_action,
+        )
+    if transport_kind != "lark_oapi":
+        raise ValueError(f"Unsupported feishu.ws_transport '{ws_transport}'")
     return FeishuWsBridge(
         credentials=credentials,
         on_message=_on_message,
@@ -279,10 +314,14 @@ def _configured_ws_bridge(
     attachments: AttachmentStore,
     allowlist: frozenset[str],
     env: Mapping[str, str],
-) -> FeishuWsBridge | None:
-    if credentials is None or not isinstance(
-        transport, LarkApiFeishuTransport
-    ):
+) -> FeishuWsBridge | FeishuCliEventBridge | None:
+    transport_kind = cfg.feishu.ws_transport.strip().lower()
+    if transport_kind not in ("lark_oapi", "lark_cli_event"):
+        raise ValueError(
+            f"Unsupported feishu.ws_transport '{cfg.feishu.ws_transport}'; "
+            "use 'lark_oapi' or 'lark_cli_event'"
+        )
+    if credentials is None or not isinstance(transport, LarkApiFeishuTransport):
         return None
     return _build_feishu_ws_bridge(
         credentials=credentials,
@@ -291,6 +330,7 @@ def _configured_ws_bridge(
         attachments=attachments,
         allowlist=allowlist,
         asr=_configured_asr(cfg, env),
+        ws_transport=transport_kind,
     )
 
 
@@ -506,9 +546,7 @@ def _load_serve_packs(
         for declared in pack.skills:
             skill_dir = shared_skills_dir / declared
             specs = SkillRegistry([skill_dir]).list()
-            required = {
-                tool for spec in specs for tool in spec.requires_tools
-            }
+            required = {tool for spec in specs for tool in spec.requires_tools}
             if required <= effective and required <= available:
                 enabled_skills.append(declared)
                 skill_dirs.append(skill_dir)

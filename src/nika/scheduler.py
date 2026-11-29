@@ -48,6 +48,7 @@ from .contracts import (
     ReportStatus,
     SessionIdentity,
     SpecialistId,
+    StateSyncState,
     TaskKind,
     TaskStatus,
     verify_nextloop_version,
@@ -710,7 +711,7 @@ class NikaScheduler:
         await self._emit_state_sync(
             thread_key=task.thread_key,
             task=task,
-            state="interrupted",
+            state=StateSyncState.INTERRUPTED,
             source="system",
             detail={"resumable": True},
         )
@@ -801,7 +802,7 @@ class NikaScheduler:
         *,
         thread_key: str,
         task: TaskRecord | None,
-        state: str,
+        state: StateSyncState,
         source: str,
         detail: Mapping[str, Any] | None = None,
     ) -> None:
@@ -823,7 +824,7 @@ class NikaScheduler:
             await self._emit_state_sync(
                 thread_key=action.thread_key,
                 task=active,
-                state="stopped",
+                state=StateSyncState.STOPPED,
                 source=action.source,
             )
         return {"ok": stopped, "action": "stop"}
@@ -837,7 +838,7 @@ class NikaScheduler:
             await self._emit_state_sync(
                 thread_key=action.thread_key,
                 task=None,
-                state="archived",
+                state=StateSyncState.ARCHIVED,
                 source=action.source,
             )
         return {"ok": archived, "action": "archive"}
@@ -854,7 +855,7 @@ class NikaScheduler:
         await self._emit_state_sync(
             thread_key=action.thread_key,
             task=active,
-            state="steered",
+            state=StateSyncState.STEERED,
             source=action.source,
             detail={"text": action.text},
         )
@@ -877,7 +878,7 @@ class NikaScheduler:
             await self._emit_state_sync(
                 thread_key=action.thread_key,
                 task=active,
-                state="decided",
+                state=StateSyncState.DECIDED,
                 source=action.source,
                 detail={
                     "approval_id": approval_id,
@@ -909,7 +910,7 @@ class NikaScheduler:
         await self._emit_state_sync(
             thread_key=action.thread_key,
             task=active,
-            state="decided",
+            state=StateSyncState.DECIDED,
             source=action.source,
             detail={
                 "approval_id": approval_id,

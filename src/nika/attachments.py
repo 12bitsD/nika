@@ -23,9 +23,12 @@ from typing import Any, Protocol, cast
 import httpx
 from nextloop import new_id
 
+from .config import DEFAULT_ASR_MODEL_ID, DEFAULT_ATTACHMENT_TTL_DAYS
 from .contracts import AttachmentKind, AttachmentRef
 
 MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024
+DEFAULT_ATTACHMENT_MIME_TYPE = "application/octet-stream"
+DEFAULT_UPLOAD_FILENAME = "upload.bin"
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -88,7 +91,7 @@ class OpenAiWhisperTranscriber:
         *,
         base_url: str,
         api_key: str,
-        model_id: str = "whisper-1",
+        model_id: str = DEFAULT_ASR_MODEL_ID,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
@@ -127,7 +130,7 @@ class AttachmentStore:
         self,
         root_dir: Path,
         *,
-        ttl_days: int = 14,
+        ttl_days: int = DEFAULT_ATTACHMENT_TTL_DAYS,
         max_bytes: int = MAX_ATTACHMENT_BYTES,
     ) -> None:
         self.root = root_dir.expanduser().resolve()
@@ -196,7 +199,7 @@ class AttachmentStore:
             )
         att_id = new_id("att")
         safe_sess = _session_dir_name(session_key)
-        safe_file = _safe_segment(filename, "upload.bin")
+        safe_file = _safe_segment(filename, DEFAULT_UPLOAD_FILENAME)
         dest_dir = (self.root / safe_sess).resolve()
         if self.root not in dest_dir.parents and dest_dir != self.root:
             raise PermissionError("Attachment session directory escape")
@@ -208,7 +211,7 @@ class AttachmentStore:
             attachment_id=att_id,
             kind=infer_attachment_kind(mime_type, safe_file),
             filename=safe_file,
-            mime_type=mime_type.strip() or "application/octet-stream",
+            mime_type=mime_type.strip() or DEFAULT_ATTACHMENT_MIME_TYPE,
             size_bytes=len(content),
             local_path=rel,
         )

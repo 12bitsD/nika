@@ -1,4 +1,4 @@
-"""Live Feishu WS bridge, CardKit 2.0 builder, multimodal parsing & state sync.
+"""Live Feishu WS/CLI event bridges, cards, multimodal parsing & state sync.
 
 Spec / Ownership:
 - Reuses ~/.lark-cli/config.json appId/appSecret/owner_open_id (zero re-auth).
@@ -6,6 +6,8 @@ Spec / Ownership:
   card.action.trigger callbacks into unified ControlAction, parses multimodal
   IM payloads (text/post/image/file/audio+ASR/merge_forward), and syncs
   Web-originated state_sync events back to Feishu cards.
+- Supports lark_oapi WS and lark-cli NDJSON event transports with owned
+  third-party event-loop restoration and graceful subprocess shutdown.
 """
 
 from __future__ import annotations
@@ -13,20 +15,27 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import subprocess
 import threading
 from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
-from .attachments import AsrTranscriber, AttachmentStore
+from .attachments import (
+    DEFAULT_ATTACHMENT_MIME_TYPE,
+    AsrTranscriber,
+    AttachmentStore,
+)
+from .config import DEFAULT_LARK_CLI_CONFIG
 from .contracts import (
     AttachmentRef,
     ControlAction,
     ControlActionKind,
     OutputEvent,
+    StateSyncState,
 )
 from .db import NikaLedger
 from .events import OutputEventBus
@@ -48,7 +57,7 @@ class FeishuAppCredentials:
 
 
 def load_feishu_credentials(
-    config_path: Path = Path("~/.lark-cli/config.json"),
+    config_path: Path = DEFAULT_LARK_CLI_CONFIG,
 ) -> FeishuAppCredentials:
     """Load appId, appSecret, and primary user openId from lark-cli config."""
     path = config_path.expanduser()
@@ -249,7 +258,7 @@ async def _save_post_media(
         default_mime, default_name = (
             ("image/png", "image.png")
             if tag == "img"
-            else ("application/octet-stream", "media.bin")
+            else (DEFAULT_ATTACHMENT_MIME_TYPE, "media.bin")
         )
         saved.append(
             attachments.save_bytes(
@@ -297,7 +306,7 @@ async def _save_standalone_media(
 ) -> tuple[str, tuple[AttachmentRef, ...]]:
     key_map = {
         "image": ("image_key", "image/png", "image.png"),
-        "file": ("file_key", "application/octet-stream", "file.bin"),
+        "file": ("file_key", DEFAULT_ATTACHMENT_MIME_TYPE, "file.bin"),
         "audio": ("file_key", "audio/ogg", "voice.ogg"),
     }
     entry = key_map.get(msg_type)
@@ -381,18 +390,23 @@ class FeishuStateSyncListener:
         card_id = await self._card_id_for_event(event)
         if not card_id:
             return False
-        state = str(event.payload.get("state", ""))
+        try:
+            state = StateSyncState(str(event.payload.get("state", "")))
+        except ValueError:
+            return False
         banner = {
-            "stopped": f"⏹ 已由 {origin} 端停止执行",
-            "decided": f"✅ 已由 {origin} 端拍板确认，继续执行",
-            "steered": f"💬 已由 {origin} 端插入补充指令",
-            "interrupted": "⚠️ 进程重启导致执行中断，可回复继续或一键续跑",
-            "archived": f"📦 已由 {origin} 端归档",
+            StateSyncState.STOPPED: f"⏹ 已由 {origin} 端停止执行",
+            StateSyncState.DECIDED: f"✅ 已由 {origin} 端拍板确认，继续执行",
+            StateSyncState.STEERED: f"💬 已由 {origin} 端插入补充指令",
+            StateSyncState.INTERRUPTED: (
+                "⚠️ 进程重启导致执行中断，可回复继续或一键续跑"
+            ),
+            StateSyncState.ARCHIVED: f"📦 已由 {origin} 端归档",
         }.get(state)
         if not banner:
             return False
         await self._transport.patch_card(card_id, banner)
-        if state in ("archived", "stopped"):
+        if state in (StateSyncState.ARCHIVED, StateSyncState.STOPPED):
             self._thread_cards.pop(event.thread_key, None)
         return True
 
@@ -434,6 +448,7 @@ class FeishuWsBridge:
         self._thread: threading.Thread | None = None
         self._ws_loop: asyncio.AbstractEventLoop | None = None
         self._stop_event = threading.Event()
+        self._previous_ws_loop: asyncio.AbstractEventLoop | None = None
         self.connected = False
 
     def start(self, main_loop: asyncio.AbstractEventLoop) -> None:
@@ -482,6 +497,7 @@ class FeishuWsBridge:
                 logger.warning("Failed to decode Feishu WS event: %s", exc)
                 return
             if isinstance(payload, Mapping):
+
                 async def _run_cb(p: Mapping[str, Any]) -> None:
                     await coro_fn(p)
 
@@ -511,6 +527,7 @@ class FeishuWsBridge:
         ws_loop = asyncio.new_event_loop()
         self._ws_loop = ws_loop
         asyncio.set_event_loop(ws_loop)
+        self._previous_ws_loop = ws_mod.loop
         ws_mod.loop = ws_loop
         client = lark.ws.Client(
             self._creds.app_id,
@@ -523,6 +540,280 @@ class FeishuWsBridge:
             client.start()
         finally:
             self.connected = False
+            if ws_mod.loop is ws_loop:
+                ws_mod.loop = self._previous_ws_loop
+            self._previous_ws_loop = None
             if not ws_loop.is_closed():
                 ws_loop.close()
             self._ws_loop = None
+
+
+_CLI_MESSAGE_EVENT_KEY = "im.message.receive_v1"
+_CLI_CARD_EVENT_KEY = "card.action.trigger"
+CliEventProcessFactory = Callable[[str], subprocess.Popen[str]]
+
+
+def _start_lark_cli_event_process(event_key: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        ["lark-cli", "event", "consume", event_key, "--as", "bot"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+
+
+def _normalize_lark_cli_message(
+    payload: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    message_id = str(payload.get("message_id", "")).strip()
+    chat_id = str(payload.get("chat_id", "")).strip()
+    sender_id = str(payload.get("sender_id", "")).strip()
+    if not message_id or not chat_id or not sender_id:
+        return None
+    raw_content = payload.get("content", "")
+    text = (
+        raw_content
+        if isinstance(raw_content, str)
+        else json.dumps(raw_content, ensure_ascii=False)
+    )
+    return {
+        "event": {
+            "sender": {"sender_id": {"open_id": sender_id}},
+            "message": {
+                "message_id": message_id,
+                "chat_id": chat_id,
+                "thread_id": str(payload.get("thread_id", "")),
+                "root_id": str(
+                    payload.get("root_id")
+                    or payload.get("root_message_id")
+                    or ""
+                ),
+                "chat_type": str(payload.get("chat_type", "p2p")),
+                "message_type": "text",
+                "content": json.dumps({"text": text}, ensure_ascii=False),
+            },
+        }
+    }
+
+
+def _normalize_lark_cli_card_action(
+    payload: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    actor_id = str(payload.get("operator_id", "")).strip()
+    raw_value = payload.get("action_value", {})
+    if isinstance(raw_value, str):
+        try:
+            raw_value = json.loads(raw_value)
+        except ValueError:
+            return None
+    if not actor_id or not isinstance(raw_value, Mapping):
+        return None
+    return {
+        "event": {
+            "operator": {"open_id": actor_id},
+            "action": {"value": dict(raw_value)},
+        }
+    }
+
+
+def _read_cli_stream(stream: IO[str], on_line: Callable[[str], None]) -> None:
+    for line in stream:
+        stripped = line.strip()
+        if stripped:
+            on_line(stripped)
+
+
+def _dispatch_cli_callback(
+    main_loop: asyncio.AbstractEventLoop,
+    coro_fn: Callable[[Mapping[str, Any]], Awaitable[None]],
+    payload: Mapping[str, Any],
+) -> None:
+    async def _run() -> None:
+        await coro_fn(payload)
+
+    future = asyncio.run_coroutine_threadsafe(_run(), main_loop)
+
+    def _log_exception(fut: Future[None]) -> None:
+        if fut.cancelled():
+            return
+        exc = fut.exception()
+        if exc is not None:
+            logger.error("Feishu CLI event callback failed: %s", exc)
+
+    future.add_done_callback(_log_exception)
+
+
+class FeishuCliEventBridge:
+    """Bridge lark-cli's two NDJSON event consumers into the main event loop."""
+
+    def __init__(
+        self,
+        *,
+        on_message: Callable[[Mapping[str, Any]], Awaitable[None]],
+        on_card_action: Callable[[Mapping[str, Any]], Awaitable[None]],
+        process_factory: CliEventProcessFactory = _start_lark_cli_event_process,
+    ) -> None:
+        self._on_message = on_message
+        self._on_card_action = on_card_action
+        self._process_factory = process_factory
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._process_lock = threading.Lock()
+        self._processes: dict[str, subprocess.Popen[str]] = {}
+        self.connected = False
+
+    def start(self, main_loop: asyncio.AbstractEventLoop) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._thread_main,
+            args=(main_loop,),
+            name="nika-feishu-cli-events",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _close_process_inputs(self) -> None:
+        with self._process_lock:
+            processes = tuple(self._processes.values())
+        for process in processes:
+            if process.stdin is not None:
+                with suppress(OSError, ValueError):
+                    process.stdin.close()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self.connected = False
+        self._close_process_inputs()
+        thread = self._thread
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=5.0)
+            if thread.is_alive():
+                logger.warning(
+                    "Feishu CLI event workers did not stop within 5 seconds"
+                )
+        if thread is not None and not thread.is_alive():
+            self._thread = None
+
+    @staticmethod
+    def _start_reader(stream: IO[str], on_line: Callable[[str], None]) -> None:
+        threading.Thread(
+            target=_read_cli_stream,
+            args=(stream, on_line),
+            name="nika-feishu-cli-stream",
+            daemon=True,
+        ).start()
+
+    def _start_event_readers(
+        self,
+        event_key: str,
+        process: subprocess.Popen[str],
+        main_loop: asyncio.AbstractEventLoop,
+        ready: threading.Event,
+    ) -> None:
+        assert process.stdout is not None and process.stderr is not None
+
+        def _on_stderr(line: str) -> None:
+            if line.startswith(f"[event] ready event_key={event_key}"):
+                ready.set()
+            else:
+                logger.debug("lark-cli %s stderr: %s", event_key, line)
+
+        def _on_stdout(line: str) -> None:
+            try:
+                payload = json.loads(line)
+            except ValueError:
+                logger.warning("Invalid lark-cli %s event JSON", event_key)
+                return
+            if not isinstance(payload, Mapping):
+                return
+            normalized = (
+                _normalize_lark_cli_message(payload)
+                if event_key == _CLI_MESSAGE_EVENT_KEY
+                else _normalize_lark_cli_card_action(payload)
+            )
+            if normalized is None:
+                return
+            callback = (
+                self._on_message
+                if event_key == _CLI_MESSAGE_EVENT_KEY
+                else self._on_card_action
+            )
+            _dispatch_cli_callback(main_loop, callback, normalized)
+
+        self._start_reader(process.stderr, _on_stderr)
+        self._start_reader(process.stdout, _on_stdout)
+
+    @staticmethod
+    def _any_process_exited(
+        processes: Mapping[str, subprocess.Popen[str]],
+    ) -> bool:
+        return any(process.poll() is not None for process in processes.values())
+
+    def _wait_until_ready(
+        self,
+        processes: Mapping[str, subprocess.Popen[str]],
+        ready: Mapping[str, threading.Event],
+    ) -> bool:
+        while not self._stop_event.is_set() and not all(
+            event.is_set() for event in ready.values()
+        ):
+            if self._any_process_exited(processes):
+                return False
+            self._stop_event.wait(0.05)
+        return not self._stop_event.is_set()
+
+    def _wait_for_process_exit(
+        self, processes: Mapping[str, subprocess.Popen[str]]
+    ) -> None:
+        while not self._stop_event.is_set():
+            if self._any_process_exited(processes):
+                return
+            self._stop_event.wait(0.1)
+
+    def _shutdown_processes(
+        self, processes: Mapping[str, subprocess.Popen[str]]
+    ) -> None:
+        self._close_process_inputs()
+        for process in processes.values():
+            try:
+                process.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=5.0)
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    with suppress(OSError, ValueError):
+                        stream.close()
+
+    def _thread_main(self, main_loop: asyncio.AbstractEventLoop) -> None:
+        processes: dict[str, subprocess.Popen[str]] = {}
+        ready = {
+            _CLI_MESSAGE_EVENT_KEY: threading.Event(),
+            _CLI_CARD_EVENT_KEY: threading.Event(),
+        }
+        try:
+            with self._process_lock:
+                self._processes = processes
+            for event_key in ready:
+                processes[event_key] = self._process_factory(event_key)
+            for event_key, process in processes.items():
+                self._start_event_readers(
+                    event_key, process, main_loop, ready[event_key]
+                )
+            self.connected = self._wait_until_ready(processes, ready)
+            if self.connected:
+                self._wait_for_process_exit(processes)
+        finally:
+            self.connected = False
+            self._shutdown_processes(processes)
+            with self._process_lock:
+                self._processes = {}
