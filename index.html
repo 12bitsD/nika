@@ -559,13 +559,13 @@
             ${wire('M414 228 H472', { lit: s(4), dim: dim(4) })}
             ${wtag(443, 218, '未命中', { lit: s(4) })}
             ${wire('M652 214 H680 V103 H712', { lit: s(5), dim: dim(5) })}
-            ${wtag(692, 95, '无活跃任务', { anchor: 'start', lit: s(5) })}
+            ${wtag(670, 145, '无活跃任务', { anchor: 'end', lit: s(5) })}
             ${wire('M562 272 V298', { lit: s(6), dim: dim(6) })}
             ${wtag(574, 290, '有活跃', { anchor: 'start', lit: s(6) })}
             ${wire('M476 350 H428', { lit: s(7), dim: dim(7), color: 'amber' })}
             ${wtag(452, 340, '运行中', { color: '#a8741a' })}
             ${wire('M648 340 L696 280', { color: 'green' })}
-            ${wtag(686, 296, '待拍板', { color: '#2e7d4f' })}
+            ${wtag(664, 302, '待拍板', { anchor: 'end', color: '#2e7d4f' })}
             ${wire('M562 402 H696', { color: 'grey' })}
             ${wtag(630, 392, '挂起 / 中断')}
 
