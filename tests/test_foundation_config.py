@@ -35,7 +35,6 @@ from nextloop import (
 )
 from support import REPO_ROOT, seed_dreamed_db
 
-from nika import cli as nika_cli
 from nika.auth import SingleUserAuth
 from nika.cli import run_cli
 from nika.config import (
@@ -43,7 +42,6 @@ from nika.config import (
     ensure_nika_home,
     load_nika_config,
     load_secrets_env,
-    validate_colima_mount_paths,
 )
 from nika.contracts import (
     EXPECTED_EVENT_SCHEMA,
@@ -671,7 +669,7 @@ async def test_specialist_provider_resolver_uses_alias_and_usage_identity(
         await ledger.close()
 
 
-def test_config_loader_secrets_and_colima_home_mount_guard(
+def test_config_loader_secrets_and_workspace_roots(
     tmp_path: Path,
 ) -> None:
     home = ensure_nika_home(tmp_path / "fake_home" / ".nika")
@@ -681,25 +679,32 @@ def test_config_loader_secrets_and_colima_home_mount_guard(
     assert load_secrets_env(sec) == {"NIKA_KEY": "s3cr3t"}
     cfg_path = home / "config.toml"
     cfg_path.write_text(
-        '\n[runtime]\nport = 9001\n[providers.primary]\nprotocol = "openai"\nbase_url = "https://api.example.com/v1"\napi_key_env = "NIKA_KEY"\n[models.fast]\nprovider = "primary"\nmodel_id = "m1"\n[sandbox]\nworkspace_roots = ["~/Projects"]\n[sandbox.profiles.coder]\nbackend = "docker_persistent"\nmounts = ["workspace_roots:rw", "attachments:ro"]\n[wiki.personal]\nroot_path = "~/Desktop/0h"\ndefault_state = "draft"\n[specialists.main]\nmodel = "fast"\nsandbox_profile = "none"\n',
+        '\n[runtime]\nport = 9001\n[providers.primary]\nprotocol = "openai"\nbase_url = "https://api.example.com/v1"\napi_key_env = "NIKA_KEY"\n[models.fast]\nprovider = "primary"\nmodel_id = "m1"\n[workspace]\nroots = ["~/Projects"]\n[wiki.personal]\nroot_path = "~/Desktop/0h"\ndefault_state = "draft"\n[specialists.main]\nmodel = "fast"\n',
         encoding="utf-8",
     )
     cfg = load_nika_config(cfg_path)
     assert cfg.runtime.port == 9001
     assert cfg.models["fast"].model_id == "m1"
-    assert cfg.sandbox.profiles["coder"].backend == "docker_persistent"
+    assert cfg.workspace.roots == (Path("~/Projects").expanduser(),)
     assert cfg.wikis["personal"].default_state == "draft"
     built = RoutingModelProvider.from_config(cfg, {"NIKA_KEY": "s3cr3t"})
     assert built is not None
-    fake_home = tmp_path / "fake_home"
-    ok_errs = validate_colima_mount_paths(
-        (fake_home / "Projects",), home_root=fake_home
+
+
+def test_legacy_sandbox_config_fails_with_migration_hint(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[sandbox]\nworkspace_roots = ["~/Projects"]\n', encoding="utf-8"
     )
-    assert ok_errs == []
-    bad_errs = validate_colima_mount_paths(
-        (Path("/var/folders/outside"),), home_root=fake_home
+    with pytest.raises(ValueError, match=r"\[workspace\]"):
+        load_nika_config(cfg_path)
+    cfg_path.write_text(
+        '[specialists.coder]\nsandbox_profile = "none"\n', encoding="utf-8"
     )
-    assert len(bad_errs) == 1 and "Colima virtiofs" in bad_errs[0]
+    with pytest.raises(ValueError, match="sandbox_profile"):
+        load_nika_config(cfg_path)
 
 
 async def test_provider_graph_shares_alert_dedupe_and_closes_backends_once(
@@ -994,12 +999,12 @@ async def test_tool_schema_hook_and_execution_cleanup_split() -> None:
     assert not runtime.is_cloud_locked("direct")
 
 
-def test_check_config_rejects_scratch_and_attachments_outside_home(
+def test_check_config_allows_workspace_paths_outside_home(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
-        '[runtime]\nattachments_dir = "/var/folders/nika-outside-att"\n[sandbox]\nscratch_root = "/var/folders/nika-outside-scratch"\n',
+        '[runtime]\nattachments_dir = "/var/folders/nika-outside-att"\n[workspace]\nscratch_root = "/var/folders/nika-outside-scratch"\n',
         encoding="utf-8",
     )
     rc = run_cli(
@@ -1015,10 +1020,9 @@ def test_check_config_rejects_scratch_and_attachments_outside_home(
         env_override={},
     )
     payload = json.loads(capsys.readouterr().out)
-    assert rc == 1 and payload["status"] == "error"
-    assert len(payload["mount_errors"]) == 2
-    assert any("nika-outside-att" in err for err in payload["mount_errors"])
-    assert any("nika-outside-scratch" in err for err in payload["mount_errors"])
+    assert rc == 0, payload
+    assert payload["status"] == "ok"
+    assert "mount_errors" not in payload
 
 
 def test_status_exact_budget_threshold_and_latest_dreamed_at(
@@ -1052,7 +1056,6 @@ def test_status_exact_budget_threshold_and_latest_dreamed_at(
         f'''[runtime]\nmemory_dir = "{tmp_path / "memory"}"\n[budget]\ndaily_warn_usd = 1.5\n''',
         encoding="utf-8",
     )
-    monkeypatch.setattr(nika_cli, "_probe_cmd_ok", lambda _argv: True)
     assert (
         run_cli(
             ["status", "--config", str(cfg_path), "--db", str(db_path)],
@@ -1064,6 +1067,7 @@ def test_status_exact_budget_threshold_and_latest_dreamed_at(
     assert payload["daily_usage"]["est_cost_usd"] == 1.5
     assert payload["latest_dreamed_at"] == dreamed_at
     assert payload["alerts"] == ["daily_budget_exceeded"]
+    assert "docker_ready" not in payload
     cfg_path.write_text(
         f'''[runtime]\nmemory_dir = "{tmp_path / "memory"}"\n[budget]\ndaily_warn_usd = 0.0\n''',
         encoding="utf-8",

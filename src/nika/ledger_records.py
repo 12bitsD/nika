@@ -46,13 +46,6 @@ _APPROVAL_DENIAL_PATTERNS = (
     ),
     (
         re.compile(
-            r"\[NEED_DECISION\] host_approved command requires explicit "
-            r"owner approval before execution\."
-        ),
-        ApprovalScope.HOST_APPROVED,
-    ),
-    (
-        re.compile(
             r"Unauthorized write outside '[^']+' in repo '[^']+': .+",
             re.DOTALL,
         ),

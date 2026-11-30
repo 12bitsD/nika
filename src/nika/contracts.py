@@ -77,7 +77,6 @@ class IngressSource(StrEnum):
 class ApprovalScope(StrEnum):
     GIT_HOST_PUSH = "git_host_push"
     LARK_HIGH_RISK = "lark_high_risk"
-    HOST_APPROVED = "host_approved"
     WIKI_CURATE = "wiki_curate"
 
 

@@ -1,10 +1,9 @@
-"""Unified ~/.nika/config.toml loader, home layout, and sandbox mount guards.
+"""Unified ~/.nika/config.toml loader, home layout, and workspace configuration.
 
 Spec / Ownership:
 - Single source of truth for Nika v2 runtime configuration (providers, models,
-  ASR, budget, dreaming, Wiki registry, sandbox profiles, specialists, auth).
-- Enforces Colima virtiofs $HOME mount containment and loads ~/.nika/secrets.env
-  without mutating global process environment state.
+  ASR, budget, dreaming, Wiki registry, workspaces, specialists, auth).
+- Loads ~/.nika/secrets.env without mutating global process environment state.
 """
 
 from __future__ import annotations
@@ -50,10 +49,6 @@ RESERVED_CONFIG_FIELDS: Mapping[str, str] = MappingProxyType(
         "models.*.vision": (
             "Reserved for multimodal model selection; provider requests do not "
             "currently consume this flag."
-        ),
-        "sandbox.profiles.*.approval_tier": (
-            "Reserved for profile-level approval policy; host_approved remains "
-            "the enforced approval tier."
         ),
         "wiki.*.scope": (
             "Reserved descriptive metadata; registry queries currently use "
@@ -156,29 +151,15 @@ class WikiRepoConfig:
 
 
 @dataclass(frozen=True)
-class SandboxProfileConfig:
-    name: str
-    backend: str = "none"
-    mounts: tuple[str, ...] = ()
-    network: str = "default"
-    approval_tier: str = "safe"
-
-
-@dataclass(frozen=True)
-class SandboxConfig:
-    image: str = "python:3.11-slim-bookworm"
-    workspace_roots: tuple[Path, ...] = ()
+class WorkspaceConfig:
+    roots: tuple[Path, ...] = ()
     scratch_root: Path = Path("~/.nika/scratch")
-    proxy_url: str = ""
-    denied_host_paths: tuple[Path, ...] = ()
-    profiles: Mapping[str, SandboxProfileConfig] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class SpecialistRouteConfig:
     name: str
     model: str = DEFAULT_MODEL_ALIAS
-    sandbox_profile: str = "none"
     tools: tuple[str, ...] = ()
     mcp: tuple[str, ...] = ()
 
@@ -202,7 +183,7 @@ class NikaConfig:
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     dreaming: DreamingConfig = field(default_factory=DreamingConfig)
     wikis: Mapping[str, WikiRepoConfig] = field(default_factory=dict)
-    sandbox: SandboxConfig = field(default_factory=SandboxConfig)
+    workspace: WorkspaceConfig = field(default_factory=WorkspaceConfig)
     specialists: Mapping[str, SpecialistRouteConfig] = field(
         default_factory=dict
     )
@@ -265,21 +246,6 @@ def load_secrets_env(secrets_path: Path) -> dict[str, str]:
         if clean_key:
             loaded[clean_key] = clean_val
     return loaded
-
-
-def validate_colima_mount_paths(
-    paths: tuple[Path, ...], *, home_root: Path | None = None
-) -> list[str]:
-    """Ensure every Docker bind-mount path lives under $HOME (virtiofs rule)."""
-    home = (home_root or Path.home()).expanduser().resolve()
-    errors: list[str] = []
-    for raw in paths:
-        resolved = raw.expanduser().resolve()
-        if resolved != home and home not in resolved.parents:
-            errors.append(
-                f"Mount path outside $HOME (invisible to Colima virtiofs): {raw}"
-            )
-    return errors
 
 
 def _parse_runtime(raw: Mapping[str, Any]) -> RuntimePathsConfig:
@@ -395,49 +361,14 @@ def _parse_wikis(raw: Mapping[str, Any]) -> dict[str, WikiRepoConfig]:
     return out
 
 
-def _parse_sandbox(raw: Mapping[str, Any], home_dir: Path) -> SandboxConfig:
-    defaults = SandboxConfig(scratch_root=home_dir / "scratch")
-    profile_defaults = SandboxProfileConfig(name="")
-    raw_profiles = raw.get("profiles")
-    profiles: dict[str, SandboxProfileConfig] = {}
-    if isinstance(raw_profiles, Mapping):
-        for name, pcfg in raw_profiles.items():
-            if not isinstance(pcfg, Mapping):
-                continue
-            profiles[str(name)] = SandboxProfileConfig(
-                name=str(name),
-                backend=str(
-                    pcfg.get("backend", profile_defaults.backend)
-                ).strip(),
-                mounts=_str_tuple(
-                    pcfg.get("mounts", list(profile_defaults.mounts))
-                ),
-                network=str(
-                    pcfg.get("network", profile_defaults.network)
-                ).strip(),
-                approval_tier=str(
-                    pcfg.get("approval_tier", profile_defaults.approval_tier)
-                ).strip(),
-            )
-    ws_roots = tuple(
-        _expand(p)
-        for p in _str_tuple(
-            raw.get("workspace_roots", list(defaults.workspace_roots))
-        )
-    )
-    denied = tuple(
-        _expand(p)
-        for p in _str_tuple(
-            raw.get("denied_host_paths", list(defaults.denied_host_paths))
-        )
-    )
-    return SandboxConfig(
-        image=str(raw.get("image", defaults.image)).strip(),
-        workspace_roots=ws_roots,
+def _parse_workspace(raw: Mapping[str, Any], home_dir: Path) -> WorkspaceConfig:
+    defaults = WorkspaceConfig(scratch_root=home_dir / "scratch")
+    return WorkspaceConfig(
+        roots=tuple(
+            _expand(p)
+            for p in _str_tuple(raw.get("roots", list(defaults.roots)))
+        ),
         scratch_root=_expand(raw.get("scratch_root", defaults.scratch_root)),
-        proxy_url=str(raw.get("proxy_url", defaults.proxy_url)).strip(),
-        denied_host_paths=denied,
-        profiles=profiles,
     )
 
 
@@ -452,9 +383,6 @@ def _parse_specialists(
         out[str(name)] = SpecialistRouteConfig(
             name=str(name),
             model=str(cfg.get("model", defaults.model)).strip(),
-            sandbox_profile=str(
-                cfg.get("sandbox_profile", defaults.sandbox_profile)
-            ).strip(),
             tools=_str_tuple(cfg.get("tools", list(defaults.tools))),
             mcp=_str_tuple(cfg.get("mcp", list(defaults.mcp))),
         )
@@ -534,6 +462,27 @@ def _parse_dreaming(raw: Mapping[str, Any]) -> DreamingConfig:
     )
 
 
+def _reject_removed_sandbox_config(raw: Mapping[str, Any]) -> None:
+    if "sandbox" in raw:
+        raise ValueError(
+            "[sandbox] and Docker execution were removed; use "
+            "[workspace] with roots and scratch_root instead"
+        )
+    for name, cfg in _section(raw, "specialists").items():
+        if not isinstance(cfg, Mapping):
+            continue
+        if "sandbox_profile" in cfg:
+            raise ValueError(
+                f"specialists.{name}.sandbox_profile was removed; "
+                "all specialists use host bash directly"
+            )
+        if "sandbox_bash" in _str_tuple(cfg.get("tools")):
+            raise ValueError(
+                f"specialists.{name}.tools contains removed sandbox_bash; "
+                "use bash instead"
+            )
+
+
 def load_nika_config(path: Path | None = None) -> NikaConfig:
     """Load ~/.nika/config.toml or return safe defaults when absent."""
     target = (path or home_layout().config_path).expanduser()
@@ -541,6 +490,7 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
     if target.is_file():
         with target.open("rb") as fp:
             raw = tomllib.load(fp)
+    _reject_removed_sandbox_config(raw)
     runtime = _parse_runtime(_section(raw, "runtime"))
     asr_defaults = AsrConfig()
     asr_raw = _section(raw, "asr")
@@ -571,7 +521,9 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
         ),
         dreaming=_parse_dreaming(_section(raw, "dreaming")),
         wikis=_parse_wikis(_section(raw, "wiki")),
-        sandbox=_parse_sandbox(_section(raw, "sandbox"), runtime.home_dir),
+        workspace=_parse_workspace(
+            _section(raw, "workspace"), runtime.home_dir
+        ),
         specialists=_parse_specialists(_section(raw, "specialists")),
         mcp_servers=_parse_mcp_servers(_section(raw, "mcp")),
     )
