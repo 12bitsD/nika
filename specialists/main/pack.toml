@@ -6,6 +6,7 @@ tools = [
   "wiki",
   "read",
   "grep",
+  "bash",
   "pocket",
   "feishu_doc",
   "session_ctl",

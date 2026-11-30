@@ -409,7 +409,9 @@ class NikaScheduler:
             )
             loop_cfg = replace(
                 loop_cfg,
-                system_prompt=f"{loop_cfg.system_prompt}\n\nAvailable Skills:\n{meta}",
+                system_prompt=(
+                    f"{loop_cfg.system_prompt}\n\nAvailable Skills:\n{meta}"
+                ),
             )
         wrapped = with_result_reads(
             scoped, self._deps.store, loop_cfg.tool_result_bytes

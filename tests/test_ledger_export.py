@@ -111,7 +111,10 @@ async def _check_http_null_root(st: IntegrationStack) -> None:
                             "root_id": None,
                             "content": json.dumps(
                                 {
-                                    "text": 'cfg {"callback_token":"cbt_9988776655"}'
+                                    "text": (
+                                        'cfg {"callback_token":'
+                                        '"cbt_9988776655"}'
+                                    )
                                 }
                             ),
                         },
@@ -457,7 +460,6 @@ def test_check_uses_production_runtime_and_reports_missing_backends(
         f'''\n[runtime]\nhome_dir = "{home}"\ndb_path = "{home / "check.db"}"\nmemory_dir = "{home / "memory"}"\nextensions_dir = "{home / "extensions"}"\nattachments_dir = "{home / "attachments"}"\n[providers.primary]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:9/v1"\napi_key_env = "ROUND10C_MODEL_KEY"\n[models.fast]\nprovider = "primary"\nmodel_id = "test-model"\n[specialists.main]\nmodel = "fast"\ntools = ["session_ctl"]\n[feishu]\ncredentials_source = "none"\n''',
         encoding="utf-8",
     )
-    monkeypatch.setattr(nika_cli, "validate_colima_mount_paths", lambda _p: [])
     argv = [
         "check",
         "--repo-root",
@@ -473,7 +475,7 @@ def test_check_uses_production_runtime_and_reports_missing_backends(
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "ok"
     assert "pocket" in payload["disabled_tools"]
-    assert "bash" in payload["disabled_tools"]
+    assert "bash" not in payload["disabled_tools"]
     config_path.write_text(
         config_path.read_text(encoding="utf-8").replace(
             'tools = ["session_ctl"]', 'tools = ["session_ctl", "pocket"]'
@@ -500,7 +502,6 @@ def test_check_without_config_uses_nika_home_production_assembly(
         f'''\n[runtime]\nhome_dir = "{home}"\ndb_path = "{home / "check.db"}"\nmemory_dir = "{home / "memory"}"\nextensions_dir = "{home / "extensions"}"\nattachments_dir = "{home / "attachments"}"\n[providers.primary]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:9/v1"\napi_key_env = "ROUND10C_MODEL_KEY"\n[models.fast]\nprovider = "primary"\nmodel_id = "test-model"\n[feishu]\nlark_cli_config = "{home / "missing-lark.json"}"\n''',
         encoding="utf-8",
     )
-    monkeypatch.setattr(nika_cli, "validate_colima_mount_paths", lambda _p: [])
     rc = nika_cli.run_cli(
         [
             "check",

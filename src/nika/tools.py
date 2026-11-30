@@ -549,7 +549,8 @@ class OutermostToolRuntime:
                     spec = replace(spec, effect=ToolEffect.READ_ONLY)
                 if spec.name in seen:
                     raise ValueError(
-                        f"Duplicate tool name '{spec.name}' across tool runtimes"
+                        f"Duplicate tool name '{spec.name}' across tool "
+                        "runtimes"
                     )
                 seen.add(spec.name)
                 if self._consult_spec_hidden(runtime, spec):

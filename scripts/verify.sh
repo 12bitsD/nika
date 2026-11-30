@@ -5,12 +5,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-export NIKA_REQUIRE_DOCKER="${NIKA_REQUIRE_DOCKER:-0}"
-if [[ "$NIKA_REQUIRE_DOCKER" == "1" ]] && ! docker info >/dev/null 2>&1; then
-  echo "error: NIKA_REQUIRE_DOCKER=1 but Docker is unavailable" >&2
-  exit 1
-fi
-
 if [[ -n "${NIKA_VENV_BIN:-}" ]]; then
   VENV_BIN="$NIKA_VENV_BIN"
 elif [[ -x "$ROOT/.venv/bin/python" ]]; then

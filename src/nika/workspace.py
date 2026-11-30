@@ -1,9 +1,10 @@
-"""Workspace filesystem/bash tools and single-source path sandbox.
+"""Workspace filesystem tools and unrestricted host bash.
 
 Spec / Ownership:
-- Single source of truth for read/write path containment, symlink denial,
-  `..` traversal denial, and protected behavior-file guards (reused by wiki).
-- Owns env-var secret stripping and isolated process-group bash execution.
+- File tools own read/write path containment, symlink denial, `..` traversal
+  denial, and protected behavior-file guards (reused by wiki).
+- Bash runs commands directly in the deployment environment with sanitized
+  environment variables and isolated process-group cleanup.
 - JSON Schema types/ranges are validated upstream by nextloop.validate_calls;
   unhandled Path/re/OSError failures pass through ToolRegistry.execute.
 """
@@ -30,9 +31,12 @@ from nextloop import (
 
 from .contracts import SpecialistId
 from .proc import BoundedProcessResult, run_bounded_process
-from .shell_guard import validate_host_bash as _validate_host_bash
-from .shell_guard.policy import PROTECTED_ANYWHERE, PROTECTED_LOWER
 from .tools import NikaToolRuntime
+
+PROTECTED_LOWER = frozenset(
+    {"agents.md", "claude.md", ".agents", "skills", "specialists", ".git"}
+)
+PROTECTED_ANYWHERE = frozenset({"agents.md", "claude.md", ".git"})
 
 SECRET_PREFIXES = (
     "NIKA_",
@@ -173,22 +177,6 @@ def resolve_write_path(
     return resolved
 
 
-def _validate_bash_command(
-    command: str,
-    cwd: Path,
-    roots: Sequence[Path],
-    denied_roots: Sequence[Path],
-) -> str | None:
-    return _validate_host_bash(
-        command,
-        cwd=cwd,
-        resolve_read_target=lambda target: resolve_read_path(target, roots),
-        resolve_write_target=lambda target: resolve_write_path(
-            target, roots, denied_roots
-        ),
-    )
-
-
 def _apply_edit(target: Path, old_text: str, new_text: str) -> Completed:
     """Replace an exact unique block in target; fail if missing or ambiguous."""
     if not target.is_file():
@@ -260,6 +248,10 @@ def _decode_bash_result(result: BoundedProcessResult) -> Completed:
     )
 
 
+def _resolve_bash_cwd(raw_cwd: str) -> Path:
+    return Path(raw_cwd).expanduser().resolve() if raw_cwd else Path.cwd()
+
+
 async def _run_bash_command(
     command: str,
     cwd: Path,
@@ -268,7 +260,7 @@ async def _run_bash_command(
 ) -> ToolOutcome:
     """Execute bash in a new session; SIGKILL entire pgid on cancel or timeout."""
     result = await run_bounded_process(
-        ["/bin/bash", "-lc", command],
+        ["/bin/bash", "-c", command],
         cwd=cwd,
         env=clean_env,
         max_seconds=limit.timeout,
@@ -337,7 +329,10 @@ GREP_SPEC = ToolSpec(
 
 BASH_SPEC = ToolSpec(
     name="bash",
-    description="Run a shell command in an isolated process group inside workspace.",
+    description=(
+        "Run an unrestricted shell command in the deployment environment. "
+        "Timeout and process-group cleanup still apply."
+    ),
     parameters={
         "type": "object",
         "properties": {
@@ -403,19 +398,10 @@ class _WorkspaceToolSet:
         timeout = 30.0 if raw_timeout is None else float(raw_timeout)
         if not math.isfinite(timeout):
             raise ValueError("timeout_seconds must be finite")
-        roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
-        raw_cwd = str(args.get("cwd") or "") or (str(roots[0]) if roots else "")
-        cwd = resolve_read_path(raw_cwd, roots)
+        raw_cwd = str(args.get("cwd") or "").strip()
+        cwd = await asyncio.to_thread(_resolve_bash_cwd, raw_cwd)
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
-        guard_error = _validate_bash_command(
-            str(args["command"]),
-            cwd,
-            roots,
-            self._mount.denied_write_roots,
-        )
-        if guard_error is not None:
-            return Completed(f"[BASH_BLOCKED] {guard_error}", is_error=True)
         limit = _BashLimit(cancel=ctx.cancel, timeout=timeout)
         return await _run_bash_command(
             str(args["command"]), cwd, self._env, limit
