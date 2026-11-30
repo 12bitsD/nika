@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 620" width="960" height="620" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Nika 架构：四层确定性调度与 1 主 + 4 专职分身</title>
-  <desc id="arch-desc">自上而下四层：渠道薄适配器、确定性调度与 SQLite 7 表账本、nextloop 执行引擎、工具运行时与沙箱；底部为 main、coder、doc_research、top_talent、eval 五个分身及各自权限边界。</desc>
+  <desc id="arch-desc">自上而下四层：渠道薄适配器、确定性调度与 SQLite 7 表账本、nextloop 执行引擎、工具运行时与宿主执行；底部为 main、coder、doc_research、top_talent、eval 五个分身及各自权限边界。</desc>
   <defs>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
@@ -63,9 +63,9 @@
   <g id="layer-tools">
     <rect x="32" y="324" width="896" height="68" rx="6" fill="#faf8f3" stroke="#d6d0c3"/>
     <text x="48" y="344" class="mono" font-size="10.5" fill="#8a847a" letter-spacing="0.5">LAYER 04 · TOOLS</text>
-    <text x="48" y="367" class="sans" font-size="14" font-weight="700" fill="#1a1917">工具运行时与沙箱</text>
+    <text x="48" y="367" class="sans" font-size="14" font-weight="700" fill="#1a1917">工具运行时与宿主执行</text>
     <text x="220" y="350" class="sans" font-size="13" fill="#2e2b27">Wiki Registry（渐进读写） · 飞书文档局部替换与回读 · Pocket RPC · Memory Git</text>
-    <text x="220" y="373" class="sans" font-size="11.5" fill="#8a847a">Colima / Docker 沙箱隔离 · 容器不持 SSH 密钥 · 宿主机 git_host_push 须批准</text>
+    <text x="220" y="373" class="sans" font-size="11.5" fill="#8a847a">宿主裸 bash · 子进程环境清理 · git_host_push 仅该入口须批准</text>
     <rect x="768" y="347" width="144" height="22" rx="3" fill="#f0ece2" stroke="#ddd6c8"/>
     <text x="840" y="361.5" class="mono" font-size="10.5" fill="#5f5b54" text-anchor="middle">depth=1 · read-only</text>
   </g>
@@ -86,7 +86,7 @@
       <text x="44" y="520" class="sans" font-size="11.5" fill="#5f5b54">重任务派单、发起盲审</text>
       <rect x="42" y="534" width="148" height="44" rx="4" fill="#f3efe6"/>
       <text x="50" y="551" class="sans" font-size="10.5" fill="#6e685f">wiki · pocket · lark_read</text>
-      <text x="50" y="568" class="sans" font-size="11" font-weight="600" fill="#c44326">默认无 shell</text>
+      <text x="50" y="568" class="sans" font-size="11" font-weight="600" fill="#c44326">共享宿主 bash</text>
     </g>
 
     <!-- coder -->
@@ -99,7 +99,7 @@
       <text x="226" y="503" class="sans" font-size="11.5" fill="#5f5b54">定位根因、最小修复</text>
       <text x="226" y="520" class="sans" font-size="11.5" fill="#5f5b54">实跑测试验证改动</text>
       <rect x="224" y="534" width="148" height="44" rx="4" fill="#f3efe6"/>
-      <text x="232" y="551" class="sans" font-size="10.5" fill="#6e685f">读写 · bash · 沙箱</text>
+      <text x="232" y="551" class="sans" font-size="10.5" fill="#6e685f">读写 · 宿主裸 bash</text>
       <text x="232" y="568" class="sans" font-size="11" font-weight="600" fill="#c44326">git push 须批准</text>
     </g>
 
@@ -114,7 +114,7 @@
       <text x="408" y="520" class="sans" font-size="11.5" fill="#5f5b54">局部改稿、维护 Wiki</text>
       <rect x="406" y="534" width="148" height="44" rx="4" fill="#f3efe6"/>
       <text x="414" y="551" class="sans" font-size="10.5" fill="#6e685f">wiki · lark_full · 文档</text>
-      <text x="414" y="568" class="sans" font-size="11" font-weight="600" fill="#c44326">无 shell · 写后回读</text>
+      <text x="414" y="568" class="sans" font-size="11" font-weight="600" fill="#c44326">宿主 bash · 写后回读</text>
     </g>
 
     <!-- top_talent -->
@@ -128,7 +128,7 @@
       <text x="590" y="520" class="sans" font-size="11.5" fill="#5f5b54">零背景评审方案设计</text>
       <rect x="588" y="534" width="148" height="44" rx="4" fill="#f3efe6"/>
       <text x="596" y="551" class="sans" font-size="10.5" fill="#6e685f">读写 · grep · bash</text>
-      <text x="596" y="568" class="sans" font-size="11" font-weight="600" fill="#c44326">仅限 scratch 目录</text>
+      <text x="596" y="568" class="sans" font-size="11" font-weight="600" fill="#c44326">文件工具限 scratch</text>
     </g>
 
     <!-- eval -->
@@ -141,8 +141,8 @@
       <text x="772" y="503" class="sans" font-size="11.5" fill="#5f5b54">设计高区分度判据</text>
       <text x="772" y="520" class="sans" font-size="11.5" fill="#5f5b54">对照轨迹抓真根因</text>
       <rect x="770" y="534" width="148" height="44" rx="4" fill="#f3efe6"/>
-      <text x="778" y="551" class="sans" font-size="10.5" fill="#6e685f">read · grep · 沙箱</text>
-      <text x="778" y="568" class="sans" font-size="11" font-weight="600" fill="#c44326">严格只读 · 不改代码</text>
+      <text x="778" y="551" class="sans" font-size="10.5" fill="#6e685f">read · grep · 宿主裸 bash</text>
+      <text x="778" y="568" class="sans" font-size="11" font-weight="600" fill="#c44326">默认无 write/edit 工具</text>
     </g>
   </g>
 </svg>

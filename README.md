@@ -47,8 +47,8 @@ Nika 只服务一个用户，把职责拆成两半：**调度、权限和状态�
 
 外部执行按风险分级：
 
-- 代码命令在 Colima/Docker 沙箱中运行，SSH 密钥只留在宿主机。
-- `git push`、删除数据等高风险操作会将任务置为 `need_decision`，等你在飞书卡片或 Web 端**拍板（批准或拒绝）**后继续；任一端发起 `/stop` 都会级联取消相关子任务并同步双端状态。
+- 代码命令直接运行在 Nika 的部署用户下，不经过 Docker、命令白名单或 cwd 限制；子进程仍会剥离敏感环境变量，并在超时/取消时清理整个进程组。
+- `git_host_push` 等专用高风险工具会将任务置为 `need_decision`，等你在飞书卡片或 Web 端**拍板（批准或拒绝）**后继续；这层审批只约束专用工具入口，裸 `bash` 不经过拍板。任一端发起 `/stop` 都会级联取消相关子任务并同步双端状态。
 
 ### 本地记忆与 Wiki
 
@@ -70,18 +70,18 @@ Nika 只服务一个用户，把职责拆成两半：**调度、权限和状态�
 ## 架构与分身
 
 <p align="center">
-  <img src="docs/assets/nika-architecture.svg" alt="Nika 架构：渠道接入、确定性调度、nextloop 引擎与工具沙箱" width="100%">
+  <img src="docs/assets/nika-architecture.svg" alt="Nika 架构：渠道接入、确定性调度、nextloop 引擎与宿主工具执行" width="100%">
 </p>
 
-Nika 复用 `nextloop` 的 AgentLoop、上下文压缩与多模型 Provider，自身实现渠道适配、调度器与工具运行时。内置 5 个分身配置包（`specialists/*/pack.toml`），可在 `~/.nika/config.toml` 中覆盖各自的模型、工具白名单与沙箱配置：
+Nika 复用 `nextloop` 的 AgentLoop、上下文压缩与多模型 Provider，自身实现渠道适配、调度器与工具运行时。内置 5 个分身配置包（`specialists/*/pack.toml`），可在 `~/.nika/config.toml` 中覆盖各自的模型与工具/MCP 白名单。所有分身都共享同一个宿主 `bash`：
 
 | 分身 | 职责 | 边界 |
 | --- | --- | --- |
-| `main` | 默认对话入口；澄清需求、处理日程与 Wiki、派单与发起盲审 | 无 shell；查询直接处理，重任务派单 |
-| `coder` | 定位问题根因、修改代码、运行测试验证 | 容器内执行；`git push` 与高危操作需拍板 |
-| `doc_research` | 一手资料研究、飞书文档撰写与章节修改、维护 Wiki | 无 shell；文档写入后强制回读 |
-| `top_talent` | 最小实验验证假设、零背景评审方案与代码 | 读写限定在隔离的 scratch 目录 |
-| `eval` | 设计评测标准、对照执行轨迹做失败归因 | 只读权限 |
+| `main` | 默认对话入口；澄清需求、处理日程与 Wiki、派单与发起盲审 | 查询直接处理，重任务派单；可使用宿主 bash |
+| `coder` | 定位问题根因、修改代码、运行测试验证 | 宿主直接执行；`git_host_push` 提供独立审批路径 |
+| `doc_research` | 一手资料研究、飞书文档撰写与章节修改、维护 Wiki | 文档写入后强制回读；可使用宿主 bash |
+| `top_talent` | 最小实验验证假设、零背景评审方案与代码 | 文件工具默认限定 scratch；bash 不受目录约束 |
+| `eval` | 设计评测标准、对照执行轨迹做失败归因 | 默认不暴露 write/edit；bash 可直接读写执行 |
 
 ---
 
@@ -114,8 +114,7 @@ model_id = "replace-with-your-model-id"
 
 [specialists.main]
 model = "fast"
-sandbox_profile = "none"
-tools = ["search_trace", "schedule_ctl", "session_ctl", "dispatch_task", "consult_peer"]
+tools = ["search_trace", "schedule_ctl", "session_ctl", "dispatch_task", "consult_peer", "bash"]
 
 [feishu]
 credentials_source = "none"
@@ -137,7 +136,7 @@ nika serve
 
 - **飞书**：安装并登录 `lark-cli`，设置 `[feishu]` 的 `credentials_source = "lark_cli"` 与 `owner_open_id`，复用 `~/.lark-cli/config.json` 凭证。
 - **Git Wiki**：添加 `[wiki.<name>]` 并设置 `root_path` 为目标 Git 仓路径。
-- **代码仓与沙箱**：在 `[sandbox]` 的 `workspace_roots` 中声明代码目录（须位于 `$HOME` 下以满足 Colima 挂载限制），配合本机 Docker 使用。
+- **代码仓与 Workspace**：在 `[workspace]` 的 `roots` 中声明文件工具可访问的代码目录；`scratch_root` 默认为 `~/.nika/scratch`。宿主 `bash` 不依赖这些目录，也不要求 Docker。
 - **Pocket**：配置 `NIKA_POCKET_BASE_URL` 与 `NIKA_POCKET_TOKEN` 环境变量。
 
 完整配置（多模型 Fallback、MCP、cron、Dreaming）见 [`docs/architecture/v2-contracts.md`](docs/architecture/v2-contracts.md)。
@@ -150,7 +149,7 @@ macOS 下可使用 [`deploy/com.nika.daemon.plist`](deploy/com.nika.daemon.plist
 
 | 命令 | 作用 |
 | --- | --- |
-| `nika status` | 查看数据库、当日 Token 用量、Docker 与 Dreaming 状态 |
+| `nika status` | 查看数据库、当日 Token 用量与 Dreaming 状态 |
 | `nika reload` | 发送 `SIGHUP` 热加载模型路由、Wiki 与工具配置，在途任务结束后切换 |
 | `nika backup` | 在线热备 SQLite（完整性校验 + 原子替换）并打包 Memory Git 仓 |
 | `nika export` | 按分身导出脱敏后的 OpenAI Chat JSONL 轨迹，用于离线评测 |
@@ -169,7 +168,7 @@ python scripts/eval.py --stage 4
 目录结构：
 
 ```text
-src/nika/        调度器、SQLite 账本、Starlette 服务、工具与沙箱
+src/nika/        调度器、SQLite 账本、Starlette 服务与宿主工具执行
 specialists/     5 个内置分身的 Prompt 与工具白名单
 skills/          按需加载的技能（wiki、feishu_doc）
 deploy/          launchd 模板

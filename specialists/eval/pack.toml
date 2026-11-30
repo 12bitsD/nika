@@ -5,6 +5,7 @@ event_schema = "1.1"
 tools = [
   "read",
   "grep",
+  "bash",
   "report_task",
 ]
 skills = []

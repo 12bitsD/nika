@@ -110,7 +110,7 @@ def test_fresh_interpreter_imports_have_no_order_dependency() -> None:
         "nika.ops",
         "nika.export",
         "nika.daemon",
-        "nika.shell_guard",
+        "nika.host_git",
         "nika.delivery",
         "nika.ledger_records",
         "nika.webhook_ingress",
@@ -152,7 +152,6 @@ def test_config_defaults_and_reserved_fields(tmp_path: Path) -> None:
     assert set(RESERVED_CONFIG_FIELDS) == {
         "runtime.logs_dir",
         "models.*.vision",
-        "sandbox.profiles.*.approval_tier",
         "wiki.*.scope",
         "wiki.*.protocol_file",
     }
@@ -203,7 +202,6 @@ def test_check_and_serve_use_db_precedence(
         return {"specialists": []}
 
     monkeypatch.setattr(ops, "_check_serve_assembly", _fake_check)
-    monkeypatch.setattr(nika_cli, "validate_colima_mount_paths", lambda _p: [])
     served: list[Path] = []
 
     async def _fake_serve(spec: ServeSpec, env: Mapping[str, str]) -> int:

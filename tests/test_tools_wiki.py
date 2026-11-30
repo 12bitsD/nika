@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -46,9 +47,9 @@ from nika import wiki as wiki_module
 from nika.config import (
     NikaConfig,
     RuntimePathsConfig,
-    SandboxConfig,
     SpecialistRouteConfig,
     WikiRepoConfig,
+    WorkspaceConfig,
 )
 from nika.contracts import (
     IngressEnvelope,
@@ -71,7 +72,7 @@ from nika.daemon.assembly import (
 )
 from nika.db import NikaLedger
 from nika.delivery import SchedulerDeps, TaskDeliveryOwner
-from nika.extensions import YomiExtensionEngine
+from nika.extensions import FilesystemExtensionEngine
 from nika.feishu import (
     FeishuAdapter,
     FeishuInboundEvent,
@@ -91,7 +92,6 @@ from nika.pocket import (
     _valid_callback_url,
     register_pocket_tools,
 )
-from nika.sandbox import SandboxManager
 from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
 from nika.sessions import iter_surface_messages
 from nika.tools import NikaToolRuntime
@@ -349,7 +349,9 @@ async def test_feishu_allowlist_turn_and_session_recall(tmp_path: Path) -> None:
                     ToolCall(
                         call_id="c1",
                         name="wiki",
-                        arguments='{"action":"search","query":"x=1","repo":"work"}',
+                        arguments=(
+                            '{"action":"search","query":"x=1","repo":"work"}'
+                        ),
                     ),
                 ),
                 finish_reason=FinishReason.TOOL_CALLS,
@@ -1080,6 +1082,35 @@ async def test_workspace_bash_strips_secrets_and_kills_process_group(
         os.kill(grand_pid, 0)
 
 
+async def test_workspace_bash_runs_unrestricted_commands_on_host(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "ws"
+    elsewhere = tmp_path / "elsewhere"
+    workspace.mkdir()
+    elsewhere.mkdir()
+    marker = tmp_path / "outside-workspace.txt"
+    code = (
+        f"from pathlib import Path; Path({str(marker)!r})"
+        ".write_text('raw-shell', encoding='utf-8')"
+    )
+    runtime = NikaToolRuntime()
+    register_workspace_tools(
+        runtime,
+        WorkspaceMount(roots=(workspace,)),
+        base_env={"PATH": os.environ["PATH"]},
+    )
+    result = await runtime.invoke_direct(
+        "bash",
+        {
+            "command": f"{sys.executable} -c {shlex.quote(code)}",
+            "cwd": str(elsewhere),
+        },
+    )
+    assert not result.is_error, result.content
+    assert marker.read_text(encoding="utf-8") == "raw-shell"
+
+
 async def test_feishu_doc_replace_section_and_mandatory_readback() -> None:
     initial = "# Architecture\n\n## Intro\nkeep intro\n\n## Rollout\nold rollout\n\n## Risks\nkeep risks\n"
     doc_store = InMemoryFeishuDocStore({"doc_1": initial})
@@ -1634,6 +1665,58 @@ async def test_lark_cli_raw_markdown_is_not_json_decoded(markdown: str) -> None:
     assert await transport.read_doc("doc_1") == markdown
 
 
+async def test_production_runtime_exposes_host_bash_without_workspace_roots(
+    tmp_path: Path,
+) -> None:
+    cfg = NikaConfig(
+        runtime=RuntimePathsConfig(
+            home_dir=tmp_path,
+            db_path=tmp_path / "nika.db",
+            memory_dir=tmp_path / "memory",
+            extensions_dir=tmp_path / "extensions",
+            attachments_dir=tmp_path / "attachments",
+            logs_dir=tmp_path / "logs",
+        )
+    )
+    ledger = NikaLedger(cfg.runtime.db_path)
+    store = SQLiteEventStore(str(cfg.runtime.db_path))
+    try:
+        async with httpx.AsyncClient() as client:
+            runtime = _assemble_serve_tool_runtime(
+                cfg=cfg,
+                store=store,
+                ledger=ledger,
+                wiki_registry=None,
+                extension_engine=FilesystemExtensionEngine(
+                    cfg.runtime.extensions_dir
+                ),
+                env={
+                    "PATH": os.environ["PATH"],
+                    "DEPLOYED_VALUE": "visible",
+                    "NIKA_API_KEY": "do_not_leak",
+                },
+                callback_http=client,
+                lark_cli_available=False,
+            )
+            code = (
+                "import os; "
+                "print(os.environ.get('DEPLOYED_VALUE', 'missing')); "
+                "print(os.environ.get('NIKA_API_KEY', 'missing'))"
+            )
+            result = await runtime.invoke_direct(
+                "bash",
+                {
+                    "command": f"{sys.executable} -c {shlex.quote(code)}",
+                    "cwd": str(tmp_path),
+                },
+            )
+            assert not result.is_error, result.content
+            assert result.content == "visible\nmissing"
+    finally:
+        store.close()
+        await ledger.close()
+
+
 async def test_production_runtime_covers_packs_skills_and_invokes_tools(
     tmp_path: Path,
 ) -> None:
@@ -1660,15 +1743,12 @@ async def test_production_runtime_covers_packs_skills_and_invokes_tools(
             "work": WikiRepoConfig(name="work", root_path=work),
             "personal": WikiRepoConfig(name="personal", root_path=personal),
         },
-        sandbox=SandboxConfig(
-            workspace_roots=(workspace,), scratch_root=scratch
+        workspace=WorkspaceConfig(
+            roots=(workspace,), scratch_root=scratch
         ),
     )
     ledger = NikaLedger(cfg.runtime.db_path)
     store = SQLiteEventStore(str(cfg.runtime.db_path))
-    sandbox = SandboxManager.from_config(
-        cfg.sandbox, attachments_dir=cfg.runtime.attachments_dir
-    )
     scheduler: NikaScheduler | None = None
     pocket_server = LocalPocketContractServer(agent_token="pkt_tok")
     doc_store = InMemoryFeishuDocStore({"doc_1": "# Doc\n\n## Target\nbody\n"})
@@ -1681,9 +1761,10 @@ async def test_production_runtime_covers_packs_skills_and_invokes_tools(
                 cfg=cfg,
                 store=store,
                 ledger=ledger,
-                sandbox=sandbox,
                 wiki_registry=WikiRegistry(cfg.wikis),
-                yomi=YomiExtensionEngine(cfg.runtime.extensions_dir),
+                extension_engine=FilesystemExtensionEngine(
+                    cfg.runtime.extensions_dir
+                ),
                 env={
                     "NIKA_POCKET_BASE_URL": "http://pocket.local",
                     "NIKA_POCKET_TOKEN": "pkt_tok",
@@ -1761,7 +1842,6 @@ async def test_production_runtime_covers_packs_skills_and_invokes_tools(
     finally:
         if scheduler is not None:
             await scheduler.close()
-        await sandbox.close_all()
         store.close()
         await ledger.close()
 
@@ -1801,7 +1881,7 @@ def test_explicit_route_tools_report_missing_backend_configuration(
         },
     )
     packs = _load_serve_packs(REPO_ROOT, runtime, cfg)
-    with pytest.raises(ValueError, match="sandbox.workspace_roots") as caught:
+    with pytest.raises(ValueError, match="workspace.roots") as caught:
         _serve_specialist_tools(cfg, runtime)
     assert "write" in str(caught.value) and "bash" in str(caught.value)
     assert packs
