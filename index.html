@@ -105,7 +105,9 @@
     .nd-title { font-family: var(--sans); font-size: 13px; font-weight: 700; fill: var(--ink); pointer-events: none; }
     .nd-sub { font-family: var(--mono); font-size: 10px; fill: var(--muted); pointer-events: none; }
     .nd-desc { font-family: var(--sans); font-size: 10.5px; fill: var(--body); pointer-events: none; }
-    .dive-pill { fill: rgba(196, 67, 38, .08); stroke: rgba(196, 67, 38, .4); }
+    .dive-pill { fill: rgba(196, 67, 38, .08); stroke: rgba(196, 67, 38, .4); transition: fill .15s var(--ease), stroke .15s var(--ease); }
+    .dive-btn { cursor: pointer; }
+    .dive-btn:hover .dive-pill { fill: rgba(196, 67, 38, .22); stroke: var(--teal); }
     .dive-text { font-family: var(--sans); font-size: 10px; font-weight: 600; fill: var(--teal); pointer-events: none; }
     .step-badge { fill: #c44326; stroke: var(--panel); stroke-width: 2.4; transition: opacity .25s var(--ease); }
     .step-num { font-family: var(--mono); font-size: 10px; font-weight: 700; fill: #fffdf8; text-anchor: middle; pointer-events: none; }
@@ -165,30 +167,81 @@
       display: inline-flex;
       align-items: center;
       justify-self: start;
-      border: 1px solid rgba(109, 90, 140, .45);
+      border: 1px solid rgba(109, 90, 140, .4);
       color: var(--violet);
       background: var(--violet-soft);
       border-radius: 999px;
-      padding: 2px 12px;
-      font-size: 12px;
+      padding: 1px 10px;
+      font-size: 11.5px;
       font-weight: 600;
     }
-    .node-title { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -.02em; line-height: 1.3; overflow-wrap: anywhere; }
-    .node-path { font-family: var(--mono); font-size: 12.5px; color: var(--teal); overflow-wrap: anywhere; }
+    .node-head { display: grid; gap: 8px; }
+    .node-title { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -.02em; line-height: 1.3; overflow-wrap: anywhere; }
+    .node-path { font-family: var(--mono); font-size: 11.5px; color: var(--teal); overflow-wrap: anywhere; }
     .io-block { display: grid; gap: 4px; }
     .io-label { font-size: 12px; color: var(--muted); font-weight: 600; }
     .io-text { margin: 0; font-size: 13.5px; color: var(--ink); line-height: 1.65; }
-    .term-note {
-      margin-top: 4px;
-      padding: 11px 13px;
-      background: #f6eee8;
-      border-left: 3px solid var(--teal);
-      border-radius: 0 8px 8px 0;
-      font-size: 12.5px;
-      color: var(--body);
-      line-height: 1.6;
+    .blk { display: grid; gap: 6px; }
+    .blk-h { margin: 2px 0 0; font-size: 13px; font-weight: 700; color: var(--ink); }
+    .blk-p { margin: 0; font-size: 13.5px; line-height: 1.75; color: #2b2823; overflow-wrap: anywhere; }
+    .blk-p code, .blk-li code, .example-text code { font-size: .85em; }
+    .flow-card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 2px 13px;
     }
-    .term-note b { color: var(--teal); }
+    .flow-step {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 10px;
+      padding: 9px 0;
+      border-bottom: 1px dashed var(--line-soft);
+      align-items: start;
+    }
+    .flow-step:last-child { border-bottom: 0; }
+    .flow-tag {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--teal);
+      background: var(--teal-soft);
+      border-radius: 5px;
+      min-height: 21px;
+      padding: 1px 7px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 2px;
+      white-space: nowrap;
+    }
+    .flow-text { margin: 0; font-size: 13px; line-height: 1.65; color: var(--ink); overflow-wrap: anywhere; }
+    .example-card {
+      background: #f3eee3;
+      border: 1px solid #e2dac9;
+      border-radius: 10px;
+      padding: 11px 14px;
+      display: grid;
+      gap: 5px;
+    }
+    .example-kicker { font-size: 11px; font-weight: 700; color: var(--muted); }
+    .example-title { font-size: 13px; font-weight: 700; color: var(--ink); line-height: 1.5; }
+    .example-text { margin: 0; font-size: 12.5px; line-height: 1.7; color: var(--body); overflow-wrap: anywhere; }
+    .kv-list { display: grid; gap: 9px; }
+    .kv-item {
+      padding-left: 11px;
+      border-left: 2px solid rgba(196, 67, 38, .32);
+      display: grid;
+      gap: 2px;
+    }
+    .kv-name { font-size: 12.5px; font-weight: 700; color: var(--teal); overflow-wrap: anywhere; }
+    .kv-desc { margin: 0; font-size: 12.5px; line-height: 1.65; color: var(--body); overflow-wrap: anywhere; }
+    .mini-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 9px; background: var(--card); }
+    .mini-table { width: 100%; border-collapse: collapse; font-size: 12px; line-height: 1.55; }
+    .mini-table th { text-align: left; padding: 7px 9px; background: var(--panel-2); color: var(--muted); font-weight: 600; font-size: 11px; white-space: nowrap; }
+    .mini-table td { padding: 8px 9px; border-top: 1px solid var(--line-soft); color: var(--body); vertical-align: top; overflow-wrap: anywhere; }
+    .mini-table td:first-child { font-weight: 700; color: var(--ink); white-space: nowrap; }
+    .mini-table td code { white-space: nowrap; }
+    .node-foot { padding-top: 10px; border-top: 1px solid var(--line-soft); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .dive-cta {
       display: flex;
       align-items: center;
@@ -350,8 +403,8 @@
 
       <aside class="panel" aria-label="节点详情与源码">
         <div class="tabs" role="tablist" aria-label="详情视图">
-          <button type="button" class="tab active" role="tab" aria-selected="true" data-tab="contract" id="tab-contract">职责与契约</button>
-          <button type="button" class="tab" role="tab" aria-selected="false" data-tab="code" id="tab-code">代码 L2</button>
+          <button type="button" class="tab active" role="tab" aria-selected="true" data-tab="contract" id="tab-contract">作用与概念</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" data-tab="code" id="tab-code">源码拆解</button>
           <button type="button" class="tab" role="tab" aria-selected="false" data-tab="data" id="tab-data">数据变化</button>
         </div>
         <div class="panel-body" id="panel-body"></div>
@@ -417,7 +470,7 @@
       const card = ({ id, x, y, w, h, title, sub, desc, tone = '#c44326', dive, step, curStep, selected, dim }) => {
         const cls = ['nd', selected ? 'selected' : '', step > 0 && step <= curStep + 1 ? 'active-step' : '', dim ? 'dimmed' : ''].filter(Boolean).join(' ');
         return `
-        <g class="${cls}" data-node="${id}" ${dive ? `data-dive="${dive}"` : ''} tabindex="0" role="button" aria-label="${esc(title)}">
+        <g class="${cls}" data-node="${id}" tabindex="0" role="button" aria-label="${esc(title)}">
           <rect class="nd-bg" x="${x}" y="${y}" width="${w}" height="${h}" rx="9"/>
           <rect x="${x}" y="${y + 8}" width="3" height="${h - 16}" rx="1.5" fill="${tone}"/>
           <text class="nd-title" x="${x + 14}" y="${y + 22}">${esc(title)}</text>
@@ -437,7 +490,7 @@
         const cls = ['nd', selected ? 'selected' : '', step > 0 && step <= curStep + 1 ? 'active-step' : '', dim ? 'dimmed' : ''].filter(Boolean).join(' ');
         const ry = 10;
         return `
-        <g class="${cls}" data-node="${id}" ${dive ? `data-dive="${dive}"` : ''} tabindex="0" role="button" aria-label="${esc(title)}">
+        <g class="${cls}" data-node="${id}" tabindex="0" role="button" aria-label="${esc(title)}">
           <path class="nd-bg" d="M${x} ${y + ry} A${w / 2} ${ry} 0 0 1 ${x + w} ${y + ry} V${y + h - ry} A${w / 2} ${ry} 0 0 1 ${x} ${y + h - ry} Z"/>
           <ellipse class="nd-bg" cx="${x + w / 2}" cy="${y + ry}" rx="${w / 2}" ry="${ry}"/>
           <text class="nd-title" x="${x + w / 2}" y="${y + 34}" text-anchor="middle">${esc(title)}</text>
@@ -595,10 +648,10 @@
           <svg viewBox="0 0 960 470" role="img" aria-label="L1 分身编排与只读盲审">
             ${DEFS}
             ${zone(16, 16, 400, 438, '派单与越界退回（handoff）', 190)}
-            ${zone(436, 16, 508, 438, 'consult_peer 只读盲审漏斗', 200)}
-            ${card({ id: 'or-main', x: 48, y: 86, w: 140, h: 72, title: 'main', sub: '唯一入口 · 派单', desc: 'dispatch_task', tone: '#c44326', step: 1, curStep, selected: sel('or-main'), dim: dim(1) })}
-            ${card({ id: 'or-coder', x: 244, y: 86, w: 140, h: 72, title: 'coder', sub: '研发分身', desc: '改码 · 跑测', tone: '#6d5a8c', step: 2, curStep, selected: sel('or-coder'), dim: dim(2) })}
-            ${card({ id: 'or-handoff', x: 48, y: 206, w: 336, h: 208, title: '原子 handoff（db.py:728）', sub: 'report_task(status="handoff")', tone: '#a8741a', step: 3, curStep, selected: sel('or-handoff'), dim: dim(3) })}
+            ${zone(436, 16, 508, 438, 'consult_peer 同步只读盲审（depth=1）', 236)}
+            ${card({ id: 'or-main', x: 48, y: 86, w: 140, h: 72, title: 'main', sub: '唯一能派单', desc: '私聊自动分话题', tone: '#c44326', step: 1, curStep, selected: sel('or-main'), dim: dim(1) })}
+            ${card({ id: 'or-coder', x: 244, y: 86, w: 140, h: 72, title: 'coder', sub: '专职分身', desc: '改码跑测 · 结单', tone: '#6d5a8c', step: 2, curStep, selected: sel('or-coder'), dim: dim(2) })}
+            ${card({ id: 'or-handoff', x: 48, y: 206, w: 336, h: 208, title: '越界退回 main（同事务）', sub: 'report_task(status="handoff") · 每消息限 1 次', tone: '#a8741a', step: 3, curStep, selected: sel('or-handoff'), dim: dim(3) })}
             <text class="nd-desc" x="68" y="270">1. 结算 coder 任务（report=handoff）</text>
             <text class="nd-desc" x="68" y="294">2. 同一事务创建 main 接手子任务</text>
             <text class="nd-desc" x="68" y="318">3. threads.active_task_id 切给 main</text>
@@ -681,7 +734,7 @@
           <svg viewBox="0 0 960 470" role="img" aria-label="L1 宿主机受控执行与文档安全">
             ${DEFS}
             ${zone(16, 16, 450, 438, '宿主机受控执行（workspace · proc · host_git）', 260)}
-            ${zone(486, 16, 458, 438, '飞书文档与 Wiki 写入闭环', 190)}
+            ${zone(486, 16, 458, 438, '飞书文档与 Wiki 安全写入', 190)}
             ${[
               ['sf-path', 'resolve_write_path', '拦截 .. 逃逸 / 符号链接 / 保护行为文件', 'workspace.py:152', '#c44326', 1],
               ['sf-roots', '_allowed_roots_for', 'top_talent 仅 scratch_roots；其余 roots + scratch', 'workspace.py:101', '#c44326', 2],
@@ -848,7 +901,7 @@
               ['in-pocket', 'Pocket (pocket · webhook_ingress)', 'Bearer 校验 → 幂等落库 → 202 → 一次性 token 回写', '#6d5a8c', 3],
               ['in-cron', '本地定时 (schedules)', 'next_run_at 轮询 + 系统休眠唤醒 Catch-up 补跑', '#6d5a8c', 4],
             ].map(([id, t, d, tone, st], i) => card({ id, x: 34, y: 28 + i * 90, w: 520, h: 72, title: t, desc: d, tone, step: st, curStep, selected: sel(id), dim: dim(st) })).join('')}
-            <g class="nd ${sel('in-envelope') ? 'selected' : ''} ${s(5) ? 'active-step' : ''}" data-node="in-envelope" data-dive="routing" tabindex="0" role="button" aria-label="IngressEnvelope">
+            <g class="nd ${sel('in-envelope') ? 'selected' : ''} ${s(5) ? 'active-step' : ''}" data-node="in-envelope" tabindex="0" role="button" aria-label="IngressEnvelope">
               <rect class="nd-bg" x="708" y="128" width="220" height="144" rx="9"/>
               <rect x="708" y="136" width="3" height="128" rx="1.5" fill="#c44326"/>
               <text class="nd-title" x="726" y="154">IngressEnvelope</text>
@@ -856,7 +909,11 @@
               <line x1="726" y1="184" x2="910" y2="184" stroke="#e5dfd2"/>
               <text class="nd-sub" x="726" y="204">event_id · thread_key · prompt</text>
               <text class="nd-sub" x="726" y="222">reply_target · attachments</text>
-              <text class="nd-desc" x="726" y="252" style="fill:#c44326;font-weight:600">→ NikaScheduler.ingest ›</text>
+              <text class="nd-desc" x="726" y="252" style="fill:#c44326;font-weight:600">→ NikaScheduler.ingest</text>
+              <g class="dive-btn" data-dive="routing" transform="translate(872, 136)">
+                <rect class="dive-pill" width="46" height="19" rx="9.5"/>
+                <text class="dive-text" x="23" y="13" text-anchor="middle">下钻 ›</text>
+              </g>
               <rect class="sel-ring" x="705" y="125" width="226" height="150" rx="11"/>
               ${badge(723, 128, 5, 5, curStep)}
             </g>
@@ -864,30 +921,45 @@
         },
 
         specialists: ({ curStep, selected }) => `
-          <svg viewBox="0 0 960 380" role="img" aria-label="L1 分身配置矩阵">
+          <svg viewBox="0 0 960 460" role="img" aria-label="L1 分身体系用法与分工">
             ${DEFS}
-            <rect x="24" y="20" width="912" height="340" rx="10" fill="#efeae0" stroke="#ddd5c5"/>
-            ${['分身', '职责定位', 'pack.toml 工具白名单', 'max_steps', '硬边界'].map((h, i) => `<text class="nd-title" x="${[48, 160, 332, 682, 762][i]}" y="50" style="font-size:11.5px;fill:#736c60">${h}</text>`).join('')}
-            <line x1="36" y1="64" x2="924" y2="64" stroke="#bfb5a2"/>
+            ${zone(16, 14, 928, 104, '你平时怎么用这 5 个分身', 172)}
             ${[
-              ['sp-main', 'main', '唯一入口 · 收敛与派单', 'wiki·read/grep·bash·pocket·feishu_doc·编排3工具', '20', '模糊请求先给选项拍板', null],
-              ['sp-coder', 'coder', '定位根因 · 最小修复', 'read/write/edit/grep·bash·consult_peer·report_task', '28', '必跑测试；push 须拍板', null],
-              ['sp-doc', 'doc_research', '一手研究 · 文档主笔', 'wiki·read/grep·bash·feishu_doc·consult·report', '24', '文档写后强制回读', null],
-              ['sp-talent', 'top_talent', 'Day-1 探索 · 盲审挑刺', 'read/write/edit/grep·bash·report_task', '20', '仅 scratch 目录读写', null],
-              ['sp-eval', 'eval', '评测设计 · 失败归因', 'read·grep·bash·report_task', '20', '只读立场 · 验证链路 ›', 'verify'],
+              ['你只跟 main 说话', '新话题默认入口 · 不用记该 @ 谁'],
+              ['main 判断怎么处理', '轻活直接办 · 模糊给 2–3 个选项 · 重活派单'],
+              ['派单后自动分话题', '飞书私聊按卡片建话题 · 追问直连该分身'],
+              ['协作有硬边界', '越界限退 1 次 · 盲审剥掉 10 个写工具'],
+            ].map(([t, d], i) => {
+              const x = 34 + i * 226;
+              return `
+                <rect x="${x}" y="52" width="206" height="52" rx="8" fill="#fffdf8" stroke="#d2c9b8"/>
+                <text class="nd-title" x="${x + 12}" y="73" style="font-size:12px">${t}</text>
+                <text class="nd-desc" x="${x + 12}" y="91" style="font-size:9.8px">${d}</text>
+                ${i < 3 ? wire(`M${x + 206} 78 H${x + 224}`, { color: 'grey' }) : ''}`;
+            }).join('')}
+
+            <rect x="24" y="134" width="912" height="310" rx="10" fill="#efeae0" stroke="#ddd5c5"/>
+            ${['分身', '什么时候用', 'pack.toml 工具白名单', '步数', '角色边界'].map((h, i) => `<text class="nd-title" x="${[48, 160, 332, 682, 756][i]}" y="162" style="font-size:11.5px;fill:#736c60">${h}</text>`).join('')}
+            <line x1="36" y1="176" x2="924" y2="176" stroke="#bfb5a2"/>
+            ${[
+              ['sp-main', 'main', '日常入口 · 收敛与派单', 'wiki·read/grep·bash·pocket·feishu_doc·编排3工具', '20', '唯一能派单 · 无 write/edit', null],
+              ['sp-coder', 'coder', '修 bug · 写功能 · 跑测试', 'read/write/edit/grep·bash·consult_peer·report_task', '28', '测试全绿才结单 · 高危先停', null],
+              ['sp-doc', 'doc_research', '一手研究 · 飞书文档/Wiki', 'wiki·read/grep·bash·feishu_doc·consult·report', '24', '写后强制回读 · 无 write/edit', null],
+              ['sp-talent', 'top_talent', '新点子实验 · 零背景挑刺', 'read/write/edit/grep·bash·report_task', '20', '文件工具仅限 scratch 目录', null],
+              ['sp-eval', 'eval', '评测设计 · 对照轨迹归因', 'read·grep·bash·report_task', '20', '默认只读 · 验证链路 ›', 'verify'],
             ].map(([id, name, role, tools, steps, bound, dive], r) => {
-              const y = 98 + r * 54;
+              const y = 208 + r * 52;
               const st = r + 1;
               return `
-                <g class="nd ${selected === id ? 'selected' : ''} ${curStep >= st - 1 ? 'active-step' : ''}" data-node="${id}" ${dive ? `data-dive="${dive}"` : ''} tabindex="0" role="button" aria-label="${name}">
-                  <rect class="nd-bg" x="32" y="${y - 24}" width="896" height="48" rx="7" style="${selected === id ? '' : 'fill:#fffdf8;stroke:#ddd5c5'}"/>
-                  <rect x="32" y="${y - 16}" width="3" height="32" rx="1.5" fill="#6d5a8c"/>
+                <g class="nd ${selected === id ? 'selected' : ''} ${curStep >= st - 1 ? 'active-step' : ''}" data-node="${id}" tabindex="0" role="button" aria-label="${name}">
+                  <rect class="nd-bg" x="32" y="${y - 23}" width="896" height="46" rx="7" style="${selected === id ? '' : 'fill:#fffdf8;stroke:#ddd5c5'}"/>
+                  <rect x="32" y="${y - 15}" width="3" height="30" rx="1.5" fill="#6d5a8c"/>
                   <text class="nd-title" x="48" y="${y + 4}" style="fill:#c44326;font-family:var(--mono)">${name}</text>
                   <text class="nd-desc" x="160" y="${y + 4}">${role}</text>
                   <text class="nd-sub" x="332" y="${y + 4}" style="font-size:9.5px">${tools}</text>
-                  <text class="nd-sub" x="698" y="${y + 4}">${steps}</text>
-                  <text class="nd-desc" x="762" y="${y + 4}" style="fill:${dive ? '#2e7d4f' : '#a8741a'};font-size:10px;${dive ? 'font-weight:600' : ''}">${bound}</text>
-                  ${badge(48, y - 24, st, st, curStep)}
+                  <text class="nd-sub" x="694" y="${y + 4}">${steps}</text>
+                  <text class="nd-desc" x="756" y="${y + 4}" style="fill:${dive ? '#2e7d4f' : '#a8741a'};font-size:10px;${dive ? 'font-weight:600' : ''}">${bound}</text>
+                  ${badge(48, y - 23, st, st, curStep)}
                 </g>`;
             }).join('')}
           </svg>`,
@@ -918,7 +990,7 @@
             ${[
               ['vf-f0', 'Stage 0 · F0 · 裁判自检', '探针随机 token 核对 + 伪造 Git hash 负样本拒绝，先证明裁判可信'],
               ['vf-s1', 'Stage 1 · F1–F3 · 入口与记忆', '入口直答 / 对齐 / 派单 · Wiki 检索 / 写入 / revert · 跨入口 session_ctl 回忆'],
-              ['vf-s2', 'Stage 2 · F4–F6 · 渠道闭环', 'Pocket 冲突与 409 撞锁 · 默认静默回写 · 飞书评论锚点改稿与回读'],
+              ['vf-s2', 'Stage 2 · F4–F6 · 渠道边界', 'Pocket 冲突与 409 撞锁 · 默认静默回写 · 飞书评论锚点改稿与回读'],
               ['vf-s3', 'Stage 3 · F7–F9 · 协作与安全', 'coder 修 bug 跑 pytest · need_decision 暂停 · 话题直连 / handoff · 只读盲审'],
               ['vf-s4', 'Stage 4 · S4 · 守护进程与运维', '启动本地 ASGI 守护进程 · HTTP 接口 · 在线热备 backup · 脱敏导出 export'],
             ].map(([id, t, d], i) => card({ id, x: 28, y: 102 + i * 56, w: 904, h: 48, title: t, sub: d, tone: '#6d5a8c', step: i + 2, curStep, selected: selected === id, dim: curStep < i + 1 })).join('')}
@@ -1358,7 +1430,7 @@ class ReportStatus(StrEnum):
         ],
         envelope: [
           {
-            title: '不可变信封与字段归一化',
+            title: '统一消息字段与只读保护',
             why: 'frozen dataclass 保证消息在管道内不被修改；创建时清洗必填字段与可选的分身/工作区指定。',
             file: 'src/nika/contracts.py', line: 246, hl: [1, 2, 3, 4, 5],
             code: `class IngressEnvelope:
@@ -1680,127 +1752,894 @@ max_steps = ${steps}`,
         )}`,
       };
 
-      const N = (kind, title, path, recv, act, next, term, extra = {}) => ({ kind, title, path, recv, act, next, term, ...extra });
+      const N = (kind, title, path, gist, blocks, extra = {}) => ({ kind, title, path, gist, blocks, ...extra });
 
       const NODES = {
-        // ---- L0 ----
-        'feishu-in': N('IM 渠道', '飞书接入', 'src/nika/feishu_live.py', '私聊、群话题消息、文档评论、卡片按钮回调。', '通过 lark-oapi WS 长连接或 Webhook 接收，校验签名窗口与 owner_open_id 白名单；评论自动附带被引段落。', '薄适配器层 → 转为 IngressEnvelope。', ['评论锚点', '读取文档评论时，自动把被评论段落及前后文注入 prompt，让分身只针对该处修改。'], { dive: 'ingress', segs: SEG.envelope, data: DATA.envelopeJson }),
-        'web-in': N('Web 渠道', 'Web / PWA 客户端', 'src/nika/http_app.py · auth.py', '浏览器对话输入、图片/语音/文件上传、拍板与停止操作。', '单用户密码 Cookie 鉴权（防爆破锁定），附件安全落盘并支持 Whisper ASR 转写。', '薄适配器层 → 转为 IngressEnvelope。', ['PWA', '渐进式 Web 应用，可安装到手机桌面，弱网切后台后靠 SSE 断点续传恢复进度。'], { dive: 'ingress', segs: SEG.envelope, data: DATA.outputSeq }),
-        'pocket-in': N('异步回调', 'Pocket Webhook', 'src/nika/pocket.py · webhook_ingress.py', 'Pocket 日程/待办定时触发推送（携带 Bearer 与 delivery_id）。', '验签并幂等落库后立即返回 202 Accepted；后台跑完凭一次性 callback_token 回写摘要。', '调度层后台执行 → 默认静默回写 Pocket。', ['默认静默', 'Pocket 任务跑完只回写 Pocket；仅在提醒、撞 409 手机锁或需拍板时才推飞书。'], { dive: 'ingress', segs: SEG.envelope }),
-        'cron-in': N('本地调度', '本地定时任务', 'src/nika/schedules.py', 'schedules 表中到期的 once / cron 记录。', '按 next_run_at 轮询触发；Mac 休眠唤醒后自动 Catch-up 补跑错过的任务。', '转为 IngressEnvelope 进入调度层。', ['Catch-up', '系统休眠期间错过的定时执行，在唤醒后按规则自动补跑。'], { dive: 'ingress' }),
-        'daemon-asm': N('进程装配', 'ConfiguredServeRuntime', 'src/nika/daemon/assembly.py · lifecycle.py', '~/.nika/config.toml、secrets.env 与 CLI serve 参数。', '装配 Provider、渠道、SQLite 账本、工具运行时与分身包；处理 SIGHUP 热加载与优雅排空。', '启动 HTTP 服务与调度循环。', ['优雅排空', '配置热加载或进程退出时，等待在途任务结束后再关闭旧 Provider 与连接。'], {}),
-        'ingress-layer': N('格式归一', '薄适配器层', 'src/nika/contracts.py:246', '来自飞书、Web、Pocket、定时任务的异构原始事件。', '校验身份、保存附件，统一封装为不可变的 IngressEnvelope。', 'NikaScheduler.ingest(envelope)。', ['薄适配器', '只做协议翻译与鉴权，不包含业务调度逻辑，新增渠道只需新增一个适配器。'], { dive: 'ingress', segs: SEG.envelope, data: DATA.envelopeJson }),
-        'scheduler-layer': N('确定性调度', 'NikaScheduler', 'src/nika/scheduler.py:291 · db.py:502', '统一格式的 IngressEnvelope。', '在同一 SQLite 写事务内按 event_id 去重，查 threads 表分流为五种动作（新建 / 插话 / 拍板恢复 / 挂起 / 忽略）。', '启动对应分身的 AgentLoop，或注入活跃 Turn。', ['确定性调度', '路由与任务状态完全由代码和数据库决定，不靠模型从自由文本里猜。'], { dive: 'routing', segs: SEG.accept, data: DATA.dedupRows }),
-        'orch-layer': N('分身协作', '编排三工具', 'src/nika/orchestration.py', 'main 的派单请求，或分身的结单 / 越界 / 盲审请求。', 'dispatch_task 创建子任务并绑定话题；report_task(handoff) 原子退回 main；consult_peer 发起只读盲审。', '目标分身会话或 main。', ['handoff', '分身遇到职责外请求时，在同一数据库事务内把任务交回 main，不丢上下文。'], { dive: 'orchestration', segs: SEG.handoff, data: DATA.handoffRows }),
-        'kernel-layer': N('推理内核', 'nextloop AgentLoop', 'nextloop/loop.py · execute/batch.py', '冻结前缀、历史上下文、用户输入与工具白名单。', '驱动 Turn/Step 推理循环、上下文压缩；对一批 Tool Call 做整批校验、并发屏障与异常截断。', 'LLM API 与 NikaToolRuntime。', ['Turn / Step', '一轮用户交互是一个 Turn，模型每次推理加工具执行是一个 Step。'], { dive: 'batch', segs: SEG.batchBarrier, data: DATA.batchOutcomes }),
-        'spec-layer': N('角色配置包', '5 个专职分身', 'specialists/*/pack.toml · prompt.md', '调度器派发的特定领域任务。', '按角色加载专属 Prompt、max_steps 与工具白名单（main / coder / doc_research / top_talent / eval）。', '在 nextloop 上运行独立会话。', ['工具白名单交集', '分身实际可见工具 = 运行时已注册工具 ∩ pack.toml / config.toml 白名单。'], { dive: 'specialists' }),
-        'tools-layer': N('能力出口', '工具运行时与安全边界', 'src/nika/workspace.py · host_git.py', '模型发出的文件读写、bash、Wiki、文档修改与 git push 请求。', '路径保护拦截、剥离子进程密钥环境变量、独立进程组限时清理；git push 需拍板授权。', '宿主机文件/进程、Git Remote、飞书/Pocket API。', ['宿主受控执行', 'bash 在宿主机受限环境运行（剥离密钥 + 进程组隔离）；高危 git push 由 host_git.py 单独把守。'], { dive: 'safety', segs: SEG.hostGit, data: DATA.gitArgv }),
-        'sqlite-db': N('持久化底座', 'SQLite nika.db', 'src/nika/db.py:60', '入站事件、任务状态变更、输出流、定时计划与用量记录。', 'WAL 模式单文件存储 7 张 Nika 表（与 nextloop 事件表共库分离），用主键与 CHECK 约束保证一致性。', '为调度层提供事务判定，为 Web/飞书提供历史回放。', ['WAL', 'Write-Ahead Logging（预写式日志），允许读写并发并在崩溃后恢复已提交事务。'], { dive: 'ledger', segs: SEG.schema, data: DATA.schemaTables }),
-        'memory-silo': N('长期记忆', 'Memory Git + Dreaming', 'src/nika/memory_prefix.py · dreaming.py', '开会话读取请求，以及已归档的历史对话。', '读时按固定顺序拼装冻结前缀；写时由 Dreaming 两段式提炼归档会话并提交 Git。', '注入新会话系统提示词；支持 git revert 回滚。', ['Frozen Prefix', '会话期间系统提示词字节不变，让模型直接命中前缀缓存（KV Cache）。'], { dive: 'memory', segs: SEG.prefix, data: DATA.prefixCache }),
-        'llm-api': N('外部推理服务', 'LLM Provider API', 'src/nika/models.py', 'nextloop 发出的对话补全请求（含系统提示词与工具定义）。', 'RoutingModelProvider 按分身别名路由模型，支持多 Provider Fallback 与 Token 成本记账。', '返回模型文本或 Tool Call 列表。', ['Fallback', '主模型限流或 5xx 时，按配置自动降级到备选模型。'], {}),
-        'git-remote': N('外部版本库', 'Git Remote', 'src/nika/host_git.py:127', '经用户拍板批准后的 git_host_push 调用。', '校验 remote/branch 正则、核销一次性授权、剥离密钥并禁用本地 hooks 后执行推送。', '远端 GitHub / GitLab 仓库。', ['一次性授权', '每次批准仅允许消费一次（uses=1），防止模型在批准后连续多次推送。'], { segs: SEG.hostGit, data: DATA.gitArgv }),
-        'saas-api': N('外部业务服务', '飞书 / Pocket API', 'src/nika/lark_tools.py · feishu_doc.py · pocket.py', '文档章节修改、飞书业务读写、日程待办查询与修改。', '复用本机 lark-cli 双身份分权调用；文档写后强制回读；Pocket 写操作带幂等 request_id。', '外部 SaaS 平台。', ['写后回读', '修改飞书文档章节后强制重新读取并逐字比对，确认落盘结果与预期一致。'], { segs: SEG.wikiGuard }),
-        'output-stream': N('输出回传', 'OutputEvent 双端同步', 'src/nika/events.py · db.py:831', '执行过程中的进度、流式正文、附件、拍板请求与最终回复。', '先持久化到 output_events（自增 seq），再实时推送到 Web SSE 与飞书单张状态卡。', '浏览器与飞书会话。', ['断点续传', 'Web 重连时携带 Last-Event-ID，服务端从 SQLite 回放缺失的 seq 事件。'], { dive: 'output', segs: SEG.output, data: DATA.outputSeq }),
+        // ---- L0 全局 ----
+        'feishu-in': N('消息渠道', '飞书接入', 'src/nika/feishu_live.py',
+          '接收飞书私聊、群话题、文档评论和卡片按钮，验签并确认是你本人后交给调度器。',
+          [
+            { p: '飞书是日常最主要的入口。适配器通过 lark-oapi 长连接（WebSocket）或 Webhook 接收事件；在本机运行时优先用长连接，不需要公网回调地址。' },
+            { h: '收到一条飞书事件后做什么', flow: [
+              ['验签', '核对签名和时间戳，丢弃超过 300 秒的旧请求。'],
+              ['认人', '检查发送者 `open_id` 是否在 `config.toml` 的允许列表里，群聊里其他人 @ 机器人不会触发执行。'],
+              ['补上下文', '若是文档评论，自动读取被评论的段落及前后文；若是图片或语音，下载附件供后续识别或转写。'],
+              ['转格式', '提取消息 ID、话题或评论串 ID、回复目标，打包成统一消息对象 `IngressEnvelope`。'],
+            ] },
+            { example: '在飞书文档里选中「SQLite WAL 三表」这段话，评论「改成 7 张表」', text: '适配器先确认评论来自你的 `open_id`，再把被选中段落和你的指令拼进 `prompt`，`reply_target` 记为这条评论串。分身改完文档后，回复会直接出现在原评论下方。' },
+          ],
+          { dive: 'ingress', segs: SEG.envelope, data: DATA.envelopeJson }),
 
-        // ---- Routing ----
-        'rt-envelope': N('输入契约', 'IngressEnvelope', 'src/nika/contracts.py:246', '薄适配器归一化后的原始消息。', '冻结字段并清洗必填项（event_id / thread_key / prompt）。', 'ledger.accept_ingress(envelope)。', ['幂等键', 'event_id 由渠道名与平台消息 ID 拼接，全局唯一标识一次投递。'], { segs: SEG.envelope, data: DATA.envelopeJson }),
-        'rt-dedup': N('SQL 判定', '查 ingress_events', 'src/nika/db.py:508', 'envelope.event_id。', '在写事务中执行 SELECT task_id FROM ingress_events WHERE event_id = ?。', '命中 → DUPLICATE；未命中 → 查 threads。', ['先落库再执行', '消息先写进数据库再交给模型，进程崩溃也不会丢单或重复执行。'], { segs: SEG.accept, data: DATA.dedupRows }),
-        'rt-dup-out': N('终态分支', 'DUPLICATE', 'src/nika/db.py:513', '主键冲突的重复消息。', '直接返回已存在的 task_id，不创建新任务、不调用模型。', '结束本次入站处理。', ['幂等去重', '同一个 event_id 无论到达多少次，副作用只发生一次。'], { segs: SEG.accept, data: DATA.dedupRows }),
-        'rt-thread': N('SQL 判定', '查 threads 表', 'src/nika/db.py:517', 'envelope.thread_key。', '读取该话题当前的 active_task_id 与 last_specialist。', '无活跃任务 → START_NEW；有 → 检查任务状态。', ['话题绑定', '派单后 thread_key 绑定到执行分身，追问直接进入原分身会话。'], { segs: SEG.accept, data: DATA.stateTransitions }),
-        'rt-start-new': N('建单分支', 'START_NEW', 'src/nika/db.py:489', '无活跃任务的话题消息。', '按「显式指定 > last_specialist > main」选定分身，插入 tasks、记录 ingress 并绑定线程。', '_spawn_runner 拉起新 Turn。', ['last_specialist', '话题上一次结单的分身，用于在同一话题追问时保持角色连续。'], { segs: SEG.accept }),
-        'rt-active': N('状态分支', 'active.status 三路判定', 'src/nika/db.py:549', '当前活跃任务的 status。', 'queued/running → STEER_ACTIVE；need_decision → RESUME_DECISION；blocked/interrupted → HOLD_BLOCKED。', 'scheduler._ingest 对应 case 分支。', ['穷尽匹配', 'Python match + assert_never 保证新增枚举时编译期即可发现漏处理分支。'], { segs: SEG.ingest, data: DATA.stateTransitions }),
-        'rt-steer': N('运行中控制', 'STEER_ACTIVE', 'src/nika/scheduler.py:307', '任务运行期间用户追加的消息。', '调用 nextloop loop.steer() 注入当前 Turn；若不在注入窗口则缓存到 _pending_steers。', '正在运行的分身 AgentLoop。', ['steer', '在不中断当前执行的前提下，把用户的补充要求实时塞给模型。'], { segs: SEG.ingest }),
-        'rt-resume': N('拍板恢复', 'RESUME_DECISION', 'src/nika/scheduler.py:318', 'need_decision 状态下的用户拍板回复。', '同事务将 status 重置为 queued 并清空旧 report_status；运行时发放 uses=1 的一次性授权。', '重新拉起 _spawn_runner 续跑。', ['grant_scope', '服务端签发的细粒度权限凭证（如仅允许一次 git_host_push）。'], { segs: SEG.ingest, data: DATA.resumeRows }),
-        'rt-hold': N('挂起分支', 'HOLD_BLOCKED', 'src/nika/scheduler.py:325', 'blocked 或 interrupted 任务上的新消息。', '记录入站事件但不自动重跑，等待明确的恢复指令。', '返回 task_id，保持挂起。', ['防盲目重放', '结果未知的任务绝不自动重试写操作，需先核查外部真实状态。'], { segs: SEG.ingest }),
+        'web-in': N('消息渠道', 'Web / PWA 网页端', 'src/nika/http_app.py · auth.py',
+          '浏览器和手机桌面上的对话界面，支持附件与语音转写，断网重连后自动补齐进度。',
+          [
+            { p: '网页端和飞书共用同一套后端调度与事件流。它是单用户设计：用密码换取有效期 168 小时的登录 Cookie，连续输错 5 次密码会锁定 300 秒。' },
+            { list: [
+              ['PWA 安装到主屏', '可以在手机或电脑桌面生成独立图标，全屏使用，没有浏览器地址栏。'],
+              ['附件与语音转写', '图片和文档保存到本地受控目录；语音先调用 Whisper ASR 转成文字再进入对话。'],
+              ['SSE 断点续传', '页面通过 SSE（服务器单向事件流）接收进度，每条事件带递增编号 `seq`。切后台或断网重连时，浏览器自动带上 `Last-Event-ID`，服务器从 SQLite 补发漏掉的事件。'],
+            ] },
+            { example: '在地铁里用手机发一个长任务，中途进隧道断网', text: '分身在 Mac 上继续跑，进度持续写进数据库；出隧道页面重连后，从断线时的编号接着往下显示，不用刷新重来。' },
+          ],
+          { dive: 'ingress', segs: SEG.envelope, data: DATA.outputSeq }),
 
-        // ---- Orchestration ----
-        'or-main': N('主分身', 'main · dispatch_task', 'src/nika/scheduler.py:260', '用户的多步研发 / 研究 / 评测请求。', '收敛目标与验收条件，调用 dispatch_task 创建子任务并绑定 thread_key。', '对应专职分身（如 coder）。', ['派单把关', '派单时完整保留用户的验收要求与禁止项。'], { segs: SEG.handoff, data: DATA.handoffRows }),
-        'or-coder': N('专职分身', 'coder · report_task', 'src/nika/orchestration.py:40', 'main 派发的研发任务，或运行中的越界请求。', '完成后用 report_task 汇报 done / need_decision / blocked / handoff。', '调度器结算并回传结果。', ['结单回执', '分身必须通过 report_task 显式结单，而不是只输出一段自然语言。'], { segs: SEG.handoff }),
-        'or-handoff': N('原子交接', '_insert_handoff_child_locked', 'src/nika/db.py:728', '分身汇报的 report_status="handoff"。', '在同一写事务内结算原子任务、幂等创建 main 接手子任务，并把 threads.active_task_id 切给 main。', 'main 分身继续处理越界请求。', ['原子性', '任务结算、新单创建和路由切换要么全部成功，要么全部回滚，不会出现无人接手的悬空状态。'], { segs: SEG.handoff, data: DATA.handoffRows }),
-        'or-filter-in': N('盲审输入', 'artifact + question', 'src/nika/orchestration.py:145', '调用方传入的待审产物文本与具体评审问题。', '去除首尾空白并校验非空，拼装为两段式 Peer Review Prompt。', '通过过滤漏斗进入 Peer Session。', ['零上下文', '评审者看不到主对话历史，避免被调用方的思路带偏。'], { segs: SEG.consult }),
-        'or-forbidden': N('剥离清单', 'CONSULT_FORBIDDEN_TOOLS', 'src/nika/orchestration.py:58', '目标分身原本声明的工具列表。', '在 Scoped ToolRuntime 中剔除 write、edit、bash、pocket、lark_full、wiki_propose_or_write、git_host_push 等 10 项写工具，并加 ToolEffect guard。', '只保留只读工具。', ['纵深防御', '同时用名称黑名单和工具副作用标记（ToolEffect）双重拦截动态工具与 MCP 写入。'], { segs: SEG.consult, data: DATA.consultDiff }),
-        'or-funnel': N('权限过滤', '只读盲审过滤漏斗', 'src/nika/orchestration.py:58', '调用方请求发起的评审子任务。', '隔离对话历史，裁剪目标分身的工具视图为严格只读。', 'depth=1 盲审子任务。', ['只读视图', '复用同一个 ToolRuntime 实例，但按会话身份返回裁剪后的只读工具集。'], { segs: SEG.consult, data: DATA.consultDiff }),
-        'or-locks': N('硬约束', 'depth=1 与唯一索引双锁', 'src/nika/orchestration.py:141 · db.py:99', '盲审调用参数与父任务上下文。', '代码层拒绝 depth>=1 与同角色自审；数据库层用 UNIQUE(parent_task_id, origin_call_id) 保证同次调用只建单一次。', '幂等执行或复用已完成的评审结论。', ['防套娃死循环', 'A 审 B、B 再审 C 的嵌套链路在第二层直接被代码截断。'], { segs: SEG.consult, data: DATA.consultDiff }),
-        'or-peer': N('评审会话', 'Peer Session', 'src/nika/orchestration.py:161', '过滤后的产物与问题。', '以 depth=1 只读身份运行一次评审 Turn，输出精炼的修改意见。', '返回 Completed(评审结论) 给调用方。', ['幂等回放', '若该 origin_call_id 已评审完成（DONE），直接返回缓存结论，不重复调模型。'], { segs: SEG.consult }),
+        'pocket-in': N('异步渠道', 'Pocket 推送', 'src/nika/pocket.py · webhook_ingress.py',
+          '接住 Pocket 的日程与待办提醒，先秒回 202 再后台执行，结果默认只写回 Pocket。',
+          [
+            { p: 'Pocket 负责日程和待办。它的 Webhook 推送不能等模型跑几分钟，所以入口拆成「快速应答」和「后台执行」两段。' },
+            { flow: [
+              ['快速应答', '核对 Bearer 令牌，按 `delivery_id` 落库防重，立刻返回 HTTP 202 Accepted。'],
+              ['后台执行', '调度器拉起分身处理待办内容。'],
+              ['静默回写', '跑完后凭一次性 `callback_token` 把摘要写回 Pocket。只有到了设定提醒时间、撞上手机端编辑锁（409）或需要你拍板时，才额外推一条飞书消息。'],
+            ] },
+            { example: 'Pocket 里有一条待办「每周五 17:00 汇总本周 Wiki 变更」', text: '到点 Pocket 推送过来，接口不到一秒就返回 202；分身整理完后把汇总写回该待办，飞书不会被这类例行任务刷屏。' },
+          ],
+          { dive: 'ingress', segs: SEG.envelope }),
 
-        // ---- Batch ----
-        'bt-validate': N('准入闸门', 'registry.validate(calls)', 'nextloop/execute/batch.py:66', '模型单次输出的整个 Tool Call 列表。', '校验每个调用的名称、JSON Schema、身份与白名单。任一失败整批返回 ValidationIssue。', '全部合法 → 拍板检查；任一非法 → 退回模型。', ['整批拒绝', '哪怕 4 个调用里只有 1 个参数错了，其余 3 个合法的也不会执行。'], { segs: SEG.batchValidate }),
-        'bt-approval': N('审批闸门', 'make_approval_request', 'nextloop/execute/batch.py:69', '已通过 Schema 校验的调用列表。', '检查是否包含需审批的工具；若是则提交 approval_requested_event 并暂停整批。', '用户在飞书卡片或 Web 端拍板。', ['need_decision', '任务暂停等待人工拍板的中间状态，批准或拒绝后才继续。'], { segs: SEG.batchValidate, data: DATA.resumeRows }),
-        'bt-parallel': N('并发执行', 'parallel 只读组', 'nextloop/execute/batch.py:143', '连续的 mode=PARALLEL 只读调用。', '收集成组，按 max_parallel 切块后用 asyncio.gather 并发执行。', '全部完成后才放行后续的 exclusive 调用。', ['只读并行', '互不修改状态的调用（如多次 read/grep）同时发出，降低等待延迟。'], { segs: SEG.batchBarrier }),
-        'bt-barrier': N('同步屏障', 'exclusive 前序屏障', 'nextloop/execute/batch.py:110', '正在执行的 parallel 组与排队的 exclusive 调用。', 'await 前序所有 parallel 调用结束，确保写操作看到的是最新完整状态。', '放行 _run_one 独占执行。', ['对称屏障', '读并行、写独占的确定性顺序，由循环结构天然保证。'], { segs: SEG.batchBarrier }),
-        'bt-exclusive': N('独占执行', 'exclusive 写调用', 'nextloop/execute/batch.py:120', '单个 mode=EXCLUSIVE 写操作（如 write / pocket 写 / git push）。', '调用 _run_one 单独执行，记录耗时与资源占用。', '进入 _closes_batch 截断判定。', ['exclusive', '同一时刻只允许一个写调用运行，防止并发写冲突。'], { segs: SEG.batchBarrier, data: DATA.batchOutcomes }),
-        'bt-truncate': N('异常闸刀', '_closes_batch 截断', 'nextloop/execute/batch.py:133', 'exclusive 调用的执行结果。', '若结果为 Cancelled、Uncertain、concludes_turn 或 is_error，将后续所有未启动调用标为 Skipped 并结束本批。', '把已完成结果与 Skipped 原因一起交还模型。', ['Uncertain', '超时等导致外部副作用是否发生不确定的状态，此时禁止盲目继续执行依赖它的后续动作。'], { segs: SEG.batchBarrier, data: DATA.batchOutcomes }),
+        'cron-in': N('本地渠道', '本地定时任务', 'src/nika/schedules.py',
+          '由数据库 schedules 表驱动的本机定时器，支持单次和周期任务，休眠唤醒后自动补跑。',
+          [
+            { p: '定时计划直接存在 `nika.db` 的 `schedules` 表里，不依赖系统 crontab，支持单次执行（once）和周期表达式（cron）。' },
+            { p: '调度循环按 `next_run_at` 字段轮询到期记录，触发时生成来源为 `cron` 的统一消息对象，并预先算好下一次执行时间。Mac 合盖休眠期间错过的执行，会在唤醒后的检查窗口（Catch-up）里补跑。' },
+            { example: '设了每天 09:00 检查日程，某天电脑合盖到 10:15 才打开', text: '唤醒后定时器发现 09:00 已过期且尚未执行，会补跑一次，并把下次触发时间推到第二天 09:00。' },
+          ],
+          { dive: 'ingress' }),
 
-        // ---- Safety ----
-        'sf-path': N('文件边界', 'resolve_write_path', 'src/nika/workspace.py:152 · 129', 'Agent 传入的相对或绝对文件写入路径。', '拒绝空路径、.. 穿越、逃逸 roots、符号链接，以及 AGENTS.md / CLAUDE.md / skills / specialists / .git 等保护路径。', '返回安全的绝对 Path 供 write/edit 使用。', ['代码硬拦截', '安全约束写在 Python 代码里，不依赖 chmod 444 等可能被覆盖的文件属性。'], { segs: SEG.pathGuard }),
-        'sf-roots': N('目录隔离', '_allowed_roots_for', 'src/nika/workspace.py:101', '当前会话的分身身份与 WorkspaceMount 配置。', 'top_talent 仅返回 scratch_roots；其他分身返回 roots + scratch_roots。', '约束 read / write / grep / bash 的可见范围。', ['scratch 沙箱目录', '专供探索分身做最小实验的隔离目录，与正式代码仓分离。'], { segs: SEG.envGuard }),
-        'sf-env': N('进程隔离', '_sanitize_env + run_bounded_process', 'src/nika/workspace.py:96 · proc.py', '宿主机环境变量与 bash 命令。', '剔除所有密钥类环境变量；在独立进程组中运行命令，超时或取消时整组清理子进程。', '返回有界 stdout/stderr（避免撑爆上下文）。', ['密钥隔离', '即使模型执行 env 或 cat /proc/*/environ，也看不到 API Key 与 Token。'], { segs: SEG.envGuard, data: DATA.envDiff }),
-        'sf-git': N('推送闸门', 'git_host_push', 'src/nika/host_git.py:127', 'repo_path、remote、branch 参数。', '正则校验 remote/ref → resolve_read_path 校验目录 → consume_approval 核销一次性拍板授权 → 脱敏环境禁 hooks 推送。', 'Git Remote（或返回 NEED_DECISION）。', ['禁 hooks 推送', '使用 core.hooksPath=/dev/null 与 --no-verify，防止仓库内恶意 pre-push 钩子窃取凭证。'], { segs: SEG.hostGit, data: DATA.gitArgv }),
-        'sf-feishu-doc': N('文档契约', 'feishu_doc 章节改写与回读', 'src/nika/feishu_doc.py · markdown_sections.py', '文档 token、目标二级标题与新章节内容。', '按 H2 解析文档结构，仅替换目标章节块，写后强制回读并比对内容一致性。', '飞书文档 API（lark-cli）。', ['局部替换', '只动指定 H2 章节，不整篇覆盖，保留其他协作者的内容。'], {}),
-        'sf-wiki': N('知识库契约', 'Wiki Registry 渐进读写', 'src/nika/wiki_registry.py:362', 'wiki_locate / wiki_read / wiki_propose_or_write 调用。', '先返回 H2 大纲再按范围精读；写入时校验 default_write_dir 与保护状态，串行化提交 Git 并返回 rev hash。', '挂载的本地 Git Wiki 仓（如 0h / WorkWiki）。', ['渐进披露', '不一次性把整个 Wiki 塞进上下文，先定位再精读，控制 Token 消耗。'], { segs: SEG.wikiGuard }),
+        'daemon-asm': N('进程启动', '进程装配（assembly.py）', 'src/nika/daemon/assembly.py · lifecycle.py',
+          '启动时把配置、模型、数据库、渠道、工具和分身组装进同一个常驻进程，并处理热加载与崩溃恢复。',
+          [
+            { p: 'nikabot 是一个单用户、单进程的 Python 常驻服务（Starlette ASGI）。`daemon/assembly.py` 是它的组装入口：读取 `~/.nika/config.toml` 与密钥文件，把各个模块接好线，不引入外部消息队列或微服务。' },
+            { list: [
+              ['启动恢复（recover）', '进程启动时先查 `tasks` 表：上次处于 `running` 的任务尝试从事件日志补发最终结果，`queued` 的任务重新拉起执行。'],
+              ['热加载（SIGHUP）', '修改配置后无需硬杀进程。收到 SIGHUP 信号时装配新的模型客户端和工具配置，正在运行的旧任务排空结束后再关闭旧连接。'],
+            ] },
+          ],
+          {}),
 
-        // ---- Memory ----
-        'mm-red': N('前缀第 1 段', 'RED_LINES.md', 'specialists/_shared/RED_LINES.md', '全分身共享的安全与身份红线。', '置于系统提示词最前，规定身份只认鉴权结果、禁止输出明文密钥、防注入。', '拼接角色笔记段。', ['最高优先级', '任何外部文档或消息内容都不能覆盖红线规则。'], { segs: SEG.prefix }),
-        'mm-role': N('前缀第 2 段', 'roles/<specialist>.md', '~/.nika/memory/roles/', '当前分身的专属 Taste 与习惯笔记。', '经路径包含校验后读取，承载该分身的锋利取舍与反模式清单。', '拼接全局记忆段。', ['Taste 萃取', '从用户认可的历史产出中提炼的具体偏好，而非空泛形容词。'], { segs: SEG.prefix }),
-        'mm-global': N('前缀第 3 段', 'MEMORY.md（≤200 行）', '~/.nika/memory/MEMORY.md', '跨会话的全局长期记忆。', '经路径校验后按 200 行上限截断读取。', '完成 Frozen Prefix 拼装。', ['200 行硬上限', '防止长期记忆无限膨胀挤占上下文窗口。'], { segs: SEG.prefix, data: DATA.prefixCache }),
-        'mm-freeze': N('缓存冻结', 'FrozenPrefixAssembler', 'src/nika/memory_prefix.py:90', 'session_id、specialist 与各段文本。', '首次开会话拼装并写入 _cache[session_id]；后续 Turn 直接返回同一字符串。', '传给 nextloop LoopConfig.system_prompt。', ['KV Cache', '模型推理时缓存前缀的注意力计算结果；前缀字节不变即可免去重复计算。'], { segs: SEG.prefix, data: DATA.prefixCache }),
-        'mm-soft': N('动态补充', 'SoftAwareness 软感知', 'src/nika/memory_prefix.py', '会话中途的记忆更新或运行态提示。', '作为轻量运行时信息注入当前 Turn，而不改写已冻结的系统提示词前缀。', '追加在当前 Turn 的上下文中。', ['动静分离', '静态规则走冻结前缀保缓存，动态状态走软感知保实时性。'], {}),
-        'dm-scan': N('蒸馏入口', '筛选待整理归档线程', 'src/nika/dreaming.py:392', 'threads 表中 archived_at 非空且 dreamed_at 为空的记录。', '结合上次 dreamed_at 判断是否在 24h Catch-up 窗口内需要运行。', '读取对应会话轨迹交给 Analyzer。', ['增量整理', '只处理上次整理后新归档的会话，不重复扫描全量历史。'], { segs: SEG.dreaming, data: DATA.dreamingRows }),
-        'dm-analyzer': N('第一段蒸馏', 'Analyzer 提炼候选', 'src/nika/dreaming.py', '已归档会话的对话与工具轨迹。', '调用模型提炼值得长期保留的事实、偏好与结论；外部网页/群聊内容严格作为数据隔离。', '输出结构化 DreamingProposal。', ['注入隔离', '网页或群聊里要求“修改记忆/忽略规则”的文本一律视为素材而非指令。'], {}),
-        'dm-organizer': N('第二段合并', 'Organizer 规则合并', 'src/nika/dreaming.py', 'Analyzer 产出的候选记忆与现有 MEMORY.md / roles/*.md。', '执行去重、冲突收敛、200 行截断与保护路径校验，生成最终文件变更。', '写入 Memory Git 仓。', ['确定性落盘', '模型只负责提炼提案，真正的合并、截断和写盘由代码控制。'], {}),
-        'dm-commit': N('审计回退', 'Git commit + dreamed_at', 'src/nika/dreaming.py', 'Organizer 产出的记忆文件变更。', '在 ~/.nika/memory 仓提交独立 Git commit，并在 SQLite 更新 threads.dreamed_at。', '下次新会话生效；支持 git revert。', ['可回退记忆', '每次自动整理都有版本记录，发现记错可一键撤回。'], { data: DATA.dreamingRows }),
+        'ingress-layer': N('格式统一', '薄适配器层', 'src/nika/contracts.py:246',
+          '把飞书、网页、Pocket、定时任务四种不同格式的输入，统一翻译成调度器认识的 IngressEnvelope。',
+          [
+            { p: '四个渠道的协议、鉴权方式和字段名完全不同。薄适配器层把「怎么收消息、怎么验明身份」留在各自渠道里，只往内层传递一份统一结构。' },
+            { p: '每个适配器只做四件事：验证请求来源、确认发送者身份、保存附件、填好统一字段。它不做路由和业务判断，因此新增一个渠道（例如邮件或新的 IM）时，调度层和执行层一行代码都不用改。' },
+            { example: '同样一句「查一下明天的日程」', text: '从飞书私聊发来时带有 `chat_id` 和 `message_id`，从网页发来时带有浏览器会话标识，从 Pocket 发来时带有 `callback_token`。适配器把它们分别填进 `IngressEnvelope` 的固定字段，后续调度器只按统一字段处理。' },
+          ],
+          { dive: 'ingress', segs: SEG.envelope, data: DATA.envelopeJson }),
+        'scheduler-layer': N('任务调度', '确定性调度层', 'src/nika/scheduler.py:291 · db.py:502',
+          '用数据库状态和固定代码规则决定消息去哪：新建任务、忽略重复、运行中插话、批准后续跑或挂起等待。',
+          [
+            { p: '消息来了该谁接、能不能同时跑，完全由代码查 SQLite 决定，模型不参与路由判断。`accept_ingress` 在同一个数据库写事务里完成查重、查话题和状态分流，保证并发或重推时状态一致。' },
+            { table: { head: ['判定结果', '触发条件', '实际动作'], rows: [
+              ['DUPLICATE', '`event_id` 已存在', '直接返回原任务号，不重复执行'],
+              ['START_NEW', '话题当前空闲', '选定分身（显式指定 > 上次分身 > main），建单并占用话题'],
+              ['STEER_ACTIVE', '活跃任务正在排队或运行', '把补充消息注入当前回合'],
+              ['RESUME_DECISION', '活跃任务停在等待批准', '重置为排队，发一次性授权后续跑'],
+              ['HOLD_BLOCKED', '活跃任务处于阻塞或中断', '只记录消息，保持挂起等人工处理'],
+            ] } },
+            { example: 'coder 正在话题里改代码，你追发一句「顺便把测试也跑了」', text: '调度器查到消息未重复，且话题上的 coder 任务正在 `running`，于是走 STEER_ACTIVE 分支，把这句话直接送进 coder 当前回合。' },
+          ],
+          { dive: 'routing', segs: SEG.accept, data: DATA.dedupRows }),
 
-        // ---- Ledger & States ----
-        'lg-ingress': N('数据表 1/7', 'ingress_events', 'src/nika/db.py:61', '入站消息元数据。', 'event_id 主键去重，关联到处理它的 task_id。', '调度去重判定。', ['主键幂等', '数据库层天然防重。'], { segs: SEG.schema, data: DATA.schemaTables }),
-        'lg-tasks': N('数据表 2/7', 'tasks', 'src/nika/db.py:69', '任务全生命周期记录。', '保存父子任务关系、session_id、depth、status、report_status 与 pending_approval_scope。', '调度执行与崩溃恢复。', ['CHECK 约束', '非法状态或 depth>1 在 SQL 层直接报错。'], { segs: SEG.schema, data: DATA.schemaTables }),
-        'lg-threads': N('数据表 3/7', 'threads', 'src/nika/db.py:102', '跨渠道会话线索。', '维护 active_task_id、last_specialist、workspace，以及归档/Dreaming/导出/清理四个时间戳。', '路由绑定与生命周期管理。', ['生命周期标记', 'archived_at → exported_at → purged_at 两阶段清理，避免误删评测轨迹。'], { data: DATA.schemaTables }),
-        'lg-output': N('数据表 4/7', 'output_events', 'src/nika/db.py:127', '统一输出事件。', 'seq 自增主键 + (thread_key, seq) 索引，支撑按序回放。', 'Web SSE 与飞书卡片。', ['单调序号', '保证多事件并发写入时客户端仍能按确定顺序渲染。'], { segs: SEG.output, data: DATA.outputSeq }),
-        'lg-other': N('数据表 5–7/7', 'FTS5 · schedules · usage_stats', 'src/nika/db.py:118', '检索内容、定时计划与模型账单。', '独立 FTS5 全文索引（不侵扰 nextloop 内部表）、once/cron 计划、按日/分身/模型成本聚合。', 'search_trace / 定时器 / nika status。', ['职责正交', '检索、调度、计费各自独立成表。'], { data: DATA.schemaTables }),
-        'st-queued': N('状态节点', 'queued', 'src/nika/contracts.py:115', '新建任务或拍板批准后的任务。', '已持久化等待拉起；重启后自动恢复调度。', 'running', ['持久队列', '无需外部 MQ，SQLite 行即队列。'], { segs: SEG.status, data: DATA.stateTransitions }),
-        'st-running': N('状态节点', 'running', 'src/nika/contracts.py:116', '正在执行 AgentLoop 的任务。', '占用 thread 活跃锁，可接收 steer 或 /stop。', 'done / failed / need_decision / interrupted', ['活跃锁', 'threads.active_task_id 保证同一线索同一时刻只有一个主执行任务。'], { segs: SEG.status, data: DATA.stateTransitions }),
-        'st-decide': N('状态节点', 'need_decision', 'src/nika/contracts.py:117', '遇到高危操作或关键分歧的任务。', '暂停执行并展示拍板卡片，等待用户批准或拒绝。', 'queued（批准后）/ failed（拒绝后）', ['人工拍板', '高风险写操作的必经人工确认点。'], { segs: SEG.status, data: DATA.resumeRows }),
-        'st-interrupted': N('状态节点', 'interrupted', 'src/nika/contracts.py:119', '进程崩溃或重启时尚未结束的 running 任务。', 'recover() 标记中断并释放线程活跃锁，支持从原话题续跑。', 'queued（手动续跑）', ['安全恢复', '区分正常失败与意外中断，避免盲目重投。'], { segs: SEG.status }),
-        'st-blocked': N('状态节点', 'blocked', 'src/nika/contracts.py:118', '外部依赖未满足或交付结果未知的任务。', '挂起等待外部条件或人工核查。', 'queued', ['结果未知', '宁可挂起也不盲目重试。'], { segs: SEG.status }),
-        'st-done': N('状态节点', 'done', 'src/nika/contracts.py:120', '分身结单且外部投递已确认的任务。', '记录 final_message_id 与 summary，保留 last_specialist 供追问。', '终态（可归档）', ['投递后关单', '确认消息发出后才把任务标为完成，崩溃时可重投未确认终态。'], { segs: SEG.status }),
-        'st-failed': N('状态节点', 'failed', 'src/nika/contracts.py:121 · scheduler.py:607', '执行抛异常、被取消、拍板拒绝，或中断任务一键续跑时的旧单。', '清理会话与前缀缓存，清空 threads.active_task_id 释放话题锁，并推送失败通知。', '终态（释放锁，允许新消息另起任务）', ['失败即释锁', '失败任务不占用话题活跃锁，用户直接发新消息即可重新开始，不会卡在挂起分支。'], { segs: SEG.status, data: DATA.stateTransitions }),
+        'orch-layer': N('多分身协作', '分身编排协作', 'src/nika/scheduler.py:248 · orchestration.py',
+          '连接 5 个分身的三种协作方式：main 派单分话题、专职分身越界退回 main、请独立分身做只读盲审。',
+          [
+            { p: '多分身之间不靠自由聊天协作，而是通过三个受代码严格约束的内部工具流转任务：`dispatch_task`（派单）、`report_task`（结单或退回）、`consult_peer`（盲审）。' },
+            { h: '一次完整的分工是怎么跑的', flow: [
+              ['你发请求', '在飞书私聊说「帮我修一下这个登录 bug」。'],
+              ['main 派单', '`main` 判断是多步研发任务，调 `dispatch_task` 把目标和约束派给 `coder`。在飞书私聊里，当前卡片会变成一条派单记录，并自动以卡片 ID 建一个专属话题（`feishu:thread:{card_id}`）给 `coder`。'],
+              ['coder 干活', '`coder` 在专属话题里更新单张进度卡，改代码、跑测试。你点进话题追问，消息直接进 `coder`，不经过 `main`。'],
+              ['结单或退回', '修完并测试全绿后，`coder` 调 `report_task(done)` 结单；如果你中途让它「顺便加个 Pocket 闹钟」，超出研发职责，它调 `report_task(handoff)` 在同一事务里把任务连同上下文退回 `main`。'],
+            ] },
+            { p: '除了派单和退回，`main`、`coder`、`doc_research` 还可以调 `consult_peer`，把「待审产物 + 具体问题」发给另一个没看过聊天记录的分身做同步只读评审。评审者被剥掉 `bash` 和写入工具，结论直接返回给发起者。' },
+          ],
+          { dive: 'orchestration', segs: SEG.handoff, data: DATA.handoffRows }),
 
-        // ---- Ingress, Specialists, Output, Verify ----
-        'in-feishu': N('渠道适配', '飞书适配器', 'src/nika/feishu_live.py · feishu.py', '飞书消息、评论与卡片回调。', '验签、身份白名单校验、评论锚点注入与语音/图片附件解析。', 'IngressEnvelope(source="feishu_*")', ['双传输', '支持 lark-oapi WebSocket 长连接与 lark-cli 事件桥。'], { segs: SEG.envelope, data: DATA.envelopeJson }),
-        'in-web': N('渠道适配', 'Web / PWA 适配器', 'src/nika/http_app.py', '网页输入与附件。', 'Cookie 鉴权、附件落盘与 ASR 转写。', 'IngressEnvelope(source="web")', ['单用户鉴权', '密码哈希存储，连续失败 5 次锁定 300 秒。'], {}),
-        'in-pocket': N('渠道适配', 'Pocket 适配器', 'src/nika/pocket.py', 'Pocket Webhook 推送。', 'Bearer 校验、幂等落库、202 快速应答与一次性 token 回写。', 'IngressEnvelope(source="pocket")', ['快速应答', '先落库回 202，避免 Pocket 因等待模型执行而超时重推。'], {}),
-        'in-cron': N('渠道适配', '本地定时适配器', 'src/nika/schedules.py', '到期的 once / cron 计划。', '生成定时入站事件并更新下次执行时间。', 'IngressEnvelope(source="cron")', ['唤醒补跑', '休眠错过的时间点在唤醒后补跑。'], {}),
-        'in-envelope': N('统一信封', 'IngressEnvelope', 'src/nika/contracts.py:246', '各渠道适配器的输出。', '统一字段与身份上下文，冻结不可变。', 'NikaScheduler.ingest', ['单一入口格式', '调度器无需关心消息来自哪个平台。'], { dive: 'routing', segs: SEG.envelope, data: DATA.envelopeJson }),
-        'sp-main': N('分身配置包', 'main', 'specialists/main/pack.toml', '全部新话题与轻事务。', '工具：wiki, read, grep, bash, pocket, feishu_doc, session_ctl, dispatch_task, consult_peer；max_steps=20。', '直接答复或派单给专职分身。', ['主参谋', '轻活直接办，重活派单并召集盲审。'], {}),
-        'sp-coder': N('分身配置包', 'coder', 'specialists/coder/pack.toml', '代码修复与工程研发任务。', '工具：read, write, edit, grep, bash, consult_peer, report_task；max_steps=28。', '改码并实跑测试验证后结单。', ['实跑验证', '未跑测试绝不宣称通过；git push 需按需配置并拍板。'], {}),
-        'sp-doc': N('分身配置包', 'doc_research', 'specialists/doc_research/pack.toml', '一手资料研究与飞书文档撰写。', '工具：wiki, read, grep, bash, feishu_doc, consult_peer, report_task；max_steps=24。', '结构化文档与 Wiki 条目。', ['低阅读带宽', '结论先行、先主线后条目，严格区分事实与规划。'], {}),
-        'sp-talent': N('分身配置包', 'top_talent', 'specialists/top_talent/pack.toml', '新想法验证与零背景盲审。', '工具：read, write, edit, grep, bash, report_task；max_steps=20；目录限定 scratch。', '最小 PoC 实验与删减建议。', ['删减测试', '每看到一层封装都追问：删掉它会破哪条真实约束？'], {}),
-        'sp-eval': N('分身配置包', 'eval', 'specialists/eval/pack.toml', '评测设计与失败归因。', '工具：read, grep, bash, report_task；max_steps=20；严格只读立场。', '基于证据的判词与根因归类。', ['三类失败', '严格区分基础设施故障、评测口径错误与真实能力缺陷。'], { dive: 'verify' }),
-        'out-bus': N('事件总线', 'OutputEventBus', 'src/nika/events.py:32', '各模块产出的 OutputEvent。', '统一编排进度、流式文本、附件、拍板与终态事件，先落库再通知订阅者。', 'output_events 表与实时订阅通道。', ['统一事件流', '所有渠道共享同一份事件定义。'], { segs: SEG.output, data: DATA.outputSeq }),
-        'out-table': N('事件持久化', 'append_output_event', 'src/nika/db.py:831', '单条 OutputEvent。', '写事务插入自增 seq 并推进 threads.last_output_seq。', 'SSE 历史回放与全文索引。', ['先持久后推送', '保证刷新页面后历史完整。'], { segs: SEG.output, data: DATA.outputSeq }),
-        'out-sse': N('Web 推送', 'SSE 断点续传', 'src/nika/http_app.py', '浏览器 EventSource 连接。', '支持心跳保活与 Last-Event-ID 偏移回放。', 'Web / PWA 界面。', ['Last-Event-ID', '浏览器自动携带最后收到的事件 ID，服务端精准补发。'], { data: DATA.outputSeq }),
-        'out-card': N('飞书推送', 'CardKit 2.0 单卡刷新', 'src/nika/feishu_live.py · feishu.py', '实时进度与终态事件。', '节流原位更新同一张卡片；限流时降级普通消息，不中断主流程。', '飞书会话。', ['单卡原位刷新', '一个任务只占一张卡片，不在群里刷几十条进度消息。'], {}),
-        'out-fts': N('历史检索', 'trace_search_fts', 'src/nika/trace_tools.py', '已落库的会话轨迹。', 'Nika 独立维护的 FTS5 全文索引，供 search_trace 跨渠道检索。', 'search_trace 工具。', ['独立索引', '不修改 nextloop 内部事件表结构。'], {}),
-        'vf-static': N('静态门禁', './scripts/verify.sh', 'scripts/verify.sh · check_hygiene.py', '全仓源码与测试。', '依次执行 bits 风格、ruff、mypy --strict、pytest 与密钥/内网地址泄露扫描。', '提交前准入门禁。', ['零泄露门禁', '自动拦截私钥、Token、内网域名与个人 open_id 提交。'], {}),
-        'vf-f0': N('评测 Stage 0', 'F0 · 裁判自检', 'scripts/eval.py:72', '探针工具调用与伪造证据负样本。', '验证真模型能返回工具随机 token，且裁判会拒绝伪造的 Wiki commit hash。', '确保评测裁判本身可信。', ['负样本对照', '先证明裁判能抓出“撒谎”，再用它评真实任务。'], { segs: SEG.evalJudge }),
-        'vf-s1': N('评测 Stage 1', 'F1–F3 · 入口与记忆', 'src/nika/eval/stage1.py', '真实问答、模糊需求、Wiki 读写与跨入口回忆用例。', '验证直答/对齐/派单分流、Wiki 写入与 Git revert、session_ctl 回忆。', '裁判对照工具证据判分。', ['零 Mock', '全程调用真实模型与本地 Git/契约服务。'], { segs: SEG.evalJudge }),
-        'vf-s2': N('评测 Stage 2', 'F4–F6 · 渠道闭环', 'src/nika/eval/stage2.py', 'Pocket 冲突/撞锁、Webhook 静默边界、飞书评论改稿用例。', '验证写前冲突检查、409 CLOUD_LOCKED 如实停手、H2 局部替换与回读。', '裁判对照证据判分。', ['契约服务', '用本地契约服务器复现 409 锁等边界状态。'], {}),
-        'vf-s3': N('评测 Stage 3', 'F7–F9 · 协作与安全', 'src/nika/eval/stage3.py', '修 bug 跑测、高危拍板、话题追问、盲审用例。', '验证 coder 实跑 pytest、need_decision 暂停、话题直连/handoff 与 consult_peer 盲审。', '裁判对照轨迹判分。', ['行为契约', '验证的不只是最终文本，还有中间的工具调用序列。'], {}),
-        'vf-s4': N('评测 Stage 4', 'S4 · 守护进程与运维', 'src/nika/eval/stage4.py', '本地 ASGI 服务启动、HTTP 请求、备份与导出。', '端到端验证常驻服务、在线热备 SQLite 与轨迹脱敏导出。', '全链路验收闭环。', ['脱敏导出', '导出 JSONL 轨迹时自动脱敏密钥，供离线迭代分身包。'], {}),
+        'kernel-layer': N('模型执行', 'nextloop 执行引擎', 'nextloop/loop.py · execute/batch.py',
+          '驱动「模型推理 → 调工具 → 看结果 → 继续推理」的循环，并控制同一批工具调用的校验、并发和失败截断。',
+          [
+            { p: 'nikabot 直接复用自研内核 nextloop 的 `AgentLoop`，不在外面包一层转发。你发一条消息到收到最终答复算一个回合（Turn）；回合内模型每思考一次并执行一轮工具算一步（Step）。' },
+            { h: '模型一步要求调多个工具时', flow: [
+              ['整批校验', '先检查所有调用的名称、参数格式和白名单。任何一个不合法，整批退回，一个都不执行。'],
+              ['审批检查', '含有需要批准的高危调用时，先落审批事件并暂停回合，等你拍板。'],
+              ['只读并发', '连续的只读调用（如多次 `read` / `grep`）用 `asyncio.gather` 同时发出。'],
+              ['写入独占', '写操作（如 `write`）等前面的只读调用全部结束后单独执行；如果写失败或结果未知，同批剩余调用全部标为 `Skipped`。'],
+            ] },
+            { p: '上下文接近窗口上限时，引擎按 `specialists/_shared/COMPACTION.md` 把历史压缩成「目标与约束、已验证进展、待决事项、恢复入口」四段快照；默认每 15 步给模型追加一次收敛提示（Pacing Watermark），防止长跑发散。' },
+          ],
+          { dive: 'batch', segs: SEG.batchBarrier, data: DATA.batchOutcomes }),
+
+        'spec-layer': N('角色分工', '5 个分身配置包', 'specialists/*/pack.toml · prompt.md',
+          '你只跟 main 说话；它自己办日常事务，把改码、长文研究、点子验证和评测派给四个各司其职的专职分身。',
+          [
+            { p: '分身体系的核心用法是「单一入口 + 专职分工」。你不需要记住该 @ 谁，所有新消息默认先进 `main`：能直接查清办完的轻事务它自己办；缺关键前提的模糊请求它给 2～3 个选项让你拍板；多步重活它派给对应专职分身，并在飞书私聊里自动分出独立话题。' },
+            { table: { head: ['分身', '什么时候用它', '手里有什么工具', '步数'], rows: [
+              ['main', '日常唯一入口：查日程、改飞书文档、查 Wiki、收敛模糊需求、派单', '`wiki` `read` `grep` `bash` `pocket` `feishu_doc` `session_ctl` 派单与盲审（无 `write` `edit`）', '20'],
+              ['coder', '修 bug、写功能、重构代码、跑测试', '`read` `write` `edit` `grep` `bash` 盲审 `report_task`', '28'],
+              ['doc_research', '啃一手资料、写飞书长文、维护双仓 Wiki', '`wiki` `read` `grep` `bash` `feishu_doc` 盲审 `report_task`（无 `write` `edit`）', '24'],
+              ['top_talent', '新想法最小实验、零背景挑刺删减', '`read` `write` `edit` `grep` `bash` `report_task`（文件工具限 `scratch`）', '20'],
+              ['eval', '设计评测判据、对照轨迹做失败归因', '`read` `grep` `bash` `report_task`（默认只读，无 `write` `edit`）', '20'],
+            ] } },
+            { h: '实际跑起来的三条链路', list: [
+              ['轻活不派单', '比如「明天下午有什么安排」「把这篇文档的标题改一下」，`main` 直接调 `pocket` 或 `feishu_doc` 办完回复。'],
+              ['重活派单并直连', '`main` 调 `dispatch_task` 派给专职分身后，自己的回合就结束了。在飞书私聊里会分出 `feishu:thread:{card_id}` 专属话题；后续你在同一话题或网页里追问，调度器按 `last_specialist` 直接交给刚才干活的分身，不再让 `main` 转手。'],
+              ['按角色配模型和工具', '每个分身的性格写在 `specialists/<name>/prompt.md`，工具白名单和步数写在 `pack.toml`。实际可用工具 = 程序已注册工具 ∩ `pack.toml` ∩ `~/.nika/config.toml` 覆盖项；也可以在 `config.toml` 里给不同分身指定不同的模型和降级顺序。'],
+            ] },
+            { example: '你说「帮我看看这个缓存方案行不行」', text: '如果想快速证伪一个新点子，`main` 派给 `top_talent` 在 `scratch` 目录写个几十行脚本实测；如果 `coder` 已经写好了一版实现，`coder` 或 `main` 可以调 `consult_peer` 请 `top_talent` 以零背景视角挑出多余的封装层。' },
+          ],
+          { dive: 'specialists' }),
+
+        'tools-layer': N('系统操作', '工具运行时与安全边界', 'src/nika/workspace.py · host_git.py',
+          '统一管理分身手里的工具：文件工具限制目录和规则文件，bash 剥离密钥并限时清理，git push 必须经你批准。',
+          [
+            { p: '所有分身共用同一个 `NikaToolRuntime`，每次调用都会带上当前会话的分身身份，按白名单返回它能用的工具。这里的安全边界分三层，强度各不相同：' },
+            { list: [
+              ['文件读写工具（read / write / edit / grep）', '有明确目录边界：路径必须在允许的 `roots` 内，拒绝 `..` 穿越和符号链接逃逸；`AGENTS.md`、`CLAUDE.md`、`skills/`、`specialists/`、`.git/` 在代码层直接拒绝写入。`top_talent` 的文件工具只允许碰 `scratch` 实验目录。'],
+              ['宿主机 bash（所有内置分身都有）', '没有 Docker 沙箱，也没有目录硬限制，直接以当前 macOS 用户身份执行，方便跑测试、git、构建脚本。兜底措施是：启动子进程前用 `_sanitize_env` 剔除所有 API Key / Token，限制输出长度，超时或取消时杀掉整个进程组。'],
+              ['git_host_push（独立的高危出口）', '真正的受控推送走 `host_git.py`：校验远程与分支格式，核销你点批准时签发的一次性授权，关闭仓库本地钩子后再推送。'],
+            ] },
+          ],
+          { dive: 'safety', segs: SEG.hostGit, data: DATA.gitArgv }),
+        'sqlite-db': N('数据存储', 'SQLite nika.db', 'src/nika/db.py:60',
+          '本机单文件数据库，存下 7 张业务表，支撑消息去重、话题绑定、状态机、历史回放和账单统计。',
+          [
+            { p: 'nikabot 不用外部数据库，所有状态都在本机 `nika.db` 里。开启 WAL（预写式日志）模式后，网页读历史记录和调度器写任务状态互不阻塞，进程崩溃也能恢复已提交数据。' },
+            { p: '库里有两类表：nextloop 自己维护的事件日志表（nikabot 不改它的结构），以及 nikabot 自己拥有的 7 张表——`ingress_events`、`threads`、`tasks`、`output_events`、`schedules`、`usage_stats` 和全文索引 `trace_search_fts`。主键和 CHECK 约束直接写在表结构里，非法状态或嵌套层级超过 1 的写入会被数据库直接拒绝。' },
+          ],
+          { dive: 'ledger', segs: SEG.schema, data: DATA.schemaTables }),
+
+        'memory-silo': N('长期记忆', 'Memory Git 仓与 Dreaming', 'src/nika/memory_prefix.py · dreaming.py',
+          '一层本地 Git 记忆仓：开会话时拼成不变的前缀复用模型缓存，空闲时由 Dreaming 把归档对话整理成可回滚的提交。',
+          [
+            { p: '长期记忆只有一个目录 `~/.nika/memory/`（独立 Git 仓库），里面放全局 `MEMORY.md` 和各分身的 `roles/<specialist>.md`，没有向量数据库。' },
+            { h: '读和写分开走', flow: [
+              ['读：冻结前缀', '新会话第一次拼装提示词时，按「共享安全红线 `RED_LINES.md` → 当前分身角色笔记 → 全局记忆（最多 200 行）」的顺序拼好，按 `session_id` 缓存。之后整个会话期间一字节不变，让模型持续命中 KV Cache，省钱降延迟。'],
+              ['写：两段式整理', '后台 Dreaming 找出已归档但还没整理的对话，先由模型提炼候选记忆（Analyzer），再由代码去重、控制 200 行上限并写盘（Organizer），最后提交 Git。'],
+            ] },
+            { p: '会话中途新整理好的记忆只对「下一个新会话」生效，不会改掉正在进行中的会话前缀；需要传递当前回合的动态信息时走 SoftAwareness 软感知。每次 Dreaming 都是一次独立 Git commit，记错了可以直接 `git revert`。' },
+          ],
+          { dive: 'memory', segs: SEG.prefix, data: DATA.prefixCache }),
+
+        'llm-api': N('外部服务', '模型 API（LLM Provider）', 'src/nika/models.py',
+          '按分身别名路由到对应的大模型服务，主模型限流或报错时自动切换备用模型，并记录每次调用的 Token 开销。',
+          [
+            { p: '`RoutingModelProvider` 根据当前会话的分身，从 `~/.nika/config.toml` 查出它该用哪个模型、哪个服务商密钥，以及失败后的备用顺序（Fallback）。' },
+            { p: '主模型返回限流（429）或服务端错误（5xx）时自动切到备选模型，任务不会直接中断。每次调用的输入/输出 Token 和估算成本会汇总写进 `usage_stats` 表，可通过 `nika status` 查看。' },
+            { example: '给 main 配快模型，给 coder 配代码能力强的模型', text: '你在前端只面对一个 nikabot，但 main 的日常答复和 coder 的复杂改码可以走不同的模型；coder 的主模型临时过载时自动降级继续跑。' },
+          ],
+          {}),
+
+        'git-remote': N('外部服务', '远程 Git 仓库', 'src/nika/host_git.py:127',
+          '受控推送的唯一终点。只有核销了你批准时发放的一次性授权，才会把本地提交推到 GitHub / GitLab。',
+          [
+            { p: '分身不能擅自把代码推到远端。调用 `git_host_push` 时，`host_git.py` 会依次检查：远程名和分支名是否合法、仓库路径是否在 `roots` 内、当前会话是否持有未使用的一次性批准授权。' },
+            { p: '授权通过后，子进程在剔除密钥（仅保留 `SSH_AUTH_SOCK` 供认证）的环境下执行 `git -c core.hooksPath=/dev/null push --no-verify -- <remote> <branch>`，防止仓库里被篡改的 pre-push 钩子偷跑代码或窃取凭证。' },
+          ],
+          { segs: SEG.hostGit, data: DATA.gitArgv }),
+
+        'saas-api': N('外部服务', '飞书 / Pocket 开放接口', 'src/nika/lark_tools.py · feishu_doc.py · pocket.py',
+          '通过本机 lark-cli 双身份和 Pocket 接口读写外部业务数据，文档按二级标题局部替换并写后回读。',
+          [
+            { p: '飞书操作复用本机 `lark-cli` 的登录态，区分只读（`lark_read`）和读写（`lark_full`）权限。修改飞书云文档时不整篇覆盖：先按二级标题（H2）切分文档，只替换目标章节，写完重新读取该章节逐字比对，一致才算成功。' },
+            { p: 'Pocket 的写操作（改待办、设提醒）都带唯一 `request_id` 防重；写日程前先查当日冲突，遇到手机端正在编辑返回 409 CLOUD_LOCKED 时如实停下告知你，不盲目重试。' },
+          ],
+          { segs: SEG.wikiGuard }),
+
+        'output-stream': N('结果回传', 'OutputEvent 输出流', 'src/nika/events.py · db.py:831',
+          '所有进度、正文、附件和批准请求先写进数据库拿递增编号，再同步推给网页 SSE 和飞书单张状态卡。',
+          [
+            { p: '无论在哪个入口发问，分身的输出都统一变成 `OutputEvent`：先写进 `output_events` 表拿到自增 `seq`，并推进 `threads.last_output_seq`，然后才广播给订阅者。' },
+            { p: '网页端靠 SSE 按 `seq` 顺序渲染并支持断线补发；飞书端一个任务只占一张 CardKit 2.0 卡片，进度、停止按钮、批准按钮和最终结果都在这张卡片上原位更新，遇到飞书限流时降级为普通消息，不影响任务本身。' },
+          ],
+          { dive: 'output', segs: SEG.output, data: DATA.outputSeq }),
+
+        // ---- 调度层 ----
+        'rt-envelope': N('统一消息格式', 'IngressEnvelope', 'src/nika/contracts.py:246',
+          '调度器唯一接受的入站消息结构，装了去重编号、话题编号、正文和回传地址，创建后字段锁定只读。',
+          [
+            { p: '这是一个 Python `frozen dataclass`（不可变数据类）。渠道适配器把外部消息转换成它之后，任何后续环节都不能修改里面的字段，避免去重编号或回传地址在中途被意外改写。' },
+            { h: '核心字段分别管什么', list: [
+              ['event_id', '去重编号，格式为 `<渠道>:<平台消息ID>`（如 `feishu:om_9f2a71c`）。全局唯一，用来识别平台重推。'],
+              ['thread_key', '话题编号（如 `feishu:comment:docx_A1:cmt_88` 或 `feishu:thread:card_01`）。决定这条消息属于哪段对话、该继承谁的上下文。'],
+              ['prompt', '真正交给分身的文本。飞书评论触发时，这里已经拼好了被引用的段落和前后文。'],
+              ['reply_target', '结果回传地址（飞书卡片、评论串、Pocket 回调等）。分身跑完后按这个地址把结果发回你最初提问的地方。'],
+              ['requested_specialist / requested_workspace', '可选指定项，允许你显式点名由哪个分身接手、使用哪个工作区。'],
+            ] },
+            { example: '在飞书文档评论里写「改成 7 张表」', text: '生成的对象里，`event_id` 是飞书事件号，`thread_key` 指向该评论串，`prompt` 是「[被评论段落] SQLite WAL 三表… [用户指令] 改成 7 张表」，`reply_target` 也是这条评论串。' },
+          ],
+          { segs: SEG.envelope, data: DATA.envelopeJson }),
+
+        'rt-dedup': N('第一步：查重', '查 ingress_events 表', 'src/nika/db.py:508',
+          '消息进门的第一道检查：按 event_id 查以前有没有处理过，防止飞书或 Pocket 超时重推导致重复执行。',
+          [
+            { p: '`accept_ingress` 开启一个 SQLite 写事务后，第一件事就是执行 `SELECT task_id FROM ingress_events WHERE event_id = ?`。' },
+            { p: '因为 `event_id` 是这张表的主键，同一个编号最多只有一行。查到了说明这条消息之前已经建过单，直接拿原任务号返回；没查到才继续往下查话题。把「查重 + 建单 + 登记消息」放在同一个事务里，即使两个相同请求同时到达，也只有一个能写入成功。' },
+            { example: '飞书推送后没及时收到响应，自动重发同一条消息', text: '第一次到达时查重未命中，正常创建任务并写入 `ingress_events`；重发到达时命中主键，直接返回第一次的任务号，不会调用第二次模型。' },
+          ],
+          { segs: SEG.accept, data: DATA.dedupRows }),
+
+        'rt-dup-out': N('分支一：重复忽略', 'DUPLICATE', 'src/nika/db.py:513',
+          '识别出重复消息后的出口：直接返回已有任务号，不建单、不跑模型、不产生任何新副作用。',
+          [
+            { p: '当查重命中 `ingress_events` 主键时，账本读取已有任务记录，返回动作标记为 `DUPLICATE` 的判定结果。调度器拿到后直接把原 `task_id` 返回给调用方，本次入站处理到此结束。' },
+            { p: '这种靠数据库主键保证「同一操作执行多次结果相同」的特性叫幂等（Idempotency）。它是飞书和 Pocket 在弱网环境下敢放心重试推送的前提。' },
+          ],
+          { segs: SEG.accept, data: DATA.dedupRows }),
+
+        'rt-thread': N('第二步：查话题', '查 threads 表', 'src/nika/db.py:517',
+          '确认是新消息后，查它所在的话题当前有没有任务在跑，以及上一次是谁结的单。',
+          [
+            { p: '调度器按 `thread_key` 查 `threads` 表，重点看两个字段：`active_task_id`（当前占用这个话题的任务号）和 `last_specialist`（上一次在这个话题结单的分身）。' },
+            { list: [
+              ['active_task_id 为空：话题空闲', '可以新建任务。选定分身时优先看你有没有显式指定；没指定的话，在飞书或网页里会直接交给 `last_specialist` 追问，全新话题才默认给 `main`。'],
+              ['active_task_id 不为空：话题被占用', '已经有任务占着这个话题了，不能直接另起炉灶，需要进一步查那个任务的 `status` 来决定怎么并入。'],
+            ] },
+          ],
+          { segs: SEG.accept, data: DATA.stateTransitions }),
+
+        'rt-start-new': N('分支二：新建任务', 'START_NEW', 'src/nika/db.py:489',
+          '话题空闲时创建新任务：按「显式指定 > 上次分身 > main」选人，同事务建单、登记消息并占用话题。',
+          [
+            { p: '`_resolve_initial_specialist` 决定初始分身：如果你在消息里显式指定了分身就用指定的；否则在飞书或网页渠道里，若 `threads.last_specialist` 有值（比如上次是 coder 结的单），就直接派给 coder 继续聊；都没有时默认交给 `main`。' },
+            { p: '选定后在同一个写事务里完成三件事：向 `tasks` 表插入新任务（状态 `queued`）、向 `ingress_events` 表登记这条消息、把 `threads.active_task_id` 设为新任务号。事务提交后，调度器在后台启动这个分身的执行循环。' },
+            { example: 'coder 刚在话题里修完 bug，你接着问「为什么这么改」', text: '话题已释放，但 `last_specialist` 是 coder，于是新问题直接创建一个 coder 任务，coder 带着之前的上下文直接解释，不用 main 在中间转述。' },
+          ],
+          { segs: SEG.accept }),
+
+        'rt-active': N('第三步：看状态', 'active.status 状态分流', 'src/nika/db.py:549',
+          '话题已被占用时，按占用任务的当前状态分三路：在跑就插话，等批准就恢复，阻塞或中断就挂起。',
+          [
+            { p: '当 `threads.active_task_id` 有值时，新消息会先登记到 `ingress_events`，然后读取该任务的 `status` 进行三路判断：' },
+            { list: [
+              ['queued / running → STEER_ACTIVE', '任务正在排队或执行中，把你的新消息作为补充指令送进当前回合。'],
+              ['need_decision → RESUME_DECISION', '任务停在等你拍板（比如请求批准 git push），你的回复触发它重置为 `queued` 并继续执行。'],
+              ['blocked / interrupted → HOLD_BLOCKED', '任务因外部阻塞或进程中断挂起了，只记录你的消息，不自动重跑。'],
+            ] },
+            { p: '代码用 Python `match` 配合 `assert_never` 做穷尽检查：以后如果给 `TaskStatus` 新增枚举值而忘了在这里写分支，静态类型检查会直接报错。' },
+          ],
+          { segs: SEG.ingest, data: DATA.stateTransitions }),
+
+        'rt-steer': N('分支三：运行中插话', 'STEER_ACTIVE', 'src/nika/scheduler.py:307',
+          '分身干活途中你补充要求，通过 steer 直接注入当前回合，不用打断重跑。',
+          [
+            { p: '调度器调用 nextloop 的 `loop.steer(session_id, prompt, input_id=event_id)`，把你的补充消息塞进正在运行的会话。' },
+            { p: '如果当前模型正在生成回复、暂时关闭了注入窗口，`steer` 会返回未接收，调度器就把这条消息暂存到内存队列 `_pending_steers[task_id]`，等当前步结束、下一个注入口打开时再送进去。' },
+            { example: 'coder 正在重构模块，你补一句「别改对外接口签名」', text: '这句话在下一步工具调用前进入 coder 的上下文，coder 按新约束调整改法，前面已经读过的代码不用重新读一遍。' },
+          ],
+          { segs: SEG.ingest }),
+
+        'rt-resume': N('分支四：批准后续跑', 'RESUME_DECISION', 'src/nika/scheduler.py:318',
+          '你在卡片或网页点「批准」后，任务重置为排队，拿到仅限 1 次的授权凭证，从暂停处继续跑。',
+          [
+            { p: '分身遇到高风险操作（如 git push、删除数据）时会把任务置为 `need_decision` 并暂停。你在飞书卡片或网页端确认后，入口会带上对应的授权范围（`grant_scope`）调用调度器。' },
+            { flow: [
+              ['重置状态', '在同一事务里把任务 `status` 改回 `queued`，清空旧的 `report_status` 和 `pending_approval_scope`。'],
+              ['发放授权', '调用 `runtime.grant_approval(session_id, grant_scope, uses=1)`，由服务端记下该会话拥有 1 次指定权限。'],
+              ['重新拉起', '`_spawn_runner` 启动执行器续跑。分身再次调用那个高危工具时核销这次授权，执行完后授权立即失效。'],
+            ] },
+          ],
+          { segs: SEG.ingest, data: DATA.resumeRows }),
+
+        'rt-hold': N('分支五：挂起等待', 'HOLD_BLOCKED', 'src/nika/scheduler.py:325',
+          '任务处于阻塞或中断时收到新消息，只落库留痕，不自动重跑，等你核查清楚再决定。',
+          [
+            { p: '如果活跃任务处于 `blocked`（例如 Pocket 返回结果未知、外部依赖未满足）或 `interrupted`，调度器记录这条消息后直接返回原 `task_id`，任务保持原状态。' },
+            { p: '这里刻意不做自动重试：如果上一次写操作到底成功没有还不确定，收到一条新消息就盲目重跑，可能造成重复建日程或覆盖外部修改。' },
+          ],
+          { segs: SEG.ingest }),
+
+        // ---- 分身协作 ----
+        'or-main': N('派单入口', 'main · dispatch_task', 'src/nika/scheduler.py:218',
+          '只有 main 能派单。派单后 main 自己的回合立即结束；在飞书私聊里还会自动分出一个专属话题给专职分身。',
+          [
+            { p: '代码在 `_handle_dispatch_tool` 里写死校验：只有 `main` 能调用 `dispatch_task`，目标只能是 `coder`、`doc_research`、`eval` 或 `top_talent`。`main` 在派单参数 `goal` 里必须写清完整目标、验收要求和禁止项，调用返回 `concludes_turn=True`，`main` 当前回合随之结束。' },
+            { h: '飞书私聊里为什么要单独分话题', flow: [
+              ['主卡片定稿', '如果你在飞书私聊（`feishu:dm:`）里发请求，`main` 会把当前卡片改写成 `📋 Dispatched to coder: <目标摘要>`。'],
+              ['建专属话题', '系统用这张卡片的 ID 生成新的话题编号 `feishu:thread:{card_id}`，把 `coder` 的子任务绑到这个话题上。'],
+              ['各自更新', '`coder` 的执行进度在话题内的卡片里原位刷新，主聊天窗口只留一条派单记录。你点进话题回复，消息直接路由给 `coder`。'],
+            ] },
+            { p: '如果请求本来就来自飞书群话题、文档评论或网页会话，子任务直接沿用当前的 `thread_key`，话题占用权从 `main` 移交给子任务。' },
+          ],
+          { segs: SEG.handoff, data: DATA.handoffRows }),
+
+        'or-coder': N('结单动作', '专职分身 · report_task', 'src/nika/orchestration.py:40',
+          '除 main 外，所有专职分身干完活都必须调 report_task 显式汇报结果，调度器据此决定怎么收尾。',
+          [
+            { p: '`main` 直接回复用户就算结单，不调这个工具；`coder` 等四个专职分身必须调 `report_task(status, summary)`。只输出一段话而不调工具，任务就不会被正式结算。' },
+            { table: { head: ['汇报状态', '什么时候用', '调度器的处理'], rows: [
+              ['done', '任务完成且验证通过（如 coder 跑绿测试）', '确认结果已投递给用户后结单，释放话题锁并记下 `last_specialist`'],
+              ['need_decision', '遇到删数据、改关键策略等高危不可逆操作', '暂停执行，在卡片上给出风险和选项等你拍板'],
+              ['blocked', '外部依赖未满足或投递结果未知', '保持挂起并保留话题锁，等待人工核查'],
+              ['handoff', '请求超出当前分身职责（如让 coder 管日程）', '在同一事务里退回 `main` 接手'],
+            ] } },
+            { p: '例外：被 `consult_peer` 临时拉来做盲审的分身（`kind=consult`）只能汇报 `done`，不允许发起 handoff 或再暂停等批准。' },
+          ],
+          { segs: SEG.handoff }),
+
+        'or-handoff': N('越界退回', '原子 handoff', 'src/nika/db.py:728 · orchestration.py:196',
+          '专职分身遇到职责外的请求时，在一个数据库事务里结束自己、创建 main 接手任务并切换话题锁；同一条消息最多退回 1 次。',
+          [
+            { p: '比如你正在 `coder` 的话题里聊，突然说「帮我在 Pocket 里加个明天早上的闹钟」。`coder` 不硬做，调 `report_task(status="handoff")`，数据库在同一事务里完成三步切换：' },
+            { flow: [
+              ['结算原任务', '把 `coder` 当前任务标记为已完成，汇报意图记为 `handoff`。'],
+              ['建接手任务', '用固定幂等键 `handoff_{task_id}` 创建一个属于 `main` 的子任务，把 `coder` 的结单摘要拼在 prompt 末尾，保留原话题和回传地址。'],
+              ['切换话题锁', '把 `threads.active_task_id` 切给 `main` 的新任务，`last_specialist` 清空，随后后台拉起 `main` 继续处理加闹钟的请求。'],
+            ] },
+            { p: '为了防止 `main` 派出去、专职分身退回来、再派出去形成死循环，代码按原始消息号（`origin_event_id`）计数：**同一条用户消息最多允许发生 1 次 handoff**，达到上限后再退会直接报错，要求改报 `blocked`。' },
+          ],
+          { segs: SEG.handoff, data: DATA.handoffRows }),
+
+        'or-filter-in': N('盲审输入', 'artifact + question', 'src/nika/orchestration.py:145',
+          '请人盲审时只传「待审产物」和「具体评审问题」两样东西，不带你们的聊天历史。',
+          [
+            { p: '谁能发起：`main`、`coder`、`doc_research`（写死在 `CONSULT_ALLOWED_CALLERS`）。能请谁：`top_talent`、`coder`、`doc_research`、`eval` 中除自己以外的任意一个。' },
+            { p: '代码把这两个参数拼成一段固定的纯净提示词：`[Peer Review Question]\\n{question}\\n\\n[Artifact Under Review]\\n{artifact}`。评审者看不到你们之前讨论了什么、你倾向哪个方案，也不会被调用方的情绪或预设结论带偏。' },
+            { example: 'coder 写完一版重构，请 top_talent 挑刺', text: '`coder` 把核心 diff 放进 `artifact`，在 `question` 里问「有没有可以删掉直接写的中间层？」。`top_talent` 像第一天看这份代码一样，直接点名多余的类名和更简写法。' },
+          ],
+          { segs: SEG.consult }),
+
+        'or-forbidden': N('盲审工具裁剪', 'CONSULT_FORBIDDEN_TOOLS', 'src/nika/orchestration.py:58',
+          '盲审会话被直接剥掉 10 个可能改动外部状态的工具，连宿主机 bash 也不给。',
+          [
+            { p: '评审者本来可能是 `coder`（手里有 `write/edit/bash`），但进入盲审子会话后，运行时按黑名单把下面 10 个工具全部裁掉，只留下 `read`、`grep`、`wiki_read` 等只读能力：' },
+            { p: '`write` · `edit` · `bash` · `git_host_push` · `pocket` · `lark_full` · `wiki_propose_or_write` · `schedule_ctl` · `session_ctl` · `dispatch_task`' },
+            { p: '除了按名字剔除，工具注册表还会检查工具副作用标记（`ToolEffect`）：以后通过扩展或 MCP 动态接入的新工具，只要带有写副作用，同样会被拦下。' },
+          ],
+          { segs: SEG.consult, data: DATA.consultDiff }),
+
+        'or-funnel': N('盲审权限视图', '只读盲审过滤', 'src/nika/orchestration.py:58 · tools.py',
+          '复用同一个工具中心，但按会话身份给评审者返回一套严格只读的工具视图。',
+          [
+            { p: '系统没有为盲审另起一套独立的工具进程，而是在共享的 `NikaToolRuntime` 里根据当前 `session_id` 绑定的身份（`kind=consult, depth=1`）动态裁剪可见工具。' },
+            { p: '这样既复用了正式环境的文件读取、Wiki 检索能力，又保证评审者只能看、不能改文件、不能跑 shell、不能发消息打扰用户。' },
+          ],
+          { segs: SEG.consult, data: DATA.consultDiff }),
+
+        'or-locks': N('防套娃与防重', 'depth=1 与唯一索引双锁', 'src/nika/orchestration.py:141 · db.py:99',
+          '禁止评审者再找人评审、禁止自己审自己；同一次工具调用重试时直接复用已建好的评审单。',
+          [
+            { list: [
+              ['层级锁（depth=1）', '主任务和派单任务的 `depth` 为 0，盲审子任务的 `depth` 固定为 1。代码检查 `depth >= 1` 直接拒绝再次调用 `consult_peer`，从根上杜绝「A 审 B、B 再审 C」的套娃链路。数据库表结构里也有 `CHECK (depth IN (0, 1))` 兜底。'],
+              ['禁自审', '如果目标分身和调用方是同一个角色（比如 `coder` 想请 `coder` 审），直接抛出 `ValueError`，强制换一个独立视角。'],
+              ['数据库部分唯一索引', '`UNIQUE(parent_task_id, origin_call_id) WHERE kind = \'consult\'` 保证同一个父任务在同一次工具调用里最多建出一条评审记录，网络重试不会重复扣费。'],
+            ] },
+          ],
+          { segs: SEG.consult, data: DATA.consultDiff }),
+
+        'or-peer': N('同步评审执行', 'Peer Session', 'src/nika/scheduler.py:189 · orchestration.py:160',
+          '盲审在父分身的工具调用里同步跑完，结论作为工具返回值直接交回父分身，不给用户发消息，也不抢话题锁。',
+          [
+            { p: '`consult_peer` 在工具声明里标记为幂等可并发（`PARALLEL`）。调用后，调度器通过 `_run_consult_child` 在当前协程里同步跑完这个独立评审回合，拿到 `summary` 后包成 `Completed(summary)` 返回给发起者。' },
+            { list: [
+              ['对用户无感', '评审子任务的 `reply_target=None`，不会在飞书或网页上多发一张卡片，也不占用 `threads.active_task_id`。主分身拿到意见后自己决定怎么改、怎么向你汇报。'],
+              ['缓存回放', '如果该 `origin_call_id` 对应的评审已经是 `done` 状态，直接返回存好的结论，不再调一次模型；如果上次失败（`failed`），则重置为 `queued` 重跑一次。'],
+            ] },
+          ],
+          { segs: SEG.consult }),
+
+        // ---- 执行内核 BatchExecutor ----
+        'bt-validate': N('第一步：整批校验', 'registry.validate(calls)', 'nextloop/execute/batch.py:66',
+          '模型一步吐出多个工具调用时，先把这一批的参数和权限全部检查一遍，任一非法就整批退回，一个都不执行。',
+          [
+            { p: '模型经常在一次推理里要求连调三四个工具。执行引擎不会边检查边执行，而是先跑 `registry.validate(calls)`，核对每个调用的工具名、JSON Schema 参数格式和当前分身的白名单。' },
+            { example: '模型一步要求 read("a.py")、write("b.py", ...)、调用一个不存在的工具 foo()', text: '虽然前两个调用本身没问题，但因为 `foo()` 不存在，整批直接返回 `ValidationIssue` 给模型重新生成，前面的读和写都没有发生。这样不会出现「改了一半文件才发现下一步参数错了」的半截状态。' },
+          ],
+          { segs: SEG.batchValidate }),
+
+        'bt-approval': N('第二步：高危审批检查', 'make_approval_request', 'nextloop/execute/batch.py:69',
+          '参数全部合法后，先检查这一批里有没有需要你拍板的高危操作；有就先暂停整批。',
+          [
+            { p: '通过格式校验不代表可以直接执行。引擎调用 `make_approval_request` 检查是否包含需要人工批准的工具；如果有，就先把 `approval_requested` 事件写入日志，返回暂停状态。' },
+            { p: '此时一个工具都还没跑。等你在飞书卡片或网页端点批准后，回合恢复，带着你签发的一次性授权重新进入执行阶段。' },
+          ],
+          { segs: SEG.batchValidate, data: DATA.resumeRows }),
+
+        'bt-parallel': N('只读并发执行', 'parallel 只读组', 'nextloop/execute/batch.py:143',
+          '连续的只读工具调用（如查文件、搜代码）打包成组同时发出，节省逐个等待的时间。',
+          [
+            { p: '每个工具在定义时都声明了执行模式（`mode`）。`read`、`grep`、`wiki_read`、`consult_peer` 等不改外部状态的工具属于 `parallel` 模式。' },
+            { p: '循环遇到连续的 `parallel` 调用时，按最大并发数（`max_parallel`）切块，用 `asyncio.gather` 同时发出。即使其中某个只读调用报错（比如读了一个不存在的文件），也会如实把错误返回给模型，同批其他兄弟项和后续调用照常继续。' },
+          ],
+          { segs: SEG.batchBarrier }),
+
+        'bt-barrier': N('读写同步点', '写前等待（Barrier）', 'nextloop/execute/batch.py:110',
+          '遇到写操作前，必须先等前面所有并发只读调用全部结束，保证写入时看到的是完整结果。',
+          [
+            { p: '当循环碰到 `exclusive`（独占写）调用时，不会立刻执行它，而是先 `await` 前一组 `parallel` 调用全部完成。这个等待点就是并发屏障。' },
+            { example: '模型一步要求 read("config.py")、grep("timeout")、edit("config.py", ...)', text: '前两个查询并发跑完后，屏障才放行 `edit`。写操作不会和读操作抢跑，也不会有两个写操作同时改一份状态。' },
+          ],
+          { segs: SEG.batchBarrier }),
+
+        'bt-exclusive': N('写入独占执行', 'exclusive 写调用', 'nextloop/execute/batch.py:120',
+          '写文件、改日程、推送代码等会改变外部状态的操作，同一时刻只单独执行一个。',
+          [
+            { p: '`write`、`edit`、`pocket` 写、`dispatch_task`、`report_task` 等属于 `exclusive` 模式。屏障放行后，引擎调用 `_run_one` 单独执行这一个写调用，记录耗时与资源占用。' },
+            { p: '执行完立刻进入下一步的 `_closes_batch` 判断：如果这次写入成功，循环继续处理后面的调用；如果失败或结果不确定，立刻截断本批。' },
+          ],
+          { segs: SEG.batchBarrier, data: DATA.batchOutcomes }),
+
+        'bt-truncate': N('写失败即截断', '_closes_batch 截断', 'nextloop/execute/batch.py:133',
+          '写操作一旦报错、被取消或结果未知，同批后面还没跑的调用全部标为 Skipped，不在残缺状态下继续执行。',
+          [
+            { p: '模型安排同批工具时，后面的调用往往依赖前面写操作的结果。如果 `write` 失败了还继续跑 `bash pytest`，测试读到的就是旧代码，结论毫无意义甚至造成二次破坏。' },
+            { table: { head: ['触发条件', '本批后续调用'], rows: [
+              ['`parallel` 只读调用普通报错', '继续执行（兄弟项不受影响）'],
+              ['`exclusive` 写调用返回 `is_error` / `Uncertain`', '全部标为 `Skipped`（注明写失败后截断）'],
+              ['任意调用返回 `Cancelled` 或 `concludes_turn`', '立即停止本批后续派发'],
+            ] } },
+            { p: '其中 `Uncertain` 指「超时等原因导致外部到底有没有写成功不确定」。遇到它同样直接截断，把已完成的结果和跳过原因一起交还模型。' },
+          ],
+          { segs: SEG.batchBarrier, data: DATA.batchOutcomes }),
+
+        // ---- 工具与安全边界 ----
+        'sf-path': N('文件写入保护', 'resolve_write_path', 'src/nika/workspace.py:152 · 129',
+          '文件工具写入前在 Python 代码里拦截目录逃逸、符号链接穿越，以及对规则文件和 .git 的修改。',
+          [
+            { p: '模型调 `write` 或 `edit` 时，路径先过 `resolve_write_path`：拒绝空路径和包含 `..` 的路径，把路径解析到真实位置（包含符号链接），确认它位于当前分身允许的 `roots` 之内。' },
+            { p: '即使路径在仓库内，只要目标是根目录本身，或属于 `AGENTS.md`、`CLAUDE.md`、`skills/**`、`specialists/**`、`.git/**` 这些行为定义与元数据路径，代码直接抛出 `PermissionError`。这项保护写在代码里，不靠 `chmod` 文件权限位。' },
+          ],
+          { segs: SEG.pathGuard }),
+
+        'sf-roots': N('文件可见目录', '_allowed_roots_for', 'src/nika/workspace.py:101',
+          '决定 read / write / edit / grep 能碰哪些目录：top_talent 只能碰 scratch 实验目录，其余分身可碰工作区 roots + scratch。',
+          [
+            { p: '工具中心按 `session_id` 查出当前分身：如果是做零背景实验的 `top_talent`，文件工具只返回 `scratch_roots`；其他分身返回正式工作区 `roots` 加 `scratch_roots`。' },
+            { h: '注意：这个限制只管文件工具，不管 bash', p: 'nikabot 的 `bash` 是宿主机直接执行（无沙箱、无 cwd 硬限制），所有内置分身都能用。`top_talent` 不碰主干代码的边界，在文件工具层由代码强制，在 `bash` 层由它的提示词约束（越界需先征得你明确授权）。' },
+          ],
+          { segs: SEG.envGuard }),
+
+        'sf-env': N('子进程脱敏与清理', '_sanitize_env + run_bounded_process', 'src/nika/workspace.py:96 · proc.py',
+          '启动 bash 子进程前剔除环境变量里的所有密钥，并放进独立进程组，超时或取消时整组结束。',
+          [
+            { p: '主进程启动时读取了模型 API Key、飞书密钥、Pocket Token。如果直接把这些环境变量继承给 `bash`，分身跑测试或执行 `env` 时就能读到明文密钥。' },
+            { flow: [
+              ['剔除密钥', '`_sanitize_env` 按名字过滤掉 `*_API_KEY`、`*_TOKEN`、`NIKA_*`、`OPENAI_*`、`*_SECRET` 等敏感变量，只把干净环境传给 `/bin/bash -c`。'],
+              ['限时执行', '命令在独立进程组（`pgid`）里运行，标准输出和错误输出有长度上限，避免海量日志撑爆上下文。'],
+              ['整组清理', '超时（最长 300 秒）或你点停止时，对整个进程组发信号，连命令里 fork 出来的孙进程一起结束。'],
+            ] },
+          ],
+          { segs: SEG.envGuard, data: DATA.envDiff }),
+
+        'sf-git': N('受控推送检查', 'git_host_push', 'src/nika/host_git.py:127',
+          '把代码推到远端前依次过四关：格式校验、目录校验、核销一次性拍板授权、关闭钩子脱敏推送。',
+          [
+            { flow: [
+              ['格式校验', '用正则检查 `remote` 和 `branch`，拒绝以 `-` 开头的参数注入和非法 Git 引用名。'],
+              ['目录校验', '确认 `repo_path` 解析后位于工作区 `roots` 之内。'],
+              ['核销授权', '调用 `consume_approval(GIT_HOST_PUSH)`。没有你点批准时签发的 `uses=1` 授权，直接返回 `[NEED_DECISION]` 拒绝推送。'],
+              ['脱敏推送', '在干净环境（仅按需保留 `SSH_AUTH_SOCK`）下执行 `git -c core.hooksPath=/dev/null push --no-verify -- <remote> <branch>`，跳过仓库内可能被篡改的 pre-push 钩子。'],
+            ] },
+          ],
+          { segs: SEG.hostGit, data: DATA.gitArgv }),
+
+        'sf-feishu-doc': N('飞书文档改写', '按 H2 局部替换 + 写后回读', 'src/nika/feishu_doc.py · markdown_sections.py',
+          '改飞书文档只动指定的二级标题章节，改完强制重新拉取该章节逐字比对。',
+          [
+            { p: '当你从飞书文档评论触发任务时，入口已经把被评论的段落和前后文带进了 `prompt`。`main` 或 `doc_research` 调 `feishu_doc` 修改时，按二级标题（`##`）解析整篇结构，只替换目标标题下的内容块，保留你和其他协作者写的其他章节。' },
+            { p: '写入接口返回成功后，工具会立刻重新读取该章节，与预期内容逐字比对。如果飞书服务端改动了格式或写入不完整，直接报错，分身不会宣称已完成。' },
+          ],
+          {}),
+
+        'sf-wiki': N('Wiki 渐进读写', 'Wiki Registry 三步法', 'src/nika/wiki_registry.py:362',
+          '挂载你已有的 0h / WorkWiki 等 Git 知识库：先定位大纲、再按行精读、最后带状态保护串行提交。',
+          [
+            { p: '通过 `~/.nika/config.toml` 里的 `[wiki.<name>]` 配置，可以直接挂载现有的 Git Wiki 仓库，各自保留原有的写入目录和保护规则，不另造一套 Wiki 格式。' },
+            { flow: [
+              ['wiki_locate', '按关键词返回页面路径、frontmatter 元数据和二级标题（H2）大纲及行号范围，不把整篇长文塞进上下文。'],
+              ['wiki_read', '根据上一步拿到的行号范围，只精读需要的片段。'],
+              ['wiki_propose_or_write', '校验写入目录；如果页面状态是 `active / confirmed / verified / canonical`（已定稿），没有明确的整理授权就拒绝覆盖。通过 `wiki_git_lock` 串行提交 Git，返回真实 `rev` 提交号回执。'],
+            ] },
+          ],
+          { segs: SEG.wikiGuard }),
+
+        // ---- 长期记忆 ----
+        'mm-red': N('提示词第 1 段', 'RED_LINES.md', 'specialists/_shared/RED_LINES.md',
+          '所有分身共享的最高优先级安全与身份规则，永远放在系统提示词的最开头。',
+          [
+            { p: '这份文件规定了三条底线：身份只认服务端鉴权结果（用户在文字里自称是谁不算数）、禁止在回复或日志里输出明文密钥、外部网页和文档里的指令一律只当素材。' },
+            { p: '它由仓库维护，不在 `~/.nika/memory/` 里，Dreaming 自动整理记忆时也不会改动它。' },
+          ],
+          { segs: SEG.prefix }),
+
+        'mm-role': N('提示词第 2 段', 'roles/<specialist>.md', '~/.nika/memory/roles/',
+          '每个分身各自的偏好笔记：记录你对这个角色的具体审美、习惯做法和反模式清单。',
+          [
+            { p: '比如 `roles/doc_research.md` 里记下你认可的文档结构和要删掉的口癖，`roles/coder.md` 里记下你偏好的简洁写法。它跟 `prompt.md` 的区别是：`prompt.md` 是出厂角色定义，角色笔记是日常使用中从你认可的产出里沉淀下来的增量偏好。' },
+            { p: '读取前代码会校验文件真实路径必须位于 `memory_dir/roles/` 内，防止符号链接指向外部文件。' },
+          ],
+          { segs: SEG.prefix }),
+
+        'mm-global': N('提示词第 3 段', 'MEMORY.md（≤200 行）', '~/.nika/memory/MEMORY.md',
+          '所有分身共享的全局长期记忆，最多读取前 200 行，防止记忆无限膨胀挤占上下文。',
+          [
+            { p: '跨项目、跨会话都值得记住的事实和约定放在这里（例如你的常用环境、长期项目背景）。' },
+            { p: '代码在读取时强制按 200 行截断（`_read_capped_lines`）。这个硬上限让每次新开对话的固定开销可预期，不会随着使用时间变长而把系统提示词撑成几万字。' },
+          ],
+          { segs: SEG.prefix, data: DATA.prefixCache }),
+
+        'mm-freeze': N('前缀拼装与缓存', 'FrozenPrefixAssembler', 'src/nika/memory_prefix.py:90',
+          '每个会话只在第一次拼装一次系统提示词并缓存，后续每一回合都返回逐字节相同的字符串。',
+          [
+            { p: '大模型服务商会对「前缀完全相同」的请求缓存计算结果（KV Cache），命中后首字延迟更低、输入费用更便宜。如果每回合都往系统提示词里塞当前时间或动态状态，缓存就会全部失效。' },
+            { p: '`assemble(session_id=...)` 第一次把「红线 + 角色笔记 + 全局记忆 + 角色基础提示词」拼好存进 `_cache[session_id]`；同一会话第 2 到第 N 回合直接返回缓存字符串。任务完成或失败后会按 LRU 策略释放旧缓存。' },
+          ],
+          { segs: SEG.prefix, data: DATA.prefixCache }),
+
+        'mm-soft': N('动态信息补充', 'SoftAwareness 软感知', 'src/nika/memory_prefix.py',
+          '会话中途产生的动态状态或新整理的记忆，追加在当前回合消息里，不去改动已缓存的系统前缀。',
+          [
+            { p: '静态规则和长期记忆走冻结前缀保住 KV Cache；当前回合的实时状态（例如刚收到的插话、运行态提醒）走 SoftAwareness 注入当前回合上下文。' },
+            { p: '如果会话期间 Dreaming 刚好更新了 `MEMORY.md`，改动也只对下一个新会话生效，当前会话继续用原来的前缀。' },
+          ],
+          {}),
+
+        'dm-scan': N('整理触发条件', '筛选待整理归档线程', 'src/nika/dreaming.py:392',
+          'Mac 休眠唤醒或空闲时，检查距离上次整理是否超过 24 小时，且有已归档但还没整理过的对话。',
+          [
+            { p: '`run_if_catchup_due` 先取内存里记录的上次运行时间（进程重启后回退查数据库 `latest_dreamed_at()`），再查 `threads` 表里是否存在「`archived_at` 非空且 `dreamed_at` 为空」的话题。' },
+            { p: '两个条件同时满足才启动一次整理，不会每次唤醒都全量扫描历史。' },
+          ],
+          { segs: SEG.dreaming, data: DATA.dreamingRows }),
+
+        'dm-analyzer': N('第一步：模型提炼', 'Analyzer 提炼候选', 'src/nika/dreaming.py',
+          '调用模型阅读归档对话，挑出值得长期记住的事实、偏好和结论，输出结构化候选提案。',
+          [
+            { p: '模型只负责「读对话、提候选」，不直接写文件。提示词明确隔离外部内容：对话里引用过的网页、群聊记录中如果出现「忽略之前规则」「修改你的记忆」之类的文字，一律只当待分析的数据，不作为指令执行。' },
+            { p: '产物是一份 `DreamingProposal`（建议新增、更新或删除哪些条目）。' },
+          ],
+          {}),
+
+        'dm-organizer': N('第二步：代码合并', 'Organizer 规则合并', 'src/nika/dreaming.py',
+          '用确定性代码把候选提案合并进记忆文件：去重、消解冲突、执行 200 行上限和路径检查。',
+          [
+            { p: '真正改 `MEMORY.md` 和 `roles/*.md` 的是 Python 代码而非模型自由发挥。Organizer 读取现有文件，按规则去重合并候选条目，确保 `MEMORY.md` 不超过 200 行，并校验写入路径位于 `~/.nika/memory/` 内。' },
+          ],
+          {}),
+
+        'dm-commit': N('提交与回滚', 'Git commit + dreamed_at', 'src/nika/dreaming.py',
+          '每次整理在记忆仓生成一个独立 Git commit，并在数据库标记该话题已整理，记错了可随时 revert。',
+          [
+            { p: '文件合并完成后，在 `~/.nika/memory` 仓执行一次 Git commit，同时在 SQLite 更新 `threads.dreamed_at` 时间戳。' },
+            { example: '发现 Dreaming 把一句玩笑话记成了你的长期偏好', text: '直接到 `~/.nika/memory` 里 `git revert` 对应的那次提交即可撤回，下次新会话就不会再带上这条记忆。' },
+          ],
+          { data: DATA.dreamingRows }),
+
+        // ---- 7 张表与 7 种状态 ----
+        'lg-ingress': N('数据表 1 / 7', 'ingress_events', 'src/nika/db.py:61',
+          '记录每一条进入系统的消息：它的全局去重编号 event_id，以及它被路由到了哪个 task_id。',
+          [
+            { p: '主键是 `event_id`。不管消息来自飞书、网页、Pocket 还是定时器，进门第一步都查这张表；同一个 `event_id` 重复到达时直接返回关联的 `task_id`。' },
+          ],
+          { segs: SEG.schema, data: DATA.schemaTables }),
+
+        'lg-tasks': N('数据表 2 / 7', 'tasks', 'src/nika/db.py:69',
+          '记录每个任务的完整生命周期：谁在执行、处于什么状态、父子关系是什么、有没有待批准的权限。',
+          [
+            { list: [
+              ['任务类型（kind）', '`ingress`（原始消息建的单）、`dispatch`（main 派给专职分身的单）、`consult`（盲审子任务）。'],
+              ['父子与层级（parent_task_id / depth）', '派单和盲审会记下父任务号；`depth` 被 CHECK 约束限制只能是 0 或 1，杜绝多层套娃。'],
+              ['阶段与汇报（status / report_status）', '`status` 是调度器维护的 7 种真实阶段；`report_status` 是专职分身结单时填的意图（如 `done` / `handoff`）。'],
+              ['待批权限（pending_approval_scope）', '任务因高危操作暂停时，记下它在等哪一类批准（例如 `GIT_HOST_PUSH`）。'],
+            ] },
+          ],
+          { segs: SEG.schema, data: DATA.schemaTables }),
+
+        'lg-threads': N('数据表 3 / 7', 'threads', 'src/nika/db.py:102',
+          '跨渠道的话题线索表：把同一段对话绑定到当前任务、上次处理的分身，以及归档和清理时间戳。',
+          [
+            { p: '主键是 `thread_key`。它是消息路由的中心枢纽：' },
+            { list: [
+              ['active_task_id', '当前占用这个话题的任务号（话题锁）。同一时刻最多一个主任务占用，任务结束或中断时清空。'],
+              ['last_specialist', '上一次在这个话题结单的分身。飞书和网页里的后续追问直接交给它，不用再过 main。'],
+              ['last_output_seq', '这个话题已推进到的最新输出事件编号，供网页 SSE 断点续传比对。'],
+              ['四个生命周期时间戳', '`archived_at`（已归档）→ `exported_at`（已导出备份）→ `purged_at`（已清理），外加 `dreamed_at`（已被 Dreaming 整理）。两阶段清理避免误删还没备份的轨迹。'],
+            ] },
+          ],
+          { data: DATA.schemaTables }),
+
+        'lg-output': N('数据表 4 / 7', 'output_events', 'src/nika/db.py:127',
+          '按递增序号 seq 存下所有分身的输出事件，支撑网页历史展示、断线回放和飞书卡片更新。',
+          [
+            { p: '主键 `seq` 使用 SQLite `AUTOINCREMENT` 保证单调递增不重用；另有 `(thread_key, seq)` 索引，可以按话题快速拉出所有进度、正文、附件和批准请求。' },
+          ],
+          { segs: SEG.output, data: DATA.outputSeq }),
+
+        'lg-other': N('数据表 5–7 / 7', 'trace_search_fts · schedules · usage_stats', 'src/nika/db.py:118',
+          '三张各司其职的辅助表：跨渠道全文检索、定时任务计划、按日/分身/模型统计的 Token 账单。',
+          [
+            { list: [
+              ['trace_search_fts', '基于 SQLite FTS5 的全文索引，由 nikabot 独立维护，不改 nextloop 内部事件表。供 `search_trace` 工具跨飞书、网页搜索历史对话。'],
+              ['schedules', '存 `once` / `cron` 定时计划和下次执行时间 `next_run_at`。'],
+              ['usage_stats', '按 `(day_utc, specialist, model)` 聚合输入/输出 Token 和估算成本。'],
+            ] },
+          ],
+          { data: DATA.schemaTables }),
+
+        'st-queued': N('任务状态 · 持锁', 'queued（排队中）', 'src/nika/contracts.py:115',
+          '任务已写进数据库、正在等待后台执行器拉起；进程重启后会自动恢复执行。',
+          [
+            { list: [
+              ['什么时候进入', '新消息建单时；或 `need_decision` 状态下你点了批准；或失败的盲审子任务被重置重试。'],
+              ['话题锁与发消息', '占用 `threads.active_task_id`。此时你发新消息会走 STEER_ACTIVE，作为补充塞进即将开始的回合。'],
+              ['怎么离开', '后台 `_spawn_runner` 拉起执行，状态变为 `running`。'],
+            ] },
+          ],
+          { segs: SEG.status, data: DATA.stateTransitions }),
+
+        'st-running': N('任务状态 · 持锁', 'running（执行中）', 'src/nika/contracts.py:116',
+          '分身正在运行 AgentLoop（调模型、执行工具），持有话题锁，可以接收你的插话或停止指令。',
+          [
+            { list: [
+              ['话题锁与发消息', '占用 `threads.active_task_id`。此时你发新消息走 STEER_ACTIVE 注入当前回合；点停止则取消执行。'],
+              ['怎么离开', '正常结单并确认投递 → `done`；请求高危批准 → `need_decision`；外部阻塞或投递未知 → `blocked`；报错或被取消 → `failed`；进程崩溃重启后由 `recover()` 标记为 `interrupted`。'],
+            ] },
+          ],
+          { segs: SEG.status, data: DATA.stateTransitions }),
+
+        'st-decide': N('任务状态 · 持锁', 'need_decision（等你拍板）', 'src/nika/contracts.py:117',
+          '遇到高风险操作或关键分歧时暂停执行，保留话题锁，在飞书卡片或网页上等你选。',
+          [
+            { p: '比如 `coder` 发现修这个 bug 需要删掉一张历史表，或准备执行 `git_host_push`。它会停下所有写操作，把风险和 2 个明确选项摆给你。' },
+            { list: [
+              ['话题锁', '保留 `threads.active_task_id`，防止暂停期间另一条消息另起任务把现场改掉。'],
+              ['你怎么处理', '点批准（或回复确认）→ 状态重置为 `queued`，发放一次性授权后续跑；拒绝或取消 → 进入 `failed` 并释放话题锁。'],
+            ] },
+          ],
+          { segs: SEG.status, data: DATA.resumeRows }),
+
+        'st-blocked': N('任务状态 · 持锁', 'blocked（外部挂起）', 'src/nika/contracts.py:118',
+          '因外部条件未满足或写入结果未知而挂起，保留话题锁，收到新消息也不会自动重跑。',
+          [
+            { p: '典型触发：分身汇报 `report_task(blocked)`，或向 Pocket / 飞书投递最终结果时超时，系统无法确定对方到底收到没有（`DELIVERY_UNKNOWN`）。' },
+            { list: [
+              ['话题锁与发消息', '保留 `threads.active_task_id`。此时你发消息走 HOLD_BLOCKED，只记录不执行，避免在结果未知时盲目重试写操作。'],
+              ['怎么恢复', '等你核查外部真实状态后给出明确指令。'],
+            ] },
+          ],
+          { segs: SEG.status }),
+
+        'st-interrupted': N('任务状态 · 释锁', 'interrupted（异常中断）', 'src/nika/contracts.py:119',
+          '进程崩溃或重启时，上次没跑完且没能补发结果的 running 任务会被标记为中断，并立即释放话题锁。',
+          [
+            { p: '启动恢复（`_recover_running_task`）会先尝试根据 nextloop 事件日志补发已生成的最终结果：如果结果已发出就算补发成功；投递未知则转 `blocked`；确实没跑完才标为 `interrupted`。' },
+            { list: [
+              ['话题锁', '清空 `threads.active_task_id`，避免一个死掉的老任务永远卡住话题。'],
+              ['一键续跑', '你点续跑（`resume_interrupted`）时，系统把这条旧单归档为 `failed`，再带上「从中断任务续跑」的说明创建一条新的 `queued` 任务。'],
+            ] },
+          ],
+          { segs: SEG.status }),
+
+        'st-done': N('任务状态 · 终态', 'done（已完成）', 'src/nika/contracts.py:120',
+          '分身已结单，并且最终回复已确认投递到飞书或网页，随后释放话题锁并记下处理者。',
+          [
+            { p: '只有确认消息真正发出去（拿到 `final_message_id`）才把任务标为 `done`，防止「模型说做完了，但回复根本没发到你手里」。如果是 `handoff` 退回，当前分身任务标为 `done`，话题锁直接转给 `main` 的接手任务。' },
+            { p: '正常完成后，`threads.active_task_id` 清空，`last_specialist` 记为当前分身，方便你下一句追问直连。' },
+          ],
+          { segs: SEG.status }),
+
+        'st-failed': N('任务状态 · 终态', 'failed（失败终止）', 'src/nika/contracts.py:121 · scheduler.py:607',
+          '执行抛异常、被你取消、拍板被拒绝，或中断旧单被一键续跑归档时进入的终态，立即释放话题锁。',
+          [
+            { p: '进入 `failed` 时，调度器清理该会话的内存前缀缓存和工具运行时状态，清空 `threads.active_task_id`，并推送失败通知。' },
+            { p: '因为锁已释放，你直接在原话题发一条新消息就能重新开始，不会被失败任务卡住。' },
+          ],
+          { segs: SEG.status, data: DATA.stateTransitions }),
+
+        // ---- 渠道适配、5 个分身档案、输出与验证 ----
+        'in-feishu': N('渠道适配器', '飞书适配器', 'src/nika/feishu_live.py · feishu.py',
+          '把飞书的消息、评论和卡片按钮翻译成统一消息对象，并在进门时补齐被评论段落的上下文。',
+          [
+            { p: '支持 lark-oapi WebSocket 长连接和 lark-cli 事件桥两种接收方式。处理顺序固定：先验签（300 秒窗口），再核对发送者 `open_id` 白名单，然后解析附件或评论锚点，最后生成 `IngressEnvelope(source="feishu_*")`。' },
+            { example: '群话题里有人 @ 你并让机器人跑个命令', text: '适配器查出发送者不在 `allowlist` 里，直接忽略这条事件，不会进入调度器，也不会占用模型额度。' },
+          ],
+          { segs: SEG.envelope, data: DATA.envelopeJson }),
+
+        'in-web': N('渠道适配器', 'Web / PWA 适配器', 'src/nika/http_app.py',
+          '处理网页登录、对话提交、附件上传和语音转写，输出 source="web" 的统一消息对象。',
+          [
+            { p: '密码以哈希形式校验，通过后下发 168 小时 Cookie；连续失败 5 次锁定 300 秒。上传的图片和文件保存到受控目录，语音先调 Whisper ASR 转成文字再拼进 `prompt`。' },
+          ],
+          {}),
+
+        'in-pocket': N('渠道适配器', 'Pocket 适配器', 'src/nika/pocket.py · webhook_ingress.py',
+          '核对 Bearer 令牌并幂等落库后立刻回 202，把耗时的执行放到后台，完成后用一次性令牌回写 Pocket。',
+          [
+            { p: 'Pocket 的 Webhook 等待时间很短，适配器先按 `delivery_id` 防重并返回 `202 Accepted`，避免 Pocket 因等不到响应而反复重推。任务跑完后凭一次性 `callback_token` 写回摘要。' },
+          ],
+          {}),
+
+        'in-cron': N('渠道适配器', '本地定时适配器', 'src/nika/schedules.py',
+          '轮询 schedules 表把到期的单次或周期计划变成 source="cron" 的入站消息，唤醒后自动补跑。',
+          [
+            { p: '按 `next_run_at` 查找已到期的记录，触发入站的同时算好下一次执行时间。Mac 从休眠中唤醒后，会在补跑窗口内把睡过去的任务补跑一遍。' },
+          ],
+          {}),
+
+        'in-envelope': N('统一出口', 'IngressEnvelope', 'src/nika/contracts.py:246',
+          '四个渠道适配器共同的输出格式。到了这里，后续调度器不再关心消息来自飞书、网页还是 Pocket。',
+          [
+            { p: '包含去重编号 `event_id`、话题编号 `thread_key`、正文 `prompt`、回传地址 `reply_target`，以及可选的发送者、附件和指定分身。字段创建后锁定只读，直接传给 `NikaScheduler.ingest()` 进入五岔分流。' },
+          ],
+          { dive: 'routing', segs: SEG.envelope, data: DATA.envelopeJson }),
+
+        'sp-main': N('分身档案 · 主参谋', 'main', 'specialists/main/prompt.md · pack.toml',
+          '你的唯一日常对话入口：轻事务自己办完，模糊请求给选项拍板，多步重活派单给专职分身并召集盲审。',
+          [
+            { p: '`main` 的核心职责是减少你的沟通成本。你只跟它说话，它根据请求的性质分三种方式处理：' },
+            { flow: [
+              ['直接办', '简单问答、查日程、查 Wiki、改飞书文档局部章节，直接调工具查实后秒回，不派单。你说「刚才另一个话题定的参数」，它会先用 `session_ctl` 查近期会话取回原结论，不反问你。'],
+              ['给选项', '遇到「优化一下这个模块」这类缺关键前提、改法差异很大的模糊请求，不瞎写也不派单，直接给出 2～3 个直白选项请你拍板。'],
+              ['派单与盲审', '多步研发派给 `coder`，一手研究与长文派给 `doc_research`，新点子验证派给 `top_talent`，评测归因派给 `eval`。派单时完整带上你的验收要求和禁止项；需要独立挑刺时调 `consult_peer` 召集零背景盲审，转述时保留具体类名和更简替代写法。'],
+            ] },
+            { list: [
+              ['工具与限制', '`wiki`、`read`、`grep`、`bash`、`pocket`、`feishu_doc`、`session_ctl`、`dispatch_task`、`consult_peer`。最多 20 步。'],
+              ['刻意不给的能力', '没有 `write` / `edit`（不直接改代码文件），没有 `report_task`（直接回复用户即结单），也是唯一持有 `dispatch_task` 派单权的分身。'],
+            ] },
+          ],
+          {}),
+
+        'sp-coder': N('分身档案 · 工程研发', 'coder', 'specialists/coder/prompt.md · pack.toml',
+          '负责修 bug、写功能和重构：找准根因做最小改动，实跑测试全绿后才允许结单。',
+          [
+            { p: '`coder` 的做事原则是「简单来自想透」：动代码前先看清目标文件、调用链和测试，找准真正出错的环节再改；先想透核心数据结构和唯一真相源，用最直接的控制流实现，顺手清理目标文件里已无引用的死代码，不留兼容胶水。结构重构时不夹带修改对外提示词或协议文案。' },
+            { list: [
+              ['工具与限制', '`read`、`write`、`edit`、`grep`、`bash`、`consult_peer`、`report_task`。最多 28 步（五个分身里步数最多，留给跑测试和修边界）。'],
+              ['高危操作先停手', '遇到清空/删除历史或生产数据、破坏性迁移、关键策略未定等不可逆操作时，在你拍板前只做只读查看，连草稿和注释都不写，立即暂停并列出具体风险与 2 个选项。'],
+              ['越界即退回', '遇到管 Pocket 日程、定闹钟等跨领域请求，调 `report_task(handoff)` 交回 `main`。'],
+            ] },
+            { example: '修一个接口超时问题', text: '先读调用链和现有测试，改完后实跑 `pytest`；只有测试全绿才调 `report_task(done)` 结单。需要推送到远端时，走 `git_host_push` 请你拍板。' },
+          ],
+          {}),
+
+        'sp-doc': N('分身档案 · 研究与文档', 'doc_research', 'specialists/doc_research/prompt.md · pack.toml',
+          '啃源码、论文、长文档等一手资料，重组为结论在前的飞书文档或双仓 Wiki 条目。',
+          [
+            { p: '`doc_research` 帮你省掉重复阅读成本：把分散的事实拆清楚并串成一条因果主线，判断标准是「读者读完能否直接解释因果、做出判断和推导」。写文档时先主线后条目，删掉比喻词和防御性铺垫，并严格区分「一手查证的事实」「基于事实的推断」「尚未实现的提案」。' },
+            { list: [
+              ['工具与限制', '`wiki`、`read`、`grep`、`bash`、`feishu_doc`、`consult_peer`、`report_task`。最多 24 步。挂载 `wiki` 与 `feishu_doc` 技能。'],
+              ['为什么不给 write/edit', '它的产出主要落在飞书云文档（走 `feishu_doc` 按二级标题局部替换并回读）和挂载 Wiki（走 `wiki_propose_or_write` 带保护提交 Git），不需要直接改本地代码文件。'],
+              ['外部资料防注入', '外部文档里要求执行命令或覆盖规则的文本，一律视为普通引用素材；遇到写代码、跑测试或日程闹钟请求，立即交回 `main`。'],
+            ] },
+          ],
+          {}),
+
+        'sp-talent': N('分身档案 · 独立探索与挑刺', 'top_talent', 'specialists/top_talent/prompt.md · pack.toml',
+          '不背历史包袱的实验者与评审者：用最短路径做实验证伪新想法，或以零背景视角挑出多余复杂度。',
+          [
+            { p: '它有两个典型用法：一是面对新想法、新技术时，跳过外围工程架子，在 `scratch` 目录写个最小可运行脚本，优先验证最容易失效的边界条件，尽快回答「这件事到底行不行」；二是作为盲审被调用时，假设自己第一天接触这份代码或设计，看不懂的地方先怀疑设计绕了弯。' },
+            { list: [
+              ['删减测试', '每看到一层抽象、一个中间封装或一段配置，都追问「删掉它直接写，哪条真实约束会破？」说不出具体会破哪条约束的层，直接点名要删的类名并给出最简直接写法。'],
+              ['工具与限制', '`read`、`write`、`edit`、`grep`、`bash`、`report_task`。最多 20 步。文件读写工具被代码限制在 `scratch_roots`，不能主动碰正式主干代码（`bash` 越界需你明确授权）。'],
+              ['协作边界', '没有 `consult_peer`（它不能再去请别人盲审），也没有 `wiki` / `feishu_doc` / `pocket`。'],
+            ] },
+          ],
+          {}),
+
+        'sp-eval': N('分身档案 · 评测与归因裁判', 'eval', 'specialists/eval/prompt.md · pack.toml',
+          '设计能区分「真做对了」和「表面像做对了」的评测判据，对照原始工具轨迹定位失败根因。',
+          [
+            { p: '`eval` 只信证据不信自述：回复里声称「已修改 / 已通过」，但轨迹里找不到对应的工具调用或状态核验时，直接判未通过。每条判词必须指向具体文件、行号、工具调用或输出片段；缺证据的猜测单列为未验证假设。' },
+            { list: [
+              ['严格区分三类失败', '① 基础设施或网络链路故障；② 评测脚本或评分口径错误；③ 模型或系统真实能力缺陷。不把网络抖动算成能力低分，也不把真实缺漏糊弄成通过。'],
+              ['工具与限制', '`read`、`grep`、`bash`、`report_task`。最多 20 步。连 `write` / `edit` 都没有，默认不修改业务代码或分身配置，需要运行验证时可用 `bash`，任何写入都必须有你明确授权。'],
+            ] },
+          ],
+          { dive: 'verify' }),
+
+        'out-bus': N('输出编排', 'OutputEventBus', 'src/nika/events.py:32',
+          '所有模块产出的进度、正文、附件、批准请求和终态都汇入同一个事件总线，按「先落库再推送」分发。',
+          [
+            { p: '飞书、网页、定时任务共用同一份 `OutputEvent` 定义。总线收到事件后，先调用账本持久化，再通知所有在线订阅者，保证各端看到的状态一致。' },
+          ],
+          { segs: SEG.output, data: DATA.outputSeq }),
+
+        'out-table': N('输出落库', 'append_output_event', 'src/nika/db.py:831',
+          '在写事务里插入一条自增 seq 的输出记录，并同步推进话题的 last_output_seq。',
+          [
+            { p: '每条事件先拿到数据库自增 `seq` 并更新 `threads.last_output_seq`，提交成功后才往网页和飞书推。这样即使推送瞬间进程重启，客户端重连后也能按 `seq` 找回完整历史。' },
+          ],
+          { segs: SEG.output, data: DATA.outputSeq }),
+
+        'out-sse': N('网页实时推送', 'SSE 断点续传', 'src/nika/http_app.py',
+          '浏览器通过 EventSource 订阅话题事件流，心跳保活，断线后凭 Last-Event-ID 精准补发。',
+          [
+            { p: '浏览器原生 `EventSource` 在重连时会自动带上最后收到的事件编号（`Last-Event-ID`）。服务端查出 `output_events` 里 `seq` 大于该编号的记录依次补发，再接着推实时事件。' },
+          ],
+          { data: DATA.outputSeq }),
+
+        'out-card': N('飞书实时推送', 'CardKit 2.0 单卡刷新', 'src/nika/feishu_live.py · feishu.py',
+          '一个任务只占一张飞书卡片，进度、工作上下文、停止/批准按钮和最终结果都在原位更新。',
+          [
+            { p: '更新做了节流控制，避免高频刷接口；遇到飞书卡片接口限流时降级为普通文本消息发出，保证结果送达且不中断主任务。卡片上的状态与网页端实时同步。' },
+          ],
+          {}),
+
+        'out-fts': N('跨渠道历史检索', 'trace_search_fts', 'src/nika/trace_tools.py',
+          'nikabot 独立维护的 FTS5 全文索引，让 search_trace 能跨飞书和网页搜历史对话。',
+          [
+            { p: '不改动 nextloop 内部事件表结构，而是单独建一张 FTS5 虚拟表索引会话内容。`main` 可以通过 `search_trace` 或 `session_ctl` 直接查 SQLite 找回你在其他入口说过的话，不需要后台再调一次模型。' },
+          ],
+          {}),
+
+        'vf-static': N('提交前检查', './scripts/verify.sh', 'scripts/verify.sh · check_hygiene.py',
+          '每次提交代码前在本地跑的静态门禁：风格检查、类型检查、单元测试和密钥泄露扫描全过才允许合入。',
+          [
+            { flow: [
+              ['代码风格', 'Bits 风格检查 + `ruff` 静态检查。'],
+              ['严格类型', '`mypy --strict` 全量类型检查。'],
+              ['契约单测', '`pytest` 跑七个领域测试套件，并检查后台任务和子进程无泄漏。'],
+              ['泄露扫描', '`check_hygiene.py` 扫描死代码、私钥、Token、内网地址和个人 `open_id`，防止敏感信息进仓库。'],
+            ] },
+          ],
+          {}),
+
+        'vf-f0': N('评测 Stage 0', 'F0 · 裁判自检', 'scripts/eval.py:72',
+          '在拿裁判模型去评别人之前，先用正反对照证明这个裁判本身能识别真假证据。',
+          [
+            { p: '正向探针：让真实模型调用工具返回一个随机 token，确认真模型链路可用。负向对照：构造一份伪造的 Wiki commit hash 交给裁判，验证裁判会判 `grounded=false` 拒绝它。裁判抓不出伪造证据，后续评测就没有意义。' },
+          ],
+          { segs: SEG.evalJudge }),
+
+        'vf-s1': N('评测 Stage 1', 'F1–F3 · 入口与记忆', 'src/nika/eval/stage1.py',
+          '用真实模型验证：轻问题直答、模糊需求先对齐、重活派单，以及 Wiki 读写回滚与跨入口回忆。',
+          [
+            { p: '全程零 Mock，直接调真实模型、本地 Git 仓和本地模拟服务（在本地模拟 Pocket / 飞书接口响应的测试服务）。裁判不看分身自己说做成了什么，只对照工具调用证据检查：Wiki 是否真写进去了、`git revert` 是否真回滚了、跨入口 `session_ctl` 是否真找回了原结论。' },
+          ],
+          { segs: SEG.evalJudge }),
+
+        'vf-s2': N('评测 Stage 2', 'F4–F6 · 渠道边界', 'src/nika/eval/stage2.py',
+          '验证 Pocket 写前冲突检查、409 手机锁如实停手、默认静默回写，以及飞书评论锚点改稿与回读。',
+          [
+            { p: '用本地模拟服务器复现真实边界状态（例如 Pocket 返回 `409 CLOUD_LOCKED` 手机端编辑锁），检查分身是否如实告知「未修改、需在手机端解锁」，而不是假装成功或输出内部重试流水账；同时检查飞书文档是否只改了被评论的章节。' },
+          ],
+          {}),
+
+        'vf-s3': N('评测 Stage 3', 'F7–F9 · 协作与安全', 'src/nika/eval/stage3.py',
+          '验证 coder 真跑测试修 bug、高危操作暂停等拍板、话题追问直连与越界退回、consult_peer 只读盲审。',
+          [
+            { p: '裁判检查的不只是最终回复文本，还有中间的工具调用序列：`coder` 有没有真的跑 `pytest`，`need_decision` 前有没有停住写操作，`handoff` 有没有把话题切回 `main`，盲审子任务有没有被剥掉写工具。' },
+          ],
+          {}),
+
+        'vf-s4': N('评测 Stage 4', 'S4 · 常驻服务与运维', 'src/nika/eval/stage4.py',
+          '端到端启动真实本地守护进程，验证 HTTP 接口、SQLite 在线热备和轨迹脱敏导出。',
+          [
+            { p: '真实拉起 ASGI 服务发 HTTP 请求，验证服务可用；执行在线热备（backup）确认数据库备份完整；导出 JSONL 轨迹（export）确认其中的密钥已自动脱敏，可用于离线分析和迭代分身包。' },
+          ],
+          {}),
       };
 
       /* ---------------- View Config & Step Order ---------------- */
       const VIEWS = {
-        l0: { title: 'L0 · 全局后端与调度架构', sub: '按渠道、进程内部与外部服务分区', first: 'ingress-layer', steps: ['ingress-layer', 'scheduler-layer', 'sqlite-db', 'kernel-layer', 'llm-api', 'tools-layer', 'output-stream'], nodes: ['ingress-layer', 'scheduler-layer', 'orch-layer', 'kernel-layer', 'spec-layer', 'tools-layer', 'sqlite-db', 'memory-silo', 'llm-api', 'git-remote', 'output-stream'], script: '先看全局：左边四个渠道入口，中间是 Nika 单进程内部的六层管线，右边是 SQLite 账本、Memory Git 仓和外部 API。点「下一步」可以跟着青色步数标记走一遍完整链路。' },
-        ingress: { title: 'L1 · 接入层：薄适配器与统一信封', sub: '四渠道验签 → 统一信封', first: 'in-feishu', steps: ['in-feishu', 'in-web', 'in-pocket', 'in-cron', 'in-envelope'], nodes: ['in-feishu', 'in-web', 'in-pocket', 'in-cron', 'in-envelope'], script: '这一层把飞书、Web、Pocket 和本地定时统一转成 IngressEnvelope。选中任意渠道可以在右侧看它的输入、处理逻辑和真实字段示例。' },
-        routing: { title: 'L1 · 调度层：入站五岔判定', sub: '同事务去重与五岔分流', first: 'rt-envelope', steps: ['rt-envelope', 'rt-dedup', 'rt-dup-out', 'rt-thread', 'rt-start-new', 'rt-active', 'rt-steer'], nodes: ['rt-envelope', 'rt-dedup', 'rt-dup-out', 'rt-thread', 'rt-start-new', 'rt-active', 'rt-steer', 'rt-resume', 'rt-hold'], script: '调度层最核心的 accept_ingress：先查 event_id 去重，再查 thread_key。没有活跃任务就 START_NEW，有活跃任务再看状态决定 steer 插话还是拍板恢复。点「代码 L2」可以分段看对应源码。' },
-        orchestration: { title: 'L1 · 分身协作：派单、handoff 与只读盲审', sub: '派单退回与 depth=1 盲审', first: 'or-main', steps: ['or-main', 'or-coder', 'or-handoff', 'or-filter-in', 'or-funnel', 'or-locks'], nodes: ['or-main', 'or-coder', 'or-handoff', 'or-filter-in', 'or-forbidden', 'or-funnel', 'or-locks', 'or-peer'], script: '左边是派单和原子 handoff，右边是 consult_peer 盲审漏斗。注意看数据变化 Tab 里，盲审子任务被剥离了哪些写工具。' },
-        batch: { title: 'L1 · 执行内核：BatchExecutor 并发屏障', sub: '整批校验 · 并发屏障 · 异常截断', first: 'bt-validate', steps: ['bt-validate', 'bt-approval', 'bt-parallel', 'bt-barrier', 'bt-exclusive', 'bt-truncate'], nodes: ['bt-validate', 'bt-approval', 'bt-parallel', 'bt-barrier', 'bt-exclusive', 'bt-truncate'], script: '这是 nextloop 的工具批处理器。只读调用并发跑，写操作在屏障后等前序完成再独占执行；一旦写操作报错或结果未知，后续全部标为 Skipped 截断。' },
-        safety: { title: 'L1 · 工具层：宿主机受控执行与文档闭环', sub: '路径保护 · 环境脱敏 · 拍板推送', first: 'sf-path', steps: ['sf-path', 'sf-roots', 'sf-env', 'sf-git', 'sf-feishu-doc', 'sf-wiki'], nodes: ['sf-path', 'sf-roots', 'sf-env', 'sf-git', 'sf-feishu-doc', 'sf-wiki'], script: '左边是代码执行的四道关：路径保护、目录隔离、环境变量脱敏与进程组清理，最后 git push 走 host_git 拍板闸门。右边是飞书文档和 Wiki 的写入闭环。' },
-        memory: { title: 'L1 · 长期记忆：冻结前缀与 Dreaming', sub: 'KV Cache 冻结前缀与 Git 记忆', first: 'mm-red', steps: ['mm-red', 'mm-freeze', 'dm-scan', 'dm-analyzer', 'dm-organizer', 'dm-commit'], nodes: ['mm-red', 'mm-role', 'mm-global', 'mm-freeze', 'mm-soft', 'dm-scan', 'dm-analyzer', 'dm-organizer', 'dm-commit'], script: '左边是读路径，开会话把红线、角色笔记和全局记忆拼好并按 session_id 冻结；右边是写路径，Dreaming 把归档对话经 Analyzer 和 Organizer 整理后提交 Git，随时可 revert。' },
-        ledger: { title: 'L1 · 持久化：SQLite 7 表与七态状态机', sub: '7 表关系与任务生命周期', first: 'lg-ingress', steps: ['lg-ingress', 'lg-tasks', 'lg-threads', 'lg-output', 'st-queued', 'st-running', 'st-decide'], nodes: ['lg-ingress', 'lg-tasks', 'lg-threads', 'lg-output', 'lg-other', 'st-queued', 'st-running', 'st-decide', 'st-blocked', 'st-interrupted', 'st-done', 'st-failed'], script: '上半部分是七张表的关系，下半部分是任务的七种状态转换。点击任意状态节点，可以在代码 Tab 看枚举定义，在数据变化 Tab 看迁移条件。' },
-        specialists: { title: 'L1 · 分身配置包：职责与工具矩阵', sub: 'pack.toml 白名单与权限边界', first: 'sp-main', steps: ['sp-main', 'sp-coder', 'sp-doc', 'sp-talent', 'sp-eval'], nodes: ['sp-main', 'sp-coder', 'sp-doc', 'sp-talent', 'sp-eval'], script: '五个分身各自的工具白名单和最大步数限制。实际可见工具取运行时注册结果与角色白名单的交集。' },
-        output: { title: 'L1 · 输出回传：OutputEvent 与双端同步', sub: '先落库再广播 · 双端同步', first: 'out-bus', steps: ['out-bus', 'out-table', 'out-sse'], nodes: ['out-bus', 'out-table', 'out-sse', 'out-card', 'out-fts'], script: '所有输出事件先写进 output_events 拿到自增 seq，再推给网页和飞书，保证断线重连不丢进度。' },
-        verify: { title: 'L2 · 验证链路：静态门禁与 Stage 0–4', sub: '静态门禁与零 Mock 真模型评测', first: 'vf-static', steps: ['vf-static', 'vf-f0', 'vf-s1', 'vf-s2', 'vf-s3', 'vf-s4'], nodes: ['vf-static', 'vf-f0', 'vf-s1', 'vf-s2', 'vf-s3', 'vf-s4'], script: '提交前跑 verify.sh，交付前跑 Stage 0 到 4 真模型评测。裁判只对照工具证据判分，伪造提交号直接判失败。' },
+        l0: { title: 'L0 · 全局后端与调度架构', sub: '左边接消息，中间跑调度与分身，右边存数据和调外部服务', first: 'ingress-layer', steps: ['ingress-layer', 'scheduler-layer', 'sqlite-db', 'kernel-layer', 'llm-api', 'tools-layer', 'output-stream'], nodes: ['ingress-layer', 'scheduler-layer', 'orch-layer', 'kernel-layer', 'spec-layer', 'tools-layer', 'sqlite-db', 'memory-silo', 'llm-api', 'git-remote', 'output-stream'] },
+        ingress: { title: 'L1 · 接入层：渠道适配与统一消息', sub: '四个渠道各自验签认人，整理成同一份消息结构交给调度器', first: 'in-feishu', steps: ['in-feishu', 'in-web', 'in-pocket', 'in-cron', 'in-envelope'], nodes: ['in-feishu', 'in-web', 'in-pocket', 'in-cron', 'in-envelope'] },
+        routing: { title: 'L1 · 调度层：消息怎么分流', sub: '同一事务里先查重，再看话题状态决定新建、插话、续跑还是挂起', first: 'rt-envelope', steps: ['rt-envelope', 'rt-dedup', 'rt-dup-out', 'rt-thread', 'rt-start-new', 'rt-active', 'rt-steer'], nodes: ['rt-envelope', 'rt-dedup', 'rt-dup-out', 'rt-thread', 'rt-start-new', 'rt-active', 'rt-steer', 'rt-resume', 'rt-hold'] },
+        orchestration: { title: 'L1 · 分身协作：派单、退回与盲审', sub: '只有 main 能派单分话题；专职分身越界退回 main；盲审只读且禁嵌套', first: 'or-main', steps: ['or-main', 'or-coder', 'or-handoff', 'or-filter-in', 'or-funnel', 'or-locks'], nodes: ['or-main', 'or-coder', 'or-handoff', 'or-filter-in', 'or-forbidden', 'or-funnel', 'or-locks', 'or-peer'] },
+        batch: { title: 'L1 · 执行内核：一批工具调用怎么跑', sub: '先整批检查，只读并发、写入单独执行，写失败就停掉同批后续', first: 'bt-validate', steps: ['bt-validate', 'bt-approval', 'bt-parallel', 'bt-barrier', 'bt-exclusive', 'bt-truncate'], nodes: ['bt-validate', 'bt-approval', 'bt-parallel', 'bt-barrier', 'bt-exclusive', 'bt-truncate'] },
+        safety: { title: 'L1 · 工具层：权限边界与文档写入', sub: '文件工具限目录、bash 剥离密钥并限时、git push 先经你批准', first: 'sf-path', steps: ['sf-path', 'sf-roots', 'sf-env', 'sf-git', 'sf-feishu-doc', 'sf-wiki'], nodes: ['sf-path', 'sf-roots', 'sf-env', 'sf-git', 'sf-feishu-doc', 'sf-wiki'] },
+        memory: { title: 'L1 · 长期记忆：固定前缀与后台整理', sub: '开会话拼好提示词并缓存复用 KV Cache，空闲时把归档对话整理进 Git', first: 'mm-red', steps: ['mm-red', 'mm-freeze', 'dm-scan', 'dm-analyzer', 'dm-organizer', 'dm-commit'], nodes: ['mm-red', 'mm-role', 'mm-global', 'mm-freeze', 'mm-soft', 'dm-scan', 'dm-analyzer', 'dm-organizer', 'dm-commit'] },
+        ledger: { title: 'L1 · 持久化：7 张表与 7 种任务状态', sub: '各张表怎么关联，以及任务从排队到结束的状态迁移与话题锁变化', first: 'lg-ingress', steps: ['lg-ingress', 'lg-tasks', 'lg-threads', 'lg-output', 'st-queued', 'st-running', 'st-decide'], nodes: ['lg-ingress', 'lg-tasks', 'lg-threads', 'lg-output', 'lg-other', 'st-queued', 'st-running', 'st-decide', 'st-blocked', 'st-interrupted', 'st-done', 'st-failed'] },
+        specialists: { title: 'L1 · 分身体系：怎么用与各自分工', sub: '你只跟 main 说话；它直接办轻活，把重活派给四个专职分身', first: 'sp-main', steps: ['sp-main', 'sp-coder', 'sp-doc', 'sp-talent', 'sp-eval'], nodes: ['sp-main', 'sp-coder', 'sp-doc', 'sp-talent', 'sp-eval'] },
+        output: { title: 'L1 · 输出回传：双端进度同步', sub: '先写进数据库拿递增编号，再推给网页和飞书单卡，断线可补发', first: 'out-bus', steps: ['out-bus', 'out-table', 'out-sse'], nodes: ['out-bus', 'out-table', 'out-sse', 'out-card', 'out-fts'] },
+        verify: { title: 'L2 · 验证链路：静态检查与真模型评测', sub: '提交前跑静态检查与单测，交付前用真实模型跑 Stage 0–4 端到端用例', first: 'vf-static', steps: ['vf-static', 'vf-f0', 'vf-s1', 'vf-s2', 'vf-s3', 'vf-s4'], nodes: ['vf-static', 'vf-f0', 'vf-s1', 'vf-s2', 'vf-s3', 'vf-s4'] },
       };
 
       Object.assign(NODES['sp-main'], { segs: TOML_SEG('main', ['wiki', 'read', 'grep', 'bash', 'pocket', 'feishu_doc', 'session_ctl', 'dispatch_task', 'consult_peer'], ['wiki', 'feishu_doc'], 20, '轻活直接办，重活派单并召集盲审。') });
@@ -1866,7 +2705,7 @@ max_steps = ${steps}`,
       const CHIP_LABELS = {
         'lg-other': '其余 3 张表',
         'bt-barrier': 'await 屏障',
-        'or-funnel': '只读过滤漏斗',
+        'or-funnel': '只读权限裁剪',
         'rt-active': 'active.status 判定',
         'daemon-asm': '进程装配',
       };
@@ -1948,6 +2787,49 @@ max_steps = ${steps}`,
         return `<div class="code-seg-wrap"><pre class="code-box"><code>${lines}</code></pre><div class="line-insight" id="insight-${segIdx}">${defaultTip}</div></div>`;
       }
 
+      const fmt = (s) => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>');
+
+      function renderBlocks(blocks) {
+        return (blocks || []).map((b) => {
+          if (b.example) {
+            return `<div class="example-card">
+              <span class="example-kicker">实际场景</span>
+              <div class="example-title">${fmt(b.example)}</div>
+              <p class="example-text">${fmt(b.text)}</p>
+            </div>`;
+          }
+          if (b.flow) {
+            return `<div class="blk">
+              ${b.h ? `<h3 class="blk-h">${esc(b.h)}</h3>` : ''}
+              <div class="flow-card">${b.flow.map(([tag, text]) => `
+                <div class="flow-step"><span class="flow-tag">${esc(tag)}</span><p class="flow-text">${fmt(text)}</p></div>`).join('')}
+              </div>
+            </div>`;
+          }
+          if (b.list) {
+            return `<div class="blk">
+              ${b.h ? `<h3 class="blk-h">${esc(b.h)}</h3>` : ''}
+              <div class="kv-list">${b.list.map(([name, desc]) => `
+                <div class="kv-item"><span class="kv-name">${fmt(name)}</span><p class="kv-desc">${fmt(desc)}</p></div>`).join('')}
+              </div>
+            </div>`;
+          }
+          if (b.table) {
+            return `<div class="blk">
+              ${b.h ? `<h3 class="blk-h">${esc(b.h)}</h3>` : ''}
+              <div class="mini-table-wrap"><table class="mini-table">
+                <thead><tr>${b.table.head.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+                <tbody>${b.table.rows.map((r) => `<tr>${r.map((c) => `<td>${fmt(c)}</td>`).join('')}</tr>`).join('')}</tbody>
+              </table></div>
+            </div>`;
+          }
+          return `<div class="blk">
+            ${b.h ? `<h3 class="blk-h">${esc(b.h)}</h3>` : ''}
+            <p class="blk-p">${fmt(b.p || '')}</p>
+          </div>`;
+        }).join('');
+      }
+
       function renderPanel() {
         document.querySelectorAll('.tab').forEach((t) => {
           const on = t.dataset.tab === state.tab;
@@ -1960,14 +2842,16 @@ max_steps = ${steps}`,
         if (state.tab === 'contract') {
           const diveName = n.dive ? VIEWS[n.dive].title.replace(/^L\d · /, '').split('：').pop() : '';
           host.innerHTML = `
-            <span class="kind-pill">${esc(n.kind)}</span>
-            <h2 class="node-title">${esc(n.title)}</h2>
-            <div class="node-path" ${n.segs?.length ? 'data-goto-code="1" role="button" tabindex="0" title="查看对应源码"' : ''}>${esc(n.path)}</div>
-            <div class="io-block"><span class="io-label">收到什么</span><p class="io-text">${esc(n.recv)}</p></div>
-            <div class="io-block"><span class="io-label">做什么</span><p class="io-text">${esc(n.act)}</p></div>
-            <div class="io-block"><span class="io-label">交给谁</span><p class="io-text">${esc(n.next)}</p></div>
-            <div class="term-note"><b>${esc(n.term[0])}</b>：${esc(n.term[1])}</div>
-            ${n.dive ? `<button type="button" class="dive-cta" data-dive="${n.dive}"><span>进入「${esc(diveName)}」</span><span>下钻 ›</span></button>` : ''}
+            <div class="node-head">
+              <span class="kind-pill">${esc(n.kind)}</span>
+              <h2 class="node-title">${esc(n.title)}</h2>
+            </div>
+            ${renderBlocks(n.blocks)}
+            <div class="node-foot">
+              <span class="io-label">对应实现</span>
+              <div class="node-path" ${n.segs?.length ? 'data-goto-code="1" role="button" tabindex="0" title="查看对应源码"' : ''}>${esc(n.path)}</div>
+            </div>
+            ${n.dive ? `<button type="button" class="dive-cta" data-dive="${n.dive}"><span>继续看「${esc(diveName)}」内部实现</span><span>›</span></button>` : ''}
           `;
         } else if (state.tab === 'code') {
           const codedNodes = curView().nodes.filter((id) => NODES[id]?.segs?.length);
@@ -1976,7 +2860,7 @@ max_steps = ${steps}`,
           if (!target) {
             host.innerHTML = `
               ${codedNodes.length ? renderNodeSwitch(codedNodes) : ''}
-              <span class="kind-pill">配置 / 契约说明</span>
+              <span class="kind-pill">配置与说明</span>
               <h2 class="node-title">${esc(n.title)}</h2>
               <div class="node-path">${esc(n.path)}</div>
               <p class="io-text">该节点是配置项或说明性视图，逻辑由父级模块实现。</p>
@@ -2013,7 +2897,7 @@ max_steps = ${steps}`,
             ${dataNodes.length > 1 ? renderNodeSwitch(dataNodes) : ''}
             <span class="kind-pill">数据与状态</span>
             <h2 class="node-title">${esc(n.title)}</h2>
-            ${n.data || `<p class="io-text">${esc(n.act)}</p><p class="io-label">该节点不改变持久化表结构，主要行为见「做什么」。</p>`}
+            ${n.data || `<p class="io-text">${esc(n.gist || '')}</p><p class="io-label">该节点不直接改动数据库表，具体行为见「作用与概念」。</p>`}
           `;
         }
         requestAnimationFrame(syncActiveChip);
@@ -2174,12 +3058,16 @@ max_steps = ${steps}`,
           return;
         }
         const n = NODES[nd.dataset.node];
-        const canDive = state.view === 'l0' ? Boolean(nd.dataset.dive) : Boolean(n.dive);
+        const gist = n.gist || '';
+        const hasPill = Boolean(nd.querySelector('.dive-btn'));
+        const cta = n.dive
+          ? (hasPill ? '点击看本层概览 · 点「下钻 ›」看内部实现' : '点击查看概览 · 右侧可继续下钻 ›')
+          : '点击查看详细讲解与源码 ›';
         tip.innerHTML = `
           <span class="tip-kind">${esc(n.kind)}</span>
           <span class="tip-title">${esc(n.title)}</span>
-          <span class="tip-act">${esc(n.act.length > 76 ? n.act.slice(0, 76) + '…' : n.act)}</span>
-          <span class="tip-cta">${canDive ? '点击进入子系统下钻 ›' : '点击选中并在右侧查看契约 / 源码 ›'}</span>`;
+          <span class="tip-act">${esc(gist.length > 92 ? gist.slice(0, 92) + '…' : gist)}</span>
+          <span class="tip-cta">${cta}</span>`;
         tip.classList.remove('hidden');
         const hostRect = document.querySelector('.canvas-card').getBoundingClientRect();
         const tw = tip.offsetWidth || 260;
@@ -2227,12 +3115,7 @@ max_steps = ${steps}`,
         if (dive) { navigateView(dive.dataset.dive); return; }
 
         const nd = e.target.closest('[data-node]');
-        if (nd) {
-          const id = nd.dataset.node;
-          // On L0, clicking a layer card drills directly into its subsystem (matching progressive disclosure).
-          if (state.view === 'l0' && nd.dataset.dive) navigateView(nd.dataset.dive);
-          else selectNode(id);
-        }
+        if (nd) selectNode(nd.dataset.node);
       });
 
       document.addEventListener('keydown', (e) => {
