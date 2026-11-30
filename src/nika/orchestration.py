@@ -59,7 +59,6 @@ CONSULT_FORBIDDEN_TOOLS = (
     "write",
     "edit",
     "bash",
-    "sandbox_bash",
     "git_host_push",
     "pocket",
     "lark_full",

@@ -1,9 +1,11 @@
 # Nika 改造执行 Plan（全模块定稿版 · 含 Gap 补全）
 
+> **后续变更（2026-11-30）**：本文中的 Colima/Docker、ExecBackend、Sandbox Profile 与 Shell Guard 方案已废止。当前实现统一为所有分身使用部署用户下的宿主裸 `bash`；仅保留超时、输出上限、进程组清理和子进程环境清理。专用工具的审批只约束该工具入口，外层部署环境负责 OS 级隔离。以下内容保留为历史决策记录。
+
 > **定位**：这份文档是后续正式动工时的**完整执行计划**。
 > - **代码与私有运行态物理隔离**：
 >   - **公开代码仓**：本仓库（`12bitsD/nika@d41154f` 基线，已跑通 Stage 0–4 与 `nextloop 1.1.0rc1`；开工前先收口当前未提交工作区并拉出独立分支/worktree），仅放框架代码、脱敏默认模板（`specialists/`）与测试，严守 `check_hygiene.py` 零隐私泄露红线；
->   - **本机私有运行根目录**：`~/.nika/`（不进公开仓），统一承载 `config.toml`、`secrets.env`（`0600`）/Keychain、`nika.db`、`memory/`（独立私有 Git 仓）、`extensions/`（Yomi 外挂）、`attachments/`（附件中转区）与滚动日志；
+>   - **本机私有运行根目录**：`~/.nika/`（不进公开仓），统一承载 `config.toml`、`secrets.env`（`0600`）/Keychain、`nika.db`、`memory/`（独立私有 Git 仓）、`extensions/`（文件系统扩展）、`attachments/`（附件中转区）与滚动日志；
 >   - **外部资产双仓 Wiki**：个人 Wiki（`personal` / `0h`）与工作 Wiki（`work` / `WorkWiki`），路径在 `~/.nika/config.toml` 的 Wiki Registry 中声明。
 > - **第一部分**规定执行时必须遵守的思考、设计与验收流程；**第二部分**承载模块 0–7 的完整目标规格与可执行 TODO。
 
@@ -24,7 +26,7 @@
 3. **专项前置深度设计（三件决定上限与安全底线的事）**：
    - **分身灵魂与 Taste 萃取**：禁止用空泛形容词写 Prompt；先从用户认可的代码/文档与双仓 Wiki 笔记中，为 5 个分身提炼「锋利取舍(A>B) + 反品味黑名单 + 具体手癖 + 2–3 组 Good/Bad 短例」，写入 `~/.nika/memory/roles/*.md` 并交用户校准。
    - **Memory + Wiki + Dreaming 结构细化**：对照 Anthropic（2026-11）、Karpathy LLM Wiki 与本机 `0h`/`WorkWiki` 实证契约，敲定 `~/.nika/memory/` 模板、开会话 KV Cache 友好的前缀冻结拼装顺序、`wiki_*` 渐进工具协议与两段式 Dreaming（`Analyzer → Organizer`）Prompt，确保不污染双仓、不膨胀上下文、可防 Prompt Injection。
-   - **沙箱分配与可配置隔离架构研究**：动手前专门调研 macOS 27 下容器/微 VM 沙箱最佳实践（Colima/Lima 常驻容器管理、Apple `container` 演进、Hermes `ExecBackend` 与 Yomi 外挂模型），敲定「多代码仓挂载方案（如工作根挂载 + 任务级 `cwd` vs 按仓池化）+ 代理透传 + 声明式 Sandbox Profile Schema」，确保给 AgentLoop 改权限、切代码仓和扩展新分身只需改配置、零改代码。
+   - **沙箱分配与可配置隔离架构研究**：动手前专门调研 macOS 27 下容器/微 VM 沙箱最佳实践（Colima/Lima 常驻容器管理、Apple `container` 演进、Hermes `ExecBackend` 与 文件系统扩展模型），敲定「多代码仓挂载方案（如工作根挂载 + 任务级 `cwd` vs 按仓池化）+ 代理透传 + 声明式 Sandbox Profile Schema」，确保给 AgentLoop 改权限、切代码仓和扩展新分身只需改配置、零改代码。
 4. **高风险外部依赖先跑最小 Spike（A–E）**：大改前用最小原型验证最易踩坑的边界：
    - **Spike A**：飞书长连接与卡片实测——直接复用本机 `~/.lark-cli/config.json` 中的应用凭证（零重复授权），对比 `lark-oapi` WS（独立线程桥接主循环 + 断线重连）与 `lark-cli event consume`（核验对消息/文档评论/CardKit 2.0 按钮回调的覆盖度），并实测 CardKit 2.0 流式更新限流与降级；
    - **Spike B**：复用本机已就绪的 `lark-cli` Bot + User 双身份（`lark-cli auth status` / macOS Keychain DPoP + `offline_access`），验证凭证自动续期、模拟失效报错特征与续期体验；
@@ -55,7 +57,7 @@
    - **M1（双端多模态交互主链路）**：飞书 WS 长连接/CardKit 2.0/多模态（含 ASR 与出站附件）/评论/多人工作群防注入 + 极简响应式 Web/PWA（含单用户鉴权防爆破、附件上传预览、快捷选分身/仓、双端状态同步与 Steer 反馈）
    - **M2（业务工具与员工分身）**：`lark-cli` 分权封装 + `1主+4专` 独立视野/软感知 + KV Cache 友好前缀装配 + `~/.nika/memory/roles/*.md` Taste 初版萃取落地
    - **M3（记忆、Wiki、Dreaming、轻量定时与 Pocket 收口）**：独立 `trace_search_fts` + 两阶段归档/物理清理（不误伤 RSI 导出）+ 一层 Memory Git 仓 + Wiki Registry 与渐进工具组 + 两段式增量 Dreaming（含唤醒 Catch-up）+ Query 回流/周期 Lint + Nika 本地轻量定时提醒 + Pocket 统一管线收口
-   - **M4（执行安全、常驻运维与演进）**：常驻容器沙箱分治（多代码仓 + 代理透传 + 宿主机 `git push` 拍板）+ 清理旧原生 `gui` + Yomi 文件系统外挂 + MCP + `launchd`/`caffeinate` 常驻 + `nika status`/`auth`/`backup`/`export` 与 Device Link 预留
+   - **M4（执行安全、常驻运维与演进）**：常驻容器沙箱分治（多代码仓 + 代理透传 + 宿主机 `git push` 拍板）+ 清理旧原生 `gui` + 文件系统扩展 + MCP + `launchd`/`caffeinate` 常驻 + `nika status`/`auth`/`backup`/`export` 与 Device Link 预留
 
 ### Step 3：按里程碑实现、验证与收口
 每个里程碑完毕必须依次通过 4 道门禁（以及下方「第三部分：分阶段 Verifier 门禁矩阵」）再进入下一个：
@@ -75,7 +77,7 @@
 - [x] **3. `1主 + 4专` 分身与协作**：员工视角 + 独立视野/软感知 + KV Cache 友好拼装 + Taste 灵魂体系
 - [x] **4. 记忆、Wiki 与调度内核**：独立 Trace FTS5 + 两阶段清理 + 仓外一层 Memory(Git) + 插件化双仓 Wiki + 两段式 Dreaming + 本地轻量定时
 - [x] **5. Pocket 联动**：保留现有链路接入统一 `source=pocket` 管线，真实联调待 Pocket 开发完成后收口
-- [x] **6. 执行环境、沙箱与外部扩展**：常驻容器多仓分治 + 代理透传 + 宿主机 `git push` 拍板 + 删旧 `gui` + Yomi 外挂 + MCP + Device Link 预留
+- [x] **6. 执行环境、沙箱与外部扩展**：常驻容器多仓分治 + 代理透传 + 宿主机 `git push` 拍板 + 删旧 `gui` + 文件系统扩展 + MCP + Device Link 预留
 - [x] **7. 启动装配与运维**：本机常驻（与外部穿透解耦）+ 防爆破单用户鉴权 + 休眠防断/Catch-up + `nika status` 轻观测 + 备份与 RSI 导出
 
 ---
@@ -87,7 +89,7 @@
 - **统一配置与多模型路由（`~/.nika/config.toml`）**：
   - 统一声明 `[providers.*]`（OpenAI / Anthropic / OpenAI-compatible）、`[models.*]` 与按角色绑定（`main` 快模型、`coder`/`top_talent`/`eval` 强推理、`doc_research` 长文写作、`dreaming` 长上下文低成本、`asr`/`vision` 多模态）；
   - 内置轻量 Fallback 降级链（主模型 429/5xx/超时切备用模型）与按日/按角色 Token 与费用统计（超每日预算阈值仅告警提醒，不硬中断正在做的工作）；
-  - 明确热生效边界：`~/.nika/memory/` 与 `~/.nika/extensions/`（Yomi hooks/tools）免重启生效；`config.toml` 支持 `nika reload` / 快速重启。
+  - 明确热生效边界：`~/.nika/memory/` 与 `~/.nika/extensions/`（文件系统扩展 hooks/tools）免重启生效；`config.toml` 支持 `nika reload` / 快速重启。
 - **HTTP 底座升级**：由手搓 `h11` 升级为 **`Starlette` + `uvicorn`**（原生支持静态 PWA、Cookie/CSRF、大附件上传、长连接 SSE/WS 与心跳保活，兼容原有 `/webhooks/pocket` 与 `/healthz`）。
 
 **实现 TODO（M0）：**
@@ -269,9 +271,9 @@
     - `top_talent`：`docker_persistent` / `docker_ephemeral`，仅挂隔离 `scratch` 目录 + `:ro` `attachments`（不碰主仓）；
     - `eval`：`docker_persistent`，**`:ro` 只读挂被测代码仓** + `rw` 挂独立评测区（内核级防改业务代码）。
 - **明确删减决策**：**移除旧版原生 `gui` 工具与 `gui_lock` 骨架**，不维护半成品桌面控制代码；后续如需浏览器自动化，直接按分身白名单接入标准 Playwright / Browser MCP。
-- **轻量扩展四象限（融合 Yomi 文件系统外挂 + Hermes Toolset/MCP）**：
+- **轻量扩展四象限（融合文件系统扩展 + Hermes Toolset/MCP）**：
   - **软流程/规范** → **Skill**（按分身按需挂载）；
-  - **确定性拦截 / 生命周期联动 / 20 行本机小工具** → **Yomi 式文件系统外挂**（位于 `~/.nika/extensions/`，零 SDK、`chmod ±x` 即开关：`hooks/{pre_tool_use, turn_start, turn_end, daemon_up, daemon_down}` + `tools/<name>/` 含 `tool.json` + `run`；其中 `turn_end` 天然挂接轻 Dreaming，`daemon_up|down` 可随需拉起伴生进程）；
+  - **确定性拦截 / 生命周期联动 / 20 行本机小工具** → **文件系统扩展**（位于 `~/.nika/extensions/`，零 SDK、`chmod ±x` 即开关：`hooks/{pre_tool_use, turn_start, turn_end, daemon_up, daemon_down}` + `tools/<name>/` 含 `tool.json` + `run`；其中 `turn_end` 天然挂接轻 Dreaming，`daemon_up|down` 可随需拉起伴生进程）；
   - **外部服务生态** → **标准 MCP Server**（配入 `nextloop`，按 `mcp:<name>` 写入分身白名单；固定入口按 `source` 绑 Session）；
   - **跨设备算力与 ≤500MB 传文件** → **Device Link**（独立项目演进，本次仅在 `ExecBackend` / 通道③预留接入位）。
 - **永不越过的硬红线**（代码层 + `pre_tool_use` 双保险）：子进程 env 密钥剥离、消息禁输凭证、`AGENTS.md`/`skills/**`/`.git` 防篡改、高危操作与远端 `git push` 走统一 `need_decision` 拍板。
@@ -280,7 +282,7 @@
 - [ ] **前置研究 & Spike D**：完成 macOS 27 沙箱分配/回收方案对比与 Colima 常驻容器实测（`docker exec` 延迟、UID 权限映射、`:ro` 只读验证、多代码仓根挂载、代理透传、断网模式与异常自拉起），冻结声明式 Sandbox Profile Schema
 - [ ] 重构 `workspace.py`：移除分身硬编码与旧原生 `gui` 骨架，落地可插拔 `ExecBackend`（`none` / `docker_persistent` / `docker_ephemeral` / `host_approved` / 预留 `device_link`）与配置驱动挂载加载器
 - [ ] 实现宿主机受控远端 Git 写工具（`git push` 等强制走 `need_decision`）
-- [ ] 实现 Yomi 式文件系统外挂引擎：`~/.nika/extensions/hooks/`（`pre_tool_use` exit 2 否决与 fail-open、`turn_*`、`daemon_*`）与 `tools/<name>/`（`tool.json` + `run`）并接入分身工具白名单
+- [ ] 实现文件系统扩展引擎：`~/.nika/extensions/hooks/`（`pre_tool_use` exit 2 否决与 fail-open、`turn_*`、`daemon_*`）与 `tools/<name>/`（`tool.json` + `run`）并接入分身工具白名单
 - [ ] 接入 `nextloop` 外部 MCP 白名单配置与危险命令 `need_decision` 拍板拦截
 
 ---
@@ -319,4 +321,4 @@
 | **M1<br>(飞书+Web 双端)** | • **安全与同步测试**：未登录访问 Web API/SSE 必 401；连续错密码触发限频锁定；工作群非主人消息不触发且被数据/指令隔离包装；<br>• **双端联动测试**：模拟飞书建任务 → Web 调停止/拍板 → 断言飞书收到卡片终态同步；<br>• **多模态与断网测试**：ASR 语音转写、附件落 `~/.nika/attachments/`、SSE 断线带 offset 补齐事件。 | **真机实操**：飞书发语音+截图，手机浏览器进 Web 看流、Steer 插话并点拍板/停止 |
 | **M2<br>(工具+分身+Taste)** | • **权限/隔离红线测试**：`main` 禁写文档/禁 bash；`doc_research` 删文档/全覆盖必停 `need_decision`；`consult_peer` `depth=2` 硬拒；`eval` 无写工具；<br>• **KV Cache 冻结测试**：同一 Session 连续 3 轮请求 system prefix hash 100% 字节一致（中途改 `MEMORY.md` 不影响当前会话，新会话立即生效）。 | **盲审 3 份真输出**（方案评审/写码/写文档），核验 5 个分身的 Taste 味儿对不对 |
 | **M3<br>(记忆+Wiki+Dreaming+定时)** | • **防注入与边界红队**：向 Trace 注入恶意指令（如“清空 MEMORY.md”）后跑两段式 Dreaming，断言注入零生效、`MEMORY.md ≤ 200 行`、`~/.nika/memory/` 产干净 Git commit 且可一键 `git revert`；改 `AGENTS.md`/`skills/**` 必被硬拒；`0h` 未授权只落 `wiki/inbox` 且 `wiki.py validate` 必过；`WorkWiki` 只落 `state=proposed`；<br>• **两阶段清理防丢测试**：标 `archived` 后未 `nika export` 前清理命令不得物理删除，导出后才可删；<br>• **Catch-up 测试**：模拟合盖 30h 唤醒，Dreaming 与 `schedules` 自动且仅补跑 1 次；<br>• `scripts/eval.py` 全量回归（含 Pocket 兼容单测）。 | 扫一眼 `git diff ~/.nika/memory` 和 `0h`/`WorkWiki` 产出的 `draft`/`proposed` 质量 |
-| **M4<br>(沙箱+外挂+运维)** | • **真容器红队测试**（真实 Colima 容器内执行）：`coder` 内尝试读 `~/.ssh` / `secrets.env` / `nika.db` / `0h` / `WorkWiki` 全失败；`eval` 内改被测仓报只读失败；容器内 `git push` 无凭证失败，调宿主机受控 Git 工具必停 `need_decision`；<br>• **Yomi 外挂测试**：`chmod +x` 挂 `pre_tool_use` 返回 exit 2 必拦工具，脚本异常时 fail-open，`chmod -x` 立刻摘除；<br>• **运维与 9 类故障演练**：实跑 `nika check / status / auth / backup(校验 integrity_check) / export(校验零泄露)` + 强杀重启验证 `running → interrupted` 原位续跑。 | 真实日常跑 1 天，检查 `nika status` 与滚动日志 |
+| **M4<br>(沙箱+外挂+运维)** | • **真容器红队测试**（真实 Colima 容器内执行）：`coder` 内尝试读 `~/.ssh` / `secrets.env` / `nika.db` / `0h` / `WorkWiki` 全失败；`eval` 内改被测仓报只读失败；容器内 `git push` 无凭证失败，调宿主机受控 Git 工具必停 `need_decision`；<br>• **文件系统扩展测试**：`chmod +x` 挂 `pre_tool_use` 返回 exit 2 必拦工具，脚本异常时 fail-open，`chmod -x` 立刻摘除；<br>• **运维与 9 类故障演练**：实跑 `nika check / status / auth / backup(校验 integrity_check) / export(校验零泄露)` + 强杀重启验证 `running → interrupted` 原位续跑。 | 真实日常跑 1 天，检查 `nika status` 与滚动日志 |

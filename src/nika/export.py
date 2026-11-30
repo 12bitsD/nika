@@ -99,7 +99,9 @@ def _write_grouped_jsonl(
     for row in rows:
         specialist = str(row["specialist"])
         if not _SPECIALIST_EXPORT_NAME_RE.fullmatch(specialist):
-            raise ValueError(f"Unsafe specialist name for export: {specialist!r}")
+            raise ValueError(
+                f"Unsafe specialist name for export: {specialist!r}"
+            )
         grouped.setdefault(specialist, []).append(
             json.dumps(row, ensure_ascii=False)
         )

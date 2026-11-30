@@ -35,7 +35,7 @@ from ..eval.runner import (
     load_provider_settings,
 )
 from ..events import OutputEventBus
-from ..extensions import YomiExtensionEngine
+from ..extensions import FilesystemExtensionEngine
 from ..feishu_live import (
     FeishuCliEventBridge,
     FeishuStateSyncListener,
@@ -43,7 +43,6 @@ from ..feishu_live import (
 )
 from ..http_app import NikaHttpServer
 from ..models import RoutingModelProvider
-from ..sandbox import SandboxManager
 from ..scheduler import NikaScheduler
 from ..schedules import ScheduleRunner
 from ..wiki_registry import WikiRegistry
@@ -88,16 +87,6 @@ async def _wait_stop_signal() -> None:
             loop.remove_signal_handler(sig)
 
 
-def _probe_cmd_ok(argv: Sequence[str]) -> bool:
-    try:
-        proc = subprocess.run(
-            list(argv), capture_output=True, text=True, timeout=5
-        )
-        return proc.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
 def _memory_git_head(mem_dir: Path | None) -> str:
     if mem_dir is None or not (mem_dir / ".git").exists():
         return ""
@@ -123,7 +112,6 @@ class _ServeHooks:
     build_dreaming: Callable[..., Any] = _build_dreaming_engine
     configure_ws: Callable[..., Any] = _configured_ws_bridge
     maintenance_type: Callable[..., Any] = _ServeMaintenance
-    probe_cmd: Callable[..., Any] = _probe_cmd_ok
     memory_head: Callable[..., Any] = _memory_git_head
     lark_cli_available: Callable[..., Any] = _lark_cli_available
     wait_stop: Callable[..., Any] = _wait_stop_signal
@@ -138,8 +126,7 @@ class _ServeResources:
     server: NikaHttpServer | None = None
     listener: FeishuStateSyncListener | None = None
     ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
-    sandbox: SandboxManager | None = None
-    yomi: YomiExtensionEngine | None = None
+    extension_engine: FilesystemExtensionEngine | None = None
     poll_task: asyncio.Task[None] | None = None
     hup_registered: bool = False
     active_provider: ModelProvider | None = None
@@ -194,15 +181,10 @@ async def _retire_serve_runtime(
     provider: ModelProvider | None,
     client: httpx.AsyncClient | None,
     wait_for: Sequence[asyncio.Task[None]],
-    sandbox: SandboxManager | None,
 ) -> None:
-    try:
-        if wait_for:
-            await asyncio.gather(*wait_for, return_exceptions=True)
-        await _close_replaced_provider(provider, client)
-    finally:
-        if sandbox is not None:
-            await sandbox.close_all()
+    if wait_for:
+        await asyncio.gather(*wait_for, return_exceptions=True)
+    await _close_replaced_provider(provider, client)
 
 
 def _track_replaced_provider(
@@ -211,9 +193,8 @@ def _track_replaced_provider(
     client: httpx.AsyncClient | None,
     *,
     wait_for: Sequence[asyncio.Task[None]] = (),
-    sandbox: SandboxManager | None = None,
 ) -> None:
-    if provider is None and client is None and sandbox is None:
+    if provider is None and client is None:
         return
     if client is not None:
         with suppress(ValueError):
@@ -221,7 +202,7 @@ def _track_replaced_provider(
 
     async def _cleanup() -> None:
         try:
-            await _retire_serve_runtime(provider, client, wait_for, sandbox)
+            await _retire_serve_runtime(provider, client, wait_for)
         except Exception:
             logger.exception("Failed to retire replaced serve runtime")
 
@@ -251,14 +232,14 @@ async def _stop_serve_background(
 
 
 async def _close_serve_runtime(resources: _ServeResources, port: int) -> None:
-    if resources.yomi is not None:
-        await resources.yomi.run_lifecycle_hook("daemon_down", {"port": port})
+    if resources.extension_engine is not None:
+        await resources.extension_engine.run_lifecycle_hook(
+            "daemon_down", {"port": port}
+        )
     if resources.server is not None:
         await resources.server.close()
     if resources.sched is not None:
         await resources.sched.close()
-    if resources.sandbox is not None:
-        await resources.sandbox.close_all()
     if resources.active_provider is not None:
         await _close_model_provider(resources.active_provider)
     if resources.provider_cleanup_tasks:
@@ -303,16 +284,13 @@ async def _refresh_status_health(
     mem_dir: Path | None,
     ledger: NikaLedger,
     *,
-    probe_cmd: Callable[[Sequence[str]], bool] = _probe_cmd_ok,
     memory_head: Callable[[Path | None], str] = _memory_git_head,
 ) -> None:
-    docker_ready, memory_head_value, latest_dreamed_at = await asyncio.gather(
-        asyncio.to_thread(probe_cmd, ["docker", "info", "--format", "{{.ID}}"]),
+    memory_head_value, latest_dreamed_at = await asyncio.gather(
         asyncio.to_thread(memory_head, mem_dir),
         ledger.latest_dreamed_at(),
     )
     status_state.update(
-        docker_ready=docker_ready,
         memory_head=memory_head_value,
         latest_dreamed_at=latest_dreamed_at,
     )
@@ -374,8 +352,7 @@ async def serve_async(
         server: NikaHttpServer | None = None
         listener: FeishuStateSyncListener | None = None
         ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
-        sandbox: SandboxManager | None = None
-        yomi: YomiExtensionEngine | None = None
+        extension_engine: FilesystemExtensionEngine | None = None
         poll_task: asyncio.Task[None] | None = None
         hup_registered = False
         try:
@@ -390,10 +367,11 @@ async def serve_async(
             )
             allowlist = _feishu_allowlist(cfg, feishu_credentials, merged_env)
             listener = FeishuStateSyncListener(bus=bus, transport=tx)
-            yomi = YomiExtensionEngine(spec.extensions_dir)
+            extension_engine = FilesystemExtensionEngine(
+                spec.extensions_dir
+            )
             status_state: dict[str, Any] = {
                 "latest_dreamed_at": None,
-                "docker_ready": False,
                 "memory_head": "",
                 "config_reloads": 0,
                 "feishu_live": feishu_credentials is not None,
@@ -403,19 +381,19 @@ async def serve_async(
                 cfg=cfg,
                 store=store,
                 ledger=ledger,
-                yomi=yomi,
+                extension_engine=extension_engine,
                 env=merged_env,
                 callback_http=cb_http,
                 lark_cli_available=runtime_hooks.lark_cli_available(),
             )
-            sandbox = configured.sandbox
-            resources.sandbox = sandbox
             wiki_reg = configured.wiki_registry
             runtime = configured.runtime
             packs = configured.packs
             specialist_tools = configured.specialist_tools
             specialist_mcp_configs = configured.specialist_mcp_configs
-            await yomi.run_lifecycle_hook("daemon_up", {"port": spec.port})
+            await extension_engine.run_lifecycle_hook(
+                "daemon_up", {"port": spec.port}
+            )
 
             p_adapter = _build_optional_pocket(merged_env, cb_http, tx)
             provider_resolver: Callable[[str], ModelProvider] | None = None
@@ -493,7 +471,6 @@ async def serve_async(
                             status_state,
                             mem_dir,
                             ledger,
-                            probe_cmd=runtime_hooks.probe_cmd,
                             memory_head=runtime_hooks.memory_head,
                         )
                         async with reload_lock:
@@ -521,7 +498,6 @@ async def serve_async(
                 async with reload_lock:
                     previous_provider = resources.active_provider
                     previous_http = resources.provider_http
-                    previous_sandbox = resources.sandbox
                     previous_tasks = tuple(sched._bg_tasks)
                     next_provider: ModelProvider | None = None
                     next_http: httpx.AsyncClient | None = None
@@ -537,7 +513,7 @@ async def serve_async(
                             cfg=next_cfg,
                             store=store,
                             ledger=ledger,
-                            yomi=yomi,
+                            extension_engine=extension_engine,
                             env=next_env,
                             callback_http=cb_http,
                             lark_cli_available=(
@@ -583,11 +559,6 @@ async def serve_async(
                             resources,
                             next_provider,
                             next_http,
-                            sandbox=(
-                                next_configured.sandbox
-                                if next_configured is not None
-                                else None
-                            ),
                         )
                         logger.exception(
                             "Failed to reload Nika config; keeping current"
@@ -605,7 +576,6 @@ async def serve_async(
                     sched._register_orchestration_tools()
                     resources.active_provider = next_provider
                     resources.provider_http = next_http
-                    resources.sandbox = next_configured.sandbox
                     sched.set_provider(next_provider)
                     sched.set_provider_resolver(next_resolver)
                     maintenance.reconfigure(next_cfg, next_dreaming)
@@ -614,7 +584,6 @@ async def serve_async(
                         previous_provider,
                         previous_http,
                         wait_for=previous_tasks,
-                        sandbox=previous_sandbox,
                     )
                     status_state["config_reloads"] += 1
 
@@ -627,7 +596,6 @@ async def serve_async(
                 status_state,
                 mem_dir,
                 ledger,
-                probe_cmd=runtime_hooks.probe_cmd,
                 memory_head=runtime_hooks.memory_head,
             )
             server = _build_serve_http(
@@ -658,7 +626,7 @@ async def serve_async(
             resources.server = server
             resources.listener = listener
             resources.ws_bridge = ws_bridge
-            resources.yomi = yomi
+            resources.extension_engine = extension_engine
             resources.poll_task = poll_task
             resources.hup_registered = hup_registered
     finally:
