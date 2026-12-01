@@ -1,4 +1,4 @@
-"""Yomi filesystem extension engine: live chmod ±x hooks/ and dynamic tools/.
+"""Filesystem extension engine: live chmod ±x hooks/ and dynamic tools/.
 
 Spec / Ownership:
 - Scans ~/.nika/extensions/hooks/{pre_tool_use,turn_start,turn_end,daemon_up,
@@ -33,6 +33,7 @@ from nextloop import (
 from .contracts import ORCHESTRATION_TOOLS
 from .proc import run_bounded_process
 from .tools import NikaToolRuntime
+from .workspace import _sanitize_env
 
 HOOK_VETO_EXIT_CODE = 2
 
@@ -62,7 +63,11 @@ async def _exec_hook_script(
     script: Path, payload_bytes: bytes, max_seconds: float
 ) -> tuple[int | None, str, str, bool]:
     result = await run_bounded_process(
-        [str(script)], stdin_bytes=payload_bytes, max_seconds=max_seconds
+        [str(script)],
+        stdin_bytes=payload_bytes,
+        max_seconds=max_seconds,
+        cwd=script.parent,
+        env=_sanitize_env(os.environ),
     )
     if result.timed_out:
         return None, "", f"Hook timed out after {max_seconds}s", True
@@ -91,7 +96,9 @@ def _read_tool_spec(entry: Path) -> ToolSpec:
     jsonschema.Draft202012Validator.check_schema(parameters)
     return ToolSpec(
         name=name.strip(),
-        description=str(meta.get("description", "Custom Yomi tool")),
+        description=str(
+            meta.get("description", "Custom filesystem extension tool")
+        ),
         parameters=parameters,
         mode=ToolExecutionMode.EXCLUSIVE,
         effect=ToolEffect.NON_IDEMPOTENT,
@@ -120,7 +127,7 @@ def _extension_handler(
     return _invoke
 
 
-class YomiExtensionEngine:
+class FilesystemExtensionEngine:
     """Zero-restart filesystem hook & tool extension loader."""
 
     def __init__(

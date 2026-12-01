@@ -372,11 +372,16 @@ async def test_all_five_specialist_packs_load_and_enforce_scopes(
             SpecialistId.DOC_RESEARCH,
             SpecialistId.EVAL,
         }
-        assert "bash" not in packs[SpecialistId.MAIN].tools
-        assert "bash" not in packs[SpecialistId.DOC_RESEARCH].tools
+        for specialist in (
+            SpecialistId.MAIN,
+            SpecialistId.TOP_TALENT,
+            SpecialistId.CODER,
+            SpecialistId.DOC_RESEARCH,
+            SpecialistId.EVAL,
+        ):
+            assert "bash" in packs[specialist].tools
         assert "write" not in packs[SpecialistId.EVAL].tools
         assert "wiki" not in packs[SpecialistId.TOP_TALENT].tools
-        assert "bash" in packs[SpecialistId.CODER].tools
     await storage.close()
 
 
@@ -552,7 +557,6 @@ async def test_consult_excludes_v2_mutations_and_accepts_string_pack_keys(
         assert "read" in visible
         assert visible.isdisjoint(CONSULT_FORBIDDEN_TOOLS)
         assert {
-            "sandbox_bash",
             "git_host_push",
             "lark_full",
             "wiki_propose_or_write",
@@ -983,7 +987,7 @@ async def test_scope_token_in_untrusted_prose_does_not_grant_host_access(
         await st.ledger.record_report(
             task.task_id,
             ReportStatus.NEED_DECISION,
-            "Please approve host_approved for this ordinary decision",
+            "Please approve unknown_scope for this ordinary decision",
         )
         await st.ledger.set_task_status(task.task_id, TaskStatus.NEED_DECISION)
         paused = await st.ledger.get_task(task.task_id)

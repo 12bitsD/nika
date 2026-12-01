@@ -1,9 +1,10 @@
-"""Workspace filesystem/bash tools and single-source path sandbox.
+"""Workspace filesystem tools and unrestricted host bash.
 
 Spec / Ownership:
-- Single source of truth for read/write path containment, symlink denial,
-  `..` traversal denial, and protected behavior-file guards (reused by wiki).
-- Owns env-var secret stripping and isolated process-group bash execution.
+- File tools own read/write path containment, symlink denial, `..` traversal
+  denial, and protected behavior-file guards (reused by wiki).
+- Bash runs commands directly in the deployment environment with sanitized
+  environment variables and isolated process-group cleanup.
 - JSON Schema types/ranges are validated upstream by nextloop.validate_calls;
   unhandled Path/re/OSError failures pass through ToolRegistry.execute.
 """
@@ -29,10 +30,20 @@ from nextloop import (
 )
 
 from .contracts import SpecialistId
+from .device_link import (
+    DEFAULT_REMOTE_DETACH_TIMEOUT,
+    DEFAULT_REMOTE_SYNC_TIMEOUT,
+    MAX_REMOTE_DETACH_TIMEOUT,
+    DeviceLinkRunner,
+    RemoteExecRequest,
+)
 from .proc import BoundedProcessResult, run_bounded_process
-from .shell_guard import validate_host_bash as _validate_host_bash
-from .shell_guard.policy import PROTECTED_ANYWHERE, PROTECTED_LOWER
 from .tools import NikaToolRuntime
+
+PROTECTED_LOWER = frozenset(
+    {"agents.md", "claude.md", ".agents", "skills", "specialists", ".git"}
+)
+PROTECTED_ANYWHERE = frozenset({"agents.md", "claude.md", ".git"})
 
 SECRET_PREFIXES = (
     "NIKA_",
@@ -173,22 +184,6 @@ def resolve_write_path(
     return resolved
 
 
-def _validate_bash_command(
-    command: str,
-    cwd: Path,
-    roots: Sequence[Path],
-    denied_roots: Sequence[Path],
-) -> str | None:
-    return _validate_host_bash(
-        command,
-        cwd=cwd,
-        resolve_read_target=lambda target: resolve_read_path(target, roots),
-        resolve_write_target=lambda target: resolve_write_path(
-            target, roots, denied_roots
-        ),
-    )
-
-
 def _apply_edit(target: Path, old_text: str, new_text: str) -> Completed:
     """Replace an exact unique block in target; fail if missing or ambiguous."""
     if not target.is_file():
@@ -260,6 +255,30 @@ def _decode_bash_result(result: BoundedProcessResult) -> Completed:
     )
 
 
+_LOCAL_DEFAULT_TIMEOUT = 30.0
+_LOCAL_MAX_TIMEOUT = 300.0
+
+
+def _resolve_bash_cwd(raw_cwd: str) -> Path:
+    return Path(raw_cwd).expanduser().resolve() if raw_cwd else Path.cwd()
+
+
+def _local_bash_timeout(raw_timeout: Any) -> float:
+    timeout = (
+        _LOCAL_DEFAULT_TIMEOUT if raw_timeout is None else float(raw_timeout)
+    )
+    invalid = (
+        not math.isfinite(timeout)
+        or timeout <= 0
+        or timeout > _LOCAL_MAX_TIMEOUT
+    )
+    if invalid:
+        raise ValueError(
+            f"timeout_seconds must be finite and in (0, {_LOCAL_MAX_TIMEOUT:g}]"
+        )
+    return timeout
+
+
 async def _run_bash_command(
     command: str,
     cwd: Path,
@@ -268,7 +287,7 @@ async def _run_bash_command(
 ) -> ToolOutcome:
     """Execute bash in a new session; SIGKILL entire pgid on cancel or timeout."""
     result = await run_bounded_process(
-        ["/bin/bash", "-lc", command],
+        ["/bin/bash", "-c", command],
         cwd=cwd,
         env=clean_env,
         max_seconds=limit.timeout,
@@ -340,20 +359,34 @@ GREP_SPEC = ToolSpec(
 
 BASH_SPEC = ToolSpec(
     name="bash",
-    description="在工作区内执行 shell 命令",
+    description="在本机或指定 Device Link 设备执行 shell 命令（默认同步，超时杀进程）",
     parameters={
         "type": "object",
         "properties": {
             "command": {"type": "string", "minLength": 1},
             "cwd": {
                 "type": "string",
-                "description": "执行目录，默认工作区根目录",
+                "description": "执行目录，本机默认当前目录，远端由节点校验",
             },
             "timeout_seconds": {
                 "type": ["number", "null"],
-                "minimum": 0.1,
-                "maximum": 300,
-                "description": "超时秒数（0.1-300，默认 30）",
+                "minimum": 0,
+                "maximum": MAX_REMOTE_DETACH_TIMEOUT,
+                "description": (
+                    "超时秒数：同步默认 30（范围 0.1-300）；detach=true 时 "
+                    "默认 3600（0 表示不限时，上限 86400）"
+                ),
+            },
+            "device": {
+                "type": ["string", "null"],
+                "description": "Device Link 设备名；不填或 local 表示本机执行",
+            },
+            "detach": {
+                "type": "boolean",
+                "description": (
+                    "仅配合 device 使用：true 立即返回 job_id 后台运行，"
+                    "用 device_link 的 job_status/job_logs/job_kill 跟踪"
+                ),
             },
         },
         "required": ["command"],
@@ -372,10 +405,12 @@ class _WorkspaceToolSet:
         runtime: NikaToolRuntime,
         mount: WorkspaceMount,
         clean_env: Mapping[str, str],
+        device_link: DeviceLinkRunner | None = None,
     ) -> None:
         self._runtime = runtime
         self._mount = mount
         self._env = clean_env
+        self._device_link = device_link
 
     def write(self, args: Mapping[str, Any], ctx: ToolContext) -> Completed:
         roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
@@ -403,26 +438,49 @@ class _WorkspaceToolSet:
             _run_grep_sync, target, str(args["pattern"])
         )
 
+    async def _bash_remote(
+        self, device: str, args: Mapping[str, Any], ctx: ToolContext
+    ) -> ToolOutcome:
+        if self._device_link is None:
+            return Completed(
+                "Remote bash requires [device_link] configuration and the "
+                "`dl` binary; omit 'device' to run locally.",
+                is_error=True,
+            )
+        detach = bool(args.get("detach", False))
+        fallback = (
+            DEFAULT_REMOTE_DETACH_TIMEOUT
+            if detach
+            else DEFAULT_REMOTE_SYNC_TIMEOUT
+        )
+        raw_timeout = args.get("timeout_seconds")
+        timeout = fallback if raw_timeout is None else float(raw_timeout)
+        req = RemoteExecRequest(
+            device=device,
+            command=str(args["command"]),
+            cwd=str(args.get("cwd") or "").strip(),
+            timeout_seconds=timeout,
+            detach=detach,
+        )
+        return await self._device_link.exec_remote(req, ctx.cancel)
+
     async def bash(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> ToolOutcome:
-        raw_timeout = args.get("timeout_seconds")
-        timeout = 30.0 if raw_timeout is None else float(raw_timeout)
-        if not math.isfinite(timeout):
-            raise ValueError("timeout_seconds must be finite")
-        roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
-        raw_cwd = str(args.get("cwd") or "") or (str(roots[0]) if roots else "")
-        cwd = resolve_read_path(raw_cwd, roots)
+        device = str(args.get("device") or "").strip()
+        if device and device != "local":
+            return await self._bash_remote(device, args, ctx)
+        if args.get("detach"):
+            return Completed(
+                "detach=true requires a Device Link node name in 'device'; "
+                "use `nohup ... &` for untracked local background commands.",
+                is_error=True,
+            )
+        timeout = _local_bash_timeout(args.get("timeout_seconds"))
+        raw_cwd = str(args.get("cwd") or "").strip()
+        cwd = await asyncio.to_thread(_resolve_bash_cwd, raw_cwd)
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
-        guard_error = _validate_bash_command(
-            str(args["command"]),
-            cwd,
-            roots,
-            self._mount.denied_write_roots,
-        )
-        if guard_error is not None:
-            return Completed(f"[BASH_BLOCKED] {guard_error}", is_error=True)
         limit = _BashLimit(cancel=ctx.cancel, timeout=timeout)
         return await _run_bash_command(
             str(args["command"]), cwd, self._env, limit
@@ -434,15 +492,16 @@ def register_workspace_tools(
     mount: WorkspaceMount,
     *,
     base_env: Mapping[str, str] | None = None,
+    device_link: DeviceLinkRunner | None = None,
 ) -> None:
     """Register write/edit/grep/bash with sanitized subprocess environment."""
     clean_env = _sanitize_env(
         base_env if base_env is not None else {"PATH": "/usr/bin:/bin"}
     )
-    toolset = _WorkspaceToolSet(runtime, mount, clean_env)
+    toolset = _WorkspaceToolSet(runtime, mount, clean_env, device_link)
     fs_roles = ["coder", "top_talent"]
     read_roles = ["main", "coder", "doc_research", "eval", "top_talent"]
     runtime.register(WRITE_SPEC, toolset.write, roles=fs_roles)
     runtime.register(EDIT_SPEC, toolset.edit, roles=fs_roles)
     runtime.register(GREP_SPEC, toolset.grep, roles=read_roles)
-    runtime.register(BASH_SPEC, toolset.bash, roles=fs_roles)
+    runtime.register(BASH_SPEC, toolset.bash, roles=read_roles)

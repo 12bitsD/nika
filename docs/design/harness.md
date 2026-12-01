@@ -18,7 +18,7 @@ Status: **Accepted personal superagent harness baseline (2026-11-24)**. Extends 
                      ▼
 [Capabilities]       ① Native tools (Dual-Wiki, local FS, Pocket RPC, internal orchestration)
                      ② MCP / HTTP plugins (Feishu Docs, third-party MCP servers)
-                     ③ Device Link bridge (deferred until the standalone protocol ships)
+                     ③ Device Link bridge (`device_link`, `device_transfer`, `bash(device=...)`)
 ```
 
 A sidecar, physically separate **RSI repository** evaluates failure trajectories offline and evolves Specialist Config Packs; it never runs inside the online Turn loop.
@@ -94,12 +94,12 @@ All model-initiated actions flow through `NikaToolRuntime` (role visibility + sp
   - **Dual-repo Wiki (`wiki`):** Nika mounts the user's two existing Git-backed knowledge repositories directly—a **work Wiki** (`workwiki`) and a **personal Wiki** (`0h`)—with zero migration and **no third private Wiki schema**. `wiki(action="search")` runs `ripgrep` across both repos and returns matched snippets + `## H2` line ranges for targeted `read`; `upsert` / `revert` issue native Git commits / reverts per repo under `wiki_git_lock`, emitting a one-line `repo:path@short_sha` receipt.
   - **Local workspace:** `read`, `edit`, `write`, `grep`, `bash`.
   - **Pocket (`pocket(method, params)`, `main` only):** Direct HTTP `POST {POCKET_URL}/v1/rpc/{method}` with a scoped agent token—**no MCP wrapper**. Read methods (`event.list`, `todo.list`) are `parallel`; mutating methods auto-generate `request_id` and run as `exclusive`. `409 CLOUD_LOCKED` (phone-local lock) is returned verbatim to the model.
-- **Channel ② — MCP / HTTP plugins:** `feishu_doc` (targeted H2 `block_replace` / `append` via `lark-cli` with `revision_id` optimistic locking—never full-document `overwrite`—plus mandatory read-back verification), Yomi filesystem extension tools (reserved built-in/orchestration names rejected), and standard third-party MCP servers configured in `nextloop`.
-- **Channel ③ — Device Link (deferred):** Cross-Pod / Mac / Windows / Linux node control is developed as a standalone protocol and repository first (device naming, `alive / missed`, remote Exec, `≤500MB` file transfer). Nika's tool bridge is designed only after Device Link ships.
+- **Channel ② — MCP / HTTP plugins:** `feishu_doc` (targeted H2 `block_replace` / `append` via `lark-cli` with `revision_id` optimistic locking—never full-document `overwrite`—plus mandatory read-back verification), filesystem extension tools (reserved built-in/orchestration names rejected), and standard third-party MCP servers configured in `nextloop`.
+- **Channel ③ — Device Link (`src/nika/device_link.py`):** Wraps the standalone [`device-link`](https://github.com/12bitsD/device-link) `dl` controller binary for cross-Pod / Mac / Windows / Linux control (device naming, `alive / missed`, remote exec, `≤500MB` file transfer). `device_link` manages nodes (`ls` / `invite` / `ttl` / `rm`) and detached jobs (`job_status` / `job_logs` / `job_kill`); `device_transfer` streams `cp` / `status` / `cancel`; `bash(device="<name>", detach=?)` routes shell execution to a node (synchronous by default, killed on `timeout_seconds`). `DL_TOKEN` is injected only into `dl` child processes.
 
 ## 6. Settled operational & edge-case contracts (2026-11-24)
 
-1. **Deployment topology (local-first):** The self-hosted Nika daemon runs as a **long-lived local macOS process** (`launchd` / CLI), reading and writing the work (`workwiki`) and personal (`0h`) Wiki repos directly on disk with zero Git-sync middleware. A single HTTPS tunnel/reverse-proxy endpoint exposes `/webhooks/feishu` and `/webhooks/pocket` to external services. Remote Pods are only execution targets for `coder` later via Device Link.
+1. **Deployment topology (local-first):** The self-hosted Nika daemon runs as a **long-lived local macOS process** (`launchd` / CLI), reading and writing the work (`workwiki`) and personal (`0h`) Wiki repos directly on disk with zero Git-sync middleware. A single HTTPS tunnel/reverse-proxy endpoint exposes `/webhooks/feishu` and `/webhooks/pocket` to external services. Remote Pods / Mac / Windows / Linux nodes are execution targets for specialists via Device Link (`bash(device=...)` and `device_transfer`).
 2. **Follow-ups after Task close:** `threads` retains `last_specialist` and `last_task_id` after `report_task` closes and recycles a Session. A follow-up on the same `thread_key` with no active Task spawns a **fresh Session with the same specialist pack**, auto-hydrating the last N messages of the prior Task Session from `session_events`—without bouncing through `main`. Only an explicit topic switch or `handoff` returns the thread to `main`.
 3. **Stop & out-of-scope handoff:**
    - Scheduler intercepts `/stop` (and explicit cancel commands) at ingress by `thread_key` and calls `AgentLoop.cancel(session_id)` directly—no extra LLM tool needed.

@@ -441,7 +441,8 @@ class PocketAdapter:
                     )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
-                        "Pocket callback delivered; Feishu escalation failed: %s",
+                        "Pocket callback delivered; Feishu escalation "
+                        "failed: %s",
                         exc,
                     )
             else:

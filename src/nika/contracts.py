@@ -27,8 +27,9 @@ CONSULT_FORBIDDEN_TOOLS = frozenset(
         "write",
         "edit",
         "bash",
-        "sandbox_bash",
         "git_host_push",
+        "device_link",
+        "device_transfer",
         "pocket",
         "lark_full",
         "wiki_propose_or_write",
@@ -98,7 +99,6 @@ class IngressSource(StrEnum):
 class ApprovalScope(StrEnum):
     GIT_HOST_PUSH = "git_host_push"
     LARK_HIGH_RISK = "lark_high_risk"
-    HOST_APPROVED = "host_approved"
     WIKI_CURATE = "wiki_curate"
 
 

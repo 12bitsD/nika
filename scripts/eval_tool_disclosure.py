@@ -39,8 +39,8 @@ from nextloop import (
 from nika.config import (
     NikaConfig,
     RuntimePathsConfig,
-    SandboxConfig,
     WikiRepoConfig,
+    WorkspaceConfig,
 )
 from nika.contracts import (
     IngressEnvelope,
@@ -50,6 +50,7 @@ from nika.contracts import (
 )
 from nika.daemon.assembly import _assemble_serve_tool_runtime
 from nika.db import NikaLedger
+from nika.delivery import SchedulerDeps
 from nika.eval.fixtures import (
     InMemoryFeishuDocStore,
     LocalPocketContractServer,
@@ -60,12 +61,11 @@ from nika.eval.runner import (
     build_openai_provider,
     load_provider_settings,
 )
-from nika.extensions import YomiExtensionEngine
+from nika.extensions import FilesystemExtensionEngine
 from nika.feishu import RecordedFeishuTransport
 from nika.ledger_records import TaskRecord
 from nika.packs import SpecialistPack, load_specialist_packs
-from nika.sandbox import SandboxManager
-from nika.scheduler import NikaScheduler, SchedulerDeps
+from nika.scheduler import NikaScheduler
 from nika.tool_compact import CompactToolRuntime
 from nika.tool_disclosure import DisclosureToolRuntime
 
@@ -395,7 +395,9 @@ def _register_target_mcp_tools(
     runtime.register(
         ToolSpec(
             name="mcp_crm_create_refund",
-            description="Create a CRM refund order for a verified customer order",
+            description=(
+                "Create a CRM refund order for a verified customer order"
+            ),
             parameters={
                 "type": "object",
                 "properties": {
@@ -535,8 +537,8 @@ def _make_eval_config(root: Path, work: Path, personal: Path) -> NikaConfig:
             "work": WikiRepoConfig(name="work", root_path=work),
             "personal": WikiRepoConfig(name="personal", root_path=personal),
         },
-        sandbox=SandboxConfig(
-            workspace_roots=(root / "ws",),
+        workspace=WorkspaceConfig(
+            roots=(root / "ws",),
             scratch_root=root / "scratch",
         ),
     )
@@ -563,9 +565,10 @@ async def _build_env(
         cfg=cfg,
         store=store,
         ledger=ledger,
-        sandbox=SandboxManager(cfg.sandbox),
         wiki_registry=None,
-        yomi=YomiExtensionEngine(root / "home" / "extensions"),
+        extension_engine=FilesystemExtensionEngine(
+            root / "home" / "extensions"
+        ),
         env={
             "NIKA_POCKET_BASE_URL": "http://pocket.local",
             "NIKA_POCKET_TOKEN": "tok",

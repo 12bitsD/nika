@@ -135,6 +135,8 @@ def _m1_all_packs() -> dict[SpecialistId, Any]:
             "edit",
             "grep",
             "bash",
+            "device_link",
+            "device_transfer",
             "feishu_doc",
             "pocket",
             "session_ctl",
@@ -319,7 +321,7 @@ async def test_web_auth_lockout_proxy_cookie_pwa_and_large_upload(
             scheduler=sched,
             ledger=ledger,
             attachments=atts,
-            status_provider=lambda: {"ws": "ok", "sandbox": "ready"},
+            status_provider=lambda: {"ws": "ok", "execution": "ready"},
         )
     )
     port = await srv.start("127.0.0.1", 0)
@@ -837,7 +839,9 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                     "/api/attachments",
                     content=_multipart_chunks(),
                     headers={
-                        "Content-Type": "multipart/form-data; boundary=nika-boundary"
+                        "Content-Type": (
+                            "multipart/form-data; boundary=nika-boundary"
+                        )
                     },
                 )
                 assert chunked.status_code == 413
@@ -846,7 +850,9 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                     "/api/attachments",
                     content=b"--nika-boundary\r\n",
                     headers={
-                        "Content-Type": "multipart/form-data; boundary=nika-boundary"
+                        "Content-Type": (
+                            "multipart/form-data; boundary=nika-boundary"
+                        )
                     },
                 )
                 assert malformed.status_code == 400

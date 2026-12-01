@@ -11,7 +11,7 @@ import signal
 import sqlite3
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -34,7 +34,6 @@ from .config import (
     home_layout,
     load_nika_config,
     load_secrets_env,
-    validate_colima_mount_paths,
 )
 from .contracts import verify_nextloop_version
 from .daemon.assembly import (
@@ -50,7 +49,6 @@ from .daemon.assembly import (
 from .daemon.lifecycle import (
     _close_model_provider,
     _memory_git_head,
-    _probe_cmd_ok,
 )
 from .db import NikaLedger
 from .eval.runner import (
@@ -58,7 +56,7 @@ from .eval.runner import (
     build_openai_provider,
     load_provider_settings,
 )
-from .extensions import YomiExtensionEngine
+from .extensions import FilesystemExtensionEngine
 from .feishu import FeishuTransport
 from .packs import load_specialist_packs
 from .scheduler import NikaScheduler, SchedulerDeps
@@ -146,7 +144,9 @@ async def _check_serve_assembly(
             cfg=cfg,
             store=store,
             ledger=ledger,
-            yomi=YomiExtensionEngine(cfg.runtime.extensions_dir),
+            extension_engine=FilesystemExtensionEngine(
+                cfg.runtime.extensions_dir
+            ),
             env=merged_env,
             callback_http=callback_http,
         )
@@ -178,8 +178,6 @@ async def _check_serve_assembly(
             await _close_model_provider(provider)
         if provider_http is not None:
             await provider_http.aclose()
-        if configured is not None:
-            await configured.sandbox.close_all()
         await callback_http.aclose()
         store.close()
         await ledger.close()
@@ -195,14 +193,7 @@ def _resolve_check_config_path(
     return candidate if candidate.is_file() else None
 
 
-def _cmd_check(
-    ns: argparse.Namespace,
-    env: Mapping[str, str],
-    *,
-    mount_validator: Callable[[tuple[Path, ...]], list[str]] = (
-        validate_colima_mount_paths
-    ),
-) -> int:
+def _cmd_check(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     """Validate the production serve assembly and local boot prerequisites."""
     repo_root = Path(ns.repo_root)
     verify_nextloop_version()
@@ -210,18 +201,9 @@ def _cmd_check(
     db_path = _resolve_db_path(
         str(ns.db), _CliEnv(env).home.root, env, config_path=cfg_path
     )
-    mount_errors: list[str] = []
     assembly: dict[str, Any] = {}
     assembly_error = ""
     if cfg_path is not None:
-        cfg = load_nika_config(cfg_path)
-        mount_errors = mount_validator(
-            (
-                *cfg.sandbox.workspace_roots,
-                cfg.sandbox.scratch_root,
-                cfg.runtime.attachments_dir,
-            )
-        )
         try:
             assembly = asyncio.run(
                 _check_serve_assembly(repo_root, cfg_path, db_path, env)
@@ -236,12 +218,11 @@ def _cmd_check(
         )
         assembly = {"specialists": sorted(str(k) for k in packs)}
         asyncio.run(NikaLedger(db_path).close())
-    failed = bool(mount_errors or assembly_error)
+    failed = bool(assembly_error)
     payload: dict[str, Any] = {
         "status": "error" if failed else "ok",
         "nextloop": pkg_version("nextloop"),
         "db": str(db_path),
-        "mount_errors": mount_errors,
         **assembly,
     }
     if assembly_error:
@@ -266,10 +247,9 @@ def _cmd_status(
     ns: argparse.Namespace,
     env: Mapping[str, str],
     *,
-    probe_cmd: Callable[[Sequence[str]], bool] = _probe_cmd_ok,
     memory_head: Callable[[Path | None], str] = _memory_git_head,
 ) -> int:
-    """Print structured JSON runtime health: DB, usage, Docker, and memory."""
+    """Print structured JSON runtime health: DB, usage, and memory."""
     del env
     cfg_path = Path(ns.config).expanduser() if ns.config else None
     cfg = load_nika_config(cfg_path)
@@ -282,22 +262,18 @@ def _cmd_status(
             _status_db_snapshot(db_path, day)
         )
     mem_head = memory_head(cfg.runtime.memory_dir)
-    docker_ok = probe_cmd(["docker", "info", "--format", "{{.ID}}"])
     alerts: list[str] = []
     if (
         cfg.budget.daily_warn_usd > 0
         and float(usage.get("est_cost_usd", 0.0)) >= cfg.budget.daily_warn_usd
     ):
         alerts.append("daily_budget_exceeded")
-    if not docker_ok:
-        alerts.append("docker_unavailable")
     print(
         json.dumps(
             {
                 "status": "ok",
                 "nextloop": pkg_version("nextloop"),
                 "db_exists": db_path.is_file(),
-                "docker_ready": docker_ok,
                 "memory_head": mem_head,
                 "daily_usage": usage,
                 "latest_dreamed_at": latest_dreamed_at,
@@ -387,7 +363,9 @@ def _cmd_backup(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     if raw_mem:
         mem_dir = Path(raw_mem).expanduser().resolve()
         if (mem_dir / ".git").exists():
-            bundle_path = out_path.with_suffix(out_path.suffix + ".memory.bundle")
+            bundle_path = out_path.with_suffix(
+                out_path.suffix + ".memory.bundle"
+            )
             subprocess.run(
                 ["git", "bundle", "create", str(bundle_path), "--all"],
                 cwd=mem_dir,

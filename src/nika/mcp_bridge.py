@@ -34,7 +34,8 @@ def build_nextloop_mcp_configs(
         if not srv.command:
             if srv.target:
                 logger.warning(
-                    "Skipping target-only MCP entry '%s': a command is required",
+                    "Skipping target-only MCP entry '%s': a command is "
+                    "required",
                     name,
                 )
             continue

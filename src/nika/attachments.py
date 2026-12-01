@@ -72,9 +72,11 @@ def infer_attachment_kind(mime_type: str, filename: str) -> AttachmentKind:
     """Classify an attachment as image, audio, or generic file."""
     mt = mime_type.lower().strip()
     ext = Path(filename).suffix.lower()
-    if mt.startswith("image/") or ext in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+    image_exts = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+    audio_exts = (".opus", ".ogg", ".mp3", ".wav", ".m4a")
+    if mt.startswith("image/") or ext in image_exts:
         return "image"
-    if mt.startswith("audio/") or ext in (".opus", ".ogg", ".mp3", ".wav", ".m4a"):
+    if mt.startswith("audio/") or ext in audio_exts:
         return "audio"
     return "file"
 
@@ -170,7 +172,9 @@ class AttachmentStore:
         data_path = self.resolve_path(ref)
         metadata = _metadata_path(data_path)
         if metadata.is_symlink():
-            raise PermissionError(f"Unsafe attachment metadata: {ref.local_path}")
+            raise PermissionError(
+                f"Unsafe attachment metadata: {ref.local_path}"
+            )
         payload = {
             "attachment_id": ref.attachment_id,
             "kind": ref.kind,

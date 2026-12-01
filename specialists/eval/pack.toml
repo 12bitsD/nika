@@ -5,6 +5,9 @@ event_schema = "1.1"
 tools = [
   "read",
   "grep",
+  "bash",
+  "device_link",
+  "device_transfer",
   "report_task",
 ]
 skills = []
