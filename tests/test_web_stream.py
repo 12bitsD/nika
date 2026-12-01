@@ -1,0 +1,210 @@
+"""Behavioral tests for incremental streaming, HTML preview, and smart scroll."""
+
+from __future__ import annotations
+
+from support import STATIC_URI as _STATIC
+from support import run_web_module as _run_node
+
+
+def test_stream_smooths_partial_fence_and_unconfirmed_table() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        "const results = {\n"
+        "  oneTick: smoothStreamingText('Intro\\n\\n`'),\n"
+        "  twoTicks: smoothStreamingText('Intro\\n\\n``'),\n"
+        "  openFence: smoothStreamingText('```python\\ndef x():'),\n"
+        "  pendingTable: smoothStreamingText('Hi\\n\\n| A | B |'),\n"
+        "  tableDone: smoothStreamingText('| A |\\n|---|\\n| 1 |'),\n"
+        "};\n"
+        "process.stdout.write(JSON.stringify(results));"
+    )
+    assert out["oneTick"] == "Intro\n\n"
+    assert out["twoTicks"] == "Intro\n\n"
+    assert out["openFence"].rstrip().endswith("```")
+    assert out["pendingTable"] == "Hi\n\n"
+    assert "| 1 |" in out["tableDone"]
+
+
+def test_stream_fence_ignores_info_string_inside_code_block() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        "const innerOpen = '```markdown\\n你可以这样写：\\n```python\\ncode...';\n"
+        "const stillOpen = smoothStreamingText(innerOpen);\n"
+        "const nested = '```markdown\\n示例：\\n```js\\nconsole.log(1)\\n```\\n';\n"
+        "const closed = smoothStreamingText(nested + '结尾');\n"
+        "const tilde = smoothStreamingText('~~~\\n```\\nbody');\n"
+        "process.stdout.write(JSON.stringify({ nested, stillOpen, closed, tilde }));"
+    )
+    expected_open = "```markdown\n你可以这样写：\n```python\ncode...\n```"
+    assert out["stillOpen"] == expected_open
+    assert out["closed"] == out["nested"] + "结尾"
+    assert out["tilde"] == "~~~\n```\nbody\n~~~"
+
+
+def test_stream_keeps_pipe_operator_paragraph_visible() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  orExpr: smoothStreamingText('前言\\n\\n使用 a || b 表示或'),\n"
+        "  tableRow: smoothStreamingText('前言\\n\\n| A | B |'),\n"
+        "  trailingPipe: smoothStreamingText('前言\\n\\nA | B |'),\n"
+        "}));"
+    )
+    assert out["orExpr"] == "前言\n\n使用 a || b 表示或"
+    assert out["tableRow"] == "前言\n\n"
+    assert out["trailingPipe"] == "前言\n\n"
+
+
+def test_stream_view_reuses_settled_dom_and_updates_changed_tail() -> None:
+    out = _run_node(
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        "const host = new FakeEl();\n"
+        "const view = new MarkdownStreamView(fakeDoc, host);\n"
+        "view.update('# Title\\n\\nFirst para.\\n\\n```python\\ndef ', true);\n"
+        "const titleEl = host.children[0];\n"
+        "const paraEl = host.children[1];\n"
+        "const midCodeHtml = host.children[2].innerHTML;\n"
+        "view.update('# Title\\n\\nFirst para.\\n\\n```python\\ndef x():'\n"
+        "  + '\\n  return 1\\n```\\n\\nSecond para.', true);\n"
+        "const keptTitle = host.children[0] === titleEl;\n"
+        "const keptPara = host.children[1] === paraEl;\n"
+        "const codeChanged = host.children[2].innerHTML !== midCodeHtml;\n"
+        "view.finish('# Title\\n\\nFirst para.\\n\\n```python\\ndef x():'\n"
+        "  + '\\n  return 1\\n```\\n\\nSecond para.');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  keptTitle, keptPara, codeChanged, count: host.children.length,\n"
+        "  midCodeHtml, finalHtml: host.innerHTML || host.children.map(\n"
+        "    (c) => c.innerHTML).join(''),\n"
+        "}));"
+    )
+    assert out["keptTitle"] is True
+    assert out["keptPara"] is True
+    assert out["codeChanged"] is True
+    assert "hljs-keyword" in out["midCodeHtml"]
+    assert out["count"] == 4
+    assert "Second para." in out["finalHtml"]
+
+
+def test_feed_view_flushes_concurrent_turn_deltas_after_peer_final() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const rafs = new Map();\n"
+        "let nextId = 1;\n"
+        "globalThis.requestAnimationFrame = (fn) => {\n"
+        "  const id = nextId++; rafs.set(id, fn); return id;\n"
+        "};\n"
+        "globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "const emit = (kind, task_id, payload) => feed.applyEvent({\n"
+        "  kind, task_id, specialist: 'main', payload, seq: 1,\n"
+        "});\n"
+        "emit('text_delta', 'a', { delta: 'alpha' });\n"
+        "emit('text_delta', 'b', { delta: 'beta' });\n"
+        "emit('final', 'a', { text: 'alpha final' });\n"
+        "for (const fn of rafs.values()) { fn(); }\n"
+        "const viewB = feed.turns.get('b');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  bodyA: feed.turns.get('a').body?.innerHTML || '',\n"
+        "  bodyB: viewB.body?.innerHTML || '',\n"
+        "}));"
+    )
+    assert "alpha final" in out["bodyA"]
+    assert "beta" in out["bodyB"]
+
+
+def test_code_preview_toggles_sandboxed_iframe() -> None:
+    out = _run_node(
+        f"import {{ CodePreviewController }} from '{_STATIC}code_preview.js';\n"
+        "const feed = new FakeEl();\n"
+        "const block = feed.appendChild(new FakeEl('div'));\n"
+        "block.setAttribute('data-lang', 'xml');\n"
+        "const code = block.appendChild(new FakeEl('code'));\n"
+        "code.textContent = '<h1>Preview</h1><script>alert(1)</script>';\n"
+        "const btn = block.appendChild(new FakeEl('button'));\n"
+        "btn.setAttribute('data-code-preview', '');\n"
+        "const ctl = new CodePreviewController(fakeDoc, feed);\n"
+        "feed.listeners.click({ target: btn });\n"
+        "const frame = block.children.find((c) => c.tagName === 'IFRAME');\n"
+        "feed.listeners.click({ target: btn });\n"
+        "const afterToggle = block.children.some((c) => c.tagName === 'IFRAME');\n"
+        "const summary = frame\n"
+        "  ? { tagName: frame.tagName, attrs: frame.attrs } : null;\n"
+        "process.stdout.write(JSON.stringify({ frame: summary, afterToggle }));"
+    )
+    frame = out["frame"]
+    assert frame is not None
+    assert frame["attrs"].get("sandbox") == ""
+    assert "allow-scripts" not in frame["attrs"].get("sandbox", "")
+    assert "<h1>Preview</h1>" in frame["attrs"].get("srcdoc", "")
+    assert out["afterToggle"] is False
+
+
+def test_code_copy_falls_back_when_async_clipboard_missing() -> None:
+    out = _run_node(
+        f"import {{ CodePreviewController }} from '{_STATIC}code_preview.js';\n"
+        "const makeBlock = () => {\n"
+        "  const feed = new FakeEl();\n"
+        "  const block = feed.appendChild(new FakeEl('div'));\n"
+        "  block.setAttribute('data-lang', 'python');\n"
+        "  const code = block.appendChild(new FakeEl('code'));\n"
+        "  code.textContent = 'print(1)';\n"
+        "  const btn = block.appendChild(new FakeEl('button'));\n"
+        "  btn.setAttribute('data-code-copy', '');\n"
+        "  return { feed, btn };\n"
+        "};\n"
+        "const calls = [];\n"
+        "const docWithExec = Object.assign({}, fakeDoc, {\n"
+        "  execCommand: (cmd) => { calls.push(cmd); return true; },\n"
+        "});\n"
+        "const a = makeBlock();\n"
+        "new CodePreviewController(docWithExec, a.feed, { clipboard: null });\n"
+        "a.feed.listeners.click({ target: a.btn });\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const fallbackLabel = a.btn.textContent;\n"
+        "const b = makeBlock();\n"
+        "new CodePreviewController(fakeDoc, b.feed, { clipboard: null });\n"
+        "b.feed.listeners.click({ target: b.btn });\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  calls, fallbackLabel, unsupportedLabel: b.btn.textContent,\n"
+        "}));"
+    )
+    assert out["calls"] == ["copy"]
+    assert out["fallbackLabel"] == "[copied]"
+    assert out["unsupportedLabel"] == "[failed]"
+
+
+def test_smart_scroll_pauses_when_reading_up_and_resumes_on_pill() -> None:
+    out = _run_node(
+        f"import {{ SmartScrollController }} from '{_STATIC}smart_scroll.js';\n"
+        "const parent = new FakeEl();\n"
+        "const feed = parent.appendChild(new FakeEl());\n"
+        "feed.scrollHeight = 1000;\n"
+        "feed.clientHeight = 400;\n"
+        "const scroller = new SmartScrollController(fakeDoc, feed);\n"
+        "scroller.follow();\n"
+        "const pinnedTop = feed.scrollTop;\n"
+        "feed.scrollTop = 200;\n"
+        "feed.listeners.scroll();\n"
+        "scroller.follow();\n"
+        "const pausedTop = feed.scrollTop;\n"
+        "const pill = parent.children.find(\n"
+        "  (c) => c.className.includes('scroll-pill'));\n"
+        "const pillShown = !pill.className.includes('hidden');\n"
+        "pill.listeners.click();\n"
+        "scroller.follow();\n"
+        "const resumedTop = feed.scrollTop;\n"
+        "const pillHiddenAfter = pill.className.includes('hidden');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  pinnedTop, pausedTop, pillShown, resumedTop, pillHiddenAfter,\n"
+        "}));"
+    )
+    assert out["pinnedTop"] == 1000
+    assert out["pausedTop"] == 200
+    assert out["pillShown"] is True
+    assert out["resumedTop"] == 1000
+    assert out["pillHiddenAfter"] is True

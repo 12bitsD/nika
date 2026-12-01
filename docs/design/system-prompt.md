@@ -7,7 +7,7 @@ Status: **Accepted minimalist version (2026-11-06; tool catalog & disclosure upd
 Tool definitions are **not** embedded in the system prompt; the model receives them in this order ([ADR-0003](../adr/0003-tool-compaction-disclosure.md)):
 
 1. **Top-level `tools` field**: frozen per session. Self-explanatory parameter descriptions are pruned (**Tool Definition Compaction**—distinct from conversation history compaction in [compaction-prompt.md](compaction-prompt.md)). Under `[runtime] tool_disclosure = "auto"`, catalogs below 30 tools and 12 KB compacted bytes send compacted full schemas; larger catalogs pin `read`/`write`/`edit`/`grep`/`bash` (plus user-pinned tools) eager and defer the rest behind a short description + `refer` probe.
-2. **`system` prompt**: `RED_LINES.md` → role persona (`~/.nika/memory/roles/<role>.md` or `specialists/<role>/prompt.md`) → `MEMORY.md` (first 200 lines) → available Skills index.
+2. **`system` prompt**: `specialists/SYSTEM.md` → `specialists/<role>/AGENTS.md` → `MEMORY.md` (first 200 lines) → available Skills index.
 3. **`messages`**: conversation history, with `[RuntimeContext: ...]` soft awareness on the user turn and inline tool results (including on-demand schema disclosures and once-per-session optional-parameter hints).
 
 ## Consolidated Tool Catalog (Deep Orthogonal Tools)

@@ -5,6 +5,8 @@ __pycache__/
 .venv/
 .local/
 .tower/
+.artideck/
+.ryugi/
 dist/
 build/
 .pytest_cache/

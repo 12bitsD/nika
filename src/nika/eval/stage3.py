@@ -411,6 +411,67 @@ async def _f9_clean_context_blind_consult(
             await env.close()
 
 
+async def _f10_orchestrate_main_reviews_specialist(
+    provider: ModelProvider, repo_root: Path
+) -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory() as td:
+        env = _setup_stage3_env(Path(td), provider, repo_root)
+        env.sched.set_dispatch_mode("orchestrate")
+        target_py = env.ws / "calc_ops.py"
+        try:
+            q = (
+                f"派 coder 创建文件 {target_py}，写入函数 "
+                "`def mul(a: int, b: int) -> int: return a * b`，"
+                "你验收后再把结果告诉我。"
+            )
+            await env.feishu.handle_event(
+                FeishuInboundEvent(
+                    "m_f10_1", "ou_eval", "oc_f10", thread_id="omt_f10", text=q
+                )
+            )
+            await env.sched.drain()
+            agents = await env.ledger.get_card_agents("feishu:thread:omt_f10")
+            specs = {str(t.specialist): t for t in agents}
+            coder = specs.get("coder")
+            root_main = specs.get("main")
+            ok_state = (
+                target_py.is_file()
+                and coder is not None
+                and coder.status == TaskStatus.DONE
+                and root_main is not None
+                and root_main.status == TaskStatus.DONE
+                and coder.summary != env.transport.final_card_texts[-1]
+            )
+            if not ok_state or coder is None:
+                cards = env.transport.final_card_texts
+                return False, f"orchestrate state mismatch: cards={cards}"
+            focus = await env.ledger.get_focus_specialist(
+                "feishu:thread:omt_f10"
+            )
+            reply = env.transport.final_card_texts[-1]
+            verdict = await judge_delivery(
+                provider,
+                JudgeInput(
+                    query="派 coder 写 mul 函数并由 main 验收后汇报",
+                    evidence=(
+                        f"focus={focus}; coder_report={coder.summary}; "
+                        f"file_exists={target_py.is_file()}"
+                    ),
+                    delivered_text=reply,
+                    rubric=(
+                        "Reply comes from main after reviewing coder's report "
+                        "and confirms mul was created/verified."
+                    ),
+                ),
+            )
+            return (
+                verdict.passed and focus == "main",
+                f"focus={focus} judge={verdict.reason}",
+            )
+        finally:
+            await env.close()
+
+
 async def run_stage3_evals(
     provider: ModelProvider, repo_root: Path
 ) -> list[EvalCaseResult]:
@@ -437,6 +498,13 @@ async def run_stage3_evals(
                 "F9",
                 "F9_clean_context_blind_consult_peer",
                 lambda: _f9_clean_context_blind_consult(provider, repo_root),
+            ),
+            (
+                "F10",
+                "F10_orchestrate_main_reviews_specialist",
+                lambda: _f10_orchestrate_main_reviews_specialist(
+                    provider, repo_root
+                ),
             ),
         )
     )
