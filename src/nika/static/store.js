@@ -1,7 +1,6 @@
 export const DEFAULT_THREAD = 'web:default';
 export const SYS_TURN = '__sys__';
 const API_THREADS = '/api/threads/';
-export const CONTROL_PATH = '/control';
 const TITLE_MAX = 80;
 
 export const IDS = {

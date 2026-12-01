@@ -1,5 +1,5 @@
 import { headingSlug } from './escape.js';
-import { CONTROL_PATH, DEFAULT_THREAD, IDS, threadApiUrl } from './store.js';
+import { DEFAULT_THREAD, IDS, threadApiUrl } from './store.js';
 
 export function isImeComposing(event) {
   return Boolean(event.isComposing || event.keyCode === 229);
@@ -18,7 +18,7 @@ export function threadFromHash() {
 }
 
 export function postControl(threadKey, payload, api = fetch) {
-  return api(threadApiUrl(threadKey, CONTROL_PATH), {
+  return api(threadApiUrl(threadKey, '/control'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -53,6 +53,9 @@ export function bindInternalAnchors(root, doc) {
     }
     ev.preventDefault();
     const id = safeDecodeHash(href.slice(1));
+    if (!id) {
+      return;
+    }
     const ids = ['md-' + headingSlug(id), 'md-' + id, id];
     const scoped = findScopedAnchor(link.closest?.('.turn'), ids);
     const target =

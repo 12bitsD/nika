@@ -26,6 +26,7 @@ export class TurnView {
     this.key = taskId;
     this.spec = specialist || 'main';
     this._rawText = '';
+    this._segments = [];
     this.createdAt = '';
     this.steerBalance = new Map();
     this.body = null;
@@ -101,8 +102,17 @@ export class TurnView {
     return this.body;
   }
 
-  renderBody(text, { streaming = false } = {}) {
+  composeText() {
+    const prior = this._segments.join('\n\n---\n\n');
+    if (!prior) {
+      return this._rawText;
+    }
+    return this._rawText ? `${prior}\n\n---\n\n${this._rawText}` : prior;
+  }
+
+  renderBody({ streaming = false } = {}) {
     this.ensureBody();
+    const text = this.composeText();
     if (streaming) {
       this.md.update(text, true);
     } else {
@@ -127,12 +137,23 @@ export class TurnView {
   } = {}) {
     this.terminal = this.terminal || terminal;
     this.finalized = this.finalized || finalized;
-    if (text) {
+    if (label === 'waiting') {
+      this.sealSegment(text);
+    } else if (text) {
       this.setBodyText(text);
     } else {
       this.finalizeStreaming();
     }
     this.settleSteps(label);
+  }
+
+  sealSegment(text) {
+    const segment = text || this._rawText;
+    if (segment) {
+      this._segments.push(segment);
+    }
+    this._rawText = '';
+    this.finalizeStreaming();
   }
 
   appendError(text) {
@@ -143,19 +164,19 @@ export class TurnView {
   }
 
   flushStreaming() {
-    this.renderBody(this._rawText, { streaming: true });
+    this.renderBody({ streaming: true });
   }
 
   finalizeStreaming() {
-    if (!this._rawText && !this.body) {
+    if (!this.composeText() && !this.body) {
       return;
     }
-    this.renderBody(this._rawText);
+    this.renderBody();
   }
 
   setBodyText(text) {
     this._rawText = text;
-    this.renderBody(text);
+    this.renderBody();
   }
 
   claimSteerLine(text, isEcho) {

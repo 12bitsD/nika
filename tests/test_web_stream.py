@@ -55,6 +55,25 @@ def test_stream_keeps_pipe_operator_paragraph_visible() -> None:
     assert out["trailingPipe"] == "前言\n\n"
 
 
+def test_smooth_stream_ignores_fences_in_html_blocks_and_tab_code() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        "const pre = '<pre>\\n```\\nliteral\\n</pre>\\n\\nDone.';\n"
+        "const div = '<div>\\n```\\nliteral\\n</div>\\n\\nDone.';\n"
+        "const tab = 'Intro:\\n\\n\\t```\\n\\tnot a fence';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  pre: smoothStreamingText(pre),\n"
+        "  div: smoothStreamingText(div),\n"
+        "  tab: smoothStreamingText(tab),\n"
+        "  fence: smoothStreamingText('```py\\ncode'),\n"
+        "}));"
+    )
+    assert out["pre"] == "<pre>\n```\nliteral\n</pre>\n\nDone."
+    assert out["div"] == "<div>\n```\nliteral\n</div>\n\nDone."
+    assert out["tab"] == "Intro:\n\n\t```\n\tnot a fence"
+    assert out["fence"] == "```py\ncode\n```"
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
@@ -207,6 +226,32 @@ def test_error_banner_lands_below_unflushed_stream_body() -> None:
         "  feed.turns.get('a').slot.children.map((el) => el.className)));"
     )
     assert out == ["agent-head", "agent-body", "err-box"]
+
+
+def test_approval_resume_preserves_phase_one_and_separates_phase_two() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "const emit = (kind, seq, payload) => feed.applyEvent({\n"
+        "  kind, task_id: 't1', seq, payload,\n"
+        "});\n"
+        "const q = 'I need approval to write to the wiki. Proceed?';\n"
+        "emit('need_decision', 1, { approval_id: 't1', text: q });\n"
+        "emit('state_sync', 2, { state: 'decided', decision: 'approve' });\n"
+        "emit('text_delta', 3, { delta: 'Wiki updated **successfully**.' });\n"
+        "const during = feed.turns.get('t1').body.innerHTML;\n"
+        "emit('final', 4, { text: 'Wiki updated **successfully**.' });\n"
+        "const after = feed.turns.get('t1').body.innerHTML;\n"
+        "process.stdout.write(JSON.stringify({ during, after }));"
+    )
+    for html in (out["during"], out["after"]):
+        assert "I need approval to write to the wiki. Proceed?" in html
+        assert "<strong>successfully</strong>" in html
+        assert "Proceed?Wiki" not in html
 
 
 def test_thread_archive_keeps_running_task_active() -> None:
