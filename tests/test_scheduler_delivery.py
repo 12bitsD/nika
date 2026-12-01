@@ -2968,3 +2968,66 @@ async def test_orchestrate_blocked_specialist_resumes_on_followup(
         assert len(provider.sessions) == 2
         assert provider.sessions[0] == provider.sessions[1]
         assert any("给你解锁信息" in p for p in provider.prompts)
+
+
+class _ChildDefaultHandoffProvider:
+    def __init__(self) -> None:
+        self.main_finals = 0
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        if "你是 coder" in sys_p:
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "r_c",
+                        "report_task",
+                        '{"status":"handoff","summary":"out of coder scope"}',
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if any(m.role == "tool" for m in request.messages):
+            self.main_finals += 1
+            return ModelResponse(
+                content="main handled directly", finish_reason=FinishReason.STOP
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "d_1",
+                    "dispatch_task",
+                    '{"specialist":"coder","goal":"do schedule"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_orchestrate_child_default_handoff_does_not_duplicate_main_reply(
+    tmp_path: Path,
+) -> None:
+    provider = _ChildDefaultHandoffProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched._deps.event_bus = OutputEventBus(h.ledger)
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:child_default_ho"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:cdh_1",
+                source="web",
+                thread_key=tk,
+                prompt="帮我定个闹钟",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        assert provider.main_finals == 1
+        evs = await h.ledger.list_output_events(tk)
+        finals = [
+            e for e in evs if e.kind == "final" and e.specialist == "main"
+        ]
+        assert len(finals) == 1
