@@ -21,6 +21,13 @@ FORBIDDEN_TRACKED = re.compile(
     r"[\"']?[A-Za-z0-9+/=_-]{24,})",
     re.IGNORECASE,
 )
+VENDOR_PREFIX = "src/nika/static/vendor/"
+
+
+def _is_audit_exempt(rel: str) -> bool:
+    return Path(rel).name == "check_hygiene.py" or rel.startswith(
+        VENDOR_PREFIX
+    )
 
 
 def _names_in_node(root_node: ast.AST) -> set[str]:
@@ -92,14 +99,14 @@ def _leak_in_text(rel: str, text: str) -> str | None:
 
 def _leak_in_file(repo_root: Path, rel: str) -> str | None:
     path = repo_root / rel
-    if path.name == "check_hygiene.py" or not path.is_file():
+    if _is_audit_exempt(rel) or not path.is_file():
         return None
     text = path.read_text(encoding="utf-8", errors="ignore")
     return _leak_in_text(rel, text)
 
 
 def _leak_in_staged_file(repo_root: Path, rel: str) -> str | None:
-    if Path(rel).name == "check_hygiene.py":
+    if _is_audit_exempt(rel):
         return None
     proc = subprocess.run(
         ["git", "-C", str(repo_root), "show", f":{rel}"],
