@@ -2209,6 +2209,7 @@ async def test_http_orchestrate_message_steers_focused_running_specialist(
                 json={"text": "steer coder now"},
             )
             assert resp.status_code == 200
+            assert resp.json()["steered"] is True
             provider.release_coder.set()
             await sched.drain()
         assert provider.main_calls == 0

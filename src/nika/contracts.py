@@ -337,6 +337,14 @@ class IngressEnvelope:
 
 
 @dataclass(frozen=True)
+class IngestOutcome:
+    """Result of routing one ingress envelope through the scheduler."""
+
+    task_id: str
+    steered: bool = False
+
+
+@dataclass(frozen=True)
 class ControlAction:
     """Unified control operation across Feishu, Web, Pocket, and Cron."""
 

@@ -45,6 +45,7 @@ from .contracts import (
     ControlActionKind,
     DispatchMode,
     DispatchRequest,
+    IngestOutcome,
     IngressEnvelope,
     ReplyKind,
     ReplyTarget,
@@ -488,6 +489,13 @@ class NikaScheduler:
 
     async def ingest(self, envelope: IngressEnvelope) -> str:
         """Accept an inbound event and route exhaustively by ledger decision."""
+        outcome = await self._ingest(envelope, grant_scope=None)
+        return outcome.task_id
+
+    async def ingest_with_outcome(
+        self, envelope: IngressEnvelope
+    ) -> IngestOutcome:
+        """Route an inbound event and report whether it steered an active run."""
         return await self._ingest(envelope, grant_scope=None)
 
     async def _steer_active_ingress(
@@ -511,7 +519,7 @@ class NikaScheduler:
 
     async def _ingest(
         self, envelope: IngressEnvelope, *, grant_scope: str | None
-    ) -> str:
+    ) -> IngestOutcome:
         orchestrate = self._deps.dispatch_mode == DispatchMode.ORCHESTRATE
         decision = (
             await self._deps.ledger.accept_card_ingress(envelope)
@@ -519,7 +527,8 @@ class NikaScheduler:
             else await self._deps.ledger.accept_ingress(envelope)
         )
         if decision.action == IngressAction.DUPLICATE:
-            return decision.task.task_id if decision.task else "duplicate"
+            tid = decision.task.task_id if decision.task else "duplicate"
+            return IngestOutcome(tid)
         if decision.task is None:
             raise RuntimeError(
                 f"Ledger returned {decision.action.value} without task record"
@@ -527,19 +536,20 @@ class NikaScheduler:
         task = decision.task
         match decision.action:
             case IngressAction.STEER_ACTIVE:
-                return await self._steer_active_ingress(envelope, task)
+                tid = await self._steer_active_ingress(envelope, task)
+                return IngestOutcome(tid, steered=True)
             case IngressAction.RESUME_DECISION:
                 if grant_scope is not None:
                     self._deps.runtime.grant_approval(
                         task.session_id, grant_scope, uses=1
                     )
                 self._spawn_runner(task, envelope.prompt, envelope.event_id)
-                return task.task_id
+                return IngestOutcome(task.task_id)
             case IngressAction.HOLD_BLOCKED:
-                return task.task_id
+                return IngestOutcome(task.task_id)
             case IngressAction.START_NEW:
                 self._spawn_runner(task, None, envelope.event_id)
-                return task.task_id
+                return IngestOutcome(task.task_id)
             case _:
                 assert_never(decision.action)
 
@@ -1191,7 +1201,7 @@ class NikaScheduler:
 
     async def _approve_decision(self, ctx: DecisionContext) -> dict[str, Any]:
         task, action = ctx.task, ctx.action
-        resumed = await self._ingest(
+        outcome = await self._ingest(
             IngressEnvelope(
                 event_id=(
                     f"decide:{action.source}:{task.task_id}:{ctx.approval_id}"
@@ -1207,7 +1217,7 @@ class NikaScheduler:
             grant_scope=task.pending_approval_scope or None,
         )
         await self._emit_decided(ctx, decision=action.decision)
-        return {"ok": True, "action": "decide", "task_id": resumed}
+        return {"ok": True, "action": "decide", "task_id": outcome.task_id}
 
     async def _control_decide(self, action: ControlAction) -> dict[str, Any]:
         active = await self._resolve_decision_task(action)

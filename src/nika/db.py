@@ -3,7 +3,7 @@
 Spec / Ownership:
 - Owns atomic ingress dedupe, per-thread active_task_id exclusivity, child
   task idempotency (consult_peer unique index), atomic handoff creation,
-  schema migrations (user_version=4), output_events, trace_search_fts,
+  schema migrations (user_version=5), output_events, trace_search_fts,
   schedules, and usage_stats.
 - Never mutates nextloop-owned internal tables (session_events/session_writers).
 """
@@ -1674,7 +1674,10 @@ class NikaLedger:
         if source:
             normalized = normalize_source(source)
             if normalized == "feishu":
-                clauses.append("source LIKE 'feishu\\_%' ESCAPE '\\'")
+                clauses.append(
+                    "(source = 'feishu' OR "
+                    "source LIKE 'feishu\\_%' ESCAPE '\\')"
+                )
             else:
                 clauses.append("source = ?")
                 params.append(normalized)
