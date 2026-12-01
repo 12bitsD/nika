@@ -26,7 +26,6 @@ export class FeedView {
     this.hooks = hooks;
     this.turns = new Map();
     this.lastTaskId = '';
-    this.lastSteerText = '';
     this.inner = null;
     this.bootBanner = null;
     this.mdRaf = 0;
@@ -66,7 +65,6 @@ export class FeedView {
   reset() {
     this.turns = new Map();
     this.lastTaskId = '';
-    this.lastSteerText = '';
     this.clearApproval();
     if (this.mdRaf) {
       cancelAnimationFrame(this.mdRaf);
@@ -117,20 +115,16 @@ export class FeedView {
     return view;
   }
 
-  recordSteer(text) {
-    if (!text || text === this.lastSteerText) {
-      return false;
-    }
-    this.lastSteerText = text;
-    return true;
-  }
-
   loadTurns(turns) {
+    const activeStatuses = new Set(['queued', 'running', 'need_decision']);
     for (const turn of turns || []) {
       const view = this.ensureTurn(turn.task_id, turn.specialist);
       view.createdAt = turn.created_at || '';
       if (turn.prompt) {
         view.addUserLine(turn.prompt);
+      }
+      if (activeStatuses.has(turn.status)) {
+        this.markActive(turn.task_id, turn.specialist);
       }
     }
   }
@@ -146,14 +140,12 @@ export class FeedView {
 
   appendUserMessage(text, taskId, opts) {
     const isSteer = Boolean(opts?.isSteer);
-    if (isSteer && !this.recordSteer(text)) {
-      return;
-    }
     const specialist = opts?.specialist || 'main';
     const id = taskId || 'pending:' + String(Date.now());
     const view = this.ensureTurn(id, specialist);
     if (!isSteer && id !== SYS_TURN) {
       this.lastTaskId = id;
+      this.markActive(id, specialist);
     }
     view.addUserLine(text, { isSteer });
     this.hooks.onUserPrompt(text);
@@ -247,27 +239,24 @@ export class FeedView {
 
   onFinal(ev) {
     const view = this.ensureTurn(ev.task_id, ev.specialist);
-    this.activeTasks.delete(ev.task_id);
     this.settleTurn(view, ev.payload?.text || '', 'done');
     this.clearApproval();
-    this.syncRunning();
+    this.markInactive(ev.task_id);
     this.hooks.onSettled();
   }
 
   onAgentReport(ev) {
     const view = this.ensureTurn(ev.task_id, ev.specialist);
-    this.activeTasks.delete(ev.task_id);
     this.settleTurn(view, ev.payload?.text || '', 'done');
-    this.syncRunning();
+    this.markInactive(ev.task_id);
   }
 
   onDecision(ev) {
     const p = ev.payload || {};
     const view = this.ensureTurn(ev.task_id, ev.specialist);
-    this.activeTasks.delete(ev.task_id);
     this.approvalId = p.approval_id || ev.task_id || 'default';
     this.settleTurn(view, p.text || '', 'waiting');
-    this.syncRunning();
+    this.markInactive(ev.task_id);
     const approval = { id: this.approvalId, text: p.text || '需要拍板' };
     this.hooks.onApproval(approval);
   }
@@ -297,8 +286,7 @@ export class FeedView {
     const p = ev.payload || {};
     const view = this.ensureTurn(ev.task_id || this.lastTaskId, ev.specialist);
     if (p.state === 'steered' && p.text) {
-      if (this.recordSteer(p.text)) {
-        view.addUserLine(p.text, { isSteer: true });
+      if (view.addUserLine(p.text, { isSteer: true })) {
         this.hooks.onUserPrompt(p.text);
       }
     } else {

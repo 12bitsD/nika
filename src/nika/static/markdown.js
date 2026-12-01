@@ -97,6 +97,8 @@ function createMarked(escapeRawHtml) {
   });
 }
 
+const SAFE_CLASS_RE =
+  /^(?:hljs(?:-[\w-]+)?|code-(?:head|lang|actions|copy|preview|block))$/;
 const CSS_COMMENT_RE = /\/\*[\s\S]*?(?:\*\/|$)/g;
 const BLOCK_CACHE_LIMIT = 256;
 const UNSAFE_STYLE_RE = new RegExp(
@@ -116,6 +118,13 @@ function decodeCssEscapes(value) {
 }
 
 export function guardAttribute(_node, data) {
+  if (data.attrName === 'class') {
+    const classes = String(data.attrValue || '').trim().split(/\s+/);
+    if (!classes.every((cls) => SAFE_CLASS_RE.test(cls))) {
+      data.keepAttr = false;
+    }
+    return;
+  }
   if (data.attrName !== 'style') {
     return;
   }
