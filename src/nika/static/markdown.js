@@ -117,6 +117,7 @@ function createMarked(escapeRawHtml) {
 const SAFE_CLASS_RE =
   /^(?:hljs(?:-[\w-]+)?|code-(?:head|lang|actions|copy|preview|block))$/;
 const CSS_COMMENT_RE = /\/\*[\s\S]*?(?:\*\/|$)/g;
+const CSS_STRING_RE = /"(?:\\[\s\S]|[^"\\])*"?|'(?:\\[\s\S]|[^'\\])*'?/g;
 const BLOCK_CACHE_LIMIT = 256;
 const UNSAFE_STYLE_RE = new RegExp(
   'position\\s*:\\s*(?:fixed|absolute)|z-index\\s*:|' +
@@ -141,6 +142,10 @@ function decodeCssEscapes(value) {
   });
 }
 
+function stripCssComments(value) {
+  return value.replace(CSS_STRING_RE, '""').replace(CSS_COMMENT_RE, '');
+}
+
 export function guardAttribute(_node, data) {
   if (data.attrName === 'id') {
     if (!String(data.attrValue || '').startsWith('md-')) {
@@ -150,16 +155,16 @@ export function guardAttribute(_node, data) {
   }
   if (data.attrName === 'class') {
     const classes = String(data.attrValue || '').trim().split(/\s+/);
-    if (!classes.every((cls) => SAFE_CLASS_RE.test(cls))) {
-      data.keepAttr = false;
-    }
+    const kept = classes.filter((cls) => SAFE_CLASS_RE.test(cls));
+    data.attrValue = kept.join(' ');
+    data.keepAttr = kept.length > 0;
     return;
   }
   if (data.attrName !== 'style') {
     return;
   }
-  const raw = String(data.attrValue || '').replace(CSS_COMMENT_RE, '');
-  const decoded = decodeCssEscapes(raw).replace(CSS_COMMENT_RE, '');
+  const raw = stripCssComments(String(data.attrValue || ''));
+  const decoded = stripCssComments(decodeCssEscapes(raw));
   if (UNSAFE_STYLE_RE.test(decoded)) {
     data.keepAttr = false;
   }

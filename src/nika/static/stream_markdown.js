@@ -47,8 +47,8 @@ function preserveOpenDetails(prevEl, nextEl) {
   const before = prevEl.querySelectorAll('details');
   const after = nextEl.querySelectorAll('details');
   before.forEach((node, i) => {
-    if (node.open && after[i]) {
-      after[i].open = true;
+    if (after[i]) {
+      after[i].open = Boolean(node.open);
     }
   });
 }

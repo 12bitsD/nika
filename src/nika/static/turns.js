@@ -250,7 +250,7 @@ export class FeedView {
 
   settleTurn(view, text, label) {
     this.cancelTurnFrame(view);
-    view.clearPendingSteers();
+    view.clearSteerBalance();
     if (text) {
       view.setBodyText(text);
     } else {

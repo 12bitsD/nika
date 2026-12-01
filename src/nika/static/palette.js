@@ -104,6 +104,9 @@ export class CommandPalette {
       return all;
     }
     return all.filter((it) => {
+      if (it.serverQuery && it.serverQuery === query) {
+        return true;
+      }
       return (it.label + ' ' + it.hint).toLowerCase().includes(query);
     });
   }

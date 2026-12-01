@@ -13,6 +13,7 @@ export class ThreadNavigator {
     this.refreshSeq = 0;
     this.paletteSeq = 0;
     this.paletteRows = [];
+    this.paletteQuery = '';
     this.deps.model.select(initialThread);
   }
 
@@ -77,6 +78,7 @@ export class ThreadNavigator {
         return;
       }
       this.paletteRows = d.threads || [];
+      this.paletteQuery = term.toLowerCase();
       if (palette.isOpen()) {
         palette.render();
       }

@@ -27,7 +27,7 @@ export class TurnView {
     this.spec = specialist || 'main';
     this._rawText = '';
     this.createdAt = '';
-    this.pendingSteers = [];
+    this.steerBalance = new Map();
     this.body = null;
     this.md = null;
     this.head = null;
@@ -121,19 +121,25 @@ export class TurnView {
     this.renderBody(text);
   }
 
-  clearPendingSteers() {
-    this.pendingSteers = [];
+  clearSteerBalance() {
+    this.steerBalance.clear();
+  }
+
+  claimSteerLine(text, isEcho) {
+    const count = this.steerBalance.get(text) || 0;
+    const matched = isEcho ? count > 0 : count < 0;
+    const next = count + (isEcho ? -1 : 1);
+    if (next === 0) {
+      this.steerBalance.delete(text);
+    } else {
+      this.steerBalance.set(text, next);
+    }
+    return !matched;
   }
 
   addUserLine(text, { isSteer = false, isEcho = false } = {}) {
-    if (isSteer && isEcho) {
-      const idx = this.pendingSteers.indexOf(text);
-      if (idx !== -1) {
-        this.pendingSteers.splice(idx, 1);
-        return false;
-      }
-    } else if (isSteer) {
-      this.pendingSteers.push(text);
+    if (isSteer && !this.claimSteerLine(text, isEcho)) {
+      return false;
     }
     const el = this.doc.createElement('div');
     el.className = 'user-line';

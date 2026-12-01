@@ -209,6 +209,63 @@ def test_error_banner_lands_below_unflushed_stream_body() -> None:
     assert out == ["agent-head", "agent-body", "err-box"]
 
 
+def test_early_steer_echo_before_post_response_dedupes() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.appendUserMessage('parent', 'a');\n"
+        "const echo = (seq) => feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 'a', seq,\n"
+        "  payload: { state: 'steered', text: '继续' },\n"
+        "});\n"
+        "echo(2);\n"
+        "feed.appendUserMessage('继续', 'a', { isSteer: true });\n"
+        "feed.appendUserMessage('继续', 'a', { isSteer: true });\n"
+        "echo(3);\n"
+        "const view = feed.turns.get('a');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  lines: view.root.querySelectorAll('.user-line').length,\n"
+        "  pending: view.steerBalance.size,\n"
+        "}));"
+    )
+    assert out["lines"] == 3
+    assert out["pending"] == 0
+
+
+def test_stream_sync_preserves_collapsed_open_details() -> None:
+    out = _run_node(
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        "const host = new FakeEl();\n"
+        "const render = { blocks: () => [{ key: 'k', html: '' }] };\n"
+        "const view = new MarkdownStreamView(fakeDoc, host, { render });\n"
+        "const origCreate = fakeDoc.createElement;\n"
+        "fakeDoc.createElement = (tag) => {\n"
+        "  const el = origCreate(tag);\n"
+        "  Object.defineProperty(el, 'innerHTML', {\n"
+        "    set: (v) => {\n"
+        "      el._innerHTML = v;\n"
+        "      const d = new FakeEl('details'); d.open = true;\n"
+        "      el.children = [d];\n"
+        "    },\n"
+        "    get: () => el._innerHTML,\n"
+        "  });\n"
+        "  return el;\n"
+        "};\n"
+        "view.update('line 1');\n"
+        "view.slots[0].el.children[0].open = false;\n"
+        "render.blocks = () => [{ key: 'k2', html: '' }];\n"
+        "view.update('line 1\\nline 2');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  keptClosed: host.children[0].children[0].open === false,\n"
+        "}));"
+    )
+    assert out["keptClosed"] is True
+
+
 def test_prompt_sent_before_history_is_not_duplicated_on_load() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"

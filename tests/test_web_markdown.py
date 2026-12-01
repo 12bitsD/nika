@@ -128,9 +128,22 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "  hexVar: check('style', 'position:v\\\\61 r(--x, fixed)'),\n"
         "  bigHex: check('style', 'color:\\\\110000'),\n"
         "  surrogateHex: check('style', 'color:\\\\d800'),\n"
+        "  quotedComment: check(\n"
+        "    'style', \"content: '/*'; position: fixed; inset: 0\"\n"
+        "  ),\n"
+        "  urlQuotedComment: check(\n"
+        "    'style', 'background: url(\"/*\"); z-index: 999'\n"
+        "  ),\n"
         "  overlayClass: check('class', 'palette-overlay'),\n"
         "  hiddenClass: check('class', 'hidden'),\n"
         "  hljsClass: check('class', 'hljs-keyword'),\n"
+        "  multiHljs: (() => {\n"
+        "    const d = {\n"
+        "      attrName: 'class', attrValue: 'hljs-title function_', keepAttr: true,\n"
+        "    };\n"
+        "    guardAttribute(null, d);\n"
+        "    return d.keepAttr ? d.attrValue : '';\n"
+        "  })(),\n"
         "  copyClass: check('class', 'code-copy'),\n"
         "  href: check('href', 'https://example.com'),\n"
         "}));"
@@ -153,9 +166,12 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
     assert out["hexVar"] is False
     assert out["bigHex"] is True
     assert out["surrogateHex"] is True
+    assert out["quotedComment"] is False
+    assert out["urlQuotedComment"] is False
     assert out["overlayClass"] is False
     assert out["hiddenClass"] is False
     assert out["hljsClass"] is True
+    assert out["multiHljs"] == "hljs-title"
     assert out["copyClass"] is True
     assert out["href"] is True
 
