@@ -1,5 +1,5 @@
-# Bits's Coding Style v0.6.1
-min_version = "0.6.1"
+# Bits's Coding Style v0.7.1
+min_version = "0.7.1"
 exclude = [
   "**/.venv/**",
   "**/.local/**",
@@ -8,6 +8,7 @@ exclude = [
   "**/.pytest_cache/**",
   "**/dist/**",
   "**/build/**",
+  "**/vendor/**",
 ]
 # Additional IO call globs for bits:spec(pure) taint checks (BCS017):
 # io_sources = ["Client.request", "db.query"]
