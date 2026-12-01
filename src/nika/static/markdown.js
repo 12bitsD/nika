@@ -134,6 +134,35 @@ function createDomPurifySanitizer() {
   return (html, cfg) => DOMPurify.sanitize(html, cfg);
 }
 
+function detailsDepthDelta(raw) {
+  const opens = (raw.match(/<details\b[^>]*>/gi) || []).length;
+  const closes = (raw.match(/<\/details\s*>/gi) || []).length;
+  return opens - closes;
+}
+
+function groupBlockTokens(tokens) {
+  const groups = [];
+  let current = [];
+  let depth = 0;
+  for (const token of tokens) {
+    if (token.type === 'space' && depth === 0) {
+      continue;
+    }
+    current.push(token);
+    if (token.type === 'html') {
+      depth = Math.max(0, depth + detailsDepthDelta(token.raw));
+    }
+    if (depth === 0) {
+      groups.push(current);
+      current = [];
+    }
+  }
+  if (current.length) {
+    groups.push(current);
+  }
+  return groups;
+}
+
 function createBlockRenderer({ active, applySanitize }) {
   const cache = new Map();
   return (text) => {
@@ -147,23 +176,21 @@ function createBlockRenderer({ active, applySanitize }) {
     if (cache.size >= BLOCK_CACHE_LIMIT) {
       cache.clear();
     }
-    return tokens
-      .filter((token) => token.type !== 'space')
-      .map((token) => {
-        const key = token.type + ':' + token.raw + linkSig;
-        if (cache.has(key)) {
-          return cache.get(key);
-        }
-        const slice = [token];
-        slice.links = links;
-        const html = active.parser(slice);
-        const htmlOut = applySanitize
-          ? applySanitize(html, SANITIZE_CONFIG)
-          : html;
-        const block = { key, html: htmlOut };
-        cache.set(key, block);
-        return block;
-      });
+    return groupBlockTokens(tokens).map((slice) => {
+      const key = slice.map((t) => t.type + ':' + t.raw).join('') + linkSig;
+      if (cache.has(key)) {
+        return cache.get(key);
+      }
+      const tokensSlice = [...slice];
+      tokensSlice.links = links;
+      const html = active.parser(tokensSlice);
+      const clean = applySanitize
+        ? applySanitize(html, SANITIZE_CONFIG)
+        : html;
+      const block = { key, html: clean };
+      cache.set(key, block);
+      return block;
+    });
   };
 }
 

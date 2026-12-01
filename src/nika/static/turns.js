@@ -26,6 +26,7 @@ export class FeedView {
     this.hooks = hooks;
     this.turns = new Map();
     this.lastTaskId = '';
+    this.lastSteerText = '';
     this.inner = null;
     this.bootBanner = null;
     this.mdRaf = 0;
@@ -65,6 +66,7 @@ export class FeedView {
   reset() {
     this.turns = new Map();
     this.lastTaskId = '';
+    this.lastSteerText = '';
     this.clearApproval();
     if (this.mdRaf) {
       cancelAnimationFrame(this.mdRaf);
@@ -109,10 +111,18 @@ export class FeedView {
     const view = new TurnView(this.doc, key, specialist);
     this.turns.set(key, view);
     this.inner.appendChild(view.root);
-    if (key !== SYS_TURN) {
+    if (key !== SYS_TURN && this.activeTasks.size === 0) {
       this.lastTaskId = key;
     }
     return view;
+  }
+
+  recordSteer(text) {
+    if (!text || text === this.lastSteerText) {
+      return false;
+    }
+    this.lastSteerText = text;
+    return true;
   }
 
   loadTurns(turns) {
@@ -136,9 +146,15 @@ export class FeedView {
 
   appendUserMessage(text, taskId, opts) {
     const isSteer = Boolean(opts?.isSteer);
+    if (isSteer && !this.recordSteer(text)) {
+      return;
+    }
     const specialist = opts?.specialist || 'main';
     const id = taskId || 'pending:' + String(Date.now());
     const view = this.ensureTurn(id, specialist);
+    if (!isSteer && id !== SYS_TURN) {
+      this.lastTaskId = id;
+    }
     view.addUserLine(text, { isSteer });
     this.hooks.onUserPrompt(text);
     this.scrollToEnd();
@@ -281,7 +297,8 @@ export class FeedView {
     const p = ev.payload || {};
     const view = this.ensureTurn(ev.task_id || this.lastTaskId, ev.specialist);
     if (p.state === 'steered' && p.text) {
-      if (view.addUserLine(p.text, { isSteer: true })) {
+      if (this.recordSteer(p.text)) {
+        view.addUserLine(p.text, { isSteer: true });
         this.hooks.onUserPrompt(p.text);
       }
     } else {

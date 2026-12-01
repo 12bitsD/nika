@@ -13,6 +13,13 @@ export class ThreadNavigator {
     this.deps.model.select(initialThread);
   }
 
+  currentSearchQuery() {
+    const { doc } = this.deps;
+    const desktop = byId(doc, IDS.sideSearch)?.value || '';
+    const mobile = byId(doc, IDS.mSearch)?.value || '';
+    return desktop || mobile;
+  }
+
   async refresh(query) {
     const { model, api, palette } = this.deps;
     const qs = new URLSearchParams();
@@ -22,7 +29,7 @@ export class ThreadNavigator {
     if (model.showArchived) {
       qs.set('include_archived', '1');
     }
-    const term = String(query ?? '').trim();
+    const term = String(query ?? this.currentSearchQuery()).trim();
     if (term) {
       qs.set('q', term);
     }
