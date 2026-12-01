@@ -1613,14 +1613,40 @@ async def test_orchestrate_recover_settles_running_child_before_parent(
                 ),
             ],
         )
-        for t in agents:
-            await h.ledger.set_task_status(t.task_id, TaskStatus.RUNNING)
+        main_prev = next(t for t in agents if str(t.specialist) == "main")
+        main_run = await h.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="web:rec_crash",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.INGRESS,
+                specialist=main_prev.specialist,
+                depth=0,
+                prompt="main crash wip",
+                reply_target=None,
+            )
+        )
+        coder_run = await h.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=main_run.task_id,
+                origin_event_id="web:rec_crash",
+                origin_call_id="call_crash",
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist=coder.specialist,
+                depth=0,
+                prompt="coder crash wip",
+                reply_target=None,
+            )
+        )
+        await h.ledger.set_task_status(main_run.task_id, TaskStatus.RUNNING)
+        await h.ledger.set_task_status(coder_run.task_id, TaskStatus.RUNNING)
         summary = await h.sched.recover_offline()
         assert summary.redelivered == 0
-        settled = await h.ledger.get_card_agents(tk)
-        assert all(t.status != TaskStatus.RUNNING for t in settled)
-        coder_after = next(t for t in settled if str(t.specialist) == "coder")
-        assert coder_after.status == TaskStatus.INTERRUPTED
+        coder_settled = await h.ledger.get_task(coder_run.task_id)
+        assert coder_settled is not None
+        assert coder_settled.status == TaskStatus.INTERRUPTED
         assert await h.ledger.get_active_task(tk) is None
         events = await h.sched._deps.store.load_surface(coder.session_id)
         repaired = [
@@ -3031,3 +3057,110 @@ async def test_orchestrate_child_default_handoff_does_not_duplicate_main_reply(
             e for e in evs if e.kind == "final" and e.specialist == "main"
         ]
         assert len(finals) == 1
+
+
+async def test_wait_settled_does_not_busy_loop_after_wake_all(
+    tmp_path: Path,
+) -> None:
+    from nextloop import AgentLoop
+
+    from nika.run_queue import RunQueue
+
+    ledger = NikaLedger(tmp_path / "wake.db")
+    calls = [0]
+    real_get = ledger.get_task
+
+    async def _counting_get(task_id: str) -> TaskRecord | None:
+        calls[0] += 1
+        return await real_get(task_id)
+
+    async def _noop(
+        task: TaskRecord, resume_input: str | None, input_id: str | None
+    ) -> None:
+        del task, resume_input, input_id
+
+    try:
+        t = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev1",
+                origin_call_id=None,
+                thread_key="web:wake",
+                kind=TaskKind.INGRESS,
+                specialist="coder",
+                depth=0,
+                prompt="running",
+            )
+        )
+        await ledger.set_task_status(t.task_id, TaskStatus.RUNNING)
+        ledger.get_task = _counting_get  # type: ignore[method-assign]
+        rq = RunQueue(ledger, AgentLoop(), _noop)
+        waiter = asyncio.create_task(rq.wait_settled(t.task_id))
+        await asyncio.sleep(0.02)
+        rq.wake_all()
+        await asyncio.sleep(0.05)
+        assert calls[0] <= 3, f"busy loop detected: {calls[0]} get_task calls"
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+    finally:
+        await ledger.close()
+
+
+async def test_failed_task_cannot_be_resurrected_to_running(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "resurrect.db")
+    try:
+        t = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev1",
+                origin_call_id=None,
+                thread_key="web:res",
+                kind=TaskKind.INGRESS,
+                specialist="coder",
+                depth=0,
+                prompt="stopped",
+            )
+        )
+        await ledger.set_task_status(t.task_id, TaskStatus.FAILED)
+        await ledger.set_task_status(t.task_id, TaskStatus.RUNNING)
+        after = await ledger.get_task(t.task_id)
+        assert after is not None and after.status == TaskStatus.FAILED
+    finally:
+        await ledger.close()
+
+
+async def test_orchestrate_child_decision_keeps_focus_and_feishu_resume_replies(
+    tmp_path: Path,
+) -> None:
+    provider = _FeishuSharedCardProvider("decide")
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "feishu:thread:om_keep_focus"
+        await h.sched.ingest(_feishu_ingress(tk, "feishu:om_kf1", "deploy"))
+        await h.sched.drain()
+        assert await h.ledger.get_focus_specialist(tk) == "coder"
+        coder = next(
+            t
+            for t in await h.ledger.get_card_agents(tk)
+            if str(t.specialist) == "coder"
+        )
+        res = await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key=tk,
+                source="feishu",
+                actor_id="ou_owner",
+                decision="approve",
+                approval_id=coder.task_id,
+            )
+        )
+        assert res["ok"] is True
+        await h.sched.drain()
+        resumed = await h.ledger.get_task(str(res["task_id"]))
+        assert resumed is not None
+        assert resumed.reply_target is not None
+        assert resumed.reply_target.kind == ReplyKind.FEISHU_CARD
+        finals = [s for s in h.tx.action_card_states if s[2] == "final"]
+        assert len(finals) >= 1

@@ -1240,6 +1240,7 @@ async def test_delivery_unknown_preserves_receipts_until_terminal_cleanup(
         assert runtime.is_cloud_locked(task.session_id)
         assert runtime.get_identity(task.session_id) is None
         assert not runtime.has_approval(task.session_id, "demo")
+        await ledger.set_task_status(task.task_id, TaskStatus.QUEUED)
         await ledger.set_task_status(task.task_id, TaskStatus.RUNNING)
         await sched._finalize_non_delivered_outcome(
             task.task_id, TurnStatus.FAILED
