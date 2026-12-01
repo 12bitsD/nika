@@ -1748,6 +1748,11 @@ def test_web_ui_shell_has_module_entry_landmarks_and_themes() -> None:
         assert landmark in html
     assert 'id="agentBar"' not in html
     assert ".agent-tab" not in css
+    sys_rule = next(
+        line for line in css.splitlines() if line.startswith(".sys-line {")
+    )
+    assert "white-space: nowrap" not in sys_rule
+    assert "overflow-wrap: anywhere" in sys_rule
     assert "prefers-reduced-motion" in css
 
 

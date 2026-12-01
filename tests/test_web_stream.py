@@ -74,6 +74,28 @@ def test_smooth_stream_ignores_fences_in_html_blocks_and_tab_code() -> None:
     assert out["fence"] == "```py\ncode\n```"
 
 
+def test_smooth_stream_preserves_list_fence_indent_and_nested_pre() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "const list = '1. Step one\\n\\n   ```bash\\n   npm install';\n"
+        "const smoothed = smoothStreamingText(list);\n"
+        "const html = renderMarkdown.blocks(smoothed)\n"
+        "  .map((b) => b.html).join('');\n"
+        "const nestedPre = '- <pre>\\n  ```\\n  literal\\n  </pre>\\n\\nAfter para';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  smoothed,\n"
+        "  codeBlocks: (html.match(/class=\"code-block\"/g) || []).length,\n"
+        "  nestedPre: smoothStreamingText(nestedPre),\n"
+        "}));"
+    )
+    assert out["smoothed"].endswith("\n   ```")
+    assert out["codeBlocks"] == 1
+    assert out["nestedPre"] == (
+        "- <pre>\n  ```\n  literal\n  </pre>\n\nAfter para"
+    )
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"

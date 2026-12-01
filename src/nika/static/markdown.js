@@ -157,7 +157,10 @@ function normalizeCssForAudit(raw) {
     }
     return decodeCssEscapes(tok);
   });
-  return scanned.replace(CSS_COMMENT_RE, '');
+  return scanned
+    .split(';')
+    .map((part) => part.replace(CSS_COMMENT_RE, ''))
+    .join(';');
 }
 
 export function guardAttribute(_node, data) {
