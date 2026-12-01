@@ -131,14 +131,16 @@ export class ThreadListModel {
     this.threads = [];
     this.byKey = new Map();
     this.localTitles = readJson(STORAGE_KEYS.titles, {});
+    this.serverQuery = '';
     this.sourceFilter = '';
     this.showArchived = false;
     this.curThread = '';
   }
 
-  setThreads(threads) {
+  setThreads(threads, query = '') {
     this.threads = threads;
     this.byKey = new Map(threads.map((t) => [t.thread_key, t]));
+    this.serverQuery = String(query || '').trim().toLowerCase();
   }
 
   rememberTitle(threadKey, prompt) {
@@ -160,6 +162,9 @@ export class ThreadListModel {
 
   filtered(query) {
     const q = String(query || '').trim().toLowerCase();
+    if (q && q === this.serverQuery) {
+      return this.threads;
+    }
     return this.threads.filter((t) => {
       if (!q) {
         return true;

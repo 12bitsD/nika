@@ -135,6 +135,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_consult_call_idx
     ON tasks(parent_task_id, origin_call_id) WHERE kind = 'consult';
+CREATE INDEX IF NOT EXISTS tasks_thread_kind_created_idx
+    ON tasks(thread_key, kind, created_at);
 
 CREATE TABLE IF NOT EXISTS threads (
     thread_key      TEXT PRIMARY KEY,
@@ -1185,18 +1187,17 @@ class NikaLedger:
 
         def _query() -> dict[str, str]:
             rows = self._conn.execute(
-                "SELECT thread_key, prompt FROM tasks "
+                "SELECT thread_key, prompt, MIN(created_at) FROM tasks "
                 f"WHERE kind = 'ingress' AND thread_key IN ({placeholders}) "
-                "ORDER BY created_at ASC",
+                "GROUP BY thread_key",
                 keys,
             ).fetchall()
-            titles: dict[str, str] = {}
-            for row in rows:
-                tk = str(row["thread_key"])
-                if tk not in titles:
-                    first_line = str(row["prompt"]).split("\n", 1)[0].strip()
-                    titles[tk] = first_line[:80]
-            return titles
+            return {
+                str(row["thread_key"]): (
+                    str(row["prompt"]).split("\n", 1)[0].strip()[:80]
+                )
+                for row in rows
+            }
 
         return await self._locked(_query)
 

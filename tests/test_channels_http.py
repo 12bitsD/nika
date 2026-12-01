@@ -1624,6 +1624,30 @@ async def _seed_search_threads(ledger: NikaLedger) -> None:
         )
 
 
+async def test_thread_queries_use_task_thread_kind_index(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "idx.db")
+    try:
+        title_plan = ledger._conn.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT thread_key, prompt, MIN(created_at) FROM tasks "
+            "WHERE kind = 'ingress' AND thread_key IN ('web:a') "
+            "GROUP BY thread_key"
+        ).fetchall()
+        search_plan = ledger._conn.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT 1 FROM tasks "
+            "WHERE tasks.thread_key = 'web:a' "
+            "AND tasks.kind = 'ingress' AND tasks.prompt LIKE '%x%'"
+        ).fetchall()
+        details = " ".join(str(r[3]) for r in [*title_plan, *search_plan])
+        assert "tasks_thread_kind_created_idx" in details
+        assert "SCAN tasks" not in details
+    finally:
+        await ledger.close()
+
+
 async def test_thread_list_searches_beyond_default_limit_by_query(
     tmp_path: Path,
 ) -> None:

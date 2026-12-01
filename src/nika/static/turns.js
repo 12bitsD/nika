@@ -264,6 +264,7 @@ export class FeedView {
     view.finalizeStreaming();
     view.settleSteps('failed');
     this.markInactive(ev.task_id);
+    this.hooks.onSettled();
   }
 
   onAttachment(ev) {
@@ -288,13 +289,11 @@ export class FeedView {
       view.finalizeStreaming();
       view.settleSteps(p.state);
       this.markInactive(ev.task_id || this.lastTaskId);
+      this.hooks.onSettled();
     }
     if (APPROVAL_CLEAR_STATES.has(p.state)) {
       this.clearApproval();
       this.syncRunning();
-    }
-    if (p.state === 'archived') {
-      this.hooks.onSettled();
     }
   }
 }
