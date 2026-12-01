@@ -23,9 +23,7 @@ function findCodeBlock(target) {
 }
 
 function codeTextOf(block) {
-  const code = block.querySelector
-    ? block.querySelector('code')
-    : block.children.find((c) => c.tagName === 'CODE');
+  const code = block.querySelector('code');
   return code ? code.textContent : '';
 }
 

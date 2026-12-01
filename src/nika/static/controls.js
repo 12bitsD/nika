@@ -98,6 +98,7 @@ function isPaletteShortcut(event) {
 
 export function bindGlobalUi(doc, win, handlers) {
   bindLoginForm(doc, handlers.onLogin);
+  const appView = () => doc.getElementById(IDS.appView);
   doc.addEventListener('dragover', (e) => {
     if (e.dataTransfer?.types.includes('Files')) {
       e.preventDefault();
@@ -105,7 +106,7 @@ export function bindGlobalUi(doc, win, handlers) {
   });
   doc.addEventListener('drop', (e) => {
     const files = e.dataTransfer?.files;
-    const appHidden = byId(IDS.appView).classList.contains('hidden');
+    const appHidden = appView().classList.contains('hidden');
     if (!files?.length || appHidden) {
       return;
     }
@@ -113,7 +114,7 @@ export function bindGlobalUi(doc, win, handlers) {
     handlers.onDropFiles(files);
   });
   doc.addEventListener('keydown', (e) => {
-    const appVisible = !byId(IDS.appView).classList.contains('hidden');
+    const appVisible = !appView().classList.contains('hidden');
     if (isPaletteShortcut(e) && appVisible) {
       e.preventDefault();
       handlers.onTogglePalette();
@@ -123,7 +124,7 @@ export function bindGlobalUi(doc, win, handlers) {
   });
   win.addEventListener('hashchange', () => {
     const tk = threadFromHash();
-    if (!byId(IDS.appView).classList.contains('hidden')) {
+    if (!appView().classList.contains('hidden')) {
       handlers.onHashThread(tk);
     }
   });

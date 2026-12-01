@@ -141,9 +141,17 @@ export function bindConfigEvents(composer, palette, actions) {
   composer.mWsInput.addEventListener('change', () => {
     composer.setWorkspace(composer.mWsInput.value.trim());
   });
+  let paletteTimer = null;
   palette.els.input.addEventListener('input', () => {
     palette.index = 0;
     palette.render();
+    if (paletteTimer !== null) {
+      clearTimeout(paletteTimer);
+    }
+    paletteTimer = setTimeout(() => {
+      paletteTimer = null;
+      actions.searchPalette(palette.els.input.value);
+    }, SEARCH_DEBOUNCE_MS);
   });
   palette.els.input.addEventListener('keydown', (e) => {
     palette.handleKey(e);

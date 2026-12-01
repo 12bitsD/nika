@@ -67,17 +67,21 @@ export function createPaletteActions(app) {
     starterItems: () => buildStarterPaletteItems((s) => {
       app.composer.applyStarter(s);
     }),
-    sessionItems: () => buildSessionPaletteItems(app.model, (tk) => {
-      app.palette.close();
-      app.nav.select(tk);
-    }),
+    sessionItems: () => buildSessionPaletteItems(
+      app.model,
+      app.nav.paletteRows,
+      (tk) => {
+        app.palette.close();
+        app.nav.select(tk);
+      },
+    ),
     slashCommands: () => app.slashDefs,
     applyTheme: (id) => app.applyTheme(id),
     setSpecialist: (spec) => {
       app.composer.setSpecialist(spec);
     },
     selectSource: (src) => app.nav.selectSource(src),
-    refreshThreads: () => app.nav.refresh(''),
+    refreshThreads: (q) => app.nav.refreshPalette(q),
     focusComposer: () => app.composer.focus(),
     clearComposer: () => app.composer.clear(),
   };

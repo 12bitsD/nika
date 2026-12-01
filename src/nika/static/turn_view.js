@@ -36,6 +36,7 @@ export class TurnView {
     this.stepsSettled = false;
     this.firstSeq = Number.POSITIVE_INFINITY;
     this.placed = false;
+    this.promptRendered = false;
 
     this.root = doc.createElement('section');
     this.root.className = 'turn';

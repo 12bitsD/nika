@@ -183,6 +183,50 @@ def test_stream_sync_preserves_open_details_on_replace() -> None:
     assert out["keptOpen"] is True
 
 
+def test_error_banner_lands_below_unflushed_stream_body() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const rafs = new Map();\n"
+        "let nextId = 1;\n"
+        "globalThis.requestAnimationFrame = (fn) => {\n"
+        "  const id = nextId++; rafs.set(id, fn); return id;\n"
+        "};\n"
+        "globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "const emit = (kind, payload) => feed.applyEvent({\n"
+        "  kind, task_id: 'a', specialist: 'main', payload, seq: 1,\n"
+        "});\n"
+        "emit('text_delta', { delta: 'partial answer' });\n"
+        "emit('error', { error: 'boom' });\n"
+        "for (const fn of rafs.values()) { fn(); }\n"
+        "process.stdout.write(JSON.stringify(\n"
+        "  feed.turns.get('a').slot.children.map((el) => el.className)));"
+    )
+    assert out == ["agent-head", "agent-body", "err-box"]
+
+
+def test_prompt_sent_before_history_is_not_duplicated_on_load() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.appendUserMessage('hello', 't1');\n"
+        "feed.loadTurns([{\n"
+        "  task_id: 't1', specialist: 'main', prompt: 'hello', status: 'running',\n"
+        "}]);\n"
+        "process.stdout.write(JSON.stringify(\n"
+        "  feed.turns.get('t1').root.querySelectorAll('.user-line').length));"
+    )
+    assert out == 1
+
+
 def test_empty_final_finalizes_unflushed_stream_tail() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
