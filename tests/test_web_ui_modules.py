@@ -14,7 +14,7 @@ def test_markdown_escapes_fenced_code_and_renders_blocks() -> None:
         ");\n"
         "process.stdout.write(JSON.stringify(html));"
     )
-    assert "<h3>Title</h3>" in out
+    assert '<h3 id="md-title">Title</h3>' in out
     assert "<img" not in out
     assert "&lt;" in out
     assert out.count("<code>") == 1
@@ -204,6 +204,7 @@ def test_navigator_and_shared_option_renderers() -> None:
         "    reset: () => calls.push('feed.reset'),\n"
         "    loadTurns: () => calls.push('feed.turns'),\n"
         "    applyEvent: () => calls.push('feed.ev'),\n"
+        "    finishHistory: () => calls.push('feed.historyDone'),\n"
         "  },\n"
         "  session: {\n"
         "    open: (tk, h) => { handlers = h; calls.push('open:' + tk); },\n"

@@ -108,11 +108,33 @@ export class FeedView {
     this.hideBoot();
     const view = new TurnView(this.doc, key, specialist);
     this.turns.set(key, view);
-    this.inner.appendChild(view.root);
     if (key !== SYS_TURN && this.activeTasks.size === 0) {
       this.lastTaskId = key;
     }
     return view;
+  }
+
+  placeTurn(view, seq) {
+    const num = Number(seq);
+    if (Number.isFinite(num)) {
+      view.firstSeq = Math.min(view.firstSeq, num);
+    }
+    if (view.placed) {
+      return;
+    }
+    const next = [...this.turns.values()].find(
+      (other) => other.placed && other.firstSeq > view.firstSeq,
+    );
+    this.inner.insertBefore(view.root, next ? next.root : null);
+    view.placed = true;
+  }
+
+  finishHistory() {
+    for (const view of this.turns.values()) {
+      if (!view.placed) {
+        this.placeTurn(view, Number.POSITIVE_INFINITY);
+      }
+    }
   }
 
   loadTurns(turns) {
@@ -148,6 +170,7 @@ export class FeedView {
       this.markActive(id, specialist);
     }
     view.addUserLine(text, { isSteer });
+    this.placeTurn(view, Number.POSITIVE_INFINITY);
     this.hooks.onUserPrompt(text);
     this.scrollToEnd();
   }
@@ -161,6 +184,11 @@ export class FeedView {
     const handler = this.handlers[ev.kind];
     if (handler) {
       handler(ev);
+    }
+    const id = ev.task_id || (ev.kind === 'state_sync' ? this.lastTaskId : '');
+    const view = this.turns.get(id || SYS_TURN);
+    if (view) {
+      this.placeTurn(view, ev.seq);
     }
     this.scroller.follow();
   }

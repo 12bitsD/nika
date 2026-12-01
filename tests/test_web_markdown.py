@@ -111,6 +111,8 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "};\n"
         "process.stdout.write(JSON.stringify({\n"
         "  allowsId: SANITIZE_CONFIG.ALLOWED_ATTR.includes('id'),\n"
+        "  rawId: check('id', 'appView'),\n"
+        "  mdId: check('id', 'md-summary'),\n"
         "  color: check('style', 'color:#e8a848;font-weight:bold'),\n"
         "  fixed: check('style', 'position:fixed;inset:0'),\n"
         "  absolute: check('style', 'POSITION : absolute; z-index:1'),\n"
@@ -128,7 +130,9 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "  href: check('href', 'https://example.com'),\n"
         "}));"
     )
-    assert out["allowsId"] is False
+    assert out["allowsId"] is True
+    assert out["rawId"] is False
+    assert out["mdId"] is True
     assert out["color"] is True
     assert out["fixed"] is False
     assert out["absolute"] is False
@@ -144,6 +148,43 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
     assert out["hljsClass"] is True
     assert out["copyClass"] is True
     assert out["href"] is True
+
+
+def test_headings_get_safe_md_ids_and_anchor_click_resolves_them() -> None:
+    out = _run_node(
+        f"import {{ createMarkdownRenderer, guardAttribute }} from '{_STATIC}markdown.js';\n"
+        f"import {{ bindInternalAnchors }} from '{_STATIC}controls.js';\n"
+        "const render = createMarkdownRenderer({ sanitize: (h) => h });\n"
+        "const html = render('## 背景\\n\\n[跳](#背景) [占比](#100%)');\n"
+        "const rawId = { attrName: 'id', attrValue: 'appView', keepAttr: true };\n"
+        "const mdId = { attrName: 'id', attrValue: 'md-x', keepAttr: true };\n"
+        "guardAttribute(null, rawId);\n"
+        "guardAttribute(null, mdId);\n"
+        "const root = new FakeEl();\n"
+        "const target = fakeDoc.getElementById('md-背景');\n"
+        "let scrolled = false;\n"
+        "target.scrollIntoView = () => { scrolled = true; };\n"
+        "bindInternalAnchors(root, fakeDoc);\n"
+        "const click = (href) => {\n"
+        "  const a = new FakeEl('a'); a.setAttribute('href', href);\n"
+        "  let prevented = false;\n"
+        "  root.listeners.click({\n"
+        "    target: a, preventDefault: () => { prevented = true; },\n"
+        "  });\n"
+        "  return prevented;\n"
+        "};\n"
+        "const p1 = click('#背景');\n"
+        "const p2 = click('#100%');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  html, rawKeep: rawId.keepAttr, mdKeep: mdId.keepAttr,\n"
+        "  scrolled, p1, p2,\n"
+        "}));"
+    )
+    assert 'id="md-背景"' in out["html"]
+    assert out["rawKeep"] is False
+    assert out["mdKeep"] is True
+    assert out["scrolled"] is True
+    assert out["p1"] is True and out["p2"] is True
 
 
 def test_block_renderer_caches_settled_blocks() -> None:
