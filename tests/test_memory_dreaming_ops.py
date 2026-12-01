@@ -2511,3 +2511,45 @@ async def test_deferred_dispatch_mode_switch_is_superseded() -> None:
         *resources.provider_cleanup_tasks, return_exceptions=True
     )
     assert sched.dispatch_mode == DispatchMode.HANDOFF
+
+
+async def test_open_card_tasks_block_dreaming_and_purge(tmp_path: Path) -> None:
+    from nika.contracts import IngressSource
+    from nika.db import ChildTaskSpec
+
+    ledger = NikaLedger(tmp_path / "lifecycle_guard.db")
+    try:
+        tk = "web:guard_card"
+        dec = await ledger.accept_card_ingress(
+            IngressEnvelope(
+                event_id="web:g1",
+                source=IngressSource.WEB,
+                thread_key=tk,
+                prompt="main root",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        child = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=dec.task.task_id,
+                origin_event_id="web:g1",
+                origin_call_id="call_g1",
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="await approval",
+                reply_target=None,
+            )
+        )
+        await ledger.set_task_status(child.task_id, TaskStatus.NEED_DECISION)
+        await ledger.settle_delivered(dec.task.task_id, "fm_root", "waiting")
+        assert await ledger.get_active_task(tk) is None
+        assert await ledger.list_undreamed_threads() == ()
+        await ledger.mark_thread_dreamed(tk)
+        await ledger.archive_thread(tk)
+        await ledger.mark_thread_exported(tk)
+        assert await ledger.list_purgeable_threads(retention_days=0) == ()
+    finally:
+        await ledger.close()
