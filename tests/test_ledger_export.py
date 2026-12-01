@@ -234,8 +234,10 @@ async def test_trace_fts_retains_previous_turns_on_shared_session(
             specialist="coder",
             content="USER: beta_token\nAGENT: reply",
         )
-        assert len(await ledger.search_trace_fts("alpha_token")) == 1
-        assert len(await ledger.search_trace_fts("beta_token")) == 1
+        hits_a = await ledger.search_trace_fts("alpha_token")
+        hits_b = await ledger.search_trace_fts("beta_token")
+        assert len(hits_a) == 1 and "[alpha_token]" in hits_a[0].snippet
+        assert len(hits_b) == 1 and "[beta_token]" in hits_b[0].snippet
     finally:
         await ledger.close()
 

@@ -1786,7 +1786,7 @@ class NikaLedger:
         def _search() -> tuple[TraceHit, ...]:
             sql = (
                 "SELECT session_id, thread_key, source, specialist, "
-                "occurred_at, snippet(trace_search_fts, 5, '[', ']', '...', 18) "
+                "occurred_at, snippet(trace_search_fts, -1, '[', ']', '...', 18) "
                 "AS snip FROM trace_search_fts WHERE trace_search_fts MATCH ?"
             )
             params: list[Any] = [safe_query]
