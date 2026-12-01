@@ -1197,25 +1197,6 @@ class NikaLedger:
 
         await asyncio.to_thread(_update)
 
-    async def set_pending_approval_scope(
-        self, task_id: str, scope: str
-    ) -> None:
-        """Set the exact operation scope required by a pending decision."""
-        normalized = _validated_approval_scope(scope)
-
-        def _update() -> None:
-            with self._write_tx() as conn:
-                task = self._require_task_locked(task_id)
-                if task.status != TaskStatus.NEED_DECISION:
-                    raise ValueError("Approval scope requires NEED_DECISION")
-                conn.execute(
-                    "UPDATE tasks SET pending_approval_scope = ?, "
-                    "updated_at = ? WHERE task_id = ?",
-                    (normalized, utc_now(), task_id),
-                )
-
-        await asyncio.to_thread(_update)
-
     async def set_live_card_id(self, task_id: str, card_id: str) -> None:
         """Persist the active Feishu card used for delivery and recovery."""
         normalized = card_id.strip()

@@ -40,7 +40,7 @@ export function showApprovalUi(doc, approval) {
   bar.classList.remove('hidden');
 }
 
-export function bindLoginForm(doc, onSuccess) {
+function bindLoginForm(doc, onSuccess) {
   doc.getElementById('loginForm').onsubmit = async (e) => {
     e.preventDefault();
     const errEl = doc.getElementById('loginErr');

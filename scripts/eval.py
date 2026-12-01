@@ -168,7 +168,7 @@ async def _run_suite(stage: int, env: Mapping[str, str], repo: Path) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Nika live kimi-k3.1-pro Eval")
-    parser.add_argument("--stage", type=int, choices=range(0, 5), default=0)
+    parser.add_argument("--stage", type=int, choices=range(5), default=0)
     args = parser.parse_args()
     repo = Path(__file__).resolve().parent.parent
     env = dict(os.environ)

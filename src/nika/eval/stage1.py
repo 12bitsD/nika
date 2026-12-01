@@ -86,7 +86,6 @@ def _setup_stage1_env(
             runtime=runtime,
             packs=packs,
             feishu_transport=transport,
-            shared_skills_dir=repo_root / "skills",
         )
     )
     feishu = FeishuAdapter(scheduler=sched, allowlist=frozenset({"ou_eval"}))

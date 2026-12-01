@@ -120,7 +120,6 @@ def _setup_stage2_env(
             runtime=runtime,
             packs=packs,
             feishu_transport=tx,
-            shared_skills_dir=repo_root / "skills",
             pocket_callback_sender=p_adapter.deliver_callback,
         )
     )

@@ -167,16 +167,6 @@ export class ThreadListModel {
       return haystack.toLowerCase().includes(q);
     });
   }
-
-  matchesSource(row) {
-    if (!this.sourceFilter) {
-      return true;
-    }
-    if (this.sourceFilter === 'feishu') {
-      return row.source.startsWith('feishu');
-    }
-    return row.source === this.sourceFilter;
-  }
 }
 
 function buildThreadRow(doc, model, row, onSelect) {
