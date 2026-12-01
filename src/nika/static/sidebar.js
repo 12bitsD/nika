@@ -168,14 +168,17 @@ export class ThreadListModel {
     });
   }
 
-  matchesSource(row) {
-    if (!this.sourceFilter) {
-      return true;
-    }
-    if (this.sourceFilter === 'feishu') {
-      return row.source.startsWith('feishu');
-    }
-    return row.source === this.sourceFilter;
+  select(threadKey) {
+    this.curThread = threadKey;
+  }
+
+  setSource(src) {
+    this.sourceFilter = src;
+  }
+
+  toggleArchived() {
+    this.showArchived = !this.showArchived;
+    return this.showArchived;
   }
 }
 

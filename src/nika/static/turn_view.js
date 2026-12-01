@@ -25,7 +25,7 @@ export class TurnView {
     this.doc = doc;
     this.key = taskId;
     this.spec = specialist || 'main';
-    this.rawText = '';
+    this._rawText = '';
     this.lastSteer = '';
     this.body = null;
     this.md = null;
@@ -92,6 +92,19 @@ export class TurnView {
     } else {
       this.md.finish(text);
     }
+  }
+
+  appendDelta(delta) {
+    this._rawText += String(delta || '');
+  }
+
+  flushStreaming() {
+    this.renderBody(this._rawText, { streaming: true });
+  }
+
+  setBodyText(text) {
+    this._rawText = text;
+    this.renderBody(text);
   }
 
   addUserLine(text, { isSteer = false } = {}) {

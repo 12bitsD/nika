@@ -113,6 +113,7 @@ class NikaApp {
       stopCurrent: () => byId(IDS.stopBtn).click(),
       showHelp: () => this.showHelp(),
     });
+    this.paletteActions = createPaletteActions(this);
   }
 
   isMobile() {
@@ -229,7 +230,11 @@ class NikaApp {
     bindComposerEvents(this.doc, this.composer, this.palette, {
       currentThread: () => this.nav.curThread,
       generation: () => this.session.generation,
-      stopCurrent: () => postControl(this.nav.curThread, { action: 'stop' }),
+      stopCurrent: () => postControl(
+        this.nav.curThread,
+        { action: 'stop' },
+        (url, opt) => this.api(url, opt),
+      ),
       decide: (d) => this.actions.decide(d),
     });
     bindNavEvents(this.doc, {
@@ -242,6 +247,7 @@ class NikaApp {
     });
     bindConfigEvents(this.composer, this.palette, {
       renderThreadLists: () => this.nav.renderLists(),
+      searchThreads: (q) => this.nav.refresh(q),
       firstMatch: (q) => this.model.filtered(q)[0],
       selectThread: (tk) => this.nav.select(tk),
       openSessions: () => this.openSessions(),

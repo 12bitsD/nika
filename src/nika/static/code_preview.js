@@ -98,7 +98,8 @@ export class CodePreviewController {
       } catch {
         ok = false;
       }
-    } else {
+    }
+    if (!ok) {
       ok = this.fallbackCopy(text);
     }
     if (!ok) {

@@ -1129,8 +1129,9 @@ class NikaLedger:
         source: str | None = None,
         include_archived: bool = False,
         limit: int = 50,
+        query: str | None = None,
     ) -> tuple[ThreadRecord, ...]:
-        """List threads newest-first with optional source and archive filters."""
+        """List threads newest-first with optional source, archive, and text filters."""
         clauses: list[str] = ["purged_at IS NULL"]
         params: list[Any] = []
         if source:
@@ -1143,6 +1144,22 @@ class NikaLedger:
             else:
                 clauses.append("source = ?")
                 params.append(normalized)
+        if query and query.strip():
+            escaped = (
+                query.strip()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            like = f"%{escaped}%"
+            clauses.append(
+                "(thread_key LIKE ? ESCAPE '\\' OR EXISTS ("
+                "SELECT 1 FROM tasks "
+                "WHERE tasks.thread_key = threads.thread_key "
+                "AND tasks.kind = 'ingress' "
+                "AND tasks.prompt LIKE ? ESCAPE '\\'))"
+            )
+            params.extend([like, like])
         if not include_archived:
             clauses.append("archived_at IS NULL")
         params.append(limit)

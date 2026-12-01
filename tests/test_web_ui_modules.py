@@ -191,7 +191,10 @@ def test_navigator_and_shared_option_renderers() -> None:
         "renderSourceTabs(fakeDoc);\n"
         "const calls = [];\n"
         "let handlers = null;\n"
-        "const model = { threads: [], sourceFilter: '', curThread: '', titleFor: () => 'x' };\n"
+        "const model = {\n"
+        "  threads: [], sourceFilter: '', curThread: '', titleFor: () => 'x',\n"
+        "  select(tk) { this.curThread = tk; },\n"
+        "};\n"
         "const nav = new ThreadNavigator('web:a', {\n"
         "  doc: fakeDoc, model,\n"
         "  sidebar: { renderContainer: () => {} },\n"
@@ -226,3 +229,43 @@ def test_navigator_and_shared_option_renderers() -> None:
     assert "open:web:x" in out["calls"]
     assert "feed.turns" in out["calls"]
     assert "feed.ev" in out["calls"]
+
+
+def test_composer_locks_in_flight_submit_and_ignores_ime_enter() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        f"import {{ bindComposerEvents }} from '{_STATIC}bindings.js';\n"
+        "let calls = 0;\n"
+        "let release = null;\n"
+        "const gate = new Promise((r) => { release = r; });\n"
+        "const composer = new ComposerController(fakeDoc, {\n"
+        "  api: async () => {\n"
+        "    calls++;\n"
+        "    await gate;\n"
+        "    return { ok: true, json: async () => ({ ok: true, task_id: 't1' }) };\n"
+        "  },\n"
+        "  currentThread: () => 'web:t', notify: () => {}, closePalette: () => {},\n"
+        "  openPalette: () => {}, setMobilePage: () => {}, isMobile: () => false,\n"
+        "  hasTurns: () => false, newSession: () => {}, applyTheme: () => {},\n"
+        "  slashCommands: () => [], onSlashInput: () => {}, onSettled: () => {},\n"
+        "  onSent: () => {},\n"
+        "});\n"
+        "composer.input.value = 'hello';\n"
+        "const p1 = composer.submit('web:t', () => true);\n"
+        "const p2 = composer.submit('web:t', () => true);\n"
+        "release();\n"
+        "await Promise.all([p1, p2]);\n"
+        "let submitted = 0;\n"
+        "const form = fakeDoc.getElementById('composeForm');\n"
+        "form.requestSubmit = () => { submitted++; };\n"
+        "bindComposerEvents(fakeDoc, composer,\n"
+        "  { handleSlashKey: () => false },\n"
+        "  { currentThread: () => 'web:t', generation: () => 1 });\n"
+        "composer.input.listeners.keydown({\n"
+        "  key: 'Enter', shiftKey: false, isComposing: false, keyCode: 229,\n"
+        "  preventDefault: () => {},\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({ calls, submitted }));"
+    )
+    assert out["calls"] == 1
+    assert out["submitted"] == 0
