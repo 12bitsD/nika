@@ -236,12 +236,14 @@ class TaskDeliveryOwner:
     def _settle_policy(
         self, task: TaskRecord, *, orchestrated_child: bool
     ) -> SettlePolicy:
+        peer_handoff = (
+            task.report_status == ReportStatus.HANDOFF
+            and bool(task.handoff_target)
+            and task.handoff_target != SpecialistId.MAIN.value
+        )
         return SettlePolicy(
             release_thread=not orchestrated_child,
-            promote_handoff=(
-                orchestrated_child
-                and task.report_status == ReportStatus.HANDOFF
-            ),
+            promote_handoff=orchestrated_child and peer_handoff,
             reuse_resident_session=(
                 self._deps.dispatch_mode == DispatchMode.ORCHESTRATE
             ),

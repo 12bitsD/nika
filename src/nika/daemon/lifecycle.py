@@ -535,7 +535,6 @@ async def serve_async(
             async def _reload_config_async() -> None:
                 assert sched is not None
                 async with reload_lock:
-                    _cancel_pending_mode_switch(resources)
                     previous_provider = resources.active_provider
                     previous_http = resources.provider_http
                     previous_tasks = sched.active_tasks
@@ -605,6 +604,7 @@ async def serve_async(
                         )
                         return
                     assert next_provider is not None
+                    _cancel_pending_mode_switch(resources)
                     deps = sched._deps
                     next_configured.runtime.handoff_sessions_from(deps.runtime)
                     deps.runtime = next_configured.runtime
