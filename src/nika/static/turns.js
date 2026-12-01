@@ -63,11 +63,8 @@ export class FeedView {
     this.turns = new Map();
     this.lastTaskId = '';
     this.clearApproval();
-    if (this.mdRaf) {
-      cancelAnimationFrame(this.mdRaf);
-      this.mdRaf = 0;
-    }
     this.dirtyTurns.clear();
+    this.cancelTurnFrame();
     this.activeTasks.clear();
     this.scroller.reset();
     this.feedEl.innerHTML = '';
@@ -225,8 +222,10 @@ export class FeedView {
   }
 
   onStep(ev) {
-    this.ensureEventTurn(ev).recordStep(ev.payload || {});
-    this.markActive(ev.task_id, ev.specialist);
+    const view = this.ensureEventTurn(ev);
+    if (view.recordStep(ev.payload || {})) {
+      this.markActive(ev.task_id, ev.specialist);
+    }
   }
 
   flushDirtyTurns() {
@@ -242,7 +241,9 @@ export class FeedView {
 
   onDelta(ev) {
     const view = this.ensureEventTurn(ev);
-    view.appendDelta(ev.payload?.delta);
+    if (view.ingestDelta(ev.payload?.delta) !== 'stream') {
+      return;
+    }
     this.markActive(ev.task_id, ev.specialist);
     this.dirtyTurns.add(view);
     if (!this.mdRaf) {
@@ -261,18 +262,17 @@ export class FeedView {
     }
   }
 
-  settleTurn(view, text, label) {
+  settleTurn(view, opts) {
     this.cancelTurnFrame(view);
-    if (text) {
-      view.setBodyText(text);
-    } else {
-      view.finalizeStreaming();
-    }
-    view.settleSteps(label);
+    view.settle(opts);
   }
 
   onFinal(ev) {
-    this.settleTurn(this.ensureEventTurn(ev), ev.payload?.text || '', 'done');
+    const view = this.ensureEventTurn(ev);
+    this.settleTurn(view, {
+      text: ev.payload?.text || '',
+      label: 'done', terminal: true, finalized: true,
+    });
     this.clearApproval();
     this.markInactive(ev.task_id);
     this.hooks.onSettled();
@@ -281,7 +281,9 @@ export class FeedView {
   onDecision(ev) {
     const p = ev.payload || {};
     this.approvalId = p.approval_id || ev.task_id || 'default';
-    this.settleTurn(this.ensureEventTurn(ev), p.text || '', 'waiting');
+    this.settleTurn(this.ensureEventTurn(ev), {
+      text: p.text || '', label: 'waiting',
+    });
     this.markInactive(ev.task_id);
     this.hooks.onApproval({ id: this.approvalId, text: p.text || '需要拍板' });
   }
@@ -289,11 +291,8 @@ export class FeedView {
   onError(ev) {
     const p = ev.payload || {};
     const view = this.ensureEventTurn(ev);
-    const box = this.doc.createElement('div');
-    box.className = 'err-box';
-    box.textContent = '✗ ' + (p.error || p.text || 'unknown error');
-    this.settleTurn(view, '', 'failed');
-    view.slot.appendChild(box);
+    this.settleTurn(view, { label: 'failed', terminal: true });
+    view.appendError(p.error || p.text || 'unknown error');
     this.markInactive(ev.task_id);
     this.hooks.onSettled();
   }
@@ -324,7 +323,7 @@ export class FeedView {
     } else if (TERMINAL_SYNC_STATES.has(p.state)) {
       const view = this.turns.get(id);
       if (view) {
-        this.settleTurn(view, '', p.state);
+        this.settleTurn(view, { label: p.state, terminal: true });
       }
       this.markInactive(id);
       this.hooks.onSettled();

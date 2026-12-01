@@ -294,6 +294,28 @@ def test_block_cache_key_separates_token_boundaries() -> None:
     assert "heading:# heading" in out["html"]
 
 
+def test_html_comments_and_quoted_gt_do_not_weld_blocks() -> None:
+    out = _run_node(
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        "let calls = 0;\n"
+        "const render = createMarkdownRenderer({\n"
+        "  sanitize: (h) => { calls++; return h; },\n"
+        "});\n"
+        "const c1 = render.blocks('<!-- <div> -->\\n\\npara 1\\n\\npara 2');\n"
+        "const before1 = calls;\n"
+        "render.blocks('<!-- <div> -->\\n\\npara 1\\n\\npara 2\\n\\npara 3');\n"
+        "const delta1 = calls - before1;\n"
+        "const c2 = render.blocks(\n"
+        "  '<div title=\"> <span>\">\\n\\nhi\\n\\n</div>\\n\\npara 2');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  n1: c1.length, delta1, n2: c2.length,\n"
+        "}));"
+    )
+    assert out["n1"] == 3
+    assert out["delta1"] == 1
+    assert out["n2"] == 2
+
+
 def test_div_and_table_containers_keep_markdown_children() -> None:
     out = _run_node(
         f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
