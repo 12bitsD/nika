@@ -20,6 +20,19 @@ export function postControl(threadKey, payload, api = fetch) {
   });
 }
 
+export function bindInternalAnchors(root, doc) {
+  root.addEventListener('click', (ev) => {
+    const link = ev.target?.closest?.('a');
+    const href = link?.getAttribute?.('href') || '';
+    if (!link || !href.startsWith('#')) {
+      return;
+    }
+    ev.preventDefault();
+    const id = decodeURIComponent(href.slice(1));
+    doc.getElementById(id)?.scrollIntoView?.({ behavior: 'smooth' });
+  });
+}
+
 export function setRunningUi(doc, running, label) {
   doc.getElementById(IDS.stopBtn).classList.toggle('hidden', !running);
   const send = doc.getElementById(IDS.sendBtn);

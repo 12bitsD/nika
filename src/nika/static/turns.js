@@ -1,4 +1,5 @@
 import { CodePreviewController } from './code_preview.js';
+import { bindInternalAnchors } from './controls.js';
 import { SmartScrollController } from './smart_scroll.js';
 import { SYS_TURN } from './store.js';
 import { TurnView } from './turn_view.js';
@@ -8,6 +9,7 @@ const TERMINAL_SYNC_STATES = new Set([
   'decided',
   'interrupted',
   'archived',
+  'settled',
 ]);
 const APPROVAL_CLEAR_STATES = new Set(['decided', 'stopped']);
 
@@ -32,6 +34,7 @@ export class FeedView {
     this.approvalId = '';
     this.scroller = new SmartScrollController(doc, feedEl);
     this.codePreview = new CodePreviewController(doc, feedEl);
+    bindInternalAnchors(feedEl, doc);
     this.handlers = {
       step: (ev) => this.onStep(ev),
       text_delta: (ev) => this.onDelta(ev),

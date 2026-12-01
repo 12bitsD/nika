@@ -584,6 +584,8 @@ class FakeEl {
         if (cur.attrs && cur.attrs[attr] !== undefined) { return cur; }
       } else if (sel.startsWith('.') && cur.classList?.contains(sel.slice(1))) {
         return cur;
+      } else if (!sel.startsWith('.') && cur.tagName === sel.toUpperCase()) {
+        return cur;
       }
       cur = cur.parentNode;
     }

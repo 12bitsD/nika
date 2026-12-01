@@ -167,6 +167,41 @@ def test_stop_and_error_flush_tail_and_keep_history_timestamps() -> None:
     assert out["headTime"] == out["expectedTime"]
 
 
+def test_anchor_click_stays_in_thread_and_settled_clears_running() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const states = [];\n"
+        "const feedEl = new FakeEl();\n"
+        "const feed = new FeedView(fakeDoc, feedEl, {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: (r) => states.push(r ? 'run' : 'idle'),\n"
+        "  onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "globalThis.location.hash = '#web%3Aseed';\n"
+        "const link = new FakeEl('a');\n"
+        "link.setAttribute('href', '#background');\n"
+        "feedEl.appendChild(link);\n"
+        "let prevented = false;\n"
+        "feedEl.listeners.click({\n"
+        "  target: link, preventDefault: () => { prevented = true; },\n"
+        "});\n"
+        "const emit = (kind, payload) => feed.applyEvent({\n"
+        "  kind, task_id: 'child1', specialist: 'coder', payload, seq: 1,\n"
+        "});\n"
+        "emit('step', { step: 1, status: 'running' });\n"
+        "emit('state_sync', { state: 'settled', source: 'system' });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  prevented, hash: globalThis.location.hash,\n"
+        "  active: feed.activeTasks.size, lastState: states[states.length - 1],\n"
+        "}));"
+    )
+    assert out["prevented"] is True
+    assert out["hash"] == "#web%3Aseed"
+    assert out["active"] == 0
+    assert out["lastState"] == "idle"
+
+
 def test_stream_view_reuses_settled_dom_and_updates_changed_tail() -> None:
     out = _run_node(
         f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"

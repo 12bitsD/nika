@@ -108,6 +108,7 @@ class StateSyncState(StrEnum):
     STEERED = "steered"
     INTERRUPTED = "interrupted"
     ARCHIVED = "archived"
+    SETTLED = "settled"
 
 
 class ReplyKind(StrEnum):
