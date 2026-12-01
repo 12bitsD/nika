@@ -301,6 +301,25 @@ def test_block_cache_key_separates_token_boundaries() -> None:
     assert "heading:# heading" in out["html"]
 
 
+def test_pre_raw_text_tags_do_not_weld_following_blocks() -> None:
+    out = _run_node(
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        "let calls = 0;\n"
+        "const render = createMarkdownRenderer({\n"
+        "  sanitize: (h) => { calls++; return h; },\n"
+        "});\n"
+        "const doc = '<pre>\\n<div>unclosed snippet\\n</pre>\\n\\nPara 1\\n\\nPara 2';\n"
+        "const blocks = render.blocks(doc);\n"
+        "const before = calls;\n"
+        "render.blocks(doc + '\\n\\nPara 3');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  count: blocks.length, delta: calls - before,\n"
+        "}));"
+    )
+    assert out["count"] == 3
+    assert out["delta"] == 1
+
+
 def test_optional_end_tags_do_not_weld_following_blocks() -> None:
     out = _run_node(
         f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"

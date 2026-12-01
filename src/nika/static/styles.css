@@ -313,6 +313,7 @@ a:hover { border-bottom-style: solid; }
   white-space: pre-wrap;
   word-break: break-word;
 }
+.user-line > span:last-child, .decision-text { min-width: 0; overflow-wrap: anywhere; }
 .prompt-sign { color: var(--accent); font-weight: 700; user-select: none; flex-shrink: 0; }
 
 .steps-box { margin: 4px 0 10px; font-size: 12px; color: var(--fg-dim); }

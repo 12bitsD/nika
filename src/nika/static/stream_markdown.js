@@ -5,7 +5,16 @@ const PENDING_TABLE_RE = /(^|\n\n)(?:[ \t]*\|[^\n]*|[^\n]*\|[ \t]*)$/;
 const FENCE_OPEN_RE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
 const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const RAW_HTML_OPEN_RE = /^ {0,3}<(pre|script|style|textarea)\b/i;
-const HTML_BLOCK_OPEN_RE = /^ {0,3}(?:<\/?[a-z][a-z0-9]*\b|<!--)/;
+const HTML_BLOCK_TAGS =
+  'address|article|aside|base|blockquote|body|caption|center|col|colgroup|' +
+  'dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|' +
+  'h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|nav|ol|p|' +
+  'search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul';
+const HTML_BLOCK_OPEN_RE = new RegExp(
+  `^ {0,3}(?:</?(?:${HTML_BLOCK_TAGS})(?:\\s|/?>|$)|` +
+    '<!--|<\\?|<![A-Za-z]|<!\\[CDATA\\[)',
+  'i',
+);
 const QUOTE_PREFIX_RE = /^(?: {0,3}>[ \t]?)+/;
 const CONTAINER_PREFIX_RE =
   /^(?: {0,3}(?:(?:[*+-]|\d{1,9}[.)])[ \t]+|>[ \t]?))+/;
@@ -46,7 +55,7 @@ class FenceTracker {
   }
 
   scanClose(line) {
-    const end = line.match(FENCE_CLOSE_RE);
+    const end = line.replace(CONTAINER_PREFIX_RE, '').match(FENCE_CLOSE_RE);
     const sameChar = end && end[1][0] === this.open[0];
     if (sameChar && end[1].length >= this.open.length) {
       this.open = '';
