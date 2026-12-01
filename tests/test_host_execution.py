@@ -476,7 +476,6 @@ async def test_kv_cache_prefix_freeze_and_role_isolation(
             packs=packs,
             feishu_transport=RecordedFeishuTransport(),
             memory_dir=mem,
-            red_lines="RED_LINE_TOP",
         )
     )
     try:
@@ -505,9 +504,23 @@ async def test_kv_cache_prefix_freeze_and_role_isolation(
         )
         await sched.drain()
         assert len(provider.system_hashes) == 1
-        assert "RED_LINE_TOP" in provider.system_texts[0]
-        assert "Main Role v1" in provider.system_texts[0]
-        assert "Memory v1" in provider.system_texts[0]
+        global_sp = (
+            (REPO_ROOT / "specialists" / "SYSTEM.md")
+            .read_text(encoding="utf-8")
+            .strip()
+        )
+        main_agents = (
+            (REPO_ROOT / "specialists" / "main" / "AGENTS.md")
+            .read_text(encoding="utf-8")
+            .strip()
+        )
+        assert global_sp
+        assert main_agents
+        assert provider.system_texts[0].startswith(
+            f"{global_sp}\n\n{main_agents}"
+        )
+        assert "Main Role v1" not in provider.system_texts[0]
+        assert "# Memory v1" in provider.system_texts[0]
         assert (
             "[RuntimeContext: role=main | source=web]" in provider.user_texts[0]
         )
@@ -519,9 +532,7 @@ async def test_kv_cache_prefix_freeze_and_role_isolation(
         )
         same_sys = sched._prefixes.assemble(
             session_id=dec.task.session_id,
-            specialist="main",
             base_system_prompt="fallback",
-            red_lines="RED_LINE_TOP",
         )
         assert (
             hashlib.sha256(same_sys.encode("utf-8")).hexdigest()
@@ -539,8 +550,9 @@ async def test_kv_cache_prefix_freeze_and_role_isolation(
         await sched.drain()
         assert len(provider.system_hashes) == 2
         assert provider.system_hashes[1] != provider.system_hashes[0]
-        assert "Memory v2" in provider.system_texts[1]
-        assert "Main Role v2" in provider.system_texts[1]
+        assert "# Memory v2" in provider.system_texts[1]
+        assert "Main Role v2" not in provider.system_texts[1]
+        assert main_agents in provider.system_texts[1]
         runtime.bind_session(
             SessionIdentity(
                 session_id="sess_d1",
@@ -941,49 +953,31 @@ def test_lark_non_dict_json_is_an_error(raw: str) -> None:
     }
 
 
-@pytest.mark.parametrize("attack", ["traversal", "symlink"])
-def test_frozen_prefix_rejects_role_path_escape(
-    tmp_path: Path, attack: str
-) -> None:
+def test_frozen_prefix_ignores_legacy_roles_directory(tmp_path: Path) -> None:
     memory_dir = tmp_path / "memory"
     (memory_dir / "roles").mkdir(parents=True)
+    (memory_dir / "roles" / "main.md").write_text(
+        "LEGACY_ROLE_SECRET\n", encoding="utf-8"
+    )
     (memory_dir / "MEMORY.md").write_text("safe memory\n", encoding="utf-8")
-    if attack == "traversal":
-        (memory_dir / "outside.md").write_text(
-            "ROLE_SECRET\n", encoding="utf-8"
-        )
-        specialist = "../outside"
-    else:
-        outside = tmp_path / "outside.md"
-        outside.write_text("ROLE_SECRET\n", encoding="utf-8")
-        (memory_dir / "roles" / "main.md").symlink_to(outside)
-        specialist = "main"
     frozen = FrozenPrefixAssembler(memory_dir).assemble(
-        session_id=f"session-{attack}",
-        specialist=specialist,
+        session_id="legacy-roles",
         base_system_prompt="BASE_PROMPT",
     )
-    assert "BASE_PROMPT" in frozen
-    assert "safe memory" in frozen
-    assert "ROLE_SECRET" not in frozen
+    assert frozen == "BASE_PROMPT\n\nsafe memory"
 
 
 def test_frozen_prefix_rejects_memory_symlink(tmp_path: Path) -> None:
     memory_dir = tmp_path / "memory"
-    (memory_dir / "roles").mkdir(parents=True)
-    (memory_dir / "roles" / "main.md").write_text(
-        "safe role\n", encoding="utf-8"
-    )
+    memory_dir.mkdir(parents=True)
     outside = tmp_path / "outside-memory.md"
     outside.write_text("MEMORY_SECRET\n", encoding="utf-8")
     (memory_dir / "MEMORY.md").symlink_to(outside)
     frozen = FrozenPrefixAssembler(memory_dir).assemble(
         session_id="memory-symlink",
-        specialist="main",
         base_system_prompt="BASE_PROMPT",
     )
-    assert "safe role" in frozen
-    assert "MEMORY_SECRET" not in frozen
+    assert frozen == "BASE_PROMPT"
 
 
 async def test_session_working_context_refiner_is_exclusive_and_idempotent(
@@ -1023,41 +1017,15 @@ async def test_session_working_context_refiner_is_exclusive_and_idempotent(
         await ledger.close()
 
 
-def test_frozen_prefix_rejects_symlinked_roles_directory(
-    tmp_path: Path,
-) -> None:
-    memory_dir = tmp_path / "memory"
-    memory_dir.mkdir()
-    (memory_dir / "MEMORY.md").write_text("safe memory\n", encoding="utf-8")
-    outside_roles = tmp_path / "outside-roles"
-    outside_roles.mkdir()
-    (outside_roles / "main.md").write_text(
-        "ESCAPED_ROLE_SECRET\n", encoding="utf-8"
-    )
-    (memory_dir / "roles").symlink_to(outside_roles, target_is_directory=True)
-    frozen = FrozenPrefixAssembler(memory_dir).assemble(
-        session_id="symlinked-roles",
-        specialist="main",
-        base_system_prompt="BASE_PROMPT",
-    )
-    assert "BASE_PROMPT" in frozen
-    assert "safe memory" in frozen
-    assert "ESCAPED_ROLE_SECRET" not in frozen
-
-
 def test_frozen_prefix_handles_memory_symlink_loop(tmp_path: Path) -> None:
     memory_dir = tmp_path / "memory"
-    (memory_dir / "roles").mkdir(parents=True)
-    (memory_dir / "roles" / "main.md").write_text(
-        "safe role\n", encoding="utf-8"
-    )
+    memory_dir.mkdir(parents=True)
     (memory_dir / "MEMORY.md").symlink_to("MEMORY.md")
     frozen = FrozenPrefixAssembler(memory_dir).assemble(
         session_id="memory-symlink-loop",
-        specialist="main",
         base_system_prompt="BASE_PROMPT",
     )
-    assert "safe role" in frozen
+    assert frozen == "BASE_PROMPT"
 
 
 async def test_scheduler_outermost_refines_and_hooks_every_tool(
@@ -1288,19 +1256,40 @@ def test_custom_specialist_pack_and_default_compaction_prompt(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "specialists"
-    (root / "_shared").mkdir(parents=True)
-    (root / "_shared" / "RED_LINES.md").write_text("red lines\n")
+    root.mkdir(parents=True)
+    (root / "SYSTEM.md").write_text("shared sp\n")
     for name in ("main", "custom_analyst"):
         pack_dir = root / name
         pack_dir.mkdir()
         (pack_dir / "pack.toml").write_text(
             f'schema = "nika.specialist/v1"\nname = "{name}"\nmin_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = []\n'
         )
-        (pack_dir / "prompt.md").write_text(f"{name} prompt\n")
+        (pack_dir / "AGENTS.md").write_text(f"{name} agents\n")
     packs = load_specialist_packs(root, available_tools=())
     assert packs[SpecialistId.MAIN].specialist == SpecialistId.MAIN
     assert packs["custom_analyst"].specialist == "custom_analyst"
+    assert (
+        packs["custom_analyst"].loop_config.system_prompt
+        == "shared sp\n\ncustom_analyst agents"
+    )
     assert packs["custom_analyst"].loop_config.compaction_prompt.strip()
+
+
+@pytest.mark.parametrize("missing", ["SYSTEM.md", "AGENTS.md"])
+def test_load_specialist_packs_requires_system_and_agents_md(
+    tmp_path: Path, missing: str
+) -> None:
+    root = tmp_path / "specialists"
+    (root / "main").mkdir(parents=True)
+    (root / "SYSTEM.md").write_text("shared sp\n")
+    (root / "main" / "pack.toml").write_text(
+        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = []\n'
+    )
+    (root / "main" / "AGENTS.md").write_text("main agents\n")
+    target = root if missing == "SYSTEM.md" else root / "main"
+    (target / missing).unlink()
+    with pytest.raises(HarnessError):
+        load_specialist_packs(root, available_tools=())
 
 
 @pytest.mark.parametrize(

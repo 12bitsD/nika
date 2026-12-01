@@ -117,7 +117,10 @@ async def _export_async(db_path: Path, out_dir: Path) -> dict[str, int]:
     store = SQLiteEventStore(str(db_path))
     try:
         tasks = await ledger.list_settled_tasks()
-        rows = [await _export_task_row(store, t) for t in tasks]
+        by_session: dict[str, TaskRecord] = {}
+        for t in tasks:
+            by_session[t.session_id] = t
+        rows = [await _export_task_row(store, t) for t in by_session.values()]
         written = await asyncio.to_thread(_write_grouped_jsonl, out_dir, rows)
         for thread_key in {t.thread_key for t in tasks}:
             await ledger.mark_thread_exported(thread_key)

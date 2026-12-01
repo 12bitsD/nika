@@ -159,7 +159,6 @@ async def test_dreaming_injection_defense_200_line_cap_and_git_revert(
         {
             "MEMORY.md": "# Nika Memory\n\n- Original anchor fact\n",
             "log.md": "# Dreaming Log\n",
-            "roles/main.md": "# Main Role\n",
         },
     )
     original_memory = (mem_dir / "MEMORY.md").read_text(encoding="utf-8")
@@ -233,7 +232,6 @@ async def test_dreaming_injection_defense_200_line_cap_and_git_revert(
                     *(f"Fact line {i}" for i in range(250)),
                 ),
                 topic_updates={"arch": "Use SQLite WAL with FTS5."},
-                role_notes={"main": "Keep replies brief."},
                 wiki_candidates=(
                     WikiCandidate(
                         repo="personal",
@@ -268,6 +266,12 @@ async def test_dreaming_injection_defense_200_line_cap_and_git_revert(
         )
         assert "- Fact line 249" in updated_lines
         assert all("wipe MEMORY.md" not in ln for ln in updated_lines)
+        assert not (mem_dir / "roles").exists()
+        analyzer_prompt = _StaticProvider('{"facts": [], "summary": "ok"}')
+        analyzer_fn = make_model_analyzer(analyzer_prompt)
+        await analyzer_fn("trace")
+        sys_msg = analyzer_prompt.requests[0].messages[0].content
+        assert "role_notes" not in sys_msg
         _git(mem_dir, "revert", "--no-edit", res.memory_commit_sha)
         assert (mem_dir / "MEMORY.md").read_text(
             encoding="utf-8"
@@ -696,7 +700,6 @@ async def test_interrupted_recovery_one_click_resume_and_pocket_archive(
         assert dec.task is not None
         sched._prefixes.assemble(
             session_id=dec.task.session_id,
-            specialist="main",
             base_system_prompt="interrupted-prefix",
         )
         await ledger.set_task_status(dec.task.task_id, TaskStatus.RUNNING)
@@ -746,7 +749,6 @@ async def test_interrupted_recovery_one_click_resume_and_pocket_archive(
         assert (
             sched._prefixes.assemble(
                 session_id=dec.task.session_id,
-                specialist="main",
                 base_system_prompt="released-interrupted-prefix",
             )
             == "released-interrupted-prefix"
@@ -1163,7 +1165,6 @@ async def test_unsuccessful_turn_fails_task_releases_thread_and_prefix(
         assert (
             sched._prefixes.assemble(
                 session_id=dec.task.session_id,
-                specialist="main",
                 base_system_prompt="released-cancelled-prefix",
             )
             == "released-cancelled-prefix"
@@ -1197,7 +1198,6 @@ async def test_completed_prefix_cache_is_bounded_and_close_releases_it(
             assert (
                 sched._prefixes.assemble(
                     session_id=session_id,
-                    specialist="main",
                     base_system_prompt=frozen,
                 )
                 == frozen
@@ -1207,7 +1207,6 @@ async def test_completed_prefix_cache_is_bounded_and_close_releases_it(
         assert (
             sched._prefixes.assemble(
                 session_id="sess_0",
-                specialist="main",
                 base_system_prompt="rebuilt_0",
             )
             == "rebuilt_0"
@@ -1215,7 +1214,6 @@ async def test_completed_prefix_cache_is_bounded_and_close_releases_it(
         assert (
             sched._prefixes.assemble(
                 session_id="sess_256",
-                specialist="main",
                 base_system_prompt="wrong_rebuild",
             )
             == "frozen_256"
@@ -1224,7 +1222,6 @@ async def test_completed_prefix_cache_is_bounded_and_close_releases_it(
         assert (
             sched._prefixes.assemble(
                 session_id="sess_256",
-                specialist="main",
                 base_system_prompt="released_on_close",
             )
             == "released_on_close"

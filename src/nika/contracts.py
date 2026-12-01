@@ -51,6 +51,7 @@ OutputEventKind = Literal[
     "attachment",
     "need_decision",
     "state_sync",
+    "agent_report",
     "final",
     "error",
 ]
@@ -102,12 +103,29 @@ class ApprovalScope(StrEnum):
     WIKI_CURATE = "wiki_curate"
 
 
+class DispatchMode(StrEnum):
+    HANDOFF = "handoff"
+    ORCHESTRATE = "orchestrate"
+
+
+def normalize_dispatch_mode(raw: str | DispatchMode) -> str:
+    """Validate dispatch_mode config ('handoff' or 'orchestrate')."""
+    cleaned = str(raw).strip().lower()
+    valid = (DispatchMode.HANDOFF.value, DispatchMode.ORCHESTRATE.value)
+    if cleaned not in valid:
+        raise ValueError(
+            f"Invalid dispatch_mode '{raw}'; expected handoff or orchestrate"
+        )
+    return cleaned
+
+
 class StateSyncState(StrEnum):
     STOPPED = "stopped"
     DECIDED = "decided"
     STEERED = "steered"
     INTERRUPTED = "interrupted"
     ARCHIVED = "archived"
+    SWITCHED = "switched"
 
 
 class ReplyKind(StrEnum):
@@ -156,6 +174,7 @@ class ControlActionKind(StrEnum):
     STOP = "stop"
     DECIDE = "decide"
     ARCHIVE = "archive"
+    SWITCH = "switch"
 
 
 def normalize_source(raw: IngressSource | str) -> str:
@@ -308,6 +327,7 @@ class ControlAction:
     text: str = ""
     approval_id: str = ""
     decision: str = ""
+    target: str = ""
 
     def __post_init__(self) -> None:
         _normalize_required(self, "thread_key")
@@ -316,6 +336,7 @@ class ControlAction:
         _normalize_optional(self, "text")
         _normalize_optional(self, "approval_id")
         _normalize_optional(self, "decision")
+        _normalize_optional(self, "target")
 
 
 @dataclass(frozen=True)

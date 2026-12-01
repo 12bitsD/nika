@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sqlite3
 import stat
 from collections.abc import (
     AsyncIterator,
+    Callable,
     Mapping,
     Sequence,
 )
@@ -67,6 +69,7 @@ from nika.contracts import (
 from nika.db import NikaLedger
 from nika.delivery import TaskDeliveryOwner
 from nika.events import OutputEventBus
+from nika.export import _export_async
 from nika.feishu import (
     FeishuAdapter,
     FeishuInboundEvent,
@@ -1293,6 +1296,850 @@ def test_v2_schema_migrates_with_safe_empty_approval_scope(
             for row in ledger._conn.execute("PRAGMA table_info(tasks)")
         }
         assert {"pending_approval_scope", "live_card_id"} <= columns
-        assert ledger._conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert ledger._conn.execute("PRAGMA user_version").fetchone()[0] == 5
     finally:
         asyncio.run(ledger.close())
+
+
+class _OrchestrateReviewProvider:
+    def __init__(self) -> None:
+        self.coder_sessions: list[str] = []
+        self.coder_turns: list[list[str]] = []
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        if "你是 coder" in sys_p:
+            self.coder_sessions.append(request.session_id)
+            user_texts = [
+                m.content or "" for m in request.messages if m.role == "user"
+            ]
+            self.coder_turns.append(user_texts)
+            if len(self.coder_sessions) == 1:
+                summary = "draft v1 (missing edge case)"
+            else:
+                assert any(
+                    "write fn" in t for t in user_texts
+                ), "resident session lost turn 1 history"
+                summary = "fixed edge case in v2"
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        f"r_{len(self.coder_sessions)}",
+                        "report_task",
+                        json.dumps({"status": "done", "summary": summary}),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        tool_msgs = [
+            m.content or "" for m in request.messages if m.role == "tool"
+        ]
+        if not tool_msgs:
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "d_1",
+                        "dispatch_task",
+                        '{"specialist":"coder","goal":"write fn"}',
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if any("draft v1" in t for t in tool_msgs) and not any(
+            "fixed edge case" in t for t in tool_msgs
+        ):
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "d_2",
+                        "dispatch_task",
+                        '{"specialist":"coder","goal":"补上边界情况"}',
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        assert any("fixed edge case in v2" in t for t in tool_msgs)
+        return ModelResponse(
+            content="main verified: v2 勉强过关",
+            finish_reason=FinishReason.STOP,
+        )
+
+
+async def test_orchestrate_dispatch_returns_to_main_and_reuses_session(
+    tmp_path: Path,
+) -> None:
+    provider = _OrchestrateReviewProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched._deps.event_bus = OutputEventBus(h.ledger)
+        h.sched.set_dispatch_mode("orchestrate")
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:orch_1",
+                source="web",
+                thread_key="web:orch_card",
+                prompt="写个函数",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        assert len(provider.coder_sessions) == 2
+        assert provider.coder_sessions[0] == provider.coder_sessions[1]
+        assert len(provider.coder_turns) == 2
+        events = await h.ledger.list_output_events("web:orch_card")
+        reports = [e for e in events if e.kind == "agent_report"]
+        assert len(reports) == 2
+        assert all(e.specialist == "coder" for e in reports)
+        finals = [e for e in events if e.kind == "final"]
+        assert len(finals) == 1
+        assert finals[0].specialist == "main"
+        assert "勉强过关" in str(finals[0].payload)
+        assert await h.ledger.get_focus_specialist("web:orch_card") == "main"
+
+
+class _SwitchAndPeerHandoffProvider:
+    def __init__(self) -> None:
+        self.coder_sessions: list[str] = []
+        self.coder_user_turns: list[list[str]] = []
+        self.doc_sessions: list[str] = []
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        user_p = request.messages[-1].content or ""
+        if "你是 coder" in sys_p:
+            self.coder_sessions.append(request.session_id)
+            self.coder_user_turns.append(
+                [m.content or "" for m in request.messages if m.role == "user"]
+            )
+            if "换个研究分身" in user_p:
+                return ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            "r_peer",
+                            "report_task",
+                            '{"status":"handoff","target":"doc_research",'
+                            '"summary":"need doc research"}',
+                        ),
+                    ),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        f"r_c{len(self.coder_sessions)}",
+                        "report_task",
+                        '{"status":"done","summary":"coder direct answer"}',
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if "你是 `doc_research`" in sys_p:
+            self.doc_sessions.append(request.session_id)
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "r_doc",
+                        "report_task",
+                        '{"status":"done","summary":"doc_research took over"}',
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if any(m.role == "tool" for m in request.messages):
+            return ModelResponse(
+                content="main summary", finish_reason=FinishReason.STOP
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "d_c",
+                    "dispatch_task",
+                    '{"specialist":"coder","goal":"initial coding task"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_orchestrate_switch_routes_to_resident_session_and_peer_handoff(
+    tmp_path: Path,
+) -> None:
+    provider = _SwitchAndPeerHandoffProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched._deps.event_bus = OutputEventBus(h.ledger)
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:switch_card"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:sw_1",
+                source="web",
+                thread_key=tk,
+                prompt="先写代码",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        assert len(provider.coder_sessions) == 1
+        res = await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key=tk,
+                source="web",
+                target="coder",
+            )
+        )
+        assert res["ok"] is True
+        assert await h.ledger.get_focus_specialist(tk) == "coder"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:sw_2",
+                source="web",
+                thread_key=tk,
+                prompt="再改一处",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        assert len(provider.coder_sessions) == 2
+        assert provider.coder_sessions[0] == provider.coder_sessions[1]
+        assert any(
+            "initial coding task" in t for t in provider.coder_user_turns[1]
+        )
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:sw_3",
+                source="web",
+                thread_key=tk,
+                prompt="换个研究分身来聊",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        assert await h.ledger.get_focus_specialist(tk) == "doc_research"
+        assert len(provider.doc_sessions) == 1
+        events = await h.ledger.list_output_events(tk)
+        finals = [
+            (e.specialist, str(e.payload))
+            for e in events
+            if e.kind == "final"
+        ]
+        assert any(
+            s == "coder" and "coder direct answer" in p for s, p in finals
+        )
+        assert any(
+            s == "doc_research" and "doc_research took over" in p
+            for s, p in finals
+        )
+
+
+async def test_orchestrate_recover_settles_running_child_before_parent(
+    tmp_path: Path,
+) -> None:
+    provider = _OrchestrateReviewProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:recover_card"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:rec_1",
+                source="web",
+                thread_key=tk,
+                prompt="写个函数",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        agents = await h.ledger.get_card_agents(tk)
+        assert len(agents) == 2
+        coder = next(t for t in agents if str(t.specialist) == "coder")
+        epoch, seq, turn = await h.sched._deps.store.attach_writer(
+            coder.session_id, force=True
+        )
+        await h.sched._deps.store.append(
+            coder.session_id,
+            epoch,
+            seq + 1,
+            [
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    turn + 1,
+                    0,
+                    payload={"input_id": "in_flight_child", "content": "wip"},
+                )
+            ],
+        )
+        for t in agents:
+            await h.ledger.set_task_status(t.task_id, TaskStatus.RUNNING)
+        summary = await h.sched.recover_offline()
+        assert summary.redelivered == 0
+        settled = await h.ledger.get_card_agents(tk)
+        assert all(t.status != TaskStatus.RUNNING for t in settled)
+        coder_after = next(t for t in settled if str(t.specialist) == "coder")
+        assert coder_after.status == TaskStatus.INTERRUPTED
+        assert await h.ledger.get_active_task(tk) is None
+
+
+class _HangingCoderProvider:
+    def __init__(self) -> None:
+        self.coder_started = asyncio.Event()
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt
+        sys_p = request.messages[0].content or ""
+        if "你是 coder" in sys_p:
+            if "先建卡" in (request.messages[-1].content or ""):
+                return ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            "r_init",
+                            "report_task",
+                            '{"status":"done","summary":"ready"}',
+                        ),
+                    ),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            self.coder_started.set()
+            await cancel.wait()
+            raise asyncio.CancelledError
+        if "先建卡" in (request.messages[-1].content or ""):
+            return ModelResponse(
+                content="card ready", finish_reason=FinishReason.STOP
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "d_hang",
+                    "dispatch_task",
+                    '{"specialist":"coder","goal":"long running task"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_orchestrate_stop_cascades_to_running_child_and_resets_focus(
+    tmp_path: Path,
+) -> None:
+    provider = _HangingCoderProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:stop_card"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:stop_0",
+                source="web",
+                thread_key=tk,
+                prompt="先建卡",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key=tk,
+                source="web",
+                target="coder",
+            )
+        )
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:stop_1",
+                source="web",
+                thread_key=tk,
+                prompt="开始长任务",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await asyncio.wait_for(provider.coder_started.wait(), timeout=5.0)
+        assert await h.ledger.get_focus_specialist(tk) == "coder"
+        assert await h.sched.stop(tk) is True
+        await h.sched.drain()
+        agents = await h.ledger.get_card_agents(tk)
+        running = [t for t in agents if t.status == TaskStatus.RUNNING]
+        assert running == []
+        assert await h.ledger.get_focus_specialist(tk) == "main"
+        assert await h.ledger.get_active_task(tk) is None
+
+
+async def test_orchestrate_multiturn_resident_session_exports_single_record(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "nika.db"
+    provider = _OrchestrateReviewProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:exp_1",
+                source="web",
+                thread_key="web:exp_card",
+                prompt="写个函数",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+    out_dir = tmp_path / "exported"
+    await _export_async(db_path, out_dir)
+    lines = (
+        (out_dir / "coder.jsonl").read_text(encoding="utf-8").splitlines()
+    )
+    assert len(lines) == 1
+    row = json.loads(lines[0])
+    contents = [m["content"] for m in row["messages"]]
+    assert any("write fn" in c for c in contents)
+    assert any("补上边界情况" in c for c in contents)
+
+
+class _DirectThenMainProvider:
+    def __init__(self) -> None:
+        self.coder_sessions: list[str] = []
+        self.coder_prompts: list[str] = []
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        user_p = request.messages[-1].content or ""
+        if "你是 coder" in sys_p:
+            self.coder_sessions.append(request.session_id)
+            self.coder_prompts.append(user_p)
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        f"r_{len(self.coder_sessions)}",
+                        "report_task",
+                        json.dumps(
+                            {"status": "done", "summary": f"did: {user_p[:30]}"}
+                        ),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if any(m.role == "tool" for m in request.messages):
+            return ModelResponse(
+                content="main verified", finish_reason=FinishReason.STOP
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "d_1",
+                    "dispatch_task",
+                    '{"specialist":"coder","goal":"from main goal"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_orchestrate_dispatch_after_direct_chat_suppresses_external_final(
+    tmp_path: Path,
+) -> None:
+    provider = _DirectThenMainProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched._deps.event_bus = OutputEventBus(h.ledger)
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:direct_then_main"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:dtm_1",
+                source="web",
+                thread_key=tk,
+                prompt="direct question",
+                requested_specialist="coder",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        assert await h.ledger.get_focus_specialist(tk) == "coder"
+        await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key=tk,
+                source="web",
+                target="main",
+            )
+        )
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:dtm_2",
+                source="web",
+                thread_key=tk,
+                prompt="let main handle",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        assert len(provider.coder_sessions) == 2
+        assert provider.coder_sessions[0] == provider.coder_sessions[1]
+        events = await h.ledger.list_output_events(tk)
+        coder_finals = [
+            e for e in events if e.kind == "final" and e.specialist == "coder"
+        ]
+        coder_reports = [
+            e
+            for e in events
+            if e.kind == "agent_report" and e.specialist == "coder"
+        ]
+        main_finals = [
+            e for e in events if e.kind == "final" and e.specialist == "main"
+        ]
+        assert len(coder_finals) == 1
+        assert len(coder_reports) == 1
+        assert len(main_finals) == 1
+
+
+class _ChildHandoffProvider:
+    def __init__(self) -> None:
+        self.doc_calls = 0
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        if "你是 coder" in sys_p:
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "r_c",
+                        "report_task",
+                        '{"status":"handoff","target":"doc_research",'
+                        '"summary":"need doc"}',
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if "你是 `doc_research`" in sys_p:
+            self.doc_calls += 1
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "r_d",
+                        "report_task",
+                        '{"status":"done","summary":"doc answered"}',
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if any(m.role == "tool" for m in request.messages):
+            return ModelResponse(
+                content="handed off to doc_research",
+                finish_reason=FinishReason.STOP,
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "d_1",
+                    "dispatch_task",
+                    '{"specialist":"coder","goal":"do work"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_orchestrate_child_handoff_promotes_target_and_keeps_focus(
+    tmp_path: Path,
+) -> None:
+    provider = _ChildHandoffProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched._deps.event_bus = OutputEventBus(h.ledger)
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:child_handoff"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:ch_1",
+                source="web",
+                thread_key=tk,
+                prompt="start",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        assert provider.doc_calls == 1
+        assert await h.ledger.get_focus_specialist(tk) == "doc_research"
+        events = await h.ledger.list_output_events(tk)
+        assert any(
+            e.kind == "final" and e.specialist == "doc_research" for e in events
+        )
+
+
+class _BlockingCoderProvider:
+    def __init__(self, *, queue_followup: bool = False) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.coder_sessions: list[str] = []
+        self.coder_prompts: list[str] = []
+        self.queue_followup = queue_followup
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        user_p = request.messages[-1].content or ""
+        if "你是 coder" in sys_p:
+            self.coder_sessions.append(request.session_id)
+            self.coder_prompts.append(user_p)
+            if len(self.coder_sessions) == 1:
+                self.started.set()
+                await self.release.wait()
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        f"r_{len(self.coder_sessions)}",
+                        "report_task",
+                        json.dumps({"status": "done", "summary": "coder ok"}),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if any(m.role == "tool" for m in request.messages):
+            return ModelResponse(
+                content="main done", finish_reason=FinishReason.STOP
+            )
+        mode_arg = ',"mode":"queue"' if self.queue_followup else ""
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "d_1",
+                    "dispatch_task",
+                    '{"specialist":"coder","goal":"second goal"'
+                    + mode_arg
+                    + "}",
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_orchestrate_focus_cas_preserves_manual_switch(
+    tmp_path: Path,
+) -> None:
+    provider = _BlockingCoderProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:cas_live"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:cas_1",
+                source="web",
+                thread_key=tk,
+                prompt="start",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await asyncio.wait_for(provider.started.wait(), timeout=5)
+        await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key=tk,
+                source="web",
+                target="doc_research",
+            )
+        )
+        provider.release.set()
+        await h.sched.drain()
+        assert await h.ledger.get_focus_specialist(tk) == "doc_research"
+
+
+async def test_orchestrate_dispatch_busy_queue_runs_sequentially(
+    tmp_path: Path,
+) -> None:
+    provider = _BlockingCoderProvider(queue_followup=True)
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:busy_queue"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:bq_1",
+                source="web",
+                thread_key=tk,
+                prompt="direct first",
+                requested_specialist="coder",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await asyncio.wait_for(provider.started.wait(), timeout=5)
+        await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key=tk,
+                source="web",
+                target="main",
+            )
+        )
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:bq_2",
+                source="web",
+                thread_key=tk,
+                prompt="main please dispatch",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        assert len(provider.coder_sessions) == 1
+        provider.release.set()
+        await h.sched.drain()
+        assert len(provider.coder_sessions) == 2
+        assert provider.coder_sessions[0] == provider.coder_sessions[1]
+        assert any("second goal" in p for p in provider.coder_prompts)
+
+
+class _MainHandoffProvider:
+    def __init__(self) -> None:
+        self.coder_calls = 0
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        if "你是 coder" in sys_p:
+            self.coder_calls += 1
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "r_c",
+                        "report_task",
+                        '{"status":"done","summary":"coder direct"}',
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "r_m",
+                    "report_task",
+                    '{"status":"handoff","target":"coder",'
+                    '"summary":"talk to coder"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_orchestrate_main_explicit_handoff_spawns_target(
+    tmp_path: Path,
+) -> None:
+    provider = _MainHandoffProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:main_handoff"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:mh_1",
+                source="web",
+                thread_key=tk,
+                prompt="let coder talk to me",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        assert provider.coder_calls == 1
+        assert await h.ledger.get_focus_specialist(tk) == "coder"
+
+
+async def test_orchestrate_switch_missing_thread_returns_error(
+    tmp_path: Path,
+) -> None:
+    provider = _DirectThenMainProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        res = await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key="web:does_not_exist",
+                source="web",
+                target="coder",
+            )
+        )
+        assert res["ok"] is False
+
+
+class _TwoStepCoderProvider:
+    def __init__(self, tick: Callable[[], None]) -> None:
+        self._tick = tick
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        has_tool = any(m.role == "tool" for m in request.messages)
+        if "你是 coder" in sys_p:
+            self._tick()
+            if not has_tool:
+                return ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            "b_1", "bash", '{"command":"echo coder_step"}'
+                        ),
+                    ),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "r_1",
+                        "report_task",
+                        '{"status":"done","summary":"two step done"}',
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if has_tool:
+            return ModelResponse(
+                content="main final", finish_reason=FinishReason.STOP
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "d_1",
+                    "dispatch_task",
+                    '{"specialist":"coder","goal":"two steps"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_orchestrate_child_streams_progress_to_parent_card(
+    tmp_path: Path,
+) -> None:
+    now = [1000.0]
+    provider = _TwoStepCoderProvider(lambda: now.__setitem__(0, now[0] + 10))
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched._deps.clock = lambda: now[0]
+        h.sched.set_dispatch_mode("orchestrate")
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="feishu:om_card_share",
+                source="feishu",
+                thread_key="feishu:thread:om_card_share",
+                prompt="do it",
+                reply_target=ReplyTarget(
+                    ReplyKind.FEISHU_CARD, channel_id="oc_room"
+                ),
+            )
+        )
+        await h.sched.drain()
+        assert len(h.tx.created_cards) == 1
+        patches = [
+            text
+            for op, _, _, _, text in h.tx.action_card_states
+            if op == "patch"
+        ]
+        assert any("[coder]" in text for text in patches)

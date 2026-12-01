@@ -1,8 +1,9 @@
-"""Declarative specialist pack loader (pack.toml + prompt.md + shared skills).
+"""Declarative specialist pack loader (pack.toml + AGENTS.md + shared skills).
 
 Spec / Ownership:
-- Loads specialists/_shared/{RED_LINES,COMPACTION}.md and each specialist's
-  pack.toml + prompt.md, validating schema/version pins and tool allowlists.
+- Loads specialists/SYSTEM.md, specialists/_shared/COMPACTION.md, and each
+  specialist's pack.toml + AGENTS.md, validating schema/version pins and
+  tool allowlists. Static system prompt = SYSTEM.md + <name>/AGENTS.md.
 - Fails closed with HarnessError on missing files, version drift, or unknown
   tool references before the scheduler accepts any traffic.
 """
@@ -26,8 +27,9 @@ from .contracts import (
 
 PACK_SCHEMA = "nika.specialist/v1"
 DEFAULT_COMPACTION_PROMPT = (
-    "Summarize the conversation so far, preserving durable facts, decisions, "
-    "constraints, pending work, and exact identifiers needed to continue safely."
+    "Summarize the conversation so far, preserving durable facts, "
+    "decisions, constraints, pending work, and exact identifiers "
+    "needed to continue safely."
 )
 
 
@@ -41,17 +43,16 @@ class SpecialistPack:
 
 
 def _load_shared_texts(root: Path) -> tuple[str, str]:
-    shared_dir = root / "_shared"
-    red_lines_path = shared_dir / "RED_LINES.md"
-    if not red_lines_path.is_file():
-        raise HarnessError(f"Missing shared red lines: {red_lines_path}")
-    compaction_path = shared_dir / "COMPACTION.md"
+    system_path = root / "SYSTEM.md"
+    if not system_path.is_file():
+        raise HarnessError(f"Missing shared system prompt: {system_path}")
+    compaction_path = root / "_shared" / "COMPACTION.md"
     compaction = (
         compaction_path.read_text(encoding="utf-8").strip()
         if compaction_path.is_file()
         else ""
     ) or DEFAULT_COMPACTION_PROMPT
-    return red_lines_path.read_text(encoding="utf-8").strip(), compaction
+    return system_path.read_text(encoding="utf-8").strip(), compaction
 
 
 def _loop_int(value: Any, name: str, minimum: int) -> int:
@@ -96,13 +97,13 @@ def _build_loop_config(
 
 def _parse_single_pack(
     pack_dir: Path,
-    red_lines: str,
+    system_prompt: str,
     compaction_prompt: str,
     available: frozenset[str],
 ) -> SpecialistPack:
     toml_path = pack_dir / "pack.toml"
-    prompt_path = pack_dir / "prompt.md"
-    if not toml_path.is_file() or not prompt_path.is_file():
+    agents_path = pack_dir / "AGENTS.md"
+    if not toml_path.is_file() or not agents_path.is_file():
         raise HarnessError(f"Incomplete specialist pack in {pack_dir}")
     with toml_path.open("rb") as fp:
         raw: dict[str, Any] = tomllib.load(fp)
@@ -121,13 +122,13 @@ def _parse_single_pack(
         raise HarnessError(
             f"{toml_path}: unknown tools in allowlist: {', '.join(missing)}"
         )
-    role_prompt = prompt_path.read_text(encoding="utf-8").strip()
+    agents_prompt = agents_path.read_text(encoding="utf-8").strip()
     return SpecialistPack(
         specialist=specialist,
         tools=tools,
         skills=tuple(str(s) for s in raw.get("skills", [])),
         loop_config=_build_loop_config(
-            raw, f"{red_lines}\n\n{role_prompt}", compaction_prompt
+            raw, f"{system_prompt}\n\n{agents_prompt}", compaction_prompt
         ),
     )
 
@@ -150,7 +151,7 @@ def load_specialist_packs(
     shared_skills_dir: Path | None = None,
 ) -> dict[Any, SpecialistPack]:
     root = specialists_root.expanduser().resolve()
-    red_lines, compaction = _load_shared_texts(root)
+    system_prompt, compaction = _load_shared_texts(root)
     available = frozenset(available_tools)
     subdirs = [
         p
@@ -159,7 +160,9 @@ def load_specialist_packs(
     ]
     packs: dict[Any, SpecialistPack] = {}
     for subdir in subdirs:
-        parsed = _parse_single_pack(subdir, red_lines, compaction, available)
+        parsed = _parse_single_pack(
+            subdir, system_prompt, compaction, available
+        )
         reg = _build_pack_skills(shared_skills_dir, parsed)
         packs[parsed.specialist] = replace(parsed, skill_registry=reg)
     if not packs:

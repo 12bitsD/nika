@@ -281,7 +281,7 @@ def test_daemon_auth_uses_configured_lockout(tmp_path: Path) -> None:
         runtime=_runtime(home),
         auth=AuthConfig(max_failed_attempts=1, lockout_seconds=60),
     )
-    auth, _, _, _ = _load_serve_assets(_serve_spec(home), cfg)
+    auth, _, _ = _load_serve_assets(_serve_spec(home), cfg)
     assert auth is not None
     assert auth.login("127.0.0.1", "wrong").status_code == 401
     locked = auth.login("127.0.0.1", "wrong")

@@ -22,7 +22,7 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 APPROVAL_SCOPES = frozenset(ApprovalScope)
 
 _APPROVAL_DENIAL_PATTERNS = (
@@ -93,6 +93,7 @@ class TaskRecord:
     updated_at: str
     pending_approval_scope: str = ""
     live_card_id: str | None = None
+    handoff_target: str = ""
 
 
 @dataclass(frozen=True)
@@ -112,6 +113,7 @@ class ThreadRecord:
     purged_at: str | None
     last_output_seq: int
     updated_at: str
+    focus_specialist: str = "main"
 
 
 @dataclass(frozen=True)
@@ -227,6 +229,7 @@ def _approval_scope_from_text(text: str) -> str:
 
 def _row_to_task(row: sqlite3.Row) -> TaskRecord:
     rep = row["report_status"]
+    cols = row.keys()
     return TaskRecord(
         task_id=str(row["task_id"]),
         session_id=str(row["session_id"]),
@@ -247,10 +250,24 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
         updated_at=str(row["updated_at"]),
         pending_approval_scope=str(row["pending_approval_scope"] or ""),
         live_card_id=row["live_card_id"],
+        handoff_target=(
+            str(row["handoff_target"] or "")
+            if "handoff_target" in cols
+            else ""
+        ),
     )
 
 
+def _row_focus_specialist(row: sqlite3.Row, cols: list[str]) -> str:
+    if "focus_specialist" in cols:
+        return str(row["focus_specialist"])
+    if row["last_specialist"]:
+        return str(row["last_specialist"])
+    return "main"
+
+
 def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
+    cols = row.keys()
     return ThreadRecord(
         thread_key=str(row["thread_key"]),
         source=str(row["source"]),
@@ -265,6 +282,7 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
         purged_at=row["purged_at"],
         last_output_seq=int(row["last_output_seq"]),
         updated_at=str(row["updated_at"]),
+        focus_specialist=_row_focus_specialist(row, cols),
     )
 
 

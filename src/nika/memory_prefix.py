@@ -2,9 +2,9 @@
 
 Spec / Ownership:
 - Freezes one byte-identical System Prefix per session_id at Session creation
-  in strict order: RED_LINES -> ~/.nika/memory/roles/<specialist>.md ->
+  in strict order: pack prompt (SYSTEM.md -> <specialist>/AGENTS.md) ->
   ~/.nika/memory/MEMORY.md (<= 200 lines).
-- Subsequent edits to memory files affect ONLY new sessions, preserving 100%
+- Subsequent edits to MEMORY.md affect ONLY new sessions, preserving 100%
   prompt-cache hits for ongoing multi-turn sessions.
 - Formats lightweight runtime awareness (source, workspace, step/time hint)
   for user-turn context without mutating the frozen System Prefix.
@@ -50,9 +50,7 @@ def _read_capped_lines(path: Path, max_lines: int | None = None) -> str:
     return "\n".join(lines).strip()
 
 
-def _resolve_contained_file(
-    root: Path, candidate: Path, *, containing_root: Path | None = None
-) -> Path | None:
+def _resolve_contained_file(root: Path, candidate: Path) -> Path | None:
     try:
         if root.is_symlink():
             return None
@@ -68,11 +66,6 @@ def _resolve_contained_file(
         resolved = candidate.resolve()
     except (OSError, RuntimeError, ValueError):
         return None
-    if (
-        containing_root is not None
-        and containing_root not in resolved_root.parents
-    ):
-        return None
     if resolved_root not in resolved.parents:
         return None
     return resolved
@@ -87,45 +80,23 @@ class FrozenPrefixAssembler:
         )
         self._cache: dict[str, str] = {}
 
-    def assemble(
-        self,
-        *,
-        session_id: str,
-        specialist: str,
-        base_system_prompt: str,
-        red_lines: str = "",
-    ) -> str:
+    def assemble(self, *, session_id: str, base_system_prompt: str) -> str:
         """Return frozen system prompt for session_id (100% cache-stable)."""
         cached = self._cache.get(session_id)
         if cached is not None:
             return cached
-        if self._memory_dir is None:
-            self._cache[session_id] = base_system_prompt
-            return base_system_prompt
-        roles_root = self._memory_dir / "roles"
-        role_path = _resolve_contained_file(
-            roles_root,
-            roles_root / f"{specialist}.md",
-            containing_root=self._memory_dir,
-        )
-        role_text = _read_capped_lines(role_path) if role_path else ""
-        memory_path = _resolve_contained_file(
-            self._memory_dir, self._memory_dir / "MEMORY.md"
-        )
-        memory_text = (
-            _read_capped_lines(memory_path, max_lines=MAX_MEMORY_MD_LINES)
-            if memory_path
-            else ""
-        )
-        sections: list[str] = []
-        if red_lines.strip():
-            sections.append(red_lines.strip())
-        if role_text:
-            sections.append(role_text)
-        else:
-            sections.append(base_system_prompt.strip())
-        if memory_text:
-            sections.append(memory_text)
+        sections = [base_system_prompt.strip()]
+        if self._memory_dir is not None:
+            memory_path = _resolve_contained_file(
+                self._memory_dir, self._memory_dir / "MEMORY.md"
+            )
+            memory_text = (
+                _read_capped_lines(memory_path, max_lines=MAX_MEMORY_MD_LINES)
+                if memory_path
+                else ""
+            )
+            if memory_text:
+                sections.append(memory_text)
         frozen = "\n\n".join(s for s in sections if s)
         self._cache[session_id] = frozen
         return frozen

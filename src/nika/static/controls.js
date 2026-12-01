@@ -1,0 +1,99 @@
+import { CONTROL_PATH, DEFAULT_THREAD, IDS, threadApiUrl } from './store.js';
+
+export function byId(id) {
+  return document.getElementById(id);
+}
+
+export function threadFromHash() {
+  try {
+    return decodeURIComponent(location.hash.slice(1)) || DEFAULT_THREAD;
+  } catch (err) {
+    return DEFAULT_THREAD;
+  }
+}
+
+export function postControl(threadKey, payload) {
+  return fetch(threadApiUrl(threadKey, CONTROL_PATH), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function setRunningUi(doc, running, label) {
+  doc.getElementById(IDS.stopBtn).classList.toggle('hidden', !running);
+  const send = doc.getElementById(IDS.sendBtn);
+  send.classList.remove('hidden');
+  send.title = running ? '插话 (Enter)' : '发送 (Enter)';
+  const state = doc.getElementById(IDS.runState);
+  state.textContent = running ? label || 'running' : '';
+  state.classList.toggle('running', running);
+}
+
+export function showApprovalUi(doc, approval) {
+  const bar = doc.getElementById(IDS.decisionBar);
+  if (!approval) {
+    bar.classList.add('hidden');
+    return;
+  }
+  doc.getElementById(IDS.decisionPrompt).textContent = approval.text;
+  bar.classList.remove('hidden');
+}
+
+export function bindLoginForm(doc, onSuccess) {
+  doc.getElementById('loginForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const errEl = doc.getElementById('loginErr');
+    const pwd = doc.getElementById('pwd');
+    errEl.textContent = '';
+    const r = await fetch('/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: pwd.value }),
+    });
+    if (r.ok) {
+      pwd.value = '';
+      onSuccess();
+      return;
+    }
+    errEl.textContent =
+      r.status === 429 ? '失败次数过多，请稍后再试' : '密码错误';
+  };
+}
+
+function isPaletteShortcut(event) {
+  return (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k';
+}
+
+export function bindGlobalUi(doc, win, handlers) {
+  bindLoginForm(doc, handlers.onLogin);
+  doc.addEventListener('dragover', (e) => {
+    if (e.dataTransfer?.types.includes('Files')) {
+      e.preventDefault();
+    }
+  });
+  doc.addEventListener('drop', (e) => {
+    const files = e.dataTransfer?.files;
+    const appHidden = byId(IDS.appView).classList.contains('hidden');
+    if (!files?.length || appHidden) {
+      return;
+    }
+    e.preventDefault();
+    handlers.onDropFiles(files);
+  });
+  doc.addEventListener('keydown', (e) => {
+    const appVisible = !byId(IDS.appView).classList.contains('hidden');
+    if (isPaletteShortcut(e) && appVisible) {
+      e.preventDefault();
+      handlers.onTogglePalette();
+    } else if (e.key === 'Escape') {
+      handlers.onEscape();
+    }
+  });
+  win.addEventListener('hashchange', () => {
+    const tk = threadFromHash();
+    if (!byId(IDS.appView).classList.contains('hidden')) {
+      handlers.onHashThread(tk);
+    }
+  });
+}

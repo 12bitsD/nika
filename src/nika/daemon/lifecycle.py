@@ -138,7 +138,7 @@ class _ServeResources:
 
 def _load_serve_assets(
     spec: ServeSpec, cfg: NikaConfig
-) -> tuple[SingleUserAuth | None, str, Path | None, WikiRegistry | None]:
+) -> tuple[SingleUserAuth | None, Path | None, WikiRegistry | None]:
     home = home_layout(spec.home_dir)
     ensure_nika_home(home.root)
     auth = (
@@ -146,14 +146,12 @@ def _load_serve_assets(
         if home.auth_path.is_file()
         else None
     )
-    rl_path = spec.repo / "specialists" / "_shared" / "RED_LINES.md"
-    red_lines = rl_path.read_text(encoding="utf-8") if rl_path.is_file() else ""
     mem_dir = (
         cfg.runtime.memory_dir if cfg.runtime.memory_dir.is_dir() else None
     )
     wiki_reg = WikiRegistry(cfg.wikis) if cfg.wikis else None
     home.pid_path.write_text(str(os.getpid()), encoding="utf-8")
-    return auth, red_lines, mem_dir, wiki_reg
+    return auth, mem_dir, wiki_reg
 
 
 async def _close_model_provider(provider: ModelProvider) -> None:
@@ -322,7 +320,7 @@ async def serve_async(
     home = home_layout(base_spec.home_dir)
     cfg = runtime_hooks.load_config(home.config_path)
     spec = _resolve_serve_spec(base_spec, cfg)
-    auth, red_lines, mem_dir, wiki_reg = await asyncio.to_thread(
+    auth, mem_dir, wiki_reg = await asyncio.to_thread(
         _load_serve_assets, spec, cfg
     )
     clients: list[httpx.AsyncClient] = []
@@ -436,10 +434,10 @@ async def serve_async(
                     ),
                     event_bus=bus,
                     memory_dir=mem_dir,
-                    red_lines=red_lines,
                     specialist_tools=specialist_tools,
                     specialist_mcp_configs=specialist_mcp_configs,
                     tool_disclosure=cfg.runtime.tool_disclosure,
+                    dispatch_mode=cfg.runtime.dispatch_mode,
                 )
             )
             _apply_boot_grants(runtime, cfg)
@@ -579,6 +577,7 @@ async def serve_async(
                     sched._register_orchestration_tools()
                     _apply_boot_grants(deps.runtime, next_cfg)
                     sched.set_tool_disclosure(next_cfg.runtime.tool_disclosure)
+                    sched.set_dispatch_mode(next_cfg.runtime.dispatch_mode)
                     resources.active_provider = next_provider
                     resources.provider_http = next_http
                     sched.set_provider(next_provider)

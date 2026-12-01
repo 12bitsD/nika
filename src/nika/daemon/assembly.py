@@ -293,9 +293,13 @@ def _build_feishu_ws_bridge(
         if inbound is not None:
             await adapter.handle_event(inbound)
 
+    owner_id = credentials.owner_open_id.strip()
+
     async def _on_card_action(payload: Mapping[str, Any]) -> None:
         action = parse_lark_card_action(payload)
         if action is None or not allowlist or action.actor_id not in allowlist:
+            return
+        if owner_id and action.actor_id != owner_id:
             return
         await scheduler.apply_control(action)
 
