@@ -44,6 +44,7 @@ from nika.config import (
 )
 from nika.contracts import (
     ControlActionKind,
+    DispatchMode,
     IngressEnvelope,
     OutputEvent,
     ReplyKind,
@@ -160,6 +161,8 @@ def _m1_fast_password_hash(password: str) -> str:
 
 
 class _m1_RecordingHttpScheduler:
+    dispatch_mode = "handoff"
+
     def __init__(self) -> None:
         self.envelopes: list[IngressEnvelope] = []
 
@@ -2072,7 +2075,7 @@ async def test_http_control_switch_and_history_agents(tmp_path: Path) -> None:
             packs=_m1_all_packs(),
             feishu_transport=RecordedFeishuTransport(),
             event_bus=bus,
-            dispatch_mode="orchestrate",
+            dispatch_mode=DispatchMode.ORCHESTRATE,
         )
     )
     app = create_http_app(
@@ -2168,7 +2171,7 @@ async def test_http_orchestrate_message_steers_focused_running_specialist(
             packs=_m1_all_packs(),
             feishu_transport=RecordedFeishuTransport(),
             event_bus=bus,
-            dispatch_mode="orchestrate",
+            dispatch_mode=DispatchMode.ORCHESTRATE,
         )
     )
     app = create_http_app(

@@ -71,6 +71,15 @@ class IngressAction(StrEnum):
 
 
 @dataclass(frozen=True)
+class SettlePolicy:
+    """How a delivered task updates thread ownership and handoff routing."""
+
+    release_thread: bool = True
+    promote_handoff: bool = False
+    reuse_resident_session: bool = False
+
+
+@dataclass(frozen=True)
 class TaskRecord:
     """Immutable snapshot of one row in the tasks table."""
 
@@ -229,7 +238,6 @@ def _approval_scope_from_text(text: str) -> str:
 
 def _row_to_task(row: sqlite3.Row) -> TaskRecord:
     rep = row["report_status"]
-    cols = row.keys()
     return TaskRecord(
         task_id=str(row["task_id"]),
         session_id=str(row["session_id"]),
@@ -250,24 +258,11 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
         updated_at=str(row["updated_at"]),
         pending_approval_scope=str(row["pending_approval_scope"] or ""),
         live_card_id=row["live_card_id"],
-        handoff_target=(
-            str(row["handoff_target"] or "")
-            if "handoff_target" in cols
-            else ""
-        ),
+        handoff_target=str(row["handoff_target"] or ""),
     )
 
 
-def _row_focus_specialist(row: sqlite3.Row, cols: list[str]) -> str:
-    if "focus_specialist" in cols:
-        return str(row["focus_specialist"])
-    if row["last_specialist"]:
-        return str(row["last_specialist"])
-    return "main"
-
-
 def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
-    cols = row.keys()
     return ThreadRecord(
         thread_key=str(row["thread_key"]),
         source=str(row["source"]),
@@ -282,7 +277,7 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
         purged_at=row["purged_at"],
         last_output_seq=int(row["last_output_seq"]),
         updated_at=str(row["updated_at"]),
-        focus_specialist=_row_focus_specialist(row, cols),
+        focus_specialist=str(row["focus_specialist"]),
     )
 
 

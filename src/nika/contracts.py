@@ -108,7 +108,7 @@ class DispatchMode(StrEnum):
     ORCHESTRATE = "orchestrate"
 
 
-def normalize_dispatch_mode(raw: str | DispatchMode) -> str:
+def normalize_dispatch_mode(raw: str | DispatchMode) -> DispatchMode:
     """Validate dispatch_mode config ('handoff' or 'orchestrate')."""
     cleaned = str(raw).strip().lower()
     valid = (DispatchMode.HANDOFF.value, DispatchMode.ORCHESTRATE.value)
@@ -116,7 +116,7 @@ def normalize_dispatch_mode(raw: str | DispatchMode) -> str:
         raise ValueError(
             f"Invalid dispatch_mode '{raw}'; expected handoff or orchestrate"
         )
-    return cleaned
+    return DispatchMode(cleaned)
 
 
 class StateSyncState(StrEnum):
@@ -148,6 +148,26 @@ class SpecialistId(StrEnum):
     CODER = "coder"
     DOC_RESEARCH = "doc_research"
     EVAL = "eval"
+
+
+DISPATCH_BUSY_MODES = ("queue", "steer")
+
+
+@dataclass(frozen=True)
+class DispatchRequest:
+    """Validated dispatch_task request for one specialist."""
+
+    specialist: SpecialistId
+    goal: str
+    mode: str = "queue"
+
+    def __post_init__(self) -> None:
+        goal = self.goal.strip()
+        if not goal:
+            raise ValueError("goal must be non-empty")
+        if self.mode not in DISPATCH_BUSY_MODES:
+            raise ValueError(f"Invalid dispatch mode '{self.mode}'")
+        object.__setattr__(self, "goal", goal)
 
 
 class TaskStatus(StrEnum):

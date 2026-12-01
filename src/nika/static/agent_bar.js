@@ -2,6 +2,7 @@ import { postControl } from './controls.js';
 
 const CLOSED_STATES = new Set(['stopped', 'interrupted', 'archived']);
 const SETTLED_KINDS = new Set(['final', 'agent_report', 'error']);
+const DISPATCH_ORCHESTRATE = 'orchestrate';
 
 export class AgentBar {
   constructor(doc, el, hooks) {
@@ -25,7 +26,7 @@ export class AgentBar {
   }
 
   activeSessionId() {
-    if (this.dispatchMode !== 'orchestrate') {
+    if (this.dispatchMode !== DISPATCH_ORCHESTRATE) {
       return '';
     }
     return this.sessions.get(this.focus) || '';
@@ -84,7 +85,7 @@ export class AgentBar {
 
   async switchTo(spec) {
     const target = spec || 'main';
-    if (this.dispatchMode !== 'orchestrate' || !this.threadKey) {
+    if (this.dispatchMode !== DISPATCH_ORCHESTRATE || !this.threadKey) {
       return;
     }
     this.focus = target;
@@ -95,7 +96,8 @@ export class AgentBar {
   }
 
   render() {
-    const show = this.dispatchMode === 'orchestrate' && this.agents.size > 0;
+    const isOrch = this.dispatchMode === DISPATCH_ORCHESTRATE;
+    const show = isOrch && this.agents.size > 0;
     this.el.classList.toggle('hidden', !show);
     if (!show) {
       this.el.replaceChildren();

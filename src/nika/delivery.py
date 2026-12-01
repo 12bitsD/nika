@@ -13,6 +13,7 @@ from nextloop import EventStore, FinalMessage, ModelProvider, ToolConfig
 
 from .contracts import (
     ControlAction,
+    DispatchMode,
     OutputEventKind,
     ReplyKind,
     ReplyTarget,
@@ -24,11 +25,17 @@ from .db import NikaLedger
 from .events import OutputEventBus, UnifiedPreviewBridge
 from .feishu import (
     ActionCardTransport,
+    CardMeta,
     CardState,
     FeishuTransport,
     PreviewProgressBridge,
 )
-from .ledger_records import APPROVAL_SCOPES, TaskRecord, ThreadRecord
+from .ledger_records import (
+    APPROVAL_SCOPES,
+    SettlePolicy,
+    TaskRecord,
+    ThreadRecord,
+)
 from .packs import SpecialistPack
 from .pocket import PocketCallbackNotice
 from .tools import NikaToolRuntime
@@ -56,7 +63,7 @@ class SchedulerDeps:
     specialist_tools: Mapping[str, frozenset[str]] | None = None
     specialist_mcp_configs: Mapping[str, Sequence[ToolConfig]] | None = None
     tool_disclosure: str | bool = "auto"
-    dispatch_mode: str = "handoff"
+    dispatch_mode: DispatchMode = DispatchMode.HANDOFF
 
 
 @dataclass(frozen=True)
@@ -82,6 +89,12 @@ def _decision_validation_error(
             "ok": False,
             "action": "decide",
             "error": "invalid_decision",
+        }
+    if active is None and action.approval_id not in ("", "default"):
+        return {
+            "ok": False,
+            "action": "decide",
+            "error": "invalid_approval_id",
         }
     if active is None or active.status != TaskStatus.NEED_DECISION:
         return {"ok": False, "action": "decide"}
@@ -132,6 +145,7 @@ class TaskDeliveryOwner:
         self,
         task: TaskRecord,
         message: FinalMessage,
+        *,
         text: str,
         alert_reason: str,
     ) -> None:
@@ -177,9 +191,49 @@ class TaskDeliveryOwner:
         self, task: TaskRecord, thread: ThreadRecord | None
     ) -> bool:
         return (
-            self._deps.dispatch_mode == "orchestrate"
+            self._deps.dispatch_mode == DispatchMode.ORCHESTRATE
             and task.kind == TaskKind.DISPATCH
             and (thread is None or thread.active_task_id != task.task_id)
+        )
+
+    async def _deliver_output(
+        self,
+        task: TaskRecord,
+        message: FinalMessage,
+        *,
+        text: str,
+        alert_reason: str,
+        orchestrated_child: bool,
+    ) -> None:
+        if orchestrated_child:
+            await self._emit_child_report(task, text)
+            if task.report_status == ReportStatus.NEED_DECISION:
+                await self._emit_final_event(
+                    task, message, text=text, alert_reason=alert_reason
+                )
+            return
+        handed_over = task.report_status in (
+            ReportStatus.HANDOFF,
+            ReportStatus.DISPATCHED,
+        )
+        if task.kind != TaskKind.CONSULT and not handed_over:
+            await self._send_external(task, text, alert_reason)
+            await self._emit_final_event(
+                task, message, text=text, alert_reason=alert_reason
+            )
+
+    def _settle_policy(
+        self, task: TaskRecord, *, orchestrated_child: bool
+    ) -> SettlePolicy:
+        return SettlePolicy(
+            release_thread=not orchestrated_child,
+            promote_handoff=(
+                orchestrated_child
+                and task.report_status == ReportStatus.HANDOFF
+            ),
+            reuse_resident_session=(
+                self._deps.dispatch_mode == DispatchMode.ORCHESTRATE
+            ),
         )
 
     async def deliver(self, message: FinalMessage) -> None:
@@ -197,25 +251,19 @@ class TaskDeliveryOwner:
             latest.summary or message.content, receipts
         )
         thread = await self._deps.ledger.get_thread(latest.thread_key)
-        orchestrated_child = self._is_orchestrated_child(latest, thread)
-        handed_over = latest.report_status in (
-            ReportStatus.HANDOFF,
-            ReportStatus.DISPATCHED,
-        )
-        if orchestrated_child:
-            await self._emit_child_report(latest, text)
-        elif latest.kind != TaskKind.CONSULT and not handed_over:
-            await self._send_external(latest, text, alert_reason)
-            await self._emit_final_event(latest, message, text, alert_reason)
-        child_handoff = (
-            orchestrated_child and latest.report_status == ReportStatus.HANDOFF
+        child = self._is_orchestrated_child(latest, thread)
+        await self._deliver_output(
+            latest,
+            message,
+            text=text,
+            alert_reason=alert_reason,
+            orchestrated_child=child,
         )
         await self._deps.ledger.settle_delivered(
             latest.task_id,
             message.final_message_id,
             text,
-            release_thread=not orchestrated_child,
-            promote_handoff=child_handoff,
+            policy=self._settle_policy(latest, orchestrated_child=child),
         )
         source = getattr(thread, "source", latest.thread_key.split(":", 1)[0])
         await self._deps.ledger.upsert_trace_fts(
@@ -270,9 +318,11 @@ class TaskDeliveryOwner:
             await self._deps.feishu_transport.send_action_card(
                 target.channel_id,
                 text,
-                thread_key=task.thread_key,
-                state=state,
-                approval_id=approval_id,
+                meta=CardMeta(
+                    thread_key=task.thread_key,
+                    state=state,
+                    approval_id=approval_id,
+                ),
             )
         else:
             await self._deps.feishu_transport.send_card(target.channel_id, text)

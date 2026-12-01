@@ -74,8 +74,8 @@ One public Nika identity; no separate IM bot accounts per specialist.
 
 **Internal orchestration is exactly 3 tools:**
 
-1. `dispatch_task` (`main` only): create a Task with a named specialist pack and bind the calling `thread_key`.
-2. `report_task` (the 4 specialists only): close a Task with status (`done` / `need_decision` / `blocked`) and summary for Outbox delivery.
+1. `dispatch_task` (`main` only): create a Task with a named specialist pack and bind the calling `thread_key` (`mode="queue"|"steer"` in `orchestrate` mode).
+2. `report_task` (the 4 specialists; `main` only for explicit `status="handoff", target=...`): close a Task with status (`done` / `need_decision` / `blocked` / `handoff`) and summary for Outbox delivery or focus transfer.
 3. `consult_peer` (`main`, `coder`, `doc_research`): blind peer review—pass only the artifact under review, never the chain-of-thought. Scheduler enforces **`depth >= 1` rejection** in code (no recursive agent-to-agent loops). Multi-reviewer debates are `main` issuing parallel `consult_peer` calls in one batch, digested silently in the background.
 
 ## 5. Outbound capability channels (including native `pocket` RPC)

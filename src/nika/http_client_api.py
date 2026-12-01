@@ -13,6 +13,7 @@ from starlette.routing import Route
 from .contracts import (
     ControlAction,
     ControlActionKind,
+    DispatchMode,
     IngressEnvelope,
     IngressSource,
     ReplyKind,
@@ -40,7 +41,12 @@ from .webhook_ingress import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from .contracts import OutputEvent
+    from .db import NikaLedger
     from .http_app import HttpDaemonDeps
+    from .ledger_records import TaskRecord
 
 
 def _turn_wire_dict(task: Any) -> dict[str, Any]:
@@ -62,7 +68,7 @@ def _thread_wire_dict(row: Any, title: str) -> dict[str, Any]:
         "workspace": row.workspace,
         "active_task_id": row.active_task_id,
         "last_specialist": row.last_specialist,
-        "focus_specialist": getattr(row, "focus_specialist", "main"),
+        "focus_specialist": row.focus_specialist,
         "archived_at": row.archived_at,
         "updated_at": row.updated_at,
     }
@@ -139,7 +145,7 @@ async def _dispatch_web_message(
         else None
     )
     if (
-        getattr(deps.scheduler, "dispatch_mode", "handoff") != "orchestrate"
+        deps.scheduler.dispatch_mode != DispatchMode.ORCHESTRATE
         and active is not None
         and active.status in (
             TaskStatus.QUEUED,
@@ -162,6 +168,54 @@ async def _dispatch_web_message(
     envelope = _web_envelope(tk=tk, text=text, refs=refs, payload=payload)
     tid = await deps.scheduler.ingest(envelope)
     return JSONResponse({"ok": True, "task_id": tid, "steered": False})
+
+
+def _agent_wire_dict(task: TaskRecord, focus: str) -> dict[str, Any]:
+    return {
+        "specialist": str(task.specialist),
+        "session_id": task.session_id,
+        "task_id": task.task_id,
+        "status": task.status.value,
+        "focused": str(task.specialist) == focus,
+    }
+
+
+async def _card_agents_payload(
+    ledger: NikaLedger, *, tk: str, focus: str
+) -> list[dict[str, Any]]:
+    card_agents = await ledger.get_card_agents(tk)
+    agents = [_agent_wire_dict(t, focus) for t in card_agents]
+    if focus not in {a["specialist"] for a in agents}:
+        agents.append(
+            {
+                "specialist": focus,
+                "session_id": "",
+                "task_id": "",
+                "status": "idle",
+                "focused": True,
+            }
+        )
+    return agents
+
+
+def _visible_turn_dicts(
+    tasks: Sequence[TaskRecord],
+    evs: Sequence[OutputEvent],
+    *,
+    after: int,
+    orchestrate: bool,
+) -> list[dict[str, Any]]:
+    visible = {e.task_id for e in evs} if after else None
+    kinds = (
+        {TaskKind.INGRESS, TaskKind.DISPATCH}
+        if orchestrate
+        else {TaskKind.INGRESS}
+    )
+    return [
+        _turn_wire_dict(t)
+        for t in tasks
+        if t.kind in kinds and (visible is None or t.task_id in visible)
+    ]
 
 
 class ClientThreadApi:
@@ -204,55 +258,33 @@ class ClientThreadApi:
                     "turns": [],
                     "agents": [],
                     "focus_specialist": "main",
-                    "dispatch_mode": "handoff",
+                    "dispatch_mode": DispatchMode.HANDOFF,
                 }
             )
         tk = str(request.path_params["thread_key"])
         after = _parse_after_seq(request)
         evs = await _read_history_events(deps.ledger, tk, after_seq=after)
-        tasks = await deps.ledger.list_tasks_for_thread(tk)
         thread = await deps.ledger.get_thread(tk)
         focus = thread.focus_specialist if thread is not None else "main"
-        card_agents = await deps.ledger.get_card_agents(tk)
-        agents = [
-            {
-                "specialist": str(t.specialist),
-                "session_id": t.session_id,
-                "task_id": t.task_id,
-                "status": t.status.value,
-                "focused": str(t.specialist) == focus,
-            }
-            for t in card_agents
-        ]
-        if focus not in {a["specialist"] for a in agents}:
-            agents.append(
-                {
-                    "specialist": focus,
-                    "session_id": "",
-                    "task_id": "",
-                    "status": "idle",
-                    "focused": True,
-                }
-            )
-        dispatch_mode = getattr(deps.scheduler, "dispatch_mode", "handoff")
-        visible = {e.task_id for e in evs} if after else None
-        turn_kinds = (
-            {TaskKind.INGRESS, TaskKind.DISPATCH}
-            if dispatch_mode == "orchestrate"
-            else {TaskKind.INGRESS}
+        agents = await _card_agents_payload(deps.ledger, tk=tk, focus=focus)
+        mode = (
+            deps.scheduler.dispatch_mode
+            if deps.scheduler is not None
+            else DispatchMode.HANDOFF
+        )
+        turns = _visible_turn_dicts(
+            await deps.ledger.list_tasks_for_thread(tk),
+            evs,
+            after=after,
+            orchestrate=mode == DispatchMode.ORCHESTRATE,
         )
         return JSONResponse(
             {
                 "events": [_event_wire_dict(e) for e in evs],
-                "turns": [
-                    _turn_wire_dict(t)
-                    for t in tasks
-                    if t.kind in turn_kinds
-                    and (visible is None or t.task_id in visible)
-                ],
+                "turns": turns,
                 "agents": agents,
                 "focus_specialist": focus,
-                "dispatch_mode": dispatch_mode,
+                "dispatch_mode": mode,
             }
         )
 

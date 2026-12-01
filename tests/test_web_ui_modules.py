@@ -325,3 +325,35 @@ def test_composer_slash_agent_triggers_switch_hook() -> None:
     assert out["handled"] is True
     assert out["switched"] == ["coder"]
     assert out["selected"] == "coder"
+
+
+def test_feed_view_filters_system_lines_by_session() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "let activeSession = 's_main';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "  activeSession: () => activeSession,\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 'tc', session_id: 's_coder',\n"
+        "  specialist: 'coder',\n"
+        "  payload: { state: 'steered', text: 'coder note' },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 'tm', session_id: 's_main',\n"
+        "  specialist: 'main',\n"
+        "  payload: { state: 'interrupted', source: 'system' },\n"
+        "});\n"
+        "const lines = feed.inner.querySelectorAll('.sys-line');\n"
+        "const onMain = lines.map((el) => el.classList.contains('hidden'));\n"
+        "activeSession = 's_coder';\n"
+        "feed.applyFilter();\n"
+        "const onCoder = lines.map((el) => el.classList.contains('hidden'));\n"
+        "process.stdout.write(JSON.stringify({ count: lines.length, onMain, onCoder }));"
+    )
+    assert out["count"] == 1
+    assert out["onMain"] == [False]
+    assert out["onCoder"] == [True]

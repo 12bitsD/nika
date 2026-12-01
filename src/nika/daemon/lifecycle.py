@@ -499,7 +499,7 @@ async def serve_async(
                 async with reload_lock:
                     previous_provider = resources.active_provider
                     previous_http = resources.provider_http
-                    previous_tasks = tuple(sched._bg_tasks)
+                    previous_tasks = sched.active_tasks
                     next_provider: ModelProvider | None = None
                     next_http: httpx.AsyncClient | None = None
                     next_configured: ConfiguredServeRuntime | None = None
