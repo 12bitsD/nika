@@ -2856,3 +2856,115 @@ async def test_orchestrate_recover_interrupts_orphan_queued_dispatch(
         assert not any(
             "orphan side effect" in p for p in provider.coder_prompts
         )
+
+
+async def test_run_session_continues_after_single_turn_failure(
+    tmp_path: Path,
+) -> None:
+    from nextloop import AgentLoop
+
+    from nika.run_queue import RunQueue
+
+    ledger = NikaLedger(tmp_path / "rq_fail.db")
+    ran: list[str] = []
+
+    async def _run_turn(
+        task: TaskRecord, resume_input: str | None, input_id: str | None
+    ) -> None:
+        del resume_input, input_id
+        ran.append(task.prompt)
+        await ledger.set_task_status(task.task_id, TaskStatus.RUNNING)
+        if task.prompt == "boom":
+            raise RuntimeError("turn crashed")
+        await ledger.settle_delivered(task.task_id, f"fm_{task.task_id}", "ok")
+
+    try:
+        t1 = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev1",
+                origin_call_id=None,
+                thread_key="web:rq",
+                kind=TaskKind.INGRESS,
+                specialist="coder",
+                depth=0,
+                prompt="boom",
+            )
+        )
+        t2 = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev2",
+                origin_call_id=None,
+                thread_key="web:rq",
+                kind=TaskKind.INGRESS,
+                specialist="coder",
+                depth=0,
+                prompt="after_boom",
+            )
+        )
+        rq = RunQueue(ledger, AgentLoop(), _run_turn)
+        rq.ensure_session(t1.session_id)
+        settled2 = await asyncio.wait_for(
+            rq.wait_settled(t2.task_id), timeout=2
+        )
+        with pytest.raises(RuntimeError, match="turn crashed"):
+            await asyncio.wait_for(rq.drain(), timeout=2)
+        assert ran == ["boom", "after_boom"]
+        assert settled2 is not None
+        failed1 = await ledger.get_task(t1.task_id)
+        assert failed1 is not None and failed1.status == TaskStatus.FAILED
+    finally:
+        await ledger.close()
+
+
+class _BlockedThenResumeProvider:
+    def __init__(self) -> None:
+        self.sessions: list[str] = []
+        self.prompts: list[str] = []
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        user_p = request.messages[-1].content or ""
+        self.sessions.append(request.session_id)
+        self.prompts.append(user_p)
+        status = "done" if "解锁信息" in user_p else "blocked"
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    f"r_{len(self.sessions)}",
+                    "report_task",
+                    json.dumps({"status": status, "summary": "waiting info"}),
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_orchestrate_blocked_specialist_resumes_on_followup(
+    tmp_path: Path,
+) -> None:
+    provider = _BlockedThenResumeProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:blocked_resume"
+        for eid, prompt in (
+            ("web:br_1", "先做这个"),
+            ("web:br_2", "给你解锁信息"),
+        ):
+            await h.sched.ingest(
+                IngressEnvelope(
+                    event_id=eid,
+                    source="web",
+                    thread_key=tk,
+                    prompt=prompt,
+                    requested_specialist="coder",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            await h.sched.drain()
+        assert len(provider.sessions) == 2
+        assert provider.sessions[0] == provider.sessions[1]
+        assert any("给你解锁信息" in p for p in provider.prompts)

@@ -2469,3 +2469,45 @@ async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
         stop_event.set()
         assert await asyncio.wait_for(serve_task, timeout=10.0) == 0
     assert deps.provider in closed_providers
+
+
+async def test_deferred_dispatch_mode_switch_is_superseded() -> None:
+    from nika.contracts import DispatchMode
+    from nika.daemon.lifecycle import (
+        _cancel_pending_mode_switch,
+        _defer_dispatch_mode_switch,
+        _ServeResources,
+    )
+
+    class _ModeStub:
+        def __init__(self) -> None:
+            self.dispatch_mode = DispatchMode.HANDOFF
+            self.active_tasks: tuple[asyncio.Task[None], ...] = ()
+
+        def set_dispatch_mode(self, mode: str) -> None:
+            self.dispatch_mode = mode  # type: ignore[assignment]
+
+    resources = _ServeResources()
+    sched = _ModeStub()
+    lock = asyncio.Lock()
+    blocker = asyncio.Event()
+
+    async def _wait() -> None:
+        await blocker.wait()
+
+    bg = asyncio.create_task(_wait())
+    resources.sched = cast(Any, sched)
+    _defer_dispatch_mode_switch(
+        resources,
+        cast(Any, sched),
+        mode=DispatchMode.ORCHESTRATE,
+        reload_lock=lock,
+        wait_for=(bg,),
+    )
+    _cancel_pending_mode_switch(resources)
+    blocker.set()
+    await bg
+    await asyncio.gather(
+        *resources.provider_cleanup_tasks, return_exceptions=True
+    )
+    assert sched.dispatch_mode == DispatchMode.HANDOFF

@@ -809,13 +809,6 @@ class NikaLedger:
             self._record_ingress_event_locked(envelope, active.task_id, now)
             return IngressDecision(IngressAction.STEER_ACTIVE, active)
         status = str(agent_row["status"])
-        if status == "blocked":
-            self._record_ingress_event_locked(
-                envelope, str(agent_row["task_id"]), now
-            )
-            return IngressDecision(
-                IngressAction.HOLD_BLOCKED, _row_to_task(agent_row)
-            )
         if status == "need_decision":
             self._conn.execute(
                 "UPDATE tasks SET status = ?, pending_approval_scope = '', "

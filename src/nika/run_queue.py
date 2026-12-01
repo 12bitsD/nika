@@ -16,17 +16,6 @@ USER_STOP_REASON = "user_stop"
 _OPEN_STATUSES = (TaskStatus.QUEUED, TaskStatus.RUNNING)
 
 
-def _on_runner_done(
-    tasks: set[asyncio.Task[None]],
-    mapping: dict[str, asyncio.Task[None]],
-    key: str,
-    done: asyncio.Task[None],
-) -> None:
-    tasks.discard(done)
-    if mapping.get(key) is done:
-        mapping.pop(key, None)
-
-
 class RunQueue:
     """Owns background runners, per-session serial queues, and settle signals."""
 
@@ -37,10 +26,26 @@ class RunQueue:
         self._loop = loop
         self._run_turn = run_turn
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._failures: list[BaseException] = []
         self._task_runners: dict[str, asyncio.Task[None]] = {}
         self._session_runners: dict[str, asyncio.Task[None]] = {}
         self._settled_events: dict[str, asyncio.Event] = {}
         self._pending_steers: dict[str, list[tuple[str, str]]] = {}
+
+    def _on_runner_done(
+        self,
+        mapping: dict[str, asyncio.Task[None]],
+        key: str,
+        done: asyncio.Task[None],
+    ) -> None:
+        self._bg_tasks.discard(done)
+        if mapping.get(key) is done:
+            mapping.pop(key, None)
+        if done.cancelled():
+            return
+        exc = done.exception()
+        if exc is not None and not isinstance(exc, asyncio.CancelledError):
+            self._failures.append(exc)
 
     @property
     def active_tasks(self) -> tuple[asyncio.Task[None], ...]:
@@ -48,6 +53,7 @@ class RunQueue:
 
     def track(self, bg: asyncio.Task[None]) -> None:
         self._bg_tasks.add(bg)
+        bg.add_done_callback(self._bg_tasks.discard)
 
     def spawn(
         self,
@@ -64,8 +70,8 @@ class RunQueue:
         self._task_runners[task.task_id] = bg
         self._bg_tasks.add(bg)
         bg.add_done_callback(
-            lambda done: _on_runner_done(
-                self._bg_tasks, self._task_runners, task.task_id, done
+            lambda done: self._on_runner_done(
+                self._task_runners, task.task_id, done
             )
         )
 
@@ -77,8 +83,8 @@ class RunQueue:
         self._session_runners[session_id] = bg
         self._bg_tasks.add(bg)
         bg.add_done_callback(
-            lambda done: _on_runner_done(
-                self._bg_tasks, self._session_runners, session_id, done
+            lambda done: self._on_runner_done(
+                self._session_runners, session_id, done
             )
         )
         return bg
@@ -96,12 +102,24 @@ class RunQueue:
             self.notify_settled(task.task_id)
 
     async def _run_session(self, session_id: str) -> None:
+        errors: list[Exception] = []
         while True:
             nxt = await self._ledger.get_next_queued_session_task(session_id)
             if nxt is None or nxt.kind == TaskKind.CONSULT:
-                return
+                break
             input_id = nxt.origin_call_id or nxt.origin_event_id or nxt.task_id
-            await self._execute(nxt, None, input_id)
+            try:
+                await self._execute(nxt, None, input_id)
+            except Exception as exc:
+                await self._ledger.set_task_status(
+                    nxt.task_id, TaskStatus.FAILED
+                )
+                self.notify_settled(nxt.task_id)
+                errors.append(exc)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("Session queue turn failures", errors)
 
     def buffer_steer(
         self, task_id: str, *, input_id: str, text: str
@@ -144,19 +162,11 @@ class RunQueue:
             runner.cancel()
 
     async def drain(self) -> None:
-        failures: list[BaseException] = []
         while self._bg_tasks:
             pending = tuple(self._bg_tasks)
             await asyncio.gather(*pending, return_exceptions=True)
             self._bg_tasks.difference_update(pending)
-            for runner in pending:
-                if runner.cancelled():
-                    continue
-                exc = runner.exception()
-                if exc is not None and not isinstance(
-                    exc, asyncio.CancelledError
-                ):
-                    failures.append(exc)
+        failures, self._failures = self._failures, []
         if len(failures) == 1:
             raise failures[0]
         if failures:
