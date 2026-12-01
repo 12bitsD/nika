@@ -53,6 +53,16 @@ function listContentIndent(line) {
   return m[1].length + m[2].length + m[3].replace(/\t/g, '    ').length;
 }
 
+function quotePattern(prefix, listIndent) {
+  const m = prefix.match(/(?:> ?)+$/);
+  if (!m) {
+    return null;
+  }
+  const depth = m[0].split('>').length - 1;
+  const indents = `{${listIndent},${listIndent + 3}}`;
+  return new RegExp(`^ ${indents}(?:>[ \\t]?){${depth}}`);
+}
+
 function matchFence(line, maxIndent, opening) {
   const m = line.match(FENCE_LINE_RE);
   if (!m || m[1].length > maxIndent) {
@@ -76,6 +86,7 @@ class FenceTracker {
     this.htmlEnd = '';
     this.htmlBlock = false;
     this.listIndent = 0;
+    this.quoteRe = null;
   }
 
   scan(lines) {
@@ -104,10 +115,30 @@ class FenceTracker {
       return;
     }
     if (this.open) {
+      if (this.exitsContainer(line)) {
+        this.resetFence();
+        this.scanOpen(line);
+        return;
+      }
       this.scanClose(line);
       return;
     }
     this.scanOpen(line);
+  }
+
+  resetFence() {
+    this.open = '';
+    this.indent = '';
+    this.prefix = '';
+    this.quoteRe = null;
+  }
+
+  exitsContainer(line) {
+    if (this.quoteRe && !this.quoteRe.test(line)) {
+      return true;
+    }
+    const m = line.match(LIST_MARKER_RE);
+    return Boolean(m && m[1].length < this.listIndent);
   }
 
   scanClose(line) {
@@ -115,9 +146,7 @@ class FenceTracker {
     const end = matchFence(text, this.listIndent + 3, false);
     const sameChar = end && end[2][0] === this.open[0];
     if (sameChar && end[2].length >= this.open.length) {
-      this.open = '';
-      this.indent = '';
-      this.prefix = '';
+      this.resetFence();
     }
   }
 
@@ -162,6 +191,7 @@ class FenceTracker {
       this.prefix = prefix;
       this.indent = start[1];
       this.open = start[2];
+      this.quoteRe = quotePattern(prefix, this.listIndent);
     }
   }
 }

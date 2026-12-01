@@ -60,7 +60,7 @@ const SAFE_STYLE_PROPS = new Set(
     'padding-top text-align text-decoration text-decoration-line ' +
     'vertical-align white-space word-break').split(' '),
 );
-const NEGATIVE_LENGTH_RE = /(^|[\s,(])-\s*\.?\d/;
+const NEGATIVE_LENGTH_RE = /(?:^|[^a-zA-Z_])-\s*\.?\d/;
 
 function decodeCssCodePoint(hex) {
   const cp = parseInt(hex, 16);

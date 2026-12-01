@@ -211,6 +211,28 @@ def test_smart_scroll_reads_back_clamped_scroll_top() -> None:
     assert out["pillHidden"] is True
 
 
+def test_smooth_stream_reopens_fence_on_container_exit() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        "const quoteDone = '> ```js\\n> code\\n```\\nnew paragraph\\n```\\n\\ndone';\n"
+        "const quoteMid = '> ```js\\n> code\\n```\\nnew paragraph';\n"
+        "const listDone = '- item\\n\\n  ```js\\n  code\\n- ```\\n  inner\\n' +\n"
+        "  '  ```\\n\\ndone';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  quoteDone: smoothStreamingText(quoteDone),\n"
+        "  quoteMid: smoothStreamingText(quoteMid),\n"
+        "  listDone: smoothStreamingText(listDone),\n"
+        "}));"
+    )
+    assert out["quoteDone"] == (
+        "> ```js\n> code\n```\nnew paragraph\n```\n\ndone"
+    )
+    assert out["quoteMid"] == "> ```js\n> code\n```\nnew paragraph\n```"
+    assert out["listDone"] == (
+        "- item\n\n  ```js\n  code\n- ```\n  inner\n  ```\n\ndone"
+    )
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"

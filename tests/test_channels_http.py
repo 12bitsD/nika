@@ -1496,6 +1496,39 @@ async def _seed_history_turn(
     return parent
 
 
+async def test_thread_title_skips_attachment_only_placeholder(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "titles.db")
+    try:
+        first = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="web:web:att:1",
+                source="web",
+                thread_key="web:att",
+                prompt="[附件]",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert first.task is not None
+        await ledger.settle_delivered(first.task.task_id, "fm1", "ok")
+        assert await ledger.first_prompts_for_threads(["web:att"]) == {}
+        second = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="web:web:att:2",
+                source="web",
+                thread_key="web:att",
+                prompt="总结这份文件",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert second.task is not None
+        titles = await ledger.first_prompts_for_threads(["web:att"])
+        assert titles == {"web:att": "总结这份文件"}
+    finally:
+        await ledger.close()
+
+
 async def test_thread_history_includes_ingress_turns_without_child_tasks(
     tmp_path: Path,
 ) -> None:
