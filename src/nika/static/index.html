@@ -1,248 +1,186 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="amber">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-<meta name="theme-color" content="#0f1115" />
+<meta name="theme-color" content="#13110d" />
 <link rel="manifest" href="/manifest.webmanifest" />
-<title>Nika</title>
-<style>
-:root{--bg:#0f1115;--panel:#161922;--line:#262b38;--fg:#eef1f6;--muted:#8f98ab;--accent:#5b8cff;--danger:#e05252;--ok:#34c759}
-*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-.hidden{display:none!important}
-.login{display:grid;place-items:center;height:100%;padding:24px}
-.login form{width:100%;max-width:340px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:24px;display:grid;gap:12px}
-input,select,textarea,button{font:inherit;color:var(--fg);background:#0c0e13;border:1px solid var(--line);border-radius:10px;padding:9px 12px}
-button{background:var(--accent);border:none;cursor:pointer;font-weight:600}
-button.ghost{background:transparent;border:1px solid var(--line);color:var(--muted)}
-button.danger{background:var(--danger)}
-.app{display:grid;grid-template-columns:260px 1fr;height:100%}
-.side{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
-.side-top{padding:12px;display:grid;gap:8px;border-bottom:1px solid var(--line)}
-.threads{flex:1;overflow:auto;padding:8px;display:grid;gap:4px;align-content:start}
-.th{padding:9px 10px;border-radius:9px;cursor:pointer;border:1px solid transparent}
-.th.active{background:#202534;border-color:var(--line)}
-.th small{display:block;color:var(--muted);font-size:12px}
-.main{display:flex;flex-direction:column;min-width:0;min-height:0}
-.bar{padding:10px 14px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.dot{width:9px;height:9px;border-radius:50%;background:var(--ok);margin-left:auto}
-.feed{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
-.msg{max-width:780px;padding:10px 14px;border-radius:12px;background:var(--panel);border:1px solid var(--line);white-space:pre-wrap;word-break:break-word}
-.msg.user{align-self:flex-end;background:#1e2a45;border-color:#2f4270}
-.msg.sync{font-size:13px;color:var(--muted);background:transparent;border-style:dashed}
-.msg img{max-width:260px;border-radius:8px;display:block;margin-top:6px}
-.compose{padding:12px 14px;border-top:1px solid var(--line);display:grid;gap:8px}
-.compose-row{display:flex;gap:8px;align-items:flex-end}
-.compose textarea{flex:1;min-height:44px;max-height:160px;resize:vertical}
-.att-bar{display:flex;gap:6px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
-.mobile-toggle{display:none}
-@media(max-width:760px){.app{grid-template-columns:1fr}.side{position:fixed;inset:0 auto 0 0;width:270px;z-index:20;transform:translateX(-100%);transition:.2s}.side.open{transform:none}.mobile-toggle{display:inline-flex}}
-</style>
+<link rel="stylesheet" href="/static/styles.css" />
+<script>
+try {
+  const savedTheme = localStorage.getItem('nika-theme');
+  if (savedTheme) {
+    document.documentElement.dataset.theme = savedTheme;
+  }
+} catch {
+  document.documentElement.dataset.theme = 'amber';
+}
+</script>
+<title>Nika — Terminal</title>
 </head>
 <body>
-<div id="loginView" class="login">
-  <form id="loginForm">
-    <h2 style="margin:0">Nika</h2>
-    <input id="pwd" type="password" placeholder="输入密码" autocomplete="current-password" required />
-    <button type="submit">登录</button>
-    <div id="loginErr" style="color:var(--danger);font-size:13px"></div>
+<div id="loginView" class="login-view hidden">
+  <form id="loginForm" class="login-box">
+    <div class="login-head"><span class="dot-ok">●</span> nika — auth</div>
+    <div class="login-body">
+      <div class="muted">$ nika login --single-user</div>
+      <label class="prompt-row login-prompt">
+        <span class="prompt-sign">❯</span>
+        <input id="pwd" type="password" placeholder="password" autocomplete="current-password" required />
+      </label>
+      <div class="login-actions">
+        <span id="loginErr" class="err-text"></span>
+        <button type="submit" class="tty-btn primary">[login ↵]</button>
+      </div>
+    </div>
   </form>
 </div>
-<div id="appView" class="app hidden">
-  <aside id="sidebar" class="side">
-    <div class="side-top">
-      <div style="display:flex;gap:6px">
-        <button id="newBtn" style="flex:1">+ 新对话</button>
-        <button id="logoutBtn" class="ghost">退出</button>
+
+<div id="appView" class="app-view hidden" data-mobile-page="chat">
+  <div class="workbench">
+    <aside id="sidebar" class="sidebar">
+      <div class="side-head">
+        <div class="side-brand">
+          <span class="brand"><span class="dot-ok">●</span> nika</span>
+          <button id="newBtn" class="tty-btn primary" title="新对话 (/new)">[+ new]</button>
+        </div>
+        <div class="side-search">
+          <span class="prompt-sign">❯</span>
+          <input id="sideSearch" type="search" placeholder="搜索会话或命令…" autocomplete="off" aria-label="搜索会话" />
+        </div>
       </div>
-      <select id="sourceFilter">
-        <option value="">全部来源</option>
-        <option value="web">Web</option>
-        <option value="feishu_dm">飞书私聊</option>
-        <option value="feishu_thread">飞书话题</option>
-        <option value="feishu_comment">文档评论</option>
-        <option value="cron">定时</option>
-        <option value="pocket">Pocket</option>
-      </select>
-      <label style="font-size:12px;color:var(--muted)"><input id="showArch" type="checkbox" /> 显示已归档</label>
-    </div>
-    <div id="threadList" class="threads"></div>
-  </aside>
-  <main class="main">
-    <div class="bar">
-      <button id="menuBtn" class="ghost mobile-toggle">☰</button>
-      <select id="specSel">
-        <option value="">默认 (main)</option>
-        <option value="main">main</option>
-        <option value="coder">coder</option>
-        <option value="doc_research">doc_research</option>
-        <option value="top_talent">top_talent</option>
-        <option value="eval">eval</option>
-      </select>
-      <input id="wsInput" placeholder="代码仓（可选）" style="width:150px" />
-      <button id="stopBtn" class="danger">停止</button>
-      <button id="archBtn" class="ghost">归档</button>
-      <span id="healthDot" class="dot" title="系统状态"></span>
-    </div>
-    <div id="feed" class="feed"></div>
-    <div id="decisionBar" class="bar hidden">
-      <span id="decisionPrompt" style="font-size:13px"></span>
-      <button id="approveBtn">批准继续</button>
-      <button id="rejectBtn" class="danger">拒绝</button>
-    </div>
-    <form id="composeForm" class="compose">
-      <div id="attBar" class="att-bar"></div>
-      <div class="compose-row">
-        <input id="fileInput" type="file" multiple class="hidden" />
-        <button type="button" id="pickFileBtn" class="ghost">📎</button>
-        <textarea id="msgInput" placeholder="发消息或运行中直接插话（支持粘贴图片/拖拽文件）"></textarea>
-        <button type="submit">发送</button>
+
+      <div class="side-scroll">
+        <section class="side-section guide-section">
+          <div class="side-sec-title"><span>PROMPT GUIDE</span><span class="muted">点击填入</span></div>
+          <div id="starterList" class="starter-list"></div>
+        </section>
+
+        <section class="side-section sessions-section">
+          <div class="side-sec-title">
+            <span>SESSIONS</span>
+            <button id="archToggleBtn" class="mini-toggle" title="显示/隐藏已归档">[arch]</button>
+          </div>
+          <div id="sourceTabs" class="source-tabs" role="tablist"></div>
+          <div id="threadList" class="thread-list"></div>
+        </section>
       </div>
-    </form>
-  </main>
+
+      <div class="side-foot">
+        <div id="themeDots" class="theme-dots" aria-label="切换主题"></div>
+        <button id="logoutBtn" class="mini-toggle" title="退出登录">[logout]</button>
+      </div>
+    </aside>
+
+    <div class="tty">
+      <header class="tty-titlebar">
+        <div class="title-left">
+          <button id="mobileNavBtn" class="tty-btn nav-btn mobile-only" title="会话与引导">[=]</button>
+          <button id="collapseSideBtn" class="tty-btn desktop-only" title="收起/展开侧栏">[⇤]</button>
+          <button id="threadTitleBtn" class="crumb" title="切换会话 (Cmd/Ctrl+K)">~/web/default</button>
+          <span id="runState" class="run-state"></span>
+        </div>
+        <div class="title-right">
+          <button id="mobileNewBtn" class="tty-btn mobile-only" title="新对话">[+]</button>
+          <button id="archBtn" class="tty-btn" title="归档当前会话">[archive]</button>
+          <button id="paletteBtn" class="tty-btn desktop-only" title="命令面板 (Cmd/Ctrl+K)">[⌘K]</button>
+          <span id="healthDot" class="health-badge desktop-only" title="系统状态">● ready</span>
+        </div>
+      </header>
+      <div id="agentBar" class="agent-bar hidden" role="tablist" aria-label="任务分身"></div>
+
+      <main id="feed" class="tty-feed" aria-live="polite"></main>
+
+      <div class="tty-bottom">
+        <div id="decisionBar" class="decision-box hidden">
+          <div class="decision-text"><span class="warn-tag">[!] approval</span> <span id="decisionPrompt"></span></div>
+          <div class="decision-actions">
+            <button id="approveBtn" class="tty-btn primary">[approve]</button>
+            <button id="rejectBtn" class="tty-btn danger">[reject]</button>
+          </div>
+        </div>
+
+        <form id="composeForm" class="tty-compose">
+          <div id="slashMenu" class="slash-menu hidden" role="listbox"></div>
+          <div id="attBar" class="att-bar"></div>
+          <div class="prompt-box">
+            <button type="button" id="pickFileBtn" class="compose-icon" title="上传附件（支持粘贴/拖拽）">[+]</button>
+            <span class="prompt-sign" aria-hidden="true">❯</span>
+            <span id="blockCursor" class="block-cursor" aria-hidden="true"></span>
+            <textarea id="msgInput" rows="1" placeholder="message nika… (/ for commands)" aria-label="消息输入"></textarea>
+            <input id="fileInput" type="file" multiple class="hidden" />
+            <button type="submit" id="sendBtn" class="tty-btn primary send-btn" title="发送 (Enter)">[↑]</button>
+            <button type="button" id="stopBtn" class="tty-btn danger hidden" title="停止运行">[■]</button>
+          </div>
+          <div class="tty-statusbar desktop-only">
+            <div class="status-left">
+              <label class="status-item" title="指定分身 (/agent)">agent:<select id="specSel" aria-label="选择分身"></select></label>
+              <button type="button" id="wsBtn" class="status-item" title="目标代码仓 (/ws)">ws:local</button>
+              <input id="wsInput" class="ws-input hidden" placeholder="repo name ↵" aria-label="目标代码仓" />
+              <button type="button" id="guideFocusBtn" class="status-item" title="查看 Prompt 模板">[✦ prompts]</button>
+            </div>
+            <div class="status-right">
+              <button type="button" id="themeBtn" class="status-item" title="切换主题 (/theme)">theme:amber</button>
+              <span id="connState" class="status-item muted">live</span>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Mobile full-screen sub-pages: keep chat screen ultra-clean -->
+    <section id="mobileSessions" class="m-page" aria-label="会话列表">
+      <header class="m-head">
+        <button class="tty-btn" data-m-back>[‹ 返回]</button>
+        <span class="m-title">会话</span>
+        <button id="mNewBtn" class="tty-btn primary">[+ new]</button>
+      </header>
+      <div class="m-body">
+        <div class="side-search m-search">
+          <span class="prompt-sign">❯</span>
+          <input id="mSearch" type="search" placeholder="搜索会话…" autocomplete="off" aria-label="搜索会话" />
+        </div>
+        <button id="mOpenGuide" class="m-guide-link">[✦] Prompt 引导与执行设置 <span>›</span></button>
+        <div id="mSourceTabs" class="source-tabs m-tabs" role="tablist"></div>
+        <div id="mThreadList" class="thread-list m-threads"></div>
+      </div>
+    </section>
+
+    <section id="mobileGuide" class="m-page" aria-label="Prompt 引导与设置">
+      <header class="m-head">
+        <button class="tty-btn" data-m-back>[‹ 返回]</button>
+        <span class="m-title">引导与设置</span>
+        <span class="m-spacer"></span>
+      </header>
+      <div class="m-body">
+        <div class="side-sec-title"><span>PROMPT GUIDE</span><span class="muted">点击填入</span></div>
+        <div id="mStarterList" class="starter-list"></div>
+        <div class="side-sec-title m-sec-gap"><span>执行配置</span></div>
+        <label class="m-field">分身
+          <select id="mSpecSel" aria-label="移动端选择分身"></select>
+        </label>
+        <label class="m-field">目标仓库
+          <input id="mWsInput" type="text" placeholder="留空为本地默认" autocomplete="off" />
+        </label>
+        <div class="side-sec-title m-sec-gap"><span>终端主题</span></div>
+        <div id="mThemeList" class="m-theme-list"></div>
+      </div>
+    </section>
+  </div>
 </div>
-<script>
-const $=id=>document.getElementById(id);
-let curThread='web:default',es=null,lastSeq=0,curApproval='';
-let viewGen=0,histAbort=null,reconnectTimer=null;
-const pendingByThread={};
-async function api(url,opt){const r=await fetch(url,opt);if(r.status===401){showLogin();throw new Error('401');}return r;}
-function showLogin(){
-  viewGen++;
-  if(histAbort){histAbort.abort();histAbort=null;}
-  if(reconnectTimer!==null){clearTimeout(reconnectTimer);reconnectTimer=null;}
-  if(es){const source=es;es=null;source.close();}
-  curApproval='';
-  $('decisionBar').classList.add('hidden');
-  $('loginView').classList.remove('hidden');
-  $('appView').classList.add('hidden');
-}
-function showApp(){$('loginView').classList.add('hidden');$('appView').classList.remove('hidden');loadThreads();loadStatus();openThread(curThread);}
-async function boot(){if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});try{const r=await fetch('/auth/me');if(r.ok)showApp();else showLogin();}catch{showLogin();}}
-$('loginForm').onsubmit=async e=>{e.preventDefault();$('loginErr').textContent='';const r=await fetch('/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('pwd').value})});if(r.ok){$('pwd').value='';showApp();}else{$('loginErr').textContent=r.status===429?'失败次数过多，请稍后再试':'密码错误';}};
-$('logoutBtn').onclick=async()=>{try{await fetch('/auth/logout',{method:'POST'});}finally{showLogin();}};
-$('menuBtn').onclick=()=>$('sidebar').classList.toggle('open');
-$('newBtn').onclick=()=>{curThread='web:'+Date.now();openThread(curThread);};
-$('sourceFilter').onchange=loadThreads;$('showArch').onchange=loadThreads;
-async function loadStatus(){try{const r=await api('/api/status');if(!r.ok)return;const d=await r.json();$('healthDot').title=JSON.stringify(d);}catch{}}
-async function loadThreads(){try{const qs=new URLSearchParams();if($('sourceFilter').value)qs.set('source',$('sourceFilter').value);if($('showArch').checked)qs.set('include_archived','1');const r=await api('/api/threads?'+qs);if(!r.ok)return;const d=await r.json();$('threadList').innerHTML='';for(const t of d.threads||[]){const el=document.createElement('div');el.className='th'+(t.thread_key===curThread?' active':'');const title=document.createElement('div');title.textContent=t.thread_key;const meta=document.createElement('small');meta.textContent=t.source+(t.archived_at?' · 已归档':'');el.append(title,meta);el.onclick=()=>{curThread=t.thread_key;$('sidebar').classList.remove('open');openThread(curThread);};$('threadList').appendChild(el);}}catch{}}
-function appendMsg(cls,text){const el=document.createElement('div');el.className='msg '+cls;el.textContent=text;$('feed').appendChild(el);$('feed').scrollTop=$('feed').scrollHeight;return el;}
-async function openThread(tk){
-  curThread=tk;
-  const myGen=++viewGen;
-  lastSeq=0;
-  if(histAbort)histAbort.abort();
-  const ctrl=new AbortController();
-  histAbort=ctrl;
-  if(reconnectTimer!==null){clearTimeout(reconnectTimer);reconnectTimer=null;}
-  if(es){const previous=es;es=null;previous.close();}
-  $('feed').innerHTML='';
-  curApproval='';
-  $('decisionBar').classList.add('hidden');
-  renderAtts();
-  let streamEl=null;
-  try{
-    const r=await api('/api/threads/'+encodeURIComponent(tk)+'/history',{signal:ctrl.signal});
-    if(myGen!==viewGen||curThread!==tk)return;
-    if(!r.ok){appendMsg('sync','历史加载失败: '+r.status);return;}
-    const h=await r.json();
-    if(myGen!==viewGen||curThread!==tk)return;
-    for(const ev of h.events||[]){lastSeq=Math.max(lastSeq,ev.seq);streamEl=renderEv(ev,streamEl);}
-    if(myGen!==viewGen||curThread!==tk)return;
-    connectSse(tk,streamEl,myGen);
-  }catch(err){
-    if(myGen!==viewGen||curThread!==tk||err?.name==='AbortError')return;
-    appendMsg('sync','历史加载失败，请重试');
-  }
-}
-function renderEv(ev,streamEl){
-  const p=ev.payload||{};
-  if(ev.kind==='final'||(ev.kind==='state_sync'&&(p.state==='decided'||p.state==='stopped'))){
-    curApproval='';
-    $('decisionBar').classList.add('hidden');
-  }
-  if(ev.kind==='text_delta'){if(!streamEl)streamEl=appendMsg('bot','');streamEl.textContent+=p.delta||'';$('feed').scrollTop=$('feed').scrollHeight;return streamEl;}
-  if(ev.kind==='final'){if(streamEl){streamEl.textContent=p.text||'';return null;}appendMsg('bot',p.text||'');return null;}
-  if(ev.kind==='need_decision'){curApproval=p.approval_id||'default';$('decisionPrompt').textContent=p.text||'需要拍板';$('decisionBar').classList.remove('hidden');appendMsg('bot',p.text||'');return null;}
-  if(ev.kind==='state_sync'){appendMsg('sync',`[${p.source}] ${p.state}${p.text?': '+p.text:''}`);return streamEl;}
-  if(ev.kind==='attachment'&&p.url){const el=appendMsg('bot',p.filename||'附件');if((p.mime_type||'').startsWith('image/')){const img=document.createElement('img');img.src=p.url;el.appendChild(img);}else{const a=document.createElement('a');a.href=p.url;a.textContent='下载 '+p.filename;a.target='_blank';el.appendChild(a);}return null;}
-  return streamEl;
-}
-function connectSse(tk,streamEl,myGen){
-  const source=new EventSource('/api/threads/'+encodeURIComponent(tk)+'/events?after_seq='+lastSeq);
-  es=source;
-  source.onmessage=e=>{
-    if(myGen!==viewGen||curThread!==tk||source!==es)return;
-    const ev=JSON.parse(e.data);
-    lastSeq=Math.max(lastSeq,ev.seq);
-    streamEl=renderEv(ev,streamEl);
-  };
-  source.onerror=()=>{
-    const wasCurrent=source===es;
-    source.close();
-    if(wasCurrent)es=null;
-    if(!wasCurrent||myGen!==viewGen||curThread!==tk)return;
-    if(reconnectTimer!==null)clearTimeout(reconnectTimer);
-    reconnectTimer=setTimeout(()=>{reconnectTimer=null;if(myGen===viewGen&&curThread===tk&&!es)connectSse(tk,streamEl,myGen);},1500);
-  };
-}
-async function uploadFile(file){
-  const tk=curThread;
-  const fd=new FormData();
-  fd.append('file',file);
-  fd.append('session_key',tk);
-  try{
-    const r=await api('/api/attachments',{method:'POST',body:fd});
-    if(!r.ok){if(curThread===tk)appendMsg('sync','附件上传失败: '+r.status);return;}
-    const d=await r.json();
-    if(!d||!d.attachment_id){if(curThread===tk)appendMsg('sync','附件上传失败: 响应无效');return;}
-    if(!pendingByThread[tk])pendingByThread[tk]=[];
-    pendingByThread[tk].push(d);
-    if(curThread===tk)renderAtts();
-  }catch{if(curThread===tk)appendMsg('sync','附件上传失败: 网络错误');}
-}
-function renderAtts(){const atts=pendingByThread[curThread]||[];$('attBar').textContent=atts.map(a=>a.filename).join(', ');}
-$('pickFileBtn').onclick=()=>$('fileInput').click();
-$('fileInput').onchange=async e=>{for(const f of e.target.files)await uploadFile(f);e.target.value='';};
-$('msgInput').addEventListener('paste',async e=>{for(const it of e.clipboardData?.items||[]){if(it.kind==='file'){const f=it.getAsFile();if(f)await uploadFile(f);}}});
-$('composeForm').onsubmit=async e=>{
-  e.preventDefault();
-  const tk=curThread,myGen=viewGen,input=$('msgInput');
-  const text=input.value.trim();
-  const atts=pendingByThread[tk]||[];
-  if(!text&&!atts.length)return;
-  const body={text,specialist:$('specSel').value||null,workspace:$('wsInput').value.trim()||null,attachment_ids:atts.map(a=>a.attachment_id)};
-  try{
-    const r=await api('/api/threads/'+encodeURIComponent(tk)+'/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    if(!r.ok){if(curThread===tk&&myGen===viewGen)appendMsg('sync','发送失败: '+r.status+'；草稿和附件已保留');return;}
-    const d=await r.json();
-    if(!d||d.ok===false){if(curThread===tk&&myGen===viewGen)appendMsg('sync','发送失败；草稿和附件已保留');return;}
-    const sentIds=new Set(body.attachment_ids);
-    pendingByThread[tk]=(pendingByThread[tk]||[]).filter(a=>!sentIds.has(a.attachment_id));
-    if(curThread===tk&&myGen===viewGen){
-      if(input.value.trim()===text)input.value='';
-      appendMsg('user',text||atts.map(a=>a.filename).join(', '));
-      renderAtts();
-      if(d.steered)appendMsg('sync','已注入当前运行中的任务');
-    }
-    loadThreads();
-  }catch{if(curThread===tk&&myGen===viewGen)appendMsg('sync','发送失败: 网络错误；草稿和附件已保留');}
-};
-$('stopBtn').onclick=()=>api('/api/threads/'+encodeURIComponent(curThread)+'/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'stop'})});
-$('archBtn').onclick=async()=>{await api('/api/threads/'+encodeURIComponent(curThread)+'/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'archive'})});loadThreads();};
-async function decide(decision){
-  const tk=curThread,myGen=viewGen,approval=curApproval;
-  try{
-    const r=await api('/api/threads/'+encodeURIComponent(tk)+'/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'decide',decision,approval_id:approval})});
-    const d=await r.json().catch(()=>({}));
-    if(r.ok&&d.ok){
-      if(curThread===tk&&myGen===viewGen&&curApproval===approval){curApproval='';$('decisionBar').classList.add('hidden');}
-    }else if(curThread===tk&&myGen===viewGen){appendMsg('sync','拍板失败: '+r.status+'；请重试');}
-  }catch{if(curThread===tk&&myGen===viewGen)appendMsg('sync','拍板失败: 网络错误；请重试');}
-}
-$('approveBtn').onclick=()=>decide('approve');
-$('rejectBtn').onclick=()=>decide('reject');
-boot();
-</script>
+
+<div id="paletteOverlay" class="palette-overlay hidden">
+  <div class="palette" role="dialog" aria-modal="true" aria-label="命令面板">
+    <div class="palette-head">
+      <span class="prompt-sign">❯</span>
+      <input id="paletteInput" type="text" placeholder="search sessions, prompts or commands…" autocomplete="off" />
+      <kbd>esc</kbd>
+    </div>
+    <div id="paletteList" class="palette-list" role="listbox"></div>
+    <div class="palette-foot">↑↓ move · ↵ select · /new /sessions /theme /agent /ws /archive</div>
+  </div>
+</div>
+
+<script type="module" src="/static/app.js"></script>
 </body>
 </html>

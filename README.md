@@ -33,12 +33,13 @@ Nika 只服务一个用户，把职责拆成两半：**调度、权限和状态�
 
 飞书、Web、Pocket 和定时任务先经薄适配器转成**统一信封（`IngressEvent`：事件 ID、来源、话题标识、内容、回复目标）**，再进入同一个调度器。
 
-对外只有 `main` 一个入口：只读查询和日常事务由 `main` 直接处理；写代码、长篇研究、评测等任务通过 `dispatch_task` 派给对应的**分身（Specialist：按角色划分的独立 Agent，各有固定 Prompt 和工具白名单）**。执行进度在同一张飞书卡片或 Web 会话里实时更新。
+对外只有 `main` 一个入口：只读查询和日常事务由 `main` 直接处理；写代码、长篇研究、评测等任务通过 `dispatch_task` 派给对应的**分身（Specialist：按角色划分的独立 Agent，各有固定 `AGENTS.md` 和工具白名单）**。执行进度在同一张飞书任务卡或 Web 会话里实时更新。
 
-路由和文档修改由代码保证：
+任务卡与派单路由由代码保证：
 
-- **话题绑定**：派单后，当前话题绑定到执行分身的会话。同话题的后续消息直接进入该分身，省去每次回 `main` 重新分发。
-- **越界退回（handoff）**：分身收到职责外的请求（例如让 `coder` 建日程）时调用 `report_task(status="handoff")`，调度器在同一事务内将任务退回 `main` 处理。
+- **任务卡多分身与 Switch**：一个 Task 对应一张任务卡（或 Web 会话），卡内每个分身持有各自的常驻 Session。可通过 `[runtime] dispatch_mode` 选择两种模式对比使用：
+  - `handoff`（默认）：派单后交棒给分身，同话题追问直连该分身；越界请求由分身 `report_task(status="handoff")` 退回 `main`。
+  - `orchestrate`（主控模式）：`main` 派单后同步等待分身汇报，亲自验收或打回重做后再向你交付；你可以随时点击飞书卡片按钮或 Web 顶部 Agent 切换条（`/agent`）在 `main` 与各分身之间切换对话对象，分身也可通过 `report_task(status="handoff", target="...")` 把对话转交给其他分身。
 - **评论锚点（Comment-as-Anchor）**：从飞书文档评论触发时，自动带上被评论段落及前后文；修改按二级标题定位章节局部替换，写入后强制回读校验。
 
 ### 只读盲审与人工拍板
@@ -54,7 +55,7 @@ Nika 只服务一个用户，把职责拆成两半：**调度、权限和状态�
 
 长期上下文分两层，全部保存在本地纯文本 Git 仓中：
 
-- **一层 Memory + Dreaming**：`~/.nika/memory/` 存放全局 `MEMORY.md` 和各分身的 `roles/*.md`。新会话启动时按固定顺序拼装**冻结前缀（Frozen Prefix：会话期间字节不变，直接复用模型的前缀缓存 KV Cache）**。后台 **Dreaming** 定期读取已归档会话，提炼可复用结论写入 Memory，每次变更生成独立 Git commit，可用 `git revert` 撤回。
+- **三段式前缀 + 一层 Memory**：新会话按 `specialists/SYSTEM.md`（全局共享背景与协作约定）→ `specialists/<name>/AGENTS.md`（该分身的身份、底层逻辑、主动性与表达方式，仓库内唯一真相源）→ `~/.nika/memory/MEMORY.md`（≤200 行共享记忆）拼装**冻结前缀（Frozen Prefix：会话期间字节不变，直接复用模型的前缀缓存 KV Cache）**。后台 **Dreaming** 定期读取已归档会话，把可复用事实与经验写入 `MEMORY.md` 或 `topics/`，不改写分身的 `AGENTS.md`；每次变更生成独立 Git commit，可用 `git revert` 撤回。
 - **Wiki Registry**：在 `[wiki.<name>]` 中挂载现有的个人 Wiki（如 `0h`）或工作 Wiki（如 `WorkWiki`）。分身先用 `wiki_locate` 查页面元信息与二级标题大纲，再用 `wiki_read` 按范围精读；写入通过 `wiki_propose_or_write` 走各仓校验规则，完成后返回真实 Git commit hash。
 
 跨话题查证走 `session_ctl`（读取近期会话记录）和 `search_trace`（查询本地 SQLite FTS5 全文索引），直接读库返回。

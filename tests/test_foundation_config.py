@@ -1342,3 +1342,17 @@ def test_hygiene_allows_existing_test_placeholders(
     sample: str, hygiene: ModuleType
 ) -> None:
     assert hygiene.FORBIDDEN_TRACKED.search(sample) is None
+
+
+def test_runtime_dispatch_mode_defaults_and_validates(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.toml"
+    assert load_nika_config(cfg_path).runtime.dispatch_mode == "handoff"
+    cfg_path.write_text(
+        '[runtime]\ndispatch_mode = "orchestrate"\n', encoding="utf-8"
+    )
+    assert load_nika_config(cfg_path).runtime.dispatch_mode == "orchestrate"
+    cfg_path.write_text(
+        '[runtime]\ndispatch_mode = "bogus"\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="dispatch_mode"):
+        load_nika_config(cfg_path)

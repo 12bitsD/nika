@@ -13,8 +13,8 @@
 | CLI 与运维 | `cli.py` 仅保留 argparse、dispatch、`main` / `run_cli` 与兼容 re-export；`daemon/command.py` 负责 serve 参数组合适配；`daemon/assembly.py` 拥有 `ALL_DECLARED_TOOLS`；`ops.py` 负责 check/status/auth/reload/backup/recover 和配置/DB 路径解析；`export.py` 负责轨迹导出、分组 JSONL 与脱敏。 |
 | Daemon | `daemon/__init__.py` 暴露 `ServeSpec`、`ConfiguredServeRuntime` 与 serve 接口；`daemon/command.py` 负责 CLI serve 组合适配；`daemon/assembly.py` 负责 Provider、渠道、工具与分身包装配；`daemon/lifecycle.py` 负责启动/关闭、SIGHUP 候选切换与优雅排空；`daemon/maintenance.py` 负责后台维护与 Dreaming 构建。 |
 | Ledger | `db.py` 保留 `SCHEMA_SQL` 与 `NikaLedger`；`ledger_records.py` 负责 Task/Thread/Schedule 等记录、SCHEMA_VERSION/APPROVAL_SCOPES、行解码与 ReplyTarget JSON 编解码。 |
-| 调度与交付 | `scheduler.py` 保留 `NikaScheduler`、确定性路由与恢复循环；`delivery.py` 负责 `SchedulerDeps`、`TaskDeliveryOwner`、`RecoverySummary` 及交付/决策校验；`orchestration.py` 负责 report/handoff/consult。 |
-| HTTP 与 Webhook | `http_app.py` 保留 Starlette routes、SSE、`HttpDaemonDeps`、`create_http_app` 与 `NikaHttpServer`；`webhook_ingress.py` 负责有界 body/multipart 读取、飞书签名/token 校验与 Feishu/Pocket payload 解析。 |
+| 调度与交付 | `scheduler.py` 保留 `NikaScheduler`、确定性路由与恢复循环；`run_queue.py` 负责后台 runner、按常驻 session 串行执行的 `RunQueue`、结单信号与插话缓冲；`delivery.py` 负责 `SchedulerDeps`、`TaskDeliveryOwner`、`RecoverySummary` 及交付/决策校验；`orchestration.py` 负责 report/handoff/consult。 |
+| HTTP 与 Webhook | `http_app.py` 作为组合根保留 `HttpDaemonDeps`、`create_http_app`、`NikaHttpServer` 与路由装配；`http_client_api.py` 负责 Web 会话/消息/控制 API，`http_sse.py` 负责 SSE 事件流与历史读取，`http_auth.py` 负责 Cookie 登录与鉴权守卫，`http_attachments.py` 负责附件 API，`http_webhooks.py` 负责飞书/Pocket webhook 路由适配，`http_errors.py` 提供错误码与缓存常量；`web_ui.py` 负责无缓存静态资源挂载（含原生 ES 模块与 `static/vendor/`）；`webhook_ingress.py` 负责有界 body/multipart 读取、飞书签名/token 校验与 Feishu/Pocket payload 解析。 |
 | Workspace 与宿主执行 | `workspace.py` 保留 WorkspaceMount、文件工具路径规则与无命令/cwd 限制的宿主 bash；`proc.py` 负责超时、输出上限与进程组清理；`host_git.py` 负责带审批的 push helper；`extensions.py` 负责文件系统扩展及子进程 env/cwd 隔离。 |
 | 真模型 Eval | `eval/runner.py` 负责 Provider 配置、裁判、错误分类与有界重试；`eval/stage1.py` 至 `stage4.py` 负责各阶段套件；`eval/fixtures.py` 负责共享契约 fixtures；`scripts/eval.py` 仅负责 Stage 0–4 CLI 编排。 |
 | 测试 | 七个领域套件分别覆盖 foundation/config、ledger/export、scheduler/delivery、tools/wiki、host-execution、channels/HTTP、memory/dreaming/ops；`tests/test_config_wiring_ssot.py` 额外承担配置接线 SSOT 与新进程导入顺序契约，`tests/test_tool_disclosure.py` 承担工具压缩、按需披露与角色授权契约。`tests/conftest.py` 仅负责全局后台任务与子进程泄漏检查，`tests/support.py` 负责共享 test-only builders、HTTP/TOML helpers 与契约 doubles。 |
@@ -73,6 +73,7 @@ class IngressEvent:
 | `stop` | 飞书 `/stop`、卡片停止按钮、Web 停止按钮 | 级联取消当前任务及其 `dispatch`/`consult` 子任务，写终态并广播 `state_sync` 刷新另一端 |
 | `decide` | 飞书卡片拍板按钮/回复、Web 拍板按钮 | 携带 `approval_id` + `decision("approve"|"reject")` + 可选 `note`，恢复 `need_decision` / `APPROVAL_PENDING`，广播 `state_sync` 同步另一端卡片/界面 |
 | `archive` | Web 按钮、Dreaming 结单、Pocket 结单 | 置 `threads.archived_at`，UI 默认折叠隐藏（不直接物理删除） |
+| `switch` | 飞书任务卡分身按钮、Web Agent 切换条 / `/agent` | 携带 `target=<specialist>`，更新 `threads.focus_specialist`，后续卡片消息进入该分身的常驻 session，并广播 `state_sync(state="switched")` 同步双端高亮 |
 
 ---
 
@@ -85,8 +86,9 @@ OutputEventKind = Literal[
     "step",          # 步骤/工具调用进度（折叠展示）
     "text_delta",    # 来自 nextloop PreviewKind.DELTA 的流式正文切片
     "attachment",    # Agent 产出的图片/文件回传（供飞书上传 & Web 预览下载）
+    "agent_report",  # orchestrate 子分身结单回传给 main 的报告（不直接作为整卡 final）
     "need_decision", # 高危操作/分身请求拍板（带 approval_id、风险说明、选项）
-    "state_sync",    # 双端状态同步（stopped / decided / steered / interrupted / archived）
+    "state_sync",    # 双端状态同步（stopped / decided / steered / switched / interrupted / archived）
     "final",         # 最终确认文本 + Wiki Git 回执
     "error",         # 结构化错误（含明确指引，如 lark-cli User 登录态失效）
 ]
@@ -115,17 +117,17 @@ class OutputEvent:
 **铁律**：`nextloop` 独占 `session_events` / `session_writers` / `session_leases` / `session_tombstones`，Nika **绝不**对其执行 `ALTER`/`TRIGGER`/`DELETE`；物理删除会话时唯一合法入口是 `await store.delete_session(session_id)`。
 
 ### 3.1 迁移策略（向后兼容旧版 Stage 4 数据库）
-- 通过 `PRAGMA user_version` 管理迁移版本号（Stage 4 基线为 `0`，v2 迁移后为 `2`）。
-- 在单个 `BEGIN IMMEDIATE` 事务内重建 `ingress_events`、`tasks`、`threads`（迁移保留全部历史行）：
-  1. **放开硬编码 `CHECK`**：移除 `ingress_events.source` 与 `tasks.specialist` 的枚举 `CHECK`，改由应用层配置校验；
-  2. **扩展 `TaskStatus`**：新增 `'interrupted'`（崩溃/重启中断待一键续跑）；
-  3. **扩展 `threads` 生命周期字段**：新增 `source TEXT NOT NULL DEFAULT 'feishu'`、`workspace TEXT`、`archived_at TEXT`、`dreamed_at TEXT`、`exported_at TEXT`、`purged_at TEXT`、`last_output_seq INTEGER NOT NULL DEFAULT 0`。
+- 通过 `PRAGMA user_version` 管理迁移版本号（当前 `SCHEMA_VERSION = 5`）：v2 重建三表放开硬编码 `CHECK` 并引入 `interrupted` 与生命周期字段；v3 增加 `pending_approval_scope` / `live_card_id`；v4 增量新增 `threads.focus_specialist`、`tasks.handoff_target` 与 `tasks_thread_specialist_idx`；v5 事务内重建 `tasks` 去掉 `session_id` 全局 `UNIQUE`，改为：
+  - 普通索引 `tasks_session_idx ON tasks(session_id)` + 部分唯一索引 `tasks_running_session_idx ON tasks(session_id) WHERE status = 'running'`（同一常驻 session 可同时有多行历史/排队任务，但最多只有一行在跑）；
+  - 重建 `trace_search_fts` 增加 `task_id UNINDEXED`，按 `task_id` 幂等写入每轮问答，保留同一常驻 session 的全部轮次检索。
+- **双派单模式**：`[runtime] dispatch_mode = "handoff" | "orchestrate"`（默认 `handoff` 保持旧行为；`orchestrate` 下一张任务卡内每个分身持有独立的常驻 `session_id`，每次派单/追问/打回都在该 `session_id` 下追加新的 `tasks` 行，由 `RunQueue`（`run_queue.py`）串行执行；`dispatch_task(mode="queue"|"steer")` 支持忙时排队或插话。`main` 派单后同步等待子分身汇报、验收后再统一交付，子分身结单发 `OutputEvent(kind="agent_report")` 并共享父卡刷新进度，不直接触发整卡 `final`；交卷回切焦点采用 CAS，不覆盖用户手动切换或转交）。
 
 ### 3.2 新增 Nika 独立表
 
 ```sql
 -- 1. Nika 独立全文检索表（不碰 nextloop.session_events）
 CREATE VIRTUAL TABLE IF NOT EXISTS trace_search_fts USING fts5(
+    task_id UNINDEXED,
     session_id UNINDEXED,
     thread_key UNINDEXED,
     source UNINDEXED,
@@ -299,7 +301,7 @@ tools = ["read", "grep", "bash", "report_task"]
 ```
 
 **热生效 vs 重载边界**：
-- **免重启即时生效**：`~/.nika/memory/`（`MEMORY.md`、`roles/*.md`、`topics/` 对下一个新会话生效，当前会话冻结前缀保 KV Cache）、`~/.nika/extensions/`（文件系统扩展的 `hooks/` 与 `tools/` 通过 `chmod ±x` 开关）。
+- **免重启即时生效**：`~/.nika/memory/`（`MEMORY.md`、`topics/` 对下一个新会话生效，当前会话冻结前缀保 KV Cache；分身角色设定统一由仓库 `specialists/<name>/AGENTS.md` 维护）、`~/.nika/extensions/`（文件系统扩展的 `hooks/` 与 `tools/` 通过 `chmod ±x` 开关）。
 - **重载生效**：`~/.nika/config.toml` 支持 `nika reload`（发 `SIGHUP` 重新加载模型路由、Wiki Registry、Workspace、`[device_link]`、分身工具/MCP 配置与 `[runtime] tool_disclosure`）或 `launchd` 快速重启。替换前的 Provider/HTTP client 等待在途任务结束后关闭，重载候选校验失败则完整保留旧配置。`tool_disclosure` 与 `tool_manage` 写入的 `~/.nika/tool_grants.toml` 授权/常驻变更均只对新建会话生效，已存活会话的顶层工具清单保持逐字节冻结。未配置 `[feishu]` 且无飞书环境变量时默认纯 Web fail-closed；`recorded` 必须显式声明。
 
 ---
@@ -308,9 +310,9 @@ tools = ["read", "grep", "bash", "report_task"]
 
 ### 5.1 系统前缀冻结顺序（KV Cache 100% 保护）
 新建 Session 时一次性拼装并冻结，Turn 运行期间绝不改写：
-1. 静态红线：`specialists/_shared/RED_LINES.md`（公开仓受保护）；
-2. 分身灵魂：`~/.nika/memory/roles/<specialist>.md`（含锋利取舍、反品味黑名单、手癖、Good/Bad 短例）；
-3. 热记忆入口：`~/.nika/memory/MEMORY.md`（严控 ≤ 200 行）；
+1. 全局 SP：`specialists/SYSTEM.md`（分身协作关系、`MEMORY.md` 与 Git Wiki 的定位）；
+2. 分身角色设定：`specialists/<specialist>/AGENTS.md`（身份、底层逻辑、主动性、表达方式；仓库内唯一真相源，无本机角色文件覆盖）；
+3. 共享记忆入口：`~/.nika/memory/MEMORY.md`（严控 ≤ 200 行，由 Dreaming 维护）；
 4. 轻量软感知（放在首条用户消息元信息头而非改写 System Prefix）：当前 `source`、当前工作仓、步数/耗时提示。
 
 ### 5.2 专用工具约束与外层部署边界

@@ -84,6 +84,16 @@ class FeishuTransport(Protocol):
     ) -> str: ...
 
 
+@dataclass(frozen=True)
+class CardMeta:
+    """Interactive card routing, state, approval, and agent roster context."""
+
+    thread_key: str = ""
+    state: str = CardState.RUNNING
+    approval_id: str = ""
+    agents: Sequence[tuple[str, str, bool]] = ()
+
+
 @runtime_checkable
 class ActionCardTransport(Protocol):
     async def send_action_card(
@@ -91,9 +101,7 @@ class ActionCardTransport(Protocol):
         channel_id: str,
         text: str,
         *,
-        thread_key: str = "",
-        state: str = CardState.RUNNING,
-        approval_id: str = "",
+        meta: CardMeta | None = None,
     ) -> str: ...
 
     async def patch_action_card(
@@ -101,10 +109,29 @@ class ActionCardTransport(Protocol):
         card_id: str,
         text: str,
         *,
-        thread_key: str = "",
-        state: str = CardState.RUNNING,
-        approval_id: str = "",
+        meta: CardMeta | None = None,
     ) -> None: ...
+
+
+def _card_agent_switch_buttons(
+    thread_key: str, agents: Sequence[tuple[str, str, bool]]
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "tag": "button",
+            "type": "primary" if focused else "default",
+            "text": {
+                "tag": "plain_text",
+                "content": f"{spec} ●" if status == "running" else spec,
+            },
+            "value": {
+                "action": "switch",
+                "thread_key": thread_key,
+                "target": spec,
+            },
+        }
+        for spec, status, focused in agents
+    ]
 
 
 def build_cardkit2_payload(
@@ -114,6 +141,7 @@ def build_cardkit2_payload(
     thread_key: str = "",
     state: str = CardState.RUNNING,
     approval_id: str = "",
+    agents: Sequence[tuple[str, str, bool]] = (),
 ) -> dict[str, Any]:
     """Build a CardKit 2.0 interactive card with collapsible steps & actions."""
     elements: list[dict[str, Any]] = []
@@ -137,6 +165,13 @@ def build_cardkit2_payload(
             }
         )
     elements.append({"tag": "markdown", "content": body_markdown or "…"})
+    if agents and thread_key.strip():
+        elements.append(
+            {
+                "tag": "action",
+                "actions": _card_agent_switch_buttons(thread_key, agents),
+            }
+        )
     actions = _card_action_buttons(state, thread_key, approval_id)
     if actions:
         elements.append({"tag": "action", "actions": actions})
@@ -205,6 +240,42 @@ def _lark_message_id(operation: str, response: Any) -> str:
     return message_id
 
 
+def _send_lark_card_request(
+    messages: Any, *, channel_id: str, card: str
+) -> Any:
+    if channel_id.startswith("oc_"):
+        request = (
+            im_v1.CreateMessageRequest.builder()
+            .receive_id_type("chat_id")
+            .request_body(
+                im_v1.CreateMessageRequestBody.builder()
+                .receive_id(channel_id)
+                .msg_type("interactive")
+                .content(card)
+                .build()
+            )
+            .build()
+        )
+        response = messages.create(request)
+    elif channel_id.startswith(("om_", "omt_")):
+        request = (
+            im_v1.ReplyMessageRequest.builder()
+            .message_id(channel_id)
+            .request_body(
+                im_v1.ReplyMessageRequestBody.builder()
+                .msg_type("interactive")
+                .content(card)
+                .reply_in_thread(channel_id.startswith("omt_"))
+                .build()
+            )
+            .build()
+        )
+        response = messages.reply(request)
+    else:
+        raise ValueError(f"Unsupported Feishu channel: {channel_id}")
+    return _lark_response("Feishu card send", response)
+
+
 class LarkApiFeishuTransport:
     """Production Feishu transport backed by the blocking lark-oapi client."""
 
@@ -231,53 +302,24 @@ class LarkApiFeishuTransport:
         channel_id: str,
         text: str,
         *,
-        thread_key: str = "",
-        state: str = CardState.RUNNING,
-        approval_id: str = "",
+        meta: CardMeta | None = None,
     ) -> str:
+        m = meta or CardMeta()
         card = json.dumps(
             build_cardkit2_payload(
                 text,
-                thread_key=thread_key,
-                state=state,
-                approval_id=approval_id,
+                thread_key=m.thread_key,
+                state=m.state,
+                approval_id=m.approval_id,
+                agents=m.agents,
             ),
             ensure_ascii=False,
         )
 
         def _send() -> Any:
-
-            if channel_id.startswith("oc_"):
-                request = (
-                    im_v1.CreateMessageRequest.builder()
-                    .receive_id_type("chat_id")
-                    .request_body(
-                        im_v1.CreateMessageRequestBody.builder()
-                        .receive_id(channel_id)
-                        .msg_type("interactive")
-                        .content(card)
-                        .build()
-                    )
-                    .build()
-                )
-                response = self._client.im.v1.message.create(request)
-            elif channel_id.startswith(("om_", "omt_")):
-                request = (
-                    im_v1.ReplyMessageRequest.builder()
-                    .message_id(channel_id)
-                    .request_body(
-                        im_v1.ReplyMessageRequestBody.builder()
-                        .msg_type("interactive")
-                        .content(card)
-                        .reply_in_thread(channel_id.startswith("omt_"))
-                        .build()
-                    )
-                    .build()
-                )
-                response = self._client.im.v1.message.reply(request)
-            else:
-                raise ValueError(f"Unsupported Feishu channel: {channel_id}")
-            return _lark_response("Feishu card send", response)
+            return _send_lark_card_request(
+                self._client.im.v1.message, channel_id=channel_id, card=card
+            )
 
         response = await asyncio.to_thread(_send)
         return _lark_message_id("Feishu card send", response)
@@ -290,16 +332,16 @@ class LarkApiFeishuTransport:
         card_id: str,
         text: str,
         *,
-        thread_key: str = "",
-        state: str = CardState.RUNNING,
-        approval_id: str = "",
+        meta: CardMeta | None = None,
     ) -> None:
+        m = meta or CardMeta()
         card = json.dumps(
             build_cardkit2_payload(
                 text,
-                thread_key=thread_key,
-                state=state,
-                approval_id=approval_id,
+                thread_key=m.thread_key,
+                state=m.state,
+                approval_id=m.approval_id,
+                agents=m.agents,
             ),
             ensure_ascii=False,
         )
@@ -398,6 +440,7 @@ class RecordedFeishuTransport:
         self.comment_replies: list[tuple[str, str, str]] = []
         self.final_card_texts: list[str] = []
         self.action_card_states: list[tuple[str, str, str, str, str]] = []
+        self.last_agents: list[tuple[str, str, bool]] = []
 
     async def send_card(self, channel_id: str, text: str) -> str:
         card_id = f"card_{len(self.created_cards) + 1}"
@@ -414,13 +457,13 @@ class RecordedFeishuTransport:
         channel_id: str,
         text: str,
         *,
-        thread_key: str = "",
-        state: str = CardState.RUNNING,
-        approval_id: str = "",
+        meta: CardMeta | None = None,
     ) -> str:
+        m = meta or CardMeta()
         self.action_card_states.append(
-            ("send", thread_key, state, approval_id, text)
+            ("send", m.thread_key, m.state, m.approval_id, text)
         )
+        self.last_agents = list(m.agents)
         return await self.send_card(channel_id, text)
 
     async def patch_action_card(
@@ -428,13 +471,13 @@ class RecordedFeishuTransport:
         card_id: str,
         text: str,
         *,
-        thread_key: str = "",
-        state: str = CardState.RUNNING,
-        approval_id: str = "",
+        meta: CardMeta | None = None,
     ) -> None:
+        m = meta or CardMeta()
         self.action_card_states.append(
-            ("patch", thread_key, state, approval_id, text)
+            ("patch", m.thread_key, m.state, m.approval_id, text)
         )
+        self.last_agents = list(m.agents)
         await self.patch_card(card_id, text)
 
     async def reply_comment(
@@ -456,6 +499,9 @@ class LiveStatusCardSession:
     last_patch_at: float = -999.0
     degraded: bool = False
     on_card_created: Callable[[str], Awaitable[None] | None] | None = None
+    agent_roster: (
+        Callable[[], Awaitable[list[tuple[str, str, bool]]]] | None
+    ) = None
     _finalized: bool = field(default=False, init=False)
     _lock: asyncio.Lock = field(
         default_factory=asyncio.Lock, init=False, repr=False
@@ -468,14 +514,24 @@ class LiveStatusCardSession:
             if callback is not None:
                 await callback
 
+    async def _card_meta(self, state: str, approval_id: str) -> CardMeta:
+        agents = (
+            await self.agent_roster()
+            if self.agent_roster is not None
+            else []
+        )
+        return CardMeta(
+            thread_key=self.thread_key,
+            state=state,
+            approval_id=approval_id,
+            agents=agents,
+        )
+
     async def _send_card(self, text: str, state: str, approval_id: str) -> str:
         if isinstance(self.transport, ActionCardTransport):
+            meta = await self._card_meta(state, approval_id)
             card_id = await self.transport.send_action_card(
-                self.channel_id,
-                text,
-                thread_key=self.thread_key,
-                state=state,
-                approval_id=approval_id,
+                self.channel_id, text, meta=meta
             )
         else:
             card_id = await self.transport.send_card(self.channel_id, text)
@@ -489,12 +545,9 @@ class LiveStatusCardSession:
         if self.card_id is None:
             return
         if isinstance(self.transport, ActionCardTransport):
+            meta = await self._card_meta(state, approval_id)
             await self.transport.patch_action_card(
-                self.card_id,
-                text,
-                thread_key=self.thread_key,
-                state=state,
-                approval_id=approval_id,
+                self.card_id, text, meta=meta
             )
             return
         await self.transport.patch_card(self.card_id, text)
@@ -527,6 +580,10 @@ class LiveStatusCardSession:
                     self.degraded = True
             return self.card_id
 
+    @property
+    def is_finalized(self) -> bool:
+        return self._finalized
+
     async def finalize(
         self,
         final_text: str,
@@ -535,6 +592,8 @@ class LiveStatusCardSession:
         approval_id: str = "",
     ) -> str:
         async with self._lock:
+            if self._finalized:
+                return self.card_id or ""
             self._finalized = True
             try:
                 if self.card_id is None or self.degraded:
@@ -639,12 +698,23 @@ def derive_feishu_source(event: FeishuInboundEvent) -> IngressSource:
 
 
 class PreviewProgressBridge:
-    def __init__(self, card: LiveStatusCardSession) -> None:
+    def __init__(
+        self,
+        card: LiveStatusCardSession,
+        *,
+        label: str = "",
+        can_finalize: Callable[[], bool] | None = None,
+    ) -> None:
         self.card = card
+        self._can_finalize = can_finalize
+        self._label = f"[{label}] " if label else ""
         self._loop = asyncio.get_running_loop()
         self._lock = threading.Lock()
         self._closed = False
         self._futures: list[Future[str]] = []
+
+    def can_finalize(self) -> bool:
+        return self._can_finalize() if self._can_finalize is not None else True
 
     def publish(self, event: PreviewEvent) -> None:
         if event.kind != PreviewKind.ATTEMPT_STARTED or event.step <= 1:
@@ -653,7 +723,9 @@ class PreviewProgressBridge:
             if self._closed:
                 return
             fut = asyncio.run_coroutine_threadsafe(
-                self.card.emit_progress(f"⏳ Step {event.step} running..."),
+                self.card.emit_progress(
+                    f"⏳ {self._label}Step {event.step} running..."
+                ),
                 self._loop,
             )
             self._futures.append(fut)

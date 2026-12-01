@@ -1,0 +1,128 @@
+"""Behavioral tests for GFM rendering, HTML safety, and smooth streaming."""
+
+from __future__ import annotations
+
+from support import STATIC_URI as _STATIC
+from support import run_web_module as _run_node
+
+
+def test_markdown_renders_gfm_tables_nested_lists_and_tasks() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "const md = [\n"
+        "  '| Col A | Col B |\\n|---|---|\\n| 1 | **two** |',\n"
+        "  '- [x] done\\n- [ ] todo\\n  - nested child',\n"
+        "  '**bold *italic*** and ~~gone~~\\n\\n---',\n"
+        "].join('\\n\\n');\n"
+        "process.stdout.write(JSON.stringify(renderMarkdown(md)));"
+    )
+    assert "<table>" in out
+    assert "<th>Col A</th>" in out
+    assert "<td><strong>two</strong></td>" in out
+    assert 'type="checkbox"' in out
+    assert "nested child" in out and out.count("<ul") >= 2
+    assert "<strong>bold <em>italic</em></strong>" in out
+    assert "<del>gone</del>" in out
+    assert "<hr>" in out
+
+
+def test_markdown_highlights_code_and_marks_html_previewable() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "const md = '```python\\ndef hi():\\n  return \"<img onerror=1>\"\\n```'\n"
+        "  + '\\n\\n```html\\n<div>hello</div>\\n```';\n"
+        "process.stdout.write(JSON.stringify(renderMarkdown(md)));"
+    )
+    assert 'hljs-keyword">def</span>' in out
+    assert "&lt;img onerror=1&gt;" in out
+    assert "<img" not in out
+    assert 'data-code-copy' in out
+    assert 'data-code-preview' in out
+
+
+def test_markdown_without_dom_fails_closed_on_raw_html() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "const dirty = '<script>alert(1)</script><b>bold</b>'\n"
+        "  + ' <img src=x onerror=alert(1)>'\n"
+        "  + ' [click](javascript:alert)';\n"
+        "process.stdout.write(JSON.stringify(renderMarkdown(dirty)));"
+    )
+    assert "<script" not in out
+    assert "<img" not in out
+    assert 'href="javascript:' not in out
+    assert "&lt;b&gt;bold&lt;/b&gt;" in out
+
+
+def test_markdown_uses_injected_sanitizer_when_available() -> None:
+    out = _run_node(
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        "const calls = [];\n"
+        "const render = createMarkdownRenderer({\n"
+        "  sanitize: (html, cfg) => {\n"
+        "    calls.push({ hasDetails: cfg.ALLOWED_TAGS.includes('details'), html });\n"
+        "    return html.replace(/<script>[\\s\\S]*?<\\/script>/g, '');\n"
+        "  },\n"
+        "});\n"
+        "const out = render('<details><summary>s</summary>ok</details>'\n"
+        "  + '<script>bad()</script>');\n"
+        "process.stdout.write(JSON.stringify({ calls, out }));"
+    )
+    assert len(out["calls"]) == 1
+    assert out["calls"][0]["hasDetails"] is True
+    assert "<details>" in out["out"]
+    assert "<script>" not in out["out"]
+
+
+def test_markdown_allows_colons_in_relative_links_and_anchors() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "process.stdout.write(JSON.stringify(\n"
+        "  renderMarkdown('[a](/docs/part:2) [b](#sec:1) [c](javascript:alert)')));"
+    )
+    assert '<a href="/docs/part:2">a</a>' in out
+    assert '<a href="#sec:1">b</a>' in out
+    assert 'href="javascript:' not in out
+
+
+def test_markdown_keeps_reference_links_in_incremental_blocks() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "const md = 'First para.\\n\\nSee [docs][ref].\\n\\n'\n"
+        "  + '[ref]: https://example.com';\n"
+        "const blocks = renderMarkdown.blocks(md);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  count: blocks.length,\n"
+        "  html: blocks.map((b) => b.html).join(''),\n"
+        "}));"
+    )
+    assert out["count"] >= 2
+    assert "First para." in out["html"]
+    assert 'href="https://example.com"' in out["html"]
+
+
+def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
+    out = _run_node(
+        f"import {{ SANITIZE_CONFIG, guardAttribute }} from '{_STATIC}markdown.js';\n"
+        "const check = (attrName, attrValue) => {\n"
+        "  const data = { attrName, attrValue, keepAttr: true };\n"
+        "  guardAttribute(null, data);\n"
+        "  return data.keepAttr;\n"
+        "};\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  allowsId: SANITIZE_CONFIG.ALLOWED_ATTR.includes('id'),\n"
+        "  color: check('style', 'color:#e8a848;font-weight:bold'),\n"
+        "  fixed: check('style', 'position:fixed;inset:0'),\n"
+        "  absolute: check('style', 'POSITION : absolute; z-index:1'),\n"
+        "  zindex: check('style', 'z-index: 9999'),\n"
+        "  expr: check('style', 'width:expression(alert(1))'),\n"
+        "  href: check('href', 'https://example.com'),\n"
+        "}));"
+    )
+    assert out["allowsId"] is False
+    assert out["color"] is True
+    assert out["fixed"] is False
+    assert out["absolute"] is False
+    assert out["zindex"] is False
+    assert out["expr"] is False
+    assert out["href"] is True

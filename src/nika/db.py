@@ -3,7 +3,7 @@
 Spec / Ownership:
 - Owns atomic ingress dedupe, per-thread active_task_id exclusivity, child
   task idempotency (consult_peer unique index), atomic handoff creation,
-  schema migrations (user_version=3), output_events, trace_search_fts,
+  schema migrations (user_version=5), output_events, trace_search_fts,
   schedules, and usage_stats.
 - Never mutates nextloop-owned internal tables (session_events/session_writers).
 """
@@ -27,6 +27,7 @@ from .contracts import (
     IngressSource,
     OutputEvent,
     OutputEventKind,
+    ReplyTarget,
     ReportStatus,
     SpecialistId,
     TaskKind,
@@ -54,6 +55,9 @@ from .ledger_records import (
 )
 from .ledger_records import (
     ScheduleRecord as ScheduleRecord,
+)
+from .ledger_records import (
+    SettlePolicy as SettlePolicy,
 )
 from .ledger_records import (
     TaskRecord as TaskRecord,
@@ -105,7 +109,7 @@ CREATE TABLE IF NOT EXISTS ingress_events (
 
 CREATE TABLE IF NOT EXISTS tasks (
     task_id           TEXT PRIMARY KEY,
-    session_id        TEXT NOT NULL UNIQUE,
+    session_id        TEXT NOT NULL,
     parent_task_id    TEXT,
     origin_event_id   TEXT,
     origin_call_id    TEXT,
@@ -131,10 +135,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL,
     pending_approval_scope TEXT NOT NULL DEFAULT '',
-    live_card_id      TEXT
+    live_card_id      TEXT,
+    handoff_target    TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_consult_call_idx
     ON tasks(parent_task_id, origin_call_id) WHERE kind = 'consult';
+CREATE INDEX IF NOT EXISTS tasks_session_idx ON tasks(session_id);
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_running_session_idx
+    ON tasks(session_id) WHERE status = 'running';
 
 CREATE TABLE IF NOT EXISTS threads (
     thread_key      TEXT PRIMARY KEY,
@@ -149,10 +157,14 @@ CREATE TABLE IF NOT EXISTS threads (
     exported_at     TEXT,
     purged_at       TEXT,
     last_output_seq INTEGER NOT NULL DEFAULT 0,
-    updated_at      TEXT NOT NULL
+    updated_at      TEXT NOT NULL,
+    focus_specialist TEXT NOT NULL DEFAULT 'main'
 );
+CREATE INDEX IF NOT EXISTS tasks_thread_specialist_idx
+    ON tasks(thread_key, specialist) WHERE kind != 'consult';
 
 CREATE VIRTUAL TABLE IF NOT EXISTS trace_search_fts USING fts5(
+    task_id UNINDEXED,
     session_id UNINDEXED,
     thread_key UNINDEXED,
     source UNINDEXED,
@@ -294,6 +306,51 @@ DROP TABLE threads;
 ALTER TABLE threads_v2 RENAME TO threads;
 """
 
+_MIGRATE_V5_TASKS_SQL = """
+CREATE TABLE tasks_v5 (
+    task_id           TEXT PRIMARY KEY,
+    session_id        TEXT NOT NULL,
+    parent_task_id    TEXT,
+    origin_event_id   TEXT,
+    origin_call_id    TEXT,
+    thread_key        TEXT NOT NULL,
+    kind              TEXT NOT NULL
+                      CHECK (kind IN ('ingress', 'dispatch', 'consult')),
+    specialist        TEXT NOT NULL CHECK (length(trim(specialist)) > 0),
+    depth             INTEGER NOT NULL CHECK (depth IN (0, 1)),
+    status            TEXT NOT NULL CHECK (
+                      status IN (
+                          'queued', 'running', 'need_decision',
+                          'blocked', 'interrupted', 'done', 'failed'
+                      )),
+    report_status     TEXT CHECK (
+                      report_status IS NULL OR report_status IN (
+                          'done', 'need_decision', 'blocked',
+                          'handoff', 'dispatched'
+                      )),
+    prompt            TEXT NOT NULL,
+    reply_target_json TEXT,
+    summary           TEXT,
+    final_message_id  TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    pending_approval_scope TEXT NOT NULL DEFAULT '',
+    live_card_id      TEXT,
+    handoff_target    TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO tasks_v5(
+    task_id, session_id, parent_task_id, origin_event_id, origin_call_id,
+    thread_key, kind, specialist, depth, status, report_status, prompt,
+    reply_target_json, summary, final_message_id, created_at, updated_at,
+    pending_approval_scope, live_card_id, handoff_target
+)
+SELECT task_id, session_id, parent_task_id, origin_event_id, origin_call_id,
+       thread_key, kind, specialist, depth, status, report_status, prompt,
+       reply_target_json, summary, final_message_id, created_at, updated_at,
+       pending_approval_scope, live_card_id, handoff_target
+FROM tasks
+"""
+
 _SETTLE_STATUS: dict[ReportStatus | None, TaskStatus] = {
     ReportStatus.NEED_DECISION: TaskStatus.NEED_DECISION,
     ReportStatus.BLOCKED: TaskStatus.BLOCKED,
@@ -307,8 +364,61 @@ _INSERT_TASK_SQL = (
 )
 
 
+_LATEST_CARD_AGENT_SQL = (
+    "SELECT * FROM tasks WHERE thread_key = ? AND specialist = ? "
+    "AND kind != 'consult' "
+    "ORDER BY created_at DESC, rowid DESC LIMIT 1"
+)
+_ACTIVE_SESSION_TASK_SQL = (
+    "SELECT * FROM tasks WHERE session_id = ? "
+    "AND status IN ('running', 'queued') "
+    "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, "
+    "created_at ASC, rowid ASC LIMIT 1"
+)
+_NO_OPEN_CARD_TASKS_SQL = (
+    "NOT EXISTS (SELECT 1 FROM tasks open_t "
+    "WHERE open_t.thread_key = threads.thread_key "
+    "AND open_t.kind != 'consult' "
+    "AND open_t.status IN ('queued', 'running', 'need_decision', 'blocked'))"
+)
+
+
 def _is_feishu_source(source: str) -> bool:
     return source == IngressSource.FEISHU.value or source.startswith("feishu_")
+
+
+def _thread_reply_target_locked(
+    conn: sqlite3.Connection, thread_key: str
+) -> ReplyTarget | None:
+    rt_row = conn.execute(
+        "SELECT reply_target_json FROM tasks WHERE thread_key = ? "
+        "AND reply_target_json IS NOT NULL "
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (thread_key,),
+    ).fetchone()
+    return _decode_target(rt_row["reply_target_json"]) if rt_row else None
+
+
+def _resolve_card_focus(
+    conn: sqlite3.Connection, envelope: IngressEnvelope, now: str
+) -> SpecialistId | str:
+    t_row = conn.execute(
+        "SELECT focus_specialist FROM threads WHERE thread_key = ?",
+        (envelope.thread_key,),
+    ).fetchone()
+    prior = (
+        str(t_row["focus_specialist"])
+        if t_row is not None and t_row["focus_specialist"]
+        else "main"
+    )
+    specialist = parse_specialist(envelope.requested_specialist or prior)
+    if t_row is not None and str(specialist) != prior:
+        conn.execute(
+            "UPDATE threads SET focus_specialist = ?, updated_at = ? "
+            "WHERE thread_key = ?",
+            (str(specialist), now, envelope.thread_key),
+        )
+    return specialist
 
 
 class NikaLedger:
@@ -367,28 +477,111 @@ class NikaLedger:
             statements.append("ALTER TABLE tasks ADD COLUMN live_card_id TEXT")
         self._run_migration_statements(statements)
 
+    def _migrate_v4_locked(self) -> None:
+        thread_cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(threads)")
+        }
+        task_cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(tasks)")
+        }
+        statements: list[str] = []
+        if "focus_specialist" not in thread_cols:
+            statements.extend(
+                [
+                    "ALTER TABLE threads ADD COLUMN "
+                    "focus_specialist TEXT NOT NULL DEFAULT 'main'",
+                    "UPDATE threads SET focus_specialist = "
+                    "COALESCE(last_specialist, 'main')",
+                ]
+            )
+        if "handoff_target" not in task_cols:
+            statements.append(
+                "ALTER TABLE tasks ADD COLUMN "
+                "handoff_target TEXT NOT NULL DEFAULT ''"
+            )
+        self._run_migration_statements(statements)
+
+    def _migrate_v5_locked(self) -> None:
+        task_sql_row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='tasks'"
+        ).fetchone()
+        task_sql = str(task_sql_row[0]) if task_sql_row is not None else ""
+        statements: list[str] = []
+        if "session_id TEXT NOT NULL UNIQUE" in " ".join(task_sql.split()):
+            statements.extend(
+                [
+                    "DROP INDEX IF EXISTS tasks_consult_call_idx",
+                    "DROP INDEX IF EXISTS tasks_thread_specialist_idx",
+                    *_MIGRATE_V5_TASKS_SQL.strip().split(";"),
+                    "DROP TABLE tasks",
+                    "ALTER TABLE tasks_v5 RENAME TO tasks",
+                ]
+            )
+        fts_cols = {
+            str(row["name"])
+            for row in self._conn.execute(
+                "PRAGMA table_info(trace_search_fts)"
+            )
+        }
+        has_fts = (
+            self._conn.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type='table' AND name='trace_search_fts'"
+            ).fetchone()
+            is not None
+        )
+        if has_fts and "task_id" not in fts_cols:
+            statements.extend(
+                [
+                    "CREATE VIRTUAL TABLE trace_search_fts_v5 USING fts5("
+                    "task_id UNINDEXED, session_id UNINDEXED, "
+                    "thread_key UNINDEXED, source UNINDEXED, "
+                    "specialist UNINDEXED, occurred_at UNINDEXED, content)",
+                    "INSERT INTO trace_search_fts_v5("
+                    "session_id, thread_key, source, specialist, "
+                    "occurred_at, content) "
+                    "SELECT session_id, thread_key, source, specialist, "
+                    "occurred_at, content FROM trace_search_fts",
+                    "DROP TABLE trace_search_fts",
+                    "ALTER TABLE trace_search_fts_v5 "
+                    "RENAME TO trace_search_fts",
+                ]
+            )
+        if statements:
+            self._run_migration_statements(statements)
+
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
         except OSError as exc:
             logger.warning("Post-commit database chmod failed: %s", exc)
 
-    def _init_or_migrate_locked(self) -> None:
-        ver_row = self._conn.execute("PRAGMA user_version").fetchone()
-        version = int(ver_row[0]) if ver_row is not None else 0
-        has_legacy = (
-            self._conn.execute(
-                "SELECT 1 FROM sqlite_master "
-                "WHERE type='table' AND name='tasks'"
-            ).fetchone()
-            is not None
-        )
-        if version < 2 and has_legacy:
+    def _has_legacy_tasks_locked(self) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type='table' AND name='tasks'"
+        ).fetchone()
+        return row is not None
+
+    def _run_legacy_migrations_locked(self, version: int) -> None:
+        if version < 2:
             self._run_migration_statements(
                 _MIGRATE_V2_SQL.strip().split(";")
             )
-        if version < 3 and has_legacy:
+        if version < 3:
             self._migrate_v3_locked()
+        if version < 4:
+            self._migrate_v4_locked()
+        if version < 5:
+            self._migrate_v5_locked()
+
+    def _init_or_migrate_locked(self) -> None:
+        ver_row = self._conn.execute("PRAGMA user_version").fetchone()
+        version = int(ver_row[0]) if ver_row is not None else 0
+        if self._has_legacy_tasks_locked():
+            self._run_legacy_migrations_locked(version)
         self._conn.executescript(SCHEMA_SQL)
         if version < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -413,14 +606,19 @@ class NikaLedger:
 
         return await asyncio.to_thread(_call)
 
-    def _insert_task_locked(self, spec: ChildTaskSpec, now: str) -> TaskRecord:
+    def _insert_task_locked(
+        self,
+        spec: ChildTaskSpec,
+        now: str,
+        *,
+        session_id: str | None = None,
+    ) -> TaskRecord:
         task_id = new_id("task")
-        session_id = new_id("sess")
         self._conn.execute(
             _INSERT_TASK_SQL,
             (
                 task_id,
-                session_id,
+                session_id or new_id("sess"),
                 spec.parent_task_id,
                 spec.origin_event_id or spec.parent_task_id,
                 spec.origin_call_id,
@@ -437,6 +635,14 @@ class NikaLedger:
         )
         return self._require_task_locked(task_id)
 
+    def _resident_session_id_locked(
+        self, conn: sqlite3.Connection, *, thread_key: str, specialist: str
+    ) -> str | None:
+        row = conn.execute(
+            _LATEST_CARD_AGENT_SQL, (thread_key, specialist)
+        ).fetchone()
+        return str(row["session_id"]) if row is not None else None
+
     def _bind_active_thread_locked(
         self,
         thread_key: str,
@@ -445,20 +651,32 @@ class NikaLedger:
         *,
         source: str | None = None,
         workspace: str | None = None,
+        focus_specialist: str | None = None,
     ) -> None:
         src = source or "feishu"
         self._conn.execute(
             "INSERT INTO threads("
-            "thread_key, source, workspace, active_task_id, updated_at"
-            ") VALUES (?, ?, ?, ?, ?) ON CONFLICT(thread_key) DO UPDATE SET "
+            "thread_key, source, workspace, active_task_id, updated_at, "
+            "focus_specialist"
+            ") VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(thread_key) DO UPDATE SET "
             "active_task_id = excluded.active_task_id, "
             "workspace = COALESCE(excluded.workspace, threads.workspace), "
             "archived_at = NULL, "
             "dreamed_at = NULL, "
             "exported_at = NULL, "
             "purged_at = NULL, "
-            "updated_at = excluded.updated_at",
-            (thread_key, src, workspace, task_id, now),
+            "updated_at = excluded.updated_at, "
+            "focus_specialist = COALESCE(?, threads.focus_specialist)",
+            (
+                thread_key,
+                src,
+                workspace,
+                task_id,
+                now,
+                focus_specialist or "main",
+                focus_specialist,
+            ),
         )
 
     def _record_ingress_event_locked(
@@ -522,6 +740,113 @@ class NikaLedger:
     ) -> IngressDecision:
         """Deduplicate event_id and route to active thread or create new task."""
         return await asyncio.to_thread(self._accept_ingress_sync, envelope)
+
+    async def accept_card_ingress(
+        self, envelope: IngressEnvelope
+    ) -> IngressDecision:
+        """Route input to the focused resident specialist session on a card."""
+        return await asyncio.to_thread(self._accept_card_ingress_sync, envelope)
+
+    def _insert_card_ingress_locked(
+        self,
+        envelope: IngressEnvelope,
+        specialist: SpecialistId | str,
+        *,
+        now: str,
+        src: str,
+        session_id: str | None = None,
+    ) -> TaskRecord:
+        created = self._insert_task_locked(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id=envelope.event_id,
+                origin_call_id=None,
+                thread_key=envelope.thread_key,
+                kind=TaskKind.INGRESS,
+                specialist=specialist,
+                depth=0,
+                prompt=envelope.prompt,
+                reply_target=envelope.reply_target,
+            ),
+            now,
+            session_id=session_id,
+        )
+        self._record_ingress_event_locked(envelope, created.task_id, now)
+        self._bind_active_thread_locked(
+            envelope.thread_key,
+            created.task_id,
+            now,
+            source=src,
+            workspace=envelope.requested_workspace,
+            focus_specialist=str(specialist),
+        )
+        return created
+
+    def _accept_card_ingress_sync(
+        self, envelope: IngressEnvelope
+    ) -> IngressDecision:
+        now = utc_now()
+        src = normalize_source(envelope.source)
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                "SELECT task_id FROM ingress_events WHERE event_id = ?",
+                (envelope.event_id,),
+            ).fetchone()
+            if existing is not None:
+                return IngressDecision(
+                    IngressAction.DUPLICATE,
+                    self._get_task_locked(str(existing["task_id"])),
+                )
+            specialist = _resolve_card_focus(conn, envelope, now)
+            agent_row = conn.execute(
+                _LATEST_CARD_AGENT_SQL,
+                (envelope.thread_key, str(specialist)),
+            ).fetchone()
+            if agent_row is not None:
+                return self._route_card_agent_row_locked(
+                    envelope, agent_row, now=now, src=src
+                )
+            created = self._insert_card_ingress_locked(
+                envelope, specialist, now=now, src=src
+            )
+            return IngressDecision(IngressAction.START_NEW, created)
+
+    def _route_card_agent_row_locked(
+        self,
+        envelope: IngressEnvelope,
+        agent_row: sqlite3.Row,
+        *,
+        now: str,
+        src: str,
+    ) -> IngressDecision:
+        sid = str(agent_row["session_id"])
+        active_row = self._conn.execute(
+            _ACTIVE_SESSION_TASK_SQL, (sid,)
+        ).fetchone()
+        if active_row is not None:
+            active = _row_to_task(active_row)
+            self._record_ingress_event_locked(envelope, active.task_id, now)
+            return IngressDecision(IngressAction.STEER_ACTIVE, active)
+        status = str(agent_row["status"])
+        if status == "need_decision":
+            self._conn.execute(
+                "UPDATE tasks SET status = ?, pending_approval_scope = '', "
+                "updated_at = ? WHERE task_id = ? AND status = 'need_decision'",
+                (TaskStatus.DONE.value, now, str(agent_row["task_id"])),
+            )
+        created = self._insert_card_ingress_locked(
+            envelope,
+            parse_specialist(str(agent_row["specialist"])),
+            now=now,
+            src=src,
+            session_id=sid,
+        )
+        action = (
+            IngressAction.RESUME_DECISION
+            if status == "need_decision"
+            else IngressAction.START_NEW
+        )
+        return IngressDecision(action, created)
 
     def _resolve_initial_specialist(
         self, envelope: IngressEnvelope, t_row: sqlite3.Row | None, src: str
@@ -623,9 +948,169 @@ class NikaLedger:
             created = self._insert_task_locked(spec, now)
             if spec.kind == TaskKind.DISPATCH:
                 self._bind_active_thread_locked(
-                    spec.thread_key, created.task_id, now
+                    spec.thread_key,
+                    created.task_id,
+                    now,
+                    focus_specialist=str(spec.specialist),
                 )
             return created
+
+    async def get_focus_specialist(self, thread_key: str) -> str:
+        """Return the specialist currently receiving user input on thread_key."""
+
+        def _read() -> str:
+            row = self._conn.execute(
+                "SELECT focus_specialist FROM threads WHERE thread_key = ?",
+                (thread_key,),
+            ).fetchone()
+            return str(row["focus_specialist"]) if row is not None else "main"
+
+        return await self._locked(_read)
+
+    async def set_focus_specialist(
+        self, thread_key: str, specialist: str
+    ) -> bool:
+        """Switch the focused specialist; return False if thread is missing."""
+
+        def _update() -> bool:
+            with self._write_tx() as conn:
+                cur = conn.execute(
+                    "UPDATE threads SET focus_specialist = ?, updated_at = ? "
+                    "WHERE thread_key = ?",
+                    (specialist, utc_now(), thread_key),
+                )
+                return cur.rowcount > 0
+
+        return await asyncio.to_thread(_update)
+
+    async def compare_and_set_focus_specialist(
+        self, thread_key: str, expected: str, specialist: str
+    ) -> bool:
+        """Switch focus only if it still matches expected (avoids clobbering)."""
+
+        def _update() -> bool:
+            with self._write_tx() as conn:
+                cur = conn.execute(
+                    "UPDATE threads SET focus_specialist = ?, updated_at = ? "
+                    "WHERE thread_key = ? AND focus_specialist = ?",
+                    (specialist, utc_now(), thread_key, expected),
+                )
+                return cur.rowcount > 0
+
+        return await asyncio.to_thread(_update)
+
+    async def create_card_agent_task(self, spec: ChildTaskSpec) -> TaskRecord:
+        """Append an idempotent run on the resident (thread_key, specialist)."""
+
+        def _create() -> TaskRecord:
+            now = utc_now()
+            with self._write_tx() as conn:
+                if spec.parent_task_id and spec.origin_call_id:
+                    found = conn.execute(
+                        "SELECT * FROM tasks WHERE parent_task_id = ? "
+                        "AND origin_call_id = ?",
+                        (spec.parent_task_id, spec.origin_call_id),
+                    ).fetchone()
+                    if found is not None:
+                        return _row_to_task(found)
+                sid = self._resident_session_id_locked(
+                    conn,
+                    thread_key=spec.thread_key,
+                    specialist=str(spec.specialist),
+                )
+                return self._insert_task_locked(spec, now, session_id=sid)
+
+        return await asyncio.to_thread(_create)
+
+    async def get_latest_need_decision_task(
+        self, thread_key: str
+    ) -> TaskRecord | None:
+        """Return the most recent task awaiting owner decision on a card."""
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE thread_key = ? "
+            "AND status = 'need_decision' "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (thread_key,),
+        )
+
+    async def list_open_card_tasks(
+        self, thread_key: str
+    ) -> tuple[TaskRecord, ...]:
+        """Return all unfinished non-consult tasks on a task card."""
+        return await self._query_tasks(
+            "SELECT * FROM tasks WHERE thread_key = ? AND kind != 'consult' "
+            "AND status IN ('queued', 'running', 'need_decision', 'blocked') "
+            "ORDER BY created_at ASC, rowid ASC",
+            (thread_key,),
+        )
+
+    async def cancel_open_card_tasks(self, thread_key: str) -> bool:
+        """Mark every unfinished non-consult task on a card FAILED and unlock."""
+
+        def _cancel() -> bool:
+            now = utc_now()
+            with self._write_tx() as conn:
+                cur = conn.execute(
+                    "UPDATE tasks SET status = ?, updated_at = ? "
+                    "WHERE thread_key = ? AND kind != 'consult' "
+                    "AND status IN ('queued', 'running', 'need_decision', 'blocked')",
+                    (TaskStatus.FAILED.value, now, thread_key),
+                )
+                conn.execute(
+                    "UPDATE threads SET active_task_id = NULL, "
+                    "focus_specialist = 'main', updated_at = ? "
+                    "WHERE thread_key = ?",
+                    (now, thread_key),
+                )
+                return cur.rowcount > 0
+
+        return await asyncio.to_thread(_cancel)
+
+    async def get_latest_card_agent(
+        self, thread_key: str, specialist: str
+    ) -> TaskRecord | None:
+        """Return the latest resident task for (thread_key, specialist)."""
+        return await self._query_one_task(
+            _LATEST_CARD_AGENT_SQL, (thread_key, specialist)
+        )
+
+    async def get_active_session_task(
+        self, session_id: str
+    ) -> TaskRecord | None:
+        """Return the running (or next queued) task occupying session_id."""
+        return await self._query_one_task(
+            _ACTIVE_SESSION_TASK_SQL, (session_id,)
+        )
+
+    async def get_next_queued_session_task(
+        self, session_id: str
+    ) -> TaskRecord | None:
+        """Return the oldest queued task on session_id when none is running."""
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE session_id = ? AND status = 'queued' "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM tasks r WHERE r.session_id = tasks.session_id "
+            "  AND r.status = 'running'"
+            ") ORDER BY created_at ASC, rowid ASC LIMIT 1",
+            (session_id,),
+        )
+
+    async def get_card_agents(self, thread_key: str) -> list[TaskRecord]:
+        """List the latest resident task per specialist on one card/thread."""
+
+        def _list() -> list[TaskRecord]:
+            rows = self._conn.execute(
+                "SELECT t.* FROM tasks t JOIN ("
+                "  SELECT specialist, MAX(rowid) AS max_rowid FROM tasks "
+                "  WHERE thread_key = ? AND kind != 'consult' "
+                "  GROUP BY specialist"
+                ") latest ON t.rowid = latest.max_rowid "
+                "ORDER BY t.created_at ASC, t.rowid ASC",
+                (thread_key,),
+            ).fetchall()
+            return [_row_to_task(r) for r in rows]
+
+        return await self._locked(_list)
 
     async def set_task_status(
         self,
@@ -646,10 +1131,15 @@ class NikaLedger:
                     and approval_scope is not None
                 ):
                     scope = _validated_approval_scope(approval_scope)
+                guard = (
+                    " AND status = 'queued'"
+                    if status == TaskStatus.RUNNING
+                    else ""
+                )
                 conn.execute(
                     "UPDATE tasks SET status = ?, "
                     "pending_approval_scope = ?, updated_at = ? "
-                    "WHERE task_id = ?",
+                    f"WHERE task_id = ?{guard}",
                     (status.value, scope, now, task_id),
                 )
                 if status == TaskStatus.INTERRUPTED:
@@ -677,6 +1167,7 @@ class NikaLedger:
         summary: str,
         *,
         approval_scope: str | None = None,
+        handoff_target: str = "",
     ) -> None:
         """Persist a specialist report_task / dispatch_task outcome."""
 
@@ -692,28 +1183,16 @@ class NikaLedger:
                     )
                 conn.execute(
                     "UPDATE tasks SET report_status = ?, summary = ?, "
-                    "pending_approval_scope = ?, updated_at = ? "
-                    "WHERE task_id = ?",
-                    (status.value, summary, scope, utc_now(), task_id),
-                )
-
-        await asyncio.to_thread(_update)
-
-    async def set_pending_approval_scope(
-        self, task_id: str, scope: str
-    ) -> None:
-        """Set the exact operation scope required by a pending decision."""
-        normalized = _validated_approval_scope(scope)
-
-        def _update() -> None:
-            with self._write_tx() as conn:
-                task = self._require_task_locked(task_id)
-                if task.status != TaskStatus.NEED_DECISION:
-                    raise ValueError("Approval scope requires NEED_DECISION")
-                conn.execute(
-                    "UPDATE tasks SET pending_approval_scope = ?, "
+                    "pending_approval_scope = ?, handoff_target = ?, "
                     "updated_at = ? WHERE task_id = ?",
-                    (normalized, utc_now(), task_id),
+                    (
+                        status.value,
+                        summary,
+                        scope,
+                        handoff_target,
+                        utc_now(),
+                        task_id,
+                    ),
                 )
 
         await asyncio.to_thread(_update)
@@ -735,11 +1214,20 @@ class NikaLedger:
         await asyncio.to_thread(_update)
 
     async def settle_delivered(
-        self, task_id: str, final_message_id: str, content: str
+        self,
+        task_id: str,
+        final_message_id: str,
+        content: str,
+        *,
+        policy: SettlePolicy | None = None,
     ) -> TaskRecord:
-        """Settle a delivered task and update thread / handoff pointer atomically."""
+        """Settle a delivered task under the given thread/handoff policy."""
         return await asyncio.to_thread(
-            self._settle_delivered_sync, task_id, final_message_id, content
+            self._settle_delivered_sync,
+            task_id,
+            final_message_id,
+            content,
+            policy or SettlePolicy(),
         )
 
     async def cancel_task_if_open(self, task_id: str) -> bool:
@@ -762,7 +1250,9 @@ class NikaLedger:
             )
             return cur.rowcount > 0
 
-    def _insert_handoff_child_locked(self, task: TaskRecord, now: str) -> str:
+    def _insert_handoff_child_locked(
+        self, task: TaskRecord, now: str, *, reuse_resident: bool
+    ) -> str:
         call_id = f"handoff_{task.task_id}"
         found = self._conn.execute(
             "SELECT task_id FROM tasks WHERE parent_task_id = ? "
@@ -771,6 +1261,17 @@ class NikaLedger:
         ).fetchone()
         if found is not None:
             return str(found["task_id"])
+        target = task.handoff_target or SpecialistId.MAIN.value
+        resident_sid = (
+            self._resident_session_id_locked(
+                self._conn, thread_key=task.thread_key, specialist=target
+            )
+            if reuse_resident
+            else None
+        )
+        reply_target = task.reply_target or _thread_reply_target_locked(
+            self._conn, task.thread_key
+        )
         child = self._insert_task_locked(
             ChildTaskSpec(
                 parent_task_id=task.task_id,
@@ -778,20 +1279,25 @@ class NikaLedger:
                 origin_call_id=call_id,
                 thread_key=task.thread_key,
                 kind=TaskKind.DISPATCH,
-                specialist=SpecialistId.MAIN,
+                specialist=target,
                 depth=0,
                 prompt=(
                     f"{task.prompt}\n\n"
                     f"[Handoff from {task.specialist}: {task.summary}]"
                 ),
-                reply_target=task.reply_target,
+                reply_target=reply_target,
             ),
             now,
+            session_id=resident_sid,
         )
         return child.task_id
 
     def _settle_delivered_sync(
-        self, task_id: str, final_message_id: str, content: str
+        self,
+        task_id: str,
+        final_message_id: str,
+        content: str,
+        policy: SettlePolicy,
     ) -> TaskRecord:
         now = utc_now()
         with self._write_tx() as conn:
@@ -810,14 +1316,50 @@ class NikaLedger:
                     task_id,
                 ),
             )
-            self._update_thread_on_settle_locked(task, next_status, now)
+            if (
+                policy.promote_handoff
+                and next_status == TaskStatus.DONE
+                and task.report_status == ReportStatus.HANDOFF
+            ):
+                cid = self._insert_handoff_child_locked(
+                    task, now, reuse_resident=policy.reuse_resident_session
+                )
+                focus = task.handoff_target or SpecialistId.MAIN.value
+                self._conn.execute(
+                    "UPDATE threads SET active_task_id = ?, "
+                    "focus_specialist = ?, last_specialist = NULL, "
+                    "updated_at = ? WHERE thread_key = ?",
+                    (cid, focus, now, task.thread_key),
+                )
+            elif policy.release_thread:
+                self._update_thread_on_settle_locked(
+                    task, next_status, now, policy=policy
+                )
             return self._require_task_locked(task_id)
+
+    def _settle_handoff_thread_locked(
+        self, task: TaskRecord, now: str, *, policy: SettlePolicy
+    ) -> None:
+        if task.specialist == SpecialistId.MAIN and not task.handoff_target:
+            return
+        cid = self._insert_handoff_child_locked(
+            task, now, reuse_resident=policy.reuse_resident_session
+        )
+        focus = task.handoff_target or SpecialistId.MAIN.value
+        self._conn.execute(
+            "UPDATE threads SET active_task_id = ?, focus_specialist = ?, "
+            "last_specialist = NULL, updated_at = ? "
+            "WHERE thread_key = ? AND active_task_id = ?",
+            (cid, focus, now, task.thread_key, task.task_id),
+        )
 
     def _update_thread_on_settle_locked(
         self,
         task: TaskRecord,
         next_status: TaskStatus,
         now: str,
+        *,
+        policy: SettlePolicy,
     ) -> None:
         if task.kind == TaskKind.CONSULT:
             return
@@ -834,14 +1376,7 @@ class NikaLedger:
         if next_status != TaskStatus.DONE:
             return
         if task.report_status == ReportStatus.HANDOFF:
-            if task.specialist != SpecialistId.MAIN:
-                cid = self._insert_handoff_child_locked(task, now)
-                self._conn.execute(
-                    "UPDATE threads SET active_task_id = ?, "
-                    "last_specialist = NULL, updated_at = ? "
-                    "WHERE thread_key = ? AND active_task_id = ?",
-                    (cid, now, task.thread_key, task.task_id),
-                )
+            self._settle_handoff_thread_locked(task, now, policy=policy)
             return
         keep_spec = (
             str(task.specialist)
@@ -1089,6 +1624,7 @@ class NikaLedger:
                 "WHERE dreamed_at IS NULL "
                 "AND purged_at IS NULL "
                 "AND active_task_id IS NULL "
+                f"AND {_NO_OPEN_CARD_TASKS_SQL} "
                 "AND last_session_id IS NOT NULL "
                 "ORDER BY updated_at ASC"
             )
@@ -1116,6 +1652,7 @@ class NikaLedger:
                     "AND dreamed_at IS NOT NULL "
                     "AND purged_at IS NULL "
                     "AND active_task_id IS NULL "
+                    f"AND {_NO_OPEN_CARD_TASKS_SQL} "
                     "AND (exported_at IS NOT NULL "
                     "OR (julianday('now') - julianday(archived_at)) >= ?)",
                     (float(retention_days),),
@@ -1134,8 +1671,15 @@ class NikaLedger:
         clauses: list[str] = ["purged_at IS NULL"]
         params: list[Any] = []
         if source:
-            clauses.append("source = ?")
-            params.append(normalize_source(source))
+            normalized = normalize_source(source)
+            if normalized == "feishu":
+                clauses.append(
+                    "(source = 'feishu' OR "
+                    "source LIKE 'feishu\\_%' ESCAPE '\\')"
+                )
+            else:
+                clauses.append("source = ?")
+                params.append(normalized)
         if not include_archived:
             clauses.append("archived_at IS NULL")
         params.append(limit)
@@ -1150,6 +1694,32 @@ class NikaLedger:
             )
         )
 
+    async def first_prompts_for_threads(
+        self, thread_keys: list[str]
+    ) -> dict[str, str]:
+        """Return first ingress prompt line per thread for readable UI titles."""
+        keys = [k for k in dict.fromkeys(thread_keys) if k]
+        if not keys:
+            return {}
+        placeholders = ",".join("?" for _ in keys)
+
+        def _query() -> dict[str, str]:
+            rows = self._conn.execute(
+                "SELECT thread_key, prompt FROM tasks "
+                f"WHERE kind = 'ingress' AND thread_key IN ({placeholders}) "
+                "ORDER BY created_at ASC",
+                keys,
+            ).fetchall()
+            titles: dict[str, str] = {}
+            for row in rows:
+                tk = str(row["thread_key"])
+                if tk not in titles:
+                    first_line = str(row["prompt"]).split("\n", 1)[0].strip()
+                    titles[tk] = first_line[:80]
+            return titles
+
+        return await self._locked(_query)
+
     async def upsert_trace_fts(
         self,
         *,
@@ -1158,21 +1728,30 @@ class NikaLedger:
         source: str,
         specialist: str,
         content: str,
+        task_id: str = "",
     ) -> None:
         """Index searchable trace text into Nika's independent FTS5 table."""
 
         def _write() -> None:
             with self._write_tx() as conn:
-                conn.execute(
-                    "DELETE FROM trace_search_fts WHERE session_id = ?",
-                    (session_id,),
-                )
+                if task_id:
+                    conn.execute(
+                        "DELETE FROM trace_search_fts WHERE task_id = ?",
+                        (task_id,),
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM trace_search_fts "
+                        "WHERE session_id = ? AND task_id = ''",
+                        (session_id,),
+                    )
                 conn.execute(
                     "INSERT INTO trace_search_fts("
-                    "session_id, thread_key, source, specialist, "
+                    "task_id, session_id, thread_key, source, specialist, "
                     "occurred_at, content"
-                    ") VALUES (?, ?, ?, ?, ?, ?)",
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (
+                        task_id,
                         session_id,
                         thread_key,
                         source,
@@ -1196,7 +1775,7 @@ class NikaLedger:
         def _search() -> tuple[TraceHit, ...]:
             sql = (
                 "SELECT session_id, thread_key, source, specialist, "
-                "occurred_at, snippet(trace_search_fts, 5, '[', ']', '...', 18) "
+                "occurred_at, snippet(trace_search_fts, -1, '[', ']', '...', 18) "
                 "AS snip FROM trace_search_fts WHERE trace_search_fts MATCH ?"
             )
             params: list[Any] = [safe_query]
@@ -1339,9 +1918,19 @@ class NikaLedger:
         )
 
     async def get_task_by_session(self, session_id: str) -> TaskRecord | None:
-        """Fetch a single task by nextloop session_id."""
+        """Fetch the latest task for a nextloop session_id."""
         return await self._query_one_task(
-            "SELECT * FROM tasks WHERE session_id = ?", (session_id,)
+            "SELECT * FROM tasks WHERE session_id = ? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (session_id,),
+        )
+
+    async def get_thread_reply_target(
+        self, thread_key: str
+    ) -> ReplyTarget | None:
+        """Return the most recent external reply target seen on thread_key."""
+        return await self._locked(
+            lambda: _thread_reply_target_locked(self._conn, thread_key)
         )
 
     async def get_active_task(self, thread_key: str) -> TaskRecord | None:

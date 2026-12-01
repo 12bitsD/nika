@@ -27,6 +27,7 @@ from ..config import (
     load_nika_config,
     load_secrets_env,
 )
+from ..contracts import DispatchMode
 from ..db import NikaLedger
 from ..delivery import SchedulerDeps
 from ..eval.runner import (
@@ -134,11 +135,12 @@ class _ServeResources:
     provider_http: httpx.AsyncClient | None = None
     provider_cleanup_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     config_reload_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    pending_mode_task: asyncio.Task[None] | None = None
 
 
 def _load_serve_assets(
     spec: ServeSpec, cfg: NikaConfig
-) -> tuple[SingleUserAuth | None, str, Path | None, WikiRegistry | None]:
+) -> tuple[SingleUserAuth | None, Path | None, WikiRegistry | None]:
     home = home_layout(spec.home_dir)
     ensure_nika_home(home.root)
     auth = (
@@ -146,14 +148,12 @@ def _load_serve_assets(
         if home.auth_path.is_file()
         else None
     )
-    rl_path = spec.repo / "specialists" / "_shared" / "RED_LINES.md"
-    red_lines = rl_path.read_text(encoding="utf-8") if rl_path.is_file() else ""
     mem_dir = (
         cfg.runtime.memory_dir if cfg.runtime.memory_dir.is_dir() else None
     )
     wiki_reg = WikiRegistry(cfg.wikis) if cfg.wikis else None
     home.pid_path.write_text(str(os.getpid()), encoding="utf-8")
-    return auth, red_lines, mem_dir, wiki_reg
+    return auth, mem_dir, wiki_reg
 
 
 async def _close_model_provider(provider: ModelProvider) -> None:
@@ -212,9 +212,45 @@ def _track_replaced_provider(
     task.add_done_callback(resources.provider_cleanup_tasks.discard)
 
 
+def _cancel_pending_mode_switch(resources: _ServeResources) -> None:
+    pending = resources.pending_mode_task
+    resources.pending_mode_task = None
+    if pending is not None and not pending.done():
+        pending.cancel()
+
+
+def _defer_dispatch_mode_switch(
+    resources: _ServeResources,
+    sched: NikaScheduler,
+    *,
+    mode: DispatchMode,
+    reload_lock: asyncio.Lock,
+    wait_for: Sequence[asyncio.Task[None]],
+) -> None:
+    async def _apply() -> None:
+        await asyncio.gather(*wait_for, return_exceptions=True)
+        try:
+            while True:
+                async with reload_lock:
+                    active = sched.active_tasks
+                    if not active:
+                        sched.set_dispatch_mode(mode)
+                        return
+                await asyncio.gather(*active, return_exceptions=True)
+        finally:
+            if resources.pending_mode_task is asyncio.current_task():
+                resources.pending_mode_task = None
+
+    task = asyncio.create_task(_apply())
+    resources.pending_mode_task = task
+    resources.provider_cleanup_tasks.add(task)
+    task.add_done_callback(resources.provider_cleanup_tasks.discard)
+
+
 async def _stop_serve_background(
     resources: _ServeResources, loop: asyncio.AbstractEventLoop
 ) -> None:
+    _cancel_pending_mode_switch(resources)
     if resources.hup_registered:
         loop.remove_signal_handler(signal.SIGHUP)
     if resources.poll_task is not None:
@@ -322,7 +358,7 @@ async def serve_async(
     home = home_layout(base_spec.home_dir)
     cfg = runtime_hooks.load_config(home.config_path)
     spec = _resolve_serve_spec(base_spec, cfg)
-    auth, red_lines, mem_dir, wiki_reg = await asyncio.to_thread(
+    auth, mem_dir, wiki_reg = await asyncio.to_thread(
         _load_serve_assets, spec, cfg
     )
     clients: list[httpx.AsyncClient] = []
@@ -430,16 +466,15 @@ async def serve_async(
                     packs=packs,
                     feishu_transport=tx,
                     on_feishu_card_created=listener.register_card,
-                    shared_skills_dir=spec.repo / "skills",
                     pocket_callback_sender=(
                         p_adapter.deliver_callback if p_adapter else None
                     ),
                     event_bus=bus,
                     memory_dir=mem_dir,
-                    red_lines=red_lines,
                     specialist_tools=specialist_tools,
                     specialist_mcp_configs=specialist_mcp_configs,
                     tool_disclosure=cfg.runtime.tool_disclosure,
+                    dispatch_mode=cfg.runtime.dispatch_mode,
                 )
             )
             _apply_boot_grants(runtime, cfg)
@@ -501,7 +536,7 @@ async def serve_async(
                 async with reload_lock:
                     previous_provider = resources.active_provider
                     previous_http = resources.provider_http
-                    previous_tasks = tuple(sched._bg_tasks)
+                    previous_tasks = sched.active_tasks
                     next_provider: ModelProvider | None = None
                     next_http: httpx.AsyncClient | None = None
                     next_configured: ConfiguredServeRuntime | None = None
@@ -568,6 +603,7 @@ async def serve_async(
                         )
                         return
                     assert next_provider is not None
+                    _cancel_pending_mode_switch(resources)
                     deps = sched._deps
                     next_configured.runtime.handoff_sessions_from(deps.runtime)
                     deps.runtime = next_configured.runtime
@@ -579,6 +615,22 @@ async def serve_async(
                     sched._register_orchestration_tools()
                     _apply_boot_grants(deps.runtime, next_cfg)
                     sched.set_tool_disclosure(next_cfg.runtime.tool_disclosure)
+                    next_mode = next_cfg.runtime.dispatch_mode
+                    if previous_tasks and next_mode != sched.dispatch_mode:
+                        logger.info(
+                            "Defer dispatch_mode switch to '%s' until "
+                            "in-flight tasks finish",
+                            next_mode,
+                        )
+                        _defer_dispatch_mode_switch(
+                            resources,
+                            sched,
+                            mode=next_mode,
+                            reload_lock=reload_lock,
+                            wait_for=previous_tasks,
+                        )
+                    else:
+                        sched.set_dispatch_mode(next_mode)
                     resources.active_provider = next_provider
                     resources.provider_http = next_http
                     sched.set_provider(next_provider)

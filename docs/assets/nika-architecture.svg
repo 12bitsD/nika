@@ -38,7 +38,7 @@
     <rect x="32" y="144" width="4" height="72" rx="2" fill="#1a1917"/>
     <text x="48" y="165" class="mono" font-size="10.5" fill="#8a847a" letter-spacing="0.5">LAYER 02 · SCHEDULER</text>
     <text x="48" y="188" class="sans" font-size="14" font-weight="700" fill="#1a1917">确定性调度与账本</text>
-    <text x="220" y="171" class="sans" font-size="13" fill="#2e2b27">SQLite WAL 7 张表：event_id 去重 · 话题绑定分身 · 任务状态机 · 原子 handoff</text>
+    <text x="220" y="171" class="sans" font-size="13" fill="#2e2b27">SQLite WAL 7 张表：event_id 去重 · 任务卡焦点路由与常驻 session · handoff / orchestrate</text>
     <text x="220" y="194" class="sans" font-size="11.5" fill="#8a847a">重启自动 recover · /stop 级联取消 · need_decision 双端拍板 · SSE 断点续传</text>
     <rect x="784" y="169" width="128" height="22" rx="3" fill="#fbefeb" stroke="#e6c5bb"/>
     <text x="848" y="183.5" class="mono" font-size="10.5" fill="#c44326" text-anchor="middle">纯代码 · 零外部 MQ</text>
@@ -73,7 +73,7 @@
   <!-- Specialist Pool -->
   <g id="specialist-pool">
     <text x="32" y="417" class="sans" font-size="12" font-weight="700" fill="#2e2b27">SPECIALIST POOL · 1 主 + 4 专职分身</text>
-    <text x="928" y="417" class="sans" font-size="11" fill="#8a847a" text-anchor="end">配置包定义 Prompt 与白名单 · 盲审自动剥离写工具</text>
+    <text x="928" y="417" class="sans" font-size="11" fill="#8a847a" text-anchor="end">SYSTEM.md + AGENTS.md 定义角色与白名单 · 任务卡支持 Switch 切换分身</text>
 
     <!-- main -->
     <g id="spec-main">

@@ -36,15 +36,237 @@ from nika.contracts import (
     IngressSource,
     ReplyKind,
     ReplyTarget,
+    TaskKind,
     TaskStatus,
 )
-from nika.db import NikaLedger
+from nika.db import ChildTaskSpec, NikaLedger
 from nika.export import _redact_secrets, _write_grouped_jsonl
 from nika.feishu import FeishuAdapter
 from nika.http_app import HttpDaemonDeps, NikaHttpServer
 
 _stage4_Stage4Stack = IntegrationStack
 _stage4_stack = integration_stack
+
+
+async def test_ledger_v5_resident_session_spawns_new_task_per_run(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "v4.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE tasks (
+            task_id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE,
+            parent_task_id TEXT, origin_event_id TEXT, origin_call_id TEXT,
+            thread_key TEXT NOT NULL, kind TEXT NOT NULL, specialist TEXT NOT NULL,
+            depth INTEGER NOT NULL, status TEXT NOT NULL, report_status TEXT,
+            prompt TEXT NOT NULL, reply_target_json TEXT, summary TEXT,
+            final_message_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            pending_approval_scope TEXT NOT NULL DEFAULT '', live_card_id TEXT,
+            handoff_target TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE threads (
+            thread_key TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT 'web',
+            workspace TEXT, active_task_id TEXT UNIQUE, last_session_id TEXT,
+            last_specialist TEXT, last_task_id TEXT, archived_at TEXT,
+            dreamed_at TEXT, exported_at TEXT, purged_at TEXT,
+            last_output_seq INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+            focus_specialist TEXT NOT NULL DEFAULT 'main'
+        );
+        CREATE VIRTUAL TABLE trace_search_fts USING fts5(
+            session_id UNINDEXED, thread_key UNINDEXED, source UNINDEXED,
+            specialist UNINDEXED, occurred_at UNINDEXED, content
+        );
+        INSERT INTO tasks(
+            task_id, session_id, thread_key, kind, specialist, depth,
+            status, report_status, prompt, created_at, updated_at
+        ) VALUES (
+            'task_coder', 'sess_coder', 'web:card1', 'dispatch', 'coder', 0,
+            'done', 'done', 'old goal', '2026-01-01', '2026-01-01'
+        );
+        INSERT INTO threads(
+            thread_key, source, last_session_id, last_specialist,
+            last_task_id, updated_at, focus_specialist
+        ) VALUES (
+            'web:card1', 'web', 'sess_coder', 'coder', 'task_coder',
+            '2026-01-01', 'coder'
+        );
+        PRAGMA user_version = 4;
+        """
+    )
+    conn.close()
+    ledger = NikaLedger(db_path)
+    try:
+        ver = ledger._conn.execute("PRAGMA user_version").fetchone()
+        assert ver is not None and int(ver[0]) == 5
+        assert await ledger.get_focus_specialist("web:card1") == "coder"
+        assert await ledger.set_focus_specialist("web:card1", "main") is True
+        t1 = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id="task_main",
+                origin_event_id="ev_2",
+                origin_call_id="call_2",
+                thread_key="web:card1",
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="follow up",
+            )
+        )
+        assert t1.task_id != "task_coder"
+        assert t1.session_id == "sess_coder"
+        assert t1.kind == TaskKind.DISPATCH
+        assert t1.reply_target is None
+        await ledger.settle_delivered(t1.task_id, "msg_1", "first summary")
+        t2 = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id="task_main",
+                origin_event_id="ev_3",
+                origin_call_id="call_3",
+                thread_key="web:card1",
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="second goal",
+            )
+        )
+        assert t2.task_id != t1.task_id
+        assert t2.session_id == "sess_coder"
+        assert t2.prompt == "second goal"
+        assert t2.origin_event_id == "ev_3"
+        old = await ledger.get_task(t1.task_id)
+        assert old is not None
+        assert old.prompt == "follow up"
+        assert old.status == TaskStatus.DONE
+        agents = await ledger.get_card_agents("web:card1")
+        coders = [t for t in agents if str(t.specialist) == "coder"]
+        assert len(coders) == 1
+        assert coders[0].task_id == t2.task_id
+        await ledger.set_task_status(t2.task_id, TaskStatus.RUNNING)
+        t3 = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id="task_main",
+                origin_event_id="ev_4",
+                origin_call_id="call_4",
+                thread_key="web:card1",
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="queued goal",
+            )
+        )
+        assert t3.session_id == "sess_coder"
+        with pytest.raises(sqlite3.IntegrityError):
+            await ledger.set_task_status(t3.task_id, TaskStatus.RUNNING)
+    finally:
+        await ledger.close()
+
+
+async def test_card_ingress_initializes_focus_and_appends_turn_task(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "card.db")
+    try:
+        tk = "web:new_card"
+        dec1 = await ledger.accept_card_ingress(
+            IngressEnvelope(
+                event_id="web:c1",
+                source="web",
+                thread_key=tk,
+                prompt="first direct task",
+                requested_specialist="coder",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec1.task is not None
+        assert await ledger.get_focus_specialist(tk) == "coder"
+        sid = dec1.task.session_id
+        await ledger.settle_delivered(dec1.task.task_id, "m1", "ok")
+        dec2 = await ledger.accept_card_ingress(
+            IngressEnvelope(
+                event_id="web:c2",
+                source="web",
+                thread_key=tk,
+                prompt="follow up question",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec2.task is not None
+        assert dec2.task.session_id == sid
+        assert dec2.task.task_id != dec1.task.task_id
+        assert dec2.task.prompt == "follow up question"
+        assert dec2.task.origin_event_id == "web:c2"
+        await ledger.set_task_status(dec2.task.task_id, TaskStatus.RUNNING)
+        dec3 = await ledger.accept_card_ingress(
+            IngressEnvelope(
+                event_id="web:c3",
+                source="web",
+                thread_key=tk,
+                prompt="steer note",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec3.task is not None
+        assert dec3.task.task_id == dec2.task.task_id
+    finally:
+        await ledger.close()
+
+
+async def test_trace_fts_retains_previous_turns_on_shared_session(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "fts.db")
+    try:
+        for tid, token in (("t1", "alpha_token"), ("t2", "beta_token")):
+            await ledger.upsert_trace_fts(
+                task_id=tid,
+                session_id="sess_shared",
+                thread_key="web:fts_card",
+                source="web",
+                specialist="coder",
+                content=f"USER: {token}\nAGENT: reply",
+            )
+        await ledger.upsert_trace_fts(
+            task_id="t2",
+            session_id="sess_shared",
+            thread_key="web:fts_card",
+            source="web",
+            specialist="coder",
+            content="USER: beta_token\nAGENT: reply",
+        )
+        hits_a = await ledger.search_trace_fts("alpha_token")
+        hits_b = await ledger.search_trace_fts("beta_token")
+        assert len(hits_a) == 1 and "[alpha_token]" in hits_a[0].snippet
+        assert len(hits_b) == 1 and "[beta_token]" in hits_b[0].snippet
+    finally:
+        await ledger.close()
+
+
+async def test_focus_specialist_cas_and_missing_thread(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "cas.db")
+    try:
+        assert await ledger.set_focus_specialist("web:absent", "coder") is False
+        tk = "web:cas_card"
+        await ledger.accept_card_ingress(
+            IngressEnvelope(
+                event_id="web:cas_1",
+                source="web",
+                thread_key=tk,
+                prompt="hi",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert await ledger.compare_and_set_focus_specialist(
+            tk, "main", "coder"
+        ) is True
+        assert await ledger.compare_and_set_focus_specialist(
+            tk, "main", "doc_research"
+        ) is False
+        assert await ledger.get_focus_specialist(tk) == "coder"
+    finally:
+        await ledger.close()
 
 
 async def _stage4_seed_running_task(
@@ -676,3 +898,26 @@ def test_spike_b_exit_status_reflects_auth_and_scope_failures(
 
     monkeypatch.setattr(spike_b, "_run", _missing_scope)
     assert spike_b._main() == 1
+
+
+async def test_list_threads_feishu_filter_includes_exact_feishu_source(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "src_filter.db")
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="feishu:om_exact",
+                source=IngressSource.FEISHU,
+                thread_key="feishu:thread:om_exact",
+                prompt="exact feishu source",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        thread = await ledger.get_thread("feishu:thread:om_exact")
+        assert thread is not None and thread.source == "feishu"
+        rows = await ledger.list_threads(source="feishu")
+        assert "feishu:thread:om_exact" in {r.thread_key for r in rows}
+    finally:
+        await ledger.close()

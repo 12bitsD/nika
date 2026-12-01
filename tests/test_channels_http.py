@@ -44,12 +44,14 @@ from nika.config import (
 )
 from nika.contracts import (
     ControlActionKind,
+    DispatchMode,
     IngressEnvelope,
     OutputEvent,
     ReplyKind,
     ReplyTarget,
     ReportStatus,
     SpecialistId,
+    TaskKind,
     TaskStatus,
 )
 from nika.daemon.assembly import (
@@ -82,6 +84,7 @@ from nika.feishu_live import (
     parse_lark_card_action,
 )
 from nika.http_app import HttpDaemonDeps, NikaHttpServer, create_http_app
+from nika.ledger_records import ChildTaskSpec
 from nika.packs import load_specialist_packs
 from nika.pocket import (
     PocketAdapter,
@@ -158,6 +161,8 @@ def _m1_fast_password_hash(password: str) -> str:
 
 
 class _m1_RecordingHttpScheduler:
+    dispatch_mode = "handoff"
+
     def __init__(self) -> None:
         self.envelopes: list[IngressEnvelope] = []
 
@@ -719,9 +724,9 @@ async def test_auth_login_async_offloads_and_rechecks_lockout(
 async def test_http_proxy_stream_limits_safe_digits_and_uploads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(http_module, "MAX_LOGIN_BYTES", 64)
-    monkeypatch.setattr(http_module, "MAX_WEBHOOK_BYTES", 64)
-    monkeypatch.setattr(http_module, "MAX_ATTACHMENT_BYTES", 64)
+    monkeypatch.setattr("nika.http_auth.MAX_LOGIN_BYTES", 64)
+    monkeypatch.setattr("nika.http_webhooks.MAX_WEBHOOK_BYTES", 64)
+    monkeypatch.setattr("nika.http_attachments.MAX_ATTACHMENT_BYTES", 64)
     untrusted_auth = SingleUserAuth(
         password_hash=_m1_fast_password_hash("pw"),
         config=AuthConfig(max_failed_attempts=1),
@@ -816,7 +821,9 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                     "/api/attachments", files={"file": ("big.bin", b"x" * 100)}
                 )
                 assert oversized.status_code == 413
-                monkeypatch.setattr(http_module, "MULTIPART_OVERHEAD_BYTES", 1)
+                monkeypatch.setattr(
+                    "nika.http_attachments.MULTIPART_OVERHEAD_BYTES", 1
+                )
                 early = await client.post(
                     "/api/attachments",
                     files={"file": ("declared.bin", b"x" * 10)},
@@ -1219,7 +1226,7 @@ async def test_sse_replay_paginates_beyond_two_hundred_events(
         chunks = [
             chunk
             async for chunk in http_module._sse_event_stream(
-                bus, request, "web:long", 0, 250
+                bus, request, "web:long", after_seq=0, max_events=250
             )
         ]
         events = [chunk for chunk in chunks if chunk.startswith(b"id: ")]
@@ -1370,36 +1377,251 @@ async def test_ws_bridge_logs_callback_failure_and_stops_cleanly(
             thread.join(timeout=1.0)
 
 
-def test_web_ui_has_view_race_and_failure_safety_guards() -> None:
-    html = (REPO_ROOT / "src/nika/static/index.html").read_text(
-        encoding="utf-8"
+async def test_terminal_ui_serves_split_static_assets() -> None:
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(
+                scheduler=_m1_RecordingHttpScheduler(),
+                allowlist=frozenset({"ou_owner"}),
+            )
+        )
     )
-    for token in (
-        "viewGen",
-        "new AbortController()",
-        "reconnectTimer",
-        "source===es",
-        "pendingByThread",
-        "if(myGen!==viewGen||curThread!==tk)return",
-        "if(!r.ok)",
-        "r.ok&&d.ok",
-        "p.state==='decided'",
-        "p.state==='stopped'",
-        "if(curThread===tk)renderAtts()",
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        index = await client.get("/")
+        assert index.status_code == 200
+        assert '/static/styles.css' in index.text
+        assert '/static/app.js' in index.text
+        css = await client.get("/static/styles.css")
+        assert css.status_code == 200
+        assert css.headers["content-type"].startswith("text/css")
+        assert "no-cache" in css.headers.get("cache-control", "")
+        assert "data-theme" in css.text
+        js = await client.get("/static/app.js")
+        assert js.status_code == 200
+        assert "javascript" in js.headers["content-type"]
+        assert "no-cache" in js.headers.get("cache-control", "")
+        sub = await client.get("/static/turns.js")
+        assert sub.status_code == 200
+        assert "javascript" in sub.headers["content-type"]
+        for vendor_path in (
+            "/static/vendor/marked.esm.js",
+            "/static/vendor/purify.es.js",
+            "/static/vendor/hljs-core.js",
+        ):
+            vendored = await client.get(vendor_path)
+            assert vendored.status_code == 200
+            assert "javascript" in vendored.headers["content-type"]
+            assert "no-cache" in vendored.headers.get("cache-control", "")
+
+
+async def _seed_history_turn(
+    ledger: NikaLedger, bus: OutputEventBus
+) -> Any:
+    dec = await ledger.accept_ingress(
+        IngressEnvelope(
+            event_id="web:web:tty:1",
+            source="web",
+            thread_key="web:tty",
+            prompt="check latest issues",
+            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+        )
+    )
+    assert dec.task is not None
+    parent = dec.task
+    await ledger.create_child_task(
+        ChildTaskSpec(
+            parent_task_id=parent.task_id,
+            origin_event_id=parent.origin_event_id,
+            origin_call_id=None,
+            thread_key="web:tty",
+            kind=TaskKind.DISPATCH,
+            specialist="coder",
+            depth=1,
+            prompt="internal child prompt",
+        )
+    )
+    await bus.emit(
+        thread_key="web:tty",
+        task_id=parent.task_id,
+        session_id=parent.session_id,
+        specialist="main",
+        kind="final",
+        payload={"text": "done"},
+    )
+    return parent
+
+
+async def test_thread_history_includes_ingress_turns_without_child_tasks(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "history-turns.db")
+    bus = OutputEventBus(ledger)
+    auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
+    try:
+        parent = await _seed_history_turn(ledger, bus)
+        app = create_http_app(
+            HttpDaemonDeps(
+                feishu_adapter=FeishuAdapter(
+                    scheduler=_m1_RecordingHttpScheduler(),
+                    allowlist=frozenset({"ou_owner"}),
+                ),
+                auth=auth,
+                ledger=ledger,
+                event_bus=bus,
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+            listing = await client.get("/api/threads")
+            assert listing.status_code == 200
+            first_row = listing.json()["threads"][0]
+            assert first_row["title"] == "check latest issues"
+            resp = await client.get("/api/threads/web:tty/history")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert len(body["events"]) == 1
+            assert body["turns"] == [
+                {
+                    "task_id": parent.task_id,
+                    "session_id": parent.session_id,
+                    "prompt": "check latest issues",
+                    "specialist": "main",
+                    "created_at": parent.created_at,
+                    "status": "queued",
+                }
+            ]
+    finally:
+        await ledger.close()
+
+
+async def _seed_paged_turns(
+    ledger: NikaLedger, bus: OutputEventBus
+) -> list[str]:
+    task_ids: list[str] = []
+    for idx, count in enumerate((150, 55)):
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id=f"web:web:paged:{idx}",
+                source="web",
+                thread_key="web:paged",
+                prompt=f"turn {idx}",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        t = dec.task
+        task_ids.append(t.task_id)
+        for n in range(count):
+            await bus.emit(
+                thread_key=t.thread_key,
+                task_id=t.task_id,
+                session_id=t.session_id,
+                specialist="main",
+                kind="text_delta",
+                payload={"delta": str(n)},
+            )
+        await ledger.settle_delivered(t.task_id, f"m{idx}", "ok")
+    return task_ids
+
+
+async def test_thread_history_paginates_all_events_and_scopes_turns(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "paged.db")
+    bus = OutputEventBus(ledger)
+    auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
+    try:
+        task_ids = await _seed_paged_turns(ledger, bus)
+        app = create_http_app(
+            HttpDaemonDeps(
+                feishu_adapter=FeishuAdapter(
+                    scheduler=_m1_RecordingHttpScheduler(),
+                    allowlist=frozenset({"ou_owner"}),
+                ),
+                auth=auth,
+                ledger=ledger,
+                event_bus=bus,
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+            full = (await client.get("/api/threads/web:paged/history")).json()
+            assert len(full["events"]) == 205
+            assert [t["task_id"] for t in full["turns"]] == task_ids
+            tail = (
+                await client.get("/api/threads/web:paged/history?after_seq=150")
+            ).json()
+            assert [e["seq"] for e in tail["events"]] == list(range(151, 206))
+            assert [t["task_id"] for t in tail["turns"]] == [task_ids[1]]
+    finally:
+        await ledger.close()
+
+
+async def test_thread_list_filters_feishu_family_on_server(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "src-filter.db")
+    auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
+    try:
+        for src, tk in (("web", "web:a"), ("feishu_thread", "feishu:thread:b")):
+            await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"{src}:{tk}:1",
+                    source=src,
+                    thread_key=tk,
+                    prompt="hi",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+        app = create_http_app(
+            HttpDaemonDeps(
+                feishu_adapter=FeishuAdapter(
+                    scheduler=_m1_RecordingHttpScheduler(),
+                    allowlist=frozenset({"ou_owner"}),
+                ),
+                auth=auth,
+                ledger=ledger,
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+            resp = await client.get("/api/threads?source=feishu")
+            assert resp.status_code == 200
+            assert [
+                t["thread_key"] for t in resp.json()["threads"]
+            ] == ["feishu:thread:b"]
+    finally:
+        await ledger.close()
+
+
+def test_web_ui_shell_has_module_entry_landmarks_and_themes() -> None:
+    static_dir = REPO_ROOT / "src/nika/static"
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    css = (static_dir / "styles.css").read_text(encoding="utf-8")
+    assert '<script type="module" src="/static/app.js"></script>' in html
+    for theme in ("amber", "paper", "phosphor", "midnight", "oxocarbon"):
+        assert f'data-theme="{theme}"' in css
+    for landmark in (
+        'id="sidebar"',
+        'id="starterList"',
+        'id="sourceTabs"',
+        'id="themeDots"',
+        'id="mobileSessions"',
+        'id="mobileGuide"',
     ):
-        assert token in html
-    assert "pendingAtts" not in html
-    compose = html.split("$('composeForm').onsubmit", 1)[1].split(
-        "$('stopBtn')", 1
-    )[0]
-    assert compose.index("if(!r.ok)") < compose.index("input.value=''")
-    assert compose.index("if(!r.ok)") < compose.index("appendMsg('user'")
-    upload = html.split("async function uploadFile", 1)[1].split(
-        "function renderAtts", 1
-    )[0]
-    assert upload.index("if(!r.ok)") < upload.index(
-        "pendingByThread[tk].push(d)"
-    )
+        assert landmark in html
+    assert "prefers-reduced-motion" in css
 
 
 async def test_lark_api_transport_builds_real_sdk_requests() -> None:
@@ -1538,6 +1760,9 @@ async def test_live_transport_selection_and_owner_ws_callbacks(
     await bridge._on_card_action(card_event)
     assert len(scheduler.controls) == 1
     card_event["event"]["operator"]["open_id"] = "ou_intruder"
+    await bridge._on_card_action(card_event)
+    assert len(scheduler.controls) == 1
+    card_event["event"]["operator"]["open_id"] = "ou_other"
     await bridge._on_card_action(card_event)
     assert len(scheduler.controls) == 1
     bridge.connected = True
@@ -1789,3 +2014,207 @@ def test_config_file_absent_feishu_section_defaults_to_pure_web(
         f'[feishu]\nlark_cli_config = "{missing}"\n', encoding="utf-8"
     )
     assert load_nika_config(config_path).feishu.credentials_source == "lark_cli"
+
+
+async def test_cardkit2_agent_switch_buttons_and_callback() -> None:
+    card = build_cardkit2_payload(
+        "working",
+        thread_key="feishu:thread:omt_sw",
+        state="running",
+        agents=[("main", "running", False), ("coder", "running", True)],
+    )
+    action_rows = [
+        el for el in card["body"]["elements"] if el["tag"] == "action"
+    ]
+    switch_row = next(
+        r
+        for r in action_rows
+        if any(a["value"].get("action") == "switch" for a in r["actions"])
+    )
+    main_btn, coder_btn = switch_row["actions"]
+    assert main_btn["value"] == {
+        "action": "switch",
+        "thread_key": "feishu:thread:omt_sw",
+        "target": "main",
+    }
+    assert main_btn["type"] == "default"
+    assert coder_btn["value"]["target"] == "coder"
+    assert coder_btn["type"] == "primary"
+    ctl = parse_lark_card_action(
+        {
+            "event": {
+                "operator": {"open_id": "ou_owner"},
+                "action": {
+                    "value": {
+                        "action": "switch",
+                        "thread_key": "feishu:thread:omt_sw",
+                        "target": "coder",
+                    }
+                },
+            }
+        }
+    )
+    assert ctl is not None
+    assert ctl.action == ControlActionKind.SWITCH
+    assert ctl.target == "coder"
+    assert ctl.actor_id == "ou_owner"
+
+
+async def test_http_control_switch_and_history_agents(tmp_path: Path) -> None:
+    db_path = tmp_path / "http_sw.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    bus = OutputEventBus(ledger)
+    auth = SingleUserAuth.from_plaintext("pw")
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=_m1_SlowOrEchoProvider(hold=asyncio.Event()),
+            runtime=NikaToolRuntime(),
+            packs=_m1_all_packs(),
+            feishu_transport=RecordedFeishuTransport(),
+            event_bus=bus,
+            dispatch_mode=DispatchMode.ORCHESTRATE,
+        )
+    )
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(
+                scheduler=sched, allowlist=frozenset({"ou_owner"})
+            ),
+            event_bus=bus,
+            auth=auth,
+            scheduler=sched,
+            ledger=ledger,
+        )
+    )
+    try:
+        await ledger.accept_card_ingress(
+            IngressEnvelope(
+                event_id="web:http_sw_1",
+                source="web",
+                thread_key="web:http_sw",
+                prompt="hello",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as http:
+            token = auth.login("127.0.0.1", "pw").token
+            http.cookies.set("nika_session", token)
+            resp = await http.post(
+                "/api/threads/web:http_sw/control",
+                json={"action": "switch", "target": "coder"},
+            )
+            assert resp.status_code == 200
+            assert resp.json()["ok"] is True
+            assert resp.json()["specialist"] == "coder"
+            hist = await http.get("/api/threads/web:http_sw/history")
+            assert hist.status_code == 200
+            body = hist.json()
+            assert body["dispatch_mode"] == "orchestrate"
+            assert body["focus_specialist"] == "coder"
+            specs = {a["specialist"]: a for a in body["agents"]}
+            assert specs["main"]["focused"] is False
+            assert specs["coder"]["focused"] is True
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()
+
+
+class _FocusedSteerProvider:
+    def __init__(self) -> None:
+        self.coder_started = asyncio.Event()
+        self.release_coder = asyncio.Event()
+        self.coder_texts: list[str] = []
+        self.main_calls = 0
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        user_p = request.messages[-1].content or ""
+        if "coder" in sys_p:
+            self.coder_texts.append(user_p)
+            if len(self.coder_texts) == 1:
+                self.coder_started.set()
+                await self.release_coder.wait()
+            return ModelResponse(
+                content="coder done", finish_reason=FinishReason.STOP
+            )
+        self.main_calls += 1
+        return ModelResponse(
+            content="main reply", finish_reason=FinishReason.STOP
+        )
+
+
+async def test_http_orchestrate_message_steers_focused_running_specialist(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "http_steer.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    bus = OutputEventBus(ledger)
+    auth = SingleUserAuth.from_plaintext("pw")
+    provider = _FocusedSteerProvider()
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=provider,
+            runtime=NikaToolRuntime(),
+            packs=_m1_all_packs(),
+            feishu_transport=RecordedFeishuTransport(),
+            event_bus=bus,
+            dispatch_mode=DispatchMode.ORCHESTRATE,
+        )
+    )
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(
+                scheduler=sched, allowlist=frozenset({"ou_owner"})
+            ),
+            event_bus=bus,
+            auth=auth,
+            scheduler=sched,
+            ledger=ledger,
+        )
+    )
+    try:
+        tk = "web:focused_steer"
+        await sched.ingest(
+            IngressEnvelope(
+                event_id="web:fs_1",
+                source="web",
+                thread_key=tk,
+                prompt="first coder task",
+                requested_specialist="coder",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await asyncio.wait_for(provider.coder_started.wait(), timeout=5)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as http:
+            token = auth.login("127.0.0.1", "pw").token
+            http.cookies.set("nika_session", token)
+            resp = await http.post(
+                f"/api/threads/{tk}/messages",
+                json={"text": "steer coder now"},
+            )
+            assert resp.status_code == 200
+            assert resp.json()["steered"] is True
+            provider.release_coder.set()
+            await sched.drain()
+        assert provider.main_calls == 0
+        assert any("steer coder now" in t for t in provider.coder_texts)
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()

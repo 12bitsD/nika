@@ -72,6 +72,13 @@ REPORT_TASK_SPEC = ToolSpec(
                 ),
             },
             "summary": {"type": "string", "minLength": 1},
+            "target": {
+                "type": "string",
+                "minLength": 1,
+                "description": (
+                    "Target specialist when status='handoff' (default 'main')"
+                ),
+            },
         },
         "required": ["status", "summary"],
         "additionalProperties": False,
@@ -109,8 +116,17 @@ def _require_report_args(
     ident: SessionIdentity | None, args: Mapping[str, Any]
 ) -> tuple[SessionIdentity, ReportStatus, str]:
     """Validate report_task role, non-empty summary, and consult-done rule."""
-    if ident is None or ident.specialist == SpecialistId.MAIN:
-        raise ValueError("Only specialists may call report_task")
+    if ident is None:
+        raise ValueError("Unbound session identity")
+    if ident.specialist == SpecialistId.MAIN:
+        target = str(args.get("target") or "").strip()
+        if str(args.get("status")) != ReportStatus.HANDOFF.value or target in (
+            "",
+            SpecialistId.MAIN.value,
+        ):
+            raise ValueError(
+                "main may only call report_task for explicit handoff target"
+            )
     summary = str(args["summary"]).strip()
     if not summary:
         raise ValueError("summary must be non-empty")
@@ -184,13 +200,24 @@ class _OrchestrationHandlers:
         task = await self.ledger.get_task(ident.task_id)
         if task is None:
             raise LookupError("Task not found")
+        handoff_target = ""
         if rep == ReportStatus.HANDOFF:
             ev_key = task.origin_event_id or task.task_id
             if await self.ledger.count_handoffs(ev_key) >= 1:
                 raise ValueError(
                     "Handoff limit (1) reached; report blocked instead"
                 )
-        await self.ledger.record_report(task.task_id, rep, summary)
+            handoff_target = str(args.get("target") or "").strip()
+            if handoff_target:
+                if handoff_target == str(ident.specialist):
+                    raise ValueError("Cannot hand off to self")
+                if handoff_target not in {str(k) for k in self.packs}:
+                    raise ValueError(
+                        f"Handoff target '{handoff_target}' unavailable"
+                    )
+        await self.ledger.record_report(
+            task.task_id, rep, summary, handoff_target=handoff_target
+        )
         return Completed(summary, concludes_turn=True)
 
     async def consult(
@@ -234,7 +261,7 @@ def register_specialist_orchestration(
         runtime.register(
             REPORT_TASK_SPEC,
             handlers.report,
-            roles=["coder", "doc_research", "eval", "top_talent"],
+            roles=["main", "coder", "doc_research", "eval", "top_talent"],
         )
     if "consult_peer" not in existing:
         runtime.register(
