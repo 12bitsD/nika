@@ -113,9 +113,8 @@ export class CommandPalette {
 
   render() {
     this.items = this.collectItems();
-    if (this.index >= this.items.length) {
-      this.index = Math.max(0, this.items.length - 1);
-    }
+    const maxIdx = Math.max(0, this.items.length - 1);
+    this.index = Math.max(0, Math.min(this.index, maxIdx));
     const list = this.els.list;
     list.innerHTML = '';
     if (!this.items.length) {
