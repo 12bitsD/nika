@@ -2158,7 +2158,13 @@ class _WikiReloadProvider:
 
 
 def _write_reload_config(
-    path: Path, home: Path, *, alias: str, mcp_name: str, work: Path
+    path: Path,
+    home: Path,
+    *,
+    alias: str,
+    mcp_name: str,
+    work: Path,
+    dispatch_mode: str = "handoff",
 ) -> None:
     personal = home / "personal"
     memory = home / "memory"
@@ -2171,6 +2177,15 @@ def _write_reload_config(
         db_path=home / "serve.db",
         recorded=True,
         extra=f'''[providers.primary]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:9/v1"\napi_key_env = "ROUND10C_RELOAD_KEY"\n[models.fast]\nprovider = "primary"\nmodel_id = "m-fast"\n[models.reasoning]\nprovider = "primary"\nmodel_id = "m-reasoning"\n[specialists.main]\nmodel = "{alias}"\ntools = ["session_ctl"]\nmcp = ["{mcp_name}"]\n[wiki.work]\nroot_path = "{work}"\n[wiki.personal]\nroot_path = "{personal}"\n[workspace]\nroots = ["{home}"]\n[mcp.{mcp_name}]\ncommand = ["{mcp_name}-command"]\n''',
+    )
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace(
+            "[runtime]\n",
+            f'[runtime]\ndispatch_mode = "{dispatch_mode}"\n',
+            1,
+        ),
+        encoding="utf-8",
     )
 
 
@@ -2418,11 +2433,13 @@ async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
             alias="reasoning",
             mcp_name="second",
             work=second_work,
+            dispatch_mode="orchestrate",
         )
         os.kill(os.getpid(), signal.SIGHUP)
         await wait_for_condition(
             lambda: deps.provider is not first_provider and bool(reconfigured)
         )
+        assert schedulers[0].dispatch_mode == "handoff"
         assert first_provider not in closed_providers
         assert deps.runtime is not first_runtime
         assert deps.packs is not first_packs
@@ -2442,6 +2459,7 @@ async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
         await wait_for_condition(
             lambda: (
                 first_provider in closed_providers
+                and schedulers[0].dispatch_mode == "orchestrate"
             )
         )
     finally:

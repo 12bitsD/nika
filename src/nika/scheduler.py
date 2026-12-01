@@ -1021,14 +1021,39 @@ class NikaScheduler:
                 parents.append(t)
         return parents, outcomes
 
+    async def _is_orphaned_dispatch(self, task: TaskRecord) -> bool:
+        if (
+            self._deps.dispatch_mode != DispatchMode.ORCHESTRATE
+            or task.kind != TaskKind.DISPATCH
+            or not task.parent_task_id
+        ):
+            return False
+        parent = await self._deps.ledger.get_task(task.parent_task_id)
+        return parent is None or parent.status not in (
+            TaskStatus.QUEUED,
+            TaskStatus.RUNNING,
+        )
+
     async def _recover_queued(self, *, resume_queued: bool) -> tuple[int, int]:
         remaining = await self._deps.ledger.list_unfinished_tasks()
         queued = [t for t in remaining if t.status == TaskStatus.QUEUED]
+        resumable: list[TaskRecord] = []
+        orphans = 0
+        for t in queued:
+            if await self._is_orphaned_dispatch(t):
+                await self._deps.ledger.set_task_status(
+                    t.task_id, TaskStatus.INTERRUPTED
+                )
+                orphans += 1
+            else:
+                resumable.append(t)
         if resume_queued:
-            resumed = sum([await self._resume_queued_online(t) for t in queued])
-            return resumed, 0
-        orphans = sum([await self._fail_orphan_consult(t) for t in queued])
-        return 0, orphans
+            resumed = sum(
+                [await self._resume_queued_online(t) for t in resumable]
+            )
+            return resumed, orphans
+        failed = sum([await self._fail_orphan_consult(t) for t in resumable])
+        return 0, orphans + failed
 
     async def _recover(self, *, resume_queued: bool) -> RecoverySummary:
         """Two-phase recovery: settle RUNNING tasks, then handle QUEUED."""

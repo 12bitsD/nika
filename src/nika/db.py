@@ -816,6 +816,12 @@ class NikaLedger:
             return IngressDecision(
                 IngressAction.HOLD_BLOCKED, _row_to_task(agent_row)
             )
+        if status == "need_decision":
+            self._conn.execute(
+                "UPDATE tasks SET status = ?, pending_approval_scope = '', "
+                "updated_at = ? WHERE task_id = ? AND status = 'need_decision'",
+                (TaskStatus.DONE.value, now, str(agent_row["task_id"])),
+            )
         created = self._insert_card_ingress_locked(
             envelope,
             parse_specialist(str(agent_row["specialist"])),

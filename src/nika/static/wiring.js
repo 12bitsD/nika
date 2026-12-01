@@ -6,14 +6,15 @@ import {
 } from './palette_items.js';
 
 function handleSent(app, label, steered, taskId) {
-  const id = steered ? app.feed.lastTaskId : taskId;
+  const id = taskId || app.feed.lastTaskId;
+  const sessionId = app.agentBar.activeSessionId();
   app.feed.appendUserMessage(label, id, {
     isSteer: steered,
     specialist: app.composer.specialist,
-    sessionId: app.agentBar.activeSessionId(),
+    sessionId,
   });
   if (steered) {
-    app.feed.appendSystem('已注入当前运行中的任务');
+    app.feed.appendSystem('已注入当前运行中的任务', sessionId);
     return;
   }
   const labelText = app.composer.specialist + ' · queued';

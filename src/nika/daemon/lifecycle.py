@@ -27,6 +27,7 @@ from ..config import (
     load_nika_config,
     load_secrets_env,
 )
+from ..contracts import DispatchMode
 from ..db import NikaLedger
 from ..delivery import SchedulerDeps
 from ..eval.runner import (
@@ -206,6 +207,24 @@ def _track_replaced_provider(
             logger.exception("Failed to retire replaced serve runtime")
 
     task = asyncio.create_task(_cleanup())
+    resources.provider_cleanup_tasks.add(task)
+    task.add_done_callback(resources.provider_cleanup_tasks.discard)
+
+
+def _defer_dispatch_mode_switch(
+    resources: _ServeResources,
+    sched: NikaScheduler,
+    *,
+    mode: DispatchMode,
+    reload_lock: asyncio.Lock,
+    wait_for: Sequence[asyncio.Task[None]],
+) -> None:
+    async def _apply() -> None:
+        await asyncio.gather(*wait_for, return_exceptions=True)
+        async with reload_lock:
+            sched.set_dispatch_mode(mode)
+
+    task = asyncio.create_task(_apply())
     resources.provider_cleanup_tasks.add(task)
     task.add_done_callback(resources.provider_cleanup_tasks.discard)
 
@@ -579,10 +598,17 @@ async def serve_async(
                     sched.set_tool_disclosure(next_cfg.runtime.tool_disclosure)
                     next_mode = next_cfg.runtime.dispatch_mode
                     if previous_tasks and next_mode != sched.dispatch_mode:
-                        logger.warning(
+                        logger.info(
                             "Defer dispatch_mode switch to '%s' until "
                             "in-flight tasks finish",
                             next_mode,
+                        )
+                        _defer_dispatch_mode_switch(
+                            resources,
+                            sched,
+                            mode=next_mode,
+                            reload_lock=reload_lock,
+                            wait_for=previous_tasks,
                         )
                     else:
                         sched.set_dispatch_mode(next_mode)

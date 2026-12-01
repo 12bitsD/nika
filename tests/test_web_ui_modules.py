@@ -357,3 +357,27 @@ def test_feed_view_filters_system_lines_by_session() -> None:
     assert out["count"] == 1
     assert out["onMain"] == [False]
     assert out["onCoder"] == [True]
+
+
+def test_wiring_steer_uses_returned_task_id_and_scoped_sysline() -> None:
+    out = _run_node(
+        f"import {{ createComposerHooks }} from '{_STATIC}wiring.js';\n"
+        "const calls = [];\n"
+        "const app = {\n"
+        "  doc: fakeDoc,\n"
+        "  feed: {\n"
+        "    lastTaskId: 'task_main',\n"
+        "    appendUserMessage: (t, id, opts) => calls.push(['user', id, opts]),\n"
+        "    appendSystem: (t, sid) => calls.push(['sys', t, sid]),\n"
+        "  },\n"
+        "  composer: { specialist: 'coder' },\n"
+        "  agentBar: { activeSessionId: () => 's_coder' },\n"
+        "};\n"
+        "const hooks = createComposerHooks(app);\n"
+        "hooks.onSent('steer note', true, 'task_coder');\n"
+        "process.stdout.write(JSON.stringify(calls));"
+    )
+    assert out[0][0] == "user"
+    assert out[0][1] == "task_coder"
+    assert out[0][2]["isSteer"] is True
+    assert out[1] == ["sys", "已注入当前运行中的任务", "s_coder"]
