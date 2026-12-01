@@ -54,7 +54,9 @@ export class ThreadNavigator {
     const title = model.titleFor(this.curThread);
     byId(doc, IDS.threadTitleBtn).textContent = '~/' + title;
     const row = model.byKey.get(this.curThread);
-    if (feed.activeTasks.size > 0) {
+    const seenAny = feed.turns.size > 0 || feed.activeTasks.size > 0;
+    const pendingQueued = !seenAny && Boolean(row?.active_task_id);
+    if (feed.activeTasks.size > 0 || pendingQueued) {
       const label = (row?.last_specialist || 'main') + ' · active';
       setRunningUi(doc, true, label);
     } else if (!feed.approvalId) {

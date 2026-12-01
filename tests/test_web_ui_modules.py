@@ -200,7 +200,7 @@ def test_navigator_and_shared_option_renderers() -> None:
         "  doc: fakeDoc, model,\n"
         "  sidebar: { renderContainer: () => {} },\n"
         "  feed: {\n"
-        "    approvalId: '', activeTasks: new Set(),\n"
+        "    approvalId: '', activeTasks: new Set(), turns: new Map(),\n"
         "    reset: () => calls.push('feed.reset'),\n"
         "    loadTurns: () => calls.push('feed.turns'),\n"
         "    applyEvent: () => calls.push('feed.ev'),\n"
@@ -358,3 +358,50 @@ def test_refresh_keeps_search_and_steer_dedupes_across_tasks() -> None:
     assert "q=%E6%9E%B6%E6%9E%84%E5%A4%8D%E7%9B%98" in out["lastUrl"]
     assert out["parentLines"] == 2
     assert out["childLines"] == 0
+
+
+def test_queued_thread_keeps_stop_and_same_steer_allowed_next_turn() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "const model = {\n"
+        "  byKey: new Map([['web:q', {\n"
+        "    thread_key: 'web:q', active_task_id: 'q1', last_specialist: 'main',\n"
+        "  }]]),\n"
+        "  sourceFilter: '', showArchived: false,\n"
+        "  select() {}, titleFor: () => 'q',\n"
+        "};\n"
+        "const nav = new ThreadNavigator('web:q', {\n"
+        "  doc: fakeDoc, model, feed,\n"
+        "  sidebar: { renderContainer: () => {} },\n"
+        "  session: { open: () => {} }, composer: { renderAtts: () => {} },\n"
+        "  palette: { isOpen: () => false }, api: async () => ({}),\n"
+        "  setMobilePage: () => {},\n"
+        "});\n"
+        "nav.syncTitlebar();\n"
+        "const queuedStopVisible = !fakeDoc.getElementById('stopBtn')\n"
+        "  .classList.contains('hidden');\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'a', payload: { step: 1 } });\n"
+        "feed.appendUserMessage('继续', 'a', { isSteer: true });\n"
+        "feed.applyEvent({ kind: 'state_sync', task_id: 'a',\n"
+        "  payload: { state: 'steered', text: '继续' } });\n"
+        "feed.applyEvent({ kind: 'final', task_id: 'a', payload: { text: 'ok' } });\n"
+        "feed.appendUserMessage('next task', 'b', { isSteer: false });\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'b', payload: { step: 1 } });\n"
+        "feed.appendUserMessage('继续', 'b', { isSteer: true });\n"
+        "feed.applyEvent({ kind: 'state_sync', task_id: 'b',\n"
+        "  payload: { state: 'steered', text: '继续' } });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  queuedStopVisible,\n"
+        "  aLines: feed.turns.get('a').root.querySelectorAll('.user-line').length,\n"
+        "  bLines: feed.turns.get('b').root.querySelectorAll('.user-line').length,\n"
+        "}));"
+    )
+    assert out["queuedStopVisible"] is True
+    assert out["aLines"] == 1
+    assert out["bLines"] == 2

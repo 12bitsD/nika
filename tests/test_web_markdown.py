@@ -121,6 +121,10 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "  commentFixed: check('style', 'pos/**/ition:fixed;inset:0'),\n"
         "  openComment: check('style', 'z-/**/index:9999'),\n"
         "  hexComment: check('style', 'pos\\\\2f\\\\2a\\\\2a\\\\2fition:fixed'),\n"
+        "  overlayClass: check('class', 'palette-overlay'),\n"
+        "  hiddenClass: check('class', 'hidden'),\n"
+        "  hljsClass: check('class', 'hljs-keyword'),\n"
+        "  copyClass: check('class', 'code-copy'),\n"
         "  href: check('href', 'https://example.com'),\n"
         "}));"
     )
@@ -135,6 +139,10 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
     assert out["commentFixed"] is False
     assert out["openComment"] is False
     assert out["hexComment"] is False
+    assert out["overlayClass"] is False
+    assert out["hiddenClass"] is False
+    assert out["hljsClass"] is True
+    assert out["copyClass"] is True
     assert out["href"] is True
 
 
