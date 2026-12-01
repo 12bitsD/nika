@@ -406,3 +406,140 @@ def test_queued_thread_keeps_stop_and_same_steer_allowed_next_turn() -> None:
     assert out["queuedStopVisible"] is True
     assert out["aLines"] == 1
     assert out["bLines"] == 2
+
+
+def test_repeated_identical_steer_renders_live_and_on_replay() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const makeFeed = () => {\n"
+        "  const f = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "    bootStarters: () => [], onUserPrompt: () => {},\n"
+        "    onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "  });\n"
+        "  f.reset();\n"
+        "  return f;\n"
+        "};\n"
+        "const sync = (f, seq) => f.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 'a', seq,\n"
+        "  payload: { state: 'steered', text: '继续' },\n"
+        "});\n"
+        "const live = makeFeed();\n"
+        "live.appendUserMessage('p', 'a');\n"
+        "live.applyEvent({ kind: 'step', task_id: 'a', seq: 1, payload: {} });\n"
+        "live.appendUserMessage('继续', 'a', { isSteer: true });\n"
+        "sync(live, 2);\n"
+        "live.appendUserMessage('继续', 'a', { isSteer: true });\n"
+        "sync(live, 3);\n"
+        "const replay = makeFeed();\n"
+        "replay.loadTurns([{ task_id: 'a', prompt: 'p', status: 'done' }]);\n"
+        "sync(replay, 2);\n"
+        "sync(replay, 3);\n"
+        "replay.finishHistory();\n"
+        "const count = (f) => f.turns.get('a')\n"
+        "  .root.querySelectorAll('.user-line').length;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  liveLines: count(live), replayLines: count(replay),\n"
+        "}));"
+    )
+    assert out["liveLines"] == 3
+    assert out["replayLines"] == 3
+
+
+def test_refresh_discards_stale_out_of_order_responses() -> None:
+    out = _run_node(
+        f"import {{ ThreadListModel }} from '{_STATIC}sidebar.js';\n"
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
+        "const pending = [];\n"
+        "const model = new ThreadListModel();\n"
+        "const nav = new ThreadNavigator('web:a', {\n"
+        "  doc: fakeDoc, model,\n"
+        "  sidebar: { renderContainer: () => {} },\n"
+        "  feed: { approvalId: '', activeTasks: new Set(), turns: new Map() },\n"
+        "  session: { open: () => {} }, composer: { renderAtts: () => {} },\n"
+        "  palette: { isOpen: () => false },\n"
+        "  api: (url) => new Promise((resolve) => {\n"
+        "    pending.push({ url, resolve });\n"
+        "  }),\n"
+        "  setMobilePage: () => {},\n"
+        "});\n"
+        "const p1 = nav.refresh('a');\n"
+        "const p2 = nav.refresh('ab');\n"
+        "const reply = (i, key) => pending[i].resolve({\n"
+        "  ok: true, json: async () => ({ threads: [{ thread_key: key }] }),\n"
+        "});\n"
+        "reply(1, 'web:ab_hit');\n"
+        "await p2;\n"
+        "reply(0, 'web:a_hit');\n"
+        "await p1;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  keys: model.threads.map((t) => t.thread_key),\n"
+        "  serverQuery: model.serverQuery,\n"
+        "}));"
+    )
+    assert out["keys"] == ["web:ab_hit"]
+    assert out["serverQuery"] == "ab"
+
+
+def test_palette_close_restores_focus_and_ignores_ime_keys() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        "let focused = 0;\n"
+        "let ran = 0;\n"
+        "const pEls = {\n"
+        "  overlay: new FakeEl(), input: new FakeEl('input'),\n"
+        "  list: new FakeEl(), slashMenu: new FakeEl(),\n"
+        "};\n"
+        "pEls.overlay.classList.add('hidden');\n"
+        "const palette = new CommandPalette(fakeDoc, pEls, {\n"
+        "  commands: () => [{ label: 'run', hint: '', run: () => { ran++; } }],\n"
+        "  starterItems: () => [], sessionItems: () => [],\n"
+        "  refreshThreads: () => {}, focusComposer: () => { focused++; },\n"
+        "});\n"
+        "palette.close();\n"
+        "const closedFocus = focused;\n"
+        "palette.open('root');\n"
+        "palette.close();\n"
+        "const toggleFocus = focused;\n"
+        "palette.open('root');\n"
+        "palette.handleKey({\n"
+        "  key: 'Enter', isComposing: true, keyCode: 229,\n"
+        "  preventDefault: () => {},\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({ closedFocus, toggleFocus, ran }));"
+    )
+    assert out["closedFocus"] == 0
+    assert out["toggleFocus"] == 1
+    assert out["ran"] == 0
+
+
+def test_search_inputs_sync_across_viewports_and_ignore_ime_enter() -> None:
+    out = _run_node(
+        f"import {{ bindConfigEvents }} from '{_STATIC}bindings.js';\n"
+        "const selected = [];\n"
+        "const composer = {\n"
+        "  doc: fakeDoc,\n"
+        "  wsInput: new FakeEl(), mWsInput: new FakeEl(),\n"
+        "  specSel: new FakeEl(), mSpecSel: new FakeEl(),\n"
+        "};\n"
+        "const palette = {\n"
+        "  els: {\n"
+        "    input: new FakeEl(), overlay: new FakeEl(),\n"
+        "  },\n"
+        "};\n"
+        "bindConfigEvents(composer, palette, {\n"
+        "  renderThreadLists: () => {}, searchThreads: () => {},\n"
+        "  firstMatch: () => ({ thread_key: 'web:wrong' }),\n"
+        "  selectThread: (tk) => selected.push(tk),\n"
+        "  focusWorkspace: () => {},\n"
+        "});\n"
+        "const mobile = fakeDoc.getElementById('mSearch');\n"
+        "const desktop = fakeDoc.getElementById('sideSearch');\n"
+        "mobile.value = '移动查询';\n"
+        "mobile.listeners.input();\n"
+        "desktop.listeners.keydown({ key: 'Enter', isComposing: true });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  synced: desktop.value, selected,\n"
+        "}));"
+    )
+    assert out["synced"] == "移动查询"
+    assert out["selected"] == []

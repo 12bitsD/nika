@@ -1,3 +1,4 @@
+import { isImeComposing } from './controls.js';
 import { AGENTS, SOURCES, THEMES } from './store.js';
 
 const PLACEHOLDERS = {
@@ -45,7 +46,11 @@ export class CommandPalette {
   }
 
   close() {
+    if (!this.isOpen()) {
+      return;
+    }
     this.els.overlay.classList.add('hidden');
+    this.actions.focusComposer();
   }
 
   rootItems() {
@@ -64,7 +69,6 @@ export class CommandPalette {
       run: () => {
         this.actions.applyTheme(t.id);
         this.close();
-        this.actions.focusComposer();
       },
     }));
   }
@@ -77,7 +81,6 @@ export class CommandPalette {
       run: () => {
         this.actions.setSpecialist(agent);
         this.close();
-        this.actions.focusComposer();
       },
     }));
   }
@@ -162,6 +165,9 @@ export class CommandPalette {
   }
 
   handleKey(event) {
+    if (isImeComposing(event)) {
+      return;
+    }
     const key = event.key;
     if (key === 'ArrowDown') {
       event.preventDefault();
@@ -186,7 +192,6 @@ export class CommandPalette {
       return;
     }
     this.close();
-    this.actions.focusComposer();
   }
 
   updateSlash(value) {

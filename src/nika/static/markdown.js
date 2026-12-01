@@ -1,4 +1,4 @@
-import { escapeHtml } from './escape.js';
+import { escapeHtml, headingSlug } from './escape.js';
 import { highlightCode, isHtmlLang, normalizeLang } from './highlight.js';
 import { Marked } from './vendor/marked.esm.js';
 import DOMPurify from './vendor/purify.es.js';
@@ -67,13 +67,12 @@ function renderCodeToken({ text, lang }) {
   );
 }
 
-function headingSlug(text) {
-  return String(text || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s-]/gu, '')
-    .replace(/\s+/g, '-')
-    .replace(/^-+|-+$/g, '');
+function plainTokenText(tokens) {
+  let out = '';
+  for (const tok of tokens || []) {
+    out += tok.tokens ? plainTokenText(tok.tokens) : String(tok.text || '');
+  }
+  return out;
 }
 
 function buildRenderer({ escapeRawHtml }) {
@@ -81,7 +80,7 @@ function buildRenderer({ escapeRawHtml }) {
     code: renderCodeToken,
     heading({ tokens, depth }) {
       const inner = this.parser.parseInline(tokens);
-      const slug = headingSlug(inner.replace(/<[^>]+>/g, ''));
+      const slug = headingSlug(plainTokenText(tokens));
       const idAttr = slug ? ' id="md-' + escapeHtml(slug) + '"' : '';
       return '<h' + depth + idAttr + '>' + inner + '</h' + depth + '>\n';
     },
@@ -118,6 +117,7 @@ const CSS_COMMENT_RE = /\/\*[\s\S]*?(?:\*\/|$)/g;
 const BLOCK_CACHE_LIMIT = 256;
 const UNSAFE_STYLE_RE = new RegExp(
   'position\\s*:\\s*(?:fixed|absolute)|z-index\\s*:|' +
+    'var\\s*\\(|--[\\w-]+\\s*:|' +
     'expression\\s*\\(|behavior\\s*:|-moz-binding',
   'i',
 );
@@ -193,35 +193,48 @@ function groupBlockTokens(tokens) {
   return groups;
 }
 
-function createBlockRenderer({ active, applySanitize }) {
-  const cache = new Map();
-  return (text) => {
+class BlockRenderCache {
+  constructor(active, applySanitize) {
+    this.active = active;
+    this.applySanitize = applySanitize;
+    this.cache = new Map();
+  }
+
+  parseSlice(slice, links, linkSig) {
+    const key = slice.map((t) => t.type + ':' + t.raw).join('') + linkSig;
+    if (this.cache.has(key)) {
+      const hit = this.cache.get(key);
+      this.cache.delete(key);
+      this.cache.set(key, hit);
+      return hit;
+    }
+    const tokens = [...slice];
+    tokens.links = links;
+    const html = this.active.parser(tokens);
+    const clean = this.applySanitize
+      ? this.applySanitize(html, SANITIZE_CONFIG)
+      : html;
+    const block = { key, html: clean };
+    this.cache.set(key, block);
+    return block;
+  }
+
+  render(text) {
     const source = String(text ?? '');
     if (!source.trim()) {
       return [];
     }
-    const tokens = active.lexer(source);
+    const tokens = this.active.lexer(source);
     const links = tokens.links || {};
     const linkSig = Object.keys(links).length ? JSON.stringify(links) : '';
-    if (cache.size >= BLOCK_CACHE_LIMIT) {
-      cache.clear();
-    }
-    return groupBlockTokens(tokens).map((slice) => {
-      const key = slice.map((t) => t.type + ':' + t.raw).join('') + linkSig;
-      if (cache.has(key)) {
-        return cache.get(key);
-      }
-      const tokensSlice = [...slice];
-      tokensSlice.links = links;
-      const html = active.parser(tokensSlice);
-      const clean = applySanitize
-        ? applySanitize(html, SANITIZE_CONFIG)
-        : html;
-      const block = { key, html: clean };
-      cache.set(key, block);
-      return block;
+    const blocks = groupBlockTokens(tokens).map((slice) => {
+      return this.parseSlice(slice, links, linkSig);
     });
-  };
+    while (this.cache.size > BLOCK_CACHE_LIMIT) {
+      this.cache.delete(this.cache.keys().next().value);
+    }
+    return blocks;
+  }
 }
 
 const domPurifySanitize = createDomPurifySanitizer();
@@ -229,11 +242,12 @@ const domPurifySanitize = createDomPurifySanitizer();
 export function createMarkdownRenderer({ sanitize } = {}) {
   const applySanitize = sanitize || domPurifySanitize;
   const active = createMarked(!applySanitize);
+  const blockCache = new BlockRenderCache(active, applySanitize);
   const render = (text) => {
     const html = active.parse(String(text ?? ''));
     return applySanitize ? applySanitize(html, SANITIZE_CONFIG) : html;
   };
-  render.blocks = createBlockRenderer({ active, applySanitize });
+  render.blocks = (text) => blockCache.render(text);
   return render;
 }
 

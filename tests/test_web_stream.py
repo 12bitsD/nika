@@ -64,7 +64,7 @@ def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     assert out == "```python\n\nflags = a |\n```"
 
 
-def test_decision_and_report_not_overwritten_by_pending_delta_frame() -> None:
+def test_decision_and_final_not_overwritten_by_pending_delta_frame() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
         "const rafs = new Map();\n"
@@ -84,7 +84,7 @@ def test_decision_and_report_not_overwritten_by_pending_delta_frame() -> None:
         "emit('text_delta', 'a', { delta: 'partial draft' });\n"
         "emit('need_decision', 'a', { approval_id: 'ap1', text: 'approve wiki?' });\n"
         "emit('text_delta', 'b', { delta: 'report partial' });\n"
-        "emit('agent_report', 'b', { text: 'final peer report' });\n"
+        "emit('final', 'b', { text: 'final peer report' });\n"
         "for (const fn of rafs.values()) { fn(); }\n"
         "process.stdout.write(JSON.stringify({\n"
         "  bodyA: feed.turns.get('a').body?.innerHTML || '',\n"
@@ -95,6 +95,32 @@ def test_decision_and_report_not_overwritten_by_pending_delta_frame() -> None:
     assert "partial draft" not in out["bodyA"]
     assert "final peer report" in out["bodyB"]
     assert "report partial" not in out["bodyB"]
+
+
+def test_empty_final_finalizes_unflushed_stream_tail() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const rafs = new Map();\n"
+        "let nextId = 1;\n"
+        "globalThis.requestAnimationFrame = (fn) => {\n"
+        "  const id = nextId++; rafs.set(id, fn); return id;\n"
+        "};\n"
+        "globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "const emit = (kind, payload) => feed.applyEvent({\n"
+        "  kind, task_id: 'a', specialist: 'main', payload, seq: 1,\n"
+        "});\n"
+        "emit('text_delta', { delta: 'streamed **tail**' });\n"
+        "emit('final', { text: '' });\n"
+        "for (const fn of rafs.values()) { fn(); }\n"
+        "process.stdout.write(JSON.stringify(\n"
+        "  feed.turns.get('a').body?.innerHTML || ''));"
+    )
+    assert "<strong>tail</strong>" in out
 
 
 def test_concurrent_running_state_stays_until_all_tasks_settle() -> None:

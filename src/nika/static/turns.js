@@ -39,7 +39,6 @@ export class FeedView {
       step: (ev) => this.onStep(ev),
       text_delta: (ev) => this.onDelta(ev),
       final: (ev) => this.onFinal(ev),
-      agent_report: (ev) => this.onAgentReport(ev),
       need_decision: (ev) => this.onDecision(ev),
       error: (ev) => this.onError(ev),
       attachment: (ev) => this.onAttachment(ev),
@@ -259,8 +258,11 @@ export class FeedView {
 
   settleTurn(view, text, label) {
     this.cancelTurnFrame(view);
+    view.clearPendingSteers();
     if (text) {
       view.setBodyText(text);
+    } else {
+      view.finalizeStreaming();
     }
     view.settleSteps(label);
   }
@@ -271,12 +273,6 @@ export class FeedView {
     this.clearApproval();
     this.markInactive(ev.task_id);
     this.hooks.onSettled();
-  }
-
-  onAgentReport(ev) {
-    const view = this.ensureTurn(ev.task_id, ev.specialist);
-    this.settleTurn(view, ev.payload?.text || '', 'done');
-    this.markInactive(ev.task_id);
   }
 
   onDecision(ev) {
@@ -297,6 +293,7 @@ export class FeedView {
     box.textContent = '✗ ' + (p.error || p.text || 'unknown error');
     view.slot.appendChild(box);
     this.cancelTurnFrame(view);
+    view.clearPendingSteers();
     view.finalizeStreaming();
     view.settleSteps('failed');
     this.markInactive(ev.task_id);
@@ -314,7 +311,7 @@ export class FeedView {
     const p = ev.payload || {};
     const view = this.ensureTurn(ev.task_id || this.lastTaskId, ev.specialist);
     if (p.state === 'steered' && p.text) {
-      if (view.addUserLine(p.text, { isSteer: true })) {
+      if (view.addUserLine(p.text, { isSteer: true, isEcho: true })) {
         this.hooks.onUserPrompt(p.text);
       }
     } else {
@@ -322,6 +319,7 @@ export class FeedView {
     }
     if (TERMINAL_SYNC_STATES.has(p.state)) {
       this.cancelTurnFrame(view);
+      view.clearPendingSteers();
       view.finalizeStreaming();
       view.settleSteps(p.state);
       this.markInactive(ev.task_id || this.lastTaskId);

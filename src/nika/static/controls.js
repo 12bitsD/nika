@@ -1,4 +1,9 @@
+import { headingSlug } from './escape.js';
 import { CONTROL_PATH, DEFAULT_THREAD, IDS, threadApiUrl } from './store.js';
+
+export function isImeComposing(event) {
+  return Boolean(event.isComposing || event.keyCode === 229);
+}
 
 export function byId(id) {
   return document.getElementById(id);
@@ -37,7 +42,11 @@ export function bindInternalAnchors(root, doc) {
     }
     ev.preventDefault();
     const id = safeDecodeHash(href.slice(1));
-    const target = doc.getElementById('md-' + id) || doc.getElementById(id);
+    const slug = headingSlug(id);
+    const target =
+      doc.getElementById('md-' + slug) ||
+      doc.getElementById('md-' + id) ||
+      doc.getElementById(id);
     target?.scrollIntoView?.({ behavior: 'smooth' });
   });
 }

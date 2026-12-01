@@ -27,7 +27,7 @@ export class TurnView {
     this.spec = specialist || 'main';
     this._rawText = '';
     this.createdAt = '';
-    this.lastSteer = '';
+    this.pendingSteers = [];
     this.body = null;
     this.md = null;
     this.head = null;
@@ -117,12 +117,19 @@ export class TurnView {
     this.renderBody(text);
   }
 
-  addUserLine(text, { isSteer = false } = {}) {
-    if (isSteer && this.lastSteer === text) {
-      return false;
-    }
-    if (isSteer) {
-      this.lastSteer = text;
+  clearPendingSteers() {
+    this.pendingSteers = [];
+  }
+
+  addUserLine(text, { isSteer = false, isEcho = false } = {}) {
+    if (isSteer && isEcho) {
+      const idx = this.pendingSteers.indexOf(text);
+      if (idx !== -1) {
+        this.pendingSteers.splice(idx, 1);
+        return false;
+      }
+    } else if (isSteer) {
+      this.pendingSteers.push(text);
     }
     const el = this.doc.createElement('div');
     el.className = 'user-line';
