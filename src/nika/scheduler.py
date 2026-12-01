@@ -296,6 +296,7 @@ class NikaScheduler:
         rerouted = await self._deps.ledger.get_handoff_child(settled.task_id)
         if rerouted is not None and rerouted.status == TaskStatus.QUEUED:
             if self._deps.dispatch_mode == DispatchMode.ORCHESTRATE:
+                self._transfer_live_card(settled.thread_key, rerouted.task_id)
                 await self._emit_focus_switch(
                     settled.thread_key,
                     rerouted,
@@ -305,6 +306,15 @@ class NikaScheduler:
             self._spawn_runner(
                 rerouted, None, f"handoff_{settled.task_id}"
             )
+
+    def _transfer_live_card(self, thread_key: str, task_id: str) -> None:
+        entry = self._card_sessions.get(thread_key)
+        if entry is not None and not entry[1].is_finalized:
+            self._card_sessions[thread_key] = (task_id, entry[1])
+
+    def _owns_card(self, task: TaskRecord) -> bool:
+        entry = self._card_sessions.get(task.thread_key)
+        return entry is None or entry[0] == task.task_id
 
     async def _resolve_dispatch_target(
         self, parent: TaskRecord, spec_id: SpecialistId, goal: str
@@ -737,7 +747,9 @@ class NikaScheduler:
             ),
         )
         self._card_sessions[task.thread_key] = (task.task_id, card)
-        return PreviewProgressBridge(card)
+        return PreviewProgressBridge(
+            card, can_finalize=lambda: self._owns_card(task)
+        )
 
     def _shared_card_bridge(
         self, task: TaskRecord
@@ -748,7 +760,9 @@ class NikaScheduler:
         if entry is None or entry[1].is_finalized:
             return None
         return PreviewProgressBridge(
-            entry[1], label=str(task.specialist), owns_card=False
+            entry[1],
+            label=str(task.specialist),
+            can_finalize=lambda: self._owns_card(task),
         )
 
     def _with_event_bridge(

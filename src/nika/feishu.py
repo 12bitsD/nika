@@ -703,15 +703,18 @@ class PreviewProgressBridge:
         card: LiveStatusCardSession,
         *,
         label: str = "",
-        owns_card: bool = True,
+        can_finalize: Callable[[], bool] | None = None,
     ) -> None:
         self.card = card
-        self.owns_card = owns_card
+        self._can_finalize = can_finalize
         self._label = f"[{label}] " if label else ""
         self._loop = asyncio.get_running_loop()
         self._lock = threading.Lock()
         self._closed = False
         self._futures: list[Future[str]] = []
+
+    def can_finalize(self) -> bool:
+        return self._can_finalize() if self._can_finalize is not None else True
 
     def publish(self, event: PreviewEvent) -> None:
         if event.kind != PreviewKind.ATTEMPT_STARTED or event.step <= 1:

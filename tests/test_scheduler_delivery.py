@@ -3164,3 +3164,67 @@ async def test_orchestrate_child_decision_keeps_focus_and_feishu_resume_replies(
         assert resumed.reply_target.kind == ReplyKind.FEISHU_CARD
         finals = [s for s in h.tx.action_card_states if s[2] == "final"]
         assert len(finals) >= 1
+
+
+async def test_orchestrate_peer_handoff_on_feishu_card_delivers_target_reply(
+    tmp_path: Path,
+) -> None:
+    provider = _ChildHandoffProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "feishu:thread:om_peer_ho"
+        await h.sched.ingest(_feishu_ingress(tk, "feishu:om_ph1", "start"))
+        await h.sched.drain()
+        assert provider.doc_calls == 1
+        assert any(
+            "doc answered" in text for text in h.tx.final_card_texts
+        )
+
+
+class _SlowDocSharedCardProvider(_FeishuSharedCardProvider):
+    def __init__(self) -> None:
+        super().__init__("block")
+        self.doc_started = asyncio.Event()
+        self.release_doc = asyncio.Event()
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        sys_p = request.messages[0].content or ""
+        if "你是 `doc_research`" in sys_p:
+            self.doc_started.set()
+            await self.release_doc.wait()
+        return await super().complete(request, attempt=attempt, cancel=cancel)
+
+
+async def test_orchestrate_direct_chat_after_card_finalized_sends_new_card(
+    tmp_path: Path,
+) -> None:
+    provider = _SlowDocSharedCardProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "feishu:thread:om_late_doc"
+        await h.sched.ingest(_feishu_ingress(tk, "feishu:om_ld1", "start"))
+        await asyncio.wait_for(provider.coder_started.wait(), timeout=5)
+        await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key=tk,
+                source="feishu",
+                target="doc_research",
+            )
+        )
+        await h.sched.ingest(_feishu_ingress(tk, "feishu:om_ld2", "hi doc"))
+        await asyncio.wait_for(provider.doc_started.wait(), timeout=5)
+        provider.release_coder.set()
+        for _ in range(200):
+            if any(s[2] == "final" for s in h.tx.action_card_states):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("owner card was not finalized in time")
+        provider.release_doc.set()
+        await asyncio.wait_for(h.sched.drain(), timeout=5)
+        assert any(
+            "doc direct done" in text for text in h.tx.final_card_texts
+        )
