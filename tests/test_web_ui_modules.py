@@ -790,6 +790,54 @@ def test_internal_anchor_prefers_own_turn_on_duplicate_headings() -> None:
     assert out["scrolled"] == ["own-turn"]
 
 
+def test_palette_escape_stops_propagation_and_backs_to_root() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        f"import {{ bindGlobalUi }} from '{_STATIC}controls.js';\n"
+        "const pEls = {\n"
+        "  overlay: new FakeEl(), input: new FakeEl(),\n"
+        "  list: new FakeEl(), slashMenu: new FakeEl(),\n"
+        "};\n"
+        "pEls.overlay.classList.add('hidden');\n"
+        "let mobileResets = 0;\n"
+        "const palette = new CommandPalette(fakeDoc, pEls, {\n"
+        "  commands: () => [], starterItems: () => [], sessionItems: () => [],\n"
+        "  getContext: () => ({ theme: 'amber' }),\n"
+        "  refreshThreads: () => {}, focusComposer: () => {},\n"
+        "});\n"
+        "const doc = Object.assign(new FakeEl(), {\n"
+        "  getElementById: fakeDoc.getElementById,\n"
+        "});\n"
+        "bindGlobalUi(doc, new FakeEl(), {\n"
+        "  onLogin: () => {}, onDropFiles: () => {}, onTogglePalette: () => {},\n"
+        "  onEscape: () => {\n"
+        "    if (palette.isOpen()) { palette.close(); }\n"
+        "    else { mobileResets++; }\n"
+        "  },\n"
+        "  onHashThread: () => {},\n"
+        "});\n"
+        "const pressEscape = () => {\n"
+        "  let stopped = false;\n"
+        "  const ev = {\n"
+        "    key: 'Escape', preventDefault: () => {},\n"
+        "    stopPropagation: () => { stopped = true; },\n"
+        "  };\n"
+        "  palette.handleKey(ev);\n"
+        "  if (!stopped) { doc.listeners.keydown(ev); }\n"
+        "};\n"
+        "palette.open('theme');\n"
+        "pressEscape();\n"
+        "const afterSub = { mode: palette.mode, open: palette.isOpen() };\n"
+        "pressEscape();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterSub, afterRoot: palette.isOpen(), mobileResets,\n"
+        "}));"
+    )
+    assert out["afterSub"] == {"mode": "root", "open": True}
+    assert out["afterRoot"] is False
+    assert out["mobileResets"] == 0
+
+
 def test_composer_submit_lock_is_scoped_per_thread() -> None:
     out = _run_node(
         f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"

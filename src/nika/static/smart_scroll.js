@@ -42,8 +42,8 @@ export class SmartScrollController {
 
   scrollToBottom() {
     this.pinned = true;
-    this.lastTop = this.feedEl.scrollHeight;
-    this.feedEl.scrollTop = this.lastTop;
+    this.feedEl.scrollTop = this.feedEl.scrollHeight;
+    this.lastTop = this.feedEl.scrollTop;
     this.hidePill();
   }
 

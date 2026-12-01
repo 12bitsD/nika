@@ -159,6 +159,58 @@ def test_smooth_stream_tracks_wide_list_content_indent_fences() -> None:
     )
 
 
+def test_smooth_stream_marker_fence_and_list_html_comments() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "const marker = smoothStreamingText('- ```js\\n  console.log(1)');\n"
+        "const blocks = renderMarkdown.blocks(marker).map((b) => b.html).join('');\n"
+        "const quoteMarker = smoothStreamingText('- > ```js\\n  > code');\n"
+        "const listPre = '10. item\\n\\n    <pre>\\n    ```\\n    raw\\n' +\n"
+        "  '    </pre>\\n\\n    after';\n"
+        "const comment = '<!--\\ncomment\\n\\n```not a fence\\n-->\\n\\nDone.';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  marker,\n"
+        "  codeCount: (blocks.match(/class=\"code-block\"/g) || []).length,\n"
+        "  quoteMarker,\n"
+        "  listPre: smoothStreamingText(listPre),\n"
+        "  comment: smoothStreamingText(comment),\n"
+        "}));"
+    )
+    assert out["marker"] == "- ```js\n  console.log(1)\n  ```"
+    assert out["codeCount"] == 1
+    assert out["quoteMarker"] == "- > ```js\n  > code\n  > ```"
+    assert out["listPre"] == (
+        "10. item\n\n    <pre>\n    ```\n    raw\n    </pre>\n\n    after"
+    )
+    assert out["comment"] == "<!--\ncomment\n\n```not a fence\n-->\n\nDone."
+
+
+def test_smart_scroll_reads_back_clamped_scroll_top() -> None:
+    out = _run_node(
+        f"import {{ SmartScrollController }} from '{_STATIC}smart_scroll.js';\n"
+        "const el = new FakeEl();\n"
+        "el.clientHeight = 400;\n"
+        "el.scrollHeight = 2000;\n"
+        "let top = 0;\n"
+        "Object.defineProperty(el, 'scrollTop', {\n"
+        "  get: () => top,\n"
+        "  set: (v) => { top = Math.min(v, el.scrollHeight - el.clientHeight); },\n"
+        "});\n"
+        "const sc = new SmartScrollController(fakeDoc, el);\n"
+        "sc.scrollToBottom();\n"
+        "el.scrollHeight = 2120;\n"
+        "sc.follow();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  top: el.scrollTop, pinned: sc.pinned,\n"
+        "  pillHidden: sc.pill.className.includes('hidden'),\n"
+        "}));"
+    )
+    assert out["top"] == 1720
+    assert out["pinned"] is True
+    assert out["pillHidden"] is True
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"

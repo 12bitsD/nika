@@ -185,6 +185,7 @@ export class CommandPalette {
       this.items[this.index]?.run();
     } else if (key === 'Escape') {
       event.preventDefault();
+      event.stopPropagation?.();
       this.backOrClose();
     }
   }
@@ -284,6 +285,7 @@ export class CommandPalette {
     }
     if (event.key === 'Escape') {
       event.preventDefault();
+      event.stopPropagation?.();
       this.hideSlash();
       return true;
     }
