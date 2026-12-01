@@ -100,7 +100,7 @@ def test_smooth_stream_handles_quote_close_and_inline_html_start() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
         "const quote = '> ```js\\n> code\\n> ```\\n\\nExplanation paragraph.';\n"
-        "const br = '<br>\\n```python\\n\\nflags = a |';\n"
+        "const br = '<span>x</span>\\n```python\\n\\nflags = a |';\n"
         "const span = '<span>x</span>\\n````markdown\\n\\n```\\ninner\\n```\\n\\n' +\n"
         "  '````\\n\\nConclusion.';\n"
         "process.stdout.write(JSON.stringify({\n"
@@ -110,7 +110,7 @@ def test_smooth_stream_handles_quote_close_and_inline_html_start() -> None:
         "}));"
     )
     assert out["quote"] == "> ```js\n> code\n> ```\n\nExplanation paragraph."
-    assert out["br"] == "<br>\n```python\n\nflags = a |\n```"
+    assert out["br"] == "<span>x</span>\n```python\n\nflags = a |\n```"
     assert out["span"] == (
         "<span>x</span>\n````markdown\n\n```\ninner\n```\n\n````\n\nConclusion."
     )
@@ -231,6 +231,25 @@ def test_smooth_stream_reopens_fence_on_container_exit() -> None:
     assert out["listDone"] == (
         "- item\n\n  ```js\n  code\n- ```\n  inner\n  ```\n\ndone"
     )
+
+
+def test_smooth_stream_quote_list_fences_and_type7_html() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        "const qList = '> - item\\n>\\n>   ```js\\n>   code\\n> - next item';\n"
+        "const nestedQ = '> - item\\n>   > ```js\\n>   > code\\n>   after outer';\n"
+        "const type7 = '<span>\\n```\\nliteral\\n</span>\\n\\nAfter';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  qList: smoothStreamingText(qList),\n"
+        "  nestedQ: smoothStreamingText(nestedQ),\n"
+        "  type7: smoothStreamingText(type7),\n"
+        "}));"
+    )
+    assert out["qList"] == "> - item\n>\n>   ```js\n>   code\n> - next item"
+    assert out["nestedQ"] == (
+        "> - item\n>   > ```js\n>   > code\n>   after outer"
+    )
+    assert out["type7"] == "<span>\n```\nliteral\n</span>\n\nAfter"
 
 
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:

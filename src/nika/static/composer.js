@@ -192,17 +192,20 @@ export class ComposerController {
     };
     if (handlers[name]) {
       handlers[name]();
-      return true;
+      return 'handled';
     }
     const found = this.hooks.slashCommands().find((c) => {
       return c.cmd.trim() === name;
     });
     if (found) {
       found.run();
-      return true;
+      return 'handled';
+    }
+    if (arg) {
+      return false;
     }
     this.hooks.notify('unknown command: ' + name + ' (try /help)');
-    return true;
+    return 'unknown';
   }
 
   slashTheme(arg) {
@@ -257,9 +260,14 @@ export class ComposerController {
       return;
     }
     const text = this.input.value.trim();
-    if (text.startsWith('/') && this.trySlashCommand(text)) {
-      this.clear();
-      return;
+    if (text.startsWith('/')) {
+      const slash = this.trySlashCommand(text);
+      if (slash) {
+        if (slash === 'handled') {
+          this.clear();
+        }
+        return;
+      }
     }
     const atts = this.attachmentsFor(threadKey);
     if (!text && !atts.length) {

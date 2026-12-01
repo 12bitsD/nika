@@ -790,6 +790,60 @@ def test_internal_anchor_prefers_own_turn_on_duplicate_headings() -> None:
     assert out["scrolled"] == ["own-turn"]
 
 
+def test_unknown_slash_preserves_draft_and_paths_send_normally() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const sent = [];\n"
+        "const notices = [];\n"
+        "const composer = new ComposerController(fakeDoc, {\n"
+        "  api: async (url, opt) => {\n"
+        "    sent.push(JSON.parse(opt.body).text);\n"
+        "    return { ok: true, json: async () => ({ ok: true, task_id: 't' }) };\n"
+        "  },\n"
+        "  slashCommands: () => [{ cmd: '/help', run: () => {} }],\n"
+        "  onSlashInput: () => {},\n"
+        "  notify: (m) => notices.push(m), onSettled: () => {}, onSent: () => {},\n"
+        "});\n"
+        "composer.input.value = '/Users/user/Projects/nika-bot check this repo';\n"
+        "await composer.submit('web:a', () => true);\n"
+        "composer.input.value = '/hepl';\n"
+        "await composer.submit('web:a', () => true);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  sent, draft: composer.input.value, notices,\n"
+        "}));"
+    )
+    assert out["sent"] == ["/Users/user/Projects/nika-bot check this repo"]
+    assert out["draft"] == "/hepl"
+    assert "unknown command" in out["notices"][0]
+
+
+def test_palette_index_clamps_to_zero_when_async_matches_arrive() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        "const pEls = {\n"
+        "  overlay: new FakeEl(), input: new FakeEl(),\n"
+        "  list: new FakeEl(), slashMenu: new FakeEl(),\n"
+        "};\n"
+        "let items = [];\n"
+        "let ran = 0;\n"
+        "const palette = new CommandPalette(fakeDoc, pEls, {\n"
+        "  commands: () => items, starterItems: () => [], sessionItems: () => [],\n"
+        "  refreshThreads: () => {}, focusComposer: () => {},\n"
+        "});\n"
+        "palette.open('root');\n"
+        "palette.handleKey({ key: 'ArrowDown', preventDefault: () => {} });\n"
+        "const emptyIdx = palette.index;\n"
+        "items = [{ label: 'hit', hint: '', run: () => { ran++; } }];\n"
+        "palette.render();\n"
+        "palette.handleKey({ key: 'Enter', preventDefault: () => {} });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  emptyIdx, healedIdx: palette.index, ran,\n"
+        "}));"
+    )
+    assert out["healedIdx"] == 0
+    assert out["ran"] == 1
+
+
 def test_palette_escape_stops_propagation_and_backs_to_root() -> None:
     out = _run_node(
         f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
