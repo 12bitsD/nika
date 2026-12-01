@@ -20,6 +20,14 @@ export function postControl(threadKey, payload, api = fetch) {
   });
 }
 
+function safeDecodeHash(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 export function bindInternalAnchors(root, doc) {
   root.addEventListener('click', (ev) => {
     const link = ev.target?.closest?.('a');
@@ -28,8 +36,9 @@ export function bindInternalAnchors(root, doc) {
       return;
     }
     ev.preventDefault();
-    const id = decodeURIComponent(href.slice(1));
-    doc.getElementById(id)?.scrollIntoView?.({ behavior: 'smooth' });
+    const id = safeDecodeHash(href.slice(1));
+    const target = doc.getElementById('md-' + id) || doc.getElementById(id);
+    target?.scrollIntoView?.({ behavior: 'smooth' });
   });
 }
 

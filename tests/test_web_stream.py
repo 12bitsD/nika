@@ -202,6 +202,30 @@ def test_anchor_click_stays_in_thread_and_settled_clears_running() -> None:
     assert out["lastState"] == "idle"
 
 
+def test_history_replay_preserves_child_turn_chronology() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.loadTurns([\n"
+        "  { task_id: 't1', specialist: 'main', prompt: 'p1', status: 'done' },\n"
+        "  { task_id: 't2', specialist: 'main', prompt: 'p2', status: 'done' },\n"
+        "]);\n"
+        "const evs = [\n"
+        "  { kind: 'final', task_id: 't1', seq: 2, payload: { text: 'r1' } },\n"
+        "  { kind: 'step', task_id: 'c1', seq: 3, payload: { step: 1 } },\n"
+        "  { kind: 'final', task_id: 't2', seq: 6, payload: { text: 'r2' } },\n"
+        "];\n"
+        "for (const ev of evs) { feed.applyEvent(ev); }\n"
+        "const order = feed.inner.children.map((el) => el.dataset.taskId);\n"
+        "process.stdout.write(JSON.stringify({ order }));"
+    )
+    assert out["order"] == ["t1", "c1", "t2"]
+
+
 def test_stream_view_reuses_settled_dom_and_updates_changed_tail() -> None:
     out = _run_node(
         f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"

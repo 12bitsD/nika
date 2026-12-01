@@ -106,6 +106,7 @@ export class ThreadNavigator {
           session.noteSeq(ev.seq);
           feed.applyEvent(ev);
         }
+        feed.finishHistory();
       },
       onEvent: (ev) => feed.applyEvent(ev),
       onConnState: (text) => {

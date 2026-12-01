@@ -34,6 +34,8 @@ export class TurnView {
     this.stepsByNum = new Map();
     this.toolByStep = new Map();
     this.stepsSettled = false;
+    this.firstSeq = Number.POSITIVE_INFINITY;
+    this.placed = false;
 
     this.root = doc.createElement('section');
     this.root.className = 'turn';

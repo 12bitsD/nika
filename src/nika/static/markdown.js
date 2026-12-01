@@ -23,7 +23,7 @@ export const SANITIZE_CONFIG = Object.freeze({
   ALLOWED_ATTR: [
     'align', 'alt', 'checked', 'class', 'colspan', 'data-code-copy',
     'data-code-preview', 'data-lang', 'datetime', 'disabled', 'height',
-    'href', 'open', 'rel', 'reversed', 'rowspan', 'span', 'src',
+    'href', 'id', 'open', 'rel', 'reversed', 'rowspan', 'span', 'src',
     'start', 'style', 'target', 'title', 'type', 'width',
   ],
   ALLOW_DATA_ATTR: true,
@@ -67,9 +67,24 @@ function renderCodeToken({ text, lang }) {
   );
 }
 
+function headingSlug(text) {
+  return String(text || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]/gu, '')
+    .replace(/\s+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
 function buildRenderer({ escapeRawHtml }) {
   return {
     code: renderCodeToken,
+    heading({ tokens, depth }) {
+      const inner = this.parser.parseInline(tokens);
+      const slug = headingSlug(inner.replace(/<[^>]+>/g, ''));
+      const idAttr = slug ? ' id="md-' + escapeHtml(slug) + '"' : '';
+      return '<h' + depth + idAttr + '>' + inner + '</h' + depth + '>\n';
+    },
     html({ text }) {
       return escapeRawHtml ? escapeHtml(text) : text;
     },
@@ -118,6 +133,12 @@ function decodeCssEscapes(value) {
 }
 
 export function guardAttribute(_node, data) {
+  if (data.attrName === 'id') {
+    if (!String(data.attrValue || '').startsWith('md-')) {
+      data.keepAttr = false;
+    }
+    return;
+  }
   if (data.attrName === 'class') {
     const classes = String(data.attrValue || '').trim().split(/\s+/);
     if (!classes.every((cls) => SAFE_CLASS_RE.test(cls))) {
