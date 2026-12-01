@@ -167,10 +167,4 @@ export function createMarkdownRenderer({ sanitize } = {}) {
   return render;
 }
 
-const defaultRender = createMarkdownRenderer();
-
-export function renderMarkdown(text) {
-  return defaultRender(text);
-}
-
-renderMarkdown.blocks = (text) => defaultRender.blocks(text);
+export const renderMarkdown = createMarkdownRenderer();

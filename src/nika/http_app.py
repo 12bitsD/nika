@@ -27,7 +27,7 @@ from .db import NikaLedger
 from .events import OutputEventBus
 from .feishu import FeishuAdapter
 from .http_attachments import AttachmentApi
-from .http_auth import _auth_routes
+from .http_auth import _auth_routes, _require_web_auth
 from .http_client_api import ClientThreadApi
 from .http_webhooks import _build_feishu_route, _build_pocket_route
 from .pocket import PocketAdapter
@@ -78,12 +78,20 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
             load_web_asset("sw.js"), media_type="application/javascript"
         )
 
+    async def handle_status(request: Request) -> Response:
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        info = deps.status_provider() if deps.status_provider else {"ok": True}
+        return JSONResponse(info)
+
     routes: list[BaseRoute] = [
         Route("/", handle_index, methods=["GET"]),
         Mount("/static", app=create_static_app(), name="static"),
         Route("/manifest.webmanifest", handle_manifest, methods=["GET"]),
         Route("/sw.js", handle_sw, methods=["GET"]),
         Route("/healthz", handle_healthz, methods=["GET"]),
+        Route("/api/status", handle_status, methods=["GET"]),
         Route("/webhooks/feishu", _build_feishu_route(deps), methods=["POST"]),
         Route("/webhooks/pocket", _build_pocket_route(deps), methods=["POST"]),
         *_auth_routes(deps),

@@ -19,7 +19,6 @@ import {
   SidebarView,
   ThreadListModel,
   buildStarterButton,
-  rememberThreadTitle,
   renderAgentOptions,
   renderSourceTabs,
   renderStarterLists,
@@ -46,6 +45,7 @@ class NikaApp {
     this.doc = doc;
     this.win = win;
     this.curTheme = 'amber';
+    this.api = this.api.bind(this);
     this.initModules();
   }
 
@@ -54,13 +54,13 @@ class NikaApp {
     this.model = new ThreadListModel();
     this.sidebar = new SidebarView(doc, this.model);
     this.session = new ThreadSession({
-      fetchImpl: (url, opt) => this.api(url, opt),
+      fetchImpl: this.api,
       eventSourceFactory: (url) => new EventSource(url),
     });
     this.feed = new FeedView(doc, byId('feed'), {
       bootStarters: () => this.bootStarters(),
       onUserPrompt: (text) => {
-        rememberThreadTitle(this.nav.curThread, text);
+        this.model.rememberTitle(this.nav.curThread, text);
         this.nav.syncTitlebar();
       },
       onRunning: (running, label) => setRunningUi(doc, running, label),
@@ -68,6 +68,7 @@ class NikaApp {
       onSettled: () => this.nav.refresh(),
     });
     this.composer = new ComposerController(doc, createComposerHooks(this));
+    this.paletteActions = createPaletteActions(this);
     this.palette = new CommandPalette(
       doc,
       {
@@ -76,7 +77,7 @@ class NikaApp {
         list: byId('paletteList'),
         slashMenu: byId('slashMenu'),
       },
-      createPaletteActions(this),
+      this.paletteActions,
     );
     this.initActions();
   }
@@ -90,11 +91,11 @@ class NikaApp {
       session: this.session,
       composer: this.composer,
       palette: this.palette,
-      api: (url, opt) => this.api(url, opt),
+      api: this.api,
       setMobilePage: (page) => this.setMobilePage(page),
     });
     this.actions = new ThreadActions(this.doc, {
-      api: (url, opt) => this.api(url, opt),
+      api: this.api,
       feed: this.feed,
       session: this.session,
       model: this.model,
@@ -113,7 +114,6 @@ class NikaApp {
       stopCurrent: () => byId(IDS.stopBtn).click(),
       showHelp: () => this.showHelp(),
     });
-    this.paletteActions = createPaletteActions(this);
   }
 
   isMobile() {
@@ -233,7 +233,7 @@ class NikaApp {
       stopCurrent: () => postControl(
         this.nav.curThread,
         { action: 'stop' },
-        (url, opt) => this.api(url, opt),
+        this.api,
       ),
       decide: (d) => this.actions.decide(d),
     });
