@@ -790,6 +790,102 @@ def test_internal_anchor_prefers_own_turn_on_duplicate_headings() -> None:
     assert out["scrolled"] == ["own-turn"]
 
 
+def test_decide_guards_double_click_and_keeps_newer_approval() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ ThreadActions }} from '{_STATIC}thread_actions.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "let posts = 0;\n"
+        "let release = null;\n"
+        "const gate = new Promise((r) => { release = r; });\n"
+        "const notices = [];\n"
+        "const actions = new ThreadActions(fakeDoc, {\n"
+        "  feed, currentThread: () => 'web:a', session: { generation: 1 },\n"
+        "  api: async () => {\n"
+        "    posts++;\n"
+        "    await gate;\n"
+        "    return { ok: true, json: async () => ({ ok: true }) };\n"
+        "  },\n"
+        "  notify: (msg) => notices.push(msg),\n"
+        "});\n"
+        "const ask = (text) => feed.applyEvent({\n"
+        "  kind: 'need_decision', task_id: 't1', payload: { approval_id: 't1', text },\n"
+        "});\n"
+        "ask('first?');\n"
+        "const p1 = actions.decide('approve');\n"
+        "const p2 = actions.decide('approve');\n"
+        "ask('second?');\n"
+        "release();\n"
+        "await Promise.all([p1, p2]);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  posts, notices, approvalStillOpen: feed.approvalId,\n"
+        "}));"
+    )
+    assert out["posts"] == 1
+    assert out["notices"] == []
+    assert out["approvalStillOpen"] == "t1"
+
+
+def test_archive_relies_on_sse_notice_without_duplicate() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ ThreadActions }} from '{_STATIC}thread_actions.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "const actions = new ThreadActions(fakeDoc, {\n"
+        "  closePalette: () => {}, currentThread: () => 'web:a',\n"
+        "  session: { generation: 1 },\n"
+        "  api: async () => {\n"
+        "    feed.applyEvent({\n"
+        "      kind: 'state_sync', task_id: '',\n"
+        "      payload: { state: 'archived', source: 'web' },\n"
+        "    });\n"
+        "    return { ok: true, json: async () => ({ ok: true }) };\n"
+        "  },\n"
+        "  refreshThreads: async () => {},\n"
+        "  notify: (msg) => feed.appendSystem(msg),\n"
+        "});\n"
+        "await actions.archiveCurrent();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  sysLines: feed.inner.children\n"
+        "    .filter((el) => el.className === 'sys-line')\n"
+        "    .map((el) => el.textContent),\n"
+        "}));"
+    )
+    assert out["sysLines"] == ["sys: archived · web"]
+
+
+def test_empty_hash_anchor_does_not_throw() -> None:
+    out = _run_node(
+        f"import {{ bindInternalAnchors }} from '{_STATIC}controls.js';\n"
+        "const root = new FakeEl();\n"
+        "const turn = new FakeEl('section');\n"
+        "turn.className = 'turn';\n"
+        "turn.querySelector = (sel) => {\n"
+        "  if (sel === '#') { throw new SyntaxError('bad selector'); }\n"
+        "  return null;\n"
+        "};\n"
+        "const link = new FakeEl('a');\n"
+        "link.setAttribute('href', '#');\n"
+        "turn.appendChild(link);\n"
+        "root.appendChild(turn);\n"
+        "bindInternalAnchors(root, fakeDoc);\n"
+        "let prevented = false;\n"
+        "root.listeners.click({\n"
+        "  target: link, preventDefault: () => { prevented = true; },\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({ prevented }));"
+    )
+    assert out["prevented"] is True
+
+
 def test_archive_requires_explicit_ok_from_server() -> None:
     out = _run_node(
         f"import {{ ThreadActions }} from '{_STATIC}thread_actions.js';\n"

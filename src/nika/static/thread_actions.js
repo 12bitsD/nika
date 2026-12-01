@@ -5,6 +5,7 @@ export class ThreadActions {
   constructor(doc, deps) {
     this.doc = doc;
     this.deps = deps;
+    this.deciding = false;
   }
 
   async runControl(body, label) {
@@ -35,22 +36,26 @@ export class ThreadActions {
   async archiveCurrent() {
     this.deps.closePalette();
     const isCurrent = await this.runControl({ action: 'archive' }, '归档');
-    if (!isCurrent) {
-      return;
-    }
-    await this.deps.refreshThreads();
-    if (isCurrent()) {
-      this.deps.notify('sys: archived · web');
+    if (isCurrent) {
+      await this.deps.refreshThreads();
     }
   }
 
   async decide(decision) {
-    const { feed } = this.deps;
-    const approval = feed.approvalId;
-    const body = { action: 'decide', decision, approval_id: approval };
-    const isCurrent = await this.runControl(body, '拍板');
-    if (isCurrent?.() && feed.approvalId === approval) {
-      feed.clearApproval();
+    if (this.deciding) {
+      return;
+    }
+    this.deciding = true;
+    try {
+      const { feed } = this.deps;
+      const seq = feed.approvalSeq;
+      const body = { action: 'decide', decision, approval_id: feed.approvalId };
+      const isCurrent = await this.runControl(body, '拍板');
+      if (isCurrent?.() && feed.approvalSeq === seq) {
+        feed.clearApproval();
+      }
+    } finally {
+      this.deciding = false;
     }
   }
 

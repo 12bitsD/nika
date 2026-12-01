@@ -33,6 +33,7 @@ export class FeedView {
     this.dirtyTurns = new Set();
     this.activeTasks = new Set();
     this.approvalId = '';
+    this.approvalSeq = 0;
     this.replaying = false;
     this.scroller = new SmartScrollController(doc, feedEl);
     this.codePreview = new CodePreviewController(doc, feedEl);
@@ -273,6 +274,7 @@ export class FeedView {
 
   onDecision(ev) {
     const p = ev.payload || {};
+    this.approvalSeq += 1;
     this.approvalId = p.approval_id || ev.task_id || 'default';
     this.settleTurn(this.ensureEventTurn(ev), {
       text: p.text || '', label: 'waiting',
