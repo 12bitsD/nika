@@ -27,6 +27,7 @@ from .contracts import (
     IngressSource,
     OutputEvent,
     OutputEventKind,
+    ReplyTarget,
     ReportStatus,
     SpecialistId,
     TaskKind,
@@ -378,6 +379,18 @@ _ACTIVE_SESSION_TASK_SQL = (
 
 def _is_feishu_source(source: str) -> bool:
     return source == IngressSource.FEISHU.value or source.startswith("feishu_")
+
+
+def _thread_reply_target_locked(
+    conn: sqlite3.Connection, thread_key: str
+) -> ReplyTarget | None:
+    rt_row = conn.execute(
+        "SELECT reply_target_json FROM tasks WHERE thread_key = ? "
+        "AND reply_target_json IS NOT NULL "
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (thread_key,),
+    ).fetchone()
+    return _decode_target(rt_row["reply_target_json"]) if rt_row else None
 
 
 def _resolve_card_focus(
@@ -1112,10 +1125,15 @@ class NikaLedger:
                     and approval_scope is not None
                 ):
                     scope = _validated_approval_scope(approval_scope)
+                guard = (
+                    " AND status = 'queued'"
+                    if status == TaskStatus.RUNNING
+                    else ""
+                )
                 conn.execute(
                     "UPDATE tasks SET status = ?, "
                     "pending_approval_scope = ?, updated_at = ? "
-                    "WHERE task_id = ?",
+                    f"WHERE task_id = ?{guard}",
                     (status.value, scope, now, task_id),
                 )
                 if status == TaskStatus.INTERRUPTED:
@@ -1264,16 +1282,9 @@ class NikaLedger:
             if reuse_resident
             else None
         )
-        reply_target = task.reply_target
-        if reply_target is None:
-            rt_row = self._conn.execute(
-                "SELECT reply_target_json FROM tasks WHERE thread_key = ? "
-                "AND reply_target_json IS NOT NULL "
-                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                (task.thread_key,),
-            ).fetchone()
-            if rt_row is not None:
-                reply_target = _decode_target(rt_row["reply_target_json"])
+        reply_target = task.reply_target or _thread_reply_target_locked(
+            self._conn, task.thread_key
+        )
         child = self._insert_task_locked(
             ChildTaskSpec(
                 parent_task_id=task.task_id,
@@ -1923,6 +1934,14 @@ class NikaLedger:
             "SELECT * FROM tasks WHERE session_id = ? "
             "ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (session_id,),
+        )
+
+    async def get_thread_reply_target(
+        self, thread_key: str
+    ) -> ReplyTarget | None:
+        """Return the most recent external reply target seen on thread_key."""
+        return await self._locked(
+            lambda: _thread_reply_target_locked(self._conn, thread_key)
         )
 
     async def get_active_task(self, thread_key: str) -> TaskRecord | None:

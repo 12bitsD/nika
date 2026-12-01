@@ -383,8 +383,16 @@ class NikaScheduler:
         return await self._runs.wait_settled(active.task_id)
 
     async def _restore_focus_after_dispatch(
-        self, parent: TaskRecord, spec_id: SpecialistId
+        self,
+        parent: TaskRecord,
+        spec_id: SpecialistId,
+        *,
+        settled: TaskRecord | None,
     ) -> None:
+        if settled is not None and settled.report_status == (
+            ReportStatus.NEED_DECISION
+        ):
+            return
         restored = await self._deps.ledger.compare_and_set_focus_specialist(
             parent.thread_key, str(spec_id), "main"
         )
@@ -427,11 +435,14 @@ class NikaScheduler:
         await self._emit_focus_switch(
             parent.thread_key, child, specialist=str(spec_id), source="dispatch"
         )
+        settled: TaskRecord | None = None
         try:
             self._runs.ensure_session(child.session_id)
             settled = await self._runs.wait_settled(child.task_id)
         finally:
-            await self._restore_focus_after_dispatch(parent, spec_id)
+            await self._restore_focus_after_dispatch(
+                parent, spec_id, settled=settled
+            )
         return _format_child_report(spec_id, settled)
 
     async def _handle_dispatch_tool(
@@ -1226,6 +1237,13 @@ class NikaScheduler:
 
     async def _approve_decision(self, ctx: DecisionContext) -> dict[str, Any]:
         task, action = ctx.task, ctx.action
+        reply_target = (
+            task.reply_target
+            or await self._deps.ledger.get_thread_reply_target(
+                action.thread_key
+            )
+            or ReplyTarget(ReplyKind.WEB_ONLY)
+        )
         outcome = await self._ingest(
             IngressEnvelope(
                 event_id=(
@@ -1234,8 +1252,7 @@ class NikaScheduler:
                 source=action.source,
                 thread_key=action.thread_key,
                 prompt=f"[Decision from {action.source}: {ctx.note}]",
-                reply_target=task.reply_target
-                or ReplyTarget(ReplyKind.WEB_ONLY),
+                reply_target=reply_target,
                 actor_id=action.actor_id,
                 requested_specialist=str(task.specialist),
             ),
@@ -1316,9 +1333,9 @@ class NikaScheduler:
         open_tasks = await self._deps.ledger.list_open_card_tasks(thread_key)
         if not open_tasks:
             return False
+        await self._deps.ledger.cancel_open_card_tasks(thread_key)
         for sid in {t.session_id for t in open_tasks}:
             await self._runs.cancel_session(sid)
-        await self._deps.ledger.cancel_open_card_tasks(thread_key)
         self._runs.wake_all()
         return True
 

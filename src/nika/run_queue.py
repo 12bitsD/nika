@@ -146,6 +146,7 @@ class RunQueue:
                 if t is None or t.status not in _OPEN_STATUSES:
                     return t
                 await ev.wait()
+                ev.clear()
         finally:
             self._settled_events.pop(task_id, None)
 
