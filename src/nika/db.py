@@ -375,6 +375,12 @@ _ACTIVE_SESSION_TASK_SQL = (
     "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, "
     "created_at ASC, rowid ASC LIMIT 1"
 )
+_NO_OPEN_CARD_TASKS_SQL = (
+    "NOT EXISTS (SELECT 1 FROM tasks open_t "
+    "WHERE open_t.thread_key = threads.thread_key "
+    "AND open_t.kind != 'consult' "
+    "AND open_t.status IN ('queued', 'running', 'need_decision', 'blocked'))"
+)
 
 
 def _is_feishu_source(source: str) -> bool:
@@ -1637,6 +1643,7 @@ class NikaLedger:
                 "WHERE dreamed_at IS NULL "
                 "AND purged_at IS NULL "
                 "AND active_task_id IS NULL "
+                f"AND {_NO_OPEN_CARD_TASKS_SQL} "
                 "AND last_session_id IS NOT NULL "
                 "ORDER BY updated_at ASC"
             )
@@ -1664,6 +1671,7 @@ class NikaLedger:
                     "AND dreamed_at IS NOT NULL "
                     "AND purged_at IS NULL "
                     "AND active_task_id IS NULL "
+                    f"AND {_NO_OPEN_CARD_TASKS_SQL} "
                     "AND (exported_at IS NOT NULL "
                     "OR (julianday('now') - julianday(archived_at)) >= ?)",
                     (float(retention_days),),
