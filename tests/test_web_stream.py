@@ -96,6 +96,46 @@ def test_smooth_stream_preserves_list_fence_indent_and_nested_pre() -> None:
     )
 
 
+def test_smooth_stream_handles_quote_close_and_inline_html_start() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        "const quote = '> ```js\\n> code\\n> ```\\n\\nExplanation paragraph.';\n"
+        "const br = '<br>\\n```python\\n\\nflags = a |';\n"
+        "const span = '<span>x</span>\\n````markdown\\n\\n```\\ninner\\n```\\n\\n' +\n"
+        "  '````\\n\\nConclusion.';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  quote: smoothStreamingText(quote),\n"
+        "  br: smoothStreamingText(br),\n"
+        "  span: smoothStreamingText(span),\n"
+        "}));"
+    )
+    assert out["quote"] == "> ```js\n> code\n> ```\n\nExplanation paragraph."
+    assert out["br"] == "<br>\n```python\n\nflags = a |\n```"
+    assert out["span"] == (
+        "<span>x</span>\n````markdown\n\n```\ninner\n```\n\n````\n\nConclusion."
+    )
+
+
+def test_smart_scroll_does_not_snap_back_during_pending_user_scroll() -> None:
+    out = _run_node(
+        f"import {{ SmartScrollController }} from '{_STATIC}smart_scroll.js';\n"
+        "const el = new FakeEl();\n"
+        "el.clientHeight = 400;\n"
+        "el.scrollHeight = 2000;\n"
+        "const sc = new SmartScrollController(fakeDoc, el);\n"
+        "sc.scrollToBottom();\n"
+        "el.scrollTop = 1200;\n"
+        "sc.follow();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  top: el.scrollTop, pinned: sc.pinned,\n"
+        "  pill: !sc.pill.className.includes('hidden'),\n"
+        "}));"
+    )
+    assert out["top"] == 1200
+    assert out["pinned"] is False
+    assert out["pill"] is True
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"

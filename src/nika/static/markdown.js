@@ -202,12 +202,16 @@ const CONTAINER_TAGS = new Set(
   SANITIZE_CONFIG.ALLOWED_TAGS.filter((t) => !NON_CONTAINER_TAGS.has(t)),
 );
 const HTML_COMMENT_RE = /<!--[\s\S]*?(?:-->|$)/g;
+const RAW_TEXT_BLOCK_RE =
+  /<(pre|code|kbd|script|style|textarea)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 const HTML_TAG_RE =
   /<(\/?)([a-z][a-z0-9]*)\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
 
 function htmlDepthDelta(raw) {
   let delta = 0;
-  const clean = raw.replace(HTML_COMMENT_RE, '');
+  const clean = raw
+    .replace(HTML_COMMENT_RE, '')
+    .replace(RAW_TEXT_BLOCK_RE, '');
   for (const [full, closing, name] of clean.matchAll(HTML_TAG_RE)) {
     const tag = name.toLowerCase();
     if (!CONTAINER_TAGS.has(tag) || full.endsWith('/>')) {

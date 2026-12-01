@@ -790,6 +790,34 @@ def test_internal_anchor_prefers_own_turn_on_duplicate_headings() -> None:
     assert out["scrolled"] == ["own-turn"]
 
 
+def test_composer_submit_lock_is_scoped_per_thread() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const urls = [];\n"
+        "let release = null;\n"
+        "const gate = new Promise((r) => { release = r; });\n"
+        "const composer = new ComposerController(fakeDoc, {\n"
+        "  api: async (url) => {\n"
+        "    urls.push(url);\n"
+        "    if (url.includes('web%3Aa')) { await gate; }\n"
+        "    return { ok: true, json: async () => ({ ok: true, task_id: 't' }) };\n"
+        "  },\n"
+        "  currentThread: () => 'web:a', notify: () => {},\n"
+        "  onSettled: () => {}, onSent: () => {},\n"
+        "});\n"
+        "composer.input.value = 'msg a';\n"
+        "const pa = composer.submit('web:a', () => true);\n"
+        "composer.input.value = 'msg b';\n"
+        "const pb = composer.submit('web:b', () => false);\n"
+        "await pb;\n"
+        "release();\n"
+        "await pa;\n"
+        "process.stdout.write(JSON.stringify({ urls }));"
+    )
+    assert len(out["urls"]) == 2
+    assert any("web%3Ab" in u for u in out["urls"])
+
+
 def test_decide_guards_double_click_and_keeps_newer_approval() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"

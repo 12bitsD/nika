@@ -1753,6 +1753,10 @@ def test_web_ui_shell_has_module_entry_landmarks_and_themes() -> None:
     )
     assert "white-space: nowrap" not in sys_rule
     assert "overflow-wrap: anywhere" in sys_rule
+    assert (
+        ".user-line > span:last-child, .decision-text {"
+        " min-width: 0; overflow-wrap: anywhere; }" in css
+    )
     assert "prefers-reduced-motion" in css
 
 
