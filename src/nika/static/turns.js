@@ -6,11 +6,7 @@ import { SYS_TURN } from './store.js';
 import { TurnView } from './turn_view.js';
 
 const TERMINAL_SYNC_STATES = new Set([
-  'stopped',
-  'decided',
-  'interrupted',
-  'archived',
-  'settled',
+  'stopped', 'decided', 'interrupted', 'archived', 'settled',
 ]);
 const APPROVAL_CLEAR_STATES = new Set(['decided', 'stopped']);
 
@@ -209,8 +205,14 @@ export class FeedView {
     this.syncRunning();
   }
 
-  onStep(ev) {
+  ensureEventTurn(ev) {
     const view = this.ensureTurn(ev.task_id, ev.specialist);
+    view.setCreatedAt(ev.created_at);
+    return view;
+  }
+
+  onStep(ev) {
+    const view = this.ensureEventTurn(ev);
     view.recordStep(ev.payload || {});
     this.markActive(ev.task_id, ev.specialist);
   }
@@ -227,7 +229,7 @@ export class FeedView {
   }
 
   onDelta(ev) {
-    const view = this.ensureTurn(ev.task_id, ev.specialist);
+    const view = this.ensureEventTurn(ev);
     view.appendDelta(ev.payload?.delta);
     this.markActive(ev.task_id, ev.specialist);
     this.dirtyTurns.add(view);
@@ -260,7 +262,7 @@ export class FeedView {
   }
 
   onFinal(ev) {
-    const view = this.ensureTurn(ev.task_id, ev.specialist);
+    const view = this.ensureEventTurn(ev);
     this.settleTurn(view, ev.payload?.text || '', 'done');
     this.clearApproval();
     this.markInactive(ev.task_id);
@@ -269,7 +271,7 @@ export class FeedView {
 
   onDecision(ev) {
     const p = ev.payload || {};
-    const view = this.ensureTurn(ev.task_id, ev.specialist);
+    const view = this.ensureEventTurn(ev);
     this.approvalId = p.approval_id || ev.task_id || 'default';
     this.settleTurn(view, p.text || '', 'waiting');
     this.markInactive(ev.task_id);
@@ -278,7 +280,7 @@ export class FeedView {
 
   onError(ev) {
     const p = ev.payload || {};
-    const view = this.ensureTurn(ev.task_id, ev.specialist);
+    const view = this.ensureEventTurn(ev);
     const box = this.doc.createElement('div');
     box.className = 'err-box';
     box.textContent = '✗ ' + (p.error || p.text || 'unknown error');
@@ -291,7 +293,7 @@ export class FeedView {
   onAttachment(ev) {
     const p = ev.payload || {};
     if (p.url) {
-      this.ensureTurn(ev.task_id, ev.specialist).attach(p);
+      this.ensureEventTurn(ev).attach(p);
     }
   }
 

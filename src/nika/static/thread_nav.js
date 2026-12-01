@@ -24,9 +24,8 @@ export class ThreadNavigator {
     return desktop || mobile;
   }
 
-  async refresh(query) {
-    const { model, api, palette } = this.deps;
-    const seq = ++this.refreshSeq;
+  threadsUrl(term) {
+    const { model } = this.deps;
     const qs = new URLSearchParams();
     if (model.sourceFilter) {
       qs.set('source', model.sourceFilter);
@@ -34,12 +33,18 @@ export class ThreadNavigator {
     if (model.showArchived) {
       qs.set('include_archived', '1');
     }
-    const term = String(query ?? this.currentSearchQuery()).trim();
     if (term) {
       qs.set('q', term);
     }
+    return '/api/threads?' + qs;
+  }
+
+  async refresh(query) {
+    const { model, api, palette } = this.deps;
+    const seq = ++this.refreshSeq;
+    const term = String(query ?? this.currentSearchQuery()).trim();
     try {
-      const r = await api('/api/threads?' + qs);
+      const r = await api(this.threadsUrl(term));
       if (!r.ok || seq !== this.refreshSeq) {
         return;
       }
@@ -58,21 +63,11 @@ export class ThreadNavigator {
   }
 
   async refreshPalette(query = '') {
-    const { model, api, palette } = this.deps;
+    const { api, palette } = this.deps;
     const seq = ++this.paletteSeq;
-    const qs = new URLSearchParams();
-    if (model.sourceFilter) {
-      qs.set('source', model.sourceFilter);
-    }
-    if (model.showArchived) {
-      qs.set('include_archived', '1');
-    }
     const term = String(query || '').trim();
-    if (term) {
-      qs.set('q', term);
-    }
     try {
-      const r = await api('/api/threads?' + qs);
+      const r = await api(this.threadsUrl(term));
       const d = r.ok ? await r.json() : {};
       if (seq !== this.paletteSeq) {
         return;

@@ -630,6 +630,32 @@ def test_palette_refresh_keeps_sidebar_search_results_intact() -> None:
     assert out["hits"] == ["○ 今天吃什么"]
 
 
+def test_slash_menu_enter_runs_highlighted_command() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        "const pEls = {\n"
+        "  overlay: new FakeEl(), input: new FakeEl(),\n"
+        "  list: new FakeEl(), slashMenu: new FakeEl(),\n"
+        "};\n"
+        "const picked = [];\n"
+        "const palette = new CommandPalette(fakeDoc, pEls, {\n"
+        "  slashCommands: () => [\n"
+        "    { cmd: '/new', run: () => picked.push('new') },\n"
+        "    { cmd: '/sessions', run: () => picked.push('sessions') },\n"
+        "  ],\n"
+        "  clearComposer: () => {},\n"
+        "});\n"
+        "palette.updateSlash('/');\n"
+        "palette.handleSlashKey({ key: 'ArrowDown', preventDefault: () => {} });\n"
+        "const handled = palette.handleSlashKey({\n"
+        "  key: 'Enter', shiftKey: false, preventDefault: () => {},\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({ handled, picked }));"
+    )
+    assert out["handled"] is True
+    assert out["picked"] == ["sessions"]
+
+
 def test_global_ui_uses_injected_doc_without_global_document() -> None:
     out = _run_node(
         f"import {{ bindGlobalUi }} from '{_STATIC}controls.js';\n"

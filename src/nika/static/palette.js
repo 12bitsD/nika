@@ -277,6 +277,11 @@ export class CommandPalette {
       this.pickSlash(this.slashIndex);
       return true;
     }
+    if (event.key === 'Enter' && !event.shiftKey && !isImeComposing(event)) {
+      event.preventDefault();
+      this.pickSlash(this.slashIndex);
+      return true;
+    }
     if (event.key === 'Escape') {
       event.preventDefault();
       this.hideSlash();
