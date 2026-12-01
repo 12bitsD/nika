@@ -577,7 +577,15 @@ async def serve_async(
                     sched._register_orchestration_tools()
                     _apply_boot_grants(deps.runtime, next_cfg)
                     sched.set_tool_disclosure(next_cfg.runtime.tool_disclosure)
-                    sched.set_dispatch_mode(next_cfg.runtime.dispatch_mode)
+                    next_mode = next_cfg.runtime.dispatch_mode
+                    if previous_tasks and next_mode != sched.dispatch_mode:
+                        logger.warning(
+                            "Defer dispatch_mode switch to '%s' until "
+                            "in-flight tasks finish",
+                            next_mode,
+                        )
+                    else:
+                        sched.set_dispatch_mode(next_mode)
                     resources.active_provider = next_provider
                     resources.provider_http = next_http
                     sched.set_provider(next_provider)

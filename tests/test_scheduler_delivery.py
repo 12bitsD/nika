@@ -30,6 +30,7 @@ from nextloop import (
     ModelResponse,
     NewEvent,
     SQLiteEventStore,
+    SurfaceOp,
     ToolCall,
     ToolConfig,
     ToolContext,
@@ -1566,11 +1567,50 @@ async def test_orchestrate_recover_settles_running_child_before_parent(
             seq + 1,
             [
                 NewEvent(
+                    EventType.TURN_START,
+                    turn + 1,
+                    0,
+                    payload={"input_id": "in_flight_child"},
+                ),
+                NewEvent(
                     EventType.USER_MESSAGE,
                     turn + 1,
                     0,
+                    surface_op=SurfaceOp.APPEND,
                     payload={"input_id": "in_flight_child", "content": "wip"},
-                )
+                ),
+                NewEvent(EventType.STEP_START, turn + 1, 1, payload={}),
+                NewEvent(
+                    EventType.ASSISTANT_MESSAGE,
+                    turn + 1,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "call_id": "call_unresolved",
+                                    "name": "bash",
+                                    "arguments": '{"command":"echo wip"}',
+                                }
+                            ],
+                        }
+                    },
+                ),
+                NewEvent(
+                    EventType.TOOL_CALL,
+                    turn + 1,
+                    1,
+                    payload={
+                        "call_id": "call_unresolved",
+                        "operation_id": "op_unresolved",
+                        "name": "bash",
+                        "arguments": '{"command":"echo wip"}',
+                        "resources": [],
+                    },
+                ),
             ],
         )
         for t in agents:
@@ -1582,6 +1622,14 @@ async def test_orchestrate_recover_settles_running_child_before_parent(
         coder_after = next(t for t in settled if str(t.specialist) == "coder")
         assert coder_after.status == TaskStatus.INTERRUPTED
         assert await h.ledger.get_active_task(tk) is None
+        events = await h.sched._deps.store.load_surface(coder.session_id)
+        repaired = [
+            e
+            for e in events
+            if e.event_type == EventType.TOOL_RESULT
+            and e.payload.get("call_id") == "call_unresolved"
+        ]
+        assert len(repaired) == 1
 
 
 class _HangingCoderProvider:
@@ -2546,3 +2594,206 @@ async def test_orchestrate_steer_emits_event_for_history_replay(
         ]
         assert len(steers) == 1
         assert steers[0].payload["text"] == "steer note replay"
+
+
+async def test_handoff_mode_explicit_target_mints_fresh_session(
+    tmp_path: Path,
+) -> None:
+    provider = _MainHandoffProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        tk = "web:legacy_target_ho"
+        old = await h.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_old",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.INGRESS,
+                specialist="coder",
+                depth=0,
+                prompt="old coder",
+            )
+        )
+        await h.ledger.settle_delivered(old.task_id, "fm_old", "done")
+        running = await h.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_run",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.INGRESS,
+                specialist="coder",
+                depth=0,
+                prompt="running coder",
+            )
+        )
+        await h.ledger.set_task_status(running.task_id, TaskStatus.RUNNING)
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:lth_1",
+                source="web",
+                thread_key=tk,
+                prompt="handoff to coder",
+                requested_specialist="main",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        assert provider.coder_calls == 1
+        tasks = await h.ledger.list_tasks_for_thread(tk)
+        ho = next(
+            t
+            for t in tasks
+            if t.kind == TaskKind.DISPATCH and str(t.specialist) == "coder"
+        )
+        assert ho.session_id != running.session_id
+        assert ho.session_id != old.session_id
+
+
+class _FeishuSharedCardProvider:
+    def __init__(self, mode: str) -> None:
+        self.mode = mode
+        self.coder_started = asyncio.Event()
+        self.release_coder = asyncio.Event()
+
+    async def _coder(self, user_p: str, cancel: asyncio.Event) -> ModelResponse:
+        if self.mode == "decide":
+            status = "done" if "Decision" in user_p else "need_decision"
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "r_c",
+                        "report_task",
+                        json.dumps({"status": status, "summary": "need push"}),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if self.mode == "block":
+            self.coder_started.set()
+            await self.release_coder.wait()
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "r_c", "report_task", '{"status":"done","summary":"ok"}'
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt
+        sys_p = request.messages[0].content or ""
+        user_p = request.messages[-1].content or ""
+        if "你是 coder" in sys_p:
+            return await self._coder(user_p, cancel)
+        if "你是 `doc_research`" in sys_p:
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "r_d",
+                        "report_task",
+                        '{"status":"done","summary":"doc direct done"}',
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if self.mode == "main_handoff":
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "r_m",
+                        "report_task",
+                        '{"status":"handoff","target":"coder",'
+                        '"summary":"coder takes over"}',
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if any(m.role == "tool" for m in request.messages):
+            return ModelResponse(
+                content="please approve push", finish_reason=FinishReason.STOP
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "d_1",
+                    "dispatch_task",
+                    '{"specialist":"coder","goal":"work"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+def _feishu_ingress(tk: str, eid: str, prompt: str) -> IngressEnvelope:
+    return IngressEnvelope(
+        event_id=eid,
+        source="feishu",
+        thread_key=tk,
+        prompt=prompt,
+        reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, channel_id="oc_room"),
+    )
+
+
+async def test_orchestrate_child_need_decision_renders_feishu_approval_buttons(
+    tmp_path: Path,
+) -> None:
+    provider = _FeishuSharedCardProvider("decide")
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "feishu:thread:om_decide"
+        await h.sched.ingest(_feishu_ingress(tk, "feishu:om_d1", "deploy"))
+        await h.sched.drain()
+        coder = next(
+            t
+            for t in await h.ledger.get_card_agents(tk)
+            if str(t.specialist) == "coder"
+        )
+        finals = [s for s in h.tx.action_card_states if s[2] == "need_decision"]
+        assert len(finals) == 1
+        assert finals[0][3] == coder.task_id
+
+
+async def test_orchestrate_direct_chat_does_not_finalize_parent_card(
+    tmp_path: Path,
+) -> None:
+    provider = _FeishuSharedCardProvider("block")
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "feishu:thread:om_shared"
+        await h.sched.ingest(_feishu_ingress(tk, "feishu:om_s1", "start"))
+        await asyncio.wait_for(provider.coder_started.wait(), timeout=5)
+        await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key=tk,
+                source="feishu",
+                target="doc_research",
+            )
+        )
+        await h.sched.ingest(_feishu_ingress(tk, "feishu:om_s2", "hi doc"))
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+        assert all(s[2] != "final" for s in h.tx.action_card_states)
+        assert len(h.tx.created_cards) == 1
+        provider.release_coder.set()
+        await h.sched.drain()
+        finals = [s for s in h.tx.action_card_states if s[2] == "final"]
+        assert len(finals) == 1
+
+
+async def test_orchestrate_main_explicit_handoff_finalizes_owned_card(
+    tmp_path: Path,
+) -> None:
+    provider = _FeishuSharedCardProvider("main_handoff")
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "feishu:thread:om_mho"
+        await h.sched.ingest(_feishu_ingress(tk, "feishu:om_m1", "handoff"))
+        await h.sched.drain()
+        assert any(
+            "coder takes over" in text for text in h.tx.final_card_texts
+        )

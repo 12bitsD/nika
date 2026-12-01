@@ -592,6 +592,8 @@ class LiveStatusCardSession:
         approval_id: str = "",
     ) -> str:
         async with self._lock:
+            if self._finalized:
+                return self.card_id or ""
             self._finalized = True
             try:
                 if self.card_id is None or self.degraded:
@@ -697,9 +699,14 @@ def derive_feishu_source(event: FeishuInboundEvent) -> IngressSource:
 
 class PreviewProgressBridge:
     def __init__(
-        self, card: LiveStatusCardSession, *, label: str = ""
+        self,
+        card: LiveStatusCardSession,
+        *,
+        label: str = "",
+        owns_card: bool = True,
     ) -> None:
         self.card = card
+        self.owns_card = owns_card
         self._label = f"[{label}] " if label else ""
         self._loop = asyncio.get_running_loop()
         self._lock = threading.Lock()

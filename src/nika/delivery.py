@@ -18,6 +18,7 @@ from .contracts import (
     ReplyKind,
     ReplyTarget,
     ReportStatus,
+    SpecialistId,
     TaskKind,
     TaskStatus,
 )
@@ -216,7 +217,17 @@ class TaskDeliveryOwner:
             ReportStatus.HANDOFF,
             ReportStatus.DISPATCHED,
         )
-        if task.kind != TaskKind.CONSULT and not handed_over:
+        if task.kind == TaskKind.CONSULT:
+            return
+        if (
+            task.specialist == SpecialistId.MAIN
+            and task.report_status == ReportStatus.HANDOFF
+            and task.handoff_target
+        ):
+            await self._send_external(
+                task, f"↪ 转交 `{task.handoff_target}`：{text}", alert_reason
+            )
+        elif not handed_over:
             await self._send_external(task, text, alert_reason)
             await self._emit_final_event(
                 task, message, text=text, alert_reason=alert_reason
@@ -296,6 +307,21 @@ class TaskDeliveryOwner:
         if self._task.kind != TaskKind.CONSULT:
             await self._send_external(self._task, text, "failed", failure=True)
 
+    async def _resolve_card_decision(
+        self, task: TaskRecord, *, failure: bool
+    ) -> tuple[str, str]:
+        if failure:
+            return CardState.ERROR, ""
+        if task.report_status == ReportStatus.NEED_DECISION:
+            return CardState.NEED_DECISION, task.task_id
+        if self._deps.dispatch_mode == DispatchMode.ORCHESTRATE:
+            pending = await self._deps.ledger.get_latest_need_decision_task(
+                task.thread_key
+            )
+            if pending is not None:
+                return CardState.NEED_DECISION, pending.task_id
+        return CardState.FINAL, ""
+
     async def _send_feishu_card(
         self,
         task: TaskRecord,
@@ -304,13 +330,15 @@ class TaskDeliveryOwner:
         *,
         failure: bool,
     ) -> None:
-        state = CardState.ERROR if failure else CardState.FINAL
-        approval_id = ""
-        if not failure and task.report_status == ReportStatus.NEED_DECISION:
-            state = CardState.NEED_DECISION
-            approval_id = task.task_id
+        state, approval_id = await self._resolve_card_decision(
+            task, failure=failure
+        )
         card_bridge = self._card_bridge()
-        if card_bridge is not None:
+        if card_bridge is not None and not card_bridge.owns_card:
+            await card_bridge.card.emit_progress(
+                f"✓ [{task.specialist}] {state}"
+            )
+        elif card_bridge is not None:
             await card_bridge.card.finalize(
                 text, state=state, approval_id=approval_id
             )
