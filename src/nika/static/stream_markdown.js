@@ -2,8 +2,8 @@ import { renderMarkdown } from './markdown.js';
 
 const PARTIAL_FENCE_RE = /(^|\n)[ \t]*`{1,2}$/;
 const PENDING_TABLE_RE = /(^|\n\n)(?:[ \t]*\|[^\n]*|[^\n]*\|[ \t]*)$/;
-const FENCE_OPEN_RE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
-const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+const FENCE_LINE_RE = /^( *)(`{3,}|~{3,})(.*)$/;
+const LIST_MARKER_RE = /^( {0,3})((?:[*+-]|\d{1,9}[.)]))([ \t]+)/;
 const RAW_HTML_OPEN_RE = /^ {0,3}<(pre|script|style|textarea)\b/i;
 const HTML_BLOCK_TAGS =
   'address|article|aside|base|blockquote|body|caption|center|col|colgroup|' +
@@ -19,6 +19,28 @@ const QUOTE_PREFIX_RE = /^(?: {0,3}>[ \t]?)+/;
 const CONTAINER_PREFIX_RE =
   /^(?: {0,3}(?:(?:[*+-]|\d{1,9}[.)])[ \t]+|>[ \t]?))+/;
 
+function listContentIndent(line) {
+  const m = line.match(LIST_MARKER_RE);
+  if (!m) {
+    return -1;
+  }
+  return m[1].length + m[2].length + m[3].replace(/\t/g, '    ').length;
+}
+
+function matchFence(line, maxIndent, opening) {
+  const m = line.match(FENCE_LINE_RE);
+  if (!m || m[1].length > maxIndent) {
+    return null;
+  }
+  if (opening && m[2][0] === '`' && m[3].includes('`')) {
+    return null;
+  }
+  if (!opening && m[3].trim() !== '') {
+    return null;
+  }
+  return m;
+}
+
 class FenceTracker {
   constructor() {
     this.open = '';
@@ -26,6 +48,7 @@ class FenceTracker {
     this.prefix = '';
     this.rawTag = '';
     this.htmlBlock = false;
+    this.listIndent = 0;
   }
 
   scan(lines) {
@@ -55,9 +78,10 @@ class FenceTracker {
   }
 
   scanClose(line) {
-    const end = line.replace(CONTAINER_PREFIX_RE, '').match(FENCE_CLOSE_RE);
-    const sameChar = end && end[1][0] === this.open[0];
-    if (sameChar && end[1].length >= this.open.length) {
+    const text = line.replace(CONTAINER_PREFIX_RE, '');
+    const end = matchFence(text, this.listIndent + 3, false);
+    const sameChar = end && end[2][0] === this.open[0];
+    if (sameChar && end[2].length >= this.open.length) {
       this.open = '';
       this.indent = '';
       this.prefix = '';
@@ -66,7 +90,15 @@ class FenceTracker {
 
   scanOpen(line) {
     const quote = line.match(QUOTE_PREFIX_RE);
+    const list = listContentIndent(line);
+    if (list !== -1) {
+      this.listIndent = list;
+    }
     const text = line.replace(CONTAINER_PREFIX_RE, '');
+    const spaces = text.match(/^ */)[0].length;
+    if (text.trim() && list === -1 && spaces < this.listIndent) {
+      this.listIndent = 0;
+    }
     const raw = text.match(RAW_HTML_OPEN_RE);
     if (raw) {
       const tag = raw[1].toLowerCase();
@@ -77,8 +109,8 @@ class FenceTracker {
       this.htmlBlock = true;
       return;
     }
-    const start = text.match(FENCE_OPEN_RE);
-    if (start && (start[2][0] !== '`' || !start[3].includes('`'))) {
+    const start = matchFence(text, this.listIndent + 3, true);
+    if (start) {
       this.prefix = quote ? quote[0] : '';
       this.indent = start[1];
       this.open = start[2];

@@ -136,6 +136,29 @@ def test_smart_scroll_does_not_snap_back_during_pending_user_scroll() -> None:
     assert out["pill"] is True
 
 
+def test_smooth_stream_tracks_wide_list_content_indent_fences() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        "const wide = '10. Example:\\n\\n    ```text\\n\\n    | col1 | col2 |';\n"
+        "const closed = wide + '\\n    ```\\n\\nDone.';\n"
+        "const nested = '- outer\\n  - inner\\n\\n    ```js\\n    const a = `';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  wide: smoothStreamingText(wide),\n"
+        "  closed: smoothStreamingText(closed),\n"
+        "  nested: smoothStreamingText(nested),\n"
+        "}));"
+    )
+    assert out["wide"] == (
+        "10. Example:\n\n    ```text\n\n    | col1 | col2 |\n    ```"
+    )
+    assert out["closed"] == (
+        "10. Example:\n\n    ```text\n\n    | col1 | col2 |\n    ```\n\nDone."
+    )
+    assert out["nested"] == (
+        "- outer\n  - inner\n\n    ```js\n    const a = `\n    ```"
+    )
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
