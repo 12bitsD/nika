@@ -11,13 +11,39 @@ const HTML_BLOCK_TAGS =
   'h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|nav|ol|p|' +
   'search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul';
 const HTML_BLOCK_OPEN_RE = new RegExp(
-  `^ {0,3}(?:</?(?:${HTML_BLOCK_TAGS})(?:\\s|/?>|$)|` +
-    '<!--|<\\?|<![A-Za-z]|<!\\[CDATA\\[)',
+  `^ {0,3}</?(?:${HTML_BLOCK_TAGS})(?:\\s|/?>|$)`,
   'i',
 );
-const QUOTE_PREFIX_RE = /^(?: {0,3}>[ \t]?)+/;
 const CONTAINER_PREFIX_RE =
   /^(?: {0,3}(?:(?:[*+-]|\d{1,9}[.)])[ \t]+|>[ \t]?))+/;
+
+function containerCloserPrefix(line) {
+  const m = line.match(CONTAINER_PREFIX_RE);
+  if (!m) {
+    return '';
+  }
+  return m[0].replace(
+    /([*+-]|\d{1,9}[.)])([ \t]+)/g,
+    (_, mark, ws) => ' '.repeat(mark.length + ws.replace(/\t/g, '    ').length),
+  );
+}
+
+function htmlDelimiterStart(body) {
+  const s = body.replace(/^ {0,3}/, '');
+  if (s.startsWith('<!--')) {
+    return '-->';
+  }
+  if (s.startsWith('<![CDATA[')) {
+    return ']]>';
+  }
+  if (s.startsWith('<?')) {
+    return '?>';
+  }
+  if (/^<![A-Za-z]/.test(s)) {
+    return '>';
+  }
+  return '';
+}
 
 function listContentIndent(line) {
   const m = line.match(LIST_MARKER_RE);
@@ -47,6 +73,7 @@ class FenceTracker {
     this.indent = '';
     this.prefix = '';
     this.rawTag = '';
+    this.htmlEnd = '';
     this.htmlBlock = false;
     this.listIndent = 0;
   }
@@ -63,6 +90,12 @@ class FenceTracker {
     if (this.rawTag) {
       if (line.toLowerCase().includes('</' + this.rawTag)) {
         this.rawTag = '';
+      }
+      return;
+    }
+    if (this.htmlEnd) {
+      if (line.includes(this.htmlEnd)) {
+        this.htmlEnd = '';
       }
       return;
     }
@@ -88,8 +121,29 @@ class FenceTracker {
     }
   }
 
+  scanHtmlOpen(body) {
+    const delim = htmlDelimiterStart(body);
+    if (delim) {
+      if (!body.includes(delim, 1)) {
+        this.htmlEnd = delim;
+      }
+      return true;
+    }
+    const raw = body.match(RAW_HTML_OPEN_RE);
+    if (raw) {
+      const tag = raw[1].toLowerCase();
+      this.rawTag = body.toLowerCase().includes('</' + tag) ? '' : tag;
+      return true;
+    }
+    if (HTML_BLOCK_OPEN_RE.test(body)) {
+      this.htmlBlock = true;
+      return true;
+    }
+    return false;
+  }
+
   scanOpen(line) {
-    const quote = line.match(QUOTE_PREFIX_RE);
+    const prefix = containerCloserPrefix(line);
     const list = listContentIndent(line);
     if (list !== -1) {
       this.listIndent = list;
@@ -99,19 +153,13 @@ class FenceTracker {
     if (text.trim() && list === -1 && spaces < this.listIndent) {
       this.listIndent = 0;
     }
-    const raw = text.match(RAW_HTML_OPEN_RE);
-    if (raw) {
-      const tag = raw[1].toLowerCase();
-      this.rawTag = text.toLowerCase().includes('</' + tag) ? '' : tag;
-      return;
-    }
-    if (HTML_BLOCK_OPEN_RE.test(text)) {
-      this.htmlBlock = true;
+    const body = text.slice(Math.min(this.listIndent, spaces));
+    if (this.scanHtmlOpen(body)) {
       return;
     }
     const start = matchFence(text, this.listIndent + 3, true);
     if (start) {
-      this.prefix = quote ? quote[0] : '';
+      this.prefix = prefix;
       this.indent = start[1];
       this.open = start[2];
     }
