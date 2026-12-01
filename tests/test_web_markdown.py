@@ -103,7 +103,7 @@ def test_markdown_keeps_reference_links_in_incremental_blocks() -> None:
 
 def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
     out = _run_node(
-        f"import {{ SANITIZE_CONFIG, guardAttribute }} from '{_STATIC}markdown.js';\n"
+        f"import {{ SANITIZE_CONFIG, guardAttribute }} from '{_STATIC}sanitize.js';\n"
         "const check = (attrName, attrValue) => {\n"
         "  const data = { attrName, attrValue, keepAttr: true };\n"
         "  guardAttribute(null, data);\n"
@@ -146,6 +146,12 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "  hexUrl: check('style', \"background: u\\\\72 l(a'b); position:fixed\"),\n"
         "  imageSet: check('style', 'background: image-set(\"x.png\" 1x)'),\n"
         "  crlfHex: check('style', '\\\\70\\r\\nosition:fixed;inset:0'),\n"
+        "  invisibleLayer: check(\n"
+        "    'style', 'display:block;width:3000px;margin:-1500px;opacity:0'\n"
+        "  ),\n"
+        "  stickyOverlay: check('style', 'position:sticky;top:0;margin-top:-40px'),\n"
+        "  floatNeg: check('style', 'float:left;margin-left:-500px'),\n"
+        "  relOffset: check('style', 'position:relative;top:-500px'),\n"
         "  escCommentPair: check(\n"
         "    'style',\n"
         "    'color: \\\\2f\\\\2a; position: fixed; z-index: 9999; \\\\2a\\\\2f'\n"
@@ -153,6 +159,15 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "  overlayClass: check('class', 'palette-overlay'),\n"
         "  hiddenClass: check('class', 'hidden'),\n"
         "  hljsClass: check('class', 'hljs-keyword'),\n"
+        "  partialSafe: (() => {\n"
+        "    const d = {\n"
+        "      attrName: 'style',\n"
+        "      attrValue: 'color: red; position: sticky; padding: 4px; margin: -9px',\n"
+        "      keepAttr: true,\n"
+        "    };\n"
+        "    guardAttribute(null, d);\n"
+        "    return d.keepAttr ? d.attrValue : '';\n"
+        "  })(),\n"
         "  multiHljs: (() => {\n"
         "    const d = {\n"
         "      attrName: 'class', attrValue: 'hljs-title function_', keepAttr: true,\n"
@@ -192,7 +207,12 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
     assert out["hexUrl"] is False
     assert out["imageSet"] is False
     assert out["crlfHex"] is False
+    assert out["invisibleLayer"] is False
+    assert out["stickyOverlay"] is False
+    assert out["floatNeg"] is False
+    assert out["relOffset"] is False
     assert out["escCommentPair"] is False
+    assert out["partialSafe"] == "color: red; padding: 4px"
     assert out["overlayClass"] is False
     assert out["hiddenClass"] is False
     assert out["hljsClass"] is True
@@ -203,7 +223,8 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
 
 def test_headings_get_safe_md_ids_and_anchor_click_resolves_them() -> None:
     out = _run_node(
-        f"import {{ createMarkdownRenderer, guardAttribute }} from '{_STATIC}markdown.js';\n"
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        f"import {{ guardAttribute }} from '{_STATIC}sanitize.js';\n"
         f"import {{ bindInternalAnchors }} from '{_STATIC}controls.js';\n"
         "const render = createMarkdownRenderer({ sanitize: (h) => h });\n"
         "const html = render(\n"

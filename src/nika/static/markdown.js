@@ -1,46 +1,18 @@
 import { escapeHtml, headingSlug } from './escape.js';
 import { highlightCode, isHtmlLang, normalizeLang } from './highlight.js';
+import {
+  SANITIZE_CONFIG,
+  createDomPurifySanitizer,
+  isSafeUrl,
+} from './sanitize.js';
 import { Marked } from './vendor/marked.esm.js';
-import DOMPurify from './vendor/purify.es.js';
 
-const SAFE_SCHEMES = new Set(['http', 'https', 'mailto']);
 const PREVIEW_BUTTON =
   '<button type="button" class="code-preview" data-code-preview>' +
   '[preview]</button>';
 const COPY_BUTTON =
   '<button type="button" class="code-copy" data-code-copy>[copy]</button>';
-export const SANITIZE_CONFIG = Object.freeze({
-  ALLOWED_TAGS: [
-    'a', 'abbr', 'b', 'blockquote', 'br', 'button', 'caption', 'code',
-    'col', 'colgroup', 'dd', 'del', 'details', 'div', 'dl', 'dt', 'em',
-    'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr',
-    'i', 'img', 'input', 'ins', 'kbd', 'li', 'mark', 'ol', 'p', 'pre',
-    's', 'small', 'span', 'strong', 'sub', 'summary', 'sup', 'table',
-    'tbody', 'td', 'tfoot', 'th', 'thead', 'time', 'tr', 'ul',
-  ],
-  ALLOWED_ATTR: [
-    'align', 'alt', 'checked', 'class', 'colspan', 'data-code-copy',
-    'data-code-preview', 'data-lang', 'datetime', 'disabled', 'height',
-    'href', 'id', 'open', 'rel', 'reversed', 'rowspan', 'span', 'src',
-    'start', 'style', 'target', 'title', 'type', 'width',
-  ],
-  ALLOW_DATA_ATTR: true,
-  FORBID_TAGS: [
-    'base', 'embed', 'form', 'iframe', 'link', 'meta', 'object', 'script',
-  ],
-});
-
-function isSafeUrl(href) {
-  const value = String(href || '').trim();
-  if (!value || /[\u0000-\u001f]/.test(value)) {
-    return false;
-  }
-  const scheme = value.match(/^([a-z][a-z0-9+.-]*):/i);
-  if (!scheme) {
-    return true;
-  }
-  return SAFE_SCHEMES.has(scheme[1].toLowerCase());
-}
+const BLOCK_CACHE_LIMIT = 256;
 
 function renderCodeToken({ text, lang }) {
   const rawLang = String(lang || '').trim().split(/\s+/)[0] || 'text';
@@ -110,88 +82,6 @@ function createMarked(escapeRawHtml) {
     breaks: false,
     renderer: buildRenderer({ escapeRawHtml }),
   });
-}
-
-const SAFE_CLASS_RE =
-  /^(?:hljs(?:-[\w-]+)?|code-(?:head|lang|actions|copy|preview|block))$/;
-const CSS_COMMENT_RE = /\/\*[\s\S]*?(?:\*\/|$)/g;
-const CSS_TOKEN_RE = new RegExp(
-  '"(?:\\\\[\\s\\S]|[^"\\\\\\n\\r\\f])*"?' +
-    "|'(?:\\\\[\\s\\S]|[^'\\\\\\n\\r\\f])*'?" +
-    '|/\\*[\\s\\S]*?(?:\\*/|$)' +
-    '|\\\\(?:[0-9a-fA-F]{1,6}\\s?|[\\s\\S])',
-  'g',
-);
-const BLOCK_CACHE_LIMIT = 256;
-const UNSAFE_STYLE_RE = new RegExp(
-  'position\\s*:\\s*(?:fixed|absolute)|z-index\\s*:|' +
-    'var\\s*\\(|--[\\w-]+\\s*:|url\\s*\\(|image(?:-set)?\\s*\\(|' +
-    'expression\\s*\\(|behavior\\s*:|-moz-binding',
-  'i',
-);
-
-function decodeCssCodePoint(hex) {
-  const cp = parseInt(hex, 16);
-  const bad = cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff);
-  return bad ? '\ufffd' : String.fromCodePoint(cp);
-}
-
-function decodeCssEscapes(value) {
-  return value.replace(/\\([0-9a-fA-F]{1,6}\s?|[\s\S])/g, (_, esc) => {
-    const hex = esc.trim();
-    if (/^[0-9a-fA-F]{1,6}$/.test(hex)) {
-      return decodeCssCodePoint(hex);
-    }
-    return esc;
-  });
-}
-
-function normalizeCssForAudit(raw) {
-  const css = String(raw).replace(/\r\n?|\f/g, '\n');
-  const scanned = css.replace(CSS_TOKEN_RE, (tok) => {
-    if (tok[0] === '"' || tok[0] === "'") {
-      return '""';
-    }
-    if (tok.startsWith('/*')) {
-      return '';
-    }
-    return decodeCssEscapes(tok);
-  });
-  return scanned
-    .split(';')
-    .map((part) => part.replace(CSS_COMMENT_RE, ''))
-    .join(';');
-}
-
-export function guardAttribute(_node, data) {
-  if (data.attrName === 'id') {
-    if (!String(data.attrValue || '').startsWith('md-')) {
-      data.keepAttr = false;
-    }
-    return;
-  }
-  if (data.attrName === 'class') {
-    const classes = String(data.attrValue || '').trim().split(/\s+/);
-    const kept = classes.filter((cls) => SAFE_CLASS_RE.test(cls));
-    data.attrValue = kept.join(' ');
-    data.keepAttr = kept.length > 0;
-    return;
-  }
-  if (data.attrName !== 'style') {
-    return;
-  }
-  const decoded = normalizeCssForAudit(String(data.attrValue || ''));
-  if (UNSAFE_STYLE_RE.test(decoded)) {
-    data.keepAttr = false;
-  }
-}
-
-function createDomPurifySanitizer() {
-  if (!DOMPurify.isSupported) {
-    return null;
-  }
-  DOMPurify.addHook('uponSanitizeAttribute', guardAttribute);
-  return (html, cfg) => DOMPurify.sanitize(html, cfg);
 }
 
 const NON_CONTAINER_TAGS = new Set([
