@@ -790,6 +790,26 @@ def test_internal_anchor_prefers_own_turn_on_duplicate_headings() -> None:
     assert out["scrolled"] == ["own-turn"]
 
 
+def test_archive_requires_explicit_ok_from_server() -> None:
+    out = _run_node(
+        f"import {{ ThreadActions }} from '{_STATIC}thread_actions.js';\n"
+        "const notices = [];\n"
+        "let refreshed = 0;\n"
+        "const actions = new ThreadActions(fakeDoc, {\n"
+        "  closePalette: () => {}, currentThread: () => 'web:a',\n"
+        "  session: { generation: 1 },\n"
+        "  api: async () => ({ ok: true, json: async () => ({}) }),\n"
+        "  refreshThreads: async () => { refreshed++; },\n"
+        "  notify: (msg) => notices.push(msg),\n"
+        "});\n"
+        "await actions.archiveCurrent();\n"
+        "process.stdout.write(JSON.stringify({ notices, refreshed }));"
+    )
+    assert len(out["notices"]) == 1
+    assert out["refreshed"] == 0
+    assert "归档失败" in out["notices"][0]
+
+
 def test_archive_notice_does_not_leak_after_thread_switch() -> None:
     out = _run_node(
         f"import {{ ThreadActions }} from '{_STATIC}thread_actions.js';\n"

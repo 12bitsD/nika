@@ -147,7 +147,8 @@ function decodeCssEscapes(value) {
 }
 
 function normalizeCssForAudit(raw) {
-  const scanned = raw.replace(CSS_TOKEN_RE, (tok) => {
+  const css = String(raw).replace(/\r\n?|\f/g, '\n');
+  const scanned = css.replace(CSS_TOKEN_RE, (tok) => {
     if (tok[0] === '"' || tok[0] === "'") {
       return '""';
     }
@@ -190,9 +191,12 @@ function createDomPurifySanitizer() {
   return (html, cfg) => DOMPurify.sanitize(html, cfg);
 }
 
-const VOID_TAGS = new Set(['br', 'col', 'hr', 'img', 'input']);
+const NON_CONTAINER_TAGS = new Set([
+  'br', 'caption', 'col', 'colgroup', 'dd', 'dt', 'hr', 'img', 'input',
+  'li', 'p', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr',
+]);
 const CONTAINER_TAGS = new Set(
-  SANITIZE_CONFIG.ALLOWED_TAGS.filter((t) => !VOID_TAGS.has(t)),
+  SANITIZE_CONFIG.ALLOWED_TAGS.filter((t) => !NON_CONTAINER_TAGS.has(t)),
 );
 const HTML_COMMENT_RE = /<!--[\s\S]*?(?:-->|$)/g;
 const HTML_TAG_RE =

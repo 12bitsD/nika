@@ -1,21 +1,10 @@
-"""Shared HTTP wire error codes, size limits, and cache directives."""
+"""Shared HTTP wire error codes and cache directives."""
 
 ERR_UNAUTHORIZED = "unauthorized"
 ERR_PAYLOAD_TOO_LARGE = "payload_too_large"
 ERR_INVALID_JSON = "invalid_json"
 ERR_ATTACHMENTS_UNAVAILABLE = "attachments_unavailable"
 ERR_AUTH_NOT_CONFIGURED = "auth_not_configured"
-ERR_MISSING_FILE = "missing_file"
 ERR_NOT_FOUND = "not_found"
-ERR_INVALID_ATTACHMENT_IDS = "invalid_attachment_ids"
-ERR_ATTACHMENT_NOT_FOUND = "attachment_not_found"
-ERR_EMPTY_MESSAGE = "empty_message"
 ERR_SCHEDULER_UNAVAILABLE = "scheduler_unavailable"
-ERR_INVALID_ACTION = "invalid_action"
-ERR_EVENT_BUS_NOT_CONFIGURED = "event_bus_not_configured"
-ERR_POCKET_NOT_CONFIGURED = "pocket_not_configured"
-ERR_INVALID_POCKET_PAYLOAD = "invalid_pocket_payload"
-ERR_REJECTED_CALLBACK_ORIGIN = "rejected_callback_origin"
 CACHE_NO_CACHE = "no-cache"
-
-MAX_WEBHOOK_BYTES = 1_048_576

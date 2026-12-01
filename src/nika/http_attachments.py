@@ -20,7 +20,6 @@ from .attachments import (
 from .http_auth import _require_web_auth
 from .http_errors import (
     ERR_ATTACHMENTS_UNAVAILABLE,
-    ERR_MISSING_FILE,
     ERR_NOT_FOUND,
     ERR_PAYLOAD_TOO_LARGE,
 )
@@ -41,7 +40,7 @@ async def _store_attachment_form(
 ) -> Response:
     file_obj = form.get("file")
     if file_obj is None or not hasattr(file_obj, "read"):
-        return JSONResponse({"error": ERR_MISSING_FILE}, status_code=400)
+        return JSONResponse({"error": "missing_file"}, status_code=400)
     content = await file_obj.read(MAX_ATTACHMENT_BYTES + 1)
     if len(content) > MAX_ATTACHMENT_BYTES:
         return JSONResponse({"error": ERR_PAYLOAD_TOO_LARGE}, status_code=413)
