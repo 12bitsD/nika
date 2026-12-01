@@ -37,6 +37,8 @@ export class TurnView {
     this.firstSeq = Number.POSITIVE_INFINITY;
     this.placed = false;
     this.promptRendered = false;
+    this.terminal = false;
+    this.finalized = false;
 
     this.root = doc.createElement('section');
     this.root.className = 'turn';
@@ -94,7 +96,8 @@ export class TurnView {
     this.body = this.doc.createElement('div');
     this.body.className = 'agent-body';
     this.md = new MarkdownStreamView(this.doc, this.body);
-    this.slot.append(this.head, this.body);
+    this.slot.insertBefore(this.head, this.slot.children[0] ?? null);
+    this.slot.insertBefore(this.body, this.slot.children[1] ?? null);
     return this.body;
   }
 
@@ -107,8 +110,36 @@ export class TurnView {
     }
   }
 
-  appendDelta(delta) {
+  ingestDelta(delta) {
+    if (this.finalized) {
+      return 'ignore';
+    }
     this._rawText += String(delta || '');
+    if (this.terminal) {
+      this.finalizeStreaming();
+      return 'final';
+    }
+    return 'stream';
+  }
+
+  settle({
+    text = '', label = 'done', terminal = false, finalized = false,
+  } = {}) {
+    this.terminal = this.terminal || terminal;
+    this.finalized = this.finalized || finalized;
+    if (text) {
+      this.setBodyText(text);
+    } else {
+      this.finalizeStreaming();
+    }
+    this.settleSteps(label);
+  }
+
+  appendError(text) {
+    const box = this.doc.createElement('div');
+    box.className = 'err-box';
+    box.textContent = '✗ ' + text;
+    this.slot.appendChild(box);
   }
 
   flushStreaming() {
@@ -200,13 +231,16 @@ export class TurnView {
   }
 
   recordStep(payload) {
+    if (this.terminal) {
+      return false;
+    }
     const stepNum = Number(payload.step) || this.stepsByNum.size + 1;
     const isEmptyArg =
       payload.channel === 'tool_call' &&
       !payload.name &&
       this.toolByStep.has(stepNum);
     if (isEmptyArg) {
-      return;
+      return true;
     }
     this.stepsSettled = false;
     this.stepsBox.classList.remove('hidden');
@@ -215,6 +249,7 @@ export class TurnView {
     this.renderSteps();
     const summary = stepSummary(this.stepsByNum.size, info.label);
     this.stepsToggle.textContent = summary;
+    return true;
   }
 
   settleSteps(stateLabel) {

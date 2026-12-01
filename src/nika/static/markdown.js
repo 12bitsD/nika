@@ -194,11 +194,14 @@ const VOID_TAGS = new Set(['br', 'col', 'hr', 'img', 'input']);
 const CONTAINER_TAGS = new Set(
   SANITIZE_CONFIG.ALLOWED_TAGS.filter((t) => !VOID_TAGS.has(t)),
 );
-const HTML_TAG_RE = /<(\/?)([a-z][a-z0-9]*)\b[^>]*>/gi;
+const HTML_COMMENT_RE = /<!--[\s\S]*?(?:-->|$)/g;
+const HTML_TAG_RE =
+  /<(\/?)([a-z][a-z0-9]*)\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
 
 function htmlDepthDelta(raw) {
   let delta = 0;
-  for (const [full, closing, name] of raw.matchAll(HTML_TAG_RE)) {
+  const clean = raw.replace(HTML_COMMENT_RE, '');
+  for (const [full, closing, name] of clean.matchAll(HTML_TAG_RE)) {
     const tag = name.toLowerCase();
     if (!CONTAINER_TAGS.has(tag) || full.endsWith('/>')) {
       continue;

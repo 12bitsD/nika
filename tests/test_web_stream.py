@@ -209,6 +209,63 @@ def test_error_banner_lands_below_unflushed_stream_body() -> None:
     assert out == ["agent-head", "agent-body", "err-box"]
 
 
+def test_trailing_deltas_and_steps_after_stop_do_not_resurrect_task() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const states = [];\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: (r) => states.push(r ? 'run' : 'idle'),\n"
+        "  onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "const emit = (kind, seq, payload) => feed.applyEvent({\n"
+        "  kind, task_id: 'a', specialist: 'main', seq, payload,\n"
+        "});\n"
+        "emit('step', 1, { step: 1, status: 'running' });\n"
+        "emit('text_delta', 2, { delta: 'part 1 ' });\n"
+        "emit('state_sync', 3, { state: 'stopped', source: 'web' });\n"
+        "emit('text_delta', 4, { delta: '| a | b |' });\n"
+        "emit('step', 5, { step: 2, status: 'running' });\n"
+        "emit('text_delta', 5.5, { delta: '\\n|---|---|\\n| 1 | 2 |' });\n"
+        "emit('final', 6, { text: 'authoritative' });\n"
+        "emit('text_delta', 7, { delta: 'STALE' });\n"
+        "const view = feed.turns.get('a');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  active: [...feed.activeTasks], lastState: states[states.length - 1],\n"
+        "  stepsSettled: view.stepsSettled, raw: view._rawText,\n"
+        "  body: view.body?.innerHTML || '',\n"
+        "}));"
+    )
+    assert out["active"] == []
+    assert out["lastState"] == "idle"
+    assert out["stepsSettled"] is True
+    assert out["raw"] == "authoritative"
+    assert "STALE" not in out["body"]
+
+
+def test_late_delta_after_empty_error_keeps_body_above_error_box() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "const emit = (kind, seq, payload) => feed.applyEvent({\n"
+        "  kind, task_id: 'a', seq, payload,\n"
+        "});\n"
+        "emit('error', 1, { error: 'boom' });\n"
+        "emit('text_delta', 2, { delta: 'flushed tail' });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  order: feed.turns.get('a').slot.children.map((el) => el.className),\n"
+        "  active: feed.activeTasks.size,\n"
+        "}));"
+    )
+    assert out["order"] == ["agent-head", "agent-body", "err-box"]
+    assert out["active"] == 0
+
+
 def test_history_replay_suppresses_live_hooks_and_syncs_once() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
