@@ -1,8 +1,8 @@
 export const DEFAULT_THREAD = 'web:default';
 export const SYS_TURN = '__sys__';
-export const API_THREADS = '/api/threads/';
+const API_THREADS = '/api/threads/';
 export const CONTROL_PATH = '/control';
-export const TITLE_MAX = 80;
+const TITLE_MAX = 80;
 
 export const IDS = {
   appView: 'appView',

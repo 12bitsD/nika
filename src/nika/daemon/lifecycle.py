@@ -466,7 +466,6 @@ async def serve_async(
                     packs=packs,
                     feishu_transport=tx,
                     on_feishu_card_created=listener.register_card,
-                    shared_skills_dir=spec.repo / "skills",
                     pocket_callback_sender=(
                         p_adapter.deliver_callback if p_adapter else None
                     ),

@@ -154,7 +154,6 @@ def _make_harness(
         runtime=runtime,
         packs=packs,
         feishu_transport=transport,
-        shared_skills_dir=REPO_ROOT / "skills",
         clock=clock or asyncio.get_running_loop().time,
     )
     scheduler = NikaScheduler(deps)

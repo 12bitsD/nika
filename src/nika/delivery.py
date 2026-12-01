@@ -54,7 +54,6 @@ class SchedulerDeps:
     runtime: NikaToolRuntime
     packs: Mapping[Any, SpecialistPack]
     feishu_transport: FeishuTransport
-    shared_skills_dir: Path | None = None
     pocket_callback_sender: Callable[[PocketCallbackNotice], Any] | None = None
     event_bus: OutputEventBus | None = None
     memory_dir: Path | None = None
