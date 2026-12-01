@@ -336,15 +336,17 @@ class TaskDeliveryOwner:
             task, failure=failure
         )
         card_bridge = self._card_bridge()
-        if card_bridge is not None and not card_bridge.owns_card:
-            await card_bridge.card.emit_progress(
-                f"✓ [{task.specialist}] {state}"
-            )
-        elif card_bridge is not None:
-            await card_bridge.card.finalize(
-                text, state=state, approval_id=approval_id
-            )
-        elif isinstance(self._deps.feishu_transport, ActionCardTransport):
+        if card_bridge is not None and not card_bridge.card.is_finalized:
+            if card_bridge.can_finalize():
+                await card_bridge.card.finalize(
+                    text, state=state, approval_id=approval_id
+                )
+            else:
+                await card_bridge.card.emit_progress(
+                    f"✓ [{task.specialist}] {state}"
+                )
+            return
+        if isinstance(self._deps.feishu_transport, ActionCardTransport):
             await self._deps.feishu_transport.send_action_card(
                 target.channel_id,
                 text,
