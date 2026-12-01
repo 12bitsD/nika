@@ -125,7 +125,7 @@ const CSS_TOKEN_RE = new RegExp(
 const BLOCK_CACHE_LIMIT = 256;
 const UNSAFE_STYLE_RE = new RegExp(
   'position\\s*:\\s*(?:fixed|absolute)|z-index\\s*:|' +
-    'var\\s*\\(|--[\\w-]+\\s*:|' +
+    'var\\s*\\(|--[\\w-]+\\s*:|url\\s*\\(|image(?:-set)?\\s*\\(|' +
     'expression\\s*\\(|behavior\\s*:|-moz-binding',
   'i',
 );
@@ -190,10 +190,22 @@ function createDomPurifySanitizer() {
   return (html, cfg) => DOMPurify.sanitize(html, cfg);
 }
 
-function detailsDepthDelta(raw) {
-  const opens = (raw.match(/<details\b[^>]*>/gi) || []).length;
-  const closes = (raw.match(/<\/details\s*>/gi) || []).length;
-  return opens - closes;
+const VOID_TAGS = new Set(['br', 'col', 'hr', 'img', 'input']);
+const CONTAINER_TAGS = new Set(
+  SANITIZE_CONFIG.ALLOWED_TAGS.filter((t) => !VOID_TAGS.has(t)),
+);
+const HTML_TAG_RE = /<(\/?)([a-z][a-z0-9]*)\b[^>]*>/gi;
+
+function htmlDepthDelta(raw) {
+  let delta = 0;
+  for (const [full, closing, name] of raw.matchAll(HTML_TAG_RE)) {
+    const tag = name.toLowerCase();
+    if (!CONTAINER_TAGS.has(tag) || full.endsWith('/>')) {
+      continue;
+    }
+    delta += closing ? -1 : 1;
+  }
+  return delta;
 }
 
 function groupBlockTokens(tokens) {
@@ -206,7 +218,7 @@ function groupBlockTokens(tokens) {
     }
     current.push(token);
     if (token.type === 'html') {
-      depth = Math.max(0, depth + detailsDepthDelta(token.raw));
+      depth = Math.max(0, depth + htmlDepthDelta(token.raw));
     }
     if (depth === 0) {
       groups.push(current);
