@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -49,7 +49,7 @@ from nika import packs as packs_module
 from nika import workspace as workspace_module
 from nika.auth import SingleUserAuth
 from nika.cli import run_cli
-from nika.config import load_nika_config
+from nika.config import DeviceLinkConfig, load_nika_config
 from nika.contracts import (
     ControlAction,
     ControlActionKind,
@@ -65,6 +65,11 @@ from nika.contracts import (
 from nika.daemon.assembly import ALL_DECLARED_TOOLS
 from nika.db import NikaLedger
 from nika.delivery import SchedulerDeps
+from nika.device_link import (
+    DeviceLinkRunner,
+    register_device_link_tools,
+    register_device_transfer_tools,
+)
 from nika.extensions import FilesystemExtensionEngine
 from nika.feishu import RecordedFeishuTransport
 from nika.feishu_doc import (
@@ -81,6 +86,7 @@ from nika.proc import BoundedProcessResult, run_bounded_process
 from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
 from nika.sessions import register_session_tools
 from nika.tools import NikaToolRuntime, OutermostToolRuntime
+from nika.workspace import WorkspaceMount, register_workspace_tools
 
 
 async def _read_background_pid(pid_file: Path) -> int:
@@ -445,6 +451,8 @@ async def test_kv_cache_prefix_freeze_and_role_isolation(
             "edit",
             "grep",
             "bash",
+            "device_link",
+            "device_transfer",
             "feishu_doc",
             "pocket",
             "session_ctl",
@@ -2627,3 +2635,456 @@ async def test_consult_dynamic_doc_read_and_unknown_tool_fallback(
     assert unknown_result.is_error
     assert "missing_tool" in unknown_result.content
     store.close()
+
+
+@dataclass
+class _RecordedDlCall:
+    argv: tuple[str, ...]
+    env: dict[str, str]
+    max_seconds: float
+
+
+class _FakeDlProcess:
+    def __init__(self, responses: Sequence[BoundedProcessResult]) -> None:
+        self.calls: list[_RecordedDlCall] = []
+        self._responses = list(responses)
+
+    async def __call__(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str],
+        max_seconds: float,
+        cancel: asyncio.Event | None,
+        max_output_bytes: int,
+    ) -> BoundedProcessResult:
+        del cancel, max_output_bytes
+        self.calls.append(
+            _RecordedDlCall(tuple(argv), dict(env), max_seconds)
+        )
+        return self._responses.pop(0)
+
+
+def _dl_runner(
+    fake: _FakeDlProcess,
+    tmp_path: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> DeviceLinkRunner:
+    cfg = DeviceLinkConfig(
+        hub_url="https://hub.example:8443",
+        binary="/opt/bin/dl",
+        ca_path=tmp_path / "cert.pem",
+        state_dir=tmp_path / "hub-state",
+    )
+    merged = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "NIKA_DL_TOKEN": "ctrl-secret-token",
+        "FEISHU_APP_SECRET": "do-not-leak",
+        **(env or {}),
+    }
+    return DeviceLinkRunner(cfg, env=merged, run_process=fake)
+
+
+def _refined_spec(
+    runtime: NikaToolRuntime, name: str, arguments: Mapping[str, Any]
+) -> ToolSpec:
+    call = ToolCall(call_id="c1", name=name, arguments=json.dumps(arguments))
+    validated, issues = runtime.validate([call])
+    assert not issues
+    return validated[0].spec
+
+
+async def test_device_link_ls_parses_devices_and_scopes_token_env(
+    tmp_path: Path,
+) -> None:
+    devices = [
+        {
+            "name": "dev-pod",
+            "status": "alive",
+            "os": "linux",
+            "arch": "arm64",
+            "shell": "/bin/bash",
+            "expires_at": None,
+            "last_seen": "2026-12-01T08:00:00Z",
+        }
+    ]
+    fake = _FakeDlProcess(
+        [BoundedProcessResult(0, json.dumps(devices), "")]
+    )
+    runtime = NikaToolRuntime()
+    register_device_link_tools(runtime, _dl_runner(fake, tmp_path))
+
+    res = await runtime.invoke_direct("device_link", {"action": "ls"})
+
+    assert not res.is_error
+    assert json.loads(res.content) == devices
+    call = fake.calls[0]
+    assert call.argv == (
+        "/opt/bin/dl",
+        "ls",
+        "--hub",
+        "https://hub.example:8443",
+        "--ca",
+        str(tmp_path / "cert.pem"),
+        "--state-dir",
+        str(tmp_path / "hub-state"),
+        "--json",
+    )
+    assert call.env["DL_TOKEN"] == "ctrl-secret-token"
+    assert "NIKA_DL_TOKEN" not in call.env
+    assert "FEISHU_APP_SECRET" not in call.env
+
+
+async def test_device_link_admin_and_job_actions_build_exact_cli(
+    tmp_path: Path,
+) -> None:
+    fake = _FakeDlProcess(
+        [
+            BoundedProcessResult(
+                0, "dl join --hub https://hub.example:8443 --code abc\n", ""
+            ),
+            BoundedProcessResult(0, "", ""),
+            BoundedProcessResult(0, "", ""),
+            BoundedProcessResult(
+                0,
+                '{"job_id":"j1","device":"dev-pod","state":"running",'
+                '"exit_code":null,"bytes":12}',
+                "",
+            ),
+            BoundedProcessResult(0, "hello world\n", ""),
+            BoundedProcessResult(0, "", ""),
+        ]
+    )
+    runtime = NikaToolRuntime()
+    register_device_link_tools(runtime, _dl_runner(fake, tmp_path))
+
+    invite = await runtime.invoke_direct(
+        "device_link", {"action": "invite", "name": "dev-pod", "ttl": "24h"}
+    )
+    ttl = await runtime.invoke_direct(
+        "device_link", {"action": "ttl", "name": "dev-pod", "ttl": "never"}
+    )
+    rm = await runtime.invoke_direct(
+        "device_link", {"action": "rm", "name": "dev-pod"}
+    )
+    status = await runtime.invoke_direct(
+        "device_link", {"action": "job_status", "job_id": "j1"}
+    )
+    logs = await runtime.invoke_direct(
+        "device_link", {"action": "job_logs", "job_id": "j1", "offset": 5}
+    )
+    kill = await runtime.invoke_direct(
+        "device_link", {"action": "job_kill", "job_id": "j1"}
+    )
+
+    assert not invite.is_error and "--code abc" in invite.content
+    assert not ttl.is_error and not rm.is_error and not kill.is_error
+    assert json.loads(status.content)["state"] == "running"
+    assert logs.content == "hello world\n"
+    ctrl = (
+        "--hub",
+        "https://hub.example:8443",
+        "--ca",
+        str(tmp_path / "cert.pem"),
+        "--state-dir",
+        str(tmp_path / "hub-state"),
+    )
+    assert [c.argv[1:] for c in fake.calls] == [
+        ("invite", *ctrl, "--name", "dev-pod", "--ttl", "24h"),
+        ("ttl", *ctrl, "dev-pod", "never"),
+        ("rm", *ctrl, "dev-pod"),
+        ("job", "status", *ctrl, "--json", "j1"),
+        ("job", "logs", *ctrl, "--offset", "5", "j1"),
+        ("job", "kill", *ctrl, "j1"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_name", ["", "-x", "local", "a:b", "a/b", "a" * 64]
+)
+async def test_device_link_rejects_invalid_device_names(
+    tmp_path: Path, bad_name: str
+) -> None:
+    fake = _FakeDlProcess([])
+    runtime = NikaToolRuntime()
+    register_device_link_tools(runtime, _dl_runner(fake, tmp_path))
+
+    res = await runtime.invoke_direct(
+        "device_link", {"action": "rm", "name": bad_name}
+    )
+
+    assert res.is_error
+    assert fake.calls == []
+
+
+def test_device_tools_refiners_split_read_only_from_mutations(
+    tmp_path: Path,
+) -> None:
+    fake = _FakeDlProcess([])
+    runner = _dl_runner(fake, tmp_path)
+    runtime = NikaToolRuntime()
+    register_device_link_tools(runtime, runner)
+    register_device_transfer_tools(runtime, runner)
+
+    for action in ("ls", "job_status", "job_logs"):
+        spec = _refined_spec(runtime, "device_link", {"action": action})
+        assert spec.mode == ToolExecutionMode.PARALLEL
+        assert spec.effect == ToolEffect.READ_ONLY
+    for action in ("invite", "ttl", "rm", "job_kill"):
+        spec = _refined_spec(runtime, "device_link", {"action": action})
+        assert spec.mode == ToolExecutionMode.EXCLUSIVE
+        assert spec.effect == ToolEffect.NON_IDEMPOTENT
+    status = _refined_spec(runtime, "device_transfer", {"action": "status"})
+    assert status.effect == ToolEffect.READ_ONLY
+    cp = _refined_spec(runtime, "device_transfer", {"action": "cp"})
+    assert cp.mode == ToolExecutionMode.EXCLUSIVE
+
+
+async def test_device_transfer_cp_and_lifecycle(tmp_path: Path) -> None:
+    fake = _FakeDlProcess(
+        [
+            BoundedProcessResult(
+                0,
+                "transfer_id=t1 state=completed files=2 skipped=0 "
+                "bytes=10/10\n",
+                "",
+            ),
+            BoundedProcessResult(0, "transfer_id=t2\n", ""),
+            BoundedProcessResult(
+                0,
+                '{"transfer_id":"t2","from":"a","to":"b","state":"running",'
+                '"files":0,"skipped":0,"bytes":0,"total_bytes":100}',
+                "",
+            ),
+            BoundedProcessResult(0, "", ""),
+        ]
+    )
+    runtime = NikaToolRuntime()
+    register_device_transfer_tools(runtime, _dl_runner(fake, tmp_path))
+
+    sent = await runtime.invoke_direct(
+        "device_transfer",
+        {
+            "action": "cp",
+            "sources": ["./build", "dev-pod:/srv/app.log"],
+            "target_dir": "dev-pod:/tmp/out",
+            "exclude": ["*.tmp"],
+        },
+    )
+    assert sent.is_error  # mixed source endpoints rejected before spawning dl
+    assert fake.calls == []
+
+    ok = await runtime.invoke_direct(
+        "device_transfer",
+        {
+            "action": "cp",
+            "sources": ["./build", "./dist"],
+            "target_dir": "dev-pod:/opt/app",
+            "exclude": ["*.tmp", "*.log"],
+        },
+    )
+    detached = await runtime.invoke_direct(
+        "device_transfer",
+        {
+            "action": "cp",
+            "sources": ["node-a:/srv/bundle"],
+            "target_dir": "node-b:/srv/out",
+            "detach": True,
+        },
+    )
+    status = await runtime.invoke_direct(
+        "device_transfer", {"action": "status", "transfer_id": "t2"}
+    )
+    cancel = await runtime.invoke_direct(
+        "device_transfer", {"action": "cancel", "transfer_id": "t2"}
+    )
+    local_detach = await runtime.invoke_direct(
+        "device_transfer",
+        {
+            "action": "cp",
+            "sources": ["./build"],
+            "target_dir": "dev-pod:/opt/app",
+            "detach": True,
+        },
+    )
+
+    assert not ok.is_error and "state=completed" in ok.content
+    assert not detached.is_error
+    assert json.loads(status.content)["total_bytes"] == 100
+    assert not cancel.is_error
+    assert local_detach.is_error
+    ctrl = (
+        "--hub",
+        "https://hub.example:8443",
+        "--ca",
+        str(tmp_path / "cert.pem"),
+        "--state-dir",
+        str(tmp_path / "hub-state"),
+    )
+    assert fake.calls[0].argv[1:] == (
+        "cp",
+        *ctrl,
+        "--wait",
+        "120s",
+        "--exclude",
+        "*.tmp",
+        "--exclude",
+        "*.log",
+        "./build",
+        "./dist",
+        "dev-pod:/opt/app",
+    )
+    assert fake.calls[0].max_seconds > 120.0
+    assert fake.calls[1].argv[1:] == (
+        "cp",
+        *ctrl,
+        "--wait",
+        "120s",
+        "--detach",
+        "node-a:/srv/bundle",
+        "node-b:/srv/out",
+    )
+    assert fake.calls[2].argv[1:] == (
+        "transfer", "status", *ctrl, "--json", "t2"
+    )
+    assert fake.calls[3].argv[1:] == ("transfer", "cancel", *ctrl, "t2")
+
+
+async def test_bash_remote_sync_waits_for_full_timeout(tmp_path: Path) -> None:
+    fake = _FakeDlProcess(
+        [BoundedProcessResult(0, "Linux dev-pod\n", "")]
+    )
+    runtime = NikaToolRuntime()
+    register_workspace_tools(
+        runtime,
+        WorkspaceMount(roots=(tmp_path,)),
+        device_link=_dl_runner(fake, tmp_path),
+    )
+
+    res = await runtime.invoke_direct(
+        "bash",
+        {
+            "command": "uname -a",
+            "device": "dev-pod",
+            "cwd": "/srv/app",
+            "timeout_seconds": 45,
+        },
+    )
+
+    assert not res.is_error
+    assert "Linux dev-pod" in res.content
+    call = fake.calls[0]
+    assert call.argv[1] == "exec"
+    assert call.argv[8:] == (
+        "--wait",
+        "47s",
+        "--timeout",
+        "45s",
+        "--cwd",
+        "/srv/app",
+        "dev-pod",
+        "--",
+        "uname -a",
+    )
+    assert call.max_seconds > 47.0
+
+
+async def test_bash_remote_sync_running_detached_is_uncertain(
+    tmp_path: Path,
+) -> None:
+    fake = _FakeDlProcess([BoundedProcessResult(0, "job_id=job_slow\n", "")])
+    runtime = NikaToolRuntime()
+    register_workspace_tools(
+        runtime,
+        WorkspaceMount(roots=(tmp_path,)),
+        device_link=_dl_runner(fake, tmp_path),
+    )
+    call = ToolCall(
+        call_id="c_sync_slow",
+        name="bash",
+        arguments=json.dumps(
+            {"command": "make build", "device": "dev-pod", "timeout_seconds": 5}
+        ),
+    )
+    validated, issues = runtime.validate([call])
+    assert not issues
+
+    outcome = await runtime.execute(
+        validated[0].call,
+        validated[0].arguments,
+        session_id="s1",
+        turn=1,
+        step=1,
+        cancel=asyncio.Event(),
+    )
+
+    assert isinstance(outcome, UncertainSettled)
+    assert "job_slow" in outcome.content
+    assert "job_status" in outcome.content
+
+
+async def test_bash_remote_detach_returns_job_id(tmp_path: Path) -> None:
+    fake = _FakeDlProcess([BoundedProcessResult(0, "job_id=job_42\n", "")])
+    runtime = NikaToolRuntime()
+    register_workspace_tools(
+        runtime,
+        WorkspaceMount(roots=(tmp_path,)),
+        device_link=_dl_runner(fake, tmp_path),
+    )
+
+    res = await runtime.invoke_direct(
+        "bash",
+        {"command": "make test", "device": "dev-pod", "detach": True},
+    )
+
+    assert not res.is_error
+    assert "job_42" in res.content
+    assert fake.calls[0].argv[1] == "exec"
+    assert fake.calls[0].argv[8:] == (
+        "--detach",
+        "--timeout",
+        "3600s",
+        "dev-pod",
+        "--",
+        "make test",
+    )
+
+
+async def test_bash_remote_timeout_and_guardrails(tmp_path: Path) -> None:
+    fake = _FakeDlProcess(
+        [BoundedProcessResult(124, "", "dl: job job_9 timed out\n")]
+    )
+    runtime = NikaToolRuntime()
+    register_workspace_tools(
+        runtime,
+        WorkspaceMount(roots=(tmp_path,)),
+        device_link=_dl_runner(fake, tmp_path),
+    )
+    unconfigured = NikaToolRuntime()
+    register_workspace_tools(unconfigured, WorkspaceMount(roots=(tmp_path,)))
+
+    timed_out = await runtime.invoke_direct(
+        "bash", {"command": "sleep 60", "device": "dev-pod"}
+    )
+    local_detach = await runtime.invoke_direct(
+        "bash", {"command": "sleep 1", "detach": True}
+    )
+    sync_over_cap = await runtime.invoke_direct(
+        "bash", {"command": "make", "device": "dev-pod", "timeout_seconds": 600}
+    )
+    missing_backend = await unconfigured.invoke_direct(
+        "bash", {"command": "uname", "device": "dev-pod"}
+    )
+    local_alias = await unconfigured.invoke_direct(
+        "bash", {"command": "echo local-ok", "device": "local"}
+    )
+
+    assert timed_out.is_error and "timed out" in timed_out.content
+    assert "job_9" in timed_out.content
+    assert local_detach.is_error and "device" in local_detach.content
+    assert sync_over_cap.is_error
+    assert missing_backend.is_error and "device_link" in missing_backend.content
+    assert not local_alias.is_error and "local-ok" in local_alias.content
+    assert len(fake.calls) == 1

@@ -6,6 +6,8 @@ tools = [
   "read",
   "grep",
   "bash",
+  "device_link",
+  "device_transfer",
   "report_task",
 ]
 skills = []

@@ -66,6 +66,8 @@ CONSULT_FORBIDDEN_TOOLS = (
     "schedule_ctl",
     "session_ctl",
     "dispatch_task",
+    "device_link",
+    "device_transfer",
 )
 
 REPORT_TASK_SPEC = ToolSpec(
