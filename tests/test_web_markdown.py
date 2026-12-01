@@ -162,7 +162,8 @@ def test_headings_get_safe_md_ids_and_anchor_click_resolves_them() -> None:
         f"import {{ bindInternalAnchors }} from '{_STATIC}controls.js';\n"
         "const render = createMarkdownRenderer({ sanitize: (h) => h });\n"
         "const html = render(\n"
-        "  '## 背景\\n\\n## Setup & Usage\\n\\n## 100%\\n\\n[跳](#背景) [占比](#100%)'\n"
+        "  '## 背景\\n\\n## Setup & Usage\\n\\n## 100%\\n\\n' +\n"
+        "  '## 使用 <kbd>Ctrl</kbd> 键\\n\\n[跳](#背景) [占比](#100%)'\n"
         ");\n"
         "const rawId = { attrName: 'id', attrValue: 'appView', keepAttr: true };\n"
         "const mdId = { attrName: 'id', attrValue: 'md-x', keepAttr: true };\n"
@@ -192,6 +193,7 @@ def test_headings_get_safe_md_ids_and_anchor_click_resolves_them() -> None:
     assert 'id="md-背景"' in out["html"]
     assert 'id="md-setup-usage"' in out["html"]
     assert 'id="md-100"' in out["html"]
+    assert 'id="md-使用-ctrl-键"' in out["html"]
     assert out["rawKeep"] is False
     assert out["mdKeep"] is True
     assert out["scrolled"] == ["md-背景", "md-100"]

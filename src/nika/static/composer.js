@@ -296,7 +296,8 @@ export class ComposerController {
       this.input.value = '';
     }
     this.updateChrome();
-    const label = text || atts.map((a) => a.filename).join(', ');
+    const fallback = text || atts.map((a) => a.filename).join(', ');
+    const label = data.steered && data.text ? data.text : fallback;
     this.hooks.onSent(label, Boolean(data.steered), data.task_id);
     this.renderAtts(threadKey);
   }

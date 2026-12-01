@@ -512,6 +512,109 @@ def test_palette_close_restores_focus_and_ignores_ime_keys() -> None:
     assert out["ran"] == 0
 
 
+def test_steer_uses_server_task_label_and_keeps_turn_specialist() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ createComposerHooks }} from '{_STATIC}wiring.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.appendUserMessage('parent', 'a', { specialist: 'main' });\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'a', payload: { step: 1 } });\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 'b', specialist: 'coder', payload: { step: 1 },\n"
+        "});\n"
+        "const app = {\n"
+        "  feed, nav: { curThread: 'web:t' },\n"
+        "  composer: { specialist: 'coder', workspace: '' },\n"
+        "  setMobilePage: () => {}, applyTheme: () => {}, slashDefs: [],\n"
+        "  palette: { close: () => {}, updateSlash: () => {} },\n"
+        "};\n"
+        "const composer = new ComposerController(fakeDoc, createComposerHooks(app));\n"
+        "app.composer = composer;\n"
+        "composer.input.value = '';\n"
+        "composer.afterSend({\n"
+        "  threadKey: 'web:t', isCurrent: () => true, text: '', atts: [],\n"
+        "  data: { steered: true, task_id: 'b', text: '[附件: a.png]' },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 'b',\n"
+        "  payload: { state: 'steered', text: '[附件: a.png]' },\n"
+        "});\n"
+        "const lines = (id) => feed.turns.get(id)\n"
+        "  .root.querySelectorAll('.user-line')\n"
+        "  .map((el) => el.children[1].textContent);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  aLines: lines('a'), bLines: lines('b'), aSpec: feed.turns.get('a').spec,\n"
+        "}));"
+    )
+    assert out["aLines"] == ["parent"]
+    assert out["bLines"] == ["[附件: a.png]"]
+    assert out["aSpec"] == "main"
+
+
+def test_step_rows_skip_unchanged_innerhtml_writes() -> None:
+    out = _run_node(
+        f"import {{ TurnView }} from '{_STATIC}turn_view.js';\n"
+        "const view = new TurnView(fakeDoc, 'a', 'main');\n"
+        "view.recordStep({ step: 1, status: 'running' });\n"
+        "const row1 = view.stepsByNum.get(1).row;\n"
+        "let writes = 0;\n"
+        "let html = row1.innerHTML;\n"
+        "Object.defineProperty(row1, 'innerHTML', {\n"
+        "  get: () => html,\n"
+        "  set: (v) => { writes++; html = v; },\n"
+        "});\n"
+        "view.recordStep({ step: 1, status: 'running' });\n"
+        "const sameStepWrites = writes;\n"
+        "view.recordStep({ step: 2, status: 'running' });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  sameStepWrites, afterNewStepWrites: writes,\n"
+        "}));"
+    )
+    assert out["sameStepWrites"] == 0
+    assert out["afterNewStepWrites"] == 1
+
+
+def test_palette_refresh_ignores_sidebar_query() -> None:
+    out = _run_node(
+        f"import {{ createPaletteActions }} from '{_STATIC}wiring.js';\n"
+        "const seen = [];\n"
+        "const app = {\n"
+        "  nav: { refresh: (q) => seen.push(q) },\n"
+        "  model: {}, composer: {},\n"
+        "};\n"
+        "createPaletteActions(app).refreshThreads();\n"
+        "process.stdout.write(JSON.stringify({ seen }));"
+    )
+    assert out["seen"] == [""]
+
+
+def test_mobile_arch_toggle_syncs_desktop_and_mobile_buttons() -> None:
+    out = _run_node(
+        f"import {{ ThreadActions }} from '{_STATIC}thread_actions.js';\n"
+        "const model = { showArchived: false, toggleArchived() {\n"
+        "  this.showArchived = !this.showArchived; return this.showArchived;\n"
+        "} };\n"
+        "let refreshed = 0;\n"
+        "const actions = new ThreadActions(fakeDoc, {\n"
+        "  model, refreshThreads: () => { refreshed++; },\n"
+        "});\n"
+        "actions.toggleArchived();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  desktop: fakeDoc.getElementById('archToggleBtn').textContent,\n"
+        "  mobile: fakeDoc.getElementById('mArchToggleBtn').textContent,\n"
+        "  refreshed,\n"
+        "}));"
+    )
+    assert out["desktop"] == "[arch ✓]"
+    assert out["mobile"] == "[arch ✓]"
+    assert out["refreshed"] == 1
+
+
 def test_search_inputs_sync_across_viewports_and_ignore_ime_enter() -> None:
     out = _run_node(
         f"import {{ bindConfigEvents }} from '{_STATIC}bindings.js';\n"

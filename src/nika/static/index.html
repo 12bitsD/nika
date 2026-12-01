@@ -87,7 +87,6 @@ try {
           <span id="healthDot" class="health-badge desktop-only" title="系统状态">● ready</span>
         </div>
       </header>
-      <div id="agentBar" class="agent-bar hidden" role="tablist" aria-label="任务分身"></div>
 
       <main id="feed" class="tty-feed" aria-live="polite"></main>
 
@@ -133,7 +132,10 @@ try {
       <header class="m-head">
         <button class="tty-btn" data-m-back>[‹ 返回]</button>
         <span class="m-title">会话</span>
-        <button id="mNewBtn" class="tty-btn primary">[+ new]</button>
+        <div class="m-head-actions">
+          <button id="mArchToggleBtn" class="tty-btn" title="显示/隐藏已归档">[arch]</button>
+          <button id="mNewBtn" class="tty-btn primary">[+ new]</button>
+        </div>
       </header>
       <div class="m-body">
         <div class="side-search m-search">

@@ -43,6 +43,16 @@ function buildBlockElement(doc, html) {
   return wrap;
 }
 
+function preserveOpenDetails(prevEl, nextEl) {
+  const before = prevEl.querySelectorAll('details');
+  const after = nextEl.querySelectorAll('details');
+  before.forEach((node, i) => {
+    if (node.open && after[i]) {
+      after[i].open = true;
+    }
+  });
+}
+
 export class MarkdownStreamView {
   constructor(doc, host, { render = renderMarkdown } = {}) {
     this.doc = doc;
@@ -61,6 +71,7 @@ export class MarkdownStreamView {
       }
       const el = buildBlockElement(this.doc, block.html);
       if (prev) {
+        preserveOpenDetails(prev.el, el);
         this.host.replaceChild(el, prev.el);
       } else {
         this.host.appendChild(el);

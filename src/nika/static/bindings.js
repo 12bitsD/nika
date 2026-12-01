@@ -76,6 +76,7 @@ export function bindNavEvents(doc, actions) {
   doc.getElementById('archBtn').onclick = actions.archiveCurrent;
   doc.getElementById('logoutBtn').onclick = actions.doLogout;
   doc.getElementById(IDS.archToggleBtn).onclick = actions.toggleArchived;
+  doc.getElementById(IDS.mArchToggleBtn).onclick = actions.toggleArchived;
   doc.getElementById('guideFocusBtn').onclick = () => {
     doc.querySelector('.workbench').classList.remove('side-collapsed');
     doc.getElementById(IDS.sideSearch).focus();

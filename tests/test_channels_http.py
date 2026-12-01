@@ -1201,6 +1201,51 @@ async def test_attachment_missing_file_and_message_ids_fail_cleanly(
         assert delivered.attachments == (valid,)
 
 
+async def test_web_steer_returns_authoritative_task_id_and_text(
+    tmp_path: Path,
+) -> None:
+    store = AttachmentStore(tmp_path / "steer-atts")
+    ref = store.save_bytes("web:t", "a.png", "image/png", b"png")
+
+    class _ActiveLedger:
+        async def get_active_task(self, thread_key: str) -> Any:
+            del thread_key
+            return SimpleNamespace(status=TaskStatus.RUNNING)
+
+    class _SteerScheduler(_m1_RecordingHttpScheduler):
+        async def apply_control(self, action: Any) -> dict[str, Any]:
+            return {"ok": True, "task_id": "child-9"}
+
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(
+                scheduler=_m1_RecordingHttpScheduler(),
+                allowlist=frozenset({"ou_owner"}),
+            ),
+            auth=SingleUserAuth(password_hash=_m1_fast_password_hash("pw")),
+            scheduler=cast(Any, _SteerScheduler()),
+            ledger=cast(Any, _ActiveLedger()),
+            attachments=store,
+        )
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        login = await client.post("/auth/login", json={"password": "pw"})
+        client.cookies.set("nika_session", login.cookies["nika_session"])
+        r = await client.post(
+            "/api/threads/web:t/messages",
+            json={"text": "", "attachment_ids": [ref.attachment_id]},
+        )
+        assert r.status_code == 200
+        assert r.json() == {
+            "ok": True,
+            "steered": True,
+            "task_id": "child-9",
+            "text": "[附件: a.png]",
+        }
+
+
 async def test_sse_replay_paginates_beyond_two_hundred_events(
     tmp_path: Path,
 ) -> None:
@@ -1698,8 +1743,11 @@ def test_web_ui_shell_has_module_entry_landmarks_and_themes() -> None:
         'id="themeDots"',
         'id="mobileSessions"',
         'id="mobileGuide"',
+        'id="mArchToggleBtn"',
     ):
         assert landmark in html
+    assert 'id="agentBar"' not in html
+    assert ".agent-tab" not in css
     assert "prefers-reduced-motion" in css
 
 

@@ -97,6 +97,92 @@ def test_decision_and_final_not_overwritten_by_pending_delta_frame() -> None:
     assert "report partial" not in out["bodyB"]
 
 
+def test_approve_decision_keeps_running_until_resumed_final() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const states = [];\n"
+        "const feed = new FeedView(fakeDoc, fakeDoc.getElementById('feed'), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: (r) => states.push(r ? 'run' : 'idle'),\n"
+        "  onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "const emit = (kind, payload) => feed.applyEvent({\n"
+        "  kind, task_id: 'a', specialist: 'main', payload, seq: 1,\n"
+        "});\n"
+        "emit('need_decision', { approval_id: 'ap1', text: 'ok?' });\n"
+        "emit('state_sync', { state: 'decided', decision: 'approve' });\n"
+        "const activeAfterApprove = feed.activeTasks.has('a');\n"
+        "const stopVisible = !fakeDoc.getElementById('stopBtn')\n"
+        "  .classList.contains('hidden');\n"
+        "emit('final', { text: 'resumed done' });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  activeAfterApprove, stopVisible, lastState: states[states.length - 1],\n"
+        "}));"
+    )
+    assert out["activeAfterApprove"] is True
+    assert out["stopVisible"] is True
+    assert out["lastState"] == "idle"
+
+
+def test_stop_without_delta_and_thread_archive_skip_empty_bubble() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: '', seq: 1,\n"
+        "  payload: { state: 'archived', source: 'web' },\n"
+        "});\n"
+        "const emptyTurns = feed.turns.size;\n"
+        "feed.appendUserMessage('run tool', 'a');\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 'a', seq: 2,\n"
+        "  payload: { step: 1, channel: 'tool_call', name: 'bash' },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 'a', seq: 3,\n"
+        "  payload: { state: 'stopped', source: 'web' },\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  emptyTurns, hasBody: Boolean(feed.turns.get('a').body),\n"
+        "}));"
+    )
+    assert out["emptyTurns"] == 0
+    assert out["hasBody"] is False
+
+
+def test_stream_sync_preserves_open_details_on_replace() -> None:
+    out = _run_node(
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        "const host = new FakeEl();\n"
+        "const render = { blocks: () => [{ key: 'k', html: '' }] };\n"
+        "const view = new MarkdownStreamView(fakeDoc, host, { render });\n"
+        "view.update('step 1');\n"
+        "const prevDetails = new FakeEl('details');\n"
+        "prevDetails.open = true;\n"
+        "view.slots[0].el.appendChild(prevDetails);\n"
+        "const origCreate = fakeDoc.createElement;\n"
+        "fakeDoc.createElement = (tag) => {\n"
+        "  const el = origCreate(tag);\n"
+        "  Object.defineProperty(el, 'innerHTML', {\n"
+        "    set: (v) => { el._innerHTML = v; el.children = [new FakeEl('details')]; },\n"
+        "    get: () => el._innerHTML,\n"
+        "  });\n"
+        "  return el;\n"
+        "};\n"
+        "render.blocks = () => [{ key: 'k2', html: '<details></details>' }];\n"
+        "view.update('step 1\\nstep 2');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  keptOpen: host.children[0].children[0].open === true,\n"
+        "}));"
+    )
+    assert out["keptOpen"] is True
+
+
 def test_empty_final_finalizes_unflushed_stream_tail() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"

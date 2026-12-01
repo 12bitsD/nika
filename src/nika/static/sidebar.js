@@ -103,6 +103,23 @@ export function buildStarterButton(doc, starter, cls, onPick) {
   return btn;
 }
 
+export function buildBootBanner(doc, starters) {
+  const banner = doc.createElement('div');
+  banner.className = 'boot-banner';
+  banner.innerHTML =
+    '<div class="boot-title">$ nika — personal superagent</div>' +
+    '<div>1 main + 4 peers · WAL / ready</div>' +
+    '<div class="muted">从下面挑一个任务开始，或直接输入' +
+    '（<kbd>/</kbd> 命令 · <kbd>⌘K</kbd> 面板）</div>';
+  const quick = doc.createElement('div');
+  quick.className = 'boot-starters';
+  for (const btn of starters) {
+    quick.appendChild(btn);
+  }
+  banner.appendChild(quick);
+  return banner;
+}
+
 export function renderStarterLists(doc, starters, onPick) {
   for (const id of ['starterList', 'mStarterList']) {
     const box = doc.getElementById(id);
