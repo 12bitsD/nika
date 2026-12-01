@@ -139,6 +139,12 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "  ),\n"
         "  escapedQuote: check('style', 'x:\\\\\";position:fixed;/*\"'),\n"
         "  hexQuote: check('style', 'x:\\\\22 ;position:fixed;/*\"'),\n"
+        "  urlBadQuote: check('style', \"background: url(a'b); position:fixed\"),\n"
+        "  urlLiteralComment: check(\n"
+        "    'style', 'background: url(a/*); position:fixed; z-index:9'\n"
+        "  ),\n"
+        "  hexUrl: check('style', \"background: u\\\\72 l(a'b); position:fixed\"),\n"
+        "  imageSet: check('style', 'background: image-set(\"x.png\" 1x)'),\n"
         "  overlayClass: check('class', 'palette-overlay'),\n"
         "  hiddenClass: check('class', 'hidden'),\n"
         "  hljsClass: check('class', 'hljs-keyword'),\n"
@@ -176,6 +182,10 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
     assert out["badStringNl"] is False
     assert out["escapedQuote"] is False
     assert out["hexQuote"] is False
+    assert out["urlBadQuote"] is False
+    assert out["urlLiteralComment"] is False
+    assert out["hexUrl"] is False
+    assert out["imageSet"] is False
     assert out["overlayClass"] is False
     assert out["hiddenClass"] is False
     assert out["hljsClass"] is True
@@ -282,6 +292,31 @@ def test_block_cache_key_separates_token_boundaries() -> None:
     )
     assert "<h1" not in out["html"]
     assert "heading:# heading" in out["html"]
+
+
+def test_div_and_table_containers_keep_markdown_children() -> None:
+    out = _run_node(
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        "const render = createMarkdownRenderer({ sanitize: (h) => h });\n"
+        "const divMd = '<div align=\"center\">\\n\\n**centered**\\n\\n</div>';\n"
+        "const tblMd = '<table>\\n\\n<tr><td>\\n\\n- a\\n- b\\n\\n' +\n"
+        "  '</td></tr>\\n\\n</table>';\n"
+        "const join = (md) => render.blocks(md).map((b) => b.html).join('');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  div: join(divMd), divWhole: render(divMd),\n"
+        "  tbl: join(tblMd), tblWhole: render(tblMd),\n"
+        "}));"
+    )
+    assert out["div"] == out["divWhole"]
+    div_start = out["div"].find('<div align="center">')
+    div_end = out["div"].find("</div>")
+    assert div_start != -1 and div_end != -1
+    assert "<strong>centered</strong>" in out["div"][div_start:div_end]
+    assert out["tbl"] == out["tblWhole"]
+    tbl_start = out["tbl"].find("<table>")
+    tbl_end = out["tbl"].find("</table>")
+    assert tbl_start != -1 and tbl_end != -1
+    assert "<li>a</li>" in out["tbl"][tbl_start:tbl_end]
 
 
 def test_details_block_keeps_markdown_body_inside_container() -> None:
