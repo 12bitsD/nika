@@ -135,6 +135,7 @@ class _ServeResources:
     provider_http: httpx.AsyncClient | None = None
     provider_cleanup_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     config_reload_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    pending_mode_task: asyncio.Task[None] | None = None
 
 
 def _load_serve_assets(
@@ -211,6 +212,13 @@ def _track_replaced_provider(
     task.add_done_callback(resources.provider_cleanup_tasks.discard)
 
 
+def _cancel_pending_mode_switch(resources: _ServeResources) -> None:
+    pending = resources.pending_mode_task
+    resources.pending_mode_task = None
+    if pending is not None and not pending.done():
+        pending.cancel()
+
+
 def _defer_dispatch_mode_switch(
     resources: _ServeResources,
     sched: NikaScheduler,
@@ -221,10 +229,20 @@ def _defer_dispatch_mode_switch(
 ) -> None:
     async def _apply() -> None:
         await asyncio.gather(*wait_for, return_exceptions=True)
-        async with reload_lock:
-            sched.set_dispatch_mode(mode)
+        try:
+            while True:
+                async with reload_lock:
+                    active = sched.active_tasks
+                    if not active:
+                        sched.set_dispatch_mode(mode)
+                        return
+                await asyncio.gather(*active, return_exceptions=True)
+        finally:
+            if resources.pending_mode_task is asyncio.current_task():
+                resources.pending_mode_task = None
 
     task = asyncio.create_task(_apply())
+    resources.pending_mode_task = task
     resources.provider_cleanup_tasks.add(task)
     task.add_done_callback(resources.provider_cleanup_tasks.discard)
 
@@ -232,6 +250,7 @@ def _defer_dispatch_mode_switch(
 async def _stop_serve_background(
     resources: _ServeResources, loop: asyncio.AbstractEventLoop
 ) -> None:
+    _cancel_pending_mode_switch(resources)
     if resources.hup_registered:
         loop.remove_signal_handler(signal.SIGHUP)
     if resources.poll_task is not None:
@@ -516,6 +535,7 @@ async def serve_async(
             async def _reload_config_async() -> None:
                 assert sched is not None
                 async with reload_lock:
+                    _cancel_pending_mode_switch(resources)
                     previous_provider = resources.active_provider
                     previous_http = resources.provider_http
                     previous_tasks = sched.active_tasks
