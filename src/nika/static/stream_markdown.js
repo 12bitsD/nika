@@ -92,11 +92,4 @@ export class MarkdownStreamView {
   finish(text) {
     this.update(text, false);
   }
-
-  clear() {
-    for (const slot of this.slots) {
-      slot.el.remove();
-    }
-    this.slots = [];
-  }
 }

@@ -11,6 +11,8 @@ export class ThreadNavigator {
     this.curThread = initialThread;
     this.deps = deps;
     this.refreshSeq = 0;
+    this.paletteSeq = 0;
+    this.paletteRows = [];
     this.deps.model.select(initialThread);
   }
 
@@ -46,6 +48,35 @@ export class ThreadNavigator {
       }
       model.setThreads(d.threads || [], term);
       this.syncTitlebar();
+      if (palette.isOpen()) {
+        palette.render();
+      }
+    } catch {
+      return;
+    }
+  }
+
+  async refreshPalette(query = '') {
+    const { model, api, palette } = this.deps;
+    const seq = ++this.paletteSeq;
+    const qs = new URLSearchParams();
+    if (model.sourceFilter) {
+      qs.set('source', model.sourceFilter);
+    }
+    if (model.showArchived) {
+      qs.set('include_archived', '1');
+    }
+    const term = String(query || '').trim();
+    if (term) {
+      qs.set('q', term);
+    }
+    try {
+      const r = await api('/api/threads?' + qs);
+      const d = r.ok ? await r.json() : {};
+      if (seq !== this.paletteSeq) {
+        return;
+      }
+      this.paletteRows = d.threads || [];
       if (palette.isOpen()) {
         palette.render();
       }

@@ -125,11 +125,17 @@ const UNSAFE_STYLE_RE = new RegExp(
   'i',
 );
 
+function decodeCssCodePoint(hex) {
+  const cp = parseInt(hex, 16);
+  const bad = cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff);
+  return bad ? '\ufffd' : String.fromCodePoint(cp);
+}
+
 function decodeCssEscapes(value) {
   return value.replace(/\\([0-9a-fA-F]{1,6}\s?|[\s\S])/g, (_, esc) => {
     const hex = esc.trim();
     if (/^[0-9a-fA-F]{1,6}$/.test(hex)) {
-      return String.fromCodePoint(parseInt(hex, 16) || 0);
+      return decodeCssCodePoint(hex);
     }
     return esc;
   });

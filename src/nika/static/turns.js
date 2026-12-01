@@ -131,8 +131,9 @@ export class FeedView {
     for (const turn of turns || []) {
       const view = this.ensureTurn(turn.task_id, turn.specialist);
       view.createdAt = turn.created_at || '';
-      if (turn.prompt) {
+      if (turn.prompt && !view.promptRendered) {
         view.addUserLine(turn.prompt);
+        view.promptRendered = true;
       }
       if (activeStatuses.has(turn.status)) {
         this.markActive(turn.task_id, turn.specialist);
@@ -156,6 +157,7 @@ export class FeedView {
     const view = this.ensureTurn(id, specialist);
     if (!isSteer && id !== SYS_TURN) {
       this.lastTaskId = id;
+      view.promptRendered = true;
       this.markActive(id, specialist);
     }
     view.addUserLine(text, { isSteer });
@@ -280,8 +282,8 @@ export class FeedView {
     const box = this.doc.createElement('div');
     box.className = 'err-box';
     box.textContent = '✗ ' + (p.error || p.text || 'unknown error');
-    view.slot.appendChild(box);
     this.settleTurn(view, '', 'failed');
+    view.slot.appendChild(box);
     this.markInactive(ev.task_id);
     this.hooks.onSettled();
   }

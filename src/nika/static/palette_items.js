@@ -93,13 +93,13 @@ export function buildStarterPaletteItems(onPick) {
   }));
 }
 
-export function buildSessionPaletteItems(model, onSelect) {
-  return model.filtered('').map((t) => {
+export function buildSessionPaletteItems(model, rows, onSelect) {
+  return rows.map((t) => {
     const dot = t.active_task_id ? '● ' : '○ ';
     const arch = t.archived_at ? ' · archived' : '';
     return {
       section: 'sessions',
-      label: dot + model.titleFor(t.thread_key),
+      label: dot + (t.title || model.titleFor(t.thread_key)),
       hint: sourceLabel(t.source) + arch,
       run: () => {
         onSelect(t.thread_key);

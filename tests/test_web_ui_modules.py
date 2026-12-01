@@ -579,18 +579,71 @@ def test_step_rows_skip_unchanged_innerhtml_writes() -> None:
     assert out["afterNewStepWrites"] == 1
 
 
-def test_palette_refresh_ignores_sidebar_query() -> None:
+def test_palette_refresh_keeps_sidebar_search_results_intact() -> None:
     out = _run_node(
+        f"import {{ ThreadListModel }} from '{_STATIC}sidebar.js';\n"
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
         f"import {{ createPaletteActions }} from '{_STATIC}wiring.js';\n"
-        "const seen = [];\n"
+        "const model = new ThreadListModel();\n"
+        "const palette = { isOpen: () => false, close: () => {}, render: () => {} };\n"
+        "const api = async (url) => ({\n"
+        "  ok: true,\n"
+        "  json: async () => ({\n"
+        "    threads: url.includes('q=')\n"
+        "      ? [{ thread_key: 'web:old', title: '季度架构复盘', source: 'web' }]\n"
+        "      : [{ thread_key: 'web:new', title: '新会话', source: 'web' }],\n"
+        "  }),\n"
+        "});\n"
         "const app = {\n"
-        "  nav: { refresh: (q) => seen.push(q) },\n"
-        "  model: {}, composer: {},\n"
+        "  model, palette, curTheme: 'amber',\n"
+        "  composer: { specialist: 'main', workspace: '' },\n"
         "};\n"
-        "createPaletteActions(app).refreshThreads();\n"
-        "process.stdout.write(JSON.stringify({ seen }));"
+        "app.nav = new ThreadNavigator('web:old', {\n"
+        "  doc: fakeDoc, model, palette, api,\n"
+        "  sidebar: { renderContainer: () => {} },\n"
+        "  feed: { approvalId: '', activeTasks: new Set(), turns: new Map() },\n"
+        "  session: { open: () => {} }, composer: { renderAtts: () => {} },\n"
+        "  setMobilePage: () => {},\n"
+        "});\n"
+        "await app.nav.refresh('架构复盘');\n"
+        "await createPaletteActions(app).refreshThreads();\n"
+        "const paletteKeys = createPaletteActions(app).sessionItems()\n"
+        "  .map((it) => it.label);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  sidebarHits: model.filtered('架构复盘').map((t) => t.thread_key),\n"
+        "  serverQuery: model.serverQuery, paletteKeys,\n"
+        "}));"
     )
-    assert out["seen"] == [""]
+    assert out["sidebarHits"] == ["web:old"]
+    assert out["serverQuery"] == "架构复盘"
+    assert out["paletteKeys"] == ["○ 新会话"]
+
+
+def test_global_ui_uses_injected_doc_without_global_document() -> None:
+    out = _run_node(
+        f"import {{ bindGlobalUi }} from '{_STATIC}controls.js';\n"
+        "delete globalThis.document;\n"
+        "const events = [];\n"
+        "const win = new FakeEl();\n"
+        "const doc = Object.assign(new FakeEl(), {\n"
+        "  getElementById: fakeDoc.getElementById,\n"
+        "});\n"
+        "bindGlobalUi(doc, win, {\n"
+        "  onLogin: () => {}, onDropFiles: () => events.push('drop'),\n"
+        "  onTogglePalette: () => events.push('palette'),\n"
+        "  onEscape: () => {}, onHashThread: (tk) => events.push(tk),\n"
+        "});\n"
+        "doc.listeners.drop({\n"
+        "  dataTransfer: { files: [1] }, preventDefault: () => {},\n"
+        "});\n"
+        "doc.listeners.keydown({\n"
+        "  metaKey: true, key: 'k', preventDefault: () => {},\n"
+        "});\n"
+        "globalThis.location.hash = '#web%3A1';\n"
+        "win.listeners.hashchange();\n"
+        "process.stdout.write(JSON.stringify({ events }));"
+    )
+    assert out["events"] == ["drop", "palette", "web:1"]
 
 
 def test_mobile_arch_toggle_syncs_desktop_and_mobile_buttons() -> None:

@@ -248,6 +248,7 @@ class NikaApp {
     bindConfigEvents(this.composer, this.palette, {
       renderThreadLists: () => this.nav.renderLists(),
       searchThreads: (q) => this.nav.refresh(q),
+      searchPalette: (q) => this.nav.refreshPalette(q),
       firstMatch: (q) => this.model.filtered(q)[0],
       selectThread: (tk) => this.nav.select(tk),
       openSessions: () => this.openSessions(),

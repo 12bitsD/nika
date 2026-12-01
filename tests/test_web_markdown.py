@@ -126,6 +126,8 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "  varFixed: check('style', 'position:var(--x, fixed);inset:0'),\n"
         "  customProp: check('style', '--p:fixed;position:var(--p)'),\n"
         "  hexVar: check('style', 'position:v\\\\61 r(--x, fixed)'),\n"
+        "  bigHex: check('style', 'color:\\\\110000'),\n"
+        "  surrogateHex: check('style', 'color:\\\\d800'),\n"
         "  overlayClass: check('class', 'palette-overlay'),\n"
         "  hiddenClass: check('class', 'hidden'),\n"
         "  hljsClass: check('class', 'hljs-keyword'),\n"
@@ -149,6 +151,8 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
     assert out["varFixed"] is False
     assert out["customProp"] is False
     assert out["hexVar"] is False
+    assert out["bigHex"] is True
+    assert out["surrogateHex"] is True
     assert out["overlayClass"] is False
     assert out["hiddenClass"] is False
     assert out["hljsClass"] is True
