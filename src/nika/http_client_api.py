@@ -166,6 +166,15 @@ async def _dispatch_web_message(
         )
         return JSONResponse({"ok": res["ok"], "steered": True})
     envelope = _web_envelope(tk=tk, text=text, refs=refs, payload=payload)
+    if deps.scheduler.dispatch_mode == DispatchMode.ORCHESTRATE:
+        outcome = await deps.scheduler.ingest_with_outcome(envelope)
+        return JSONResponse(
+            {
+                "ok": True,
+                "task_id": outcome.task_id,
+                "steered": outcome.steered,
+            }
+        )
     tid = await deps.scheduler.ingest(envelope)
     return JSONResponse({"ok": True, "task_id": tid, "steered": False})
 

@@ -896,3 +896,26 @@ def test_spike_b_exit_status_reflects_auth_and_scope_failures(
 
     monkeypatch.setattr(spike_b, "_run", _missing_scope)
     assert spike_b._main() == 1
+
+
+async def test_list_threads_feishu_filter_includes_exact_feishu_source(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "src_filter.db")
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="feishu:om_exact",
+                source=IngressSource.FEISHU,
+                thread_key="feishu:thread:om_exact",
+                prompt="exact feishu source",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        thread = await ledger.get_thread("feishu:thread:om_exact")
+        assert thread is not None and thread.source == "feishu"
+        rows = await ledger.list_threads(source="feishu")
+        assert "feishu:thread:om_exact" in {r.thread_key for r in rows}
+    finally:
+        await ledger.close()
