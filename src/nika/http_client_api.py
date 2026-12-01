@@ -24,12 +24,7 @@ from .contracts import (
 from .http_auth import _require_web_auth
 from .http_errors import (
     CACHE_NO_CACHE,
-    ERR_ATTACHMENT_NOT_FOUND,
     ERR_ATTACHMENTS_UNAVAILABLE,
-    ERR_EMPTY_MESSAGE,
-    ERR_EVENT_BUS_NOT_CONFIGURED,
-    ERR_INVALID_ACTION,
-    ERR_INVALID_ATTACHMENT_IDS,
     ERR_INVALID_JSON,
     ERR_SCHEDULER_UNAVAILABLE,
 )
@@ -78,7 +73,7 @@ def _resolve_message_attachments(
         ids = raw_ids
     else:
         return (), JSONResponse(
-            {"error": ERR_INVALID_ATTACHMENT_IDS}, status_code=400
+            {"error": "invalid_attachment_ids"}, status_code=400
         )
     store = deps.attachments
     if ids and store is None:
@@ -91,12 +86,12 @@ def _resolve_message_attachments(
         ref = store.get_ref(str(aid))
         if ref is None:
             return (), JSONResponse(
-                {"error": ERR_ATTACHMENT_NOT_FOUND}, status_code=404
+                {"error": "attachment_not_found"}, status_code=404
             )
         refs.append(ref)
     resolved = tuple(refs)
     if not text and not resolved:
-        return (), JSONResponse({"error": ERR_EMPTY_MESSAGE}, status_code=400)
+        return (), JSONResponse({"error": "empty_message"}, status_code=400)
     return resolved, None
 
 
@@ -251,7 +246,7 @@ class ClientThreadApi:
         try:
             kind = ControlActionKind(_str_field(payload, "action").lower())
         except ValueError:
-            return JSONResponse({"error": ERR_INVALID_ACTION}, status_code=400)
+            return JSONResponse({"error": "invalid_action"}, status_code=400)
         res = await deps.scheduler.apply_control(
             ControlAction(
                 action=kind,
@@ -272,7 +267,7 @@ class ClientThreadApi:
             return deny
         if deps.event_bus is None:
             return JSONResponse(
-                {"error": ERR_EVENT_BUS_NOT_CONFIGURED}, status_code=503
+                {"error": "event_bus_not_configured"}, status_code=503
             )
         tk = str(request.path_params["thread_key"])
         after = _parse_after_seq(request)

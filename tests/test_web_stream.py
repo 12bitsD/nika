@@ -209,6 +209,42 @@ def test_error_banner_lands_below_unflushed_stream_body() -> None:
     assert out == ["agent-head", "agent-body", "err-box"]
 
 
+def test_thread_archive_keeps_running_task_active() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.appendUserMessage('long task', 't1');\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 't1', seq: 1, payload: { step: 1 },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: '', seq: 2,\n"
+        "  payload: { state: 'archived', source: 'web' },\n"
+        "});\n"
+        "const afterArchive = {\n"
+        "  active: feed.activeTasks.has('t1'),\n"
+        "  terminal: feed.turns.get('t1').terminal,\n"
+        "};\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 't1', seq: 3, payload: { step: 2 },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'text_delta', task_id: 't1', seq: 4, payload: { delta: 'ok' },\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterArchive, steps: feed.turns.get('t1').stepsByNum.size,\n"
+        "  raw: feed.turns.get('t1')._rawText,\n"
+        "}));"
+    )
+    assert out["afterArchive"] == {"active": True, "terminal": False}
+    assert out["steps"] == 2
+    assert out["raw"] == "ok"
+
+
 def test_trailing_deltas_and_steps_after_stop_do_not_resurrect_task() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"

@@ -145,19 +145,6 @@ class NikaHttpServer:
             raise RuntimeError("uvicorn server failed to start")
         return bound_port
 
-    async def _stop_serve_task(self, serve_task: asyncio.Task[None]) -> None:
-        try:
-            await asyncio.wait_for(serve_task, timeout=5.0)
-        except TimeoutError:
-            logger.warning("Timed out stopping HTTP server")
-            serve_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await serve_task
-        except asyncio.CancelledError:
-            logger.debug("HTTP serve task cancelled during shutdown")
-        except Exception:
-            logger.exception("HTTP serve task failed during shutdown")
-
     async def close(self) -> None:
         """Gracefully shut down uvicorn and close listening socket."""
         serve_task = self._serve_task
@@ -166,7 +153,17 @@ class NikaHttpServer:
             if self._server is not None:
                 self._server.should_exit = True
             if serve_task is not None:
-                await self._stop_serve_task(serve_task)
+                try:
+                    await asyncio.wait_for(serve_task, timeout=5.0)
+                except TimeoutError:
+                    logger.warning("Timed out stopping HTTP server")
+                    serve_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await serve_task
+                except asyncio.CancelledError:
+                    logger.debug("HTTP serve task cancelled during shutdown")
+                except Exception:
+                    logger.exception("HTTP serve task failed during shutdown")
         finally:
             if serve_task is not None and not serve_task.done():
                 serve_task.cancel()

@@ -145,6 +145,7 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "  ),\n"
         "  hexUrl: check('style', \"background: u\\\\72 l(a'b); position:fixed\"),\n"
         "  imageSet: check('style', 'background: image-set(\"x.png\" 1x)'),\n"
+        "  crlfHex: check('style', '\\\\70\\r\\nosition:fixed;inset:0'),\n"
         "  overlayClass: check('class', 'palette-overlay'),\n"
         "  hiddenClass: check('class', 'hidden'),\n"
         "  hljsClass: check('class', 'hljs-keyword'),\n"
@@ -186,6 +187,7 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
     assert out["urlLiteralComment"] is False
     assert out["hexUrl"] is False
     assert out["imageSet"] is False
+    assert out["crlfHex"] is False
     assert out["overlayClass"] is False
     assert out["hiddenClass"] is False
     assert out["hljsClass"] is True
@@ -292,6 +294,28 @@ def test_block_cache_key_separates_token_boundaries() -> None:
     )
     assert "<h1" not in out["html"]
     assert "heading:# heading" in out["html"]
+
+
+def test_optional_end_tags_do_not_weld_following_blocks() -> None:
+    out = _run_node(
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        "let calls = 0;\n"
+        "const render = createMarkdownRenderer({\n"
+        "  sanitize: (h) => { calls++; return h; },\n"
+        "});\n"
+        "const ul = '<ul>\\n<li>one\\n<li>two\\n</ul>\\n\\npara 1\\n\\npara 2';\n"
+        "const b1 = render.blocks(ul);\n"
+        "const before = calls;\n"
+        "render.blocks(ul + '\\n\\npara 3');\n"
+        "const delta = calls - before;\n"
+        "const b2 = render.blocks('<p>first\\n<p>second\\n\\npara 1\\n\\npara 2');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  n1: b1.length, delta, n2: b2.length,\n"
+        "}));"
+    )
+    assert out["n1"] == 3
+    assert out["delta"] == 1
+    assert out["n2"] >= 3
 
 
 def test_html_comments_and_quoted_gt_do_not_weld_blocks() -> None:

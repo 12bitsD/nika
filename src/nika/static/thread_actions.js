@@ -7,60 +7,50 @@ export class ThreadActions {
     this.deps = deps;
   }
 
-  async archiveCurrent() {
-    this.deps.closePalette();
+  async runControl(body, label) {
     const tk = this.deps.currentThread();
     const gen = this.deps.session.generation;
     const isCurrent = () => {
       const sameThread = this.deps.currentThread() === tk;
       return sameThread && this.deps.session.generation === gen;
     };
-    try {
-      const r = await postControl(tk, { action: 'archive' }, this.deps.api);
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok || d.ok === false) {
-        if (isCurrent()) {
-          this.deps.notify('归档失败: ' + String(r.status) + '；请重试');
-        }
-        return;
-      }
-      await this.deps.refreshThreads();
-      if (isCurrent()) {
-        this.deps.notify('sys: archived · web');
-      }
-    } catch (err) {
-      if (isCurrent()) {
-        this.deps.notify('归档失败: 网络错误；请重试');
-      }
-    }
-  }
-
-  async decide(decision) {
-    const feed = this.deps.feed;
-    const approval = feed.approvalId;
-    const tk = this.deps.currentThread();
-    const gen = this.deps.session.generation;
-    const isCurrent = () => {
-      const sameThread = this.deps.currentThread() === tk;
-      return sameThread && this.deps.session.generation === gen;
-    };
-    const body = { action: 'decide', decision, approval_id: approval };
     try {
       const r = await postControl(tk, body, this.deps.api);
       const d = await r.json().catch(() => ({}));
       if (!r.ok || !d.ok) {
         if (isCurrent()) {
-          this.deps.notify('拍板失败: ' + String(r.status) + '；请重试');
+          this.deps.notify(label + '失败: ' + String(r.status) + '；请重试');
         }
-        return;
+        return null;
       }
-      if (isCurrent() && feed.approvalId === approval) {
-        feed.clearApproval();
-      }
+      return isCurrent;
     } catch (err) {
       if (isCurrent()) {
-        this.deps.notify('拍板失败: 网络错误；请重试');
+        this.deps.notify(label + '失败: 网络错误；请重试');
       }
+      return null;
+    }
+  }
+
+  async archiveCurrent() {
+    this.deps.closePalette();
+    const isCurrent = await this.runControl({ action: 'archive' }, '归档');
+    if (!isCurrent) {
+      return;
+    }
+    await this.deps.refreshThreads();
+    if (isCurrent()) {
+      this.deps.notify('sys: archived · web');
+    }
+  }
+
+  async decide(decision) {
+    const { feed } = this.deps;
+    const approval = feed.approvalId;
+    const body = { action: 'decide', decision, approval_id: approval };
+    const isCurrent = await this.runControl(body, '拍板');
+    if (isCurrent?.() && feed.approvalId === approval) {
+      feed.clearApproval();
     }
   }
 

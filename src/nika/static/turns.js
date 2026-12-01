@@ -6,15 +6,13 @@ import { SYS_TURN } from './store.js';
 import { TurnView } from './turn_view.js';
 
 const TERMINAL_SYNC_STATES = new Set([
-  'stopped', 'decided', 'interrupted', 'archived', 'settled',
+  'stopped', 'decided', 'interrupted', 'settled',
 ]);
-
 const APPROVAL_CLEAR_STATES = new Set(['decided', 'stopped']);
 
-function syncNoteText(payload) {
-  const source = payload.source || 'system';
-  const detail = payload.text ? ' — ' + payload.text : '';
-  return 'sys: ' + payload.state + ' · ' + source + detail;
+function syncNoteText(p) {
+  const detail = p.text ? ` — ${p.text}` : '';
+  return `sys: ${p.state} · ${p.source || 'system'}${detail}`;
 }
 
 function isResumedDecision(p) {
@@ -48,10 +46,6 @@ export class FeedView {
       attachment: (ev) => this.onAttachment(ev),
       state_sync: (ev) => this.onStateSync(ev),
     };
-  }
-
-  hasTurns() {
-    return this.turns.size > 0;
   }
 
   hideBoot() {
@@ -120,8 +114,8 @@ export class FeedView {
     } finally {
       this.hooks = live;
       this.replaying = false;
+      this.finishHistory();
     }
-    this.finishHistory();
   }
 
   finishHistory() {
@@ -270,8 +264,7 @@ export class FeedView {
   onFinal(ev) {
     const view = this.ensureEventTurn(ev);
     this.settleTurn(view, {
-      text: ev.payload?.text || '',
-      label: 'done', terminal: true, finalized: true,
+      text: ev.payload?.text || '', terminal: true, finalized: true,
     });
     this.clearApproval();
     this.markInactive(ev.task_id);
@@ -315,8 +308,12 @@ export class FeedView {
     const id = ev.task_id || this.lastTaskId;
     if (p.state === 'steered' && p.text) {
       this.onSteerEcho(id, ev.specialist, p.text);
-    } else {
-      this.appendSystem(syncNoteText(p));
+      return;
+    }
+    this.appendSystem(syncNoteText(p));
+    if (p.state === 'archived') {
+      this.hooks.onSettled();
+      return;
     }
     if (isResumedDecision(p)) {
       this.markActive(id, ev.specialist);

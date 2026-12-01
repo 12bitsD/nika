@@ -28,7 +28,7 @@ export function createComposerHooks(app) {
     openPalette: (mode) => app.palette.open(mode),
     setMobilePage: (page) => app.setMobilePage(page),
     isMobile: () => app.isMobile(),
-    hasTurns: () => app.feed.hasTurns(),
+    hasTurns: () => app.feed.turns.size > 0,
     newSession: () => app.nav.newSession(),
     applyTheme: (id) => app.applyTheme(id),
     slashCommands: () => app.slashDefs,
