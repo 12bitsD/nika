@@ -127,11 +127,9 @@ export function bindConfigEvents(composer, palette, actions) {
   });
   composer.specSel.addEventListener('change', () => {
     composer.setSpecialist(composer.specSel.value);
-    actions.switchAgent?.(composer.specSel.value);
   });
   composer.mSpecSel.addEventListener('change', () => {
     composer.setSpecialist(composer.mSpecSel.value);
-    actions.switchAgent?.(composer.mSpecSel.value);
   });
   composer.mWsInput.addEventListener('change', () => {
     composer.setWorkspace(composer.mWsInput.value.trim());

@@ -26,6 +26,7 @@ export class TurnView {
     this.key = taskId;
     this.spec = specialist || 'main';
     this._rawText = '';
+    this.createdAt = '';
     this.lastSteer = '';
     this.body = null;
     this.md = null;
@@ -74,7 +75,10 @@ export class TurnView {
     badge.className = 'badge';
     badge.textContent = '[' + this.spec + ']';
     const time = this.doc.createElement('span');
-    time.textContent = new Date().toLocaleTimeString('zh-CN', {
+    const parsed = this.createdAt ? new Date(this.createdAt) : null;
+    const valid = parsed && !Number.isNaN(parsed.getTime());
+    const when = valid ? parsed : new Date();
+    time.textContent = when.toLocaleTimeString('zh-CN', {
       hour12: false,
     });
     this.head.append(badge, time);
@@ -100,6 +104,10 @@ export class TurnView {
 
   flushStreaming() {
     this.renderBody(this._rawText, { streaming: true });
+  }
+
+  finalizeStreaming() {
+    this.renderBody(this._rawText);
   }
 
   setBodyText(text) {

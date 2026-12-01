@@ -97,6 +97,8 @@ function createMarked(escapeRawHtml) {
   });
 }
 
+const CSS_COMMENT_RE = /\/\*[\s\S]*?(?:\*\/|$)/g;
+const BLOCK_CACHE_LIMIT = 256;
 const UNSAFE_STYLE_RE = new RegExp(
   'position\\s*:\\s*(?:fixed|absolute)|z-index\\s*:|' +
     'expression\\s*\\(|behavior\\s*:|-moz-binding',
@@ -117,7 +119,8 @@ export function guardAttribute(_node, data) {
   if (data.attrName !== 'style') {
     return;
   }
-  const decoded = decodeCssEscapes(String(data.attrValue || ''));
+  const raw = String(data.attrValue || '').replace(CSS_COMMENT_RE, '');
+  const decoded = decodeCssEscapes(raw).replace(CSS_COMMENT_RE, '');
   if (UNSAFE_STYLE_RE.test(decoded)) {
     data.keepAttr = false;
   }
@@ -132,6 +135,7 @@ function createDomPurifySanitizer() {
 }
 
 function createBlockRenderer({ active, applySanitize }) {
+  const cache = new Map();
   return (text) => {
     const source = String(text ?? '');
     if (!source.trim()) {
@@ -140,16 +144,25 @@ function createBlockRenderer({ active, applySanitize }) {
     const tokens = active.lexer(source);
     const links = tokens.links || {};
     const linkSig = Object.keys(links).length ? JSON.stringify(links) : '';
+    if (cache.size >= BLOCK_CACHE_LIMIT) {
+      cache.clear();
+    }
     return tokens
       .filter((token) => token.type !== 'space')
       .map((token) => {
+        const key = token.type + ':' + token.raw + linkSig;
+        if (cache.has(key)) {
+          return cache.get(key);
+        }
         const slice = [token];
         slice.links = links;
         const html = active.parser(slice);
-        const out = applySanitize
+        const htmlOut = applySanitize
           ? applySanitize(html, SANITIZE_CONFIG)
           : html;
-        return { key: token.type + ':' + token.raw + linkSig, html: out };
+        const block = { key, html: htmlOut };
+        cache.set(key, block);
+        return block;
       });
   };
 }
