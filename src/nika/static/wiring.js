@@ -74,6 +74,7 @@ export function createPaletteActions(app) {
         app.palette.close();
         app.nav.select(tk);
       },
+      app.nav.paletteQuery,
     ),
     slashCommands: () => app.slashDefs,
     applyTheme: (id) => app.applyTheme(id),

@@ -590,7 +590,7 @@ def test_palette_refresh_keeps_sidebar_search_results_intact() -> None:
         "  ok: true,\n"
         "  json: async () => ({\n"
         "    threads: url.includes('q=')\n"
-        "      ? [{ thread_key: 'web:old', title: '季度架构复盘', source: 'web' }]\n"
+        "      ? [{ thread_key: 'web:old', title: '今天吃什么', source: 'web' }]\n"
         "      : [{ thread_key: 'web:new', title: '新会话', source: 'web' }],\n"
         "  }),\n"
         "});\n"
@@ -609,14 +609,25 @@ def test_palette_refresh_keeps_sidebar_search_results_intact() -> None:
         "await createPaletteActions(app).refreshThreads();\n"
         "const paletteKeys = createPaletteActions(app).sessionItems()\n"
         "  .map((it) => it.label);\n"
+        "await app.nav.refreshPalette('架构复盘');\n"
+        f"const {{ CommandPalette }} = await import('{_STATIC}palette.js');\n"
+        "const pEls = {\n"
+        "  overlay: new FakeEl(), input: new FakeEl(),\n"
+        "  list: new FakeEl(), slashMenu: new FakeEl(),\n"
+        "};\n"
+        "const cp = new CommandPalette(fakeDoc, pEls, createPaletteActions(app));\n"
+        "cp.mode = 'sessions';\n"
+        "cp.els.input.value = '架构复盘';\n"
+        "const hits = cp.collectItems().map((it) => it.label);\n"
         "process.stdout.write(JSON.stringify({\n"
         "  sidebarHits: model.filtered('架构复盘').map((t) => t.thread_key),\n"
-        "  serverQuery: model.serverQuery, paletteKeys,\n"
+        "  serverQuery: model.serverQuery, paletteKeys, hits,\n"
         "}));"
     )
     assert out["sidebarHits"] == ["web:old"]
     assert out["serverQuery"] == "架构复盘"
     assert out["paletteKeys"] == ["○ 新会话"]
+    assert out["hits"] == ["○ 今天吃什么"]
 
 
 def test_global_ui_uses_injected_doc_without_global_document() -> None:
