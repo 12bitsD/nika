@@ -1032,6 +1032,30 @@ async def test_need_decision_delivery_includes_real_approval_id_in_sse(
         assert events[0].payload["approval_id"] == task.task_id
 
 
+async def test_suppressed_delivery_emits_settled_state_sync_for_ui(
+    tmp_path: Path,
+) -> None:
+    async with _round10b_stack(tmp_path) as st:
+        task = await _round10b_ingress(st.ledger)
+        await st.ledger.record_report(
+            task.task_id, ReportStatus.HANDOFF, "handing off to coder"
+        )
+        owner = TaskDeliveryOwner(task, st.sched._deps)
+        await owner.deliver(
+            FinalMessage(
+                final_message_id="fm_handoff",
+                session_id=task.session_id,
+                turn=1,
+                step=1,
+                content="handing off",
+            )
+        )
+        events = await st.ledger.list_output_events(task.thread_key)
+        assert [e.kind for e in events] == ["state_sync"]
+        assert events[0].payload["state"] == "settled"
+        assert events[0].task_id == task.task_id
+
+
 async def test_unscoped_decision_resumes_without_any_privileged_grant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
