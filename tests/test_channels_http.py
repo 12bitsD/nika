@@ -1602,31 +1602,35 @@ async def test_thread_list_filters_feishu_family_on_server(
         await ledger.close()
 
 
+async def _seed_search_threads(ledger: NikaLedger) -> None:
+    await ledger.accept_ingress(
+        IngressEnvelope(
+            event_id="web:web:old:1",
+            source="web",
+            thread_key="web:old",
+            prompt="季度架构复盘纪要",
+            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+        )
+    )
+    for i in range(55):
+        await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id=f"web:web:recent{i}:1",
+                source="web",
+                thread_key=f"web:recent{i}",
+                prompt=f"daily task {i}",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+
+
 async def test_thread_list_searches_beyond_default_limit_by_query(
     tmp_path: Path,
 ) -> None:
     ledger = NikaLedger(tmp_path / "search.db")
     auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
     try:
-        await ledger.accept_ingress(
-            IngressEnvelope(
-                event_id="web:web:old:1",
-                source="web",
-                thread_key="web:old",
-                prompt="季度架构复盘纪要",
-                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
-            )
-        )
-        for i in range(55):
-            await ledger.accept_ingress(
-                IngressEnvelope(
-                    event_id=f"web:web:recent{i}:1",
-                    source="web",
-                    thread_key=f"web:recent{i}",
-                    prompt=f"daily task {i}",
-                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
-                )
-            )
+        await _seed_search_threads(ledger)
         app = create_http_app(
             HttpDaemonDeps(
                 feishu_adapter=FeishuAdapter(

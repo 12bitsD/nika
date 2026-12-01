@@ -32,7 +32,7 @@ export class ThreadNavigator {
         return;
       }
       const d = await r.json();
-      model.threads = d.threads || [];
+      model.setThreads(d.threads || []);
       this.syncTitlebar();
       if (palette.isOpen()) {
         palette.render();

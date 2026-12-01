@@ -1,4 +1,4 @@
-"""Authenticated daemon status and attachment upload/download routes."""
+"""Authenticated attachment upload and download routes."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from .attachments import (
     DEFAULT_ATTACHMENT_MIME_TYPE,
     DEFAULT_UPLOAD_FILENAME,
     MAX_ATTACHMENT_BYTES,
+    AttachmentStore,
 )
 from .http_auth import _require_web_auth
 from .http_errors import (
@@ -36,7 +37,7 @@ MULTIPART_OVERHEAD_BYTES = 64 * 1024
 
 
 async def _store_attachment_form(
-    deps: HttpDaemonDeps, form: FormData
+    store: AttachmentStore, form: FormData
 ) -> Response:
     file_obj = form.get("file")
     if file_obj is None or not hasattr(file_obj, "read"):
@@ -53,13 +54,9 @@ async def _store_attachment_form(
         getattr(file_obj, "content_type", DEFAULT_ATTACHMENT_MIME_TYPE)
         or DEFAULT_ATTACHMENT_MIME_TYPE
     )
-    if deps.attachments is None:
-        return JSONResponse(
-            {"error": ERR_ATTACHMENTS_UNAVAILABLE}, status_code=503
-        )
     try:
         ref = await asyncio.to_thread(
-            deps.attachments.save_bytes, sess_key, filename, mime, content
+            store.save_bytes, sess_key, filename, mime, content
         )
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=413)
@@ -76,18 +73,10 @@ async def _store_attachment_form(
 
 
 class AttachmentApi:
-    """Authenticated daemon status and attachment upload/download routes."""
+    """Authenticated attachment upload and download routes."""
 
     def __init__(self, deps: HttpDaemonDeps) -> None:
         self._deps = deps
-
-    async def handle_status(self, request: Request) -> Response:
-        deps = self._deps
-        deny = _require_web_auth(deps, request)
-        if deny is not None:
-            return deny
-        info = deps.status_provider() if deps.status_provider else {"ok": True}
-        return JSONResponse(info)
 
     async def upload_att(self, request: Request) -> Response:
         deps = self._deps
@@ -106,7 +95,7 @@ class AttachmentApi:
         form: FormData | None = None
         try:
             form = await _bounded_multipart_request(request, max_bytes).form()
-            return await _store_attachment_form(deps, form)
+            return await _store_attachment_form(deps.attachments, form)
         except _PayloadTooLargeError:
             return JSONResponse(
                 {"error": ERR_PAYLOAD_TOO_LARGE}, status_code=413
@@ -138,7 +127,6 @@ class AttachmentApi:
 
     def routes(self) -> list[Route]:
         return [
-            Route("/api/status", self.handle_status, methods=["GET"]),
             Route("/api/attachments", self.upload_att, methods=["POST"]),
             Route(
                 "/api/attachments/{attachment_id:str}",

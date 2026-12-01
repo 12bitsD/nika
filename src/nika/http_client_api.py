@@ -69,38 +69,35 @@ def _thread_wire_dict(row: ThreadRecord, title: str) -> dict[str, Any]:
     }
 
 
-def _resolve_attachment_refs(
-    deps: HttpDaemonDeps, raw_ids: Any
-) -> tuple[Any, ...]:
-    if deps.attachments is None or not isinstance(raw_ids, list):
-        return ()
-    out = []
-    for aid in raw_ids:
-        ref = deps.attachments.get_ref(str(aid))
-        if ref is not None:
-            out.append(ref)
-    return tuple(out)
-
-
 def _resolve_message_attachments(
     deps: HttpDaemonDeps, text: str, raw_ids: Any
 ) -> tuple[tuple[Any, ...], Response | None]:
-    if raw_ids is not None and not isinstance(raw_ids, list):
+    if raw_ids is None:
+        ids: list[Any] = []
+    elif isinstance(raw_ids, list):
+        ids = raw_ids
+    else:
         return (), JSONResponse(
             {"error": ERR_INVALID_ATTACHMENT_IDS}, status_code=400
         )
-    if raw_ids and deps.attachments is None:
+    store = deps.attachments
+    if ids and store is None:
         return (), JSONResponse(
             {"error": ERR_ATTACHMENTS_UNAVAILABLE}, status_code=503
         )
-    refs = _resolve_attachment_refs(deps, raw_ids)
-    if isinstance(raw_ids, list) and len(refs) != len(raw_ids):
-        return (), JSONResponse(
-            {"error": ERR_ATTACHMENT_NOT_FOUND}, status_code=404
-        )
-    if not text and not refs:
+    refs = []
+    for aid in ids:
+        assert store is not None
+        ref = store.get_ref(str(aid))
+        if ref is None:
+            return (), JSONResponse(
+                {"error": ERR_ATTACHMENT_NOT_FOUND}, status_code=404
+            )
+        refs.append(ref)
+    resolved = tuple(refs)
+    if not text and not resolved:
         return (), JSONResponse({"error": ERR_EMPTY_MESSAGE}, status_code=400)
-    return refs, None
+    return resolved, None
 
 
 def _web_envelope(

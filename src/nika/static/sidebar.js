@@ -126,34 +126,36 @@ function fallbackTitle(threadKey) {
   return src + '/' + short;
 }
 
-export function rememberThreadTitle(threadKey, prompt) {
-  const first = promptTitle(prompt);
-  if (!first || first === '[附件]') {
-    return;
-  }
-  const titles = readJson(STORAGE_KEYS.titles, {});
-  if (titles[threadKey]) {
-    return;
-  }
-  titles[threadKey] = first;
-  writeJson(STORAGE_KEYS.titles, titles);
-}
-
 export class ThreadListModel {
   constructor() {
     this.threads = [];
+    this.byKey = new Map();
+    this.localTitles = readJson(STORAGE_KEYS.titles, {});
     this.sourceFilter = '';
     this.showArchived = false;
     this.curThread = '';
   }
 
+  setThreads(threads) {
+    this.threads = threads;
+    this.byKey = new Map(threads.map((t) => [t.thread_key, t]));
+  }
+
+  rememberTitle(threadKey, prompt) {
+    const first = promptTitle(prompt);
+    if (!first || first === '[附件]' || this.localTitles[threadKey]) {
+      return;
+    }
+    this.localTitles[threadKey] = first;
+    writeJson(STORAGE_KEYS.titles, this.localTitles);
+  }
+
   titleFor(threadKey) {
-    const row = this.threads.find((t) => t.thread_key === threadKey);
+    const row = this.byKey.get(threadKey);
     if (row && row.title) {
       return row.title;
     }
-    const cached = readJson(STORAGE_KEYS.titles, {});
-    return cached[threadKey] || fallbackTitle(threadKey);
+    return this.localTitles[threadKey] || fallbackTitle(threadKey);
   }
 
   filtered(query) {
