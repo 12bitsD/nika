@@ -152,6 +152,16 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "  stickyOverlay: check('style', 'position:sticky;top:0;margin-top:-40px'),\n"
         "  floatNeg: check('style', 'float:left;margin-left:-500px'),\n"
         "  relOffset: check('style', 'position:relative;top:-500px'),\n"
+        "  gluedNegValue: (() => {\n"
+        "    const d = {\n"
+        "      attrName: 'style',\n"
+        "      attrValue: 'margin:0/**/-500px;padding:500px', keepAttr: true,\n"
+        "    };\n"
+        "    guardAttribute(null, d);\n"
+        "    return d.attrValue;\n"
+        "  })(),\n"
+        "  gluedHexNeg: check('style', 'margin: 0\\\\2d 500px'),\n"
+        "  sciNotation: check('style', 'margin: 1e-5px'),\n"
         "  escCommentPair: check(\n"
         "    'style',\n"
         "    'color: \\\\2f\\\\2a; position: fixed; z-index: 9999; \\\\2a\\\\2f'\n"
@@ -211,6 +221,9 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
     assert out["stickyOverlay"] is False
     assert out["floatNeg"] is False
     assert out["relOffset"] is False
+    assert "-500px" not in out["gluedNegValue"]
+    assert out["gluedHexNeg"] is False
+    assert out["sciNotation"] is True
     assert out["escCommentPair"] is False
     assert out["partialSafe"] == "color: red; padding: 4px"
     assert out["overlayClass"] is False
