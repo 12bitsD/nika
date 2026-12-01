@@ -32,7 +32,7 @@ export class ThreadNavigator {
         return;
       }
       const d = await r.json();
-      model.setThreads(d.threads || []);
+      model.setThreads(d.threads || [], term);
       this.syncTitlebar();
       if (palette.isOpen()) {
         palette.render();
@@ -46,9 +46,9 @@ export class ThreadNavigator {
     const { doc, model, feed } = this.deps;
     const title = model.titleFor(this.curThread);
     byId(doc, IDS.threadTitleBtn).textContent = '~/' + title;
-    const row = model.threads.find((t) => t.thread_key === this.curThread);
-    if (row && row.active_task_id) {
-      const label = (row.last_specialist || 'main') + ' · active';
+    const row = model.byKey.get(this.curThread);
+    if (feed.activeTasks.size > 0) {
+      const label = (row?.last_specialist || 'main') + ' · active';
       setRunningUi(doc, true, label);
     } else if (!feed.approvalId) {
       setRunningUi(doc, false, '');

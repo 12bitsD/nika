@@ -192,14 +192,16 @@ def test_navigator_and_shared_option_renderers() -> None:
         "const calls = [];\n"
         "let handlers = null;\n"
         "const model = {\n"
-        "  threads: [], sourceFilter: '', curThread: '', titleFor: () => 'x',\n"
+        "  threads: [], byKey: new Map(), sourceFilter: '', curThread: '',\n"
+        "  titleFor: () => 'x',\n"
         "  select(tk) { this.curThread = tk; },\n"
         "};\n"
         "const nav = new ThreadNavigator('web:a', {\n"
         "  doc: fakeDoc, model,\n"
         "  sidebar: { renderContainer: () => {} },\n"
         "  feed: {\n"
-        "    approvalId: '', reset: () => calls.push('feed.reset'),\n"
+        "    approvalId: '', activeTasks: new Set(),\n"
+        "    reset: () => calls.push('feed.reset'),\n"
         "    loadTurns: () => calls.push('feed.turns'),\n"
         "    applyEvent: () => calls.push('feed.ev'),\n"
         "  },\n"
@@ -269,3 +271,43 @@ def test_composer_locks_in_flight_submit_and_ignores_ime_enter() -> None:
     )
     assert out["calls"] == 1
     assert out["submitted"] == 0
+
+
+def test_server_search_not_dropped_and_stop_clears_running_ui() -> None:
+    out = _run_node(
+        f"import {{ ThreadListModel }} from '{_STATIC}sidebar.js';\n"
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const model = new ThreadListModel();\n"
+        "model.setThreads([\n"
+        "  { thread_key: 'web:a', title: '看下今天日程', source: 'web',\n"
+        "    active_task_id: 'stale-task', last_specialist: 'main' },\n"
+        "], '架构复盘');\n"
+        "const matched = model.filtered('架构复盘').map((t) => t.thread_key);\n"
+        "let settled = 0;\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {},\n"
+        "  onSettled: () => { settled++; },\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'a', payload: { step: 1 } });\n"
+        "feed.applyEvent({ kind: 'state_sync', task_id: 'a',\n"
+        "  payload: { state: 'stopped', source: 'web' } });\n"
+        "feed.applyEvent({ kind: 'error', task_id: 'b',\n"
+        "  payload: { error: 'boom' } });\n"
+        "const nav = new ThreadNavigator('web:a', {\n"
+        "  doc: fakeDoc, model,\n"
+        "  sidebar: { renderContainer: () => {} }, feed,\n"
+        "  session: { open: () => {} }, composer: { renderAtts: () => {} },\n"
+        "  palette: { isOpen: () => false }, api: async () => ({}),\n"
+        "  setMobilePage: () => {},\n"
+        "});\n"
+        "nav.syncTitlebar();\n"
+        "const stopHidden = fakeDoc.getElementById('stopBtn')\n"
+        "  .classList.contains('hidden');\n"
+        "process.stdout.write(JSON.stringify({ matched, settled, stopHidden }));"
+    )
+    assert out["matched"] == ["web:a"]
+    assert out["settled"] >= 2
+    assert out["stopHidden"] is True
