@@ -209,6 +209,72 @@ def test_error_banner_lands_below_unflushed_stream_body() -> None:
     assert out == ["agent-head", "agent-body", "err-box"]
 
 
+def test_history_replay_suppresses_live_hooks_and_syncs_once() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const calls = { settled: 0, prompt: 0, running: 0, approval: 0 };\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => { calls.prompt++; },\n"
+        "  onRunning: () => { calls.running++; },\n"
+        "  onApproval: () => { calls.approval++; },\n"
+        "  onSettled: () => { calls.settled++; },\n"
+        "});\n"
+        "feed.reset();\n"
+        "calls.running = 0; calls.approval = 0;\n"
+        "const turns = [];\n"
+        "const events = [];\n"
+        "for (let i = 0; i < 20; i++) {\n"
+        "  const id = 't' + i;\n"
+        "  turns.push({ task_id: id, prompt: 'p' + i, status: 'done' });\n"
+        "  events.push({\n"
+        "    kind: 'state_sync', task_id: id, seq: i * 2,\n"
+        "    payload: { state: 'steered', text: 'steer ' + i },\n"
+        "  });\n"
+        "  events.push({\n"
+        "    kind: 'final', task_id: id, seq: i * 2 + 1, payload: { text: 'ok' },\n"
+        "  });\n"
+        "}\n"
+        "feed.applyHistory(turns, events);\n"
+        "const afterReplay = { ...calls, turns: feed.turns.size };\n"
+        "feed.applyEvent({\n"
+        "  kind: 'final', task_id: 'live', seq: 99, payload: { text: 'live' },\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({ afterReplay, calls }));"
+    )
+    assert out["afterReplay"]["settled"] == 0
+    assert out["afterReplay"]["prompt"] == 0
+    assert out["afterReplay"]["running"] <= 1
+    assert out["afterReplay"]["turns"] == 20
+    assert out["calls"]["settled"] == 1
+
+
+def test_steer_echo_then_final_before_post_dedupes() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.appendUserMessage('parent', 'a');\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 'a', seq: 2,\n"
+        "  payload: { state: 'steered', text: 'also do X' },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'final', task_id: 'a', seq: 3, payload: { text: 'done' },\n"
+        "});\n"
+        "feed.appendUserMessage('also do X', 'a', { isSteer: true });\n"
+        "const view = feed.turns.get('a');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  lines: view.root.querySelectorAll('.user-line').length,\n"
+        "  balance: view.steerBalance.size,\n"
+        "}));"
+    )
+    assert out["lines"] == 2
+    assert out["balance"] == 0
+
+
 def test_early_steer_echo_before_post_response_dedupes() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"

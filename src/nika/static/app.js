@@ -57,7 +57,7 @@ class NikaApp {
       fetchImpl: this.api,
       eventSourceFactory: (url) => new EventSource(url),
     });
-    this.feed = new FeedView(doc, byId('feed'), {
+    this.feed = new FeedView(doc, byId(doc, 'feed'), {
       bootStarters: () => this.bootStarters(),
       onUserPrompt: (text) => {
         this.model.rememberTitle(this.nav.curThread, text);
@@ -72,10 +72,10 @@ class NikaApp {
     this.palette = new CommandPalette(
       doc,
       {
-        overlay: byId('paletteOverlay'),
-        input: byId('paletteInput'),
-        list: byId('paletteList'),
-        slashMenu: byId('slashMenu'),
+        overlay: byId(doc, 'paletteOverlay'),
+        input: byId(doc, 'paletteInput'),
+        list: byId(doc, 'paletteList'),
+        slashMenu: byId(doc, 'slashMenu'),
       },
       this.paletteActions,
     );
@@ -111,7 +111,7 @@ class NikaApp {
       openPalette: (mode) => this.palette.open(mode),
       focusWorkspace: () => this.focusWorkspace(),
       archiveCurrent: () => this.actions.archiveCurrent(),
-      stopCurrent: () => byId(IDS.stopBtn).click(),
+      stopCurrent: () => byId(this.doc, IDS.stopBtn).click(),
       showHelp: () => this.showHelp(),
     });
   }
@@ -121,7 +121,7 @@ class NikaApp {
   }
 
   setMobilePage(page) {
-    byId(IDS.appView).dataset.mobilePage = page;
+    byId(this.doc, IDS.appView).dataset.mobilePage = page;
   }
 
   openSessions() {
@@ -168,13 +168,13 @@ class NikaApp {
     this.session.close();
     this.palette.close();
     this.feed.clearApproval();
-    byId(IDS.loginView).classList.remove('hidden');
-    byId(IDS.appView).classList.add('hidden');
+    byId(this.doc, IDS.loginView).classList.remove('hidden');
+    byId(this.doc, IDS.appView).classList.add('hidden');
   }
 
   showApp() {
-    byId(IDS.loginView).classList.add('hidden');
-    byId(IDS.appView).classList.remove('hidden');
+    byId(this.doc, IDS.loginView).classList.add('hidden');
+    byId(this.doc, IDS.appView).classList.remove('hidden');
     void this.nav.refresh();
     void this.loadStatus();
     this.nav.open(this.nav.curThread);
@@ -189,7 +189,7 @@ class NikaApp {
     if (meta) {
       meta.setAttribute('content', found.bg);
     }
-    byId(IDS.themeBtn).textContent = 'theme:' + found.id;
+    byId(this.doc, IDS.themeBtn).textContent = 'theme:' + found.id;
     syncThemeControls(this.doc, found.id);
     writeText(STORAGE_KEYS.theme, found.id);
   }
@@ -209,11 +209,11 @@ class NikaApp {
         return;
       }
       const d = await r.json();
-      const dot = byId(IDS.healthDot);
+      const dot = byId(this.doc, IDS.healthDot);
       dot.title = JSON.stringify(d);
       dot.textContent = '● ' + (d.execution || d.ws || 'ready');
     } catch (err) {
-      byId(IDS.healthDot).textContent = '● offline';
+      byId(this.doc, IDS.healthDot).textContent = '● offline';
     }
   }
 
@@ -280,7 +280,7 @@ class NikaApp {
   handleEscape() {
     if (this.palette.isOpen()) {
       this.palette.close();
-    } else if (byId(IDS.appView).dataset.mobilePage !== 'chat') {
+    } else if (byId(this.doc, IDS.appView).dataset.mobilePage !== 'chat') {
       this.setMobilePage('chat');
     }
   }

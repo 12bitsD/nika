@@ -127,10 +127,6 @@ export class TurnView {
     this.renderBody(text);
   }
 
-  clearSteerBalance() {
-    this.steerBalance.clear();
-  }
-
   claimSteerLine(text, isEcho) {
     const count = this.steerBalance.get(text) || 0;
     const matched = isEcho ? count > 0 : count < 0;
