@@ -1,10 +1,6 @@
-import { setRunningUi } from './controls.js';
+import { byId, setRunningUi } from './controls.js';
 import { syncSourceTabs } from './sidebar.js';
 import { IDS } from './store.js';
-
-function byId(doc, id) {
-  return doc.getElementById(id);
-}
 
 export class ThreadNavigator {
   constructor(initialThread, deps) {
@@ -134,12 +130,10 @@ export class ThreadNavigator {
     const { doc, feed, session } = this.deps;
     return {
       onHistory: (data) => {
-        feed.loadTurns(data.turns);
         for (const ev of data.events || []) {
           session.noteSeq(ev.seq);
-          feed.applyEvent(ev);
         }
-        feed.finishHistory();
+        feed.applyHistory(data.turns, data.events);
       },
       onEvent: (ev) => feed.applyEvent(ev),
       onConnState: (text) => {

@@ -202,9 +202,8 @@ def test_navigator_and_shared_option_renderers() -> None:
         "  feed: {\n"
         "    approvalId: '', activeTasks: new Set(), turns: new Map(),\n"
         "    reset: () => calls.push('feed.reset'),\n"
-        "    loadTurns: () => calls.push('feed.turns'),\n"
+        "    applyHistory: () => calls.push('feed.history'),\n"
         "    applyEvent: () => calls.push('feed.ev'),\n"
-        "    finishHistory: () => calls.push('feed.historyDone'),\n"
         "  },\n"
         "  session: {\n"
         "    open: (tk, h) => { handlers = h; calls.push('open:' + tk); },\n"
@@ -230,7 +229,7 @@ def test_navigator_and_shared_option_renderers() -> None:
     assert out["srcCount"] == 5
     assert out["cur"] == "web:x" and out["modelCur"] == "web:x"
     assert "open:web:x" in out["calls"]
-    assert "feed.turns" in out["calls"]
+    assert "feed.history" in out["calls"]
     assert "feed.ev" in out["calls"]
 
 
@@ -765,3 +764,55 @@ def test_search_inputs_sync_across_viewports_and_ignore_ime_enter() -> None:
     )
     assert out["synced"] == "移动查询"
     assert out["selected"] == []
+
+
+def test_internal_anchor_prefers_own_turn_on_duplicate_headings() -> None:
+    out = _run_node(
+        f"import {{ bindInternalAnchors }} from '{_STATIC}controls.js';\n"
+        "const scrolled = [];\n"
+        "const h1 = new FakeEl('h2');\n"
+        "const h2 = new FakeEl('h2');\n"
+        "h1.scrollIntoView = () => scrolled.push('old-turn');\n"
+        "h2.scrollIntoView = () => scrolled.push('own-turn');\n"
+        "fakeDoc.getElementById('md-summary').scrollIntoView = h1.scrollIntoView;\n"
+        "const root = new FakeEl();\n"
+        "const turn = new FakeEl('section');\n"
+        "turn.className = 'turn';\n"
+        "turn.querySelector = (sel) => (sel === '#md-summary' ? h2 : null);\n"
+        "const link = new FakeEl('a');\n"
+        "link.setAttribute('href', '#summary');\n"
+        "turn.appendChild(link);\n"
+        "root.appendChild(turn);\n"
+        "bindInternalAnchors(root, fakeDoc);\n"
+        "root.listeners.click({ target: link, preventDefault: () => {} });\n"
+        "process.stdout.write(JSON.stringify({ scrolled }));"
+    )
+    assert out["scrolled"] == ["own-turn"]
+
+
+def test_archive_notice_does_not_leak_after_thread_switch() -> None:
+    out = _run_node(
+        f"import {{ ThreadActions }} from '{_STATIC}thread_actions.js';\n"
+        "let cur = 'web:a';\n"
+        "let gen = 1;\n"
+        "let release = null;\n"
+        "const gate = new Promise((r) => { release = r; });\n"
+        "const notices = [];\n"
+        "const actions = new ThreadActions(fakeDoc, {\n"
+        "  closePalette: () => {}, currentThread: () => cur,\n"
+        "  session: { get generation() { return gen; } },\n"
+        "  api: async () => {\n"
+        "    await gate;\n"
+        "    return { ok: true, json: async () => ({ ok: true }) };\n"
+        "  },\n"
+        "  refreshThreads: async () => {},\n"
+        "  notify: (msg) => notices.push({ cur, msg }),\n"
+        "});\n"
+        "const pending = actions.archiveCurrent();\n"
+        "cur = 'web:b';\n"
+        "gen = 2;\n"
+        "release();\n"
+        "await pending;\n"
+        "process.stdout.write(JSON.stringify({ notices }));"
+    )
+    assert out["notices"] == []

@@ -10,17 +10,28 @@ export class ThreadActions {
   async archiveCurrent() {
     this.deps.closePalette();
     const tk = this.deps.currentThread();
+    const gen = this.deps.session.generation;
+    const isCurrent = () => {
+      const sameThread = this.deps.currentThread() === tk;
+      return sameThread && this.deps.session.generation === gen;
+    };
     try {
       const r = await postControl(tk, { action: 'archive' }, this.deps.api);
       const d = await r.json().catch(() => ({}));
       if (!r.ok || d.ok === false) {
-        this.deps.notify('归档失败: ' + String(r.status) + '；请重试');
+        if (isCurrent()) {
+          this.deps.notify('归档失败: ' + String(r.status) + '；请重试');
+        }
         return;
       }
       await this.deps.refreshThreads();
-      this.deps.notify('sys: archived · web');
+      if (isCurrent()) {
+        this.deps.notify('sys: archived · web');
+      }
     } catch (err) {
-      this.deps.notify('归档失败: 网络错误；请重试');
+      if (isCurrent()) {
+        this.deps.notify('归档失败: 网络错误；请重试');
+      }
     }
   }
 

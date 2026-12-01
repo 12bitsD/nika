@@ -5,8 +5,8 @@ export function isImeComposing(event) {
   return Boolean(event.isComposing || event.keyCode === 229);
 }
 
-export function byId(id) {
-  return document.getElementById(id);
+export function byId(doc, id) {
+  return doc.getElementById(id);
 }
 
 export function threadFromHash() {
@@ -33,6 +33,17 @@ function safeDecodeHash(raw) {
   }
 }
 
+function findScopedAnchor(turn, ids) {
+  const escapeSel = globalThis.CSS?.escape || ((v) => v);
+  for (const id of ids) {
+    const hit = turn?.querySelector?.('#' + escapeSel(id));
+    if (hit) {
+      return hit;
+    }
+  }
+  return null;
+}
+
 export function bindInternalAnchors(root, doc) {
   root.addEventListener('click', (ev) => {
     const link = ev.target?.closest?.('a');
@@ -42,11 +53,10 @@ export function bindInternalAnchors(root, doc) {
     }
     ev.preventDefault();
     const id = safeDecodeHash(href.slice(1));
-    const slug = headingSlug(id);
+    const ids = ['md-' + headingSlug(id), 'md-' + id, id];
+    const scoped = findScopedAnchor(link.closest?.('.turn'), ids);
     const target =
-      doc.getElementById('md-' + slug) ||
-      doc.getElementById('md-' + id) ||
-      doc.getElementById(id);
+      scoped || ids.map((key) => doc.getElementById(key)).find(Boolean);
     target?.scrollIntoView?.({ behavior: 'smooth' });
   });
 }
