@@ -21,7 +21,6 @@ from nextloop import (
     CandidateRequest,
     Completed,
     LoopConfig,
-    Message,
     ModelProvider,
     ModelResponse,
     SQLiteEventStore,
@@ -209,11 +208,8 @@ class _EvalScheduler(NikaScheduler):
         self,
         task: TaskRecord,
         pack: SpecialistPack,
-        prior_msgs: tuple[Message, ...],
     ) -> tuple[ToolRuntime, LoopConfig]:
-        wrapped, cfg = super()._assemble_runtime_and_config(
-            task, pack, prior_msgs
-        )
+        wrapped, cfg = super()._assemble_runtime_and_config(task, pack)
         if self._strategy == "legacy_full":
             return _LegacySpecRuntime(wrapped), cfg
         if self._strategy == "clean_eager":

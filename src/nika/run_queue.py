@@ -11,7 +11,7 @@ from .contracts import TaskKind, TaskStatus
 from .db import NikaLedger
 from .ledger_records import TaskRecord
 
-TurnRunner = Callable[[TaskRecord, str | None, str | None], Awaitable[None]]
+TurnRunner = Callable[[TaskRecord, str | None], Awaitable[None]]
 USER_STOP_REASON = "user_stop"
 _OPEN_STATUSES = (TaskStatus.QUEUED, TaskStatus.RUNNING)
 
@@ -27,20 +27,16 @@ class RunQueue:
         self._run_turn = run_turn
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._failures: list[BaseException] = []
-        self._task_runners: dict[str, asyncio.Task[None]] = {}
         self._session_runners: dict[str, asyncio.Task[None]] = {}
         self._settled_events: dict[str, asyncio.Event] = {}
         self._pending_steers: dict[str, list[tuple[str, str]]] = {}
 
-    def _on_runner_done(
-        self,
-        mapping: dict[str, asyncio.Task[None]],
-        key: str,
-        done: asyncio.Task[None],
+    def _on_session_done(
+        self, session_id: str, done: asyncio.Task[None]
     ) -> None:
         self._bg_tasks.discard(done)
-        if mapping.get(key) is done:
-            mapping.pop(key, None)
+        if self._session_runners.get(session_id) is done:
+            self._session_runners.pop(session_id, None)
         if done.cancelled():
             return
         exc = done.exception()
@@ -55,26 +51,6 @@ class RunQueue:
         self._bg_tasks.add(bg)
         bg.add_done_callback(self._bg_tasks.discard)
 
-    def spawn(
-        self,
-        task: TaskRecord,
-        resume_input: str | None,
-        input_id: str | None,
-        *,
-        serial: bool,
-    ) -> None:
-        if serial:
-            self.ensure_session(task.session_id)
-            return
-        bg = asyncio.create_task(self._execute(task, resume_input, input_id))
-        self._task_runners[task.task_id] = bg
-        self._bg_tasks.add(bg)
-        bg.add_done_callback(
-            lambda done: self._on_runner_done(
-                self._task_runners, task.task_id, done
-            )
-        )
-
     def ensure_session(self, session_id: str) -> asyncio.Task[None]:
         existing = self._session_runners.get(session_id)
         if existing is not None and not existing.done():
@@ -83,20 +59,13 @@ class RunQueue:
         self._session_runners[session_id] = bg
         self._bg_tasks.add(bg)
         bg.add_done_callback(
-            lambda done: self._on_runner_done(
-                self._session_runners, session_id, done
-            )
+            lambda done: self._on_session_done(session_id, done)
         )
         return bg
 
-    async def _execute(
-        self,
-        task: TaskRecord,
-        resume_input: str | None,
-        input_id: str | None,
-    ) -> None:
+    async def _execute(self, task: TaskRecord, input_id: str) -> None:
         try:
-            await self._run_turn(task, resume_input, input_id)
+            await self._run_turn(task, input_id)
         finally:
             self._pending_steers.pop(task.task_id, None)
             self.notify_settled(task.task_id)
@@ -109,7 +78,7 @@ class RunQueue:
                 break
             input_id = nxt.origin_call_id or nxt.origin_event_id or nxt.task_id
             try:
-                await self._execute(nxt, None, input_id)
+                await self._execute(nxt, input_id)
             except Exception as exc:
                 await self._ledger.set_task_status(
                     nxt.task_id, TaskStatus.FAILED
@@ -153,12 +122,6 @@ class RunQueue:
     async def cancel_session(self, session_id: str) -> None:
         cancelled = await self._loop.cancel(session_id, USER_STOP_REASON)
         runner = self._session_runners.get(session_id)
-        if not cancelled and runner is not None and not runner.done():
-            runner.cancel()
-
-    async def cancel_task(self, task: TaskRecord) -> None:
-        cancelled = await self._loop.cancel(task.session_id, USER_STOP_REASON)
-        runner = self._task_runners.get(task.task_id)
         if not cancelled and runner is not None and not runner.done():
             runner.cancel()
 

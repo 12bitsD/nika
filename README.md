@@ -37,9 +37,7 @@ Nika 只服务一个用户，把职责拆成两半：**调度、权限和状态�
 
 任务卡与派单路由由代码保证：
 
-- **任务卡多分身与 Switch**：一个 Task 对应一张任务卡（或 Web 会话），卡内每个分身持有各自的常驻 Session。可通过 `[runtime] dispatch_mode` 选择两种模式对比使用：
-  - `handoff`（默认）：派单后交棒给分身，同话题追问直连该分身；越界请求由分身 `report_task(status="handoff")` 退回 `main`。
-  - `orchestrate`（主控模式）：`main` 派单后同步等待分身汇报，亲自验收或打回重做后再向你交付；你可以随时点击飞书卡片按钮或 Web 顶部 Agent 切换条（`/agent`）在 `main` 与各分身之间切换对话对象，分身也可通过 `report_task(status="handoff", target="...")` 把对话转交给其他分身。
+- **任务卡多分身与 Switch**：一个 Task 对应一张任务卡（或 Web 会话），卡内每个分身持有各自的常驻 Session，上下文互相隔离。`main` 派单后同步等待分身汇报，亲自验收或打回重做后再向你交付；你可以随时点击飞书卡片按钮或 Web 顶部 Agent 切换条（`/agent`）在 `main` 与各分身之间切换对话对象，分身也可通过 `report_task(status="handoff", target="...")` 把对话转交给其他分身（默认退回 `main`）。
 - **评论锚点（Comment-as-Anchor）**：从飞书文档评论触发时，自动带上被评论段落及前后文；修改按二级标题定位章节局部替换，写入后强制回读校验。
 
 ### 只读盲审与人工拍板

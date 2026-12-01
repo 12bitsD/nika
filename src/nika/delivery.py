@@ -13,7 +13,6 @@ from nextloop import EventStore, FinalMessage, ModelProvider, ToolConfig
 
 from .contracts import (
     ControlAction,
-    DispatchMode,
     OutputEventKind,
     ReplyKind,
     ReplyTarget,
@@ -35,7 +34,6 @@ from .ledger_records import (
     APPROVAL_SCOPES,
     SettlePolicy,
     TaskRecord,
-    ThreadRecord,
 )
 from .packs import SpecialistPack
 from .pocket import PocketCallbackNotice
@@ -63,7 +61,6 @@ class SchedulerDeps:
     specialist_tools: Mapping[str, frozenset[str]] | None = None
     specialist_mcp_configs: Mapping[str, Sequence[ToolConfig]] | None = None
     tool_disclosure: str | bool = "auto"
-    dispatch_mode: DispatchMode = DispatchMode.HANDOFF
 
 
 @dataclass(frozen=True)
@@ -187,15 +184,6 @@ class TaskDeliveryOwner:
             },
         )
 
-    def _is_orchestrated_child(
-        self, task: TaskRecord, thread: ThreadRecord | None
-    ) -> bool:
-        return (
-            self._deps.dispatch_mode == DispatchMode.ORCHESTRATE
-            and task.kind == TaskKind.DISPATCH
-            and (thread is None or thread.active_task_id != task.task_id)
-        )
-
     async def _deliver_output(
         self,
         task: TaskRecord,
@@ -243,9 +231,6 @@ class TaskDeliveryOwner:
         return SettlePolicy(
             release_thread=not orchestrated_child,
             promote_handoff=orchestrated_child and peer_handoff,
-            reuse_resident_session=(
-                self._deps.dispatch_mode == DispatchMode.ORCHESTRATE
-            ),
         )
 
     async def deliver(self, message: FinalMessage) -> None:
@@ -263,7 +248,9 @@ class TaskDeliveryOwner:
             latest.summary or message.content, receipts
         )
         thread = await self._deps.ledger.get_thread(latest.thread_key)
-        child = self._is_orchestrated_child(latest, thread)
+        child = latest.kind == TaskKind.DISPATCH and (
+            thread is None or thread.active_task_id != latest.task_id
+        )
         await self._deliver_output(
             latest,
             message,
@@ -315,12 +302,11 @@ class TaskDeliveryOwner:
             return CardState.ERROR, ""
         if task.report_status == ReportStatus.NEED_DECISION:
             return CardState.NEED_DECISION, task.task_id
-        if self._deps.dispatch_mode == DispatchMode.ORCHESTRATE:
-            pending = await self._deps.ledger.get_latest_need_decision_task(
-                task.thread_key
-            )
-            if pending is not None:
-                return CardState.NEED_DECISION, pending.task_id
+        pending = await self._deps.ledger.get_latest_need_decision_task(
+            task.thread_key
+        )
+        if pending is not None:
+            return CardState.NEED_DECISION, pending.task_id
         return CardState.FINAL, ""
 
     async def _send_feishu_card(

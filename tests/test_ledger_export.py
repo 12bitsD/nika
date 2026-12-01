@@ -168,7 +168,7 @@ async def test_card_ingress_initializes_focus_and_appends_turn_task(
     ledger = NikaLedger(tmp_path / "card.db")
     try:
         tk = "web:new_card"
-        dec1 = await ledger.accept_card_ingress(
+        dec1 = await ledger.accept_ingress(
             IngressEnvelope(
                 event_id="web:c1",
                 source="web",
@@ -182,7 +182,7 @@ async def test_card_ingress_initializes_focus_and_appends_turn_task(
         assert await ledger.get_focus_specialist(tk) == "coder"
         sid = dec1.task.session_id
         await ledger.settle_delivered(dec1.task.task_id, "m1", "ok")
-        dec2 = await ledger.accept_card_ingress(
+        dec2 = await ledger.accept_ingress(
             IngressEnvelope(
                 event_id="web:c2",
                 source="web",
@@ -197,7 +197,7 @@ async def test_card_ingress_initializes_focus_and_appends_turn_task(
         assert dec2.task.prompt == "follow up question"
         assert dec2.task.origin_event_id == "web:c2"
         await ledger.set_task_status(dec2.task.task_id, TaskStatus.RUNNING)
-        dec3 = await ledger.accept_card_ingress(
+        dec3 = await ledger.accept_ingress(
             IngressEnvelope(
                 event_id="web:c3",
                 source="web",
@@ -249,7 +249,7 @@ async def test_focus_specialist_cas_and_missing_thread(
     try:
         assert await ledger.set_focus_specialist("web:absent", "coder") is False
         tk = "web:cas_card"
-        await ledger.accept_card_ingress(
+        await ledger.accept_ingress(
             IngressEnvelope(
                 event_id="web:cas_1",
                 source="web",

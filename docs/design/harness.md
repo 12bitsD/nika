@@ -74,7 +74,7 @@ One public Nika identity; no separate IM bot accounts per specialist.
 
 **Internal orchestration is exactly 3 tools:**
 
-1. `dispatch_task` (`main` only): create a Task with a named specialist pack and bind the calling `thread_key` (`mode="queue"|"steer"` in `orchestrate` mode).
+1. `dispatch_task` (`main` only): create a Task run on the target specialist's resident session within the calling `thread_key` (`mode="queue"|"steer"`), wait for its report, and review before final delivery.
 2. `report_task` (the 4 specialists; `main` only for explicit `status="handoff", target=...`): close a Task with status (`done` / `need_decision` / `blocked` / `handoff`) and summary for Outbox delivery or focus transfer.
 3. `consult_peer` (`main`, `coder`, `doc_research`): blind peer review—pass only the artifact under review, never the chain-of-thought. Scheduler enforces **`depth >= 1` rejection** in code (no recursive agent-to-agent loops). Multi-reviewer debates are `main` issuing parallel `consult_peer` calls in one batch, digested silently in the background.
 
@@ -100,10 +100,10 @@ All model-initiated actions flow through `NikaToolRuntime` (role visibility + sp
 ## 6. Settled operational & edge-case contracts (2026-11-24)
 
 1. **Deployment topology (local-first):** The self-hosted Nika daemon runs as a **long-lived local macOS process** (`launchd` / CLI), reading and writing the work (`workwiki`) and personal (`0h`) Wiki repos directly on disk with zero Git-sync middleware. A single HTTPS tunnel/reverse-proxy endpoint exposes `/webhooks/feishu` and `/webhooks/pocket` to external services. Remote Pods / Mac / Windows / Linux nodes are execution targets for specialists via Device Link (`bash(device=...)` and `device_transfer`).
-2. **Follow-ups after Task close:** `threads` retains `last_specialist` and `last_task_id` after `report_task` closes and recycles a Session. A follow-up on the same `thread_key` with no active Task spawns a **fresh Session with the same specialist pack**, auto-hydrating the last N messages of the prior Task Session from `session_events`—without bouncing through `main`. Only an explicit topic switch or `handoff` returns the thread to `main`.
-3. **Stop & out-of-scope handoff:**
-   - Scheduler intercepts `/stop` (and explicit cancel commands) at ingress by `thread_key` and calls `AgentLoop.cancel(session_id)` directly—no extra LLM tool needed.
-   - A specialist returns out-of-scope requests via `report_task(status="handoff", reason=...)`; scheduler unbinds the thread and re-enqueues the original prompt to `main`.
+2. **Follow-ups on a task card:** Each specialist on a `thread_key` keeps one resident `session_id` across runs. A follow-up appends a new `tasks` row on the focused specialist's existing `session_id`, so nextloop loads full session history natively without cross-session hydration. Focus changes only via explicit switch (`ControlAction(action="switch")`) or `report_task(status="handoff", target=...)`.
+3. **Stop & out-of-scope focus transfer:**
+   - Scheduler intercepts `/stop` (and explicit cancel commands) at ingress by `thread_key`, marks all open card tasks failed, and cancels every active specialist session on the card—no extra LLM tool needed.
+   - A specialist transfers out-of-scope requests via `report_task(status="handoff", target=...)` (default `main`); scheduler moves card focus and starts a new run on the target specialist's resident session.
 4. **Pocket callback & routing edge cases:**
    - Inbound Pocket webhook payload: `{delivery_id, todo_id, agent_id, prompt, scheduled_for, result_callback_url, callback_token}` with `Authorization: Bearer <agent_secret>`, expecting `200`/`202`.
    - Result callback: `POST {result_callback_url}` with `Authorization: Bearer <callback_token>` and `{result_summary, result_payload?}`.
