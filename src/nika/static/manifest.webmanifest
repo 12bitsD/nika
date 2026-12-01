@@ -3,6 +3,6 @@
   "short_name": "Nika",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0f1115",
-  "theme_color": "#0f1115"
+  "background_color": "#13110d",
+  "theme_color": "#13110d"
 }

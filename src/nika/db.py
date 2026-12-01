@@ -1134,8 +1134,15 @@ class NikaLedger:
         clauses: list[str] = ["purged_at IS NULL"]
         params: list[Any] = []
         if source:
-            clauses.append("source = ?")
-            params.append(normalize_source(source))
+            normalized = normalize_source(source)
+            if normalized == "feishu":
+                clauses.append(
+                    "(source = 'feishu' "
+                    "OR source LIKE 'feishu\\_%' ESCAPE '\\')"
+                )
+            else:
+                clauses.append("source = ?")
+                params.append(normalized)
         if not include_archived:
             clauses.append("archived_at IS NULL")
         params.append(limit)
@@ -1149,6 +1156,32 @@ class NikaLedger:
                 for r in self._conn.execute(sql, params).fetchall()
             )
         )
+
+    async def first_prompts_for_threads(
+        self, thread_keys: list[str]
+    ) -> dict[str, str]:
+        """Return first ingress prompt line per thread for readable UI titles."""
+        keys = [k for k in dict.fromkeys(thread_keys) if k]
+        if not keys:
+            return {}
+        placeholders = ",".join("?" for _ in keys)
+
+        def _query() -> dict[str, str]:
+            rows = self._conn.execute(
+                "SELECT thread_key, prompt FROM tasks "
+                f"WHERE kind = 'ingress' AND thread_key IN ({placeholders}) "
+                "ORDER BY created_at ASC",
+                keys,
+            ).fetchall()
+            titles: dict[str, str] = {}
+            for row in rows:
+                tk = str(row["thread_key"])
+                if tk not in titles:
+                    first_line = str(row["prompt"]).split("\n", 1)[0].strip()
+                    titles[tk] = first_line[:80]
+            return titles
+
+        return await self._locked(_query)
 
     async def upsert_trace_fts(
         self,
