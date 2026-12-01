@@ -117,7 +117,13 @@ function createMarked(escapeRawHtml) {
 const SAFE_CLASS_RE =
   /^(?:hljs(?:-[\w-]+)?|code-(?:head|lang|actions|copy|preview|block))$/;
 const CSS_COMMENT_RE = /\/\*[\s\S]*?(?:\*\/|$)/g;
-const CSS_STRING_RE = /"(?:\\[\s\S]|[^"\\])*"?|'(?:\\[\s\S]|[^'\\])*'?/g;
+const CSS_TOKEN_RE = new RegExp(
+  '"(?:\\\\[\\s\\S]|[^"\\\\\\n\\r\\f])*"?' +
+    "|'(?:\\\\[\\s\\S]|[^'\\\\\\n\\r\\f])*'?" +
+    '|/\\*[\\s\\S]*?(?:\\*/|$)' +
+    '|\\\\(?:[0-9a-fA-F]{1,6}\\s?|[\\s\\S])',
+  'g',
+);
 const BLOCK_CACHE_LIMIT = 256;
 const UNSAFE_STYLE_RE = new RegExp(
   'position\\s*:\\s*(?:fixed|absolute)|z-index\\s*:|' +
@@ -142,8 +148,17 @@ function decodeCssEscapes(value) {
   });
 }
 
-function stripCssComments(value) {
-  return value.replace(CSS_STRING_RE, '""').replace(CSS_COMMENT_RE, '');
+function normalizeCssForAudit(raw) {
+  const scanned = raw.replace(CSS_TOKEN_RE, (tok) => {
+    if (tok[0] === '"' || tok[0] === "'") {
+      return '""';
+    }
+    if (tok.startsWith('/*')) {
+      return '';
+    }
+    return decodeCssEscapes(tok);
+  });
+  return scanned.replace(CSS_COMMENT_RE, '');
 }
 
 export function guardAttribute(_node, data) {
@@ -163,8 +178,7 @@ export function guardAttribute(_node, data) {
   if (data.attrName !== 'style') {
     return;
   }
-  const raw = stripCssComments(String(data.attrValue || ''));
-  const decoded = stripCssComments(decodeCssEscapes(raw));
+  const decoded = normalizeCssForAudit(String(data.attrValue || ''));
   if (UNSAFE_STYLE_RE.test(decoded)) {
     data.keepAttr = false;
   }
@@ -215,7 +229,7 @@ class BlockRenderCache {
   }
 
   parseSlice(slice, links, linkSig) {
-    const key = slice.map((t) => t.type + ':' + t.raw).join('') + linkSig;
+    const key = JSON.stringify(slice.map((t) => [t.type, t.raw])) + linkSig;
     if (this.cache.has(key)) {
       const hit = this.cache.get(key);
       this.cache.delete(key);

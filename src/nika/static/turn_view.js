@@ -68,6 +68,12 @@ export class TurnView {
     }
   }
 
+  setCreatedAt(ts) {
+    if (!this.createdAt && ts) {
+      this.createdAt = ts;
+    }
+  }
+
   ensureBody() {
     if (this.body) {
       return this.body;

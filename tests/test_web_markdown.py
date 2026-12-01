@@ -134,6 +134,11 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "  urlQuotedComment: check(\n"
         "    'style', 'background: url(\"/*\"); z-index: 999'\n"
         "  ),\n"
+        "  badStringNl: check(\n"
+        "    'style', 'a:\"x\\n;position:fixed;z-index:9999;\"'\n"
+        "  ),\n"
+        "  escapedQuote: check('style', 'x:\\\\\";position:fixed;/*\"'),\n"
+        "  hexQuote: check('style', 'x:\\\\22 ;position:fixed;/*\"'),\n"
         "  overlayClass: check('class', 'palette-overlay'),\n"
         "  hiddenClass: check('class', 'hidden'),\n"
         "  hljsClass: check('class', 'hljs-keyword'),\n"
@@ -168,6 +173,9 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
     assert out["surrogateHex"] is True
     assert out["quotedComment"] is False
     assert out["urlQuotedComment"] is False
+    assert out["badStringNl"] is False
+    assert out["escapedQuote"] is False
+    assert out["hexQuote"] is False
     assert out["overlayClass"] is False
     assert out["hiddenClass"] is False
     assert out["hljsClass"] is True
@@ -258,6 +266,22 @@ def test_block_cache_over_limit_keeps_settled_blocks_warm() -> None:
     assert out["warmCalls"] == 256
     assert out["blocks"] == 257
     assert out["grownCalls"] == 1
+
+
+def test_block_cache_key_separates_token_boundaries() -> None:
+    out = _run_node(
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        "const render = createMarkdownRenderer({ sanitize: (h) => h });\n"
+        "const a = '<details>\\n<summary>s</summary>\\n\\n' +\n"
+        "  'line one\\n# heading\\n\\n</details>';\n"
+        "const b = '<details>\\n<summary>s</summary>\\n\\n' +\n"
+        "  'line one\\nheading:# heading\\n\\n</details>';\n"
+        "render.blocks(a);\n"
+        "const html = render.blocks(b).map((blk) => blk.html).join('');\n"
+        "process.stdout.write(JSON.stringify({ html }));"
+    )
+    assert "<h1" not in out["html"]
+    assert "heading:# heading" in out["html"]
 
 
 def test_details_block_keeps_markdown_body_inside_container() -> None:

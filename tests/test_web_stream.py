@@ -266,6 +266,27 @@ def test_stream_sync_preserves_collapsed_open_details() -> None:
     assert out["keptClosed"] is True
 
 
+def test_replayed_child_turn_uses_event_created_at_timestamp() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "const created = '2026-11-01T01:01:00Z';\n"
+        "const expected = new Date(created).toLocaleTimeString(\n"
+        "  'zh-CN', { hour12: false });\n"
+        "feed.applyEvent({\n"
+        "  kind: 'final', task_id: 'c1', specialist: 'coder', seq: 1,\n"
+        "  created_at: created, payload: { text: 'child done' },\n"
+        "});\n"
+        "const when = feed.turns.get('c1').head.children[1].textContent;\n"
+        "process.stdout.write(JSON.stringify({ when, expected }));"
+    )
+    assert out["when"] == out["expected"]
+
+
 def test_prompt_sent_before_history_is_not_duplicated_on_load() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
