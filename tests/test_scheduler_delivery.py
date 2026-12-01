@@ -3228,3 +3228,70 @@ async def test_orchestrate_direct_chat_after_card_finalized_sends_new_card(
         assert any(
             "doc direct done" in text for text in h.tx.final_card_texts
         )
+
+
+async def test_orchestrate_interrupted_recovery_releases_feishu_card_owner(
+    tmp_path: Path,
+) -> None:
+    async with _stage4_stack(tmp_path) as st:
+        st.sched.set_dispatch_mode("orchestrate")
+        tk = "feishu:dm:ev_rec_own"
+        mid_id = await _stage4_seed_running_task(
+            st.ledger,
+            st.store,
+            "ev_rec_own",
+            [NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "e1"})],
+        )
+        await st.ledger.set_live_card_id(mid_id, "card_rec_own")
+        report = await st.sched.recover()
+        await st.sched.drain()
+        assert report.failed_interrupted == 1
+        await st.sched.ingest(
+            IngressEnvelope(
+                event_id="ev_rec_second",
+                source=IngressSource.FEISHU,
+                thread_key=tk,
+                prompt="second",
+                reply_target=ReplyTarget(
+                    ReplyKind.FEISHU_CARD, "oc_ev_rec_own"
+                ),
+            )
+        )
+        await asyncio.wait_for(st.sched.drain(), timeout=5)
+        assert any("ACK:second" in t for t in st.tx.final_card_texts)
+
+
+async def test_orchestrate_direct_chat_on_degraded_card_sends_new_card(
+    tmp_path: Path,
+) -> None:
+    provider = _SlowDocSharedCardProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "feishu:thread:om_deg_doc"
+        await h.sched.ingest(_feishu_ingress(tk, "feishu:om_dd1", "start"))
+        await asyncio.wait_for(provider.coder_started.wait(), timeout=5)
+        await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key=tk,
+                source="feishu",
+                target="doc_research",
+            )
+        )
+        await h.sched.ingest(_feishu_ingress(tk, "feishu:om_dd2", "hi doc"))
+        await asyncio.wait_for(provider.doc_started.wait(), timeout=5)
+        h.sched._card_sessions[tk][1].degraded = True
+        provider.release_doc.set()
+        for _ in range(200):
+            agents = await h.ledger.get_card_agents(tk)
+            doc = next(
+                t for t in agents if str(t.specialist) == "doc_research"
+            )
+            if doc.status == TaskStatus.DONE:
+                break
+            await asyncio.sleep(0.01)
+        provider.release_coder.set()
+        await asyncio.wait_for(h.sched.drain(), timeout=5)
+        assert any(
+            "doc direct done" in text for text in h.tx.final_card_texts
+        )
