@@ -155,3 +155,23 @@ def test_block_renderer_caches_settled_blocks() -> None:
     assert out["firstCount"] == 2
     assert out["secondCount"] == 3
     assert out["calls"] == 4
+
+
+def test_details_block_keeps_markdown_body_inside_container() -> None:
+    out = _run_node(
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        "const md = '<details>\\n<summary>详情</summary>\\n\\n- 甲\\n- 乙\\n\\n</details>';\n"
+        "const sanitize = (html) => html;\n"
+        "const render = createMarkdownRenderer({ sanitize });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  whole: render(md),\n"
+        "  blocks: render.blocks(md).map((b) => b.html).join(''),\n"
+        "}));"
+    )
+    for key in ("whole", "blocks"):
+        html = out[key]
+        start = html.find("<details>")
+        end = html.find("</details>")
+        assert start != -1 and end != -1
+        inner = html[start:end]
+        assert "<li>甲</li>" in inner and "<li>乙</li>" in inner

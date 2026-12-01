@@ -311,3 +311,50 @@ def test_server_search_not_dropped_and_stop_clears_running_ui() -> None:
     assert out["matched"] == ["web:a"]
     assert out["settled"] >= 2
     assert out["stopHidden"] is True
+
+
+def test_refresh_keeps_search_and_steer_dedupes_across_tasks() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
+        "const urls = [];\n"
+        "fakeDoc.getElementById('sideSearch').value = '架构复盘';\n"
+        "const model = {\n"
+        "  threads: [], byKey: new Map(), sourceFilter: '', showArchived: false,\n"
+        "  select() {}, setThreads() {}, titleFor: () => 'x',\n"
+        "};\n"
+        "const nav = new ThreadNavigator('web:a', {\n"
+        "  doc: fakeDoc, model,\n"
+        "  sidebar: { renderContainer: () => {} },\n"
+        "  feed: { approvalId: '', activeTasks: new Set() },\n"
+        "  session: { open: () => {} }, composer: { renderAtts: () => {} },\n"
+        "  palette: { isOpen: () => false },\n"
+        "  api: async (url) => {\n"
+        "    urls.push(url);\n"
+        "    return { ok: true, json: async () => ({ threads: [] }) };\n"
+        "  },\n"
+        "  setMobilePage: () => {},\n"
+        "});\n"
+        "await nav.refresh();\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.appendUserMessage('parent task', 'parent1', { isSteer: false });\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'parent1', payload: { step: 1 } });\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'child1', payload: { step: 1 } });\n"
+        "feed.appendUserMessage('补充一下约束', feed.lastTaskId, { isSteer: true });\n"
+        "feed.applyEvent({ kind: 'state_sync', task_id: 'parent1',\n"
+        "  payload: { state: 'steered', text: '补充一下约束' } });\n"
+        "const parentLines = feed.turns.get('parent1')\n"
+        "  .root.querySelectorAll('.user-line').length;\n"
+        "const childLines = feed.turns.get('child1')\n"
+        "  .root.querySelectorAll('.user-line').length;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  lastUrl: urls[urls.length - 1], parentLines, childLines,\n"
+        "}));"
+    )
+    assert "q=%E6%9E%B6%E6%9E%84%E5%A4%8D%E7%9B%98" in out["lastUrl"]
+    assert out["parentLines"] == 2
+    assert out["childLines"] == 0
