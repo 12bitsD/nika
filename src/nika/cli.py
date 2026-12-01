@@ -16,9 +16,6 @@ from .config import (
 from .config import (
     load_nika_config as load_nika_config,
 )
-from .config import (
-    validate_colima_mount_paths as validate_colima_mount_paths,
-)
 from .daemon.assembly import (
     ALL_DECLARED_TOOLS as ALL_DECLARED_TOOLS,
 )
@@ -73,9 +70,6 @@ from .daemon.lifecycle import (
 )
 from .daemon.lifecycle import (
     _memory_git_head as _memory_git_head,
-)
-from .daemon.lifecycle import (
-    _probe_cmd_ok as _probe_cmd_ok,
 )
 from .daemon.lifecycle import (
     _remove_owned_pid as _remove_owned_pid,
@@ -195,7 +189,6 @@ def _serve_hooks() -> _ServeHooks:
         build_dreaming=_build_dreaming_engine,
         configure_ws=_configured_ws_bridge,
         maintenance_type=_ServeMaintenance,
-        probe_cmd=_probe_cmd_ok,
         memory_head=_memory_git_head,
         lark_cli_available=_lark_cli_available,
         wait_stop=_wait_stop_signal,
@@ -207,16 +200,13 @@ async def _serve_async(spec: _ServeSpec, env: Mapping[str, str]) -> int:
 
 
 def _cmd_check(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
-    return _cmd_check_impl(
-        ns, env, mount_validator=validate_colima_mount_paths
-    )
+    return _cmd_check_impl(ns, env)
 
 
 def _cmd_status(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     return _cmd_status_impl(
         ns,
         env,
-        probe_cmd=_probe_cmd_ok,
         memory_head=_memory_git_head,
     )
 

@@ -1,4 +1,4 @@
-"""In-process contract servers and sandbox fixtures for tests and evals.
+"""In-process contract servers and temporary fixtures for tests and evals.
 
 Spec / Ownership:
 - Isolated from production runtime modules so production packages carry zero
@@ -22,7 +22,7 @@ from ..wiki import git_head_sha
 
 
 def init_git_repo(root: Path, files: Mapping[str, str]) -> str:
-    """Initialize a local sandbox Git repo seeded with files; return HEAD SHA."""
+    """Initialize a temporary Git repo seeded with files; return HEAD SHA."""
     root.mkdir(parents=True, exist_ok=True)
     for args in (
         ["init"],

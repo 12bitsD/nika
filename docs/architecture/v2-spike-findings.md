@@ -1,5 +1,7 @@
 # Nika v2 前置实查与 Spikes A–E 实测报告
 
+> **后续变更（2026-11-30）**：Spike D 的 Colima/Docker 选型已不再用于当前实现；相关沙箱后端已删除，当前统一使用宿主裸 `bash`。本报告仅保留为历史研究证据。
+
 > **基线**：`12bitsD/nika@4188206`（Stage 0–4 全绿）+ `nextloop==1.1.0rc1`（`EVENT_SCHEMA_VERSION = "1.1"`）。
 > **可复现脚本**：见 `scripts/spikes/spike_{a..e}_*.py`（使用 `.venv/bin/python` 执行）。
 

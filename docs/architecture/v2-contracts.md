@@ -15,9 +15,9 @@
 | Ledger | `db.py` 保留 `SCHEMA_SQL` 与 `NikaLedger`；`ledger_records.py` 负责 Task/Thread/Schedule 等记录、SCHEMA_VERSION/APPROVAL_SCOPES、行解码与 ReplyTarget JSON 编解码。 |
 | 调度与交付 | `scheduler.py` 保留 `NikaScheduler`、确定性路由与恢复循环；`delivery.py` 负责 `SchedulerDeps`、`TaskDeliveryOwner`、`RecoverySummary` 及交付/决策校验；`orchestration.py` 负责 report/handoff/consult。 |
 | HTTP 与 Webhook | `http_app.py` 保留 Starlette routes、SSE、`HttpDaemonDeps`、`create_http_app` 与 `NikaHttpServer`；`webhook_ingress.py` 负责有界 body/multipart 读取、飞书签名/token 校验与 Feishu/Pocket payload 解析。 |
-| Workspace 与 Shell Guard | `workspace.py` 保留 WorkspaceMount、路径解析、文件工具与有界 bash；`shell_guard/__init__.py` 暴露 `validate_host_bash`，`policy.py` 负责选项 Schema/常量，`parser.py` 负责 shell 词法/glob/重定向/选项解析，`rules.py` 负责 git/pytest/cp/mv/ln/env/path 规则。 |
+| Workspace 与宿主执行 | `workspace.py` 保留 WorkspaceMount、文件工具路径规则与无命令/cwd 限制的宿主 bash；`proc.py` 负责超时、输出上限与进程组清理；`host_git.py` 负责带审批的 push helper；`extensions.py` 负责文件系统扩展及子进程 env/cwd 隔离。 |
 | 真模型 Eval | `eval/runner.py` 负责 Provider 配置、裁判、错误分类与有界重试；`eval/stage1.py` 至 `stage4.py` 负责各阶段套件；`eval/fixtures.py` 负责共享契约 fixtures；`scripts/eval.py` 仅负责 Stage 0–4 CLI 编排。 |
-| 测试 | 七个领域套件分别覆盖 foundation/config、ledger/export、scheduler/delivery、tools/wiki、shell-guard/sandbox、channels/HTTP、memory/dreaming/ops；`tests/conftest.py` 仅负责全局后台任务与子进程泄漏检查，`tests/support.py` 负责共享 test-only builders、HTTP/TOML helpers 与契约 doubles。 |
+| 测试 | 七个领域套件分别覆盖 foundation/config、ledger/export、scheduler/delivery、tools/wiki、host-execution、channels/HTTP、memory/dreaming/ops；`tests/test_config_wiring_ssot.py` 额外承担配置接线 SSOT 与新进程导入顺序契约，`tests/test_tool_disclosure.py` 承担工具压缩、按需披露与角色授权契约。`tests/conftest.py` 仅负责全局后台任务与子进程泄漏检查，`tests/support.py` 负责共享 test-only builders、HTTP/TOML helpers 与契约 doubles。 |
 
 Wave 2 对齐测试导入并删除 `testing.py`、`eval_runner.py`、`eval_suites_s3.py` 三个薄 shim；Stage 3 可移植性契约直接检查 `eval/stage3.py`。`verify.sh`、`check_hygiene.py` 与 Ruff/mypy 必须继续覆盖全部 `src`、`tests`、`scripts` 路径；`.DS_Store`、`.local/` 与 `.tower/` 不得进入提交。
 
@@ -55,7 +55,7 @@ class IngressEvent:
     speaker: SpeakerContext
     attachments: tuple[AttachmentRef, ...] = ()
     requested_specialist: str | None = None  # Web 端快捷指定分身（默认 None -> main 或 1 跳原分身）
-    requested_workspace: str | None = None   # 目标代码仓标识（相对 workspace_roots）
+    requested_workspace: str | None = None   # 目标代码仓标识（相对 workspace roots）
 ```
 
 **`ReplyTarget` 明确拆分字段**：
@@ -273,50 +273,34 @@ protocol_file = "AGENTS.md"
 pre_read_hook = ["python3", "scripts/before-read.py", "--sync"]
 default_state = "proposed"
 
-[sandbox]
-image = "python:3.11-slim-bookworm"
-workspace_roots = ["~/Projects"]  # 必须位于 $HOME 下（Colima virtiofs 约束）
-scratch_root = "~/.nika/scratch"
-proxy_url = ""                      # 可选：http://host.docker.internal:<port>
-denied_host_paths = [
-  "~/.ssh",
-  "~/.nika/secrets.env",
-  "~/.nika/auth.json",
-  "~/.nika/nika.db",
-  "~/.nika/memory",
-  "~/Desktop/0h",
-  "~/Desktop/workwiki",
-]
+[workspace]
+roots = ["~/Projects"]          # 仅约束 read/write/edit/grep 与 git_host_push
+scratch_root = "~/.nika/scratch"  # 无 Colima $HOME 限制；bash 不使用 roots
 
 [specialists.main]
 model = "fast"
-sandbox_profile = "none"
-tools = ["search_trace", "wiki_locate", "wiki_read", "wiki_propose_or_write", "lark_read", "pocket", "schedule_ctl", "session_ctl", "dispatch_task", "consult_peer"]
+tools = ["search_trace", "wiki_locate", "wiki_read", "wiki_propose_or_write", "read", "grep", "bash", "lark_read", "pocket", "schedule_ctl", "session_ctl", "dispatch_task", "consult_peer"]
 
 [specialists.coder]
 model = "reasoning"
-sandbox_profile = "docker_persistent_rw"
 tools = ["read", "write", "edit", "grep", "bash", "git_host_push", "consult_peer", "report_task"]
 
 [specialists.top_talent]
 model = "reasoning"
-sandbox_profile = "docker_persistent_scratch"
 tools = ["read", "write", "edit", "grep", "bash", "report_task"]
 
 [specialists.doc_research]
 model = "reasoning"
-sandbox_profile = "none"
-tools = ["search_trace", "wiki_locate", "wiki_read", "wiki_propose_or_write", "read", "grep", "lark_full", "consult_peer", "report_task"]
+tools = ["search_trace", "wiki_locate", "wiki_read", "wiki_propose_or_write", "read", "grep", "bash", "lark_full", "consult_peer", "report_task"]
 
 [specialists.eval]
 model = "reasoning"
-sandbox_profile = "docker_persistent_ro"
 tools = ["read", "grep", "bash", "report_task"]
 ```
 
 **热生效 vs 重载边界**：
-- **免重启即时生效**：`~/.nika/memory/`（`MEMORY.md`、`roles/*.md`、`topics/` 对下一个新会话生效，当前会话冻结前缀保 KV Cache）、`~/.nika/extensions/`（Yomi `hooks/` 与 `tools/` 通过 `chmod ±x` 开关）。
-- **重载生效**：`~/.nika/config.toml` 支持 `nika reload`（发 `SIGHUP` 重新加载模型路由、Wiki Registry、分身工具/MCP 配置、Sandbox Profile/Runtime 与 `[runtime] tool_disclosure`）或 `launchd` 快速重启。替换前的 Provider/HTTP client 与 Sandbox 等待在途任务结束后关闭，重载候选校验失败则完整保留旧配置。`tool_disclosure` 与 `tool_manage` 写入的 `~/.nika/tool_grants.toml` 授权/常驻变更均只对新建会话生效，已存活会话的顶层工具清单保持逐字节冻结。未配置 `[feishu]` 且无飞书环境变量时默认纯 Web fail-closed；`recorded` 必须显式声明。
+- **免重启即时生效**：`~/.nika/memory/`（`MEMORY.md`、`roles/*.md`、`topics/` 对下一个新会话生效，当前会话冻结前缀保 KV Cache）、`~/.nika/extensions/`（文件系统扩展的 `hooks/` 与 `tools/` 通过 `chmod ±x` 开关）。
+- **重载生效**：`~/.nika/config.toml` 支持 `nika reload`（发 `SIGHUP` 重新加载模型路由、Wiki Registry、Workspace、`[device_link]`、分身工具/MCP 配置与 `[runtime] tool_disclosure`）或 `launchd` 快速重启。替换前的 Provider/HTTP client 等待在途任务结束后关闭，重载候选校验失败则完整保留旧配置。`tool_disclosure` 与 `tool_manage` 写入的 `~/.nika/tool_grants.toml` 授权/常驻变更均只对新建会话生效，已存活会话的顶层工具清单保持逐字节冻结。未配置 `[feishu]` 且无飞书环境变量时默认纯 Web fail-closed；`recorded` 必须显式声明。
 
 ---
 
@@ -329,11 +313,11 @@ tools = ["read", "grep", "bash", "report_task"]
 3. 热记忆入口：`~/.nika/memory/MEMORY.md`（严控 ≤ 200 行）；
 4. 轻量软感知（放在首条用户消息元信息头而非改写 System Prefix）：当前 `source`、当前工作仓、步数/耗时提示。
 
-### 5.2 硬安全红线（代码层 + `pre_tool_use` + 容器内核三层防御）
-- **文件防篡改**：`AGENTS.md`、`CLAUDE.md`、`skills/**`、`specialists/**`、`.git/**` 写操作代码层硬拦截。
-- **容器内核隔离**：`workspace_roots` 与 `attachments` 均须在 `$HOME` 下；`eval` 挂载被测仓为 `:ro`；全局黑名单路径永不挂入容器；容器内无 SSH 密钥，远端 `git push` 走宿主机受控工具 + `need_decision`。
+### 5.2 专用工具约束与外层部署边界
+- **文件工具路径规则**：`read`/`write`/`edit`/`grep` 仍按 Workspace roots 限制路径，并拒绝 `AGENTS.md`、`CLAUDE.md`、`skills/**`、`specialists/**`、`.git/**` 写入；这些规则只约束对应文件工具，裸 `bash` 可以绕过，不能视为系统级防篡改边界。
+- **宿主裸 bash**：所有内置分身共享同一 `bash`，命令直接在部署用户下运行，不做可执行文件白名单、敏感路径或 cwd 限制；保留超时、输出上限、取消时进程组清理和敏感环境变量剥离。需要防御不可信代码时，必须隔离整个 Nika 部署用户/容器。
 - **多人工作群防注入**：仅响应 `speaker.is_owner == True` 的触发；群聊背景中非主人发言一律包裹为 `<untrusted_group_message speaker="...">...</untrusted_group_message>`，仅作只读数据绝不当指令。
-- **高危动作拍板**：`lark-cli` 删文档/整篇覆盖/改权限、宿主机 `git push`、`host_approved` 宿主机 shell 全部强制触发 `need_decision`（映射 `nextloop` `ApprovalPolicy` / `APPROVAL_PENDING`）。
+- **高危动作拍板**：专用 `lark-cli` 高风险入口与 `git_host_push` 仍触发 `need_decision`（映射 `nextloop` `ApprovalPolicy` / `APPROVAL_PENDING`）。审批只覆盖这些专用入口；直接通过裸 `bash` 执行的等价操作不经过审批。
 
 ### 5.3 9 类高频故障兜底矩阵（Step 3 逐条实测）
 

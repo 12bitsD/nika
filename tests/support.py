@@ -15,14 +15,25 @@ from pathlib import Path
 import httpx
 from nextloop import (
     CandidateRequest,
+    EventType,
     FinishReason,
     LoopConfig,
     ModelResponse,
+    NewEvent,
     SQLiteEventStore,
 )
 
-from nika.contracts import SpecialistId
+from nika.contracts import (
+    IngressEnvelope,
+    IngressSource,
+    ReplyKind,
+    ReplyTarget,
+    SpecialistId,
+    TaskStatus,
+)
+from nika.daemon.assembly import ALL_DECLARED_TOOLS
 from nika.db import NikaLedger
+from nika.delivery import SchedulerDeps
 from nika.eval.fixtures import (
     InMemoryFeishuDocStore,
     LocalPocketContractServer,
@@ -39,7 +50,7 @@ from nika.pocket import (
     PocketRpcClient,
     register_pocket_tools,
 )
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
 from nika.sessions import register_session_tools
 from nika.tools import NikaToolRuntime
 from nika.wiki import WikiMount, register_wiki_tools
@@ -267,6 +278,7 @@ def load_integration_packs(
     return load_specialist_packs(
         REPO_ROOT / "specialists",
         available_tools=[
+            *ALL_DECLARED_TOOLS,
             *(spec.name for spec in runtime.catalog()),
             *extra_tools,
             *ORCHESTRATION_TOOLS,
@@ -410,6 +422,89 @@ async def wait_for_condition(
     raise AssertionError("Timed out waiting for asynchronous condition")
 
 
+async def seed_running_task(
+    ledger: NikaLedger,
+    store: SQLiteEventStore,
+    event_id: str,
+    events: list[NewEvent],
+) -> str:
+    dec = await ledger.accept_ingress(
+        IngressEnvelope(
+            event_id=event_id,
+            source=IngressSource.FEISHU,
+            thread_key=f"feishu:dm:{event_id}",
+            prompt=f"prompt {event_id}",
+            reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, f"oc_{event_id}"),
+        )
+    )
+    assert dec.task is not None
+    await ledger.set_task_status(dec.task.task_id, TaskStatus.RUNNING)
+    epoch, seq, _ = await store.attach_writer(dec.task.session_id, force=True)
+    await store.append(dec.task.session_id, epoch, seq + 1, events)
+    return dec.task.task_id
+
+
+async def seed_crash_states(
+    ledger: NikaLedger, store: SQLiteEventStore
+) -> tuple[str, str, str]:
+    pend_id = await seed_running_task(
+        ledger,
+        store,
+        "ev_pend",
+        [
+            NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "e1"}),
+            NewEvent(
+                EventType.FINAL_MESSAGE,
+                1,
+                1,
+                payload={
+                    "final_message_id": "fm_crash_1",
+                    "content": "RECOVERED_FINAL_OK",
+                },
+            ),
+        ],
+    )
+    mid_id = await seed_running_task(
+        ledger,
+        store,
+        "ev_mid",
+        [NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "e2"})],
+    )
+    d_q = await ledger.accept_ingress(
+        IngressEnvelope(
+            event_id="ev_queued",
+            source=IngressSource.FEISHU,
+            thread_key="feishu:dm:oc_q",
+            prompt="queued before crash",
+            reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, "oc_q"),
+        )
+    )
+    assert d_q.task is not None
+    return (pend_id, mid_id, d_q.task.task_id)
+
+
+async def seed_dreamed_db(db_path: Path, event_id: str) -> str:
+    ledger = NikaLedger(db_path)
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id=event_id,
+                source="web",
+                thread_key=f"web:{event_id}",
+                prompt="seed status",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        await ledger.settle_delivered(dec.task.task_id, "fm_status", "Done.")
+        await ledger.mark_thread_dreamed(f"web:{event_id}")
+        latest = await ledger.latest_dreamed_at()
+        assert latest is not None
+        return latest
+    finally:
+        await ledger.close()
+
+
 __all__ = [
     "AckModelProvider",
     "InMemoryFeishuDocStore",
@@ -431,6 +526,9 @@ __all__ = [
     "pocket_http_client",
     "register_integration_tools",
     "scheduler_stack",
+    "seed_crash_states",
+    "seed_dreamed_db",
+    "seed_running_task",
     "wait_for_condition",
     "write_minimal_config",
 ]

@@ -546,7 +546,8 @@ class LiveStatusCardSession:
                         await self._patch_card(final_text, state, approval_id)
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(
-                            "Card finalize patch failed; falling back to send: %s",
+                            "Card finalize patch failed; falling back to "
+                            "send: %s",
                             exc,
                         )
                         self.degraded = True

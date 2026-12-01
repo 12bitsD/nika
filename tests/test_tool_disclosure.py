@@ -23,7 +23,7 @@ from nextloop import (
     ToolSpec,
 )
 
-from nika.config import WikiRepoConfig, load_nika_config
+from nika.config import WikiRepoConfig, WorkspaceConfig, load_nika_config
 from nika.contracts import (
     IngressEnvelope,
     ReplyKind,
@@ -33,14 +33,17 @@ from nika.contracts import (
     TaskKind,
 )
 from nika.daemon.assembly import (
+    ALL_DECLARED_TOOLS,
     _apply_boot_grants,
     _assemble_serve_tool_runtime,
 )
 from nika.db import NikaLedger
+from nika.delivery import SchedulerDeps
 from nika.eval.fixtures import InMemoryFeishuDocStore, LocalPocketContractServer
-from nika.extensions import YomiExtensionEngine
+from nika.extensions import FilesystemExtensionEngine
 from nika.feishu import RecordedFeishuTransport
 from nika.feishu_doc import LarkCliFeishuDocTransport as LarkCliDocStore
+from nika.host_git import GIT_HOST_PUSH_SPEC
 from nika.lark_tools import LARK_FULL_SPEC, CliResult, register_lark_cli_tools
 from nika.packs import load_specialist_packs
 from nika.pocket import (
@@ -49,12 +52,10 @@ from nika.pocket import (
     PocketRpcClient,
     register_pocket_tools,
 )
-from nika.sandbox import GIT_HOST_PUSH_SPEC, SandboxManager
 from nika.scheduler import (
     DISPATCH_TOOL_SPEC,
     SKILL_VIEW_SPEC,
     NikaScheduler,
-    SchedulerDeps,
 )
 from nika.schedules import SCHEDULE_CTL_SPEC
 from nika.sessions import SESSION_CTL_SPEC, register_session_tools
@@ -90,7 +91,6 @@ EXPECTED_CORE_TOOLS = frozenset(
         "session_ctl",
         "lark_read",
         "lark_full",
-        "sandbox_bash",
         "git_host_push",
         "search_trace",
         "schedule_ctl",
@@ -115,7 +115,9 @@ def _build_runtime(
 ) -> NikaToolRuntime:
     resolved_cfg = replace(
         cfg,
-        sandbox=replace(cfg.sandbox, workspace_roots=(default_root,)),
+        workspace=WorkspaceConfig(
+            roots=(default_root,), scratch_root=default_root / "scratch"
+        ),
         wikis={
             "work": WikiRepoConfig(
                 name="work", root_path=default_root / "work"
@@ -134,9 +136,8 @@ def _build_runtime(
         cfg=resolved_cfg,
         store=store,
         ledger=ledger,
-        sandbox=SandboxManager(resolved_cfg.sandbox),
         wiki_registry=None,
-        yomi=YomiExtensionEngine(extensions_dir),
+        extension_engine=FilesystemExtensionEngine(extensions_dir),
         env=merged_env,
         callback_http=http_client,
         lark_cli_available=False,
@@ -275,6 +276,7 @@ async def test_build_configured_runtime_registers_all_pack_tools(
         packs = load_specialist_packs(
             REPO_ROOT / "specialists",
             available_tools=[
+                *ALL_DECLARED_TOOLS,
                 *names,
                 "dispatch_task",
                 "report_task",
@@ -596,6 +598,7 @@ async def test_scheduler_auto_mode_compact_on_small_and_pins_core_on_large(
             packs = load_specialist_packs(
                 REPO_ROOT / "specialists",
                 available_tools=[
+                    *ALL_DECLARED_TOOLS,
                     *(s.name for s in runtime.catalog()),
                     "dispatch_task",
                     "report_task",
@@ -728,6 +731,7 @@ async def test_scheduler_reload_mode_freezes_existing_sessions(
     packs = load_specialist_packs(
         REPO_ROOT / "specialists",
         available_tools=[
+            *ALL_DECLARED_TOOLS,
             *(s.name for s in runtime.catalog()),
             "dispatch_task",
             "report_task",
@@ -957,6 +961,7 @@ async def test_scheduler_toggles_tool_disclosure(tmp_path: Path) -> None:
             packs = load_specialist_packs(
                 REPO_ROOT / "specialists",
                 available_tools=[
+                    *ALL_DECLARED_TOOLS,
                     *(s.name for s in runtime.catalog()),
                     "dispatch_task",
                     "report_task",
@@ -1041,8 +1046,7 @@ async def test_default_roles_match_checked_in_packs(tmp_path: Path) -> None:
             extra = {
                 "lark_read",
                 "lark_full",
-                "sandbox_bash",
-                "git_host_push",
+                        "git_host_push",
                 "search_trace",
                 "schedule_ctl",
                 "wiki_locate",

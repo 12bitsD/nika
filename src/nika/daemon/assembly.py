@@ -20,8 +20,15 @@ from ..attachments import (
 from ..auth import SingleUserAuth
 from ..config import NikaConfig
 from ..db import NikaLedger
+from ..device_link import (
+    DEVICE_LINK_SPEC,
+    DEVICE_TRANSFER_SPEC,
+    DeviceLinkRunner,
+    register_device_link_tools,
+    register_device_transfer_tools,
+)
 from ..events import OutputEventBus
-from ..extensions import YomiExtensionEngine
+from ..extensions import FilesystemExtensionEngine
 from ..feishu import (
     FeishuAdapter,
     FeishuTransport,
@@ -42,6 +49,7 @@ from ..feishu_live import (
     parse_feishu_multimodal_message,
     parse_lark_card_action,
 )
+from ..host_git import GIT_HOST_PUSH_SPEC, register_host_git_tools
 from ..http_app import HttpDaemonDeps, NikaHttpServer
 from ..lark_tools import LARK_FULL_SPEC, LARK_READ_SPEC, register_lark_cli_tools
 from ..mcp_bridge import build_nextloop_mcp_configs
@@ -54,12 +62,6 @@ from ..pocket import (
     PocketAdapterDeps,
     PocketRpcClient,
     register_pocket_tools,
-)
-from ..sandbox import (
-    GIT_HOST_PUSH_SPEC,
-    SANDBOX_BASH_SPEC,
-    SandboxManager,
-    register_sandbox_tools,
 )
 from ..scheduler import DISPATCH_TOOL_SPEC, ORCHESTRATION_TOOLS, NikaScheduler
 from ..schedules import SCHEDULE_CTL_SPEC, register_schedule_tools
@@ -104,7 +106,6 @@ _DECLARED_TOOL_SPECS = (
     EDIT_SPEC,
     GREP_SPEC,
     BASH_SPEC,
-    SANDBOX_BASH_SPEC,
     GIT_HOST_PUSH_SPEC,
     FEISHU_DOC_SPEC,
     LARK_READ_SPEC,
@@ -117,6 +118,8 @@ _DECLARED_TOOL_SPECS = (
     REPORT_TASK_SPEC,
     CONSULT_PEER_SPEC,
     TOOL_MANAGE_SPEC,
+    DEVICE_LINK_SPEC,
+    DEVICE_TRANSFER_SPEC,
 )
 ALL_DECLARED_TOOLS = tuple(spec.name for spec in _DECLARED_TOOL_SPECS)
 
@@ -125,7 +128,6 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class ConfiguredServeRuntime:
-    sandbox: SandboxManager
     wiki_registry: WikiRegistry | None
     runtime: NikaToolRuntime
     packs: dict[Any, SpecialistPack]
@@ -421,11 +423,11 @@ def _register_configured_wiki_tools(
             WikiMount(
                 work=cfg.wikis["work"].root_path,
                 personal=cfg.wikis["personal"].root_path,
-                scratch_roots=(cfg.sandbox.scratch_root,),
+                scratch_roots=(cfg.workspace.scratch_root,),
             ),
             extra_read_roots=(
-                *cfg.sandbox.workspace_roots,
-                cfg.sandbox.scratch_root,
+                *cfg.workspace.roots,
+                cfg.workspace.scratch_root,
             ),
         )
     if wiki_registry is not None:
@@ -467,14 +469,30 @@ def _register_configured_feishu_doc_tools(
         register_feishu_doc_tools(runtime, doc_transport)
 
 
+def _configured_device_link_runner(
+    cfg: NikaConfig, env: Mapping[str, str]
+) -> DeviceLinkRunner | None:
+    dl_cfg = cfg.device_link
+    if dl_cfg is None:
+        return None
+    explicit = Path(dl_cfg.binary).expanduser()
+    resolved: str | None
+    if explicit.is_file():
+        resolved = str(explicit.resolve())
+    else:
+        resolved = shutil.which(dl_cfg.binary)
+    if not resolved:
+        return None
+    return DeviceLinkRunner(replace(dl_cfg, binary=resolved), env=env)
+
+
 def _assemble_serve_tool_runtime(
     *,
     cfg: NikaConfig,
     store: SQLiteEventStore,
     ledger: NikaLedger,
-    sandbox: SandboxManager,
     wiki_registry: WikiRegistry | None,
-    yomi: YomiExtensionEngine,
+    extension_engine: FilesystemExtensionEngine,
     env: Mapping[str, str],
     callback_http: httpx.AsyncClient,
     lark_cli_available: bool | None = None,
@@ -485,23 +503,21 @@ def _assemble_serve_tool_runtime(
     register_trace_tools(runtime, ledger)
     register_schedule_tools(runtime, ledger)
     register_lark_cli_tools(runtime)
-    register_sandbox_tools(
+    register_host_git_tools(
         runtime,
-        sandbox,
-        specialist_profiles={
-            name: route.sandbox_profile
-            for name, route in cfg.specialists.items()
-        },
+        workspace_roots=cfg.workspace.roots,
+        base_env=env,
     )
-    if cfg.sandbox.workspace_roots:
-        register_workspace_tools(
-            runtime,
-            WorkspaceMount(
-                roots=cfg.sandbox.workspace_roots,
-                scratch_roots=(cfg.sandbox.scratch_root,),
-            ),
-            base_env={"PATH": env.get("PATH", "/usr/bin:/bin")},
-        )
+    dl_runner = _configured_device_link_runner(cfg, env)
+    register_workspace_tools(
+        runtime,
+        WorkspaceMount(
+            roots=cfg.workspace.roots,
+            scratch_roots=(cfg.workspace.scratch_root,),
+        ),
+        base_env=env,
+        device_link=dl_runner,
+    )
     _register_configured_wiki_tools(runtime, cfg, wiki_registry)
     _register_configured_feishu_doc_tools(
         runtime,
@@ -511,8 +527,11 @@ def _assemble_serve_tool_runtime(
     _register_configured_pocket_tools(runtime, env, callback_http)
     grant_store = ToolGrantStore(cfg.runtime.home_dir / "tool_grants.toml")
     register_tool_admin(runtime, store=grant_store)
-    yomi.bind_runtime(runtime)
-    yomi.register_dynamic_tools(runtime)
+    if dl_runner is not None:
+        register_device_link_tools(runtime, dl_runner)
+        register_device_transfer_tools(runtime, dl_runner)
+    extension_engine.bind_runtime(runtime)
+    extension_engine.register_dynamic_tools(runtime)
     return runtime
 
 
@@ -587,7 +606,7 @@ def _load_serve_packs(
 
 def _tool_backend_hint(tool: str) -> str:
     if tool in {"read", "write", "edit", "grep", "bash"}:
-        return "configure sandbox.workspace_roots"
+        return "configure workspace.roots"
     if tool == "wiki":
         return "configure both [wiki.work] and [wiki.personal]"
     if tool in {"wiki_locate", "wiki_read", "wiki_propose_or_write"}:
@@ -596,6 +615,8 @@ def _tool_backend_hint(tool: str) -> str:
         return "install and authenticate lark-cli"
     if tool == "pocket":
         return "set both NIKA_POCKET_BASE_URL and NIKA_POCKET_TOKEN"
+    if tool in {"device_link", "device_transfer"}:
+        return "install dl and configure [device_link].hub_url"
     return "register its backend or remove it from the specialist route"
 
 
@@ -631,24 +652,19 @@ def build_configured_serve_runtime(
     cfg: NikaConfig,
     store: SQLiteEventStore,
     ledger: NikaLedger,
-    yomi: YomiExtensionEngine,
+    extension_engine: FilesystemExtensionEngine,
     env: Mapping[str, str],
     callback_http: httpx.AsyncClient,
     lark_cli_available: bool | None = None,
     feishu_doc_transport: FeishuDocTransport | None = None,
 ) -> ConfiguredServeRuntime:
     wiki_registry = WikiRegistry(cfg.wikis) if cfg.wikis else None
-    sandbox = SandboxManager.from_config(
-        cfg.sandbox,
-        attachments_dir=cfg.runtime.attachments_dir,
-    )
     runtime = _assemble_serve_tool_runtime(
         cfg=cfg,
         store=store,
         ledger=ledger,
-        sandbox=sandbox,
         wiki_registry=wiki_registry,
-        yomi=yomi,
+        extension_engine=extension_engine,
         env=env,
         callback_http=callback_http,
         lark_cli_available=lark_cli_available,
@@ -664,7 +680,6 @@ def build_configured_serve_runtime(
         if route.mcp
     }
     return ConfiguredServeRuntime(
-        sandbox=sandbox,
         wiki_registry=wiki_registry,
         runtime=runtime,
         packs=packs,

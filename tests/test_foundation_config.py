@@ -33,9 +33,8 @@ from nextloop import (
     ToolExecutionMode,
     ToolSpec,
 )
-from support import REPO_ROOT
+from support import REPO_ROOT, seed_dreamed_db
 
-from nika import cli as nika_cli
 from nika.auth import SingleUserAuth
 from nika.cli import run_cli
 from nika.config import (
@@ -43,7 +42,6 @@ from nika.config import (
     ensure_nika_home,
     load_nika_config,
     load_secrets_env,
-    validate_colima_mount_paths,
 )
 from nika.contracts import (
     EXPECTED_EVENT_SCHEMA,
@@ -67,7 +65,8 @@ from nika.contracts import (
 )
 from nika.daemon.assembly import _build_routing_provider_graph
 from nika.daemon.lifecycle import _remove_owned_pid
-from nika.db import SCHEMA_VERSION, NikaLedger
+from nika.db import NikaLedger
+from nika.delivery import SchedulerDeps
 from nika.eval.runner import (
     EvalOutcomeKind,
     LiveProviderSettings,
@@ -79,14 +78,14 @@ from nika.eval.runner import (
 from nika.events import OutputEventBus, UnifiedPreviewBridge
 from nika.feishu import FeishuAdapter, RecordedFeishuTransport
 from nika.http_app import HttpDaemonDeps, NikaHttpServer
-from nika.ledger_records import IngressAction
+from nika.ledger_records import SCHEMA_VERSION, IngressAction
 from nika.models import RoutingModelProvider, UsageEvent
 from nika.packs import SpecialistPack, load_specialist_packs
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
 from nika.tools import NikaToolRuntime
 
 
-class _m0_FailingProvider:
+class _FailingProvider:
     def __init__(self, *, retryable: bool, code: str) -> None:
         self._retryable = retryable
         self._code = code
@@ -102,7 +101,7 @@ class _m0_FailingProvider:
         )
 
 
-class _m0_DeltaFallbackProvider:
+class _DeltaFallbackProvider:
     def __init__(self, tokens: tuple[str, ...]) -> None:
         self._tokens = tokens
         self.calls = 0
@@ -139,7 +138,7 @@ class _m0_DeltaFallbackProvider:
         return await self.complete(request, attempt=attempt, cancel=cancel)
 
 
-class _m0_ClosableDeltaProvider(_m0_DeltaFallbackProvider):
+class _ClosableDeltaProvider(_DeltaFallbackProvider):
     def __init__(self) -> None:
         super().__init__(("ok",))
         self.close_calls = 0
@@ -148,15 +147,15 @@ class _m0_ClosableDeltaProvider(_m0_DeltaFallbackProvider):
         self.close_calls += 1
 
 
-class _m0_NoRowConnection:
-    def execute(self, _sql: str, _params: object = ()) -> _m0_NoRowConnection:
+class _NoRowConnection:
+    def execute(self, _sql: str, _params: object = ()) -> _NoRowConnection:
         return self
 
     def fetchone(self) -> None:
         return None
 
 
-class _m0_SerialCheckingBus(OutputEventBus):
+class _SerialCheckingBus(OutputEventBus):
     def __init__(self, ledger: NikaLedger) -> None:
         super().__init__(ledger)
         self.active_emits = 0
@@ -188,7 +187,7 @@ class _m0_SerialCheckingBus(OutputEventBus):
             self.active_emits -= 1
 
 
-def _m0_delta_preview(index: int) -> PreviewEvent:
+def _delta_preview(index: int) -> PreviewEvent:
     return PreviewEvent(
         stream_id="stream_fifo",
         seq=index,
@@ -324,8 +323,8 @@ async def test_routing_provider_fallback_streaming_usage_and_budget_alert(
     async def _on_budget(total: float, warn: float) -> None:
         alerts.append((total, warn))
 
-    primary = _m0_FailingProvider(retryable=True, code="429")
-    backup = _m0_DeltaFallbackProvider(("hello ", "fallback"))
+    primary = _FailingProvider(retryable=True, code="429")
+    backup = _DeltaFallbackProvider(("hello ", "fallback"))
     models = {
         "fast": ModelEntry(
             alias="fast",
@@ -363,6 +362,8 @@ async def test_routing_provider_fallback_streaming_usage_and_budget_alert(
             "edit",
             "grep",
             "bash",
+            "device_link",
+            "device_transfer",
             "feishu_doc",
             "pocket",
             "session_ctl",
@@ -407,7 +408,7 @@ async def test_routing_provider_fallback_streaming_usage_and_budget_alert(
         finals = [ev.payload["text"] for ev in events if ev.kind == "final"]
         assert deltas == ["hello ", "fallback"]
         assert finals == ["hello fallback"]
-        hard_fail = _m0_FailingProvider(retryable=False, code="400")
+        hard_fail = _FailingProvider(retryable=False, code="400")
         router2 = RoutingModelProvider(
             models=models,
             backends={"fast": hard_fail, "safe": backup},
@@ -444,6 +445,8 @@ async def test_control_action_state_sync_sse_resume_and_two_stage_cleanup(
             "edit",
             "grep",
             "bash",
+            "device_link",
+            "device_transfer",
             "feishu_doc",
             "pocket",
             "session_ctl",
@@ -454,7 +457,7 @@ async def test_control_action_state_sync_sse_resume_and_two_stage_cleanup(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_m0_DeltaFallbackProvider(("resumed ok",)),
+            provider=_DeltaFallbackProvider(("resumed ok",)),
             runtime=runtime,
             packs=packs,
             feishu_transport=tx,
@@ -608,8 +611,8 @@ async def test_specialist_provider_resolver_uses_alias_and_usage_identity(
             alias="reasoning", provider="p1", model_id="m_reasoning"
         ),
     }
-    fast = _m0_DeltaFallbackProvider(("main answer",))
-    reasoning = _m0_DeltaFallbackProvider(("coder answer",))
+    fast = _DeltaFallbackProvider(("main answer",))
+    reasoning = _DeltaFallbackProvider(("coder answer",))
     main_router = RoutingModelProvider(
         models=models,
         backends={"fast": fast, "reasoning": reasoning},
@@ -627,6 +630,8 @@ async def test_specialist_provider_resolver_uses_alias_and_usage_identity(
             "edit",
             "grep",
             "bash",
+            "device_link",
+            "device_transfer",
             "feishu_doc",
             "pocket",
             "session_ctl",
@@ -670,7 +675,7 @@ async def test_specialist_provider_resolver_uses_alias_and_usage_identity(
         await ledger.close()
 
 
-def test_config_loader_secrets_and_colima_home_mount_guard(
+def test_config_loader_secrets_and_workspace_roots(
     tmp_path: Path,
 ) -> None:
     home = ensure_nika_home(tmp_path / "fake_home" / ".nika")
@@ -680,32 +685,39 @@ def test_config_loader_secrets_and_colima_home_mount_guard(
     assert load_secrets_env(sec) == {"NIKA_KEY": "s3cr3t"}
     cfg_path = home / "config.toml"
     cfg_path.write_text(
-        '\n[runtime]\nport = 9001\n[providers.primary]\nprotocol = "openai"\nbase_url = "https://api.example.com/v1"\napi_key_env = "NIKA_KEY"\n[models.fast]\nprovider = "primary"\nmodel_id = "m1"\n[sandbox]\nworkspace_roots = ["~/Projects"]\n[sandbox.profiles.coder]\nbackend = "docker_persistent"\nmounts = ["workspace_roots:rw", "attachments:ro"]\n[wiki.personal]\nroot_path = "~/Desktop/0h"\ndefault_state = "draft"\n[specialists.main]\nmodel = "fast"\nsandbox_profile = "none"\n',
+        '\n[runtime]\nport = 9001\n[providers.primary]\nprotocol = "openai"\nbase_url = "https://api.example.com/v1"\napi_key_env = "NIKA_KEY"\n[models.fast]\nprovider = "primary"\nmodel_id = "m1"\n[workspace]\nroots = ["~/Projects"]\n[wiki.personal]\nroot_path = "~/Desktop/0h"\ndefault_state = "draft"\n[specialists.main]\nmodel = "fast"\n',
         encoding="utf-8",
     )
     cfg = load_nika_config(cfg_path)
     assert cfg.runtime.port == 9001
     assert cfg.models["fast"].model_id == "m1"
-    assert cfg.sandbox.profiles["coder"].backend == "docker_persistent"
+    assert cfg.workspace.roots == (Path("~/Projects").expanduser(),)
     assert cfg.wikis["personal"].default_state == "draft"
     built = RoutingModelProvider.from_config(cfg, {"NIKA_KEY": "s3cr3t"})
     assert built is not None
-    fake_home = tmp_path / "fake_home"
-    ok_errs = validate_colima_mount_paths(
-        (fake_home / "Projects",), home_root=fake_home
+
+
+def test_legacy_sandbox_config_fails_with_migration_hint(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[sandbox]\nworkspace_roots = ["~/Projects"]\n', encoding="utf-8"
     )
-    assert ok_errs == []
-    bad_errs = validate_colima_mount_paths(
-        (Path("/var/folders/outside"),), home_root=fake_home
+    with pytest.raises(ValueError, match=r"\[workspace\]"):
+        load_nika_config(cfg_path)
+    cfg_path.write_text(
+        '[specialists.coder]\nsandbox_profile = "none"\n', encoding="utf-8"
     )
-    assert len(bad_errs) == 1 and "Colima virtiofs" in bad_errs[0]
+    with pytest.raises(ValueError, match="sandbox_profile"):
+        load_nika_config(cfg_path)
 
 
 async def test_provider_graph_shares_alert_dedupe_and_closes_backends_once(
     tmp_path: Path,
 ) -> None:
     ledger = NikaLedger(tmp_path / "provider-close.db")
-    backend = _m0_ClosableDeltaProvider()
+    backend = _ClosableDeltaProvider()
     models = {
         alias: ModelEntry(
             alias=alias,
@@ -767,7 +779,7 @@ async def test_search_trace_fts_escapes_user_tokens_and_usage_fallback(
     assert hits[0].session_id == "sess_literals"
     assert await ledger.search_trace_fts("  \t\n ") == ()
     await ledger.close()
-    monkeypatch.setattr(ledger, "_conn", _m0_NoRowConnection())
+    monkeypatch.setattr(ledger, "_conn", _NoRowConnection())
     assert await ledger.daily_usage_summary("2026-11-28") == {
         "day_utc": "2026-11-28",
         "calls": 0,
@@ -785,7 +797,7 @@ async def test_control_reject_fails_paused_task_without_resuming(
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
     bus = OutputEventBus(ledger)
-    provider = _m0_DeltaFallbackProvider(("must not run",))
+    provider = _DeltaFallbackProvider(("must not run",))
     packs = {
         SpecialistId.MAIN: SpecialistPack(
             specialist=SpecialistId.MAIN,
@@ -859,7 +871,7 @@ async def test_unified_preview_bridge_preserves_fifo_under_burst(
     tmp_path: Path,
 ) -> None:
     ledger = NikaLedger(tmp_path / "fifo.db")
-    bus = _m0_SerialCheckingBus(ledger)
+    bus = _SerialCheckingBus(ledger)
     bridge = UnifiedPreviewBridge(
         bus=bus,
         thread_key="web:fifo",
@@ -870,7 +882,7 @@ async def test_unified_preview_bridge_preserves_fifo_under_burst(
 
     def _publish_burst() -> None:
         for index in range(40):
-            bridge.publish(_m0_delta_preview(index))
+            bridge.publish(_delta_preview(index))
 
     await asyncio.to_thread(_publish_burst)
     await bridge.flush()
@@ -920,9 +932,9 @@ async def test_unified_preview_bridge_same_loop_flush_keeps_accepted_events(
         specialist="main",
     )
     for index in range(6):
-        bridge.publish(_m0_delta_preview(index))
+        bridge.publish(_delta_preview(index))
     await bridge.flush()
-    bridge.publish(_m0_delta_preview(99))
+    bridge.publish(_delta_preview(99))
     await asyncio.gather(bridge.flush(), bridge.flush())
     events = await ledger.list_output_events("web:same_loop_fifo", limit=20)
     assert [event.payload["delta"] for event in events] == [
@@ -993,34 +1005,12 @@ async def test_tool_schema_hook_and_execution_cleanup_split() -> None:
     assert not runtime.is_cloud_locked("direct")
 
 
-async def _m4_seed_dreamed_db(db_path: Path, event_id: str) -> str:
-    ledger = NikaLedger(db_path)
-    try:
-        dec = await ledger.accept_ingress(
-            IngressEnvelope(
-                event_id=event_id,
-                source="web",
-                thread_key=f"web:{event_id}",
-                prompt="seed status",
-                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
-            )
-        )
-        assert dec.task is not None
-        await ledger.settle_delivered(dec.task.task_id, "fm_status", "Done.")
-        await ledger.mark_thread_dreamed(f"web:{event_id}")
-        latest = await ledger.latest_dreamed_at()
-        assert latest is not None
-        return latest
-    finally:
-        await ledger.close()
-
-
-def test_check_config_rejects_scratch_and_attachments_outside_home(
+def test_check_config_allows_workspace_paths_outside_home(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
-        '[runtime]\nattachments_dir = "/var/folders/nika-outside-att"\n[sandbox]\nscratch_root = "/var/folders/nika-outside-scratch"\n',
+        '[runtime]\nattachments_dir = "/var/folders/nika-outside-att"\n[workspace]\nscratch_root = "/var/folders/nika-outside-scratch"\n',
         encoding="utf-8",
     )
     rc = run_cli(
@@ -1036,10 +1026,9 @@ def test_check_config_rejects_scratch_and_attachments_outside_home(
         env_override={},
     )
     payload = json.loads(capsys.readouterr().out)
-    assert rc == 1 and payload["status"] == "error"
-    assert len(payload["mount_errors"]) == 2
-    assert any("nika-outside-att" in err for err in payload["mount_errors"])
-    assert any("nika-outside-scratch" in err for err in payload["mount_errors"])
+    assert rc == 0, payload
+    assert payload["status"] == "ok"
+    assert "mount_errors" not in payload
 
 
 def test_status_exact_budget_threshold_and_latest_dreamed_at(
@@ -1048,7 +1037,7 @@ def test_status_exact_budget_threshold_and_latest_dreamed_at(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db_path = tmp_path / "status.db"
-    dreamed_at = asyncio.run(_m4_seed_dreamed_db(db_path, "status_threshold"))
+    dreamed_at = asyncio.run(seed_dreamed_db(db_path, "status_threshold"))
 
     async def _record_exact_budget() -> None:
         ledger = NikaLedger(db_path)
@@ -1073,7 +1062,6 @@ def test_status_exact_budget_threshold_and_latest_dreamed_at(
         f'''[runtime]\nmemory_dir = "{tmp_path / "memory"}"\n[budget]\ndaily_warn_usd = 1.5\n''',
         encoding="utf-8",
     )
-    monkeypatch.setattr(nika_cli, "_probe_cmd_ok", lambda _argv: True)
     assert (
         run_cli(
             ["status", "--config", str(cfg_path), "--db", str(db_path)],
@@ -1085,6 +1073,7 @@ def test_status_exact_budget_threshold_and_latest_dreamed_at(
     assert payload["daily_usage"]["est_cost_usd"] == 1.5
     assert payload["latest_dreamed_at"] == dreamed_at
     assert payload["alerts"] == ["daily_budget_exceeded"]
+    assert "docker_ready" not in payload
     cfg_path.write_text(
         f'''[runtime]\nmemory_dir = "{tmp_path / "memory"}"\n[budget]\ndaily_warn_usd = 0.0\n''',
         encoding="utf-8",
@@ -1156,7 +1145,7 @@ def test_eval_and_verify_paths_are_portable() -> None:
     )
 
 
-def _stage0_load_check_hygiene() -> ModuleType:
+def _load_check_hygiene() -> ModuleType:
     script = (
         Path(__file__).resolve().parents[1] / "scripts" / "check_hygiene.py"
     )
@@ -1170,10 +1159,10 @@ def _stage0_load_check_hygiene() -> ModuleType:
 
 @pytest.fixture(scope="module")
 def hygiene() -> ModuleType:
-    return _stage0_load_check_hygiene()
+    return _load_check_hygiene()
 
 
-def _stage0_git(repo: Path, *args: str) -> None:
+def _git(repo: Path, *args: str) -> None:
     subprocess.run(
         ["git", *args], cwd=repo, check=True, capture_output=True, text=True
     )
@@ -1296,11 +1285,11 @@ def test_judge_verdict_rejects_multiple_verdict_objects(raw: str) -> None:
 def test_hygiene_scans_staged_blob_after_worktree_edit(
     tmp_path: Path, hygiene: ModuleType
 ) -> None:
-    _stage0_git(tmp_path, "init")
+    _git(tmp_path, "init")
     secret = "ghp_" + "A" * 20
     target = tmp_path / "staged.txt"
     target.write_text(secret, encoding="utf-8")
-    _stage0_git(tmp_path, "add", "staged.txt")
+    _git(tmp_path, "add", "staged.txt")
     target.write_text("benign working-tree contents\n", encoding="utf-8")
     assert hygiene._check_workspace_secrets(tmp_path) == [
         f"staged.txt:{secret}"
@@ -1310,7 +1299,7 @@ def test_hygiene_scans_staged_blob_after_worktree_edit(
 def test_hygiene_scans_untracked_worktree_file(
     tmp_path: Path, hygiene: ModuleType
 ) -> None:
-    _stage0_git(tmp_path, "init")
+    _git(tmp_path, "init")
     secret = "xoxb-" + "ab-" * 5
     (tmp_path / "untracked.txt").write_text(secret, encoding="utf-8")
     assert hygiene._check_workspace_secrets(tmp_path) == [

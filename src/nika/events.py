@@ -42,7 +42,8 @@ class OutputEventBus:
         if queue.full():
             dropped = queue.get_nowait()
             logger.warning(
-                "Dropping OutputEvent seq=%s kind=%s from full subscriber queue",
+                "Dropping OutputEvent seq=%s kind=%s from full "
+                "subscriber queue",
                 dropped.seq,
                 dropped.kind,
             )
@@ -50,7 +51,8 @@ class OutputEventBus:
             queue.put_nowait(event)
         except asyncio.QueueFull:
             logger.warning(
-                "Dropping OutputEvent seq=%s kind=%s from full subscriber queue",
+                "Dropping OutputEvent seq=%s kind=%s from full "
+                "subscriber queue",
                 event.seq,
                 event.kind,
             )

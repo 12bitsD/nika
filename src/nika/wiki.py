@@ -2,7 +2,7 @@
 
 Spec / Ownership:
 - Reuses workspace.resolve_read_path / resolve_write_path for all containment,
-  symlink, and protected-file invariants (no duplicated path sandbox).
+  symlink, and protected-file invariants (no duplicated path containment).
 - Owns H2-indexed search, serialized git upsert/revert with commit receipts,
   and top_talent scratch-only read isolation.
 """
@@ -50,7 +50,7 @@ class WikiMount:
 
 
 def _resolve_wiki_write(root: Path, rel_path: str) -> Path:
-    """Validate and resolve a Wiki write path via the shared path sandbox."""
+    """Validate and resolve a Wiki write path via the shared path containment."""
     cleaned = rel_path.strip().lstrip("/")
     if not cleaned:
         raise ValueError("path must point to a file inside repository")
@@ -189,7 +189,7 @@ def git_head_sha(root: Path) -> str:
 
 
 def _upsert_sync(root: Path, spec: WikiUpsertSpec) -> str:
-    """Write a Wiki page inside sandbox, commit if changed, return rev receipt."""
+    """Write a Wiki page within its configured root and return a Git receipt."""
     target = _resolve_wiki_write(root, spec.rel_path)
     prior_bytes = target.read_bytes() if target.is_file() else None
     target.parent.mkdir(parents=True, exist_ok=True)

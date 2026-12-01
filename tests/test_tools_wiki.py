@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -35,20 +36,20 @@ from support import (
     REPO_ROOT,
     InMemoryFeishuDocStore,
     LocalPocketContractServer,
+    ScriptedModelProvider,
     build_ledger_store,
     init_git_repo,
     load_integration_packs,
     register_integration_tools,
 )
-from support import ScriptedModelProvider as _stage1_ScriptedProvider
 
 from nika import wiki as wiki_module
 from nika.config import (
     NikaConfig,
     RuntimePathsConfig,
-    SandboxConfig,
     SpecialistRouteConfig,
     WikiRepoConfig,
+    WorkspaceConfig,
 )
 from nika.contracts import (
     IngressEnvelope,
@@ -70,8 +71,8 @@ from nika.daemon.assembly import (
     _serve_specialist_tools,
 )
 from nika.db import NikaLedger
-from nika.delivery import TaskDeliveryOwner
-from nika.extensions import YomiExtensionEngine
+from nika.delivery import SchedulerDeps, TaskDeliveryOwner
+from nika.extensions import FilesystemExtensionEngine
 from nika.feishu import (
     FeishuAdapter,
     FeishuInboundEvent,
@@ -91,8 +92,7 @@ from nika.pocket import (
     _valid_callback_url,
     register_pocket_tools,
 )
-from nika.sandbox import SandboxManager
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
 from nika.sessions import iter_surface_messages
 from nika.tools import NikaToolRuntime
 from nika.wiki import WikiMount, format_read_slice, register_wiki_tools
@@ -100,7 +100,7 @@ from nika.wiki_registry import WikiRegistry
 from nika.workspace import WorkspaceMount, register_workspace_tools
 
 
-class _stage1_SlowProvider:
+class _SlowProvider:
     def __init__(self) -> None:
         self.started = asyncio.Event()
 
@@ -114,7 +114,7 @@ class _stage1_SlowProvider:
 
 
 @dataclass(frozen=True)
-class _stage1_TestHarness:
+class _TestHarness:
     ledger: NikaLedger
     store: SQLiteEventStore
     transport: RecordedFeishuTransport
@@ -128,11 +128,11 @@ class _stage1_TestHarness:
         await self.ledger.close()
 
 
-def _stage1_make_harness(
+def _make_harness(
     tmp_path: Path,
     provider: ModelProvider,
     clock: Callable[[], float] | None = None,
-) -> _stage1_TestHarness:
+) -> _TestHarness:
     storage = build_ledger_store(tmp_path / "nika.db")
     ledger = storage.ledger
     store = storage.store
@@ -158,7 +158,7 @@ def _stage1_make_harness(
         clock=clock or asyncio.get_running_loop().time,
     )
     scheduler = NikaScheduler(deps)
-    return _stage1_TestHarness(
+    return _TestHarness(
         ledger,
         store,
         transport,
@@ -168,7 +168,7 @@ def _stage1_make_harness(
     )
 
 
-def _stage1_write_dispatch_packs(specs_dir: Path) -> None:
+def _write_dispatch_packs(specs_dir: Path) -> None:
     (specs_dir / "_shared").mkdir(parents=True)
     (specs_dir / "_shared" / "RED_LINES.md").write_text("red\n")
     (specs_dir / "main").mkdir()
@@ -183,8 +183,8 @@ def _stage1_write_dispatch_packs(specs_dir: Path) -> None:
     (specs_dir / "coder" / "prompt.md").write_text("coder\n")
 
 
-class _stage1_RoutingTestProvider:
-    def __init__(self, slow_coder: _stage1_SlowProvider) -> None:
+class _RoutingTestProvider:
+    def __init__(self, slow_coder: _SlowProvider) -> None:
         self.slow_coder = slow_coder
         self.coder_block = True
 
@@ -267,6 +267,8 @@ async def test_dual_wiki_search_guard_and_pack_load(tmp_path: Path) -> None:
             "edit",
             "grep",
             "bash",
+            "device_link",
+            "device_transfer",
             "pocket",
             "feishu_doc",
             "session_ctl",
@@ -342,14 +344,16 @@ async def test_live_status_card_throttles_burst_patches() -> None:
 
 async def test_feishu_allowlist_turn_and_session_recall(tmp_path: Path) -> None:
     clock_now = [100.0]
-    provider = _stage1_ScriptedProvider(
+    provider = ScriptedModelProvider(
         [
             ModelResponse(
                 tool_calls=(
                     ToolCall(
                         call_id="c1",
                         name="wiki",
-                        arguments='{"action":"search","query":"x=1","repo":"work"}',
+                        arguments=(
+                            '{"action":"search","query":"x=1","repo":"work"}'
+                        ),
                     ),
                 ),
                 finish_reason=FinishReason.TOOL_CALLS,
@@ -360,7 +364,7 @@ async def test_feishu_allowlist_turn_and_session_recall(tmp_path: Path) -> None:
         ],
         on_call=lambda idx: clock_now.__setitem__(0, 100.0 + idx * 3.0),
     )
-    h = _stage1_make_harness(tmp_path, provider, clock=lambda: clock_now[0])
+    h = _make_harness(tmp_path, provider, clock=lambda: clock_now[0])
     try:
         denied = await h.feishu.handle_event(
             FeishuInboundEvent("om_unauth", "ou_stranger", "oc_dm", text="hi")
@@ -385,8 +389,8 @@ async def test_feishu_allowlist_turn_and_session_recall(tmp_path: Path) -> None:
 
 
 async def test_feishu_stop_cancels_active_turn(tmp_path: Path) -> None:
-    slow = _stage1_SlowProvider()
-    h = _stage1_make_harness(tmp_path, slow)
+    slow = _SlowProvider()
+    h = _make_harness(tmp_path, slow)
     try:
         await h.feishu.handle_event(
             FeishuInboundEvent(
@@ -404,7 +408,7 @@ async def test_feishu_stop_cancels_active_turn(tmp_path: Path) -> None:
         tasks = await h.ledger.list_tasks_for_thread("feishu:thread:omt_s")
         assert tasks[-1].status == TaskStatus.FAILED
         h.scheduler.set_provider(
-            _stage1_ScriptedProvider(
+            ScriptedModelProvider(
                 [ModelResponse(content="ok2", finish_reason=FinishReason.STOP)]
             )
         )
@@ -468,14 +472,14 @@ async def test_wiki_blocks_dotdot_casefold_symlink_and_protected_revert(
 async def test_dispatch_preserves_child_active_task_and_single_dm_card(
     tmp_path: Path,
 ) -> None:
-    _stage1_write_dispatch_packs(tmp_path / "specialists")
+    _write_dispatch_packs(tmp_path / "specialists")
     ledger = NikaLedger(tmp_path / "nika.db")
     store = SQLiteEventStore(str(tmp_path / "nika.db"))
     tx = RecordedFeishuTransport()
     packs = load_specialist_packs(
         tmp_path / "specialists", available_tools=ORCHESTRATION_TOOLS
     )
-    router = _stage1_RoutingTestProvider(_stage1_SlowProvider())
+    router = _RoutingTestProvider(_SlowProvider())
     sched = NikaScheduler(
         SchedulerDeps(
             ledger=ledger,
@@ -533,7 +537,7 @@ async def test_queued_steer_and_resume_decision_delivery(
                 content="done", finish_reason=FinishReason.STOP
             )
 
-    h = _stage1_make_harness(tmp_path, RecordingProvider())
+    h = _make_harness(tmp_path, RecordingProvider())
     try:
         target = ReplyTarget(kind=ReplyKind.FEISHU_CARD, channel_id="oc_q")
         await h.scheduler.ingest(
@@ -595,6 +599,8 @@ async def test_live_card_finalized_guard_and_skill_allowlist(
             "edit",
             "grep",
             "bash",
+            "device_link",
+            "device_transfer",
             "pocket",
             "feishu_doc",
             "session_ctl",
@@ -624,7 +630,7 @@ async def test_resume_decision_runs_fresh_turn_not_replay(
             calls.append(request.messages[-1].content or "")
             return ModelResponse(content="ans", finish_reason=FinishReason.STOP)
 
-    h = _stage1_make_harness(tmp_path, TwoTurnProvider())
+    h = _make_harness(tmp_path, TwoTurnProvider())
     try:
         await h.feishu.handle_event(
             FeishuInboundEvent("om_r1", "ou_owner", "oc_r", text="turn1_ask")
@@ -862,7 +868,7 @@ def test_wiki_search_skips_markdown_directories(tmp_path: Path) -> None:
     assert "work:safe.md" in hits[0][1]
 
 
-class _stage2_EchoProvider:
+class _EchoProvider:
     async def complete(
         self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
     ) -> ModelResponse:
@@ -879,7 +885,7 @@ class _stage2_EchoProvider:
 
 
 @dataclass(frozen=True)
-class _stage2_PocketTestHarness:
+class _PocketTestHarness:
     ledger: NikaLedger
     store: SQLiteEventStore
     client: httpx.AsyncClient
@@ -894,9 +900,9 @@ class _stage2_PocketTestHarness:
         await self.ledger.close()
 
 
-def _stage2_make_pocket_harness(
+def _make_pocket_harness(
     tmp_path: Path, server: LocalPocketContractServer
-) -> _stage2_PocketTestHarness:
+) -> _PocketTestHarness:
     storage = build_ledger_store(tmp_path / "nika.db")
     ledger = storage.ledger
     store = storage.store
@@ -917,7 +923,7 @@ def _stage2_make_pocket_harness(
         SchedulerDeps(
             ledger=ledger,
             store=store,
-            provider=_stage2_EchoProvider(),
+            provider=_EchoProvider(),
             runtime=runtime,
             packs=packs,
             feishu_transport=tx,
@@ -925,11 +931,11 @@ def _stage2_make_pocket_harness(
         )
     )
     adapter.bind_scheduler(sched)
-    return _stage2_PocketTestHarness(ledger, store, client, tx, adapter, sched)
+    return _PocketTestHarness(ledger, store, client, tx, adapter, sched)
 
 
-async def _stage2_send_pocket_webhook(
-    h: _stage2_PocketTestHarness, did: str, cbk: str, prompt: str
+async def _send_pocket_webhook(
+    h: _PocketTestHarness, did: str, cbk: str, prompt: str
 ) -> bool:
     ok = await h.adapter.handle_webhook(
         "Bearer wh_sec",
@@ -947,7 +953,7 @@ async def _stage2_send_pocket_webhook(
     return ok
 
 
-class _stage2_NaturalLockSummaryProvider:
+class _NaturalLockSummaryProvider:
     def __init__(self) -> None:
         self.step = 0
 
@@ -973,7 +979,7 @@ class _stage2_NaturalLockSummaryProvider:
         )
 
 
-class _stage2_FlakyFeishuTransport(RecordedFeishuTransport):
+class _FlakyFeishuTransport(RecordedFeishuTransport):
     def __init__(self) -> None:
         super().__init__()
         self._failed_once = False
@@ -985,7 +991,7 @@ class _stage2_FlakyFeishuTransport(RecordedFeishuTransport):
         return await super().send_card(channel_id, text)
 
 
-class _stage2_EscalationFailureTransport(RecordedFeishuTransport):
+class _EscalationFailureTransport(RecordedFeishuTransport):
     async def send_card(self, channel_id: str, text: str) -> str:
         del channel_id, text
         raise RuntimeError("Feishu escalation failed")
@@ -1078,6 +1084,35 @@ async def test_workspace_bash_strips_secrets_and_kills_process_group(
     await asyncio.sleep(0.05)
     with pytest.raises(ProcessLookupError):
         os.kill(grand_pid, 0)
+
+
+async def test_workspace_bash_runs_unrestricted_commands_on_host(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "ws"
+    elsewhere = tmp_path / "elsewhere"
+    workspace.mkdir()
+    elsewhere.mkdir()
+    marker = tmp_path / "outside-workspace.txt"
+    code = (
+        f"from pathlib import Path; Path({str(marker)!r})"
+        ".write_text('raw-shell', encoding='utf-8')"
+    )
+    runtime = NikaToolRuntime()
+    register_workspace_tools(
+        runtime,
+        WorkspaceMount(roots=(workspace,)),
+        base_env={"PATH": os.environ["PATH"]},
+    )
+    result = await runtime.invoke_direct(
+        "bash",
+        {
+            "command": f"{sys.executable} -c {shlex.quote(code)}",
+            "cwd": str(elsewhere),
+        },
+    )
+    assert not result.is_error, result.content
+    assert marker.read_text(encoding="utf-8") == "raw-shell"
 
 
 async def test_feishu_doc_replace_section_and_mandatory_readback() -> None:
@@ -1175,16 +1210,16 @@ async def test_pocket_webhook_silent_boundary_and_409_expiry(
     server.seed_delivery("del_ok", "cbk_1")
     server.seed_delivery("del_exp", "cbk_2", status="EXPIRED")
     server.seed_delivery("del_alert", "cbk_3")
-    h = _stage2_make_pocket_harness(tmp_path, server)
+    h = _make_pocket_harness(tmp_path, server)
     try:
-        assert await _stage2_send_pocket_webhook(
+        assert await _send_pocket_webhook(
             h, "del_ok", "cbk_1", "整理今日待办摘要"
         )
         assert server.deliveries["del_ok"]["status"] == "COMPLETED"
         assert len(h.tx.created_cards) == 0
-        await _stage2_send_pocket_webhook(h, "del_exp", "cbk_2", "整理昨日待办")
+        await _send_pocket_webhook(h, "del_exp", "cbk_2", "整理昨日待办")
         assert len(h.tx.created_cards) == 0
-        await _stage2_send_pocket_webhook(
+        await _send_pocket_webhook(
             h, "del_alert", "cbk_3", "LOCK_ERR check"
         )
         assert len(h.tx.created_cards) == 1
@@ -1277,10 +1312,10 @@ async def test_pocket_non_json_502_and_structured_lock_escalation(
     server = LocalPocketContractServer(agent_token="pkt_tok")
     server.seed_todo("td_lk", "Alarm", locked=True)
     server.seed_delivery("del_nl", "cbk_nl")
-    h = _stage2_make_pocket_harness(tmp_path, server)
-    h.sched.set_provider(_stage2_NaturalLockSummaryProvider())
+    h = _make_pocket_harness(tmp_path, server)
+    h.sched.set_provider(_NaturalLockSummaryProvider())
     try:
-        await _stage2_send_pocket_webhook(h, "del_nl", "cbk_nl", "帮我关掉闹钟")
+        await _send_pocket_webhook(h, "del_nl", "cbk_nl", "帮我关掉闹钟")
         assert len(h.tx.created_cards) == 1
     finally:
         await h.close()
@@ -1325,7 +1360,7 @@ async def test_deliver_retry_preserves_receipts_and_lock(
     ledger = NikaLedger(tmp_path / "retry.db")
     store = SQLiteEventStore(str(tmp_path / "retry.db"))
     rt = NikaToolRuntime()
-    tx = _stage2_FlakyFeishuTransport()
+    tx = _FlakyFeishuTransport()
     try:
         dec = await ledger.accept_ingress(
             IngressEnvelope(
@@ -1345,7 +1380,7 @@ async def test_deliver_retry_preserves_receipts_and_lock(
         rt.record_cloud_locked(dec.task.session_id)
         owner = TaskDeliveryOwner(
             dec.task,
-            SchedulerDeps(ledger, store, _stage2_EchoProvider(), rt, {}, tx),
+            SchedulerDeps(ledger, store, _EchoProvider(), rt, {}, tx),
         )
         with pytest.raises(RuntimeError, match="transient"):
             await owner.deliver(
@@ -1490,7 +1525,7 @@ async def test_pocket_callback_success_tolerates_escalation_failure() -> None:
             PocketAdapterDeps(
                 webhook_secret="secret",
                 http_client=client,
-                feishu_transport=_stage2_EscalationFailureTransport(),
+                feishu_transport=_EscalationFailureTransport(),
                 owner_dm_channel="oc_owner",
             )
         )
@@ -1507,7 +1542,7 @@ async def test_pocket_callback_success_tolerates_escalation_failure() -> None:
     assert len(requests) == 1
 
 
-class _round9a_ImmediateProvider:
+class _ImmediateProvider:
     async def complete(
         self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
     ) -> ModelResponse:
@@ -1642,6 +1677,58 @@ async def test_lark_cli_raw_markdown_is_not_json_decoded(markdown: str) -> None:
     assert await transport.read_doc("doc_1") == markdown
 
 
+async def test_production_runtime_exposes_host_bash_without_workspace_roots(
+    tmp_path: Path,
+) -> None:
+    cfg = NikaConfig(
+        runtime=RuntimePathsConfig(
+            home_dir=tmp_path,
+            db_path=tmp_path / "nika.db",
+            memory_dir=tmp_path / "memory",
+            extensions_dir=tmp_path / "extensions",
+            attachments_dir=tmp_path / "attachments",
+            logs_dir=tmp_path / "logs",
+        )
+    )
+    ledger = NikaLedger(cfg.runtime.db_path)
+    store = SQLiteEventStore(str(cfg.runtime.db_path))
+    try:
+        async with httpx.AsyncClient() as client:
+            runtime = _assemble_serve_tool_runtime(
+                cfg=cfg,
+                store=store,
+                ledger=ledger,
+                wiki_registry=None,
+                extension_engine=FilesystemExtensionEngine(
+                    cfg.runtime.extensions_dir
+                ),
+                env={
+                    "PATH": os.environ["PATH"],
+                    "DEPLOYED_VALUE": "visible",
+                    "NIKA_API_KEY": "do_not_leak",
+                },
+                callback_http=client,
+                lark_cli_available=False,
+            )
+            code = (
+                "import os; "
+                "print(os.environ.get('DEPLOYED_VALUE', 'missing')); "
+                "print(os.environ.get('NIKA_API_KEY', 'missing'))"
+            )
+            result = await runtime.invoke_direct(
+                "bash",
+                {
+                    "command": f"{sys.executable} -c {shlex.quote(code)}",
+                    "cwd": str(tmp_path),
+                },
+            )
+            assert not result.is_error, result.content
+            assert result.content == "visible\nmissing"
+    finally:
+        store.close()
+        await ledger.close()
+
+
 async def test_production_runtime_covers_packs_skills_and_invokes_tools(
     tmp_path: Path,
 ) -> None:
@@ -1668,15 +1755,12 @@ async def test_production_runtime_covers_packs_skills_and_invokes_tools(
             "work": WikiRepoConfig(name="work", root_path=work),
             "personal": WikiRepoConfig(name="personal", root_path=personal),
         },
-        sandbox=SandboxConfig(
-            workspace_roots=(workspace,), scratch_root=scratch
+        workspace=WorkspaceConfig(
+            roots=(workspace,), scratch_root=scratch
         ),
     )
     ledger = NikaLedger(cfg.runtime.db_path)
     store = SQLiteEventStore(str(cfg.runtime.db_path))
-    sandbox = SandboxManager.from_config(
-        cfg.sandbox, attachments_dir=cfg.runtime.attachments_dir
-    )
     scheduler: NikaScheduler | None = None
     pocket_server = LocalPocketContractServer(agent_token="pkt_tok")
     doc_store = InMemoryFeishuDocStore({"doc_1": "# Doc\n\n## Target\nbody\n"})
@@ -1689,9 +1773,10 @@ async def test_production_runtime_covers_packs_skills_and_invokes_tools(
                 cfg=cfg,
                 store=store,
                 ledger=ledger,
-                sandbox=sandbox,
                 wiki_registry=WikiRegistry(cfg.wikis),
-                yomi=YomiExtensionEngine(cfg.runtime.extensions_dir),
+                extension_engine=FilesystemExtensionEngine(
+                    cfg.runtime.extensions_dir
+                ),
                 env={
                     "NIKA_POCKET_BASE_URL": "http://pocket.local",
                     "NIKA_POCKET_TOKEN": "pkt_tok",
@@ -1705,7 +1790,7 @@ async def test_production_runtime_covers_packs_skills_and_invokes_tools(
                 SchedulerDeps(
                     ledger=ledger,
                     store=store,
-                    provider=_round9a_ImmediateProvider(),
+                    provider=_ImmediateProvider(),
                     runtime=runtime,
                     packs=packs,
                     feishu_transport=RecordedFeishuTransport(),
@@ -1769,7 +1854,6 @@ async def test_production_runtime_covers_packs_skills_and_invokes_tools(
     finally:
         if scheduler is not None:
             await scheduler.close()
-        await sandbox.close_all()
         store.close()
         await ledger.close()
 
@@ -1809,7 +1893,7 @@ def test_explicit_route_tools_report_missing_backend_configuration(
         },
     )
     packs = _load_serve_packs(REPO_ROOT, runtime, cfg)
-    with pytest.raises(ValueError, match="sandbox.workspace_roots") as caught:
+    with pytest.raises(ValueError, match="workspace.roots") as caught:
         _serve_specialist_tools(cfg, runtime)
     assert "write" in str(caught.value) and "bash" in str(caught.value)
     assert packs

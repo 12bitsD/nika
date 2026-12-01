@@ -57,7 +57,6 @@ CONSULT_TARGETS = (
     SpecialistId.DOC_RESEARCH,
     SpecialistId.EVAL,
 )
-
 REPORT_TASK_SPEC = ToolSpec(
     name="report_task",
     description="结束当前专职任务并汇报结果或请求拍板",
@@ -67,7 +66,10 @@ REPORT_TASK_SPEC = ToolSpec(
             "status": {
                 "type": "string",
                 "enum": list(REPORT_STATUS_VALUES),
-                "description": "done 完成，need_decision 待拍板，blocked 受阻，handoff 交回 main",
+                "description": (
+                    "done 完成，need_decision 待拍板，blocked 受阻，"
+                    "handoff 交回 main"
+                ),
             },
             "summary": {"type": "string", "minLength": 1},
         },
