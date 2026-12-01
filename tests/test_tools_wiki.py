@@ -154,7 +154,6 @@ def _make_harness(
         runtime=runtime,
         packs=packs,
         feishu_transport=transport,
-        shared_skills_dir=REPO_ROOT / "skills",
         clock=clock or asyncio.get_running_loop().time,
     )
     scheduler = NikaScheduler(deps)
@@ -169,18 +168,18 @@ def _make_harness(
 
 
 def _write_dispatch_packs(specs_dir: Path) -> None:
-    (specs_dir / "_shared").mkdir(parents=True)
-    (specs_dir / "_shared" / "RED_LINES.md").write_text("red\n")
+    specs_dir.mkdir(parents=True, exist_ok=True)
+    (specs_dir / "SYSTEM.md").write_text("shared sp\n")
     (specs_dir / "main").mkdir()
     (specs_dir / "main" / "pack.toml").write_text(
         'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = ["dispatch_task"]\n'
     )
-    (specs_dir / "main" / "prompt.md").write_text("main\n")
+    (specs_dir / "main" / "AGENTS.md").write_text("main\n")
     (specs_dir / "coder").mkdir()
     (specs_dir / "coder" / "pack.toml").write_text(
         'schema = "nika.specialist/v1"\nname = "coder"\nmin_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = []\n'
     )
-    (specs_dir / "coder" / "prompt.md").write_text("coder\n")
+    (specs_dir / "coder" / "AGENTS.md").write_text("coder\n")
 
 
 class _RoutingTestProvider:

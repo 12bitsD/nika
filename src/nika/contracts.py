@@ -51,6 +51,7 @@ OutputEventKind = Literal[
     "attachment",
     "need_decision",
     "state_sync",
+    "agent_report",
     "final",
     "error",
 ]
@@ -102,12 +103,29 @@ class ApprovalScope(StrEnum):
     WIKI_CURATE = "wiki_curate"
 
 
+class DispatchMode(StrEnum):
+    HANDOFF = "handoff"
+    ORCHESTRATE = "orchestrate"
+
+
+def normalize_dispatch_mode(raw: str | DispatchMode) -> DispatchMode:
+    """Validate dispatch_mode config ('handoff' or 'orchestrate')."""
+    cleaned = str(raw).strip().lower()
+    valid = (DispatchMode.HANDOFF.value, DispatchMode.ORCHESTRATE.value)
+    if cleaned not in valid:
+        raise ValueError(
+            f"Invalid dispatch_mode '{raw}'; expected handoff or orchestrate"
+        )
+    return DispatchMode(cleaned)
+
+
 class StateSyncState(StrEnum):
     STOPPED = "stopped"
     DECIDED = "decided"
     STEERED = "steered"
     INTERRUPTED = "interrupted"
     ARCHIVED = "archived"
+    SWITCHED = "switched"
 
 
 class ReplyKind(StrEnum):
@@ -130,6 +148,26 @@ class SpecialistId(StrEnum):
     CODER = "coder"
     DOC_RESEARCH = "doc_research"
     EVAL = "eval"
+
+
+DISPATCH_BUSY_MODES = ("queue", "steer")
+
+
+@dataclass(frozen=True)
+class DispatchRequest:
+    """Validated dispatch_task request for one specialist."""
+
+    specialist: SpecialistId
+    goal: str
+    mode: str = "queue"
+
+    def __post_init__(self) -> None:
+        goal = self.goal.strip()
+        if not goal:
+            raise ValueError("goal must be non-empty")
+        if self.mode not in DISPATCH_BUSY_MODES:
+            raise ValueError(f"Invalid dispatch mode '{self.mode}'")
+        object.__setattr__(self, "goal", goal)
 
 
 class TaskStatus(StrEnum):
@@ -156,6 +194,7 @@ class ControlActionKind(StrEnum):
     STOP = "stop"
     DECIDE = "decide"
     ARCHIVE = "archive"
+    SWITCH = "switch"
 
 
 def normalize_source(raw: IngressSource | str) -> str:
@@ -298,6 +337,14 @@ class IngressEnvelope:
 
 
 @dataclass(frozen=True)
+class IngestOutcome:
+    """Result of routing one ingress envelope through the scheduler."""
+
+    task_id: str
+    steered: bool = False
+
+
+@dataclass(frozen=True)
 class ControlAction:
     """Unified control operation across Feishu, Web, Pocket, and Cron."""
 
@@ -308,6 +355,7 @@ class ControlAction:
     text: str = ""
     approval_id: str = ""
     decision: str = ""
+    target: str = ""
 
     def __post_init__(self) -> None:
         _normalize_required(self, "thread_key")
@@ -316,6 +364,7 @@ class ControlAction:
         _normalize_optional(self, "text")
         _normalize_optional(self, "approval_id")
         _normalize_optional(self, "decision")
+        _normalize_optional(self, "target")
 
 
 @dataclass(frozen=True)

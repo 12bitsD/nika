@@ -27,7 +27,7 @@ ASGI HTTP app (/webhooks/feishu, /webhooks/pocket, /healthz)
 |---|---|
 | `contracts.py` | `IngressEnvelope`, `ReplyTarget`, `SpecialistPack`, `SessionIdentity`, `TaskRecord` — Nika-owned frozen dataclasses and `StrEnum`s only. |
 | `db.py` | `NikaLedger`: sole writer for Nika's 3 SQLite tables (`ingress_events`, `threads`, `tasks`), offloaded via `asyncio.to_thread` under one serialized lock with short `BEGIN IMMEDIATE` transactions. |
-| `packs.py` | Strict `nika.specialist/v1` pack loader (`specialists/<name>/{pack.toml,prompt.md,skills/}` + `specialists/_shared/RED_LINES.md`); validates allowlists and fails closed on startup. |
+| `packs.py` | Strict `nika.specialist/v1` pack loader (`specialists/SYSTEM.md` + `specialists/<name>/{pack.toml,AGENTS.md}` + `specialists/_shared/COMPACTION.md`); validates allowlists and fails closed on startup. |
 | `tools.py` | `NikaToolRuntime` & `ScopedToolRuntime`: filters `catalog()` per specialist allowlist, validates batches strictly against visible tools, and enforces caller identity on `execute()`. |
 | `wiki.py` | Dual-repo (`work`, `personal`) `ripgrep` + `## H2` line-range TOC search, per-repo Git `upsert`/`revert` under `wiki_git_lock` with single-line `<repo>:<path>@<sha>` receipts. |
 | `sessions.py` | Raw SQLite `session_ctl(recent | inspect | working_context)` across `session_events`. |

@@ -22,7 +22,7 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 APPROVAL_SCOPES = frozenset(ApprovalScope)
 
 _APPROVAL_DENIAL_PATTERNS = (
@@ -71,6 +71,15 @@ class IngressAction(StrEnum):
 
 
 @dataclass(frozen=True)
+class SettlePolicy:
+    """How a delivered task updates thread ownership and handoff routing."""
+
+    release_thread: bool = True
+    promote_handoff: bool = False
+    reuse_resident_session: bool = False
+
+
+@dataclass(frozen=True)
 class TaskRecord:
     """Immutable snapshot of one row in the tasks table."""
 
@@ -93,6 +102,7 @@ class TaskRecord:
     updated_at: str
     pending_approval_scope: str = ""
     live_card_id: str | None = None
+    handoff_target: str = ""
 
 
 @dataclass(frozen=True)
@@ -112,6 +122,7 @@ class ThreadRecord:
     purged_at: str | None
     last_output_seq: int
     updated_at: str
+    focus_specialist: str = "main"
 
 
 @dataclass(frozen=True)
@@ -247,6 +258,7 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
         updated_at=str(row["updated_at"]),
         pending_approval_scope=str(row["pending_approval_scope"] or ""),
         live_card_id=row["live_card_id"],
+        handoff_target=str(row["handoff_target"] or ""),
     )
 
 
@@ -265,6 +277,7 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
         purged_at=row["purged_at"],
         last_output_seq=int(row["last_output_seq"]),
         updated_at=str(row["updated_at"]),
+        focus_specialist=str(row["focus_specialist"]),
     )
 
 

@@ -93,7 +93,7 @@ def parse_lark_card_action(
         return None
     raw_kind = str(val.get("action", "")).strip().lower()
     thread_key = str(val.get("thread_key", "")).strip()
-    if raw_kind not in ("stop", "decide") or not thread_key:
+    if raw_kind not in ("stop", "decide", "switch") or not thread_key:
         return None
     op = source_obj.get("operator")
     actor_id = (
@@ -107,6 +107,7 @@ def parse_lark_card_action(
         approval_id=str(val.get("approval_id", "")).strip(),
         decision=str(val.get("decision", "")).strip(),
         text=str(val.get("decision", "")).strip(),
+        target=str(val.get("target", "")).strip(),
     )
 
 

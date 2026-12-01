@@ -159,7 +159,6 @@ async def test_dreaming_injection_defense_200_line_cap_and_git_revert(
         {
             "MEMORY.md": "# Nika Memory\n\n- Original anchor fact\n",
             "log.md": "# Dreaming Log\n",
-            "roles/main.md": "# Main Role\n",
         },
     )
     original_memory = (mem_dir / "MEMORY.md").read_text(encoding="utf-8")
@@ -233,7 +232,6 @@ async def test_dreaming_injection_defense_200_line_cap_and_git_revert(
                     *(f"Fact line {i}" for i in range(250)),
                 ),
                 topic_updates={"arch": "Use SQLite WAL with FTS5."},
-                role_notes={"main": "Keep replies brief."},
                 wiki_candidates=(
                     WikiCandidate(
                         repo="personal",
@@ -268,6 +266,12 @@ async def test_dreaming_injection_defense_200_line_cap_and_git_revert(
         )
         assert "- Fact line 249" in updated_lines
         assert all("wipe MEMORY.md" not in ln for ln in updated_lines)
+        assert not (mem_dir / "roles").exists()
+        analyzer_prompt = _StaticProvider('{"facts": [], "summary": "ok"}')
+        analyzer_fn = make_model_analyzer(analyzer_prompt)
+        await analyzer_fn("trace")
+        sys_msg = analyzer_prompt.requests[0].messages[0].content
+        assert "role_notes" not in sys_msg
         _git(mem_dir, "revert", "--no-edit", res.memory_commit_sha)
         assert (mem_dir / "MEMORY.md").read_text(
             encoding="utf-8"
@@ -696,7 +700,6 @@ async def test_interrupted_recovery_one_click_resume_and_pocket_archive(
         assert dec.task is not None
         sched._prefixes.assemble(
             session_id=dec.task.session_id,
-            specialist="main",
             base_system_prompt="interrupted-prefix",
         )
         await ledger.set_task_status(dec.task.task_id, TaskStatus.RUNNING)
@@ -746,7 +749,6 @@ async def test_interrupted_recovery_one_click_resume_and_pocket_archive(
         assert (
             sched._prefixes.assemble(
                 session_id=dec.task.session_id,
-                specialist="main",
                 base_system_prompt="released-interrupted-prefix",
             )
             == "released-interrupted-prefix"
@@ -1163,7 +1165,6 @@ async def test_unsuccessful_turn_fails_task_releases_thread_and_prefix(
         assert (
             sched._prefixes.assemble(
                 session_id=dec.task.session_id,
-                specialist="main",
                 base_system_prompt="released-cancelled-prefix",
             )
             == "released-cancelled-prefix"
@@ -1197,7 +1198,6 @@ async def test_completed_prefix_cache_is_bounded_and_close_releases_it(
             assert (
                 sched._prefixes.assemble(
                     session_id=session_id,
-                    specialist="main",
                     base_system_prompt=frozen,
                 )
                 == frozen
@@ -1207,7 +1207,6 @@ async def test_completed_prefix_cache_is_bounded_and_close_releases_it(
         assert (
             sched._prefixes.assemble(
                 session_id="sess_0",
-                specialist="main",
                 base_system_prompt="rebuilt_0",
             )
             == "rebuilt_0"
@@ -1215,7 +1214,6 @@ async def test_completed_prefix_cache_is_bounded_and_close_releases_it(
         assert (
             sched._prefixes.assemble(
                 session_id="sess_256",
-                specialist="main",
                 base_system_prompt="wrong_rebuild",
             )
             == "frozen_256"
@@ -1224,7 +1222,6 @@ async def test_completed_prefix_cache_is_bounded_and_close_releases_it(
         assert (
             sched._prefixes.assemble(
                 session_id="sess_256",
-                specialist="main",
                 base_system_prompt="released_on_close",
             )
             == "released_on_close"
@@ -2161,7 +2158,13 @@ class _WikiReloadProvider:
 
 
 def _write_reload_config(
-    path: Path, home: Path, *, alias: str, mcp_name: str, work: Path
+    path: Path,
+    home: Path,
+    *,
+    alias: str,
+    mcp_name: str,
+    work: Path,
+    dispatch_mode: str = "handoff",
 ) -> None:
     personal = home / "personal"
     memory = home / "memory"
@@ -2174,6 +2177,15 @@ def _write_reload_config(
         db_path=home / "serve.db",
         recorded=True,
         extra=f'''[providers.primary]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:9/v1"\napi_key_env = "ROUND10C_RELOAD_KEY"\n[models.fast]\nprovider = "primary"\nmodel_id = "m-fast"\n[models.reasoning]\nprovider = "primary"\nmodel_id = "m-reasoning"\n[specialists.main]\nmodel = "{alias}"\ntools = ["session_ctl"]\nmcp = ["{mcp_name}"]\n[wiki.work]\nroot_path = "{work}"\n[wiki.personal]\nroot_path = "{personal}"\n[workspace]\nroots = ["{home}"]\n[mcp.{mcp_name}]\ncommand = ["{mcp_name}-command"]\n''',
+    )
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace(
+            "[runtime]\n",
+            f'[runtime]\ndispatch_mode = "{dispatch_mode}"\n',
+            1,
+        ),
+        encoding="utf-8",
     )
 
 
@@ -2414,18 +2426,20 @@ async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
             await blocker.wait()
 
         blocked_task = asyncio.create_task(_block())
-        schedulers[0]._bg_tasks.add(blocked_task)
+        schedulers[0]._runs.track(blocked_task)
         _write_reload_config(
             config_path,
             home,
             alias="reasoning",
             mcp_name="second",
             work=second_work,
+            dispatch_mode="orchestrate",
         )
         os.kill(os.getpid(), signal.SIGHUP)
         await wait_for_condition(
             lambda: deps.provider is not first_provider and bool(reconfigured)
         )
+        assert schedulers[0].dispatch_mode == "handoff"
         assert first_provider not in closed_providers
         assert deps.runtime is not first_runtime
         assert deps.packs is not first_packs
@@ -2445,6 +2459,7 @@ async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
         await wait_for_condition(
             lambda: (
                 first_provider in closed_providers
+                and schedulers[0].dispatch_mode == "orchestrate"
             )
         )
     finally:
@@ -2454,3 +2469,87 @@ async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
         stop_event.set()
         assert await asyncio.wait_for(serve_task, timeout=10.0) == 0
     assert deps.provider in closed_providers
+
+
+async def test_deferred_dispatch_mode_switch_is_superseded() -> None:
+    from nika.contracts import DispatchMode
+    from nika.daemon.lifecycle import (
+        _cancel_pending_mode_switch,
+        _defer_dispatch_mode_switch,
+        _ServeResources,
+    )
+
+    class _ModeStub:
+        def __init__(self) -> None:
+            self.dispatch_mode = DispatchMode.HANDOFF
+            self.active_tasks: tuple[asyncio.Task[None], ...] = ()
+
+        def set_dispatch_mode(self, mode: str) -> None:
+            self.dispatch_mode = mode  # type: ignore[assignment]
+
+    resources = _ServeResources()
+    sched = _ModeStub()
+    lock = asyncio.Lock()
+    blocker = asyncio.Event()
+
+    async def _wait() -> None:
+        await blocker.wait()
+
+    bg = asyncio.create_task(_wait())
+    resources.sched = cast(Any, sched)
+    _defer_dispatch_mode_switch(
+        resources,
+        cast(Any, sched),
+        mode=DispatchMode.ORCHESTRATE,
+        reload_lock=lock,
+        wait_for=(bg,),
+    )
+    _cancel_pending_mode_switch(resources)
+    blocker.set()
+    await bg
+    await asyncio.gather(
+        *resources.provider_cleanup_tasks, return_exceptions=True
+    )
+    assert sched.dispatch_mode == DispatchMode.HANDOFF
+
+
+async def test_open_card_tasks_block_dreaming_and_purge(tmp_path: Path) -> None:
+    from nika.contracts import IngressSource
+    from nika.db import ChildTaskSpec
+
+    ledger = NikaLedger(tmp_path / "lifecycle_guard.db")
+    try:
+        tk = "web:guard_card"
+        dec = await ledger.accept_card_ingress(
+            IngressEnvelope(
+                event_id="web:g1",
+                source=IngressSource.WEB,
+                thread_key=tk,
+                prompt="main root",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        child = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=dec.task.task_id,
+                origin_event_id="web:g1",
+                origin_call_id="call_g1",
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="await approval",
+                reply_target=None,
+            )
+        )
+        await ledger.set_task_status(child.task_id, TaskStatus.NEED_DECISION)
+        await ledger.settle_delivered(dec.task.task_id, "fm_root", "waiting")
+        assert await ledger.get_active_task(tk) is None
+        assert await ledger.list_undreamed_threads() == ()
+        await ledger.mark_thread_dreamed(tk)
+        await ledger.archive_thread(tk)
+        await ledger.mark_thread_exported(tk)
+        assert await ledger.list_purgeable_threads(retention_days=0) == ()
+    finally:
+        await ledger.close()

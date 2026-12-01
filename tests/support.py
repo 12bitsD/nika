@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import subprocess
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -11,6 +13,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 from nextloop import (
@@ -505,6 +508,132 @@ async def seed_dreamed_db(db_path: Path, event_id: str) -> str:
         await ledger.close()
 
 
+STATIC_URI = (REPO_ROOT / "src/nika/static").as_uri() + "/"
+
+WEB_DOM_STUB = r"""
+class FakeClassList {
+  constructor() { this.set = new Set(); }
+  add(...cs) { cs.forEach((c) => this.set.add(c)); }
+  remove(...cs) { cs.forEach((c) => this.set.delete(c)); }
+  contains(c) { return this.set.has(c); }
+  toggle(c, force) {
+    const want = force === undefined ? !this.set.has(c) : Boolean(force);
+    if (want) { this.set.add(c); } else { this.set.delete(c); }
+    return want;
+  }
+}
+class FakeEl {
+  constructor(tag = 'div') {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.parentNode = null;
+    this.attrs = {};
+    this.dataset = {};
+    this.style = {};
+    this.classList = new FakeClassList();
+    this.textContent = '';
+    this._innerHTML = '';
+    this.value = '';
+    this.scrollTop = 0;
+    this.scrollHeight = 40;
+    this.clientHeight = 0;
+    this.listeners = {};
+  }
+  set className(v) {
+    this.attrs.class = v;
+    this.classList.set = new Set(v.split(/\s+/).filter(Boolean));
+  }
+  get className() { return [...this.classList.set].join(' '); }
+  set innerHTML(v) { this._innerHTML = v; this.children = []; }
+  get innerHTML() {
+    return this._innerHTML + this.children.map((c) => c.innerHTML).join('');
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); this[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? this[k] ?? null; }
+  append(...nodes) {
+    for (const n of nodes) { n.parentNode = this; this.children.push(n); }
+  }
+  appendChild(n) { this.append(n); return n; }
+  insertBefore(n, ref) {
+    const i = this.children.indexOf(ref);
+    n.parentNode = this;
+    this.children.splice(i < 0 ? this.children.length : i, 0, n);
+    return n;
+  }
+  replaceChild(n, old) {
+    const i = this.children.indexOf(old);
+    n.parentNode = this;
+    this.children[i] = n;
+    return old;
+  }
+  removeChild(n) {
+    this.children = this.children.filter((c) => c !== n);
+    return n;
+  }
+  replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+  remove() { if (this.parentNode) { this.parentNode.removeChild(this); } }
+  addEventListener(t, fn) { this.listeners[t] = fn; }
+  focus() {}
+  select() {}
+  setSelectionRange() {}
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (sel.startsWith('[')) {
+        const attr = sel.slice(1, -1);
+        if (cur.attrs && cur.attrs[attr] !== undefined) { return cur; }
+      } else if (sel.startsWith('.') && cur.classList?.contains(sel.slice(1))) {
+        return cur;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const isCls = sel.startsWith('.');
+    const key = isCls ? sel.slice(1) : sel.toUpperCase();
+    const walk = (el) => {
+      for (const c of el.children) {
+        const hit = isCls ? c.classList.contains(key) : c.tagName === key;
+        if (hit) { out.push(c); }
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+const els = {};
+const fakeDoc = {
+  activeElement: null,
+  createElement: (t) => new FakeEl(t),
+  getElementById: (id) => els[id] || (els[id] = new FakeEl('div')),
+  querySelectorAll: () => [],
+};
+globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+globalThis.cancelAnimationFrame = () => {};
+globalThis.localStorage = { getItem: () => null, setItem: () => {} };
+globalThis.location = { hash: '' };
+"""
+
+
+def run_web_module(body: str) -> Any:
+    proc = subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            WEB_DOM_STUB + "\n" + body + "\n",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
 __all__ = [
     "AckModelProvider",
     "InMemoryFeishuDocStore",
@@ -512,9 +641,11 @@ __all__ = [
     "LedgerStore",
     "LocalPocketContractServer",
     "REPO_ROOT",
+    "STATIC_URI",
     "SchedulerStack",
     "ScriptedModelProvider",
     "StaticModelProvider",
+    "WEB_DOM_STUB",
     "asgi_http_client",
     "build_ledger_store",
     "init_git_repo",
@@ -525,6 +656,7 @@ __all__ = [
     "minimal_config_toml",
     "pocket_http_client",
     "register_integration_tools",
+    "run_web_module",
     "scheduler_stack",
     "seed_crash_states",
     "seed_dreamed_db",

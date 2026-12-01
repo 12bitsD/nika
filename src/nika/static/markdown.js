@@ -1,0 +1,165 @@
+import { escapeHtml } from './escape.js';
+import { highlightCode, isHtmlLang, normalizeLang } from './highlight.js';
+import { Marked } from './vendor/marked.esm.js';
+import DOMPurify from './vendor/purify.es.js';
+
+export { escapeHtml };
+
+const SAFE_SCHEMES = new Set(['http', 'https', 'mailto']);
+const PREVIEW_BUTTON =
+  '<button type="button" class="code-preview" data-code-preview>' +
+  '[preview]</button>';
+const COPY_BUTTON =
+  '<button type="button" class="code-copy" data-code-copy>[copy]</button>';
+export const SANITIZE_CONFIG = Object.freeze({
+  ALLOWED_TAGS: [
+    'a', 'abbr', 'b', 'blockquote', 'br', 'button', 'caption', 'code',
+    'col', 'colgroup', 'dd', 'del', 'details', 'div', 'dl', 'dt', 'em',
+    'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr',
+    'i', 'img', 'input', 'ins', 'kbd', 'li', 'mark', 'ol', 'p', 'pre',
+    's', 'small', 'span', 'strong', 'sub', 'summary', 'sup', 'table',
+    'tbody', 'td', 'tfoot', 'th', 'thead', 'time', 'tr', 'ul',
+  ],
+  ALLOWED_ATTR: [
+    'align', 'alt', 'checked', 'class', 'colspan', 'data-code-copy',
+    'data-code-preview', 'data-lang', 'datetime', 'disabled', 'height',
+    'href', 'open', 'rel', 'reversed', 'rowspan', 'span', 'src',
+    'start', 'style', 'target', 'title', 'type', 'width',
+  ],
+  ALLOW_DATA_ATTR: true,
+  FORBID_TAGS: [
+    'base', 'embed', 'form', 'iframe', 'link', 'meta', 'object', 'script',
+  ],
+});
+
+function isSafeUrl(href) {
+  const value = String(href || '').trim();
+  if (!value || /[\u0000-\u001f]/.test(value)) {
+    return false;
+  }
+  const scheme = value.match(/^([a-z][a-z0-9+.-]*):/i);
+  if (!scheme) {
+    return true;
+  }
+  return SAFE_SCHEMES.has(scheme[1].toLowerCase());
+}
+
+function renderCodeToken({ text, lang }) {
+  const rawLang = String(lang || '').trim().split(/\s+/)[0] || 'text';
+  const norm = normalizeLang(rawLang);
+  const preview = isHtmlLang(rawLang) ? PREVIEW_BUTTON : '';
+  const head =
+    '<div class="code-head"><span class="code-lang">$ ' +
+    escapeHtml(rawLang) +
+    '</span><span class="code-actions">' +
+    preview +
+    COPY_BUTTON +
+    '</span></div>';
+  const body = highlightCode(text, norm);
+  return (
+    '<div class="code-block" data-lang="' +
+    escapeHtml(norm) +
+    '"><pre>' +
+    head +
+    '<code>' +
+    body +
+    '</code></pre></div>'
+  );
+}
+
+function buildRenderer({ escapeRawHtml }) {
+  return {
+    code: renderCodeToken,
+    html({ text }) {
+      return escapeRawHtml ? escapeHtml(text) : text;
+    },
+    link({ href, title, tokens }) {
+      const label = this.parser.parseInline(tokens);
+      if (!isSafeUrl(href)) {
+        return label;
+      }
+      const safeHref = escapeHtml(String(href).trim());
+      const titleAttr = title ? ' title="' + escapeHtml(title) + '"' : '';
+      const external = /^https?:\/\//i.test(safeHref);
+      const rel = external ? ' target="_blank" rel="noopener noreferrer"' : '';
+      return (
+        '<a href="' + safeHref + '"' + titleAttr + rel + '>' + label + '</a>'
+      );
+    },
+  };
+}
+
+function createMarked(escapeRawHtml) {
+  return new Marked({
+    gfm: true,
+    breaks: false,
+    renderer: buildRenderer({ escapeRawHtml }),
+  });
+}
+
+const UNSAFE_STYLE_RE = new RegExp(
+  'position\\s*:\\s*(?:fixed|absolute)|z-index\\s*:|' +
+    'expression\\s*\\(|behavior\\s*:|-moz-binding',
+  'i',
+);
+
+export function guardAttribute(_node, data) {
+  if (data.attrName !== 'style') {
+    return;
+  }
+  if (UNSAFE_STYLE_RE.test(String(data.attrValue || ''))) {
+    data.keepAttr = false;
+  }
+}
+
+function createDomPurifySanitizer() {
+  if (!DOMPurify.isSupported) {
+    return null;
+  }
+  DOMPurify.addHook('uponSanitizeAttribute', guardAttribute);
+  return (html, cfg) => DOMPurify.sanitize(html, cfg);
+}
+
+function createBlockRenderer({ active, applySanitize }) {
+  return (text) => {
+    const source = String(text ?? '');
+    if (!source.trim()) {
+      return [];
+    }
+    const tokens = active.lexer(source);
+    const links = tokens.links || {};
+    const linkSig = Object.keys(links).length ? JSON.stringify(links) : '';
+    return tokens
+      .filter((token) => token.type !== 'space')
+      .map((token) => {
+        const slice = [token];
+        slice.links = links;
+        const html = active.parser(slice);
+        const out = applySanitize
+          ? applySanitize(html, SANITIZE_CONFIG)
+          : html;
+        return { key: token.type + ':' + token.raw + linkSig, html: out };
+      });
+  };
+}
+
+const domPurifySanitize = createDomPurifySanitizer();
+
+export function createMarkdownRenderer({ sanitize } = {}) {
+  const applySanitize = sanitize || domPurifySanitize;
+  const active = createMarked(!applySanitize);
+  const render = (text) => {
+    const html = active.parse(String(text ?? ''));
+    return applySanitize ? applySanitize(html, SANITIZE_CONFIG) : html;
+  };
+  render.blocks = createBlockRenderer({ active, applySanitize });
+  return render;
+}
+
+const defaultRender = createMarkdownRenderer();
+
+export function renderMarkdown(text) {
+  return defaultRender(text);
+}
+
+renderMarkdown.blocks = (text) => defaultRender.blocks(text);
