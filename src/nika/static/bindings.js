@@ -1,3 +1,4 @@
+import { isImeComposing } from './controls.js';
 import { IDS } from './store.js';
 
 function collectPastedFiles(clipboardData) {
@@ -24,7 +25,7 @@ export function bindComposerEvents(doc, composer, palette, handlers) {
     if (palette.handleSlashKey(e)) {
       return;
     }
-    const isIme = e.isComposing || e.keyCode === 229;
+    const isIme = isImeComposing(e);
     if (e.key === 'Enter' && !e.shiftKey && !isIme) {
       e.preventDefault();
       doc.getElementById('composeForm').requestSubmit();
@@ -90,6 +91,8 @@ function bindSearchInput(doc, id, actions) {
   const el = doc.getElementById(id);
   let timer = null;
   el.addEventListener('input', () => {
+    const peerId = id === IDS.sideSearch ? IDS.mSearch : IDS.sideSearch;
+    doc.getElementById(peerId).value = el.value;
     actions.renderThreadLists();
     if (timer !== null) {
       clearTimeout(timer);
@@ -100,6 +103,9 @@ function bindSearchInput(doc, id, actions) {
     }, SEARCH_DEBOUNCE_MS);
   });
   el.addEventListener('keydown', (e) => {
+    if (isImeComposing(e)) {
+      return;
+    }
     const first = actions.firstMatch(el.value);
     if (e.key === 'Enter' && first) {
       actions.selectThread(first.thread_key);

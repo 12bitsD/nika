@@ -123,6 +123,9 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "  commentFixed: check('style', 'pos/**/ition:fixed;inset:0'),\n"
         "  openComment: check('style', 'z-/**/index:9999'),\n"
         "  hexComment: check('style', 'pos\\\\2f\\\\2a\\\\2a\\\\2fition:fixed'),\n"
+        "  varFixed: check('style', 'position:var(--x, fixed);inset:0'),\n"
+        "  customProp: check('style', '--p:fixed;position:var(--p)'),\n"
+        "  hexVar: check('style', 'position:v\\\\61 r(--x, fixed)'),\n"
         "  overlayClass: check('class', 'palette-overlay'),\n"
         "  hiddenClass: check('class', 'hidden'),\n"
         "  hljsClass: check('class', 'hljs-keyword'),\n"
@@ -143,6 +146,9 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
     assert out["commentFixed"] is False
     assert out["openComment"] is False
     assert out["hexComment"] is False
+    assert out["varFixed"] is False
+    assert out["customProp"] is False
+    assert out["hexVar"] is False
     assert out["overlayClass"] is False
     assert out["hiddenClass"] is False
     assert out["hljsClass"] is True
@@ -155,15 +161,18 @@ def test_headings_get_safe_md_ids_and_anchor_click_resolves_them() -> None:
         f"import {{ createMarkdownRenderer, guardAttribute }} from '{_STATIC}markdown.js';\n"
         f"import {{ bindInternalAnchors }} from '{_STATIC}controls.js';\n"
         "const render = createMarkdownRenderer({ sanitize: (h) => h });\n"
-        "const html = render('## 背景\\n\\n[跳](#背景) [占比](#100%)');\n"
+        "const html = render(\n"
+        "  '## 背景\\n\\n## Setup & Usage\\n\\n## 100%\\n\\n[跳](#背景) [占比](#100%)'\n"
+        ");\n"
         "const rawId = { attrName: 'id', attrValue: 'appView', keepAttr: true };\n"
         "const mdId = { attrName: 'id', attrValue: 'md-x', keepAttr: true };\n"
         "guardAttribute(null, rawId);\n"
         "guardAttribute(null, mdId);\n"
         "const root = new FakeEl();\n"
-        "const target = fakeDoc.getElementById('md-背景');\n"
-        "let scrolled = false;\n"
-        "target.scrollIntoView = () => { scrolled = true; };\n"
+        "const scrolled = [];\n"
+        "for (const id of ['md-背景', 'md-100']) {\n"
+        "  fakeDoc.getElementById(id).scrollIntoView = () => scrolled.push(id);\n"
+        "}\n"
         "bindInternalAnchors(root, fakeDoc);\n"
         "const click = (href) => {\n"
         "  const a = new FakeEl('a'); a.setAttribute('href', href);\n"
@@ -181,9 +190,11 @@ def test_headings_get_safe_md_ids_and_anchor_click_resolves_them() -> None:
         "}));"
     )
     assert 'id="md-背景"' in out["html"]
+    assert 'id="md-setup-usage"' in out["html"]
+    assert 'id="md-100"' in out["html"]
     assert out["rawKeep"] is False
     assert out["mdKeep"] is True
-    assert out["scrolled"] is True
+    assert out["scrolled"] == ["md-背景", "md-100"]
     assert out["p1"] is True and out["p2"] is True
 
 
@@ -204,6 +215,27 @@ def test_block_renderer_caches_settled_blocks() -> None:
     assert out["firstCount"] == 2
     assert out["secondCount"] == 3
     assert out["calls"] == 4
+
+
+def test_block_cache_over_limit_keeps_settled_blocks_warm() -> None:
+    out = _run_node(
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        "let calls = 0;\n"
+        "const render = createMarkdownRenderer({\n"
+        "  sanitize: (html) => { calls++; return html; },\n"
+        "});\n"
+        "const paras = Array.from({ length: 256 }, (_, i) => 'para ' + i);\n"
+        "render.blocks(paras.join('\\n\\n'));\n"
+        "const warmCalls = calls;\n"
+        "const grown = render.blocks(paras.concat('tail').join('\\n\\n'));\n"
+        "const grownCalls = calls - warmCalls;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  warmCalls, grownCalls, blocks: grown.length,\n"
+        "}));"
+    )
+    assert out["warmCalls"] == 256
+    assert out["blocks"] == 257
+    assert out["grownCalls"] == 1
 
 
 def test_details_block_keeps_markdown_body_inside_container() -> None:

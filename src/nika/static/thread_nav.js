@@ -10,6 +10,7 @@ export class ThreadNavigator {
   constructor(initialThread, deps) {
     this.curThread = initialThread;
     this.deps = deps;
+    this.refreshSeq = 0;
     this.deps.model.select(initialThread);
   }
 
@@ -22,6 +23,7 @@ export class ThreadNavigator {
 
   async refresh(query) {
     const { model, api, palette } = this.deps;
+    const seq = ++this.refreshSeq;
     const qs = new URLSearchParams();
     if (model.sourceFilter) {
       qs.set('source', model.sourceFilter);
@@ -35,10 +37,13 @@ export class ThreadNavigator {
     }
     try {
       const r = await api('/api/threads?' + qs);
-      if (!r.ok) {
+      if (!r.ok || seq !== this.refreshSeq) {
         return;
       }
       const d = await r.json();
+      if (seq !== this.refreshSeq) {
+        return;
+      }
       model.setThreads(d.threads || [], term);
       this.syncTitlebar();
       if (palette.isOpen()) {
