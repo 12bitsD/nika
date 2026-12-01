@@ -15,7 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .contracts import normalize_dispatch_mode
+from .contracts import DispatchMode, normalize_dispatch_mode
 from .tool_compact import normalize_disclosure_mode
 
 
@@ -87,7 +87,7 @@ class RuntimePathsConfig:
     attachments_ttl_days: int = DEFAULT_ATTACHMENT_TTL_DAYS
     archive_purge_retention_days: int = DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS
     tool_disclosure: str = "auto"
-    dispatch_mode: str = "handoff"
+    dispatch_mode: DispatchMode = DispatchMode.HANDOFF
     host: str = "127.0.0.1"
     port: int = 8787
 

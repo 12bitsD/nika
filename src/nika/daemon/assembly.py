@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -252,6 +252,38 @@ def _configured_asr(
     )
 
 
+def _feishu_sender_and_message(
+    payload: Mapping[str, Any],
+) -> tuple[str, Mapping[str, Any] | None]:
+    raw_event = payload.get("event")
+    event = raw_event if isinstance(raw_event, Mapping) else payload
+    sender = event.get("sender")
+    sender_id = (
+        sender.get("sender_id") if isinstance(sender, Mapping) else None
+    )
+    actor_id = (
+        str(sender_id.get("open_id", "")).strip()
+        if isinstance(sender_id, Mapping)
+        else ""
+    )
+    message = event.get("message")
+    return actor_id, message if isinstance(message, Mapping) else None
+
+
+def _make_card_action_handler(
+    scheduler: NikaScheduler, allowlist: frozenset[str], owner_id: str
+) -> Callable[[Mapping[str, Any]], Awaitable[None]]:
+    async def _on_card_action(payload: Mapping[str, Any]) -> None:
+        action = parse_lark_card_action(payload)
+        if action is None or not allowlist or action.actor_id not in allowlist:
+            return
+        if owner_id and action.actor_id != owner_id:
+            return
+        await scheduler.apply_control(action)
+
+    return _on_card_action
+
+
 def _build_feishu_ws_bridge(
     *,
     credentials: FeishuAppCredentials,
@@ -261,27 +293,13 @@ def _build_feishu_ws_bridge(
     allowlist: frozenset[str],
     asr: AsrTranscriber | None,
     ws_transport: str = "lark_oapi",
+    owner_open_id: str = "",
 ) -> FeishuWsBridge | FeishuCliEventBridge:
     adapter = FeishuAdapter(scheduler=scheduler, allowlist=allowlist)
 
     async def _on_message(payload: Mapping[str, Any]) -> None:
-        raw_event = payload.get("event")
-        event = raw_event if isinstance(raw_event, Mapping) else payload
-        sender = event.get("sender")
-        sender_id = (
-            sender.get("sender_id") if isinstance(sender, Mapping) else None
-        )
-        actor_id = (
-            str(sender_id.get("open_id", "")).strip()
-            if isinstance(sender_id, Mapping)
-            else ""
-        )
-        message = event.get("message")
-        if (
-            not actor_id
-            or actor_id not in allowlist
-            or not isinstance(message, Mapping)
-        ):
+        actor_id, message = _feishu_sender_and_message(payload)
+        if not actor_id or actor_id not in allowlist or message is None:
             return
         inbound = await parse_feishu_multimodal_message(
             message,
@@ -293,28 +311,20 @@ def _build_feishu_ws_bridge(
         if inbound is not None:
             await adapter.handle_event(inbound)
 
-    owner_id = credentials.owner_open_id.strip()
-
-    async def _on_card_action(payload: Mapping[str, Any]) -> None:
-        action = parse_lark_card_action(payload)
-        if action is None or not allowlist or action.actor_id not in allowlist:
-            return
-        if owner_id and action.actor_id != owner_id:
-            return
-        await scheduler.apply_control(action)
-
+    owner_id = owner_open_id.strip() or credentials.owner_open_id.strip()
+    on_card_action = _make_card_action_handler(scheduler, allowlist, owner_id)
     transport_kind = ws_transport.strip().lower()
     if transport_kind == "lark_cli_event":
         return FeishuCliEventBridge(
             on_message=_on_message,
-            on_card_action=_on_card_action,
+            on_card_action=on_card_action,
         )
     if transport_kind != "lark_oapi":
         raise ValueError(f"Unsupported feishu.ws_transport '{ws_transport}'")
     return FeishuWsBridge(
         credentials=credentials,
         on_message=_on_message,
-        on_card_action=_on_card_action,
+        on_card_action=on_card_action,
     )
 
 
@@ -344,6 +354,7 @@ def _configured_ws_bridge(
         allowlist=allowlist,
         asr=_configured_asr(cfg, env),
         ws_transport=transport_kind,
+        owner_open_id=cfg.feishu.owner_open_id,
     )
 
 

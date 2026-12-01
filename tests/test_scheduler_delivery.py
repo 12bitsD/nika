@@ -2143,3 +2143,406 @@ async def test_orchestrate_child_streams_progress_to_parent_card(
             if op == "patch"
         ]
         assert any("[coder]" in text for text in patches)
+
+
+class _IsolationCheckProvider:
+    def __init__(self) -> None:
+        self.main_turn = 0
+        self.coder_user_texts: list[str] = []
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        if "你是 coder" in sys_p:
+            self.coder_user_texts.extend(
+                m.content or "" for m in request.messages if m.role == "user"
+            )
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "r_c", "report_task", '{"status":"done","summary":"ok"}'
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if any(m.role == "tool" for m in request.messages):
+            return ModelResponse(
+                content="main done", finish_reason=FinishReason.STOP
+            )
+        self.main_turn += 1
+        if self.main_turn == 1:
+            return ModelResponse(
+                content="main_secret_reply_456", finish_reason=FinishReason.STOP
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "d_1",
+                    "dispatch_task",
+                    '{"specialist":"coder","goal":"just this goal"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_orchestrate_first_dispatch_does_not_hydrate_main_history(
+    tmp_path: Path,
+) -> None:
+    provider = _IsolationCheckProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:isolation"
+        for eid, prompt in (
+            ("web:iso_1", "user_secret_bg_123"),
+            ("web:iso_2", "now dispatch"),
+        ):
+            await h.sched.ingest(
+                IngressEnvelope(
+                    event_id=eid,
+                    source="web",
+                    thread_key=tk,
+                    prompt=prompt,
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            await h.sched.drain()
+        assert any("just this goal" in t for t in provider.coder_user_texts)
+        assert not any(
+            "user_secret_bg_123" in t for t in provider.coder_user_texts
+        )
+        assert not any(
+            "main_secret_reply_456" in t for t in provider.coder_user_texts
+        )
+
+
+class _NeedDecisionChildProvider:
+    def __init__(self) -> None:
+        self.coder_sessions: list[str] = []
+        self.coder_prompts: list[str] = []
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        user_p = request.messages[-1].content or ""
+        if "你是 coder" in sys_p:
+            self.coder_sessions.append(request.session_id)
+            self.coder_prompts.append(user_p)
+            status = "done" if "Decision" in user_p else "need_decision"
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        f"r_{len(self.coder_sessions)}",
+                        "report_task",
+                        json.dumps({"status": status, "summary": "push auth"}),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if any(m.role == "tool" for m in request.messages):
+            return ModelResponse(
+                content="waiting owner", finish_reason=FinishReason.STOP
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "d_1",
+                    "dispatch_task",
+                    '{"specialist":"coder","goal":"deploy"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_orchestrate_child_need_decision_can_be_approved_by_id(
+    tmp_path: Path,
+) -> None:
+    provider = _NeedDecisionChildProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched._deps.event_bus = OutputEventBus(h.ledger)
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:child_decide"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:cd_1",
+                source="web",
+                thread_key=tk,
+                prompt="deploy it",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        assert len(provider.coder_sessions) == 1
+        evs = await h.ledger.list_output_events(tk)
+        decisions = [
+            e
+            for e in evs
+            if e.kind == "need_decision" and e.specialist == "coder"
+        ]
+        assert len(decisions) == 1
+        approval_id = str(decisions[0].payload["approval_id"])
+        res = await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key=tk,
+                source="web",
+                decision="approve",
+                approval_id=approval_id,
+            )
+        )
+        assert res["ok"] is True
+        await h.sched.drain()
+        assert len(provider.coder_sessions) == 2
+        assert provider.coder_sessions[0] == provider.coder_sessions[1]
+        assert any("Decision" in p for p in provider.coder_prompts)
+
+
+class _MultiBusyProvider:
+    def __init__(self) -> None:
+        self.coder_started = asyncio.Event()
+        self.doc_started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def _hold(self, cancel: asyncio.Event) -> None:
+        t_hold = asyncio.create_task(self.release.wait())
+        t_cancel = asyncio.create_task(cancel.wait())
+        try:
+            await asyncio.wait(
+                {t_hold, t_cancel}, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            for t in (t_hold, t_cancel):
+                t.cancel()
+            await asyncio.gather(t_hold, t_cancel, return_exceptions=True)
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt
+        sys_p = request.messages[0].content or ""
+        if "你是 coder" in sys_p:
+            self.coder_started.set()
+            await self._hold(cancel)
+            if cancel.is_set():
+                return ModelResponse(
+                    content="", finish_reason=FinishReason.CANCELLED
+                )
+            return ModelResponse(
+                content="coder ok", finish_reason=FinishReason.STOP
+            )
+        if "你是 `doc_research`" in sys_p:
+            self.doc_started.set()
+            await self._hold(cancel)
+            if cancel.is_set():
+                return ModelResponse(
+                    content="", finish_reason=FinishReason.CANCELLED
+                )
+            return ModelResponse(
+                content="doc ok", finish_reason=FinishReason.STOP
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "d_1",
+                    "dispatch_task",
+                    '{"specialist":"coder","goal":"work"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_orchestrate_stop_cancels_all_card_sessions_when_focus_moves(
+    tmp_path: Path,
+) -> None:
+    provider = _MultiBusyProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:multi_busy"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:mb_1",
+                source="web",
+                thread_key=tk,
+                prompt="start main",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await asyncio.wait_for(provider.coder_started.wait(), timeout=5)
+        await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key=tk,
+                source="web",
+                target="doc_research",
+            )
+        )
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:mb_2",
+                source="web",
+                thread_key=tk,
+                prompt="direct doc",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await asyncio.wait_for(provider.doc_started.wait(), timeout=5)
+        stopped = await h.sched.stop(tk)
+        assert stopped is True
+        await asyncio.wait_for(h.sched.drain(), timeout=5)
+        unfinished = await h.ledger.list_unfinished_tasks()
+        card_open = [
+            t
+            for t in unfinished
+            if t.thread_key == tk and t.kind != TaskKind.CONSULT
+        ]
+        assert card_open == []
+        assert await h.ledger.get_focus_specialist(tk) == "main"
+
+
+class _DefaultHandoffProvider:
+    def __init__(self) -> None:
+        self.main_sessions: list[str] = []
+        self.main_turn = 0
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        if "你是 coder" in sys_p:
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "r_c",
+                        "report_task",
+                        '{"status":"handoff","summary":"ask main"}',
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        self.main_sessions.append(request.session_id)
+        self.main_turn += 1
+        return ModelResponse(
+            content=f"main reply {self.main_turn}",
+            finish_reason=FinishReason.STOP,
+        )
+
+
+async def test_orchestrate_default_handoff_reuses_main_session_and_emits_switch(
+    tmp_path: Path,
+) -> None:
+    provider = _DefaultHandoffProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched._deps.event_bus = OutputEventBus(h.ledger)
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:default_ho"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:dh_1",
+                source="web",
+                thread_key=tk,
+                prompt="hi main",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key=tk,
+                source="web",
+                target="coder",
+            )
+        )
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:dh_2",
+                source="web",
+                thread_key=tk,
+                prompt="hi coder",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        assert len(provider.main_sessions) == 2
+        assert provider.main_sessions[0] == provider.main_sessions[1]
+        assert await h.ledger.get_focus_specialist(tk) == "main"
+        evs = await h.ledger.list_output_events(tk)
+        switches = [
+            str(e.payload.get("specialist"))
+            for e in evs
+            if e.kind == "state_sync"
+            and e.payload.get("state") == "switched"
+        ]
+        assert switches[-1] == "main"
+
+
+async def test_orchestrate_dispatch_is_idempotent_per_origin_call(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "idem.db")
+    try:
+        spec = ChildTaskSpec(
+            parent_task_id="task_p",
+            origin_event_id="ev_1",
+            origin_call_id="call_same",
+            thread_key="web:idem",
+            kind=TaskKind.DISPATCH,
+            specialist="coder",
+            depth=0,
+            prompt="do it",
+        )
+        t1 = await ledger.create_card_agent_task(spec)
+        t2 = await ledger.create_card_agent_task(spec)
+        assert t1.task_id == t2.task_id
+        assert len(await ledger.list_tasks_for_thread("web:idem")) == 1
+    finally:
+        await ledger.close()
+
+
+async def test_orchestrate_steer_emits_event_for_history_replay(
+    tmp_path: Path,
+) -> None:
+    provider = _BlockingCoderProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched._deps.event_bus = OutputEventBus(h.ledger)
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:steer_replay"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:sr_1",
+                source="web",
+                thread_key=tk,
+                prompt="first",
+                requested_specialist="coder",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await asyncio.wait_for(provider.started.wait(), timeout=5)
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:sr_2",
+                source="web",
+                thread_key=tk,
+                prompt="steer note replay",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        provider.release.set()
+        await h.sched.drain()
+        evs = await h.ledger.list_output_events(tk)
+        steers = [
+            e
+            for e in evs
+            if e.kind == "state_sync"
+            and e.payload.get("state") == "steered"
+            and e.specialist == "coder"
+        ]
+        assert len(steers) == 1
+        assert steers[0].payload["text"] == "steer note replay"

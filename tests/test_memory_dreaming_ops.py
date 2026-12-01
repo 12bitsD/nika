@@ -2411,7 +2411,7 @@ async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
             await blocker.wait()
 
         blocked_task = asyncio.create_task(_block())
-        schedulers[0]._bg_tasks.add(blocked_task)
+        schedulers[0]._runs.track(blocked_task)
         _write_reload_config(
             config_path,
             home,

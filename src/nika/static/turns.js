@@ -60,6 +60,7 @@ export class FeedView {
 
   reset() {
     this.turns = new Map();
+    this.sysLines = [];
     this.lastTaskId = '';
     this.clearApproval();
     if (this.mdRaf) {
@@ -117,12 +118,16 @@ export class FeedView {
     return view;
   }
 
-  isTurnVisible(view) {
-    const sid = this.hooks.activeSession ? this.hooks.activeSession() : '';
-    if (!sid || !view.sessionId) {
+  isSessionVisible(sessionId) {
+    const active = this.hooks.activeSession ? this.hooks.activeSession() : '';
+    if (!active || !sessionId) {
       return true;
     }
-    return view.sessionId === sid;
+    return sessionId === active;
+  }
+
+  isTurnVisible(view) {
+    return this.isSessionVisible(view.sessionId);
   }
 
   applyFilter() {
@@ -133,6 +138,10 @@ export class FeedView {
       if (visible && view.approval) {
         pending = view.approval;
       }
+    }
+    for (const el of this.sysLines) {
+      const visible = this.isSessionVisible(el.dataset.sessionId);
+      el.classList.toggle('hidden', !visible);
     }
     const nextId = pending ? pending.id : '';
     const changed = nextId !== this.approvalId || Boolean(pending);
@@ -157,11 +166,14 @@ export class FeedView {
     this.applyFilter();
   }
 
-  appendSystem(text) {
+  appendSystem(text, sessionId) {
     this.hideBoot();
     const el = this.doc.createElement('div');
     el.className = 'sys-line';
+    el.dataset.sessionId = sessionId || '';
+    el.classList.toggle('hidden', !this.isSessionVisible(el.dataset.sessionId));
     el.textContent = text;
+    this.sysLines.push(el);
     this.inner.appendChild(el);
     this.scrollToEnd();
   }
@@ -325,7 +337,7 @@ export class FeedView {
         this.hooks.onUserPrompt(p.text);
       }
     } else {
-      this.appendSystem(syncNoteText(p));
+      this.appendSystem(syncNoteText(p), ev.session_id);
     }
     this.applyTurnSync(view, p.state);
     if (p.state === 'archived') {

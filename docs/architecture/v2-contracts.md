@@ -86,8 +86,9 @@ OutputEventKind = Literal[
     "step",          # 步骤/工具调用进度（折叠展示）
     "text_delta",    # 来自 nextloop PreviewKind.DELTA 的流式正文切片
     "attachment",    # Agent 产出的图片/文件回传（供飞书上传 & Web 预览下载）
+    "agent_report",  # orchestrate 子分身结单回传给 main 的报告（不直接作为整卡 final）
     "need_decision", # 高危操作/分身请求拍板（带 approval_id、风险说明、选项）
-    "state_sync",    # 双端状态同步（stopped / decided / steered / interrupted / archived）
+    "state_sync",    # 双端状态同步（stopped / decided / steered / switched / interrupted / archived）
     "final",         # 最终确认文本 + Wiki Git 回执
     "error",         # 结构化错误（含明确指引，如 lark-cli User 登录态失效）
 ]
