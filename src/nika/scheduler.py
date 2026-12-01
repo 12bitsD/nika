@@ -490,6 +490,25 @@ class NikaScheduler:
         """Accept an inbound event and route exhaustively by ledger decision."""
         return await self._ingest(envelope, grant_scope=None)
 
+    async def _steer_active_ingress(
+        self, envelope: IngressEnvelope, task: TaskRecord
+    ) -> str:
+        steered = await self._loop.steer(
+            task.session_id, envelope.prompt, input_id=envelope.event_id
+        )
+        if not steered:
+            self._runs.buffer_steer(
+                task.task_id, input_id=envelope.event_id, text=envelope.prompt
+            )
+        await self._emit_state_sync(
+            thread_key=envelope.thread_key,
+            task=task,
+            state=StateSyncState.STEERED,
+            source=envelope.source,
+            detail={"text": envelope.prompt},
+        )
+        return task.task_id
+
     async def _ingest(
         self, envelope: IngressEnvelope, *, grant_scope: str | None
     ) -> str:
@@ -508,25 +527,7 @@ class NikaScheduler:
         task = decision.task
         match decision.action:
             case IngressAction.STEER_ACTIVE:
-                steered = await self._loop.steer(
-                    task.session_id,
-                    envelope.prompt,
-                    input_id=envelope.event_id,
-                )
-                if not steered:
-                    self._runs.buffer_steer(
-                        task.task_id,
-                        input_id=envelope.event_id,
-                        text=envelope.prompt,
-                    )
-                await self._emit_state_sync(
-                    thread_key=envelope.thread_key,
-                    task=task,
-                    state=StateSyncState.STEERED,
-                    source=envelope.source,
-                    detail={"text": envelope.prompt},
-                )
-                return task.task_id
+                return await self._steer_active_ingress(envelope, task)
             case IngressAction.RESUME_DECISION:
                 if grant_scope is not None:
                     self._deps.runtime.grant_approval(
@@ -725,7 +726,9 @@ class NikaScheduler:
         entry = self._card_sessions.get(task.thread_key)
         if entry is None or entry[1].is_finalized:
             return None
-        return PreviewProgressBridge(entry[1], label=str(task.specialist))
+        return PreviewProgressBridge(
+            entry[1], label=str(task.specialist), owns_card=False
+        )
 
     def _with_event_bridge(
         self,
@@ -996,20 +999,17 @@ class NikaScheduler:
 
     async def _defer_orchestrated_children(
         self, running: list[TaskRecord], open_ids: set[str]
-    ) -> tuple[list[TaskRecord], int]:
+    ) -> tuple[list[TaskRecord], list[str]]:
+        outcomes: list[str] = []
         if self._deps.dispatch_mode != DispatchMode.ORCHESTRATE:
-            return running, 0
+            return running, outcomes
         parents: list[TaskRecord] = []
-        deferred = 0
         for t in running:
             if t.kind == TaskKind.DISPATCH and t.parent_task_id in open_ids:
-                await self._deps.ledger.set_task_status(
-                    t.task_id, TaskStatus.INTERRUPTED
-                )
-                deferred += 1
+                outcomes.append(await self._recover_running_task(t))
             else:
                 parents.append(t)
-        return parents, deferred
+        return parents, outcomes
 
     async def _recover_queued(self, *, resume_queued: bool) -> tuple[int, int]:
         remaining = await self._deps.ledger.list_unfinished_tasks()
@@ -1024,12 +1024,14 @@ class NikaScheduler:
         """Two-phase recovery: settle RUNNING tasks, then handle QUEUED."""
         initial = await self._deps.ledger.list_unfinished_tasks()
         running = [t for t in initial if t.status == TaskStatus.RUNNING]
-        running, deferred = await self._defer_orchestrated_children(
+        running, child_outcomes = await self._defer_orchestrated_children(
             running, {t.task_id for t in initial}
         )
-        outcomes = [await self._recover_running_task(t) for t in running]
+        outcomes = child_outcomes + [
+            await self._recover_running_task(t) for t in running
+        ]
         redelivered = outcomes.count("redelivered")
-        failed = outcomes.count("failed") + deferred
+        failed = outcomes.count("failed")
         resumed, orphans = await self._recover_queued(
             resume_queued=resume_queued
         )

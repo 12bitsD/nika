@@ -930,7 +930,10 @@ class NikaLedger:
             created = self._insert_task_locked(spec, now)
             if spec.kind == TaskKind.DISPATCH:
                 self._bind_active_thread_locked(
-                    spec.thread_key, created.task_id, now
+                    spec.thread_key,
+                    created.task_id,
+                    now,
+                    focus_specialist=str(spec.specialist),
                 )
             return created
 
@@ -1259,7 +1262,7 @@ class NikaLedger:
             self._resident_session_id_locked(
                 self._conn, thread_key=task.thread_key, specialist=target
             )
-            if reuse_resident or task.handoff_target
+            if reuse_resident
             else None
         )
         reply_target = task.reply_target

@@ -13,7 +13,7 @@
 | CLI 与运维 | `cli.py` 仅保留 argparse、dispatch、`main` / `run_cli` 与兼容 re-export；`daemon/command.py` 负责 serve 参数组合适配；`daemon/assembly.py` 拥有 `ALL_DECLARED_TOOLS`；`ops.py` 负责 check/status/auth/reload/backup/recover 和配置/DB 路径解析；`export.py` 负责轨迹导出、分组 JSONL 与脱敏。 |
 | Daemon | `daemon/__init__.py` 暴露 `ServeSpec`、`ConfiguredServeRuntime` 与 serve 接口；`daemon/command.py` 负责 CLI serve 组合适配；`daemon/assembly.py` 负责 Provider、渠道、工具与分身包装配；`daemon/lifecycle.py` 负责启动/关闭、SIGHUP 候选切换与优雅排空；`daemon/maintenance.py` 负责后台维护与 Dreaming 构建。 |
 | Ledger | `db.py` 保留 `SCHEMA_SQL` 与 `NikaLedger`；`ledger_records.py` 负责 Task/Thread/Schedule 等记录、SCHEMA_VERSION/APPROVAL_SCOPES、行解码与 ReplyTarget JSON 编解码。 |
-| 调度与交付 | `scheduler.py` 保留 `NikaScheduler`、确定性路由与恢复循环；`delivery.py` 负责 `SchedulerDeps`、`TaskDeliveryOwner`、`RecoverySummary` 及交付/决策校验；`orchestration.py` 负责 report/handoff/consult。 |
+| 调度与交付 | `scheduler.py` 保留 `NikaScheduler`、确定性路由与恢复循环；`run_queue.py` 负责后台 runner、按常驻 session 串行执行的 `RunQueue`、结单信号与插话缓冲；`delivery.py` 负责 `SchedulerDeps`、`TaskDeliveryOwner`、`RecoverySummary` 及交付/决策校验；`orchestration.py` 负责 report/handoff/consult。 |
 | HTTP 与 Webhook | `http_app.py` 作为组合根保留 `HttpDaemonDeps`、`create_http_app`、`NikaHttpServer` 与路由装配；`http_client_api.py` 负责 Web 会话/消息/控制 API，`http_sse.py` 负责 SSE 事件流与历史读取，`http_auth.py` 负责 Cookie 登录与鉴权守卫，`http_attachments.py` 负责附件 API，`http_webhooks.py` 负责飞书/Pocket webhook 路由适配，`http_errors.py` 提供错误码与缓存常量；`web_ui.py` 负责无缓存静态资源挂载（含原生 ES 模块与 `static/vendor/`）；`webhook_ingress.py` 负责有界 body/multipart 读取、飞书签名/token 校验与 Feishu/Pocket payload 解析。 |
 | Workspace 与宿主执行 | `workspace.py` 保留 WorkspaceMount、文件工具路径规则与无命令/cwd 限制的宿主 bash；`proc.py` 负责超时、输出上限与进程组清理；`host_git.py` 负责带审批的 push helper；`extensions.py` 负责文件系统扩展及子进程 env/cwd 隔离。 |
 | 真模型 Eval | `eval/runner.py` 负责 Provider 配置、裁判、错误分类与有界重试；`eval/stage1.py` 至 `stage4.py` 负责各阶段套件；`eval/fixtures.py` 负责共享契约 fixtures；`scripts/eval.py` 仅负责 Stage 0–4 CLI 编排。 |
@@ -120,7 +120,7 @@ class OutputEvent:
 - 通过 `PRAGMA user_version` 管理迁移版本号（当前 `SCHEMA_VERSION = 5`）：v2 重建三表放开硬编码 `CHECK` 并引入 `interrupted` 与生命周期字段；v3 增加 `pending_approval_scope` / `live_card_id`；v4 增量新增 `threads.focus_specialist`、`tasks.handoff_target` 与 `tasks_thread_specialist_idx`；v5 事务内重建 `tasks` 去掉 `session_id` 全局 `UNIQUE`，改为：
   - 普通索引 `tasks_session_idx ON tasks(session_id)` + 部分唯一索引 `tasks_running_session_idx ON tasks(session_id) WHERE status = 'running'`（同一常驻 session 可同时有多行历史/排队任务，但最多只有一行在跑）；
   - 重建 `trace_search_fts` 增加 `task_id UNINDEXED`，按 `task_id` 幂等写入每轮问答，保留同一常驻 session 的全部轮次检索。
-- **双派单模式**：`[runtime] dispatch_mode = "handoff" | "orchestrate"`（默认 `handoff` 保持旧行为；`orchestrate` 下一张任务卡内每个分身持有独立的常驻 `session_id`，每次派单/追问/打回都在该 `session_id` 下追加新的 `tasks` 行，由 `_run_session_queue` 串行执行；`dispatch_task(mode="queue"|"steer")` 支持忙时排队或插话。`main` 派单后同步等待子分身汇报、验收后再统一交付，子分身结单发 `OutputEvent(kind="agent_report")` 并共享父卡刷新进度，不直接触发整卡 `final`；交卷回切焦点采用 CAS，不覆盖用户手动切换或转交）。
+- **双派单模式**：`[runtime] dispatch_mode = "handoff" | "orchestrate"`（默认 `handoff` 保持旧行为；`orchestrate` 下一张任务卡内每个分身持有独立的常驻 `session_id`，每次派单/追问/打回都在该 `session_id` 下追加新的 `tasks` 行，由 `RunQueue`（`run_queue.py`）串行执行；`dispatch_task(mode="queue"|"steer")` 支持忙时排队或插话。`main` 派单后同步等待子分身汇报、验收后再统一交付，子分身结单发 `OutputEvent(kind="agent_report")` 并共享父卡刷新进度，不直接触发整卡 `final`；交卷回切焦点采用 CAS，不覆盖用户手动切换或转交）。
 
 ### 3.2 新增 Nika 独立表
 
