@@ -109,6 +109,9 @@ export class TurnView {
   }
 
   finalizeStreaming() {
+    if (!this._rawText && !this.body) {
+      return;
+    }
     this.renderBody(this._rawText);
   }
 
@@ -151,7 +154,11 @@ export class TurnView {
     nums.forEach((num, i) => {
       const info = this.stepsByNum.get(num);
       const prefix = i === nums.length - 1 ? '└─ ' : '├─ ';
-      info.row.innerHTML = prefix + mark + escapeHtml(info.label);
+      const html = prefix + mark + escapeHtml(info.label);
+      if (info.html !== html) {
+        info.html = html;
+        info.row.innerHTML = html;
+      }
     });
   }
 

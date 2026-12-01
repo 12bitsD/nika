@@ -70,6 +70,9 @@ function renderCodeToken({ text, lang }) {
 function plainTokenText(tokens) {
   let out = '';
   for (const tok of tokens || []) {
+    if (tok.type === 'html') {
+      continue;
+    }
     out += tok.tokens ? plainTokenText(tok.tokens) : String(tok.text || '');
   }
   return out;

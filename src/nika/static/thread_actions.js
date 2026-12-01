@@ -63,11 +63,12 @@ export class ThreadActions {
   }
 
   toggleArchived() {
-    const model = this.deps.model;
-    const showArchived = model.toggleArchived();
-    const btn = this.doc.getElementById(IDS.archToggleBtn);
-    btn.classList.toggle('active', showArchived);
-    btn.textContent = showArchived ? '[arch ✓]' : '[arch]';
+    const showArchived = this.deps.model.toggleArchived();
+    for (const id of [IDS.archToggleBtn, IDS.mArchToggleBtn]) {
+      const btn = this.doc.getElementById(id);
+      btn.classList.toggle('active', showArchived);
+      btn.textContent = showArchived ? '[arch ✓]' : '[arch]';
+    }
     this.deps.refreshThreads();
   }
 }

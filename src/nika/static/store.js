@@ -21,6 +21,7 @@ export const IDS = {
   connState: 'connState',
   themeBtn: 'themeBtn',
   archToggleBtn: 'archToggleBtn',
+  mArchToggleBtn: 'mArchToggleBtn',
 };
 
 export const STORAGE_KEYS = {

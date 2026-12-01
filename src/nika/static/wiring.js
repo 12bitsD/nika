@@ -6,10 +6,10 @@ import {
 } from './palette_items.js';
 
 function handleSent(app, label, steered, taskId) {
-  const id = steered ? app.feed.lastTaskId : taskId;
+  const id = taskId || app.feed.lastTaskId;
   app.feed.appendUserMessage(label, id, {
     isSteer: steered,
-    specialist: app.composer.specialist,
+    specialist: steered ? '' : app.composer.specialist,
   });
   if (steered) {
     app.feed.appendSystem('已注入当前运行中的任务');
@@ -77,7 +77,7 @@ export function createPaletteActions(app) {
       app.composer.setSpecialist(spec);
     },
     selectSource: (src) => app.nav.selectSource(src),
-    refreshThreads: () => app.nav.refresh(),
+    refreshThreads: () => app.nav.refresh(''),
     focusComposer: () => app.composer.focus(),
     clearComposer: () => app.composer.clear(),
   };

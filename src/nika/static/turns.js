@@ -1,5 +1,6 @@
 import { CodePreviewController } from './code_preview.js';
 import { bindInternalAnchors } from './controls.js';
+import { buildBootBanner } from './sidebar.js';
 import { SmartScrollController } from './smart_scroll.js';
 import { SYS_TURN } from './store.js';
 import { TurnView } from './turn_view.js';
@@ -17,6 +18,12 @@ function syncNoteText(payload) {
   const source = payload.source || 'system';
   const detail = payload.text ? ' — ' + payload.text : '';
   return 'sys: ' + payload.state + ' · ' + source + detail;
+}
+
+function isResumedDecision(p) {
+  return (
+    p.state === 'decided' && Boolean(p.decision) && p.decision !== 'reject'
+  );
 }
 
 export class FeedView {
@@ -75,26 +82,9 @@ export class FeedView {
     this.feedEl.innerHTML = '';
     this.inner = this.doc.createElement('div');
     this.inner.className = 'feed-inner';
-    this.bootBanner = this.buildBootBanner();
+    this.bootBanner = buildBootBanner(this.doc, this.hooks.bootStarters());
     this.inner.appendChild(this.bootBanner);
     this.feedEl.appendChild(this.inner);
-  }
-
-  buildBootBanner() {
-    const banner = this.doc.createElement('div');
-    banner.className = 'boot-banner';
-    banner.innerHTML =
-      '<div class="boot-title">$ nika — personal superagent</div>' +
-      '<div>1 main + 4 peers · WAL / ready</div>' +
-      '<div class="muted">从下面挑一个任务开始，或直接输入' +
-      '（<kbd>/</kbd> 命令 · <kbd>⌘K</kbd> 面板）</div>';
-    const quick = this.doc.createElement('div');
-    quick.className = 'boot-starters';
-    for (const btn of this.hooks.bootStarters()) {
-      quick.appendChild(btn);
-    }
-    banner.appendChild(quick);
-    return banner;
   }
 
   ensureTurn(taskId, specialist) {
@@ -281,8 +271,7 @@ export class FeedView {
     this.approvalId = p.approval_id || ev.task_id || 'default';
     this.settleTurn(view, p.text || '', 'waiting');
     this.markInactive(ev.task_id);
-    const approval = { id: this.approvalId, text: p.text || '需要拍板' };
-    this.hooks.onApproval(approval);
+    this.hooks.onApproval({ id: this.approvalId, text: p.text || '需要拍板' });
   }
 
   onError(ev) {
@@ -292,10 +281,7 @@ export class FeedView {
     box.className = 'err-box';
     box.textContent = '✗ ' + (p.error || p.text || 'unknown error');
     view.slot.appendChild(box);
-    this.cancelTurnFrame(view);
-    view.clearPendingSteers();
-    view.finalizeStreaming();
-    view.settleSteps('failed');
+    this.settleTurn(view, '', 'failed');
     this.markInactive(ev.task_id);
     this.hooks.onSettled();
   }
@@ -307,22 +293,29 @@ export class FeedView {
     }
   }
 
+  onSteerEcho(id, specialist, text) {
+    const view = this.ensureTurn(id, specialist);
+    if (view.addUserLine(text, { isSteer: true, isEcho: true })) {
+      this.hooks.onUserPrompt(text);
+    }
+  }
+
   onStateSync(ev) {
     const p = ev.payload || {};
-    const view = this.ensureTurn(ev.task_id || this.lastTaskId, ev.specialist);
+    const id = ev.task_id || this.lastTaskId;
     if (p.state === 'steered' && p.text) {
-      if (view.addUserLine(p.text, { isSteer: true, isEcho: true })) {
-        this.hooks.onUserPrompt(p.text);
-      }
+      this.onSteerEcho(id, ev.specialist, p.text);
     } else {
       this.appendSystem(syncNoteText(p));
     }
-    if (TERMINAL_SYNC_STATES.has(p.state)) {
-      this.cancelTurnFrame(view);
-      view.clearPendingSteers();
-      view.finalizeStreaming();
-      view.settleSteps(p.state);
-      this.markInactive(ev.task_id || this.lastTaskId);
+    if (isResumedDecision(p)) {
+      this.markActive(id, ev.specialist);
+    } else if (TERMINAL_SYNC_STATES.has(p.state)) {
+      const view = this.turns.get(id);
+      if (view) {
+        this.settleTurn(view, '', p.state);
+      }
+      this.markInactive(id);
       this.hooks.onSettled();
     }
     if (APPROVAL_CLEAR_STATES.has(p.state)) {
