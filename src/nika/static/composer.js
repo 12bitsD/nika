@@ -107,6 +107,14 @@ export class ComposerController {
     return this.pendingByThread.get(threadKey) || [];
   }
 
+  setAttachments(threadKey, list) {
+    if (list.length) {
+      this.pendingByThread.set(threadKey, list);
+    } else {
+      this.pendingByThread.delete(threadKey);
+    }
+  }
+
   renderAtts(threadKey) {
     const atts = this.attachmentsFor(threadKey);
     this.attBar.innerHTML = '';
@@ -123,7 +131,7 @@ export class ComposerController {
         const rest = this.attachmentsFor(threadKey).filter((x) => {
           return x.attachment_id !== att.attachment_id;
         });
-        this.pendingByThread.set(threadKey, rest);
+        this.setAttachments(threadKey, rest);
         this.renderAtts(threadKey);
       };
       chip.append(label, rm);
@@ -288,7 +296,7 @@ export class ComposerController {
     const rest = this.attachmentsFor(threadKey).filter((a) => {
       return !sentIds.has(a.attachment_id);
     });
-    this.pendingByThread.set(threadKey, rest);
+    this.setAttachments(threadKey, rest);
     if (!isCurrent()) {
       return;
     }

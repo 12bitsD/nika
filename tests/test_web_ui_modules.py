@@ -630,6 +630,35 @@ def test_palette_refresh_keeps_sidebar_search_results_intact() -> None:
     assert out["hits"] == ["○ 今天吃什么"]
 
 
+def test_composer_drops_empty_attachment_entries() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const composer = new ComposerController(fakeDoc, {\n"
+        "  api: async () => ({}), currentThread: () => 'web:t',\n"
+        "  notify: () => {}, closePalette: () => {}, openPalette: () => {},\n"
+        "  setMobilePage: () => {}, isMobile: () => false,\n"
+        "  hasTurns: () => false, newSession: () => {}, applyTheme: () => {},\n"
+        "  slashCommands: () => [], onSlashInput: () => {},\n"
+        "  onSettled: () => {}, onSent: () => {},\n"
+        "});\n"
+        "const att = { attachment_id: 'a1', filename: 'a.txt' };\n"
+        "composer.pendingByThread.set('web:t', [att]);\n"
+        "composer.afterSend({\n"
+        "  threadKey: 'web:t', isCurrent: () => true, text: 'hi', atts: [att],\n"
+        "  data: { steered: false, task_id: 't1' },\n"
+        "});\n"
+        "const afterSendHas = composer.pendingByThread.has('web:t');\n"
+        "composer.pendingByThread.set('web:t', [att]);\n"
+        "composer.renderAtts('web:t');\n"
+        "composer.attBar.children[0].children[1].onclick();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterSendHas, afterRemoveHas: composer.pendingByThread.has('web:t'),\n"
+        "}));"
+    )
+    assert out["afterSendHas"] is False
+    assert out["afterRemoveHas"] is False
+
+
 def test_slash_menu_enter_runs_highlighted_command() -> None:
     out = _run_node(
         f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"

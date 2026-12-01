@@ -3,8 +3,6 @@ import { highlightCode, isHtmlLang, normalizeLang } from './highlight.js';
 import { Marked } from './vendor/marked.esm.js';
 import DOMPurify from './vendor/purify.es.js';
 
-export { escapeHtml };
-
 const SAFE_SCHEMES = new Set(['http', 'https', 'mailto']);
 const PREVIEW_BUTTON =
   '<button type="button" class="code-preview" data-code-preview>' +
