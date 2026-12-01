@@ -855,9 +855,12 @@ class NikaScheduler:
         try:
             await self._run_turn(task, resume_input, input_id)
         finally:
-            entry = self._card_sessions.get(task.thread_key)
-            if entry is not None and entry[0] == task.task_id:
-                self._card_sessions.pop(task.thread_key, None)
+            self._evict_owned_card(task.thread_key, task.task_id)
+
+    def _evict_owned_card(self, thread_key: str, task_id: str) -> None:
+        entry = self._card_sessions.get(thread_key)
+        if entry is not None and entry[0] == task_id:
+            self._card_sessions.pop(thread_key, None)
 
     async def _run_turn(
         self,
@@ -977,6 +980,18 @@ class NikaScheduler:
             else None
         )
         bridge = self._with_event_bridge(task, card_bridge)
+        try:
+            return await self._redeliver_running_task(task, bridge)
+        finally:
+            if bridge is not None:
+                await bridge.flush()
+            self._evict_owned_card(task.thread_key, task.task_id)
+
+    async def _redeliver_running_task(
+        self,
+        task: TaskRecord,
+        bridge: PreviewProgressBridge | UnifiedPreviewBridge | None,
+    ) -> str:
         try:
             outcome = await self._loop.recover(
                 task.session_id,

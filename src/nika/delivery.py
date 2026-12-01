@@ -336,7 +336,11 @@ class TaskDeliveryOwner:
             task, failure=failure
         )
         card_bridge = self._card_bridge()
-        if card_bridge is not None and not card_bridge.card.is_finalized:
+        if (
+            card_bridge is not None
+            and not card_bridge.card.is_finalized
+            and not card_bridge.card.degraded
+        ):
             if card_bridge.can_finalize():
                 await card_bridge.card.finalize(
                     text, state=state, approval_id=approval_id
