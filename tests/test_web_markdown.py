@@ -146,6 +146,10 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "  hexUrl: check('style', \"background: u\\\\72 l(a'b); position:fixed\"),\n"
         "  imageSet: check('style', 'background: image-set(\"x.png\" 1x)'),\n"
         "  crlfHex: check('style', '\\\\70\\r\\nosition:fixed;inset:0'),\n"
+        "  escCommentPair: check(\n"
+        "    'style',\n"
+        "    'color: \\\\2f\\\\2a; position: fixed; z-index: 9999; \\\\2a\\\\2f'\n"
+        "  ),\n"
         "  overlayClass: check('class', 'palette-overlay'),\n"
         "  hiddenClass: check('class', 'hidden'),\n"
         "  hljsClass: check('class', 'hljs-keyword'),\n"
@@ -188,6 +192,7 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
     assert out["hexUrl"] is False
     assert out["imageSet"] is False
     assert out["crlfHex"] is False
+    assert out["escCommentPair"] is False
     assert out["overlayClass"] is False
     assert out["hiddenClass"] is False
     assert out["hljsClass"] is True

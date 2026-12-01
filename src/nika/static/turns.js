@@ -192,7 +192,7 @@ export class FeedView {
     if (this.activeTasks.size > 0) {
       this.hooks.onRunning(true, (specialist || 'main') + ' · running');
     } else {
-      this.hooks.onRunning(false, this.approvalId ? 'waiting approval' : '');
+      this.hooks.onRunning(false, '');
     }
   }
 

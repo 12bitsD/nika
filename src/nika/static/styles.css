@@ -500,7 +500,7 @@ a:hover { border-bottom-style: solid; }
 }
 .scroll-pill:hover { border-color: var(--accent); }
 
-.sys-line { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 11px; margin: 12px 0; white-space: nowrap; }
+.sys-line { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 11px; margin: 12px 0; overflow-wrap: anywhere; }
 .sys-line::before, .sys-line::after { content: ""; flex: 1; border-top: 1px dashed var(--line); }
 .err-box {
   border: 1px solid color-mix(in srgb, var(--err) 38%, transparent);
