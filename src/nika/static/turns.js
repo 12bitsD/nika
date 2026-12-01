@@ -115,7 +115,7 @@ export class FeedView {
   loadTurns(turns) {
     for (const turn of turns || []) {
       const view = this.ensureTurn(turn.task_id, turn.specialist);
-      view.root.dataset.createdAt = turn.created_at || '';
+      view.createdAt = turn.created_at || '';
       if (turn.prompt) {
         view.addUserLine(turn.prompt);
       }
@@ -210,12 +210,16 @@ export class FeedView {
     });
   }
 
-  settleTurn(view, text, label) {
+  cancelTurnFrame(view) {
     this.dirtyTurns.delete(view);
     if (this.mdRaf && this.dirtyTurns.size === 0) {
       cancelAnimationFrame(this.mdRaf);
       this.mdRaf = 0;
     }
+  }
+
+  settleTurn(view, text, label) {
+    this.cancelTurnFrame(view);
     if (text) {
       view.setBodyText(text);
     }
@@ -256,6 +260,8 @@ export class FeedView {
     box.className = 'err-box';
     box.textContent = '✗ ' + (p.error || p.text || 'unknown error');
     view.slot.appendChild(box);
+    this.cancelTurnFrame(view);
+    view.finalizeStreaming();
     view.settleSteps('failed');
     this.markInactive(ev.task_id);
   }
@@ -278,6 +284,8 @@ export class FeedView {
       this.appendSystem(syncNoteText(p));
     }
     if (TERMINAL_SYNC_STATES.has(p.state)) {
+      this.cancelTurnFrame(view);
+      view.finalizeStreaming();
       view.settleSteps(p.state);
       this.markInactive(ev.task_id || this.lastTaskId);
     }

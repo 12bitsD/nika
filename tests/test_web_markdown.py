@@ -118,6 +118,9 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "  expr: check('style', 'width:expression(alert(1))'),\n"
         "  hexFixed: check('style', 'p\\\\6f sition:fixed;inset:0'),\n"
         "  hexZ: check('style', 'z\\\\2d index:9999'),\n"
+        "  commentFixed: check('style', 'pos/**/ition:fixed;inset:0'),\n"
+        "  openComment: check('style', 'z-/**/index:9999'),\n"
+        "  hexComment: check('style', 'pos\\\\2f\\\\2a\\\\2a\\\\2fition:fixed'),\n"
         "  href: check('href', 'https://example.com'),\n"
         "}));"
     )
@@ -129,4 +132,26 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
     assert out["expr"] is False
     assert out["hexFixed"] is False
     assert out["hexZ"] is False
+    assert out["commentFixed"] is False
+    assert out["openComment"] is False
+    assert out["hexComment"] is False
     assert out["href"] is True
+
+
+def test_block_renderer_caches_settled_blocks() -> None:
+    out = _run_node(
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        "let calls = 0;\n"
+        "const render = createMarkdownRenderer({\n"
+        "  sanitize: (html) => { calls++; return html; },\n"
+        "});\n"
+        "const first = render.blocks('# Title\\n\\n```python\\ndef ');\n"
+        "const second = render.blocks(\n"
+        "  '# Title\\n\\n```python\\ndef x():\\n  pass\\n```\\n\\nTail');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  firstCount: first.length, secondCount: second.length, calls,\n"
+        "}));"
+    )
+    assert out["firstCount"] == 2
+    assert out["secondCount"] == 3
+    assert out["calls"] == 4

@@ -125,6 +125,48 @@ def test_concurrent_running_state_stays_until_all_tasks_settle() -> None:
     assert out["states"][-1].startswith("idle")
 
 
+def test_stop_and_error_flush_tail_and_keep_history_timestamps() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const rafs = new Map();\n"
+        "let nextId = 1;\n"
+        "globalThis.requestAnimationFrame = (fn) => {\n"
+        "  const id = nextId++; rafs.set(id, fn); return id;\n"
+        "};\n"
+        "globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.loadTurns([{\n"
+        "  task_id: 'a', specialist: 'main',\n"
+        "  created_at: '2026-12-01T04:00:00Z', prompt: 'hi',\n"
+        "}]);\n"
+        "const emit = (kind, task_id, payload) => feed.applyEvent({\n"
+        "  kind, task_id, specialist: 'main', payload, seq: 1,\n"
+        "});\n"
+        "const partial = '结果如下\\n\\n| 指标 | 数值 |';\n"
+        "emit('text_delta', 'a', { delta: partial });\n"
+        "emit('state_sync', 'a', { state: 'stopped', source: 'web' });\n"
+        "for (const fn of rafs.values()) { fn(); }\n"
+        "emit('text_delta', 'b', { delta: partial });\n"
+        "emit('error', 'b', { error: 'boom' });\n"
+        "for (const fn of rafs.values()) { fn(); }\n"
+        "const headTime = feed.turns.get('a').head?.children[1]?.textContent;\n"
+        "const expectedTime = new Date('2026-12-01T04:00:00Z')\n"
+        "  .toLocaleTimeString('zh-CN', { hour12: false });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  bodyA: feed.turns.get('a').body?.innerHTML || '',\n"
+        "  bodyB: feed.turns.get('b').body?.innerHTML || '',\n"
+        "  headTime, expectedTime,\n"
+        "}));"
+    )
+    assert "指标" in out["bodyA"]
+    assert "指标" in out["bodyB"]
+    assert out["headTime"] == out["expectedTime"]
+
+
 def test_stream_view_reuses_settled_dom_and_updates_changed_tail() -> None:
     out = _run_node(
         f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
