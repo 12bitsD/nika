@@ -2348,6 +2348,9 @@ async def test_orchestrate_child_need_decision_can_be_approved_by_id(
         assert len(provider.coder_sessions) == 2
         assert provider.coder_sessions[0] == provider.coder_sessions[1]
         assert any("Decision" in p for p in provider.coder_prompts)
+        assert await h.ledger.get_latest_need_decision_task(tk) is None
+        old_row = await h.ledger.get_task(approval_id)
+        assert old_row is not None and old_row.status == TaskStatus.DONE
 
 
 class _MultiBusyProvider:
@@ -2796,4 +2799,60 @@ async def test_orchestrate_main_explicit_handoff_finalizes_owned_card(
         await h.sched.drain()
         assert any(
             "coder takes over" in text for text in h.tx.final_card_texts
+        )
+
+
+async def test_orchestrate_recover_interrupts_orphan_queued_dispatch(
+    tmp_path: Path,
+) -> None:
+    provider = _DirectThenMainProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        h.sched.set_dispatch_mode("orchestrate")
+        tk = "web:orphan_queued"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:oq_1",
+                source="web",
+                thread_key=tk,
+                prompt="direct coder",
+                requested_specialist="coder",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.drain()
+        main_task = await h.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="web:oq_main",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.INGRESS,
+                specialist="main",
+                depth=0,
+                prompt="main prompt",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        child = await h.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=main_task.task_id,
+                origin_event_id="web:oq_main",
+                origin_call_id="call_orphan",
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="orphan side effect",
+                reply_target=None,
+            )
+        )
+        await h.ledger.set_task_status(main_task.task_id, TaskStatus.RUNNING)
+        summary = await h.sched.recover()
+        await h.sched.drain()
+        assert summary.failed_interrupted >= 2
+        settled_child = await h.ledger.get_task(child.task_id)
+        assert settled_child is not None
+        assert settled_child.status == TaskStatus.INTERRUPTED
+        assert not any(
+            "orphan side effect" in p for p in provider.coder_prompts
         )
