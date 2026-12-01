@@ -12,7 +12,9 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
+import httpx
 import pytest
+from nextloop import Completed, SQLiteEventStore, ToolCall
 from support import wait_for_condition
 
 from nika import cli as nika_cli
@@ -28,29 +30,43 @@ from nika.config import (
     DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS,
     DEFAULT_ASR_MODEL_ID,
     DEFAULT_ATTACHMENT_TTL_DAYS,
+    DEFAULT_DEVICE_LINK_BINARY,
+    DEFAULT_DEVICE_LINK_TOKEN_ENV,
     DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS,
     DEFAULT_LARK_CLI_CONFIG,
     DEFAULT_MODEL_ALIAS,
     RESERVED_CONFIG_FIELDS,
     AuthConfig,
+    DeviceLinkConfig,
     FeishuConfig,
     NikaConfig,
     RuntimePathsConfig,
     home_layout,
     load_nika_config,
 )
-from nika.contracts import ApprovalScope, IngressSource, StateSyncState
+from nika.contracts import (
+    ApprovalScope,
+    IngressSource,
+    SessionIdentity,
+    SpecialistId,
+    StateSyncState,
+    TaskKind,
+)
 from nika.daemon.assembly import (
     _DECLARED_TOOL_SPECS,
     ALL_DECLARED_TOOLS,
     _configured_ws_bridge,
+    _tool_backend_hint,
+    build_configured_serve_runtime,
 )
 from nika.daemon.lifecycle import (
     ServeSpec,
     _load_serve_assets,
     _resolve_serve_spec,
 )
+from nika.db import NikaLedger
 from nika.dreaming import DreamingEngine, should_run_catchup
+from nika.extensions import FilesystemExtensionEngine
 from nika.feishu import (
     CardState,
     LarkApiFeishuTransport,
@@ -64,11 +80,14 @@ from nika.feishu_live import (
 )
 from nika.ledger_records import APPROVAL_SCOPES
 from nika.models import RoutingModelProvider
+from nika.orchestration import CONSULT_FORBIDDEN_TOOLS
 from nika.scheduler import NikaScheduler
 from nika.tools import WIKI_GIT_LOCK
 from nika.trace_tools import purge_eligible_threads
 from nika.wiki import WIKI_TOOL_SPEC
 from nika.wiki_registry import WIKI_PROPOSE_SPEC
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _runtime(
@@ -506,3 +525,135 @@ def test_shared_vocabulary_defaults_and_tool_specs(tmp_path: Path) -> None:
         == DEFAULT_LARK_CLI_CONFIG
     )
     assert IngressSource.FEISHU_DM.value == "feishu_dm"
+
+
+def test_device_link_config_parsing_and_validation(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text("", encoding="utf-8")
+    assert load_nika_config(config_path).device_link is None
+
+    config_path.write_text(
+        '[device_link]\nhub_url = "https://hub.example:8443"\n',
+        encoding="utf-8",
+    )
+    parsed = load_nika_config(config_path).device_link
+    assert parsed is not None
+    assert parsed.hub_url == "https://hub.example:8443"
+    assert parsed.binary == DEFAULT_DEVICE_LINK_BINARY
+    assert parsed.token_env == DEFAULT_DEVICE_LINK_TOKEN_ENV
+    assert parsed.ca_path is None
+
+    config_path.write_text("[device_link]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="hub_url"):
+        load_nika_config(config_path)
+
+
+@pytest.fixture
+def _fake_dl_binary(tmp_path: Path) -> Path:
+    fake_dl = tmp_path / "dl"
+    fake_dl.write_text(
+        "#!/bin/sh\n"
+        'echo \'[{"name":"mac","status":"alive","os":"darwin","arch":"arm64",'
+        '"shell":"/bin/zsh","expires_at":null,'
+        '"last_seen":"2026-12-01T00:00:00Z"}]\'\n',
+        encoding="utf-8",
+    )
+    fake_dl.chmod(0o755)
+    return fake_dl
+
+
+async def test_device_link_production_assembly_and_consult_guard(
+    tmp_path: Path, _fake_dl_binary: Path
+) -> None:
+    assert {"device_link", "device_transfer"} <= set(ALL_DECLARED_TOOLS)
+    assert "device_link" in _tool_backend_hint("device_link")
+
+    store = SQLiteEventStore(str(tmp_path / "dl.db"))
+    ledger = NikaLedger(tmp_path / "dl.db")
+    async with httpx.AsyncClient() as http:
+        enabled = build_configured_serve_runtime(
+            repo_root=REPO_ROOT,
+            cfg=NikaConfig(
+                runtime=_runtime(tmp_path),
+                device_link=DeviceLinkConfig(
+                    hub_url="https://hub.example:8443",
+                    binary=str(_fake_dl_binary),
+                ),
+            ),
+            store=store,
+            ledger=ledger,
+            extension_engine=FilesystemExtensionEngine(
+                tmp_path / "extensions"
+            ),
+            env={"NIKA_DL_TOKEN": "tok"},
+            callback_http=http,
+        )
+        names = {s.name for s in enabled.runtime.catalog()}
+        assert {"device_link", "device_transfer"} <= names
+        listed = await enabled.runtime.invoke_direct(
+            "device_link", {"action": "ls"}
+        )
+        assert not listed.is_error
+        assert json.loads(listed.content)[0]["name"] == "mac"
+        for specialist in (
+            SpecialistId.MAIN,
+            SpecialistId.TOP_TALENT,
+            SpecialistId.CODER,
+            SpecialistId.DOC_RESEARCH,
+            SpecialistId.EVAL,
+        ):
+            assert {"device_link", "device_transfer"} <= enabled.packs[
+                specialist
+            ].tools
+
+        assert {"device_link", "device_transfer"} <= set(
+            CONSULT_FORBIDDEN_TOOLS
+        )
+        consult_id = SessionIdentity(
+            session_id="s_consult",
+            task_id="t_consult",
+            specialist=SpecialistId.CODER,
+            kind=TaskKind.CONSULT,
+            depth=1,
+        )
+        allowed = enabled.packs[SpecialistId.CODER].tools - frozenset(
+            CONSULT_FORBIDDEN_TOOLS
+        )
+        scoped = enabled.runtime.scope(consult_id, allowed)
+        vetoed = await scoped.execute(
+            ToolCall(
+                call_id="c1",
+                name="device_link",
+                arguments='{"action":"ls"}',
+            ),
+            {"action": "ls"},
+            session_id="s_consult",
+            turn=1,
+            step=1,
+            cancel=asyncio.Event(),
+        )
+        assert isinstance(vetoed, Completed)
+        assert vetoed.is_error
+
+        disabled = build_configured_serve_runtime(
+            repo_root=REPO_ROOT,
+            cfg=NikaConfig(runtime=_runtime(tmp_path)),
+            store=store,
+            ledger=ledger,
+            extension_engine=FilesystemExtensionEngine(
+                tmp_path / "extensions"
+            ),
+            env={},
+            callback_http=http,
+        )
+        disabled_names = {s.name for s in disabled.runtime.catalog()}
+        assert "device_link" not in disabled_names
+        assert "device_transfer" not in disabled_names
+        assert "device_link" not in disabled.packs[SpecialistId.CODER].tools
+        local = await disabled.runtime.invoke_direct(
+            "bash", {"command": "echo ok"}
+        )
+        assert not local.is_error and "ok" in local.content
+
+    store.close()
+    await ledger.close()

@@ -31,6 +31,7 @@ from nika.contracts import (
     SpecialistId,
     TaskStatus,
 )
+from nika.daemon.assembly import ALL_DECLARED_TOOLS
 from nika.db import NikaLedger
 from nika.delivery import SchedulerDeps
 from nika.eval.fixtures import (
@@ -277,6 +278,7 @@ def load_integration_packs(
     return load_specialist_packs(
         REPO_ROOT / "specialists",
         available_tools=[
+            *ALL_DECLARED_TOOLS,
             *(spec.name for spec in runtime.catalog()),
             *extra_tools,
             *ORCHESTRATION_TOOLS,

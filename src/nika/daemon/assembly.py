@@ -20,6 +20,13 @@ from ..attachments import (
 from ..auth import SingleUserAuth
 from ..config import NikaConfig
 from ..db import NikaLedger
+from ..device_link import (
+    DEVICE_LINK_SPEC,
+    DEVICE_TRANSFER_SPEC,
+    DeviceLinkRunner,
+    register_device_link_tools,
+    register_device_transfer_tools,
+)
 from ..events import OutputEventBus
 from ..extensions import FilesystemExtensionEngine
 from ..feishu import (
@@ -104,6 +111,8 @@ _DECLARED_TOOL_SPECS = (
     DISPATCH_TOOL_SPEC,
     REPORT_TASK_SPEC,
     CONSULT_PEER_SPEC,
+    DEVICE_LINK_SPEC,
+    DEVICE_TRANSFER_SPEC,
 )
 ALL_DECLARED_TOOLS = tuple(spec.name for spec in _DECLARED_TOOL_SPECS)
 
@@ -453,6 +462,23 @@ def _register_configured_feishu_doc_tools(
         register_feishu_doc_tools(runtime, doc_transport)
 
 
+def _configured_device_link_runner(
+    cfg: NikaConfig, env: Mapping[str, str]
+) -> DeviceLinkRunner | None:
+    dl_cfg = cfg.device_link
+    if dl_cfg is None:
+        return None
+    explicit = Path(dl_cfg.binary).expanduser()
+    resolved: str | None
+    if explicit.is_file():
+        resolved = str(explicit.resolve())
+    else:
+        resolved = shutil.which(dl_cfg.binary)
+    if not resolved:
+        return None
+    return DeviceLinkRunner(replace(dl_cfg, binary=resolved), env=env)
+
+
 def _assemble_serve_tool_runtime(
     *,
     cfg: NikaConfig,
@@ -475,6 +501,7 @@ def _assemble_serve_tool_runtime(
         workspace_roots=cfg.workspace.roots,
         base_env=env,
     )
+    dl_runner = _configured_device_link_runner(cfg, env)
     register_workspace_tools(
         runtime,
         WorkspaceMount(
@@ -482,6 +509,7 @@ def _assemble_serve_tool_runtime(
             scratch_roots=(cfg.workspace.scratch_root,),
         ),
         base_env=env,
+        device_link=dl_runner,
     )
     _register_configured_wiki_tools(runtime, cfg, wiki_registry)
     _register_configured_feishu_doc_tools(
@@ -490,6 +518,9 @@ def _assemble_serve_tool_runtime(
         transport=feishu_doc_transport,
     )
     _register_configured_pocket_tools(runtime, env, callback_http)
+    if dl_runner is not None:
+        register_device_link_tools(runtime, dl_runner)
+        register_device_transfer_tools(runtime, dl_runner)
     extension_engine.bind_runtime(runtime)
     extension_engine.register_dynamic_tools(runtime)
     return runtime
@@ -569,6 +600,8 @@ def _tool_backend_hint(tool: str) -> str:
         return "install and authenticate lark-cli"
     if tool == "pocket":
         return "set both NIKA_POCKET_BASE_URL and NIKA_POCKET_TOKEN"
+    if tool in {"device_link", "device_transfer"}:
+        return "install dl and configure [device_link].hub_url"
     return "register its backend or remove it from the specialist route"
 
 

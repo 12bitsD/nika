@@ -129,6 +129,8 @@ def _all_packs() -> dict[SpecialistId, Any]:
             "edit",
             "grep",
             "bash",
+            "device_link",
+            "device_transfer",
             "feishu_doc",
             "pocket",
             "session_ctl",

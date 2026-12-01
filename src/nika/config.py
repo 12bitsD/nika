@@ -68,6 +68,9 @@ DEFAULT_ASR_MODEL_ID = "whisper-1"
 DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS = 24
 DEFAULT_MODEL_ALIAS = "fast"
 DEFAULT_LARK_CLI_CONFIG = Path("~/.lark-cli/config.json")
+DEFAULT_DEVICE_LINK_BINARY = "dl"
+DEFAULT_DEVICE_LINK_TOKEN_ENV = "NIKA_DL_TOKEN"
+DEFAULT_DEVICE_LINK_STATE_DIR = Path("~/.device-link/hub")
 
 
 @dataclass(frozen=True)
@@ -165,6 +168,15 @@ class SpecialistRouteConfig:
 
 
 @dataclass(frozen=True)
+class DeviceLinkConfig:
+    hub_url: str
+    binary: str = DEFAULT_DEVICE_LINK_BINARY
+    ca_path: Path | None = None
+    state_dir: Path = DEFAULT_DEVICE_LINK_STATE_DIR
+    token_env: str = DEFAULT_DEVICE_LINK_TOKEN_ENV
+
+
+@dataclass(frozen=True)
 class McpServerConfig:
     name: str
     command: tuple[str, ...] = ()
@@ -188,6 +200,7 @@ class NikaConfig:
         default_factory=dict
     )
     mcp_servers: Mapping[str, McpServerConfig] = field(default_factory=dict)
+    device_link: DeviceLinkConfig | None = None
 
 
 def _expand(raw: str | Path) -> Path:
@@ -409,6 +422,27 @@ def _parse_mcp_servers(
     return out
 
 
+def _parse_device_link(
+    raw: Mapping[str, Any] | None,
+) -> DeviceLinkConfig | None:
+    if raw is None:
+        return None
+    defaults = DeviceLinkConfig(hub_url="")
+    hub_url = str(raw.get("hub_url", "")).strip()
+    if not hub_url:
+        raise ValueError("[device_link].hub_url is required")
+    raw_ca = str(raw.get("ca_path", "")).strip()
+    return DeviceLinkConfig(
+        hub_url=hub_url,
+        binary=str(raw.get("binary", defaults.binary)).strip()
+        or defaults.binary,
+        ca_path=_expand(raw_ca) if raw_ca else None,
+        state_dir=_expand(raw.get("state_dir", defaults.state_dir)),
+        token_env=str(raw.get("token_env", defaults.token_env)).strip()
+        or defaults.token_env,
+    )
+
+
 def _section(raw: Mapping[str, Any], key: str) -> Mapping[str, Any]:
     val = raw.get(key)
     return val if isinstance(val, Mapping) else {}
@@ -526,4 +560,7 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
         ),
         specialists=_parse_specialists(_section(raw, "specialists")),
         mcp_servers=_parse_mcp_servers(_section(raw, "mcp")),
+        device_link=_parse_device_link(
+            _section(raw, "device_link") if "device_link" in raw else None
+        ),
     )

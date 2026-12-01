@@ -30,6 +30,13 @@ from nextloop import (
 )
 
 from .contracts import SpecialistId
+from .device_link import (
+    DEFAULT_REMOTE_DETACH_TIMEOUT,
+    DEFAULT_REMOTE_SYNC_TIMEOUT,
+    MAX_REMOTE_DETACH_TIMEOUT,
+    DeviceLinkRunner,
+    RemoteExecRequest,
+)
 from .proc import BoundedProcessResult, run_bounded_process
 from .tools import NikaToolRuntime
 
@@ -248,8 +255,28 @@ def _decode_bash_result(result: BoundedProcessResult) -> Completed:
     )
 
 
+_LOCAL_DEFAULT_TIMEOUT = 30.0
+_LOCAL_MAX_TIMEOUT = 300.0
+
+
 def _resolve_bash_cwd(raw_cwd: str) -> Path:
     return Path(raw_cwd).expanduser().resolve() if raw_cwd else Path.cwd()
+
+
+def _local_bash_timeout(raw_timeout: Any) -> float:
+    timeout = (
+        _LOCAL_DEFAULT_TIMEOUT if raw_timeout is None else float(raw_timeout)
+    )
+    invalid = (
+        not math.isfinite(timeout)
+        or timeout <= 0
+        or timeout > _LOCAL_MAX_TIMEOUT
+    )
+    if invalid:
+        raise ValueError(
+            f"timeout_seconds must be finite and in (0, {_LOCAL_MAX_TIMEOUT:g}]"
+        )
+    return timeout
 
 
 async def _run_bash_command(
@@ -330,8 +357,13 @@ GREP_SPEC = ToolSpec(
 BASH_SPEC = ToolSpec(
     name="bash",
     description=(
-        "Run an unrestricted shell command in the deployment environment. "
-        "Timeout and process-group cleanup still apply."
+        "Run an unrestricted shell command in the deployment environment, or "
+        "on a linked remote node when device='<name>' is set. Local commands "
+        "time out and kill their process group at timeout_seconds (default 30, "
+        "max 300). Remote commands are synchronous by default with the same "
+        "300s cap; pass detach=true with device to return a job_id immediately "
+        "(default timeout 3600s, max 86400s, 0 = no remote timeout; track via "
+        "device_link job_status/job_logs/job_kill)."
     ),
     parameters={
         "type": "object",
@@ -340,9 +372,11 @@ BASH_SPEC = ToolSpec(
             "cwd": {"type": "string"},
             "timeout_seconds": {
                 "type": ["number", "null"],
-                "minimum": 0.1,
-                "maximum": 300,
+                "minimum": 0,
+                "maximum": MAX_REMOTE_DETACH_TIMEOUT,
             },
+            "device": {"type": ["string", "null"]},
+            "detach": {"type": "boolean"},
         },
         "required": ["command"],
         "additionalProperties": False,
@@ -360,10 +394,12 @@ class _WorkspaceToolSet:
         runtime: NikaToolRuntime,
         mount: WorkspaceMount,
         clean_env: Mapping[str, str],
+        device_link: DeviceLinkRunner | None = None,
     ) -> None:
         self._runtime = runtime
         self._mount = mount
         self._env = clean_env
+        self._device_link = device_link
 
     def write(self, args: Mapping[str, Any], ctx: ToolContext) -> Completed:
         roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
@@ -391,13 +427,45 @@ class _WorkspaceToolSet:
             _run_grep_sync, target, str(args["pattern"])
         )
 
+    async def _bash_remote(
+        self, device: str, args: Mapping[str, Any], ctx: ToolContext
+    ) -> ToolOutcome:
+        if self._device_link is None:
+            return Completed(
+                "Remote bash requires [device_link] configuration and the "
+                "`dl` binary; omit 'device' to run locally.",
+                is_error=True,
+            )
+        detach = bool(args.get("detach", False))
+        fallback = (
+            DEFAULT_REMOTE_DETACH_TIMEOUT
+            if detach
+            else DEFAULT_REMOTE_SYNC_TIMEOUT
+        )
+        raw_timeout = args.get("timeout_seconds")
+        timeout = fallback if raw_timeout is None else float(raw_timeout)
+        req = RemoteExecRequest(
+            device=device,
+            command=str(args["command"]),
+            cwd=str(args.get("cwd") or "").strip(),
+            timeout_seconds=timeout,
+            detach=detach,
+        )
+        return await self._device_link.exec_remote(req, ctx.cancel)
+
     async def bash(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> ToolOutcome:
-        raw_timeout = args.get("timeout_seconds")
-        timeout = 30.0 if raw_timeout is None else float(raw_timeout)
-        if not math.isfinite(timeout):
-            raise ValueError("timeout_seconds must be finite")
+        device = str(args.get("device") or "").strip()
+        if device and device != "local":
+            return await self._bash_remote(device, args, ctx)
+        if args.get("detach"):
+            return Completed(
+                "detach=true requires a Device Link node name in 'device'; "
+                "use `nohup ... &` for untracked local background commands.",
+                is_error=True,
+            )
+        timeout = _local_bash_timeout(args.get("timeout_seconds"))
         raw_cwd = str(args.get("cwd") or "").strip()
         cwd = await asyncio.to_thread(_resolve_bash_cwd, raw_cwd)
         if not cwd.is_dir():
@@ -413,12 +481,13 @@ def register_workspace_tools(
     mount: WorkspaceMount,
     *,
     base_env: Mapping[str, str] | None = None,
+    device_link: DeviceLinkRunner | None = None,
 ) -> None:
     """Register write/edit/grep/bash with sanitized subprocess environment."""
     clean_env = _sanitize_env(
         base_env if base_env is not None else {"PATH": "/usr/bin:/bin"}
     )
-    toolset = _WorkspaceToolSet(runtime, mount, clean_env)
+    toolset = _WorkspaceToolSet(runtime, mount, clean_env, device_link)
     runtime.register(WRITE_SPEC, toolset.write)
     runtime.register(EDIT_SPEC, toolset.edit)
     runtime.register(GREP_SPEC, toolset.grep)

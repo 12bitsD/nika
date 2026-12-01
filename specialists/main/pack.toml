@@ -7,6 +7,8 @@ tools = [
   "read",
   "grep",
   "bash",
+  "device_link",
+  "device_transfer",
   "pocket",
   "feishu_doc",
   "session_ctl",
