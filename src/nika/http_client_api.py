@@ -24,26 +24,29 @@ from .contracts import (
 from .http_auth import _require_web_auth
 from .http_errors import (
     CACHE_NO_CACHE,
+    ERR_ATTACHMENT_NOT_FOUND,
     ERR_ATTACHMENTS_UNAVAILABLE,
+    ERR_EMPTY_MESSAGE,
+    ERR_EVENT_BUS_NOT_CONFIGURED,
+    ERR_INVALID_ACTION,
+    ERR_INVALID_ATTACHMENT_IDS,
     ERR_INVALID_JSON,
+    ERR_SCHEDULER_UNAVAILABLE,
 )
+from .http_io import _parse_ascii_uint, _parse_json_object, _str_field
 from .http_sse import (
     _event_wire_dict,
     _parse_after_seq,
     _read_history_events,
     _sse_event_stream,
 )
-from .webhook_ingress import (
-    _parse_ascii_uint,
-    _parse_json_object,
-    _str_field,
-)
+from .ledger_records import TaskRecord, ThreadRecord
 
 if TYPE_CHECKING:
     from .http_app import HttpDaemonDeps
 
 
-def _turn_wire_dict(task: Any) -> dict[str, Any]:
+def _turn_wire_dict(task: TaskRecord) -> dict[str, Any]:
     return {
         "task_id": task.task_id,
         "prompt": task.prompt,
@@ -53,7 +56,7 @@ def _turn_wire_dict(task: Any) -> dict[str, Any]:
     }
 
 
-def _thread_wire_dict(row: Any, title: str) -> dict[str, Any]:
+def _thread_wire_dict(row: ThreadRecord, title: str) -> dict[str, Any]:
     return {
         "thread_key": row.thread_key,
         "title": title,
@@ -61,7 +64,6 @@ def _thread_wire_dict(row: Any, title: str) -> dict[str, Any]:
         "workspace": row.workspace,
         "active_task_id": row.active_task_id,
         "last_specialist": row.last_specialist,
-        "focus_specialist": getattr(row, "focus_specialist", "main"),
         "archived_at": row.archived_at,
         "updated_at": row.updated_at,
     }
@@ -85,7 +87,7 @@ def _resolve_message_attachments(
 ) -> tuple[tuple[Any, ...], Response | None]:
     if raw_ids is not None and not isinstance(raw_ids, list):
         return (), JSONResponse(
-            {"error": "invalid_attachment_ids"}, status_code=400
+            {"error": ERR_INVALID_ATTACHMENT_IDS}, status_code=400
         )
     if raw_ids and deps.attachments is None:
         return (), JSONResponse(
@@ -94,10 +96,10 @@ def _resolve_message_attachments(
     refs = _resolve_attachment_refs(deps, raw_ids)
     if isinstance(raw_ids, list) and len(refs) != len(raw_ids):
         return (), JSONResponse(
-            {"error": "attachment_not_found"}, status_code=404
+            {"error": ERR_ATTACHMENT_NOT_FOUND}, status_code=404
         )
     if not text and not refs:
-        return (), JSONResponse({"error": "empty_message"}, status_code=400)
+        return (), JSONResponse({"error": ERR_EMPTY_MESSAGE}, status_code=400)
     return refs, None
 
 
@@ -174,7 +176,10 @@ class ClientThreadApi:
             return JSONResponse({"threads": []})
         src = request.query_params.get("source") or None
         inc = request.query_params.get("include_archived") in ("1", "true")
-        rows = await deps.ledger.list_threads(source=src, include_archived=inc)
+        query = request.query_params.get("q") or None
+        rows = await deps.ledger.list_threads(
+            source=src, include_archived=inc, query=query
+        )
         titles = await deps.ledger.first_prompts_for_threads(
             [r.thread_key for r in rows]
         )
@@ -218,7 +223,7 @@ class ClientThreadApi:
             return deny
         if deps.scheduler is None:
             return JSONResponse(
-                {"error": "scheduler_unavailable"}, status_code=503
+                {"error": ERR_SCHEDULER_UNAVAILABLE}, status_code=503
             )
         payload, ok = _parse_json_object(await request.body())
         if not ok:
@@ -234,7 +239,7 @@ class ClientThreadApi:
             return deny
         if deps.scheduler is None:
             return JSONResponse(
-                {"error": "scheduler_unavailable"}, status_code=503
+                {"error": ERR_SCHEDULER_UNAVAILABLE}, status_code=503
             )
         payload, ok = _parse_json_object(await request.body())
         if not ok:
@@ -242,7 +247,7 @@ class ClientThreadApi:
         try:
             kind = ControlActionKind(_str_field(payload, "action").lower())
         except ValueError:
-            return JSONResponse({"error": "invalid_action"}, status_code=400)
+            return JSONResponse({"error": ERR_INVALID_ACTION}, status_code=400)
         res = await deps.scheduler.apply_control(
             ControlAction(
                 action=kind,
@@ -263,7 +268,7 @@ class ClientThreadApi:
             return deny
         if deps.event_bus is None:
             return JSONResponse(
-                {"error": "event_bus_not_configured"}, status_code=503
+                {"error": ERR_EVENT_BUS_NOT_CONFIGURED}, status_code=503
             )
         tk = str(request.path_params["thread_key"])
         after = _parse_after_seq(request)

@@ -17,8 +17,13 @@ from .attachments import (
     MAX_ATTACHMENT_BYTES,
 )
 from .http_auth import _require_web_auth
-from .http_errors import ERR_ATTACHMENTS_UNAVAILABLE, ERR_PAYLOAD_TOO_LARGE
-from .webhook_ingress import (
+from .http_errors import (
+    ERR_ATTACHMENTS_UNAVAILABLE,
+    ERR_MISSING_FILE,
+    ERR_NOT_FOUND,
+    ERR_PAYLOAD_TOO_LARGE,
+)
+from .http_io import (
     _bounded_multipart_request,
     _content_length_exceeds,
     _PayloadTooLargeError,
@@ -35,7 +40,7 @@ async def _store_attachment_form(
 ) -> Response:
     file_obj = form.get("file")
     if file_obj is None or not hasattr(file_obj, "read"):
-        return JSONResponse({"error": "missing_file"}, status_code=400)
+        return JSONResponse({"error": ERR_MISSING_FILE}, status_code=400)
     content = await file_obj.read(MAX_ATTACHMENT_BYTES + 1)
     if len(content) > MAX_ATTACHMENT_BYTES:
         return JSONResponse({"error": ERR_PAYLOAD_TOO_LARGE}, status_code=413)
@@ -118,15 +123,15 @@ class AttachmentApi:
         if deny is not None:
             return deny
         if deps.attachments is None:
-            return JSONResponse({"error": "not_found"}, status_code=404)
+            return JSONResponse({"error": ERR_NOT_FOUND}, status_code=404)
         raw_id = str(request.path_params["attachment_id"])
         ref = deps.attachments.get_ref(raw_id)
         if ref is None:
-            return JSONResponse({"error": "not_found"}, status_code=404)
+            return JSONResponse({"error": ERR_NOT_FOUND}, status_code=404)
         try:
             path = deps.attachments.resolve_path(ref)
         except FileNotFoundError:
-            return JSONResponse({"error": "not_found"}, status_code=404)
+            return JSONResponse({"error": ERR_NOT_FOUND}, status_code=404)
         return FileResponse(
             path, media_type=ref.mime_type, filename=ref.filename
         )

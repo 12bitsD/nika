@@ -29,12 +29,10 @@ from .feishu import FeishuAdapter
 from .http_attachments import AttachmentApi
 from .http_auth import _auth_routes
 from .http_client_api import ClientThreadApi
-from .http_sse import _sse_event_stream as _sse_event_stream
 from .http_webhooks import _build_feishu_route, _build_pocket_route
 from .pocket import PocketAdapter
 from .scheduler import NikaScheduler
 from .web_ui import create_static_app, load_web_asset
-from .webhook_ingress import _parse_ascii_uint as _parse_ascii_uint
 
 logger = logging.getLogger(__name__)
 

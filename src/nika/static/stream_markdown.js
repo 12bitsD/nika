@@ -25,15 +25,15 @@ function openFence(text) {
 }
 
 export function smoothStreamingText(text) {
-  const trimmed = String(text ?? '')
+  const raw = String(text ?? '');
+  const fence = openFence(raw);
+  if (fence) {
+    const sep = raw.endsWith('\n') ? '' : '\n';
+    return raw + sep + fence;
+  }
+  return raw
     .replace(PARTIAL_FENCE_RE, '$1')
     .replace(PENDING_TABLE_RE, '$1');
-  const fence = openFence(trimmed);
-  if (!fence) {
-    return trimmed;
-  }
-  const sep = trimmed.endsWith('\n') ? '' : '\n';
-  return trimmed + sep + fence;
 }
 
 function buildBlockElement(doc, html) {

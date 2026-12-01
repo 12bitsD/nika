@@ -10,14 +10,12 @@ from starlette.routing import Route
 
 from .auth import SESSION_COOKIE_NAME, is_https_request
 from .http_errors import (
+    ERR_AUTH_NOT_CONFIGURED,
     ERR_INVALID_JSON,
     ERR_PAYLOAD_TOO_LARGE,
     ERR_UNAUTHORIZED,
 )
-from .webhook_ingress import (
-    _parse_json_object,
-    _read_bounded_body,
-)
+from .http_io import _parse_json_object, _read_bounded_body
 
 if TYPE_CHECKING:
     from .http_app import HttpDaemonDeps
@@ -44,7 +42,7 @@ def _require_web_auth(
     deps: HttpDaemonDeps, request: Request
 ) -> Response | None:
     if deps.auth is None:
-        return JSONResponse({"error": "auth_not_configured"}, status_code=503)
+        return JSONResponse({"error": ERR_AUTH_NOT_CONFIGURED}, status_code=503)
     tok = request.cookies.get(SESSION_COOKIE_NAME, "")
     if not deps.auth.verify_token(tok):
         return JSONResponse({"error": ERR_UNAUTHORIZED}, status_code=401)
@@ -55,7 +53,7 @@ def _auth_routes(deps: HttpDaemonDeps) -> list[Route]:
     async def handle_login(request: Request) -> Response:
         if deps.auth is None:
             return JSONResponse(
-                {"error": "auth_not_configured"}, status_code=503
+                {"error": ERR_AUTH_NOT_CONFIGURED}, status_code=503
             )
         body, within_limit = await _read_bounded_body(request, MAX_LOGIN_BYTES)
         if not within_limit:

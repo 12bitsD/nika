@@ -1,6 +1,5 @@
-import { CONTROL_PATH, IDS, threadApiUrl } from './store.js';
-
-const JSON_HEADERS = { 'Content-Type': 'application/json' };
+import { postControl } from './controls.js';
+import { IDS } from './store.js';
 
 export class ThreadActions {
   constructor(doc, deps) {
@@ -12,11 +11,7 @@ export class ThreadActions {
     this.deps.closePalette();
     const tk = this.deps.currentThread();
     try {
-      const r = await this.deps.api(threadApiUrl(tk, CONTROL_PATH), {
-        method: 'POST',
-        headers: JSON_HEADERS,
-        body: JSON.stringify({ action: 'archive' }),
-      });
+      const r = await postControl(tk, { action: 'archive' }, this.deps.api);
       const d = await r.json().catch(() => ({}));
       if (!r.ok || d.ok === false) {
         this.deps.notify('归档失败: ' + String(r.status) + '；请重试');
@@ -38,16 +33,9 @@ export class ThreadActions {
       const sameThread = this.deps.currentThread() === tk;
       return sameThread && this.deps.session.generation === gen;
     };
+    const body = { action: 'decide', decision, approval_id: approval };
     try {
-      const r = await this.deps.api(threadApiUrl(tk, CONTROL_PATH), {
-        method: 'POST',
-        headers: JSON_HEADERS,
-        body: JSON.stringify({
-          action: 'decide',
-          decision,
-          approval_id: approval,
-        }),
-      });
+      const r = await postControl(tk, body, this.deps.api);
       const d = await r.json().catch(() => ({}));
       if (!r.ok || !d.ok) {
         if (isCurrent()) {
@@ -76,10 +64,10 @@ export class ThreadActions {
 
   toggleArchived() {
     const model = this.deps.model;
-    model.showArchived = !model.showArchived;
+    const showArchived = model.toggleArchived();
     const btn = this.doc.getElementById(IDS.archToggleBtn);
-    btn.classList.toggle('active', model.showArchived);
-    btn.textContent = model.showArchived ? '[arch ✓]' : '[arch]';
+    btn.classList.toggle('active', showArchived);
+    btn.textContent = showArchived ? '[arch ✓]' : '[arch]';
     this.deps.refreshThreads();
   }
 }

@@ -23,6 +23,7 @@ export class ComposerController {
     this.mWsInput = doc.getElementById('mWsInput');
     this.fileInput = doc.getElementById('fileInput');
     this.pendingByThread = new Map();
+    this.submitting = false;
     this.workspace = readText(STORAGE_KEYS.workspace, '');
     this.updateWsUi();
   }
@@ -244,6 +245,9 @@ export class ComposerController {
   }
 
   async submit(threadKey, isCurrent) {
+    if (this.submitting) {
+      return;
+    }
     const text = this.input.value.trim();
     if (text.startsWith('/') && this.trySlashCommand(text)) {
       this.clear();
@@ -253,6 +257,7 @@ export class ComposerController {
     if (!text && !atts.length) {
       return;
     }
+    this.submitting = true;
     try {
       const res = await this.postMessage(
         threadKey,
@@ -267,6 +272,8 @@ export class ComposerController {
       this.hooks.onSettled();
     } catch (err) {
       this.reportIfCurrent(isCurrent, '发送失败: 网络错误；草稿和附件已保留');
+    } finally {
+      this.submitting = false;
     }
   }
 

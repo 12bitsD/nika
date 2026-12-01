@@ -41,7 +41,7 @@ export function createComposerHooks(app) {
 }
 
 function rootCommands(app) {
-  return buildRootCommands(() => createPaletteActions(app).getContext(), {
+  return buildRootCommands(() => app.paletteActions.getContext(), {
     newSession: () => app.nav.newSession(),
     openPalette: (mode) => app.palette.open(mode),
     focusWorkspace: () => app.focusWorkspace(),

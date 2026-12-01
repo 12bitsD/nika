@@ -10,10 +10,10 @@ export class ThreadNavigator {
   constructor(initialThread, deps) {
     this.curThread = initialThread;
     this.deps = deps;
-    this.deps.model.curThread = initialThread;
+    this.deps.model.select(initialThread);
   }
 
-  async refresh() {
+  async refresh(query) {
     const { model, api, palette } = this.deps;
     const qs = new URLSearchParams();
     if (model.sourceFilter) {
@@ -21,6 +21,10 @@ export class ThreadNavigator {
     }
     if (model.showArchived) {
       qs.set('include_archived', '1');
+    }
+    const term = String(query ?? '').trim();
+    if (term) {
+      qs.set('q', term);
     }
     try {
       const r = await api('/api/threads?' + qs);
@@ -70,7 +74,7 @@ export class ThreadNavigator {
   }
 
   selectSource(src) {
-    this.deps.model.sourceFilter = src;
+    this.deps.model.setSource(src);
     syncSourceTabs(this.deps.doc, src);
     void this.refresh();
   }
@@ -103,9 +107,9 @@ export class ThreadNavigator {
   }
 
   open(tk) {
-    const { feed, session, composer } = this.deps;
+    const { feed, session, composer, model } = this.deps;
     this.curThread = tk;
-    this.deps.model.curThread = tk;
+    model.select(tk);
     const targetHash = '#' + encodeURIComponent(tk);
     if (location.hash !== targetHash) {
       history.replaceState(null, '', targetHash);

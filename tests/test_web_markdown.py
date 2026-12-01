@@ -116,6 +116,8 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
         "  absolute: check('style', 'POSITION : absolute; z-index:1'),\n"
         "  zindex: check('style', 'z-index: 9999'),\n"
         "  expr: check('style', 'width:expression(alert(1))'),\n"
+        "  hexFixed: check('style', 'p\\\\6f sition:fixed;inset:0'),\n"
+        "  hexZ: check('style', 'z\\\\2d index:9999'),\n"
         "  href: check('href', 'https://example.com'),\n"
         "}));"
     )
@@ -125,4 +127,6 @@ def test_sanitize_guards_block_overlay_styles_and_raw_ids() -> None:
     assert out["absolute"] is False
     assert out["zindex"] is False
     assert out["expr"] is False
+    assert out["hexFixed"] is False
+    assert out["hexZ"] is False
     assert out["href"] is True

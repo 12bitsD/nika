@@ -12,8 +12,8 @@ export function threadFromHash() {
   }
 }
 
-export function postControl(threadKey, payload) {
-  return fetch(threadApiUrl(threadKey, CONTROL_PATH), {
+export function postControl(threadKey, payload, api = fetch) {
+  return api(threadApiUrl(threadKey, CONTROL_PATH), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),

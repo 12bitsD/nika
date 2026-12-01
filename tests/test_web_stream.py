@@ -55,6 +55,76 @@ def test_stream_keeps_pipe_operator_paragraph_visible() -> None:
     assert out["trailingPipe"] == "前言\n\n"
 
 
+def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        "process.stdout.write(JSON.stringify(\n"
+        "  smoothStreamingText('```python\\n\\nflags = a |')));"
+    )
+    assert out == "```python\n\nflags = a |\n```"
+
+
+def test_decision_and_report_not_overwritten_by_pending_delta_frame() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const rafs = new Map();\n"
+        "let nextId = 1;\n"
+        "globalThis.requestAnimationFrame = (fn) => {\n"
+        "  const id = nextId++; rafs.set(id, fn); return id;\n"
+        "};\n"
+        "globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "const emit = (kind, task_id, payload) => feed.applyEvent({\n"
+        "  kind, task_id, specialist: 'main', payload, seq: 1,\n"
+        "});\n"
+        "emit('text_delta', 'a', { delta: 'partial draft' });\n"
+        "emit('need_decision', 'a', { approval_id: 'ap1', text: 'approve wiki?' });\n"
+        "emit('text_delta', 'b', { delta: 'report partial' });\n"
+        "emit('agent_report', 'b', { text: 'final peer report' });\n"
+        "for (const fn of rafs.values()) { fn(); }\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  bodyA: feed.turns.get('a').body?.innerHTML || '',\n"
+        "  bodyB: feed.turns.get('b').body?.innerHTML || '',\n"
+        "}));"
+    )
+    assert "approve wiki?" in out["bodyA"]
+    assert "partial draft" not in out["bodyA"]
+    assert "final peer report" in out["bodyB"]
+    assert "report partial" not in out["bodyB"]
+
+
+def test_concurrent_running_state_stays_until_all_tasks_settle() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const states = [];\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: (r, l) => states.push(r ? 'run' : 'idle:' + l),\n"
+        "  onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "const emit = (kind, task_id, payload) => feed.applyEvent({\n"
+        "  kind, task_id, specialist: 'main', payload, seq: 1,\n"
+        "});\n"
+        "emit('step', 'a', { step: 1, status: 'running' });\n"
+        "emit('step', 'b', { step: 1, status: 'running' });\n"
+        "emit('final', 'a', { text: 'done A' });\n"
+        "const afterA = states[states.length - 1];\n"
+        "emit('need_decision', 'b', { approval_id: 'ap1', text: 'ok?' });\n"
+        "const decisionLabel = feed.turns.get('b').stepsToggle.textContent;\n"
+        "emit('state_sync', 'b', { state: 'decided', source: 'feishu' });\n"
+        "emit('final', 'b', { text: 'done B' });\n"
+        "process.stdout.write(JSON.stringify({ afterA, decisionLabel, states }));"
+    )
+    assert out["afterA"] == "run"
+    assert "waiting" in out["decisionLabel"]
+    assert out["states"][-1].startswith("idle")
+
+
 def test_stream_view_reuses_settled_dom_and_updates_changed_tail() -> None:
     out = _run_node(
         f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
@@ -176,6 +246,31 @@ def test_code_copy_falls_back_when_async_clipboard_missing() -> None:
     assert out["calls"] == ["copy"]
     assert out["fallbackLabel"] == "[copied]"
     assert out["unsupportedLabel"] == "[failed]"
+
+
+def test_code_copy_falls_back_when_write_text_rejects() -> None:
+    out = _run_node(
+        f"import {{ CodePreviewController }} from '{_STATIC}code_preview.js';\n"
+        "const calls = [];\n"
+        "const doc = Object.assign({}, fakeDoc, {\n"
+        "  execCommand: () => { calls.push('copy'); return true; },\n"
+        "});\n"
+        "const feed = new FakeEl();\n"
+        "const block = feed.appendChild(new FakeEl('div'));\n"
+        "block.setAttribute('data-lang', 'python');\n"
+        "block.appendChild(new FakeEl('code')).textContent = 'x';\n"
+        "const btn = block.appendChild(new FakeEl('button'));\n"
+        "btn.setAttribute('data-code-copy', '');\n"
+        "const rejecting = {\n"
+        "  writeText: async () => { throw new Error('NotAllowedError'); },\n"
+        "};\n"
+        "new CodePreviewController(doc, feed, { clipboard: rejecting });\n"
+        "feed.listeners.click({ target: btn });\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "process.stdout.write(JSON.stringify({ calls, label: btn.textContent }));"
+    )
+    assert out["calls"] == ["copy"]
+    assert out["label"] == "[copied]"
 
 
 def test_smart_scroll_pauses_when_reading_up_and_resumes_on_pill() -> None:

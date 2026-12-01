@@ -103,11 +103,22 @@ const UNSAFE_STYLE_RE = new RegExp(
   'i',
 );
 
+function decodeCssEscapes(value) {
+  return value.replace(/\\([0-9a-fA-F]{1,6}\s?|[\s\S])/g, (_, esc) => {
+    const hex = esc.trim();
+    if (/^[0-9a-fA-F]{1,6}$/.test(hex)) {
+      return String.fromCodePoint(parseInt(hex, 16) || 0);
+    }
+    return esc;
+  });
+}
+
 export function guardAttribute(_node, data) {
   if (data.attrName !== 'style') {
     return;
   }
-  if (UNSAFE_STYLE_RE.test(String(data.attrValue || ''))) {
+  const decoded = decodeCssEscapes(String(data.attrValue || ''));
+  if (UNSAFE_STYLE_RE.test(decoded)) {
     data.keepAttr = false;
   }
 }

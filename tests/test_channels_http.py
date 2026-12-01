@@ -32,7 +32,6 @@ from support import (
 )
 
 import nika.auth as auth_module
-import nika.http_app as http_module
 from nika.attachments import AttachmentStore, OpenAiWhisperTranscriber
 from nika.auth import SingleUserAuth, verify_password_hash, write_auth_hash
 from nika.config import (
@@ -83,6 +82,8 @@ from nika.feishu_live import (
     parse_lark_card_action,
 )
 from nika.http_app import HttpDaemonDeps, NikaHttpServer, create_http_app
+from nika.http_io import _parse_ascii_uint
+from nika.http_sse import _sse_event_stream
 from nika.ledger_records import ChildTaskSpec
 from nika.packs import load_specialist_packs
 from nika.pocket import (
@@ -864,9 +865,9 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                     "/api/threads/web:t/history?after_seq=١"
                 )
                 assert history.status_code == 200
-                assert http_module._parse_ascii_uint("٩") is None
-                assert http_module._parse_ascii_uint("9" * 13) is None
-                assert http_module._parse_ascii_uint("12") == 12
+                assert _parse_ascii_uint("٩") is None
+                assert _parse_ascii_uint("9" * 13) is None
+                assert _parse_ascii_uint("12") == 12
     finally:
         await ledger.close()
 
@@ -1222,7 +1223,7 @@ async def test_sse_replay_paginates_beyond_two_hundred_events(
         request = cast(Any, SimpleNamespace(is_disconnected=_not_disconnected))
         chunks = [
             chunk
-            async for chunk in http_module._sse_event_stream(
+            async for chunk in _sse_event_stream(
                 bus, request, "web:long", after_seq=0, max_events=250
             )
         ]
@@ -1597,6 +1598,60 @@ async def test_thread_list_filters_feishu_family_on_server(
             assert [
                 t["thread_key"] for t in resp.json()["threads"]
             ] == ["feishu:thread:b"]
+    finally:
+        await ledger.close()
+
+
+async def test_thread_list_searches_beyond_default_limit_by_query(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "search.db")
+    auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
+    try:
+        await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="web:web:old:1",
+                source="web",
+                thread_key="web:old",
+                prompt="季度架构复盘纪要",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        for i in range(55):
+            await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"web:web:recent{i}:1",
+                    source="web",
+                    thread_key=f"web:recent{i}",
+                    prompt=f"daily task {i}",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+        app = create_http_app(
+            HttpDaemonDeps(
+                feishu_adapter=FeishuAdapter(
+                    scheduler=_m1_RecordingHttpScheduler(),
+                    allowlist=frozenset({"ou_owner"}),
+                ),
+                auth=auth,
+                ledger=ledger,
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+            recent = (await client.get("/api/threads")).json()["threads"]
+            assert "web:old" not in {t["thread_key"] for t in recent}
+            by_title = (
+                await client.get("/api/threads?q=架构复盘")
+            ).json()["threads"]
+            assert [t["thread_key"] for t in by_title] == ["web:old"]
+            by_key = (
+                await client.get("/api/threads?q=web:old")
+            ).json()["threads"]
+            assert [t["thread_key"] for t in by_key] == ["web:old"]
     finally:
         await ledger.close()
 

@@ -28,6 +28,7 @@ export class FeedView {
     this.bootBanner = null;
     this.mdRaf = 0;
     this.dirtyTurns = new Set();
+    this.activeTasks = new Set();
     this.approvalId = '';
     this.scroller = new SmartScrollController(doc, feedEl);
     this.codePreview = new CodePreviewController(doc, feedEl);
@@ -67,6 +68,7 @@ export class FeedView {
       this.mdRaf = 0;
     }
     this.dirtyTurns.clear();
+    this.activeTasks.clear();
     this.scroller.reset();
     this.feedEl.innerHTML = '';
     this.inner = this.doc.createElement('div');
@@ -152,17 +154,42 @@ export class FeedView {
     this.scroller.follow();
   }
 
+  syncRunning(specialist) {
+    if (this.activeTasks.size > 0) {
+      const spec = specialist || 'main';
+      this.hooks.onRunning(true, spec + ' · running');
+    } else if (this.approvalId) {
+      this.hooks.onRunning(false, 'waiting approval');
+    } else {
+      this.hooks.onRunning(false, '');
+    }
+  }
+
+  markActive(taskId, specialist) {
+    if (taskId) {
+      this.activeTasks.add(taskId);
+    }
+    this.syncRunning(specialist);
+  }
+
+  markInactive(taskId) {
+    if (taskId) {
+      this.activeTasks.delete(taskId);
+    }
+    this.syncRunning();
+  }
+
   onStep(ev) {
     const view = this.ensureTurn(ev.task_id, ev.specialist);
     view.recordStep(ev.payload || {});
-    this.hooks.onRunning(true, (ev.specialist || 'main') + ' · running');
+    this.markActive(ev.task_id, ev.specialist);
   }
 
   flushDirtyTurns() {
     const pending = [...this.dirtyTurns];
     this.dirtyTurns.clear();
     for (const view of pending) {
-      view.renderBody(view.rawText, { streaming: true });
+      view.flushStreaming();
     }
     if (pending.length) {
       this.scroller.follow();
@@ -171,8 +198,8 @@ export class FeedView {
 
   onDelta(ev) {
     const view = this.ensureTurn(ev.task_id, ev.specialist);
-    view.rawText += ev.payload?.delta || '';
-    this.hooks.onRunning(true, (ev.specialist || 'main') + ' · running');
+    view.appendDelta(ev.payload?.delta);
+    this.markActive(ev.task_id, ev.specialist);
     this.dirtyTurns.add(view);
     if (this.mdRaf) {
       return;
@@ -183,39 +210,41 @@ export class FeedView {
     });
   }
 
-  onFinal(ev) {
-    const view = this.ensureTurn(ev.task_id, ev.specialist);
+  settleTurn(view, text, label) {
     this.dirtyTurns.delete(view);
     if (this.mdRaf && this.dirtyTurns.size === 0) {
       cancelAnimationFrame(this.mdRaf);
       this.mdRaf = 0;
     }
-    view.rawText = ev.payload?.text || '';
-    view.renderBody(view.rawText);
-    view.settleSteps('done');
+    if (text) {
+      view.setBodyText(text);
+    }
+    view.settleSteps(label);
+  }
+
+  onFinal(ev) {
+    const view = this.ensureTurn(ev.task_id, ev.specialist);
+    this.activeTasks.delete(ev.task_id);
+    this.settleTurn(view, ev.payload?.text || '', 'done');
     this.clearApproval();
-    this.hooks.onRunning(false, '');
+    this.syncRunning();
     this.hooks.onSettled();
   }
 
   onAgentReport(ev) {
     const view = this.ensureTurn(ev.task_id, ev.specialist);
-    const text = ev.payload?.text || '';
-    if (text) {
-      view.rawText = text;
-      view.renderBody(text);
-    }
-    view.settleSteps('done');
+    this.activeTasks.delete(ev.task_id);
+    this.settleTurn(view, ev.payload?.text || '', 'done');
+    this.syncRunning();
   }
 
   onDecision(ev) {
     const p = ev.payload || {};
     const view = this.ensureTurn(ev.task_id, ev.specialist);
+    this.activeTasks.delete(ev.task_id);
     this.approvalId = p.approval_id || ev.task_id || 'default';
-    if (p.text) {
-      view.renderBody(p.text);
-    }
-    this.hooks.onRunning(false, 'waiting approval');
+    this.settleTurn(view, p.text || '', 'waiting');
+    this.syncRunning();
     const approval = { id: this.approvalId, text: p.text || '需要拍板' };
     this.hooks.onApproval(approval);
   }
@@ -228,7 +257,7 @@ export class FeedView {
     box.textContent = '✗ ' + (p.error || p.text || 'unknown error');
     view.slot.appendChild(box);
     view.settleSteps('failed');
-    this.hooks.onRunning(false, '');
+    this.markInactive(ev.task_id);
   }
 
   onAttachment(ev) {
@@ -250,10 +279,11 @@ export class FeedView {
     }
     if (TERMINAL_SYNC_STATES.has(p.state)) {
       view.settleSteps(p.state);
-      this.hooks.onRunning(false, '');
+      this.markInactive(ev.task_id || this.lastTaskId);
     }
     if (APPROVAL_CLEAR_STATES.has(p.state)) {
       this.clearApproval();
+      this.syncRunning();
     }
     if (p.state === 'archived') {
       this.hooks.onSettled();
