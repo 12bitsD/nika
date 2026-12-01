@@ -44,7 +44,7 @@ from nika.config import (
 )
 from nika.contracts import (
     ControlActionKind,
-    DispatchMode,
+    IngestOutcome,
     IngressEnvelope,
     OutputEvent,
     ReplyKind,
@@ -161,8 +161,6 @@ def _m1_fast_password_hash(password: str) -> str:
 
 
 class _m1_RecordingHttpScheduler:
-    dispatch_mode = "handoff"
-
     def __init__(self) -> None:
         self.envelopes: list[IngressEnvelope] = []
 
@@ -173,6 +171,11 @@ class _m1_RecordingHttpScheduler:
     async def ingest(self, envelope: IngressEnvelope) -> str:
         self.envelopes.append(envelope)
         return "task-recorded"
+
+    async def ingest_with_outcome(
+        self, envelope: IngressEnvelope
+    ) -> IngestOutcome:
+        return IngestOutcome(await self.ingest(envelope))
 
 
 def _m1_http_test_deps(
@@ -1430,7 +1433,7 @@ async def _seed_history_turn(
     )
     assert dec.task is not None
     parent = dec.task
-    await ledger.create_child_task(
+    child = await ledger.create_child_task(
         ChildTaskSpec(
             parent_task_id=parent.task_id,
             origin_event_id=parent.origin_event_id,
@@ -1438,7 +1441,7 @@ async def _seed_history_turn(
             thread_key="web:tty",
             kind=TaskKind.DISPATCH,
             specialist="coder",
-            depth=1,
+            depth=0,
             prompt="internal child prompt",
         )
     )
@@ -1450,17 +1453,17 @@ async def _seed_history_turn(
         kind="final",
         payload={"text": "done"},
     )
-    return parent
+    return parent, child
 
 
-async def test_thread_history_includes_ingress_turns_without_child_tasks(
+async def test_thread_history_includes_card_dispatch_turns(
     tmp_path: Path,
 ) -> None:
     ledger = NikaLedger(tmp_path / "history-turns.db")
     bus = OutputEventBus(ledger)
     auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
     try:
-        parent = await _seed_history_turn(ledger, bus)
+        parent, child = await _seed_history_turn(ledger, bus)
         app = create_http_app(
             HttpDaemonDeps(
                 feishu_adapter=FeishuAdapter(
@@ -1493,7 +1496,15 @@ async def test_thread_history_includes_ingress_turns_without_child_tasks(
                     "specialist": "main",
                     "created_at": parent.created_at,
                     "status": "queued",
-                }
+                },
+                {
+                    "task_id": child.task_id,
+                    "session_id": child.session_id,
+                    "prompt": "internal child prompt",
+                    "specialist": "coder",
+                    "created_at": child.created_at,
+                    "status": "queued",
+                },
             ]
     finally:
         await ledger.close()
@@ -2075,7 +2086,6 @@ async def test_http_control_switch_and_history_agents(tmp_path: Path) -> None:
             packs=_m1_all_packs(),
             feishu_transport=RecordedFeishuTransport(),
             event_bus=bus,
-            dispatch_mode=DispatchMode.ORCHESTRATE,
         )
     )
     app = create_http_app(
@@ -2090,7 +2100,7 @@ async def test_http_control_switch_and_history_agents(tmp_path: Path) -> None:
         )
     )
     try:
-        await ledger.accept_card_ingress(
+        await ledger.accept_ingress(
             IngressEnvelope(
                 event_id="web:http_sw_1",
                 source="web",
@@ -2115,7 +2125,6 @@ async def test_http_control_switch_and_history_agents(tmp_path: Path) -> None:
             hist = await http.get("/api/threads/web:http_sw/history")
             assert hist.status_code == 200
             body = hist.json()
-            assert body["dispatch_mode"] == "orchestrate"
             assert body["focus_specialist"] == "coder"
             specs = {a["specialist"]: a for a in body["agents"]}
             assert specs["main"]["focused"] is False
@@ -2171,7 +2180,6 @@ async def test_http_orchestrate_message_steers_focused_running_specialist(
             packs=_m1_all_packs(),
             feishu_transport=RecordedFeishuTransport(),
             event_bus=bus,
-            dispatch_mode=DispatchMode.ORCHESTRATE,
         )
     )
     app = create_http_app(

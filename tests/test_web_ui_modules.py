@@ -245,7 +245,7 @@ def test_agent_bar_tracks_sessions_and_settles_errors() -> None:
         "const bar = new AgentBar(fakeDoc, new FakeEl(), { onFocus: () => {} });\n"
         "bar.reset('web:card');\n"
         "bar.load({\n"
-        "  dispatch_mode: 'orchestrate', focus_specialist: 'main',\n"
+        "  focus_specialist: 'main',\n"
         "  agents: [{ specialist: 'main', session_id: 's_main', status: 'running' }],\n"
         "});\n"
         "bar.applyEvent({ kind: 'step', specialist: 'coder', session_id: 's_coder', payload: {} });\n"

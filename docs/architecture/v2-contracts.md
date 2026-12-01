@@ -120,7 +120,7 @@ class OutputEvent:
 - 通过 `PRAGMA user_version` 管理迁移版本号（当前 `SCHEMA_VERSION = 5`）：v2 重建三表放开硬编码 `CHECK` 并引入 `interrupted` 与生命周期字段；v3 增加 `pending_approval_scope` / `live_card_id`；v4 增量新增 `threads.focus_specialist`、`tasks.handoff_target` 与 `tasks_thread_specialist_idx`；v5 事务内重建 `tasks` 去掉 `session_id` 全局 `UNIQUE`，改为：
   - 普通索引 `tasks_session_idx ON tasks(session_id)` + 部分唯一索引 `tasks_running_session_idx ON tasks(session_id) WHERE status = 'running'`（同一常驻 session 可同时有多行历史/排队任务，但最多只有一行在跑）；
   - 重建 `trace_search_fts` 增加 `task_id UNINDEXED`，按 `task_id` 幂等写入每轮问答，保留同一常驻 session 的全部轮次检索。
-- **双派单模式**：`[runtime] dispatch_mode = "handoff" | "orchestrate"`（默认 `handoff` 保持旧行为；`orchestrate` 下一张任务卡内每个分身持有独立的常驻 `session_id`，每次派单/追问/打回都在该 `session_id` 下追加新的 `tasks` 行，由 `RunQueue`（`run_queue.py`）串行执行；`dispatch_task(mode="queue"|"steer")` 支持忙时排队或插话。`main` 派单后同步等待子分身汇报、验收后再统一交付，子分身结单发 `OutputEvent(kind="agent_report")` 并共享父卡刷新进度，不直接触发整卡 `final`；交卷回切焦点采用 CAS，不覆盖用户手动切换或转交）。
+- **主控编排派单（单模式）**：一张任务卡内每个分身持有独立的常驻 `session_id`，每次派单/追问/打回都在该 `session_id` 下追加新的 `tasks` 行，由 `RunQueue`（`run_queue.py`）串行执行；`dispatch_task(mode="queue"|"steer")` 支持忙时排队或插话。`main` 派单后同步等待子分身汇报、验收后再统一交付，子分身结单发 `OutputEvent(kind="agent_report")` 并共享父卡刷新进度，不直接触发整卡 `final`；交卷回切焦点采用 CAS，不覆盖用户手动切换或转交。（旧 1-hop `handoff` 模式与 `dispatch_mode` 开关已移除。）
 
 ### 3.2 新增 Nika 独立表
 
