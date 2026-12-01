@@ -266,6 +266,37 @@ def test_stream_sync_preserves_collapsed_open_details() -> None:
     assert out["keptClosed"] is True
 
 
+def test_background_system_note_respects_unpinned_scroll_position() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feedEl = new FakeEl();\n"
+        "const feed = new FeedView(fakeDoc, feedEl, {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "feedEl.scrollHeight = 1000;\n"
+        "feedEl.clientHeight = 400;\n"
+        "feedEl.scrollTop = 100;\n"
+        "feedEl.listeners.scroll();\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 'c1', seq: 1,\n"
+        "  payload: { state: 'settled', source: 'system' },\n"
+        "});\n"
+        "const afterSys = {\n"
+        "  top: feedEl.scrollTop, pinned: feed.scroller.pinned,\n"
+        "  pill: !feed.scroller.pill.className.includes('hidden'),\n"
+        "};\n"
+        "feed.appendUserMessage('mine', 't1');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterSys, afterOwn: feedEl.scrollTop, pinned: feed.scroller.pinned,\n"
+        "}));"
+    )
+    assert out["afterSys"] == {"top": 100, "pinned": False, "pill": True}
+    assert out["afterOwn"] == 1000
+    assert out["pinned"] is True
+
+
 def test_replayed_child_turn_uses_event_created_at_timestamp() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"

@@ -1,4 +1,4 @@
-import { escapeHtml } from './markdown.js';
+import { escapeHtml } from './escape.js';
 import { MarkdownStreamView } from './stream_markdown.js';
 
 function mergeToolName(prev, delta) {

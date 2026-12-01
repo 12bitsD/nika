@@ -143,7 +143,7 @@ export class FeedView {
     el.className = 'sys-line';
     el.textContent = text;
     this.inner.appendChild(el);
-    this.scrollToEnd();
+    this.scroller.follow();
   }
 
   appendUserMessage(text, taskId, opts) {
