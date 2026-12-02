@@ -1,7 +1,6 @@
+import { SlashCommandRouter } from './slash_commands.js';
 import {
-  AGENTS,
   STORAGE_KEYS,
-  THEMES,
   readText,
   threadApiUrl,
   writeText,
@@ -24,6 +23,8 @@ export class ComposerController {
     this.fileInput = doc.getElementById('fileInput');
     this.pendingByThread = new Map();
     this.submitting = new Set();
+    this.uploads = new Map();
+    this.slash = new SlashCommandRouter(this, this.hooks);
     this.workspace = readText(STORAGE_KEYS.workspace, '');
     this.updateWsUi();
   }
@@ -173,74 +174,20 @@ export class ComposerController {
   }
 
   async uploadFiles(files, threadKey) {
-    for (const file of files) {
-      await this.uploadFile(file, threadKey);
-    }
-  }
-
-  isPathLike(name) {
-    return (
-      name === '/' ||
-      name.includes('/', 1) ||
-      /^\/[^/\s]+\.[A-Za-z0-9]+$/.test(name)
-    );
-  }
-
-  trySlashCommand(raw) {
-    const text = raw.trim();
-    if (!text.startsWith('/')) {
-      return false;
-    }
-    const [name, ...rest] = text.split(/\s+/);
-    const arg = rest.join(' ').trim();
-    const handlers = {
-      '/theme': () => this.slashTheme(arg),
-      '/agent': () => this.slashAgent(arg),
-      '/ws': () => this.slashWorkspace(arg),
-    };
-    if (handlers[name]) {
-      handlers[name]();
-      return 'handled';
-    }
-    const found = this.hooks.slashCommands().find((c) => {
-      return c.cmd.trim() === name;
+    const prev = this.uploads.get(threadKey) || Promise.resolve();
+    const task = prev.then(async () => {
+      for (const file of files || []) {
+        await this.uploadFile(file, threadKey);
+      }
     });
-    if (found) {
-      found.run();
-      return 'handled';
+    this.uploads.set(threadKey, task);
+    try {
+      await task;
+    } finally {
+      if (this.uploads.get(threadKey) === task) {
+        this.uploads.delete(threadKey);
+      }
     }
-    if (this.isPathLike(name)) {
-      return false;
-    }
-    this.hooks.notify('unknown command: ' + name + ' (try /help)');
-    return 'unknown';
-  }
-
-  slashTheme(arg) {
-    if (THEMES.some((t) => t.id === arg)) {
-      this.hooks.applyTheme(arg);
-      this.hooks.notify('theme → ' + arg);
-      return;
-    }
-    this.hooks.openPalette('theme');
-  }
-
-  slashAgent(arg) {
-    if (AGENTS.includes(arg)) {
-      this.setSpecialist(arg);
-      this.hooks.notify('agent → ' + arg);
-      return;
-    }
-    this.hooks.openPalette('agent');
-  }
-
-  slashWorkspace(arg) {
-    if (!arg) {
-      this.focusWorkspace(this.hooks.isMobile());
-      return;
-    }
-    this.setWorkspace(arg);
-    this.hooks.notify('ws → ' + arg);
   }
 
   messageBody(text, atts) {
@@ -263,13 +210,27 @@ export class ComposerController {
     return { accepted, status: r.status, data };
   }
 
+  clearDraftIfUnchanged(text, isCurrent) {
+    if (isCurrent() && this.input.value.trim() === text) {
+      this.input.value = '';
+      this.updateChrome();
+    }
+  }
+
+  restoreDraftIfEmpty(text, isCurrent) {
+    if (isCurrent() && !this.input.value.trim()) {
+      this.input.value = text;
+      this.updateChrome();
+    }
+  }
+
   async submit(threadKey, isCurrent) {
     if (this.submitting.has(threadKey)) {
       return;
     }
     const text = this.input.value.trim();
     if (text.startsWith('/')) {
-      const slash = this.trySlashCommand(text);
+      const slash = this.slash.execute(text);
       if (slash) {
         if (slash === 'handled') {
           this.clear();
@@ -277,17 +238,20 @@ export class ComposerController {
         return;
       }
     }
-    const atts = this.attachmentsFor(threadKey);
-    if (!text && !atts.length) {
-      return;
-    }
     this.submitting.add(threadKey);
     try {
+      await this.uploads.get(threadKey);
+      const atts = this.attachmentsFor(threadKey);
+      if (!text && !atts.length) {
+        return;
+      }
+      this.clearDraftIfUnchanged(text, isCurrent);
       const res = await this.postMessage(
         threadKey,
         this.messageBody(text, atts),
       );
       if (!res.accepted) {
+        this.restoreDraftIfEmpty(text, isCurrent);
         const msg = '发送失败: ' + String(res.status) + '；草稿和附件已保留';
         this.reportIfCurrent(isCurrent, msg);
         return;
@@ -295,6 +259,7 @@ export class ComposerController {
       this.afterSend({ threadKey, isCurrent, text, atts, data: res.data });
       this.hooks.onSettled();
     } catch (err) {
+      this.restoreDraftIfEmpty(text, isCurrent);
       this.reportIfCurrent(isCurrent, '发送失败: 网络错误；草稿和附件已保留');
     } finally {
       this.submitting.delete(threadKey);
@@ -316,10 +281,6 @@ export class ComposerController {
     if (!isCurrent()) {
       return;
     }
-    if (this.input.value.trim() === text) {
-      this.input.value = '';
-    }
-    this.updateChrome();
     const fallback = text || atts.map((a) => a.filename).join(', ');
     const label = data.steered && data.text ? data.text : fallback;
     this.hooks.onSent(label, Boolean(data.steered), data.task_id);

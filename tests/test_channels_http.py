@@ -1793,6 +1793,8 @@ def test_web_ui_shell_has_module_entry_landmarks_and_themes() -> None:
     assert ".md-block:has(table) { overflow-x: auto; }" in css
     assert ".md-block:has(> table)" not in css
     assert 'id="connState" class="status-item muted">connecting…</span>' in html
+    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
+    assert "this.palette.backOrClose();" in app_js
     assert "prefers-reduced-motion" in css
 
 

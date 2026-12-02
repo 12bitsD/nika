@@ -1,0 +1,73 @@
+import { AGENTS, THEMES } from './store.js';
+
+function isPathLike(name) {
+  return (
+    name === '/' ||
+    name.includes('/', 1) ||
+    /^\/[^/\s]+\.[A-Za-z0-9]+$/.test(name)
+  );
+}
+
+export class SlashCommandRouter {
+  constructor(composer, hooks) {
+    this.composer = composer;
+    this.hooks = hooks;
+  }
+
+  execute(raw) {
+    const text = raw.trim();
+    if (!text.startsWith('/')) {
+      return false;
+    }
+    const [name, ...rest] = text.split(/\s+/);
+    const arg = rest.join(' ').trim();
+    const handlers = {
+      '/theme': () => this.theme(arg),
+      '/agent': () => this.agent(arg),
+      '/ws': () => this.workspace(arg),
+    };
+    if (handlers[name]) {
+      handlers[name]();
+      return 'handled';
+    }
+    const found = this.hooks.slashCommands().find((c) => {
+      return c.cmd.trim() === name;
+    });
+    if (found) {
+      found.run();
+      return 'handled';
+    }
+    if (isPathLike(name)) {
+      return false;
+    }
+    this.hooks.notify('unknown command: ' + name + ' (try /help)');
+    return 'unknown';
+  }
+
+  theme(arg) {
+    if (THEMES.some((t) => t.id === arg)) {
+      this.hooks.applyTheme(arg);
+      this.hooks.notify('theme → ' + arg);
+      return;
+    }
+    this.hooks.openPalette('theme');
+  }
+
+  agent(arg) {
+    if (AGENTS.includes(arg)) {
+      this.composer.setSpecialist(arg);
+      this.hooks.notify('agent → ' + arg);
+      return;
+    }
+    this.hooks.openPalette('agent');
+  }
+
+  workspace(arg) {
+    if (!arg) {
+      this.composer.focusWorkspace(this.hooks.isMobile());
+      return;
+    }
+    this.composer.setWorkspace(arg);
+    this.hooks.notify('ws → ' + arg);
+  }
+}

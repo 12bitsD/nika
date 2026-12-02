@@ -279,7 +279,7 @@ class NikaApp {
 
   handleEscape() {
     if (this.palette.isOpen()) {
-      this.palette.close();
+      this.palette.backOrClose();
     } else if (byId(this.doc, IDS.appView).dataset.mobilePage !== 'chat') {
       this.setMobilePage('chat');
     }

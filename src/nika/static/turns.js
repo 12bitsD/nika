@@ -157,6 +157,7 @@ export class FeedView {
     const view = this.ensureTurn(id, opts?.specialist || 'main');
     if (!isSteer && id !== SYS_TURN && !view.terminal) {
       this.lastTaskId = id;
+      this.clearApproval();
       this.markActive(id, view.spec);
     }
     if (!view.addUserLine(text, { isSteer })) {

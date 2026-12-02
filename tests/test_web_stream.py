@@ -479,6 +479,28 @@ def test_smooth_stream_resets_stale_list_indent_on_shallower_blocks() -> None:
     assert out["quoteList"] == "- > ```js\n  > - literal code line\n  > ```"
 
 
+def test_smooth_stream_dedent_fence_and_quote_list_html_exit() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const dedent = '  - item\\n  ```js\\n  code\\n```\\nafter';\n"
+        "const pre = '  - item\\n  <pre>\\n```\\nnot a fence\\n</pre>\\n\\nreal para';\n"
+        "const qComment = '> - foo\\n>   <!--\\n> bar\\n> ```js\\n' +\n"
+        "  '> const x = a --> b;\\n> ```\\n> Done!';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  dedent: smoothStreamingText(dedent),\n"
+        "  pre: smoothStreamingText(pre),\n"
+        "  qComment: smoothStreamingText(qComment),\n"
+        "}));"
+    )
+    assert out["dedent"] == "  - item\n  ```js\n  code\n```\nafter"
+    assert out["pre"] == (
+        "  - item\n  <pre>\n```\nnot a fence\n</pre>\n\nreal para"
+    )
+    assert out["qComment"] == (
+        "> - foo\n>   <!--\n> bar\n> ```js\n> const x = a --> b;\n> ```\n> Done!"
+    )
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
