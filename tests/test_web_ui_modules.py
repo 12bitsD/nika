@@ -931,6 +931,51 @@ def test_thread_switch_roundtrip_preserves_per_thread_drafts() -> None:
     assert out["inB"] == "draft for B"
 
 
+def test_history_failure_schedules_retry_until_online() -> None:
+    out = _run_node(
+        f"import {{ ThreadSession }} from '{_STATIC}session.js';\n"
+        "const timers = new Map();\n"
+        "let nextId = 1;\n"
+        "globalThis.setTimeout = (fn) => {\n"
+        "  const id = nextId++; timers.set(id, fn); return id;\n"
+        "};\n"
+        "globalThis.clearTimeout = (id) => { timers.delete(id); };\n"
+        "let calls = 0;\n"
+        "const states = [];\n"
+        "const errors = [];\n"
+        "let subscribed = 0;\n"
+        "const session = new ThreadSession({\n"
+        "  fetchImpl: async () => {\n"
+        "    calls++;\n"
+        "    if (calls === 1) { return { ok: false, status: 503 }; }\n"
+        "    const data = { events: [], turns: [] };\n"
+        "    return { ok: true, json: async () => data };\n"
+        "  },\n"
+        "  eventSourceFactory: () => {\n"
+        "    subscribed++;\n"
+        "    return { close: () => {} };\n"
+        "  },\n"
+        "});\n"
+        "const handlers = {\n"
+        "  onConnState: (s) => states.push(s),\n"
+        "  onError: (e) => errors.push(e),\n"
+        "  onHistory: () => {}, onEvent: () => {},\n"
+        "};\n"
+        "await session.open('web:retry', handlers);\n"
+        "const scheduled = timers.size;\n"
+        "for (const fn of [...timers.values()]) { fn(); }\n"
+        "await new Promise((r) => setImmediate(r));\n"
+        "await new Promise((r) => setImmediate(r));\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  scheduled, calls, subscribed, errors: errors.length, states,\n"
+        "}));"
+    )
+    assert out["scheduled"] == 1
+    assert out["calls"] == 2
+    assert out["subscribed"] == 1
+    assert out["errors"] == 1
+
+
 def test_global_escape_backs_subpalette_to_root_when_unfocused() -> None:
     out = _run_node(
         f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
@@ -991,7 +1036,7 @@ def test_palette_debounce_skips_local_modes_and_closed_state() -> None:
     assert out["searches"] == ["架构"]
 
 
-def test_conn_state_shows_connecting_then_offline_on_history_failure() -> None:
+def test_conn_state_shows_connecting_then_retry_on_history_failure() -> None:
     out = _run_node(
         f"import {{ ThreadSession }} from '{_STATIC}session.js';\n"
         "const states = [];\n"
@@ -1003,9 +1048,10 @@ def test_conn_state_shows_connecting_then_offline_on_history_failure() -> None:
         "  onConnState: (s) => states.push(s), onError: () => {},\n"
         "  onHistory: () => {}, onEvent: () => {},\n"
         "});\n"
+        "session.close();\n"
         "process.stdout.write(JSON.stringify({ states }));"
     )
-    assert out["states"] == ["connecting…", "offline"]
+    assert out["states"] == ["connecting…", "retry…"]
 
 
 def test_sse_reports_live_only_after_open() -> None:
@@ -1020,9 +1066,10 @@ def test_sse_reports_live_only_after_open() -> None:
         "    return src;\n"
         "  },\n"
         "});\n"
-        "const gen = session.begin('web:a');\n"
-        "session.connect('web:a', gen, {\n"
-        "  onConnState: (s) => states.push(s), onEvent: () => {},\n"
+        "const generation = session.begin('web:a');\n"
+        "session.connect({\n"
+        "  threadKey: 'web:a', generation,\n"
+        "  handlers: { onConnState: (s) => states.push(s), onEvent: () => {} },\n"
         "});\n"
         "const beforeOpen = [...states];\n"
         "src.onopen?.();\n"

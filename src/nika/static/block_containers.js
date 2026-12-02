@@ -236,15 +236,21 @@ export function canListInterruptParagraph(line) {
   return /^(?:[*+-]|0{0,8}1[.)])[ \t]+\S/.test(rest);
 }
 
-export function quotePattern(closerPrefix, base) {
+export function quotePattern(closerPrefix, base, outerDepth = 0) {
   const idx = closerPrefix.lastIndexOf('>');
   if (idx === -1) {
     return null;
   }
-  const head = closerPrefix.slice(0, idx);
-  const inner = (head.match(/>/g) || []).length;
-  const mid = ' {0,4}>'.repeat(inner);
-  return new RegExp(`^ {${base},${base + 3}}>${mid}[ \\t]?`);
+  const total = (closerPrefix.match(/>/g) || []).length;
+  const inner = Math.max(0, total - outerDepth);
+  if (inner === 0 || base === 0) {
+    const mid = ' {0,4}>'.repeat(Math.max(0, total - 1));
+    return new RegExp(`^ {0,3}>${mid}[ \\t]?`);
+  }
+  const outer = ' {0,4}>'.repeat(Math.max(0, outerDepth - 1));
+  const lead = outerDepth > 0 ? `^ {0,3}>${outer}` : '^';
+  const tail = ' {0,4}>'.repeat(inner - 1);
+  return new RegExp(`${lead} {${base},${base + 3}}>${tail}[ \\t]?`);
 }
 
 export function matchFence(line, maxIndent, opening) {

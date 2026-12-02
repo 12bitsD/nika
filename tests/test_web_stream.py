@@ -743,6 +743,19 @@ def test_smooth_stream_wide_list_dedent_stays_indented_code() -> None:
     assert out["got"] == out["cases"]
 
 
+def test_smooth_stream_nested_quote_fence_under_quoted_list() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const nested = '> - item\\n>   > ```js\\n>   > code\\n>   > ```\\n>   > end';\n"
+        "const deep = '> - item\\n>   > > ```js\\n>   > > code\\n>   > > ```';\n"
+        "const cases = [nested, deep];\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  cases, got: cases.map((s) => smoothStreamingText(s)),\n"
+        "}));"
+    )
+    assert out["got"] == out["cases"]
+
+
 def test_code_copy_resets_failed_label_and_cancels_stale_timer() -> None:
     out = _run_node(
         f"import {{ CodePreviewController }} from '{_STATIC}code_preview.js';\n"
