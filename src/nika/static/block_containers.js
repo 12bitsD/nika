@@ -1,4 +1,4 @@
-const FENCE_LINE_RE = /^( *)(`{3,}|~{3,})(.*)$/;
+const FENCE_LINE_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
 export const LIST_MARKER_RE = /^( {0,3})((?:[*+-]|\d{1,9}[.)]))([ \t]+)/;
 export const CONTAINER_PREFIX_RE =
   /^(?: {0,3}(?:(?:[*+-]|\d{1,9}[.)])[ \t]+|>[ \t]?))+/;
@@ -79,15 +79,23 @@ export function advanceColumn(text, col) {
 }
 
 const PREFIX_TOKEN_RE = / *[*+-][ \t]+| *\d{1,9}[.)][ \t]+| *>[ \t]?/g;
-const QUOTE_WS_RE = /^(?: {0,3}>)+[ \t]*\t[ \t]*/;
+const QUOTE_WS_RE = /^( {0,3}>)([ \t]+)/;
 
-export function expandQuoteTab(line) {
-  return line.replace(QUOTE_WS_RE, (m) => {
-    const cut = m.search(/[ \t]/);
-    const head = m.slice(0, cut);
-    const end = advanceColumn(m.slice(cut), head.length);
-    return head + ' '.repeat(end - head.length);
-  });
+export function expandQuoteTab(line, listIndent) {
+  const m = line.match(QUOTE_WS_RE);
+  if (!m || !m[2].includes('\t')) {
+    return line;
+  }
+  const [, head, ws] = m;
+  let content;
+  if (ws.startsWith('\t')) {
+    content = advanceColumn(ws, head.length) - head.length;
+  } else if (listIndent > 0) {
+    content = 1 + advanceColumn(ws.slice(1), 0);
+  } else {
+    content = Math.max(1, advanceColumn(ws, head.length) - head.length);
+  }
+  return head + ' '.repeat(content) + line.slice(m[0].length);
 }
 
 export function splitContainerLine(line, listIndent) {
@@ -164,13 +172,13 @@ export function quotePattern(closerPrefix, base) {
   }
   const head = closerPrefix.slice(0, idx);
   const inner = (head.match(/>/g) || []).length;
-  const mid = ' {0,3}>'.repeat(inner);
+  const mid = ' {0,4}>'.repeat(inner);
   return new RegExp(`^ {${base},${base + 3}}>${mid}[ \\t]?`);
 }
 
 export function matchFence(line, maxIndent, opening) {
   const m = line.match(FENCE_LINE_RE);
-  if (!m || m[1].length > maxIndent) {
+  if (!m || advanceColumn(m[1], 0) > maxIndent) {
     return null;
   }
   if (opening && m[2][0] === '`' && m[3].includes('`')) {

@@ -1,3 +1,4 @@
+import { ComposerDrafts } from './drafts.js';
 import { SlashCommandRouter } from './slash_commands.js';
 import {
   STORAGE_KEYS,
@@ -22,7 +23,7 @@ export class ComposerController {
     this.mWsInput = doc.getElementById('mWsInput');
     this.fileInput = doc.getElementById('fileInput');
     this.pendingByThread = new Map();
-    this.failedDrafts = new Map();
+    this.drafts = new ComposerDrafts(this.hooks.currentThread());
     this.submitting = new Set();
     this.uploads = new Map();
     this.slash = new SlashCommandRouter(this, this.hooks);
@@ -93,6 +94,7 @@ export class ComposerController {
   applyStarter(starter) {
     this.hooks.closePalette();
     if (this.hooks.hasTurns()) {
+      this.drafts.primeNext(this.input.value);
       this.hooks.newSession();
     }
     this.setSpecialist(starter.tag || 'main');
@@ -219,33 +221,19 @@ export class ComposerController {
   }
 
   activateThread(threadKey) {
-    this.renderAtts(threadKey);
-    this.restoreFailedDraft(threadKey);
-  }
-
-  restoreFailedDraft(threadKey, { mergeCurrent = false } = {}) {
-    const failed = this.failedDrafts.get(threadKey);
-    if (!failed) {
-      return;
-    }
-    this.failedDrafts.delete(threadKey);
-    const current = this.input.value;
-    if (!mergeCurrent || !current.trim()) {
-      this.input.value = failed;
-    } else if (current.trim() !== failed) {
-      this.input.value = failed + '\n' + current;
-    } else {
-      return;
-    }
+    this.input.value = this.drafts.switchTo(threadKey, this.input.value);
     this.updateChrome();
+    this.renderAtts(threadKey);
   }
 
   failDraft({ threadKey, text, message }) {
-    if (text) {
-      this.failedDrafts.set(threadKey, text);
-    }
-    if (this.hooks.currentThread() === threadKey) {
-      this.restoreFailedDraft(threadKey, { mergeCurrent: true });
+    const isActive = this.hooks.currentThread() === threadKey;
+    const next = this.drafts.recordFailure({
+      threadKey, text, isActive, currentValue: this.input.value,
+    });
+    if (next !== null && next !== this.input.value) {
+      this.input.value = next;
+      this.updateChrome();
     }
     this.hooks.notify(message);
   }
