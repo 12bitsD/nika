@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from starlette.requests import Request
@@ -96,7 +97,19 @@ def _resolve_message_attachments(
     return resolved, None
 
 
+def _resolved_refs(
+    deps: HttpDaemonDeps, refs: tuple[Any, ...]
+) -> tuple[Any, ...]:
+    if deps.attachments is None:
+        return refs
+    return tuple(
+        replace(ref, local_path=str(deps.attachments.resolve_path(ref)))
+        for ref in refs
+    )
+
+
 def _web_envelope(
+    deps: HttpDaemonDeps,
     *,
     tk: str,
     text: str,
@@ -111,7 +124,7 @@ def _web_envelope(
         reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
         actor_id="web_owner",
         speaker=SpeakerContext(actor_id="web_owner", is_owner=True),
-        attachments=refs,
+        attachments=_resolved_refs(deps, refs),
         requested_specialist=_str_field(payload, "specialist") or None,
         requested_workspace=_str_field(payload, "workspace") or None,
     )
@@ -123,35 +136,7 @@ def _steer_label(text: str, refs: tuple[Any, ...]) -> str:
     return "[附件: " + ", ".join(r.filename for r in refs) + "]"
 
 
-async def _steer_running(
-    deps: HttpDaemonDeps,
-    *,
-    tk: str,
-    text: str,
-    refs: tuple[Any, ...],
-) -> Response:
-    assert deps.scheduler is not None
-    steer_text = _steer_label(text, refs)
-    res = await deps.scheduler.apply_control(
-        ControlAction(
-            action=ControlActionKind.STEER,
-            thread_key=tk,
-            source="web",
-            actor_id="web_owner",
-            text=steer_text,
-        )
-    )
-    return JSONResponse(
-        {
-            "ok": res["ok"],
-            "steered": True,
-            "task_id": res.get("task_id", ""),
-            "text": steer_text,
-        }
-    )
-
-
-async def _emit_resume_echo(
+async def _emit_steer_echo(
     deps: HttpDaemonDeps, task: TaskRecord, *, tk: str, text: str
 ) -> None:
     if deps.event_bus is None:
@@ -170,6 +155,11 @@ async def _emit_resume_echo(
     )
 
 
+_STEERABLE_STATUSES = frozenset(
+    {TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.NEED_DECISION}
+)
+
+
 async def _dispatch_web_message(
     deps: HttpDaemonDeps, tk: str, payload: Mapping[str, Any]
 ) -> Response:
@@ -185,24 +175,19 @@ async def _dispatch_web_message(
         if deps.ledger is not None
         else None
     )
-    if active is not None and active.status in (
-        TaskStatus.QUEUED,
-        TaskStatus.RUNNING,
-    ):
-        return await _steer_running(deps, tk=tk, text=text, refs=refs)
-    if active is not None and active.status == TaskStatus.NEED_DECISION:
-        envelope = _web_envelope(tk=tk, text=text, refs=refs, payload=payload)
-        tid = await deps.scheduler.ingest(envelope)
-        if tid != active.task_id:
-            return JSONResponse({"ok": True, "task_id": tid, "steered": False})
-        label = _steer_label(text, refs)
-        await _emit_resume_echo(deps, active, tk=tk, text=label)
-        return JSONResponse(
-            {"ok": True, "task_id": tid, "steered": True, "text": label}
-        )
-    envelope = _web_envelope(tk=tk, text=text, refs=refs, payload=payload)
+    envelope = _web_envelope(deps, tk=tk, text=text, refs=refs, payload=payload)
     tid = await deps.scheduler.ingest(envelope)
-    return JSONResponse({"ok": True, "task_id": tid, "steered": False})
+    if (
+        active is None
+        or tid != active.task_id
+        or active.status not in _STEERABLE_STATUSES
+    ):
+        return JSONResponse({"ok": True, "task_id": tid, "steered": False})
+    label = _steer_label(text, refs)
+    await _emit_steer_echo(deps, active, tk=tk, text=label)
+    return JSONResponse(
+        {"ok": True, "task_id": tid, "steered": True, "text": label}
+    )
 
 
 class ClientThreadApi:

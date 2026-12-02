@@ -217,11 +217,15 @@ export class ComposerController {
     }
   }
 
-  restoreDraftIfEmpty(text, isCurrent) {
-    if (isCurrent() && !this.input.value.trim()) {
+  failDraft({ threadKey, text, message }) {
+    if (this.hooks.currentThread() !== threadKey) {
+      return;
+    }
+    if (!this.input.value.trim()) {
       this.input.value = text;
       this.updateChrome();
     }
+    this.hooks.notify(message);
   }
 
   async submit(threadKey, isCurrent) {
@@ -251,24 +255,17 @@ export class ComposerController {
         this.messageBody(text, atts),
       );
       if (!res.accepted) {
-        this.restoreDraftIfEmpty(text, isCurrent);
         const msg = '发送失败: ' + String(res.status) + '；草稿和附件已保留';
-        this.reportIfCurrent(isCurrent, msg);
+        this.failDraft({ threadKey, text, message: msg });
         return;
       }
       this.afterSend({ threadKey, isCurrent, text, atts, data: res.data });
       this.hooks.onSettled();
     } catch (err) {
-      this.restoreDraftIfEmpty(text, isCurrent);
-      this.reportIfCurrent(isCurrent, '发送失败: 网络错误；草稿和附件已保留');
+      const msg = '发送失败: 网络错误；草稿和附件已保留';
+      this.failDraft({ threadKey, text, message: msg });
     } finally {
       this.submitting.delete(threadKey);
-    }
-  }
-
-  reportIfCurrent(isCurrent, message) {
-    if (isCurrent()) {
-      this.hooks.notify(message);
     }
   }
 

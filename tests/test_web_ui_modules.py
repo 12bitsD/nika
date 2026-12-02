@@ -904,6 +904,27 @@ def test_typed_resume_steer_replays_once_and_clears_approval() -> None:
     assert out["replayApprovals"][-1] is None
 
 
+def test_failed_send_restores_draft_after_thread_switch_roundtrip() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const notices = [];\n"
+        "const composer = new ComposerController(fakeDoc, {\n"
+        "  currentThread: () => 'web:a',\n"
+        "  notify: (m) => notices.push(m), onSlashInput: () => {},\n"
+        "  onSettled: () => {}, onSent: () => {},\n"
+        "  api: async () => ({ ok: false, status: 500 }),\n"
+        "});\n"
+        "composer.input.value = 'keep my draft';\n"
+        "await composer.submit('web:a', () => false);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  draft: composer.input.value, notices,\n"
+        "}));"
+    )
+    assert out["draft"] == "keep my draft"
+    assert len(out["notices"]) == 1
+    assert "500" in out["notices"][0]
+
+
 def test_global_escape_backs_subpalette_to_root_when_unfocused() -> None:
     out = _run_node(
         f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
