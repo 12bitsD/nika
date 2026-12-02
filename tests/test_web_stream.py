@@ -453,6 +453,32 @@ def test_smooth_stream_lazy_list_continuation_and_quote_html_exit() -> None:
     assert out["qStay"] == "> <div>\n> ```\n> literal\n> </div>\n\nAfter"
 
 
+def test_smooth_stream_resets_stale_list_indent_on_shallower_blocks() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const fence = '- item\\n\\n```python\\n  x = 1\\n\\n| not_a_table |';\n"
+        "const pre = '- item\\n\\n<pre>\\n  indented\\ncol0\\n```js\\nstill pre';\n"
+        "const outer = '- outer\\n  - inner\\n\\n  ```python\\n  x = 1\\n\\n  | a | b |';\n"
+        "const quoteList = '- > ```js\\n  > - literal code line';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  fence: smoothStreamingText(fence),\n"
+        "  pre: smoothStreamingText(pre),\n"
+        "  outer: smoothStreamingText(outer),\n"
+        "  quoteList: smoothStreamingText(quoteList),\n"
+        "}));"
+    )
+    assert out["fence"] == (
+        "- item\n\n```python\n  x = 1\n\n| not_a_table |\n```"
+    )
+    assert out["pre"] == (
+        "- item\n\n<pre>\n  indented\ncol0\n```js\nstill pre"
+    )
+    assert out["outer"] == (
+        "- outer\n  - inner\n\n  ```python\n  x = 1\n\n  | a | b |\n  ```"
+    )
+    assert out["quoteList"] == "- > ```js\n  > - literal code line\n  > ```"
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"

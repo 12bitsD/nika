@@ -203,7 +203,10 @@ class FenceTracker {
     }
     const spaces = content.match(/^ */)[0].length;
     const checkList = !this.quoteRe || this.listInQuote;
-    if (checkList && spaces < this.listIndent) {
+    if (!checkList) {
+      return false;
+    }
+    if (spaces < this.listIndent) {
       return true;
     }
     const m = stripQuotes(line).match(LIST_MARKER_RE);
@@ -244,6 +247,15 @@ class FenceTracker {
     return false;
   }
 
+  clampListIndent(list, spaces) {
+    if (list === -1 && spaces < this.listIndent) {
+      this.listIndent = spaces;
+      if (!spaces) {
+        this.listInQuote = false;
+      }
+    }
+  }
+
   scanOpen(line) {
     const wasPara = this.inParagraph;
     const prefix = containerCloserPrefix(line);
@@ -256,6 +268,7 @@ class FenceTracker {
     const spaces = text.match(/^ */)[0].length;
     const body = text.slice(Math.min(this.listIndent, spaces));
     if (this.scanHtmlOpen(body)) {
+      this.clampListIndent(list, spaces);
       this.htmlQuoteRe = quotePattern(prefix);
       this.htmlListIndent = this.listIndent;
       this.inParagraph = false;
@@ -263,6 +276,7 @@ class FenceTracker {
     }
     const start = matchFence(text, this.listIndent + 3, true);
     if (start) {
+      this.clampListIndent(list, spaces);
       this.prefix = prefix;
       this.indent = start[1];
       this.open = start[2];
