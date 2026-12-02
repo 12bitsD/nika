@@ -679,14 +679,14 @@ class FeishuAdapter:
             await self._scheduler.stop(thread_key)
             return True
         prompt = format_feishu_prompt(event)
-        if not prompt:
+        if not prompt and not event.attachments:
             return False
         target = self._build_reply_target(event)
         envelope = IngressEnvelope(
             event_id=f"feishu:{event.message_id.strip()}",
             source=derive_feishu_source(event),
             thread_key=thread_key,
-            prompt=prompt,
+            prompt=prompt or "[附件]",
             reply_target=target,
             actor_id=actor,
             speaker=SpeakerContext(actor_id=actor, is_owner=True),

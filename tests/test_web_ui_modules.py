@@ -209,7 +209,7 @@ def test_navigator_and_shared_option_renderers() -> None:
         "    open: (tk, h) => { handlers = h; calls.push('open:' + tk); },\n"
         "    noteSeq: () => {},\n"
         "  },\n"
-        "  composer: { renderAtts: (tk) => calls.push('atts:' + tk) },\n"
+        "  composer: { activateThread: (tk) => calls.push('atts:' + tk) },\n"
         "  palette: { isOpen: () => false, close: () => {} },\n"
         "  api: async () => ({ ok: true, json: async () => ({}) }),\n"
         "  setMobilePage: () => {},\n"
@@ -299,7 +299,7 @@ def test_server_search_not_dropped_and_stop_clears_running_ui() -> None:
         "const nav = new ThreadNavigator('web:a', {\n"
         "  doc: fakeDoc, model,\n"
         "  sidebar: { renderContainer: () => {} }, feed,\n"
-        "  session: { open: () => {} }, composer: { renderAtts: () => {} },\n"
+        "  session: { open: () => {} }, composer: { activateThread: () => {} },\n"
         "  palette: { isOpen: () => false }, api: async () => ({}),\n"
         "  setMobilePage: () => {},\n"
         "});\n"
@@ -327,7 +327,7 @@ def test_refresh_keeps_search_and_steer_dedupes_across_tasks() -> None:
         "  doc: fakeDoc, model,\n"
         "  sidebar: { renderContainer: () => {} },\n"
         "  feed: { approvalId: '', activeTasks: new Set() },\n"
-        "  session: { open: () => {} }, composer: { renderAtts: () => {} },\n"
+        "  session: { open: () => {} }, composer: { activateThread: () => {} },\n"
         "  palette: { isOpen: () => false },\n"
         "  api: async (url) => {\n"
         "    urls.push(url);\n"
@@ -379,7 +379,7 @@ def test_queued_thread_keeps_stop_and_same_steer_allowed_next_turn() -> None:
         "const nav = new ThreadNavigator('web:q', {\n"
         "  doc: fakeDoc, model, feed,\n"
         "  sidebar: { renderContainer: () => {} },\n"
-        "  session: { open: () => {} }, composer: { renderAtts: () => {} },\n"
+        "  session: { open: () => {} }, composer: { activateThread: () => {} },\n"
         "  palette: { isOpen: () => false }, api: async () => ({}),\n"
         "  setMobilePage: () => {},\n"
         "});\n"
@@ -454,7 +454,7 @@ def test_refresh_discards_stale_out_of_order_responses() -> None:
         "  doc: fakeDoc, model,\n"
         "  sidebar: { renderContainer: () => {} },\n"
         "  feed: { approvalId: '', activeTasks: new Set(), turns: new Map() },\n"
-        "  session: { open: () => {} }, composer: { renderAtts: () => {} },\n"
+        "  session: { open: () => {} }, composer: { activateThread: () => {} },\n"
         "  palette: { isOpen: () => false },\n"
         "  api: (url) => new Promise((resolve) => {\n"
         "    pending.push({ url, resolve });\n"
@@ -601,7 +601,7 @@ def test_palette_refresh_keeps_sidebar_search_results_intact() -> None:
         "  doc: fakeDoc, model, palette, api,\n"
         "  sidebar: { renderContainer: () => {} },\n"
         "  feed: { approvalId: '', activeTasks: new Set(), turns: new Map() },\n"
-        "  session: { open: () => {} }, composer: { renderAtts: () => {} },\n"
+        "  session: { open: () => {} }, composer: { activateThread: () => {} },\n"
         "  setMobilePage: () => {},\n"
         "});\n"
         "await app.nav.refresh('架构复盘');\n"
@@ -923,6 +923,39 @@ def test_failed_send_restores_draft_after_thread_switch_roundtrip() -> None:
     assert out["draft"] == "keep my draft"
     assert len(out["notices"]) == 1
     assert "500" in out["notices"][0]
+
+
+def test_failed_send_saves_offscreen_draft_and_merges_newer_input() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "let cur = 'web:b';\n"
+        "const notices = [];\n"
+        "const composer = new ComposerController(fakeDoc, {\n"
+        "  currentThread: () => cur,\n"
+        "  notify: (m) => notices.push(m), onSlashInput: () => {},\n"
+        "  onSettled: () => {}, onSent: () => {},\n"
+        "  api: async () => ({ ok: false, status: 500 }),\n"
+        "});\n"
+        "composer.input.value = 'b draft';\n"
+        "await composer.submit('web:a', () => false);\n"
+        "const afterOffscreen = composer.input.value;\n"
+        "composer.input.value = '';\n"
+        "cur = 'web:a';\n"
+        "composer.activateThread('web:a');\n"
+        "const restored = composer.input.value;\n"
+        "composer.input.value = 'first';\n"
+        "const sending = composer.submit('web:a', () => true);\n"
+        "composer.input.value = 'second';\n"
+        "await sending;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterOffscreen, restored, merged: composer.input.value,\n"
+        "  notices: notices.length,\n"
+        "}));"
+    )
+    assert out["afterOffscreen"] == "b draft"
+    assert out["restored"] == "b draft"
+    assert out["merged"] == "first\nsecond"
+    assert out["notices"] == 2
 
 
 def test_global_escape_backs_subpalette_to_root_when_unfocused() -> None:

@@ -84,7 +84,7 @@ from nika.feishu_live import (
 from nika.http_app import HttpDaemonDeps, NikaHttpServer, create_http_app
 from nika.http_io import _parse_ascii_uint
 from nika.http_sse import _sse_event_stream
-from nika.ledger_records import ChildTaskSpec
+from nika.ledger_records import ChildTaskSpec, IngressAction
 from nika.packs import load_specialist_packs
 from nika.pocket import (
     PocketAdapter,
@@ -171,6 +171,13 @@ class _m1_RecordingHttpScheduler:
     async def ingest(self, envelope: IngressEnvelope) -> str:
         self.envelopes.append(envelope)
         return "task-recorded"
+
+    async def ingest_routed(self, envelope: IngressEnvelope) -> Any:
+        await self.ingest(envelope)
+        task = SimpleNamespace(
+            task_id="task-recorded", session_id="s1", specialist="main"
+        )
+        return SimpleNamespace(action=IngressAction.START_NEW, task=task)
 
 
 def _m1_http_test_deps(
@@ -1219,20 +1226,15 @@ async def test_web_steer_returns_authoritative_task_id_and_text(
     store = AttachmentStore(tmp_path / "steer-atts")
     ref = store.save_bytes("web:t", "a.png", "image/png", b"png")
 
-    class _ActiveLedger:
-        async def get_active_task(self, thread_key: str) -> Any:
-            del thread_key
-            return SimpleNamespace(
-                status=TaskStatus.RUNNING,
-                task_id="child-9",
-                session_id="s1",
-                specialist="main",
-            )
-
     class _SteerScheduler(_m1_RecordingHttpScheduler):
-        async def ingest(self, envelope: IngressEnvelope) -> str:
+        async def ingest_routed(self, envelope: IngressEnvelope) -> Any:
             await super().ingest(envelope)
-            return "child-9"
+            task = SimpleNamespace(
+                task_id="child-9", session_id="s1", specialist="main"
+            )
+            return SimpleNamespace(
+                action=IngressAction.STEER_ACTIVE, task=task
+            )
 
     app = create_http_app(
         HttpDaemonDeps(
@@ -1242,15 +1244,13 @@ async def test_web_steer_returns_authoritative_task_id_and_text(
             ),
             auth=SingleUserAuth(password_hash=_m1_fast_password_hash("pw")),
             scheduler=cast(Any, _SteerScheduler()),
-            ledger=cast(Any, _ActiveLedger()),
             attachments=store,
         )
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        login = await client.post("/auth/login", json={"password": "pw"})
-        client.cookies.set("nika_session", login.cookies["nika_session"])
+        await _m1_login_web(client)
         r = await client.post(
             "/api/threads/web:t/messages",
             json={"text": "", "attachment_ids": [ref.attachment_id]},
@@ -1290,6 +1290,7 @@ class _M1WebStack:
         self.ledger = NikaLedger(db)
         self.store = SQLiteEventStore(str(db))
         self.bus = OutputEventBus(self.ledger)
+        self.seeded = False
         self.sched = NikaScheduler(
             SchedulerDeps(
                 ledger=self.ledger,
@@ -1355,9 +1356,9 @@ async def _m1_login_web(client: httpx.AsyncClient) -> None:
 def _m1_wrap_ingest_status(
     st: _M1WebStack, task_id: str, status: TaskStatus
 ) -> Callable[[IngressEnvelope], Any]:
-    real_ingest = st.sched.ingest
+    real_ingest = st.sched.ingest_routed
 
-    async def _wrapped(envelope: IngressEnvelope) -> str:
+    async def _wrapped(envelope: IngressEnvelope) -> Any:
         await st.ledger.set_task_status(task_id, status)
         return await real_ingest(envelope)
 
@@ -1402,7 +1403,7 @@ async def test_web_typed_resume_raced_to_new_task_skips_steer_echo(
     st = _M1WebStack(tmp_path / "race.db")
     t1 = await _m1_seed_paused_decision(st.ledger, st.bus, "web:race")
     wrapped = _m1_wrap_ingest_status(st, t1, TaskStatus.INTERRUPTED)
-    st.sched.ingest = wrapped  # type: ignore[assignment]
+    st.sched.ingest_routed = wrapped  # type: ignore[assignment, method-assign]
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=st.app), base_url="http://test"
@@ -1436,7 +1437,7 @@ async def test_web_steer_race_to_need_decision_falls_back_to_resume(
     st = _M1WebStack(tmp_path / "toctou.db")
     t1 = await _m1_seed_paused_decision(st.ledger, st.bus, "web:toctou")
     wrapped = _m1_wrap_ingest_status(st, t1, TaskStatus.NEED_DECISION)
-    st.sched.ingest = wrapped  # type: ignore[assignment]
+    st.sched.ingest_routed = wrapped  # type: ignore[assignment, method-assign]
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=st.app), base_url="http://test"
@@ -1495,6 +1496,93 @@ async def test_web_attachments_reach_model_with_resolved_paths(
     assert "describe" in provider.prompts[0]
     assert hist.json()["turns"][0]["prompt"] == "describe"
     assert listing.json()["threads"][0]["title"] == "describe"
+
+
+async def test_web_blocked_task_returns_409_without_dropping_draft(
+    tmp_path: Path,
+) -> None:
+    st = _M1WebStack(tmp_path / "blocked.db")
+    t1 = await _m1_seed_paused_decision(st.ledger, st.bus, "web:blocked")
+    await st.ledger.set_task_status(t1, TaskStatus.BLOCKED)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=st.app), base_url="http://test"
+        ) as client:
+            await _m1_login_web(client)
+            sent = await client.post(
+                "/api/threads/web:blocked/messages",
+                json={"text": "unblock please"},
+            )
+            assert sent.status_code == 409
+            assert sent.json()["ok"] is False
+            hist = await client.get("/api/threads/web:blocked/history")
+            assert [t["task_id"] for t in hist.json()["turns"]] == [t1]
+    finally:
+        await st.close()
+
+
+async def test_web_concurrent_first_message_records_steer_echo(
+    tmp_path: Path,
+) -> None:
+    st = _M1WebStack(tmp_path / "concurrent.db")
+    real_ingest = st.sched.ingest_routed
+
+    async def _seed_before_first(envelope: IngressEnvelope) -> Any:
+        if not st.seeded:
+            st.seeded = True
+            await real_ingest(
+                IngressEnvelope(
+                    event_id="web:seed:concurrent",
+                    source="web",
+                    thread_key="web:concurrent",
+                    prompt="first",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+        return await real_ingest(envelope)
+
+    st.sched.ingest_routed = _seed_before_first  # type: ignore[method-assign]
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=st.app), base_url="http://test"
+        ) as client:
+            await _m1_login_web(client)
+            sent = await client.post(
+                "/api/threads/web:concurrent/messages",
+                json={"text": "second"},
+            )
+            assert sent.json()["steered"] is True
+            assert sent.json()["text"] == "second"
+            hist = await client.get("/api/threads/web:concurrent/history")
+            assert [
+                e["payload"]["text"]
+                for e in hist.json()["events"]
+                if e["kind"] == "state_sync"
+                and e["payload"].get("state") == "steered"
+            ] == ["second"]
+    finally:
+        await st.close()
+
+
+async def test_feishu_media_only_post_is_ingested(tmp_path: Path) -> None:
+    store = AttachmentStore(tmp_path / "feishu-atts")
+    ref = store.save_bytes("om_img", "shot.png", "image/png", b"png")
+    scheduler = _m1_RecordingHttpScheduler()
+    adapter = FeishuAdapter(
+        scheduler=scheduler, allowlist=frozenset({"ou_owner"})
+    )
+    accepted = await adapter.handle_event(
+        FeishuInboundEvent(
+            message_id="om_img",
+            actor_id="ou_owner",
+            chat_id="oc_1",
+            text="",
+            attachments=(ref,),
+        )
+    )
+    assert accepted is True
+    assert len(scheduler.envelopes) == 1
+    assert scheduler.envelopes[0].prompt == "[附件]"
 
 
 async def test_sse_replay_paginates_beyond_two_hundred_events(

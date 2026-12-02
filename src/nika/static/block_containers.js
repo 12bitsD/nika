@@ -79,6 +79,31 @@ export function advanceColumn(text, col) {
 }
 
 const PREFIX_TOKEN_RE = / *[*+-][ \t]+| *\d{1,9}[.)][ \t]+| *>[ \t]?/g;
+const QUOTE_TAB_RE = /^(?: {0,3}>)+\t/;
+
+export function expandQuoteTab(line) {
+  return line.replace(QUOTE_TAB_RE, (m) => {
+    const col = m.length - 1;
+    return m.slice(0, -1) + ' '.repeat(4 - (col % 4));
+  });
+}
+
+export function splitContainerLine(line, listIndent) {
+  const m = line.match(/^( +)>/);
+  const lead = m ? m[1].length : 0;
+  const nested = lead > 3 && lead <= listIndent + 3;
+  if (!nested) {
+    return {
+      prefix: containerCloserPrefix(line),
+      text: line.replace(CONTAINER_PREFIX_RE, ''),
+    };
+  }
+  const rest = line.slice(lead);
+  return {
+    prefix: ' '.repeat(lead) + containerCloserPrefix(rest),
+    text: rest.replace(CONTAINER_PREFIX_RE, ''),
+  };
+}
 
 export function containerCloserPrefix(line) {
   const m = line.match(CONTAINER_PREFIX_RE);

@@ -72,7 +72,12 @@ from .delivery import (
 )
 from .events import UnifiedPreviewBridge
 from .feishu import LiveStatusCardSession, PreviewProgressBridge
-from .ledger_records import ChildTaskSpec, IngressAction, TaskRecord
+from .ledger_records import (
+    ChildTaskSpec,
+    IngressAction,
+    IngressDecision,
+    TaskRecord,
+)
 from .memory_prefix import (
     FrozenPrefixAssembler,
     SoftAwareness,
@@ -306,15 +311,23 @@ class NikaScheduler:
         )
 
     async def ingest(self, envelope: IngressEnvelope) -> str:
-        """Accept an inbound event and route exhaustively by ledger decision."""
+        """Accept an inbound event and return the routed task_id."""
+        decision = await self.ingest_routed(envelope)
+        if decision.action == IngressAction.DUPLICATE:
+            return decision.task.task_id if decision.task else "duplicate"
+        assert decision.task is not None
+        return decision.task.task_id
+
+    async def ingest_routed(self, envelope: IngressEnvelope) -> IngressDecision:
+        """Accept an inbound event and expose the atomic ledger decision."""
         return await self._ingest(envelope, grant_scope=None)
 
     async def _ingest(
         self, envelope: IngressEnvelope, *, grant_scope: str | None
-    ) -> str:
+    ) -> IngressDecision:
         decision = await self._deps.ledger.accept_ingress(envelope)
         if decision.action == IngressAction.DUPLICATE:
-            return decision.task.task_id if decision.task else "duplicate"
+            return decision
         if decision.task is None:
             raise RuntimeError(
                 f"Ledger returned {decision.action.value} without task record"
@@ -334,22 +347,20 @@ class NikaScheduler:
                     self._pending_steers.setdefault(task.task_id, []).append(
                         (envelope.event_id, model_prompt)
                     )
-                return task.task_id
             case IngressAction.RESUME_DECISION:
                 if grant_scope is not None:
                     self._deps.runtime.grant_approval(
                         task.session_id, grant_scope, uses=1
                     )
                 self._spawn_runner(task, model_prompt, envelope.event_id)
-                return task.task_id
             case IngressAction.HOLD_BLOCKED:
-                return task.task_id
+                pass
             case IngressAction.START_NEW:
                 initial = model_prompt if envelope.attachments else None
                 self._spawn_runner(task, initial, envelope.event_id)
-                return task.task_id
             case _:
                 assert_never(decision.action)
+        return decision
 
     def _spawn_runner(
         self,
@@ -880,6 +891,27 @@ class NikaScheduler:
         )
         return {"ok": True, "action": "steer", "task_id": active.task_id}
 
+    async def _emit_decided_sync(
+        self,
+        *,
+        task: TaskRecord,
+        action: ControlAction,
+        approval_id: str,
+        decision: str,
+        note: str,
+    ) -> None:
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=task,
+            state=StateSyncState.DECIDED,
+            source=action.source,
+            detail={
+                "approval_id": approval_id,
+                "decision": decision,
+                "note": note,
+            },
+        )
+
     async def _control_decide(self, action: ControlAction) -> dict[str, Any]:
         decision = action.decision.lower()
         active = await self._deps.ledger.get_active_task(action.thread_key)
@@ -894,16 +926,9 @@ class NikaScheduler:
         note = action.text or action.decision or "approved"
         if decision == "reject":
             await self.stop(action.thread_key)
-            await self._emit_state_sync(
-                thread_key=action.thread_key,
-                task=active,
-                state=StateSyncState.DECIDED,
-                source=action.source,
-                detail={
-                    "approval_id": approval_id,
-                    "decision": "reject",
-                    "note": note,
-                },
+            await self._emit_decided_sync(
+                task=active, action=action, approval_id=approval_id,
+                decision="reject", note=note,
             )
             return {
                 "ok": True,
@@ -925,18 +950,12 @@ class NikaScheduler:
             ),
             grant_scope=approval_scope or None,
         )
-        await self._emit_state_sync(
-            thread_key=action.thread_key,
-            task=active,
-            state=StateSyncState.DECIDED,
-            source=action.source,
-            detail={
-                "approval_id": approval_id,
-                "decision": action.decision,
-                "note": note,
-            },
+        await self._emit_decided_sync(
+            task=active, action=action, approval_id=approval_id,
+            decision=action.decision, note=note,
         )
-        return {"ok": True, "action": "decide", "task_id": resumed}
+        resumed_id = resumed.task.task_id if resumed.task else "duplicate"
+        return {"ok": True, "action": "decide", "task_id": resumed_id}
 
     async def _control_send(self, action: ControlAction) -> dict[str, Any]:
         if not action.text:

@@ -153,7 +153,7 @@ export class ThreadNavigator {
     }
     feed.reset();
     this.syncTitlebar();
-    composer.renderAtts(tk);
+    composer.activateThread(tk);
     void session.open(tk, this.sessionHandlers());
   }
 

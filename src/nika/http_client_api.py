@@ -21,7 +21,6 @@ from .contracts import (
     SpeakerContext,
     StateSyncState,
     TaskKind,
-    TaskStatus,
 )
 from .http_auth import _require_web_auth
 from .http_errors import (
@@ -37,7 +36,7 @@ from .http_sse import (
     _read_history_events,
     _sse_event_stream,
 )
-from .ledger_records import TaskRecord, ThreadRecord
+from .ledger_records import IngressAction, TaskRecord, ThreadRecord
 
 if TYPE_CHECKING:
     from .http_app import HttpDaemonDeps
@@ -155,11 +154,6 @@ async def _emit_steer_echo(
     )
 
 
-_STEERABLE_STATUSES = frozenset(
-    {TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.NEED_DECISION}
-)
-
-
 async def _dispatch_web_message(
     deps: HttpDaemonDeps, tk: str, payload: Mapping[str, Any]
 ) -> Response:
@@ -170,23 +164,28 @@ async def _dispatch_web_message(
     )
     if attachment_error is not None:
         return attachment_error
-    active = (
-        await deps.ledger.get_active_task(tk)
-        if deps.ledger is not None
-        else None
-    )
     envelope = _web_envelope(deps, tk=tk, text=text, refs=refs, payload=payload)
-    tid = await deps.scheduler.ingest(envelope)
-    if (
-        active is None
-        or tid != active.task_id
-        or active.status not in _STEERABLE_STATUSES
+    decision = await deps.scheduler.ingest_routed(envelope)
+    task = decision.task
+    if task is None:
+        return JSONResponse(
+            {"ok": True, "task_id": "duplicate", "steered": False}
+        )
+    if decision.action == IngressAction.HOLD_BLOCKED:
+        return JSONResponse(
+            {"ok": False, "error": "task_blocked"}, status_code=409
+        )
+    if decision.action not in (
+        IngressAction.STEER_ACTIVE,
+        IngressAction.RESUME_DECISION,
     ):
-        return JSONResponse({"ok": True, "task_id": tid, "steered": False})
+        return JSONResponse(
+            {"ok": True, "task_id": task.task_id, "steered": False}
+        )
     label = _steer_label(text, refs)
-    await _emit_steer_echo(deps, active, tk=tk, text=label)
+    await _emit_steer_echo(deps, task, tk=tk, text=label)
     return JSONResponse(
-        {"ok": True, "task_id": tid, "steered": True, "text": label}
+        {"ok": True, "task_id": task.task_id, "steered": True, "text": label}
     )
 
 
