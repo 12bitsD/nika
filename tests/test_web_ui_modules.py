@@ -806,15 +806,23 @@ def test_unknown_slash_preserves_draft_and_paths_send_normally() -> None:
         "});\n"
         "composer.input.value = '/Users/user/Projects/nika-bot check this repo';\n"
         "await composer.submit('web:a', () => true);\n"
+        "composer.input.value = '/tmp/shot.png';\n"
+        "await composer.submit('web:a', () => true);\n"
         "composer.input.value = '/hepl';\n"
+        "await composer.submit('web:a', () => true);\n"
+        "composer.input.value = '/theem midnight';\n"
         "await composer.submit('web:a', () => true);\n"
         "process.stdout.write(JSON.stringify({\n"
         "  sent, draft: composer.input.value, notices,\n"
         "}));"
     )
-    assert out["sent"] == ["/Users/user/Projects/nika-bot check this repo"]
-    assert out["draft"] == "/hepl"
-    assert "unknown command" in out["notices"][0]
+    assert out["sent"] == [
+        "/Users/user/Projects/nika-bot check this repo",
+        "/tmp/shot.png",
+    ]
+    assert out["draft"] == "/theem midnight"
+    assert len(out["notices"]) == 2
+    assert all("unknown command" in n for n in out["notices"])
 
 
 def test_palette_index_clamps_to_zero_when_async_matches_arrive() -> None:
