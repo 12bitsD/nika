@@ -790,6 +790,46 @@ def test_internal_anchor_prefers_own_turn_on_duplicate_headings() -> None:
     assert out["scrolled"] == ["own-turn"]
 
 
+def test_sse_reports_live_only_after_open() -> None:
+    out = _run_node(
+        f"import {{ ThreadSession }} from '{_STATIC}session.js';\n"
+        "let src = null;\n"
+        "const states = [];\n"
+        "const session = new ThreadSession({\n"
+        "  fetchImpl: async () => ({}),\n"
+        "  eventSourceFactory: () => {\n"
+        "    src = { close: () => {} };\n"
+        "    return src;\n"
+        "  },\n"
+        "});\n"
+        "const gen = session.begin('web:a');\n"
+        "session.connect('web:a', gen, {\n"
+        "  onConnState: (s) => states.push(s), onEvent: () => {},\n"
+        "});\n"
+        "const beforeOpen = [...states];\n"
+        "src.onopen?.();\n"
+        "process.stdout.write(JSON.stringify({ beforeOpen, states }));"
+    )
+    assert out["beforeOpen"] == []
+    assert out["states"] == ["live"]
+
+
+def test_local_titles_cache_is_bounded() -> None:
+    out = _run_node(
+        f"import {{ ThreadListModel }} from '{_STATIC}sidebar.js';\n"
+        "const model = new ThreadListModel();\n"
+        "for (let i = 0; i < 300; i++) {\n"
+        "  model.rememberTitle('web:' + i, 'title ' + i);\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  size: Object.keys(model.localTitles).length,\n"
+        "  newest: model.localTitles['web:299'],\n"
+        "}));"
+    )
+    assert out["size"] <= 256
+    assert out["newest"] == "title 299"
+
+
 def test_unknown_slash_preserves_draft_and_paths_send_normally() -> None:
     out = _run_node(
         f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"

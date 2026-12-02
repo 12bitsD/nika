@@ -165,6 +165,10 @@ export class ThreadListModel {
     if (!first || first === '[附件]' || this.localTitles[threadKey]) {
       return;
     }
+    const keys = Object.keys(this.localTitles);
+    if (keys.length >= 256) {
+      delete this.localTitles[keys[0]];
+    }
     this.localTitles[threadKey] = first;
     writeJson(STORAGE_KEYS.titles, this.localTitles);
   }

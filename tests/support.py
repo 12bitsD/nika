@@ -631,6 +631,7 @@ def run_web_module(body: str) -> Any:
         ],
         capture_output=True,
         text=True,
+        timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)

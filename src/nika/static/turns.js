@@ -131,9 +131,8 @@ export class FeedView {
     for (const turn of turns || []) {
       const view = this.ensureTurn(turn.task_id, turn.specialist);
       view.createdAt = turn.created_at || '';
-      if (turn.prompt && !view.promptRendered) {
+      if (turn.prompt) {
         view.addUserLine(turn.prompt);
-        view.promptRendered = true;
       }
       if (activeStatuses.has(turn.status)) {
         this.markActive(turn.task_id, turn.specialist);
@@ -154,15 +153,15 @@ export class FeedView {
 
   appendUserMessage(text, taskId, opts) {
     const isSteer = Boolean(opts?.isSteer);
-    const specialist = opts?.specialist || 'main';
     const id = taskId || 'pending:' + String(Date.now());
-    const view = this.ensureTurn(id, specialist);
-    if (!isSteer && id !== SYS_TURN) {
+    const view = this.ensureTurn(id, opts?.specialist || 'main');
+    if (!isSteer && id !== SYS_TURN && !view.terminal) {
       this.lastTaskId = id;
-      view.promptRendered = true;
-      this.markActive(id, specialist);
+      this.markActive(id, view.spec);
     }
-    view.addUserLine(text, { isSteer });
+    if (!view.addUserLine(text, { isSteer })) {
+      return;
+    }
     this.placeTurn(view, Number.POSITIVE_INFINITY);
     this.hooks.onUserPrompt(text);
     this.scroller.scrollToBottom();
@@ -283,9 +282,9 @@ export class FeedView {
     const p = ev.payload || {};
     this.approvalSeq += 1;
     this.approvalId = p.approval_id || ev.task_id || 'default';
-    this.settleTurn(this.ensureEventTurn(ev), {
-      text: p.text || '', label: 'waiting',
-    });
+    const view = this.ensureEventTurn(ev);
+    view.promptRendered = false;
+    this.settleTurn(view, { text: p.text || '', label: 'waiting' });
     this.markInactive(ev.task_id);
     this.hooks.onApproval({ id: this.approvalId, text: p.text || '需要拍板' });
   }
