@@ -263,16 +263,17 @@ class FenceTracker {
       this.popListsBelow(ctx.spaces, ctx.depth);
     }
     const inList = ctx.inList && this.listIndent > 0;
+    const quoteBase = ctx.inList ? 0 : this.listIndent;
     this.inParagraph = false;
     if (start) {
       this.prefix = ctx.prefix;
       this.indent = start[1];
       this.open = start[2];
       this.openInList = inList;
-      this.quoteRe = quotePattern(ctx.prefix);
+      this.quoteRe = quotePattern(ctx.prefix, quoteBase);
       return true;
     }
-    this.htmlQuoteRe = quotePattern(ctx.prefix);
+    this.htmlQuoteRe = quotePattern(ctx.prefix, quoteBase);
     this.htmlInList = inList;
     this.htmlListIndent = this.listIndent;
     return true;
