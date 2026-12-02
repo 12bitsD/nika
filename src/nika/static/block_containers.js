@@ -70,15 +70,35 @@ export function isParagraphLine(body, { spaces, listIndent, wasPara }) {
   return true;
 }
 
+export function advanceColumn(text, col) {
+  let next = col;
+  for (const ch of text) {
+    next += ch === '\t' ? 4 - (next % 4) : 1;
+  }
+  return next;
+}
+
+const PREFIX_TOKEN_RE = / *[*+-][ \t]+| *\d{1,9}[.)][ \t]+| *>[ \t]?/g;
+
 export function containerCloserPrefix(line) {
   const m = line.match(CONTAINER_PREFIX_RE);
   if (!m) {
     return '';
   }
-  return m[0].replace(
-    /([*+-]|\d{1,9}[.)])([ \t]+)/g,
-    (_, mark, ws) => ' '.repeat(mark.length + ws.replace(/\t/g, '    ').length),
-  );
+  const tokens = m[0].match(PREFIX_TOKEN_RE) || [];
+  let out = '';
+  let col = 0;
+  for (const tok of tokens) {
+    if (tok.includes('>')) {
+      out += tok;
+      col += tok.length;
+      continue;
+    }
+    const next = advanceColumn(tok, col);
+    out += ' '.repeat(next - col);
+    col = next;
+  }
+  return out;
 }
 
 export function htmlDelimiterStart(body) {
@@ -98,12 +118,16 @@ export function htmlDelimiterStart(body) {
   return '';
 }
 
-export function listContentIndent(line) {
+export function listMarkerSpan(line) {
   const m = stripQuotes(line).match(LIST_MARKER_RE);
   if (!m) {
-    return -1;
+    return null;
   }
-  return m[1].length + m[2].length + m[3].replace(/\t/g, '    ').length;
+  const markerCol = m[1].length;
+  return {
+    markerCol,
+    indent: advanceColumn(m[2] + m[3], markerCol),
+  };
 }
 
 export function quotePattern(closerPrefix) {
@@ -113,8 +137,9 @@ export function quotePattern(closerPrefix) {
   }
   const head = closerPrefix.slice(0, idx);
   const lead = head.match(/^ */)[0].length;
-  const rest = head.slice(lead).replace(/> ?/g, '>[ \\t]?');
-  return new RegExp(`^ {${lead},${lead + 3}}${rest}>[ \\t]?`);
+  const inner = (head.match(/>/g) || []).length;
+  const mid = ' {0,3}>'.repeat(inner);
+  return new RegExp(`^ {${lead},${lead + 3}}>${mid}[ \\t]?`);
 }
 
 export function matchFence(line, maxIndent, opening) {

@@ -565,6 +565,21 @@ def test_smooth_stream_quote_depth_scopes_list_and_paragraph() -> None:
     )
 
 
+def test_smooth_stream_tab_list_sibling_and_nested_quote_spacing() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const tab = '-\\tfoo\\n    ```js\\n    code\\n    ```\\n\\nafter';\n"
+        "const sibling = '- a\\n1. b\\n  ```js\\nx = 1\\n  ```\\nafter';\n"
+        "const qSpace = '>   > ```js\\n> > code\\n> > ```\\n> > after';\n"
+        "const qPre = '>   > <pre>\\n> > ```\\n> > raw\\n> > </pre>\\n\\ndone';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  cases: [tab, sibling, qSpace, qPre],\n"
+        "  got: [tab, sibling, qSpace, qPre].map((s) => smoothStreamingText(s)),\n"
+        "}));"
+    )
+    assert out["got"] == out["cases"]
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"

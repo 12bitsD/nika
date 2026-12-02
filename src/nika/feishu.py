@@ -586,19 +586,6 @@ def _format_group_context(messages: Sequence[GroupContextMessage]) -> str:
     return "\n".join(lines)
 
 
-def _format_attachments(attachments: Sequence[AttachmentRef]) -> str:
-    if not attachments:
-        return ""
-    lines = ["[Attachments]"]
-    for att in attachments:
-        extra = f" | {att.transcript}" if att.transcript else ""
-        lines.append(
-            f"- {att.kind}:{att.attachment_id} ({att.filename}, "
-            f"{att.mime_type}, path={att.local_path}){extra}"
-        )
-    return "\n".join(lines)
-
-
 def format_feishu_prompt(event: FeishuInboundEvent) -> str:
     sections: list[str] = []
     if event.anchor_paragraphs:
@@ -611,9 +598,6 @@ def format_feishu_prompt(event: FeishuInboundEvent) -> str:
         grp = _format_group_context(event.group_context)
         if grp:
             sections.append(grp)
-    att_block = _format_attachments(event.attachments)
-    if att_block:
-        sections.append(att_block)
     body = event.text.strip()
     if event.anchor_paragraphs:
         sections.append(f"[Comment]\n{body}")

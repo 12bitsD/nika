@@ -7,7 +7,7 @@ import {
   isParagraphLine,
   leadingQuoteDepth,
   LIST_MARKER_RE,
-  listContentIndent,
+  listMarkerSpan,
   matchFence,
   nestedQuoteColumn,
   prefixQuoteDepth,
@@ -77,9 +77,9 @@ class FenceTracker {
     this.listIndent = top ? top.indent : 0;
   }
 
-  pushList(indent, depth) {
-    this.popListsBelow(indent - 1, depth);
-    this.lists.push({ indent, quoteDepth: depth });
+  pushList(span, depth) {
+    this.popListsBelow(span.markerCol, depth);
+    this.lists.push({ indent: span.indent, quoteDepth: depth });
     this.syncListIndent();
   }
 
@@ -238,15 +238,15 @@ class FenceTracker {
     const depth = leadingQuoteDepth(line);
     const wasPara = this.inParagraph && depth <= this.prevQuoteDepth;
     this.prevQuoteDepth = depth;
-    const list = listContentIndent(line);
-    if (list !== -1) {
+    const list = listMarkerSpan(line);
+    if (list) {
       this.pushList(list, depth);
     }
     const prefix = containerCloserPrefix(line);
     const text = line.replace(CONTAINER_PREFIX_RE, '');
     const spaces = text.match(/^ */)[0].length;
     const body = text.slice(Math.min(this.listIndent, spaces));
-    if (list === -1) {
+    if (list === null) {
       this.syncListsForLine(line, { body, spaces, depth, wasPara });
     }
     const inList = prefixQuoteDepth(prefix) === this.listDepth();
@@ -259,7 +259,7 @@ class FenceTracker {
     if (!this.scanHtmlOpen(ctx.body) && !start) {
       return false;
     }
-    if (ctx.list === -1) {
+    if (ctx.list === null) {
       this.popListsBelow(ctx.spaces, ctx.depth);
     }
     const inList = ctx.inList && this.listIndent > 0;
@@ -288,7 +288,7 @@ class FenceTracker {
       spaces: ctx.spaces, listIndent: base, wasPara: ctx.wasPara,
     });
     const dedented =
-      ctx.text.trim() && ctx.list === -1 && ctx.spaces < this.listIndent;
+      ctx.text.trim() && ctx.list === null && ctx.spaces < this.listIndent;
     if (dedented && !(ctx.wasPara && nextPara)) {
       this.popListsBelow(ctx.spaces, ctx.depth);
     }

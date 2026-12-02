@@ -39,6 +39,7 @@ from nextloop import (
 )
 from nextloop.execute.result_read import with_result_reads
 
+from .attachments import format_attachment_prompt
 from .contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from .contracts import (
     ControlAction,
@@ -319,16 +320,19 @@ class NikaScheduler:
                 f"Ledger returned {decision.action.value} without task record"
             )
         task = decision.task
+        model_prompt = format_attachment_prompt(
+            envelope.prompt, envelope.attachments
+        )
         match decision.action:
             case IngressAction.STEER_ACTIVE:
                 steered = await self._loop.steer(
                     task.session_id,
-                    envelope.prompt,
+                    model_prompt,
                     input_id=envelope.event_id,
                 )
                 if not steered:
                     self._pending_steers.setdefault(task.task_id, []).append(
-                        (envelope.event_id, envelope.prompt)
+                        (envelope.event_id, model_prompt)
                     )
                 return task.task_id
             case IngressAction.RESUME_DECISION:
@@ -336,12 +340,13 @@ class NikaScheduler:
                     self._deps.runtime.grant_approval(
                         task.session_id, grant_scope, uses=1
                     )
-                self._spawn_runner(task, envelope.prompt, envelope.event_id)
+                self._spawn_runner(task, model_prompt, envelope.event_id)
                 return task.task_id
             case IngressAction.HOLD_BLOCKED:
                 return task.task_id
             case IngressAction.START_NEW:
-                self._spawn_runner(task, None, envelope.event_id)
+                initial = model_prompt if envelope.attachments else None
+                self._spawn_runner(task, initial, envelope.event_id)
                 return task.task_id
             case _:
                 assert_never(decision.action)
@@ -855,7 +860,11 @@ class NikaScheduler:
 
     async def _control_steer(self, action: ControlAction) -> dict[str, Any]:
         active = await self._deps.ledger.get_active_task(action.thread_key)
-        if active is None or not action.text:
+        if (
+            active is None
+            or active.status not in (TaskStatus.QUEUED, TaskStatus.RUNNING)
+            or not action.text
+        ):
             return {"ok": False, "action": "steer"}
         steered = await self._loop.steer(active.session_id, action.text)
         if not steered:

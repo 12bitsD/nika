@@ -16,6 +16,7 @@ import re
 import shutil
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -30,6 +31,23 @@ MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024
 DEFAULT_ATTACHMENT_MIME_TYPE = "application/octet-stream"
 DEFAULT_UPLOAD_FILENAME = "upload.bin"
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def format_attachment_prompt(
+    prompt: str, refs: Sequence[AttachmentRef]
+) -> str:
+    """Prepend normalized attachment metadata to the model-bound prompt."""
+    if not refs:
+        return prompt
+    lines = ["[Attachments]"]
+    for att in refs:
+        extra = f" | {att.transcript}" if att.transcript else ""
+        lines.append(
+            f"- {att.kind}:{att.attachment_id} ({att.filename}, "
+            f"{att.mime_type}, path={att.local_path}){extra}"
+        )
+    lines.extend(["", prompt])
+    return "\n".join(lines)
 
 
 def _safe_segment(raw: str, fallback: str) -> str:

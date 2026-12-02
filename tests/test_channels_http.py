@@ -1141,6 +1141,34 @@ def test_attachment_store_restart_collision_cleanup_and_prune(
     assert not second_metadata.exists()
 
 
+async def _m1_assert_attachment_message(
+    client: httpx.AsyncClient,
+    store: AttachmentStore,
+    scheduler: _m1_RecordingHttpScheduler,
+    valid: Any,
+) -> None:
+    accepted = await client.post(
+        "/api/threads/web:http/messages",
+        json={"text": "", "attachment_ids": [valid.attachment_id]},
+    )
+    assert accepted.status_code == 200
+    assert accepted.json() == {
+        "ok": True,
+        "task_id": "task-recorded",
+        "steered": False,
+    }
+    assert len(scheduler.envelopes) == 1
+    delivered = scheduler.envelopes[0]
+    assert delivered.thread_key == "web:http"
+    assert delivered.prompt == "[附件]"
+    assert [a.attachment_id for a in delivered.attachments] == [
+        valid.attachment_id
+    ]
+    assert delivered.attachments[0].local_path == str(
+        store.resolve_path(valid)
+    )
+
+
 async def test_attachment_missing_file_and_message_ids_fail_cleanly(
     tmp_path: Path,
 ) -> None:
@@ -1162,9 +1190,7 @@ async def test_attachment_missing_file_and_message_ids_fail_cleanly(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        login = await client.post("/auth/login", json={"password": "pw"})
-        assert login.status_code == 200
-        client.cookies.set("nika_session", login.cookies["nika_session"])
+        await _m1_login_web(client)
         store.resolve_path(missing).unlink()
         response = await client.get(f"/api/attachments/{missing.attachment_id}")
         assert response.status_code == 404
@@ -1184,21 +1210,7 @@ async def test_attachment_missing_file_and_message_ids_fail_cleanly(
             json={"text": "bad shape", "attachment_ids": "att_unknown"},
         )
         assert malformed.status_code == 400
-        accepted = await client.post(
-            "/api/threads/web:http/messages",
-            json={"text": "", "attachment_ids": [valid.attachment_id]},
-        )
-        assert accepted.status_code == 200
-        assert accepted.json() == {
-            "ok": True,
-            "task_id": "task-recorded",
-            "steered": False,
-        }
-        assert len(scheduler.envelopes) == 1
-        delivered = scheduler.envelopes[0]
-        assert delivered.thread_key == "web:http"
-        assert delivered.prompt == "[附件]"
-        assert delivered.attachments == (valid,)
+        await _m1_assert_attachment_message(client, store, scheduler, valid)
 
 
 async def test_web_steer_returns_authoritative_task_id_and_text(
@@ -1210,11 +1222,17 @@ async def test_web_steer_returns_authoritative_task_id_and_text(
     class _ActiveLedger:
         async def get_active_task(self, thread_key: str) -> Any:
             del thread_key
-            return SimpleNamespace(status=TaskStatus.RUNNING)
+            return SimpleNamespace(
+                status=TaskStatus.RUNNING,
+                task_id="child-9",
+                session_id="s1",
+                specialist="main",
+            )
 
     class _SteerScheduler(_m1_RecordingHttpScheduler):
-        async def apply_control(self, action: Any) -> dict[str, Any]:
-            return {"ok": True, "task_id": "child-9"}
+        async def ingest(self, envelope: IngressEnvelope) -> str:
+            await super().ingest(envelope)
+            return "child-9"
 
     app = create_http_app(
         HttpDaemonDeps(
@@ -1246,35 +1264,60 @@ async def test_web_steer_returns_authoritative_task_id_and_text(
         }
 
 
-def _m1_paused_http_stack(
-    db: Path,
-) -> tuple[NikaLedger, SQLiteEventStore, NikaScheduler, Any]:
-    ledger = NikaLedger(db)
-    store = SQLiteEventStore(str(db))
-    bus = OutputEventBus(ledger)
-    sched = NikaScheduler(
-        SchedulerDeps(
-            ledger=ledger,
-            store=store,
-            provider=_m1_SlowOrEchoProvider(),
-            runtime=NikaToolRuntime(),
-            packs=_m1_all_packs(),
-            feishu_transport=RecordedFeishuTransport(),
-            event_bus=bus,
+class _M1RecordingProvider:
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        last = request.messages[-1].content or ""
+        self.prompts.append(last)
+        return ModelResponse(
+            content=f"OK:{last[:20]}", finish_reason=FinishReason.STOP
         )
-    )
-    app = create_http_app(
-        HttpDaemonDeps(
-            feishu_adapter=FeishuAdapter(
-                scheduler=sched, allowlist=frozenset({"ou_owner"})
-            ),
-            auth=SingleUserAuth(password_hash=_m1_fast_password_hash("pw")),
-            scheduler=sched,
-            ledger=ledger,
-            event_bus=bus,
+
+
+class _M1WebStack:
+    def __init__(
+        self,
+        db: Path,
+        *,
+        provider: Any = None,
+        attachments: AttachmentStore | None = None,
+    ) -> None:
+        self.ledger = NikaLedger(db)
+        self.store = SQLiteEventStore(str(db))
+        self.bus = OutputEventBus(self.ledger)
+        self.sched = NikaScheduler(
+            SchedulerDeps(
+                ledger=self.ledger,
+                store=self.store,
+                provider=provider or _m1_SlowOrEchoProvider(),
+                runtime=NikaToolRuntime(),
+                packs=_m1_all_packs(),
+                feishu_transport=RecordedFeishuTransport(),
+                event_bus=self.bus,
+            )
         )
-    )
-    return ledger, store, sched, app
+        self.app = create_http_app(
+            HttpDaemonDeps(
+                feishu_adapter=FeishuAdapter(
+                    scheduler=self.sched, allowlist=frozenset({"ou_owner"})
+                ),
+                auth=SingleUserAuth(password_hash=_m1_fast_password_hash("pw")),
+                scheduler=self.sched,
+                ledger=self.ledger,
+                event_bus=self.bus,
+                attachments=attachments,
+            )
+        )
+
+    async def close(self) -> None:
+        await self.sched.close()
+        self.store.close()
+        await self.ledger.close()
 
 
 async def _m1_seed_paused_decision(
@@ -1309,15 +1352,26 @@ async def _m1_login_web(client: httpx.AsyncClient) -> None:
     client.cookies.set("nika_session", login.cookies["nika_session"])
 
 
+def _m1_wrap_ingest_status(
+    st: _M1WebStack, task_id: str, status: TaskStatus
+) -> Callable[[IngressEnvelope], Any]:
+    real_ingest = st.sched.ingest
+
+    async def _wrapped(envelope: IngressEnvelope) -> str:
+        await st.ledger.set_task_status(task_id, status)
+        return await real_ingest(envelope)
+
+    return _wrapped
+
+
 async def test_web_typed_decision_resume_persists_reply_in_history(
     tmp_path: Path,
 ) -> None:
-    ledger, store, sched, app = _m1_paused_http_stack(tmp_path / "resume.db")
-    bus = OutputEventBus(ledger)
-    tid = await _m1_seed_paused_decision(ledger, bus, "web:resume")
+    st = _M1WebStack(tmp_path / "resume.db")
+    tid = await _m1_seed_paused_decision(st.ledger, st.bus, "web:resume")
     try:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
+            transport=httpx.ASGITransport(app=st.app), base_url="http://test"
         ) as client:
             await _m1_login_web(client)
             sent = await client.post(
@@ -1330,7 +1384,7 @@ async def test_web_typed_decision_resume_persists_reply_in_history(
                 "steered": True,
                 "text": "Yes, staging only",
             }
-            await sched.drain()
+            await st.sched.drain()
             hist = await client.get("/api/threads/web:resume/history")
             assert [
                 e["payload"]["text"]
@@ -1339,28 +1393,19 @@ async def test_web_typed_decision_resume_persists_reply_in_history(
                 and e["payload"].get("state") == "steered"
             ] == ["Yes, staging only"]
     finally:
-        await sched.close()
-        store.close()
-        await ledger.close()
+        await st.close()
 
 
 async def test_web_typed_resume_raced_to_new_task_skips_steer_echo(
     tmp_path: Path,
 ) -> None:
-    ledger, store, sched, app = _m1_paused_http_stack(tmp_path / "race.db")
-    t1 = await _m1_seed_paused_decision(
-        ledger, OutputEventBus(ledger), "web:race"
-    )
-    real_ingest = sched.ingest
-
-    async def _raced_ingest(envelope: IngressEnvelope) -> str:
-        await ledger.set_task_status(t1, TaskStatus.INTERRUPTED)
-        return await real_ingest(envelope)
-
-    sched.ingest = _raced_ingest  # type: ignore[method-assign]
+    st = _M1WebStack(tmp_path / "race.db")
+    t1 = await _m1_seed_paused_decision(st.ledger, st.bus, "web:race")
+    wrapped = _m1_wrap_ingest_status(st, t1, TaskStatus.INTERRUPTED)
+    st.sched.ingest = wrapped  # type: ignore[assignment]
     try:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
+            transport=httpx.ASGITransport(app=st.app), base_url="http://test"
         ) as client:
             await _m1_login_web(client)
             sent = await client.post(
@@ -1374,7 +1419,7 @@ async def test_web_typed_resume_raced_to_new_task_skips_steer_echo(
                 "task_id": body["task_id"],
                 "steered": False,
             }
-            await sched.drain()
+            await st.sched.drain()
             hist = await client.get("/api/threads/web:race/history")
             assert [
                 e for e in hist.json()["events"]
@@ -1382,9 +1427,74 @@ async def test_web_typed_resume_raced_to_new_task_skips_steer_echo(
                 and e["payload"].get("state") == "steered"
             ] == []
     finally:
-        await sched.close()
-        store.close()
-        await ledger.close()
+        await st.close()
+
+
+async def test_web_steer_race_to_need_decision_falls_back_to_resume(
+    tmp_path: Path,
+) -> None:
+    st = _M1WebStack(tmp_path / "toctou.db")
+    t1 = await _m1_seed_paused_decision(st.ledger, st.bus, "web:toctou")
+    wrapped = _m1_wrap_ingest_status(st, t1, TaskStatus.NEED_DECISION)
+    st.sched.ingest = wrapped  # type: ignore[assignment]
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=st.app), base_url="http://test"
+        ) as client:
+            await _m1_login_web(client)
+            ctl = await client.post(
+                "/api/threads/web:toctou/control",
+                json={"action": "steer", "text": "direct"},
+            )
+            assert ctl.json()["ok"] is False
+            await st.ledger.set_task_status(t1, TaskStatus.RUNNING)
+            sent = await client.post(
+                "/api/threads/web:toctou/messages",
+                json={"text": "resume please"},
+            )
+            assert sent.json() == {
+                "ok": True, "task_id": t1,
+                "steered": True, "text": "resume please",
+            }
+            await st.sched.drain()
+            hist = await client.get("/api/threads/web:toctou/history")
+            assert any(e["kind"] == "final" for e in hist.json()["events"])
+    finally:
+        await st.close()
+
+
+async def test_web_attachments_reach_model_with_resolved_paths(
+    tmp_path: Path,
+) -> None:
+    provider = _M1RecordingProvider()
+    atts = AttachmentStore(tmp_path / "atts")
+    st = _M1WebStack(
+        tmp_path / "att.db", provider=provider, attachments=atts
+    )
+    ref = atts.save_bytes("web:att", "cat.png", "image/png", b"png")
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=st.app), base_url="http://test"
+        ) as client:
+            await _m1_login_web(client)
+            sent = await client.post(
+                "/api/threads/web:att/messages",
+                json={
+                    "text": "describe",
+                    "attachment_ids": [ref.attachment_id],
+                },
+            )
+            assert sent.json()["steered"] is False
+            await st.sched.drain()
+            hist = await client.get("/api/threads/web:att/history")
+            listing = await client.get("/api/threads")
+    finally:
+        await st.close()
+    assert "[Attachments]" in provider.prompts[0]
+    assert str(atts.resolve_path(ref)) in provider.prompts[0]
+    assert "describe" in provider.prompts[0]
+    assert hist.json()["turns"][0]["prompt"] == "describe"
+    assert listing.json()["threads"][0]["title"] == "describe"
 
 
 async def test_sse_replay_paginates_beyond_two_hundred_events(
