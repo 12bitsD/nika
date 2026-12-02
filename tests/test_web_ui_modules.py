@@ -1197,10 +1197,11 @@ def test_composer_submit_lock_is_scoped_per_thread() -> None:
         "    return { ok: true, json: async () => ({ ok: true, task_id: 't' }) };\n"
         "  },\n"
         "  currentThread: () => 'web:a', notify: () => {},\n"
-        "  onSettled: () => {}, onSent: () => {},\n"
+        "  onSlashInput: () => {}, onSettled: () => {}, onSent: () => {},\n"
         "});\n"
         "composer.input.value = 'msg a';\n"
         "const pa = composer.submit('web:a', () => true);\n"
+        "await composer.submit('web:a', () => true);\n"
         "composer.input.value = 'msg b';\n"
         "const pb = composer.submit('web:b', () => false);\n"
         "await pb;\n"
@@ -1209,7 +1210,53 @@ def test_composer_submit_lock_is_scoped_per_thread() -> None:
         "process.stdout.write(JSON.stringify({ urls }));"
     )
     assert len(out["urls"]) == 2
-    assert any("web%3Ab" in u for u in out["urls"])
+    assert out["urls"].count("/api/threads/web%3Aa/messages") == 1
+    assert out["urls"].count("/api/threads/web%3Ab/messages") == 1
+
+
+def test_composer_constructor_defers_thread_binding_until_activation() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "let ready = false;\n"
+        "const composer = new ComposerController(fakeDoc, {\n"
+        "  currentThread: () => {\n"
+        "    if (!ready) { throw new Error('nav not ready'); }\n"
+        "    return 'web:a';\n"
+        "  },\n"
+        "  notify: () => {}, onSlashInput: () => {},\n"
+        "  onSettled: () => {}, onSent: () => {}, api: async () => ({}),\n"
+        "});\n"
+        "composer.input.value = 'early';\n"
+        "ready = true;\n"
+        "composer.activateThread('web:a');\n"
+        "process.stdout.write(JSON.stringify({ ok: true }));"
+    )
+    assert out["ok"] is True
+
+
+def test_apply_starter_with_draft_on_empty_thread_preserves_draft() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "let cur = 'web:a';\n"
+        "const composer = new ComposerController(fakeDoc, {\n"
+        "  currentThread: () => cur, hasTurns: () => false,\n"
+        "  closePalette: () => {}, setMobilePage: () => {},\n"
+        "  newSession: () => { cur = 'web:new'; composer.activateThread(cur); },\n"
+        "  notify: () => {}, onSlashInput: () => {},\n"
+        "  onSettled: () => {}, onSent: () => {}, api: async () => ({}),\n"
+        "});\n"
+        "composer.activateThread('web:a');\n"
+        "composer.input.value = 'my draft';\n"
+        "composer.applyStarter({ prompt: 'starter prompt' });\n"
+        "const afterStarter = composer.input.value;\n"
+        "cur = 'web:a';\n"
+        "composer.activateThread('web:a');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterStarter, restored: composer.input.value,\n"
+        "}));"
+    )
+    assert out["afterStarter"] == "starter prompt"
+    assert out["restored"] == "my draft"
 
 
 def test_decide_guards_double_click_and_keeps_newer_approval() -> None:

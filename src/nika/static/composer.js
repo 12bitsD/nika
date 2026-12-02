@@ -23,7 +23,7 @@ export class ComposerController {
     this.mWsInput = doc.getElementById('mWsInput');
     this.fileInput = doc.getElementById('fileInput');
     this.pendingByThread = new Map();
-    this.drafts = new ComposerDrafts(this.hooks.currentThread());
+    this.drafts = new ComposerDrafts();
     this.submitting = new Set();
     this.uploads = new Map();
     this.slash = new SlashCommandRouter(this, this.hooks);
@@ -93,7 +93,8 @@ export class ComposerController {
 
   applyStarter(starter) {
     this.hooks.closePalette();
-    if (this.hooks.hasTurns()) {
+    const hasDraft = Boolean(this.input.value.trim());
+    if (this.hooks.hasTurns() || hasDraft) {
       this.drafts.primeNext(this.input.value);
       this.hooks.newSession();
     }
