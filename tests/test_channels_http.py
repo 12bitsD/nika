@@ -1780,6 +1780,82 @@ async def test_prompt_title_ignores_inline_comment_and_first_para() -> None:
         await ledger.close()
 
 
+async def test_group_multiline_owner_and_header_only_titles() -> None:
+    multi_owner = format_feishu_prompt(
+        FeishuInboundEvent(
+            message_id="om_mo",
+            actor_id="ou_owner",
+            chat_id="oc_1",
+            group_context=(
+                GroupContextMessage(
+                    speaker_label="owner", text="Line A\nLine B", is_owner=True
+                ),
+            ),
+            text="Do it",
+        )
+    )
+    header_only = format_feishu_prompt(
+        FeishuInboundEvent(
+            message_id="om_ho",
+            actor_id="ou_owner",
+            chat_id="oc_1",
+            group_context=(GroupContextMessage(speaker_label="a", text=""),),
+            text="Handle this",
+        )
+    )
+    ledger = NikaLedger(":memory:")
+    try:
+        for idx, prompt in enumerate((multi_owner, header_only)):
+            await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"feishu:edge:{idx}",
+                    source="feishu_dm",
+                    thread_key=f"feishu:dm:edge{idx}",
+                    prompt=prompt,
+                    reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, "oc_1"),
+                )
+            )
+        titles = await ledger.first_prompts_for_threads(
+            ["feishu:dm:edge0", "feishu:dm:edge1"]
+        )
+        assert titles == {
+            "feishu:dm:edge0": "Do it",
+            "feishu:dm:edge1": "Handle this",
+        }
+    finally:
+        await ledger.close()
+
+
+async def test_blank_anchor_comment_titles_skip_orphan_header() -> None:
+    blank_anchor = format_feishu_prompt(
+        FeishuInboundEvent(
+            message_id="om_ba",
+            actor_id="ou_owner",
+            chat_id="oc_1",
+            doc_token="doc1",
+            comment_id="cm_ba",
+            anchor_paragraphs=[""],
+            text="Rewrite this",
+        )
+    )
+    assert blank_anchor == "Rewrite this"
+    ledger = NikaLedger(":memory:")
+    try:
+        await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="feishu:legacy:comment",
+                source="feishu_dm",
+                thread_key="feishu:dm:legacy",
+                prompt="[Comment]\nLegacy comment",
+                reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, "oc_1"),
+            )
+        )
+        titles = await ledger.first_prompts_for_threads(["feishu:dm:legacy"])
+        assert titles == {"feishu:dm:legacy": "Legacy comment"}
+    finally:
+        await ledger.close()
+
+
 def test_attachment_suffix_regex_stays_linear_on_unclosed_path() -> None:
     adversarial = (
         "hi\n\n[Attachments]\n- file:att_"
