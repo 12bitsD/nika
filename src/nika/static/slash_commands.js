@@ -31,7 +31,7 @@ export class SlashCommandRouter {
       return 'handled';
     }
     const found = this.hooks.slashCommands().find((c) => {
-      return c.cmd.trim() === name;
+      return c.cmd === name;
     });
     if (found) {
       found.run();

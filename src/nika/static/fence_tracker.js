@@ -1,5 +1,6 @@
 import {
   advanceColumn,
+  canListInterruptParagraph,
   expandQuoteTab,
   HTML_BLOCK_OPEN_RE,
   htmlDelimiterStart,
@@ -227,26 +228,35 @@ class FenceTracker {
     this.syncListIndent();
   }
 
+  exitUnindentedQuoteList(line, depth) {
+    if (depth <= this.listDepth() || !this.lists.length) {
+      return;
+    }
+    const col = nestedQuoteColumn(line, this.listDepth());
+    if (col !== -1 && col < this.listIndent) {
+      this.lists = [];
+      this.syncListIndent();
+    }
+  }
+
   syncListsForLine(line, ctx) {
     if (this.listDepth() > ctx.depth) {
       this.exitExitedQuoteLists(ctx);
       return;
     }
-    if (ctx.depth > this.listDepth() && this.lists.length) {
-      const col = nestedQuoteColumn(line, this.listDepth());
-      if (col !== -1 && col < this.listIndent) {
-        this.lists = [];
-        this.syncListIndent();
-      }
-    }
+    this.exitUnindentedQuoteList(line, ctx.depth);
   }
 
   lineContext(line) {
     const depth = leadingQuoteDepth(line);
     const wasPara = this.inParagraph && depth <= this.prevQuoteDepth;
     this.prevQuoteDepth = depth;
-    const list = listMarkerSpan(line);
+    let list = listMarkerSpan(line);
+    if (list && wasPara && !canListInterruptParagraph(line)) {
+      list = null;
+    }
     if (list) {
+      this.exitUnindentedQuoteList(line, depth);
       this.pushList(list, depth);
     }
     const { prefix, text, spaces, body } = splitContainerLine(

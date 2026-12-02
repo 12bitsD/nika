@@ -301,6 +301,17 @@ _SETTLE_STATUS: dict[ReportStatus | None, TaskStatus] = {
     ReportStatus.BLOCKED: TaskStatus.BLOCKED,
 }
 
+
+def _prompt_title(prompt: str) -> str:
+    body = prompt
+    if "[Comment]\n" in body:
+        body = body.split("[Comment]\n", 1)[1]
+    elif body.startswith(
+        ("[Document Anchor Context]\n", "[Read-Only Group Context")
+    ):
+        body = body.rsplit("\n\n", 1)[-1]
+    return body.split("\n", 1)[0].strip()[:80]
+
 _INSERT_TASK_SQL = (
     "INSERT INTO tasks(task_id, session_id, parent_task_id, origin_event_id, "
     "origin_call_id, thread_key, kind, specialist, depth, status, report_status, "
@@ -1179,7 +1190,7 @@ class NikaLedger:
     async def first_prompts_for_threads(
         self, thread_keys: list[str]
     ) -> dict[str, str]:
-        """Return first ingress prompt line per thread for readable UI titles."""
+        """Return first user-authored prompt line per thread for UI titles."""
         keys = [k for k in dict.fromkeys(thread_keys) if k]
         if not keys:
             return {}
@@ -1195,12 +1206,12 @@ class NikaLedger:
                 "GROUP BY thread_key",
                 keys,
             ).fetchall()
-            return {
-                str(row["thread_key"]): (
-                    str(row["prompt"]).split("\n", 1)[0].strip()[:80]
-                )
-                for row in rows
-            }
+            titles: dict[str, str] = {}
+            for row in rows:
+                title = _prompt_title(str(row["prompt"]))
+                if title and title != "[附件]":
+                    titles[str(row["thread_key"])] = title
+            return titles
 
         return await self._locked(_query)
 

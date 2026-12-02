@@ -9,17 +9,17 @@ export function buildSlashDefinitions(actions) {
       run: actions.openSessions,
     },
     {
-      cmd: '/theme ',
+      cmd: '/theme',
       desc: '切换主题 (/theme amber)',
       run: () => actions.openPalette('theme'),
     },
     {
-      cmd: '/agent ',
+      cmd: '/agent',
       desc: '指定分身 (/agent coder)',
       run: () => actions.openPalette('agent'),
     },
     {
-      cmd: '/ws ',
+      cmd: '/ws',
       desc: '设置目标仓库 (/ws nika-bot)',
       run: actions.focusWorkspace,
     },

@@ -207,7 +207,7 @@ export class CommandPalette {
     const prefix = value.trim();
     this.slashMatches = this.actions
       .slashCommands()
-      .filter((c) => c.cmd.trim().startsWith(prefix));
+      .filter((c) => c.cmd.startsWith(prefix));
     this.slashIndex = 0;
     this.renderSlash();
   }
@@ -224,7 +224,7 @@ export class CommandPalette {
       row.className = 'slash-item' + (i === this.slashIndex ? ' active' : '');
       const cmd = this.doc.createElement('span');
       cmd.className = 'cmd';
-      cmd.textContent = c.cmd.trim();
+      cmd.textContent = c.cmd;
       const desc = this.doc.createElement('span');
       desc.className = 'muted';
       desc.textContent = c.desc;

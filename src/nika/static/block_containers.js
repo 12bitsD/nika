@@ -196,6 +196,11 @@ export function listMarkerSpan(line) {
   };
 }
 
+export function canListInterruptParagraph(line) {
+  const rest = stripQuotes(line).replace(/^ {0,3}/, '');
+  return /^(?:[*+-]|0{0,8}1[.)])[ \t]+\S/.test(rest);
+}
+
 export function quotePattern(closerPrefix, base) {
   const idx = closerPrefix.lastIndexOf('>');
   if (idx === -1) {
