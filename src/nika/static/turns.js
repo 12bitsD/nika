@@ -131,7 +131,9 @@ export class FeedView {
   }
 
   loadTurns(turns) {
-    const activeStatuses = new Set(['queued', 'running', 'need_decision']);
+    const activeStatuses = new Set([
+      'queued', 'running', 'need_decision', 'blocked',
+    ]);
     for (const turn of turns || []) {
       const view = this.ensureTurn(turn.task_id, turn.specialist);
       view.createdAt = turn.created_at || '';
@@ -255,7 +257,11 @@ export class FeedView {
       text: ev.payload?.text || '', terminal: true, finalized: true,
     });
     this.clearApproval();
-    this.markInactive(ev.task_id);
+    if (ev.payload?.alert_reason === 'blocked') {
+      this.markActive(ev.task_id, ev.specialist);
+    } else {
+      this.markInactive(ev.task_id);
+    }
     this.hooks.onSettled();
   }
 

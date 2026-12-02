@@ -896,7 +896,7 @@ def test_failed_send_saves_offscreen_draft_and_merges_newer_input() -> None:
     assert out["afterOffscreen"] == "b draft"
     assert out["restored"] == "b draft"
     assert out["merged"] == "first\nsecond"
-    assert out["notices"] == 2
+    assert out["notices"] == 1
 
 
 def test_thread_switch_roundtrip_preserves_per_thread_drafts() -> None:
@@ -1408,3 +1408,85 @@ def test_archive_notice_does_not_leak_after_thread_switch() -> None:
         "process.stdout.write(JSON.stringify({ notices }));"
     )
     assert out["notices"] == []
+
+
+def test_blocked_task_keeps_stop_available_live_and_after_reload() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const runs = [];\n"
+        "const live = makeFeedView(FeedView, {\n"
+        "  onRunning: (r) => runs.push(r),\n"
+        "});\n"
+        "live.appendUserMessage('do it', 't1', { specialist: 'coder' });\n"
+        "live.applyEvent({\n"
+        "  kind: 'final', task_id: 't1', specialist: 'coder',\n"
+        "  payload: { text: 'waiting on X', alert_reason: 'blocked' },\n"
+        "});\n"
+        "const replayRuns = [];\n"
+        "const replay = makeFeedView(FeedView, {\n"
+        "  onRunning: (r) => replayRuns.push(r),\n"
+        "});\n"
+        "replay.applyHistory([\n"
+        "  { task_id: 't1', prompt: 'do it', status: 'blocked',\n"
+        "    specialist: 'coder' },\n"
+        "], []);\n"
+        "const doneRuns = [];\n"
+        "const done = makeFeedView(FeedView, {\n"
+        "  onRunning: (r) => doneRuns.push(r),\n"
+        "});\n"
+        "done.appendUserMessage('do it', 't2', { specialist: 'coder' });\n"
+        "done.applyEvent({\n"
+        "  kind: 'final', task_id: 't2', specialist: 'coder',\n"
+        "  payload: { text: 'ok', alert_reason: '' },\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  live: runs.at(-1), replay: replayRuns.at(-1), done: doneRuns.at(-1),\n"
+        "}));"
+    )
+    assert out["live"] is True
+    assert out["replay"] is True
+    assert out["done"] is False
+
+
+def test_send_failure_notice_does_not_leak_after_thread_switch() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "let cur = 'web:a';\n"
+        "let release = null;\n"
+        "const gate = new Promise((r) => { release = r; });\n"
+        "const notices = [];\n"
+        "const composer = makeComposer(ComposerController, {\n"
+        "  currentThread: () => cur,\n"
+        "  api: async () => {\n"
+        "    await gate;\n"
+        "    return { ok: false, status: 409 };\n"
+        "  },\n"
+        "  notify: (msg) => notices.push({ cur, msg }),\n"
+        "});\n"
+        "composer.activateThread('web:a');\n"
+        "composer.input.value = 'hello from a';\n"
+        "const pending = composer.submit('web:a', () => cur === 'web:a');\n"
+        "cur = 'web:b';\n"
+        "composer.activateThread('web:b');\n"
+        "release();\n"
+        "await pending;\n"
+        "const bValue = composer.input.value;\n"
+        "cur = 'web:a';\n"
+        "composer.activateThread('web:a');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  notices, bValue, aValue: composer.input.value,\n"
+        "}));"
+    )
+    assert out["notices"] == []
+    assert out["bValue"] == ""
+    assert out["aValue"] == "hello from a"
+
+
+def test_block_containers_keeps_low_level_helpers_private() -> None:
+    out = _run_node(
+        f"import * as mod from '{_STATIC}block_containers.js';\n"
+        "process.stdout.write(JSON.stringify(Object.keys(mod)));"
+    )
+    assert "CONTAINER_PREFIX_RE" not in out
+    assert "LEADING_QUOTES_RE" not in out
+    assert "containerCloserPrefix" not in out

@@ -236,7 +236,9 @@ export class ComposerController {
       this.input.value = next;
       this.updateChrome();
     }
-    this.hooks.notify(message);
+    if (isActive) {
+      this.hooks.notify(message);
+    }
   }
 
   async submit(threadKey, isCurrent) {

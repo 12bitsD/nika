@@ -1494,3 +1494,20 @@ def test_smart_scroll_pauses_when_reading_up_and_resumes_on_pill() -> None:
     assert out["pillShown"] is True
     assert out["resumedTop"] == 1000
     assert out["pillHiddenAfter"] is True
+
+
+def test_smooth_stream_handles_crlf_fences_without_phantom_block() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const closed = '```js\\r\\nconst a = 1;\\r\\n```';\n"
+        "const open = '```js\\r\\nconst a = 1;';\n"
+        "const after = closed + '\\r\\n\\r\\nAfter';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  closed: smoothStreamingText(closed),\n"
+        "  open: smoothStreamingText(open),\n"
+        "  after: smoothStreamingText(after),\n"
+        "}));"
+    )
+    assert out["closed"] == "```js\r\nconst a = 1;\r\n```"
+    assert out["open"] == "```js\r\nconst a = 1;\n```"
+    assert out["after"] == "```js\r\nconst a = 1;\r\n```\r\n\r\nAfter"
