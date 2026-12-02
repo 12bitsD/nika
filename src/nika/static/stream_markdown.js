@@ -100,6 +100,7 @@ class FenceTracker {
     this.listIndent = 0;
     this.quoteRe = null;
     this.inParagraph = false;
+    this.sawBlank = false;
   }
 
   scan(lines) {
@@ -144,18 +145,29 @@ class FenceTracker {
     this.indent = '';
     this.prefix = '';
     this.quoteRe = null;
+    this.sawBlank = false;
   }
 
   exitsContainer(line) {
     if (this.quoteRe && !this.quoteRe.test(line)) {
       return true;
     }
+    const content = this.quoteRe ? line.replace(this.quoteRe, '') : line;
+    if (!content.trim()) {
+      this.sawBlank = true;
+      return false;
+    }
+    const spaces = content.match(/^ */)[0].length;
+    if (this.sawBlank && spaces < this.listIndent) {
+      return true;
+    }
+    this.sawBlank = false;
     const m = stripQuotes(line).match(LIST_MARKER_RE);
     return Boolean(m && m[1].length < this.listIndent);
   }
 
   scanClose(line) {
-    const text = line.replace(CONTAINER_PREFIX_RE, '');
+    const text = this.quoteRe ? line.replace(this.quoteRe, '') : line;
     const end = matchFence(text, this.listIndent + 3, false);
     const sameChar = end && end[2][0] === this.open[0];
     if (sameChar && end[2].length >= this.open.length) {

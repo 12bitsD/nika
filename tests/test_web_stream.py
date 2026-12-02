@@ -252,6 +252,27 @@ def test_smooth_stream_quote_list_fences_and_type7_html() -> None:
     assert out["type7"] == "<span>\n```\nliteral\n</span>\n\nAfter"
 
 
+def test_smooth_stream_literal_container_fences_and_list_blank_exit() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        "const literal = '```markdown\\n- item\\n- ```\\nstill code\\n```\\n\\n' +\n"
+        "  'Explanation 1.\\n\\nExplanation 2.';\n"
+        "const blankExit = '- ```js\\n  foo\\n\\nbar';\n"
+        "const quoteBlankExit = '> - ```js\\n>   foo\\n>\\n> bar';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  literal: smoothStreamingText(literal),\n"
+        "  blankExit: smoothStreamingText(blankExit),\n"
+        "  quoteBlankExit: smoothStreamingText(quoteBlankExit),\n"
+        "}));"
+    )
+    assert out["literal"] == (
+        "```markdown\n- item\n- ```\nstill code\n```\n\n"
+        "Explanation 1.\n\nExplanation 2."
+    )
+    assert out["blankExit"] == "- ```js\n  foo\n\nbar"
+    assert out["quoteBlankExit"] == "> - ```js\n>   foo\n>\n> bar"
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
