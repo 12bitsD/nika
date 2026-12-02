@@ -2,6 +2,14 @@ import { threadApiUrl } from './store.js';
 
 const RECONNECT_MS = 1500;
 
+function makeContext(session, threadKey, handlers) {
+  return Object.freeze({
+    threadKey,
+    generation: session.begin(threadKey),
+    handlers,
+  });
+}
+
 export class ThreadSession {
   constructor({ fetchImpl, eventSourceFactory }) {
     this.fetchImpl = fetchImpl;
@@ -14,9 +22,9 @@ export class ThreadSession {
     this.reconnectTimer = null;
   }
 
-  isCurrent(generation, threadKey) {
+  isCurrent(ctx) {
     return (
-      generation === this.generation && threadKey === this.threadKey
+      ctx.generation === this.generation && ctx.threadKey === this.threadKey
     );
   }
 
@@ -49,85 +57,101 @@ export class ThreadSession {
     this.lastSeq = Math.max(this.lastSeq, Number(seq) || 0);
   }
 
-  async open(threadKey, handlers) {
-    const generation = this.begin(threadKey);
-    handlers.onConnState('connecting…');
+  scheduleHistoryRetry(ctx, message, isRetry) {
+    ctx.handlers.onConnState('retry…');
+    if (!isRetry) {
+      ctx.handlers.onError(message);
+    }
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+    }
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.isCurrent(ctx)) {
+        void this.open(ctx.threadKey, ctx.handlers, true);
+      }
+    }, RECONNECT_MS);
+  }
+
+  open(threadKey, handlers, isRetry = false) {
+    const next = makeContext(this, threadKey, handlers);
+    return this.openHistory(next, isRetry);
+  }
+
+  async openHistory(ctx, isRetry) {
+    ctx.handlers.onConnState('connecting…');
     const signal = this.abortController.signal;
     try {
       const resp = await this.fetchImpl(
-        threadApiUrl(threadKey, '/history'),
+        threadApiUrl(ctx.threadKey, '/history'),
         { signal },
       );
-      if (!this.isCurrent(generation, threadKey)) {
+      if (!this.isCurrent(ctx)) {
         return;
       }
       if (!resp.ok) {
-        handlers.onConnState('offline');
-        handlers.onError('历史加载失败: ' + String(resp.status));
+        const msg = '历史加载失败: ' + String(resp.status);
+        this.scheduleHistoryRetry(ctx, msg, isRetry);
         return;
       }
       const data = await resp.json();
-      if (!this.isCurrent(generation, threadKey)) {
+      if (!this.isCurrent(ctx)) {
         return;
       }
-      handlers.onHistory(data);
-      if (!this.isCurrent(generation, threadKey)) {
+      ctx.handlers.onHistory(data);
+      if (!this.isCurrent(ctx)) {
         return;
       }
-      this.connect(threadKey, generation, handlers);
+      this.connect(ctx);
     } catch (err) {
       const aborted = err?.name === 'AbortError';
-      if (aborted || !this.isCurrent(generation, threadKey)) {
+      if (aborted || !this.isCurrent(ctx)) {
         return;
       }
-      handlers.onConnState('offline');
-      handlers.onError('历史加载失败，请重试');
+      this.scheduleHistoryRetry(ctx, '历史加载失败，请重试', isRetry);
     }
   }
 
-  connect(threadKey, generation, handlers) {
-    const url = threadApiUrl(threadKey, '/events?after_seq=' + this.lastSeq);
-    const source = this.eventSourceFactory(url);
+  connect(ctx) {
+    const path = '/events?after_seq=' + this.lastSeq;
+    const source = this.eventSourceFactory(threadApiUrl(ctx.threadKey, path));
     this.source = source;
     source.onopen = () => {
-      if (this.isCurrent(generation, threadKey) && source === this.source) {
-        handlers.onConnState('live');
+      if (this.isCurrent(ctx) && source === this.source) {
+        ctx.handlers.onConnState('live');
       }
     };
     source.onmessage = (event) => {
-      const stale =
-        !this.isCurrent(generation, threadKey) || source !== this.source;
+      const stale = !this.isCurrent(ctx) || source !== this.source;
       if (stale) {
         return;
       }
       const ev = JSON.parse(event.data);
       this.noteSeq(ev.seq);
-      handlers.onEvent(ev);
+      ctx.handlers.onEvent(ev);
     };
     source.onerror = () => {
       const wasCurrent = source === this.source;
       source.close();
       if (wasCurrent) {
         this.source = null;
-        handlers.onConnState('retry…');
+        ctx.handlers.onConnState('retry…');
       }
-      if (!wasCurrent || !this.isCurrent(generation, threadKey)) {
+      if (!wasCurrent || !this.isCurrent(ctx)) {
         return;
       }
-      this.scheduleReconnect(threadKey, generation, handlers);
+      this.scheduleReconnect(ctx);
     };
   }
 
-  scheduleReconnect(threadKey, generation, handlers) {
+  scheduleReconnect(ctx) {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
     }
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      const canResume =
-        this.isCurrent(generation, threadKey) && !this.source;
-      if (canResume) {
-        this.connect(threadKey, generation, handlers);
+      if (this.isCurrent(ctx) && !this.source) {
+        this.connect(ctx);
       }
     }, RECONNECT_MS);
   }

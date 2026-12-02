@@ -294,14 +294,14 @@ class FenceTracker {
     this.indent = start[1];
     this.open = start[2];
     this.openInList = ctx.inList && this.listIndent > 0;
-    this.quoteRe = quotePattern(ctx.prefix, base);
+    this.quoteRe = quotePattern(ctx.prefix, base, this.listDepth());
   }
 
   openHtml(ctx) {
     const base = ctx.inList ? 0 : this.listIndent;
     this.htmlInList = ctx.inList && this.listIndent > 0;
     this.htmlListIndent = this.listIndent;
-    this.htmlQuoteRe = quotePattern(ctx.prefix, base);
+    this.htmlQuoteRe = quotePattern(ctx.prefix, base, this.listDepth());
   }
 
   scanOpen(line) {
