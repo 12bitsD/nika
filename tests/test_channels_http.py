@@ -1790,6 +1790,9 @@ def test_web_ui_shell_has_module_entry_landmarks_and_themes() -> None:
         ".user-line > span:last-child, .decision-text {"
         " min-width: 0; overflow-wrap: anywhere; }" in css
     )
+    assert ".md-block:has(table) { overflow-x: auto; }" in css
+    assert ".md-block:has(> table)" not in css
+    assert 'id="connState" class="status-item muted">connecting…</span>' in html
     assert "prefers-reduced-motion" in css
 
 

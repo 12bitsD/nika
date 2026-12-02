@@ -51,6 +51,7 @@ export class ThreadSession {
 
   async open(threadKey, handlers) {
     const generation = this.begin(threadKey);
+    handlers.onConnState('connecting…');
     const signal = this.abortController.signal;
     try {
       const resp = await this.fetchImpl(
@@ -61,6 +62,7 @@ export class ThreadSession {
         return;
       }
       if (!resp.ok) {
+        handlers.onConnState('offline');
         handlers.onError('历史加载失败: ' + String(resp.status));
         return;
       }
@@ -78,6 +80,7 @@ export class ThreadSession {
       if (aborted || !this.isCurrent(generation, threadKey)) {
         return;
       }
+      handlers.onConnState('offline');
       handlers.onError('历史加载失败，请重试');
     }
   }

@@ -790,6 +790,61 @@ def test_internal_anchor_prefers_own_turn_on_duplicate_headings() -> None:
     assert out["scrolled"] == ["own-turn"]
 
 
+def test_palette_debounce_skips_local_modes_and_closed_state() -> None:
+    out = _run_node(
+        f"import {{ bindConfigEvents }} from '{_STATIC}bindings.js';\n"
+        "let pending = null;\n"
+        "globalThis.setTimeout = (fn) => { pending = fn; return 1; };\n"
+        "globalThis.clearTimeout = () => { pending = null; };\n"
+        "const searches = [];\n"
+        "const composer = {\n"
+        "  doc: fakeDoc, wsInput: new FakeEl(), mWsInput: new FakeEl(),\n"
+        "  specSel: new FakeEl(), mSpecSel: new FakeEl(),\n"
+        "};\n"
+        "const palette = {\n"
+        "  mode: 'theme', open: true, index: 0, render: () => {},\n"
+        "  isOpen() { return this.open; },\n"
+        "  els: { input: new FakeEl(), overlay: new FakeEl() },\n"
+        "};\n"
+        "bindConfigEvents(composer, palette, {\n"
+        "  renderThreadLists: () => {}, searchThreads: () => {},\n"
+        "  searchPalette: (q) => searches.push(q), firstMatch: () => null,\n"
+        "  selectThread: () => {}, focusWorkspace: () => {},\n"
+        "});\n"
+        "const fire = () => {\n"
+        "  palette.els.input.listeners.input();\n"
+        "  const fn = pending; pending = null; fn?.();\n"
+        "};\n"
+        "palette.els.input.value = 'midnight';\n"
+        "fire();\n"
+        "palette.mode = 'root';\n"
+        "palette.open = false;\n"
+        "fire();\n"
+        "palette.open = true;\n"
+        "palette.els.input.value = '架构';\n"
+        "fire();\n"
+        "process.stdout.write(JSON.stringify({ searches }));"
+    )
+    assert out["searches"] == ["架构"]
+
+
+def test_conn_state_shows_connecting_then_offline_on_history_failure() -> None:
+    out = _run_node(
+        f"import {{ ThreadSession }} from '{_STATIC}session.js';\n"
+        "const states = [];\n"
+        "const session = new ThreadSession({\n"
+        "  fetchImpl: async () => ({ ok: false, status: 500 }),\n"
+        "  eventSourceFactory: () => ({ close: () => {} }),\n"
+        "});\n"
+        "await session.open('web:a', {\n"
+        "  onConnState: (s) => states.push(s), onError: () => {},\n"
+        "  onHistory: () => {}, onEvent: () => {},\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({ states }));"
+    )
+    assert out["states"] == ["connecting…", "offline"]
+
+
 def test_sse_reports_live_only_after_open() -> None:
     out = _run_node(
         f"import {{ ThreadSession }} from '{_STATIC}session.js';\n"
