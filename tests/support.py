@@ -618,6 +618,15 @@ globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
 globalThis.cancelAnimationFrame = () => {};
 globalThis.localStorage = { getItem: () => null, setItem: () => {} };
 globalThis.location = { hash: '' };
+function makeFeedView(FeedView, hooks = {}, root = new FakeEl()) {
+  const noop = () => {};
+  const feed = new FeedView(fakeDoc, root, {
+    bootStarters: () => [], onUserPrompt: noop, onRunning: noop,
+    onApproval: noop, onSettled: noop, ...hooks,
+  });
+  feed.reset();
+  return feed;
+}
 """
 
 

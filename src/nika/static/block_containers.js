@@ -79,12 +79,14 @@ export function advanceColumn(text, col) {
 }
 
 const PREFIX_TOKEN_RE = / *[*+-][ \t]+| *\d{1,9}[.)][ \t]+| *>[ \t]?/g;
-const QUOTE_TAB_RE = /^(?: {0,3}>)+\t/;
+const QUOTE_WS_RE = /^(?: {0,3}>)+[ \t]*\t[ \t]*/;
 
 export function expandQuoteTab(line) {
-  return line.replace(QUOTE_TAB_RE, (m) => {
-    const col = m.length - 1;
-    return m.slice(0, -1) + ' '.repeat(4 - (col % 4));
+  return line.replace(QUOTE_WS_RE, (m) => {
+    const cut = m.search(/[ \t]/);
+    const head = m.slice(0, cut);
+    const end = advanceColumn(m.slice(cut), head.length);
+    return head + ' '.repeat(end - head.length);
   });
 }
 
@@ -155,16 +157,15 @@ export function listMarkerSpan(line) {
   };
 }
 
-export function quotePattern(closerPrefix) {
+export function quotePattern(closerPrefix, base) {
   const idx = closerPrefix.lastIndexOf('>');
   if (idx === -1) {
     return null;
   }
   const head = closerPrefix.slice(0, idx);
-  const lead = head.match(/^ */)[0].length;
   const inner = (head.match(/>/g) || []).length;
   const mid = ' {0,3}>'.repeat(inner);
-  return new RegExp(`^ {${lead},${lead + 3}}>${mid}[ \\t]?`);
+  return new RegExp(`^ {${base},${base + 3}}>${mid}[ \\t]?`);
 }
 
 export function matchFence(line, maxIndent, opening) {

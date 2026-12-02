@@ -223,17 +223,20 @@ export class ComposerController {
     this.restoreFailedDraft(threadKey);
   }
 
-  restoreFailedDraft(threadKey) {
+  restoreFailedDraft(threadKey, { mergeCurrent = false } = {}) {
     const failed = this.failedDrafts.get(threadKey);
     if (!failed) {
       return;
     }
     this.failedDrafts.delete(threadKey);
     const current = this.input.value;
-    if (current.trim() === failed) {
+    if (!mergeCurrent || !current.trim()) {
+      this.input.value = failed;
+    } else if (current.trim() !== failed) {
+      this.input.value = failed + '\n' + current;
+    } else {
       return;
     }
-    this.input.value = current.trim() ? failed + '\n' + current : failed;
     this.updateChrome();
   }
 
@@ -242,7 +245,7 @@ export class ComposerController {
       this.failedDrafts.set(threadKey, text);
     }
     if (this.hooks.currentThread() === threadKey) {
-      this.restoreFailedDraft(threadKey);
+      this.restoreFailedDraft(threadKey, { mergeCurrent: true });
     }
     this.hooks.notify(message);
   }

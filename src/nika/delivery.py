@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -102,17 +103,6 @@ def _decision_validation_error(
     return None
 
 
-def _resolve_alert_reason(latest: TaskRecord, *, locked: bool) -> str:
-    if locked:
-        return "cloud_locked"
-    if latest.report_status in (
-        ReportStatus.NEED_DECISION,
-        ReportStatus.BLOCKED,
-    ):
-        return latest.report_status.value
-    return ""
-
-
 class TaskDeliveryOwner:
     """Single-flight delivery sink bridging nextloop FinalMessage to channels."""
 
@@ -131,16 +121,22 @@ class TaskDeliveryOwner:
             return self._bridge.card_bridge
         return self._bridge
 
-    async def _emit_suppressed_settled(self, latest: TaskRecord) -> None:
+    async def _emit(
+        self,
+        task: TaskRecord,
+        *,
+        kind: OutputEventKind,
+        payload: Mapping[str, Any],
+    ) -> None:
         if self._deps.event_bus is None:
             return
         await self._deps.event_bus.emit(
-            thread_key=latest.thread_key,
-            task_id=latest.task_id,
-            session_id=latest.session_id,
-            specialist=str(latest.specialist),
-            kind="state_sync",
-            payload={"state": StateSyncState.SETTLED, "source": "system"},
+            thread_key=task.thread_key,
+            task_id=task.task_id,
+            session_id=task.session_id,
+            specialist=str(task.specialist),
+            kind=kind,
+            payload=payload,
         )
 
     async def _emit_public_outcome(
@@ -151,26 +147,20 @@ class TaskDeliveryOwner:
         alert_reason: str,
         final_message_id: str,
     ) -> None:
-        if self._deps.event_bus is None:
-            return
         ev_kind: OutputEventKind = (
             "need_decision"
             if latest.report_status == ReportStatus.NEED_DECISION
             else "final"
         )
-        payload: dict[str, Any] = {
-            "text": text,
-            "final_message_id": final_message_id,
-            "alert_reason": alert_reason,
-            "approval_id": latest.task_id,
-        }
-        await self._deps.event_bus.emit(
-            thread_key=latest.thread_key,
-            task_id=latest.task_id,
-            session_id=latest.session_id,
-            specialist=str(latest.specialist),
+        await self._emit(
+            latest,
             kind=ev_kind,
-            payload=payload,
+            payload={
+                "text": text,
+                "final_message_id": final_message_id,
+                "alert_reason": alert_reason,
+                "approval_id": latest.task_id,
+            },
         )
 
     async def deliver(self, message: FinalMessage) -> None:
@@ -182,7 +172,14 @@ class TaskDeliveryOwner:
             raise LookupError(f"Task missing on delivery: {self._task.task_id}")
         receipts = self._deps.runtime.get_wiki_receipts(latest.session_id)
         locked = self._deps.runtime.is_cloud_locked(latest.session_id)
-        alert_reason = _resolve_alert_reason(latest, locked=locked)
+        alert_reason = ""
+        if locked:
+            alert_reason = "cloud_locked"
+        elif latest.report_status in (
+            ReportStatus.NEED_DECISION,
+            ReportStatus.BLOCKED,
+        ):
+            alert_reason = latest.report_status.value
         text = _append_missing_receipts(
             latest.summary or message.content, receipts
         )
@@ -191,7 +188,11 @@ class TaskDeliveryOwner:
             in (ReportStatus.HANDOFF, ReportStatus.DISPATCHED)
         )
         if suppress_external:
-            await self._emit_suppressed_settled(latest)
+            await self._emit(
+                latest,
+                kind="state_sync",
+                payload={"state": StateSyncState.SETTLED, "source": "system"},
+            )
         else:
             await self._send_external(latest, text, alert_reason)
             await self._emit_public_outcome(
@@ -203,6 +204,11 @@ class TaskDeliveryOwner:
         await self._deps.ledger.settle_delivered(
             latest.task_id, message.final_message_id, text
         )
+        await self._index_trace(latest, text)
+        self._deps.runtime.pop_wiki_receipts(latest.session_id)
+        self._deps.runtime.pop_cloud_locked(latest.session_id)
+
+    async def _index_trace(self, latest: TaskRecord, text: str) -> None:
         thread = await self._deps.ledger.get_thread(latest.thread_key)
         source = getattr(thread, "source", latest.thread_key.split(":", 1)[0])
         await self._deps.ledger.upsert_trace_fts(
@@ -212,25 +218,19 @@ class TaskDeliveryOwner:
             specialist=str(latest.specialist),
             content=f"USER: {latest.prompt}\nAGENT: {text}",
         )
-        self._deps.runtime.pop_wiki_receipts(latest.session_id)
-        self._deps.runtime.pop_cloud_locked(latest.session_id)
 
     async def notify_failure(self, error: str) -> None:
         """Emit and deliver a terminal failure without settling the task."""
         detail = error.strip() or "turn failed"
         text = f"ERROR: {detail}"
-        if self._deps.event_bus is not None:
-            try:
-                await self._deps.event_bus.emit(
-                    thread_key=self._task.thread_key,
-                    task_id=self._task.task_id,
-                    session_id=self._task.session_id,
-                    specialist=str(self._task.specialist),
-                    kind="error",
-                    payload={"text": text, "error": detail},
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to emit task error event: %s", exc)
+        try:
+            await self._emit(
+                self._task,
+                kind="error",
+                payload={"text": text, "error": detail},
+            )
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("Failed to emit task error event: %s", exc)
         if self._task.kind != TaskKind.CONSULT:
             await self._send_external(self._task, text, "failed", failure=True)
 
