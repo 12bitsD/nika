@@ -657,3 +657,11 @@ async def test_device_link_production_assembly_and_consult_guard(
 
     store.close()
     await ledger.close()
+
+
+def test_webhook_ingress_stays_transport_neutral() -> None:
+    from nika import webhook_ingress
+
+    src = inspect.getsource(webhook_ingress)
+    assert "http_io" not in src
+    assert "starlette" not in src

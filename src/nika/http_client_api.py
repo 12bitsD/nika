@@ -30,7 +30,6 @@ from .http_errors import (
     ERR_INVALID_JSON,
     ERR_SCHEDULER_UNAVAILABLE,
 )
-from .http_io import _parse_ascii_uint, _parse_json_object, _str_field
 from .http_sse import (
     _event_wire_dict,
     _parse_after_seq,
@@ -38,6 +37,7 @@ from .http_sse import (
     _sse_event_stream,
 )
 from .ledger_records import IngressAction, TaskRecord, ThreadRecord
+from .parsing import parse_ascii_uint, parse_json_object, str_field
 
 if TYPE_CHECKING:
     from .http_app import HttpDaemonDeps
@@ -126,8 +126,8 @@ def _web_envelope(
         actor_id="web_owner",
         speaker=SpeakerContext(actor_id="web_owner", is_owner=True),
         attachments=resolved,
-        requested_specialist=_str_field(payload, "specialist") or None,
-        requested_workspace=_str_field(payload, "workspace") or None,
+        requested_specialist=str_field(payload, "specialist") or None,
+        requested_workspace=str_field(payload, "workspace") or None,
     )
 
 
@@ -160,7 +160,7 @@ async def _dispatch_web_message(
     deps: HttpDaemonDeps, tk: str, payload: Mapping[str, Any]
 ) -> Response:
     assert deps.scheduler is not None
-    text = _str_field(payload, "text")
+    text = str_field(payload, "text")
     refs, attachment_error = _resolve_message_attachments(
         deps, text, payload.get("attachment_ids")
     )
@@ -255,7 +255,7 @@ class ClientThreadApi:
             return JSONResponse(
                 {"error": ERR_SCHEDULER_UNAVAILABLE}, status_code=503
             )
-        payload, ok = _parse_json_object(await request.body())
+        payload, ok = parse_json_object(await request.body())
         if not ok:
             return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
         return await _dispatch_web_message(
@@ -271,11 +271,11 @@ class ClientThreadApi:
             return JSONResponse(
                 {"error": ERR_SCHEDULER_UNAVAILABLE}, status_code=503
             )
-        payload, ok = _parse_json_object(await request.body())
+        payload, ok = parse_json_object(await request.body())
         if not ok:
             return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
         try:
-            kind = ControlActionKind(_str_field(payload, "action").lower())
+            kind = ControlActionKind(str_field(payload, "action").lower())
         except ValueError:
             return JSONResponse({"error": "invalid_action"}, status_code=400)
         res = await deps.scheduler.apply_control(
@@ -284,9 +284,9 @@ class ClientThreadApi:
                 thread_key=str(request.path_params["thread_key"]),
                 source="web",
                 actor_id="web_owner",
-                text=_str_field(payload, "text"),
-                approval_id=_str_field(payload, "approval_id"),
-                decision=_str_field(payload, "decision"),
+                text=str_field(payload, "text"),
+                approval_id=str_field(payload, "approval_id"),
+                decision=str_field(payload, "decision"),
             )
         )
         return JSONResponse(res)
@@ -303,7 +303,7 @@ class ClientThreadApi:
         tk = str(request.path_params["thread_key"])
         after = _parse_after_seq(request)
         raw_lim = request.query_params.get("limit", "")
-        lim = _parse_ascii_uint(raw_lim) or 0
+        lim = parse_ascii_uint(raw_lim) or 0
         return StreamingResponse(
             _sse_event_stream(
                 deps.event_bus, request, tk, after_seq=after, max_events=lim

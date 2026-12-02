@@ -89,10 +89,10 @@ from nika.feishu_live import (
 )
 from nika.http_app import HttpDaemonDeps, NikaHttpServer, create_http_app
 from nika.http_client_api import _turn_wire_dict
-from nika.http_io import _parse_ascii_uint
 from nika.http_sse import _sse_event_stream
 from nika.ledger_records import ChildTaskSpec, IngressAction
 from nika.packs import load_specialist_packs
+from nika.parsing import parse_ascii_uint
 from nika.pocket import (
     PocketAdapter,
     PocketAdapterDeps,
@@ -879,9 +879,9 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                     "/api/threads/web:t/history?after_seq=١"
                 )
                 assert history.status_code == 200
-                assert _parse_ascii_uint("٩") is None
-                assert _parse_ascii_uint("9" * 13) is None
-                assert _parse_ascii_uint("12") == 12
+                assert parse_ascii_uint("٩") is None
+                assert parse_ascii_uint("9" * 13) is None
+                assert parse_ascii_uint("12") == 12
     finally:
         await ledger.close()
 
@@ -1854,6 +1854,79 @@ async def test_blank_anchor_comment_titles_skip_orphan_header() -> None:
         assert titles == {"feishu:dm:legacy": "Legacy comment"}
     finally:
         await ledger.close()
+
+
+async def test_group_mixed_context_and_owner_shaped_body_titles() -> None:
+    mixed = format_feishu_prompt(
+        FeishuInboundEvent(
+            message_id="om_mix",
+            actor_id="ou_owner",
+            chat_id="oc_1",
+            group_context=(
+                GroupContextMessage(
+                    speaker_label="owner", text="Line A\nLine B", is_owner=True
+                ),
+                GroupContextMessage(
+                    speaker_label="alice", text="first para\n\nsecond para"
+                ),
+            ),
+            text="My actual request",
+        )
+    )
+    owner_shaped = format_feishu_prompt(
+        FeishuInboundEvent(
+            message_id="om_os",
+            actor_id="ou_owner",
+            chat_id="oc_1",
+            group_context=(GroupContextMessage(speaker_label="a", text="hi"),),
+            text="[owner:bob] single line",
+        )
+    )
+    ledger = NikaLedger(":memory:")
+    try:
+        for idx, prompt in enumerate((mixed, owner_shaped)):
+            await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"feishu:mix:{idx}",
+                    source="feishu_dm",
+                    thread_key=f"feishu:dm:mix{idx}",
+                    prompt=prompt,
+                    reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, "oc_1"),
+                )
+            )
+        titles = await ledger.first_prompts_for_threads(
+            ["feishu:dm:mix0", "feishu:dm:mix1"]
+        )
+        assert titles == {
+            "feishu:dm:mix0": "My actual request",
+            "feishu:dm:mix1": "[owner:bob] single line",
+        }
+    finally:
+        await ledger.close()
+
+
+async def test_comma_mime_attachment_suffix_strips_cleanly(
+    tmp_path: Path,
+) -> None:
+    atts = AttachmentStore(tmp_path / "comma-atts")
+    st = _M1WebStack(tmp_path / "comma.db", attachments=atts)
+    ref = atts.save_bytes(
+        "web:comma", "a.txt", "text/plain, text/plain", b"a"
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=st.app), base_url="http://test"
+        ) as client:
+            await _m1_login_web(client)
+            await client.post(
+                "/api/threads/web:comma/messages",
+                json={"text": "read it", "attachment_ids": [ref.attachment_id]},
+            )
+            await st.sched.drain()
+            hist = await client.get("/api/threads/web:comma/history")
+    finally:
+        await st.close()
+    assert hist.json()["turns"][0]["prompt"] == "read it"
 
 
 def test_attachment_suffix_regex_stays_linear_on_unclosed_path() -> None:

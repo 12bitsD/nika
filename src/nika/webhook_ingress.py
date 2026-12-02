@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from typing import Any, Protocol
 
 from .feishu import FeishuInboundEvent
-from .http_io import _parse_ascii_uint, _str_field
+from .parsing import parse_ascii_uint, str_field
 from .pocket import PocketWebhookRequest
 
 SIGNATURE_MAX_SKEW_SECONDS = 300
@@ -31,19 +31,19 @@ def _bytes_eq(left: str, right: str) -> bool:
 def _extract_feishu_token(payload: Mapping[str, Any]) -> str:
     hdr = payload.get("header")
     if isinstance(hdr, Mapping):
-        tok = _str_field(hdr, "token")
+        tok = str_field(hdr, "token")
         if tok:
             return tok
-    return _str_field(payload, "token")
+    return str_field(payload, "token")
 
 
 def _verify_lark_signature(
     encrypt_key: str, headers: Mapping[str, str], raw_body: bytes
 ) -> bool:
-    ts = _str_field(headers, "x-lark-request-timestamp")
-    nonce = _str_field(headers, "x-lark-request-nonce")
-    sig = _str_field(headers, "x-lark-signature")
-    timestamp = _parse_ascii_uint(ts)
+    ts = str_field(headers, "x-lark-request-timestamp")
+    nonce = str_field(headers, "x-lark-request-nonce")
+    sig = str_field(headers, "x-lark-signature")
+    timestamp = parse_ascii_uint(ts)
     if timestamp is None or not nonce or not sig:
         return False
     if abs(time.time() - timestamp) > SIGNATURE_MAX_SKEW_SECONDS:
@@ -85,16 +85,16 @@ def _extract_msg_text(raw_content: Any) -> str:
         parsed = json.loads(raw_content)
     except ValueError:
         return raw_content
-    return _str_field(parsed, "text") if isinstance(parsed, Mapping) else ""
+    return str_field(parsed, "text") if isinstance(parsed, Mapping) else ""
 
 
 def _parse_comment_event(
     ev: Mapping[str, Any], actor: str
 ) -> FeishuInboundEvent | None:
-    doc_tok = _str_field(ev, "doc_token") or _str_field(ev, "file_token")
-    cid = _str_field(ev, "comment_id")
-    mid = _str_field(ev, "message_id") or cid
-    text = _str_field(ev, "text") or _str_field(ev, "reply_text")
+    doc_tok = str_field(ev, "doc_token") or str_field(ev, "file_token")
+    cid = str_field(ev, "comment_id")
+    mid = str_field(ev, "message_id") or cid
+    text = str_field(ev, "text") or str_field(ev, "reply_text")
     raw_anc = ev.get("anchor_paragraphs")
     anchors = (
         tuple(x for x in raw_anc if isinstance(x, str))
@@ -123,16 +123,16 @@ def _parse_feishu_event(
     sender = ev.get("sender")
     sid = sender.get("sender_id") if isinstance(sender, Mapping) else None
     actor = (
-        _str_field(sid, "open_id")
+        str_field(sid, "open_id")
         if isinstance(sid, Mapping)
-        else _str_field(ev, "actor_id")
+        else str_field(ev, "actor_id")
     )
     msg = ev.get("message")
     if not isinstance(msg, Mapping):
         return _parse_comment_event(ev, actor)
-    mid = _str_field(msg, "message_id")
-    cid = _str_field(msg, "chat_id")
-    tid = _str_field(msg, "thread_id") or _str_field(msg, "root_id")
+    mid = str_field(msg, "message_id")
+    cid = str_field(msg, "chat_id")
+    tid = str_field(msg, "thread_id") or str_field(msg, "root_id")
     if not mid or not cid or not actor:
         return None
     return FeishuInboundEvent(
@@ -156,7 +156,7 @@ def _parse_pocket_payload(
         "result_callback_url",
         "callback_token",
     )
-    vals = [_str_field(payload, k) for k in keys]
+    vals = [str_field(payload, k) for k in keys]
     if not all(vals):
         return None
     return PocketWebhookRequest(

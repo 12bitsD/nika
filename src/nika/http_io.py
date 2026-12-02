@@ -1,51 +1,23 @@
-"""Bounded HTTP request readers and shared JSON/ASCII field parsing."""
+"""Bounded Starlette request body and multipart readers."""
 
 from __future__ import annotations
-
-import json
-from collections.abc import Mapping
-from typing import Any
 
 from starlette.formparsers import MultiPartException
 from starlette.requests import Request
 from starlette.types import Message
+
+from .parsing import parse_ascii_uint
 
 
 class _PayloadTooLargeError(MultiPartException):
     """Abort multipart parsing as soon as the streamed body crosses its cap."""
 
 
-def _str_field(mapping: Mapping[str, Any], key: str) -> str:
-    val = mapping.get(key)
-    return val.strip() if isinstance(val, str) else ""
-
-
-def _parse_json_object(raw: bytes) -> tuple[dict[str, Any], bool]:
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return {}, False
-    if isinstance(parsed, dict):
-        return parsed, True
-    return {}, False
-
-
-def _parse_ascii_uint(raw: str, *, max_digits: int = 12) -> int | None:
-    if (
-        not raw
-        or len(raw) > max_digits
-        or not raw.isascii()
-        or not raw.isdigit()
-    ):
-        return None
-    return int(raw)
-
-
 def _content_length_exceeds(request: Request, max_bytes: int) -> bool:
     raw = request.headers.get("content-length", "").strip()
     if not raw:
         return False
-    declared = _parse_ascii_uint(raw)
+    declared = parse_ascii_uint(raw)
     return declared is None or declared > max_bytes
 
 
