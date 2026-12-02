@@ -141,16 +141,24 @@ export function bindConfigEvents(composer, palette, actions) {
   composer.mWsInput.addEventListener('change', () => {
     composer.setWorkspace(composer.mWsInput.value.trim());
   });
-  let paletteTimer = null;
+  bindPaletteInput(palette, actions);
+}
+
+function bindPaletteInput(palette, actions) {
+  let timer = null;
   palette.els.input.addEventListener('input', () => {
     palette.index = 0;
     palette.render();
-    if (paletteTimer !== null) {
-      clearTimeout(paletteTimer);
+    if (timer !== null) {
+      clearTimeout(timer);
     }
-    paletteTimer = setTimeout(() => {
-      paletteTimer = null;
-      actions.searchPalette(palette.els.input.value);
+    timer = setTimeout(() => {
+      timer = null;
+      const searchesSessions =
+        palette.mode === 'root' || palette.mode === 'sessions';
+      if (palette.isOpen() && searchesSessions) {
+        actions.searchPalette(palette.els.input.value);
+      }
     }, SEARCH_DEBOUNCE_MS);
   });
   palette.els.input.addEventListener('keydown', (e) => {

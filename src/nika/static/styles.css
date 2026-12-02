@@ -335,7 +335,7 @@ a:hover { border-bottom-style: solid; }
 .md-block > :first-child { margin-top: 0; }
 .md-block > :last-child { margin-bottom: 0; }
 .md-block + .md-block { margin-top: 10px; }
-.md-block:has(> table) { overflow-x: auto; }
+.md-block:has(table) { overflow-x: auto; }
 .agent-body p { margin: 0 0 10px; }
 .agent-body h1, .agent-body h2, .agent-body h3, .agent-body h4 {
   margin: 16px 0 8px;
@@ -380,6 +380,7 @@ a:hover { border-bottom-style: solid; }
   padding: 6px 10px;
   text-align: left;
   vertical-align: top;
+  overflow-wrap: anywhere;
 }
 .agent-body th {
   background: var(--surface-2);

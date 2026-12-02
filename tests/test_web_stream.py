@@ -8,7 +8,7 @@ from support import run_web_module as _run_node
 
 def test_stream_smooths_partial_fence_and_unconfirmed_table() -> None:
     out = _run_node(
-        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
         "const results = {\n"
         "  oneTick: smoothStreamingText('Intro\\n\\n`'),\n"
         "  twoTicks: smoothStreamingText('Intro\\n\\n``'),\n"
@@ -27,7 +27,7 @@ def test_stream_smooths_partial_fence_and_unconfirmed_table() -> None:
 
 def test_stream_fence_ignores_info_string_inside_code_block() -> None:
     out = _run_node(
-        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
         "const innerOpen = '```markdown\\n你可以这样写：\\n```python\\ncode...';\n"
         "const stillOpen = smoothStreamingText(innerOpen);\n"
         "const nested = '```markdown\\n示例：\\n```js\\nconsole.log(1)\\n```\\n';\n"
@@ -43,7 +43,7 @@ def test_stream_fence_ignores_info_string_inside_code_block() -> None:
 
 def test_stream_keeps_pipe_operator_paragraph_visible() -> None:
     out = _run_node(
-        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
         "process.stdout.write(JSON.stringify({\n"
         "  orExpr: smoothStreamingText('前言\\n\\n使用 a || b 表示或'),\n"
         "  tableRow: smoothStreamingText('前言\\n\\n| A | B |'),\n"
@@ -57,7 +57,7 @@ def test_stream_keeps_pipe_operator_paragraph_visible() -> None:
 
 def test_smooth_stream_ignores_fences_in_html_blocks_and_tab_code() -> None:
     out = _run_node(
-        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
         "const pre = '<pre>\\n```\\nliteral\\n</pre>\\n\\nDone.';\n"
         "const div = '<div>\\n```\\nliteral\\n</div>\\n\\nDone.';\n"
         "const tab = 'Intro:\\n\\n\\t```\\n\\tnot a fence';\n"
@@ -76,7 +76,7 @@ def test_smooth_stream_ignores_fences_in_html_blocks_and_tab_code() -> None:
 
 def test_smooth_stream_preserves_list_fence_indent_and_nested_pre() -> None:
     out = _run_node(
-        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
         f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
         "const list = '1. Step one\\n\\n   ```bash\\n   npm install';\n"
         "const smoothed = smoothStreamingText(list);\n"
@@ -98,7 +98,7 @@ def test_smooth_stream_preserves_list_fence_indent_and_nested_pre() -> None:
 
 def test_smooth_stream_handles_quote_close_and_inline_html_start() -> None:
     out = _run_node(
-        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
         "const quote = '> ```js\\n> code\\n> ```\\n\\nExplanation paragraph.';\n"
         "const br = '<span>x</span>\\n```python\\n\\nflags = a |';\n"
         "const span = '<span>x</span>\\n````markdown\\n\\n```\\ninner\\n```\\n\\n' +\n"
@@ -138,7 +138,7 @@ def test_smart_scroll_does_not_snap_back_during_pending_user_scroll() -> None:
 
 def test_smooth_stream_tracks_wide_list_content_indent_fences() -> None:
     out = _run_node(
-        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
         "const wide = '10. Example:\\n\\n    ```text\\n\\n    | col1 | col2 |';\n"
         "const closed = wide + '\\n    ```\\n\\nDone.';\n"
         "const nested = '- outer\\n  - inner\\n\\n    ```js\\n    const a = `';\n"
@@ -161,7 +161,7 @@ def test_smooth_stream_tracks_wide_list_content_indent_fences() -> None:
 
 def test_smooth_stream_marker_fence_and_list_html_comments() -> None:
     out = _run_node(
-        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
         f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
         "const marker = smoothStreamingText('- ```js\\n  console.log(1)');\n"
         "const blocks = renderMarkdown.blocks(marker).map((b) => b.html).join('');\n"
@@ -213,7 +213,7 @@ def test_smart_scroll_reads_back_clamped_scroll_top() -> None:
 
 def test_smooth_stream_reopens_fence_on_container_exit() -> None:
     out = _run_node(
-        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
         "const quoteDone = '> ```js\\n> code\\n```\\nnew paragraph\\n```\\n\\ndone';\n"
         "const quoteMid = '> ```js\\n> code\\n```\\nnew paragraph';\n"
         "const listDone = '- item\\n\\n  ```js\\n  code\\n- ```\\n  inner\\n' +\n"
@@ -235,7 +235,7 @@ def test_smooth_stream_reopens_fence_on_container_exit() -> None:
 
 def test_smooth_stream_quote_list_fences_and_type7_html() -> None:
     out = _run_node(
-        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
         "const qList = '> - item\\n>\\n>   ```js\\n>   code\\n> - next item';\n"
         "const nestedQ = '> - item\\n>   > ```js\\n>   > code\\n>   after outer';\n"
         "const type7 = '<span>\\n```\\nliteral\\n</span>\\n\\nAfter';\n"
@@ -254,7 +254,7 @@ def test_smooth_stream_quote_list_fences_and_type7_html() -> None:
 
 def test_smooth_stream_literal_container_fences_and_list_blank_exit() -> None:
     out = _run_node(
-        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
         "const literal = '```markdown\\n- item\\n- ```\\nstill code\\n```\\n\\n' +\n"
         "  'Explanation 1.\\n\\nExplanation 2.';\n"
         "const blankExit = '- ```js\\n  foo\\n\\nbar';\n"
@@ -320,7 +320,7 @@ def test_set_running_ui_skips_unchanged_text_writes() -> None:
 
 def test_smooth_stream_type7_after_break_setext_and_indented_code() -> None:
     out = _run_node(
-        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
         "const tail = '<span>\\n```\\nliteral\\n</span>\\n\\nAfter';\n"
         "const brk = '---\\n' + tail;\n"
         "const setext = 'Title\\n===\\n' + tail;\n"
@@ -339,7 +339,7 @@ def test_smooth_stream_type7_after_break_setext_and_indented_code() -> None:
 
 def test_smooth_stream_list_fence_exits_on_nonblank_dedent() -> None:
     out = _run_node(
-        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
         "const a = '- ```js\\nconst a = 1;';\n"
         "const b = '10. ```js\\ncode';\n"
         "const c = '- item\\n\\n  ```js\\n  foo\\n\\nbar';\n"
@@ -436,9 +436,26 @@ def test_switching_to_longer_thread_resets_scroll_offset() -> None:
     assert out["pinned"] is True
 
 
+def test_smooth_stream_lazy_list_continuation_and_quote_html_exit() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const lazy = '- item\\nlazy\\n  ```\\n---';\n"
+        "const qExit = '> <div>\\n```sh\\n\\necho hello |';\n"
+        "const qStay = '> <div>\\n> ```\\n> literal\\n> </div>\\n\\nAfter';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  lazy: smoothStreamingText(lazy),\n"
+        "  qExit: smoothStreamingText(qExit),\n"
+        "  qStay: smoothStreamingText(qStay),\n"
+        "}));"
+    )
+    assert out["lazy"] == "- item\nlazy\n  ```\n---"
+    assert out["qExit"] == "> <div>\n```sh\n\necho hello |\n```"
+    assert out["qStay"] == "> <div>\n> ```\n> literal\n> </div>\n\nAfter"
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
-        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
         "process.stdout.write(JSON.stringify(\n"
         "  smoothStreamingText('```python\\n\\nflags = a |')));"
     )
