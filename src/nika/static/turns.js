@@ -2,13 +2,12 @@ import { CodePreviewController } from './code_preview.js';
 import { bindInternalAnchors } from './controls.js';
 import { buildBootBanner } from './sidebar.js';
 import { SmartScrollController } from './smart_scroll.js';
-import { SYS_TURN } from './store.js';
+import {
+  APPROVAL_CLEAR_STATES,
+  SYS_TURN,
+  TERMINAL_SYNC_STATES,
+} from './store.js';
 import { TurnView } from './turn_view.js';
-
-const TERMINAL_SYNC_STATES = new Set([
-  'stopped', 'decided', 'interrupted', 'settled',
-]);
-const APPROVAL_CLEAR_STATES = new Set(['decided', 'stopped']);
 
 function syncNoteText(p) {
   const detail = p.text ? ` — ${p.text}` : '';
@@ -175,9 +174,14 @@ export class FeedView {
   }
 
   applyEvent(ev) {
-    this.handlers[ev.kind]?.(ev);
     const id = ev.task_id || (ev.kind === 'state_sync' ? this.lastTaskId : '');
-    const view = this.turns.get(id || SYS_TURN);
+    const key = id || SYS_TURN;
+    const existing = this.turns.get(key);
+    if (existing) {
+      this.placeTurn(existing, ev.seq);
+    }
+    this.handlers[ev.kind]?.(ev);
+    const view = this.turns.get(key);
     if (view) {
       this.placeTurn(view, ev.seq);
     }
