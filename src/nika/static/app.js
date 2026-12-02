@@ -222,7 +222,7 @@ class NikaApp {
   }
 
   showHelp() {
-    const cmds = this.slashDefs.map((c) => c.cmd.trim()).join(' · ');
+    const cmds = this.slashDefs.map((c) => c.cmd).join(' · ');
     this.feed.appendSystem('commands: ' + cmds + ' · ⌘K palette');
   }
 

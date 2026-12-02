@@ -35,7 +35,7 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 _ATTACHMENT_ITEM_RE = (
     r"- (?:image|audio|file):att_[0-9a-f]{32} "
-    r"\([^\n]*, path=[^\n]*\)(?: \| [\s\S]*?)?"
+    r"\([^,\n]*+, [^,\n]*+, path=[^\n]*\)(?: \| [\s\S]*?)?"
 )
 _ATTACHMENT_SUFFIX_RE = re.compile(
     r"\n\n\[Attachments\]\n"

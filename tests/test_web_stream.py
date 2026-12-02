@@ -700,6 +700,21 @@ def test_smooth_stream_shallower_list_pops_quoted_list_and_tab_closer() -> None:
     assert out["hasLiteralFence"] is False
 
 
+def test_smooth_stream_quoted_list_marker_and_para_list_rules() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const qMarker = '- item\\n> - quoted\\n  ```js\\n' +\n"
+        "  'const x = 1;\\n  ```\\n\\nDone.';\n"
+        "const ordered = 'First line\\n2. second\\n    ```js\\n    const x = 1;\\n    ```';\n"
+        "const emptyMark = 'para\\n* \\n    ```js\\n    code';\n"
+        "const cases = [qMarker, ordered, emptyMark];\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  cases, got: cases.map((s) => smoothStreamingText(s)),\n"
+        "}));"
+    )
+    assert out["got"] == out["cases"]
+
+
 def test_code_copy_resets_failed_label_and_cancels_stale_timer() -> None:
     out = _run_node(
         f"import {{ CodePreviewController }} from '{_STATIC}code_preview.js';\n"

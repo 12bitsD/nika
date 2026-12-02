@@ -11,6 +11,7 @@ import os
 import stat
 import sys
 import threading
+import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -36,6 +37,7 @@ from nika.attachments import (
     AttachmentStore,
     OpenAiWhisperTranscriber,
     format_attachment_prompt,
+    strip_attachment_prompt,
 )
 from nika.auth import SingleUserAuth, verify_password_hash, write_auth_hash
 from nika.config import (
@@ -1680,6 +1682,67 @@ async def test_history_strips_multi_attachment_suffix(
         await st.close()
     assert hist.json()["turns"][0]["prompt"] == "compare both"
     assert listing.json()["threads"][0]["title"] == "compare both"
+
+
+async def test_feishu_context_titles_use_user_body() -> None:
+    comment_prompt = format_feishu_prompt(
+        FeishuInboundEvent(
+            message_id="om_c",
+            actor_id="ou_owner",
+            chat_id="oc_1",
+            doc_token="doc1",
+            comment_id="cm1",
+            anchor_paragraphs=["original sentence"],
+            text="Please rewrite this sentence",
+        )
+    )
+    group_prompt = format_feishu_prompt(
+        FeishuInboundEvent(
+            message_id="om_g",
+            actor_id="ou_owner",
+            chat_id="oc_1",
+            group_context=(
+                GroupContextMessage(
+                    speaker_label="alice", text="first para\n\nsecond para"
+                ),
+            ),
+            text="help me check the logs",
+        )
+    )
+    ledger = NikaLedger(":memory:")
+    try:
+        for idx, prompt in enumerate((comment_prompt, group_prompt)):
+            await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"feishu:ctx:{idx}",
+                    source="feishu_dm",
+                    thread_key=f"feishu:dm:ctx{idx}",
+                    prompt=prompt,
+                    reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, "oc_1"),
+                )
+            )
+        titles = await ledger.first_prompts_for_threads(
+            ["feishu:dm:ctx0", "feishu:dm:ctx1"]
+        )
+        assert titles == {
+            "feishu:dm:ctx0": "Please rewrite this sentence",
+            "feishu:dm:ctx1": "help me check the logs",
+        }
+    finally:
+        await ledger.close()
+
+
+def test_attachment_suffix_regex_stays_linear_on_unclosed_path() -> None:
+    adversarial = (
+        "hi\n\n[Attachments]\n- file:att_"
+        + "0" * 32
+        + " ("
+        + ", path=" * 15000
+    )
+    start = time.perf_counter()
+    assert strip_attachment_prompt(adversarial) == adversarial
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.05
 
 
 async def test_history_keeps_user_attachment_marker_and_bracket_title(
