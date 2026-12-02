@@ -1654,6 +1654,34 @@ async def test_web_attachment_only_then_text_keeps_clean_title_and_history(
     ]
 
 
+async def test_history_strips_multi_attachment_suffix(
+    tmp_path: Path,
+) -> None:
+    atts = AttachmentStore(tmp_path / "multi-atts")
+    st = _M1WebStack(tmp_path / "multi.db", attachments=atts)
+    a = atts.save_bytes("web:multi", "a.png", "image/png", b"a")
+    b = atts.save_bytes("web:multi", "b.txt", "text/plain", b"b")
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=st.app), base_url="http://test"
+        ) as client:
+            await _m1_login_web(client)
+            await client.post(
+                "/api/threads/web:multi/messages",
+                json={
+                    "text": "compare both",
+                    "attachment_ids": [a.attachment_id, b.attachment_id],
+                },
+            )
+            await st.sched.drain()
+            hist = await client.get("/api/threads/web:multi/history")
+            listing = await client.get("/api/threads")
+    finally:
+        await st.close()
+    assert hist.json()["turns"][0]["prompt"] == "compare both"
+    assert listing.json()["threads"][0]["title"] == "compare both"
+
+
 async def test_history_keeps_user_attachment_marker_and_bracket_title(
     tmp_path: Path,
 ) -> None:
