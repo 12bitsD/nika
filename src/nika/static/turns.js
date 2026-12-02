@@ -7,6 +7,7 @@ import {
   SYS_TURN,
   TERMINAL_SYNC_STATES,
 } from './store.js';
+import { StreamingFrameScheduler } from './stream_frames.js';
 import { TurnView } from './turn_view.js';
 
 function syncNoteText(p) {
@@ -28,13 +29,17 @@ export class FeedView {
     this.lastTaskId = '';
     this.inner = null;
     this.bootBanner = null;
-    this.mdRaf = 0;
-    this.dirtyTurns = new Set();
     this.activeTasks = new Set();
     this.approvalId = '';
     this.approvalSeq = 0;
     this.replaying = false;
     this.scroller = new SmartScrollController(doc, feedEl);
+    this.frames = new StreamingFrameScheduler((views) => {
+      for (const view of views) {
+        view.flushStreaming();
+      }
+      this.scroller.follow();
+    });
     this.codePreview = new CodePreviewController(doc, feedEl);
     bindInternalAnchors(feedEl, doc);
     this.handlers = {
@@ -57,8 +62,7 @@ export class FeedView {
     this.turns = new Map();
     this.lastTaskId = '';
     this.clearApproval();
-    this.dirtyTurns.clear();
-    this.cancelTurnFrame();
+    this.frames.clear();
     this.activeTasks.clear();
     this.scroller.reset();
     this.feedEl.innerHTML = '';
@@ -155,7 +159,8 @@ export class FeedView {
     const isSteer = Boolean(opts?.isSteer);
     const id = taskId || 'pending:' + String(Date.now());
     const view = this.ensureTurn(id, opts?.specialist || 'main');
-    if (!isSteer && id !== SYS_TURN && !view.terminal) {
+    const resumesDecision = !isSteer || Boolean(this.approvalId);
+    if (resumesDecision && id !== SYS_TURN && !view.terminal) {
       this.lastTaskId = id;
       this.clearApproval();
       this.markActive(id, view.spec);
@@ -227,45 +232,20 @@ export class FeedView {
     }
   }
 
-  flushDirtyTurns() {
-    const pending = [...this.dirtyTurns];
-    this.dirtyTurns.clear();
-    for (const view of pending) {
-      view.flushStreaming();
-    }
-    if (pending.length) {
-      this.scroller.follow();
-    }
-  }
-
   onDelta(ev) {
     const view = this.ensureEventTurn(ev);
     if (view.ingestDelta(ev.payload?.delta) !== 'stream') {
       return;
     }
     this.markActive(ev.task_id, ev.specialist);
-    this.dirtyTurns.add(view);
-    if (!this.mdRaf) {
-      this.mdRaf = requestAnimationFrame(() => {
-        this.mdRaf = 0;
-        this.flushDirtyTurns();
-      });
-    }
-  }
-
-  cancelTurnFrame(view) {
-    this.dirtyTurns.delete(view);
-    if (this.mdRaf && this.dirtyTurns.size === 0) {
-      cancelAnimationFrame(this.mdRaf);
-      this.mdRaf = 0;
-    }
+    this.frames.schedule(view);
   }
 
   settleTurn(view, opts) {
     if (!view) {
       return;
     }
-    this.cancelTurnFrame(view);
+    this.frames.cancel(view);
     view.settle(opts);
   }
 
@@ -316,6 +296,10 @@ export class FeedView {
     const p = ev.payload || {};
     const id = ev.task_id || this.lastTaskId;
     if (p.state === 'steered' && p.text) {
+      if (this.approvalId) {
+        this.clearApproval();
+        this.markActive(id, ev.specialist);
+      }
       this.onSteerEcho(id, ev.specialist, p.text);
       return;
     }

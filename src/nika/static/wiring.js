@@ -7,12 +7,14 @@ import {
 
 function handleSent(app, label, steered, taskId) {
   const id = taskId || app.feed.lastTaskId;
+  const resumed = steered && Boolean(app.feed.approvalId);
   app.feed.appendUserMessage(label, id, {
     isSteer: steered,
     specialist: steered ? '' : app.composer.specialist,
   });
   if (steered) {
-    app.feed.appendSystem('已注入当前运行中的任务');
+    const note = resumed ? '已恢复等待中的任务' : '已注入当前运行中的任务';
+    app.feed.appendSystem(note);
     return;
   }
   if (app.feed.turns.get(id)?.terminal) {
