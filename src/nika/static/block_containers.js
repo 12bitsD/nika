@@ -79,7 +79,7 @@ export function advanceColumn(text, col) {
 }
 
 const PREFIX_TOKEN_RE = / *[*+-][ \t]+| *\d{1,9}[.)][ \t]+| *>[ \t]?/g;
-const QUOTE_WS_RE = /^( {0,3}>)([ \t]+)/;
+const QUOTE_WS_RE = /^( {0,3}>(?: {0,4}>)*)([ \t]+)/;
 
 export function expandQuoteTab(line, listIndent) {
   const m = line.match(QUOTE_WS_RE);

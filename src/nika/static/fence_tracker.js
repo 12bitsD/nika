@@ -1,4 +1,5 @@
 import {
+  advanceColumn,
   expandQuoteTab,
   HTML_BLOCK_OPEN_RE,
   htmlDelimiterStart,
@@ -117,7 +118,8 @@ class FenceTracker {
     if (!content.trim()) {
       return false;
     }
-    return content.match(/^ */)[0].length < this.htmlListIndent;
+    const spaces = advanceColumn(content.match(/^[ \t]*/)[0], 0);
+    return spaces < this.htmlListIndent;
   }
 
   consumeHtmlLine(line) {
@@ -153,7 +155,7 @@ class FenceTracker {
     if (!content.trim() || !this.openInList) {
       return false;
     }
-    const spaces = content.match(/^ */)[0].length;
+    const spaces = advanceColumn(content.match(/^[ \t]*/)[0], 0);
     if (spaces < this.listIndent) {
       return true;
     }
