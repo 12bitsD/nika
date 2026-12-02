@@ -117,9 +117,9 @@ class FenceTracker {
     this.htmlEnd = '';
     this.htmlBlock = false;
     this.listIndent = 0;
+    this.listInQuote = false;
     this.quoteRe = null;
     this.inParagraph = false;
-    this.sawBlank = false;
   }
 
   scan(lines) {
@@ -164,7 +164,6 @@ class FenceTracker {
     this.indent = '';
     this.prefix = '';
     this.quoteRe = null;
-    this.sawBlank = false;
   }
 
   exitsContainer(line) {
@@ -173,14 +172,13 @@ class FenceTracker {
     }
     const content = this.quoteRe ? line.replace(this.quoteRe, '') : line;
     if (!content.trim()) {
-      this.sawBlank = true;
       return false;
     }
     const spaces = content.match(/^ */)[0].length;
-    if (this.sawBlank && spaces < this.listIndent) {
+    const checkList = !this.quoteRe || this.listInQuote;
+    if (checkList && spaces < this.listIndent) {
       return true;
     }
-    this.sawBlank = false;
     const m = stripQuotes(line).match(LIST_MARKER_RE);
     return Boolean(m && m[1].length < this.listIndent);
   }
@@ -225,11 +223,13 @@ class FenceTracker {
     const list = listContentIndent(line);
     if (list !== -1) {
       this.listIndent = list;
+      this.listInQuote = LEADING_QUOTES_RE.test(line);
     }
     const text = line.replace(CONTAINER_PREFIX_RE, '');
     const spaces = text.match(/^ */)[0].length;
     if (text.trim() && list === -1 && spaces < this.listIndent) {
       this.listIndent = 0;
+      this.listInQuote = false;
     }
     const body = text.slice(Math.min(this.listIndent, spaces));
     if (this.scanHtmlOpen(body)) {

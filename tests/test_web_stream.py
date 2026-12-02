@@ -337,6 +337,44 @@ def test_smooth_stream_type7_after_break_setext_and_indented_code() -> None:
     assert out["ind"] == "    code\n" + tail
 
 
+def test_smooth_stream_list_fence_exits_on_nonblank_dedent() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        "const a = '- ```js\\nconst a = 1;';\n"
+        "const b = '10. ```js\\ncode';\n"
+        "const c = '- item\\n\\n  ```js\\n  foo\\n\\nbar';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  a: smoothStreamingText(a),\n"
+        "  b: smoothStreamingText(b),\n"
+        "  c: smoothStreamingText(c),\n"
+        "}));"
+    )
+    assert out["a"] == "- ```js\nconst a = 1;"
+    assert out["b"] == "10. ```js\ncode"
+    assert out["c"] == "- item\n\n  ```js\n  foo\n\nbar"
+
+
+def test_replay_places_queued_turn_before_terminal_system_note() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.applyHistory(\n"
+        "  [{ task_id: 't1', prompt: 'queued prompt', status: 'stopped' }],\n"
+        "  [{\n"
+        "    kind: 'state_sync', task_id: 't1', seq: 2,\n"
+        "    payload: { state: 'stopped', source: 'web' },\n"
+        "  }],\n"
+        ");\n"
+        "process.stdout.write(JSON.stringify(\n"
+        "  feed.inner.children.map((el) => el.className)));"
+    )
+    assert out == ["turn", "sys-line"]
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
