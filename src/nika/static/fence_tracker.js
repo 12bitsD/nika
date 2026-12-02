@@ -48,7 +48,7 @@ class FenceTracker {
   }
 
   feed(line) {
-    const row = expandQuoteTab(line, this.listIndent);
+    const row = expandQuoteTab(line, this.listIndent, this.listDepth());
     if (this.rawTag || this.htmlEnd || this.htmlBlock) {
       if (this.htmlContainerExits(row)) {
         this.clearHtmlState();

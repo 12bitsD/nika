@@ -1188,7 +1188,9 @@ class NikaLedger:
         def _query() -> dict[str, str]:
             rows = self._conn.execute(
                 "SELECT thread_key, prompt, MIN(created_at) FROM tasks "
-                "WHERE kind = 'ingress' AND substr(prompt, 1, 4) <> '[附件]' "
+                "WHERE kind = 'ingress' AND prompt <> '[附件]' "
+                "AND substr(prompt, 1, 19) <> "
+                "('[附件]' || char(10) || char(10) || '[Attachments]') "
                 f"AND thread_key IN ({placeholders}) "
                 "GROUP BY thread_key",
                 keys,

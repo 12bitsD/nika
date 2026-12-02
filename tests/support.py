@@ -627,6 +627,33 @@ function makeFeedView(FeedView, hooks = {}, root = new FakeEl()) {
   feed.reset();
   return feed;
 }
+function makeComposer(ComposerController, hooks = {}) {
+  const noop = () => {};
+  return new ComposerController(fakeDoc, {
+    currentThread: () => 'web:a', hasTurns: () => false,
+    closePalette: noop, openPalette: noop, setMobilePage: noop,
+    isMobile: () => false, newSession: noop, applyTheme: noop,
+    slashCommands: () => [], notify: noop, onSlashInput: noop,
+    onSettled: noop, onSent: noop,
+    api: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    ...hooks,
+  });
+}
+function makePaletteEls() {
+  return {
+    overlay: new FakeEl(), input: new FakeEl('input'),
+    list: new FakeEl(), slashMenu: new FakeEl(),
+  };
+}
+function mockAnimationFrames() {
+  const rafs = new Map();
+  let nextId = 1;
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = nextId++; rafs.set(id, fn); return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };
+  return rafs;
+}
 """
 
 

@@ -38,6 +38,7 @@ const GRAMMARS = Object.freeze({
 
 const LANG_ALIASES = Object.freeze({
   html: 'xml',
+  htm: 'xml',
   js: 'javascript',
   jsx: 'javascript',
   py: 'python',
@@ -48,6 +49,7 @@ const LANG_ALIASES = Object.freeze({
   tsx: 'typescript',
   txt: 'plaintext',
   vue: 'xml',
+  xhtml: 'xml',
   yml: 'yaml',
   zsh: 'bash',
 });
