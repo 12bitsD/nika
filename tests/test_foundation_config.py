@@ -1344,10 +1344,10 @@ def test_hygiene_allows_existing_test_placeholders(
     assert hygiene.FORBIDDEN_TRACKED.search(sample) is None
 
 
-def test_runtime_ignores_legacy_dispatch_mode_key(tmp_path: Path) -> None:
+def test_runtime_rejects_removed_dispatch_mode_key(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
-        '[runtime]\ndispatch_mode = "handoff"\n', encoding="utf-8"
+        '[runtime]\ndispatch_mode = "orchestrate"\n', encoding="utf-8"
     )
-    cfg = load_nika_config(cfg_path)
-    assert not hasattr(cfg.runtime, "dispatch_mode")
+    with pytest.raises(ValueError, match="dispatch_mode"):
+        load_nika_config(cfg_path)
