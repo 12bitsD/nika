@@ -61,6 +61,13 @@ const SAFE_STYLE_PROPS = new Set(
     'vertical-align white-space word-break').split(' '),
 );
 const NEGATIVE_LENGTH_RE = /(?:^|[^a-zA-Z_])-\s*\.?\d/;
+const SAFE_CSS_FNS =
+  'rgba?|hsla?|hwb|oklch|oklab|lab|lch|color-mix|color|' +
+  '(?:linear|radial|conic)-gradient';
+const UNSAFE_CSS_FN_RE = new RegExp(
+  `\\b(?!(?:${SAFE_CSS_FNS})\\s*\\()[a-z-]+\\s*\\(`,
+  'i',
+);
 
 function decodeCssCodePoint(hex) {
   const cp = parseInt(hex, 16);
@@ -105,7 +112,11 @@ function isSafeDeclaration(decl) {
   if (!SAFE_STYLE_PROPS.has(prop) || !value) {
     return '';
   }
-  if (UNSAFE_STYLE_RE.test(value) || NEGATIVE_LENGTH_RE.test(value)) {
+  const badValue =
+    UNSAFE_STYLE_RE.test(value) ||
+    NEGATIVE_LENGTH_RE.test(value) ||
+    UNSAFE_CSS_FN_RE.test(value);
+  if (badValue) {
     return '';
   }
   return `${prop}: ${value}`;
