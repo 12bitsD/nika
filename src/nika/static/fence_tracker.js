@@ -1,6 +1,5 @@
 import {
-  CONTAINER_PREFIX_RE,
-  containerCloserPrefix,
+  expandQuoteTab,
   HTML_BLOCK_OPEN_RE,
   htmlDelimiterStart,
   HTML_TYPE7_RE,
@@ -13,6 +12,7 @@ import {
   prefixQuoteDepth,
   quotePattern,
   RAW_HTML_OPEN_RE,
+  splitContainerLine,
   stripQuotes,
 } from './block_containers.js';
 
@@ -47,24 +47,25 @@ class FenceTracker {
   }
 
   feed(line) {
+    const row = expandQuoteTab(line);
     if (this.rawTag || this.htmlEnd || this.htmlBlock) {
-      if (this.htmlContainerExits(line)) {
+      if (this.htmlContainerExits(row)) {
         this.clearHtmlState();
       } else {
-        this.consumeHtmlLine(line);
+        this.consumeHtmlLine(row);
         return;
       }
     }
     if (this.open) {
-      if (this.exitsContainer(line)) {
+      if (this.exitsContainer(row)) {
         this.resetFence();
-        this.scanOpen(line);
+        this.scanOpen(row);
         return;
       }
-      this.scanClose(line);
+      this.scanClose(row);
       return;
     }
-    this.scanOpen(line);
+    this.scanOpen(row);
   }
 
   listDepth() {
@@ -242,8 +243,7 @@ class FenceTracker {
     if (list) {
       this.pushList(list, depth);
     }
-    const prefix = containerCloserPrefix(line);
-    const text = line.replace(CONTAINER_PREFIX_RE, '');
+    const { prefix, text } = splitContainerLine(line, this.listIndent);
     const spaces = text.match(/^ */)[0].length;
     const body = text.slice(Math.min(this.listIndent, spaces));
     if (list === null) {
@@ -259,7 +259,7 @@ class FenceTracker {
     if (!this.scanHtmlOpen(ctx.body) && !start) {
       return false;
     }
-    if (ctx.list === null) {
+    if (ctx.list === null && ctx.inList) {
       this.popListsBelow(ctx.spaces, ctx.depth);
     }
     const inList = ctx.inList && this.listIndent > 0;

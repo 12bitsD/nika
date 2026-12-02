@@ -580,6 +580,25 @@ def test_smooth_stream_tab_list_sibling_and_nested_quote_spacing() -> None:
     assert out["got"] == out["cases"]
 
 
+def test_smooth_stream_quote_tab_stop_and_wide_list_blockquote() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const qTab = '> - item\\n>   ```js\\n>   code\\n>\\t```\\n>\\tafter';\n"
+        "const wideQ = '10. item\\n\\n    > ```js\\n    > code';\n"
+        "const wideClosed = wideQ + '\\n    > ```\\n    > done';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  qTab: smoothStreamingText(qTab),\n"
+        "  wideQ: smoothStreamingText(wideQ),\n"
+        "  wideClosed: smoothStreamingText(wideClosed),\n"
+        "}));"
+    )
+    assert out["qTab"] == "> - item\n>   ```js\n>   code\n>\t```\n>\tafter"
+    assert out["wideQ"] == "10. item\n\n    > ```js\n    > code\n    > ```"
+    assert out["wideClosed"] == (
+        "10. item\n\n    > ```js\n    > code\n    > ```\n    > done"
+    )
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"

@@ -22,6 +22,7 @@ export class ComposerController {
     this.mWsInput = doc.getElementById('mWsInput');
     this.fileInput = doc.getElementById('fileInput');
     this.pendingByThread = new Map();
+    this.failedDrafts = new Map();
     this.submitting = new Set();
     this.uploads = new Map();
     this.slash = new SlashCommandRouter(this, this.hooks);
@@ -217,13 +218,31 @@ export class ComposerController {
     }
   }
 
-  failDraft({ threadKey, text, message }) {
-    if (this.hooks.currentThread() !== threadKey) {
+  activateThread(threadKey) {
+    this.renderAtts(threadKey);
+    this.restoreFailedDraft(threadKey);
+  }
+
+  restoreFailedDraft(threadKey) {
+    const failed = this.failedDrafts.get(threadKey);
+    if (!failed) {
       return;
     }
-    if (!this.input.value.trim()) {
-      this.input.value = text;
-      this.updateChrome();
+    this.failedDrafts.delete(threadKey);
+    const current = this.input.value;
+    if (current.trim() === failed) {
+      return;
+    }
+    this.input.value = current.trim() ? failed + '\n' + current : failed;
+    this.updateChrome();
+  }
+
+  failDraft({ threadKey, text, message }) {
+    if (text) {
+      this.failedDrafts.set(threadKey, text);
+    }
+    if (this.hooks.currentThread() === threadKey) {
+      this.restoreFailedDraft(threadKey);
     }
     this.hooks.notify(message);
   }
@@ -255,7 +274,11 @@ export class ComposerController {
         this.messageBody(text, atts),
       );
       if (!res.accepted) {
-        const msg = '发送失败: ' + String(res.status) + '；草稿和附件已保留';
+        const reason =
+          res.status === 409
+            ? '任务阻塞中，请先停止当前任务'
+            : String(res.status);
+        const msg = '发送失败: ' + reason + '；草稿和附件已保留';
         this.failDraft({ threadKey, text, message: msg });
         return;
       }
