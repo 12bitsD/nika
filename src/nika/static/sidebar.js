@@ -14,10 +14,10 @@ export function renderAgentOptions(doc) {
   for (const id of ['specSel', 'mSpecSel']) {
     const select = doc.getElementById(id);
     select.innerHTML = '';
-    for (const agent of AGENTS) {
+    for (const agent of ['', ...AGENTS]) {
       const opt = doc.createElement('option');
       opt.value = agent;
-      opt.textContent = agent;
+      opt.textContent = agent || 'auto';
       select.appendChild(opt);
     }
   }

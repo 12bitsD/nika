@@ -78,19 +78,25 @@ export class ThreadNavigator {
     }
   }
 
+  syncRunningUi(running, label) {
+    const { doc, model, feed } = this.deps;
+    const row = model.byKey.get(this.curThread);
+    const activeId = row?.active_task_id || '';
+    const settled = Boolean(feed.turns.get(activeId)?.terminal);
+    const pending = Boolean(activeId) && !settled && !feed.approvalId;
+    if (running || pending) {
+      const fallback = (row?.last_specialist || 'main') + ' · active';
+      setRunningUi(doc, true, label || fallback);
+    } else if (!feed.approvalId) {
+      setRunningUi(doc, false, '');
+    }
+  }
+
   syncTitlebar() {
     const { doc, model, feed } = this.deps;
     const title = model.titleFor(this.curThread);
     byId(doc, IDS.threadTitleBtn).textContent = '~/' + title;
-    const row = model.byKey.get(this.curThread);
-    const seenAny = feed.turns.size > 0 || feed.activeTasks.size > 0;
-    const pendingQueued = !seenAny && Boolean(row?.active_task_id);
-    if (feed.activeTasks.size > 0 || pendingQueued) {
-      const label = (row?.last_specialist || 'main') + ' · active';
-      setRunningUi(doc, true, label);
-    } else if (!feed.approvalId) {
-      setRunningUi(doc, false, '');
-    }
+    this.syncRunningUi(feed.activeTasks.size > 0, '');
     this.renderLists();
   }
 
