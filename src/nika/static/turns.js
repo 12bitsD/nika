@@ -102,11 +102,9 @@ export class FeedView {
 
   applyHistory(turns, events) {
     const live = this.hooks;
-    const noop = () => {};
+    const nil = () => {};
     this.replaying = true;
-    this.hooks = {
-      ...live, onSettled: noop, onUserPrompt: noop, onRunning: noop,
-    };
+    this.hooks = { ...live, onSettled: nil, onUserPrompt: nil, onRunning: nil };
     try {
       this.loadTurns(turns);
       for (const ev of events || []) {
@@ -189,11 +187,13 @@ export class FeedView {
   }
 
   syncRunning(specialist) {
-    if (this.activeTasks.size > 0) {
-      this.hooks.onRunning(true, (specialist || 'main') + ' · running');
-    } else {
+    if (!this.activeTasks.size) {
       this.hooks.onRunning(false, '');
+      return;
     }
+    const specs = [...this.activeTasks].map((id) => this.turns.get(id)?.spec);
+    const spec = specialist || specs.find(Boolean) || 'main';
+    this.hooks.onRunning(true, spec + ' · running');
   }
 
   markActive(taskId, specialist) {
@@ -258,6 +258,9 @@ export class FeedView {
   }
 
   settleTurn(view, opts) {
+    if (!view) {
+      return;
+    }
     this.cancelTurnFrame(view);
     view.settle(opts);
   }
@@ -320,10 +323,7 @@ export class FeedView {
     if (isResumedDecision(p)) {
       this.markActive(id, ev.specialist);
     } else if (TERMINAL_SYNC_STATES.has(p.state)) {
-      const view = this.turns.get(id);
-      if (view) {
-        this.settleTurn(view, { label: p.state, terminal: true });
-      }
+      this.settleTurn(this.turns.get(id), { label: p.state, terminal: true });
       this.markInactive(id);
       this.hooks.onSettled();
     }

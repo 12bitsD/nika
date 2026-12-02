@@ -17,6 +17,9 @@ const HTML_BLOCK_OPEN_RE = new RegExp(
 const CONTAINER_PREFIX_RE =
   /^(?: {0,3}(?:(?:[*+-]|\d{1,9}[.)])[ \t]+|>[ \t]?))+/;
 const LEADING_QUOTES_RE = /^(?: {0,3}>[ \t]?)+/;
+const THEMATIC_BREAK_RE =
+  /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})[ \t]*$/;
+const SETEXT_RE = /^ {0,3}(?:=+[ \t]*|-+[ \t]*)$/;
 const HTML_TYPE7_RE = new RegExp(
   '^ {0,3}</?[A-Za-z][A-Za-z0-9-]*' +
     '(?:\\s+[A-Za-z_:][\\w.:-]*' +
@@ -26,6 +29,22 @@ const HTML_TYPE7_RE = new RegExp(
 
 function stripQuotes(line) {
   return line.replace(LEADING_QUOTES_RE, '');
+}
+
+function isParagraphLine(body, { spaces, listIndent, wasPara }) {
+  if (!body.trim() || /^ {0,3}#{1,6}(?:\s|$)/.test(body)) {
+    return false;
+  }
+  if (THEMATIC_BREAK_RE.test(body) || LIST_MARKER_RE.test(body)) {
+    return false;
+  }
+  if (wasPara && SETEXT_RE.test(body)) {
+    return false;
+  }
+  if (!wasPara && spaces >= listIndent + 4) {
+    return false;
+  }
+  return true;
 }
 
 function containerCloserPrefix(line) {
@@ -201,6 +220,7 @@ class FenceTracker {
   }
 
   scanOpen(line) {
+    const wasPara = this.inParagraph;
     const prefix = containerCloserPrefix(line);
     const list = listContentIndent(line);
     if (list !== -1) {
@@ -225,9 +245,9 @@ class FenceTracker {
       this.inParagraph = false;
       return;
     }
-    this.inParagraph = Boolean(
-      text.trim() && !/^ {0,3}#{1,6}(?:\s|$)/.test(body),
-    );
+    this.inParagraph = isParagraphLine(body, {
+      spaces, listIndent: this.listIndent, wasPara,
+    });
   }
 }
 

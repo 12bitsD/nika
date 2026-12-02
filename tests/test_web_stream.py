@@ -273,6 +273,70 @@ def test_smooth_stream_literal_container_fences_and_list_blank_exit() -> None:
     assert out["quoteBlankExit"] == "> - ```js\n>   foo\n>\n> bar"
 
 
+def test_settling_one_task_keeps_remaining_active_specialist_label() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const labels = [];\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: (r, l) => labels.push(r ? l : 'idle'),\n"
+        "  onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 'a', specialist: 'coder', payload: { step: 1 },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 'b', specialist: 'doc_research',\n"
+        "  payload: { step: 1 },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'final', task_id: 'b', payload: { text: 'done b' },\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({ last: labels[labels.length - 1] }));"
+    )
+    assert out["last"] in ("coder · running", "doc_research · running")
+    assert out["last"] != "main · running"
+
+
+def test_set_running_ui_skips_unchanged_text_writes() -> None:
+    out = _run_node(
+        f"import {{ setRunningUi }} from '{_STATIC}controls.js';\n"
+        "const state = fakeDoc.getElementById('runState');\n"
+        "state.textContent = 'main · running';\n"
+        "let writes = 0;\n"
+        "let cur = state.textContent;\n"
+        "Object.defineProperty(state, 'textContent', {\n"
+        "  get: () => cur,\n"
+        "  set: (v) => { writes++; cur = v; },\n"
+        "});\n"
+        "for (let i = 0; i < 50; i++) {\n"
+        "  setRunningUi(fakeDoc, true, 'main · running');\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify({ writes }));"
+    )
+    assert out["writes"] == 0
+
+
+def test_smooth_stream_type7_after_break_setext_and_indented_code() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
+        "const tail = '<span>\\n```\\nliteral\\n</span>\\n\\nAfter';\n"
+        "const brk = '---\\n' + tail;\n"
+        "const setext = 'Title\\n===\\n' + tail;\n"
+        "const ind = '    code\\n' + tail;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  brk: smoothStreamingText(brk),\n"
+        "  setext: smoothStreamingText(setext),\n"
+        "  ind: smoothStreamingText(ind),\n"
+        "}));"
+    )
+    tail = "<span>\n```\nliteral\n</span>\n\nAfter"
+    assert out["brk"] == "---\n" + tail
+    assert out["setext"] == "Title\n===\n" + tail
+    assert out["ind"] == "    code\n" + tail
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"
