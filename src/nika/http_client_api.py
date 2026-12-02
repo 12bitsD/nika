@@ -11,6 +11,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from .attachments import format_attachment_prompt, strip_attachment_prompt
 from .contracts import (
     ControlAction,
     ControlActionKind,
@@ -45,7 +46,7 @@ if TYPE_CHECKING:
 def _turn_wire_dict(task: TaskRecord) -> dict[str, Any]:
     return {
         "task_id": task.task_id,
-        "prompt": task.prompt,
+        "prompt": strip_attachment_prompt(task.prompt),
         "specialist": str(task.specialist),
         "created_at": task.created_at,
         "status": task.status.value,
@@ -115,15 +116,16 @@ def _web_envelope(
     refs: tuple[Any, ...],
     payload: Mapping[str, Any],
 ) -> IngressEnvelope:
+    resolved = _resolved_refs(deps, refs)
     return IngressEnvelope(
         event_id=f"web:{tk}:{time.time_ns()}",
         source=IngressSource.WEB,
         thread_key=tk,
-        prompt=text or "[附件]",
+        prompt=format_attachment_prompt(text or "[附件]", resolved),
         reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
         actor_id="web_owner",
         speaker=SpeakerContext(actor_id="web_owner", is_owner=True),
-        attachments=_resolved_refs(deps, refs),
+        attachments=resolved,
         requested_specialist=_str_field(payload, "specialist") or None,
         requested_workspace=_str_field(payload, "workspace") or None,
     )

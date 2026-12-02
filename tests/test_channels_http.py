@@ -32,7 +32,11 @@ from support import (
 )
 
 import nika.auth as auth_module
-from nika.attachments import AttachmentStore, OpenAiWhisperTranscriber
+from nika.attachments import (
+    AttachmentStore,
+    OpenAiWhisperTranscriber,
+    format_attachment_prompt,
+)
 from nika.auth import SingleUserAuth, verify_password_hash, write_auth_hash
 from nika.config import (
     AuthConfig,
@@ -1167,7 +1171,7 @@ async def _m1_assert_attachment_message(
     assert len(scheduler.envelopes) == 1
     delivered = scheduler.envelopes[0]
     assert delivered.thread_key == "web:http"
-    assert delivered.prompt == "[附件]"
+    assert delivered.prompt.startswith("[附件]\n\n[Attachments]\n")
     assert [a.attachment_id for a in delivered.attachments] == [
         valid.attachment_id
     ]
@@ -1582,7 +1586,71 @@ async def test_feishu_media_only_post_is_ingested(tmp_path: Path) -> None:
     )
     assert accepted is True
     assert len(scheduler.envelopes) == 1
-    assert scheduler.envelopes[0].prompt == "[附件]"
+    assert scheduler.envelopes[0].prompt.startswith("[附件]")
+
+
+async def test_queued_recovery_preserves_web_attachment_paths(
+    tmp_path: Path,
+) -> None:
+    provider = _M1RecordingProvider()
+    atts = AttachmentStore(tmp_path / "crash-atts")
+    st = _M1WebStack(
+        tmp_path / "crash.db", provider=provider, attachments=atts
+    )
+    ref = atts.save_bytes("web:crash", "notes.txt", "text/plain", b"hello")
+    try:
+        resolved = (replace(ref, local_path=str(atts.resolve_path(ref))),)
+        env = IngressEnvelope(
+            event_id="web:crash:1",
+            source="web",
+            thread_key="web:crash",
+            prompt=format_attachment_prompt("summarize this file", resolved),
+            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            attachments=resolved,
+        )
+        dec = await st.ledger.accept_ingress(env)
+        assert dec.task is not None
+        summary = await st.sched.recover()
+        await st.sched.drain()
+        assert summary.resumed_queued == 1
+        hist_turns = await st.ledger.list_tasks_for_thread("web:crash")
+        assert dec.task.task_id == hist_turns[0].task_id
+    finally:
+        await st.close()
+    assert str(atts.resolve_path(ref)) in provider.prompts[0]
+    assert "summarize this file" in provider.prompts[0]
+
+
+async def test_web_attachment_only_then_text_keeps_clean_title_and_history(
+    tmp_path: Path,
+) -> None:
+    atts = AttachmentStore(tmp_path / "title-atts")
+    st = _M1WebStack(tmp_path / "title.db", attachments=atts)
+    ref = atts.save_bytes("web:titles", "a.png", "image/png", b"png")
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=st.app), base_url="http://test"
+        ) as client:
+            await _m1_login_web(client)
+            await client.post(
+                "/api/threads/web:titles/messages",
+                json={"text": "", "attachment_ids": [ref.attachment_id]},
+            )
+            await st.sched.drain()
+            await client.post(
+                "/api/threads/web:titles/messages",
+                json={"text": "总结这份文件"},
+            )
+            await st.sched.drain()
+            listing = await client.get("/api/threads")
+            hist = await client.get("/api/threads/web:titles/history")
+    finally:
+        await st.close()
+    assert listing.json()["threads"][0]["title"] == "总结这份文件"
+    assert [t["prompt"] for t in hist.json()["turns"]] == [
+        "[附件]",
+        "总结这份文件",
+    ]
 
 
 async def test_sse_replay_paginates_beyond_two_hundred_events(

@@ -33,10 +33,13 @@ DEFAULT_UPLOAD_FILENAME = "upload.bin"
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
+ATTACHMENT_BLOCK_MARKER = "\n\n[Attachments]\n- "
+
+
 def format_attachment_prompt(
     prompt: str, refs: Sequence[AttachmentRef]
 ) -> str:
-    """Prepend normalized attachment metadata to the model-bound prompt."""
+    """Append normalized attachment metadata so persisted prompts stay recoverable."""
     if not refs:
         return prompt
     lines = ["[Attachments]"]
@@ -46,8 +49,12 @@ def format_attachment_prompt(
             f"- {att.kind}:{att.attachment_id} ({att.filename}, "
             f"{att.mime_type}, path={att.local_path}){extra}"
         )
-    lines.extend(["", prompt])
-    return "\n".join(lines)
+    return prompt + "\n\n" + "\n".join(lines)
+
+
+def strip_attachment_prompt(prompt: str) -> str:
+    """Return user-authored prompt text without appended attachment metadata."""
+    return prompt.split(ATTACHMENT_BLOCK_MARKER, 1)[0]
 
 
 def _safe_segment(raw: str, fallback: str) -> str:

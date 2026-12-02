@@ -634,6 +634,23 @@ def test_smooth_stream_tab_closing_fence_and_nested_quote_gap() -> None:
     assert out["got"] == out["cases"]
 
 
+def test_smooth_stream_tab_list_blocks_and_tabs_between_quotes() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const fence = '- item\\n\\t```js\\n\\tcode\\n\\t```\\n\\tafter';\n"
+        "const html = '- item\\n\\t<div>\\n\\t```js\\n\\t```\\n\\t</div>\\n\\nend';\n"
+        "const openFence = '- item\\n\\t```js\\n\\tcode';\n"
+        "const qChain = '>\\t>```js\\n>\\t>code\\n>\\t> \\t```\\n>\\t> \\tafter';\n"
+        "const cases = [fence, html, qChain];\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  cases, got: cases.map((s) => smoothStreamingText(s)),\n"
+        "  openFence: smoothStreamingText(openFence),\n"
+        "}));"
+    )
+    assert out["got"] == out["cases"]
+    assert out["openFence"] == "- item\n\t```js\n\tcode\n    ```"
+
+
 def test_code_copy_resets_failed_label_and_cancels_stale_timer() -> None:
     out = _run_node(
         f"import {{ CodePreviewController }} from '{_STATIC}code_preview.js';\n"
