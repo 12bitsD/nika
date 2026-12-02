@@ -134,6 +134,36 @@ function expandLeadingTabs(text) {
   return { spaces, text: ' '.repeat(spaces) + text.slice(ws.length) };
 }
 
+function markerIndent(mark, ws, markerCol) {
+  const after = markerCol + mark.length;
+  const width = advanceColumn(ws, after) - after;
+  return after + (width > 4 ? 1 : width);
+}
+
+function listTokenParts(tok) {
+  return tok.match(/^( *)([*+-]|\d{1,9}[.)])([ \t]+)$/);
+}
+
+function stripContainerPrefix(rest) {
+  const m = rest.match(CONTAINER_PREFIX_RE);
+  if (!m) {
+    return rest;
+  }
+  const tokens = m[0].match(PREFIX_TOKEN_RE) || [];
+  let cut = 0;
+  for (const tok of tokens) {
+    const tm = listTokenParts(tok);
+    if (!tm) {
+      cut += tok.length;
+      continue;
+    }
+    const after = tm[1].length + tm[2].length;
+    const wide = advanceColumn(tm[3], after) - after > 4;
+    cut += wide ? after + 1 : tok.length;
+  }
+  return rest.slice(cut);
+}
+
 export function splitContainerLine(line, listIndent) {
   const m = line.match(/^([ \t]+)>/);
   const lead = m ? advanceColumn(m[1], 0) : 0;
@@ -141,7 +171,7 @@ export function splitContainerLine(line, listIndent) {
   const rest = nested ? line.slice(m[1].length) : line;
   const pad = nested ? ' '.repeat(lead) : '';
   const prefix = pad + containerCloserPrefix(rest);
-  const expanded = expandLeadingTabs(rest.replace(CONTAINER_PREFIX_RE, ''));
+  const expanded = expandLeadingTabs(stripContainerPrefix(rest));
   const body = expanded.text.slice(Math.min(listIndent, expanded.spaces));
   return { prefix, text: expanded.text, spaces: expanded.spaces, body };
 }
@@ -160,7 +190,10 @@ export function containerCloserPrefix(line) {
       col += tok.length;
       continue;
     }
-    const next = advanceColumn(tok, col);
+    const tm = listTokenParts(tok);
+    const next = tm
+      ? markerIndent(tm[2], tm[3], col + tm[1].length)
+      : advanceColumn(tok, col);
     out += ' '.repeat(next - col);
     col = next;
   }
@@ -190,9 +223,11 @@ export function listMarkerSpan(line) {
     return null;
   }
   const markerCol = m[1].length;
+  const after = markerCol + m[2].length;
   return {
     markerCol,
-    indent: advanceColumn(m[2] + m[3], markerCol),
+    indent: markerIndent(m[2], m[3], markerCol),
+    widePadding: advanceColumn(m[3], after) - after > 4,
   };
 }
 

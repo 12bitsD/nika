@@ -715,6 +715,21 @@ def test_smooth_stream_quoted_list_marker_and_para_list_rules() -> None:
     assert out["got"] == out["cases"]
 
 
+def test_smooth_stream_sibling_ordered_fence_and_wide_list_padding() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const sibling = '1. First\\n2. ```js\\ncode';\n"
+        "const paraTicks = 'foo\\n2. ```js\\nbar';\n"
+        "const wideOrd = '1. bar\\n2.     ```js';\n"
+        "const wideBul = '-     ```js';\n"
+        "const cases = [sibling, paraTicks, wideOrd, wideBul];\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  cases, got: cases.map((s) => smoothStreamingText(s)),\n"
+        "}));"
+    )
+    assert out["got"] == out["cases"]
+
+
 def test_code_copy_resets_failed_label_and_cancels_stale_timer() -> None:
     out = _run_node(
         f"import {{ CodePreviewController }} from '{_STATIC}code_preview.js';\n"
