@@ -79,40 +79,67 @@ export function advanceColumn(text, col) {
 }
 
 const PREFIX_TOKEN_RE = / *[*+-][ \t]+| *\d{1,9}[.)][ \t]+| *>[ \t]?/g;
-const QUOTE_WS_RE = /^( {0,3}>(?: {0,4}>)*)([ \t]+)/;
+function expandQuoteChain(line) {
+  let pos = 0;
+  let col = 0;
+  let markerSpace = 0;
+  let depth = 0;
+  let head = '';
+  while (pos < line.length) {
+    let cur = pos;
+    let nextCol = col;
+    while (line[cur] === ' ' || line[cur] === '\t') {
+      nextCol = advanceColumn(line[cur], nextCol);
+      cur += 1;
+    }
+    const gap = nextCol - (depth ? markerSpace : 0);
+    if (line[cur] !== '>' || gap > 3) {
+      break;
+    }
+    head += ' '.repeat(nextCol - col) + '>';
+    depth += 1;
+    pos = cur + 1;
+    col = nextCol + 1;
+    markerSpace = /[ \t]/.test(line[pos] || '') ? col + 1 : col;
+  }
+  return { depth, pos, col, markerSpace, head };
+}
 
 export function expandQuoteTab(line, listIndent) {
-  const m = line.match(QUOTE_WS_RE);
-  if (!m || !m[2].includes('\t')) {
+  const chain = expandQuoteChain(line);
+  if (!chain.depth) {
     return line;
   }
-  const [, head, ws] = m;
-  let content;
-  if (ws.startsWith('\t')) {
-    content = advanceColumn(ws, head.length) - head.length;
-  } else if (listIndent > 0) {
-    content = 1 + advanceColumn(ws.slice(1), 0);
-  } else {
-    content = Math.max(1, advanceColumn(ws, head.length) - head.length);
+  const rawHead = line.slice(0, chain.pos);
+  const ws = line.slice(chain.pos).match(/^[ \t]*/)[0];
+  if (!ws.includes('\t') && chain.head === rawHead) {
+    return line;
   }
-  return head + ' '.repeat(content) + line.slice(m[0].length);
+  const tail = line.slice(chain.pos + ws.length);
+  const inListSpace = listIndent > 0 && ws.startsWith(' ');
+  const width = inListSpace
+    ? 1 + advanceColumn(ws.slice(1), 0)
+    : advanceColumn(ws, chain.col) - chain.col;
+  const gap = ws ? Math.max(1, width) : 0;
+  return chain.head + ' '.repeat(gap) + tail;
+}
+
+function expandLeadingTabs(text) {
+  const ws = text.match(/^[ \t]*/)[0];
+  const spaces = advanceColumn(ws, 0);
+  return { spaces, text: ' '.repeat(spaces) + text.slice(ws.length) };
 }
 
 export function splitContainerLine(line, listIndent) {
-  const m = line.match(/^( +)>/);
-  const lead = m ? m[1].length : 0;
+  const m = line.match(/^([ \t]+)>/);
+  const lead = m ? advanceColumn(m[1], 0) : 0;
   const nested = lead > 3 && lead <= listIndent + 3;
-  if (!nested) {
-    return {
-      prefix: containerCloserPrefix(line),
-      text: line.replace(CONTAINER_PREFIX_RE, ''),
-    };
-  }
-  const rest = line.slice(lead);
-  return {
-    prefix: ' '.repeat(lead) + containerCloserPrefix(rest),
-    text: rest.replace(CONTAINER_PREFIX_RE, ''),
-  };
+  const rest = nested ? line.slice(m[1].length) : line;
+  const pad = nested ? ' '.repeat(lead) : '';
+  const prefix = pad + containerCloserPrefix(rest);
+  const expanded = expandLeadingTabs(rest.replace(CONTAINER_PREFIX_RE, ''));
+  const body = expanded.text.slice(Math.min(listIndent, expanded.spaces));
+  return { prefix, text: expanded.text, spaces: expanded.spaces, body };
 }
 
 export function containerCloserPrefix(line) {

@@ -39,7 +39,6 @@ from nextloop import (
 )
 from nextloop.execute.result_read import with_result_reads
 
-from .attachments import format_attachment_prompt
 from .contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from .contracts import (
     ControlAction,
@@ -333,31 +332,27 @@ class NikaScheduler:
                 f"Ledger returned {decision.action.value} without task record"
             )
         task = decision.task
-        model_prompt = format_attachment_prompt(
-            envelope.prompt, envelope.attachments
-        )
         match decision.action:
             case IngressAction.STEER_ACTIVE:
                 steered = await self._loop.steer(
                     task.session_id,
-                    model_prompt,
+                    envelope.prompt,
                     input_id=envelope.event_id,
                 )
                 if not steered:
                     self._pending_steers.setdefault(task.task_id, []).append(
-                        (envelope.event_id, model_prompt)
+                        (envelope.event_id, envelope.prompt)
                     )
             case IngressAction.RESUME_DECISION:
                 if grant_scope is not None:
                     self._deps.runtime.grant_approval(
                         task.session_id, grant_scope, uses=1
                     )
-                self._spawn_runner(task, model_prompt, envelope.event_id)
+                self._spawn_runner(task, envelope.prompt, envelope.event_id)
             case IngressAction.HOLD_BLOCKED:
                 pass
             case IngressAction.START_NEW:
-                initial = model_prompt if envelope.attachments else None
-                self._spawn_runner(task, initial, envelope.event_id)
+                self._spawn_runner(task, None, envelope.event_id)
             case _:
                 assert_never(decision.action)
         return decision

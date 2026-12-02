@@ -28,7 +28,7 @@ import lark_oapi.api.drive.v1 as drive_v1  # type: ignore
 import lark_oapi.api.im.v1 as im_v1  # type: ignore[import-untyped]
 from nextloop import PreviewEvent, PreviewKind
 
-from .attachments import DEFAULT_ATTACHMENT_MIME_TYPE
+from .attachments import DEFAULT_ATTACHMENT_MIME_TYPE, format_attachment_prompt
 from .contracts import (
     AttachmentRef,
     IngressEnvelope,
@@ -681,12 +681,15 @@ class FeishuAdapter:
         prompt = format_feishu_prompt(event)
         if not prompt and not event.attachments:
             return False
+        full_prompt = format_attachment_prompt(
+            prompt or "[附件]", event.attachments
+        )
         target = self._build_reply_target(event)
         envelope = IngressEnvelope(
             event_id=f"feishu:{event.message_id.strip()}",
             source=derive_feishu_source(event),
             thread_key=thread_key,
-            prompt=prompt or "[附件]",
+            prompt=full_prompt,
             reply_target=target,
             actor_id=actor,
             speaker=SpeakerContext(actor_id=actor, is_owner=True),

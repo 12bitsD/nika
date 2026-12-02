@@ -245,9 +245,9 @@ class FenceTracker {
     if (list) {
       this.pushList(list, depth);
     }
-    const { prefix, text } = splitContainerLine(line, this.listIndent);
-    const spaces = text.match(/^ */)[0].length;
-    const body = text.slice(Math.min(this.listIndent, spaces));
+    const { prefix, text, spaces, body } = splitContainerLine(
+      line, this.listIndent,
+    );
     if (list === null) {
       this.syncListsForLine(line, { body, spaces, depth, wasPara });
     }
