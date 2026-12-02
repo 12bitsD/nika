@@ -303,17 +303,32 @@ _SETTLE_STATUS: dict[ReportStatus | None, TaskStatus] = {
 }
 
 
-def _strip_group_context(body: str) -> str:
-    rest = body.split("\n", 1)[1].lstrip("\n") if "\n" in body else ""
+def _consume_context_entry(lines: list[str], start: int) -> int:
+    line = lines[start]
+    if line.startswith("[owner:"):
+        idx = start + 1
+        while idx < len(lines) and lines[idx].startswith("  "):
+            idx += 1
+        return idx
+    if not line.startswith("<untrusted_group_message"):
+        return -1
     end_tag = "</untrusted_group_message>"
-    while rest.startswith(("[owner:", "<untrusted_group_message")):
-        if rest.startswith("[owner:"):
-            rest = rest.split("\n\n", 1)[1] if "\n\n" in rest else ""
-        elif end_tag in rest:
-            rest = rest.split(end_tag, 1)[1].lstrip("\n")
-        else:
-            break
-    return rest
+    for pos in range(start, len(lines)):
+        if end_tag in lines[pos]:
+            return pos + 1
+    return -1
+
+
+def _strip_group_context(body: str) -> str:
+    lines = body.split("\n")
+    idx = 1
+    while idx < len(lines) and lines[idx] != "":
+        idx = _consume_context_entry(lines, idx)
+        if idx < 0:
+            return ""
+    if idx >= len(lines) or lines[idx] != "":
+        return ""
+    return "\n".join(lines[idx + 1:])
 
 
 def _prompt_title(prompt: str) -> str:

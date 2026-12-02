@@ -12,7 +12,8 @@ from .http_errors import (
     ERR_PAYLOAD_TOO_LARGE,
     ERR_UNAUTHORIZED,
 )
-from .http_io import _parse_json_object, _read_bounded_body, _str_field
+from .http_io import _read_bounded_body
+from .parsing import parse_json_object, str_field
 from .webhook_ingress import (
     _parse_feishu_event,
     _parse_pocket_payload,
@@ -34,14 +35,14 @@ def _build_feishu_route(deps: HttpDaemonDeps) -> Any:
             return JSONResponse(
                 {"error": ERR_PAYLOAD_TOO_LARGE}, status_code=413
             )
-        payload, ok = _parse_json_object(body)
+        payload, ok = parse_json_object(body)
         if not ok:
             return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
         hdrs = {k.lower(): v for k, v in request.headers.items()}
         if not _verify_feishu_auth(deps, hdrs, body, payload):
             return JSONResponse({"error": ERR_UNAUTHORIZED}, status_code=401)
         if payload.get("type") == "url_verification":
-            return JSONResponse({"challenge": _str_field(payload, "challenge")})
+            return JSONResponse({"challenge": str_field(payload, "challenge")})
         parsed = _parse_feishu_event(payload)
         if parsed is None:
             return JSONResponse({"accepted": False})
@@ -68,7 +69,7 @@ def _build_pocket_route(deps: HttpDaemonDeps) -> Any:
         auth = request.headers.get("authorization", "")
         if not adapter.verify_bearer(auth):
             return JSONResponse({"error": ERR_UNAUTHORIZED}, status_code=401)
-        payload, ok = _parse_json_object(body)
+        payload, ok = parse_json_object(body)
         parsed = _parse_pocket_payload(payload) if ok else None
         if parsed is None:
             return JSONResponse(

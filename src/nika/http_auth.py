@@ -15,7 +15,8 @@ from .http_errors import (
     ERR_PAYLOAD_TOO_LARGE,
     ERR_UNAUTHORIZED,
 )
-from .http_io import _parse_json_object, _read_bounded_body
+from .http_io import _read_bounded_body
+from .parsing import parse_json_object
 
 if TYPE_CHECKING:
     from .http_app import HttpDaemonDeps
@@ -60,7 +61,7 @@ def _auth_routes(deps: HttpDaemonDeps) -> list[Route]:
             return JSONResponse(
                 {"error": ERR_PAYLOAD_TOO_LARGE}, status_code=413
             )
-        payload, ok = _parse_json_object(body)
+        payload, ok = parse_json_object(body)
         if not ok:
             return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
         res = await deps.auth.login_async(

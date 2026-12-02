@@ -55,9 +55,10 @@ def format_attachment_prompt(
     lines = ["[Attachments]"]
     for att in refs:
         extra = f" | {att.transcript}" if att.transcript else ""
+        mime = att.mime_type.replace(",", " ")
         lines.append(
             f"- {att.kind}:{att.attachment_id} ({att.filename}, "
-            f"{att.mime_type}, path={att.local_path}){extra}"
+            f"{mime}, path={att.local_path}){extra}"
         )
     return prompt + "\n\n" + "\n".join(lines)
 
@@ -250,7 +251,10 @@ class AttachmentStore:
             attachment_id=att_id,
             kind=infer_attachment_kind(mime_type, safe_file),
             filename=safe_file,
-            mime_type=mime_type.strip() or DEFAULT_ATTACHMENT_MIME_TYPE,
+            mime_type=(
+                mime_type.split(",", 1)[0].strip()
+                or DEFAULT_ATTACHMENT_MIME_TYPE
+            ),
             size_bytes=len(content),
             local_path=rel,
         )

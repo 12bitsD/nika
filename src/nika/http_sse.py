@@ -12,7 +12,7 @@ from starlette.requests import Request
 from .contracts import OutputEvent
 from .db import NikaLedger
 from .events import _SSE_REPLAY_PAGE_SIZE, OutputEventBus
-from .http_io import _parse_ascii_uint
+from .parsing import parse_ascii_uint
 
 SSE_HEARTBEAT_SECONDS = 15.0
 
@@ -26,7 +26,7 @@ def _parse_after_seq(request: Request) -> int:
     raw = request.headers.get("last-event-id") or request.query_params.get(
         "after_seq", "0"
     )
-    return _parse_ascii_uint(raw) or 0
+    return parse_ascii_uint(raw) or 0
 
 
 def _event_wire_dict(ev: OutputEvent) -> dict[str, Any]:
