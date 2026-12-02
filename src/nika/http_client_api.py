@@ -18,6 +18,7 @@ from .contracts import (
     ReplyKind,
     ReplyTarget,
     SpeakerContext,
+    StateSyncState,
     TaskKind,
     TaskStatus,
 )
@@ -116,6 +117,59 @@ def _web_envelope(
     )
 
 
+def _steer_label(text: str, refs: tuple[Any, ...]) -> str:
+    if text:
+        return text
+    return "[附件: " + ", ".join(r.filename for r in refs) + "]"
+
+
+async def _steer_running(
+    deps: HttpDaemonDeps,
+    *,
+    tk: str,
+    text: str,
+    refs: tuple[Any, ...],
+) -> Response:
+    assert deps.scheduler is not None
+    steer_text = _steer_label(text, refs)
+    res = await deps.scheduler.apply_control(
+        ControlAction(
+            action=ControlActionKind.STEER,
+            thread_key=tk,
+            source="web",
+            actor_id="web_owner",
+            text=steer_text,
+        )
+    )
+    return JSONResponse(
+        {
+            "ok": res["ok"],
+            "steered": True,
+            "task_id": res.get("task_id", ""),
+            "text": steer_text,
+        }
+    )
+
+
+async def _emit_resume_echo(
+    deps: HttpDaemonDeps, task: TaskRecord, *, tk: str, text: str
+) -> None:
+    if deps.event_bus is None:
+        return
+    await deps.event_bus.emit(
+        thread_key=tk,
+        task_id=task.task_id,
+        session_id=task.session_id,
+        specialist=str(task.specialist),
+        kind="state_sync",
+        payload={
+            "state": StateSyncState.STEERED,
+            "source": "web",
+            "text": text,
+        },
+    )
+
+
 async def _dispatch_web_message(
     deps: HttpDaemonDeps, tk: str, payload: Mapping[str, Any]
 ) -> Response:
@@ -135,25 +189,14 @@ async def _dispatch_web_message(
         TaskStatus.QUEUED,
         TaskStatus.RUNNING,
     ):
-        steer_text = text or (
-            "[附件: " + ", ".join(r.filename for r in refs) + "]"
-        )
-        res = await deps.scheduler.apply_control(
-            ControlAction(
-                action=ControlActionKind.STEER,
-                thread_key=tk,
-                source="web",
-                actor_id="web_owner",
-                text=steer_text,
-            )
-        )
+        return await _steer_running(deps, tk=tk, text=text, refs=refs)
+    if active is not None and active.status == TaskStatus.NEED_DECISION:
+        label = _steer_label(text, refs)
+        await _emit_resume_echo(deps, active, tk=tk, text=label)
+        envelope = _web_envelope(tk=tk, text=text, refs=refs, payload=payload)
+        tid = await deps.scheduler.ingest(envelope)
         return JSONResponse(
-            {
-                "ok": res["ok"],
-                "steered": True,
-                "task_id": res.get("task_id", ""),
-                "text": steer_text,
-            }
+            {"ok": True, "task_id": tid, "steered": True, "text": label}
         )
     envelope = _web_envelope(tk=tk, text=text, refs=refs, payload=payload)
     tid = await deps.scheduler.ingest(envelope)

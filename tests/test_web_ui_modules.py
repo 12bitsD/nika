@@ -861,6 +861,49 @@ def test_typed_resume_clears_pending_approval_bar() -> None:
     assert out["finalApproval"] == ""
 
 
+def test_typed_resume_steer_replays_once_and_clears_approval() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const makeFeed = (approvals) => {\n"
+        "  const f = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "    bootStarters: () => [], onUserPrompt: () => {},\n"
+        "    onRunning: () => {}, onSettled: () => {},\n"
+        "    onApproval: (a) => approvals.push(a?.id || null),\n"
+        "  });\n"
+        "  f.reset();\n"
+        "  return f;\n"
+        "};\n"
+        "const decision = { kind: 'need_decision', task_id: 't1', seq: 1,\n"
+        "  payload: { approval_id: 't1', text: 'deploy?' } };\n"
+        "const echo = { kind: 'state_sync', task_id: 't1', seq: 2,\n"
+        "  payload: { state: 'steered', text: 'Yes, staging only' } };\n"
+        "const liveApprovals = [];\n"
+        "const live = makeFeed(liveApprovals);\n"
+        "live.appendUserMessage('deploy?', 't1');\n"
+        "live.applyEvent(decision);\n"
+        "live.appendUserMessage('Yes, staging only', 't1', { isSteer: true });\n"
+        "const approvalAfterSend = live.approvalId;\n"
+        "live.applyEvent(echo);\n"
+        "const replayApprovals = [];\n"
+        "const replay = makeFeed(replayApprovals);\n"
+        "replay.applyHistory(\n"
+        "  [{ task_id: 't1', prompt: 'deploy?', status: 'done' }],\n"
+        "  [decision, echo, { kind: 'final', task_id: 't1', seq: 3,\n"
+        "    payload: { text: 'done' } }],\n"
+        ");\n"
+        "const count = (f) => f.turns.get('t1')\n"
+        "  .root.querySelectorAll('.user-line').length;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  approvalAfterSend, liveLines: count(live),\n"
+        "  replayLines: count(replay), replayApprovals,\n"
+        "}));"
+    )
+    assert out["approvalAfterSend"] == ""
+    assert out["liveLines"] == 2
+    assert out["replayLines"] == 2
+    assert out["replayApprovals"][-1] is None
+
+
 def test_global_escape_backs_subpalette_to_root_when_unfocused() -> None:
     out = _run_node(
         f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"

@@ -501,6 +501,34 @@ def test_smooth_stream_dedent_fence_and_quote_list_html_exit() -> None:
     )
 
 
+def test_smooth_stream_unquoted_blocks_exit_quote_list_indent() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const pre = '> - item\\n  <pre>\\n```js\\nraw\\n</pre>\\n\\nAfter';\n"
+        "const fence = '> - item\\n  ```js\\nfoo\\n```\\n\\nAfter';\n"
+        "const div = '> - item\\n  <div>\\n```js\\n\\nAfter';\n"
+        "const lazy = '> - item\\nlazy\\n  <pre>\\n```js\\nraw\\n</pre>';\n"
+        "const blank = '> - item\\n\\n  <pre>\\n```js\\nraw\\n</pre>';\n"
+        "const span = '> - item\\n  <span>\\n```js\\nfoo';\n"
+        "const ordered = '> 1. item\\n   <pre>\\n```js\\nraw\\n</pre>';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  pre, fence, div, lazy, blank, span, ordered,\n"
+        "  got: [pre, fence, div, lazy, blank, span, ordered]\n"
+        "    .map((s) => smoothStreamingText(s)),\n"
+        "}));"
+    )
+    expected = [
+        out["pre"],
+        out["fence"],
+        out["div"],
+        out["lazy"],
+        out["blank"],
+        out["span"] + "\n```",
+        out["ordered"],
+    ]
+    assert out["got"] == expected
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"

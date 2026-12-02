@@ -1246,6 +1246,104 @@ async def test_web_steer_returns_authoritative_task_id_and_text(
         }
 
 
+def _m1_paused_http_stack(
+    db: Path,
+) -> tuple[NikaLedger, SQLiteEventStore, NikaScheduler, Any]:
+    ledger = NikaLedger(db)
+    store = SQLiteEventStore(str(db))
+    bus = OutputEventBus(ledger)
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=_m1_SlowOrEchoProvider(),
+            runtime=NikaToolRuntime(),
+            packs=_m1_all_packs(),
+            feishu_transport=RecordedFeishuTransport(),
+            event_bus=bus,
+        )
+    )
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(
+                scheduler=sched, allowlist=frozenset({"ou_owner"})
+            ),
+            auth=SingleUserAuth(password_hash=_m1_fast_password_hash("pw")),
+            scheduler=sched,
+            ledger=ledger,
+            event_bus=bus,
+        )
+    )
+    return ledger, store, sched, app
+
+
+async def _m1_seed_paused_decision(
+    ledger: NikaLedger, bus: OutputEventBus, tk: str
+) -> str:
+    dec = await ledger.accept_ingress(
+        IngressEnvelope(
+            event_id=f"web:seed:{tk}",
+            source="web",
+            thread_key=tk,
+            prompt="deploy to prod?",
+            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+        )
+    )
+    assert dec.task is not None
+    task = dec.task
+    await bus.emit(
+        thread_key=tk,
+        task_id=task.task_id,
+        session_id=task.session_id,
+        specialist="main",
+        kind="need_decision",
+        payload={"approval_id": task.task_id, "text": "deploy to prod?"},
+    )
+    await ledger.record_report(task.task_id, ReportStatus.NEED_DECISION, "ok?")
+    await ledger.set_task_status(task.task_id, TaskStatus.NEED_DECISION)
+    return task.task_id
+
+
+async def _m1_login_web(client: httpx.AsyncClient) -> None:
+    login = await client.post("/auth/login", json={"password": "pw"})
+    client.cookies.set("nika_session", login.cookies["nika_session"])
+
+
+async def test_web_typed_decision_resume_persists_reply_in_history(
+    tmp_path: Path,
+) -> None:
+    ledger, store, sched, app = _m1_paused_http_stack(tmp_path / "resume.db")
+    bus = OutputEventBus(ledger)
+    tid = await _m1_seed_paused_decision(ledger, bus, "web:resume")
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await _m1_login_web(client)
+            sent = await client.post(
+                "/api/threads/web:resume/messages",
+                json={"text": "Yes, staging only"},
+            )
+            assert sent.json() == {
+                "ok": True,
+                "task_id": tid,
+                "steered": True,
+                "text": "Yes, staging only",
+            }
+            await sched.drain()
+            hist = await client.get("/api/threads/web:resume/history")
+            assert [
+                e["payload"]["text"]
+                for e in hist.json()["events"]
+                if e["kind"] == "state_sync"
+                and e["payload"].get("state") == "steered"
+            ] == ["Yes, staging only"]
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()
+
+
 async def test_sse_replay_paginates_beyond_two_hundred_events(
     tmp_path: Path,
 ) -> None:
