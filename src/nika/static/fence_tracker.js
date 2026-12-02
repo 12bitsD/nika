@@ -80,6 +80,10 @@ class FenceTracker {
   }
 
   pushList(span, depth) {
+    while (this.lists.length && this.listDepth() > depth) {
+      this.lists.pop();
+    }
+    this.syncListIndent();
     this.popListsBelow(span.markerCol, depth);
     this.lists.push({ indent: span.indent, quoteDepth: depth });
     this.syncListIndent();
