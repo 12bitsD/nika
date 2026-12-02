@@ -116,6 +116,7 @@ class FenceTracker {
     this.htmlBlock = false;
     this.htmlQuoteRe = null;
     this.htmlListIndent = 0;
+    this.htmlListInQuote = false;
     this.listIndent = 0;
     this.listInQuote = false;
     this.quoteRe = null;
@@ -157,16 +158,24 @@ class FenceTracker {
     this.htmlBlock = false;
     this.htmlQuoteRe = null;
     this.htmlListIndent = 0;
+    this.htmlListInQuote = false;
   }
 
   htmlContainerExits(line) {
     if (this.htmlQuoteRe && !this.htmlQuoteRe.test(line)) {
       return true;
     }
-    if (this.htmlQuoteRe || !this.htmlListIndent) {
+    if (!this.htmlListIndent) {
       return false;
     }
-    return line.match(/^ */)[0].length < this.htmlListIndent;
+    const content = this.htmlQuoteRe
+      ? line.replace(this.htmlQuoteRe, '')
+      : line;
+    if (!content.trim()) {
+      return false;
+    }
+    const checkList = !this.htmlQuoteRe || this.htmlListInQuote;
+    return checkList && content.match(/^ */)[0].length < this.htmlListIndent;
   }
 
   consumeHtmlLine(line) {
@@ -247,12 +256,13 @@ class FenceTracker {
     return false;
   }
 
-  clampListIndent(list, spaces) {
-    if (list === -1 && spaces < this.listIndent) {
-      this.listIndent = spaces;
-      if (!spaces) {
-        this.listInQuote = false;
-      }
+  clampListIndent(list, spaces, wasPara) {
+    if (list !== -1 || spaces >= this.listIndent) {
+      return;
+    }
+    this.listIndent = wasPara ? 0 : spaces;
+    if (!this.listIndent) {
+      this.listInQuote = false;
     }
   }
 
@@ -268,15 +278,16 @@ class FenceTracker {
     const spaces = text.match(/^ */)[0].length;
     const body = text.slice(Math.min(this.listIndent, spaces));
     if (this.scanHtmlOpen(body)) {
-      this.clampListIndent(list, spaces);
+      this.clampListIndent(list, spaces, wasPara);
       this.htmlQuoteRe = quotePattern(prefix);
       this.htmlListIndent = this.listIndent;
+      this.htmlListInQuote = this.listInQuote;
       this.inParagraph = false;
       return;
     }
     const start = matchFence(text, this.listIndent + 3, true);
     if (start) {
-      this.clampListIndent(list, spaces);
+      this.clampListIndent(list, spaces, wasPara);
       this.prefix = prefix;
       this.indent = start[1];
       this.open = start[2];

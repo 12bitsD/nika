@@ -790,6 +790,102 @@ def test_internal_anchor_prefers_own_turn_on_duplicate_headings() -> None:
     assert out["scrolled"] == ["own-turn"]
 
 
+def test_inflight_submit_clears_draft_and_waits_for_pending_upload() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const posted = [];\n"
+        "let releaseUpload = null;\n"
+        "let releaseSend = null;\n"
+        "const upGate = new Promise((r) => { releaseUpload = r; });\n"
+        "const sendGate = new Promise((r) => { releaseSend = r; });\n"
+        "const composer = new ComposerController(fakeDoc, {\n"
+        "  currentThread: () => 'web:a', notify: () => {}, onSlashInput: () => {},\n"
+        "  onSettled: () => {}, onSent: () => {},\n"
+        "  api: async (url) => {\n"
+        "    if (url === '/api/attachments') {\n"
+        "      await upGate;\n"
+        "      return {\n"
+        "        ok: true,\n"
+        "        json: async () => ({\n"
+        "          attachment_id: 'att1', filename: 'shot.png',\n"
+        "        }),\n"
+        "      };\n"
+        "    }\n"
+        "    posted.push(url);\n"
+        "    await sendGate;\n"
+        "    return { ok: true, json: async () => ({ ok: true, task_id: 't1' }) };\n"
+        "  },\n"
+        "});\n"
+        "const upload = composer.uploadFiles([{ name: 'shot.png' }], 'web:a');\n"
+        "composer.input.value = 'what is this?';\n"
+        "const sending = composer.submit('web:a', () => true);\n"
+        "releaseUpload();\n"
+        "await upload;\n"
+        "await Promise.resolve();\n"
+        "await Promise.resolve();\n"
+        "const draftDuringFlight = composer.input.value;\n"
+        "releaseSend();\n"
+        "await sending;\n"
+        "const rest = composer.attachmentsFor('web:a');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  draftDuringFlight, posted, leftover: rest.length,\n"
+        "}));"
+    )
+    assert out["draftDuringFlight"] == ""
+    assert out["posted"] == ["/api/threads/web%3Aa/messages"]
+    assert out["leftover"] == 0
+
+
+def test_typed_resume_clears_pending_approval_bar() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const approvals = [];\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: () => {}, onSettled: () => {},\n"
+        "  onApproval: (a) => approvals.push(a?.id || null),\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.appendUserMessage('start', 't1');\n"
+        "approvals.length = 0;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'need_decision', task_id: 't1',\n"
+        "  payload: { approval_id: 't1', text: 'proceed?' },\n"
+        "});\n"
+        "feed.appendUserMessage('yes go ahead', 't1');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  approvals, finalApproval: feed.approvalId,\n"
+        "}));"
+    )
+    assert out["approvals"] == ["t1", None]
+    assert out["finalApproval"] == ""
+
+
+def test_global_escape_backs_subpalette_to_root_when_unfocused() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        "const pEls = {\n"
+        "  overlay: new FakeEl(), input: new FakeEl(),\n"
+        "  list: new FakeEl(), slashMenu: new FakeEl(),\n"
+        "};\n"
+        "pEls.overlay.classList.add('hidden');\n"
+        "const palette = new CommandPalette(fakeDoc, pEls, {\n"
+        "  commands: () => [], starterItems: () => [], sessionItems: () => [],\n"
+        "  getContext: () => ({ theme: 'amber' }),\n"
+        "  refreshThreads: () => {}, focusComposer: () => {},\n"
+        "});\n"
+        "palette.open('theme');\n"
+        "if (palette.isOpen()) {\n"
+        "  palette.backOrClose();\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  mode: palette.mode, open: palette.isOpen(),\n"
+        "}));"
+    )
+    assert out["mode"] == "root"
+    assert out["open"] is True
+
+
 def test_palette_debounce_skips_local_modes_and_closed_state() -> None:
     out = _run_node(
         f"import {{ bindConfigEvents }} from '{_STATIC}bindings.js';\n"
