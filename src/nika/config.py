@@ -265,6 +265,10 @@ def load_secrets_env(secrets_path: Path) -> dict[str, str]:
 
 
 def _parse_runtime(raw: Mapping[str, Any]) -> RuntimePathsConfig:
+    if "dispatch_mode" in raw:
+        raise ValueError(
+            "[runtime] dispatch_mode has been removed; delete it from config"
+        )
     home = _expand(raw.get("home_dir", "~/.nika"))
     defaults = RuntimePathsConfig(
         home_dir=home,

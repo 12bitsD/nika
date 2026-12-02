@@ -21,5 +21,5 @@ Originally, `dispatch_task` concluded `main`'s turn immediately and bound the th
 
 - `main` can genuinely enforce quality gates on `coder` / `doc_research` / `eval` / `top_talent`.
 - Multi-turn follow-ups within a task card retain full session context.
-- Legacy `handoff` dispatch mode, cross-session surface hydration, and SIGHUP deferred mode switching were removed; a leftover `dispatch_mode` key in existing TOML configs is ignored harmlessly.
+- Legacy `handoff` dispatch mode, cross-session surface hydration, and SIGHUP deferred mode switching were removed; `[runtime] dispatch_mode` in TOML configs is rejected with a config error.
 - Parallel specialist execution + asynchronous `main` wake-up remains a future extension once the synchronous UX is validated in real usage.
