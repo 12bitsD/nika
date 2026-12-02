@@ -70,7 +70,10 @@ export function setRunningUi(doc, running, label) {
   send.classList.remove('hidden');
   send.title = running ? '插话 (Enter)' : '发送 (Enter)';
   const state = doc.getElementById(IDS.runState);
-  state.textContent = running ? label || 'running' : '';
+  const next = running ? label || 'running' : '';
+  if (state.textContent !== next) {
+    state.textContent = next;
+  }
   state.classList.toggle('running', running);
 }
 
