@@ -114,20 +114,17 @@ export function expandQuoteTab(line, listIndent, listDepth) {
   if (!chain.depth) {
     return line;
   }
-  const rawHead = line.slice(0, chain.pos);
   const ws = line.slice(chain.pos).match(/^[ \t]*/)[0];
-  if (!ws.includes('\t') && chain.head === rawHead) {
+  if (!ws.includes('\t') && chain.head === line.slice(0, chain.pos)) {
     return line;
   }
   const tail = line.slice(chain.pos + ws.length);
   const ownsList =
-    chain.firstCol >= listIndent || chain.depth === listDepth;
-  const inListSpace =
-    listIndent > 0 && ownsList && ws.startsWith(' ');
-  const width = inListSpace
-    ? 1 + advanceColumn(ws.slice(1), 0)
-    : advanceColumn(ws, chain.col) - chain.col;
-  const gap = ws ? Math.max(1, width) : 0;
+    listIndent > 0 &&
+    (chain.firstCol >= listIndent || chain.depth === listDepth);
+  const maxContent = ownsList ? listIndent + 3 : Infinity;
+  const rawContent = Math.max(0, advanceColumn(ws, chain.col) - chain.col - 1);
+  const gap = ws ? 1 + Math.min(rawContent, maxContent) : 0;
   return chain.head + ' '.repeat(gap) + tail;
 }
 

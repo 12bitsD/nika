@@ -681,6 +681,25 @@ def test_htm_and_xhtml_fences_highlight_as_xml() -> None:
     assert out["previews"] == 2
 
 
+def test_smooth_stream_shallower_list_pops_quoted_list_and_tab_closer() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "const sibling = '> - a\\n1. b\\n```\\ncode\\n```\\n\\npara';\n"
+        "const lazyTab = '> - item\\nlazy\\n> \\t```\\n> \\tcode';\n"
+        "const smoothed = smoothStreamingText(lazyTab);\n"
+        "const html = renderMarkdown.blocks(smoothed).map((b) => b.html).join('');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  sibling: smoothStreamingText(sibling), smoothed,\n"
+        "  codeCount: (html.match(/class=\"code-block\"/g) || []).length,\n"
+        "  hasLiteralFence: html.includes('code  ```'),\n"
+        "}));"
+    )
+    assert out["sibling"] == "> - a\n1. b\n```\ncode\n```\n\npara"
+    assert out["codeCount"] == 1
+    assert out["hasLiteralFence"] is False
+
+
 def test_code_copy_resets_failed_label_and_cancels_stale_timer() -> None:
     out = _run_node(
         f"import {{ CodePreviewController }} from '{_STATIC}code_preview.js';\n"
