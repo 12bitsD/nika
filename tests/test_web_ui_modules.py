@@ -920,7 +920,7 @@ def test_failed_send_saves_offscreen_draft_and_merges_newer_input() -> None:
     assert out["notices"] == 2
 
 
-def test_failed_draft_restore_on_switch_does_not_leak_other_thread() -> None:
+def test_thread_switch_roundtrip_preserves_per_thread_drafts() -> None:
     out = _run_node(
         f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
         "let cur = 'web:a';\n"
@@ -935,14 +935,23 @@ def test_failed_draft_restore_on_switch_does_not_leak_other_thread() -> None:
         "composer.input.value = 'msg for A';\n"
         "const sending = composer.submit('web:a', () => cur === 'web:a');\n"
         "cur = 'web:b';\n"
+        "composer.activateThread('web:b');\n"
         "composer.input.value = 'draft for B';\n"
         "fail = true;\n"
         "await sending;\n"
+        "const inBAfterFail = composer.input.value;\n"
         "cur = 'web:a';\n"
         "composer.activateThread('web:a');\n"
-        "process.stdout.write(JSON.stringify({ restored: composer.input.value }));"
+        "const inAAfterSwitch = composer.input.value;\n"
+        "cur = 'web:b';\n"
+        "composer.activateThread('web:b');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  inBAfterFail, inAAfterSwitch, inB: composer.input.value,\n"
+        "}));"
     )
-    assert out["restored"] == "msg for A"
+    assert out["inBAfterFail"] == "draft for B"
+    assert out["inAAfterSwitch"] == "msg for A"
+    assert out["inB"] == "draft for B"
 
 
 def test_global_escape_backs_subpalette_to_root_when_unfocused() -> None:
@@ -1076,7 +1085,7 @@ def test_unknown_slash_preserves_draft_and_paths_send_normally() -> None:
         "    return { ok: true, json: async () => ({ ok: true, task_id: 't' }) };\n"
         "  },\n"
         "  slashCommands: () => [{ cmd: '/help', run: () => {} }],\n"
-        "  onSlashInput: () => {},\n"
+        "  currentThread: () => 'web:a', onSlashInput: () => {},\n"
         "  notify: (m) => notices.push(m), onSettled: () => {}, onSent: () => {},\n"
         "});\n"
         "composer.input.value = '/Users/user/Projects/nika-bot check this repo';\n"

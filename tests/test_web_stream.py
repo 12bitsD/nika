@@ -612,6 +612,59 @@ def test_smooth_stream_quote_base_indent_and_space_before_tab() -> None:
     assert out["twoSpaceTab"] == ">  \t```py\n> > ```js\n>   ```"
 
 
+def test_smooth_stream_tab_closing_fence_and_nested_quote_gap() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const listTab = '- item\\n  ```js\\n  code\\n  \\t```\\n  after';\n"
+        "const qTab = '> - item\\n>   ```js\\n>   code\\n>   \\t```\\n>   after';\n"
+        "const gap = '> > ```js\\n> > code\\n>    > more\\n> > ```\\n> > after';\n"
+        "const listGap = '- > > ```js\\n  > > code\\n' +\n"
+        "  '  >    > more\\n  > > ```\\n  > > after';\n"
+        "const cases = [listTab, qTab, gap, listGap];\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  cases, got: cases.map((s) => smoothStreamingText(s)),\n"
+        "}));"
+    )
+    assert out["got"] == out["cases"]
+
+
+def test_code_copy_resets_failed_label_and_cancels_stale_timer() -> None:
+    out = _run_node(
+        f"import {{ CodePreviewController }} from '{_STATIC}code_preview.js';\n"
+        "const timers = new Map();\n"
+        "let nextId = 1;\n"
+        "globalThis.setTimeout = (fn) => {\n"
+        "  const id = nextId++; timers.set(id, fn); return id;\n"
+        "};\n"
+        "globalThis.clearTimeout = (id) => { timers.delete(id); };\n"
+        "const ctl = new CodePreviewController(fakeDoc, new FakeEl(), {\n"
+        "  clipboard: null,\n"
+        "});\n"
+        "ctl.fallbackCopy = () => false;\n"
+        "const btn = new FakeEl('button');\n"
+        "await ctl.copy(btn, 'x');\n"
+        "const failedLabel = btn.textContent;\n"
+        "for (const fn of [...timers.values()]) { fn(); }\n"
+        "timers.clear();\n"
+        "const failedReset = btn.textContent;\n"
+        "ctl.fallbackCopy = () => true;\n"
+        "await ctl.copy(btn, 'x');\n"
+        "const copiedLabel = btn.textContent;\n"
+        "await ctl.copy(btn, 'x');\n"
+        "const pendingBeforeReset = timers.size;\n"
+        "for (const fn of [...timers.values()]) { fn(); }\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  failedLabel, failedReset, copiedLabel, pendingBeforeReset,\n"
+        "  resetLabel: btn.textContent,\n"
+        "}));"
+    )
+    assert out["failedLabel"] == "[failed]"
+    assert out["failedReset"] == "[copy]"
+    assert out["copiedLabel"] == "[copied]"
+    assert out["pendingBeforeReset"] == 1
+    assert out["resetLabel"] == "[copy]"
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"

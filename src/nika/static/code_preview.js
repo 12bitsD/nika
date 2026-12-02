@@ -47,6 +47,7 @@ export class CodePreviewController {
     this.doc = doc;
     this.root = root;
     this.clipboard = clipboard || globalThis.navigator?.clipboard || null;
+    this.copyTimers = new WeakMap();
     this.root.addEventListener('click', (ev) => this.onClick(ev));
   }
 
@@ -100,14 +101,13 @@ export class CodePreviewController {
     if (!ok) {
       ok = this.fallbackCopy(text);
     }
-    if (!ok) {
-      btn.textContent = '[failed]';
-      return;
-    }
-    btn.textContent = '[copied]';
-    setTimeout(() => {
+    btn.textContent = ok ? '[copied]' : '[failed]';
+    clearTimeout(this.copyTimers.get(btn));
+    const timer = setTimeout(() => {
       btn.textContent = '[copy]';
+      this.copyTimers.delete(btn);
     }, 1200);
+    this.copyTimers.set(btn, timer);
   }
 
   togglePreview(btn, block) {
