@@ -15,7 +15,6 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .contracts import DispatchMode, normalize_dispatch_mode
 from .tool_compact import normalize_disclosure_mode
 
 
@@ -87,7 +86,6 @@ class RuntimePathsConfig:
     attachments_ttl_days: int = DEFAULT_ATTACHMENT_TTL_DAYS
     archive_purge_retention_days: int = DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS
     tool_disclosure: str = "auto"
-    dispatch_mode: DispatchMode = DispatchMode.HANDOFF
     host: str = "127.0.0.1"
     port: int = 8787
 
@@ -267,6 +265,10 @@ def load_secrets_env(secrets_path: Path) -> dict[str, str]:
 
 
 def _parse_runtime(raw: Mapping[str, Any]) -> RuntimePathsConfig:
+    if "dispatch_mode" in raw:
+        raise ValueError(
+            "[runtime] dispatch_mode has been removed; delete it from config"
+        )
     home = _expand(raw.get("home_dir", "~/.nika"))
     defaults = RuntimePathsConfig(
         home_dir=home,
@@ -298,9 +300,6 @@ def _parse_runtime(raw: Mapping[str, Any]) -> RuntimePathsConfig:
         ),
         tool_disclosure=normalize_disclosure_mode(
             raw.get("tool_disclosure", defaults.tool_disclosure)
-        ),
-        dispatch_mode=normalize_dispatch_mode(
-            str(raw.get("dispatch_mode", defaults.dispatch_mode))
         ),
         host=str(raw.get("host", defaults.host)).strip(),
         port=int(raw.get("port", defaults.port)),

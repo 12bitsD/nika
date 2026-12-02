@@ -103,22 +103,6 @@ class ApprovalScope(StrEnum):
     WIKI_CURATE = "wiki_curate"
 
 
-class DispatchMode(StrEnum):
-    HANDOFF = "handoff"
-    ORCHESTRATE = "orchestrate"
-
-
-def normalize_dispatch_mode(raw: str | DispatchMode) -> DispatchMode:
-    """Validate dispatch_mode config ('handoff' or 'orchestrate')."""
-    cleaned = str(raw).strip().lower()
-    valid = (DispatchMode.HANDOFF.value, DispatchMode.ORCHESTRATE.value)
-    if cleaned not in valid:
-        raise ValueError(
-            f"Invalid dispatch_mode '{raw}'; expected handoff or orchestrate"
-        )
-    return DispatchMode(cleaned)
-
-
 class StateSyncState(StrEnum):
     STOPPED = "stopped"
     DECIDED = "decided"

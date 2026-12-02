@@ -415,7 +415,6 @@ async def _f10_orchestrate_main_reviews_specialist(
 ) -> tuple[bool, str]:
     with tempfile.TemporaryDirectory() as td:
         env = _setup_stage3_env(Path(td), provider, repo_root)
-        env.sched.set_dispatch_mode("orchestrate")
         target_py = env.ws / "calc_ops.py"
         try:
             q = (

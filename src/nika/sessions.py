@@ -2,7 +2,8 @@
 
 Spec / Ownership:
 - Single source of truth for projecting nextloop surface events into
-  (turn, occurred_at, role, content) records (shared by scheduler and cli).
+  (turn, occurred_at, role, content) records (shared by session_ctl, export,
+  and dreaming).
 - Owns 'session_ctl' actions ('recent', 'inspect', 'working_context');
   action enum and integer bounds are enforced upstream by ToolSpec schema.
 """

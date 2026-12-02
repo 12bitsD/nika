@@ -761,9 +761,9 @@ async def test_scheduler_reload_mode_freezes_existing_sessions(
         )
         assert dec1.task is not None
         pack = packs[SpecialistId.MAIN]
-        rt1, _ = sched._assemble_runtime_and_config(dec1.task, pack, ())
+        rt1, _ = sched._assemble_runtime_and_config(dec1.task, pack)
         sched.set_tool_disclosure("on")
-        rt2, _ = sched._assemble_runtime_and_config(dec1.task, pack, ())
+        rt2, _ = sched._assemble_runtime_and_config(dec1.task, pack)
         dec2 = await ledger.accept_ingress(
             IngressEnvelope(
                 event_id="ev_r3",
@@ -774,7 +774,7 @@ async def test_scheduler_reload_mode_freezes_existing_sessions(
             )
         )
         assert dec2.task is not None
-        rt3, _ = sched._assemble_runtime_and_config(dec2.task, pack, ())
+        rt3, _ = sched._assemble_runtime_and_config(dec2.task, pack)
     finally:
         await sched.close()
         await client.aclose()

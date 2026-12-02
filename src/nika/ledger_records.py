@@ -67,7 +67,6 @@ class IngressAction(StrEnum):
     DUPLICATE = "duplicate"
     STEER_ACTIVE = "steer_active"
     RESUME_DECISION = "resume_decision"
-    HOLD_BLOCKED = "hold_blocked"
 
 
 @dataclass(frozen=True)
@@ -76,7 +75,6 @@ class SettlePolicy:
 
     release_thread: bool = True
     promote_handoff: bool = False
-    reuse_resident_session: bool = False
 
 
 @dataclass(frozen=True)
