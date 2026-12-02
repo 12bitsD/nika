@@ -86,6 +86,7 @@ from nika.feishu_live import (
     parse_lark_card_action,
 )
 from nika.http_app import HttpDaemonDeps, NikaHttpServer, create_http_app
+from nika.http_client_api import _turn_wire_dict
 from nika.http_io import _parse_ascii_uint
 from nika.http_sse import _sse_event_stream
 from nika.ledger_records import ChildTaskSpec, IngressAction
@@ -1651,6 +1652,36 @@ async def test_web_attachment_only_then_text_keeps_clean_title_and_history(
         "[附件]",
         "总结这份文件",
     ]
+
+
+async def test_history_keeps_user_attachment_marker_and_bracket_title(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "markers.db")
+    try:
+        pasted = (
+            "解释这段日志：\n\n[Attachments]\n"
+            "- file:att_1 (a.txt, text/plain, path=/tmp/a.txt)\n该怎么改？"
+        )
+        for idx, text in enumerate((pasted, "[附件] 请查收这份文件")):
+            await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"web:marker:{idx}",
+                    source="web",
+                    thread_key=f"web:m{idx}",
+                    prompt=text,
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+        titles = await ledger.first_prompts_for_threads(["web:m0", "web:m1"])
+        assert titles == {
+            "web:m0": "解释这段日志：",
+            "web:m1": "[附件] 请查收这份文件",
+        }
+        tasks = await ledger.list_tasks_for_thread("web:m0")
+        assert _turn_wire_dict(tasks[0])["prompt"] == pasted
+    finally:
+        await ledger.close()
 
 
 async def test_sse_replay_paginates_beyond_two_hundred_events(

@@ -651,6 +651,36 @@ def test_smooth_stream_tab_list_blocks_and_tabs_between_quotes() -> None:
     assert out["openFence"] == "- item\n\t```js\n\tcode\n    ```"
 
 
+def test_smooth_stream_top_quote_tab_ignores_stale_list_indent() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const afterList = '- item\\n> \\t```js\\n> \\tcode\\n> ```\\n> after';\n"
+        "const deeper = '> - item\\n>> \\t```js\\n>> \\tcode\\n>> ```\\n>> after';\n"
+        "const cases = [afterList, deeper];\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  cases, got: cases.map((s) => smoothStreamingText(s)),\n"
+        "}));"
+    )
+    assert out["got"] == out["cases"]
+
+
+def test_htm_and_xhtml_fences_highlight_as_xml() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "const html = ['htm', 'xhtml'].map((lang) =>\n"
+        "  renderMarkdown.blocks('```' + lang + '\\n<b>hi</b>\\n```')[0].html\n"
+        ").join('\\n');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  plainCount: (html.match(/data-lang=\"plaintext\"/g) || []).length,\n"
+        "  xmlCount: (html.match(/data-lang=\"xml\"/g) || []).length,\n"
+        "  previews: (html.match(/data-code-preview/g) || []).length,\n"
+        "}));"
+    )
+    assert out["plainCount"] == 0
+    assert out["xmlCount"] == 2
+    assert out["previews"] == 2
+
+
 def test_code_copy_resets_failed_label_and_cancels_stale_timer() -> None:
     out = _run_node(
         f"import {{ CodePreviewController }} from '{_STATIC}code_preview.js';\n"
@@ -700,12 +730,7 @@ def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
 def test_decision_and_final_not_overwritten_by_pending_delta_frame() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
-        "const rafs = new Map();\n"
-        "let nextId = 1;\n"
-        "globalThis.requestAnimationFrame = (fn) => {\n"
-        "  const id = nextId++; rafs.set(id, fn); return id;\n"
-        "};\n"
-        "globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };\n"
+        "const rafs = mockAnimationFrames();\n"
         "const feed = makeFeedView(FeedView);\n"
         "const emit = (kind, task_id, payload) => feed.applyEvent({\n"
         "  kind, task_id, specialist: 'main', payload, seq: 1,\n"
@@ -808,12 +833,7 @@ def test_stream_sync_preserves_open_details_on_replace() -> None:
 def test_error_banner_lands_below_unflushed_stream_body() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
-        "const rafs = new Map();\n"
-        "let nextId = 1;\n"
-        "globalThis.requestAnimationFrame = (fn) => {\n"
-        "  const id = nextId++; rafs.set(id, fn); return id;\n"
-        "};\n"
-        "globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };\n"
+        "const rafs = mockAnimationFrames();\n"
         "const feed = makeFeedView(FeedView);\n"
         "const emit = (kind, payload) => feed.applyEvent({\n"
         "  kind, task_id: 'a', specialist: 'main', payload, seq: 1,\n"
@@ -1106,12 +1126,7 @@ def test_prompt_sent_before_history_is_not_duplicated_on_load() -> None:
 def test_empty_final_finalizes_unflushed_stream_tail() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
-        "const rafs = new Map();\n"
-        "let nextId = 1;\n"
-        "globalThis.requestAnimationFrame = (fn) => {\n"
-        "  const id = nextId++; rafs.set(id, fn); return id;\n"
-        "};\n"
-        "globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };\n"
+        "const rafs = mockAnimationFrames();\n"
         "const feed = makeFeedView(FeedView);\n"
         "const emit = (kind, payload) => feed.applyEvent({\n"
         "  kind, task_id: 'a', specialist: 'main', payload, seq: 1,\n"
@@ -1153,12 +1168,7 @@ def test_concurrent_running_state_stays_until_all_tasks_settle() -> None:
 def test_stop_and_error_flush_tail_and_keep_history_timestamps() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
-        "const rafs = new Map();\n"
-        "let nextId = 1;\n"
-        "globalThis.requestAnimationFrame = (fn) => {\n"
-        "  const id = nextId++; rafs.set(id, fn); return id;\n"
-        "};\n"
-        "globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };\n"
+        "const rafs = mockAnimationFrames();\n"
         "const feed = makeFeedView(FeedView);\n"
         "feed.loadTurns([{\n"
         "  task_id: 'a', specialist: 'main',\n"
@@ -1273,12 +1283,7 @@ def test_stream_view_reuses_settled_dom_and_updates_changed_tail() -> None:
 def test_feed_view_flushes_concurrent_turn_deltas_after_peer_final() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
-        "const rafs = new Map();\n"
-        "let nextId = 1;\n"
-        "globalThis.requestAnimationFrame = (fn) => {\n"
-        "  const id = nextId++; rafs.set(id, fn); return id;\n"
-        "};\n"
-        "globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };\n"
+        "const rafs = mockAnimationFrames();\n"
         "const feed = makeFeedView(FeedView);\n"
         "const emit = (kind, task_id, payload) => feed.applyEvent({\n"
         "  kind, task_id, specialist: 'main', payload, seq: 1,\n"

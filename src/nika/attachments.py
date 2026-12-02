@@ -33,7 +33,11 @@ DEFAULT_UPLOAD_FILENAME = "upload.bin"
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-ATTACHMENT_BLOCK_MARKER = "\n\n[Attachments]\n- "
+_ATTACHMENT_SUFFIX_RE = re.compile(
+    r"\n\n\[Attachments\]\n"
+    r"(?:- (?:image|audio|file):att_[0-9a-f]{32} "
+    r"\([^\n]*, path=[^\n]*\)(?: \| [\s\S]*)?)+\Z"
+)
 
 
 def format_attachment_prompt(
@@ -53,8 +57,8 @@ def format_attachment_prompt(
 
 
 def strip_attachment_prompt(prompt: str) -> str:
-    """Return user-authored prompt text without appended attachment metadata."""
-    return prompt.split(ATTACHMENT_BLOCK_MARKER, 1)[0]
+    """Return user-authored prompt text without a generated attachment suffix."""
+    return _ATTACHMENT_SUFFIX_RE.sub("", prompt)
 
 
 def _safe_segment(raw: str, fallback: str) -> str:

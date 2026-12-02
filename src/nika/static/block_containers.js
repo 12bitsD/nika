@@ -84,6 +84,7 @@ function expandQuoteChain(line) {
   let col = 0;
   let markerSpace = 0;
   let depth = 0;
+  let firstCol = 0;
   let head = '';
   while (pos < line.length) {
     let cur = pos;
@@ -96,16 +97,19 @@ function expandQuoteChain(line) {
     if (line[cur] !== '>' || gap > 3) {
       break;
     }
+    if (!depth) {
+      firstCol = nextCol;
+    }
     head += ' '.repeat(nextCol - col) + '>';
     depth += 1;
     pos = cur + 1;
     col = nextCol + 1;
     markerSpace = /[ \t]/.test(line[pos] || '') ? col + 1 : col;
   }
-  return { depth, pos, col, markerSpace, head };
+  return { depth, pos, col, firstCol, head };
 }
 
-export function expandQuoteTab(line, listIndent) {
+export function expandQuoteTab(line, listIndent, listDepth) {
   const chain = expandQuoteChain(line);
   if (!chain.depth) {
     return line;
@@ -116,7 +120,10 @@ export function expandQuoteTab(line, listIndent) {
     return line;
   }
   const tail = line.slice(chain.pos + ws.length);
-  const inListSpace = listIndent > 0 && ws.startsWith(' ');
+  const ownsList =
+    chain.firstCol >= listIndent || chain.depth === listDepth;
+  const inListSpace =
+    listIndent > 0 && ownsList && ws.startsWith(' ');
   const width = inListSpace
     ? 1 + advanceColumn(ws.slice(1), 0)
     : advanceColumn(ws, chain.col) - chain.col;
