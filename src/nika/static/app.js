@@ -8,7 +8,6 @@ import {
   bindGlobalUi,
   byId,
   postControl,
-  setRunningUi,
   showApprovalUi,
   threadFromHash,
 } from './controls.js';
@@ -63,7 +62,7 @@ class NikaApp {
         this.model.rememberTitle(this.nav.curThread, text);
         this.nav.syncTitlebar();
       },
-      onRunning: (running, label) => setRunningUi(doc, running, label),
+      onRunning: (running, label) => this.nav.syncRunningUi(running, label),
       onApproval: (approval) => showApprovalUi(doc, approval),
       onSettled: () => this.nav.refresh(),
     });

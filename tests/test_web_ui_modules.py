@@ -217,7 +217,7 @@ def test_navigator_and_shared_option_renderers() -> None:
         "  cur: nav.curThread, modelCur: model.curThread, calls,\n"
         "}));"
     )
-    assert out["specCount"] == 5 and out["mSpecCount"] == 5
+    assert out["specCount"] == 6 and out["mSpecCount"] == 6
     assert out["srcCount"] == 5
     assert out["cur"] == "web:x" and out["modelCur"] == "web:x"
     assert "open:web:x" in out["calls"]
@@ -271,7 +271,7 @@ def test_server_search_not_dropped_and_stop_clears_running_ui() -> None:
         "const model = new ThreadListModel();\n"
         "model.setThreads([\n"
         "  { thread_key: 'web:a', title: '看下今天日程', source: 'web',\n"
-        "    active_task_id: 'stale-task', last_specialist: 'main' },\n"
+        "    active_task_id: 'a', last_specialist: 'main' },\n"
         "], '架构复盘');\n"
         "const matched = model.filtered('架构复盘').map((t) => t.thread_key);\n"
         "let settled = 0;\n"
@@ -1490,3 +1490,111 @@ def test_block_containers_keeps_low_level_helpers_private() -> None:
     assert "CONTAINER_PREFIX_RE" not in out
     assert "LEADING_QUOTES_RE" not in out
     assert "containerCloserPrefix" not in out
+
+
+def test_agent_select_defaults_to_auto_for_one_hop_binding() -> None:
+    out = _run_node(
+        f"import {{ renderAgentOptions }} from '{_STATIC}sidebar.js';\n"
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "renderAgentOptions(fakeDoc);\n"
+        "const desktop = fakeDoc.getElementById('specSel');\n"
+        "const mobile = fakeDoc.getElementById('mSpecSel');\n"
+        "const composer = makeComposer(ComposerController);\n"
+        "desktop.value = desktop.children[0].value;\n"
+        "const autoBody = composer.messageBody('follow up', []);\n"
+        "composer.setSpecialist('coder');\n"
+        "const coderBody = composer.messageBody('explicit', []);\n"
+        "composer.setSpecialist('');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  desktopFirst: desktop.children[0].value,\n"
+        "  mobileFirst: mobile.children[0].value,\n"
+        "  autoSpec: autoBody.specialist,\n"
+        "  coderSpec: coderBody.specialist,\n"
+        "  bothReset: mobile.value === '' && desktop.value === '',\n"
+        "}));"
+    )
+    assert out["desktopFirst"] == ""
+    assert out["mobileFirst"] == ""
+    assert out["autoSpec"] is None
+    assert out["coderSpec"] == "coder"
+    assert out["bothReset"] is True
+
+
+def test_dispatch_child_startup_keeps_stop_visible_live_and_replay() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
+        "let nav = null;\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  onRunning: (r, l) => nav.syncRunningUi(r, l),\n"
+        "});\n"
+        "const row = {\n"
+        "  thread_key: 'web:d', active_task_id: 'p1', last_specialist: 'main',\n"
+        "};\n"
+        "const model = {\n"
+        "  byKey: new Map([['web:d', row]]),\n"
+        "  sourceFilter: '', showArchived: false,\n"
+        "  select() {}, titleFor: () => 'd',\n"
+        "};\n"
+        "nav = new ThreadNavigator('web:d', {\n"
+        "  doc: fakeDoc, model, feed,\n"
+        "  sidebar: { renderContainer: () => {} },\n"
+        "  session: { open: () => {} }, composer: { activateThread: () => {} },\n"
+        "  palette: { isOpen: () => false }, api: async () => ({}),\n"
+        "  setMobilePage: () => {},\n"
+        "});\n"
+        "const visible = () => !fakeDoc.getElementById('stopBtn')\n"
+        "  .classList.contains('hidden');\n"
+        "const settledEv = {\n"
+        "  kind: 'state_sync', task_id: 'p1', seq: 2,\n"
+        "  payload: { state: 'settled', source: 'system' },\n"
+        "};\n"
+        "feed.appendUserMessage('do it', 'p1');\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'p1', payload: { step: 1 } });\n"
+        "row.active_task_id = 'c1';\n"
+        "row.last_specialist = 'coder';\n"
+        "feed.applyEvent(settledEv);\n"
+        "const liveVisible = visible();\n"
+        "feed.reset();\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 'p1', prompt: 'do it', status: 'done' },\n"
+        "], [settledEv]);\n"
+        "const replayVisible = visible();\n"
+        "feed.applyEvent({\n"
+        "  kind: 'final', task_id: 'c1', payload: { text: 'done' },\n"
+        "});\n"
+        "const hiddenAfterChildFinal = !visible();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  liveVisible, replayVisible, hiddenAfterChildFinal,\n"
+        "}));"
+    )
+    assert out["liveVisible"] is True
+    assert out["replayVisible"] is True
+    assert out["hiddenAfterChildFinal"] is True
+
+
+def test_need_decision_resume_starts_fresh_step_rows() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const emit = (kind, payload) => feed.applyEvent({\n"
+        "  kind, task_id: 't1', specialist: 'coder', payload, seq: 1,\n"
+        "});\n"
+        "feed.appendUserMessage('go', 't1', { specialist: 'coder' });\n"
+        "emit('step', { step: 1, channel: 'tool_call', name: 'read' });\n"
+        "emit('step', { step: 2, channel: 'tool_call', name: 'report_task' });\n"
+        "emit('need_decision', { approval_id: 'ap1', text: 'proceed?' });\n"
+        "const view = feed.turns.get('t1');\n"
+        "const waitingLabel = view.stepsToggle.textContent;\n"
+        "emit('state_sync', { state: 'decided', decision: 'approve' });\n"
+        "emit('step', { step: 1, channel: 'tool_call', name: 'ba' });\n"
+        "emit('step', { step: 1, channel: 'tool_call', name: 'bash' });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  waitingLabel,\n"
+        "  resumedLabel: view.stepsToggle.textContent,\n"
+        "  rows: view.stepsList.children.length,\n"
+        "}));"
+    )
+    assert out["waitingLabel"] == "▸ 2 steps · waiting"
+    assert out["resumedLabel"] == "▸ 1 step · tool_call: bash"
+    assert out["rows"] == 1

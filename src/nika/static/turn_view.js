@@ -35,6 +35,7 @@ export class TurnView {
     this.stepsByNum = new Map();
     this.toolByStep = new Map();
     this.stepsSettled = false;
+    this.awaitingResume = false;
     this.firstSeq = Number.POSITIVE_INFINITY;
     this.placed = false;
     this.promptRendered = false;
@@ -153,6 +154,7 @@ export class TurnView {
       this._segments.push(segment);
     }
     this._rawText = '';
+    this.awaitingResume = true;
     this.finalizeStreaming();
   }
 
@@ -256,9 +258,19 @@ export class TurnView {
     return 'step ' + String(stepNum) + ' · ' + status;
   }
 
+  resetStepsForResume() {
+    this.awaitingResume = false;
+    this.stepsByNum.clear();
+    this.toolByStep.clear();
+    this.stepsList.innerHTML = '';
+  }
+
   recordStep(payload) {
     if (this.terminal) {
       return false;
+    }
+    if (this.awaitingResume) {
+      this.resetStepsForResume();
     }
     const stepNum = Number(payload.step) || this.stepsByNum.size + 1;
     const isEmptyArg =
