@@ -178,6 +178,14 @@ export class ComposerController {
     }
   }
 
+  isPathLike(name) {
+    return (
+      name === '/' ||
+      name.includes('/', 1) ||
+      /^\/[^/\s]+\.[A-Za-z0-9]+$/.test(name)
+    );
+  }
+
   trySlashCommand(raw) {
     const text = raw.trim();
     if (!text.startsWith('/')) {
@@ -201,7 +209,7 @@ export class ComposerController {
       found.run();
       return 'handled';
     }
-    if (arg) {
+    if (this.isPathLike(name)) {
       return false;
     }
     this.hooks.notify('unknown command: ' + name + ' (try /help)');
