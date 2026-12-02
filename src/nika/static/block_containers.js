@@ -28,6 +28,32 @@ export function stripQuotes(line) {
   return line.replace(LEADING_QUOTES_RE, '');
 }
 
+export function leadingQuoteDepth(line) {
+  const m = line.match(LEADING_QUOTES_RE);
+  return m ? (m[0].match(/>/g) || []).length : 0;
+}
+
+export function prefixQuoteDepth(prefix) {
+  return (prefix.match(/>/g) || []).length;
+}
+
+export function nestedQuoteColumn(line, outerDepth) {
+  const m = line.match(LEADING_QUOTES_RE);
+  if (!m) {
+    return -1;
+  }
+  let seen = 0;
+  for (let i = 0; i < m[0].length; i += 1) {
+    if (m[0][i] === '>') {
+      seen += 1;
+      if (seen > outerDepth) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
 export function isParagraphLine(body, { spaces, listIndent, wasPara }) {
   if (!body.trim() || /^ {0,3}#{1,6}(?:\s|$)/.test(body)) {
     return false;

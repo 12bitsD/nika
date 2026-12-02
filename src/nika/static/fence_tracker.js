@@ -5,10 +5,12 @@ import {
   htmlDelimiterStart,
   HTML_TYPE7_RE,
   isParagraphLine,
-  LEADING_QUOTES_RE,
+  leadingQuoteDepth,
   LIST_MARKER_RE,
   listContentIndent,
   matchFence,
+  nestedQuoteColumn,
+  prefixQuoteDepth,
   quotePattern,
   RAW_HTML_OPEN_RE,
   stripQuotes,
@@ -22,15 +24,17 @@ class FenceTracker {
     this.open = '';
     this.indent = '';
     this.prefix = '';
+    this.openInList = false;
     this.rawTag = '';
     this.htmlEnd = '';
     this.htmlBlock = false;
     this.htmlQuoteRe = null;
+    this.htmlInList = false;
     this.htmlListIndent = 0;
-    this.htmlListInQuote = false;
+    this.lists = [];
     this.listIndent = 0;
-    this.listInQuote = false;
     this.quoteRe = null;
+    this.prevQuoteDepth = 0;
     this.inParagraph = false;
   }
 
@@ -63,20 +67,47 @@ class FenceTracker {
     this.scanOpen(line);
   }
 
+  listDepth() {
+    const top = this.lists[this.lists.length - 1];
+    return top ? top.quoteDepth : 0;
+  }
+
+  syncListIndent() {
+    const top = this.lists[this.lists.length - 1];
+    this.listIndent = top ? top.indent : 0;
+  }
+
+  pushList(indent, depth) {
+    this.popListsBelow(indent - 1, depth);
+    this.lists.push({ indent, quoteDepth: depth });
+    this.syncListIndent();
+  }
+
+  popListsBelow(spaces, depth) {
+    while (
+      this.lists.length &&
+      this.listDepth() === depth &&
+      this.listIndent > spaces
+    ) {
+      this.lists.pop();
+      this.syncListIndent();
+    }
+  }
+
   clearHtmlState() {
     this.rawTag = '';
     this.htmlEnd = '';
     this.htmlBlock = false;
     this.htmlQuoteRe = null;
+    this.htmlInList = false;
     this.htmlListIndent = 0;
-    this.htmlListInQuote = false;
   }
 
   htmlContainerExits(line) {
     if (this.htmlQuoteRe && !this.htmlQuoteRe.test(line)) {
       return true;
     }
-    if (!this.htmlListIndent) {
+    if (!this.htmlInList) {
       return false;
     }
     const content = this.htmlQuoteRe
@@ -85,8 +116,7 @@ class FenceTracker {
     if (!content.trim()) {
       return false;
     }
-    const checkList = !this.htmlQuoteRe || this.htmlListInQuote;
-    return checkList && content.match(/^ */)[0].length < this.htmlListIndent;
+    return content.match(/^ */)[0].length < this.htmlListIndent;
   }
 
   consumeHtmlLine(line) {
@@ -110,6 +140,7 @@ class FenceTracker {
     this.open = '';
     this.indent = '';
     this.prefix = '';
+    this.openInList = false;
     this.quoteRe = null;
   }
 
@@ -118,14 +149,10 @@ class FenceTracker {
       return true;
     }
     const content = this.quoteRe ? line.replace(this.quoteRe, '') : line;
-    if (!content.trim()) {
+    if (!content.trim() || !this.openInList) {
       return false;
     }
     const spaces = content.match(/^ */)[0].length;
-    const checkList = !this.quoteRe || this.listInQuote;
-    if (!checkList) {
-      return false;
-    }
     if (spaces < this.listIndent) {
       return true;
     }
@@ -167,24 +194,7 @@ class FenceTracker {
     return false;
   }
 
-  clampListIndent(list, spaces, wasPara) {
-    if (list !== -1 || spaces >= this.listIndent) {
-      return;
-    }
-    this.listIndent = wasPara ? 0 : spaces;
-    if (!this.listIndent) {
-      this.listInQuote = false;
-    }
-  }
-
-  exitsUnquotedList(line, body, spaces, wasPara) {
-    if (!this.listInQuote || LEADING_QUOTES_RE.test(line)) {
-      return false;
-    }
-    const opts = { spaces, listIndent: this.listIndent, wasPara };
-    if (!wasPara || !isParagraphLine(body, opts)) {
-      return true;
-    }
+  interruptsParagraph(body) {
     return Boolean(
       matchFence(body, 3, true) ||
       htmlDelimiterStart(body) ||
@@ -193,46 +203,94 @@ class FenceTracker {
     );
   }
 
-  scanOpen(line) {
-    const wasPara = this.inParagraph;
-    const prefix = containerCloserPrefix(line);
+  exitExitedQuoteLists(ctx) {
+    const opts = {
+      spaces: ctx.spaces, listIndent: this.listIndent, wasPara: ctx.wasPara,
+    };
+    const lazy =
+      ctx.wasPara &&
+      isParagraphLine(ctx.body, opts) &&
+      !this.interruptsParagraph(ctx.body);
+    if (lazy) {
+      return;
+    }
+    while (this.lists.length && this.listDepth() > ctx.depth) {
+      this.lists.pop();
+    }
+    this.syncListIndent();
+  }
+
+  syncListsForLine(line, ctx) {
+    if (this.listDepth() > ctx.depth) {
+      this.exitExitedQuoteLists(ctx);
+      return;
+    }
+    if (ctx.depth > this.listDepth() && this.lists.length) {
+      const col = nestedQuoteColumn(line, this.listDepth());
+      if (col !== -1 && col < this.listIndent) {
+        this.lists = [];
+        this.syncListIndent();
+      }
+    }
+  }
+
+  lineContext(line) {
+    const depth = leadingQuoteDepth(line);
+    const wasPara = this.inParagraph && depth <= this.prevQuoteDepth;
+    this.prevQuoteDepth = depth;
     const list = listContentIndent(line);
     if (list !== -1) {
-      this.listIndent = list;
-      this.listInQuote = LEADING_QUOTES_RE.test(line);
+      this.pushList(list, depth);
     }
+    const prefix = containerCloserPrefix(line);
     const text = line.replace(CONTAINER_PREFIX_RE, '');
     const spaces = text.match(/^ */)[0].length;
     const body = text.slice(Math.min(this.listIndent, spaces));
-    if (this.exitsUnquotedList(line, body, spaces, wasPara)) {
-      this.listIndent = 0;
-      this.listInQuote = false;
+    if (list === -1) {
+      this.syncListsForLine(line, { body, spaces, depth, wasPara });
     }
-    if (this.scanHtmlOpen(body)) {
-      this.clampListIndent(list, spaces, wasPara);
-      this.htmlQuoteRe = quotePattern(prefix);
-      this.htmlListIndent = this.listIndent;
-      this.htmlListInQuote = this.listInQuote;
-      this.inParagraph = false;
-      return;
+    const inList = prefixQuoteDepth(prefix) === this.listDepth();
+    return { prefix, text, body, spaces, depth, wasPara, list, inList };
+  }
+
+  openBlock(ctx) {
+    const base = ctx.inList ? this.listIndent : 0;
+    const start = matchFence(ctx.text, base + 3, true);
+    if (!this.scanHtmlOpen(ctx.body) && !start) {
+      return false;
     }
-    const start = matchFence(text, this.listIndent + 3, true);
+    if (ctx.list === -1) {
+      this.popListsBelow(ctx.spaces, ctx.depth);
+    }
+    const inList = ctx.inList && this.listIndent > 0;
+    this.inParagraph = false;
     if (start) {
-      this.clampListIndent(list, spaces, wasPara);
-      this.prefix = prefix;
+      this.prefix = ctx.prefix;
       this.indent = start[1];
       this.open = start[2];
-      this.quoteRe = quotePattern(prefix);
-      this.inParagraph = false;
+      this.openInList = inList;
+      this.quoteRe = quotePattern(ctx.prefix);
+      return true;
+    }
+    this.htmlQuoteRe = quotePattern(ctx.prefix);
+    this.htmlInList = inList;
+    this.htmlListIndent = this.listIndent;
+    return true;
+  }
+
+  scanOpen(line) {
+    const ctx = this.lineContext(line);
+    if (this.openBlock(ctx)) {
       return;
     }
-    const nextPara = isParagraphLine(body, {
-      spaces, listIndent: this.listIndent, wasPara,
+    const base = ctx.inList ? this.listIndent : 0;
+    const nextPara = isParagraphLine(ctx.body, {
+      spaces: ctx.spaces, listIndent: base, wasPara: ctx.wasPara,
     });
-    const dedented = text.trim() && list === -1 && spaces < this.listIndent;
-    if (dedented && !(wasPara && nextPara)) {
-      this.listIndent = 0;
-      this.listInQuote = false;
+    const dedented =
+      ctx.text.trim() && ctx.list === -1 && ctx.spaces < this.listIndent;
+    if (dedented && !(ctx.wasPara && nextPara)) {
+      this.popListsBelow(ctx.spaces, ctx.depth);
     }
     this.inParagraph = nextPara;
   }

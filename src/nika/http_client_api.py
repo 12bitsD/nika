@@ -191,10 +191,12 @@ async def _dispatch_web_message(
     ):
         return await _steer_running(deps, tk=tk, text=text, refs=refs)
     if active is not None and active.status == TaskStatus.NEED_DECISION:
-        label = _steer_label(text, refs)
-        await _emit_resume_echo(deps, active, tk=tk, text=label)
         envelope = _web_envelope(tk=tk, text=text, refs=refs, payload=payload)
         tid = await deps.scheduler.ingest(envelope)
+        if tid != active.task_id:
+            return JSONResponse({"ok": True, "task_id": tid, "steered": False})
+        label = _steer_label(text, refs)
+        await _emit_resume_echo(deps, active, tk=tk, text=label)
         return JSONResponse(
             {"ok": True, "task_id": tid, "steered": True, "text": label}
         )

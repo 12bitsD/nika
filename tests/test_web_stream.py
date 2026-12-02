@@ -529,6 +529,42 @@ def test_smooth_stream_unquoted_blocks_exit_quote_list_indent() -> None:
     assert out["got"] == expected
 
 
+def test_smooth_stream_dedented_fence_exits_list_to_top_level() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const wide = '1. one\\n    ```\\n  ```\\n# code\\nalert(1)';\n"
+        "const nested = '- outer\\n  - inner\\n\\n  ```py\\n  x = 1\\nafter';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  wide: smoothStreamingText(wide),\n"
+        "  nested: smoothStreamingText(nested),\n"
+        "}));"
+    )
+    assert out["wide"] == "1. one\n    ```\n  ```\n# code\nalert(1)\n  ```"
+    assert out["nested"] == "- outer\n  - inner\n\n  ```py\n  x = 1\nafter"
+
+
+def test_smooth_stream_quote_depth_scopes_list_and_paragraph() -> None:
+    out = _run_node(
+        f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
+        "const inner = '> > - item\\n>   ```js\\n> # code';\n"
+        "const unindented = '- item\\n> > qq\\n  ```\\n```';\n"
+        "const quoteCode = '- item\\n>     code\\n<span>\\n```js';\n"
+        "const listQuoteCode = '- item\\n  >     code\\n<span>\\n```js';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  inner: smoothStreamingText(inner),\n"
+        "  unindented: smoothStreamingText(unindented),\n"
+        "  quoteCode: smoothStreamingText(quoteCode),\n"
+        "  listQuoteCode: smoothStreamingText(listQuoteCode),\n"
+        "}));"
+    )
+    assert out["inner"] == "> > - item\n>   ```js\n> # code\n>   ```"
+    assert out["unindented"] == "- item\n> > qq\n  ```\n```"
+    assert out["quoteCode"] == "- item\n>     code\n<span>\n```js"
+    assert out["listQuoteCode"] == (
+        "- item\n  >     code\n<span>\n```js"
+    )
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}fence_tracker.js';\n"
