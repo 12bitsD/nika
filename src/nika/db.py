@@ -304,11 +304,11 @@ _SETTLE_STATUS: dict[ReportStatus | None, TaskStatus] = {
 
 
 def _strip_group_context(body: str) -> str:
-    rest = body.split("\n", 1)[1] if "\n" in body else ""
+    rest = body.split("\n", 1)[1].lstrip("\n") if "\n" in body else ""
     end_tag = "</untrusted_group_message>"
     while rest.startswith(("[owner:", "<untrusted_group_message")):
         if rest.startswith("[owner:"):
-            rest = rest.split("\n", 1)[1] if "\n" in rest else ""
+            rest = rest.split("\n\n", 1)[1] if "\n\n" in rest else ""
         elif end_tag in rest:
             rest = rest.split(end_tag, 1)[1].lstrip("\n")
         else:
@@ -318,7 +318,9 @@ def _strip_group_context(body: str) -> str:
 
 def _prompt_title(prompt: str) -> str:
     body = strip_attachment_prompt(prompt)
-    if body.startswith("[Document Anchor Context]\n"):
+    if body.startswith("[Comment]\n"):
+        body = body.split("\n", 1)[1]
+    elif body.startswith("[Document Anchor Context]\n"):
         if "\n\n[Comment]\n" not in body:
             return ""
         body = body.rsplit("\n\n[Comment]\n", 1)[1]

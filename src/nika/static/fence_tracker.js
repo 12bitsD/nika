@@ -113,15 +113,11 @@ class FenceTracker {
     if (this.htmlQuoteRe && !this.htmlQuoteRe.test(line)) {
       return true;
     }
-    if (!this.htmlInList) {
-      return false;
-    }
+    if (!this.htmlInList) { return false; }
     const content = this.htmlQuoteRe
       ? line.replace(this.htmlQuoteRe, '')
       : line;
-    if (!content.trim()) {
-      return false;
-    }
+    if (!content.trim()) { return false; }
     const spaces = advanceColumn(content.match(/^[ \t]*/)[0], 0);
     return spaces < this.htmlListIndent;
   }
@@ -156,9 +152,7 @@ class FenceTracker {
       return true;
     }
     const content = this.quoteRe ? line.replace(this.quoteRe, '') : line;
-    if (!content.trim() || !this.openInList) {
-      return false;
-    }
+    if (!content.trim() || !this.openInList) { return false; }
     const spaces = advanceColumn(content.match(/^[ \t]*/)[0], 0);
     if (spaces < this.listIndent) {
       return true;
@@ -273,29 +267,41 @@ class FenceTracker {
   }
 
   openBlock(ctx) {
-    const base = ctx.inList ? this.listIndent : 0;
-    const start = matchFence(ctx.text, base + 3, true);
-    if (!this.scanHtmlOpen(ctx.body) && !start) {
-      return false;
-    }
+    const before = ctx.inList ? this.listIndent : 0;
+    const candidate = matchFence(ctx.text, before + 3, true);
+    if (!this.scanHtmlOpen(ctx.body) && !candidate) { return false; }
     if (ctx.list === null && ctx.inList) {
       this.popListsBelow(ctx.spaces, ctx.depth);
     }
-    const inList = ctx.inList && this.listIndent > 0;
-    const quoteBase = ctx.inList ? 0 : this.listIndent;
+    const base = ctx.inList ? this.listIndent : 0;
+    if (!ctx.wasPara && ctx.spaces >= base + 4) {
+      this.clearHtmlState();
+      return false;
+    }
+    const start = matchFence(ctx.text, base + 3, true);
     this.inParagraph = false;
     if (start) {
-      this.prefix = ctx.prefix;
-      this.indent = start[1];
-      this.open = start[2];
-      this.openInList = inList;
-      this.quoteRe = quotePattern(ctx.prefix, quoteBase);
-      return true;
+      this.openFence(ctx, start);
+    } else {
+      this.openHtml(ctx);
     }
-    this.htmlQuoteRe = quotePattern(ctx.prefix, quoteBase);
-    this.htmlInList = inList;
-    this.htmlListIndent = this.listIndent;
     return true;
+  }
+
+  openFence(ctx, start) {
+    const base = ctx.inList ? 0 : this.listIndent;
+    this.prefix = ctx.prefix;
+    this.indent = start[1];
+    this.open = start[2];
+    this.openInList = ctx.inList && this.listIndent > 0;
+    this.quoteRe = quotePattern(ctx.prefix, base);
+  }
+
+  openHtml(ctx) {
+    const base = ctx.inList ? 0 : this.listIndent;
+    this.htmlInList = ctx.inList && this.listIndent > 0;
+    this.htmlListIndent = this.listIndent;
+    this.htmlQuoteRe = quotePattern(ctx.prefix, base);
   }
 
   scanOpen(line) {
