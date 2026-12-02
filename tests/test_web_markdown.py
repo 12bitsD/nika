@@ -404,3 +404,20 @@ def test_details_block_keeps_markdown_body_inside_container() -> None:
         assert start != -1 and end != -1
         inner = html[start:end]
         assert "<li>甲</li>" in inner and "<li>乙</li>" in inner
+
+
+def test_sanitize_allows_hyphenated_css_fns_but_blocks_lookalikes() -> None:
+    out = _check_style_attrs({
+        "linear": ["style", "background: linear-gradient(90deg, red, blue)"],
+        "radial": ["style", "background: radial-gradient(circle, red, blue)"],
+        "colorMix": ["style", "color: color-mix(in srgb, red 50%, blue)"],
+        "fakeLinear": ["style", "background: my-linear-gradient(red, blue)"],
+        "fakeMix": ["style", "color: x-color-mix(in srgb, red, blue)"],
+        "urlInside": ["style", "background: linear-gradient(red, url(x))"],
+    })
+    assert out["linear"] == "background: linear-gradient(90deg, red, blue)"
+    assert out["radial"] == "background: radial-gradient(circle, red, blue)"
+    assert out["colorMix"] == "color: color-mix(in srgb, red 50%, blue)"
+    assert out["fakeLinear"] is False
+    assert out["fakeMix"] is False
+    assert out["urlInside"] is False
