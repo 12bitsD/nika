@@ -1,8 +1,8 @@
 const FENCE_LINE_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
 export const LIST_MARKER_RE = /^( {0,3})((?:[*+-]|\d{1,9}[.)]))([ \t]+)/;
-export const CONTAINER_PREFIX_RE =
+const CONTAINER_PREFIX_RE =
   /^(?: {0,3}(?:(?:[*+-]|\d{1,9}[.)])[ \t]+|>[ \t]?))+/;
-export const LEADING_QUOTES_RE = /^(?: {0,3}>[ \t]?)+/;
+const LEADING_QUOTES_RE = /^(?: {0,3}>[ \t]?)+/;
 const THEMATIC_BREAK_RE =
   /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})[ \t]*$/;
 const SETEXT_RE = /^ {0,3}(?:=+[ \t]*|-+[ \t]*)$/;
@@ -176,7 +176,7 @@ export function splitContainerLine(line, listIndent) {
   return { prefix, text: expanded.text, spaces: expanded.spaces, body };
 }
 
-export function containerCloserPrefix(line) {
+function containerCloserPrefix(line) {
   const m = line.match(CONTAINER_PREFIX_RE);
   if (!m) {
     return '';

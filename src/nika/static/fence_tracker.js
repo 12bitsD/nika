@@ -42,7 +42,9 @@ class FenceTracker {
   }
 
   scan(lines) {
-    for (const line of lines) { this.feed(line); }
+    for (const line of lines) {
+      this.feed(line.endsWith('\r') ? line.slice(0, -1) : line);
+    }
     const indent = this.open ? this.prefix + this.indent : '';
     return { fence: this.open, indent };
   }
