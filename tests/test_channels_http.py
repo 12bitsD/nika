@@ -1344,6 +1344,49 @@ async def test_web_typed_decision_resume_persists_reply_in_history(
         await ledger.close()
 
 
+async def test_web_typed_resume_raced_to_new_task_skips_steer_echo(
+    tmp_path: Path,
+) -> None:
+    ledger, store, sched, app = _m1_paused_http_stack(tmp_path / "race.db")
+    t1 = await _m1_seed_paused_decision(
+        ledger, OutputEventBus(ledger), "web:race"
+    )
+    real_ingest = sched.ingest
+
+    async def _raced_ingest(envelope: IngressEnvelope) -> str:
+        await ledger.set_task_status(t1, TaskStatus.INTERRUPTED)
+        return await real_ingest(envelope)
+
+    sched.ingest = _raced_ingest  # type: ignore[method-assign]
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await _m1_login_web(client)
+            sent = await client.post(
+                "/api/threads/web:race/messages",
+                json={"text": "Yes, staging only"},
+            )
+            body = sent.json()
+            assert body["task_id"] != t1
+            assert body == {
+                "ok": True,
+                "task_id": body["task_id"],
+                "steered": False,
+            }
+            await sched.drain()
+            hist = await client.get("/api/threads/web:race/history")
+            assert [
+                e for e in hist.json()["events"]
+                if e["kind"] == "state_sync"
+                and e["payload"].get("state") == "steered"
+            ] == []
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()
+
+
 async def test_sse_replay_paginates_beyond_two_hundred_events(
     tmp_path: Path,
 ) -> None:
