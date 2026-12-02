@@ -192,7 +192,12 @@ export class TurnView {
   }
 
   addUserLine(text, { isSteer = false, isEcho = false } = {}) {
-    if (isSteer && !this.claimSteerLine(text, isEcho)) {
+    if (!isSteer) {
+      if (this.promptRendered) {
+        return false;
+      }
+      this.promptRendered = true;
+    } else if (!this.claimSteerLine(text, isEcho)) {
       return false;
     }
     const el = this.doc.createElement('div');

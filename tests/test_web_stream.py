@@ -375,6 +375,67 @@ def test_replay_places_queued_turn_before_terminal_system_note() -> None:
     assert out == ["turn", "sys-line"]
 
 
+def test_history_before_post_does_not_duplicate_or_resurrect_prompt() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ setRunningUi }} from '{_STATIC}controls.js';\n"
+        f"import {{ createComposerHooks }} from '{_STATIC}wiring.js';\n"
+        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
+        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "  onRunning: (r, l) => setRunningUi(fakeDoc, r, l),\n"
+        "  onApproval: () => {}, onSettled: () => {},\n"
+        "});\n"
+        "feed.reset();\n"
+        "feed.applyHistory(\n"
+        "  [{ task_id: 't1', prompt: 'hi', status: 'done' }],\n"
+        "  [{ kind: 'final', task_id: 't1', seq: 1, payload: { text: 'done!' } }],\n"
+        ");\n"
+        "const app = {\n"
+        "  feed, nav: { curThread: 'web:t' },\n"
+        "  composer: { specialist: 'main', workspace: '' }, doc: fakeDoc,\n"
+        "  setMobilePage: () => {}, applyTheme: () => {}, slashDefs: [],\n"
+        "  palette: { close: () => {}, updateSlash: () => {} },\n"
+        "};\n"
+        "createComposerHooks(app).onSent('hi', false, 't1');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  lines: feed.turns.get('t1').root.querySelectorAll('.user-line').length,\n"
+        "  active: [...feed.activeTasks],\n"
+        "  stopHidden: fakeDoc.getElementById('stopBtn').classList.contains('hidden'),\n"
+        "}));"
+    )
+    assert out["lines"] == 1
+    assert out["active"] == []
+    assert out["stopHidden"] is True
+
+
+def test_switching_to_longer_thread_resets_scroll_offset() -> None:
+    out = _run_node(
+        f"import {{ SmartScrollController }} from '{_STATIC}smart_scroll.js';\n"
+        "const el = new FakeEl();\n"
+        "el.clientHeight = 600;\n"
+        "el.scrollHeight = 10000;\n"
+        "let top = 0;\n"
+        "Object.defineProperty(el, 'scrollTop', {\n"
+        "  get: () => top,\n"
+        "  set: (v) => {\n"
+        "    top = Math.max(0, Math.min(v, el.scrollHeight - el.clientHeight));\n"
+        "  },\n"
+        "});\n"
+        "const sc = new SmartScrollController(fakeDoc, el);\n"
+        "sc.scrollToBottom();\n"
+        "sc.reset();\n"
+        "const resetTop = el.scrollTop;\n"
+        "el.scrollHeight = 20000;\n"
+        "sc.follow();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  resetTop, top: el.scrollTop, pinned: sc.pinned,\n"
+        "}));"
+    )
+    assert out["resetTop"] == 0
+    assert out["top"] == 19400
+    assert out["pinned"] is True
+
+
 def test_stream_preserves_pipe_lines_inside_code_fence() -> None:
     out = _run_node(
         f"import {{ smoothStreamingText }} from '{_STATIC}stream_markdown.js';\n"

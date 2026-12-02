@@ -86,7 +86,11 @@ export class ThreadSession {
     const url = threadApiUrl(threadKey, '/events?after_seq=' + this.lastSeq);
     const source = this.eventSourceFactory(url);
     this.source = source;
-    handlers.onConnState('live');
+    source.onopen = () => {
+      if (this.isCurrent(generation, threadKey) && source === this.source) {
+        handlers.onConnState('live');
+      }
+    };
     source.onmessage = (event) => {
       const stale =
         !this.isCurrent(generation, threadKey) || source !== this.source;

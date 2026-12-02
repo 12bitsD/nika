@@ -15,6 +15,10 @@ function handleSent(app, label, steered, taskId) {
     app.feed.appendSystem('已注入当前运行中的任务');
     return;
   }
+  if (app.feed.turns.get(id)?.terminal) {
+    app.feed.syncRunning();
+    return;
+  }
   const labelText = app.composer.specialist + ' · queued';
   setRunningUi(app.doc, true, labelText);
 }

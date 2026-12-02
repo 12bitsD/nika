@@ -49,6 +49,7 @@ export class SmartScrollController {
 
   reset() {
     this.pinned = true;
+    this.feedEl.scrollTop = 0;
     this.lastTop = 0;
     this.hidePill();
   }
