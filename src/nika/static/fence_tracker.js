@@ -38,12 +38,11 @@ class FenceTracker {
     this.quoteRe = null;
     this.prevQuoteDepth = 0;
     this.inParagraph = false;
+    this.suppressedList = false;
   }
 
   scan(lines) {
-    for (const line of lines) {
-      this.feed(line);
-    }
+    for (const line of lines) { this.feed(line); }
     const indent = this.open ? this.prefix + this.indent : '';
     return { fence: this.open, indent };
   }
@@ -70,21 +69,21 @@ class FenceTracker {
     this.scanOpen(row);
   }
 
-  listDepth() {
-    const top = this.lists[this.lists.length - 1];
-    return top ? top.quoteDepth : 0;
-  }
+  topList() { return this.lists[this.lists.length - 1] || null; }
 
-  syncListIndent() {
-    const top = this.lists[this.lists.length - 1];
-    this.listIndent = top ? top.indent : 0;
-  }
+  listDepth() { return this.topList()?.quoteDepth ?? 0; }
 
-  pushList(span, depth) {
+  syncListIndent() { this.listIndent = this.topList()?.indent ?? 0; }
+
+  popDeeperQuotes(depth) {
     while (this.lists.length && this.listDepth() > depth) {
       this.lists.pop();
     }
     this.syncListIndent();
+  }
+
+  pushList(span, depth) {
+    this.popDeeperQuotes(depth);
     this.popListsBelow(span.markerCol, depth);
     this.lists.push({ indent: span.indent, quoteDepth: depth });
     this.syncListIndent();
@@ -219,19 +218,13 @@ class FenceTracker {
       ctx.wasPara &&
       isParagraphLine(ctx.body, opts) &&
       !this.interruptsParagraph(ctx.body);
-    if (lazy) {
-      return;
+    if (!lazy) {
+      this.popDeeperQuotes(ctx.depth);
     }
-    while (this.lists.length && this.listDepth() > ctx.depth) {
-      this.lists.pop();
-    }
-    this.syncListIndent();
   }
 
   exitUnindentedQuoteList(line, depth) {
-    if (depth <= this.listDepth() || !this.lists.length) {
-      return;
-    }
+    if (depth <= this.listDepth() || !this.lists.length) { return; }
     const col = nestedQuoteColumn(line, this.listDepth());
     if (col !== -1 && col < this.listIndent) {
       this.lists = [];
@@ -247,22 +240,32 @@ class FenceTracker {
     this.exitUnindentedQuoteList(line, ctx.depth);
   }
 
+  resolveList(line, depth, wasPara) {
+    const span = listMarkerSpan(line);
+    this.suppressedList = false;
+    if (!span) { return null; }
+    const sibling =
+      this.lists.length > 0 &&
+      this.listDepth() === depth &&
+      span.markerCol < this.listIndent;
+    if (wasPara && !sibling && !canListInterruptParagraph(line)) {
+      this.suppressedList = true;
+      return null;
+    }
+    this.exitUnindentedQuoteList(line, depth);
+    this.pushList(span, depth);
+    return span;
+  }
+
   lineContext(line) {
     const depth = leadingQuoteDepth(line);
     const wasPara = this.inParagraph && depth <= this.prevQuoteDepth;
     this.prevQuoteDepth = depth;
-    let list = listMarkerSpan(line);
-    if (list && wasPara && !canListInterruptParagraph(line)) {
-      list = null;
-    }
-    if (list) {
-      this.exitUnindentedQuoteList(line, depth);
-      this.pushList(list, depth);
-    }
+    const list = this.resolveList(line, depth, wasPara);
     const { prefix, text, spaces, body } = splitContainerLine(
       line, this.listIndent,
     );
-    if (list === null) {
+    if (list === null && !this.suppressedList) {
       this.syncListsForLine(line, { body, spaces, depth, wasPara });
     }
     const inList = prefixQuoteDepth(prefix) === this.listDepth();
@@ -297,6 +300,14 @@ class FenceTracker {
 
   scanOpen(line) {
     const ctx = this.lineContext(line);
+    if (this.suppressedList) {
+      this.inParagraph = true;
+      return;
+    }
+    if (ctx.list?.widePadding) {
+      this.inParagraph = false;
+      return;
+    }
     if (this.openBlock(ctx)) {
       return;
     }

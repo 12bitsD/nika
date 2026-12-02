@@ -22,6 +22,7 @@ from typing import Any, TypeVar
 
 from nextloop import new_id, utc_now
 
+from .attachments import strip_attachment_prompt
 from .contracts import (
     IngressEnvelope,
     IngressSource,
@@ -302,14 +303,27 @@ _SETTLE_STATUS: dict[ReportStatus | None, TaskStatus] = {
 }
 
 
+def _strip_group_context(body: str) -> str:
+    rest = body.split("\n", 1)[1] if "\n" in body else ""
+    end_tag = "</untrusted_group_message>"
+    while rest.startswith(("[owner:", "<untrusted_group_message")):
+        if rest.startswith("[owner:"):
+            rest = rest.split("\n", 1)[1] if "\n" in rest else ""
+        elif end_tag in rest:
+            rest = rest.split(end_tag, 1)[1].lstrip("\n")
+        else:
+            break
+    return rest
+
+
 def _prompt_title(prompt: str) -> str:
-    body = prompt
-    if "[Comment]\n" in body:
-        body = body.split("[Comment]\n", 1)[1]
-    elif body.startswith(
-        ("[Document Anchor Context]\n", "[Read-Only Group Context")
-    ):
-        body = body.rsplit("\n\n", 1)[-1]
+    body = strip_attachment_prompt(prompt)
+    if body.startswith("[Document Anchor Context]\n"):
+        if "\n\n[Comment]\n" not in body:
+            return ""
+        body = body.rsplit("\n\n[Comment]\n", 1)[1]
+    elif body.startswith("[Read-Only Group Context"):
+        body = _strip_group_context(body)
     return body.split("\n", 1)[0].strip()[:80]
 
 _INSERT_TASK_SQL = (

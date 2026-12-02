@@ -1732,6 +1732,54 @@ async def test_feishu_context_titles_use_user_body() -> None:
         await ledger.close()
 
 
+async def test_prompt_title_ignores_inline_comment_and_first_para() -> None:
+    comment_prompt = format_feishu_prompt(
+        FeishuInboundEvent(
+            message_id="om_c2",
+            actor_id="ou_owner",
+            chat_id="oc_1",
+            doc_token="doc1",
+            comment_id="cm2",
+            anchor_paragraphs=["Section [Comment]\nOld draft text"],
+            text="Please rewrite this",
+        )
+    )
+    group_prompt = format_feishu_prompt(
+        FeishuInboundEvent(
+            message_id="om_g2",
+            actor_id="ou_owner",
+            chat_id="oc_1",
+            group_context=(
+                GroupContextMessage(speaker_label="alice", text="hi there"),
+            ),
+            text="First line of request\n\nSecond paragraph of request",
+        )
+    )
+    plain = "How do I parse this header?\n[Comment]\nsome body"
+    ledger = NikaLedger(":memory:")
+    try:
+        for idx, prompt in enumerate((comment_prompt, group_prompt, plain)):
+            await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"web:title:{idx}",
+                    source="web",
+                    thread_key=f"web:title{idx}",
+                    prompt=prompt,
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+        titles = await ledger.first_prompts_for_threads(
+            ["web:title0", "web:title1", "web:title2"]
+        )
+        assert titles == {
+            "web:title0": "Please rewrite this",
+            "web:title1": "First line of request",
+            "web:title2": "How do I parse this header?",
+        }
+    finally:
+        await ledger.close()
+
+
 def test_attachment_suffix_regex_stays_linear_on_unclosed_path() -> None:
     adversarial = (
         "hi\n\n[Attachments]\n- file:att_"
