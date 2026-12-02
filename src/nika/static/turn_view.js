@@ -1,24 +1,5 @@
-import { escapeHtml } from './escape.js';
+import { TurnSteps } from './steps.js';
 import { MarkdownStreamView } from './stream_markdown.js';
-
-function mergeToolName(prev, delta) {
-  const d = String(delta || '');
-  if (!prev) {
-    return d;
-  }
-  if (!d || prev.endsWith(d)) {
-    return prev;
-  }
-  if (d.startsWith(prev)) {
-    return d;
-  }
-  return prev + d;
-}
-
-function stepSummary(count, label) {
-  const unit = count > 1 ? ' steps' : ' step';
-  return '▸ ' + String(count) + unit + ' · ' + label;
-}
 
 export class TurnView {
   constructor(doc, taskId, specialist) {
@@ -32,10 +13,7 @@ export class TurnView {
     this.body = null;
     this.md = null;
     this.head = null;
-    this.stepsByNum = new Map();
-    this.toolByStep = new Map();
-    this.stepsSettled = false;
-    this.awaitingResume = false;
+    this.steps = new TurnSteps(doc);
     this.firstSeq = Number.POSITIVE_INFINITY;
     this.placed = false;
     this.promptRendered = false;
@@ -45,20 +23,9 @@ export class TurnView {
     this.root = doc.createElement('section');
     this.root.className = 'turn';
     this.root.dataset.taskId = taskId;
-    this.stepsBox = doc.createElement('div');
-    this.stepsBox.className = 'steps-box hidden';
-    this.stepsToggle = doc.createElement('button');
-    this.stepsToggle.type = 'button';
-    this.stepsToggle.className = 'steps-toggle';
-    this.stepsList = doc.createElement('div');
-    this.stepsList.className = 'steps-list hidden';
-    this.stepsToggle.onclick = () => {
-      this.stepsList.classList.toggle('hidden');
-    };
-    this.stepsBox.append(this.stepsToggle, this.stepsList);
     this.slot = doc.createElement('div');
     this.slot.className = 'turn-slot';
-    this.root.append(this.stepsBox, this.slot);
+    this.root.append(this.steps.box, this.slot);
   }
 
   setSpecialist(specialist) {
@@ -145,7 +112,7 @@ export class TurnView {
     } else {
       this.finalizeStreaming();
     }
-    this.settleSteps(label);
+    this.steps.settle(label);
   }
 
   sealSegment(text) {
@@ -154,7 +121,7 @@ export class TurnView {
       this._segments.push(segment);
     }
     this._rawText = '';
-    this.awaitingResume = true;
+    this.steps.seal();
     this.finalizeStreaming();
   }
 
@@ -210,94 +177,15 @@ export class TurnView {
     const content = this.doc.createElement('span');
     content.textContent = text;
     el.append(sign, content);
-    this.root.insertBefore(el, this.stepsBox);
+    this.root.insertBefore(el, this.steps.box);
     return true;
-  }
-
-  renderSteps() {
-    const nums = [...this.stepsByNum.keys()];
-    const mark = this.stepsSettled
-      ? '<span class="ok">✓</span> '
-      : '<span class="running">●</span> ';
-    nums.forEach((num, i) => {
-      const info = this.stepsByNum.get(num);
-      const prefix = i === nums.length - 1 ? '└─ ' : '├─ ';
-      const html = prefix + mark + escapeHtml(info.label);
-      if (info.html !== html) {
-        info.html = html;
-        info.row.innerHTML = html;
-      }
-    });
-  }
-
-  ensureStepRow(stepNum) {
-    const existing = this.stepsByNum.get(stepNum);
-    if (existing) {
-      return existing;
-    }
-    const row = this.doc.createElement('div');
-    row.className = 'step-row';
-    this.stepsList.appendChild(row);
-    const info = { row, label: 'step ' + String(stepNum) + ' · running' };
-    this.stepsByNum.set(stepNum, info);
-    return info;
-  }
-
-  stepLabel(stepNum, payload) {
-    if (payload.channel === 'tool_call') {
-      const prev = this.toolByStep.get(stepNum) || '';
-      const name = mergeToolName(prev, payload.name) || '…';
-      this.toolByStep.set(stepNum, name);
-      return 'tool_call: ' + name;
-    }
-    const tool = this.toolByStep.get(stepNum);
-    if (tool) {
-      return 'tool_call: ' + tool;
-    }
-    const status = payload.status || 'running';
-    return 'step ' + String(stepNum) + ' · ' + status;
-  }
-
-  resetStepsForResume() {
-    this.awaitingResume = false;
-    this.stepsByNum.clear();
-    this.toolByStep.clear();
-    this.stepsList.innerHTML = '';
   }
 
   recordStep(payload) {
     if (this.terminal) {
       return false;
     }
-    if (this.awaitingResume) {
-      this.resetStepsForResume();
-    }
-    const stepNum = Number(payload.step) || this.stepsByNum.size + 1;
-    const isEmptyArg =
-      payload.channel === 'tool_call' &&
-      !payload.name &&
-      this.toolByStep.has(stepNum);
-    if (isEmptyArg) {
-      return true;
-    }
-    this.stepsSettled = false;
-    this.stepsBox.classList.remove('hidden');
-    const info = this.ensureStepRow(stepNum);
-    info.label = this.stepLabel(stepNum, payload);
-    this.renderSteps();
-    const summary = stepSummary(this.stepsByNum.size, info.label);
-    this.stepsToggle.textContent = summary;
-    return true;
-  }
-
-  settleSteps(stateLabel) {
-    if (!this.stepsByNum.size) {
-      return;
-    }
-    this.stepsSettled = true;
-    this.renderSteps();
-    const summary = stepSummary(this.stepsByNum.size, stateLabel);
-    this.stepsToggle.textContent = summary;
+    return this.steps.record(payload);
   }
 
   attach(payload) {

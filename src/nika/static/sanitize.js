@@ -65,7 +65,7 @@ const SAFE_CSS_FNS =
   'rgba?|hsla?|hwb|oklch|oklab|lab|lch|color-mix|color|' +
   '(?:linear|radial|conic)-gradient';
 const UNSAFE_CSS_FN_RE = new RegExp(
-  `\\b(?!(?:${SAFE_CSS_FNS})\\s*\\()[a-z-]+\\s*\\(`,
+  `(?<![a-z0-9_-])(?!(?:${SAFE_CSS_FNS})\\s*\\()[a-z-]+\\s*\\(`,
   'i',
 );
 

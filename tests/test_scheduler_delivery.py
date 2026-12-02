@@ -27,6 +27,8 @@ from nextloop import (
     ModelProvider,
     ModelResponse,
     NewEvent,
+    PreviewEvent,
+    PreviewKind,
     SQLiteEventStore,
     ToolCall,
     ToolConfig,
@@ -66,7 +68,7 @@ from nika.contracts import (
 )
 from nika.db import NikaLedger
 from nika.delivery import TaskDeliveryOwner
-from nika.events import OutputEventBus
+from nika.events import OutputEventBus, UnifiedPreviewBridge
 from nika.feishu import (
     FeishuAdapter,
     FeishuInboundEvent,
@@ -1320,3 +1322,21 @@ def test_v2_schema_migrates_with_safe_empty_approval_scope(
         assert ledger._conn.execute("PRAGMA user_version").fetchone()[0] == 3
     finally:
         asyncio.run(ledger.close())
+
+
+def test_preview_bridge_preserves_parallel_tool_call_index() -> None:
+    event = PreviewEvent(
+        stream_id="s1",
+        seq=1,
+        session_id="sess1",
+        turn=1,
+        step=1,
+        attempt=1,
+        kind=PreviewKind.DELTA,
+        delta={"channel": "tool_call", "index": 1, "name_delta": "grep"},
+    )
+    mapped = UnifiedPreviewBridge._map_preview(event)
+    assert mapped == (
+        "step",
+        {"step": 1, "channel": "tool_call", "name": "grep", "index": 1},
+    )

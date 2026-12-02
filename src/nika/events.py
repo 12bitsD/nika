@@ -209,6 +209,7 @@ class UnifiedPreviewBridge:
                     "step": event.step,
                     "channel": "tool_call",
                     "name": str(event.delta.get("name_delta", "")),
+                    "index": int(event.delta.get("index") or 0),
                 }
             return None
         if event.kind == PreviewKind.ATTEMPT_STARTED:

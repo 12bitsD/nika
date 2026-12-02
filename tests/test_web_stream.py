@@ -967,7 +967,7 @@ def test_thread_archive_keeps_running_task_active() -> None:
         "  kind: 'text_delta', task_id: 't1', seq: 4, payload: { delta: 'ok' },\n"
         "});\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  afterArchive, steps: feed.turns.get('t1').stepsByNum.size,\n"
+        "  afterArchive, steps: feed.turns.get('t1').steps.byNum.size,\n"
         "  raw: feed.turns.get('t1')._rawText,\n"
         "}));"
     )
@@ -997,7 +997,7 @@ def test_trailing_deltas_and_steps_after_stop_do_not_resurrect_task() -> None:
         "const view = feed.turns.get('a');\n"
         "process.stdout.write(JSON.stringify({\n"
         "  active: [...feed.activeTasks], lastState: states[states.length - 1],\n"
-        "  stepsSettled: view.stepsSettled, raw: view._rawText,\n"
+        "  stepsSettled: view.steps.settled, raw: view._rawText,\n"
         "  body: view.body?.innerHTML || '',\n"
         "}));"
     )
@@ -1230,7 +1230,8 @@ def test_concurrent_running_state_stays_until_all_tasks_settle() -> None:
         "emit('final', 'a', { text: 'done A' });\n"
         "const afterA = states[states.length - 1];\n"
         "emit('need_decision', 'b', { approval_id: 'ap1', text: 'ok?' });\n"
-        "const decisionLabel = feed.turns.get('b').stepsToggle.textContent;\n"
+        "const bView = feed.turns.get('b');\n"
+        "const decisionLabel = bView.steps.toggle.textContent;\n"
         "emit('state_sync', 'b', { state: 'decided', source: 'feishu' });\n"
         "emit('final', 'b', { text: 'done B' });\n"
         "process.stdout.write(JSON.stringify({ afterA, decisionLabel, states }));"
