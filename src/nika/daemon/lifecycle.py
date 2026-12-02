@@ -27,7 +27,6 @@ from ..config import (
     load_nika_config,
     load_secrets_env,
 )
-from ..contracts import DispatchMode
 from ..db import NikaLedger
 from ..delivery import SchedulerDeps
 from ..eval.runner import (
@@ -135,7 +134,6 @@ class _ServeResources:
     provider_http: httpx.AsyncClient | None = None
     provider_cleanup_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     config_reload_tasks: set[asyncio.Task[None]] = field(default_factory=set)
-    pending_mode_task: asyncio.Task[None] | None = None
 
 
 def _load_serve_assets(
@@ -212,45 +210,9 @@ def _track_replaced_provider(
     task.add_done_callback(resources.provider_cleanup_tasks.discard)
 
 
-def _cancel_pending_mode_switch(resources: _ServeResources) -> None:
-    pending = resources.pending_mode_task
-    resources.pending_mode_task = None
-    if pending is not None and not pending.done():
-        pending.cancel()
-
-
-def _defer_dispatch_mode_switch(
-    resources: _ServeResources,
-    sched: NikaScheduler,
-    *,
-    mode: DispatchMode,
-    reload_lock: asyncio.Lock,
-    wait_for: Sequence[asyncio.Task[None]],
-) -> None:
-    async def _apply() -> None:
-        await asyncio.gather(*wait_for, return_exceptions=True)
-        try:
-            while True:
-                async with reload_lock:
-                    active = sched.active_tasks
-                    if not active:
-                        sched.set_dispatch_mode(mode)
-                        return
-                await asyncio.gather(*active, return_exceptions=True)
-        finally:
-            if resources.pending_mode_task is asyncio.current_task():
-                resources.pending_mode_task = None
-
-    task = asyncio.create_task(_apply())
-    resources.pending_mode_task = task
-    resources.provider_cleanup_tasks.add(task)
-    task.add_done_callback(resources.provider_cleanup_tasks.discard)
-
-
 async def _stop_serve_background(
     resources: _ServeResources, loop: asyncio.AbstractEventLoop
 ) -> None:
-    _cancel_pending_mode_switch(resources)
     if resources.hup_registered:
         loop.remove_signal_handler(signal.SIGHUP)
     if resources.poll_task is not None:
@@ -474,7 +436,6 @@ async def serve_async(
                     specialist_tools=specialist_tools,
                     specialist_mcp_configs=specialist_mcp_configs,
                     tool_disclosure=cfg.runtime.tool_disclosure,
-                    dispatch_mode=cfg.runtime.dispatch_mode,
                 )
             )
             _apply_boot_grants(runtime, cfg)
@@ -603,7 +564,6 @@ async def serve_async(
                         )
                         return
                     assert next_provider is not None
-                    _cancel_pending_mode_switch(resources)
                     deps = sched._deps
                     next_configured.runtime.handoff_sessions_from(deps.runtime)
                     deps.runtime = next_configured.runtime
@@ -615,22 +575,6 @@ async def serve_async(
                     sched._register_orchestration_tools()
                     _apply_boot_grants(deps.runtime, next_cfg)
                     sched.set_tool_disclosure(next_cfg.runtime.tool_disclosure)
-                    next_mode = next_cfg.runtime.dispatch_mode
-                    if previous_tasks and next_mode != sched.dispatch_mode:
-                        logger.info(
-                            "Defer dispatch_mode switch to '%s' until "
-                            "in-flight tasks finish",
-                            next_mode,
-                        )
-                        _defer_dispatch_mode_switch(
-                            resources,
-                            sched,
-                            mode=next_mode,
-                            reload_lock=reload_lock,
-                            wait_for=previous_tasks,
-                        )
-                    else:
-                        sched.set_dispatch_mode(next_mode)
                     resources.active_provider = next_provider
                     resources.provider_http = next_http
                     sched.set_provider(next_provider)

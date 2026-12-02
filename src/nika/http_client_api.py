@@ -13,14 +13,12 @@ from starlette.routing import Route
 from .contracts import (
     ControlAction,
     ControlActionKind,
-    DispatchMode,
     IngressEnvelope,
     IngressSource,
     ReplyKind,
     ReplyTarget,
     SpeakerContext,
     TaskKind,
-    TaskStatus,
 )
 from .http_auth import _require_web_auth
 from .http_errors import (
@@ -139,44 +137,15 @@ async def _dispatch_web_message(
     )
     if attachment_error is not None:
         return attachment_error
-    active = (
-        await deps.ledger.get_active_task(tk)
-        if deps.ledger is not None
-        else None
-    )
-    if (
-        deps.scheduler.dispatch_mode != DispatchMode.ORCHESTRATE
-        and active is not None
-        and active.status in (
-            TaskStatus.QUEUED,
-            TaskStatus.RUNNING,
-        )
-    ):
-        steer_text = text or (
-            "[附件: " + ", ".join(r.filename for r in refs) + "]"
-        )
-        res = await deps.scheduler.apply_control(
-            ControlAction(
-                action=ControlActionKind.STEER,
-                thread_key=tk,
-                source="web",
-                actor_id="web_owner",
-                text=steer_text,
-            )
-        )
-        return JSONResponse({"ok": res["ok"], "steered": True})
     envelope = _web_envelope(tk=tk, text=text, refs=refs, payload=payload)
-    if deps.scheduler.dispatch_mode == DispatchMode.ORCHESTRATE:
-        outcome = await deps.scheduler.ingest_with_outcome(envelope)
-        return JSONResponse(
-            {
-                "ok": True,
-                "task_id": outcome.task_id,
-                "steered": outcome.steered,
-            }
-        )
-    tid = await deps.scheduler.ingest(envelope)
-    return JSONResponse({"ok": True, "task_id": tid, "steered": False})
+    outcome = await deps.scheduler.ingest_with_outcome(envelope)
+    return JSONResponse(
+        {
+            "ok": True,
+            "task_id": outcome.task_id,
+            "steered": outcome.steered,
+        }
+    )
 
 
 def _agent_wire_dict(task: TaskRecord, focus: str) -> dict[str, Any]:
@@ -212,14 +181,9 @@ def _visible_turn_dicts(
     evs: Sequence[OutputEvent],
     *,
     after: int,
-    orchestrate: bool,
 ) -> list[dict[str, Any]]:
     visible = {e.task_id for e in evs} if after else None
-    kinds = (
-        {TaskKind.INGRESS, TaskKind.DISPATCH}
-        if orchestrate
-        else {TaskKind.INGRESS}
-    )
+    kinds = {TaskKind.INGRESS, TaskKind.DISPATCH}
     return [
         _turn_wire_dict(t)
         for t in tasks
@@ -267,7 +231,6 @@ class ClientThreadApi:
                     "turns": [],
                     "agents": [],
                     "focus_specialist": "main",
-                    "dispatch_mode": DispatchMode.HANDOFF,
                 }
             )
         tk = str(request.path_params["thread_key"])
@@ -276,16 +239,10 @@ class ClientThreadApi:
         thread = await deps.ledger.get_thread(tk)
         focus = thread.focus_specialist if thread is not None else "main"
         agents = await _card_agents_payload(deps.ledger, tk=tk, focus=focus)
-        mode = (
-            deps.scheduler.dispatch_mode
-            if deps.scheduler is not None
-            else DispatchMode.HANDOFF
-        )
         turns = _visible_turn_dicts(
             await deps.ledger.list_tasks_for_thread(tk),
             evs,
             after=after,
-            orchestrate=mode == DispatchMode.ORCHESTRATE,
         )
         return JSONResponse(
             {
@@ -293,7 +250,6 @@ class ClientThreadApi:
                 "turns": turns,
                 "agents": agents,
                 "focus_specialist": focus,
-                "dispatch_mode": mode,
             }
         )
 

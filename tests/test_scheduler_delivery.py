@@ -198,56 +198,6 @@ class _stage3_ConsultAndDepthProvider:
         )
 
 
-class _stage3_FollowupAndHandoffProvider:
-    def __init__(self) -> None:
-        self.specialists_called: list[str] = []
-
-    async def complete(
-        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
-    ) -> ModelResponse:
-        del attempt, cancel
-        sys_p = request.messages[0].content or ""
-        user_p = request.messages[-1].content or ""
-        is_coder = "你是 coder" in sys_p
-        self.specialists_called.append("coder" if is_coder else "main")
-        if not is_coder:
-            if "修代码" in user_p:
-                return ModelResponse(
-                    tool_calls=(
-                        ToolCall(
-                            "d_c",
-                            "dispatch_task",
-                            '{"specialist":"coder","goal":"fix module"}',
-                        ),
-                    ),
-                    finish_reason=FinishReason.TOOL_CALLS,
-                )
-            return ModelResponse(
-                content="main handled alarm", finish_reason=FinishReason.STOP
-            )
-        if "闹钟" in user_p:
-            return ModelResponse(
-                tool_calls=(
-                    ToolCall(
-                        "r_ho",
-                        "report_task",
-                        '{"status":"handoff","summary":"alarm for main"}',
-                    ),
-                ),
-                finish_reason=FinishReason.TOOL_CALLS,
-            )
-        return ModelResponse(
-            tool_calls=(
-                ToolCall(
-                    "r_ok",
-                    "report_task",
-                    '{"status":"done","summary":"coder fixed it"}',
-                ),
-            ),
-            finish_reason=FinishReason.TOOL_CALLS,
-        )
-
-
 def _stage3_coder_self_consult_step(
     tool_msgs: list[str],
 ) -> tuple[ModelResponse, str]:
@@ -416,41 +366,6 @@ async def test_consult_peer_clean_context_and_depth1_hard_cap(
         assert len(consults) == 1 and consults[0].depth == 1
 
 
-async def test_thread_1hop_followup_and_handoff_back_to_main(
-    tmp_path: Path,
-) -> None:
-    provider = _stage3_FollowupAndHandoffProvider()
-    async with _stage3_harness(tmp_path, provider) as h:
-        await h.feishu.handle_event(
-            FeishuInboundEvent(
-                "om_1", "ou_owner", "oc_1", thread_id="omt_h", text="修代码"
-            )
-        )
-        await h.sched.drain()
-        assert provider.specialists_called == ["main", "coder"]
-        provider.specialists_called.clear()
-        await h.feishu.handle_event(
-            FeishuInboundEvent(
-                "om_2", "ou_owner", "oc_1", thread_id="omt_h", text="再补个断言"
-            )
-        )
-        await h.sched.drain()
-        assert provider.specialists_called == ["coder"]
-        provider.specialists_called.clear()
-        await h.feishu.handle_event(
-            FeishuInboundEvent(
-                "om_3",
-                "ou_owner",
-                "oc_1",
-                thread_id="omt_h",
-                text="顺便定个明早闹钟",
-            )
-        )
-        await h.sched.drain()
-        assert provider.specialists_called == ["coder", "main"]
-        assert "main handled alarm" in h.tx.final_card_texts[-1]
-
-
 async def test_stage3_blind_review_regressions(tmp_path: Path) -> None:
     provider = _stage3_ConsultIsolationAndSelfBlockProvider()
     async with _stage3_harness(tmp_path, provider) as h:
@@ -556,7 +471,7 @@ async def test_consult_excludes_v2_mutations_and_accepts_string_pack_keys(
                 prompt="review only",
             )
         )
-        scoped, _ = sched._assemble_runtime_and_config(task, pack, ())
+        scoped, _ = sched._assemble_runtime_and_config(task, pack)
         visible = {spec.name for spec in scoped.catalog()}
         assert "read" in visible
         assert visible.isdisjoint(CONSULT_FORBIDDEN_TOOLS)
@@ -825,9 +740,9 @@ async def test_failed_turn_emits_error_and_updates_feishu_card(
         monkeypatch.setattr(st.sched._loop, "run", _failed_run)
         if failure_mode == "exception":
             with pytest.raises(RuntimeError, match="provider exploded"):
-                await st.sched._run_task(task, None, None)
+                await st.sched._run_task(task, None)
         else:
-            await st.sched._run_task(task, None, None)
+            await st.sched._run_task(task, None)
         latest = await st.ledger.get_task(task.task_id)
         assert latest is not None and latest.status == TaskStatus.FAILED
         assert latest.live_card_id == st.tx.created_cards[0][0]
@@ -872,7 +787,7 @@ async def test_failed_pocket_turn_uses_failure_callback_alert(
             )
 
         monkeypatch.setattr(st.sched._loop, "run", _failed_run)
-        await st.sched._run_task(task, None, None)
+        await st.sched._run_task(task, None)
         assert len(notices) == 1
         assert notices[0].target.notify_channel_id == "oc_owner"
         assert notices[0].alert_reason == "failed"
@@ -895,10 +810,7 @@ async def test_approval_resume_validates_id_and_grants_only_persisted_scope(
         await st.ledger.set_task_status(task.task_id, TaskStatus.NEED_DECISION)
         resumed: list[str] = []
 
-        def _fake_spawn(
-            child: TaskRecord, resume_input: str | None, input_id: str | None
-        ) -> None:
-            del resume_input, input_id
+        def _fake_spawn(child: TaskRecord) -> None:
             resumed.append(child.task_id)
 
         monkeypatch.setattr(st.sched, "_spawn_runner", _fake_spawn)
@@ -925,9 +837,10 @@ async def test_approval_resume_validates_id_and_grants_only_persisted_scope(
             )
         )
         assert approved["ok"] is True
-        assert resumed == [task.task_id]
-        resumed_task = await st.ledger.get_task(task.task_id)
+        assert len(resumed) == 1 and resumed[0] != task.task_id
+        resumed_task = await st.ledger.get_task(resumed[0])
         assert resumed_task is not None
+        assert resumed_task.session_id == task.session_id
         assert resumed_task.pending_approval_scope == ""
         assert st.runtime._approvals.get(task.session_id) == {
             "git_host_push": 1
@@ -1078,7 +991,7 @@ async def test_consult_omits_managed_mcp_runtimes(tmp_path: Path) -> None:
                 prompt="read-only review",
             )
         )
-        tools, _ = st.sched._assemble_runtime_and_config(task, pack, ())
+        tools, _ = st.sched._assemble_runtime_and_config(task, pack)
         assert isinstance(tools, OutermostToolRuntime)
         assert tools._managed == ()
 
@@ -1375,7 +1288,6 @@ async def test_orchestrate_dispatch_returns_to_main_and_reuses_session(
     provider = _OrchestrateReviewProvider()
     async with _stage3_harness(tmp_path, provider) as h:
         h.sched._deps.event_bus = OutputEventBus(h.ledger)
-        h.sched.set_dispatch_mode("orchestrate")
         await h.sched.ingest(
             IngressEnvelope(
                 event_id="web:orch_1",
@@ -1473,7 +1385,6 @@ async def test_orchestrate_switch_routes_to_resident_session_and_peer_handoff(
     provider = _SwitchAndPeerHandoffProvider()
     async with _stage3_harness(tmp_path, provider) as h:
         h.sched._deps.event_bus = OutputEventBus(h.ledger)
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:switch_card"
         await h.sched.ingest(
             IngressEnvelope(
@@ -1543,7 +1454,6 @@ async def test_orchestrate_recover_settles_running_child_before_parent(
 ) -> None:
     provider = _OrchestrateReviewProvider()
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:recover_card"
         await h.sched.ingest(
             IngressEnvelope(
@@ -1703,7 +1613,6 @@ async def test_orchestrate_stop_cascades_to_running_child_and_resets_focus(
 ) -> None:
     provider = _HangingCoderProvider()
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:stop_card"
         await h.sched.ingest(
             IngressEnvelope(
@@ -1749,7 +1658,6 @@ async def test_orchestrate_multiturn_resident_session_exports_single_record(
     db_path = tmp_path / "nika.db"
     provider = _OrchestrateReviewProvider()
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         await h.sched.ingest(
             IngressEnvelope(
                 event_id="web:exp_1",
@@ -1820,7 +1728,6 @@ async def test_orchestrate_dispatch_after_direct_chat_suppresses_external_final(
     provider = _DirectThenMainProvider()
     async with _stage3_harness(tmp_path, provider) as h:
         h.sched._deps.event_bus = OutputEventBus(h.ledger)
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:direct_then_main"
         await h.sched.ingest(
             IngressEnvelope(
@@ -1927,7 +1834,6 @@ async def test_orchestrate_child_handoff_promotes_target_and_keeps_focus(
     provider = _ChildHandoffProvider()
     async with _stage3_harness(tmp_path, provider) as h:
         h.sched._deps.event_bus = OutputEventBus(h.ledger)
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:child_handoff"
         await h.sched.ingest(
             IngressEnvelope(
@@ -2001,7 +1907,6 @@ async def test_orchestrate_focus_cas_preserves_manual_switch(
 ) -> None:
     provider = _BlockingCoderProvider()
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:cas_live"
         await h.sched.ingest(
             IngressEnvelope(
@@ -2031,7 +1936,6 @@ async def test_orchestrate_dispatch_busy_queue_runs_sequentially(
 ) -> None:
     provider = _BlockingCoderProvider(queue_followup=True)
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:busy_queue"
         await h.sched.ingest(
             IngressEnvelope(
@@ -2110,7 +2014,6 @@ async def test_orchestrate_main_explicit_handoff_spawns_target(
 ) -> None:
     provider = _MainHandoffProvider()
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:main_handoff"
         await h.sched.ingest(
             IngressEnvelope(
@@ -2131,7 +2034,6 @@ async def test_orchestrate_switch_missing_thread_returns_error(
 ) -> None:
     provider = _DirectThenMainProvider()
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         res = await h.sched.apply_control(
             ControlAction(
                 action=ControlActionKind.SWITCH,
@@ -2197,7 +2099,6 @@ async def test_orchestrate_child_streams_progress_to_parent_card(
     provider = _TwoStepCoderProvider(lambda: now.__setitem__(0, now[0] + 10))
     async with _stage3_harness(tmp_path, provider) as h:
         h.sched._deps.clock = lambda: now[0]
-        h.sched.set_dispatch_mode("orchestrate")
         await h.sched.ingest(
             IngressEnvelope(
                 event_id="feishu:om_card_share",
@@ -2267,7 +2168,6 @@ async def test_orchestrate_first_dispatch_does_not_hydrate_main_history(
 ) -> None:
     provider = _IsolationCheckProvider()
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:isolation"
         for eid, prompt in (
             ("web:iso_1", "user_secret_bg_123"),
@@ -2339,7 +2239,6 @@ async def test_orchestrate_child_need_decision_can_be_approved_by_id(
     provider = _NeedDecisionChildProvider()
     async with _stage3_harness(tmp_path, provider) as h:
         h.sched._deps.event_bus = OutputEventBus(h.ledger)
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:child_decide"
         await h.sched.ingest(
             IngressEnvelope(
@@ -2439,7 +2338,6 @@ async def test_orchestrate_stop_cancels_all_card_sessions_when_focus_moves(
 ) -> None:
     provider = _MultiBusyProvider()
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:multi_busy"
         await h.sched.ingest(
             IngressEnvelope(
@@ -2517,7 +2415,6 @@ async def test_orchestrate_default_handoff_reuses_main_session_and_emits_switch(
     provider = _DefaultHandoffProvider()
     async with _stage3_harness(tmp_path, provider) as h:
         h.sched._deps.event_bus = OutputEventBus(h.ledger)
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:default_ho"
         await h.sched.ingest(
             IngressEnvelope(
@@ -2589,7 +2486,6 @@ async def test_orchestrate_steer_emits_event_for_history_replay(
     provider = _BlockingCoderProvider()
     async with _stage3_harness(tmp_path, provider) as h:
         h.sched._deps.event_bus = OutputEventBus(h.ledger)
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:steer_replay"
         await h.sched.ingest(
             IngressEnvelope(
@@ -2623,60 +2519,6 @@ async def test_orchestrate_steer_emits_event_for_history_replay(
         ]
         assert len(steers) == 1
         assert steers[0].payload["text"] == "steer note replay"
-
-
-async def test_handoff_mode_explicit_target_mints_fresh_session(
-    tmp_path: Path,
-) -> None:
-    provider = _MainHandoffProvider()
-    async with _stage3_harness(tmp_path, provider) as h:
-        tk = "web:legacy_target_ho"
-        old = await h.ledger.create_card_agent_task(
-            ChildTaskSpec(
-                parent_task_id=None,
-                origin_event_id="ev_old",
-                origin_call_id=None,
-                thread_key=tk,
-                kind=TaskKind.INGRESS,
-                specialist="coder",
-                depth=0,
-                prompt="old coder",
-            )
-        )
-        await h.ledger.settle_delivered(old.task_id, "fm_old", "done")
-        running = await h.ledger.create_card_agent_task(
-            ChildTaskSpec(
-                parent_task_id=None,
-                origin_event_id="ev_run",
-                origin_call_id=None,
-                thread_key=tk,
-                kind=TaskKind.INGRESS,
-                specialist="coder",
-                depth=0,
-                prompt="running coder",
-            )
-        )
-        await h.ledger.set_task_status(running.task_id, TaskStatus.RUNNING)
-        await h.sched.ingest(
-            IngressEnvelope(
-                event_id="web:lth_1",
-                source="web",
-                thread_key=tk,
-                prompt="handoff to coder",
-                requested_specialist="main",
-                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
-            )
-        )
-        await h.sched.drain()
-        assert provider.coder_calls == 1
-        tasks = await h.ledger.list_tasks_for_thread(tk)
-        ho = next(
-            t
-            for t in tasks
-            if t.kind == TaskKind.DISPATCH and str(t.specialist) == "coder"
-        )
-        assert ho.session_id != running.session_id
-        assert ho.session_id != old.session_id
 
 
 class _FeishuSharedCardProvider:
@@ -2772,7 +2614,6 @@ async def test_orchestrate_child_need_decision_renders_feishu_approval_buttons(
 ) -> None:
     provider = _FeishuSharedCardProvider("decide")
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "feishu:thread:om_decide"
         await h.sched.ingest(_feishu_ingress(tk, "feishu:om_d1", "deploy"))
         await h.sched.drain()
@@ -2791,7 +2632,6 @@ async def test_orchestrate_direct_chat_does_not_finalize_parent_card(
 ) -> None:
     provider = _FeishuSharedCardProvider("block")
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "feishu:thread:om_shared"
         await h.sched.ingest(_feishu_ingress(tk, "feishu:om_s1", "start"))
         await asyncio.wait_for(provider.coder_started.wait(), timeout=5)
@@ -2819,7 +2659,6 @@ async def test_orchestrate_main_explicit_handoff_finalizes_owned_card(
 ) -> None:
     provider = _FeishuSharedCardProvider("main_handoff")
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "feishu:thread:om_mho"
         await h.sched.ingest(_feishu_ingress(tk, "feishu:om_m1", "handoff"))
         await h.sched.drain()
@@ -2833,7 +2672,6 @@ async def test_orchestrate_recover_interrupts_orphan_queued_dispatch(
 ) -> None:
     provider = _DirectThenMainProvider()
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:orphan_queued"
         await h.sched.ingest(
             IngressEnvelope(
@@ -2895,9 +2733,9 @@ async def test_run_session_continues_after_single_turn_failure(
     ran: list[str] = []
 
     async def _run_turn(
-        task: TaskRecord, resume_input: str | None, input_id: str | None
+        task: TaskRecord, input_id: str | None
     ) -> None:
-        del resume_input, input_id
+        del input_id
         ran.append(task.prompt)
         await ledger.set_task_status(task.task_id, TaskStatus.RUNNING)
         if task.prompt == "boom":
@@ -2974,7 +2812,6 @@ async def test_orchestrate_blocked_specialist_resumes_on_followup(
 ) -> None:
     provider = _BlockedThenResumeProvider()
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:blocked_resume"
         for eid, prompt in (
             ("web:br_1", "先做这个"),
@@ -3039,7 +2876,6 @@ async def test_orchestrate_child_default_handoff_does_not_duplicate_main_reply(
     provider = _ChildDefaultHandoffProvider()
     async with _stage3_harness(tmp_path, provider) as h:
         h.sched._deps.event_bus = OutputEventBus(h.ledger)
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "web:child_default_ho"
         await h.sched.ingest(
             IngressEnvelope(
@@ -3074,10 +2910,8 @@ async def test_wait_settled_does_not_busy_loop_after_wake_all(
         calls[0] += 1
         return await real_get(task_id)
 
-    async def _noop(
-        task: TaskRecord, resume_input: str | None, input_id: str | None
-    ) -> None:
-        del task, resume_input, input_id
+    async def _noop(task: TaskRecord, input_id: str | None) -> None:
+        del task, input_id
 
     try:
         t = await ledger.create_card_agent_task(
@@ -3136,7 +2970,6 @@ async def test_orchestrate_child_decision_keeps_focus_and_feishu_resume_replies(
 ) -> None:
     provider = _FeishuSharedCardProvider("decide")
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "feishu:thread:om_keep_focus"
         await h.sched.ingest(_feishu_ingress(tk, "feishu:om_kf1", "deploy"))
         await h.sched.drain()
@@ -3171,7 +3004,6 @@ async def test_orchestrate_peer_handoff_on_feishu_card_delivers_target_reply(
 ) -> None:
     provider = _ChildHandoffProvider()
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "feishu:thread:om_peer_ho"
         await h.sched.ingest(_feishu_ingress(tk, "feishu:om_ph1", "start"))
         await h.sched.drain()
@@ -3202,7 +3034,6 @@ async def test_orchestrate_direct_chat_after_card_finalized_sends_new_card(
 ) -> None:
     provider = _SlowDocSharedCardProvider()
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "feishu:thread:om_late_doc"
         await h.sched.ingest(_feishu_ingress(tk, "feishu:om_ld1", "start"))
         await asyncio.wait_for(provider.coder_started.wait(), timeout=5)
@@ -3234,7 +3065,6 @@ async def test_orchestrate_interrupted_recovery_releases_feishu_card_owner(
     tmp_path: Path,
 ) -> None:
     async with _stage4_stack(tmp_path) as st:
-        st.sched.set_dispatch_mode("orchestrate")
         tk = "feishu:dm:ev_rec_own"
         mid_id = await _stage4_seed_running_task(
             st.ledger,
@@ -3266,7 +3096,6 @@ async def test_orchestrate_direct_chat_on_degraded_card_sends_new_card(
 ) -> None:
     provider = _SlowDocSharedCardProvider()
     async with _stage3_harness(tmp_path, provider) as h:
-        h.sched.set_dispatch_mode("orchestrate")
         tk = "feishu:thread:om_deg_doc"
         await h.sched.ingest(_feishu_ingress(tk, "feishu:om_dd1", "start"))
         await asyncio.wait_for(provider.coder_started.wait(), timeout=5)

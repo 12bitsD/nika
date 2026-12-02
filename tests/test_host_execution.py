@@ -349,15 +349,23 @@ async def test_control_decide_approve_grants_resumed_turn_once(
             decision="approve",
             text="proceed",
         )
+        paused = await ledger.get_active_task("web:approve")
+        assert paused is not None
         approved = await sched.apply_control(approve_action)
         assert approved["ok"] is True
         await asyncio.wait_for(provider.started.wait(), timeout=1.0)
         assert runtime.has_approval(approved_sid, "lark_high_risk")
-        await ledger.set_task_status(
-            str(approved["task_id"]), TaskStatus.NEED_DECISION
+        replayed = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key="web:approve",
+                source="web",
+                decision="approve",
+                text="proceed",
+                approval_id=paused.task_id,
+            )
         )
-        replayed = await sched.apply_control(approve_action)
-        assert replayed["ok"] is True
+        assert replayed == {"ok": False, "action": "decide"}
         assert runtime.has_approval(approved_sid, "lark_high_risk")
         assert provider.calls == 1
         assert runner_calls == []
@@ -1063,7 +1071,7 @@ async def test_scheduler_outermost_refines_and_hooks_every_tool(
         assert decision.task is not None
         task = decision.task
         tools, _ = sched._assemble_runtime_and_config(
-            task, packs[SpecialistId.MAIN], ()
+            task, packs[SpecialistId.MAIN]
         )
         validated, issues = tools.validate(
             [
@@ -1172,7 +1180,7 @@ async def test_scheduler_applies_specialist_tool_and_mcp_config(
             )
         )
         assert decision.task is not None
-        tools, _ = sched._assemble_runtime_and_config(decision.task, pack, ())
+        tools, _ = sched._assemble_runtime_and_config(decision.task, pack)
         assert isinstance(tools, OutermostToolRuntime)
         names = {spec.name for spec in tools.catalog()}
         assert "alpha" in names
@@ -1233,7 +1241,7 @@ async def test_delivery_unknown_preserves_receipts_until_terminal_cleanup(
         runtime.record_wiki_receipt(task.session_id, "wiki-receipt")
         runtime.record_cloud_locked(task.session_id)
         runtime.grant_approval(task.session_id, "demo")
-        await sched._run_task(task, None, None)
+        await sched._run_task(task, None)
         blocked = await ledger.get_task(task.task_id)
         assert blocked is not None and blocked.status == TaskStatus.BLOCKED
         assert runtime.get_wiki_receipts(task.session_id) == ("wiki-receipt",)

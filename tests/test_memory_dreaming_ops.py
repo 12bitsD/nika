@@ -1156,9 +1156,9 @@ async def test_unsuccessful_turn_fails_task_releases_thread_and_prefix(
         assert dec.task is not None
         if failure_mode == "cancelled-error":
             with pytest.raises(asyncio.CancelledError):
-                await sched._run_task(dec.task, None, None)
+                await sched._run_task(dec.task, None)
         else:
-            await sched._run_task(dec.task, None, None)
+            await sched._run_task(dec.task, None)
         task = await ledger.get_task(dec.task.task_id)
         assert task is not None and task.status == TaskStatus.FAILED
         assert await ledger.get_active_task("web:cancelled") is None
@@ -2164,7 +2164,6 @@ def _write_reload_config(
     alias: str,
     mcp_name: str,
     work: Path,
-    dispatch_mode: str = "handoff",
 ) -> None:
     personal = home / "personal"
     memory = home / "memory"
@@ -2177,15 +2176,6 @@ def _write_reload_config(
         db_path=home / "serve.db",
         recorded=True,
         extra=f'''[providers.primary]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:9/v1"\napi_key_env = "ROUND10C_RELOAD_KEY"\n[models.fast]\nprovider = "primary"\nmodel_id = "m-fast"\n[models.reasoning]\nprovider = "primary"\nmodel_id = "m-reasoning"\n[specialists.main]\nmodel = "{alias}"\ntools = ["session_ctl"]\nmcp = ["{mcp_name}"]\n[wiki.work]\nroot_path = "{work}"\n[wiki.personal]\nroot_path = "{personal}"\n[workspace]\nroots = ["{home}"]\n[mcp.{mcp_name}]\ncommand = ["{mcp_name}-command"]\n''',
-    )
-    text = path.read_text(encoding="utf-8")
-    path.write_text(
-        text.replace(
-            "[runtime]\n",
-            f'[runtime]\ndispatch_mode = "{dispatch_mode}"\n',
-            1,
-        ),
-        encoding="utf-8",
     )
 
 
@@ -2433,13 +2423,11 @@ async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
             alias="reasoning",
             mcp_name="second",
             work=second_work,
-            dispatch_mode="orchestrate",
         )
         os.kill(os.getpid(), signal.SIGHUP)
         await wait_for_condition(
             lambda: deps.provider is not first_provider and bool(reconfigured)
         )
-        assert schedulers[0].dispatch_mode == "handoff"
         assert first_provider not in closed_providers
         assert deps.runtime is not first_runtime
         assert deps.packs is not first_packs
@@ -2456,12 +2444,7 @@ async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
         assert engine._wiki.get("work").root_path == second_work
         blocker.set()
         await blocked_task
-        await wait_for_condition(
-            lambda: (
-                first_provider in closed_providers
-                and schedulers[0].dispatch_mode == "orchestrate"
-            )
-        )
+        await wait_for_condition(lambda: first_provider in closed_providers)
     finally:
         blocker.set()
         if blocked_task is not None:
@@ -2471,48 +2454,6 @@ async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
     assert deps.provider in closed_providers
 
 
-async def test_deferred_dispatch_mode_switch_is_superseded() -> None:
-    from nika.contracts import DispatchMode
-    from nika.daemon.lifecycle import (
-        _cancel_pending_mode_switch,
-        _defer_dispatch_mode_switch,
-        _ServeResources,
-    )
-
-    class _ModeStub:
-        def __init__(self) -> None:
-            self.dispatch_mode = DispatchMode.HANDOFF
-            self.active_tasks: tuple[asyncio.Task[None], ...] = ()
-
-        def set_dispatch_mode(self, mode: str) -> None:
-            self.dispatch_mode = mode  # type: ignore[assignment]
-
-    resources = _ServeResources()
-    sched = _ModeStub()
-    lock = asyncio.Lock()
-    blocker = asyncio.Event()
-
-    async def _wait() -> None:
-        await blocker.wait()
-
-    bg = asyncio.create_task(_wait())
-    resources.sched = cast(Any, sched)
-    _defer_dispatch_mode_switch(
-        resources,
-        cast(Any, sched),
-        mode=DispatchMode.ORCHESTRATE,
-        reload_lock=lock,
-        wait_for=(bg,),
-    )
-    _cancel_pending_mode_switch(resources)
-    blocker.set()
-    await bg
-    await asyncio.gather(
-        *resources.provider_cleanup_tasks, return_exceptions=True
-    )
-    assert sched.dispatch_mode == DispatchMode.HANDOFF
-
-
 async def test_open_card_tasks_block_dreaming_and_purge(tmp_path: Path) -> None:
     from nika.contracts import IngressSource
     from nika.db import ChildTaskSpec
@@ -2520,7 +2461,7 @@ async def test_open_card_tasks_block_dreaming_and_purge(tmp_path: Path) -> None:
     ledger = NikaLedger(tmp_path / "lifecycle_guard.db")
     try:
         tk = "web:guard_card"
-        dec = await ledger.accept_card_ingress(
+        dec = await ledger.accept_ingress(
             IngressEnvelope(
                 event_id="web:g1",
                 source=IngressSource.WEB,

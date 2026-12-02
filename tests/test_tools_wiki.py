@@ -499,7 +499,9 @@ async def test_dispatch_preserves_child_active_task_and_single_dm_card(
         await asyncio.wait_for(router.slow_coder.started.wait(), timeout=2.0)
         await asyncio.sleep(0.05)
         active = await ledger.get_active_task("feishu:thread:omt_ex")
-        assert active is not None and active.specialist == SpecialistId.CODER
+        assert active is not None and active.specialist == SpecialistId.MAIN
+        focus = await ledger.get_focus_specialist("feishu:thread:omt_ex")
+        assert focus == "coder"
         await sched.stop("feishu:thread:omt_ex")
         await sched.drain()
         router.coder_block = False
