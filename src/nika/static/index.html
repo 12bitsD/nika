@@ -217,6 +217,7 @@ try {
         <span class="field-label">新增 / 编辑模型别名</span>
         <button type="button" id="modelCfgRemoteBtn" class="ghost-btn sm">从网关拉取模型列表</button>
       </div>
+      <div id="modelCfgStatus" class="muted model-cfg-status" role="status"></div>
       <div class="model-cfg-grid">
         <label class="field-label model-cfg-id-field">模型 ID
           <input id="modelCfgId" class="text-input" placeholder="选择或输入模型 ID，如 kimi-k3" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="modelCfgSuggest" aria-autocomplete="list" />
@@ -236,7 +237,13 @@ try {
         <label class="model-cfg-check"><input id="modelCfgVision" type="checkbox" /> 支持视觉（图片直通）</label>
         <button type="button" id="modelCfgSaveBtn" class="btn primary sm">保存模型</button>
       </div>
-      <div id="modelCfgStatus" class="muted model-cfg-status" role="status"></div>
+    </div>
+    <div id="modelCfgRemoteSection" class="model-cfg-list-wrap hidden">
+      <div class="model-cfg-row-head">
+        <span class="field-label">网关可选模型</span>
+        <span class="muted">点击「＋ 添加」填入表单，保存后进入已配置列表</span>
+      </div>
+      <div id="modelCfgRemoteList" class="model-cfg-list model-cfg-remote-list"></div>
     </div>
     <div class="model-cfg-list-wrap">
       <div class="field-label">已配置模型</div>

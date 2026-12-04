@@ -7,6 +7,8 @@ const DEFAULT_IDS = {
   vision: 'modelCfgVision',
   fallback: 'modelCfgFallback',
   suggest: 'modelCfgSuggest',
+  remoteSection: 'modelCfgRemoteSection',
+  remoteList: 'modelCfgRemoteList',
   status: 'modelCfgStatus',
   closeBtn: 'modelCfgCloseBtn',
   saveBtn: 'modelCfgSaveBtn',
@@ -283,7 +285,60 @@ export class ModelSettingsController {
       '无降级',
     );
     this.renderList();
-    this.setStatus('保存后立即生效，无需重启；通过 /model 随时切换。');
+    this.renderRemoteList();
+    const baseHint = '保存后立即生效，无需重启；通过 /model 随时切换。';
+    this.setStatus(
+      this.remoteModels.length
+        ? '已拉取 ' + String(this.remoteModels.length) + ' 个网关模型 · ' + baseHint
+        : baseHint,
+    );
+  }
+
+  renderRemoteList() {
+    const section = this.els.remoteSection;
+    const list = this.els.remoteList;
+    list.textContent = '';
+    if (!this.remoteModels.length) {
+      section.classList.add('hidden');
+      return;
+    }
+    section.classList.remove('hidden');
+    const configured = new Map(
+      (this.data.models || []).map((m) => [m.model_id, m.alias]),
+    );
+    this.remoteModels.forEach((id) => {
+      list.appendChild(this.buildRemoteRow(id, configured.get(id) || ''));
+    });
+  }
+
+  buildRemoteRow(id, configuredAlias) {
+    const row = this.doc.createElement('div');
+    const isConfigured = Boolean(configuredAlias);
+    row.className =
+      'model-cfg-row model-cfg-remote-row' +
+      (isConfigured ? ' configured' : '');
+    const meta = this.doc.createElement('div');
+    meta.className = 'model-cfg-meta';
+    meta.textContent = isConfigured ? id + '  →  ' + configuredAlias : id;
+    row.appendChild(meta);
+    if (isConfigured) {
+      const badge = this.doc.createElement('span');
+      badge.className = 'model-cfg-badge';
+      badge.textContent = '✓ 已配置';
+      row.appendChild(badge);
+      return row;
+    }
+    const addBtn = this.actionBtn('＋ 添加', (e) => {
+      e?.stopPropagation?.();
+      this._aliasTouched = false;
+      this.pickRemote(id);
+    });
+    row.appendChild(addBtn);
+    row.onclick = () => {
+      this._aliasTouched = false;
+      this.pickRemote(id);
+    };
+    return row;
   }
 
   renderList() {
@@ -360,10 +415,13 @@ export class ModelSettingsController {
       return;
     }
     this.remoteModels = data.models || [];
+    this.els.remoteBtn.textContent =
+      '刷新网关列表 (' + String(this.remoteModels.length) + ')';
+    this.renderRemoteList();
     this.openSuggest();
     this.setStatus(
       '已拉取 ' + String(this.remoteModels.length) +
-        ' 个网关模型：输入关键字过滤，↑↓ 选择，也可直接填写自定义 ID。',
+        ' 个网关模型：可在下方列表点「＋ 添加」，或在输入框过滤选择。',
     );
   }
 
