@@ -319,6 +319,61 @@ class ClientThreadApi:
         )
         return JSONResponse(res)
 
+    async def _focused_role(self, tk: str, explicit: str = "") -> str:
+        if explicit.strip():
+            return explicit.strip()
+        if self._deps.ledger is not None:
+            focus = await self._deps.ledger.get_focus_specialist(tk)
+            if focus:
+                return focus
+        return "main"
+
+    async def get_model(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.model_router is None:
+            return JSONResponse(
+                {"error": "model_routing_unavailable"}, status_code=503
+            )
+        tk = str(request.path_params["thread_key"])
+        role = await self._focused_role(
+            tk, request.query_params.get("specialist", "")
+        )
+        target = deps.model_router.for_specialist(role, "fast")
+        return JSONResponse(target.describe_models())
+
+    async def post_model(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.model_router is None:
+            return JSONResponse(
+                {"error": "model_routing_unavailable"}, status_code=503
+            )
+        raw_body, within_limit = await _read_bounded_body(
+            request, _MAX_CLIENT_JSON_BYTES
+        )
+        if not within_limit:
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
+        payload, ok = _parse_json_object(raw_body)
+        if not ok:
+            return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
+        tk = str(request.path_params["thread_key"])
+        role = await self._focused_role(tk, _str_field(payload, "specialist"))
+        alias = _str_field(payload, "model")
+        try:
+            info = deps.model_router.for_specialist(role, "fast").switch_model(
+                alias
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400
+            )
+        return JSONResponse({"ok": True, **info})
+
     async def stream_events(self, request: Request) -> Response:
         deps = self._deps
         deny = _require_web_auth(deps, request)
@@ -365,5 +420,15 @@ class ClientThreadApi:
                 "/api/threads/{thread_key:path}/events",
                 self.stream_events,
                 methods=["GET"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/model",
+                self.get_model,
+                methods=["GET"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/model",
+                self.post_model,
+                methods=["POST"],
             ),
         ]

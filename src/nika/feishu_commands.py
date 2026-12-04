@@ -14,6 +14,7 @@ HELP_TEXT = (
     "- `/new`：归档当前话题，下一条消息开启全新会话\n"
     "- `/stop`：停止当前任务卡上的所有执行\n"
     "- `/agent [角色]`：查看或切换对话分身（如 `/agent coder`）\n"
+    "- `/model [别名]`：查看或切换当前分身的模型（如 `/model k28`）\n"
     "- `/ws [目录]`：查看或切换当前工作区\n"
     "- `/archive`：归档当前话题\n"
     "- `/help`：查看本帮助"
@@ -104,6 +105,43 @@ async def _cmd_archive(
     return "当前话题无需归档。"
 
 
+def _model_router_for(scheduler: Any, ledger: Any) -> Any:
+    del ledger
+    deps = getattr(scheduler, "_deps", None)
+    router = getattr(deps, "provider", None) if deps is not None else None
+    if router is not None and hasattr(router, "describe_models"):
+        return router
+    return None
+
+
+async def _cmd_model(arg: str, tk: str, scheduler: Any, ledger: Any) -> str:
+    router = _model_router_for(scheduler, ledger)
+    if router is None:
+        return "当前未启用多模型路由（[models]），暂不支持 `/model` 切换。"
+    role = "main"
+    if ledger is not None:
+        role = (await ledger.get_focus_specialist(tk)) or "main"
+    target = router.for_specialist(role, "fast")
+    if not arg:
+        info = target.describe_models()
+        options = " / ".join(
+            f"`{m['alias']}`（{m['model_id']}）" for m in info["available"]
+        )
+        cur = f"`{info['model']}`（{info['model_id']}）"
+        return (
+            f"🧠 当前 {specialist_label(role)} 模型：{cur}\n"
+            f"可切换：{options}\n用法：`/model <别名>`（下轮生效）"
+        )
+    try:
+        info = target.switch_model(arg)
+    except ValueError as exc:
+        return f"切模型失败：{exc}"
+    return (
+        f"🧠 已把 {specialist_label(role)} 的模型切到 `{info['model']}`"
+        f"（{info['model_id']}），下一轮生效。"
+    )
+
+
 async def handle_feishu_slash_command(
     cleaned_text: str,
     *,
@@ -140,4 +178,6 @@ async def handle_feishu_slash_command(
         )
     if name == "/ws":
         return await _cmd_workspace(arg, thread_key, ledger)
+    if name == "/model":
+        return await _cmd_model(arg, thread_key, scheduler, ledger)
     return f"未知命令 `{name}`，发 `/help` 查看可用命令。"

@@ -1917,3 +1917,38 @@ def test_final_i6_web_sync_copy_hides_paths_and_dedups_resume() -> None:
     )
     assert all("/secret/a.txt" not in s and "sys:" not in s for s in out["sys"])
     assert out["btns"] == 1
+
+
+def test_web_model_palette_and_slash_switch() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        f"import {{ SlashCommandRouter }} from '{_STATIC}slash_commands.js';\n"
+        "const overlay = new FakeEl();\n"
+        "const input = new FakeEl();\n"
+        "const list = new FakeEl();\n"
+        "overlay.classList.add('hidden');\n"
+        "const switched = [];\n"
+        "const pal = new CommandPalette(fakeDoc, { overlay, input, list }, {\n"
+        "  getContext: () => ({ specialist: 'main' }),\n"
+        "  modelItems: async () => [\n"
+        "    { label: '● fast · kimi-k3.1-pro (当前)', hint: 'main', run: () => {} },\n"
+        "    { label: '○ k28 · kimi-k2.8-highspeed', hint: 'main', run: () => switched.push('k28') },\n"
+        "  ],\n"
+        "  refreshThreads: () => {},\n"
+        "  commands: () => [], starterItems: () => [], sessionItems: () => [],\n"
+        "});\n"
+        "pal.open('model');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const labels = pal.items.map((i) => i.label);\n"
+        "if (pal.items[1]) pal.items[1].run();\n"
+        "const router = new SlashCommandRouter({}, {\n"
+        "  openPalette: (m) => switched.push('palette:' + m),\n"
+        "  switchModel: (alias) => switched.push('slash:' + alias),\n"
+        "  slashCommands: () => [],\n"
+        "});\n"
+        "router.execute('/model k28');\n"
+        "router.execute('/model');\n"
+        "process.stdout.write(JSON.stringify({ labels, switched }));"
+    )
+    assert any("kimi-k3.1-pro" in s for s in out["labels"])
+    assert out["switched"] == ["k28", "slash:k28", "palette:model"]

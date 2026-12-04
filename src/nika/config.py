@@ -49,8 +49,8 @@ RESERVED_CONFIG_FIELDS: Mapping[str, str] = MappingProxyType(
             "Reserved for a future file log sink; daemon logs currently use stderr."
         ),
         "models.*.vision": (
-            "Reserved for multimodal model selection; provider requests do not "
-            "currently consume this flag."
+            "Consumed by VisionModelProvider to expand local image attachments "
+            "into native multimodal request blocks."
         ),
         "wiki.*.scope": (
             "Reserved descriptive metadata; registry queries currently use "

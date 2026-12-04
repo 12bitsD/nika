@@ -5,6 +5,7 @@ const PLACEHOLDERS = {
   sessions: '搜索会话…',
   theme: '选择界面主题…',
   agent: '选择执行分身…',
+  model: '切换当前分身模型…',
   source: '按来源筛选会话…',
   root: '搜索会话、快捷指令或命令…',
 };
@@ -23,10 +24,13 @@ export class CommandPalette {
     this.builders = {
       theme: () => this.themeItems(),
       agent: () => this.agentItems(),
+      model: () => this.modelItems(),
       source: () => this.sourceItems(),
       sessions: () => this.actions.sessionItems(),
       root: () => this.rootItems(),
     };
+    this._modelCache = [];
+    this._modelSeq = 0;
   }
 
   isOpen() {
@@ -47,6 +51,21 @@ export class CommandPalette {
     if (mode === 'root' || mode === 'sessions') {
       this.actions.refreshThreads();
     }
+    if (mode === 'model') {
+      const seq = ++this._modelSeq;
+      Promise.resolve(this.actions.modelItems?.() || []).then((items) => {
+        if (this.mode === 'model' && seq === this._modelSeq) {
+          this._modelCache = items;
+          this.render();
+        }
+      });
+    }
+  }
+
+  modelItems() {
+    return this._modelCache.length
+      ? this._modelCache
+      : [{ label: '正在加载可用模型…', hint: '', run: () => {} }];
   }
 
   close() {

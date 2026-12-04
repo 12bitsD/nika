@@ -392,6 +392,7 @@ def _build_serve_http(
     status_provider: Callable[[], dict[str, Any]],
     feishu_allowlist: frozenset[str] = frozenset(),
     feishu_transport: FeishuTransport | None = None,
+    model_router: Any | None = None,
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
@@ -414,6 +415,7 @@ def _build_serve_http(
             attachments=attachments,
             feishu_transport=feishu_transport,
             feishu_allowlist=allow,
+            model_router=model_router,
             status_provider=status_provider,
         )
     )
@@ -426,12 +428,17 @@ async def _log_budget_alert(total: float, warn: float) -> None:
 def _build_routing_provider_graph(
     config: NikaConfig, env: Mapping[str, str], ledger: NikaLedger
 ) -> tuple[RoutingModelProvider, Callable[[str], ModelProvider]]:
+    from ..model_routes import ModelRouteStore
+
     main = RoutingModelProvider.from_config(
         config,
         env,
         specialist="main",
         usage_recorder=ledger.record_usage,
         budget_alert=_log_budget_alert,
+        route_store=ModelRouteStore(
+            config.runtime.home_dir / "model_routes.toml"
+        ),
     )
     if not main.has_usable_backend():
         raise ValueError("No usable model backend for specialist 'main'")
