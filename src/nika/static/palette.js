@@ -1,11 +1,12 @@
+import { isImeComposing } from './controls.js';
 import { AGENTS, SOURCES, THEMES } from './store.js';
 
 const PLACEHOLDERS = {
-  sessions: 'search sessions…',
-  theme: 'choose a theme…',
-  agent: 'choose a specialist…',
-  source: 'filter session source…',
-  root: 'search sessions, prompts or commands…',
+  sessions: '搜索会话…',
+  theme: '选择界面主题…',
+  agent: '选择执行分身…',
+  source: '按来源筛选会话…',
+  root: '搜索会话、快捷指令或命令…',
 };
 
 export class CommandPalette {
@@ -18,6 +19,7 @@ export class CommandPalette {
     this.index = 0;
     this.slashMatches = [];
     this.slashIndex = 0;
+    this.previousFocus = null;
     this.builders = {
       theme: () => this.themeItems(),
       agent: () => this.agentItems(),
@@ -32,6 +34,9 @@ export class CommandPalette {
   }
 
   open(mode = 'root') {
+    if (!this.isOpen() || !this.previousFocus) {
+      this.previousFocus = this.doc.activeElement || null;
+    }
     this.mode = mode;
     this.index = 0;
     this.els.overlay.classList.remove('hidden');
@@ -45,7 +50,19 @@ export class CommandPalette {
   }
 
   close() {
+    if (!this.isOpen()) {
+      return;
+    }
     this.els.overlay.classList.add('hidden');
+    const prev = this.previousFocus;
+    this.previousFocus = null;
+    const canRestore =
+      prev && typeof prev.focus === 'function' && prev.isConnected !== false;
+    if (canRestore) {
+      prev.focus();
+    } else {
+      this.actions.focusComposer?.();
+    }
   }
 
   rootItems() {
@@ -59,12 +76,11 @@ export class CommandPalette {
   themeItems() {
     const current = this.actions.getContext().theme;
     return THEMES.map((t) => ({
-      label: (t.id === current ? '● ' : '○ ') + t.id + ' — ' + t.label,
-      hint: t.hint,
+      label: (t.id === current ? '● ' : '○ ') + t.label,
+      hint: t.id + ' · ' + t.hint,
       run: () => {
         this.actions.applyTheme(t.id);
         this.close();
-        this.actions.focusComposer();
       },
     }));
   }
@@ -72,12 +88,11 @@ export class CommandPalette {
   agentItems() {
     const current = this.actions.getContext().specialist || 'main';
     return AGENTS.map((agent) => ({
-      label: '[' + agent + ']' + (current === agent ? ' · current' : ''),
+      label: agent + (current === agent ? ' · 当前' : ''),
       hint: 'specialist',
       run: () => {
         this.actions.setSpecialist(agent);
         this.close();
-        this.actions.focusComposer();
       },
     }));
   }
@@ -101,22 +116,25 @@ export class CommandPalette {
       return all;
     }
     return all.filter((it) => {
+      if (it.serverQuery && it.serverQuery === query) {
+        return true;
+      }
       return (it.label + ' ' + it.hint).toLowerCase().includes(query);
     });
   }
 
   render() {
     this.items = this.collectItems();
-    if (this.index >= this.items.length) {
-      this.index = Math.max(0, this.items.length - 1);
-    }
+    const maxIdx = Math.max(0, this.items.length - 1);
+    this.index = Math.max(0, Math.min(this.index, maxIdx));
     const list = this.els.list;
     list.innerHTML = '';
     if (!this.items.length) {
       const empty = this.doc.createElement('div');
       empty.className = 'palette-section';
-      empty.textContent = 'no matches';
+      empty.textContent = '没有匹配结果';
       list.appendChild(empty);
+      this.els.input.removeAttribute?.('aria-activedescendant');
       return;
     }
     let lastSection = '';
@@ -133,15 +151,19 @@ export class CommandPalette {
       list.appendChild(this.buildRow(item, i, list));
     });
     const active = list.querySelector('.palette-item.active');
-    if (active && active.scrollIntoView) {
-      active.scrollIntoView({ block: 'nearest' });
+    if (active) {
+      this.els.input.setAttribute('aria-activedescendant', active.id);
+      active.scrollIntoView?.({ block: 'nearest' });
     }
   }
 
   buildRow(item, i, list) {
     const row = this.doc.createElement('div');
-    row.className = 'palette-item' + (i === this.index ? ' active' : '');
+    const active = i === this.index;
+    row.id = 'pal-opt-' + String(i);
+    row.className = 'palette-item' + (active ? ' active' : '');
     row.setAttribute('role', 'option');
+    row.setAttribute('aria-selected', active ? 'true' : 'false');
     const main = this.doc.createElement('span');
     main.className = 'item-main';
     main.textContent = item.label;
@@ -152,8 +174,11 @@ export class CommandPalette {
     row.onmouseenter = () => {
       this.index = i;
       list.querySelectorAll('.palette-item').forEach((el, j) => {
-        el.classList.toggle('active', j === i);
+        const on = j === i;
+        el.classList.toggle('active', on);
+        el.setAttribute('aria-selected', on ? 'true' : 'false');
       });
+      this.els.input.setAttribute('aria-activedescendant', row.id);
     };
     row.onclick = () => {
       item.run();
@@ -162,8 +187,14 @@ export class CommandPalette {
   }
 
   handleKey(event) {
+    if (isImeComposing(event)) {
+      return;
+    }
     const key = event.key;
-    if (key === 'ArrowDown') {
+    if (key === 'Tab') {
+      event.preventDefault();
+      this.els.input.focus();
+    } else if (key === 'ArrowDown') {
       event.preventDefault();
       this.index = Math.min(this.index + 1, this.items.length - 1);
       this.render();
@@ -176,6 +207,7 @@ export class CommandPalette {
       this.items[this.index]?.run();
     } else if (key === 'Escape') {
       event.preventDefault();
+      event.stopPropagation?.();
       this.backOrClose();
     }
   }
@@ -186,7 +218,6 @@ export class CommandPalette {
       return;
     }
     this.close();
-    this.actions.focusComposer();
   }
 
   updateSlash(value) {
@@ -199,24 +230,29 @@ export class CommandPalette {
     const prefix = value.trim();
     this.slashMatches = this.actions
       .slashCommands()
-      .filter((c) => c.cmd.trim().startsWith(prefix));
+      .filter((c) => c.cmd.startsWith(prefix));
     this.slashIndex = 0;
     this.renderSlash();
   }
 
   renderSlash() {
     const menu = this.els.slashMenu;
+    const input = this.doc.getElementById('msgInput');
     if (!this.slashMatches.length) {
       this.hideSlash();
       return;
     }
     menu.innerHTML = '';
     this.slashMatches.forEach((c, i) => {
+      const active = i === this.slashIndex;
       const row = this.doc.createElement('div');
-      row.className = 'slash-item' + (i === this.slashIndex ? ' active' : '');
+      row.id = 'slash-opt-' + String(i);
+      row.className = 'slash-item' + (active ? ' active' : '');
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', active ? 'true' : 'false');
       const cmd = this.doc.createElement('span');
       cmd.className = 'cmd';
-      cmd.textContent = c.cmd.trim();
+      cmd.textContent = c.cmd;
       const desc = this.doc.createElement('span');
       desc.className = 'muted';
       desc.textContent = c.desc;
@@ -228,11 +264,17 @@ export class CommandPalette {
       menu.appendChild(row);
     });
     menu.classList.remove('hidden');
+    input?.setAttribute('aria-expanded', 'true');
+    const activeId = 'slash-opt-' + String(this.slashIndex);
+    input?.setAttribute('aria-activedescendant', activeId);
   }
 
   hideSlash() {
     this.slashMatches = [];
     this.els.slashMenu.classList.add('hidden');
+    const input = this.doc.getElementById('msgInput');
+    input?.setAttribute('aria-expanded', 'false');
+    input?.removeAttribute?.('aria-activedescendant');
   }
 
   pickSlash(i) {
@@ -254,26 +296,28 @@ export class CommandPalette {
     if (!this.slashMatches.length) {
       return false;
     }
-    if (event.key === 'ArrowDown') {
-      event.preventDefault();
-      this.moveSlash(1);
-      return true;
-    }
-    if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      this.moveSlash(-1);
-      return true;
-    }
-    if (event.key === 'Tab') {
+    const key = event.key;
+    const enter = key === 'Enter' && !event.shiftKey && !isImeComposing(event);
+    const actions = {
+      ArrowDown: () => this.moveSlash(1),
+      ArrowUp: () => this.moveSlash(-1),
+      Tab: () => this.pickSlash(this.slashIndex),
+      Escape: () => {
+        event.stopPropagation?.();
+        this.hideSlash();
+      },
+    };
+    if (enter) {
       event.preventDefault();
       this.pickSlash(this.slashIndex);
       return true;
     }
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      this.hideSlash();
-      return true;
+    const fn = actions[key];
+    if (!fn) {
+      return false;
     }
-    return false;
+    event.preventDefault();
+    fn();
+    return true;
   }
 }

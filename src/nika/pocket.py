@@ -16,7 +16,7 @@ import hmac
 import json
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -40,7 +40,7 @@ from .contracts import (
 )
 from .feishu import FeishuTransport, StopAndIngestTarget
 from .tool_actions import ActionSchema, ActionSpec
-from .tools import NikaToolRuntime
+from .tools import NikaToolRuntime, read_only_refiner
 
 POCKET_READ_METHODS = ("event.list", "todo.list")
 POCKET_METHODS = (
@@ -270,15 +270,7 @@ POCKET_TOOL_SPEC = ToolSpec(
 )
 
 
-def _refine_pocket_spec(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
-    """Downgrade read-only RPC methods to PARALLEL/READ_ONLY."""
-    if args.get("method") in POCKET_READ_METHODS:
-        return replace(
-            spec,
-            mode=ToolExecutionMode.PARALLEL,
-            effect=ToolEffect.READ_ONLY,
-        )
-    return spec
+_refine_pocket_spec = read_only_refiner(POCKET_READ_METHODS, field="method")
 
 
 def register_pocket_tools(

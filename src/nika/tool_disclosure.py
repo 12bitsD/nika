@@ -82,15 +82,34 @@ class DisclosureToolRuntime:
         | None = None,
     ) -> None:
         self._inner = inner
-        self._full = {s.name: s for s in inner.catalog()}
-        self._pinned = frozenset(pinned) & self._full.keys()
+        self._raw_pinned = frozenset(pinned)
         self._actions = dict(action_schemas or {})
+        self._hinted = hinted if hinted is not None else {}
+        self._refine = refine
+        self._full: dict[str, ToolSpec] = {}
+        self._pinned: frozenset[str] = frozenset()
+        self._outer: dict[str, ToolSpec] = {}
+        self._catalog: tuple[ToolSpec, ...] = ()
+        self._refresh_catalog()
+
+    def _refresh_catalog(self) -> None:
+        self._full = {s.name: s for s in self._inner.catalog()}
+        self._pinned = self._raw_pinned & self._full.keys()
         self._outer = {
             name: self._project(spec) for name, spec in self._full.items()
         }
         self._catalog = tuple(self._outer.values())
-        self._hinted = hinted if hinted is not None else {}
-        self._refine = refine
+
+    async def start(self) -> None:
+        start_fn = getattr(self._inner, "start", None)
+        if callable(start_fn):
+            await start_fn()
+            self._refresh_catalog()
+
+    async def close(self) -> None:
+        close_fn = getattr(self._inner, "close", None)
+        if callable(close_fn):
+            await close_fn()
 
     def _project(self, spec: ToolSpec) -> ToolSpec:
         if spec.name in self._pinned:
@@ -159,10 +178,12 @@ class DisclosureToolRuntime:
             issues.extend(call_issues)
             if item is not None:
                 validated.append(item)
+        if issues:
+            return (), tuple(issues)
         final = tuple(validated)
         if self._refine is not None and final:
             final = self._refine(final)
-        return final, tuple(issues)
+        return final, ()
 
     def _validate_pinned(
         self, call: ToolCall

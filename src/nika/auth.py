@@ -61,6 +61,8 @@ def verify_password_hash(password: str, encoded: str) -> bool:
         password_bytes = password.encode("utf-8")
     except (UnicodeEncodeError, ValueError):
         return False
+    if iters <= 0:
+        return False
     actual = hashlib.pbkdf2_hmac("sha256", password_bytes, salt, iters)
     return hmac.compare_digest(actual, expected)
 
@@ -111,6 +113,7 @@ class SingleUserAuth:
         self._clock = clock
         self._sessions: dict[str, float] = {}
         self._failures: dict[str, list[float]] = {}
+        self._next_session_expiry: float = float("inf")
         self._state_lock = threading.RLock()
 
     @classmethod
@@ -159,6 +162,9 @@ class SingleUserAuth:
         for token, expires_at in tuple(self._sessions.items()):
             if expires_at <= now:
                 self._sessions.pop(token, None)
+        self._next_session_expiry = min(
+            self._sessions.values(), default=float("inf")
+        )
 
     def _enforce_failure_cap_locked(self) -> None:
         while len(self._failures) > _MAX_TRACKED_IPS:
@@ -175,11 +181,19 @@ class SingleUserAuth:
             )
             self._sessions.pop(oldest, None)
 
+    @staticmethod
+    def _token_digest(token: str) -> str:
+        return hashlib.sha256(token.encode("ascii")).hexdigest()
+
     def _issue_session_locked(self, now: float) -> LoginOutcome:
         token = secrets.token_urlsafe(32)
         ttl_s = float(self._cfg.session_ttl_hours) * 3600.0
-        self._sessions[token] = now + ttl_s
+        exp = now + ttl_s
+        self._sessions[self._token_digest(token)] = exp
         self._enforce_session_cap_locked()
+        self._next_session_expiry = min(
+            self._sessions.values(), default=float("inf")
+        )
         return LoginOutcome(ok=True, status_code=200, token=token)
 
     def login(self, client_ip: str, password: str) -> LoginOutcome:
@@ -239,21 +253,24 @@ class SingleUserAuth:
         """Validate session cookie token and evict expired sessions."""
         if not token or not token.isascii():
             return False
+        digest = self._token_digest(token)
         with self._state_lock:
             now = self._clock()
-            self._prune_expired_locked(now)
-            return any(
-                key.isascii() and hmac.compare_digest(key, token)
-                for key in tuple(self._sessions)
-            )
+            if now >= self._next_session_expiry:
+                self._prune_expired_locked(now)
+            expires = self._sessions.get(digest)
+            return expires is not None and expires > now
 
     def logout(self, token: str) -> None:
         """Revoke an active session cookie token."""
         if not token or not token.isascii():
             return
+        digest = self._token_digest(token)
         with self._state_lock:
-            self._prune_expired_locked(self._clock())
-            for key in tuple(self._sessions):
-                if key.isascii() and hmac.compare_digest(key, token):
-                    self._sessions.pop(key, None)
-                    return
+            now = self._clock()
+            if now >= self._next_session_expiry:
+                self._prune_expired_locked(now)
+            if self._sessions.pop(digest, None) is not None:
+                self._next_session_expiry = min(
+                    self._sessions.values(), default=float("inf")
+                )

@@ -173,26 +173,29 @@ class ChildTaskSpec:
     reply_target: ReplyTarget | None = None
 
 
+_TARGET_STR_FIELDS = (
+    "channel_id",
+    "callback_url",
+    "callback_token",
+    "notify_channel_id",
+    "chat_id",
+    "root_message_id",
+    "thread_id",
+    "card_id",
+    "doc_token",
+    "comment_id",
+)
+
+
 def _encode_target(target: ReplyTarget | None) -> str | None:
     if target is None:
         return None
-    return json.dumps(
-        {
-            "kind": target.kind.value,
-            "channel_id": target.channel_id,
-            "callback_url": target.callback_url,
-            "callback_token": target.callback_token,
-            "notify_channel_id": target.notify_channel_id,
-            "chat_id": target.chat_id,
-            "root_message_id": target.root_message_id,
-            "thread_id": target.thread_id,
-            "card_id": target.card_id,
-            "doc_token": target.doc_token,
-            "comment_id": target.comment_id,
-            "metadata": dict(target.metadata),
-        },
-        ensure_ascii=False,
-    )
+    payload: dict[str, Any] = {
+        "kind": target.kind.value,
+        **{f: getattr(target, f) for f in _TARGET_STR_FIELDS},
+        "metadata": dict(target.metadata),
+    }
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _decode_target(raw: str | None) -> ReplyTarget | None:
@@ -201,17 +204,8 @@ def _decode_target(raw: str | None) -> ReplyTarget | None:
     data: dict[str, Any] = json.loads(raw)
     return ReplyTarget(
         kind=ReplyKind(data["kind"]),
-        channel_id=str(data.get("channel_id", "")),
-        callback_url=str(data.get("callback_url", "")),
-        callback_token=str(data.get("callback_token", "")),
-        notify_channel_id=str(data.get("notify_channel_id", "")),
-        chat_id=str(data.get("chat_id", "")),
-        root_message_id=str(data.get("root_message_id", "")),
-        thread_id=str(data.get("thread_id", "")),
-        card_id=str(data.get("card_id", "")),
-        doc_token=str(data.get("doc_token", "")),
-        comment_id=str(data.get("comment_id", "")),
         metadata=dict(data.get("metadata") or {}),
+        **{f: str(data.get(f, "")) for f in _TARGET_STR_FIELDS},
     )
 
 

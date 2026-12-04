@@ -204,11 +204,16 @@ class AttachmentStore:
         att_id = new_id("att")
         safe_sess = _session_dir_name(session_key)
         safe_file = _safe_segment(filename, DEFAULT_UPLOAD_FILENAME)
-        dest_dir = (self.root / safe_sess).resolve()
+        raw_dir = self.root / safe_sess
+        if raw_dir.is_symlink():
+            raise PermissionError("Attachment session directory symlink denied")
+        dest_dir = raw_dir.resolve()
         if self.root not in dest_dir.parents and dest_dir != self.root:
             raise PermissionError("Attachment session directory escape")
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = dest_dir / f"{att_id}_{safe_file}"
+        if dest.is_symlink():
+            raise PermissionError("Attachment symlink write denied")
         dest.write_bytes(content)
         rel = str(dest.relative_to(self.root))
         ref = AttachmentRef(
@@ -260,8 +265,18 @@ class AttachmentStore:
 
     def resolve_path(self, ref: AttachmentRef) -> Path:
         """Resolve an AttachmentRef to a verified absolute file under root."""
-        candidate = (self.root / ref.local_path).resolve()
-        if self.root not in candidate.parents or candidate.is_symlink():
+        raw_rel = Path(ref.local_path)
+        if raw_rel.is_absolute() or ".." in raw_rel.parts:
+            raise PermissionError(f"Unsafe attachment path: {ref.local_path}")
+        cur = self.root
+        for part in raw_rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise PermissionError(
+                    f"Unsafe attachment path: {ref.local_path}"
+                )
+        candidate = cur.resolve()
+        if self.root not in candidate.parents:
             raise PermissionError(f"Unsafe attachment path: {ref.local_path}")
         if not candidate.is_file():
             raise FileNotFoundError(f"Attachment missing: {ref.attachment_id}")

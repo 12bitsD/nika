@@ -28,7 +28,7 @@ class RunQueue:
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._failures: list[BaseException] = []
         self._session_runners: dict[str, asyncio.Task[None]] = {}
-        self._settled_events: dict[str, asyncio.Event] = {}
+        self._settled_events: dict[str, set[asyncio.Event]] = {}
         self._pending_steers: dict[str, list[tuple[str, str]]] = {}
 
     def _on_session_done(
@@ -99,16 +99,18 @@ class RunQueue:
         return self._pending_steers.pop(task_id, [])
 
     def notify_settled(self, task_id: str) -> None:
-        ev = self._settled_events.get(task_id)
-        if ev is not None:
+        for ev in tuple(self._settled_events.get(task_id, ())):
             ev.set()
 
     def wake_all(self) -> None:
-        for ev in self._settled_events.values():
-            ev.set()
+        for waiters in tuple(self._settled_events.values()):
+            for ev in tuple(waiters):
+                ev.set()
 
     async def wait_settled(self, task_id: str) -> TaskRecord | None:
-        ev = self._settled_events.setdefault(task_id, asyncio.Event())
+        ev = asyncio.Event()
+        waiters = self._settled_events.setdefault(task_id, set())
+        waiters.add(ev)
         try:
             while True:
                 t = await self._ledger.get_task(task_id)
@@ -117,7 +119,11 @@ class RunQueue:
                 await ev.wait()
                 ev.clear()
         finally:
-            self._settled_events.pop(task_id, None)
+            bucket = self._settled_events.get(task_id)
+            if bucket is not None:
+                bucket.discard(ev)
+                if not bucket:
+                    self._settled_events.pop(task_id, None)
 
     async def cancel_session(self, session_id: str) -> None:
         cancelled = await self._loop.cancel(session_id, USER_STOP_REASON)

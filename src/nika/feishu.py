@@ -23,9 +23,6 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
 
-import lark_oapi as lark  # type: ignore[import-untyped]
-import lark_oapi.api.drive.v1 as drive_v1  # type: ignore
-import lark_oapi.api.im.v1 as im_v1  # type: ignore[import-untyped]
 from nextloop import PreviewEvent, PreviewKind
 
 from .attachments import DEFAULT_ATTACHMENT_MIME_TYPE
@@ -243,6 +240,8 @@ def _lark_message_id(operation: str, response: Any) -> str:
 def _send_lark_card_request(
     messages: Any, *, channel_id: str, card: str
 ) -> Any:
+    import lark_oapi.api.im.v1 as im_v1  # type: ignore[import-untyped]
+
     if channel_id.startswith("oc_"):
         request = (
             im_v1.CreateMessageRequest.builder()
@@ -276,6 +275,20 @@ def _send_lark_card_request(
     return _lark_response("Feishu card send", response)
 
 
+def _encode_action_card(text: str, meta: CardMeta | None) -> str:
+    m = meta or CardMeta()
+    return json.dumps(
+        build_cardkit2_payload(
+            text,
+            thread_key=m.thread_key,
+            state=m.state,
+            approval_id=m.approval_id,
+            agents=m.agents,
+        ),
+        ensure_ascii=False,
+    )
+
+
 class LarkApiFeishuTransport:
     """Production Feishu transport backed by the blocking lark-oapi client."""
 
@@ -287,6 +300,8 @@ class LarkApiFeishuTransport:
         if client is not None:
             self._client = client
             return
+        import lark_oapi as lark
+
         self._client = (
             lark.Client.builder()
             .app_id(app_id)
@@ -304,17 +319,7 @@ class LarkApiFeishuTransport:
         *,
         meta: CardMeta | None = None,
     ) -> str:
-        m = meta or CardMeta()
-        card = json.dumps(
-            build_cardkit2_payload(
-                text,
-                thread_key=m.thread_key,
-                state=m.state,
-                approval_id=m.approval_id,
-                agents=m.agents,
-            ),
-            ensure_ascii=False,
-        )
+        card = _encode_action_card(text, meta)
 
         def _send() -> Any:
             return _send_lark_card_request(
@@ -334,19 +339,10 @@ class LarkApiFeishuTransport:
         *,
         meta: CardMeta | None = None,
     ) -> None:
-        m = meta or CardMeta()
-        card = json.dumps(
-            build_cardkit2_payload(
-                text,
-                thread_key=m.thread_key,
-                state=m.state,
-                approval_id=m.approval_id,
-                agents=m.agents,
-            ),
-            ensure_ascii=False,
-        )
+        card = _encode_action_card(text, meta)
 
         def _patch() -> Any:
+            import lark_oapi.api.im.v1 as im_v1
 
             request = (
                 im_v1.PatchMessageRequest.builder()
@@ -367,6 +363,7 @@ class LarkApiFeishuTransport:
         self, doc_token: str, comment_id: str, text: str
     ) -> str:
         def _reply() -> Any:
+            import lark_oapi.api.drive.v1 as drive_v1  # type: ignore
 
             content = (
                 drive_v1.ReplyContent.builder()
@@ -407,6 +404,7 @@ class LarkApiFeishuTransport:
         self, message_id: str, file_key: str
     ) -> tuple[bytes, str, str]:
         def _fetch() -> Any:
+            import lark_oapi.api.im.v1 as im_v1
 
             resource_type = "image" if file_key.startswith("img_") else "file"
             request = (

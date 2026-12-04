@@ -36,11 +36,25 @@ class OutputEventBus:
         self._ledger = ledger
         self._thread_subs: dict[str, set[asyncio.Queue[OutputEvent]]] = {}
         self._global_subs: set[asyncio.Queue[OutputEvent]] = set()
+        self._overflowed: set[asyncio.Queue[OutputEvent]] = set()
+
+    def consume_overflow(self, queue: asyncio.Queue[OutputEvent]) -> bool:
+        """Return and clear whether any event was dropped from queue."""
+        if queue in self._overflowed:
+            self._overflowed.discard(queue)
+            return True
+        return False
 
     @staticmethod
-    def _offer(queue: asyncio.Queue[OutputEvent], event: OutputEvent) -> None:
+    def _offer(
+        queue: asyncio.Queue[OutputEvent],
+        event: OutputEvent,
+        overflowed: set[asyncio.Queue[OutputEvent]] | None = None,
+    ) -> None:
         if queue.full():
             dropped = queue.get_nowait()
+            if overflowed is not None:
+                overflowed.add(queue)
             logger.warning(
                 "Dropping OutputEvent seq=%s kind=%s from full "
                 "subscriber queue",
@@ -50,12 +64,20 @@ class OutputEventBus:
         try:
             queue.put_nowait(event)
         except asyncio.QueueFull:
+            if overflowed is not None:
+                overflowed.add(queue)
             logger.warning(
                 "Dropping OutputEvent seq=%s kind=%s from full "
                 "subscriber queue",
                 event.seq,
                 event.kind,
             )
+
+    def _broadcast(self, thread_key: str, event: OutputEvent) -> None:
+        for q in tuple(self._thread_subs.get(thread_key, ())):
+            self._offer(q, event, self._overflowed)
+        for q in tuple(self._global_subs):
+            self._offer(q, event, self._overflowed)
 
     async def emit(
         self,
@@ -76,11 +98,31 @@ class OutputEventBus:
             kind=kind,
             payload=payload,
         )
-        for q in tuple(self._thread_subs.get(thread_key, ())):
-            self._offer(q, event)
-        for q in tuple(self._global_subs):
-            self._offer(q, event)
+        self._broadcast(thread_key, event)
         return event
+
+    async def emit_batch(
+        self,
+        *,
+        thread_key: str,
+        task_id: str,
+        session_id: str,
+        specialist: str,
+        items: list[tuple[OutputEventKind, Mapping[str, Any]]],
+    ) -> tuple[OutputEvent, ...]:
+        """Persist a batch of events in one SQLite transaction and broadcast."""
+        if not items:
+            return ()
+        events = await self._ledger.append_output_events_batch(
+            thread_key=thread_key,
+            task_id=task_id,
+            session_id=session_id,
+            specialist=specialist,
+            items=items,
+        )
+        for event in events:
+            self._broadcast(thread_key, event)
+        return events
 
     async def replay(
         self,
@@ -109,6 +151,7 @@ class OutputEventBus:
         try:
             yield q
         finally:
+            self._overflowed.discard(q)
             if thread_key is None:
                 self._global_subs.discard(q)
             else:
@@ -158,26 +201,61 @@ class UnifiedPreviewBridge:
             self._queue.put_nowait(None)
         self._close_signalled.set()
 
+    def _pop_ready_batch(
+        self, first: tuple[OutputEventKind, dict[str, Any]]
+    ) -> tuple[list[tuple[OutputEventKind, Mapping[str, Any]]], bool]:
+        batch: list[tuple[OutputEventKind, Mapping[str, Any]]] = [first]
+        while True:
+            try:
+                nxt = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return batch, False
+            if nxt is None:
+                return batch, True
+            batch.append(nxt)
+
+    async def _emit_batch_safely(
+        self, batch: list[tuple[OutputEventKind, Mapping[str, Any]]]
+    ) -> None:
+        try:
+            if (
+                len(batch) > 1
+                and type(self._bus).emit is OutputEventBus.emit
+            ):
+                await self._bus.emit_batch(
+                    thread_key=self._thread_key,
+                    task_id=self._task_id,
+                    session_id=self._session_id,
+                    specialist=self._specialist,
+                    items=batch,
+                )
+                return
+            for kind, payload in batch:
+                await self._bus.emit(
+                    thread_key=self._thread_key,
+                    task_id=self._task_id,
+                    session_id=self._session_id,
+                    specialist=self._specialist,
+                    kind=kind,
+                    payload=payload,
+                )
+        except Exception:
+            logger.exception("Failed to emit bridged OutputEvent")
+
     async def _drain(self) -> None:
         while True:
-            item = await self._queue.get()
-            try:
-                if item is None:
-                    return
-                kind, payload = item
-                try:
-                    await self._bus.emit(
-                        thread_key=self._thread_key,
-                        task_id=self._task_id,
-                        session_id=self._session_id,
-                        specialist=self._specialist,
-                        kind=kind,
-                        payload=payload,
-                    )
-                except Exception:
-                    logger.exception("Failed to emit bridged OutputEvent")
-            finally:
+            first = await self._queue.get()
+            if first is None:
                 self._queue.task_done()
+                return
+            batch, stop = self._pop_ready_batch(first)
+            try:
+                await self._emit_batch_safely(batch)
+            finally:
+                for _ in range(len(batch) + int(stop)):
+                    self._queue.task_done()
+            if stop:
+                return
 
     def publish(self, event: PreviewEvent) -> None:
         """Translate nextloop token deltas and step starts into OutputEvents."""

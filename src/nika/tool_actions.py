@@ -243,7 +243,12 @@ def render_schema(
     return "\n".join(lines)
 
 
-@lru_cache(maxsize=128)
+_VALIDATOR_BY_ID: dict[
+    int, tuple[Mapping[str, Any], jsonschema.Draft202012Validator]
+] = {}
+
+
+@lru_cache(maxsize=256)
 def _schema_validator(schema_json: str) -> jsonschema.Draft202012Validator:
     return jsonschema.Draft202012Validator(json.loads(schema_json))
 
@@ -251,7 +256,14 @@ def _schema_validator(schema_json: str) -> jsonschema.Draft202012Validator:
 def _validator_for(
     schema: Mapping[str, Any],
 ) -> jsonschema.Draft202012Validator:
-    return _schema_validator(json.dumps(schema, sort_keys=True))
+    cached = _VALIDATOR_BY_ID.get(id(schema))
+    if cached is not None and cached[0] is schema:
+        return cached[1]
+    validator = _schema_validator(json.dumps(schema, sort_keys=True))
+    if len(_VALIDATOR_BY_ID) >= 512:
+        _VALIDATOR_BY_ID.clear()
+    _VALIDATOR_BY_ID[id(schema)] = (schema, validator)
+    return validator
 
 
 def validate_types(

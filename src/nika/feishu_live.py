@@ -433,6 +433,42 @@ class FeishuStateSyncListener:
             self._task = None
 
 
+def _dispatch_bridge_callback(
+    main_loop: asyncio.AbstractEventLoop,
+    coro_fn: Callable[[Mapping[str, Any]], Awaitable[None]],
+    payload: Mapping[str, Any],
+    *,
+    label: str,
+) -> None:
+    async def _run() -> None:
+        await coro_fn(payload)
+
+    future = asyncio.run_coroutine_threadsafe(_run(), main_loop)
+
+    def _log_exception(fut: Future[None]) -> None:
+        if fut.cancelled():
+            return
+        exc = fut.exception()
+        if exc is not None:
+            logger.error("%s callback failed: %s", label, exc)
+
+    future.add_done_callback(_log_exception)
+
+
+def _join_bridge_thread(
+    thread: threading.Thread | None, label: str
+) -> threading.Thread | None:
+    if (
+        thread is not None
+        and thread.is_alive()
+        and thread is not threading.current_thread()
+    ):
+        thread.join(timeout=5.0)
+        if thread.is_alive():
+            logger.warning("%s did not stop within 5 seconds", label)
+    return thread if thread is not None and thread.is_alive() else None
+
+
 class FeishuWsBridge:
     """Runs lark_oapi.ws.Client in a dedicated thread bridged to main loop."""
 
@@ -473,17 +509,7 @@ class FeishuWsBridge:
         if ws_loop is not None and ws_loop.is_running():
             with suppress(RuntimeError):
                 ws_loop.call_soon_threadsafe(ws_loop.stop)
-        thread = self._thread
-        if (
-            thread is not None
-            and thread.is_alive()
-            and thread is not threading.current_thread()
-        ):
-            thread.join(timeout=5.0)
-            if thread.is_alive():
-                logger.warning("Feishu WS worker did not stop within 5 seconds")
-        if thread is not None and not thread.is_alive():
-            self._thread = None
+        self._thread = _join_bridge_thread(self._thread, "Feishu WS worker")
 
     def _thread_main(self, main_loop: asyncio.AbstractEventLoop) -> None:
         import lark_oapi as lark  # type: ignore[import-untyped]
@@ -498,22 +524,9 @@ class FeishuWsBridge:
                 logger.warning("Failed to decode Feishu WS event: %s", exc)
                 return
             if isinstance(payload, Mapping):
-
-                async def _run_cb(p: Mapping[str, Any]) -> None:
-                    await coro_fn(p)
-
-                future = asyncio.run_coroutine_threadsafe(
-                    _run_cb(payload), main_loop
+                _dispatch_bridge_callback(
+                    main_loop, coro_fn, payload, label="Feishu WS"
                 )
-
-                def _log_callback_exception(fut: Future[None]) -> None:
-                    if fut.cancelled():
-                        return
-                    exc = fut.exception()
-                    if exc is not None:
-                        logger.error("Feishu WS callback failed: %s", exc)
-
-                future.add_done_callback(_log_callback_exception)
 
         handler = (
             lark.EventDispatcherHandler.builder("", "")
@@ -631,19 +644,9 @@ def _dispatch_cli_callback(
     coro_fn: Callable[[Mapping[str, Any]], Awaitable[None]],
     payload: Mapping[str, Any],
 ) -> None:
-    async def _run() -> None:
-        await coro_fn(payload)
-
-    future = asyncio.run_coroutine_threadsafe(_run(), main_loop)
-
-    def _log_exception(fut: Future[None]) -> None:
-        if fut.cancelled():
-            return
-        exc = fut.exception()
-        if exc is not None:
-            logger.error("Feishu CLI event callback failed: %s", exc)
-
-    future.add_done_callback(_log_exception)
+    _dispatch_bridge_callback(
+        main_loop, coro_fn, payload, label="Feishu CLI event"
+    )
 
 
 class FeishuCliEventBridge:
@@ -689,19 +692,9 @@ class FeishuCliEventBridge:
         self._stop_event.set()
         self.connected = False
         self._close_process_inputs()
-        thread = self._thread
-        if (
-            thread is not None
-            and thread.is_alive()
-            and thread is not threading.current_thread()
-        ):
-            thread.join(timeout=5.0)
-            if thread.is_alive():
-                logger.warning(
-                    "Feishu CLI event workers did not stop within 5 seconds"
-                )
-        if thread is not None and not thread.is_alive():
-            self._thread = None
+        self._thread = _join_bridge_thread(
+            self._thread, "Feishu CLI event workers"
+        )
 
     @staticmethod
     def _start_reader(stream: IO[str], on_line: Callable[[str], None]) -> None:

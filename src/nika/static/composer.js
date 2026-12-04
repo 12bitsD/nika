@@ -1,7 +1,8 @@
+import { ComposerDrafts } from './drafts.js';
+import { icon, setIconText } from './icons.js';
+import { SlashCommandRouter } from './slash_commands.js';
 import {
-  AGENTS,
   STORAGE_KEYS,
-  THEMES,
   readText,
   threadApiUrl,
   writeText,
@@ -23,6 +24,11 @@ export class ComposerController {
     this.mWsInput = doc.getElementById('mWsInput');
     this.fileInput = doc.getElementById('fileInput');
     this.pendingByThread = new Map();
+    this.uploadingByThread = new Map();
+    this.drafts = new ComposerDrafts();
+    this.submitting = new Set();
+    this.uploads = new Map();
+    this.slash = new SlashCommandRouter(this, this.hooks);
     this.workspace = readText(STORAGE_KEYS.workspace, '');
     this.updateWsUi();
   }
@@ -43,7 +49,9 @@ export class ComposerController {
   }
 
   updateWsUi() {
-    this.wsBtn.textContent = 'ws:' + (this.workspace || 'local');
+    const label = this.workspace || '本地';
+    setIconText(this.wsBtn, 'folder', label);
+    this.wsBtn.title = '目标代码仓: ' + label + ' (/ws)';
     this.wsInput.value = this.workspace;
     if (this.doc.activeElement !== this.mWsInput) {
       this.mWsInput.value = this.workspace;
@@ -67,19 +75,30 @@ export class ComposerController {
     this.wsInput.classList.add('hidden');
   }
 
+  cancelWorkspace() {
+    this.wsInput.value = this.workspace;
+    this.wsInput.classList.add('hidden');
+  }
+
   focus() {
     this.input.focus();
   }
 
-  clear() {
-    this.input.value = '';
+  setInputValue(value) {
+    this.input.value = value;
     this.updateChrome();
+  }
+
+  clear() {
+    this.setInputValue('');
   }
 
   updateChrome() {
     const input = this.input;
     input.style.height = 'auto';
-    const height = Math.min(input.scrollHeight, MAX_TEXTAREA_HEIGHT);
+    const scrollH = input.scrollHeight;
+    input.style.overflowY = scrollH > MAX_TEXTAREA_HEIGHT ? 'auto' : 'hidden';
+    const height = Math.min(scrollH, MAX_TEXTAREA_HEIGHT);
     input.style.height = String(height) + 'px';
     const hideCursor =
       this.doc.activeElement === input || input.value.length > 0;
@@ -89,14 +108,15 @@ export class ComposerController {
 
   applyStarter(starter) {
     this.hooks.closePalette();
-    if (this.hooks.hasTurns()) {
+    const hasDraft = Boolean(this.input.value.trim());
+    if (this.hooks.hasTurns() || hasDraft) {
+      this.drafts.primeNext(this.input.value);
       this.hooks.newSession();
     }
     this.setSpecialist(starter.tag || 'main');
     this.setWorkspace(starter.ws || '');
     this.hooks.setMobilePage('chat');
-    this.input.value = starter.prompt;
-    this.updateChrome();
+    this.setInputValue(starter.prompt);
     this.focus();
     const end = this.input.value.length;
     this.input.setSelectionRange(end, end);
@@ -106,27 +126,54 @@ export class ComposerController {
     return this.pendingByThread.get(threadKey) || [];
   }
 
+  setAttachments(threadKey, list) {
+    if (list.length) {
+      this.pendingByThread.set(threadKey, list);
+    } else {
+      this.pendingByThread.delete(threadKey);
+    }
+  }
+
+  pendingUploadCount(threadKey) {
+    return (this.uploadingByThread.get(threadKey) || []).length;
+  }
+
   renderAtts(threadKey) {
     const atts = this.attachmentsFor(threadKey);
+    const uploading = this.uploadingByThread.get(threadKey) || [];
     this.attBar.innerHTML = '';
+    for (const name of uploading) {
+      const chip = this.doc.createElement('span');
+      chip.className = 'att-chip uploading';
+      chip.textContent = '上传中 · ' + name;
+      this.attBar.appendChild(chip);
+    }
     for (const att of atts) {
       const chip = this.doc.createElement('span');
       chip.className = 'att-chip';
       const label = this.doc.createElement('span');
-      label.textContent = '[file: ' + att.filename + ']';
+      label.textContent = att.filename;
       const rm = this.doc.createElement('button');
       rm.type = 'button';
-      rm.textContent = '×';
+      rm.innerHTML = icon('close');
       rm.title = '移除附件';
+      rm.setAttribute('aria-label', '移除附件 ' + att.filename);
       rm.onclick = () => {
         const rest = this.attachmentsFor(threadKey).filter((x) => {
           return x.attachment_id !== att.attachment_id;
         });
-        this.pendingByThread.set(threadKey, rest);
+        this.setAttachments(threadKey, rest);
         this.renderAtts(threadKey);
       };
       chip.append(label, rm);
       this.attBar.appendChild(chip);
+    }
+  }
+
+  trackUploading(threadKey, names) {
+    this.uploadingByThread.set(threadKey, names);
+    if (this.hooks.currentThread() === threadKey) {
+      this.renderAtts(threadKey);
     }
   }
 
@@ -164,64 +211,39 @@ export class ComposerController {
   }
 
   async uploadFiles(files, threadKey) {
-    for (const file of files) {
-      await this.uploadFile(file, threadKey);
+    const batch = [...(files || [])];
+    if (!batch.length) {
+      return;
     }
-  }
-
-  trySlashCommand(raw) {
-    const text = raw.trim();
-    if (!text.startsWith('/')) {
-      return false;
-    }
-    const [name, ...rest] = text.split(/\s+/);
-    const arg = rest.join(' ').trim();
-    const handlers = {
-      '/theme': () => this.slashTheme(arg),
-      '/agent': () => this.slashAgent(arg),
-      '/ws': () => this.slashWorkspace(arg),
-    };
-    if (handlers[name]) {
-      handlers[name]();
-      return true;
-    }
-    const found = this.hooks.slashCommands().find((c) => {
-      return c.cmd.trim() === name;
+    const prev = this.uploads.get(threadKey) || Promise.resolve();
+    const names = [
+      ...(this.uploadingByThread.get(threadKey) || []),
+      ...batch.map((f) => f.name || '附件'),
+    ];
+    this.trackUploading(threadKey, names);
+    const batchNames = batch.map((f) => f.name || '附件');
+    const task = prev.then(() => {
+      return Promise.all(batch.map((f) => this.uploadFile(f, threadKey)));
     });
-    if (found) {
-      found.run();
-      return true;
+    this.uploads.set(threadKey, task);
+    try {
+      await task;
+    } finally {
+      const remaining = (this.uploadingByThread.get(threadKey) || []).filter(
+        (n) => !batchNames.includes(n),
+      );
+      if (remaining.length) {
+        this.trackUploading(threadKey, remaining);
+      } else {
+        this.uploadingByThread.delete(threadKey);
+      }
+      if (this.uploads.get(threadKey) === task) {
+        this.uploads.delete(threadKey);
+      }
+      if (this.hooks.currentThread() === threadKey) {
+        this.renderAtts(threadKey);
+      }
     }
-    this.hooks.notify('unknown command: ' + name + ' (try /help)');
-    return true;
-  }
-
-  slashTheme(arg) {
-    if (THEMES.some((t) => t.id === arg)) {
-      this.hooks.applyTheme(arg);
-      this.hooks.notify('theme → ' + arg);
-      return;
-    }
-    this.hooks.openPalette('theme');
-  }
-
-  slashAgent(arg) {
-    if (AGENTS.includes(arg)) {
-      this.setSpecialist(arg);
-      this.hooks.switchAgent?.(arg);
-      this.hooks.notify('agent → ' + arg);
-      return;
-    }
-    this.hooks.openPalette('agent');
-  }
-
-  slashWorkspace(arg) {
-    if (!arg) {
-      this.focusWorkspace(this.hooks.isMobile());
-      return;
-    }
-    this.setWorkspace(arg);
-    this.hooks.notify('ws → ' + arg);
   }
 
   messageBody(text, atts) {
@@ -234,46 +256,88 @@ export class ComposerController {
   }
 
   async postMessage(threadKey, body) {
+    const timeout = globalThis.AbortSignal?.timeout?.(30000);
     const r = await this.hooks.api(threadApiUrl(threadKey, '/messages'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      ...(timeout ? { signal: timeout } : {}),
     });
     const data = r.ok ? await r.json() : null;
     const accepted = r.ok && Boolean(data) && data.ok !== false;
     return { accepted, status: r.status, data };
   }
 
-  async submit(threadKey, isCurrent) {
-    const text = this.input.value.trim();
-    if (text.startsWith('/') && this.trySlashCommand(text)) {
+  clearDraftIfUnchanged(text, isCurrent) {
+    if (isCurrent() && this.input.value.trim() === text) {
       this.clear();
+    }
+  }
+
+  activateThread(threadKey) {
+    this.setInputValue(this.drafts.switchTo(threadKey, this.input.value));
+    this.renderAtts(threadKey);
+  }
+
+  failDraft({ threadKey, text, message }) {
+    const isActive = this.hooks.currentThread() === threadKey;
+    const next = this.drafts.recordFailure({
+      threadKey, text, isActive, currentValue: this.input.value,
+    });
+    if (next !== null && next !== this.input.value) {
+      this.setInputValue(next);
+    }
+    if (isActive) {
+      this.hooks.notify(message);
+    }
+  }
+
+  trySlashCommand(raw) {
+    return Boolean(this.slash.execute(raw));
+  }
+
+  async submit(threadKey, isCurrent) {
+    if (this.submitting.has(threadKey)) {
       return;
     }
-    const atts = this.attachmentsFor(threadKey);
-    if (!text && !atts.length) {
-      return;
+    const text = this.input.value.trim();
+    if (text.startsWith('/')) {
+      const slash = this.slash.execute(text);
+      if (slash) {
+        if (slash === 'handled') {
+          this.clear();
+        }
+        return;
+      }
     }
+    this.submitting.add(threadKey);
     try {
+      await this.uploads.get(threadKey);
+      const atts = this.attachmentsFor(threadKey);
+      if (!text && !atts.length) {
+        return;
+      }
+      this.clearDraftIfUnchanged(text, isCurrent);
       const res = await this.postMessage(
         threadKey,
         this.messageBody(text, atts),
       );
       if (!res.accepted) {
-        const msg = '发送失败: ' + String(res.status) + '；草稿和附件已保留';
-        this.reportIfCurrent(isCurrent, msg);
+        const reason =
+          res.status === 409
+            ? '任务阻塞中，请先停止当前任务'
+            : String(res.status);
+        const msg = '发送失败: ' + reason + '；草稿和附件已保留';
+        this.failDraft({ threadKey, text, message: msg });
         return;
       }
       this.afterSend({ threadKey, isCurrent, text, atts, data: res.data });
       this.hooks.onSettled();
     } catch (err) {
-      this.reportIfCurrent(isCurrent, '发送失败: 网络错误；草稿和附件已保留');
-    }
-  }
-
-  reportIfCurrent(isCurrent, message) {
-    if (isCurrent()) {
-      this.hooks.notify(message);
+      const msg = '发送失败: 网络错误；草稿和附件已保留';
+      this.failDraft({ threadKey, text, message: msg });
+    } finally {
+      this.submitting.delete(threadKey);
     }
   }
 
@@ -282,15 +346,12 @@ export class ComposerController {
     const rest = this.attachmentsFor(threadKey).filter((a) => {
       return !sentIds.has(a.attachment_id);
     });
-    this.pendingByThread.set(threadKey, rest);
+    this.setAttachments(threadKey, rest);
     if (!isCurrent()) {
       return;
     }
-    if (this.input.value.trim() === text) {
-      this.input.value = '';
-    }
-    this.updateChrome();
-    const label = text || atts.map((a) => a.filename).join(', ');
+    const fallback = text || atts.map((a) => a.filename).join(', ');
+    const label = data.steered && data.text ? data.text : fallback;
     this.hooks.onSent(label, Boolean(data.steered), data.task_id);
     this.renderAtts(threadKey);
   }

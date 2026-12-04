@@ -24,18 +24,18 @@ from ..wiki import git_head_sha
 def init_git_repo(root: Path, files: Mapping[str, str]) -> str:
     """Initialize a temporary Git repo seeded with files; return HEAD SHA."""
     root.mkdir(parents=True, exist_ok=True)
-    for args in (
-        ["init"],
-        ["config", "user.email", "nika-sandbox@example.com"],
-        ["config", "user.name", "Nika Sandbox"],
-    ):
-        subprocess.run(
-            ["git", *args],
-            cwd=root,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=15,
+    subprocess.run(
+        ["git", "init"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    with (root / ".git" / "config").open("a", encoding="utf-8") as cfg_fp:
+        cfg_fp.write(
+            "\n[user]\n\temail = nika-sandbox@example.com\n"
+            "\tname = Nika Sandbox\n"
         )
     for rel, body in files.items():
         dest = root / rel
@@ -67,6 +67,27 @@ def init_git_repo(root: Path, files: Mapping[str, str]) -> str:
         timeout=15,
     )
     return git_head_sha(root)
+
+
+async def close_eval_resources(*resources: Any) -> None:
+    """Close mixed async/sync resources in order, preserving first failure."""
+    first_exc: BaseException | None = None
+    for res in resources:
+        if res is None:
+            continue
+        try:
+            close_fn = getattr(res, "aclose", None) or getattr(
+                res, "close", None
+            )
+            if callable(close_fn):
+                out = close_fn()
+                if hasattr(out, "__await__"):
+                    await out
+        except BaseException as exc:
+            if first_exc is None:
+                first_exc = exc
+    if first_exc is not None:
+        raise first_exc
 
 
 class InMemoryFeishuDocStore:

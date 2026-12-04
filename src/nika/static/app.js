@@ -9,10 +9,10 @@ import {
   bindGlobalUi,
   byId,
   postControl,
-  setRunningUi,
   showApprovalUi,
   threadFromHash,
 } from './controls.js';
+import { hydrateIcons, setIconText } from './icons.js';
 import { CommandPalette } from './palette.js';
 import { buildSlashDefinitions } from './palette_items.js';
 import { ThreadSession } from './session.js';
@@ -20,7 +20,6 @@ import {
   SidebarView,
   ThreadListModel,
   buildStarterButton,
-  rememberThreadTitle,
   renderAgentOptions,
   renderSourceTabs,
   renderStarterLists,
@@ -47,6 +46,7 @@ class NikaApp {
     this.doc = doc;
     this.win = win;
     this.curTheme = 'amber';
+    this.api = this.api.bind(this);
     this.initModules();
   }
 
@@ -55,41 +55,62 @@ class NikaApp {
     this.model = new ThreadListModel();
     this.sidebar = new SidebarView(doc, this.model);
     this.session = new ThreadSession({
-      fetchImpl: (url, opt) => this.api(url, opt),
+      fetchImpl: this.api,
       eventSourceFactory: (url) => new EventSource(url),
     });
-    this.feed = new FeedView(doc, byId('feed'), {
+    this.feed = new FeedView(doc, byId(doc, 'feed'), {
       bootStarters: () => this.bootStarters(),
       onUserPrompt: (text) => {
-        rememberThreadTitle(this.nav.curThread, text);
+        this.model.rememberTitle(this.nav.curThread, text);
         this.nav.syncTitlebar();
       },
-      onRunning: (running, label) => setRunningUi(doc, running, label),
+      onRunning: (running, label) => this.nav.syncRunningUi(running, label),
       onApproval: (approval) => showApprovalUi(doc, approval),
       onSettled: () => this.nav.refresh(),
       activeSession: () => this.agentBar.activeSessionId(),
     });
     this.composer = new ComposerController(doc, createComposerHooks(this));
-    this.agentBar = new AgentBar(doc, byId('agentBar'), {
+    this.sessionScroll = new Map();
+    let prevSession = '';
+    this.agentBar = new AgentBar(doc, byId(doc, 'agentBar'), {
       onFocus: (spec) => {
+        const feedEl = byId(doc, 'feed');
+        if (prevSession) {
+          this.sessionScroll.set(prevSession, {
+            top: feedEl.scrollTop,
+            pinned: this.feed.scroller.pinned,
+          });
+        }
         this.composer.setSpecialist(spec);
-        const input = byId('msgInput');
+        const input = byId(doc, 'msgInput');
         if (input) {
-          input.placeholder = 'message ' + spec + '… (/ for commands)';
+          input.placeholder = '向 ' + spec + ' 发送消息… 输入 / 查看命令';
         }
         this.feed.applyFilter();
+        this.feed.syncRunning();
+        const nextSession = this.agentBar.activeSessionId();
+        const saved = this.sessionScroll.get(nextSession);
+        if (saved) {
+          feedEl.scrollTop = saved.top;
+          this.feed.scroller.pinned = saved.pinned;
+          this.feed.scroller.lastTop = feedEl.scrollTop;
+        } else {
+          this.feed.scroller.scrollToBottom();
+        }
+        prevSession = nextSession;
       },
       onSession: () => this.feed.applyFilter(),
     });
+    this.paletteActions = createPaletteActions(this);
     this.palette = new CommandPalette(
       doc,
       {
-        overlay: byId('paletteOverlay'),
-        input: byId('paletteInput'),
-        list: byId('paletteList'),
-        slashMenu: byId('slashMenu'),
+        overlay: byId(doc, 'paletteOverlay'),
+        input: byId(doc, 'paletteInput'),
+        list: byId(doc, 'paletteList'),
+        slashMenu: byId(doc, 'slashMenu'),
       },
-      createPaletteActions(this),
+      this.paletteActions,
     );
     this.initActions();
   }
@@ -104,16 +125,20 @@ class NikaApp {
       composer: this.composer,
       palette: this.palette,
       agentBar: this.agentBar,
-      api: (url, opt) => this.api(url, opt),
+      api: this.api,
+      isMobile: () => this.isMobile(),
       setMobilePage: (page) => this.setMobilePage(page),
     });
     this.actions = new ThreadActions(this.doc, {
-      api: (url, opt) => this.api(url, opt),
+      api: this.api,
       feed: this.feed,
       session: this.session,
       model: this.model,
       currentThread: () => this.nav.curThread,
-      notify: (msg) => this.feed.appendSystem(msg),
+      notify: (msg) => this.feed.appendSystem(
+        msg,
+        this.agentBar.activeSessionId(),
+      ),
       closePalette: () => this.palette.close(),
       refreshThreads: () => this.nav.refresh(),
       showLogin: () => this.showLogin(),
@@ -124,7 +149,7 @@ class NikaApp {
       openPalette: (mode) => this.palette.open(mode),
       focusWorkspace: () => this.focusWorkspace(),
       archiveCurrent: () => this.actions.archiveCurrent(),
-      stopCurrent: () => byId(IDS.stopBtn).click(),
+      stopCurrent: () => byId(this.doc, IDS.stopBtn).click(),
       showHelp: () => this.showHelp(),
     });
   }
@@ -134,7 +159,20 @@ class NikaApp {
   }
 
   setMobilePage(page) {
-    byId(IDS.appView).dataset.mobilePage = page;
+    byId(this.doc, IDS.appView).dataset.mobilePage = page;
+    this.syncInert();
+  }
+
+  syncInert() {
+    const overlayOpen = this.palette.isOpen();
+    const appEl = byId(this.doc, IDS.appView);
+    appEl.inert = overlayOpen;
+    const mobileOpen =
+      this.isMobile() && appEl.dataset.mobilePage !== 'chat';
+    const main = this.doc.querySelector('.studio-main');
+    if (main) {
+      main.inert = mobileOpen;
+    }
   }
 
   openSessions() {
@@ -155,11 +193,15 @@ class NikaApp {
   }
 
   async start() {
+    hydrateIcons(this.doc);
     renderAgentOptions(this.doc);
     renderSourceTabs(this.doc);
     renderThemeControls(this.doc, (id) => this.applyTheme(id));
     const onStarter = (s) => this.composer.applyStarter(s);
     renderStarterLists(this.doc, STARTERS, onStarter);
+    if (readText(STORAGE_KEYS.sidebar, '0') === '1') {
+      this.doc.querySelector('.workbench')?.classList.add('side-collapsed');
+    }
     this.applyTheme(readText(STORAGE_KEYS.theme, 'amber'));
     this.bindEvents();
     if ('serviceWorker' in navigator) {
@@ -181,13 +223,14 @@ class NikaApp {
     this.session.close();
     this.palette.close();
     this.feed.clearApproval();
-    byId(IDS.loginView).classList.remove('hidden');
-    byId(IDS.appView).classList.add('hidden');
+    byId(this.doc, IDS.loginView).classList.remove('hidden');
+    byId(this.doc, IDS.appView).classList.add('hidden');
+    byId(this.doc, 'pwd')?.focus();
   }
 
   showApp() {
-    byId(IDS.loginView).classList.add('hidden');
-    byId(IDS.appView).classList.remove('hidden');
+    byId(this.doc, IDS.loginView).classList.add('hidden');
+    byId(this.doc, IDS.appView).classList.remove('hidden');
     void this.nav.refresh();
     void this.loadStatus();
     this.nav.open(this.nav.curThread);
@@ -202,7 +245,7 @@ class NikaApp {
     if (meta) {
       meta.setAttribute('content', found.bg);
     }
-    byId(IDS.themeBtn).textContent = 'theme:' + found.id;
+    setIconText(byId(this.doc, IDS.themeBtn), 'palette', found.id);
     syncThemeControls(this.doc, found.id);
     writeText(STORAGE_KEYS.theme, found.id);
   }
@@ -222,11 +265,13 @@ class NikaApp {
         return;
       }
       const d = await r.json();
-      const dot = byId(IDS.healthDot);
+      const dot = byId(this.doc, IDS.healthDot);
       dot.title = JSON.stringify(d);
-      dot.textContent = '● ' + (d.execution || d.ws || 'ready');
+      const raw = d.execution || d.ws || '';
+      const status = raw && raw !== 'ready' ? raw : '就绪';
+      dot.textContent = '● ' + status;
     } catch (err) {
-      byId(IDS.healthDot).textContent = '● offline';
+      byId(this.doc, IDS.healthDot).textContent = '● 离线';
     }
   }
 
@@ -235,7 +280,7 @@ class NikaApp {
   }
 
   showHelp() {
-    const cmds = this.slashDefs.map((c) => c.cmd.trim()).join(' · ');
+    const cmds = this.slashDefs.map((c) => c.cmd).join(' · ');
     this.feed.appendSystem('commands: ' + cmds + ' · ⌘K palette');
   }
 
@@ -243,7 +288,11 @@ class NikaApp {
     bindComposerEvents(this.doc, this.composer, this.palette, {
       currentThread: () => this.nav.curThread,
       generation: () => this.session.generation,
-      stopCurrent: () => postControl(this.nav.curThread, { action: 'stop' }),
+      stopCurrent: () => postControl(
+        this.nav.curThread,
+        { action: 'stop' },
+        this.api,
+      ),
       decide: (d) => this.actions.decide(d),
     });
     bindNavEvents(this.doc, {
@@ -256,12 +305,16 @@ class NikaApp {
     });
     bindConfigEvents(this.composer, this.palette, {
       renderThreadLists: () => this.nav.renderLists(),
+      searchThreads: (q) => this.nav.refresh(q),
+      searchPalette: (q) => this.nav.refreshPalette(q),
       firstMatch: (q) => this.model.filtered(q)[0],
       selectThread: (tk) => this.nav.select(tk),
       openSessions: () => this.openSessions(),
       focusWorkspace: () => this.focusWorkspace(),
       switchAgent: (spec) => {
-        void this.agentBar.switchTo(spec);
+        if (spec) {
+          void this.agentBar.switchTo(spec);
+        }
       },
     });
     bindGlobalUi(this.doc, this.win, {
@@ -271,26 +324,37 @@ class NikaApp {
       },
       onTogglePalette: () => this.togglePalette(),
       onEscape: () => this.handleEscape(),
+      onDecide: (d) => this.actions.decide(d),
       onHashThread: (tk) => {
         if (tk !== this.nav.curThread) {
           this.nav.open(tk);
         }
       },
     });
+    let wasMobile = this.isMobile();
+    this.win.addEventListener('resize', () => {
+      const mobile = this.isMobile();
+      if (mobile !== wasMobile) {
+        wasMobile = mobile;
+        this.nav.renderLists();
+      }
+    });
   }
 
   togglePalette() {
     if (this.palette.isOpen()) {
       this.palette.close();
-      return;
+    } else {
+      this.palette.open('root');
     }
-    this.palette.open('root');
+    this.syncInert();
   }
 
   handleEscape() {
     if (this.palette.isOpen()) {
-      this.palette.close();
-    } else if (byId(IDS.appView).dataset.mobilePage !== 'chat') {
+      this.palette.backOrClose();
+      this.syncInert();
+    } else if (byId(this.doc, IDS.appView).dataset.mobilePage !== 'chat') {
       this.setMobilePage('chat');
     }
   }

@@ -1,37 +1,14 @@
-import { CONTROL_PATH, IDS, threadApiUrl } from './store.js';
-
-const JSON_HEADERS = { 'Content-Type': 'application/json' };
+import { postControl } from './controls.js';
+import { IDS } from './store.js';
 
 export class ThreadActions {
   constructor(doc, deps) {
     this.doc = doc;
     this.deps = deps;
+    this.deciding = false;
   }
 
-  async archiveCurrent() {
-    this.deps.closePalette();
-    const tk = this.deps.currentThread();
-    try {
-      const r = await this.deps.api(threadApiUrl(tk, CONTROL_PATH), {
-        method: 'POST',
-        headers: JSON_HEADERS,
-        body: JSON.stringify({ action: 'archive' }),
-      });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok || d.ok === false) {
-        this.deps.notify('归档失败: ' + String(r.status) + '；请重试');
-        return;
-      }
-      await this.deps.refreshThreads();
-      this.deps.notify('sys: archived · web');
-    } catch (err) {
-      this.deps.notify('归档失败: 网络错误；请重试');
-    }
-  }
-
-  async decide(decision) {
-    const feed = this.deps.feed;
-    const approval = feed.approvalId;
+  async runControl(body, label) {
     const tk = this.deps.currentThread();
     const gen = this.deps.session.generation;
     const isCurrent = () => {
@@ -39,29 +16,64 @@ export class ThreadActions {
       return sameThread && this.deps.session.generation === gen;
     };
     try {
-      const r = await this.deps.api(threadApiUrl(tk, CONTROL_PATH), {
-        method: 'POST',
-        headers: JSON_HEADERS,
-        body: JSON.stringify({
-          action: 'decide',
-          decision,
-          approval_id: approval,
-        }),
-      });
+      const r = await postControl(tk, body, this.deps.api);
       const d = await r.json().catch(() => ({}));
       if (!r.ok || !d.ok) {
         if (isCurrent()) {
-          this.deps.notify('拍板失败: ' + String(r.status) + '；请重试');
+          this.deps.notify(label + '失败: ' + String(r.status) + '；请重试');
         }
-        return;
+        return null;
       }
-      if (isCurrent() && feed.approvalId === approval) {
-        feed.clearApproval();
-      }
+      return { isCurrent, data: d };
     } catch (err) {
       if (isCurrent()) {
-        this.deps.notify('拍板失败: 网络错误；请重试');
+        this.deps.notify(label + '失败: 网络错误；请重试');
       }
+      return null;
+    }
+  }
+
+  async archiveCurrent() {
+    this.deps.closePalette();
+    const res = await this.runControl({ action: 'archive' }, '归档');
+    if (res?.isCurrent()) {
+      await this.deps.refreshThreads();
+    }
+  }
+
+  setDecisionBusy(busy) {
+    for (const id of ['approveBtn', 'rejectBtn']) {
+      const btn = this.doc.getElementById(id);
+      if (btn) {
+        btn.disabled = busy;
+      }
+    }
+  }
+
+  async decide(decision) {
+    if (this.deciding) {
+      return;
+    }
+    this.deciding = true;
+    this.setDecisionBusy(true);
+    try {
+      const { feed } = this.deps;
+      const seq = feed.approvalSeq;
+      const oldTaskId = feed.taskIdForApproval(feed.approvalId);
+      const body = { action: 'decide', decision, approval_id: feed.approvalId };
+      const res = await this.runControl(body, '拍板');
+      if (!res?.isCurrent()) {
+        return;
+      }
+      if (decision !== 'reject' && res.data?.task_id) {
+        feed.adoptResumedTask(oldTaskId, res.data.task_id);
+      }
+      if (feed.approvalSeq === seq) {
+        feed.clearApproval(oldTaskId);
+      }
+    } finally {
+      this.deciding = false;
+      this.setDecisionBusy(false);
     }
   }
 
@@ -75,11 +87,12 @@ export class ThreadActions {
   }
 
   toggleArchived() {
-    const model = this.deps.model;
-    model.showArchived = !model.showArchived;
-    const btn = this.doc.getElementById(IDS.archToggleBtn);
-    btn.classList.toggle('active', model.showArchived);
-    btn.textContent = model.showArchived ? '[arch ✓]' : '[arch]';
+    const showArchived = this.deps.model.toggleArchived();
+    for (const id of [IDS.archToggleBtn, IDS.mArchToggleBtn]) {
+      const btn = this.doc.getElementById(id);
+      btn.classList.toggle('active', showArchived);
+      btn.textContent = showArchived ? '隐藏归档' : '显示归档';
+    }
     this.deps.refreshThreads();
   }
 }

@@ -41,7 +41,49 @@ def _event_wire_dict(ev: Any) -> dict[str, Any]:
     }
 
 
+async def _replay_since(
+    bus: OutputEventBus,
+    thread_key: str,
+    *,
+    after_seq: int,
+    remaining: int,
+) -> tuple[list[bytes], int]:
+    chunks: list[bytes] = []
+    cursor = after_seq
+    while not remaining or len(chunks) < remaining:
+        page = await bus.replay(
+            thread_key, after_seq=cursor, limit=_SSE_REPLAY_PAGE_SIZE
+        )
+        for ev in page:
+            cursor = ev.seq
+            chunks.append(_format_sse_event(ev.seq, _event_wire_dict(ev)))
+            if remaining and len(chunks) >= remaining:
+                return chunks, cursor
+        if len(page) < _SSE_REPLAY_PAGE_SIZE:
+            break
+    return chunks, cursor
+
+
+async def _drain_overflow(
+    bus: OutputEventBus,
+    thread_key: str,
+    queue: asyncio.Queue[Any],
+    *,
+    cursor: int,
+    sent: int,
+    max_events: int,
+) -> tuple[list[bytes], int] | None:
+    if not bus.consume_overflow(queue):
+        return None
+    rem = max_events - sent if max_events else 0
+    return await _replay_since(
+        bus, thread_key, after_seq=cursor, remaining=rem
+    )
+
+
 async def _live_sse_event_stream(
+    bus: OutputEventBus,
+    thread_key: str,
     request: Request,
     queue: asyncio.Queue[Any],
     *,
@@ -53,6 +95,20 @@ async def _live_sse_event_stream(
     while not max_events or sent < max_events:
         if await request.is_disconnected():
             return
+        replayed = await _drain_overflow(
+            bus,
+            thread_key,
+            queue,
+            cursor=cursor,
+            sent=sent,
+            max_events=max_events,
+        )
+        if replayed is not None:
+            chunks, cursor = replayed
+            sent += len(chunks)
+            for chunk in chunks:
+                yield chunk
+            continue
         try:
             ev = await asyncio.wait_for(
                 queue.get(), timeout=SSE_HEARTBEAT_SECONDS
@@ -61,6 +117,20 @@ async def _live_sse_event_stream(
             yield b": ping\n\n"
             continue
         if ev.seq <= cursor:
+            continue
+        replayed = await _drain_overflow(
+            bus,
+            thread_key,
+            queue,
+            cursor=cursor,
+            sent=sent,
+            max_events=max_events,
+        )
+        if replayed is not None:
+            chunks, cursor = replayed
+            sent += len(chunks)
+            for chunk in chunks:
+                yield chunk
             continue
         cursor = ev.seq
         sent += 1
@@ -75,25 +145,23 @@ async def _sse_event_stream(
     after_seq: int,
     max_events: int,
 ) -> AsyncIterator[bytes]:
-    sent = 0
-    cursor = after_seq
     yield b": ping\n\n"
     async with bus.subscribe(thread_key) as queue:
-        while True:
-            page = await bus.replay(
-                thread_key, after_seq=cursor, limit=_SSE_REPLAY_PAGE_SIZE
-            )
-            for ev in page:
-                cursor = ev.seq
-                sent += 1
-                yield _format_sse_event(ev.seq, _event_wire_dict(ev))
-                if max_events and sent >= max_events:
-                    return
-            if len(page) < _SSE_REPLAY_PAGE_SIZE:
-                break
-        remaining = max_events - sent if max_events else 0
+        chunks, cursor = await _replay_since(
+            bus, thread_key, after_seq=after_seq, remaining=max_events
+        )
+        for chunk in chunks:
+            yield chunk
+        if max_events and len(chunks) >= max_events:
+            return
+        remaining = max_events - len(chunks) if max_events else 0
         async for chunk in _live_sse_event_stream(
-            request, queue, last_seq=cursor, max_events=remaining
+            bus,
+            thread_key,
+            request,
+            queue,
+            last_seq=cursor,
+            max_events=remaining,
         ):
             yield chunk
 

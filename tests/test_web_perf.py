@@ -1,0 +1,226 @@
+"""GUI performance contracts: compression, caching, lazy grammars, incremental lexing."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx
+from support import REPO_ROOT
+from support import STATIC_URI as _STATIC
+from support import run_web_module as _run_node
+
+from nika.auth import SingleUserAuth
+from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+from nika.db import NikaLedger
+from nika.events import OutputEventBus
+from nika.feishu import FeishuAdapter
+from nika.http_app import HttpDaemonDeps, create_http_app
+
+
+class _NoopScheduler:
+    pass
+
+
+async def test_static_assets_use_gzip_and_vendor_long_cache(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "perf.db")
+    bus = OutputEventBus(ledger)
+    auth = SingleUserAuth.from_plaintext("pw")
+    try:
+        await ledger.accept_ingress(
+            IngressEnvelope(
+                "ev1",
+                "web",
+                "web:perf",
+                "hi",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await bus.emit(
+            thread_key="web:perf",
+            task_id="t1",
+            session_id="s1",
+            specialist="main",
+            kind="final",
+            payload={"text": "done"},
+        )
+        app = create_http_app(
+            HttpDaemonDeps(
+                feishu_adapter=FeishuAdapter(
+                    scheduler=_NoopScheduler(),  # type: ignore[arg-type]
+                    allowlist=frozenset({"ou_owner"}),
+                ),
+                auth=auth,
+                ledger=ledger,
+                event_bus=bus,
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            client.cookies.set(
+                "nika_session", auth.login("127.0.0.1", "pw").token
+            )
+            css = await client.get(
+                "/static/styles.css", headers={"Accept-Encoding": "gzip"}
+            )
+            assert css.status_code == 200
+            assert css.headers.get("content-encoding") == "gzip"
+            assert "no-cache" in css.headers.get("cache-control", "")
+
+            unfingerprinted = await client.get("/static/vendor/purify.es.js")
+            plain_cc = unfingerprinted.headers.get("cache-control", "")
+            assert "no-cache" in plain_cc
+
+            purify = await client.get(
+                "/static/vendor/purify.es.js?v=20261204",
+                headers={"Accept-Encoding": "gzip"},
+            )
+            assert purify.status_code == 200
+            assert purify.headers.get("content-encoding") == "gzip"
+            cc = purify.headers.get("cache-control", "")
+            assert "max-age=" in cc and "immutable" in cc
+            raw_len = len(
+                (REPO_ROOT / "src/nika/static/vendor/purify.es.js").read_bytes()
+            )
+            assert len(purify.content) == raw_len
+
+            index = await client.get("/")
+            assert "no-cache" in index.headers.get("cache-control", "")
+
+            sse = await client.get(
+                "/api/threads/web:perf/events?limit=1",
+                headers={"Accept-Encoding": "gzip"},
+            )
+            assert sse.status_code == 200
+            assert "gzip" not in sse.headers.get("content-encoding", "")
+    finally:
+        await ledger.close()
+
+
+def test_highlight_lazy_loads_grammars_without_eager_static_imports() -> None:
+    hl_path = REPO_ROOT / "src/nika/static/highlight.js"
+    src = hl_path.read_text(encoding="utf-8")
+    allowed = ("hljs-core.js", "hljs-plaintext.js")
+    for line in src.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("import ") and "./vendor/hljs-" in stripped:
+            assert any(a in stripped for a in allowed), (
+                f"eager grammar import found: {stripped}"
+            )
+    out = _run_node(
+        f"import {{ highlightCode, loadLanguage }} from '{_STATIC}highlight.js';\n"
+        "const before = highlightCode('def f():\\n  return 1', 'python');\n"
+        "const p1 = loadLanguage('python');\n"
+        "const p2 = loadLanguage('python');\n"
+        "const samePromise = p1 === p2;\n"
+        "await p1;\n"
+        "const after = highlightCode('def f():\\n  return 1', 'python');\n"
+        "const unknown = highlightCode('<x>', 'not-a-lang');\n"
+        "process.stdout.write(JSON.stringify({ before, samePromise, after, unknown }));"
+    )
+    assert "hljs-keyword" not in out["before"]
+    assert "def f():" in out["before"]
+    assert out["samePromise"] is True
+    assert '<span class="hljs-keyword">def</span>' in out["after"]
+    assert out["unknown"] == "&lt;x&gt;"
+
+
+def test_stream_markdown_lexes_only_unsettled_tail_incrementally() -> None:
+    out = _run_node(
+        f"import {{ createMarkdownRenderer, renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        "let lexedChars = 0;\n"
+        "const render = createMarkdownRenderer({\n"
+        "  sanitize: (html) => html,\n"
+        "  onLex: (n) => { lexedChars += n; },\n"
+        "});\n"
+        "const parts = [];\n"
+        "for (let i = 0; i < 60; i++) {\n"
+        "  parts.push('## Section ' + i + '\\n\\nParagraph **bold** ' + i + ' body.\\n\\n');\n"
+        "  parts.push('```python\\ndef fn_' + i + '():\\n    return ' + i + '\\n```\\n\\n');\n"
+        "}\n"
+        "const full = parts.join('');\n"
+        "const host = new FakeEl();\n"
+        "const view = new MarkdownStreamView(fakeDoc, host, { render });\n"
+        "for (let pos = 0; pos < full.length; pos += 97) {\n"
+        "  view.update(full.slice(0, pos + 97), true);\n"
+        "}\n"
+        "view.finish(full);\n"
+        "const finalHtml = host.children.map((c) => c.innerHTML).join('');\n"
+        "const expected = render.blocks(full).map((b) => b.html).join('');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  fullLen: full.length, lexedChars, equal: finalHtml === expected,\n"
+        "}));"
+    )
+    assert out["equal"] is True
+    assert out["lexedChars"] > 0
+    assert out["lexedChars"] < out["fullLen"] * 8, (
+        f"lexed {out['lexedChars']} chars for {out['fullLen']}-char doc (O(N^2) regression)"
+    )
+
+
+def test_agent_bar_reuses_dom_when_status_signature_unchanged() -> None:
+    out = _run_node(
+        f"import {{ AgentBar }} from '{_STATIC}agent_bar.js';\n"
+        "const host = new FakeEl();\n"
+        "const bar = new AgentBar(fakeDoc, host, { onFocus: () => {} });\n"
+        "bar.reset('web:card');\n"
+        "bar.load({\n"
+        "  focus_specialist: 'main',\n"
+        "  agents: [{ specialist: 'main', session_id: 's1', status: 'running' }],\n"
+        "});\n"
+        "const firstBtn = host.children[0];\n"
+        "for (let i = 0; i < 25; i++) {\n"
+        "  bar.applyEvent({\n"
+        "    kind: 'text_delta', specialist: 'main', session_id: 's1',\n"
+        "    payload: { delta: 'x' },\n"
+        "  });\n"
+        "}\n"
+        "const kept = host.children[0] === firstBtn;\n"
+        "bar.applyEvent({\n"
+        "  kind: 'final', specialist: 'main', session_id: 's1', payload: { text: 'ok' },\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({ kept, text: host.children[0].textContent }));"
+    )
+    assert out["kept"] is True
+    assert "●" not in out["text"]
+
+
+def test_stream_view_upgrades_highlight_when_grammar_loads() -> None:
+    out = _run_node(
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ loadLanguage }} from '{_STATIC}highlight.js';\n"
+        "const host = new FakeEl();\n"
+        "const view = new MarkdownStreamView(fakeDoc, host);\n"
+        "view.finish('```python\\ndef f(): pass\\n```');\n"
+        "const before = host.children[0].innerHTML;\n"
+        "await loadLanguage('python');\n"
+        "await Promise.resolve();\n"
+        "const after = host.children[0].innerHTML;\n"
+        "process.stdout.write(JSON.stringify({ before, after }));"
+    )
+    assert "hljs-keyword" not in out["before"]
+    assert '<span class="hljs-keyword">def</span>' in out["after"]
+
+
+def test_feed_delta_scrolls_once_per_frame_not_per_token() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const rafs = mockAnimationFrames();\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "let follows = 0;\n"
+        "feed.scroller.follow = () => { follows += 1; };\n"
+        "for (let i = 0; i < 20; i++) {\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'text_delta', task_id: 't1', specialist: 'main', seq: i + 1,\n"
+        "    payload: { delta: 'tok ' },\n"
+        "  });\n"
+        "}\n"
+        "const beforeFlush = follows;\n"
+        "for (const fn of [...rafs.values()]) { fn(); }\n"
+        "process.stdout.write(JSON.stringify({ beforeFlush, afterFlush: follows }));"
+    )
+    assert out["beforeFlush"] == 0
+    assert out["afterFlush"] == 1

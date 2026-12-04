@@ -1,20 +1,28 @@
 import { CodePreviewController } from './code_preview.js';
+import { announceStatus, bindInternalAnchors } from './controls.js';
+import { buildBootBanner } from './sidebar.js';
 import { SmartScrollController } from './smart_scroll.js';
-import { SYS_TURN } from './store.js';
+import {
+  APPROVAL_CLEAR_STATES,
+  SYS_TURN,
+  TERMINAL_SYNC_STATES,
+} from './store.js';
+import { StreamingFrameScheduler } from './stream_frames.js';
 import { TurnView } from './turn_view.js';
 
-const TERMINAL_SYNC_STATES = new Set([
-  'stopped',
-  'decided',
-  'interrupted',
-  'archived',
+const ACTIVE_STATUSES = new Set([
+  'queued', 'running', 'need_decision', 'blocked',
 ]);
-const APPROVAL_CLEAR_STATES = new Set(['decided', 'stopped']);
+const DECISION_PROMPT_RE = /^\[Decision from [^\]]+\]$/;
 
-function syncNoteText(payload) {
-  const source = payload.source || 'system';
-  const detail = payload.text ? ' — ' + payload.text : '';
-  return 'sys: ' + payload.state + ' · ' + source + detail;
+function syncNoteText(p) {
+  const detail = p.text ? ` — ${p.text}` : '';
+  return `sys: ${p.state} · ${p.source || 'system'}${detail}`;
+}
+
+function isResumedDecision(p) {
+  const ok = Boolean(p.decision) && p.decision !== 'reject';
+  return p.state === 'decided' && ok;
 }
 
 export class FeedView {
@@ -23,14 +31,26 @@ export class FeedView {
     this.feedEl = feedEl;
     this.hooks = hooks;
     this.turns = new Map();
+    this.sysLines = [];
     this.lastTaskId = '';
     this.inner = null;
     this.bootBanner = null;
-    this.mdRaf = 0;
-    this.dirtyTurns = new Set();
+    this.activeTasks = new Set();
+    this.waitingTasks = new Set();
+    this.awaitingResume = new Map();
+    this.pendingResumeIds = new Map();
     this.approvalId = '';
+    this.approvalSeq = 0;
+    this.replaying = false;
     this.scroller = new SmartScrollController(doc, feedEl);
+    this.frames = new StreamingFrameScheduler((views) => {
+      for (const view of views) {
+        view.flushStreaming();
+      }
+      this.scroller.follow();
+    });
     this.codePreview = new CodePreviewController(doc, feedEl);
+    bindInternalAnchors(feedEl, doc);
     this.handlers = {
       step: (ev) => this.onStep(ev),
       text_delta: (ev) => this.onDelta(ev),
@@ -52,46 +72,86 @@ export class FeedView {
   }
 
   hideBoot() {
-    if (this.bootBanner) {
-      this.bootBanner.remove();
-      this.bootBanner = null;
-    }
+    this.bootBanner?.remove();
+    this.bootBanner = null;
   }
 
   reset() {
+    const disposed = new Set(this.turns.values());
+    for (const view of disposed) {
+      view.dispose();
+    }
     this.turns = new Map();
     this.sysLines = [];
     this.lastTaskId = '';
-    this.clearApproval();
-    if (this.mdRaf) {
-      cancelAnimationFrame(this.mdRaf);
-      this.mdRaf = 0;
-    }
-    this.dirtyTurns.clear();
+    this.approvalId = '';
+    this.hooks.onApproval(null);
+    this.frames.clear();
+    this.activeTasks.clear();
+    this.waitingTasks.clear();
+    this.awaitingResume.clear();
+    this.pendingResumeIds.clear();
     this.scroller.reset();
     this.feedEl.innerHTML = '';
     this.inner = this.doc.createElement('div');
     this.inner.className = 'feed-inner';
-    this.bootBanner = this.buildBootBanner();
+    this.bootBanner = buildBootBanner(this.doc, this.hooks.bootStarters());
     this.inner.appendChild(this.bootBanner);
     this.feedEl.appendChild(this.inner);
   }
 
-  buildBootBanner() {
-    const banner = this.doc.createElement('div');
-    banner.className = 'boot-banner';
-    banner.innerHTML =
-      '<div class="boot-title">$ nika — personal superagent</div>' +
-      '<div>1 main + 4 peers · WAL / ready</div>' +
-      '<div class="muted">从下面挑一个任务开始，或直接输入' +
-      '（<kbd>/</kbd> 命令 · <kbd>⌘K</kbd> 面板）</div>';
-    const quick = this.doc.createElement('div');
-    quick.className = 'boot-starters';
-    for (const btn of this.hooks.bootStarters()) {
-      quick.appendChild(btn);
+  findResumeParent(key, sessionId) {
+    const mapped = this.pendingResumeIds.get(key);
+    if (mapped && this.turns.has(mapped)) {
+      return this.turns.get(mapped);
     }
-    banner.appendChild(quick);
-    return banner;
+    if (sessionId && this.awaitingResume.has(sessionId)) {
+      return this.awaitingResume.get(sessionId);
+    }
+    if (!sessionId && this.awaitingResume.size === 1) {
+      return this.awaitingResume.values().next().value;
+    }
+    return null;
+  }
+
+  linkResumedTurn(key, parent, specialist, sessionId) {
+    const oldKey = parent.key;
+    this.turns.set(key, parent);
+    if (this.activeTasks.delete(oldKey)) {
+      this.activeTasks.add(key);
+    }
+    this.waitingTasks.delete(oldKey);
+    this.pendingResumeIds.delete(key);
+    if (parent.sessionId) {
+      this.awaitingResume.delete(parent.sessionId);
+    }
+    parent.setSpecialist(specialist);
+    if (sessionId && parent.sessionId !== sessionId) {
+      parent.sessionId = sessionId;
+      parent.root.dataset.sessionId = sessionId;
+      parent.root.classList.toggle('hidden', !this.isTurnVisible(parent));
+    }
+    return parent;
+  }
+
+  syncTurnSession(view, sessionId) {
+    if (!sessionId || view.sessionId === sessionId) {
+      return;
+    }
+    view.sessionId = sessionId;
+    view.root.dataset.sessionId = sessionId;
+    view.root.classList.toggle('hidden', !this.isTurnVisible(view));
+  }
+
+  tryResumeParent(key, specialist, sessionId) {
+    if (key === SYS_TURN) {
+      return null;
+    }
+    const parent = this.findResumeParent(key, sessionId);
+    if (!parent || parent.key === key) {
+      return null;
+    }
+    return this.linkResumedTurn(key, parent, specialist, sessionId);
   }
 
   ensureTurn(taskId, specialist, sessionId) {
@@ -99,11 +159,12 @@ export class FeedView {
     if (this.turns.has(key)) {
       const existing = this.turns.get(key);
       existing.setSpecialist(specialist);
-      if (sessionId && existing.sessionId !== sessionId) {
-        existing.sessionId = sessionId;
-        existing.root.classList.toggle('hidden', !this.isTurnVisible(existing));
-      }
+      this.syncTurnSession(existing, sessionId);
       return existing;
+    }
+    const resumed = this.tryResumeParent(key, specialist, sessionId);
+    if (resumed) {
+      return resumed;
     }
     this.hideBoot();
     const view = new TurnView(this.doc, key, specialist);
@@ -111,8 +172,7 @@ export class FeedView {
     view.root.dataset.sessionId = view.sessionId;
     view.root.classList.toggle('hidden', !this.isTurnVisible(view));
     this.turns.set(key, view);
-    this.inner.appendChild(view.root);
-    if (key !== SYS_TURN) {
+    if (key !== SYS_TURN && this.activeTasks.size === 0) {
       this.lastTaskId = key;
     }
     return view;
@@ -151,19 +211,111 @@ export class FeedView {
     }
   }
 
-  loadTurns(turns) {
-    for (const turn of turns || []) {
-      const view = this.ensureTurn(
-        turn.task_id,
-        turn.specialist,
-        turn.session_id,
-      );
-      view.root.dataset.createdAt = turn.created_at || '';
-      if (turn.prompt) {
-        view.addUserLine(turn.prompt);
+  taskIdForApproval(approvalId) {
+    for (const [key, view] of this.turns) {
+      if (view.approval && view.approval.id === approvalId) {
+        return key;
+      }
+    }
+    return '';
+  }
+
+  adoptResumedTask(oldTaskId, newTaskId) {
+    if (!oldTaskId || !newTaskId || oldTaskId === newTaskId) {
+      return;
+    }
+    if (this.turns.has(newTaskId)) {
+      return;
+    }
+    this.pendingResumeIds.set(newTaskId, oldTaskId);
+  }
+
+  placeTurn(view, seq) {
+    if (Number.isFinite(Number(seq))) {
+      view.firstSeq = Math.min(view.firstSeq, Number(seq));
+    }
+    if (view.placed) {
+      return;
+    }
+    const comesAfter = (other) =>
+      other !== view && other.placed && other.firstSeq > view.firstSeq;
+    const next = [...this.turns.values()].find(comesAfter);
+    this.inner.insertBefore(view.root, next ? next.root : null);
+    view.placed = true;
+  }
+
+  applyHistory(turns, events) {
+    const live = this.hooks;
+    const nil = () => {};
+    this.replaying = true;
+    this.hooks = { ...live, onSettled: nil, onUserPrompt: nil, onRunning: nil };
+    try {
+      this.loadTurns(turns);
+      for (const ev of events || []) {
+        this.applyEvent(ev);
+      }
+    } finally {
+      this.hooks = live;
+      this.replaying = false;
+      this.finishHistory();
+    }
+  }
+
+  finishHistory() {
+    const placed = new Set(this.turns.values());
+    for (const view of placed) {
+      if (!view.placed) {
+        this.placeTurn(view, Number.POSITIVE_INFINITY);
       }
     }
     this.applyFilter();
+    this.syncRunning();
+    this.scroller.follow();
+  }
+
+  findPriorSessionTurn(sessionId) {
+    const seen = new Set(this.turns.values());
+    let last = null;
+    for (const view of seen) {
+      if (sessionId && view.sessionId === sessionId) {
+        last = view;
+      }
+    }
+    return last;
+  }
+
+  loadHistoryTurn(turn) {
+    const prompt = String(turn.prompt || '');
+    if (DECISION_PROMPT_RE.test(prompt)) {
+      const prior = this.findPriorSessionTurn(turn.session_id);
+      if (prior) {
+        this.turns.set(turn.task_id, prior);
+        prior.promptRendered = false;
+        return prior;
+      }
+    }
+    const view = this.ensureTurn(
+      turn.task_id,
+      turn.specialist,
+      turn.session_id,
+    );
+    view.createdAt = turn.created_at || '';
+    if (prompt) {
+      view.addUserLine(prompt);
+    }
+    return view;
+  }
+
+  loadTurns(turns) {
+    for (const turn of turns || []) {
+      this.loadHistoryTurn(turn);
+      if (ACTIVE_STATUSES.has(turn.status)) {
+        this.markActive(turn.task_id, turn.specialist);
+      }
+    }
+    if (!this.replaying) {
+      this.applyFilter();
+    }
   }
 
   appendSystem(text, sessionId) {
@@ -171,177 +323,253 @@ export class FeedView {
     const el = this.doc.createElement('div');
     el.className = 'sys-line';
     el.dataset.sessionId = sessionId || '';
-    el.classList.toggle('hidden', !this.isSessionVisible(el.dataset.sessionId));
+    const visible = this.isSessionVisible(el.dataset.sessionId);
+    el.classList.toggle('hidden', !visible);
     el.textContent = text;
     this.sysLines.push(el);
     this.inner.appendChild(el);
-    this.scrollToEnd();
-  }
-
-  appendUserMessage(text, taskId, opts) {
-    const isSteer = Boolean(opts?.isSteer);
-    const specialist = opts?.specialist || 'main';
-    const sessionId = opts?.sessionId || '';
-    const id = taskId || 'pending:' + String(Date.now());
-    const view = this.ensureTurn(id, specialist, sessionId);
-    view.addUserLine(text, { isSteer });
-    this.hooks.onUserPrompt(text);
-    this.scrollToEnd();
-  }
-
-  clearApproval() {
-    for (const view of this.turns.values()) {
-      view.approval = null;
-    }
-    this.approvalId = '';
-    this.hooks.onApproval(null);
-  }
-
-  applyEvent(ev) {
-    const handler = this.handlers[ev.kind];
-    if (handler) {
-      handler(ev);
-    }
-    this.scroller.follow();
-  }
-
-  onStep(ev) {
-    const view = this.ensureTurn(ev.task_id, ev.specialist, ev.session_id);
-    view.recordStep(ev.payload || {});
-    if (this.isTurnVisible(view)) {
-      this.hooks.onRunning(true, (ev.specialist || 'main') + ' · running');
-    }
-  }
-
-  flushDirtyTurns() {
-    const pending = [...this.dirtyTurns];
-    this.dirtyTurns.clear();
-    for (const view of pending) {
-      view.renderBody(view.rawText, { streaming: true });
-    }
-    if (pending.length) {
+    if (!this.replaying && visible) {
       this.scroller.follow();
     }
   }
 
-  onDelta(ev) {
-    const view = this.ensureTurn(ev.task_id, ev.specialist, ev.session_id);
-    view.rawText += ev.payload?.delta || '';
-    if (this.isTurnVisible(view)) {
-      this.hooks.onRunning(true, (ev.specialist || 'main') + ' · running');
+  appendUserMessage(text, taskId, opts) {
+    const isSteer = Boolean(opts?.isSteer);
+    const id = taskId || 'pending:' + String(Date.now());
+    const spec = opts?.specialist || 'main';
+    const view = this.ensureTurn(id, spec, opts?.sessionId);
+    const resumesDecision = !isSteer || Boolean(view.approval);
+    if (resumesDecision && id !== SYS_TURN && !view.terminal) {
+      this.lastTaskId = id;
+      this.clearApproval(id);
+      this.waitingTasks.delete(id);
+      this.markActive(id, view.spec);
     }
-    this.dirtyTurns.add(view);
-    if (this.mdRaf) {
+    if (!view.addUserLine(text, { isSteer })) {
       return;
     }
-    this.mdRaf = requestAnimationFrame(() => {
-      this.mdRaf = 0;
-      this.flushDirtyTurns();
+    this.placeTurn(view, Number.POSITIVE_INFINITY);
+    this.hooks.onUserPrompt(text);
+    this.scroller.scrollToBottom();
+  }
+
+  clearApproval(taskId = '') {
+    if (taskId) {
+      const view = this.turns.get(taskId);
+      if (view) {
+        view.approval = null;
+      }
+    } else {
+      const owner = this.taskIdForApproval(this.approvalId);
+      if (owner && this.turns.has(owner)) {
+        this.turns.get(owner).approval = null;
+      }
+    }
+    this.applyFilter();
+  }
+
+  applyEvent(ev) {
+    const id = ev.task_id || (ev.kind === 'state_sync' ? this.lastTaskId : '');
+    const key = id || SYS_TURN;
+    const existing = this.turns.get(key);
+    if (existing) {
+      this.placeTurn(existing, ev.seq);
+    }
+    this.handlers[ev.kind]?.(ev);
+    const view = this.turns.get(key);
+    if (view) {
+      this.placeTurn(view, ev.seq);
+    }
+    if (!this.replaying && ev.kind !== 'text_delta') {
+      this.scroller.follow();
+    }
+  }
+
+  visibleTaskIds(pool) {
+    return [...pool].filter((id) => {
+      const view = this.turns.get(id);
+      return view && this.isTurnVisible(view);
     });
   }
 
-  onFinal(ev) {
-    const view = this.ensureTurn(ev.task_id, ev.specialist, ev.session_id);
-    this.dirtyTurns.delete(view);
-    if (this.mdRaf && this.dirtyTurns.size === 0) {
-      cancelAnimationFrame(this.mdRaf);
-      this.mdRaf = 0;
-    }
-    view.rawText = ev.payload?.text || '';
-    view.renderBody(view.rawText);
-    view.settleSteps('done');
-    view.approval = null;
-    if (this.isTurnVisible(view)) {
-      if (this.approvalId) {
-        this.applyFilter();
-      }
+  syncRunning(specialist) {
+    const running = this.visibleTaskIds(this.activeTasks);
+    const waiting = this.visibleTaskIds(this.waitingTasks);
+    const ids = running.length ? running : waiting;
+    if (!ids.length) {
       this.hooks.onRunning(false, '');
+      return;
+    }
+    const specs = ids.map((id) => this.turns.get(id)?.spec);
+    const spec = specialist || specs.find(Boolean) || 'main';
+    const state = running.length ? 'running' : 'waiting approval';
+    this.hooks.onRunning(true, spec + ' · ' + state);
+  }
+
+  markActive(taskId, specialist) {
+    if (taskId) {
+      this.activeTasks.add(taskId);
+    }
+    this.syncRunning(specialist);
+  }
+
+  markInactive(taskId) {
+    if (taskId) {
+      this.activeTasks.delete(taskId);
+      this.waitingTasks.delete(taskId);
+    }
+    this.syncRunning();
+  }
+
+  ensureEventTurn(ev) {
+    const view = this.ensureTurn(ev.task_id, ev.specialist, ev.session_id);
+    view.setCreatedAt(ev.created_at);
+    return view;
+  }
+
+  onStep(ev) {
+    const view = this.ensureEventTurn(ev);
+    if (view.recordStep(ev.payload || {})) {
+      this.markActive(ev.task_id, ev.specialist);
+    }
+  }
+
+  onDelta(ev) {
+    const view = this.ensureEventTurn(ev);
+    if (view.ingestDelta(ev.payload?.delta) !== 'stream') {
+      return;
+    }
+    this.markActive(ev.task_id, ev.specialist);
+    if (this.isTurnVisible(view)) {
+      this.frames.schedule(view);
+    }
+  }
+
+  settleTurn(view, opts) {
+    if (!view) {
+      return;
+    }
+    this.frames.cancel(view);
+    view.settle(opts);
+  }
+
+  onFinal(ev) {
+    const view = this.ensureEventTurn(ev);
+    this.settleTurn(view, {
+      text: ev.payload?.text || '', terminal: true, finalized: true,
+    });
+    this.clearApproval(ev.task_id);
+    if (this.isTurnVisible(view) && !this.replaying) {
+      announceStatus(this.doc, (view.spec || 'main') + ' 回复已完成');
+    }
+    if (ev.payload?.alert_reason === 'blocked') {
+      this.markActive(ev.task_id, ev.specialist);
+    } else {
+      this.markInactive(ev.task_id);
     }
     this.hooks.onSettled();
   }
 
   onAgentReport(ev) {
-    const view = this.ensureTurn(ev.task_id, ev.specialist, ev.session_id);
+    const view = this.ensureEventTurn(ev);
     const text = ev.payload?.text || '';
-    if (text) {
-      view.rawText = text;
-      view.renderBody(text);
+    this.settleTurn(view, { text, label: 'done' });
+    if (!this.activeTasks.has(ev.task_id)) {
+      this.markInactive(ev.task_id);
     }
-    view.settleSteps('done');
   }
 
   onDecision(ev) {
     const p = ev.payload || {};
-    const view = this.ensureTurn(ev.task_id, ev.specialist, ev.session_id);
+    this.approvalSeq += 1;
     const id = p.approval_id || ev.task_id || 'default';
+    const view = this.ensureEventTurn(ev);
+    view.promptRendered = false;
     view.approval = { id, text: p.text || '需要拍板' };
-    if (p.text) {
-      view.renderBody(p.text);
-    }
-    if (this.isTurnVisible(view)) {
-      this.approvalId = id;
-      this.hooks.onRunning(false, 'waiting approval');
-      this.hooks.onApproval(view.approval);
-    }
+    this.settleTurn(view, { text: p.text || '', label: 'waiting' });
+    this.activeTasks.delete(ev.task_id);
+    this.waitingTasks.add(ev.task_id);
+    this.applyFilter();
+    this.syncRunning();
   }
 
   onError(ev) {
     const p = ev.payload || {};
-    const view = this.ensureTurn(ev.task_id, ev.specialist, ev.session_id);
-    const box = this.doc.createElement('div');
-    box.className = 'err-box';
-    box.textContent = '✗ ' + (p.error || p.text || 'unknown error');
-    view.slot.appendChild(box);
-    view.settleSteps('failed');
-    view.approval = null;
-    if (this.isTurnVisible(view)) {
-      if (this.approvalId) {
-        this.applyFilter();
-      }
-      this.hooks.onRunning(false, '');
-    }
+    const view = this.ensureEventTurn(ev);
+    this.settleTurn(view, { label: 'failed', terminal: true });
+    view.appendError(p.error || p.text || 'unknown error');
+    this.clearApproval(ev.task_id);
+    this.markInactive(ev.task_id);
+    this.hooks.onSettled();
   }
 
   onAttachment(ev) {
-    const p = ev.payload || {};
-    if (p.url) {
-      this.ensureTurn(ev.task_id, ev.specialist, ev.session_id).attach(p);
+    if (ev.payload?.url) {
+      this.ensureEventTurn(ev).attach(ev.payload);
     }
   }
 
-  applyTurnSync(view, state) {
-    if (APPROVAL_CLEAR_STATES.has(state)) {
-      view.approval = null;
+  onSteerEcho(id, specialist, sessionId, text) {
+    const view = this.ensureTurn(id, specialist, sessionId);
+    if (view.addUserLine(text, { isSteer: true, isEcho: true })) {
+      this.hooks.onUserPrompt(text);
     }
-    if (!this.isTurnVisible(view)) {
+  }
+
+  applyLifecycleSync(p, id, specialist) {
+    const view = this.turns.get(id);
+    if (isResumedDecision(p)) {
+      if (view) {
+        view.approval = null;
+        const key = view.sessionId || specialist || 'main';
+        this.awaitingResume.set(key, view);
+      }
+      this.waitingTasks.delete(id);
+      this.markActive(id, specialist);
       return;
     }
-    if (TERMINAL_SYNC_STATES.has(state)) {
-      view.settleSteps(state);
-      this.hooks.onRunning(false, '');
+    if (TERMINAL_SYNC_STATES.has(p.state)) {
+      if (view) {
+        view.approval = null;
+      }
+      this.settleTurn(view, { label: p.state, terminal: true });
+      this.markInactive(id);
+      this.hooks.onSettled();
     }
-    if (APPROVAL_CLEAR_STATES.has(state) && this.approvalId) {
-      this.applyFilter();
+  }
+
+  handleSteerSync(ev, p, id, sessionId) {
+    if (p.state !== 'steered' || !p.text) {
+      return false;
     }
+    const view = this.turns.get(id);
+    if (view?.approval) {
+      this.clearApproval(id);
+      this.waitingTasks.delete(id);
+      this.markActive(id, ev.specialist);
+    }
+    this.onSteerEcho(id, ev.specialist, sessionId, p.text);
+    return true;
   }
 
   onStateSync(ev) {
     const p = ev.payload || {};
-    const view = this.ensureTurn(
-      ev.task_id || this.lastTaskId,
-      ev.specialist,
-      ev.session_id,
-    );
-    if (p.state === 'steered' && p.text) {
-      if (view.addUserLine(p.text, { isSteer: true })) {
-        this.hooks.onUserPrompt(p.text);
-      }
-    } else {
-      this.appendSystem(syncNoteText(p), ev.session_id);
+    const id = ev.task_id || this.lastTaskId;
+    const sessionId = ev.session_id || this.turns.get(id)?.sessionId || '';
+    if (this.handleSteerSync(ev, p, id, sessionId)) {
+      return;
     }
-    this.applyTurnSync(view, p.state);
+    if (p.state !== 'switched') {
+      this.appendSystem(syncNoteText(p), sessionId);
+    }
     if (p.state === 'archived') {
       this.hooks.onSettled();
+      return;
+    }
+    this.applyLifecycleSync(p, id, ev.specialist);
+    if (APPROVAL_CLEAR_STATES.has(p.state)) {
+      this.applyFilter();
+      this.syncRunning();
     }
   }
 }

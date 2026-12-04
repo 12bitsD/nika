@@ -18,7 +18,11 @@ from ..sessions import register_session_tools
 from ..tools import NikaToolRuntime
 from ..wiki import WikiMount, git_head_sha, register_wiki_tools
 from ..workspace import WorkspaceMount, register_workspace_tools
-from .fixtures import InMemoryFeishuDocStore, init_git_repo
+from .fixtures import (
+    InMemoryFeishuDocStore,
+    close_eval_resources,
+    init_git_repo,
+)
 from .runner import (
     EvalCaseResult,
     JudgeInput,
@@ -37,13 +41,7 @@ class _Stage1Env:
     work: Path
 
     async def close(self) -> None:
-        try:
-            await self.sched.close()
-        finally:
-            try:
-                self.store.close()
-            finally:
-                await self.ledger.close()
+        await close_eval_resources(self.sched, self.store, self.ledger)
 
 
 def _setup_stage1_env(

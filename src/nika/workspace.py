@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -170,9 +171,10 @@ def resolve_write_path(
         raise PermissionError(f"Parent traversal '..' denied: {raw_path}")
     lexical = raw if raw.is_absolute() else (roots[0] / raw)
     resolved = lexical.resolve()
-    matching_root = next((r for r in roots if r in resolved.parents), None)
-    if matching_root is None:
+    matching_roots = [r for r in roots if r in resolved.parents]
+    if not matching_roots:
         raise PermissionError(f"Write target escapes allowed root: {raw_path}")
+    matching_root = max(matching_roots, key=lambda r: len(r.parts))
     resolved_denied = [d.expanduser().resolve() for d in denied_roots]
     if any(resolved == d or d in resolved.parents for d in resolved_denied):
         raise PermissionError(
@@ -214,19 +216,35 @@ def _grep_single_file(
     return hits
 
 
+def walk_safe_files(root: Path, *, suffix: str = "") -> list[Path]:
+    """Walk regular non-symlink, non-.git files under root via os.walk."""
+    resolved_root = root.expanduser().resolve()
+    if not resolved_root.is_dir():
+        return []
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(
+        resolved_root, followlinks=False
+    ):
+        dir_p = Path(dirpath)
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d != ".git" and not (dir_p / d).is_symlink()
+        )
+        for name in sorted(filenames):
+            if suffix and not name.endswith(suffix):
+                continue
+            cand = dir_p / name
+            if not cand.is_symlink() and cand.is_file():
+                found.append(cand)
+    return found
+
+
 def _collect_grep_files(target: Path) -> list[Path]:
     """Collect regular non-symlink, non-.git files under target."""
     if target.is_file():
         return [] if target.is_symlink() else [target]
-    root = target.resolve()
-    return [
-        f
-        for f in sorted(root.rglob("*"))
-        if not f.is_symlink()
-        and not _has_symlink_below_root(root, f)
-        and f.is_file()
-        and ".git" not in f.relative_to(root).parts
-    ]
+    return walk_safe_files(target)
 
 
 def _run_grep_sync(target: Path, pattern: str) -> Completed:

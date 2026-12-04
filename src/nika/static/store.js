@@ -1,7 +1,11 @@
+export const VENDOR_REV = '20261204';
 export const DEFAULT_THREAD = 'web:default';
 export const SYS_TURN = '__sys__';
+export const TERMINAL_SYNC_STATES = new Set([
+  'stopped', 'decided', 'interrupted', 'settled',
+]);
+export const APPROVAL_CLEAR_STATES = new Set(['decided', 'stopped']);
 const API_THREADS = '/api/threads/';
-export const CONTROL_PATH = '/control';
 const TITLE_MAX = 80;
 
 export const IDS = {
@@ -21,12 +25,14 @@ export const IDS = {
   connState: 'connState',
   themeBtn: 'themeBtn',
   archToggleBtn: 'archToggleBtn',
+  mArchToggleBtn: 'mArchToggleBtn',
 };
 
 export const STORAGE_KEYS = {
   theme: 'nika-theme',
   workspace: 'nika-ws',
   titles: 'nika-titles',
+  sidebar: 'nika-sidebar-collapsed',
 };
 
 export const THEMES = [
