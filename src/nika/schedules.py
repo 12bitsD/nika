@@ -141,17 +141,21 @@ class ScheduleRunner:
         ingest_fn: Callable[[IngressEnvelope], Awaitable[str]],
         *,
         owner_dm_channel: str = "",
+        home_channel_resolver: Callable[[], str] | None = None,
     ) -> None:
         self._ledger = ledger
         self._ingest = ingest_fn
         self._owner_dm = owner_dm_channel
+        self._home_resolver = home_channel_resolver
 
     def _reply_target_for(self, sched: ScheduleRecord) -> ReplyTarget:
-        if sched.target_source.startswith("feishu") and self._owner_dm:
+        home = self._home_resolver().strip() if self._home_resolver else ""
+        dm = home or self._owner_dm
+        if sched.target_source.startswith("feishu") and dm:
             return ReplyTarget(
                 kind=ReplyKind.FEISHU_CARD,
-                channel_id=self._owner_dm,
-                chat_id=self._owner_dm,
+                channel_id=dm,
+                chat_id=dm,
             )
         return ReplyTarget(kind=ReplyKind.CRON_NOTIFY)
 

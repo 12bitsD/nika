@@ -1355,6 +1355,38 @@ class NikaScheduler:
         )
         return {"ok": True, "action": "switch", "specialist": target}
 
+    async def _control_switch_model(
+        self, action: ControlAction
+    ) -> dict[str, Any]:
+        from .progress import specialist_label
+
+        router = self._deps.provider
+        if not hasattr(router, "for_specialist"):
+            return {"ok": False, "error": "model routing unavailable"}
+        role = action.text.strip() or (
+            await self._deps.ledger.get_focus_specialist(action.thread_key)
+            or "main"
+        )
+        try:
+            info = router.for_specialist(role, "fast").switch_model(
+                action.target
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        text = (
+            f"🧠 已把 {specialist_label(role)} 的模型切到 `{info['model']}`"
+            f"（{info['model_id']}），下一轮生效。"
+        )
+        active = await self._deps.ledger.get_active_task(action.thread_key)
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=active,
+            state=StateSyncState.NOTICE,
+            source=action.source,
+            detail={"specialist": role, "text": text},
+        )
+        return {"ok": True, "action": "switch_model", **info}
+
     async def _control_resume(self, action: ControlAction) -> dict[str, Any]:
         tid = await self.resume_interrupted(
             action.thread_key, note=action.text
@@ -1416,6 +1448,7 @@ class NikaScheduler:
             ControlActionKind.DECIDE: self._control_decide,
             ControlActionKind.SEND: self._control_send,
             ControlActionKind.SWITCH: self._control_switch,
+            ControlActionKind.SWITCH_MODEL: self._control_switch_model,
             ControlActionKind.RESUME: self._control_resume,
             ControlActionKind.RETRY: self._control_retry,
         }

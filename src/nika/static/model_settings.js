@@ -247,8 +247,9 @@ export class ModelSettingsController {
     sel.value = current;
   }
 
-  async open() {
+  async open(tab = 'model') {
     this._aliasTouched = false;
+    this.hooks.onTabChange?.(tab);
     this.els.overlay.classList.remove('hidden');
     this.setStatus('正在加载模型配置…');
     await this.refresh();

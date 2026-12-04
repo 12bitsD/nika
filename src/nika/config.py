@@ -103,6 +103,9 @@ class FeishuConfig:
     lark_cli_config: Path = DEFAULT_LARK_CLI_CONFIG
     owner_open_id: str = ""
     ws_transport: str = "lark_oapi"
+    allowlist: tuple[str, ...] = ()
+    burst_enabled: bool = True
+    burst_window_ms: int = 800
 
 
 @dataclass(frozen=True)
@@ -457,6 +460,9 @@ def _parse_feishu(raw: Mapping[str, Any]) -> FeishuConfig:
         lark_cli_config=_expand(raw.get("lark_cli_config", d.lark_cli_config)),
         owner_open_id=_s(raw, "owner_open_id", d.owner_open_id),
         ws_transport=_s(raw, "ws_transport", d.ws_transport),
+        allowlist=_str_tuple(raw.get("allowlist")),
+        burst_enabled=bool(raw.get("burst_enabled", d.burst_enabled)),
+        burst_window_ms=int(raw.get("burst_window_ms", d.burst_window_ms)),
     )
 
 
@@ -506,6 +512,9 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
     ModelCatalogStore(target.parent / "model_catalog.toml").apply_to_raw(
         raw, base_default=DEFAULT_MODEL_ALIAS
     )
+    from .im_settings import ImSettingsStore
+
+    ImSettingsStore(target.parent / "im_settings.toml").apply_to_raw(raw)
     _reject_removed_sandbox_config(raw)
     runtime = _parse_runtime(_section(raw, "runtime"))
     asr_defaults = AsrConfig()

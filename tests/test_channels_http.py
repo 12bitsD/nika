@@ -1797,6 +1797,7 @@ async def test_live_transport_selection_and_owner_ws_callbacks(
         attachments=AttachmentStore(tmp_path / "attachments"),
         allowlist=allowlist,
         asr=None,
+        burst_window_ms=0,
     )
     message = {
         "message_id": "om_inbound",

@@ -188,12 +188,17 @@ def parse_lark_card_action(
         return None
     raw_kind = str(val.get("action", "")).strip().lower()
     thread_key = str(val.get("thread_key", "")).strip()
-    known = ("stop", "decide", "switch", "resume", "retry")
+    known = ("stop", "decide", "switch", "switch_model", "resume", "retry")
     if raw_kind not in known or not thread_key:
         return None
     op = source_obj.get("operator")
     actor_id = (
         str(op.get("open_id", "")).strip() if isinstance(op, Mapping) else ""
+    )
+    note = (
+        str(val.get("specialist", "")).strip() or "main"
+        if raw_kind == "switch_model"
+        else _card_action_note(val, action)
     )
     return ControlAction(
         action=ControlActionKind(raw_kind),
@@ -202,7 +207,7 @@ def parse_lark_card_action(
         actor_id=actor_id,
         approval_id=str(val.get("approval_id", "")).strip(),
         decision=str(val.get("decision", "")).strip(),
-        text=_card_action_note(val, action),
+        text=note,
         target=str(val.get("target", "")).strip(),
     )
 

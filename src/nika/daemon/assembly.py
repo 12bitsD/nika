@@ -7,7 +7,7 @@ import shutil
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from nextloop import ModelProvider, SkillRegistry, SQLiteEventStore, ToolConfig
@@ -229,6 +229,7 @@ def _feishu_allowlist(
         for x in env.get("NIKA_FEISHU_ALLOWLIST", "").split(",")
         if x.strip()
     }
+    configured.update(x.strip() for x in cfg.feishu.allowlist if x.strip())
     owner = cfg.feishu.owner_open_id or (
         credentials.owner_open_id if credentials is not None else ""
     )
@@ -295,9 +296,19 @@ def _build_feishu_ws_bridge(
     asr: AsrTranscriber | None,
     ws_transport: str = "lark_oapi",
     owner_open_id: str = "",
+    burst_window_ms: int = 800,
+    im_settings_store: Any | None = None,
 ) -> FeishuWsBridge | FeishuCliEventBridge:
+    from ..feishu_burst import FeishuBurstBatcher
+
     adapter = FeishuAdapter(
-        scheduler=scheduler, allowlist=allowlist, transport=transport
+        scheduler=scheduler,
+        allowlist=allowlist,
+        transport=transport,
+        im_settings_store=im_settings_store,
+    )
+    batcher = FeishuBurstBatcher(
+        adapter.handle_event, window_ms=burst_window_ms
     )
 
     is_cli = ws_transport.strip().lower() == "lark_cli_event"
@@ -331,23 +342,26 @@ def _build_feishu_ws_bridge(
                 transport=transport,
                 allowlist=allowlist,
             )
-            await adapter.handle_event(enriched)
+            await batcher.submit(enriched)
 
     owner_id = owner_open_id.strip() or credentials.owner_open_id.strip()
     on_card_action = _make_card_action_handler(scheduler, allowlist, owner_id)
     transport_kind = ws_transport.strip().lower()
     if transport_kind == "lark_cli_event":
-        return FeishuCliEventBridge(
+        bridge: FeishuWsBridge | FeishuCliEventBridge = FeishuCliEventBridge(
             on_message=_on_message,
             on_card_action=on_card_action,
         )
-    if transport_kind != "lark_oapi":
+    elif transport_kind == "lark_oapi":
+        bridge = FeishuWsBridge(
+            credentials=credentials,
+            on_message=_on_message,
+            on_card_action=on_card_action,
+        )
+    else:
         raise ValueError(f"Unsupported feishu.ws_transport '{ws_transport}'")
-    return FeishuWsBridge(
-        credentials=credentials,
-        on_message=_on_message,
-        on_card_action=on_card_action,
-    )
+    cast(Any, bridge).batcher = batcher
+    return bridge
 
 
 def _configured_ws_bridge(
@@ -359,6 +373,7 @@ def _configured_ws_bridge(
     attachments: AttachmentStore,
     allowlist: frozenset[str],
     env: Mapping[str, str],
+    im_settings_store: Any | None = None,
 ) -> FeishuWsBridge | FeishuCliEventBridge | None:
     transport_kind = cfg.feishu.ws_transport.strip().lower()
     if transport_kind not in ("lark_oapi", "lark_cli_event"):
@@ -377,6 +392,10 @@ def _configured_ws_bridge(
         asr=_configured_asr(cfg, env),
         ws_transport=transport_kind,
         owner_open_id=cfg.feishu.owner_open_id,
+        burst_window_ms=(
+            cfg.feishu.burst_window_ms if cfg.feishu.burst_enabled else 0
+        ),
+        im_settings_store=im_settings_store,
     )
 
 
@@ -393,6 +412,10 @@ def _build_serve_http(
     feishu_allowlist: frozenset[str] = frozenset(),
     feishu_transport: FeishuTransport | None = None,
     model_router: Any | None = None,
+    im_settings_store: Any | None = None,
+    im_reconnect: Callable[[], Any] | None = None,
+    im_bridge_status: Callable[[], dict[str, Any]] | None = None,
+    im_credential_probe: Callable[[], tuple[str, bool, str]] | None = None,
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
@@ -403,7 +426,10 @@ def _build_serve_http(
     return NikaHttpServer(
         HttpDaemonDeps(
             feishu_adapter=FeishuAdapter(
-                scheduler=sched, allowlist=allow, transport=feishu_transport
+                scheduler=sched,
+                allowlist=allow,
+                transport=feishu_transport,
+                im_settings_store=im_settings_store,
             ),
             pocket_adapter=pocket_adapter,
             feishu_verification_token=env.get("NIKA_FEISHU_VERIFY_TOKEN", ""),
@@ -416,6 +442,10 @@ def _build_serve_http(
             feishu_transport=feishu_transport,
             feishu_allowlist=allow,
             model_router=model_router,
+            im_settings_store=im_settings_store,
+            im_reconnect=im_reconnect,
+            im_bridge_status=im_bridge_status,
+            im_credential_probe=im_credential_probe,
             status_provider=status_provider,
         )
     )

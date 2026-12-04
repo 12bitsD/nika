@@ -1,0 +1,131 @@
+"""Live Feishu bridge supervisor: hot-reconnect, status, and credential probe."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from .attachments import AttachmentStore
+from .config import load_nika_config
+from .daemon.assembly import (
+    _feishu_allowlist,
+    _select_feishu_transport,
+)
+from .feishu import FeishuTransport
+from .feishu_live import load_feishu_credentials
+from .im_settings import ImSettingsStore
+
+logger = logging.getLogger(__name__)
+
+
+def bridge_status_of(bridge: Any, mode: str) -> dict[str, Any]:
+    if bridge is None:
+        return {"connected": False, "card_actions_ready": False, "mode": mode}
+    connected = bool(getattr(bridge, "connected", False))
+    cards = bool(getattr(bridge, "card_actions_ready", connected))
+    return {
+        "connected": connected,
+        "card_actions_ready": cards,
+        "mode": mode,
+    }
+
+
+async def stop_bridge_safely(bridge: Any) -> None:
+    if bridge is None:
+        return
+    batcher = getattr(bridge, "batcher", None)
+    if batcher is not None:
+        await batcher.close()
+    await asyncio.to_thread(bridge.stop)
+
+
+class FeishuBridgeSupervisor:
+    """Owns the active Feishu bridge and swaps it live on IM config saves."""
+
+    def __init__(
+        self,
+        *,
+        home_dir: Path,
+        env: Mapping[str, str],
+        scheduler: Any,
+        listener: Any,
+        attachments: AttachmentStore,
+        bridge: Any,
+        mode: str,
+        configure_ws: Callable[..., Any],
+    ) -> None:
+        self._home_dir = home_dir
+        self._env = dict(env)
+        self._scheduler = scheduler
+        self._listener = listener
+        self._attachments = attachments
+        self._bridge = bridge
+        self._mode = mode
+        self._configure_ws = configure_ws
+        self._lock = asyncio.Lock()
+        self.im_store = ImSettingsStore(home_dir / "im_settings.toml")
+        self.tx: FeishuTransport = scheduler._deps.feishu_transport
+
+    def status(self) -> dict[str, Any]:
+        return bridge_status_of(self._bridge, self._mode)
+
+    def credential_probe(self) -> tuple[str, bool, str]:
+        cfg = load_nika_config(self._home_dir / "config.toml")
+        path = cfg.feishu.lark_cli_config.expanduser()
+        if not path.is_file():
+            return "", False, ""
+        try:
+            creds = load_feishu_credentials(path)
+        except Exception:  # noqa: BLE001
+            return "", False, ""
+        return creds.app_id, bool(creds.app_secret), creds.owner_open_id
+
+    def home_channel(self) -> str:
+        try:
+            return self.im_store.load().home_channel_id
+        except Exception:  # noqa: BLE001
+            return ""
+
+    async def reconnect(self) -> dict[str, Any]:
+        async with self._lock:
+            cfg = load_nika_config(self._home_dir / "config.toml")
+            mode = cfg.feishu.ws_transport
+            try:
+                tx, creds = _select_feishu_transport(cfg, self._env)
+                allow = _feishu_allowlist(cfg, creds, self._env)
+                next_bridge = self._configure_ws(
+                    cfg=cfg,
+                    credentials=creds,
+                    scheduler=self._scheduler,
+                    transport=tx,
+                    attachments=self._attachments,
+                    allowlist=allow,
+                    env=self._env,
+                    im_settings_store=self.im_store,
+                )
+            except Exception:
+                logger.exception("Feishu IM reconnect failed; keeping current")
+                raise
+            previous = self._bridge
+            self._bridge = next_bridge
+            self._mode = mode
+            self.tx = tx
+            self._scheduler._deps.feishu_transport = tx
+            self._listener._transport = tx
+            loop = asyncio.get_running_loop()
+            if next_bridge is not None:
+                next_bridge.start(loop)
+            await stop_bridge_safely(previous)
+            for _ in range(12):
+                status = self.status()
+                if status["connected"] and status["card_actions_ready"]:
+                    break
+                await asyncio.sleep(0.1)
+            return self.status()
+
+    async def close(self) -> None:
+        await stop_bridge_safely(self._bridge)
+        self._bridge = None
