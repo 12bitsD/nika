@@ -29,7 +29,11 @@ from .contracts import SpecialistId, TaskKind
 from .markdown_sections import h2_outline
 from .tool_actions import ActionSchema, ActionSpec
 from .tools import WIKI_GIT_LOCK, NikaToolRuntime
-from .workspace import resolve_read_path, resolve_write_path
+from .workspace import (
+    resolve_read_path,
+    resolve_write_path,
+    walk_safe_files,
+)
 
 HEX_REV_RE = re.compile(r"^[0-9a-fA-F]{6,40}$")
 
@@ -115,36 +119,17 @@ class WikiUpsertSpec:
     message: str
 
 
-def _safe_search_markdown_file(root: Path, candidate: Path) -> Path | None:
-    try:
-        current = root
-        for part in candidate.relative_to(root).parts:
-            current = current / part
-            if current.is_symlink():
-                return None
-        if not candidate.is_file():
-            return None
-        resolved = candidate.resolve()
-    except (OSError, RuntimeError):
-        return None
-    if resolved == root or root not in resolved.parents:
-        return None
-    return candidate
-
-
 def _search_single_repo(
     name: str, root: Path, terms: Sequence[str]
 ) -> list[tuple[int, str]]:
     resolved_root = root.expanduser().resolve()
     if not resolved_root.is_dir():
         return []
-    md_files: list[Path] = []
-    for candidate in sorted(resolved_root.rglob("*.md")):
-        if ".git" in candidate.parts or candidate.name == "INDEX.md":
-            continue
-        safe_file = _safe_search_markdown_file(resolved_root, candidate)
-        if safe_file is not None:
-            md_files.append(safe_file)
+    md_files = [
+        f
+        for f in walk_safe_files(resolved_root, suffix=".md")
+        if f.name != "INDEX.md"
+    ]
     hits = [
         _score_and_format_file(name, resolved_root, f, terms) for f in md_files
     ]
@@ -153,7 +138,7 @@ def _search_single_repo(
 
 def _search_repos(mount: WikiMount, repo_filter: str, query: str) -> Completed:
     """Search mounted Wiki repos and return top-8 matches with H2 line TOCs."""
-    terms = [t.lower() for t in re.split(r"\s+", query.strip()) if t.strip()]
+    terms = [t.lower() for t in query.split() if t]
     if not terms:
         return Completed("query must be non-empty", is_error=True)
     repos = mount.repo_map()

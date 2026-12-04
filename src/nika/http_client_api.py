@@ -35,8 +35,11 @@ from .http_sse import (
 from .webhook_ingress import (
     _parse_ascii_uint,
     _parse_json_object,
+    _read_bounded_body,
     _str_field,
 )
+
+_MAX_CLIENT_JSON_BYTES = 1_048_576
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -206,7 +209,10 @@ class ClientThreadApi:
             return JSONResponse({"threads": []})
         src = request.query_params.get("source") or None
         inc = request.query_params.get("include_archived") in ("1", "true")
-        rows = await deps.ledger.list_threads(source=src, include_archived=inc)
+        query = request.query_params.get("q") or None
+        rows = await deps.ledger.list_threads(
+            source=src, include_archived=inc, query=query
+        )
         titles = await deps.ledger.first_prompts_for_threads(
             [r.thread_key for r in rows]
         )
@@ -262,7 +268,12 @@ class ClientThreadApi:
             return JSONResponse(
                 {"error": "scheduler_unavailable"}, status_code=503
             )
-        payload, ok = _parse_json_object(await request.body())
+        raw_body, within_limit = await _read_bounded_body(
+            request, _MAX_CLIENT_JSON_BYTES
+        )
+        if not within_limit:
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
+        payload, ok = _parse_json_object(raw_body)
         if not ok:
             return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
         return await _dispatch_web_message(
@@ -278,7 +289,12 @@ class ClientThreadApi:
             return JSONResponse(
                 {"error": "scheduler_unavailable"}, status_code=503
             )
-        payload, ok = _parse_json_object(await request.body())
+        raw_body, within_limit = await _read_bounded_body(
+            request, _MAX_CLIENT_JSON_BYTES
+        )
+        if not within_limit:
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
+        payload, ok = _parse_json_object(raw_body)
         if not ok:
             return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
         try:

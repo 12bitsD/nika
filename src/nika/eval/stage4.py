@@ -29,6 +29,7 @@ from ..workspace import WorkspaceMount, register_workspace_tools
 from .fixtures import (
     InMemoryFeishuDocStore,
     LocalPocketContractServer,
+    close_eval_resources,
     init_git_repo,
 )
 from .runner import EvalCaseResult, run_cases_bounded
@@ -46,19 +47,13 @@ class _DaemonCanaryEnv:
     daemon: NikaHttpServer
 
     async def close(self) -> None:
-        try:
-            await self.daemon.close()
-        finally:
-            try:
-                await self.sched.close()
-            finally:
-                try:
-                    await self.pocket_client.aclose()
-                finally:
-                    try:
-                        self.store.close()
-                    finally:
-                        await self.ledger.close()
+        await close_eval_resources(
+            self.daemon,
+            self.sched,
+            self.pocket_client,
+            self.store,
+            self.ledger,
+        )
 
 
 def _build_canary_tools(

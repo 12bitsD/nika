@@ -288,7 +288,9 @@ def _update_memory_index(
         if _is_injection_text(fact):
             rejected.append(f"fact:{fact[:60]}")
             continue
-        normalized_fact = re.sub(r"[\r\n]+", " ", fact)
+        normalized_fact = re.sub(
+            r"[\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]+", " ", fact
+        )
         bullet = f"- {normalized_fact}"
         if bullet not in bullets:
             bullets.append(bullet)
@@ -453,9 +455,9 @@ class DreamingEngine:
                 proposal.wiki_candidates, rejected
             )
             for th in threads:
-                await self._ledger.mark_thread_dreamed(th.thread_key)
-                if th.archived_at is None:
-                    await self._ledger.archive_thread(th.thread_key)
+                await self._ledger.mark_thread_dreamed_if_idle(
+                    th.thread_key, archive=th.archived_at is None
+                )
             self._last_run_at = stamp
             return DreamingRunResult(
                 digested_threads=keys,

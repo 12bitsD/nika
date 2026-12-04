@@ -1,20 +1,27 @@
-import { setRunningUi } from './controls.js';
+import { byId, setRunningUi } from './controls.js';
 import { syncSourceTabs } from './sidebar.js';
 import { IDS } from './store.js';
-
-function byId(doc, id) {
-  return doc.getElementById(id);
-}
 
 export class ThreadNavigator {
   constructor(initialThread, deps) {
     this.curThread = initialThread;
     this.deps = deps;
-    this.deps.model.curThread = initialThread;
+    this.refreshSeq = 0;
+    this.paletteSeq = 0;
+    this.paletteRows = [];
+    this.paletteQuery = '';
+    this.deps.model.select(initialThread);
   }
 
-  async refresh() {
-    const { model, api, palette } = this.deps;
+  currentSearchQuery() {
+    const { doc } = this.deps;
+    const desktop = byId(doc, IDS.sideSearch)?.value || '';
+    const mobile = byId(doc, IDS.mSearch)?.value || '';
+    return desktop || mobile;
+  }
+
+  threadsUrl(term) {
+    const { model } = this.deps;
     const qs = new URLSearchParams();
     if (model.sourceFilter) {
       qs.set('source', model.sourceFilter);
@@ -22,13 +29,26 @@ export class ThreadNavigator {
     if (model.showArchived) {
       qs.set('include_archived', '1');
     }
+    if (term) {
+      qs.set('q', term);
+    }
+    return '/api/threads?' + qs;
+  }
+
+  async refresh(query) {
+    const { model, api, palette } = this.deps;
+    const seq = ++this.refreshSeq;
+    const term = String(query ?? this.currentSearchQuery()).trim();
     try {
-      const r = await api('/api/threads?' + qs);
-      if (!r.ok) {
+      const r = await api(this.threadsUrl(term));
+      if (!r.ok || seq !== this.refreshSeq) {
         return;
       }
       const d = await r.json();
-      model.threads = d.threads || [];
+      if (seq !== this.refreshSeq) {
+        return;
+      }
+      model.setThreads(d.threads || [], term);
       this.syncTitlebar();
       if (palette.isOpen()) {
         palette.render();
@@ -38,29 +58,58 @@ export class ThreadNavigator {
     }
   }
 
-  syncTitlebar() {
+  async refreshPalette(query = '') {
+    const { api, palette } = this.deps;
+    const seq = ++this.paletteSeq;
+    const term = String(query || '').trim();
+    try {
+      const r = await api(this.threadsUrl(term));
+      const d = r.ok ? await r.json() : {};
+      if (seq !== this.paletteSeq) {
+        return;
+      }
+      this.paletteRows = d.threads || [];
+      this.paletteQuery = term.toLowerCase();
+      if (palette.isOpen()) {
+        palette.render();
+      }
+    } catch {
+      return;
+    }
+  }
+
+  syncRunningUi(running, label) {
     const { doc, model, feed } = this.deps;
-    const title = model.titleFor(this.curThread);
-    byId(doc, IDS.threadTitleBtn).textContent = '~/' + title;
-    const row = model.threads.find((t) => t.thread_key === this.curThread);
-    if (row && row.active_task_id) {
-      const label = (row.last_specialist || 'main') + ' · active';
-      setRunningUi(doc, true, label);
+    const row = model.byKey.get(this.curThread);
+    const activeId = row?.active_task_id || '';
+    const settled = Boolean(feed.turns.get(activeId)?.terminal);
+    const pending = Boolean(activeId) && !settled && !feed.approvalId;
+    if (running || pending) {
+      const fallback = (row?.last_specialist || 'main') + ' · active';
+      setRunningUi(doc, true, label || fallback);
     } else if (!feed.approvalId) {
       setRunningUi(doc, false, '');
     }
+  }
+
+  syncTitlebar() {
+    const { doc, model, feed } = this.deps;
+    const title = model.titleFor(this.curThread);
+    byId(doc, IDS.threadTitleBtn).textContent = title;
+    this.syncRunningUi(feed.activeTasks.size > 0, '');
     this.renderLists();
   }
 
   renderLists() {
-    const { doc, sidebar } = this.deps;
-    const onSelect = (tk) => this.select(tk);
-    const desktopQuery = byId(doc, IDS.sideSearch).value;
-    const mobileQuery = byId(doc, IDS.mSearch).value;
-    const desktopBox = byId(doc, IDS.threadList);
-    const mobileBox = byId(doc, IDS.mThreadList);
-    sidebar.renderContainer(desktopBox, desktopQuery, onSelect);
-    sidebar.renderContainer(mobileBox, mobileQuery, onSelect);
+    const { doc, sidebar, isMobile } = this.deps;
+    const mobile = Boolean(isMobile?.());
+    const searchId = mobile ? IDS.mSearch : IDS.sideSearch;
+    const listId = mobile ? IDS.mThreadList : IDS.threadList;
+    sidebar.renderContainer(
+      byId(doc, listId),
+      byId(doc, searchId)?.value || '',
+      (tk) => this.select(tk),
+    );
   }
 
   select(tk) {
@@ -70,7 +119,7 @@ export class ThreadNavigator {
   }
 
   selectSource(src) {
-    this.deps.model.sourceFilter = src;
+    this.deps.model.setSource(src);
     syncSourceTabs(this.deps.doc, src);
     void this.refresh();
   }
@@ -88,36 +137,45 @@ export class ThreadNavigator {
     const { doc, feed, session, agentBar } = this.deps;
     return {
       onHistory: (data) => {
-        agentBar.load(data);
-        feed.loadTurns(data.turns);
+        if (agentBar) {
+          agentBar.load(data);
+        }
         for (const ev of data.events || []) {
           session.noteSeq(ev.seq);
-          feed.applyEvent(ev);
         }
+        feed.applyHistory(data.turns, data.events);
       },
       onEvent: (ev) => {
-        agentBar.applyEvent(ev);
+        if (agentBar) {
+          agentBar.applyEvent(ev);
+        }
         feed.applyEvent(ev);
       },
       onConnState: (text) => {
         byId(doc, IDS.connState).textContent = text;
+        const mobile = byId(doc, 'mConnState');
+        if (mobile) {
+          mobile.textContent = text;
+        }
       },
       onError: (msg) => feed.appendSystem(msg),
     };
   }
 
   open(tk) {
-    const { feed, session, composer, agentBar } = this.deps;
+    const { feed, session, composer, model, agentBar } = this.deps;
     this.curThread = tk;
-    this.deps.model.curThread = tk;
+    model.select(tk);
     const targetHash = '#' + encodeURIComponent(tk);
     if (location.hash !== targetHash) {
       history.replaceState(null, '', targetHash);
     }
     feed.reset();
-    agentBar.reset(tk);
+    if (agentBar) {
+      agentBar.reset(tk);
+    }
     this.syncTitlebar();
-    composer.renderAtts(tk);
+    composer.activateThread(tk);
     void session.open(tk, this.sessionHandlers());
   }
 

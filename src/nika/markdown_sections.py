@@ -12,10 +12,7 @@ def _strip_fence_indent(line: str, max_fence_indent: int | None) -> str:
     return line[indent:] if indent <= max_fence_indent else ""
 
 
-def _fence_run(
-    line: str, max_fence_indent: int | None
-) -> tuple[str, int] | None:
-    stripped = _strip_fence_indent(line, max_fence_indent)
+def _fence_run_from_stripped(stripped: str) -> tuple[str, int] | None:
     if not stripped or stripped[0] not in ("`", "~"):
         return None
     char = stripped[0]
@@ -29,7 +26,7 @@ def _next_fence_state(
     max_fence_indent: int | None,
 ) -> tuple[str, int] | None:
     stripped = _strip_fence_indent(line, max_fence_indent)
-    marker = _fence_run(line, max_fence_indent)
+    marker = _fence_run_from_stripped(stripped)
     if active is None:
         if marker is None:
             return None

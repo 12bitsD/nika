@@ -69,35 +69,67 @@ def _cron_day_matches(
     return cursor.day in doms and cron_dow in dows
 
 
+def _next_month_start(cursor: datetime) -> datetime:
+    year = cursor.year + (1 if cursor.month == 12 else 0)
+    month = 1 if cursor.month == 12 else cursor.month + 1
+    return datetime(year, month, 1, 0, 0, tzinfo=UTC)
+
+
+def _next_day_start(cursor: datetime) -> datetime:
+    return (cursor + timedelta(days=1)).replace(hour=0, minute=0)
+
+
+def _match_time_on_day(
+    cursor: datetime, hours: list[int], mins: list[int]
+) -> datetime | None:
+    next_hour = next((h for h in hours if h >= cursor.hour), None)
+    if next_hour is None:
+        return None
+    if next_hour > cursor.hour:
+        return cursor.replace(hour=next_hour, minute=mins[0])
+    next_min = next((m for m in mins if m >= cursor.minute), None)
+    if next_min is not None:
+        return cursor.replace(minute=next_min)
+    later_hour = next((h for h in hours if h > cursor.hour), None)
+    if later_hour is not None:
+        return cursor.replace(hour=later_hour, minute=mins[0])
+    return None
+
+
 def compute_next_cron_run(expr: str, after: datetime) -> datetime:
     """Compute next UTC datetime strictly after `after` matching 5-field cron."""
     fields = expr.strip().split()
     if len(fields) != 5:
         raise ValueError(f"Expected 5-field cron expression, got: {expr!r}")
-    mins = _parse_cron_field(fields[0], 0, 59)
-    hours = _parse_cron_field(fields[1], 0, 23)
+    mins = sorted(_parse_cron_field(fields[0], 0, 59))
+    hours = sorted(_parse_cron_field(fields[1], 0, 23))
     doms = _parse_cron_field(fields[2], 1, 31)
     months = _parse_cron_field(fields[3], 1, 12)
     dows = {
         0 if value == 7 else value
         for value in _parse_cron_field(fields[4], 0, 7)
     }
-    base = after.astimezone(UTC).replace(second=0, microsecond=0)
-    cursor = base + timedelta(minutes=1)
-    limit = cursor + timedelta(days=366)
-    while cursor <= limit:
-        day_matches = _cron_day_matches(
+    utc_after = (
+        after.replace(tzinfo=UTC)
+        if after.tzinfo is None
+        else after.astimezone(UTC)
+    )
+    cursor = utc_after.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    limit_year = cursor.year + 8
+    while cursor.year <= limit_year:
+        if cursor.month not in months:
+            cursor = _next_month_start(cursor)
+            continue
+        if not _cron_day_matches(
             fields=fields, doms=doms, dows=dows, cursor=cursor
-        )
-        if (
-            cursor.month in months
-            and day_matches
-            and cursor.hour in hours
-            and cursor.minute in mins
         ):
-            return cursor
-        cursor += timedelta(minutes=1)
-    raise ValueError(f"No matching cron trigger within 366 days for: {expr!r}")
+            cursor = _next_day_start(cursor)
+            continue
+        matched = _match_time_on_day(cursor, hours, mins)
+        if matched is not None:
+            return matched
+        cursor = _next_day_start(cursor)
+    raise ValueError(f"No matching cron trigger within 8 years for: {expr!r}")
 
 
 class ScheduleRunner:

@@ -1,46 +1,45 @@
+import { smoothStreamingText } from './fence_tracker.js';
+import { onLanguageLoaded } from './highlight.js';
+import { setIconText } from './icons.js';
 import { renderMarkdown } from './markdown.js';
-
-const PARTIAL_FENCE_RE = /(^|\n)[ \t]*`{1,2}$/;
-const PENDING_TABLE_RE = /(^|\n\n)(?:[ \t]*\|[^\n]*|[^\n]*\|[ \t]*)$/;
-const FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
-const FENCE_CLOSE_RE = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/;
-
-function openFence(text) {
-  let open = '';
-  for (const line of text.split('\n')) {
-    if (!open) {
-      const start = line.match(FENCE_OPEN_RE);
-      const isBacktickInfo = start && start[1][0] === '`';
-      if (start && (!isBacktickInfo || !start[2].includes('`'))) {
-        open = start[1];
-      }
-      continue;
-    }
-    const end = line.match(FENCE_CLOSE_RE);
-    if (end && end[1][0] === open[0] && end[1].length >= open.length) {
-      open = '';
-    }
-  }
-  return open;
-}
-
-export function smoothStreamingText(text) {
-  const trimmed = String(text ?? '')
-    .replace(PARTIAL_FENCE_RE, '$1')
-    .replace(PENDING_TABLE_RE, '$1');
-  const fence = openFence(trimmed);
-  if (!fence) {
-    return trimmed;
-  }
-  const sep = trimmed.endsWith('\n') ? '' : '\n';
-  return trimmed + sep + fence;
-}
 
 function buildBlockElement(doc, html) {
   const wrap = doc.createElement('div');
   wrap.className = 'md-block';
   wrap.innerHTML = html;
+  wrap.querySelectorAll('.code-copy').forEach((btn) => {
+    setIconText(btn, 'copy', '复制', doc);
+  });
+  wrap.querySelectorAll('.code-preview').forEach((btn) => {
+    const open = btn.getAttribute('aria-expanded') === 'true';
+    setIconText(btn, open ? 'close' : 'play', open ? '源码' : '预览', doc);
+  });
   return wrap;
+}
+
+function preservePreviewFrames(prevEl, nextEl) {
+  const prevBlocks = prevEl.querySelectorAll('.code-block');
+  const nextBlocks = nextEl.querySelectorAll('.code-block');
+  prevBlocks.forEach((block, i) => {
+    const frame = Array.from(block.children || []).find(
+      (c) => c.tagName === 'IFRAME',
+    );
+    const target = nextBlocks[i];
+    if (frame && target && !target.querySelector('iframe')) {
+      target.appendChild(frame);
+    }
+  });
+}
+
+function preserveInteractiveState(prevEl, nextEl) {
+  const before = prevEl.querySelectorAll('details');
+  const after = nextEl.querySelectorAll('details');
+  before.forEach((node, i) => {
+    if (after[i]) {
+      after[i].open = Boolean(node.open);
+    }
+  });
+  preservePreviewFrames(prevEl, nextEl);
 }
 
 export class MarkdownStreamView {
@@ -48,12 +47,25 @@ export class MarkdownStreamView {
     this.doc = doc;
     this.host = host;
     this.render = render;
+    this.stream = render.createStream ? render.createStream() : null;
     this.slots = [];
+    this.pendingLangs = new Set();
+    this.lastText = '';
+    this.lastStreaming = false;
+    this.unsubscribe = onLanguageLoaded((lang) => {
+      if (this.lastText && this.pendingLangs.has(lang)) {
+        this.update(this.lastText, this.lastStreaming);
+      }
+    });
   }
 
   sync(blocks) {
     const next = [];
+    this.pendingLangs.clear();
     blocks.forEach((block, index) => {
+      for (const lang of block.pendingLangs || []) {
+        this.pendingLangs.add(lang);
+      }
       const prev = this.slots[index];
       if (prev && prev.key === block.key) {
         next.push(prev);
@@ -61,6 +73,7 @@ export class MarkdownStreamView {
       }
       const el = buildBlockElement(this.doc, block.html);
       if (prev) {
+        preserveInteractiveState(prev.el, el);
         this.host.replaceChild(el, prev.el);
       } else {
         this.host.appendChild(el);
@@ -73,19 +86,37 @@ export class MarkdownStreamView {
     this.slots = next;
   }
 
-  update(text, streaming = true) {
+  computeBlocks(text, streaming) {
+    if (this.stream) {
+      return this.stream.update(
+        text,
+        streaming ? (tail) => smoothStreamingText(tail) : (tail) => tail,
+        streaming,
+      );
+    }
     const source = streaming ? smoothStreamingText(text) : text;
-    this.sync(this.render.blocks(source));
+    return this.render.blocks(source);
+  }
+
+  update(text, streaming = true) {
+    this.lastText = text;
+    this.lastStreaming = streaming;
+    this.sync(this.computeBlocks(text, streaming));
+  }
+
+  refresh() {
+    this.update(this.lastText, this.lastStreaming);
   }
 
   finish(text) {
     this.update(text, false);
   }
 
-  clear() {
-    for (const slot of this.slots) {
-      slot.el.remove();
-    }
+  dispose() {
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    this.lastText = '';
+    this.pendingLangs.clear();
     this.slots = [];
   }
 }

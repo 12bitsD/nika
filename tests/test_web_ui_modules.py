@@ -14,7 +14,7 @@ def test_markdown_escapes_fenced_code_and_renders_blocks() -> None:
         ");\n"
         "process.stdout.write(JSON.stringify(html));"
     )
-    assert "<h3>Title</h3>" in out
+    assert '<h3 id="md-title">Title</h3>' in out
     assert "<img" not in out
     assert "&lt;" in out
     assert out.count("<code>") == 1
@@ -25,12 +25,10 @@ def test_feed_view_aggregates_argument_deltas_and_settles_steps() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
         "const states = [];\n"
-        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
-        "  bootStarters: () => [], onUserPrompt: () => {},\n"
+        "const feed = makeFeedView(FeedView, {\n"
         "  onRunning: (r, l) => states.push(r ? 'run' : 'idle'),\n"
-        "  onApproval: () => {}, onSettled: () => states.push('settled'),\n"
+        "  onSettled: () => states.push('settled'),\n"
         "});\n"
-        "feed.reset();\n"
         "const emit = (kind, payload) => feed.applyEvent({\n"
         "  kind, payload, task_id: 't1', specialist: 'main', seq: 1,\n"
         "});\n"
@@ -40,12 +38,12 @@ def test_feed_view_aggregates_argument_deltas_and_settles_steps() -> None:
         "  emit('step', { step: 1, channel: 'tool_call', name: '' });\n"
         "}\n"
         "emit('step', { step: 2, status: 'running' });\n"
-        "const runningLabel = feed.turns.get('t1').stepsToggle.textContent;\n"
-        "emit('final', { text: 'done **ok**' });\n"
         "const view = feed.turns.get('t1');\n"
+        "const runningLabel = view.steps.toggle.textContent;\n"
+        "emit('final', { text: 'done **ok**' });\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  runningLabel, finalLabel: view.stepsToggle.textContent,\n"
-        "  rows: view.stepsList.children.length,\n"
+        "  runningLabel, finalLabel: view.steps.toggle.textContent,\n"
+        "  rows: view.steps.list.children.length,\n"
         "  body: view.body.innerHTML, states,\n"
         "}));"
     )
@@ -60,12 +58,9 @@ def test_feed_view_dedupes_steer_and_syncs_approval_state() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
         "const approvals = [];\n"
-        "const feed = new FeedView(fakeDoc, new FakeEl(), {\n"
-        "  bootStarters: () => [], onUserPrompt: () => {},\n"
-        "  onRunning: () => {}, onApproval: (a) => approvals.push(a?.id || null),\n"
-        "  onSettled: () => {},\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  onApproval: (a) => approvals.push(a?.id || null),\n"
         "});\n"
-        "feed.reset();\n"
         "feed.appendUserMessage('steer me', 't1', { isSteer: true });\n"
         "feed.applyEvent({\n"
         "  kind: 'state_sync', task_id: 't1', specialist: 'main',\n"
@@ -146,15 +141,12 @@ def test_composer_keeps_draft_and_attachments_on_send_failure() -> None:
         "const notes = [];\n"
         "const sent = [];\n"
         "let fail = true;\n"
-        "const composer = new ComposerController(fakeDoc, {\n"
+        "const composer = makeComposer(ComposerController, {\n"
         "  api: async () => fail\n"
         "    ? { ok: false, status: 500 }\n"
         "    : { ok: true, json: async () => ({ ok: true, task_id: 't9' }) },\n"
         "  currentThread: () => 'web:t',\n"
-        "  notify: (m) => notes.push(m), closePalette: () => {},\n"
-        "  openPalette: () => {}, setMobilePage: () => {}, isMobile: () => false,\n"
-        "  hasTurns: () => false, newSession: () => {}, applyTheme: () => {},\n"
-        "  slashCommands: () => [], onSlashInput: () => {}, onSettled: () => {},\n"
+        "  notify: (m) => notes.push(m),\n"
         "  onSent: (label, steered, id) => sent.push({ label, steered, id }),\n"
         "});\n"
         "composer.pendingByThread.set('web:t', [\n"
@@ -191,26 +183,26 @@ def test_navigator_and_shared_option_renderers() -> None:
         "renderSourceTabs(fakeDoc);\n"
         "const calls = [];\n"
         "let handlers = null;\n"
-        "const model = { threads: [], sourceFilter: '', curThread: '', titleFor: () => 'x' };\n"
+        "const model = {\n"
+        "  threads: [], byKey: new Map(), sourceFilter: '', curThread: '',\n"
+        "  titleFor: () => 'x',\n"
+        "  select(tk) { this.curThread = tk; },\n"
+        "};\n"
         "const nav = new ThreadNavigator('web:a', {\n"
         "  doc: fakeDoc, model,\n"
         "  sidebar: { renderContainer: () => {} },\n"
         "  feed: {\n"
-        "    approvalId: '', reset: () => calls.push('feed.reset'),\n"
-        "    loadTurns: () => calls.push('feed.turns'),\n"
+        "    approvalId: '', activeTasks: new Set(), turns: new Map(),\n"
+        "    reset: () => calls.push('feed.reset'),\n"
+        "    applyHistory: () => calls.push('feed.history'),\n"
         "    applyEvent: () => calls.push('feed.ev'),\n"
         "  },\n"
         "  session: {\n"
         "    open: (tk, h) => { handlers = h; calls.push('open:' + tk); },\n"
         "    noteSeq: () => {},\n"
         "  },\n"
-        "  composer: { renderAtts: (tk) => calls.push('atts:' + tk) },\n"
+        "  composer: { activateThread: (tk) => calls.push('atts:' + tk) },\n"
         "  palette: { isOpen: () => false, close: () => {} },\n"
-        "  agentBar: {\n"
-        "    reset: (tk) => calls.push('bar.reset:' + tk),\n"
-        "    load: () => calls.push('bar.load'),\n"
-        "    applyEvent: () => calls.push('bar.ev'),\n"
-        "  },\n"
         "  api: async () => ({ ok: true, json: async () => ({}) }),\n"
         "  setMobilePage: () => {},\n"
         "});\n"
@@ -225,13 +217,1419 @@ def test_navigator_and_shared_option_renderers() -> None:
         "  cur: nav.curThread, modelCur: model.curThread, calls,\n"
         "}));"
     )
-    assert out["specCount"] == 5 and out["mSpecCount"] == 5
+    assert out["specCount"] == 6 and out["mSpecCount"] == 6
     assert out["srcCount"] == 5
     assert out["cur"] == "web:x" and out["modelCur"] == "web:x"
-    assert "bar.reset:web:x" in out["calls"]
     assert "open:web:x" in out["calls"]
-    assert "bar.load" in out["calls"] and "feed.turns" in out["calls"]
-    assert "bar.ev" in out["calls"] and "feed.ev" in out["calls"]
+    assert "feed.history" in out["calls"]
+    assert "feed.ev" in out["calls"]
+
+
+def test_composer_locks_in_flight_submit_and_ignores_ime_enter() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        f"import {{ bindComposerEvents }} from '{_STATIC}bindings.js';\n"
+        "let calls = 0;\n"
+        "let release = null;\n"
+        "const gate = new Promise((r) => { release = r; });\n"
+        "const composer = makeComposer(ComposerController, {\n"
+        "  api: async () => {\n"
+        "    calls++;\n"
+        "    await gate;\n"
+        "    return {\n"
+        "      ok: true, json: async () => ({ ok: true, task_id: 't1' }),\n"
+        "    };\n"
+        "  },\n"
+        "  currentThread: () => 'web:t',\n"
+        "});\n"
+        "composer.input.value = 'hello';\n"
+        "const p1 = composer.submit('web:t', () => true);\n"
+        "const p2 = composer.submit('web:t', () => true);\n"
+        "release();\n"
+        "await Promise.all([p1, p2]);\n"
+        "let submitted = 0;\n"
+        "const form = fakeDoc.getElementById('composeForm');\n"
+        "form.requestSubmit = () => { submitted++; };\n"
+        "bindComposerEvents(fakeDoc, composer,\n"
+        "  { handleSlashKey: () => false },\n"
+        "  { currentThread: () => 'web:t', generation: () => 1 });\n"
+        "composer.input.listeners.keydown({\n"
+        "  key: 'Enter', shiftKey: false, isComposing: false, keyCode: 229,\n"
+        "  preventDefault: () => {},\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({ calls, submitted }));"
+    )
+    assert out["calls"] == 1
+    assert out["submitted"] == 0
+
+
+def test_server_search_not_dropped_and_stop_clears_running_ui() -> None:
+    out = _run_node(
+        f"import {{ ThreadListModel }} from '{_STATIC}sidebar.js';\n"
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const model = new ThreadListModel();\n"
+        "model.setThreads([\n"
+        "  { thread_key: 'web:a', title: '看下今天日程', source: 'web',\n"
+        "    active_task_id: 'a', last_specialist: 'main' },\n"
+        "], '架构复盘');\n"
+        "const matched = model.filtered('架构复盘').map((t) => t.thread_key);\n"
+        "let settled = 0;\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  onSettled: () => { settled++; },\n"
+        "});\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'a', payload: { step: 1 } });\n"
+        "feed.applyEvent({ kind: 'state_sync', task_id: 'a',\n"
+        "  payload: { state: 'stopped', source: 'web' } });\n"
+        "feed.applyEvent({ kind: 'error', task_id: 'b',\n"
+        "  payload: { error: 'boom' } });\n"
+        "const nav = new ThreadNavigator('web:a', {\n"
+        "  doc: fakeDoc, model,\n"
+        "  sidebar: { renderContainer: () => {} }, feed,\n"
+        "  session: { open: () => {} }, composer: { activateThread: () => {} },\n"
+        "  palette: { isOpen: () => false }, api: async () => ({}),\n"
+        "  setMobilePage: () => {},\n"
+        "});\n"
+        "nav.syncTitlebar();\n"
+        "const stopHidden = fakeDoc.getElementById('stopBtn')\n"
+        "  .classList.contains('hidden');\n"
+        "process.stdout.write(JSON.stringify({ matched, settled, stopHidden }));"
+    )
+    assert out["matched"] == ["web:a"]
+    assert out["settled"] >= 2
+    assert out["stopHidden"] is True
+
+
+def test_refresh_keeps_search_and_steer_dedupes_across_tasks() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
+        "const urls = [];\n"
+        "fakeDoc.getElementById('sideSearch').value = '架构复盘';\n"
+        "const model = {\n"
+        "  threads: [], byKey: new Map(), sourceFilter: '', showArchived: false,\n"
+        "  select() {}, setThreads() {}, titleFor: () => 'x',\n"
+        "};\n"
+        "const nav = new ThreadNavigator('web:a', {\n"
+        "  doc: fakeDoc, model,\n"
+        "  sidebar: { renderContainer: () => {} },\n"
+        "  feed: { approvalId: '', activeTasks: new Set() },\n"
+        "  session: { open: () => {} }, composer: { activateThread: () => {} },\n"
+        "  palette: { isOpen: () => false },\n"
+        "  api: async (url) => {\n"
+        "    urls.push(url);\n"
+        "    return { ok: true, json: async () => ({ threads: [] }) };\n"
+        "  },\n"
+        "  setMobilePage: () => {},\n"
+        "});\n"
+        "await nav.refresh();\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.appendUserMessage('parent task', 'parent1', { isSteer: false });\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'parent1', payload: { step: 1 } });\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'child1', payload: { step: 1 } });\n"
+        "feed.appendUserMessage('补充一下约束', feed.lastTaskId, { isSteer: true });\n"
+        "feed.applyEvent({ kind: 'state_sync', task_id: 'parent1',\n"
+        "  payload: { state: 'steered', text: '补充一下约束' } });\n"
+        "const parentLines = feed.turns.get('parent1')\n"
+        "  .root.querySelectorAll('.user-line').length;\n"
+        "const childLines = feed.turns.get('child1')\n"
+        "  .root.querySelectorAll('.user-line').length;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  lastUrl: urls[urls.length - 1], parentLines, childLines,\n"
+        "}));"
+    )
+    assert "q=%E6%9E%B6%E6%9E%84%E5%A4%8D%E7%9B%98" in out["lastUrl"]
+    assert out["parentLines"] == 2
+    assert out["childLines"] == 0
+
+
+def test_queued_thread_keeps_stop_and_same_steer_allowed_next_turn() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const model = {\n"
+        "  byKey: new Map([['web:q', {\n"
+        "    thread_key: 'web:q', active_task_id: 'q1', last_specialist: 'main',\n"
+        "  }]]),\n"
+        "  sourceFilter: '', showArchived: false,\n"
+        "  select() {}, titleFor: () => 'q',\n"
+        "};\n"
+        "const nav = new ThreadNavigator('web:q', {\n"
+        "  doc: fakeDoc, model, feed,\n"
+        "  sidebar: { renderContainer: () => {} },\n"
+        "  session: { open: () => {} }, composer: { activateThread: () => {} },\n"
+        "  palette: { isOpen: () => false }, api: async () => ({}),\n"
+        "  setMobilePage: () => {},\n"
+        "});\n"
+        "nav.syncTitlebar();\n"
+        "const queuedStopVisible = !fakeDoc.getElementById('stopBtn')\n"
+        "  .classList.contains('hidden');\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'a', payload: { step: 1 } });\n"
+        "feed.appendUserMessage('继续', 'a', { isSteer: true });\n"
+        "feed.applyEvent({ kind: 'state_sync', task_id: 'a',\n"
+        "  payload: { state: 'steered', text: '继续' } });\n"
+        "feed.applyEvent({ kind: 'final', task_id: 'a', payload: { text: 'ok' } });\n"
+        "feed.appendUserMessage('next task', 'b', { isSteer: false });\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'b', payload: { step: 1 } });\n"
+        "feed.appendUserMessage('继续', 'b', { isSteer: true });\n"
+        "feed.applyEvent({ kind: 'state_sync', task_id: 'b',\n"
+        "  payload: { state: 'steered', text: '继续' } });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  queuedStopVisible,\n"
+        "  aLines: feed.turns.get('a').root.querySelectorAll('.user-line').length,\n"
+        "  bLines: feed.turns.get('b').root.querySelectorAll('.user-line').length,\n"
+        "}));"
+    )
+    assert out["queuedStopVisible"] is True
+    assert out["aLines"] == 1
+    assert out["bLines"] == 2
+
+
+def test_repeated_identical_steer_renders_live_and_on_replay() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const sync = (f, seq) => f.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 'a', seq,\n"
+        "  payload: { state: 'steered', text: '继续' },\n"
+        "});\n"
+        "const live = makeFeedView(FeedView);\n"
+        "live.appendUserMessage('p', 'a');\n"
+        "live.applyEvent({ kind: 'step', task_id: 'a', seq: 1, payload: {} });\n"
+        "live.appendUserMessage('继续', 'a', { isSteer: true });\n"
+        "sync(live, 2);\n"
+        "live.appendUserMessage('继续', 'a', { isSteer: true });\n"
+        "sync(live, 3);\n"
+        "const replay = makeFeedView(FeedView);\n"
+        "replay.loadTurns([{ task_id: 'a', prompt: 'p', status: 'done' }]);\n"
+        "sync(replay, 2);\n"
+        "sync(replay, 3);\n"
+        "replay.finishHistory();\n"
+        "const count = (f) => f.turns.get('a')\n"
+        "  .root.querySelectorAll('.user-line').length;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  liveLines: count(live), replayLines: count(replay),\n"
+        "}));"
+    )
+    assert out["liveLines"] == 3
+    assert out["replayLines"] == 3
+
+
+def test_refresh_discards_stale_out_of_order_responses() -> None:
+    out = _run_node(
+        f"import {{ ThreadListModel }} from '{_STATIC}sidebar.js';\n"
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
+        "const pending = [];\n"
+        "const model = new ThreadListModel();\n"
+        "const nav = new ThreadNavigator('web:a', {\n"
+        "  doc: fakeDoc, model,\n"
+        "  sidebar: { renderContainer: () => {} },\n"
+        "  feed: { approvalId: '', activeTasks: new Set(), turns: new Map() },\n"
+        "  session: { open: () => {} }, composer: { activateThread: () => {} },\n"
+        "  palette: { isOpen: () => false },\n"
+        "  api: (url) => new Promise((resolve) => {\n"
+        "    pending.push({ url, resolve });\n"
+        "  }),\n"
+        "  setMobilePage: () => {},\n"
+        "});\n"
+        "const p1 = nav.refresh('a');\n"
+        "const p2 = nav.refresh('ab');\n"
+        "const reply = (i, key) => pending[i].resolve({\n"
+        "  ok: true, json: async () => ({ threads: [{ thread_key: key }] }),\n"
+        "});\n"
+        "reply(1, 'web:ab_hit');\n"
+        "await p2;\n"
+        "reply(0, 'web:a_hit');\n"
+        "await p1;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  keys: model.threads.map((t) => t.thread_key),\n"
+        "  serverQuery: model.serverQuery,\n"
+        "}));"
+    )
+    assert out["keys"] == ["web:ab_hit"]
+    assert out["serverQuery"] == "ab"
+
+
+def test_palette_close_restores_focus_and_ignores_ime_keys() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        "let focused = 0;\n"
+        "let ran = 0;\n"
+        "const pEls = makePaletteEls();\n"
+        "pEls.overlay.classList.add('hidden');\n"
+        "const palette = new CommandPalette(fakeDoc, pEls, {\n"
+        "  commands: () => [{ label: 'run', hint: '', run: () => { ran++; } }],\n"
+        "  starterItems: () => [], sessionItems: () => [],\n"
+        "  refreshThreads: () => {}, focusComposer: () => { focused++; },\n"
+        "});\n"
+        "palette.close();\n"
+        "const closedFocus = focused;\n"
+        "palette.open('root');\n"
+        "palette.close();\n"
+        "const toggleFocus = focused;\n"
+        "palette.open('root');\n"
+        "palette.handleKey({\n"
+        "  key: 'Enter', isComposing: true, keyCode: 229,\n"
+        "  preventDefault: () => {},\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({ closedFocus, toggleFocus, ran }));"
+    )
+    assert out["closedFocus"] == 0
+    assert out["toggleFocus"] == 1
+    assert out["ran"] == 0
+
+
+def test_steer_uses_server_task_label_and_keeps_turn_specialist() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ createComposerHooks }} from '{_STATIC}wiring.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.appendUserMessage('parent', 'a', { specialist: 'main' });\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'a', payload: { step: 1 } });\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 'b', specialist: 'coder', payload: { step: 1 },\n"
+        "});\n"
+        "const app = {\n"
+        "  feed, nav: { curThread: 'web:t' },\n"
+        "  composer: { specialist: 'coder', workspace: '' },\n"
+        "  setMobilePage: () => {}, applyTheme: () => {}, slashDefs: [],\n"
+        "  palette: { close: () => {}, updateSlash: () => {} },\n"
+        "};\n"
+        "const composer = new ComposerController(fakeDoc, createComposerHooks(app));\n"
+        "app.composer = composer;\n"
+        "composer.input.value = '';\n"
+        "composer.afterSend({\n"
+        "  threadKey: 'web:t', isCurrent: () => true, text: '', atts: [],\n"
+        "  data: { steered: true, task_id: 'b', text: '[附件: a.png]' },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 'b',\n"
+        "  payload: { state: 'steered', text: '[附件: a.png]' },\n"
+        "});\n"
+        "const lines = (id) => feed.turns.get(id)\n"
+        "  .root.querySelectorAll('.user-line')\n"
+        "  .map((el) => el.children[1].textContent);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  aLines: lines('a'), bLines: lines('b'), aSpec: feed.turns.get('a').spec,\n"
+        "}));"
+    )
+    assert out["aLines"] == ["parent"]
+    assert out["bLines"] == ["[附件: a.png]"]
+    assert out["aSpec"] == "main"
+
+
+def test_step_rows_skip_unchanged_innerhtml_writes() -> None:
+    out = _run_node(
+        f"import {{ TurnView }} from '{_STATIC}turn_view.js';\n"
+        "const view = new TurnView(fakeDoc, 'a', 'main');\n"
+        "view.recordStep({ step: 1, status: 'running' });\n"
+        "const row1 = view.steps.byNum.get(1).row;\n"
+        "let writes = 0;\n"
+        "let html = row1.innerHTML;\n"
+        "Object.defineProperty(row1, 'innerHTML', {\n"
+        "  get: () => html,\n"
+        "  set: (v) => { writes++; html = v; },\n"
+        "});\n"
+        "view.recordStep({ step: 1, status: 'running' });\n"
+        "const sameStepWrites = writes;\n"
+        "view.recordStep({ step: 2, status: 'running' });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  sameStepWrites, afterNewStepWrites: writes,\n"
+        "}));"
+    )
+    assert out["sameStepWrites"] == 0
+    assert out["afterNewStepWrites"] == 1
+
+
+def test_palette_refresh_keeps_sidebar_search_results_intact() -> None:
+    out = _run_node(
+        f"import {{ ThreadListModel }} from '{_STATIC}sidebar.js';\n"
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
+        f"import {{ createPaletteActions }} from '{_STATIC}wiring.js';\n"
+        "const model = new ThreadListModel();\n"
+        "const palette = { isOpen: () => false, close: () => {}, render: () => {} };\n"
+        "const api = async (url) => ({\n"
+        "  ok: true,\n"
+        "  json: async () => ({\n"
+        "    threads: url.includes('q=')\n"
+        "      ? [{ thread_key: 'web:old', title: '今天吃什么', source: 'web' }]\n"
+        "      : [{ thread_key: 'web:new', title: '新会话', source: 'web' }],\n"
+        "  }),\n"
+        "});\n"
+        "const app = {\n"
+        "  model, palette, curTheme: 'amber',\n"
+        "  composer: { specialist: 'main', workspace: '' },\n"
+        "};\n"
+        "app.nav = new ThreadNavigator('web:old', {\n"
+        "  doc: fakeDoc, model, palette, api,\n"
+        "  sidebar: { renderContainer: () => {} },\n"
+        "  feed: { approvalId: '', activeTasks: new Set(), turns: new Map() },\n"
+        "  session: { open: () => {} }, composer: { activateThread: () => {} },\n"
+        "  setMobilePage: () => {},\n"
+        "});\n"
+        "await app.nav.refresh('架构复盘');\n"
+        "await createPaletteActions(app).refreshThreads();\n"
+        "const paletteKeys = createPaletteActions(app).sessionItems()\n"
+        "  .map((it) => it.label);\n"
+        "await app.nav.refreshPalette('架构复盘');\n"
+        f"const {{ CommandPalette }} = await import('{_STATIC}palette.js');\n"
+        "const pEls = makePaletteEls();\n"
+        "const cp = new CommandPalette(fakeDoc, pEls, createPaletteActions(app));\n"
+        "cp.mode = 'sessions';\n"
+        "cp.els.input.value = '架构复盘';\n"
+        "const hits = cp.collectItems().map((it) => it.label);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  sidebarHits: model.filtered('架构复盘').map((t) => t.thread_key),\n"
+        "  serverQuery: model.serverQuery, paletteKeys, hits,\n"
+        "}));"
+    )
+    assert out["sidebarHits"] == ["web:old"]
+    assert out["serverQuery"] == "架构复盘"
+    assert out["paletteKeys"] == ["○ 新会话"]
+    assert out["hits"] == ["○ 今天吃什么"]
+
+
+def test_composer_drops_empty_attachment_entries() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const composer = makeComposer(ComposerController, {\n"
+        "  api: async () => ({}),\n"
+        "  currentThread: () => 'web:t',\n"
+        "});\n"
+        "const att = { attachment_id: 'a1', filename: 'a.txt' };\n"
+        "composer.pendingByThread.set('web:t', [att]);\n"
+        "composer.afterSend({\n"
+        "  threadKey: 'web:t', isCurrent: () => true, text: 'hi', atts: [att],\n"
+        "  data: { steered: false, task_id: 't1' },\n"
+        "});\n"
+        "const afterSendHas = composer.pendingByThread.has('web:t');\n"
+        "composer.pendingByThread.set('web:t', [att]);\n"
+        "composer.renderAtts('web:t');\n"
+        "composer.attBar.children[0].children[1].onclick();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterSendHas, afterRemoveHas: composer.pendingByThread.has('web:t'),\n"
+        "}));"
+    )
+    assert out["afterSendHas"] is False
+    assert out["afterRemoveHas"] is False
+
+
+def test_slash_menu_enter_runs_highlighted_command() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        "const pEls = makePaletteEls();\n"
+        "const picked = [];\n"
+        "const palette = new CommandPalette(fakeDoc, pEls, {\n"
+        "  slashCommands: () => [\n"
+        "    { cmd: '/new', run: () => picked.push('new') },\n"
+        "    { cmd: '/sessions', run: () => picked.push('sessions') },\n"
+        "  ],\n"
+        "  clearComposer: () => {},\n"
+        "});\n"
+        "palette.updateSlash('/');\n"
+        "palette.handleSlashKey({ key: 'ArrowDown', preventDefault: () => {} });\n"
+        "const handled = palette.handleSlashKey({\n"
+        "  key: 'Enter', shiftKey: false, preventDefault: () => {},\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({ handled, picked }));"
+    )
+    assert out["handled"] is True
+    assert out["picked"] == ["sessions"]
+
+
+def test_global_ui_uses_injected_doc_without_global_document() -> None:
+    out = _run_node(
+        f"import {{ bindGlobalUi }} from '{_STATIC}controls.js';\n"
+        "delete globalThis.document;\n"
+        "const events = [];\n"
+        "const win = new FakeEl();\n"
+        "const doc = Object.assign(new FakeEl(), {\n"
+        "  getElementById: fakeDoc.getElementById,\n"
+        "});\n"
+        "bindGlobalUi(doc, win, {\n"
+        "  onLogin: () => {}, onDropFiles: () => events.push('drop'),\n"
+        "  onTogglePalette: () => events.push('palette'),\n"
+        "  onEscape: () => {}, onHashThread: (tk) => events.push(tk),\n"
+        "});\n"
+        "doc.listeners.drop({\n"
+        "  dataTransfer: { files: [1] }, preventDefault: () => {},\n"
+        "});\n"
+        "doc.listeners.keydown({\n"
+        "  metaKey: true, key: 'k', preventDefault: () => {},\n"
+        "});\n"
+        "globalThis.location.hash = '#web%3A1';\n"
+        "win.listeners.hashchange();\n"
+        "process.stdout.write(JSON.stringify({ events }));"
+    )
+    assert out["events"] == ["drop", "palette", "web:1"]
+
+
+def test_mobile_arch_toggle_syncs_desktop_and_mobile_buttons() -> None:
+    out = _run_node(
+        f"import {{ ThreadActions }} from '{_STATIC}thread_actions.js';\n"
+        "const model = { showArchived: false, toggleArchived() {\n"
+        "  this.showArchived = !this.showArchived; return this.showArchived;\n"
+        "} };\n"
+        "let refreshed = 0;\n"
+        "const actions = new ThreadActions(fakeDoc, {\n"
+        "  model, refreshThreads: () => { refreshed++; },\n"
+        "});\n"
+        "actions.toggleArchived();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  desktop: fakeDoc.getElementById('archToggleBtn').textContent,\n"
+        "  mobile: fakeDoc.getElementById('mArchToggleBtn').textContent,\n"
+        "  refreshed,\n"
+        "}));"
+    )
+    assert out["desktop"] == "隐藏归档"
+    assert out["mobile"] == "隐藏归档"
+    assert out["refreshed"] == 1
+
+
+def test_search_inputs_sync_across_viewports_and_ignore_ime_enter() -> None:
+    out = _run_node(
+        f"import {{ bindConfigEvents }} from '{_STATIC}bindings.js';\n"
+        "const selected = [];\n"
+        "const composer = {\n"
+        "  doc: fakeDoc,\n"
+        "  wsInput: new FakeEl(), mWsInput: new FakeEl(),\n"
+        "  specSel: new FakeEl(), mSpecSel: new FakeEl(),\n"
+        "};\n"
+        "const palette = {\n"
+        "  els: {\n"
+        "    input: new FakeEl(), overlay: new FakeEl(),\n"
+        "  },\n"
+        "};\n"
+        "bindConfigEvents(composer, palette, {\n"
+        "  renderThreadLists: () => {}, searchThreads: () => {},\n"
+        "  firstMatch: () => ({ thread_key: 'web:wrong' }),\n"
+        "  selectThread: (tk) => selected.push(tk),\n"
+        "  focusWorkspace: () => {},\n"
+        "});\n"
+        "const mobile = fakeDoc.getElementById('mSearch');\n"
+        "const desktop = fakeDoc.getElementById('sideSearch');\n"
+        "mobile.value = '移动查询';\n"
+        "mobile.listeners.input();\n"
+        "desktop.listeners.keydown({ key: 'Enter', isComposing: true });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  synced: desktop.value, selected,\n"
+        "}));"
+    )
+    assert out["synced"] == "移动查询"
+    assert out["selected"] == []
+
+
+def test_internal_anchor_prefers_own_turn_on_duplicate_headings() -> None:
+    out = _run_node(
+        f"import {{ bindInternalAnchors }} from '{_STATIC}controls.js';\n"
+        "const scrolled = [];\n"
+        "const h1 = new FakeEl('h2');\n"
+        "const h2 = new FakeEl('h2');\n"
+        "h1.scrollIntoView = () => scrolled.push('old-turn');\n"
+        "h2.scrollIntoView = () => scrolled.push('own-turn');\n"
+        "fakeDoc.getElementById('md-summary').scrollIntoView = h1.scrollIntoView;\n"
+        "const root = new FakeEl();\n"
+        "const turn = new FakeEl('section');\n"
+        "turn.className = 'turn';\n"
+        "turn.querySelector = (sel) => (sel === '#md-summary' ? h2 : null);\n"
+        "const link = new FakeEl('a');\n"
+        "link.setAttribute('href', '#summary');\n"
+        "turn.appendChild(link);\n"
+        "root.appendChild(turn);\n"
+        "bindInternalAnchors(root, fakeDoc);\n"
+        "root.listeners.click({ target: link, preventDefault: () => {} });\n"
+        "process.stdout.write(JSON.stringify({ scrolled }));"
+    )
+    assert out["scrolled"] == ["own-turn"]
+
+
+def test_inflight_submit_clears_draft_and_waits_for_pending_upload() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const posted = [];\n"
+        "let releaseUpload = null;\n"
+        "let releaseSend = null;\n"
+        "const upGate = new Promise((r) => { releaseUpload = r; });\n"
+        "const sendGate = new Promise((r) => { releaseSend = r; });\n"
+        "const composer = makeComposer(ComposerController, {\n"
+        "  api: async (url) => {\n"
+        "    if (url === '/api/attachments') {\n"
+        "      await upGate;\n"
+        "      return {\n"
+        "        ok: true,\n"
+        "        json: async () => ({\n"
+        "          attachment_id: 'att1', filename: 'shot.png',\n"
+        "        }),\n"
+        "      };\n"
+        "    }\n"
+        "    posted.push(url);\n"
+        "    await sendGate;\n"
+        "    return {\n"
+        "      ok: true, json: async () => ({ ok: true, task_id: 't1' }),\n"
+        "    };\n"
+        "  },\n"
+        "});\n"
+        "const upload = composer.uploadFiles([{ name: 'shot.png' }], 'web:a');\n"
+        "composer.input.value = 'what is this?';\n"
+        "const sending = composer.submit('web:a', () => true);\n"
+        "releaseUpload();\n"
+        "await upload;\n"
+        "await Promise.resolve();\n"
+        "await Promise.resolve();\n"
+        "const draftDuringFlight = composer.input.value;\n"
+        "releaseSend();\n"
+        "await sending;\n"
+        "const rest = composer.attachmentsFor('web:a');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  draftDuringFlight, posted, leftover: rest.length,\n"
+        "}));"
+    )
+    assert out["draftDuringFlight"] == ""
+    assert out["posted"] == ["/api/threads/web%3Aa/messages"]
+    assert out["leftover"] == 0
+
+
+def test_typed_resume_clears_pending_approval_bar() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const approvals = [];\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  onApproval: (a) => approvals.push(a?.id || null),\n"
+        "});\n"
+        "feed.appendUserMessage('start', 't1');\n"
+        "approvals.length = 0;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'need_decision', task_id: 't1',\n"
+        "  payload: { approval_id: 't1', text: 'proceed?' },\n"
+        "});\n"
+        "feed.appendUserMessage('yes go ahead', 't1');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  approvals, finalApproval: feed.approvalId,\n"
+        "}));"
+    )
+    assert out["approvals"] == ["t1", None]
+    assert out["finalApproval"] == ""
+
+
+def test_typed_resume_steer_replays_once_and_clears_approval() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const decision = { kind: 'need_decision', task_id: 't1', seq: 1,\n"
+        "  payload: { approval_id: 't1', text: 'deploy?' } };\n"
+        "const echo = { kind: 'state_sync', task_id: 't1', seq: 2,\n"
+        "  payload: { state: 'steered', text: 'Yes, staging only' } };\n"
+        "const liveApprovals = [];\n"
+        "const onLive = (a) => liveApprovals.push(a?.id || null);\n"
+        "const live = makeFeedView(FeedView, { onApproval: onLive });\n"
+        "live.appendUserMessage('deploy?', 't1');\n"
+        "live.applyEvent(decision);\n"
+        "live.appendUserMessage('Yes, staging only', 't1', { isSteer: true });\n"
+        "const approvalAfterSend = live.approvalId;\n"
+        "live.applyEvent(echo);\n"
+        "const replayApprovals = [];\n"
+        "const onReplay = (a) => replayApprovals.push(a?.id || null);\n"
+        "const replay = makeFeedView(FeedView, { onApproval: onReplay });\n"
+        "replay.applyHistory(\n"
+        "  [{ task_id: 't1', prompt: 'deploy?', status: 'done' }],\n"
+        "  [decision, echo, { kind: 'final', task_id: 't1', seq: 3,\n"
+        "    payload: { text: 'done' } }],\n"
+        ");\n"
+        "const count = (f) => f.turns.get('t1')\n"
+        "  .root.querySelectorAll('.user-line').length;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  approvalAfterSend, liveLines: count(live),\n"
+        "  replayLines: count(replay), replayApprovals,\n"
+        "}));"
+    )
+    assert out["approvalAfterSend"] == ""
+    assert out["liveLines"] == 2
+    assert out["replayLines"] == 2
+    assert out["replayApprovals"][-1] is None
+
+
+def test_failed_send_restores_draft_after_thread_switch_roundtrip() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const notices = [];\n"
+        "const composer = makeComposer(ComposerController, {\n"
+        "  notify: (m) => notices.push(m),\n"
+        "  api: async () => ({ ok: false, status: 500 }),\n"
+        "});\n"
+        "composer.input.value = 'keep my draft';\n"
+        "await composer.submit('web:a', () => false);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  draft: composer.input.value, notices,\n"
+        "}));"
+    )
+    assert out["draft"] == "keep my draft"
+    assert len(out["notices"]) == 1
+    assert "500" in out["notices"][0]
+
+
+def test_failed_send_saves_offscreen_draft_and_merges_newer_input() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "let cur = 'web:b';\n"
+        "const notices = [];\n"
+        "const composer = makeComposer(ComposerController, {\n"
+        "  currentThread: () => cur,\n"
+        "  notify: (m) => notices.push(m),\n"
+        "  api: async () => ({ ok: false, status: 500 }),\n"
+        "});\n"
+        "composer.input.value = 'b draft';\n"
+        "await composer.submit('web:a', () => false);\n"
+        "const afterOffscreen = composer.input.value;\n"
+        "composer.input.value = '';\n"
+        "cur = 'web:a';\n"
+        "composer.activateThread('web:a');\n"
+        "const restored = composer.input.value;\n"
+        "composer.input.value = 'first';\n"
+        "const sending = composer.submit('web:a', () => true);\n"
+        "composer.input.value = 'second';\n"
+        "await sending;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterOffscreen, restored, merged: composer.input.value,\n"
+        "  notices: notices.length,\n"
+        "}));"
+    )
+    assert out["afterOffscreen"] == "b draft"
+    assert out["restored"] == "b draft"
+    assert out["merged"] == "first\nsecond"
+    assert out["notices"] == 1
+
+
+def test_thread_switch_roundtrip_preserves_per_thread_drafts() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "let cur = 'web:a';\n"
+        "let fail = false;\n"
+        "const composer = makeComposer(ComposerController, {\n"
+        "  currentThread: () => cur,\n"
+        "  api: async () => ({ ok: !fail, status: fail ? 500 : 200,\n"
+        "    json: async () => ({ ok: true, task_id: 't1' }) }),\n"
+        "});\n"
+        "composer.input.value = 'msg for A';\n"
+        "const sending = composer.submit('web:a', () => cur === 'web:a');\n"
+        "cur = 'web:b';\n"
+        "composer.activateThread('web:b');\n"
+        "composer.input.value = 'draft for B';\n"
+        "fail = true;\n"
+        "await sending;\n"
+        "const inBAfterFail = composer.input.value;\n"
+        "cur = 'web:a';\n"
+        "composer.activateThread('web:a');\n"
+        "const inAAfterSwitch = composer.input.value;\n"
+        "cur = 'web:b';\n"
+        "composer.activateThread('web:b');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  inBAfterFail, inAAfterSwitch, inB: composer.input.value,\n"
+        "}));"
+    )
+    assert out["inBAfterFail"] == "draft for B"
+    assert out["inAAfterSwitch"] == "msg for A"
+    assert out["inB"] == "draft for B"
+
+
+def test_history_failure_schedules_retry_until_online() -> None:
+    out = _run_node(
+        f"import {{ ThreadSession }} from '{_STATIC}session.js';\n"
+        "const timers = new Map();\n"
+        "let nextId = 1;\n"
+        "globalThis.setTimeout = (fn) => {\n"
+        "  const id = nextId++; timers.set(id, fn); return id;\n"
+        "};\n"
+        "globalThis.clearTimeout = (id) => { timers.delete(id); };\n"
+        "let calls = 0;\n"
+        "const states = [];\n"
+        "const errors = [];\n"
+        "let subscribed = 0;\n"
+        "const session = new ThreadSession({\n"
+        "  fetchImpl: async () => {\n"
+        "    calls++;\n"
+        "    if (calls === 1) { return { ok: false, status: 503 }; }\n"
+        "    const data = { events: [], turns: [] };\n"
+        "    return { ok: true, json: async () => data };\n"
+        "  },\n"
+        "  eventSourceFactory: () => {\n"
+        "    subscribed++;\n"
+        "    return { close: () => {} };\n"
+        "  },\n"
+        "});\n"
+        "const handlers = {\n"
+        "  onConnState: (s) => states.push(s),\n"
+        "  onError: (e) => errors.push(e),\n"
+        "  onHistory: () => {}, onEvent: () => {},\n"
+        "};\n"
+        "await session.open('web:retry', handlers);\n"
+        "const scheduled = timers.size;\n"
+        "for (const fn of [...timers.values()]) { fn(); }\n"
+        "await new Promise((r) => setImmediate(r));\n"
+        "await new Promise((r) => setImmediate(r));\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  scheduled, calls, subscribed, errors: errors.length, states,\n"
+        "}));"
+    )
+    assert out["scheduled"] == 1
+    assert out["calls"] == 2
+    assert out["subscribed"] == 1
+    assert out["errors"] == 1
+
+
+def test_global_escape_backs_subpalette_to_root_when_unfocused() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        "const pEls = makePaletteEls();\n"
+        "pEls.overlay.classList.add('hidden');\n"
+        "const palette = new CommandPalette(fakeDoc, pEls, {\n"
+        "  commands: () => [], starterItems: () => [], sessionItems: () => [],\n"
+        "  getContext: () => ({ theme: 'amber' }),\n"
+        "  refreshThreads: () => {}, focusComposer: () => {},\n"
+        "});\n"
+        "palette.open('theme');\n"
+        "if (palette.isOpen()) {\n"
+        "  palette.backOrClose();\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  mode: palette.mode, open: palette.isOpen(),\n"
+        "}));"
+    )
+    assert out["mode"] == "root"
+    assert out["open"] is True
+
+
+def test_palette_debounce_skips_local_modes_and_closed_state() -> None:
+    out = _run_node(
+        f"import {{ bindConfigEvents }} from '{_STATIC}bindings.js';\n"
+        "let pending = null;\n"
+        "globalThis.setTimeout = (fn) => { pending = fn; return 1; };\n"
+        "globalThis.clearTimeout = () => { pending = null; };\n"
+        "const searches = [];\n"
+        "const composer = {\n"
+        "  doc: fakeDoc, wsInput: new FakeEl(), mWsInput: new FakeEl(),\n"
+        "  specSel: new FakeEl(), mSpecSel: new FakeEl(),\n"
+        "};\n"
+        "const palette = {\n"
+        "  mode: 'theme', open: true, index: 0, render: () => {},\n"
+        "  isOpen() { return this.open; },\n"
+        "  els: { input: new FakeEl(), overlay: new FakeEl() },\n"
+        "};\n"
+        "bindConfigEvents(composer, palette, {\n"
+        "  renderThreadLists: () => {}, searchThreads: () => {},\n"
+        "  searchPalette: (q) => searches.push(q), firstMatch: () => null,\n"
+        "  selectThread: () => {}, focusWorkspace: () => {},\n"
+        "});\n"
+        "const fire = () => {\n"
+        "  palette.els.input.listeners.input();\n"
+        "  const fn = pending; pending = null; fn?.();\n"
+        "};\n"
+        "palette.els.input.value = 'midnight';\n"
+        "fire();\n"
+        "palette.mode = 'root';\n"
+        "palette.open = false;\n"
+        "fire();\n"
+        "palette.open = true;\n"
+        "palette.els.input.value = '架构';\n"
+        "fire();\n"
+        "process.stdout.write(JSON.stringify({ searches }));"
+    )
+    assert out["searches"] == ["架构"]
+
+
+def test_conn_state_shows_connecting_then_retry_on_history_failure() -> None:
+    out = _run_node(
+        f"import {{ ThreadSession }} from '{_STATIC}session.js';\n"
+        "const states = [];\n"
+        "const session = new ThreadSession({\n"
+        "  fetchImpl: async () => ({ ok: false, status: 500 }),\n"
+        "  eventSourceFactory: () => ({ close: () => {} }),\n"
+        "});\n"
+        "await session.open('web:a', {\n"
+        "  onConnState: (s) => states.push(s), onError: () => {},\n"
+        "  onHistory: () => {}, onEvent: () => {},\n"
+        "});\n"
+        "session.close();\n"
+        "process.stdout.write(JSON.stringify({ states }));"
+    )
+    assert out["states"] == ["connecting…", "retry…"]
+
+
+def test_sse_reports_live_only_after_open() -> None:
+    out = _run_node(
+        f"import {{ ThreadSession }} from '{_STATIC}session.js';\n"
+        "let src = null;\n"
+        "const states = [];\n"
+        "const session = new ThreadSession({\n"
+        "  fetchImpl: async () => ({}),\n"
+        "  eventSourceFactory: () => {\n"
+        "    src = { close: () => {} };\n"
+        "    return src;\n"
+        "  },\n"
+        "});\n"
+        "const generation = session.begin('web:a');\n"
+        "session.connect({\n"
+        "  threadKey: 'web:a', generation,\n"
+        "  handlers: { onConnState: (s) => states.push(s), onEvent: () => {} },\n"
+        "});\n"
+        "const beforeOpen = [...states];\n"
+        "src.onopen?.();\n"
+        "process.stdout.write(JSON.stringify({ beforeOpen, states }));"
+    )
+    assert out["beforeOpen"] == []
+    assert out["states"] == ["live"]
+
+
+def test_local_titles_cache_is_bounded() -> None:
+    out = _run_node(
+        f"import {{ ThreadListModel }} from '{_STATIC}sidebar.js';\n"
+        "const model = new ThreadListModel();\n"
+        "for (let i = 0; i < 300; i++) {\n"
+        "  model.rememberTitle('web:' + i, 'title ' + i);\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  size: Object.keys(model.localTitles).length,\n"
+        "  newest: model.localTitles['web:299'],\n"
+        "}));"
+    )
+    assert out["size"] <= 256
+    assert out["newest"] == "title 299"
+
+
+def test_unknown_slash_preserves_draft_and_paths_send_normally() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const sent = [];\n"
+        "const notices = [];\n"
+        "const composer = makeComposer(ComposerController, {\n"
+        "  api: async (url, opt) => {\n"
+        "    sent.push(JSON.parse(opt.body).text);\n"
+        "    return {\n"
+        "      ok: true, json: async () => ({ ok: true, task_id: 't' }),\n"
+        "    };\n"
+        "  },\n"
+        "  slashCommands: () => [{ cmd: '/help', run: () => {} }],\n"
+        "  notify: (m) => notices.push(m),\n"
+        "});\n"
+        "composer.input.value = '/Users/user/Projects/nika-bot check this repo';\n"
+        "await composer.submit('web:a', () => true);\n"
+        "composer.input.value = '/tmp/shot.png';\n"
+        "await composer.submit('web:a', () => true);\n"
+        "composer.input.value = '/hepl';\n"
+        "await composer.submit('web:a', () => true);\n"
+        "composer.input.value = '/theem midnight';\n"
+        "await composer.submit('web:a', () => true);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  sent, draft: composer.input.value, notices,\n"
+        "}));"
+    )
+    assert out["sent"] == [
+        "/Users/user/Projects/nika-bot check this repo",
+        "/tmp/shot.png",
+    ]
+    assert out["draft"] == "/theem midnight"
+    assert len(out["notices"]) == 2
+    assert all("unknown command" in n for n in out["notices"])
+
+
+def test_palette_index_clamps_to_zero_when_async_matches_arrive() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        "const pEls = makePaletteEls();\n"
+        "let items = [];\n"
+        "let ran = 0;\n"
+        "const palette = new CommandPalette(fakeDoc, pEls, {\n"
+        "  commands: () => items, starterItems: () => [], sessionItems: () => [],\n"
+        "  refreshThreads: () => {}, focusComposer: () => {},\n"
+        "});\n"
+        "palette.open('root');\n"
+        "palette.handleKey({ key: 'ArrowDown', preventDefault: () => {} });\n"
+        "const emptyIdx = palette.index;\n"
+        "items = [{ label: 'hit', hint: '', run: () => { ran++; } }];\n"
+        "palette.render();\n"
+        "palette.handleKey({ key: 'Enter', preventDefault: () => {} });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  emptyIdx, healedIdx: palette.index, ran,\n"
+        "}));"
+    )
+    assert out["healedIdx"] == 0
+    assert out["ran"] == 1
+
+
+def test_palette_escape_stops_propagation_and_backs_to_root() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        f"import {{ bindGlobalUi }} from '{_STATIC}controls.js';\n"
+        "const pEls = makePaletteEls();\n"
+        "pEls.overlay.classList.add('hidden');\n"
+        "let mobileResets = 0;\n"
+        "const palette = new CommandPalette(fakeDoc, pEls, {\n"
+        "  commands: () => [], starterItems: () => [], sessionItems: () => [],\n"
+        "  getContext: () => ({ theme: 'amber' }),\n"
+        "  refreshThreads: () => {}, focusComposer: () => {},\n"
+        "});\n"
+        "const doc = Object.assign(new FakeEl(), {\n"
+        "  getElementById: fakeDoc.getElementById,\n"
+        "});\n"
+        "bindGlobalUi(doc, new FakeEl(), {\n"
+        "  onLogin: () => {}, onDropFiles: () => {}, onTogglePalette: () => {},\n"
+        "  onEscape: () => {\n"
+        "    if (palette.isOpen()) { palette.close(); }\n"
+        "    else { mobileResets++; }\n"
+        "  },\n"
+        "  onHashThread: () => {},\n"
+        "});\n"
+        "const pressEscape = () => {\n"
+        "  let stopped = false;\n"
+        "  const ev = {\n"
+        "    key: 'Escape', preventDefault: () => {},\n"
+        "    stopPropagation: () => { stopped = true; },\n"
+        "  };\n"
+        "  palette.handleKey(ev);\n"
+        "  if (!stopped) { doc.listeners.keydown(ev); }\n"
+        "};\n"
+        "palette.open('theme');\n"
+        "pressEscape();\n"
+        "const afterSub = { mode: palette.mode, open: palette.isOpen() };\n"
+        "pressEscape();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterSub, afterRoot: palette.isOpen(), mobileResets,\n"
+        "}));"
+    )
+    assert out["afterSub"] == {"mode": "root", "open": True}
+    assert out["afterRoot"] is False
+    assert out["mobileResets"] == 0
+
+
+def test_composer_submit_lock_is_scoped_per_thread() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const urls = [];\n"
+        "let release = null;\n"
+        "const gate = new Promise((r) => { release = r; });\n"
+        "const composer = makeComposer(ComposerController, {\n"
+        "  api: async (url) => {\n"
+        "    urls.push(url);\n"
+        "    if (url.includes('web%3Aa')) { await gate; }\n"
+        "    return {\n"
+        "      ok: true, json: async () => ({ ok: true, task_id: 't' }),\n"
+        "    };\n"
+        "  },\n"
+        "});\n"
+        "composer.input.value = 'msg a';\n"
+        "const pa = composer.submit('web:a', () => true);\n"
+        "await composer.submit('web:a', () => true);\n"
+        "composer.input.value = 'msg b';\n"
+        "const pb = composer.submit('web:b', () => false);\n"
+        "await pb;\n"
+        "release();\n"
+        "await pa;\n"
+        "process.stdout.write(JSON.stringify({ urls }));"
+    )
+    assert len(out["urls"]) == 2
+    assert out["urls"].count("/api/threads/web%3Aa/messages") == 1
+    assert out["urls"].count("/api/threads/web%3Ab/messages") == 1
+
+
+def test_composer_constructor_defers_thread_binding_until_activation() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "let ready = false;\n"
+        "const composer = makeComposer(ComposerController, {\n"
+        "  currentThread: () => {\n"
+        "    if (!ready) { throw new Error('nav not ready'); }\n"
+        "    return 'web:a';\n"
+        "  },\n"
+        "  api: async () => ({}),\n"
+        "});\n"
+        "composer.input.value = 'early';\n"
+        "ready = true;\n"
+        "composer.activateThread('web:a');\n"
+        "process.stdout.write(JSON.stringify({ ok: true }));"
+    )
+    assert out["ok"] is True
+
+
+def test_apply_starter_with_draft_on_empty_thread_preserves_draft() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "let cur = 'web:a';\n"
+        "const composer = makeComposer(ComposerController, {\n"
+        "  currentThread: () => cur,\n"
+        "  newSession: () => {\n"
+        "    cur = 'web:new'; composer.activateThread(cur);\n"
+        "  },\n"
+        "  api: async () => ({}),\n"
+        "});\n"
+        "composer.activateThread('web:a');\n"
+        "composer.input.value = 'my draft';\n"
+        "composer.applyStarter({ prompt: 'starter prompt' });\n"
+        "const afterStarter = composer.input.value;\n"
+        "cur = 'web:a';\n"
+        "composer.activateThread('web:a');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterStarter, restored: composer.input.value,\n"
+        "}));"
+    )
+    assert out["afterStarter"] == "starter prompt"
+    assert out["restored"] == "my draft"
+
+
+def test_decide_guards_double_click_and_keeps_newer_approval() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ ThreadActions }} from '{_STATIC}thread_actions.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "let posts = 0;\n"
+        "let release = null;\n"
+        "const gate = new Promise((r) => { release = r; });\n"
+        "const notices = [];\n"
+        "const actions = new ThreadActions(fakeDoc, {\n"
+        "  feed, currentThread: () => 'web:a', session: { generation: 1 },\n"
+        "  api: async () => {\n"
+        "    posts++;\n"
+        "    await gate;\n"
+        "    return { ok: true, json: async () => ({ ok: true }) };\n"
+        "  },\n"
+        "  notify: (msg) => notices.push(msg),\n"
+        "});\n"
+        "const ask = (text) => feed.applyEvent({\n"
+        "  kind: 'need_decision', task_id: 't1', payload: { approval_id: 't1', text },\n"
+        "});\n"
+        "ask('first?');\n"
+        "const p1 = actions.decide('approve');\n"
+        "const p2 = actions.decide('approve');\n"
+        "ask('second?');\n"
+        "release();\n"
+        "await Promise.all([p1, p2]);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  posts, notices, approvalStillOpen: feed.approvalId,\n"
+        "}));"
+    )
+    assert out["posts"] == 1
+    assert out["notices"] == []
+    assert out["approvalStillOpen"] == "t1"
+
+
+def test_archive_relies_on_sse_notice_without_duplicate() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ ThreadActions }} from '{_STATIC}thread_actions.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const actions = new ThreadActions(fakeDoc, {\n"
+        "  closePalette: () => {}, currentThread: () => 'web:a',\n"
+        "  session: { generation: 1 },\n"
+        "  api: async () => {\n"
+        "    feed.applyEvent({\n"
+        "      kind: 'state_sync', task_id: '',\n"
+        "      payload: { state: 'archived', source: 'web' },\n"
+        "    });\n"
+        "    return { ok: true, json: async () => ({ ok: true }) };\n"
+        "  },\n"
+        "  refreshThreads: async () => {},\n"
+        "  notify: (msg) => feed.appendSystem(msg),\n"
+        "});\n"
+        "await actions.archiveCurrent();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  sysLines: feed.inner.children\n"
+        "    .filter((el) => el.className === 'sys-line')\n"
+        "    .map((el) => el.textContent),\n"
+        "}));"
+    )
+    assert out["sysLines"] == ["sys: archived · web"]
+
+
+def test_empty_hash_anchor_does_not_throw() -> None:
+    out = _run_node(
+        f"import {{ bindInternalAnchors }} from '{_STATIC}controls.js';\n"
+        "const root = new FakeEl();\n"
+        "const turn = new FakeEl('section');\n"
+        "turn.className = 'turn';\n"
+        "turn.querySelector = (sel) => {\n"
+        "  if (sel === '#') { throw new SyntaxError('bad selector'); }\n"
+        "  return null;\n"
+        "};\n"
+        "const link = new FakeEl('a');\n"
+        "link.setAttribute('href', '#');\n"
+        "turn.appendChild(link);\n"
+        "root.appendChild(turn);\n"
+        "bindInternalAnchors(root, fakeDoc);\n"
+        "let prevented = false;\n"
+        "root.listeners.click({\n"
+        "  target: link, preventDefault: () => { prevented = true; },\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({ prevented }));"
+    )
+    assert out["prevented"] is True
+
+
+def test_archive_requires_explicit_ok_from_server() -> None:
+    out = _run_node(
+        f"import {{ ThreadActions }} from '{_STATIC}thread_actions.js';\n"
+        "const notices = [];\n"
+        "let refreshed = 0;\n"
+        "const actions = new ThreadActions(fakeDoc, {\n"
+        "  closePalette: () => {}, currentThread: () => 'web:a',\n"
+        "  session: { generation: 1 },\n"
+        "  api: async () => ({ ok: true, json: async () => ({}) }),\n"
+        "  refreshThreads: async () => { refreshed++; },\n"
+        "  notify: (msg) => notices.push(msg),\n"
+        "});\n"
+        "await actions.archiveCurrent();\n"
+        "process.stdout.write(JSON.stringify({ notices, refreshed }));"
+    )
+    assert len(out["notices"]) == 1
+    assert out["refreshed"] == 0
+    assert "归档失败" in out["notices"][0]
+
+
+def test_archive_notice_does_not_leak_after_thread_switch() -> None:
+    out = _run_node(
+        f"import {{ ThreadActions }} from '{_STATIC}thread_actions.js';\n"
+        "let cur = 'web:a';\n"
+        "let gen = 1;\n"
+        "let release = null;\n"
+        "const gate = new Promise((r) => { release = r; });\n"
+        "const notices = [];\n"
+        "const actions = new ThreadActions(fakeDoc, {\n"
+        "  closePalette: () => {}, currentThread: () => cur,\n"
+        "  session: { get generation() { return gen; } },\n"
+        "  api: async () => {\n"
+        "    await gate;\n"
+        "    return { ok: true, json: async () => ({ ok: true }) };\n"
+        "  },\n"
+        "  refreshThreads: async () => {},\n"
+        "  notify: (msg) => notices.push({ cur, msg }),\n"
+        "});\n"
+        "const pending = actions.archiveCurrent();\n"
+        "cur = 'web:b';\n"
+        "gen = 2;\n"
+        "release();\n"
+        "await pending;\n"
+        "process.stdout.write(JSON.stringify({ notices }));"
+    )
+    assert out["notices"] == []
+
+
+def test_blocked_task_keeps_stop_available_live_and_after_reload() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const runs = [];\n"
+        "const live = makeFeedView(FeedView, {\n"
+        "  onRunning: (r) => runs.push(r),\n"
+        "});\n"
+        "live.appendUserMessage('do it', 't1', { specialist: 'coder' });\n"
+        "live.applyEvent({\n"
+        "  kind: 'final', task_id: 't1', specialist: 'coder',\n"
+        "  payload: { text: 'waiting on X', alert_reason: 'blocked' },\n"
+        "});\n"
+        "const replayRuns = [];\n"
+        "const replay = makeFeedView(FeedView, {\n"
+        "  onRunning: (r) => replayRuns.push(r),\n"
+        "});\n"
+        "replay.applyHistory([\n"
+        "  { task_id: 't1', prompt: 'do it', status: 'blocked',\n"
+        "    specialist: 'coder' },\n"
+        "], []);\n"
+        "const doneRuns = [];\n"
+        "const done = makeFeedView(FeedView, {\n"
+        "  onRunning: (r) => doneRuns.push(r),\n"
+        "});\n"
+        "done.appendUserMessage('do it', 't2', { specialist: 'coder' });\n"
+        "done.applyEvent({\n"
+        "  kind: 'final', task_id: 't2', specialist: 'coder',\n"
+        "  payload: { text: 'ok', alert_reason: '' },\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  live: runs.at(-1), replay: replayRuns.at(-1), done: doneRuns.at(-1),\n"
+        "}));"
+    )
+    assert out["live"] is True
+    assert out["replay"] is True
+    assert out["done"] is False
+
+
+def test_send_failure_notice_does_not_leak_after_thread_switch() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "let cur = 'web:a';\n"
+        "let release = null;\n"
+        "const gate = new Promise((r) => { release = r; });\n"
+        "const notices = [];\n"
+        "const composer = makeComposer(ComposerController, {\n"
+        "  currentThread: () => cur,\n"
+        "  api: async () => {\n"
+        "    await gate;\n"
+        "    return { ok: false, status: 409 };\n"
+        "  },\n"
+        "  notify: (msg) => notices.push({ cur, msg }),\n"
+        "});\n"
+        "composer.activateThread('web:a');\n"
+        "composer.input.value = 'hello from a';\n"
+        "const pending = composer.submit('web:a', () => cur === 'web:a');\n"
+        "cur = 'web:b';\n"
+        "composer.activateThread('web:b');\n"
+        "release();\n"
+        "await pending;\n"
+        "const bValue = composer.input.value;\n"
+        "cur = 'web:a';\n"
+        "composer.activateThread('web:a');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  notices, bValue, aValue: composer.input.value,\n"
+        "}));"
+    )
+    assert out["notices"] == []
+    assert out["bValue"] == ""
+    assert out["aValue"] == "hello from a"
+
+
+def test_block_containers_keeps_low_level_helpers_private() -> None:
+    out = _run_node(
+        f"import * as mod from '{_STATIC}block_containers.js';\n"
+        "process.stdout.write(JSON.stringify(Object.keys(mod)));"
+    )
+    assert "CONTAINER_PREFIX_RE" not in out
+    assert "LEADING_QUOTES_RE" not in out
+    assert "containerCloserPrefix" not in out
+
+
+def test_agent_select_defaults_to_auto_for_one_hop_binding() -> None:
+    out = _run_node(
+        f"import {{ renderAgentOptions }} from '{_STATIC}sidebar.js';\n"
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "renderAgentOptions(fakeDoc);\n"
+        "const desktop = fakeDoc.getElementById('specSel');\n"
+        "const mobile = fakeDoc.getElementById('mSpecSel');\n"
+        "const composer = makeComposer(ComposerController);\n"
+        "desktop.value = desktop.children[0].value;\n"
+        "const autoBody = composer.messageBody('follow up', []);\n"
+        "composer.setSpecialist('coder');\n"
+        "const coderBody = composer.messageBody('explicit', []);\n"
+        "composer.setSpecialist('');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  desktopFirst: desktop.children[0].value,\n"
+        "  mobileFirst: mobile.children[0].value,\n"
+        "  autoSpec: autoBody.specialist,\n"
+        "  coderSpec: coderBody.specialist,\n"
+        "  bothReset: mobile.value === '' && desktop.value === '',\n"
+        "}));"
+    )
+    assert out["desktopFirst"] == ""
+    assert out["mobileFirst"] == ""
+    assert out["autoSpec"] is None
+    assert out["coderSpec"] == "coder"
+    assert out["bothReset"] is True
+
+
+def test_dispatch_child_startup_keeps_stop_visible_live_and_replay() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
+        "let nav = null;\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  onRunning: (r, l) => nav.syncRunningUi(r, l),\n"
+        "});\n"
+        "const row = {\n"
+        "  thread_key: 'web:d', active_task_id: 'p1', last_specialist: 'main',\n"
+        "};\n"
+        "const model = {\n"
+        "  byKey: new Map([['web:d', row]]),\n"
+        "  sourceFilter: '', showArchived: false,\n"
+        "  select() {}, titleFor: () => 'd',\n"
+        "};\n"
+        "nav = new ThreadNavigator('web:d', {\n"
+        "  doc: fakeDoc, model, feed,\n"
+        "  sidebar: { renderContainer: () => {} },\n"
+        "  session: { open: () => {} }, composer: { activateThread: () => {} },\n"
+        "  palette: { isOpen: () => false }, api: async () => ({}),\n"
+        "  setMobilePage: () => {},\n"
+        "});\n"
+        "const visible = () => !fakeDoc.getElementById('stopBtn')\n"
+        "  .classList.contains('hidden');\n"
+        "const settledEv = {\n"
+        "  kind: 'state_sync', task_id: 'p1', seq: 2,\n"
+        "  payload: { state: 'settled', source: 'system' },\n"
+        "};\n"
+        "feed.appendUserMessage('do it', 'p1');\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'p1', payload: { step: 1 } });\n"
+        "row.active_task_id = 'c1';\n"
+        "row.last_specialist = 'coder';\n"
+        "feed.applyEvent(settledEv);\n"
+        "const liveVisible = visible();\n"
+        "feed.reset();\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 'p1', prompt: 'do it', status: 'done' },\n"
+        "], [settledEv]);\n"
+        "const replayVisible = visible();\n"
+        "feed.applyEvent({\n"
+        "  kind: 'final', task_id: 'c1', payload: { text: 'done' },\n"
+        "});\n"
+        "const hiddenAfterChildFinal = !visible();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  liveVisible, replayVisible, hiddenAfterChildFinal,\n"
+        "}));"
+    )
+    assert out["liveVisible"] is True
+    assert out["replayVisible"] is True
+    assert out["hiddenAfterChildFinal"] is True
+
+
+def test_need_decision_resume_starts_fresh_step_rows() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const emit = (kind, payload) => feed.applyEvent({\n"
+        "  kind, task_id: 't1', specialist: 'coder', payload, seq: 1,\n"
+        "});\n"
+        "feed.appendUserMessage('go', 't1', { specialist: 'coder' });\n"
+        "emit('step', { step: 1, channel: 'tool_call', name: 'read' });\n"
+        "emit('step', { step: 2, channel: 'tool_call', name: 'report_task' });\n"
+        "emit('need_decision', { approval_id: 'ap1', text: 'proceed?' });\n"
+        "const view = feed.turns.get('t1');\n"
+        "const waitingLabel = view.steps.toggle.textContent;\n"
+        "emit('state_sync', { state: 'decided', decision: 'approve' });\n"
+        "emit('step', { step: 1, channel: 'tool_call', name: 'ba' });\n"
+        "emit('step', { step: 1, channel: 'tool_call', name: 'bash' });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  waitingLabel,\n"
+        "  resumedLabel: view.steps.toggle.textContent,\n"
+        "  rows: view.steps.list.children.length,\n"
+        "}));"
+    )
+    assert out["waitingLabel"] == "▸ 2 steps · waiting"
+    assert out["resumedLabel"] == "▸ 1 step · tool_call: bash"
+    assert out["rows"] == 1
+
+
+def test_parallel_tool_calls_in_one_step_render_distinct_names() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const emit = (payload) => feed.applyEvent({\n"
+        "  kind: 'step', task_id: 't1', specialist: 'main', payload, seq: 1,\n"
+        "});\n"
+        "feed.appendUserMessage('go', 't1');\n"
+        "const call = (step, index, name) => ({\n"
+        "  step, index, channel: 'tool_call', name,\n"
+        "});\n"
+        "emit(call(1, 0, 'wiki_'));\n"
+        "emit(call(1, 0, 'wiki_locate'));\n"
+        "emit(call(1, 1, 'search_trace'));\n"
+        "emit(call(1, 1, ''));\n"
+        "const view = feed.turns.get('t1');\n"
+        "const parallelLabel = view.steps.toggle.textContent;\n"
+        "emit(call(2, undefined, 'ba'));\n"
+        "emit(call(2, undefined, 'bash'));\n"
+        "emit({ step: 3, status: 'running' });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  parallelLabel,\n"
+        "  finalLabel: view.steps.toggle.textContent,\n"
+        "  rows: view.steps.list.children.length,\n"
+        "}));"
+    )
+    expected = "tool_call: wiki_locate, search_trace"
+    assert out["parallelLabel"] == "▸ 1 step · " + expected
+    assert out["finalLabel"] == "▸ 3 steps · step 3 · running"
+    assert out["rows"] == 3
 
 
 def test_agent_bar_tracks_sessions_and_settles_errors() -> None:

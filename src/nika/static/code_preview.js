@@ -1,3 +1,5 @@
+import { setIconText } from './icons.js';
+
 const FRAME_CLASS = 'code-preview-frame';
 const PREVIEW_SHELL =
   '<!doctype html><html><head><meta charset="utf-8">' +
@@ -23,9 +25,7 @@ function findCodeBlock(target) {
 }
 
 function codeTextOf(block) {
-  const code = block.querySelector
-    ? block.querySelector('code')
-    : block.children.find((c) => c.tagName === 'CODE');
+  const code = block.querySelector('code');
   return code ? code.textContent : '';
 }
 
@@ -49,7 +49,12 @@ export class CodePreviewController {
     this.doc = doc;
     this.root = root;
     this.clipboard = clipboard || globalThis.navigator?.clipboard || null;
+    this.copyTimers = new WeakMap();
     this.root.addEventListener('click', (ev) => this.onClick(ev));
+  }
+
+  setLabel(btn, iconName, label) {
+    setIconText(btn, iconName, label, this.doc);
   }
 
   onClick(ev) {
@@ -98,33 +103,37 @@ export class CodePreviewController {
       } catch {
         ok = false;
       }
-    } else {
-      ok = this.fallbackCopy(text);
     }
     if (!ok) {
-      btn.textContent = '[failed]';
-      return;
+      ok = this.fallbackCopy(text);
     }
-    btn.textContent = '[copied]';
-    setTimeout(() => {
-      btn.textContent = '[copy]';
-    }, 1200);
+    this.setLabel(btn, ok ? 'check' : 'close', ok ? '已复制' : '失败');
+    btn.classList.toggle('copied', ok);
+    clearTimeout(this.copyTimers.get(btn));
+    const timer = setTimeout(() => {
+      this.setLabel(btn, 'copy', '复制');
+      btn.classList.remove('copied');
+      this.copyTimers.delete(btn);
+    }, 1400);
+    this.copyTimers.set(btn, timer);
   }
 
   togglePreview(btn, block) {
     const existing = findFrame(block);
     if (existing) {
       existing.remove();
-      btn.textContent = '[preview]';
+      this.setLabel(btn, 'play', '预览');
+      btn.setAttribute('aria-expanded', 'false');
       return;
     }
     const frame = this.doc.createElement('iframe');
     frame.className = FRAME_CLASS;
     frame.setAttribute('sandbox', '');
     frame.setAttribute('referrerpolicy', 'no-referrer');
-    frame.setAttribute('title', 'HTML preview');
+    frame.setAttribute('title', 'HTML 预览（脚本已沙箱禁用）');
     frame.setAttribute('srcdoc', buildSrcdoc(codeTextOf(block)));
     block.appendChild(frame);
-    btn.textContent = '[source]';
+    this.setLabel(btn, 'close', '源码');
+    btn.setAttribute('aria-expanded', 'true');
   }
 }

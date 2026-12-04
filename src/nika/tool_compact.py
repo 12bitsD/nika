@@ -128,13 +128,23 @@ def _keep_field_doc(field_name: str, doc: str) -> bool:
     return any(marker in low for marker in _KEEP_MARKERS)
 
 
+def _fast_copy(value: Any) -> Any:
+    if isinstance(value, (str, int, float, bool, type(None))):
+        return value
+    if isinstance(value, list):
+        return [_fast_copy(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _fast_copy(v) for k, v in value.items()}
+    return copy.deepcopy(value)
+
+
 def _compact_value(key: str, value: Any) -> Any:
     if key in _SUBSCHEMA_MAP_KEYS and isinstance(value, Mapping):
         return {
             str(name): (
                 _compact_subschema(sub, str(name))
                 if isinstance(sub, Mapping)
-                else copy.deepcopy(sub)
+                else _fast_copy(sub)
             )
             for name, sub in value.items()
         }
@@ -142,12 +152,12 @@ def _compact_value(key: str, value: Any) -> Any:
         return [
             _compact_subschema(item)
             if isinstance(item, Mapping)
-            else copy.deepcopy(item)
+            else _fast_copy(item)
             for item in value
         ]
     if key in _SUBSCHEMA_SINGLE_KEYS and isinstance(value, Mapping):
         return _compact_subschema(value)
-    return copy.deepcopy(value)
+    return _fast_copy(value)
 
 
 def _compact_subschema(
@@ -210,14 +220,28 @@ class CompactToolRuntime:
     ) -> None:
         self._inner = inner
         self._refine = refine
-        self._catalog = tuple(
+        self._catalog = self._build_catalog()
+
+    def _build_catalog(self) -> tuple[ToolSpec, ...]:
+        return tuple(
             replace(
                 s,
                 description=short_description(s.description),
                 parameters=compact_parameters(s.parameters),
             )
-            for s in inner.catalog()
+            for s in self._inner.catalog()
         )
+
+    async def start(self) -> None:
+        start_fn = getattr(self._inner, "start", None)
+        if callable(start_fn):
+            await start_fn()
+            self._catalog = self._build_catalog()
+
+    async def close(self) -> None:
+        close_fn = getattr(self._inner, "close", None)
+        if callable(close_fn):
+            await close_fn()
 
     def catalog(self) -> Sequence[ToolSpec]:
         return self._catalog

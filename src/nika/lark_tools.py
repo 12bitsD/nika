@@ -281,10 +281,6 @@ def _parse_lark_response(res: CliResult) -> tuple[bool, dict[str, Any]]:
             "returncode": res.returncode,
             "parse_error": str(exc),
         }
-    return res.returncode == 0, {
-        "raw": raw[:_LARK_ERROR_RAW_CAP],
-        "returncode": res.returncode,
-    }
 
 
 def _format_auth_failure(parsed: Mapping[str, Any]) -> str | None:

@@ -9,17 +9,17 @@ export function buildSlashDefinitions(actions) {
       run: actions.openSessions,
     },
     {
-      cmd: '/theme ',
+      cmd: '/theme',
       desc: '切换主题 (/theme amber)',
       run: () => actions.openPalette('theme'),
     },
     {
-      cmd: '/agent ',
+      cmd: '/agent',
       desc: '指定分身 (/agent coder)',
       run: () => actions.openPalette('agent'),
     },
     {
-      cmd: '/ws ',
+      cmd: '/ws',
       desc: '设置目标仓库 (/ws nika-bot)',
       run: actions.focusWorkspace,
     },
@@ -35,57 +35,57 @@ export function buildSlashDefinitions(actions) {
 
 export function buildRootCommands(getContext, actions) {
   const ctx = getContext();
-  const archLabel = (ctx.showArchived ? '[x] ' : '[ ] ') + '显示已归档会话';
+  const archLabel = ctx.showArchived ? '隐藏已归档会话' : '显示已归档会话';
   return [
     {
-      section: 'commands',
-      label: '[+ new] 新建 Web 会话',
+      section: '命令',
+      label: '新建会话',
       hint: '/new',
       run: actions.newSession,
     },
     {
-      label: '[sessions] 浏览全部会话',
+      label: '浏览全部会话',
       hint: '/sessions',
       run: () => actions.openPalette('sessions'),
     },
     {
-      label: '[theme] 切换终端主题',
+      label: '切换界面主题',
       hint: ctx.theme,
       run: () => actions.openPalette('theme'),
     },
     {
-      label: '[agent] 指定执行分身',
+      label: '指定执行分身',
       hint: ctx.specialist,
       run: () => actions.openPalette('agent'),
     },
     {
-      label: '[ws] 设置目标代码仓',
-      hint: ctx.workspace || 'local',
+      label: '设置目标代码仓',
+      hint: ctx.workspace || '本地',
       run: actions.focusWorkspace,
     },
     {
-      label: '[source] 按来源筛选会话',
-      hint: ctx.sourceFilter || 'all',
+      label: '按来源筛选会话',
+      hint: ctx.sourceFilter || '全部',
       run: () => actions.openPalette('source'),
     },
     {
       label: archLabel,
-      hint: 'toggle',
+      hint: '归档',
       run: actions.toggleArchived,
     },
     {
-      label: '[archive] 归档当前会话',
+      label: '归档当前会话',
       hint: '/archive',
       run: actions.archiveCurrent,
     },
-    { label: '[logout] 退出登录', hint: '', run: actions.doLogout },
+    { label: '退出登录', hint: '', run: actions.doLogout },
   ];
 }
 
 export function buildStarterPaletteItems(onPick) {
   return STARTERS.map((s) => ({
-    section: 'prompts',
-    label: '✦ ' + s.label,
+    section: '快捷指令',
+    label: s.label,
     hint: s.tag,
     run: () => {
       onPick(s);
@@ -93,13 +93,19 @@ export function buildStarterPaletteItems(onPick) {
   }));
 }
 
-export function buildSessionPaletteItems(model, onSelect) {
-  return model.filtered('').map((t) => {
+export function buildSessionPaletteItems(
+  model,
+  rows,
+  onSelect,
+  serverQuery = '',
+) {
+  return rows.map((t) => {
     const dot = t.active_task_id ? '● ' : '○ ';
-    const arch = t.archived_at ? ' · archived' : '';
+    const arch = t.archived_at ? ' · 已归档' : '';
     return {
-      section: 'sessions',
-      label: dot + model.titleFor(t.thread_key),
+      section: '会话',
+      serverQuery,
+      label: dot + (t.title || model.titleFor(t.thread_key)),
       hint: sourceLabel(t.source) + arch,
       run: () => {
         onSelect(t.thread_key);

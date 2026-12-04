@@ -10,12 +10,8 @@ from pathlib import Path
 from nextloop import ModelProvider, SQLiteEventStore
 
 from .attachments import AttachmentStore
-from .config import (
-    NikaConfig,
-)
-from .config import (
-    load_nika_config as load_nika_config,
-)
+from .config import NikaConfig
+from .config import load_nika_config as load_nika_config
 from .daemon.assembly import (
     ALL_DECLARED_TOOLS as ALL_DECLARED_TOOLS,
 )
@@ -58,9 +54,7 @@ from .daemon.assembly import (
 from .daemon.assembly import (
     build_configured_serve_runtime as _build_configured_serve_runtime,
 )
-from .daemon.command import (
-    cmd_serve as _cmd_serve_impl,
-)
+from .daemon.command import cmd_serve as _cmd_serve_impl
 from .daemon.lifecycle import (
     ServeSpec,
     _ServeHooks,

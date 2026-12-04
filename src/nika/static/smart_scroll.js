@@ -7,6 +7,7 @@ export class SmartScrollController {
     this.feedEl = feedEl;
     this.threshold = threshold;
     this.pinned = true;
+    this.lastTop = 0;
     this.pill = doc.createElement('button');
     this.pill.type = 'button';
     this.pill.className = PILL_BASE_CLASS + ' hidden';
@@ -29,22 +30,27 @@ export class SmartScrollController {
   }
 
   follow() {
+    if (Math.abs(this.feedEl.scrollTop - this.lastTop) > 1) {
+      this.onScroll();
+    }
     if (!this.pinned) {
       this.pill.className = PILL_BASE_CLASS;
       return;
     }
-    this.feedEl.scrollTop = this.feedEl.scrollHeight;
-    this.hidePill();
+    this.scrollToBottom();
   }
 
   scrollToBottom() {
     this.pinned = true;
     this.feedEl.scrollTop = this.feedEl.scrollHeight;
+    this.lastTop = this.feedEl.scrollTop;
     this.hidePill();
   }
 
   reset() {
     this.pinned = true;
+    this.feedEl.scrollTop = 0;
+    this.lastTop = 0;
     this.hidePill();
   }
 

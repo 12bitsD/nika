@@ -282,11 +282,7 @@ def _list_catalog(runtime: NikaToolRuntime, tool_filter: str) -> Completed:
     lines: list[str] = []
     for name, spec in specs.items():
         roles = ",".join(sorted(roles_map.get(name, ()))) or "(none)"
-        pinned = ",".join(
-            r
-            for r in sorted(roles_map.get(name, ()))
-            if name in runtime.pinned_for(r)
-        )
+        pinned = ",".join(sorted(runtime.pinned_roles_for(name)))
         lines.append(
             f"- {name} | roles={roles} | pinned={pinned or '-'} | {spec.description}"
         )

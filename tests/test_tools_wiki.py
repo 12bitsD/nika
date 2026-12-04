@@ -199,6 +199,12 @@ class _RoutingTestProvider:
             return ModelResponse(
                 content="coder done", finish_reason=FinishReason.STOP
             )
+        if any(
+            "[coder report:" in (m.content or "") for m in request.messages
+        ):
+            return ModelResponse(
+                content="all done", finish_reason=FinishReason.STOP
+            )
         return ModelResponse(
             tool_calls=(
                 ToolCall(

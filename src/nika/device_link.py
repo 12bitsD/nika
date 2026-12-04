@@ -14,7 +14,7 @@ import asyncio
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from nextloop import (
@@ -31,7 +31,7 @@ from nextloop import (
 from .config import DeviceLinkConfig
 from .proc import BoundedProcessResult, run_bounded_process
 from .tool_actions import ActionSchema, ActionSpec
-from .tools import NikaToolRuntime, SpecRefiner
+from .tools import NikaToolRuntime, read_only_refiner
 
 DEVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
@@ -106,17 +106,7 @@ def _endpoint_device(raw: str) -> str:
     return "local" if prefix == "local" else _validate_device_name(prefix)
 
 
-def _read_only_refiner(read_actions: frozenset[str]) -> SpecRefiner:
-    def _refine(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
-        if args.get("action") in read_actions:
-            return replace(
-                spec,
-                mode=ToolExecutionMode.PARALLEL,
-                effect=ToolEffect.READ_ONLY,
-            )
-        return spec
-
-    return _refine
+_read_only_refiner = read_only_refiner
 
 
 def _decode_dl_result(

@@ -14,7 +14,7 @@ import asyncio
 import json
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, NoReturn, Protocol
 
 from nextloop import (
@@ -36,7 +36,7 @@ from .lark_tools import (
 )
 from .markdown_sections import find_h2_indices as _find_h2_indices
 from .tool_actions import ActionSchema, ActionSpec
-from .tools import NikaToolRuntime
+from .tools import NikaToolRuntime, read_only_refiner
 
 
 class FeishuDocTransport(Protocol):
@@ -409,15 +409,7 @@ FEISHU_DOC_SPEC = ToolSpec(
 )
 
 
-def _refine_doc_spec(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
-    """Downgrade read actions to PARALLEL/READ_ONLY for concurrent execution."""
-    if args.get("action") == "read":
-        return replace(
-            spec,
-            mode=ToolExecutionMode.PARALLEL,
-            effect=ToolEffect.READ_ONLY,
-        )
-    return spec
+_refine_doc_spec = read_only_refiner(frozenset({"read"}))
 
 
 async def _mutate_doc_locked(

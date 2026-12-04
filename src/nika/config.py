@@ -264,13 +264,17 @@ def load_secrets_env(secrets_path: Path) -> dict[str, str]:
     return loaded
 
 
+def _s(raw: Mapping[str, Any], key: str, default: str = "") -> str:
+    return str(raw.get(key, default)).strip()
+
+
 def _parse_runtime(raw: Mapping[str, Any]) -> RuntimePathsConfig:
     if "dispatch_mode" in raw:
         raise ValueError(
             "[runtime] dispatch_mode has been removed; delete it from config"
         )
     home = _expand(raw.get("home_dir", "~/.nika"))
-    defaults = RuntimePathsConfig(
+    d = RuntimePathsConfig(
         home_dir=home,
         db_path=home / "nika.db",
         memory_dir=home / "memory",
@@ -280,156 +284,133 @@ def _parse_runtime(raw: Mapping[str, Any]) -> RuntimePathsConfig:
     )
     return RuntimePathsConfig(
         home_dir=home,
-        db_path=_expand(raw.get("db_path", defaults.db_path)),
-        memory_dir=_expand(raw.get("memory_dir", defaults.memory_dir)),
-        extensions_dir=_expand(
-            raw.get("extensions_dir", defaults.extensions_dir)
-        ),
-        attachments_dir=_expand(
-            raw.get("attachments_dir", defaults.attachments_dir)
-        ),
-        logs_dir=_expand(raw.get("logs_dir", defaults.logs_dir)),
+        db_path=_expand(raw.get("db_path", d.db_path)),
+        memory_dir=_expand(raw.get("memory_dir", d.memory_dir)),
+        extensions_dir=_expand(raw.get("extensions_dir", d.extensions_dir)),
+        attachments_dir=_expand(raw.get("attachments_dir", d.attachments_dir)),
+        logs_dir=_expand(raw.get("logs_dir", d.logs_dir)),
         attachments_ttl_days=int(
-            raw.get("attachments_ttl_days", defaults.attachments_ttl_days)
+            raw.get("attachments_ttl_days", d.attachments_ttl_days)
         ),
         archive_purge_retention_days=int(
             raw.get(
                 "archive_purge_retention_days",
-                defaults.archive_purge_retention_days,
+                d.archive_purge_retention_days,
             )
         ),
         tool_disclosure=normalize_disclosure_mode(
-            raw.get("tool_disclosure", defaults.tool_disclosure)
+            raw.get("tool_disclosure", d.tool_disclosure)
         ),
-        host=str(raw.get("host", defaults.host)).strip(),
-        port=int(raw.get("port", defaults.port)),
+        host=_s(raw, "host", d.host),
+        port=int(raw.get("port", d.port)),
     )
 
 
 def _parse_providers(raw: Mapping[str, Any]) -> dict[str, ProviderEntry]:
-    defaults = ProviderEntry(
-        name="", protocol="openai", base_url="", api_key_env=""
-    )
-    out: dict[str, ProviderEntry] = {}
-    for name, cfg in raw.items():
-        if not isinstance(cfg, Mapping):
-            continue
-        out[str(name)] = ProviderEntry(
+    d = ProviderEntry(name="", protocol="openai", base_url="", api_key_env="")
+    return {
+        str(name): ProviderEntry(
             name=str(name),
-            protocol=str(cfg.get("protocol", defaults.protocol))
-            .strip()
-            .lower(),
-            base_url=str(cfg.get("base_url", defaults.base_url)).strip(),
-            api_key_env=str(
-                cfg.get("api_key_env", defaults.api_key_env)
-            ).strip(),
+            protocol=_s(cfg, "protocol", d.protocol).lower(),
+            base_url=_s(cfg, "base_url", d.base_url),
+            api_key_env=_s(cfg, "api_key_env", d.api_key_env),
             timeout_seconds=float(
-                cfg.get("timeout_seconds", defaults.timeout_seconds)
+                cfg.get("timeout_seconds", d.timeout_seconds)
             ),
         )
-    return out
+        for name, cfg in raw.items()
+        if isinstance(cfg, Mapping)
+    }
 
 
 def _parse_models(raw: Mapping[str, Any]) -> dict[str, ModelEntry]:
-    defaults = ModelEntry(alias="", provider="", model_id="")
-    out: dict[str, ModelEntry] = {}
-    for alias, cfg in raw.items():
-        if not isinstance(cfg, Mapping):
-            continue
-        out[str(alias)] = ModelEntry(
+    d = ModelEntry(alias="", provider="", model_id="")
+    return {
+        str(alias): ModelEntry(
             alias=str(alias),
-            provider=str(cfg.get("provider", defaults.provider)).strip(),
-            model_id=str(cfg.get("model_id", defaults.model_id)).strip(),
-            fallback=str(cfg.get("fallback", defaults.fallback)).strip(),
-            vision=bool(cfg.get("vision", defaults.vision)),
+            provider=_s(cfg, "provider", d.provider),
+            model_id=_s(cfg, "model_id", d.model_id),
+            fallback=_s(cfg, "fallback", d.fallback),
+            vision=bool(cfg.get("vision", d.vision)),
             input_cost_per_1m=float(
-                cfg.get("input_cost_per_1m", defaults.input_cost_per_1m)
+                cfg.get("input_cost_per_1m", d.input_cost_per_1m)
             ),
             output_cost_per_1m=float(
-                cfg.get("output_cost_per_1m", defaults.output_cost_per_1m)
+                cfg.get("output_cost_per_1m", d.output_cost_per_1m)
             ),
         )
-    return out
+        for alias, cfg in raw.items()
+        if isinstance(cfg, Mapping)
+    }
 
 
 def _parse_wikis(raw: Mapping[str, Any]) -> dict[str, WikiRepoConfig]:
-    defaults = WikiRepoConfig(name="", root_path=Path(""))
-    out: dict[str, WikiRepoConfig] = {}
-    for name, cfg in raw.items():
-        if not isinstance(cfg, Mapping):
-            continue
-        out[str(name)] = WikiRepoConfig(
+    d = WikiRepoConfig(name="", root_path=Path(""))
+    return {
+        str(name): WikiRepoConfig(
             name=str(name),
-            root_path=_expand(str(cfg.get("root_path", defaults.root_path))),
-            scope=str(cfg.get("scope", defaults.scope)).strip(),
-            protocol_file=str(
-                cfg.get("protocol_file", defaults.protocol_file)
-            ).strip(),
+            root_path=_expand(str(cfg.get("root_path", d.root_path))),
+            scope=_s(cfg, "scope", d.scope),
+            protocol_file=_s(cfg, "protocol_file", d.protocol_file),
             pre_read_hook=_str_tuple(
-                cfg.get("pre_read_hook", list(defaults.pre_read_hook))
+                cfg.get("pre_read_hook", list(d.pre_read_hook))
             ),
-            default_write_dir=str(
-                cfg.get("default_write_dir", defaults.default_write_dir)
-            ).strip(),
-            default_state=str(
-                cfg.get("default_state", defaults.default_state)
-            ).strip(),
+            default_write_dir=_s(cfg, "default_write_dir", d.default_write_dir),
+            default_state=_s(cfg, "default_state", d.default_state),
             validate_cmd=_str_tuple(
-                cfg.get("validate_cmd", list(defaults.validate_cmd))
+                cfg.get("validate_cmd", list(d.validate_cmd))
             ),
             post_write_cmd=_str_tuple(
-                cfg.get("post_write_cmd", list(defaults.post_write_cmd))
+                cfg.get("post_write_cmd", list(d.post_write_cmd))
             ),
         )
-    return out
+        for name, cfg in raw.items()
+        if isinstance(cfg, Mapping)
+    }
 
 
 def _parse_workspace(raw: Mapping[str, Any], home_dir: Path) -> WorkspaceConfig:
-    defaults = WorkspaceConfig(scratch_root=home_dir / "scratch")
+    d = WorkspaceConfig(scratch_root=home_dir / "scratch")
     return WorkspaceConfig(
         roots=tuple(
-            _expand(p)
-            for p in _str_tuple(raw.get("roots", list(defaults.roots)))
+            _expand(p) for p in _str_tuple(raw.get("roots", list(d.roots)))
         ),
-        scratch_root=_expand(raw.get("scratch_root", defaults.scratch_root)),
+        scratch_root=_expand(raw.get("scratch_root", d.scratch_root)),
     )
 
 
 def _parse_specialists(
     raw: Mapping[str, Any],
 ) -> dict[str, SpecialistRouteConfig]:
-    defaults = SpecialistRouteConfig(name="")
-    out: dict[str, SpecialistRouteConfig] = {}
-    for name, cfg in raw.items():
-        if not isinstance(cfg, Mapping):
-            continue
-        out[str(name)] = SpecialistRouteConfig(
+    d = SpecialistRouteConfig(name="")
+    return {
+        str(name): SpecialistRouteConfig(
             name=str(name),
-            model=str(cfg.get("model", defaults.model)).strip(),
-            tools=_str_tuple(cfg.get("tools", list(defaults.tools))),
-            mcp=_str_tuple(cfg.get("mcp", list(defaults.mcp))),
+            model=_s(cfg, "model", d.model),
+            tools=_str_tuple(cfg.get("tools", list(d.tools))),
+            mcp=_str_tuple(cfg.get("mcp", list(d.mcp))),
         )
-    return out
+        for name, cfg in raw.items()
+        if isinstance(cfg, Mapping)
+    }
 
 
 def _parse_mcp_servers(
     raw: Mapping[str, Any],
 ) -> dict[str, McpServerConfig]:
-    defaults = McpServerConfig(name="")
-    out: dict[str, McpServerConfig] = {}
-    for name, cfg in raw.items():
-        if not isinstance(cfg, Mapping):
-            continue
-        raw_target = cfg.get("target", defaults.target)
-        out[str(name)] = McpServerConfig(
+    d = McpServerConfig(name="")
+    return {
+        str(name): McpServerConfig(
             name=str(name),
-            command=_str_tuple(cfg.get("command", list(defaults.command))),
-            target=str(raw_target).strip() if raw_target else None,
+            command=_str_tuple(cfg.get("command", list(d.command))),
+            target=_s(cfg, "target") if cfg.get("target", d.target) else None,
             timeout_seconds=float(
-                cfg.get("timeout_seconds", defaults.timeout_seconds)
+                cfg.get("timeout_seconds", d.timeout_seconds)
             ),
         )
-    return out
+        for name, cfg in raw.items()
+        if isinstance(cfg, Mapping)
+    }
 
 
 def _parse_device_link(
@@ -437,19 +418,17 @@ def _parse_device_link(
 ) -> DeviceLinkConfig | None:
     if raw is None:
         return None
-    defaults = DeviceLinkConfig(hub_url="")
-    hub_url = str(raw.get("hub_url", "")).strip()
+    d = DeviceLinkConfig(hub_url="")
+    hub_url = _s(raw, "hub_url")
     if not hub_url:
         raise ValueError("[device_link].hub_url is required")
-    raw_ca = str(raw.get("ca_path", "")).strip()
+    raw_ca = _s(raw, "ca_path")
     return DeviceLinkConfig(
         hub_url=hub_url,
-        binary=str(raw.get("binary", defaults.binary)).strip()
-        or defaults.binary,
+        binary=_s(raw, "binary", d.binary) or d.binary,
         ca_path=_expand(raw_ca) if raw_ca else None,
-        state_dir=_expand(raw.get("state_dir", defaults.state_dir)),
-        token_env=str(raw.get("token_env", defaults.token_env)).strip()
-        or defaults.token_env,
+        state_dir=_expand(raw.get("state_dir", d.state_dir)),
+        token_env=_s(raw, "token_env", d.token_env) or d.token_env,
     )
 
 
@@ -459,49 +438,37 @@ def _section(raw: Mapping[str, Any], key: str) -> Mapping[str, Any]:
 
 
 def _parse_auth(raw: Mapping[str, Any]) -> AuthConfig:
-    defaults = AuthConfig()
+    d = AuthConfig()
     return AuthConfig(
         session_ttl_hours=int(
-            raw.get("session_ttl_hours", defaults.session_ttl_hours)
+            raw.get("session_ttl_hours", d.session_ttl_hours)
         ),
         max_failed_attempts=int(
-            raw.get("max_failed_attempts", defaults.max_failed_attempts)
+            raw.get("max_failed_attempts", d.max_failed_attempts)
         ),
-        lockout_seconds=int(
-            raw.get("lockout_seconds", defaults.lockout_seconds)
-        ),
+        lockout_seconds=int(raw.get("lockout_seconds", d.lockout_seconds)),
     )
 
 
 def _parse_feishu(raw: Mapping[str, Any]) -> FeishuConfig:
-    defaults = FeishuConfig()
+    d = FeishuConfig()
     return FeishuConfig(
-        credentials_source=str(
-            raw.get("credentials_source", "lark_cli")
-        ).strip(),
-        lark_cli_config=_expand(
-            raw.get("lark_cli_config", defaults.lark_cli_config)
-        ),
-        owner_open_id=str(
-            raw.get("owner_open_id", defaults.owner_open_id)
-        ).strip(),
-        ws_transport=str(
-            raw.get("ws_transport", defaults.ws_transport)
-        ).strip(),
+        credentials_source=_s(raw, "credentials_source", "lark_cli"),
+        lark_cli_config=_expand(raw.get("lark_cli_config", d.lark_cli_config)),
+        owner_open_id=_s(raw, "owner_open_id", d.owner_open_id),
+        ws_transport=_s(raw, "ws_transport", d.ws_transport),
     )
 
 
 def _parse_dreaming(raw: Mapping[str, Any]) -> DreamingConfig:
-    defaults = DreamingConfig()
+    d = DreamingConfig()
     return DreamingConfig(
         idle_trigger_seconds=int(
-            raw.get("idle_trigger_seconds", defaults.idle_trigger_seconds)
+            raw.get("idle_trigger_seconds", d.idle_trigger_seconds)
         ),
-        nightly_time=str(
-            raw.get("nightly_time", defaults.nightly_time)
-        ).strip(),
+        nightly_time=_s(raw, "nightly_time", d.nightly_time),
         catchup_max_age_hours=int(
-            raw.get("catchup_max_age_hours", defaults.catchup_max_age_hours)
+            raw.get("catchup_max_age_hours", d.catchup_max_age_hours)
         ),
     )
 

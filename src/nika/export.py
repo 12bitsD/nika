@@ -17,20 +17,25 @@ from .ops import _atomic_output, _resolve_db_path
 from .sessions import iter_surface_messages
 
 REDACT_TOKEN_RE = re.compile(
-    r"(sk-[A-Za-z0-9_-]{12,}"
+    r"(-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?"
+    r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
+    r"|sk-[A-Za-z0-9_-]{12,}"
     r"|(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"
     r"|gh[pousr]_[A-Za-z0-9_]{16,}"
     r"|github_pat_[A-Za-z0-9_]{16,}"
     r"|xox[baprs]-[A-Za-z0-9-]{12,}"
+    r"|AKIA[0-9A-Z]{16}"
     r"|AIza[0-9A-Za-z_-]{30,})",
     re.IGNORECASE,
 )
 
 _SECRET_KEY_PATTERN = (
     r"(?:[A-Za-z_][A-Za-z0-9_]*"
-    r"(?:_API_KEY|_SECRET|_SECRET_KEY|_TOKEN|_PASSWORD|_ENCRYPT_KEY)"
+    r"(?:_API_KEY|_ACCESS_KEY|_PRIVATE_KEY|_SECRET|_SECRET_KEY|_TOKEN"
+    r"|_PASSWORD|_ENCRYPT_KEY)"
     r"|token|access_token|refresh_token|callback_token|verification_token"
     r"|encrypt_key|api_key|secret|app_secret|client_secret|password"
+    r"|private_key|nika_session"
     r"|accessToken|refreshToken|callbackToken|verificationToken|encryptKey"
     r"|apiKey|appSecret|clientSecret)"
 )

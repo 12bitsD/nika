@@ -17,6 +17,8 @@ from typing import Any
 
 import uvicorn
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import BaseRoute, Mount, Route
@@ -29,6 +31,7 @@ from .feishu import FeishuAdapter
 from .http_attachments import AttachmentApi
 from .http_auth import _auth_routes
 from .http_client_api import ClientThreadApi
+from .http_errors import CACHE_NO_CACHE
 from .http_sse import _sse_event_stream as _sse_event_stream
 from .http_webhooks import _build_feishu_route, _build_pocket_route
 from .pocket import PocketAdapter
@@ -65,19 +68,25 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
 
     async def handle_index(request: Request) -> Response:
         del request
-        return HTMLResponse(load_web_asset("index.html"))
+        return HTMLResponse(
+            load_web_asset("index.html"),
+            headers={"Cache-Control": CACHE_NO_CACHE},
+        )
 
     async def handle_manifest(request: Request) -> Response:
         del request
         return Response(
             load_web_asset("manifest.webmanifest"),
             media_type="application/manifest+json",
+            headers={"Cache-Control": CACHE_NO_CACHE},
         )
 
     async def handle_sw(request: Request) -> Response:
         del request
         return Response(
-            load_web_asset("sw.js"), media_type="application/javascript"
+            load_web_asset("sw.js"),
+            media_type="application/javascript",
+            headers={"Cache-Control": CACHE_NO_CACHE},
         )
 
     routes: list[BaseRoute] = [
@@ -92,7 +101,10 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
         *AttachmentApi(deps).routes(),
         *ClientThreadApi(deps).routes(),
     ]
-    return Starlette(routes=routes)
+    return Starlette(
+        routes=routes,
+        middleware=[Middleware(GZipMiddleware, minimum_size=500)],
+    )
 
 
 class NikaHttpServer:

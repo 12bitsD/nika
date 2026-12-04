@@ -10,33 +10,39 @@ import {
   writeJson,
 } from './store.js';
 
-export function renderAgentOptions(doc) {
-  for (const id of ['specSel', 'mSpecSel']) {
-    const select = doc.getElementById(id);
-    select.innerHTML = '';
-    for (const agent of AGENTS) {
-      const opt = doc.createElement('option');
-      opt.value = agent;
-      opt.textContent = agent;
-      select.appendChild(opt);
+function renderPaired(doc, ids, items, build) {
+  for (const id of ids) {
+    const box = doc.getElementById(id);
+    if (!box) {
+      continue;
+    }
+    box.innerHTML = '';
+    for (const item of items) {
+      box.appendChild(build(item));
     }
   }
 }
 
+export function renderAgentOptions(doc) {
+  renderPaired(doc, ['specSel', 'mSpecSel'], ['', ...AGENTS], (agent) => {
+    const opt = doc.createElement('option');
+    opt.value = agent;
+    opt.textContent = agent || 'auto';
+    return opt;
+  });
+}
+
 export function renderSourceTabs(doc) {
-  for (const id of ['sourceTabs', 'mSourceTabs']) {
-    const box = doc.getElementById(id);
-    box.innerHTML = '';
-    for (const src of SOURCES) {
-      const btn = doc.createElement('button');
-      btn.type = 'button';
-      btn.className = src.id ? 'src-tab' : 'src-tab active';
-      btn.dataset.src = src.id;
-      btn.setAttribute('role', 'tab');
-      btn.textContent = src.label;
-      box.appendChild(btn);
-    }
-  }
+  renderPaired(doc, ['sourceTabs', 'mSourceTabs'], SOURCES, (src) => {
+    const btn = doc.createElement('button');
+    btn.type = 'button';
+    btn.className = src.id ? 'src-tab' : 'src-tab active';
+    btn.dataset.src = src.id;
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-selected', src.id ? 'false' : 'true');
+    btn.textContent = src.label;
+    return btn;
+  });
 }
 
 export function renderThemeControls(doc, onPick) {
@@ -49,8 +55,9 @@ export function renderThemeControls(doc, onPick) {
     dot.type = 'button';
     dot.className = 'theme-dot';
     dot.dataset.themeId = t.id;
-    dot.style.background = t.swatch;
-    dot.title = t.id + ' — ' + t.hint;
+    dot.style.setProperty?.('--swatch', t.swatch);
+    dot.style['--swatch'] = t.swatch;
+    dot.title = t.label + ' — ' + t.hint;
     dot.setAttribute('aria-label', '切换到主题 ' + t.id);
     dot.onclick = () => {
       onPick(t.id);
@@ -93,7 +100,7 @@ export function buildStarterButton(doc, starter, cls, onPick) {
   btn.className = cls;
   const tag = doc.createElement('span');
   tag.className = 'starter-tag';
-  tag.textContent = '[' + starter.tag + ']';
+  tag.textContent = starter.tag;
   const label = doc.createElement('span');
   label.textContent = starter.label;
   btn.append(tag, label);
@@ -103,19 +110,34 @@ export function buildStarterButton(doc, starter, cls, onPick) {
   return btn;
 }
 
-export function renderStarterLists(doc, starters, onPick) {
-  for (const id of ['starterList', 'mStarterList']) {
-    const box = doc.getElementById(id);
-    box.innerHTML = '';
-    for (const starter of starters) {
-      box.appendChild(buildStarterButton(doc, starter, 'starter-item', onPick));
-    }
+export function buildBootBanner(doc, starters) {
+  const banner = doc.createElement('div');
+  banner.className = 'boot-banner';
+  banner.innerHTML =
+    '<div class="boot-title">今天想一起推进什么？</div>' +
+    '<div class="boot-sub">1 个主理分身 + 4 个专家分身已就绪。' +
+    '从下方挑一个任务，或直接输入（<kbd>/</kbd> 命令 · ' +
+    '<kbd>⌘K</kbd> 命令面板）</div>';
+  const quick = doc.createElement('div');
+  quick.className = 'boot-starters';
+  for (const btn of starters) {
+    quick.appendChild(btn);
   }
+  banner.appendChild(quick);
+  return banner;
+}
+
+export function renderStarterLists(doc, starters, onPick) {
+  renderPaired(doc, ['starterList', 'mStarterList'], starters, (s) => {
+    return buildStarterButton(doc, s, 'starter-item', onPick);
+  });
 }
 
 export function syncSourceTabs(doc, sourceFilter) {
   doc.querySelectorAll('.src-tab').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.src === sourceFilter);
+    const active = btn.dataset.src === sourceFilter;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
   });
 }
 
@@ -126,38 +148,49 @@ function fallbackTitle(threadKey) {
   return src + '/' + short;
 }
 
-export function rememberThreadTitle(threadKey, prompt) {
-  const first = promptTitle(prompt);
-  if (!first || first === '[附件]') {
-    return;
-  }
-  const titles = readJson(STORAGE_KEYS.titles, {});
-  if (titles[threadKey]) {
-    return;
-  }
-  titles[threadKey] = first;
-  writeJson(STORAGE_KEYS.titles, titles);
-}
-
 export class ThreadListModel {
   constructor() {
     this.threads = [];
+    this.byKey = new Map();
+    this.localTitles = readJson(STORAGE_KEYS.titles, {});
+    this.serverQuery = '';
     this.sourceFilter = '';
     this.showArchived = false;
     this.curThread = '';
   }
 
+  setThreads(threads, query = '') {
+    this.threads = threads;
+    this.byKey = new Map(threads.map((t) => [t.thread_key, t]));
+    this.serverQuery = String(query || '').trim().toLowerCase();
+  }
+
+  rememberTitle(threadKey, prompt) {
+    const first = promptTitle(prompt);
+    if (!first || first === '[附件]' || this.localTitles[threadKey]) {
+      return;
+    }
+    const keys = Object.keys(this.localTitles);
+    if (keys.length >= 256) {
+      delete this.localTitles[keys[0]];
+    }
+    this.localTitles[threadKey] = first;
+    writeJson(STORAGE_KEYS.titles, this.localTitles);
+  }
+
   titleFor(threadKey) {
-    const row = this.threads.find((t) => t.thread_key === threadKey);
+    const row = this.byKey.get(threadKey);
     if (row && row.title) {
       return row.title;
     }
-    const cached = readJson(STORAGE_KEYS.titles, {});
-    return cached[threadKey] || fallbackTitle(threadKey);
+    return this.localTitles[threadKey] || fallbackTitle(threadKey);
   }
 
   filtered(query) {
     const q = String(query || '').trim().toLowerCase();
+    if (q && q === this.serverQuery) {
+      return this.threads;
+    }
     return this.threads.filter((t) => {
       if (!q) {
         return true;
@@ -167,14 +200,28 @@ export class ThreadListModel {
       return haystack.toLowerCase().includes(q);
     });
   }
+
+  select(threadKey) {
+    this.curThread = threadKey;
+  }
+
+  setSource(src) {
+    this.sourceFilter = src;
+  }
+
+  toggleArchived() {
+    this.showArchived = !this.showArchived;
+    return this.showArchived;
+  }
 }
 
-function buildThreadRow(doc, model, row, onSelect) {
+function buildThreadRow(doc, model, row) {
   const active = row.thread_key === model.curThread;
   const item = doc.createElement('div');
   item.className = 'thread-item' + (active ? ' active' : '');
   item.setAttribute('role', 'button');
   item.tabIndex = 0;
+  item.dataset.threadKey = row.thread_key;
   const title = doc.createElement('div');
   title.className = 'th-title';
   const dot = row.active_task_id ? '● ' : '○ ';
@@ -182,35 +229,62 @@ function buildThreadRow(doc, model, row, onSelect) {
   const meta = doc.createElement('div');
   meta.className = 'th-meta';
   const src = doc.createElement('span');
-  const arch = row.archived_at ? ' · archived' : '';
+  const arch = row.archived_at ? ' · 已归档' : '';
   const ws = row.workspace ? ' · ' + row.workspace : '';
   src.textContent = sourceLabel(row.source) + arch + ws;
   const time = doc.createElement('span');
   time.textContent = formatTime(row.updated_at);
   meta.append(src, time);
   item.append(title, meta);
-  const activate = () => {
-    onSelect(row.thread_key);
-  };
-  item.onclick = activate;
-  item.onkeydown = (e) => {
-    if (e.key === 'Enter') {
-      activate();
-    }
-  };
   return item;
+}
+
+function rowFromEvent(container, target) {
+  let cur = target;
+  while (cur && cur !== container) {
+    if (cur.dataset?.threadKey) {
+      return cur;
+    }
+    cur = cur.parentNode;
+  }
+  return null;
 }
 
 export class SidebarView {
   constructor(doc, model) {
     this.doc = doc;
     this.model = model;
+    this.bound = new WeakMap();
+  }
+
+  bindContainer(container, onSelect) {
+    if (this.bound.has(container)) {
+      return;
+    }
+    this.bound.set(container, true);
+    const activate = (target) => {
+      const row = rowFromEvent(container, target);
+      if (row) {
+        onSelect(row.dataset.threadKey);
+      }
+    };
+    container.addEventListener('click', (e) => activate(e.target));
+    container.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        const row = rowFromEvent(container, e.target);
+        if (row) {
+          e.preventDefault();
+          onSelect(row.dataset.threadKey);
+        }
+      }
+    });
   }
 
   renderContainer(container, query, onSelect) {
     if (!container) {
       return;
     }
+    this.bindContainer(container, onSelect);
     const rows = this.model.filtered(query);
     container.innerHTML = '';
     if (!rows.length) {
@@ -218,13 +292,12 @@ export class SidebarView {
       empty.className = 'th-empty';
       empty.textContent = query
         ? '没有匹配的会话'
-        : '暂无会话，点击 [+ new] 开始';
+        : '暂无会话，点击「新对话」开始';
       container.appendChild(empty);
       return;
     }
     for (const row of rows) {
-      const el = buildThreadRow(this.doc, this.model, row, onSelect);
-      container.appendChild(el);
+      container.appendChild(buildThreadRow(this.doc, this.model, row));
     }
   }
 }

@@ -531,7 +531,7 @@ class FakeEl {
     this.dataset = {};
     this.style = {};
     this.classList = new FakeClassList();
-    this.textContent = '';
+    this._text = '';
     this._innerHTML = '';
     this.value = '';
     this.scrollTop = 0;
@@ -539,12 +539,17 @@ class FakeEl {
     this.clientHeight = 0;
     this.listeners = {};
   }
+  get ownerDocument() { return fakeDoc; }
+  get textContent() {
+    return this._text + this.children.map((c) => c.textContent).join('');
+  }
+  set textContent(v) { this._text = String(v ?? ''); this.children = []; }
   set className(v) {
     this.attrs.class = v;
     this.classList.set = new Set(v.split(/\s+/).filter(Boolean));
   }
   get className() { return [...this.classList.set].join(' '); }
-  set innerHTML(v) { this._innerHTML = v; this.children = []; }
+  set innerHTML(v) { this._innerHTML = v; this._text = ''; this.children = []; }
   get innerHTML() {
     return this._innerHTML + this.children.map((c) => c.innerHTML).join('');
   }
@@ -573,7 +578,7 @@ class FakeEl {
   replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
   remove() { if (this.parentNode) { this.parentNode.removeChild(this); } }
   addEventListener(t, fn) { this.listeners[t] = fn; }
-  focus() {}
+  focus() { fakeDoc.activeElement = this; }
   select() {}
   setSelectionRange() {}
   closest(sel) {
@@ -583,6 +588,8 @@ class FakeEl {
         const attr = sel.slice(1, -1);
         if (cur.attrs && cur.attrs[attr] !== undefined) { return cur; }
       } else if (sel.startsWith('.') && cur.classList?.contains(sel.slice(1))) {
+        return cur;
+      } else if (!sel.startsWith('.') && cur.tagName === sel.toUpperCase()) {
         return cur;
       }
       cur = cur.parentNode;
@@ -609,13 +616,49 @@ const els = {};
 const fakeDoc = {
   activeElement: null,
   createElement: (t) => new FakeEl(t),
-  getElementById: (id) => els[id] || (els[id] = new FakeEl('div')),
+  getElementById: (id) => els[id] || (els[id] = Object.assign(new FakeEl('div'), { id })),
   querySelectorAll: () => [],
 };
 globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
 globalThis.cancelAnimationFrame = () => {};
 globalThis.localStorage = { getItem: () => null, setItem: () => {} };
 globalThis.location = { hash: '' };
+function makeFeedView(FeedView, hooks = {}, root = new FakeEl()) {
+  const noop = () => {};
+  const feed = new FeedView(fakeDoc, root, {
+    bootStarters: () => [], onUserPrompt: noop, onRunning: noop,
+    onApproval: noop, onSettled: noop, ...hooks,
+  });
+  feed.reset();
+  return feed;
+}
+function makeComposer(ComposerController, hooks = {}) {
+  const noop = () => {};
+  return new ComposerController(fakeDoc, {
+    currentThread: () => 'web:a', hasTurns: () => false,
+    closePalette: noop, openPalette: noop, setMobilePage: noop,
+    isMobile: () => false, newSession: noop, applyTheme: noop,
+    slashCommands: () => [], notify: noop, onSlashInput: noop,
+    onSettled: noop, onSent: noop,
+    api: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    ...hooks,
+  });
+}
+function makePaletteEls() {
+  return {
+    overlay: new FakeEl(), input: new FakeEl('input'),
+    list: new FakeEl(), slashMenu: new FakeEl(),
+  };
+}
+function mockAnimationFrames() {
+  const rafs = new Map();
+  let nextId = 1;
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = nextId++; rafs.set(id, fn); return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => { rafs.delete(id); };
+  return rafs;
+}
 """
 
 
@@ -629,6 +672,7 @@ def run_web_module(body: str) -> Any:
         ],
         capture_output=True,
         text=True,
+        timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)

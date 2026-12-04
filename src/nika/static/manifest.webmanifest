@@ -1,8 +1,16 @@
 {
-  "name": "Nika",
+  "name": "Nika Agent Studio",
   "short_name": "Nika",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#13110d",
-  "theme_color": "#13110d"
+  "background_color": "#12100d",
+  "theme_color": "#12100d",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
 }

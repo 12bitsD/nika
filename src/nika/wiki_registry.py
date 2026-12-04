@@ -35,7 +35,11 @@ from .contracts import ApprovalScope, TaskKind
 from .markdown_sections import extract_h2_section as _extract_section
 from .markdown_sections import h2_outline as _shared_h2_outline
 from .tools import WIKI_GIT_LOCK, NikaToolRuntime
-from .workspace import resolve_read_path, resolve_write_path
+from .workspace import (
+    resolve_read_path,
+    resolve_write_path,
+    walk_safe_files,
+)
 
 _STATE_RE = re.compile(r"^state:\s*(.+?)\s*$", re.MULTILINE)
 _UPDATED_RE = re.compile(r"^updated:\s*(\d{4}-\d{2}-\d{2})", re.MULTILINE)
@@ -61,7 +65,7 @@ def _parse_frontmatter(text: str) -> tuple[str, str]:
     if not lines or lines[0].strip() != "---":
         return "", text
     end_idx = next(
-        (i for i in range(1, min(len(lines), 40)) if lines[i].strip() == "---"),
+        (i for i in range(1, len(lines)) if lines[i].strip() == "---"),
         0,
     )
     if end_idx == 0:
@@ -185,27 +189,7 @@ def _rollback_git_paths(root: Path, staged_paths: Sequence[str]) -> None:
 
 
 def _safe_markdown_files(root: Path) -> list[Path]:
-    safe: list[Path] = []
-    for candidate in sorted(root.rglob("*.md")):
-        try:
-            rel = candidate.relative_to(root)
-            if ".git" in rel.parts:
-                continue
-            current = root
-            for part in rel.parts:
-                current = current / part
-                if current.is_symlink():
-                    break
-            else:
-                resolved = candidate.resolve()
-                if (
-                    resolved.is_file()
-                    and (resolved == root or root in resolved.parents)
-                ):
-                    safe.append(candidate)
-        except (OSError, RuntimeError):
-            continue
-    return safe
+    return walk_safe_files(root, suffix=".md")
 
 
 def _ensure_frontmatter_state(content: str, required_state: str) -> str:
@@ -685,11 +669,10 @@ def register_wiki_registry_tools(
         async with write_lock:
             repo = str(args["repo"])
             path = str(args["path"])
-            curate_authorized = False
-            if registry.requires_curate(repo, path):
-                curate_authorized = runtime.consume_approval(
-                    ctx.session_id, ApprovalScope.WIKI_CURATE
-                )
+            needs_curate = registry.requires_curate(repo, path)
+            curate_authorized = needs_curate and runtime.has_approval(
+                ctx.session_id, ApprovalScope.WIKI_CURATE
+            )
             receipt = await asyncio.to_thread(
                 registry.propose_or_write_sync,
                 repo,
@@ -698,6 +681,10 @@ def register_wiki_registry_tools(
                 message=str(args.get("message", "")),
                 curate_authorized=curate_authorized,
             )
+            if curate_authorized:
+                runtime.consume_approval(
+                    ctx.session_id, ApprovalScope.WIKI_CURATE
+                )
         runtime.record_wiki_receipt(ctx.session_id, receipt)
         return Completed(receipt)
 

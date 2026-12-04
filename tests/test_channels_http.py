@@ -1413,10 +1413,13 @@ async def test_terminal_ui_serves_split_static_assets() -> None:
             "/static/vendor/purify.es.js",
             "/static/vendor/hljs-core.js",
         ):
-            vendored = await client.get(vendor_path)
+            plain_vendor = await client.get(vendor_path)
+            assert "no-cache" in plain_vendor.headers.get("cache-control", "")
+            vendored = await client.get(vendor_path + "?v=20261204")
             assert vendored.status_code == 200
             assert "javascript" in vendored.headers["content-type"]
-            assert "no-cache" in vendored.headers.get("cache-control", "")
+            vendor_cc = vendored.headers.get("cache-control", "")
+            assert "max-age=" in vendor_cc and "immutable" in vendor_cc
 
 
 async def _seed_history_turn(
@@ -1612,6 +1615,58 @@ async def test_thread_list_filters_feishu_family_on_server(
             assert [
                 t["thread_key"] for t in resp.json()["threads"]
             ] == ["feishu:thread:b"]
+    finally:
+        await ledger.close()
+
+
+async def test_thread_list_filters_by_server_query_escaped_like(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "query-filter.db")
+    auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
+    try:
+        for tk, prompt in (
+            ("web:alpha", "review 100% coverage_plan"),
+            ("web:beta", "summarize release notes"),
+        ):
+            await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"{tk}:1",
+                    source="web",
+                    thread_key=tk,
+                    prompt=prompt,
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+        app = create_http_app(
+            HttpDaemonDeps(
+                feishu_adapter=FeishuAdapter(
+                    scheduler=_m1_RecordingHttpScheduler(),
+                    allowlist=frozenset({"ou_owner"}),
+                ),
+                auth=auth,
+                ledger=ledger,
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+            by_prompt = await client.get("/api/threads?q=release")
+            assert [
+                t["thread_key"] for t in by_prompt.json()["threads"]
+            ] == ["web:beta"]
+            literal = await client.get(
+                "/api/threads?q=100%25%20coverage%5Fplan"
+            )
+            assert [
+                t["thread_key"] for t in literal.json()["threads"]
+            ] == ["web:alpha"]
+            wildcard = await client.get("/api/threads?q=%25")
+            assert [
+                t["thread_key"] for t in wildcard.json()["threads"]
+            ] == ["web:alpha"]
     finally:
         await ledger.close()
 

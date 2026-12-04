@@ -3,7 +3,9 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-<meta name="theme-color" content="#13110d" />
+<meta name="theme-color" content="#12100d" />
+<meta name="description" content="Nika — 个人 Agent Studio" />
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
 <link rel="manifest" href="/manifest.webmanifest" />
 <link rel="stylesheet" href="/static/styles.css" />
 <script>
@@ -16,170 +18,187 @@ try {
   document.documentElement.dataset.theme = 'amber';
 }
 </script>
-<title>Nika — Terminal</title>
+<title>Nika — Agent Studio</title>
 </head>
 <body>
 <div id="loginView" class="login-view hidden">
-  <form id="loginForm" class="login-box">
-    <div class="login-head"><span class="dot-ok">●</span> nika — auth</div>
-    <div class="login-body">
-      <div class="muted">$ nika login --single-user</div>
-      <label class="prompt-row login-prompt">
-        <span class="prompt-sign">❯</span>
-        <input id="pwd" type="password" placeholder="password" autocomplete="current-password" required />
-      </label>
-      <div class="login-actions">
-        <span id="loginErr" class="err-text"></span>
-        <button type="submit" class="tty-btn primary">[login ↵]</button>
+  <form id="loginForm" class="login-card">
+    <div class="login-brand">
+      <span class="brand-mark" data-icon="sparkle"></span>
+      <div>
+        <h1 class="login-title">Nika Studio</h1>
+        <p class="login-sub">你的本机个人 Agent 工作台</p>
       </div>
+    </div>
+    <label class="field-label" for="pwd">访问密码</label>
+    <input id="pwd" class="text-input" type="password" placeholder="输入单用户密码" aria-label="访问密码" autocomplete="current-password" required />
+    <div class="login-actions">
+      <span id="loginErr" class="err-text" role="alert"></span>
+      <button type="submit" id="loginBtn" class="btn primary">进入工作台 <kbd>↵</kbd></button>
     </div>
   </form>
 </div>
 
 <div id="appView" class="app-view hidden" data-mobile-page="chat">
   <div class="workbench">
-    <aside id="sidebar" class="sidebar">
+    <aside id="sidebar" class="sidebar" aria-label="会话与快捷指令">
       <div class="side-head">
         <div class="side-brand">
-          <span class="brand"><span class="dot-ok">●</span> nika</span>
-          <button id="newBtn" class="tty-btn primary" title="新对话 (/new)">[+ new]</button>
+          <span class="brand"><span class="brand-dot"></span> Nika</span>
+          <button id="newBtn" class="btn primary sm" data-icon="plus" title="新对话 (/new)">新对话</button>
         </div>
-        <div class="side-search">
-          <span class="prompt-sign">❯</span>
-          <input id="sideSearch" type="search" placeholder="搜索会话或命令…" autocomplete="off" aria-label="搜索会话" />
+        <div class="search-box">
+          <span class="search-icon" data-icon="search"></span>
+          <input id="sideSearch" type="search" placeholder="搜索会话…" autocomplete="off" aria-label="搜索会话" />
+          <kbd>/</kbd>
         </div>
       </div>
 
       <div class="side-scroll">
         <section class="side-section guide-section">
-          <div class="side-sec-title"><span>PROMPT GUIDE</span><span class="muted">点击填入</span></div>
+          <div class="side-sec-title"><span>快捷指令</span><span class="muted">点击填入</span></div>
           <div id="starterList" class="starter-list"></div>
         </section>
 
         <section class="side-section sessions-section">
           <div class="side-sec-title">
-            <span>SESSIONS</span>
-            <button id="archToggleBtn" class="mini-toggle" title="显示/隐藏已归档">[arch]</button>
+            <span>会话</span>
+            <button id="archToggleBtn" class="ghost-btn sm" title="显示/隐藏已归档">显示归档</button>
           </div>
-          <div id="sourceTabs" class="source-tabs" role="tablist"></div>
+          <div id="sourceTabs" class="source-tabs" role="tablist" aria-label="会话来源"></div>
           <div id="threadList" class="thread-list"></div>
         </section>
       </div>
 
       <div class="side-foot">
-        <div id="themeDots" class="theme-dots" aria-label="切换主题"></div>
-        <button id="logoutBtn" class="mini-toggle" title="退出登录">[logout]</button>
+        <div id="themeDots" class="theme-dots" role="group" aria-label="切换主题"></div>
+        <button id="logoutBtn" class="ghost-btn sm" data-icon="logout" title="退出登录">退出</button>
       </div>
     </aside>
 
-    <div class="tty">
-      <header class="tty-titlebar">
+    <div class="studio-main tty">
+      <header class="studio-topbar tty-titlebar">
         <div class="title-left">
-          <button id="mobileNavBtn" class="tty-btn nav-btn mobile-only" title="会话与引导">[=]</button>
-          <button id="collapseSideBtn" class="tty-btn desktop-only" title="收起/展开侧栏">[⇤]</button>
-          <button id="threadTitleBtn" class="crumb" title="切换会话 (Cmd/Ctrl+K)">~/web/default</button>
-          <span id="runState" class="run-state"></span>
+          <button id="mobileNavBtn" class="icon-btn mobile-only" data-icon="menu" title="会话与设置" aria-label="会话与设置"></button>
+          <button id="collapseSideBtn" class="icon-btn desktop-only" data-icon="sidebar" title="收起/展开侧栏" aria-label="收起或展开侧栏"></button>
+          <button id="threadTitleBtn" class="thread-crumb crumb" title="切换会话 (Cmd/Ctrl+K)">新会话</button>
+          <span id="runState" class="run-state" role="status"></span>
         </div>
         <div class="title-right">
-          <button id="mobileNewBtn" class="tty-btn mobile-only" title="新对话">[+]</button>
-          <button id="archBtn" class="tty-btn" title="归档当前会话">[archive]</button>
-          <button id="paletteBtn" class="tty-btn desktop-only" title="命令面板 (Cmd/Ctrl+K)">[⌘K]</button>
-          <span id="healthDot" class="health-badge desktop-only" title="系统状态">● ready</span>
+          <button id="mobileNewBtn" class="icon-btn mobile-only" data-icon="plus" title="新对话" aria-label="新对话"></button>
+          <button id="archBtn" class="btn subtle sm" data-icon="archive" title="归档当前会话">归档</button>
+          <button id="paletteBtn" class="btn subtle sm desktop-only" title="命令面板 (Cmd/Ctrl+K)"><span data-icon="command"></span><kbd>⌘K</kbd></button>
+          <span id="healthDot" class="health-badge desktop-only" title="系统状态"><span class="dot-ok">●</span> 就绪</span>
         </div>
       </header>
       <div id="agentBar" class="agent-bar hidden" role="tablist" aria-label="任务分身"></div>
 
-      <main id="feed" class="tty-feed" aria-live="polite"></main>
+      <main id="feed" class="studio-feed tty-feed"></main>
 
-      <div class="tty-bottom">
-        <div id="decisionBar" class="decision-box hidden">
-          <div class="decision-text"><span class="warn-tag">[!] approval</span> <span id="decisionPrompt"></span></div>
+      <div class="studio-bottom tty-bottom">
+        <div id="decisionBar" class="decision-card decision-box hidden" role="region" aria-label="需要人工拍板">
+          <div class="decision-icon" data-icon="shield"></div>
+          <div class="decision-body">
+            <div class="decision-title">需要你的拍板</div>
+            <div id="decisionPrompt" class="decision-text"></div>
+          </div>
           <div class="decision-actions">
-            <button id="approveBtn" class="tty-btn primary">[approve]</button>
-            <button id="rejectBtn" class="tty-btn danger">[reject]</button>
+            <button id="rejectBtn" class="btn danger sm">拒绝</button>
+            <button id="approveBtn" class="btn primary sm">批准继续 <kbd>⌘↵</kbd></button>
           </div>
         </div>
 
-        <form id="composeForm" class="tty-compose">
-          <div id="slashMenu" class="slash-menu hidden" role="listbox"></div>
-          <div id="attBar" class="att-bar"></div>
-          <div class="prompt-box">
-            <button type="button" id="pickFileBtn" class="compose-icon" title="上传附件（支持粘贴/拖拽）">[+]</button>
-            <span class="prompt-sign" aria-hidden="true">❯</span>
+        <form id="composeForm" class="studio-compose tty-compose">
+          <div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="斜杠命令"></div>
+          <div id="attBar" class="att-bar" aria-label="待发送附件"></div>
+          <div class="composer-box prompt-box">
+            <button type="button" id="pickFileBtn" class="icon-btn compose-icon" data-icon="clip" title="上传附件（支持粘贴/拖拽）" aria-label="上传附件"></button>
             <span id="blockCursor" class="block-cursor" aria-hidden="true"></span>
-            <textarea id="msgInput" rows="1" placeholder="message nika… (/ for commands)" aria-label="消息输入"></textarea>
+            <textarea id="msgInput" rows="1" placeholder="向 Nika 发送消息… 输入 / 查看命令" aria-label="消息输入" aria-autocomplete="list" aria-controls="slashMenu" aria-expanded="false"></textarea>
             <input id="fileInput" type="file" multiple class="hidden" />
-            <button type="submit" id="sendBtn" class="tty-btn primary send-btn" title="发送 (Enter)">[↑]</button>
-            <button type="button" id="stopBtn" class="tty-btn danger hidden" title="停止运行">[■]</button>
+            <button type="button" id="stopBtn" class="icon-btn danger hidden" data-icon="stop" title="停止运行" aria-label="停止运行"></button>
+            <button type="submit" id="sendBtn" class="icon-btn primary send-btn" data-icon="send" title="发送 (Enter)" aria-label="发送消息"></button>
           </div>
-          <div class="tty-statusbar desktop-only">
+          <div class="studio-statusbar tty-statusbar desktop-only">
             <div class="status-left">
-              <label class="status-item" title="指定分身 (/agent)">agent:<select id="specSel" aria-label="选择分身"></select></label>
-              <button type="button" id="wsBtn" class="status-item" title="目标代码仓 (/ws)">ws:local</button>
-              <input id="wsInput" class="ws-input hidden" placeholder="repo name ↵" aria-label="目标代码仓" />
-              <button type="button" id="guideFocusBtn" class="status-item" title="查看 Prompt 模板">[✦ prompts]</button>
+              <label class="status-chip status-item" title="指定分身 (/agent)"><span data-icon="bot"></span><select id="specSel" aria-label="选择分身"></select></label>
+              <button type="button" id="wsBtn" class="status-chip status-item" data-icon="folder" title="目标代码仓 (/ws)">本地</button>
+              <input id="wsInput" class="ws-input hidden" placeholder="仓库名称 ↵ 确认 · Esc 取消" aria-label="目标代码仓" />
+              <button type="button" id="guideFocusBtn" class="status-chip status-item" data-icon="sparkle" title="查看快捷指令">快捷指令</button>
             </div>
             <div class="status-right">
-              <button type="button" id="themeBtn" class="status-item" title="切换主题 (/theme)">theme:amber</button>
-              <span id="connState" class="status-item muted">live</span>
+              <button type="button" id="themeBtn" class="status-chip status-item" data-icon="palette" title="切换主题 (/theme)">amber</button>
+              <span id="connState" class="status-chip muted" role="status">connecting…</span>
             </div>
           </div>
         </form>
       </div>
     </div>
 
-    <!-- Mobile full-screen sub-pages: keep chat screen ultra-clean -->
     <section id="mobileSessions" class="m-page" aria-label="会话列表">
       <header class="m-head">
-        <button class="tty-btn" data-m-back>[‹ 返回]</button>
+        <button class="btn subtle sm" data-icon="back" data-m-back>返回</button>
         <span class="m-title">会话</span>
-        <button id="mNewBtn" class="tty-btn primary">[+ new]</button>
+        <div class="m-head-actions">
+          <button id="mArchToggleBtn" class="btn subtle sm" title="显示/隐藏已归档">显示归档</button>
+          <button id="mNewBtn" class="btn primary sm" data-icon="plus">新对话</button>
+        </div>
       </header>
       <div class="m-body">
-        <div class="side-search m-search">
-          <span class="prompt-sign">❯</span>
+        <div class="search-box m-search">
+          <span class="search-icon" data-icon="search"></span>
           <input id="mSearch" type="search" placeholder="搜索会话…" autocomplete="off" aria-label="搜索会话" />
         </div>
-        <button id="mOpenGuide" class="m-guide-link">[✦] Prompt 引导与执行设置 <span>›</span></button>
-        <div id="mSourceTabs" class="source-tabs m-tabs" role="tablist"></div>
+        <button id="mOpenGuide" class="m-guide-link"><span data-icon="sparkle"></span> 快捷指令与执行设置 <span data-icon="chevron"></span></button>
+        <div id="mSourceTabs" class="source-tabs m-tabs" role="tablist" aria-label="会话来源"></div>
         <div id="mThreadList" class="thread-list m-threads"></div>
+        <div class="m-foot">
+          <span id="mConnState" class="muted" role="status">connecting…</span>
+          <button id="mLogoutBtn" class="btn subtle sm" data-icon="logout">退出登录</button>
+        </div>
       </div>
     </section>
 
-    <section id="mobileGuide" class="m-page" aria-label="Prompt 引导与设置">
+    <section id="mobileGuide" class="m-page" aria-label="快捷指令与设置">
       <header class="m-head">
-        <button class="tty-btn" data-m-back>[‹ 返回]</button>
-        <span class="m-title">引导与设置</span>
+        <button class="btn subtle sm" data-icon="back" data-m-back>返回</button>
+        <span class="m-title">快捷指令与设置</span>
         <span class="m-spacer"></span>
       </header>
       <div class="m-body">
-        <div class="side-sec-title"><span>PROMPT GUIDE</span><span class="muted">点击填入</span></div>
+        <div class="side-sec-title"><span>快捷指令</span><span class="muted">点击填入</span></div>
         <div id="mStarterList" class="starter-list"></div>
         <div class="side-sec-title m-sec-gap"><span>执行配置</span></div>
-        <label class="m-field">分身
+        <label class="m-field">执行分身
           <select id="mSpecSel" aria-label="移动端选择分身"></select>
         </label>
         <label class="m-field">目标仓库
           <input id="mWsInput" type="text" placeholder="留空为本地默认" autocomplete="off" />
         </label>
-        <div class="side-sec-title m-sec-gap"><span>终端主题</span></div>
+        <div class="side-sec-title m-sec-gap"><span>界面主题</span></div>
         <div id="mThemeList" class="m-theme-list"></div>
       </div>
     </section>
   </div>
 </div>
 
+<div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
+  <div class="drop-card"><span data-icon="clip"></span><strong>松开以上传附件</strong><span>支持多文件同时上传</span></div>
+</div>
+
 <div id="paletteOverlay" class="palette-overlay hidden">
   <div class="palette" role="dialog" aria-modal="true" aria-label="命令面板">
     <div class="palette-head">
-      <span class="prompt-sign">❯</span>
-      <input id="paletteInput" type="text" placeholder="search sessions, prompts or commands…" autocomplete="off" />
+      <span class="search-icon" data-icon="search"></span>
+      <input id="paletteInput" type="text" placeholder="搜索会话、快捷指令或命令…" autocomplete="off" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" />
       <kbd>esc</kbd>
     </div>
     <div id="paletteList" class="palette-list" role="listbox"></div>
-    <div class="palette-foot">↑↓ move · ↵ select · /new /sessions /theme /agent /ws /archive</div>
+    <div class="palette-foot"><span><kbd>↑↓</kbd> 移动</span><span><kbd>↵</kbd> 选择</span><span><kbd>esc</kbd> 返回</span><span class="muted">/new /sessions /theme /agent /ws</span></div>
   </div>
 </div>
+
+<div id="srStatus" class="sr-only" aria-live="polite"></div>
 
 <script type="module" src="/static/app.js"></script>
 </body>

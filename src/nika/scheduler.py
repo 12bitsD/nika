@@ -56,19 +56,12 @@ from .contracts import (
     verify_nextloop_version,
 )
 from .delivery import (
-    RecoverySummary as RecoverySummary,
+    RecoverySummary,
+    TaskDeliveryOwner,
+    _decision_validation_error,
 )
 from .delivery import (
     SchedulerDeps as SchedulerDeps,
-)
-from .delivery import (
-    TaskDeliveryOwner as TaskDeliveryOwner,
-)
-from .delivery import (
-    _append_missing_receipts as _append_missing_receipts,
-)
-from .delivery import (
-    _decision_validation_error as _decision_validation_error,
 )
 from .events import UnifiedPreviewBridge
 from .feishu import LiveStatusCardSession, PreviewProgressBridge
@@ -85,7 +78,6 @@ from .orchestration import (
 from .packs import SpecialistPack
 from .run_queue import RunQueue
 from .tool_compact import normalize_disclosure_mode
-from .tools import OutermostToolRuntime
 
 _COMPLETED_PREFIX_LIMIT = 256
 
@@ -718,9 +710,8 @@ class NikaScheduler:
         pack = await self._require_task_pack(task)
         if pack is None:
             return
-        await self._deps.ledger.set_task_status(
-            task.task_id, TaskStatus.RUNNING
-        )
+        if not await self._deps.ledger.mark_task_running(task.task_id):
+            return
         bridge = await self._start_task_bridge(task)
         tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
         provider = self._provider_for(task)
@@ -754,8 +745,9 @@ class NikaScheduler:
         """Run nextloop turn, mark FAILED on unhandled crash, and always clean up."""
         self._live_prefix_sessions.add(ctx.session_id)
         try:
-            if isinstance(ctx.tools, OutermostToolRuntime):
-                await ctx.tools.start()
+            start_fn = getattr(ctx.tools, "start", None)
+            if callable(start_fn):
+                await start_fn()
             return await self._loop.run(ctx)
         except (asyncio.CancelledError, Exception) as exc:
             await self._deps.ledger.set_task_status(task_id, TaskStatus.FAILED)
@@ -765,13 +757,15 @@ class NikaScheduler:
             raise
         finally:
             self._bridges.pop(ctx.session_id, None)
+            self._live_prefix_sessions.discard(ctx.session_id)
             try:
                 if bridge is not None:
                     await bridge.flush()
             finally:
                 try:
-                    if isinstance(ctx.tools, OutermostToolRuntime):
-                        await ctx.tools.close()
+                    close_fn = getattr(ctx.tools, "close", None)
+                    if callable(close_fn):
+                        await close_fn()
                 finally:
                     latest = await self._deps.ledger.get_task(task_id)
                     if latest is None or latest.status in (
@@ -909,7 +903,15 @@ class NikaScheduler:
         if task.kind != TaskKind.DISPATCH or not task.parent_task_id:
             return False
         parent = await self._deps.ledger.get_task(task.parent_task_id)
-        return parent is None or parent.status not in (
+        if parent is None:
+            return True
+        if (
+            task.origin_call_id == f"handoff_{task.parent_task_id}"
+            and parent.status == TaskStatus.DONE
+            and parent.report_status == ReportStatus.HANDOFF
+        ):
+            return False
+        return parent.status not in (
             TaskStatus.QUEUED,
             TaskStatus.RUNNING,
         )
@@ -1045,7 +1047,11 @@ class NikaScheduler:
 
     async def _control_steer(self, action: ControlAction) -> dict[str, Any]:
         active = await self._deps.ledger.get_active_task(action.thread_key)
-        if active is None or not action.text:
+        if (
+            active is None
+            or not action.text
+            or active.status not in (TaskStatus.QUEUED, TaskStatus.RUNNING)
+        ):
             return {"ok": False, "action": "steer"}
         steered = await self._loop.steer(active.session_id, action.text)
         if not steered:

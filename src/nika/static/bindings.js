@@ -1,5 +1,7 @@
-import { byId } from './controls.js';
-import { IDS } from './store.js';
+import { isImeComposing } from './controls.js';
+import { IDS, STORAGE_KEYS, writeText } from './store.js';
+
+const SEARCH_DEBOUNCE_MS = 150;
 
 function collectPastedFiles(clipboardData) {
   const files = [];
@@ -25,65 +27,93 @@ export function bindComposerEvents(doc, composer, palette, handlers) {
     if (palette.handleSlashKey(e)) {
       return;
     }
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    const isIme = isImeComposing(e);
+    if (e.key === 'Enter' && !e.shiftKey && !isIme) {
       e.preventDefault();
-      byId('composeForm').requestSubmit();
+      doc.getElementById('composeForm').requestSubmit();
     }
   });
   input.addEventListener('paste', (e) => {
     const files = collectPastedFiles(e.clipboardData);
     composer.uploadFiles(files, handlers.currentThread());
   });
-  byId('composeForm').onsubmit = (e) => {
+  doc.getElementById('composeForm').onsubmit = (e) => {
     e.preventDefault();
     const tk = handlers.currentThread();
     const gen = handlers.generation();
     const isCurrent = () => {
       return handlers.currentThread() === tk && handlers.generation() === gen;
     };
-    composer.submit(tk, isCurrent);
+    void composer.submit(tk, isCurrent);
   };
-  byId('pickFileBtn').onclick = () => composer.fileInput.click();
+  doc.getElementById('pickFileBtn').onclick = () => composer.fileInput.click();
   composer.fileInput.onchange = async (e) => {
     await composer.uploadFiles(e.target.files, handlers.currentThread());
     e.target.value = '';
   };
-  byId(IDS.stopBtn).onclick = handlers.stopCurrent;
-  byId('approveBtn').onclick = () => handlers.decide('approve');
-  byId('rejectBtn').onclick = () => handlers.decide('reject');
+  doc.getElementById(IDS.stopBtn).onclick = handlers.stopCurrent;
+  doc.getElementById('approveBtn').onclick = () => handlers.decide('approve');
+  doc.getElementById('rejectBtn').onclick = () => handlers.decide('reject');
 }
 
 export function bindNavEvents(doc, actions) {
   for (const id of ['newBtn', 'mobileNewBtn', 'mNewBtn']) {
-    byId(id).onclick = actions.newSession;
+    doc.getElementById(id).onclick = actions.newSession;
   }
-  byId('mobileNavBtn').onclick = () => actions.setMobilePage('sessions');
+  doc.getElementById('mobileNavBtn').onclick = () => {
+    actions.setMobilePage('sessions');
+  };
   doc.querySelectorAll('[data-m-back]').forEach((btn) => {
     btn.onclick = () => {
       const target = btn.closest('#mobileGuide') ? 'sessions' : 'chat';
       actions.setMobilePage(target);
     };
   });
-  byId('mOpenGuide').onclick = () => actions.setMobilePage('guide');
-  byId('collapseSideBtn').onclick = () => {
-    doc.querySelector('.workbench').classList.toggle('side-collapsed');
+  doc.getElementById('mOpenGuide').onclick = () => {
+    actions.setMobilePage('guide');
   };
-  byId('archBtn').onclick = actions.archiveCurrent;
-  byId('logoutBtn').onclick = actions.doLogout;
-  byId(IDS.archToggleBtn).onclick = actions.toggleArchived;
-  byId('guideFocusBtn').onclick = () => {
+  doc.getElementById('collapseSideBtn').onclick = () => {
+    const wb = doc.querySelector('.workbench');
+    wb.classList.toggle('side-collapsed');
+    const collapsed = wb.classList.contains('side-collapsed');
+    writeText(STORAGE_KEYS.sidebar, collapsed ? '1' : '0');
+  };
+  doc.getElementById('archBtn').onclick = actions.archiveCurrent;
+  doc.getElementById('logoutBtn').onclick = actions.doLogout;
+  const mLogout = doc.getElementById('mLogoutBtn');
+  if (mLogout) {
+    mLogout.onclick = actions.doLogout;
+  }
+  doc.getElementById(IDS.archToggleBtn).onclick = actions.toggleArchived;
+  doc.getElementById(IDS.mArchToggleBtn).onclick = actions.toggleArchived;
+  doc.getElementById('guideFocusBtn').onclick = () => {
     doc.querySelector('.workbench').classList.remove('side-collapsed');
-    byId(IDS.sideSearch).focus();
+    doc.getElementById(IDS.sideSearch).focus();
   };
   doc.querySelectorAll('.src-tab').forEach((btn) => {
     btn.onclick = () => actions.selectSource(btn.dataset.src || '');
   });
 }
 
-function bindSearchInput(id, actions) {
-  const el = byId(id);
-  el.addEventListener('input', actions.renderThreadLists);
+function bindSearchInput(doc, id, actions) {
+  const el = doc.getElementById(id);
+  let timer = null;
+  el.addEventListener('input', () => {
+    const peerId = id === IDS.sideSearch ? IDS.mSearch : IDS.sideSearch;
+    doc.getElementById(peerId).value = el.value;
+    actions.renderThreadLists();
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      actions.searchThreads(el.value);
+    }, SEARCH_DEBOUNCE_MS);
+  });
   el.addEventListener('keydown', (e) => {
+    if (isImeComposing(e)) {
+      return;
+    }
     const first = actions.firstMatch(el.value);
     if (e.key === 'Enter' && first) {
       actions.selectThread(first.thread_key);
@@ -91,17 +121,50 @@ function bindSearchInput(id, actions) {
   });
 }
 
+function bindPaletteInput(palette, actions) {
+  let timer = null;
+  palette.els.input.addEventListener('input', () => {
+    palette.index = 0;
+    palette.render();
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      const searchesSessions =
+        palette.mode === 'root' || palette.mode === 'sessions';
+      if (palette.isOpen() && searchesSessions) {
+        actions.searchPalette(palette.els.input.value);
+      }
+    }, SEARCH_DEBOUNCE_MS);
+  });
+  palette.els.input.addEventListener('keydown', (e) => {
+    palette.handleKey(e);
+  });
+  palette.els.overlay.addEventListener('mousedown', (e) => {
+    if (e.target === palette.els.overlay) {
+      palette.close();
+    }
+  });
+}
+
 export function bindConfigEvents(composer, palette, actions) {
-  bindSearchInput(IDS.sideSearch, actions);
-  bindSearchInput(IDS.mSearch, actions);
-  byId('paletteBtn').onclick = () => palette.open('root');
-  byId(IDS.threadTitleBtn).onclick = actions.openSessions;
-  byId(IDS.themeBtn).onclick = () => palette.open('theme');
-  byId('wsBtn').onclick = actions.focusWorkspace;
+  const doc = composer.doc;
+  bindSearchInput(doc, IDS.sideSearch, actions);
+  bindSearchInput(doc, IDS.mSearch, actions);
+  doc.getElementById('paletteBtn').onclick = () => palette.open('root');
+  doc.getElementById(IDS.threadTitleBtn).onclick = actions.openSessions;
+  doc.getElementById(IDS.themeBtn).onclick = () => palette.open('theme');
+  doc.getElementById('wsBtn').onclick = actions.focusWorkspace;
   composer.wsInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === 'Escape') {
+    if (e.key === 'Enter') {
       e.preventDefault();
       composer.commitWorkspace();
+      composer.focus();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation?.();
+      composer.cancelWorkspace();
       composer.focus();
     }
   });
@@ -119,16 +182,5 @@ export function bindConfigEvents(composer, palette, actions) {
   composer.mWsInput.addEventListener('change', () => {
     composer.setWorkspace(composer.mWsInput.value.trim());
   });
-  palette.els.input.addEventListener('input', () => {
-    palette.index = 0;
-    palette.render();
-  });
-  palette.els.input.addEventListener('keydown', (e) => {
-    palette.handleKey(e);
-  });
-  palette.els.overlay.addEventListener('mousedown', (e) => {
-    if (e.target === palette.els.overlay) {
-      palette.close();
-    }
-  });
+  bindPaletteInput(palette, actions);
 }
