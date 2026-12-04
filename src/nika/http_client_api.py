@@ -116,11 +116,15 @@ def _web_envelope(
     refs: tuple[Any, ...],
     payload: Mapping[str, Any],
 ) -> IngressEnvelope:
+    from .attachments import format_attachments_block
+
+    att_block = format_attachments_block(refs)
+    prompt = "\n\n".join(p for p in (text.strip(), att_block) if p) or "[附件]"
     return IngressEnvelope(
         event_id=f"web:{tk}:{time.time_ns()}",
         source=IngressSource.WEB,
         thread_key=tk,
-        prompt=text or "[附件]",
+        prompt=prompt,
         reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
         actor_id="web_owner",
         speaker=SpeakerContext(actor_id="web_owner", is_owner=True),

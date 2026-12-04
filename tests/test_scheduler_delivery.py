@@ -748,11 +748,15 @@ async def test_failed_turn_emits_error_and_updates_feishu_card(
         assert latest.live_card_id == st.tx.created_cards[0][0]
         events = await st.ledger.list_output_events(task.thread_key)
         errors = [event for event in events if event.kind == "error"]
+        if failure_mode == "cancelled":
+            assert errors == []
+            assert all(s[2] != "error" for s in st.tx.action_card_states)
+            return
         assert len(errors) == 1
-        assert errors[0].payload["text"].startswith("ERROR:")
+        assert "💥" in errors[0].payload["text"]
         assert st.tx.action_card_states[-1][0] == "patch"
         assert st.tx.action_card_states[-1][2] == "error"
-        assert st.tx.action_card_states[-1][4].startswith("ERROR:")
+        assert "💥" in st.tx.action_card_states[-1][4]
 
 
 async def test_failed_pocket_turn_uses_failure_callback_alert(
@@ -791,7 +795,8 @@ async def test_failed_pocket_turn_uses_failure_callback_alert(
         assert len(notices) == 1
         assert notices[0].target.notify_channel_id == "oc_owner"
         assert notices[0].alert_reason == "failed"
-        assert notices[0].text == "ERROR: Pocket provider failed"
+        assert "💥" in notices[0].text
+        assert "Pocket provider failed" in notices[0].text
         events = await st.ledger.list_output_events(task.thread_key)
         assert [event.kind for event in events] == ["error"]
 

@@ -108,6 +108,7 @@ export class TurnView {
 
   settle({
     text = '', label = 'done', terminal = false, finalized = false,
+    telemetry = '',
   } = {}) {
     this.terminal = this.terminal || terminal;
     this.finalized = this.finalized || finalized;
@@ -119,6 +120,14 @@ export class TurnView {
       this.finalizeStreaming();
     }
     this.steps.settle(label);
+    if (telemetry) {
+      if (!this.telemetryEl) {
+        this.telemetryEl = this.doc.createElement('div');
+        this.telemetryEl.className = 'turn-telemetry';
+        this.slot.appendChild(this.telemetryEl);
+      }
+      this.telemetryEl.textContent = telemetry;
+    }
   }
 
   sealSegment(text) {
@@ -131,10 +140,24 @@ export class TurnView {
     this.finalizeStreaming();
   }
 
-  appendError(text) {
+  appendError(
+    text,
+    { retryable = false, retryLabel = '重试', onRetry = null } = {},
+  ) {
     const box = this.doc.createElement('div');
     box.className = 'err-box';
     box.textContent = '✗ ' + text;
+    if (retryable && onRetry) {
+      const btn = this.doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn sm err-retry';
+      btn.textContent = retryLabel;
+      btn.onclick = () => {
+        btn.disabled = true;
+        onRetry();
+      };
+      box.appendChild(btn);
+    }
     this.slot.appendChild(box);
   }
 

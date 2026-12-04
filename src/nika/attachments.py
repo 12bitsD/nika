@@ -16,6 +16,7 @@ import re
 import shutil
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -79,6 +80,20 @@ def infer_attachment_kind(mime_type: str, filename: str) -> AttachmentKind:
     if mt.startswith("audio/") or ext in audio_exts:
         return "audio"
     return "file"
+
+
+def format_attachments_block(attachments: Sequence[AttachmentRef]) -> str:
+    """Render channel-neutral [Attachments] prompt block for Feishu and Web."""
+    if not attachments:
+        return ""
+    lines = ["[Attachments]"]
+    for att in attachments:
+        extra = f" | {att.transcript}" if att.transcript else ""
+        lines.append(
+            f"- {att.kind}:{att.attachment_id} ({att.filename}, "
+            f"{att.mime_type}, path={att.local_path}){extra}"
+        )
+    return "\n".join(lines)
 
 
 class AsrTranscriber(Protocol):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from starlette.requests import Request
@@ -26,6 +27,55 @@ if TYPE_CHECKING:
     from .http_app import HttpDaemonDeps
 
 
+async def _enrich_im_webhook(
+    deps: HttpDaemonDeps, msg: Mapping[str, Any], actor_id: str, fallback: Any
+) -> Any:
+    from .feishu_hydrate import enrich_feishu_inbound_context
+    from .feishu_live import parse_feishu_multimodal_message
+
+    tx = deps.feishu_transport
+    if tx is None:
+        return fallback
+    hydrated = await parse_feishu_multimodal_message(
+        msg,
+        actor_id=actor_id,
+        attachments=deps.attachments,
+        fetcher=getattr(tx, "fetch_resource", None),
+    )
+    if hydrated is None or (hydrated.doc_token and hydrated.comment_id):
+        return fallback
+    return await enrich_feishu_inbound_context(
+        hydrated,
+        msg,
+        transport=tx,
+        allowlist=deps.feishu_allowlist,
+    )
+
+
+async def _parse_and_enrich_webhook_event(
+    deps: HttpDaemonDeps, payload: dict[str, Any]
+) -> Any:
+    parsed = _parse_feishu_event(payload)
+    if parsed is None:
+        return None
+    ev = payload.get("event")
+    ev_map = ev if isinstance(ev, Mapping) else {}
+    msg = ev_map.get("message")
+    if isinstance(msg, Mapping) and deps.feishu_transport is not None:
+        return await _enrich_im_webhook(deps, msg, parsed.actor_id, parsed)
+    is_comment = parsed.doc_token and parsed.comment_id
+    if is_comment and deps.feishu_transport is not None:
+        from .feishu_doc import LarkCliFeishuDocTransport
+        from .feishu_hydrate import hydrate_comment_anchor
+
+        return await hydrate_comment_anchor(
+            parsed,
+            doc_reader=LarkCliFeishuDocTransport().read_doc,
+            raw_quote=str(ev_map.get("quote") or ""),
+        )
+    return parsed
+
+
 def _build_feishu_route(deps: HttpDaemonDeps) -> Any:
     async def handle_feishu(request: Request) -> Response:
         body, within_limit = await _read_bounded_body(
@@ -43,7 +93,7 @@ def _build_feishu_route(deps: HttpDaemonDeps) -> Any:
             return JSONResponse({"error": ERR_UNAUTHORIZED}, status_code=401)
         if payload.get("type") == "url_verification":
             return JSONResponse({"challenge": _str_field(payload, "challenge")})
-        parsed = _parse_feishu_event(payload)
+        parsed = await _parse_and_enrich_webhook_event(deps, payload)
         if parsed is None:
             return JSONResponse({"accepted": False})
         accepted = await deps.feishu_adapter.handle_event(parsed)

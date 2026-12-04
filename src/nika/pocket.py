@@ -337,6 +337,14 @@ def _valid_callback_url(raw_url: str, allowed_origin: str) -> bool:
     )
 
 
+def format_pocket_escalation(notice: PocketCallbackNotice) -> str:
+    """Render a Feishu escalation card with explicit Pocket/todo provenance."""
+    todo = str(notice.target.metadata.get("todo_id", "")).strip()
+    reason = notice.alert_reason or "提醒"
+    todo_part = f" · todo `{todo}`" if todo else ""
+    return f"**⏰ Pocket 通知**（{reason}{todo_part}）\n\n{notice.text}"
+
+
 def _should_escalate(notice: PocketCallbackNotice) -> bool:
     if notice.alert_reason or notice.target.metadata.get("notify_requested"):
         return True
@@ -426,10 +434,11 @@ class PocketAdapter:
             _should_escalate(notice) or resp.status_code >= 400
         )
         if should_ping:
+            card_text = format_pocket_escalation(notice)
             if 200 <= resp.status_code < 300:
                 try:
                     await self._feishu.send_card(
-                        target.notify_channel_id, notice.text
+                        target.notify_channel_id, card_text
                     )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
@@ -439,6 +448,6 @@ class PocketAdapter:
                     )
             else:
                 await self._feishu.send_card(
-                    target.notify_channel_id, notice.text
+                    target.notify_channel_id, card_text
                 )
         resp.raise_for_status()

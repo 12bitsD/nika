@@ -85,13 +85,39 @@ export function setRunningUi(doc, running, label) {
   state.classList.toggle('running', running);
 }
 
-export function showApprovalUi(doc, approval) {
-  const bar = doc.getElementById(IDS.decisionBar);
-  if (!approval) {
-    bar.classList.add('hidden');
+function renderApprovalBrief(briefEl, brief) {
+  if (!briefEl) {
     return;
   }
+  const data = brief || {};
+  const parts = [];
+  if (data.scope) {
+    parts.push('范围：' + data.scope);
+  }
+  for (const item of data.items || []) {
+    parts.push(item);
+  }
+  briefEl.textContent = parts.join('\n');
+  briefEl.classList.toggle('hidden', parts.length === 0);
+}
+
+export function showApprovalUi(doc, approval) {
+  const bar = doc.getElementById(IDS.decisionBar);
+  const briefEl = doc.getElementById(IDS.decisionBrief);
+  const noteEl = doc.getElementById(IDS.decisionNote);
+  if (!approval) {
+    bar.classList.add('hidden');
+    if (noteEl) {
+      noteEl.value = '';
+    }
+    return;
+  }
+  if (bar.dataset.approvalId !== String(approval.id || '') && noteEl) {
+    noteEl.value = '';
+  }
+  bar.dataset.approvalId = String(approval.id || '');
   doc.getElementById(IDS.decisionPrompt).textContent = approval.text;
+  renderApprovalBrief(briefEl, approval.brief);
   bar.classList.remove('hidden');
   announceStatus(doc, '需要人工拍板：' + approval.text);
 }

@@ -16,6 +16,8 @@ export const IDS = {
   runState: 'runState',
   decisionBar: 'decisionBar',
   decisionPrompt: 'decisionPrompt',
+  decisionBrief: 'decisionBrief',
+  decisionNote: 'decisionNote',
   sideSearch: 'sideSearch',
   mSearch: 'mSearch',
   threadList: 'threadList',

@@ -11,6 +11,7 @@ from typing import Any
 
 from nextloop import EventStore, FinalMessage, ModelProvider, ToolConfig
 
+from .attachments import MAX_ATTACHMENT_BYTES, AttachmentStore
 from .contracts import (
     ControlAction,
     OutputEventKind,
@@ -27,7 +28,9 @@ from .feishu import (
     ActionCardTransport,
     CardMeta,
     CardState,
+    CardSyncPort,
     FeishuTransport,
+    OutboundMediaTransport,
     PreviewProgressBridge,
 )
 from .ledger_records import (
@@ -35,8 +38,20 @@ from .ledger_records import (
     SettlePolicy,
     TaskRecord,
 )
+from .outbound import (
+    collect_outbound_files,
+    guess_outbound_mime,
+    is_native_feishu_image,
+    rewrite_local_links,
+)
 from .packs import SpecialistPack
 from .pocket import PocketCallbackNotice
+from .progress import (
+    ApprovalBrief,
+    build_approval_brief,
+    latest_turn_telemetry,
+    specialist_label,
+)
 from .tools import NikaToolRuntime
 
 logger = logging.getLogger(__name__)
@@ -58,6 +73,9 @@ class SchedulerDeps:
     clock: Callable[[], float] = time.monotonic
     provider_resolver: Callable[[str], ModelProvider] | None = None
     on_feishu_card_created: Callable[[str, str], None] | None = None
+    feishu_card_sync: CardSyncPort | None = None
+    attachments: AttachmentStore | None = None
+    outbound_roots: Sequence[Path] = ()
     specialist_tools: Mapping[str, frozenset[str]] | None = None
     specialist_mcp_configs: Mapping[str, Sequence[ToolConfig]] | None = None
     tool_disclosure: str | bool = "auto"
@@ -70,6 +88,21 @@ class RecoverySummary:
     redelivered: int
     failed_interrupted: int
     resumed_queued: int
+
+
+def _reply_dest(target: ReplyTarget) -> str:
+    if target.thread_id:
+        return target.channel_id
+    reply_to = str(target.metadata.get("reply_to_message_id", "")).strip()
+    return reply_to or target.channel_id
+
+
+def failure_or_pending(task: TaskRecord) -> bool:
+    return task.status in (
+        TaskStatus.FAILED,
+        TaskStatus.NEED_DECISION,
+        TaskStatus.INTERRUPTED,
+    )
 
 
 def _append_missing_receipts(text: str, receipts: Sequence[str]) -> str:
@@ -123,6 +156,81 @@ class TaskDeliveryOwner:
         self._task = task
         self._deps = deps
         self._bridge = bridge
+        self._attachment_labels: list[str] = []
+
+    async def _trace_assets(self, session_id: str) -> tuple[str, ...]:
+        from nextloop import ToolCallTrace, project_traces
+
+        try:
+            surface = await self._deps.store.load_surface(session_id)
+            traces = project_traces(surface)
+        except Exception:  # noqa: BLE001
+            return ()
+        return tuple(
+            asset
+            for tr in traces
+            if isinstance(tr, ToolCallTrace)
+            for asset in tr.assets
+        )
+
+    async def _send_feishu_media(
+        self, target: ReplyTarget, path: Path, data: bytes, mime: str
+    ) -> None:
+        tx = self._deps.feishu_transport
+        if not isinstance(tx, OutboundMediaTransport):
+            return
+        dest = _reply_dest(target)
+        if is_native_feishu_image(path.name, mime):
+            await tx.send_image(dest, data, path.name)
+        else:
+            await tx.send_file(dest, data, path.name, mime)
+
+    async def _publish_outbound(self, task: TaskRecord, text: str) -> str:
+        store = self._deps.attachments
+        roots = tuple(self._deps.outbound_roots)
+        if store is None or not roots:
+            return text
+        assets = await self._trace_assets(task.session_id)
+        files = collect_outbound_files(
+            text, assets, allowed_roots=roots, max_bytes=MAX_ATTACHMENT_BYTES
+        )
+        if not files:
+            return text
+        url_by_path: dict[str, str] = {}
+        for path in files:
+            data = path.read_bytes()
+            mime = guess_outbound_mime(path)
+            ref = store.save_bytes(task.session_id, path.name, mime, data)
+            url = f"/api/attachments/{ref.attachment_id}"
+            url_by_path[str(path)] = url
+            self._attachment_labels.append(f"📎 {path.name}")
+            if self._deps.event_bus is not None:
+                await self._deps.event_bus.emit(
+                    thread_key=task.thread_key,
+                    task_id=task.task_id,
+                    session_id=task.session_id,
+                    specialist=str(task.specialist),
+                    kind="attachment",
+                    payload={
+                        "attachment_id": ref.attachment_id,
+                        "url": url,
+                        "filename": ref.filename,
+                        "mime_type": mime,
+                        "size_bytes": ref.size_bytes,
+                    },
+                )
+            target = task.reply_target
+            is_card = (
+                target is not None and target.kind == ReplyKind.FEISHU_CARD
+            )
+            if is_card and target is not None:
+                try:
+                    await self._send_feishu_media(target, path, data, mime)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Outbound Feishu media failed for %s: %s", path, exc
+                    )
+        return rewrite_local_links(text, url_by_path)
 
     def _card_bridge(self) -> PreviewProgressBridge | None:
         if isinstance(self._bridge, UnifiedPreviewBridge):
@@ -153,6 +261,14 @@ class TaskDeliveryOwner:
             if task.report_status == ReportStatus.NEED_DECISION
             else "final"
         )
+        brief = (
+            await build_approval_brief(task, self._deps.store)
+            if ev_kind == "need_decision"
+            else ApprovalBrief()
+        )
+        telemetry = await latest_turn_telemetry(
+            self._deps.store, task.session_id
+        )
         await self._deps.event_bus.emit(
             thread_key=task.thread_key,
             task_id=task.task_id,
@@ -164,6 +280,8 @@ class TaskDeliveryOwner:
                 "final_message_id": message.final_message_id,
                 "alert_reason": alert_reason,
                 "approval_id": task.task_id,
+                "approval_brief": brief.as_payload(),
+                "telemetry": telemetry,
             },
         )
 
@@ -251,6 +369,8 @@ class TaskDeliveryOwner:
         child = latest.kind == TaskKind.DISPATCH and (
             thread is None or thread.active_task_id != latest.task_id
         )
+        if not child and latest.kind != TaskKind.CONSULT:
+            text = await self._publish_outbound(latest, text)
         await self._deliver_output(
             latest,
             message,
@@ -278,8 +398,11 @@ class TaskDeliveryOwner:
 
     async def notify_failure(self, error: str) -> None:
         """Emit and deliver a terminal failure without settling the task."""
-        detail = error.strip() or "turn failed"
-        text = f"ERROR: {detail}"
+        from .error_view import humanize_error, is_cancellation
+
+        if is_cancellation(error):
+            return
+        text, safe_detail = humanize_error(error)
         if self._deps.event_bus is not None:
             try:
                 await self._deps.event_bus.emit(
@@ -288,7 +411,11 @@ class TaskDeliveryOwner:
                     session_id=self._task.session_id,
                     specialist=str(self._task.specialist),
                     kind="error",
-                    payload={"text": text, "error": detail},
+                    payload={
+                        "text": text,
+                        "error": safe_detail,
+                        "retryable": True,
+                    },
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to emit task error event: %s", exc)
@@ -297,17 +424,118 @@ class TaskDeliveryOwner:
 
     async def _resolve_card_decision(
         self, task: TaskRecord, *, failure: bool
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, TaskRecord | None]:
         if failure:
-            return CardState.ERROR, ""
+            return CardState.ERROR, "", None
         if task.report_status == ReportStatus.NEED_DECISION:
-            return CardState.NEED_DECISION, task.task_id
+            return CardState.NEED_DECISION, task.task_id, task
         pending = await self._deps.ledger.get_latest_need_decision_task(
             task.thread_key
         )
         if pending is not None:
-            return CardState.NEED_DECISION, pending.task_id
-        return CardState.FINAL, ""
+            return CardState.NEED_DECISION, pending.task_id, pending
+        return CardState.FINAL, "", None
+
+    async def _approval_card_text(
+        self, pending: TaskRecord, fallback: str
+    ) -> str:
+        brief = await build_approval_brief(pending, self._deps.store)
+        body = (pending.summary or fallback).strip()
+        header = ""
+        if pending.task_id != self._task.task_id:
+            who = specialist_label(str(pending.specialist))
+            header = f"**[{who}] 请求拍板**\n\n"
+        return f"{header}{brief.render_markdown()}\n\n{body}".strip()
+
+    async def _card_footer(
+        self, task: TaskRecord, body: str
+    ) -> tuple[str, str]:
+        lines = body.splitlines()
+        receipts = [
+            ln.strip()
+            for ln in lines
+            if ln.startswith(("📝 Wiki:", "📄 Doc:"))
+        ]
+        kept = [
+            ln
+            for ln in lines
+            if not ln.startswith(("📝 Wiki:", "📄 Doc:"))
+        ]
+        telemetry = ""
+        if not failure_or_pending(task):
+            telemetry = await latest_turn_telemetry(
+                self._deps.store, task.session_id
+            )
+        footer = "\n".join(
+            p for p in [telemetry, *self._attachment_labels, *receipts] if p
+        )
+        return "\n".join(kept).strip(), footer
+
+    async def _send_card_dest(
+        self,
+        dest: str,
+        chunk: str,
+        task: TaskRecord,
+        state: str,
+        approval_id: str,
+        footer: str,
+    ) -> None:
+        if isinstance(self._deps.feishu_transport, ActionCardTransport):
+            await self._deps.feishu_transport.send_action_card(
+                dest,
+                chunk,
+                meta=CardMeta(
+                    thread_key=task.thread_key,
+                    state=state,
+                    approval_id=approval_id,
+                    footer=footer,
+                ),
+            )
+        else:
+            await self._deps.feishu_transport.send_card(dest, chunk)
+
+    async def _deliver_via_bridge(
+        self,
+        bridge: Any,
+        task: TaskRecord,
+        target: ReplyTarget,
+        chunks: Sequence[str],
+        *,
+        state: str,
+        approval_id: str,
+        footer: str,
+    ) -> None:
+        if not bridge.can_finalize():
+            await bridge.card.emit_progress(f"✓ [{task.specialist}] {state}")
+            return
+        await bridge.card.finalize(
+            chunks[0], state=state, approval_id=approval_id, footer=footer
+        )
+        for extra in chunks[1:]:
+            await self._deps.feishu_transport.send_card(
+                target.channel_id, extra
+            )
+
+    async def _send_chunked_cards(
+        self,
+        dest: str,
+        chunks: Sequence[str],
+        task: TaskRecord,
+        *,
+        state: str,
+        approval_id: str,
+        footer: str,
+    ) -> None:
+        for idx, chunk in enumerate(chunks):
+            first = idx == 0
+            await self._send_card_dest(
+                dest,
+                chunk,
+                task,
+                state if first else CardState.FINAL,
+                approval_id if first else "",
+                footer if first else "",
+            )
 
     async def _send_feishu_card(
         self,
@@ -317,36 +545,40 @@ class TaskDeliveryOwner:
         *,
         failure: bool,
     ) -> None:
-        state, approval_id = await self._resolve_card_decision(
+        from .feishu_markdown import chunk_feishu_text
+
+        state, approval_id, pending = await self._resolve_card_decision(
             task, failure=failure
         )
-        card_bridge = self._card_bridge()
+        body_text = text
+        if state == CardState.NEED_DECISION and pending is not None:
+            body_text = await self._approval_card_text(pending, text)
+        clean_body, footer = await self._card_footer(task, body_text)
+        chunks = chunk_feishu_text(clean_body or "…", limit=2000)
+        bridge = self._card_bridge()
         if (
-            card_bridge is not None
-            and not card_bridge.card.is_finalized
-            and not card_bridge.card.degraded
+            bridge is not None
+            and not bridge.card.is_finalized
+            and not bridge.card.degraded
         ):
-            if card_bridge.can_finalize():
-                await card_bridge.card.finalize(
-                    text, state=state, approval_id=approval_id
-                )
-            else:
-                await card_bridge.card.emit_progress(
-                    f"✓ [{task.specialist}] {state}"
-                )
-            return
-        if isinstance(self._deps.feishu_transport, ActionCardTransport):
-            await self._deps.feishu_transport.send_action_card(
-                target.channel_id,
-                text,
-                meta=CardMeta(
-                    thread_key=task.thread_key,
-                    state=state,
-                    approval_id=approval_id,
-                ),
+            await self._deliver_via_bridge(
+                bridge,
+                task,
+                target,
+                chunks,
+                state=state,
+                approval_id=approval_id,
+                footer=footer,
             )
-        else:
-            await self._deps.feishu_transport.send_card(target.channel_id, text)
+            return
+        await self._send_chunked_cards(
+            _reply_dest(target),
+            chunks,
+            task,
+            state=state,
+            approval_id=approval_id,
+            footer=footer,
+        )
 
     async def _send_external(
         self,

@@ -174,6 +174,7 @@ class UnifiedPreviewBridge:
         session_id: str,
         specialist: str,
         card_bridge: PreviewProgressBridge | None = None,
+        store: Any | None = None,
     ) -> None:
         self._bus = bus
         self._thread_key = thread_key
@@ -181,6 +182,8 @@ class UnifiedPreviewBridge:
         self._session_id = session_id
         self._specialist = specialist
         self.card_bridge = card_bridge
+        self._store = store
+        self._last_emitted_tool_step = 0
         self._loop = asyncio.get_running_loop()
         self._lock = threading.Lock()
         self._flush_lock = asyncio.Lock()
@@ -257,10 +260,57 @@ class UnifiedPreviewBridge:
             if stop:
                 return
 
+    async def _emit_settled_tools(self, upto_step: int) -> None:
+        if self._store is None or upto_step <= self._last_emitted_tool_step:
+            return
+        from nextloop import ToolCallTrace, project_traces
+
+        from .progress import summarize_tool_args
+
+        try:
+            events = await self._store.load_surface(self._session_id)
+            traces = project_traces(events)
+        except Exception:  # noqa: BLE001
+            logger.debug("Tool trace projection unavailable", exc_info=True)
+            return
+        by_step: dict[int, list[dict[str, Any]]] = {}
+        for tr in traces:
+            if not isinstance(tr, ToolCallTrace):
+                continue
+            if tr.step > upto_step or tr.step <= self._last_emitted_tool_step:
+                continue
+            bucket = by_step.setdefault(tr.step, [])
+            bucket.append(
+                {
+                    "index": len(bucket),
+                    "name": tr.name,
+                    "args_summary": summarize_tool_args(tr.name, tr.arguments),
+                    "done": True,
+                    "is_error": tr.is_error,
+                    "duration_ms": tr.duration_ms,
+                }
+            )
+        for step in sorted(by_step):
+            await self._bus.emit(
+                thread_key=self._thread_key,
+                task_id=self._task_id,
+                session_id=self._session_id,
+                specialist=self._specialist,
+                kind="step",
+                payload={"step": step, "tools": by_step[step]},
+            )
+        if by_step:
+            self._last_emitted_tool_step = max(by_step)
+
     def publish(self, event: PreviewEvent) -> None:
         """Translate nextloop token deltas and step starts into OutputEvents."""
         if self.card_bridge is not None:
             self.card_bridge.publish(event)
+        if event.kind == PreviewKind.ATTEMPT_STARTED and event.step > 1:
+            prev_step = event.step - 1
+            self._loop.call_soon_threadsafe(
+                self._emit_settled_tools_safe, prev_step
+            )
         mapped = self._map_preview(event)
         if mapped is None:
             return
@@ -270,10 +320,18 @@ class UnifiedPreviewBridge:
                 return
             self._loop.call_soon_threadsafe(self._enqueue, kind, payload)
 
+    async def _emit_settled_tools_safe(self, upto_step: int) -> None:
+        try:
+            await self._emit_settled_tools(upto_step)
+        except Exception:  # noqa: BLE001
+            logger.debug("Settled tool step emit skipped", exc_info=True)
+
     @staticmethod
     def _map_preview(
         event: PreviewEvent,
     ) -> tuple[OutputEventKind, dict[str, Any]] | None:
+        from .progress import summarize_tool_args
+
         if event.kind == PreviewKind.DELTA:
             channel = str(event.delta.get("channel", "content"))
             delta = str(event.delta.get("delta", ""))
@@ -283,14 +341,43 @@ class UnifiedPreviewBridge:
                     "delta": delta,
                 }
             if channel == "tool_call":
+                name = str(event.delta.get("name_delta", ""))
+                args_delta = str(event.delta.get("arguments_delta", ""))
                 return "step", {
                     "step": event.step,
                     "channel": "tool_call",
-                    "name": str(event.delta.get("name_delta", "")),
+                    "index": int(event.delta.get("index", 0)),
+                    "name": name,
+                    "args_delta": args_delta,
+                    "args_summary": summarize_tool_args(name, args_delta),
                 }
             return None
         if event.kind == PreviewKind.ATTEMPT_STARTED:
             return "step", {"step": event.step, "status": "running"}
+        is_retry = (
+            event.kind == PreviewKind.ATTEMPT_ENDED
+            and event.delta.get("will_retry")
+        )
+        if is_retry:
+            return "step", {
+                "step": event.step,
+                "status": "retry",
+                "attempt": event.attempt + 1,
+            }
+        if event.snapshot is not None and event.snapshot.tool_calls:
+            return "step", {
+                "step": event.step,
+                "tools": [
+                    {
+                        "index": idx,
+                        "name": call.name,
+                        "args_summary": summarize_tool_args(
+                            call.name, call.arguments
+                        ),
+                    }
+                    for idx, call in enumerate(event.snapshot.tool_calls)
+                ],
+            }
         return None
 
     async def flush(self) -> None:
@@ -307,3 +394,4 @@ class UnifiedPreviewBridge:
                 self._drainer = None
             if self.card_bridge is not None:
                 await self.card_bridge.flush()
+            await self._emit_settled_tools_safe(10_000)

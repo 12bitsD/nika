@@ -16,8 +16,21 @@ const ACTIVE_STATUSES = new Set([
 const DECISION_PROMPT_RE = /^\[Decision from [^\]]+\]$/;
 
 function syncNoteText(p) {
-  const detail = p.text ? ` — ${p.text}` : '';
-  return `sys: ${p.state} · ${p.source || 'system'}${detail}`;
+  const labels = {
+    queued: '⏳ 已排队：等当前任务收尾后接着处理',
+    resumed: '♻️ 已从中断处恢复执行',
+    stopped: '⏹ 已停止执行',
+    interrupted: '⚠️ 进程重启导致执行中断',
+    archived: '📦 话题已归档',
+    decided: p.decision === 'reject' ? '🚫 已拒绝，停止执行' : '✅ 已拍板确认，继续执行',
+  };
+  if (p.state === 'notice') {
+    return p.text || '提示';
+  }
+  if (labels[p.state]) {
+    return labels[p.state];
+  }
+  return `${p.state} · ${p.source || 'system'}`;
 }
 
 function isResumedDecision(p) {
@@ -457,6 +470,7 @@ export class FeedView {
     const view = this.ensureEventTurn(ev);
     this.settleTurn(view, {
       text: ev.payload?.text || '', terminal: true, finalized: true,
+      telemetry: ev.payload?.telemetry || '',
     });
     this.clearApproval(ev.task_id);
     if (this.isTurnVisible(view) && !this.replaying) {
@@ -485,7 +499,11 @@ export class FeedView {
     const id = p.approval_id || ev.task_id || 'default';
     const view = this.ensureEventTurn(ev);
     view.promptRendered = false;
-    view.approval = { id, text: p.text || '需要拍板' };
+    view.approval = {
+      id,
+      text: p.text || '需要拍板',
+      brief: p.approval_brief || null,
+    };
     this.settleTurn(view, { text: p.text || '', label: 'waiting' });
     this.activeTasks.delete(ev.task_id);
     this.waitingTasks.add(ev.task_id);
@@ -497,10 +515,19 @@ export class FeedView {
     const p = ev.payload || {};
     const view = this.ensureEventTurn(ev);
     this.settleTurn(view, { label: 'failed', terminal: true });
-    view.appendError(p.error || p.text || 'unknown error');
+    view.appendError(p.text || p.error || 'unknown error', {
+      retryable: Boolean(p.retryable),
+      onRetry: () => this.deps_retry(),
+    });
     this.clearApproval(ev.task_id);
     this.markInactive(ev.task_id);
     this.hooks.onSettled();
+  }
+
+  deps_retry() {
+    if (this.hooks.onRetry) {
+      this.hooks.onRetry();
+    }
   }
 
   onAttachment(ev) {
@@ -552,6 +579,26 @@ export class FeedView {
     return true;
   }
 
+  renderInterruptedResume(p, id) {
+    const view = id ? this.turns.get(id) : null;
+    if (!view) {
+      return;
+    }
+    if (p.state === 'resumed') {
+      view.resumeRendered = false;
+      return;
+    }
+    if (p.state !== 'interrupted' || view.resumeRendered) {
+      return;
+    }
+    view.resumeRendered = true;
+    view.appendError('进程重启导致执行中断', {
+      retryable: true,
+      retryLabel: '一键续跑',
+      onRetry: () => this.hooks.onResume?.(),
+    });
+  }
+
   onStateSync(ev) {
     const p = ev.payload || {};
     const id = ev.task_id || this.lastTaskId;
@@ -562,6 +609,7 @@ export class FeedView {
     if (p.state !== 'switched') {
       this.appendSystem(syncNoteText(p), sessionId);
     }
+    this.renderInterruptedResume(p, id);
     if (p.state === 'archived') {
       this.hooks.onSettled();
       return;

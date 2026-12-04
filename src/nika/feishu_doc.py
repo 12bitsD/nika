@@ -465,7 +465,14 @@ def register_feishu_doc_tools(
             content=str(args.get("content", "")),
         )
         lock = doc_locks.setdefault(token, asyncio.Lock())
-        return await _mutate_doc_locked(store, lock, token, edit)
+        outcome = await _mutate_doc_locked(store, lock, token, edit)
+        if isinstance(outcome, Completed):
+            clean_h = _normalize_heading(edit.heading)
+            runtime.record_wiki_receipt(
+                ctx.session_id,
+                f"📄 Doc: {token} · ## {clean_h} 已回读校验",
+            )
+        return outcome
 
     runtime.register(
         FEISHU_DOC_SPEC,

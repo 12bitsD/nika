@@ -17,12 +17,13 @@ import json
 import logging
 import subprocess
 import threading
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from types import MappingProxyType
+from typing import IO, Any, Protocol, runtime_checkable
 
 from .attachments import (
     DEFAULT_ATTACHMENT_MIME_TYPE,
@@ -39,12 +40,100 @@ from .contracts import (
 )
 from .db import NikaLedger
 from .events import OutputEventBus
-from .feishu import FeishuInboundEvent, FeishuTransport
+from .feishu import (
+    ActionCardTransport,
+    CardMeta,
+    CardState,
+    FeishuInboundEvent,
+    FeishuTransport,
+    GroupContextMessage,
+    with_sync_note,
+)
 from .feishu import build_cardkit2_payload as build_cardkit2_payload
+from .feishu_text import (
+    decode_lark_message_text as _decode_text,
+)
+from .feishu_text import (
+    parse_post_text,
+    post_nodes,
+)
 
 logger = logging.getLogger(__name__)
 
 _MAX_THREAD_CARDS = 512
+
+
+def _cross_origin(origin: str) -> str:
+    if not origin or origin.startswith(("feishu", "system", "handoff")):
+        return ""
+    return f"已由 {origin} 端"
+
+
+def _short_snippet(raw: Any, limit: int = 60) -> str:
+    text = str(raw or "").strip().replace("\n", " ")
+    return f"{text[:limit]}…" if len(text) > limit else text
+
+
+def _decision_banner(prefix: str, decision: str) -> str:
+    if decision == "reject":
+        return f"🚫 {prefix}拒绝，停止执行"
+    return f"✅ {prefix}拍板确认，继续执行"
+
+
+def _state_banner(
+    state: StateSyncState,
+    *,
+    prefix: str,
+    specialist: str,
+    snippet: str,
+    decision: str,
+    from_specialist: str = "",
+) -> str:
+    from .progress import specialist_label
+
+    if state == StateSyncState.DECIDED:
+        return _decision_banner(prefix, decision)
+    if state == StateSyncState.STEERED:
+        tail = f"：{snippet}" if snippet else ""
+        return f"💬 {prefix}插入补充指令{tail}"
+    if state == StateSyncState.QUEUED:
+        who = f" {specialist_label(specialist)}" if specialist else ""
+        return f"⏳ 已排队：等当前任务收尾后由{who}接着处理"
+    if state == StateSyncState.SWITCHED:
+        target = specialist_label(specialist)
+        if from_specialist:
+            return (
+                f"🔀 分身转交：{specialist_label(from_specialist)} → {target}"
+            )
+        return f"🔀 {prefix}切换对话焦点至 {target}"
+    if state == StateSyncState.NOTICE:
+        return f"ℹ️ {snippet}" if snippet else ""
+    return {
+        StateSyncState.STOPPED: f"⏹ {prefix}停止执行",
+        StateSyncState.INTERRUPTED: "⚠️ 进程重启导致执行中断，可回复继续或点击下方「一键续跑」",
+        StateSyncState.RESUMED: "♻️ 已从中断处恢复执行",
+        StateSyncState.ARCHIVED: f"📦 {prefix}归档该话题",
+    }.get(state, "")
+
+
+def _next_card_state(
+    state: StateSyncState, current: str, approval_id: str, *, decision: str
+) -> tuple[str, str]:
+    if state == StateSyncState.INTERRUPTED:
+        return CardState.INTERRUPTED, ""
+    if state in (StateSyncState.STOPPED, StateSyncState.ARCHIVED):
+        return CardState.FINAL, ""
+    if state == StateSyncState.RESUMED:
+        return CardState.RUNNING, ""
+    if state == StateSyncState.DECIDED:
+        if decision == "reject":
+            return CardState.FINAL, ""
+        return CardState.RUNNING, ""
+    if state in (StateSyncState.STEERED, StateSyncState.QUEUED):
+        return CardState.RUNNING, ""
+    if state == StateSyncState.NOTICE and current == CardState.NEED_DECISION:
+        return CardState.FINAL, ""
+    return current, approval_id
 
 
 @dataclass(frozen=True)
@@ -79,6 +168,12 @@ def load_feishu_credentials(
     )
 
 
+def _card_action_note(val: Mapping[str, Any], action: Mapping[str, Any]) -> str:
+    raw_form = action.get("form_value")
+    form_note = raw_form.get("note") if isinstance(raw_form, Mapping) else ""
+    return str(val.get("note") or form_note or val.get("text") or "").strip()
+
+
 def parse_lark_card_action(
     payload: Mapping[str, Any],
 ) -> ControlAction | None:
@@ -93,7 +188,8 @@ def parse_lark_card_action(
         return None
     raw_kind = str(val.get("action", "")).strip().lower()
     thread_key = str(val.get("thread_key", "")).strip()
-    if raw_kind not in ("stop", "decide", "switch") or not thread_key:
+    known = ("stop", "decide", "switch", "resume", "retry")
+    if raw_kind not in known or not thread_key:
         return None
     op = source_obj.get("operator")
     actor_id = (
@@ -106,7 +202,7 @@ def parse_lark_card_action(
         actor_id=actor_id,
         approval_id=str(val.get("approval_id", "")).strip(),
         decision=str(val.get("decision", "")).strip(),
-        text=str(val.get("decision", "")).strip(),
+        text=_card_action_note(val, action),
         target=str(val.get("target", "")).strip(),
     )
 
@@ -114,49 +210,37 @@ def parse_lark_card_action(
 ResourceFetcher = Callable[[str, str], Awaitable[tuple[bytes, str, str]]]
 
 
-def _parse_post_node(node: Mapping[str, Any]) -> str:
-    tag = str(node.get("tag", "")).strip().lower()
-    text = str(node.get("text", ""))
-    if tag == "a":
-        href = str(node.get("href", "")).strip()
-        if href:
-            return f"{text} ({href})" if text else href
-    elif tag == "at":
-        name = str(node.get("user_name") or node.get("user_id") or "").strip()
-        return f"@{name}" if name else ""
-    return text
+@runtime_checkable
+class RawMessageFetcher(Protocol):
+    async def get_message_raw(self, message_id: str) -> Mapping[str, Any]: ...
+
+
+@runtime_checkable
+class MessageContextFetcher(Protocol):
+    async def get_message_text(self, message_id: str) -> str: ...
+
+    async def list_recent_group_messages(
+        self,
+        chat_id: str,
+        *,
+        exclude_message_id: str = "",
+        limit: int = 6,
+        owner_ids: frozenset[str] = frozenset(),
+    ) -> Sequence[GroupContextMessage]: ...
+
+
+def decode_lark_message_text(raw_content: str) -> str:
+    return _decode_text(raw_content)
 
 
 def _post_nodes(parsed: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    blocks = parsed.get("content")
-    if not isinstance(blocks, list):
-        return []
-    return [
-        node
-        for row in blocks
-        if isinstance(row, list)
-        for node in row
-        if isinstance(node, Mapping)
-    ]
+    return post_nodes(parsed)
 
 
-def _parse_post_text(parsed: Mapping[str, Any]) -> str:
-    blocks = parsed.get("content")
-    if not isinstance(blocks, list):
-        return str(parsed.get("title", "")).strip()
-    parts: list[str] = []
-    title = str(parsed.get("title", "")).strip()
-    if title:
-        parts.append(title)
-    for row in blocks:
-        if not isinstance(row, list):
-            continue
-        line = "".join(
-            _parse_post_node(node) for node in row if isinstance(node, Mapping)
-        ).strip()
-        if line:
-            parts.append(line)
-    return "\n".join(parts)
+def _parse_post_text(
+    parsed: Mapping[str, Any], *, bot_open_ids: frozenset[str] = frozenset()
+) -> str:
+    return parse_post_text(parsed, bot_open_ids=bot_open_ids)
 
 
 async def parse_feishu_multimodal_message(
@@ -166,6 +250,7 @@ async def parse_feishu_multimodal_message(
     attachments: AttachmentStore | None = None,
     fetcher: ResourceFetcher | None = None,
     asr: AsrTranscriber | None = None,
+    bot_open_ids: frozenset[str] = frozenset(),
 ) -> FeishuInboundEvent | None:
     """Parse Feishu text/post/image/file/audio/merge_forward into inbound event."""
     mid = str(msg.get("message_id", "")).strip()
@@ -185,6 +270,7 @@ async def parse_feishu_multimodal_message(
         attachments=attachments,
         fetcher=fetcher,
         asr=asr,
+        bot_open_ids=bot_open_ids,
     )
     tid = str(msg.get("thread_id") or "").strip()
     return FeishuInboundEvent(
@@ -205,7 +291,11 @@ async def _maybe_transcribe(
     asr: AsrTranscriber | None,
 ) -> tuple[str, AttachmentRef]:
     if asr is None:
-        return f"[audio: {ref.filename}]", ref
+        return (
+            "[语音未转写：未配置语音转写（ASR），原音频已存附件，"
+            "可用本地工具转写或请用户发文字]",
+            ref,
+        )
     try:
         transcript = await asr.transcribe(
             attachments.resolve_path(ref), ref.mime_type
@@ -228,14 +318,23 @@ async def _maybe_transcribe(
 
 
 def _extract_non_media_text(
-    msg_type: str, parsed: Mapping[str, Any]
+    msg_type: str,
+    parsed: Mapping[str, Any],
+    *,
+    bot_open_ids: frozenset[str] = frozenset(),
 ) -> str | None:
     if msg_type == "text":
         return str(parsed.get("text", "")).strip()
     if msg_type == "post":
-        return _parse_post_text(parsed)
+        return _parse_post_text(parsed, bot_open_ids=bot_open_ids)
     if msg_type == "merge_forward":
-        return str(parsed.get("text") or "[合并转发消息]").strip()
+        return str(
+            parsed.get("text")
+            or (
+                "[合并转发消息：飞书事件未附带子消息正文，"
+                "如需读取具体条目请让用户截图或复制关键段落]"
+            )
+        ).strip()
     return None
 
 
@@ -277,8 +376,9 @@ async def _extract_media_and_text(
     attachments: AttachmentStore | None,
     fetcher: ResourceFetcher | None,
     asr: AsrTranscriber | None,
+    bot_open_ids: frozenset[str] = frozenset(),
 ) -> tuple[str, tuple[AttachmentRef, ...]]:
-    plain = _extract_non_media_text(msg_type, parsed)
+    plain = _extract_non_media_text(msg_type, parsed, bot_open_ids=bot_open_ids)
     if plain is not None:
         if msg_type != "post" or attachments is None or fetcher is None:
             return plain, ()
@@ -296,6 +396,27 @@ async def _extract_media_and_text(
     )
 
 
+_STANDALONE_MEDIA_MAP: Mapping[str, tuple[str, str, str]] = MappingProxyType(
+    {
+        "image": ("image_key", "image/png", "image.png"),
+        "sticker": ("file_key", "image/png", "sticker.png"),
+        "file": ("file_key", DEFAULT_ATTACHMENT_MIME_TYPE, "file.bin"),
+        "audio": ("file_key", "audio/ogg", "voice.ogg"),
+        "media": ("file_key", "video/mp4", "video.mp4"),
+    }
+)
+_MEDIA_LABELS: Mapping[str, str] = MappingProxyType(
+    {"media": "视频", "sticker": "表情包图片"}
+)
+
+
+def _media_filename(
+    parsed: Mapping[str, Any], fetched: str, fallback: str
+) -> str:
+    declared = str(parsed.get("file_name") or "").strip()
+    return declared or fetched or fallback
+
+
 async def _save_standalone_media(
     msg_type: str,
     parsed: Mapping[str, Any],
@@ -305,26 +426,23 @@ async def _save_standalone_media(
     fetcher: ResourceFetcher | None,
     asr: AsrTranscriber | None,
 ) -> tuple[str, tuple[AttachmentRef, ...]]:
-    key_map = {
-        "image": ("image_key", "image/png", "image.png"),
-        "file": ("file_key", DEFAULT_ATTACHMENT_MIME_TYPE, "file.bin"),
-        "audio": ("file_key", "audio/ogg", "voice.ogg"),
-    }
-    entry = key_map.get(msg_type)
+    entry = _STANDALONE_MEDIA_MAP.get(msg_type)
     if entry is None:
         return f"[不支持的消息类型: {msg_type}]", ()
     key_name, default_mime, default_name = entry
     file_key = str(parsed.get(key_name, "")).strip()
-    if not file_key or attachments is None or fetcher is None:
+    if attachments is None or fetcher is None or not file_key:
         return f"[{msg_type}:{file_key or 'empty'}]", ()
-    raw_bytes, filename, mime = await fetcher(mid, file_key)
+    raw_bytes, fetched_name, mime = await fetcher(mid, file_key)
+    real_name = _media_filename(parsed, fetched_name, default_name)
     ref = attachments.save_bytes(
-        mid, filename or default_name, mime or default_mime, raw_bytes
+        mid, real_name, mime or default_mime, raw_bytes
     )
     if msg_type == "audio":
         text, updated = await _maybe_transcribe(ref, attachments, asr)
         return text, (updated,)
-    return f"[{msg_type}: {ref.filename}]", (ref,)
+    label = _MEDIA_LABELS.get(msg_type, msg_type)
+    return f"[{label}: {ref.filename}]", (ref,)
 
 
 class FeishuStateSyncListener:
@@ -344,6 +462,8 @@ class FeishuStateSyncListener:
             bus_ledger if isinstance(bus_ledger, NikaLedger) else None
         )
         self._thread_cards: dict[str, str] = {}
+        self._views: dict[str, tuple[str, str, CardMeta]] = {}
+        self._notes: dict[str, str] = {}
         self._task: asyncio.Task[None] | None = None
 
     def register_card(self, thread_key: str, card_id: str) -> None:
@@ -352,11 +472,149 @@ class FeishuStateSyncListener:
         card = card_id.strip()
         if not key or not card:
             return
+        if self._thread_cards.get(key) != card:
+            self._notes.pop(key, None)
         self._thread_cards.pop(key, None)
         self._thread_cards[key] = card
         while len(self._thread_cards) > _MAX_THREAD_CARDS:
             oldest = next(iter(self._thread_cards))
             self._thread_cards.pop(oldest)
+
+    def note_for(self, thread_key: str) -> str:
+        return self._notes.get(thread_key, "")
+
+    def clear_note(self, thread_key: str) -> None:
+        self._notes.pop(thread_key, None)
+
+    def is_terminal(self, thread_key: str, card_id: str) -> bool:
+        view = self._views.get(thread_key)
+        return (
+            view is not None
+            and view[0] == card_id
+            and view[2].state
+            in (CardState.FINAL, CardState.ERROR, CardState.INTERRUPTED)
+        )
+
+    def record_view(
+        self, thread_key: str, card_id: str, text: str, meta: CardMeta
+    ) -> None:
+        key = thread_key.strip()
+        if not key or not card_id.strip():
+            return
+        self._views[key] = (card_id, text, meta)
+        if len(self._views) > _MAX_THREAD_CARDS:
+            self._views.pop(next(iter(self._views)))
+
+    def _banner_for(self, event: OutputEvent, state: StateSyncState) -> str:
+        origin = str(event.payload.get("source", ""))
+        prefix = _cross_origin(origin) or "已"
+        snippet = _short_snippet(event.payload.get("text", ""))
+        specialist = str(
+            event.payload.get("specialist") or event.specialist or ""
+        ).strip()
+        decision = str(event.payload.get("decision", "")).strip().lower()
+        from_spec = str(event.payload.get("from_specialist", "")).strip()
+        return _state_banner(
+            state,
+            prefix=prefix,
+            specialist=specialist,
+            snippet=snippet,
+            decision=decision,
+            from_specialist=from_spec,
+        )
+
+    async def _ledger_roster(
+        self, tk: str
+    ) -> list[tuple[str, str, bool]]:
+        assert self._ledger is not None
+        focus = await self._ledger.get_focus_specialist(tk)
+        return [
+            (str(t.specialist), t.status.value, str(t.specialist) == focus)
+            for t in await self._ledger.get_card_agents(tk)
+        ]
+
+    async def _roster_for(
+        self, tk: str, prev: CardMeta, state: StateSyncState, target: str
+    ) -> list[tuple[str, str, bool]]:
+        if self._ledger is not None:
+            roster = await self._ledger_roster(tk)
+            return roster or list(prev.agents)
+        if state == StateSyncState.SWITCHED:
+            return [(s, st, s == target) for s, st, _ in prev.agents]
+        return list(prev.agents)
+
+    async def _body_for(
+        self, tk: str, card_id: str, task_id: str
+    ) -> str:
+        cached = self._views.get(tk)
+        if cached is not None and cached[0] == card_id and cached[1]:
+            return cached[1]
+        if self._ledger is not None:
+            task = await self._ledger.get_task(task_id)
+            if task is not None:
+                return task.summary or "⏳ 任务执行中…"
+        return "…"
+
+    async def _resolve_view(
+        self, event: OutputEvent, card_id: str, state: StateSyncState
+    ) -> tuple[str, CardMeta]:
+        tk = event.thread_key
+        cached = self._views.get(tk)
+        prev = (
+            cached[2]
+            if cached is not None and cached[0] == card_id
+            else CardMeta(thread_key=tk)
+        )
+        body = await self._body_for(tk, card_id, event.task_id)
+        target = str(event.payload.get("specialist", ""))
+        agents = await self._roster_for(tk, prev, state, target)
+        card_state, approval_id = _next_card_state(
+            state,
+            prev.state or CardState.RUNNING,
+            prev.approval_id,
+            decision=str(event.payload.get("decision", "")).lower(),
+        )
+        return body, CardMeta(
+            thread_key=tk,
+            state=card_state,
+            approval_id=approval_id,
+            agents=agents,
+            steps=prev.steps,
+            footer=prev.footer,
+            panels=prev.panels,
+        )
+
+    async def handle_event(self, event: OutputEvent) -> bool:
+        """Patch the bound Feishu card preserving body and interactive controls."""
+        if event.kind != "state_sync":
+            return False
+        try:
+            state = StateSyncState(str(event.payload.get("state", "")))
+        except ValueError:
+            return False
+        banner = self._banner_for(event, state)
+        if not banner:
+            return False
+        tk = event.thread_key
+        self._notes[tk] = banner
+        if len(self._notes) > _MAX_THREAD_CARDS:
+            self._notes.pop(next(iter(self._notes)))
+        card_id = await self._card_id_for_event(event)
+        if not card_id:
+            return False
+        body, meta = await self._resolve_view(event, card_id, state)
+        rendered = with_sync_note(body, banner)
+        if isinstance(self._transport, ActionCardTransport):
+            await self._transport.patch_action_card(
+                card_id, rendered, meta=meta
+            )
+        else:
+            await self._transport.patch_card(card_id, rendered)
+        self.record_view(tk, card_id, body, meta)
+        if state == StateSyncState.ARCHIVED:
+            self._thread_cards.pop(tk, None)
+            self._views.pop(tk, None)
+        return True
 
     async def _card_id_for_event(self, event: OutputEvent) -> str:
         registered = self._thread_cards.get(event.thread_key, "")
@@ -380,36 +638,6 @@ class FeishuStateSyncListener:
             self.register_card(event.thread_key, card_id)
             return card_id
         return ""
-
-    async def handle_event(self, event: OutputEvent) -> bool:
-        """Patch the bound Feishu card when another channel mutates state."""
-        if event.kind != "state_sync":
-            return False
-        origin = str(event.payload.get("source", ""))
-        if origin.startswith("feishu"):
-            return False
-        card_id = await self._card_id_for_event(event)
-        if not card_id:
-            return False
-        try:
-            state = StateSyncState(str(event.payload.get("state", "")))
-        except ValueError:
-            return False
-        banner = {
-            StateSyncState.STOPPED: f"⏹ 已由 {origin} 端停止执行",
-            StateSyncState.DECIDED: f"✅ 已由 {origin} 端拍板确认，继续执行",
-            StateSyncState.STEERED: f"💬 已由 {origin} 端插入补充指令",
-            StateSyncState.INTERRUPTED: (
-                "⚠️ 进程重启导致执行中断，可回复继续或一键续跑"
-            ),
-            StateSyncState.ARCHIVED: f"📦 已由 {origin} 端归档",
-        }.get(state)
-        if not banner:
-            return False
-        await self._transport.patch_card(card_id, banner)
-        if state in (StateSyncState.ARCHIVED, StateSyncState.STOPPED):
-            self._thread_cards.pop(event.thread_key, None)
-        return True
 
     def start(self) -> None:
         """Start background subscription to global OutputEventBus."""
@@ -578,6 +806,21 @@ def _start_lark_cli_event_process(event_key: str) -> subprocess.Popen[str]:
     )
 
 
+def _normalize_cli_content(msg_type: str, raw_content: Any) -> str:
+    del msg_type
+    if not isinstance(raw_content, str):
+        return json.dumps(raw_content, ensure_ascii=False)
+    try:
+        parsed = json.loads(raw_content)
+    except ValueError:
+        return json.dumps({"text": raw_content}, ensure_ascii=False)
+    if isinstance(parsed, Mapping) and any(
+        k in parsed for k in ("text", "content", "image_key", "file_key")
+    ):
+        return raw_content
+    return json.dumps({"text": raw_content}, ensure_ascii=False)
+
+
 def _normalize_lark_cli_message(
     payload: Mapping[str, Any],
 ) -> dict[str, Any] | None:
@@ -586,12 +829,10 @@ def _normalize_lark_cli_message(
     sender_id = str(payload.get("sender_id", "")).strip()
     if not message_id or not chat_id or not sender_id:
         return None
-    raw_content = payload.get("content", "")
-    text = (
-        raw_content
-        if isinstance(raw_content, str)
-        else json.dumps(raw_content, ensure_ascii=False)
-    )
+    msg_type = str(
+        payload.get("message_type") or payload.get("msg_type") or "text"
+    ).strip()
+    content = _normalize_cli_content(msg_type, payload.get("content", ""))
     return {
         "event": {
             "sender": {"sender_id": {"open_id": sender_id}},
@@ -604,32 +845,135 @@ def _normalize_lark_cli_message(
                     or payload.get("root_message_id")
                     or ""
                 ),
+                "parent_id": str(
+                    payload.get("reply_to") or payload.get("parent_id") or ""
+                ),
                 "chat_type": str(payload.get("chat_type", "p2p")),
-                "message_type": "text",
-                "content": json.dumps({"text": text}, ensure_ascii=False),
+                "message_type": msg_type,
+                "content": content,
             },
         }
     }
+
+
+def _decode_json_mapping(raw: Any) -> Mapping[str, Any]:
+    if isinstance(raw, Mapping):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, Mapping) else {}
+    return {}
 
 
 def _normalize_lark_cli_card_action(
     payload: Mapping[str, Any],
 ) -> dict[str, Any] | None:
     actor_id = str(payload.get("operator_id", "")).strip()
-    raw_value = payload.get("action_value", {})
-    if isinstance(raw_value, str):
-        try:
-            raw_value = json.loads(raw_value)
-        except ValueError:
-            return None
-    if not actor_id or not isinstance(raw_value, Mapping):
+    raw_value = _decode_json_mapping(payload.get("action_value", {}))
+    if not actor_id or not raw_value:
         return None
+    form_value = _decode_json_mapping(payload.get("form_value"))
     return {
         "event": {
             "operator": {"open_id": actor_id},
-            "action": {"value": dict(raw_value)},
+            "action": {
+                "value": dict(raw_value),
+                "form_value": dict(form_value),
+                "name": str(payload.get("action_name", "")),
+            },
         }
     }
+
+
+def _first_str(*values: Any) -> str:
+    for val in values:
+        text = str(val or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _merge_cli_raw_message(
+    msg: Mapping[str, Any], raw: Mapping[str, Any], msg_type: str
+) -> dict[str, str]:
+    raw_body = raw.get("body")
+    body: Mapping[str, Any] = raw_body if isinstance(raw_body, Mapping) else {}
+    return {
+        "message_id": str(msg.get("message_id", "")),
+        "chat_id": _first_str(msg.get("chat_id"), raw.get("chat_id")),
+        "chat_type": _first_str(
+            msg.get("chat_type"), raw.get("chat_type"), "p2p"
+        ),
+        "root_id": _first_str(msg.get("root_id"), raw.get("root_id")),
+        "parent_id": _first_str(msg.get("parent_id"), raw.get("parent_id")),
+        "thread_id": _first_str(msg.get("thread_id"), raw.get("thread_id")),
+        "message_type": _first_str(raw.get("msg_type"), msg_type),
+        "content": str(body.get("content", "")),
+    }
+
+
+async def _recover_cli_media(
+    msg: Mapping[str, Any],
+    msg_type: str,
+    *,
+    actor_id: str,
+    transport: RawMessageFetcher,
+    attachments: AttachmentStore | None,
+    fetcher: ResourceFetcher | None,
+    asr: AsrTranscriber | None,
+) -> FeishuInboundEvent | None:
+    mid = str(msg.get("message_id", "")).strip()
+    try:
+        raw = await transport.get_message_raw(mid)
+        hydrated = _merge_cli_raw_message(msg, raw, msg_type)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("CLI raw message recovery skipped for %s: %s", mid, exc)
+        return None
+    if not hydrated["content"]:
+        return None
+    return await parse_feishu_multimodal_message(
+        hydrated,
+        actor_id=actor_id,
+        attachments=attachments,
+        fetcher=fetcher,
+        asr=asr,
+    )
+
+
+async def parse_cli_inbound_with_transport(
+    msg: Mapping[str, Any],
+    *,
+    actor_id: str,
+    transport: Any,
+    attachments: AttachmentStore | None = None,
+    asr: AsrTranscriber | None = None,
+) -> FeishuInboundEvent | None:
+    """Recover real post/media resource keys for pre-rendered lark-cli events."""
+    mid = str(msg.get("message_id", "")).strip()
+    msg_type = str(msg.get("message_type", "text")).strip().lower()
+    fetcher = getattr(transport, "fetch_resource", None)
+    if msg_type != "text" and mid and isinstance(transport, RawMessageFetcher):
+        recovered = await _recover_cli_media(
+            msg,
+            msg_type,
+            actor_id=actor_id,
+            transport=transport,
+            attachments=attachments,
+            fetcher=fetcher,
+            asr=asr,
+        )
+        if recovered is not None:
+            return recovered
+    return await parse_feishu_multimodal_message(
+        msg,
+        actor_id=actor_id,
+        attachments=attachments,
+        fetcher=fetcher,
+        asr=asr,
+    )
 
 
 def _read_cli_stream(stream: IO[str], on_line: Callable[[str], None]) -> None:

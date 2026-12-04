@@ -1,0 +1,556 @@
+"""Channel-neutral live step tracker for Feishu cards and Web SSE."""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any
+
+from nextloop import (
+    EventType,
+    PreviewEvent,
+    PreviewKind,
+    ToolCallTrace,
+    TraceRecord,
+    TurnTrace,
+)
+
+logger = logging.getLogger(__name__)
+
+_KEY_ARG_FIELDS = (
+    "path",
+    "command",
+    "pattern",
+    "query",
+    "action",
+    "url",
+    "goal",
+    "specialist",
+    "target",
+    "section",
+    "title",
+    "session_id",
+    "name",
+    "doc_token",
+    "repo",
+)
+
+
+def format_duration_ms(ms: float | None) -> str:
+    if ms is None or ms < 0:
+        return ""
+    if ms < 1000:
+        return f"{max(0.1, ms / 1000):.1f}s"
+    seconds = ms / 1000
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    return f"{int(seconds // 60)}m{int(seconds % 60):02d}s"
+
+
+def _truncate(text: str, limit: int) -> str:
+    cleaned = " ".join(text.strip().split())
+    return f"{cleaned[:limit]}…" if len(cleaned) > limit else cleaned
+
+
+def _format_arg_value(val: Any, limit: int) -> str:
+    if isinstance(val, str) and val.strip():
+        return f"`{_truncate(val, limit)}`"
+    if isinstance(val, (int, float, bool)):
+        return f"`{val}`"
+    return ""
+
+
+def summarize_tool_args(name: str, raw_args: str, limit: int = 48) -> str:
+    """Extract the single most recognizable argument for compact IM display."""
+    del name
+    raw = raw_args.strip()
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return f"`{_truncate(raw, limit)}`" if len(raw) > 2 else ""
+    if not isinstance(parsed, Mapping) or not parsed:
+        return ""
+    for key in _KEY_ARG_FIELDS:
+        formatted = _format_arg_value(parsed.get(key), limit)
+        if formatted:
+            return formatted
+    return _format_arg_value(next(iter(parsed.values())), limit)
+
+
+@dataclass
+class _ToolEntry:
+    name: str = ""
+    args_raw: str = ""
+    args_summary: str = ""
+    done: bool = False
+    is_error: bool = False
+    duration_ms: float | None = None
+
+    def merge_name(self, delta: str) -> None:
+        if not delta:
+            return
+        if not self.name:
+            self.name = delta
+        elif self.name.endswith(delta):
+            return
+        elif delta.startswith(self.name):
+            self.name = delta
+        else:
+            self.name += delta
+
+    def label(self, *, with_mark: bool = True) -> str:
+        mark = ""
+        if with_mark and self.done:
+            mark = "✗ " if self.is_error else "✓ "
+        summary = self.args_summary or summarize_tool_args(
+            self.name, self.args_raw
+        )
+        dur = format_duration_ms(self.duration_ms) if self.done else ""
+        parts = [p for p in (f"{mark}{self.name or '…'}", summary) if p]
+        line = " ".join(parts)
+        return f"{line} ({dur})" if dur else line
+
+
+@dataclass
+class _StepEntry:
+    tools: dict[int, _ToolEntry] = field(default_factory=dict)
+
+    def merge_snapshot(self, calls: Sequence[Any]) -> None:
+        for idx, call in enumerate(calls):
+            entry = self.tools.setdefault(idx, _ToolEntry())
+            entry.name = str(call.name)
+            entry.args_raw = str(call.arguments)
+            entry.args_summary = summarize_tool_args(entry.name, entry.args_raw)
+
+
+class StepTracker:
+    """Aggregates nextloop PreviewEvents + traces into concise IM progress."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._started_at = clock()
+        self._steps: dict[int, _StepEntry] = {}
+        self._current_step = 0
+        self._streaming = False
+        self._retry_attempt = 0
+        self._compactions = 0
+        self._lock = threading.Lock()
+
+    def note_compaction(self) -> None:
+        with self._lock:
+            self._compactions += 1
+
+    def _feed_delta(self, event: PreviewEvent) -> bool:
+        channel = str(event.delta.get("channel", ""))
+        if channel == "content" and event.delta.get("delta"):
+            self._streaming = True
+            return event.step == 1 and not self._steps
+        if channel != "tool_call":
+            return False
+        self._streaming = False
+        step = self._steps.setdefault(event.step, _StepEntry())
+        idx = int(event.delta.get("index", 0))
+        entry = step.tools.setdefault(idx, _ToolEntry())
+        entry.merge_name(str(event.delta.get("name_delta", "")))
+        args_delta = str(event.delta.get("arguments_delta", ""))
+        if args_delta:
+            entry.args_raw += args_delta
+            entry.args_summary = summarize_tool_args(entry.name, entry.args_raw)
+        return bool(entry.name)
+
+    def feed(self, event: PreviewEvent) -> bool:
+        with self._lock:
+            kind = event.kind
+            if kind == PreviewKind.ATTEMPT_STARTED:
+                self._current_step = event.step
+                self._streaming = False
+                self._retry_attempt = event.attempt
+                return True
+            if kind == PreviewKind.DELTA:
+                return self._feed_delta(event)
+            if kind == PreviewKind.ATTEMPT_ENDED:
+                if event.delta.get("will_retry"):
+                    self._retry_attempt = event.attempt + 1
+                    return True
+                self._retry_attempt = 0
+            if event.snapshot is not None and event.snapshot.tool_calls:
+                step = self._steps.setdefault(event.step, _StepEntry())
+                step.merge_snapshot(event.snapshot.tool_calls)
+                return True
+            return False
+
+    def merge_traces(self, traces: Sequence[TraceRecord]) -> None:
+        with self._lock:
+            for trace in traces:
+                if isinstance(trace, ToolCallTrace):
+                    step = self._steps.setdefault(trace.step, _StepEntry())
+                    entry = next(
+                        (
+                            t
+                            for t in step.tools.values()
+                            if t.name == trace.name and not t.done
+                        ),
+                        None,
+                    )
+                    if entry is None:
+                        idx = len(step.tools)
+                        entry = step.tools.setdefault(idx, _ToolEntry())
+                    entry.name = trace.name
+                    entry.args_summary = summarize_tool_args(
+                        trace.name, trace.arguments
+                    )
+                    entry.done = True
+                    entry.is_error = trace.is_error
+                    entry.duration_ms = trace.duration_ms
+                elif isinstance(trace, TurnTrace):
+                    self._compactions = max(
+                        self._compactions, trace.compaction_count
+                    )
+
+    def lines(self) -> tuple[str, ...]:
+        with self._lock:
+            out: list[str] = []
+            for num in sorted(self._steps):
+                tools = self._steps[num].tools
+                if not tools:
+                    continue
+                joined = " · ".join(
+                    t.label() for _, t in sorted(tools.items())
+                )
+                out.append(f"{num}. {joined}")
+            return tuple(out[-30:])
+
+    def status_line(self, label: str = "") -> str:
+        with self._lock:
+            who = f"[{label}] " if label else ""
+            spent_ms = (self._clock() - self._started_at) * 1000
+            elapsed = format_duration_ms(spent_ms)
+            notes: list[str] = []
+            if self._compactions:
+                notes.append(f"已整理上下文 ×{self._compactions}")
+            if self._current_step >= 15:
+                notes.append(f"长任务第 {self._current_step} 步")
+            suffix = f" · {' · '.join(notes)}" if notes else ""
+            if self._retry_attempt >= 2:
+                return (
+                    f"🔄 {who}模型连接波动，正在第 {self._retry_attempt} 次重试…"
+                    f"（{elapsed}）{suffix}"
+                )
+            step = max(1, self._current_step)
+            if step == 1 and self._streaming:
+                return f"✍️ {who}正在生成回复…（{elapsed}）{suffix}"
+            current_tools = list(
+                self._steps.get(step, _StepEntry()).tools.values()
+            )
+            active = next(
+                (
+                    t.label(with_mark=False)
+                    for t in reversed(current_tools)
+                    if not t.done
+                ),
+                "",
+            )
+            action = f"调用 {active}" if active else "思考中"
+            return f"⏳ {who}Step {step} · {action}（{elapsed}）{suffix}"
+
+
+SPECIALIST_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "main": "尼卡",
+        "coder": "可达鸭",
+        "doc_research": "蒜头王八",
+        "top_talent": "杰尼龟",
+        "eval": "耿鬼",
+    }
+)
+_AGENT_STATUS_BADGES: Mapping[str, str] = MappingProxyType(
+    {
+        "running": " ●",
+        "need_decision": " !",
+        "failed": " ✗",
+        "done": " ✓",
+    }
+)
+_HIGH_RISK_TOOLS = frozenset(
+    {"git_host_push", "lark_full", "wiki_propose_or_write"}
+)
+
+
+def specialist_label(spec: str) -> str:
+    return SPECIALIST_LABELS.get(spec, spec)
+
+
+def agent_button_label(spec: str, status: str) -> str:
+    return f"{specialist_label(spec)}{_AGENT_STATUS_BADGES.get(status, '')}"
+
+
+@dataclass(frozen=True)
+class ApprovalBrief:
+    """Structured summary of what exactly waits for owner approval."""
+
+    scope: str = ""
+    items: tuple[str, ...] = ()
+    expires_at: str | None = None
+    detail: str = ""
+
+    def render_markdown(self) -> str:
+        scope = f"（范围：`{self.scope}`）" if self.scope else ""
+        lines = [f"**⚠️ 待拍板操作**{scope}"]
+        lines.extend(f"- {item}" for item in self.items)
+        if self.expires_at:
+            lines.append(f"- 过期时间：`{self.expires_at}`")
+        if self.detail and not self.items:
+            lines.append(f"- 原因：{self.detail}")
+        return "\n".join(lines)
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "scope": self.scope,
+            "items": list(self.items),
+            "expires_at": self.expires_at,
+            "detail": self.detail,
+        }
+
+
+def _format_approval_call(name: str, raw_args: str) -> str:
+    try:
+        parsed = json.loads(raw_args)
+    except ValueError:
+        parsed = None
+    if name == "git_host_push" and isinstance(parsed, Mapping):
+        repo = str(parsed.get("repo_path", ""))
+        remote = str(parsed.get("remote", "origin"))
+        branch = str(parsed.get("branch", "HEAD"))
+        return f"`git_host_push`：`{repo}` → `{remote}/{branch}`"
+    summary = summarize_tool_args(name, raw_args, limit=80)
+    return f"`{name}` {summary}".rstrip()
+
+
+def _decode_call(call: Mapping[str, Any]) -> tuple[str, str, str]:
+    fn = call.get("function")
+    if isinstance(fn, Mapping):
+        return (
+            str(call.get("id") or call.get("call_id") or ""),
+            str(fn.get("name", "")),
+            str(fn.get("arguments", "")),
+        )
+    return (
+        str(call.get("call_id") or call.get("id") or ""),
+        str(call.get("name", "")),
+        str(call.get("arguments", "")),
+    )
+
+
+def _extract_message_calls(
+    payload: Mapping[str, Any],
+) -> dict[str, tuple[str, str]]:
+    msg = payload.get("message")
+    if not isinstance(msg, Mapping):
+        return {}
+    out: dict[str, tuple[str, str]] = {}
+    for call in msg.get("tool_calls") or ():
+        if isinstance(call, Mapping):
+            cid, name, args = _decode_call(call)
+            out[cid] = (name, args)
+    return out
+
+
+def _result_denial(payload: Mapping[str, Any]) -> tuple[str, str]:
+    msg = payload.get("message")
+    if not isinstance(msg, Mapping):
+        return "", ""
+    text = str(msg.get("content", ""))
+    if "[NEED_DECISION]" not in text:
+        return "", ""
+    cid = str(msg.get("tool_call_id") or payload.get("tool_call_id") or "")
+    return cid, text.strip().splitlines()[0][:160]
+
+
+def _collect_risky_calls(
+    payload: Mapping[str, Any],
+    calls_by_id: dict[str, tuple[str, str]],
+    risky: list[str],
+) -> None:
+    for cid, (name, args) in _extract_message_calls(payload).items():
+        calls_by_id[cid] = (name, args)
+        if name in _HIGH_RISK_TOOLS:
+            risky.append(_format_approval_call(name, args))
+
+
+def _collect_denial(payload: Mapping[str, Any], matched_ids: set[str]) -> str:
+    cid, denial = _result_denial(payload)
+    if denial and cid:
+        matched_ids.add(cid)
+    return denial
+
+
+def _surface_approval_items(
+    events: Sequence[Any],
+) -> tuple[tuple[str, ...], str]:
+    calls_by_id: dict[str, tuple[str, str]] = {}
+    risky: list[str] = []
+    detail = ""
+    matched_ids: set[str] = set()
+    for ev in events:
+        if ev.event_type == EventType.TOOL_CALL:
+            _collect_risky_calls(ev.payload, calls_by_id, risky)
+        elif ev.event_type == EventType.TOOL_RESULT:
+            denial = _collect_denial(ev.payload, matched_ids)
+            if denial:
+                detail = denial
+    items = [
+        _format_approval_call(*calls_by_id[cid])
+        for cid in matched_ids
+        if cid in calls_by_id
+    ]
+    return (tuple(items) if items else tuple(risky[-3:])), detail
+
+
+async def _safe_surface(
+    store: Any, session_id: str
+) -> tuple[tuple[str, ...], str]:
+    try:
+        return _surface_approval_items(await store.load_surface(session_id))
+    except Exception:  # noqa: BLE001
+        logger.debug("Approval surface projection unavailable", exc_info=True)
+        return (), ""
+
+
+async def _native_approval_items(
+    store: Any, session_id: str
+) -> tuple[tuple[str, ...], str | None]:
+    from nextloop.events.approval import pending_approval
+
+    try:
+        req = pending_approval(await store.load_recovery(session_id))
+    except Exception:  # noqa: BLE001
+        logger.debug("Native approval projection unavailable", exc_info=True)
+        return (), None
+    if req is None:
+        return (), None
+    return (
+        tuple(
+            _format_approval_call(i.name, i.canonical_arguments)
+            for i in req.items
+        ),
+        req.expires_at,
+    )
+
+
+async def build_approval_brief(task: Any, store: Any) -> ApprovalBrief:
+    """Reconstruct concrete tool/args/scope behind a NEED_DECISION task."""
+    sid = str(task.session_id)
+    items, detail = await _safe_surface(store, sid)
+    native_items, expires_at = await _native_approval_items(store, sid)
+    summary = str(getattr(task, "summary", "") or "")
+    if not detail and "[NEED_DECISION]" in summary:
+        idx = summary.find("[NEED_DECISION]")
+        detail = summary[idx:].splitlines()[0][:160]
+    return ApprovalBrief(
+        scope=str(getattr(task, "pending_approval_scope", "") or ""),
+        items=items or native_items,
+        expires_at=expires_at,
+        detail=detail,
+    )
+
+
+@dataclass
+class _BoardEntry:
+    tracker: StepTracker
+    label: str
+    active: bool = True
+
+    @property
+    def tag(self) -> str:
+        base = self.label.removesuffix(" 盲审")
+        suffix = " 盲审" if self.label.endswith(" 盲审") else ""
+        return f"[{specialist_label(base)}{suffix}]"
+
+
+class CardStepsBoard:
+    """Per-card registry so parent/child/consult steps never overwrite each other."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, _BoardEntry] = {}
+        self._lock = threading.Lock()
+
+    def register(self, key: str, tracker: StepTracker, label: str) -> None:
+        with self._lock:
+            self._entries[key] = _BoardEntry(tracker=tracker, label=label)
+
+    def set_active(
+        self, key: str, active: bool  # bits:allow(BCS004): state toggle
+    ) -> None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                entry.active = active
+
+    def lines(self) -> tuple[str, ...]:
+        with self._lock:
+            entries = list(self._entries.values())
+        if not entries:
+            return ()
+        if len(entries) == 1:
+            return entries[0].tracker.lines()
+        out: list[str] = []
+        for entry in entries:
+            sub = entry.tracker.lines()
+            if sub:
+                out.extend(f"{entry.tag} {line}" for line in sub)
+            elif entry.active:
+                out.append(f"{entry.tag} ⏳ 启动中…")
+        return tuple(out[-40:])
+
+    def status_line(self, fallback: str = "") -> str:
+        with self._lock:
+            entries = [
+                e for e in reversed(list(self._entries.values())) if e.active
+            ]
+        if not entries:
+            return fallback
+        return "\n".join(e.tracker.status_line(e.label) for e in entries[:2])
+
+
+def _cache_pct_label(usage: Any) -> str:
+    if usage is None or not usage.input_tokens:
+        return ""
+    if usage.cached_input_tokens is None:
+        return ""
+    pct = round(100 * usage.cached_input_tokens / max(1, usage.input_tokens))
+    return f"缓存 {pct}%"
+
+
+def format_turn_telemetry(trace: TurnTrace) -> str:
+    """Render compact `🐾 12.4s · 4 步 · 3 工具 · 缓存 91%` footer."""
+    candidates = [
+        format_duration_ms(trace.duration_ms),
+        f"{trace.step_count} 步" if trace.step_count else "",
+        f"{trace.tool_call_count} 工具" if trace.tool_call_count else "",
+        _cache_pct_label(trace.usage),
+        f"整理上下文 ×{trace.compaction_count}" if trace.compaction_count else "",
+    ]
+    parts = [p for p in candidates if p]
+    return f"🐾 {' · '.join(parts)}" if parts else ""
+
+
+async def latest_turn_telemetry(store: Any, session_id: str) -> str:
+    """Project the latest TurnTrace from session_events for delivery footers."""
+    from nextloop import project_traces
+
+    try:
+        traces = project_traces(await store.load_surface(session_id))
+    except Exception:  # noqa: BLE001
+        logger.debug("Turn telemetry unavailable", exc_info=True)
+        return ""
+    for trace in reversed(traces):
+        if isinstance(trace, TurnTrace):
+            return format_turn_telemetry(trace)
+    return ""
