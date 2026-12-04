@@ -75,18 +75,47 @@ export class TurnSteps {
       this.toolByStep.set(stepNum, calls);
     }
     const idx = Number(payload.index) || 0;
-    const name = mergeToolName(calls.get(idx), payload.name) || '…';
-    calls.set(idx, name);
-    return [...calls.values()].join(', ');
+    const prev = calls.get(idx) || { name: '', summary: '' };
+    const name = mergeToolName(prev.name, payload.name) || '…';
+    const summary = payload.args_summary || prev.summary || '';
+    calls.set(idx, { name, summary });
+    return [...calls.values()]
+      .map((c) => (c.summary ? c.name + ' ' + c.summary : c.name))
+      .join(', ');
+  }
+
+  formatTools(tools) {
+    return (tools || [])
+      .map((t) => {
+        let mark = '';
+        if (t.done || t.is_error !== undefined) {
+          mark = t.is_error ? '✗ ' : '✓ ';
+        }
+        const sum = t.args_summary ? ' ' + t.args_summary : '';
+        const dur = t.duration_ms != null
+          ? ' (' + (Math.max(0.1, t.duration_ms / 1000)).toFixed(1) + 's)'
+          : '';
+        return mark + (t.name || '…') + sum + dur;
+      })
+      .join(', ');
   }
 
   labelFor(stepNum, payload) {
+    if (Array.isArray(payload.tools) && payload.tools.length) {
+      return 'tool_call: ' + this.formatTools(payload.tools);
+    }
     if (payload.channel === 'tool_call') {
       return 'tool_call: ' + this.toolNames(stepNum, payload);
     }
+    if (payload.status === 'retry') {
+      const attempt = String(payload.attempt || 2);
+      return 'step ' + String(stepNum) + ' · 第 ' + attempt + ' 次重试';
+    }
     const calls = this.toolByStep.get(stepNum);
     if (calls?.size) {
-      return 'tool_call: ' + [...calls.values()].join(', ');
+      return 'tool_call: ' + [...calls.values()]
+        .map((c) => (c.summary ? c.name + ' ' + c.summary : c.name))
+        .join(', ');
     }
     const status = payload.status || 'running';
     return 'step ' + String(stepNum) + ' · ' + status;

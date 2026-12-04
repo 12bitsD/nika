@@ -172,6 +172,18 @@ async def _check_serve_assembly(
             "specialists": sorted(str(k) for k in configured.packs),
             "tools": sorted(available),
             "disabled_tools": disabled,
+            "im_capabilities": {
+                "vision_models": sorted(
+                    alias
+                    for alias, entry in cfg.models.items()
+                    if entry.vision
+                ),
+                "feishu_enabled": cfg.feishu.credentials_source != "none",
+                "outbound_roots": [
+                    str(cfg.workspace.scratch_root),
+                    *(str(r) for r in cfg.workspace.roots),
+                ],
+            },
         }
     finally:
         if provider is not None:

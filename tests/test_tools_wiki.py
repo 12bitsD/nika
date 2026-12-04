@@ -515,7 +515,7 @@ async def test_dispatch_preserves_child_active_task_and_single_dm_card(
             FeishuInboundEvent("om_dm1", "ou_owner", "oc_dm2", text="修 bug")
         )
         await sched.drain()
-        dm2_cards = [c for c in tx.created_cards if c[1] == "oc_dm2"]
+        dm2_cards = [c for c in tx.created_cards if c[1] == "om_dm1"]
         assert len(dm2_cards) == 1
     finally:
         await sched.close()
@@ -1398,7 +1398,7 @@ async def test_deliver_retry_preserves_receipts_and_lock(
         await owner.deliver(
             FinalMessage("fm_1", dec.task.session_id, 1, 1, "done")
         )
-        assert "rev 1" in tx.created_cards[0][2]
+        assert "rev 1" in tx.last_footer
         assert rt.get_wiki_receipts(dec.task.session_id) == ()
         assert rt.is_cloud_locked(dec.task.session_id) is False
     finally:

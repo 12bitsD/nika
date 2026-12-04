@@ -41,6 +41,7 @@ from ..feishu_doc import (
     LarkCliFeishuDocTransport,
     register_feishu_doc_tools,
 )
+from ..feishu_hydrate import enrich_feishu_inbound_context
 from ..feishu_live import (
     FeishuAppCredentials,
     FeishuCliEventBridge,
@@ -295,21 +296,42 @@ def _build_feishu_ws_bridge(
     ws_transport: str = "lark_oapi",
     owner_open_id: str = "",
 ) -> FeishuWsBridge | FeishuCliEventBridge:
-    adapter = FeishuAdapter(scheduler=scheduler, allowlist=allowlist)
+    adapter = FeishuAdapter(
+        scheduler=scheduler, allowlist=allowlist, transport=transport
+    )
+
+    is_cli = ws_transport.strip().lower() == "lark_cli_event"
 
     async def _on_message(payload: Mapping[str, Any]) -> None:
+        from ..feishu_live import parse_cli_inbound_with_transport
+
         actor_id, message = _feishu_sender_and_message(payload)
         if not actor_id or actor_id not in allowlist or message is None:
             return
-        inbound = await parse_feishu_multimodal_message(
-            message,
-            actor_id=actor_id,
-            attachments=attachments,
-            fetcher=transport.fetch_resource,
-            asr=asr,
-        )
+        if is_cli:
+            inbound = await parse_cli_inbound_with_transport(
+                message,
+                actor_id=actor_id,
+                transport=transport,
+                attachments=attachments,
+                asr=asr,
+            )
+        else:
+            inbound = await parse_feishu_multimodal_message(
+                message,
+                actor_id=actor_id,
+                attachments=attachments,
+                fetcher=transport.fetch_resource,
+                asr=asr,
+            )
         if inbound is not None:
-            await adapter.handle_event(inbound)
+            enriched = await enrich_feishu_inbound_context(
+                inbound,
+                message,
+                transport=transport,
+                allowlist=allowlist,
+            )
+            await adapter.handle_event(enriched)
 
     owner_id = owner_open_id.strip() or credentials.owner_open_id.strip()
     on_card_action = _make_card_action_handler(scheduler, allowlist, owner_id)
@@ -369,6 +391,7 @@ def _build_serve_http(
     attachments: AttachmentStore,
     status_provider: Callable[[], dict[str, Any]],
     feishu_allowlist: frozenset[str] = frozenset(),
+    feishu_transport: FeishuTransport | None = None,
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
@@ -378,7 +401,9 @@ def _build_serve_http(
     )
     return NikaHttpServer(
         HttpDaemonDeps(
-            feishu_adapter=FeishuAdapter(scheduler=sched, allowlist=allow),
+            feishu_adapter=FeishuAdapter(
+                scheduler=sched, allowlist=allow, transport=feishu_transport
+            ),
             pocket_adapter=pocket_adapter,
             feishu_verification_token=env.get("NIKA_FEISHU_VERIFY_TOKEN", ""),
             feishu_encrypt_key=env.get("NIKA_FEISHU_ENCRYPT_KEY", ""),
@@ -387,6 +412,8 @@ def _build_serve_http(
             scheduler=sched,
             ledger=ledger,
             attachments=attachments,
+            feishu_transport=feishu_transport,
+            feishu_allowlist=allow,
             status_provider=status_provider,
         )
     )

@@ -202,7 +202,7 @@ def _parse_feishu_event(
         return _parse_comment_event(ev, actor)
     mid = _str_field(msg, "message_id")
     cid = _str_field(msg, "chat_id")
-    tid = _str_field(msg, "thread_id") or _str_field(msg, "root_id")
+    tid = _str_field(msg, "thread_id")
     if not mid or not cid or not actor:
         return None
     return FeishuInboundEvent(

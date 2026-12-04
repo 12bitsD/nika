@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable, Mapping
+import re
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -133,7 +134,19 @@ class RoutingModelProvider:
             api_key = env.get(p_entry.api_key_env, "").strip()
             if not api_key:
                 continue
-            backends[alias] = factory(p_entry, m_entry, api_key)
+            backend = factory(p_entry, m_entry, api_key)
+            backends[alias] = (
+                VisionModelProvider(
+                    backend,
+                    vision=True,
+                    protocol=p_entry.protocol,
+                    base_url=p_entry.base_url,
+                    api_key=api_key,
+                    model_id=m_entry.model_id,
+                )
+                if m_entry.vision
+                else backend
+            )
         alias = configured_model_alias(config, specialist)
         return cls(
             models=config.models,
@@ -289,4 +302,329 @@ class RoutingModelProvider:
     ) -> ModelResponse:
         return await self._run_with_fallback(
             request, attempt=attempt, cancel=cancel, emit=emit
+        )
+
+
+_IMAGE_ATT_RE = re.compile(
+    r"^-\s+image:\S+\s+\([^,]+,\s*([^,]+),\s*path=(.+?)\)(?:\s*\|.*)?$",
+    re.MULTILINE,
+)
+_VISION_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+def _read_image_data(mime: str, raw_path: str) -> tuple[str, str] | None:
+    import base64
+    from pathlib import Path
+
+    path = Path(raw_path.strip())
+    try:
+        if not path.is_file() or path.stat().st_size > _VISION_MAX_IMAGE_BYTES:
+            return None
+        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    except OSError:
+        return None
+    media = mime.strip() or "image/png"
+    return media, encoded
+
+
+def _openai_tools(request: CandidateRequest) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t.name,
+                "description": t.description,
+                "parameters": dict(t.parameters),
+            },
+        }
+        for t in request.tools
+    ]
+
+
+def _openai_vision_messages(
+    request: CandidateRequest, target_idx: int, images: list[tuple[str, str]]
+) -> list[dict[str, Any]]:
+    from nextloop.adapters.openai import OpenAIProvider
+
+    out = [OpenAIProvider._message(m) for m in request.messages]
+    msg = request.messages[target_idx]
+    parts: list[dict[str, Any]] = [{"type": "text", "text": msg.content}]
+    for media, b64 in images:
+        parts.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{media};base64,{b64}"},
+            }
+        )
+    out[target_idx]["content"] = parts
+    return out
+
+
+def _anthropic_vision_messages(
+    request: CandidateRequest, target_idx: int, images: list[tuple[str, str]]
+) -> tuple[str, list[dict[str, Any]]]:
+    from nextloop.adapters.anthropic import AnthropicProvider
+
+    system = "\n\n".join(
+        m.content for m in request.messages if m.role == "system"
+    )
+    msgs = [dict(m) for m in AnthropicProvider._messages(request.messages)]
+    non_system_before = sum(
+        1 for m in request.messages[:target_idx] if m.role != "system"
+    )
+    blocks: list[dict[str, Any]] = [
+        {
+            "type": "image",
+            "source": {"type": "base64", "media_type": media, "data": b64},
+        }
+        for media, b64 in images
+    ]
+    user_text = request.messages[target_idx].content
+    blocks.append({"type": "text", "text": user_text})
+    msgs[non_system_before]["content"] = blocks
+    return system, msgs
+
+
+def _vision_usage(raw: Any) -> ModelUsage | None:
+    if not isinstance(raw, Mapping):
+        return None
+    details = raw.get("prompt_tokens_details") or {}
+    cached = (
+        details.get("cached_tokens") if isinstance(details, Mapping) else None
+    )
+    return ModelUsage(
+        input_tokens=raw.get("prompt_tokens") or raw.get("input_tokens"),
+        output_tokens=raw.get("completion_tokens") or raw.get("output_tokens"),
+        cached_input_tokens=cached,
+    )
+
+
+def _anthropic_finish_reason(stop: str, calls: Sequence[Any]) -> Any:
+    from nextloop import FinishReason
+
+    if stop == "tool_use" or calls:
+        return FinishReason.TOOL_CALLS
+    if stop == "max_tokens":
+        return FinishReason.LENGTH
+    return FinishReason.STOP
+
+
+def _parse_openai_vision(data: Mapping[str, Any]) -> ModelResponse:
+    from nextloop import FinishReason, ToolCall
+
+    choices = data.get("choices") or []
+    first = choices[0] if choices else {}
+    msg = first.get("message") or {}
+    raw_calls = msg.get("tool_calls") or []
+    calls = tuple(
+        ToolCall(
+            call_id=str(c.get("id", "")),
+            name=str((c.get("function") or {}).get("name", "")),
+            arguments=str((c.get("function") or {}).get("arguments", "")),
+        )
+        for c in raw_calls
+        if isinstance(c, Mapping)
+    )
+    reason_map = {
+        "tool_calls": FinishReason.TOOL_CALLS,
+        "length": FinishReason.LENGTH,
+        "content_filter": FinishReason.CONTENT_FILTER,
+    }
+    reason = reason_map.get(
+        str(first.get("finish_reason", "")),
+        FinishReason.TOOL_CALLS if calls else FinishReason.STOP,
+    )
+    return ModelResponse(
+        content=str(msg.get("content") or ""),
+        tool_calls=calls,
+        finish_reason=reason,
+        usage=_vision_usage(data.get("usage")),
+    )
+
+
+def _parse_anthropic_vision(data: Mapping[str, Any]) -> ModelResponse:
+    import json as _json
+
+    from nextloop import ToolCall
+
+    texts: list[str] = []
+    calls: list[ToolCall] = []
+    for b in data.get("content") or []:
+        if not isinstance(b, Mapping):
+            continue
+        if b.get("type") == "text":
+            texts.append(str(b.get("text", "")))
+        elif b.get("type") == "tool_use":
+            calls.append(
+                ToolCall(
+                    call_id=str(b.get("id", "")),
+                    name=str(b.get("name", "")),
+                    arguments=_json.dumps(b.get("input") or {}),
+                )
+            )
+    stop = str(data.get("stop_reason", ""))
+    reason = _anthropic_finish_reason(stop, calls)
+    return ModelResponse(
+        content="".join(texts),
+        tool_calls=tuple(calls),
+        finish_reason=reason,
+        usage=_vision_usage(data.get("usage")),
+    )
+
+
+def _parse_vision_response(
+    protocol: str, data: Mapping[str, Any]
+) -> ModelResponse:
+    if protocol == "anthropic":
+        return _parse_anthropic_vision(data)
+    return _parse_openai_vision(data)
+
+
+class VisionModelProvider:
+    """Expands local [Attachments] image markers into native multimodal blocks."""
+
+    def __init__(
+        self,
+        inner: ModelProvider,
+        *,
+        vision: bool,
+        protocol: str = "openai",
+        base_url: str = "",
+        api_key: str = "",
+        model_id: str = "",
+        http: Any | None = None,
+    ) -> None:
+        self._inner = inner
+        self._vision = vision
+        self._protocol = protocol.strip().lower()
+        self._base_url = base_url.rstrip("/")
+        self._api_key = api_key
+        self._model_id = model_id
+        self._http = http
+
+    @staticmethod
+    def _extract_images(
+        request: CandidateRequest,
+    ) -> tuple[int, list[tuple[str, str]]]:
+        for idx in range(len(request.messages) - 1, -1, -1):
+            msg = request.messages[idx]
+            if msg.role != "user" or not msg.content:
+                continue
+            images: list[tuple[str, str]] = []
+            for match in _IMAGE_ATT_RE.finditer(msg.content):
+                loaded = _read_image_data(match.group(1), match.group(2))
+                if loaded is not None:
+                    images.append(loaded)
+            if images:
+                return idx, images[:4]
+            return -1, []
+        return -1, []
+
+    def _payload(
+        self, request: CandidateRequest, idx: int, images: list[tuple[str, str]]
+    ) -> tuple[str, dict[str, Any], dict[str, str]]:
+        headers = {"Content-Type": "application/json"}
+        if self._protocol == "anthropic":
+            system, msgs = _anthropic_vision_messages(request, idx, images)
+            headers["x-api-key"] = self._api_key
+            headers["anthropic-version"] = "2023-06-01"
+            body: dict[str, Any] = {
+                "model": self._model_id,
+                "max_tokens": 4096,
+                "messages": msgs,
+            }
+            if system:
+                body["system"] = system
+            if request.tools:
+                body["tools"] = [
+                    {
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": dict(t.parameters),
+                    }
+                    for t in request.tools
+                ]
+            return f"{self._base_url}/v1/messages", body, headers
+        headers["Authorization"] = f"Bearer {self._api_key}"
+        body = {
+            "model": self._model_id,
+            "messages": _openai_vision_messages(request, idx, images),
+        }
+        if request.tools:
+            body["tools"] = _openai_tools(request)
+        return f"{self._base_url}/chat/completions", body, headers
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        return await self._run(
+            request, attempt=attempt, cancel=cancel, emit=None
+        )
+
+    async def complete_with_preview(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+        emit: Callable[[Mapping[str, Any]], None],
+    ) -> ModelResponse:
+        return await self._run(
+            request, attempt=attempt, cancel=cancel, emit=emit
+        )
+
+    async def _post_vision(
+        self, url: str, body: dict[str, Any], headers: dict[str, str]
+    ) -> Any:
+        import httpx
+
+        if self._http is not None:
+            return await self._http.post(url, json=body, headers=headers)
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            return await client.post(url, json=body, headers=headers)
+
+    async def _run(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+        emit: Callable[[Mapping[str, Any]], None] | None,
+    ) -> ModelResponse:
+        idx, images = (
+            self._extract_images(request) if self._vision else (-1, [])
+        )
+        if idx < 0 or not self._base_url or not self._model_id:
+            return await self._delegate(
+                request, attempt=attempt, cancel=cancel, emit=emit
+            )
+        url, body, headers = self._payload(request, idx, images)
+        resp = await self._post_vision(url, body, headers)
+        if resp.status_code >= 400:
+            code = resp.status_code
+            raise ProviderError(
+                f"Vision request failed: HTTP {code}",
+                retryable=code in (408, 409, 429) or code >= 500,
+            )
+        parsed = _parse_vision_response(self._protocol, resp.json())
+        if emit is not None and parsed.content:
+            emit({"channel": "content", "delta": parsed.content})
+        return parsed
+
+    async def _delegate(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+        emit: Callable[[Mapping[str, Any]], None] | None,
+    ) -> ModelResponse:
+        preview_fn = getattr(self._inner, "complete_with_preview", None)
+        if emit is not None and callable(preview_fn):
+            res: ModelResponse = await preview_fn(
+                request, attempt=attempt, cancel=cancel, emit=emit
+            )
+            return res
+        return await self._inner.complete(
+            request, attempt=attempt, cancel=cancel
         )

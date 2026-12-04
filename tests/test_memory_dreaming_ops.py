@@ -2324,8 +2324,8 @@ async def test_sighup_forwards_late_wiki_receipt_to_delivery(
         assert "rev " in summary
         delivered = tx.final_card_texts[-1]
         assert "Wiki saved" in delivered
-        assert "notes/reload.md" in delivered
-        assert "rev " in delivered
+        assert "notes/reload.md" in tx.last_footer
+        assert "rev " in tx.last_footer
         assert first_runtime.get_wiki_receipts(task.session_id) == ()
         assert scheduler._deps.runtime.get_wiki_receipts(task.session_id) == ()
     finally:

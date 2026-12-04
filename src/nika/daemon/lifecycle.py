@@ -365,7 +365,9 @@ async def serve_async(
                 cfg, merged_env
             )
             allowlist = _feishu_allowlist(cfg, feishu_credentials, merged_env)
-            listener = FeishuStateSyncListener(bus=bus, transport=tx)
+            listener = FeishuStateSyncListener(
+                bus=bus, transport=tx, ledger=ledger
+            )
             extension_engine = FilesystemExtensionEngine(
                 spec.extensions_dir
             )
@@ -428,6 +430,13 @@ async def serve_async(
                     packs=packs,
                     feishu_transport=tx,
                     on_feishu_card_created=listener.register_card,
+                    feishu_card_sync=listener,
+                    attachments=atts,
+                    outbound_roots=(
+                        cfg.workspace.scratch_root.expanduser(),
+                        cfg.runtime.attachments_dir.expanduser(),
+                        *(r.expanduser() for r in cfg.workspace.roots),
+                    ),
                     pocket_callback_sender=(
                         p_adapter.deliver_callback if p_adapter else None
                     ),
@@ -609,6 +618,7 @@ async def serve_async(
                 attachments=atts,
                 status_provider=_status_provider,
                 feishu_allowlist=allowlist,
+                feishu_transport=tx,
             )
             listener.start()
             loop.add_signal_handler(signal.SIGHUP, _reload_config)

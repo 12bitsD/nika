@@ -15,6 +15,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
@@ -1462,6 +1463,66 @@ class NikaLedger:
             ).rowcount
             > 0
         )
+
+    async def get_latest_failed_task(
+        self, thread_key: str
+    ) -> TaskRecord | None:
+        """Return the most recently updated FAILED ingress/dispatch task."""
+        row = await self._locked(
+            lambda: self._conn.execute(
+                "SELECT * FROM tasks WHERE thread_key = ? AND status = 'failed' "
+                "AND kind != 'consult' ORDER BY updated_at DESC LIMIT 1",
+                (thread_key,),
+            ).fetchone()
+        )
+        return _row_to_task(row) if row is not None else None
+
+    async def ensure_thread(self, thread_key: str, source: str) -> None:
+        """Create an empty thread row if missing so early controls succeed."""
+        await self._run_write(
+            lambda conn: conn.execute(
+                "INSERT OR IGNORE INTO threads("
+                "thread_key, source, updated_at) VALUES (?, ?, ?)",
+                (thread_key, normalize_source(source), utc_now()),
+            )
+        )
+
+    async def set_thread_workspace(
+        self, thread_key: str, workspace: str
+    ) -> None:
+        """Persist the active workspace label for one thread."""
+        cleaned = workspace.strip()
+        if not cleaned:
+            raise ValueError("workspace must be non-empty")
+
+        def _upd(conn: sqlite3.Connection) -> None:
+            now = utc_now()
+            conn.execute(
+                "INSERT INTO threads(thread_key, source, workspace, updated_at) "
+                "VALUES (?, 'feishu', ?, ?) "
+                "ON CONFLICT(thread_key) DO UPDATE SET "
+                "workspace = excluded.workspace, updated_at = excluded.updated_at",
+                (thread_key, cleaned, now),
+            )
+
+        await self._run_write(_upd)
+
+    async def resolve_dm_thread_key(self, chat_id: str) -> str:
+        """Return the latest unarchived DM topic, or mint a fresh one after /new."""
+        base = f"feishu:dm:{chat_id.strip()}"
+        row = await self._locked(
+            lambda: self._conn.execute(
+                "SELECT thread_key, archived_at FROM threads "
+                "WHERE thread_key = ? OR thread_key LIKE ? "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (base, f"{base}#%"),
+            ).fetchone()
+        )
+        if row is None:
+            return base
+        if row["archived_at"] is None:
+            return str(row["thread_key"])
+        return f"{base}#{int(time.time() * 1000)}"
 
     async def archive_thread(self, thread_key: str) -> bool:
         """Mark a thread archived (UI-hidden; not physically purged)."""

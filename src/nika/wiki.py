@@ -185,9 +185,7 @@ def _upsert_sync(root: Path, spec: WikiUpsertSpec) -> str:
         status = _git_run(root, ["status", "--porcelain", "--", rel_clean])
         if not status:
             sha = git_head_sha(root)
-            return (
-                f"📝 Wiki: {spec.repo_name}:{rel_clean} (unchanged) · rev {sha}"
-            )
+            return format_unchanged_receipt(spec.repo_name, rel_clean, sha)
         commit_msg = spec.message.strip() or f"wiki: update {rel_clean}"
         _git_run(root, ["commit", "-m", commit_msg, "--", rel_clean])
         sha = git_head_sha(root)
@@ -206,6 +204,11 @@ def _upsert_sync(root: Path, spec: WikiUpsertSpec) -> str:
             timeout=30.0,
         )
         raise
+
+
+def format_unchanged_receipt(repo_name: str, rel_path: str, sha: str) -> str:
+    """Canonical Wiki receipt keeping `· rev <sha>` in a stable position."""
+    return f"📝 Wiki: {repo_name}:{rel_path} · rev {sha} (unchanged)"
 
 
 def _revert_sync(root: Path, repo_name: str, rev: str) -> str:

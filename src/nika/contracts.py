@@ -107,9 +107,12 @@ class StateSyncState(StrEnum):
     STOPPED = "stopped"
     DECIDED = "decided"
     STEERED = "steered"
+    QUEUED = "queued"
     INTERRUPTED = "interrupted"
     ARCHIVED = "archived"
     SWITCHED = "switched"
+    RESUMED = "resumed"
+    NOTICE = "notice"
 
 
 class ReplyKind(StrEnum):
@@ -179,6 +182,8 @@ class ControlActionKind(StrEnum):
     DECIDE = "decide"
     ARCHIVE = "archive"
     SWITCH = "switch"
+    RESUME = "resume"
+    RETRY = "retry"
 
 
 def normalize_source(raw: IngressSource | str) -> str:
@@ -326,6 +331,7 @@ class IngestOutcome:
 
     task_id: str
     steered: bool = False
+    duplicate: bool = False
 
 
 @dataclass(frozen=True)

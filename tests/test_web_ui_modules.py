@@ -1335,7 +1335,7 @@ def test_archive_relies_on_sse_notice_without_duplicate() -> None:
         "    .map((el) => el.textContent),\n"
         "}));"
     )
-    assert out["sysLines"] == ["sys: archived · web"]
+    assert out["sysLines"] == ["📦 话题已归档"]
 
 
 def test_empty_hash_anchor_does_not_throw() -> None:
@@ -1779,3 +1779,141 @@ def test_wiring_steer_uses_returned_task_id_and_scoped_sysline() -> None:
     assert out[0][1] == "task_coder"
     assert out[0][2]["isSteer"] is True
     assert out[1] == ["sys", "已注入当前运行中的任务", "s_coder"]
+
+
+def test_r20_web_steps_render_arg_summary_and_tool_outcomes() -> None:
+    out = _run_node(
+        f"import {{ TurnSteps }} from '{_STATIC}steps.js';\n"
+        "const s = new TurnSteps(fakeDoc);\n"
+        "s.record({ step: 1, channel: 'tool_call', index: 0, name: 'bash', args_summary: '`pytest -q`' });\n"
+        "s.record({ step: 1, tools: [{ index: 0, name: 'bash', args_summary: '`pytest -q`', is_error: false, duration_ms: 230 }] });\n"
+        "s.record({ step: 2, status: 'retry', attempt: 2 });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  toggle: s.toggle.textContent,\n"
+        "  row0: s.list.children[0].innerHTML,\n"
+        "  row1: s.list.children[1].innerHTML,\n"
+        "}));"
+    )
+    assert "`pytest -q`" in out["row0"]
+    assert "✓" in out["row0"] and "0.2s" in out["row0"]
+    assert "重试" in out["row1"]
+
+
+def test_r28_web_approval_renders_brief_and_sends_note() -> None:
+    out = _run_node(
+        f"import {{ showApprovalUi }} from '{_STATIC}controls.js';\n"
+        f"import {{ ThreadActions }} from '{_STATIC}thread_actions.js';\n"
+        "const bar = fakeDoc.getElementById('decisionBar');\n"
+        "const brief = fakeDoc.getElementById('decisionBrief');\n"
+        "const note = fakeDoc.getElementById('decisionNote');\n"
+        "bar.classList.add('hidden');\n"
+        "showApprovalUi(fakeDoc, { id: 'a1', text: '确认推送？', brief: { scope: 'git_host_push', items: ['git_host_push `nika-bot` → `origin/main`'] } });\n"
+        "note.value = '先备份再推';\n"
+        "let sent = null;\n"
+        "const actions = new ThreadActions(fakeDoc, {\n"
+        "  currentThread: () => 'web:t1',\n"
+        "  session: { generation: 1 },\n"
+        "  api: {},\n"
+        "  notify: () => {},\n"
+        "  feed: { approvalSeq: 1, approvalId: 'a1', taskIdForApproval: () => 't0', adoptResumedTask: () => {}, clearApproval: () => {} },\n"
+        "});\n"
+        "actions.runControl = async (body) => { sent = body; return { isCurrent: () => true, data: { ok: true } }; };\n"
+        "await actions.decide('approve');\n"
+        "process.stdout.write(JSON.stringify({ briefText: brief.textContent, sent }));"
+    )
+    assert "git_host_push" in out["briefText"]
+    assert "origin/main" in out["briefText"]
+    assert out["sent"]["text"] == "先备份再推"
+
+
+def test_r39_web_composer_explains_oversize_upload() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const msgs = [];\n"
+        "const c = Object.create(ComposerController.prototype);\n"
+        "c.hooks = {\n"
+        "  currentThread: () => 'web:t1',\n"
+        "  notify: (m) => msgs.push(m),\n"
+        "  api: async () => ({ ok: false, status: 413 }),\n"
+        "};\n"
+        "await c.uploadFile(new File(['x'], 'big.bin'), 'web:t1');\n"
+        "process.stdout.write(JSON.stringify(msgs));"
+    )
+    assert any("32MB" in m or "大小上限" in m for m in out)
+
+
+def test_r66_web_turn_renders_telemetry_footer() -> None:
+    out = _run_node(
+        f"import {{ TurnView }} from '{_STATIC}turn_view.js';\n"
+        "const v = new TurnView(fakeDoc, new FakeEl(), 't1', {});\n"
+        "v.settle({ text: '搞定了', label: 'done', telemetry: '🐾 3.2s · 2 步' });\n"
+        "const text = v.telemetryEl ? v.telemetryEl.textContent : '';\n"
+        "process.stdout.write(JSON.stringify(text));"
+    )
+    assert "3.2s" in out
+
+
+def test_r91_web_expired_attachment_404_keeps_draft() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const msgs = [];\n"
+        "const c = Object.create(ComposerController.prototype);\n"
+        "c.input = { value: '我的草稿' };\n"
+        "c.submitting = new Set();\n"
+        "c.uploads = new Map();\n"
+        "const old = [{ attachment_id: 'old', filename: 'old.png' }];\n"
+        "c.pendingByThread = new Map([['web:t1', old]]);\n"
+        "c.drafts = { recordFailure: ({ text }) => text, switchTo: () => '' };\n"
+        "c.slash = { execute: () => false };\n"
+        "c.hooks = {\n"
+        "  currentThread: () => 'web:t1',\n"
+        "  notify: (m) => msgs.push(m),\n"
+        "  api: async () => ({ ok: false, status: 404, json: async () => ({ error: 'attachment_not_found' }) }),\n"
+        "  onSettled: () => {},\n"
+        "};\n"
+        "c.renderAtts = () => {};\n"
+        "c.clearDraftIfUnchanged = () => {};\n"
+        "c.specSel = { value: 'main' };\n"
+        "c.workspace = '';\n"
+        "await c.submit('web:t1', () => true);\n"
+        "const remaining = c.attachmentsFor('web:t1').length;\n"
+        "process.stdout.write(JSON.stringify({ msgs, remaining }));"
+    )
+    assert out["remaining"] == 0
+    assert any("过期" in m for m in out["msgs"])
+
+
+def test_r94_web_interrupted_state_renders_resume_button() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "let resumed = 0;\n"
+        "const onResume = () => { resumed += 1; };\n"
+        "const feed = makeFeedView(FeedView, { onResume });\n"
+        "feed.appendUserMessage('hi', 't1');\n"
+        "feed.applyEvent({ kind: 'state_sync', task_id: 't1', specialist: 'main', seq: 1, payload: { state: 'interrupted', source: 'system' } });\n"
+        "const view = feed.turns.get('t1');\n"
+        "const btns = view.slot.querySelectorAll('button');\n"
+        "if (btns[0]) btns[0].onclick();\n"
+        "process.stdout.write(JSON.stringify({ count: btns.length, label: btns[0]?.textContent || '', resumed }));"
+    )
+    assert out["count"] >= 1 and "续跑" in out["label"]
+    assert out["resumed"] == 1
+
+
+def test_final_i6_web_sync_copy_hides_paths_and_dedups_resume() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.appendUserMessage('hi', 't1');\n"
+        "feed.onStateSync({ task_id: 't1', specialist: 'main', payload: { state: 'queued', source: 'web', text: '看附件\\n\\n[Attachments]\\n- file:a1 (a.txt, text/plain, path=/secret/a.txt)' } });\n"
+        "feed.onStateSync({ task_id: 't1', specialist: 'main', payload: { state: 'interrupted', source: 'system' } });\n"
+        "feed.onStateSync({ task_id: 't1', specialist: 'main', payload: { state: 'interrupted', source: 'system' } });\n"
+        "const view = feed.turns.get('t1');\n"
+        "const sys = feed.inner.children\n"
+        "  .filter((el) => el.className === 'sys-line')\n"
+        "  .map((el) => el.textContent);\n"
+        "const btns = view.slot.querySelectorAll('button').length;\n"
+        "process.stdout.write(JSON.stringify({ sys, btns }));"
+    )
+    assert all("/secret/a.txt" not in s and "sys:" not in s for s in out["sys"])
+    assert out["btns"] == 1

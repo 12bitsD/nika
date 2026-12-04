@@ -66,6 +66,8 @@ class NikaApp {
       },
       onRunning: (running, label) => this.nav.syncRunningUi(running, label),
       onApproval: (approval) => showApprovalUi(doc, approval),
+      onRetry: () => this.actions.runControl({ action: 'retry' }, '重试'),
+      onResume: () => this.actions.runControl({ action: 'resume' }, '续跑'),
       onSettled: () => this.nav.refresh(),
       activeSession: () => this.agentBar.activeSessionId(),
     });

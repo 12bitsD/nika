@@ -521,9 +521,10 @@ async def test_cardkit2_degradation_callback_and_bidirectional_web_sync(
     await sess.emit_progress("step 1")
     sess.last_patch_at = -999.0
     await sess.emit_progress("step 2 triggers rate limit")
-    assert sess.degraded is True
+    assert sess.degraded is False
     await sess.finalize("FINAL_DELIVERED")
     assert "FINAL_DELIVERED" in rl_tx.final_card_texts
+    assert len(rl_tx.created_cards) == 2
     db_path = tmp_path / "sync.db"
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
@@ -1021,7 +1022,10 @@ async def test_post_rich_text_and_embedded_media_are_preserved(
     assert parsed is not None
     assert (
         parsed.text
-        == "Title\nRead docs (https://example.com/spec) @Alice @ou_fallback"
+        == (
+            "Title\nRead docs (https://example.com/spec) @Alice "
+            "@ou_fallback[图片][媒体附件]"
+        )
     )
     assert fetched == ["img_1", "file_1"]
     assert len(parsed.attachments) == 2
@@ -1108,7 +1112,10 @@ async def test_state_sync_card_registry_is_bounded_and_cleans_terminal_states(
                 )
             )
             assert handled is True
-            assert thread_key not in listener._thread_cards
+            if state == "archived":
+                assert thread_key not in listener._thread_cards
+            else:
+                assert listener._thread_cards[thread_key] == f"card_{state}"
     finally:
         await ledger.close()
 
@@ -1202,7 +1209,8 @@ async def test_attachment_missing_file_and_message_ids_fail_cleanly(
         assert len(scheduler.envelopes) == 1
         delivered = scheduler.envelopes[0]
         assert delivered.thread_key == "web:http"
-        assert delivered.prompt == "[附件]"
+        assert "[Attachments]" in delivered.prompt
+        assert valid.filename in delivered.prompt
         assert delivered.attachments == (valid,)
 
 
@@ -1851,7 +1859,10 @@ def test_card_actions_require_thread_and_follow_session_state() -> None:
         state="need_decision",
         approval_id="task_1",
     )
-    actions = decision["body"]["elements"][-1]["actions"]
+    form = decision["body"]["elements"][-1]
+    assert form["tag"] == "form"
+    assert form["elements"][0]["name"] == "note"
+    actions = [el for el in form["elements"] if el["tag"] == "button"]
     assert [item["value"]["decision"] for item in actions] == [
         "approve",
         "reject",

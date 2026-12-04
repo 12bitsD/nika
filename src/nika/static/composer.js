@@ -192,7 +192,11 @@ export class ComposerController {
         body: fd,
       });
       if (!r.ok) {
-        report('附件上传失败: ' + String(r.status));
+        if (r.status === 413) {
+          report('附件超过大小上限（最大 32MB），请压缩后再试');
+        } else {
+          report('附件上传失败(' + String(r.status) + ')，请稍后重试');
+        }
         return;
       }
       const data = await r.json();
@@ -263,7 +267,8 @@ export class ComposerController {
       body: JSON.stringify(body),
       ...(timeout ? { signal: timeout } : {}),
     });
-    const data = r.ok ? await r.json() : null;
+    const data =
+      typeof r.json === 'function' ? await r.json().catch(() => null) : null;
     const accepted = r.ok && Boolean(data) && data.ok !== false;
     return { accepted, status: r.status, data };
   }
@@ -296,6 +301,29 @@ export class ComposerController {
     return Boolean(this.slash.execute(raw));
   }
 
+  handleRejectedSend(res, threadKey, text, isCurrent) {
+    const staleAtt =
+      res.status === 404 && res.data?.error === 'attachment_not_found';
+    if (staleAtt) {
+      this.setAttachments(threadKey, []);
+      if (isCurrent()) {
+        this.renderAtts(threadKey);
+      }
+      this.failDraft({
+        threadKey,
+        text,
+        message: '附件已过期被清理，请重新添加后再发；文字草稿已保留',
+      });
+      return;
+    }
+    const reason =
+      res.status === 409
+        ? '任务阻塞中，请先停止当前任务'
+        : String(res.status);
+    const msg = '发送失败: ' + reason + '；草稿和附件已保留';
+    this.failDraft({ threadKey, text, message: msg });
+  }
+
   async submit(threadKey, isCurrent) {
     if (this.submitting.has(threadKey)) {
       return;
@@ -323,12 +351,7 @@ export class ComposerController {
         this.messageBody(text, atts),
       );
       if (!res.accepted) {
-        const reason =
-          res.status === 409
-            ? '任务阻塞中，请先停止当前任务'
-            : String(res.status);
-        const msg = '发送失败: ' + reason + '；草稿和附件已保留';
-        this.failDraft({ threadKey, text, message: msg });
+        this.handleRejectedSend(res, threadKey, text, isCurrent);
         return;
       }
       this.afterSend({ threadKey, isCurrent, text, atts, data: res.data });
