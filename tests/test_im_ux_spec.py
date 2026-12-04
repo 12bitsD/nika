@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -2302,3 +2303,414 @@ async def test_final_i5_web_step_events_include_settled_tool_outcomes(
     finally:
         await sched.close()
         await storage.close()
+
+
+async def test_cli_bridge_degrades_when_card_unsubscribed() -> None:
+    """Ops resilience: card.action.trigger 未订阅退出时，im.message.receive_v1 保持存活。"""
+    import io
+    from typing import cast
+
+    from nika.feishu_live import CliEventProcessFactory, FeishuCliEventBridge
+
+    class _MsgProc:
+        def __init__(self) -> None:
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO(
+                json.dumps(
+                    {
+                        "message_id": "om_deg",
+                        "chat_id": "oc_1",
+                        "sender_id": "ou_1",
+                        "chat_type": "p2p",
+                        "content": "hello",
+                    }
+                )
+                + "\n"
+            )
+            self.stderr = io.StringIO(
+                "[event] ready event_key=im.message.receive_v1\n"
+            )
+            self.returncode: int | None = None
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            self.returncode = 0
+            return 0
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+    class _FailCardProc:
+        def __init__(self) -> None:
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("")
+            self.stderr = io.StringIO(
+                '{"ok": false, "error": {"subtype": "failed_precondition"}}\n'
+            )
+            self.returncode: int | None = 2
+
+        def poll(self) -> int | None:
+            return 2
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 2
+
+        def terminate(self) -> None:
+            self.returncode = 2
+
+    procs = {
+        "im.message.receive_v1": _MsgProc(),
+        "card.action.trigger": _FailCardProc(),
+    }
+    got: list[Mapping[str, Any]] = []
+    received = asyncio.Event()
+
+    async def _on_msg(p: Mapping[str, Any]) -> None:
+        got.append(p)
+        received.set()
+
+    async def _on_card(p: Mapping[str, Any]) -> None:
+        del p
+
+    bridge = FeishuCliEventBridge(
+        on_message=_on_msg,
+        on_card_action=_on_card,
+        process_factory=cast(CliEventProcessFactory, lambda k: procs[k]),
+    )
+    bridge.start(asyncio.get_running_loop())
+    try:
+        await asyncio.wait_for(received.wait(), timeout=3.0)
+        for _ in range(60):
+            if bridge.connected:
+                break
+            await asyncio.sleep(0.05)
+        assert bridge.connected is True
+        assert bridge.card_actions_ready is False
+        assert len(got) == 1
+    finally:
+        bridge.stop()
+
+
+async def test_model_switch_store_and_routing_provider_next_turn(
+    tmp_path: Path,
+) -> None:
+    """切模型持久化到 ModelRouteStore，下一轮生效且重启不丢。"""
+    from nika.config import ModelEntry
+    from nika.model_routes import ModelRouteStore
+    from nika.models import RoutingModelProvider
+
+    store = ModelRouteStore(tmp_path / "model_routes.toml")
+    calls: list[str] = []
+
+    class _TagProvider:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        async def complete(
+            self,
+            request: Any,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt, cancel
+            calls.append(self.tag)
+            return ModelResponse(
+                content=self.tag, finish_reason=FinishReason.STOP
+            )
+
+    models = {
+        "fast": ModelEntry(
+            alias="fast", provider="p", model_id="kimi-k3.1-pro"
+        ),
+        "k28": ModelEntry(
+            alias="k28", provider="p", model_id="kimi-k2.8-highspeed"
+        ),
+    }
+    main = RoutingModelProvider(
+        models=models,
+        backends={"fast": _TagProvider("fast"), "k28": _TagProvider("k28")},
+        specialist="main",
+        model_alias="fast",
+        route_store=store,
+    )
+    coder = main.for_specialist("coder", "fast")
+
+    info = main.describe_models()
+    assert info["model"] == "fast" and info["override"] is False
+    assert {m["alias"] for m in info["available"]} == {"fast", "k28"}
+
+    switched = coder.switch_model("k28")
+    assert switched["model"] == "k28" and switched["override"] is True
+    from nextloop import CandidateRequest, Message
+
+    req = CandidateRequest(
+        session_id="s",
+        turn=1,
+        step=1,
+        messages=(Message(role="user", content="hi"),),
+        tools=(),
+    )
+    resp = await coder.complete(req, attempt=1, cancel=asyncio.Event())
+    assert resp.content == "k28"
+    assert coder.model_id == "kimi-k2.8-highspeed"
+    assert main.model_id == "kimi-k3.1-pro"
+
+    reloaded = ModelRouteStore(tmp_path / "model_routes.toml")
+    assert reloaded.get("coder") == "k28"
+    assert main.current_alias() == "fast"
+
+    import pytest
+
+    with pytest.raises(ValueError, match="unknown"):
+        main.switch_model("nope")
+
+
+async def test_feishu_model_slash_command_and_http_api(
+    tmp_path: Path,
+) -> None:
+    """飞书 /model 与 Web /api/threads/{tk}/model 双端切模型并广播状态。"""
+    import httpx
+
+    from nika.auth import SingleUserAuth
+    from nika.config import ModelEntry
+    from nika.http_app import HttpDaemonDeps, create_http_app
+    from nika.model_routes import ModelRouteStore
+    from nika.models import RoutingModelProvider
+
+    store = ModelRouteStore(tmp_path / "routes.toml")
+    models = {
+        "fast": ModelEntry(
+            alias="fast", provider="p", model_id="kimi-k3.1-pro"
+        ),
+        "k28": ModelEntry(
+            alias="k28", provider="p", model_id="kimi-k2.8-highspeed"
+        ),
+    }
+    main_router = RoutingModelProvider(
+        models=models,
+        backends={
+            "fast": StaticModelProvider("fast"),
+            "k28": StaticModelProvider("k28"),
+        },
+        specialist="main",
+        model_alias="fast",
+        route_store=store,
+    )
+    storage = build_ledger_store(tmp_path / "m.db")
+    bus = OutputEventBus(storage.ledger)
+    tx = RecordedFeishuTransport()
+    deps = make_scheduler_deps(
+        storage, main_router, NikaToolRuntime(), feishu_transport=tx
+    )
+    deps.event_bus = bus
+    deps.provider_resolver = lambda role: main_router.for_specialist(
+        role, "fast"
+    )
+    sched = NikaScheduler(deps)
+    auth = SingleUserAuth.from_plaintext("pw")
+    adapter = FeishuAdapter(
+        scheduler=sched, allowlist=frozenset({"ou_owner"}), transport=tx
+    )
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=adapter,
+            event_bus=bus,
+            auth=auth,
+            scheduler=sched,
+            ledger=storage.ledger,
+            model_router=main_router,
+        )
+    )
+    try:
+        await adapter.handle_event(
+            FeishuInboundEvent(
+                message_id="om_m0",
+                actor_id="ou_owner",
+                chat_id="oc_m",
+                text="/model",
+            )
+        )
+        assert any(
+            "kimi-k3.1-pro" in t and "k28" in t
+            for _, _, t in tx.created_cards
+        )
+
+        await adapter.handle_event(
+            FeishuInboundEvent(
+                message_id="om_m1",
+                actor_id="ou_owner",
+                chat_id="oc_m",
+                text="/model k28",
+            )
+        )
+        assert store.get("main") == "k28"
+        assert any("kimi-k2.8-highspeed" in t for _, _, t in tx.created_cards)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            tok = auth.login("127.0.0.1", "pw").token
+            client.cookies.set("nika_session", tok)
+            r_get = await client.get("/api/threads/feishu:dm:oc_m/model")
+            assert r_get.status_code == 200
+            assert r_get.json()["model"] == "k28"
+
+            r_post = await client.post(
+                "/api/threads/feishu:dm:oc_m/model", json={"model": "fast"}
+            )
+            assert r_post.status_code == 200 and r_post.json()["ok"] is True
+            assert store.get("main") == "fast"
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+def test_auth_cli_accepts_six_digit_pin(tmp_path: Path) -> None:
+    """本地单用户 PIN 允许 6 位（050220），仍拒绝过短口令。"""
+    import argparse
+
+    import pytest
+
+    from nika.auth import SingleUserAuth
+    from nika.ops import _cmd_auth
+
+    ns = argparse.Namespace(
+        home=str(tmp_path), password="050220", auth_action="init"
+    )
+    assert _cmd_auth(ns, {}) == 0
+    auth = SingleUserAuth.from_file(tmp_path / "auth.json")
+    assert auth.login("127.0.0.1", "050220").token
+
+    bad = argparse.Namespace(
+        home=str(tmp_path), password="123", auth_action="init"
+    )
+    with pytest.raises(ValueError, match="6"):
+        _cmd_auth(bad, {})
+
+
+def test_telemetry_synthesized_before_turn_end() -> None:
+    """单步回复在 TURN_END 落库前也能从 ModelCallTrace 合成耗时/缓存页脚。"""
+    from nextloop import ModelCallTrace, ModelUsage, TimingSource
+
+    from nika.progress import telemetry_from_traces
+
+    call = ModelCallTrace(
+        session_id="s",
+        turn=1,
+        step=1,
+        attempt=1,
+        purpose="inference",
+        model="m",
+        status="success",
+        started_at=None,
+        ended_at=None,
+        duration_ms=2350.0,
+        timing_source=TimingSource.MEASURED,
+        finish_reason="stop",
+        output="ok",
+        usage=ModelUsage(
+            input_tokens=500, output_tokens=30, cached_input_tokens=400
+        ),
+        tool_call_count=0,
+        error=None,
+        retryable=None,
+        code=None,
+    )
+    footer = telemetry_from_traces([call], elapsed_ms=2350.0)
+    assert "2.4s" in footer and "1 步" in footer and "80%" in footer
+
+
+async def test_telemetry_reads_recovery_log_and_shows_model() -> None:
+    """遥测必须读完整事件流 load_recovery（load_surface 不含 attempt/turn）。"""
+    from nextloop import Event, EventType, NewEvent
+
+    from nika.progress import latest_turn_telemetry
+
+    events = [
+        NewEvent(event_type=EventType.TURN_START, turn=1, step=0),
+        NewEvent(event_type=EventType.STEP_START, turn=1, step=1),
+        NewEvent(
+            event_type=EventType.ASSISTANT_ATTEMPT,
+            turn=1,
+            step=1,
+            attempt=1,
+            payload={
+                "status": "started",
+                "purpose": "inference",
+                "model": "kimi-k2.8-highspeed",
+            },
+        ),
+        NewEvent(
+            event_type=EventType.ASSISTANT_ATTEMPT,
+            turn=1,
+            step=1,
+            attempt=1,
+            payload={
+                "status": "success",
+                "purpose": "inference",
+                "model": "kimi-k2.8-highspeed",
+                "finish_reason": "stop",
+                "output": "ok",
+                "duration_ms": 1513.0,
+                "tool_call_count": 0,
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 10,
+                    "cached_input_tokens": 0,
+                },
+            },
+        ),
+        NewEvent(
+            event_type=EventType.STEP_END,
+            turn=1,
+            step=1,
+            payload={"status": "final"},
+        ),
+        NewEvent(
+            event_type=EventType.TURN_END,
+            turn=1,
+            step=1,
+            payload={"status": "succeeded", "final_message_id": None},
+        ),
+    ]
+
+    persisted = [
+        Event(
+            session_id="s",
+            seq=seq,
+            turn=ev.turn,
+            step=ev.step,
+            attempt=ev.attempt,
+            writer_epoch=1,
+            event_id=ev.event_id,
+            event_type=ev.event_type,
+            surface_op=ev.surface_op,
+            payload=ev.payload,
+            occurred_at=(
+                "2026-12-04T00:00:00+00:00"
+                if seq <= 3
+                else "2026-12-04T00:00:01.513+00:00"
+            ),
+        )
+        for seq, ev in enumerate(events, 1)
+    ]
+
+    class _SurfaceOnlyStore:
+        async def load_surface(self, session_id: str) -> list[Any]:
+            del session_id
+            return []
+
+        async def load_recovery(self, session_id: str) -> Sequence[Event]:
+            assert session_id == "s"
+            return persisted
+
+    footer = await latest_turn_telemetry(_SurfaceOnlyStore(), "s")
+    assert footer.startswith("🐾")
+    assert "1.5s" in footer and "1 步" in footer
+    assert "kimi-k2.8-highspeed" in footer
+    assert "缓存 0%" not in footer

@@ -43,6 +43,7 @@ export function createComposerHooks(app) {
     newSession: () => app.nav.newSession(),
     applyTheme: (id) => app.applyTheme(id),
     slashCommands: () => app.slashDefs,
+    switchModel: (alias) => app.switchModel(alias),
     switchAgent: (spec) => {
       if (app.agentBar) {
         void app.agentBar.switchTo(spec);
@@ -101,6 +102,7 @@ export function createPaletteActions(app) {
       }
     },
     selectSource: (src) => app.nav.selectSource(src),
+    modelItems: () => app.modelPaletteItems(),
     refreshThreads: (q) => app.nav.refreshPalette(q),
     focusComposer: () => app.composer.focus(),
     clearComposer: () => app.composer.clear(),

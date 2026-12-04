@@ -24,6 +24,11 @@ export function buildSlashDefinitions(actions) {
       run: actions.focusWorkspace,
     },
     {
+      cmd: '/model',
+      desc: '切换当前分身模型 (/model k28)',
+      run: () => actions.openPalette('model'),
+    },
+    {
       cmd: '/archive',
       desc: '归档当前会话',
       run: actions.archiveCurrent,
@@ -62,6 +67,11 @@ export function buildRootCommands(getContext, actions) {
       label: '设置目标代码仓',
       hint: ctx.workspace || '本地',
       run: actions.focusWorkspace,
+    },
+    {
+      label: '切换当前分身模型',
+      hint: '/model',
+      run: () => actions.openPalette('model'),
     },
     {
       label: '按来源筛选会话',

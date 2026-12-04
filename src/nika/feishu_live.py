@@ -1011,11 +1011,13 @@ class FeishuCliEventBridge:
         self._process_lock = threading.Lock()
         self._processes: dict[str, subprocess.Popen[str]] = {}
         self.connected = False
+        self.card_actions_ready = False
 
     def start(self, main_loop: asyncio.AbstractEventLoop) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
+        self.card_actions_ready = False
         self._thread = threading.Thread(
             target=self._thread_main,
             args=(main_loop,),
@@ -1095,18 +1097,39 @@ class FeishuCliEventBridge:
     ) -> bool:
         return any(process.poll() is not None for process in processes.values())
 
-    def _wait_until_ready(
+    def _all_settled(
         self,
         processes: Mapping[str, subprocess.Popen[str]],
         ready: Mapping[str, threading.Event],
     ) -> bool:
-        while not self._stop_event.is_set() and not all(
-            event.is_set() for event in ready.values()
+        return all(
+            ready[key].is_set() or proc.poll() is not None
+            for key, proc in processes.items()
+        )
+
+    def _wait_until_ready(
+        self,
+        processes: Mapping[str, subprocess.Popen[str]],
+        ready: Mapping[str, threading.Event],
+    ) -> dict[str, subprocess.Popen[str]]:
+        while not self._stop_event.is_set() and not self._all_settled(
+            processes, ready
         ):
-            if self._any_process_exited(processes):
-                return False
             self._stop_event.wait(0.05)
-        return not self._stop_event.is_set()
+        alive = {
+            key: proc
+            for key, proc in processes.items()
+            if proc.poll() is None and ready[key].is_set()
+        }
+        for key, proc in processes.items():
+            if key not in alive:
+                logger.warning(
+                    "lark-cli %s unavailable (exit=%s); running degraded "
+                    "(check Feishu console event/callback subscription)",
+                    key,
+                    proc.poll(),
+                )
+        return alive
 
     def _wait_for_process_exit(
         self, processes: Mapping[str, subprocess.Popen[str]]
@@ -1147,11 +1170,16 @@ class FeishuCliEventBridge:
                 self._start_event_readers(
                     event_key, process, main_loop, ready[event_key]
                 )
-            self.connected = self._wait_until_ready(processes, ready)
+            alive = self._wait_until_ready(processes, ready)
+            self.card_actions_ready = _CLI_CARD_EVENT_KEY in alive
+            msg_ready = _CLI_MESSAGE_EVENT_KEY in alive
+            self.connected = msg_ready and not self._stop_event.is_set()
             if self.connected:
-                self._wait_for_process_exit(processes)
+                msg_proc = alive[_CLI_MESSAGE_EVENT_KEY]
+                self._wait_for_process_exit({_CLI_MESSAGE_EVENT_KEY: msg_proc})
         finally:
             self.connected = False
+            self.card_actions_ready = False
             self._shutdown_processes(processes)
             with self._process_lock:
                 self._processes = {}

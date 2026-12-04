@@ -57,6 +57,7 @@ class HttpDaemonDeps:
     attachments: AttachmentStore | None = None
     feishu_transport: Any | None = None
     feishu_allowlist: frozenset[str] = frozenset()
+    model_router: Any | None = None
     status_provider: Callable[[], dict[str, Any]] | None = None
     trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 

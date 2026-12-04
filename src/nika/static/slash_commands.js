@@ -25,6 +25,7 @@ export class SlashCommandRouter {
       '/theme': () => this.theme(arg),
       '/agent': () => this.agent(arg),
       '/ws': () => this.workspace(arg),
+      '/model': () => this.model(arg),
     };
     if (handlers[name]) {
       handlers[name]();
@@ -61,6 +62,14 @@ export class SlashCommandRouter {
       return;
     }
     this.hooks.openPalette('agent');
+  }
+
+  model(arg) {
+    if (arg && this.hooks.switchModel) {
+      this.hooks.switchModel(arg);
+      return;
+    }
+    this.hooks.openPalette('model');
   }
 
   workspace(arg) {

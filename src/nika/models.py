@@ -28,6 +28,7 @@ from nextloop import (
 )
 
 from .config import DEFAULT_MODEL_ALIAS, ModelEntry, NikaConfig, ProviderEntry
+from .model_routes import ModelRouteStore
 
 
 @dataclass(frozen=True)
@@ -104,11 +105,13 @@ class RoutingModelProvider:
         usage_recorder: UsageRecorder | None = None,
         daily_warn_usd: float = 0.0,
         budget_alert: BudgetAlertCallback | None = None,
+        route_store: ModelRouteStore | None = None,
     ) -> None:
         self._models = dict(models)
         self._backends = dict(backends)
         self._specialist = specialist
         self._model_alias = model_alias
+        self._route_store = route_store
         self._usage_recorder = usage_recorder
         self._daily_warn_usd = daily_warn_usd
         self._budget_alert = budget_alert
@@ -124,6 +127,7 @@ class RoutingModelProvider:
         usage_recorder: UsageRecorder | None = None,
         budget_alert: BudgetAlertCallback | None = None,
         factory: ProviderFactory = _default_provider_factory,
+        route_store: ModelRouteStore | None = None,
     ) -> RoutingModelProvider:
         """Build a RoutingModelProvider for one specialist from NikaConfig."""
         backends: dict[str, ModelProvider] = {}
@@ -156,6 +160,7 @@ class RoutingModelProvider:
             usage_recorder=usage_recorder,
             daily_warn_usd=config.budget.daily_warn_usd,
             budget_alert=budget_alert,
+            route_store=route_store,
         )
 
     def for_specialist(
@@ -170,9 +175,62 @@ class RoutingModelProvider:
             usage_recorder=self._usage_recorder,
             daily_warn_usd=self._daily_warn_usd,
             budget_alert=self._budget_alert,
+            route_store=self._route_store,
         )
         cloned._alerted_day = self._alerted_day
         return cloned
+
+    def current_alias(self) -> str:
+        """Resolve the effective alias, honoring live /model overrides."""
+        if self._route_store is not None:
+            override = self._route_store.get(self._specialist)
+            if override in self._backends:
+                return override
+        return self._model_alias
+
+    @property
+    def model_id(self) -> str | None:
+        """Expose the active model id so nextloop records it on attempts."""
+        entry = self._models.get(self.current_alias())
+        return entry.model_id if entry is not None else None
+
+    def describe_models(self) -> dict[str, Any]:
+        """Describe current and switchable models for IM and Web pickers."""
+        cur = self.current_alias()
+        entry = self._models.get(cur)
+        overridden = (
+            bool(self._route_store.get(self._specialist))
+            if self._route_store is not None
+            else False
+        )
+        return {
+            "specialist": self._specialist,
+            "model": cur,
+            "model_id": entry.model_id if entry is not None else cur,
+            "vision": bool(entry and entry.vision),
+            "override": overridden,
+            "available": [
+                {
+                    "alias": alias,
+                    "model_id": m.model_id,
+                    "vision": m.vision,
+                    "fallback": m.fallback,
+                }
+                for alias, m in self._models.items()
+                if alias in self._backends
+            ],
+        }
+
+    def switch_model(self, alias: str) -> dict[str, Any]:
+        """Persist a model override for this specialist; applies next turn."""
+        if self._route_store is None:
+            raise ValueError("model switching is not configured")
+        cleaned = alias.strip()
+        is_reset = cleaned in ("", "default", "reset")
+        if not is_reset and cleaned not in self._backends:
+            raise ValueError(f"unknown or unconfigured model alias '{alias}'")
+        self._route_store.set(self._specialist, cleaned)
+        return self.describe_models()
 
     def has_usable_backend(self) -> bool:
         """Return whether this specialist has a callable model/backend chain."""
@@ -197,7 +255,7 @@ class RoutingModelProvider:
     def _fallback_chain(self) -> list[tuple[str, ModelEntry, ModelProvider]]:
         chain: list[tuple[str, ModelEntry, ModelProvider]] = []
         seen: set[str] = set()
-        alias = self._model_alias
+        alias = self.current_alias()
         while alias and alias not in seen:
             seen.add(alias)
             model = self._models.get(alias)
@@ -263,7 +321,7 @@ class RoutingModelProvider:
         chain = self._fallback_chain()
         if not chain:
             raise ProviderError(
-                f"No configured provider for model alias '{self._model_alias}'"
+                f"No configured provider for model alias '{self.current_alias()}'"
             )
         last_err: ProviderError | None = None
         for idx, (_, model, backend) in enumerate(chain):

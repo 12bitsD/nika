@@ -267,7 +267,9 @@ class TaskDeliveryOwner:
             else ApprovalBrief()
         )
         telemetry = await latest_turn_telemetry(
-            self._deps.store, task.session_id
+            self._deps.store,
+            task.session_id,
+            elapsed_ms=self._bridge_elapsed_ms(),
         )
         await self._deps.event_bus.emit(
             thread_key=task.thread_key,
@@ -447,6 +449,14 @@ class TaskDeliveryOwner:
             header = f"**[{who}] 请求拍板**\n\n"
         return f"{header}{brief.render_markdown()}\n\n{body}".strip()
 
+    def _bridge_elapsed_ms(self) -> float | None:
+        bridge = self._card_bridge()
+        if bridge is None or not hasattr(bridge, "tracker"):
+            return None
+        tracker = bridge.tracker
+        spent = tracker._clock() - tracker._started_at
+        return max(0.0, spent * 1000)
+
     async def _card_footer(
         self, task: TaskRecord, body: str
     ) -> tuple[str, str]:
@@ -464,7 +474,9 @@ class TaskDeliveryOwner:
         telemetry = ""
         if not failure_or_pending(task):
             telemetry = await latest_turn_telemetry(
-                self._deps.store, task.session_id
+                self._deps.store,
+                task.session_id,
+                elapsed_ms=self._bridge_elapsed_ms(),
             )
         footer = "\n".join(
             p for p in [telemetry, *self._attachment_labels, *receipts] if p

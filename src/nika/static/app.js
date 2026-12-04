@@ -239,6 +239,65 @@ class NikaApp {
     this.composer.focus();
   }
 
+  async switchModel(alias, specialist = '') {
+    const tk = this.nav.curThread;
+    const role = specialist || this.composer.specialist || 'main';
+    const r = await this.api(
+      '/api/threads/' + encodeURIComponent(tk) + '/model',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: alias, specialist: role }),
+      },
+    );
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data.ok) {
+      this.feed.appendSystem(
+        '切模型失败: ' + (data.error || String(r.status)),
+        this.agentBar?.activeSessionId() || '',
+      );
+      return;
+    }
+    this.feed.appendSystem(
+      '🧠 ' + role + ' 模型 → ' + data.model + ' (' + data.model_id + ')',
+      this.agentBar?.activeSessionId() || '',
+    );
+  }
+
+  async modelPaletteItems() {
+    const tk = this.nav.curThread;
+    const role = this.composer.specialist || 'main';
+    const r = await this.api(
+      '/api/threads/' +
+        encodeURIComponent(tk) +
+        '/model?specialist=' +
+        encodeURIComponent(role),
+    );
+    if (!r.ok) {
+      return [
+        {
+          label: '模型路由不可用 (' + String(r.status) + ')',
+          hint: '',
+          run: () => {},
+        },
+      ];
+    }
+    const data = await r.json();
+    return (data.available || []).map((m) => ({
+      label:
+        (m.alias === data.model ? '● ' : '○ ') +
+        m.alias +
+        ' · ' +
+        m.model_id +
+        (m.alias === data.model ? ' (当前)' : ''),
+      hint: role + (m.vision ? ' · 视觉' : ''),
+      run: () => {
+        this.palette.close();
+        void this.switchModel(m.alias, role);
+      },
+    }));
+  }
+
   applyTheme(name) {
     const found = THEMES.find((t) => t.id === name) || THEMES[0];
     this.curTheme = found.id;

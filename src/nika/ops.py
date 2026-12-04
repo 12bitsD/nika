@@ -303,10 +303,10 @@ def _cmd_auth(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     password = (
         str(ns.password or "").strip()
         or _CliEnv(env).auth_password
-        or getpass.getpass("Nika Web password (min 8 chars): ")
+        or getpass.getpass("Nika Web password/PIN (min 6 chars): ")
     )
-    if len(password) < 8:
-        raise ValueError("Password must be at least 8 characters")
+    if len(password) < 6:
+        raise ValueError("Password/PIN must be at least 6 characters")
     auth_file = write_auth_hash(home / "auth.json", password)
     print(
         json.dumps(

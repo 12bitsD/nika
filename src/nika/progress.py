@@ -15,6 +15,7 @@ from nextloop import (
     EventType,
     PreviewEvent,
     PreviewKind,
+    TimingSource,
     ToolCallTrace,
     TraceRecord,
     TurnTrace,
@@ -522,35 +523,113 @@ class CardStepsBoard:
 def _cache_pct_label(usage: Any) -> str:
     if usage is None or not usage.input_tokens:
         return ""
-    if usage.cached_input_tokens is None:
+    if not usage.cached_input_tokens:
         return ""
     pct = round(100 * usage.cached_input_tokens / max(1, usage.input_tokens))
     return f"缓存 {pct}%"
 
 
 def format_turn_telemetry(trace: TurnTrace) -> str:
-    """Render compact `🐾 12.4s · 4 步 · 3 工具 · 缓存 91%` footer."""
+    """Render compact `🐾 12.4s · 4 步 · 3 工具 · 缓存 91% · model` footer."""
+    model = trace.model_calls[-1].model if trace.model_calls else None
     candidates = [
         format_duration_ms(trace.duration_ms),
         f"{trace.step_count} 步" if trace.step_count else "",
         f"{trace.tool_call_count} 工具" if trace.tool_call_count else "",
         _cache_pct_label(trace.usage),
         f"整理上下文 ×{trace.compaction_count}" if trace.compaction_count else "",
+        model or "",
     ]
     parts = [p for p in candidates if p]
     return f"🐾 {' · '.join(parts)}" if parts else ""
 
 
-async def latest_turn_telemetry(store: Any, session_id: str) -> str:
-    """Project the latest TurnTrace from session_events for delivery footers."""
-    from nextloop import project_traces
+def _calls_duration_ms(
+    calls: Sequence[Any], elapsed_ms: float | None
+) -> float | None:
+    if elapsed_ms is not None:
+        return elapsed_ms
+    from datetime import datetime
 
-    try:
-        traces = project_traces(await store.load_surface(session_id))
-    except Exception:  # noqa: BLE001
-        logger.debug("Turn telemetry unavailable", exc_info=True)
-        return ""
+    stamps = [
+        datetime.fromisoformat(s).timestamp()
+        for c in calls
+        for s in (c.started_at, c.ended_at)
+        if s
+    ]
+    if len(stamps) >= 2:
+        return max(0.0, (max(stamps) - min(stamps)) * 1000)
+    return sum(c.duration_ms or 0.0 for c in calls)
+
+
+def telemetry_from_traces(
+    traces: Sequence[TraceRecord], *, elapsed_ms: float | None = None
+) -> str:
+    """Build telemetry from TurnTrace, or synthesize from call traces."""
+    from nextloop import ModelCallTrace, ModelUsage
+
     for trace in reversed(traces):
         if isinstance(trace, TurnTrace):
             return format_turn_telemetry(trace)
-    return ""
+    calls = [
+        t
+        for t in traces
+        if isinstance(t, ModelCallTrace) and t.purpose == "inference"
+    ]
+    if not calls:
+        return ""
+    tools = [t for t in traces if isinstance(t, ToolCallTrace)]
+    inp = sum(c.usage.input_tokens or 0 for c in calls if c.usage)
+    out = sum(c.usage.output_tokens or 0 for c in calls if c.usage)
+    has_cache = any(
+        c.usage.cached_input_tokens is not None for c in calls if c.usage
+    )
+    cached = (
+        sum(c.usage.cached_input_tokens or 0 for c in calls if c.usage)
+        if has_cache
+        else None
+    )
+    timing = (
+        TimingSource.MEASURED
+        if elapsed_ms is not None
+        else TimingSource.EVENT_OBSERVED
+    )
+    synth = TurnTrace(
+        session_id=calls[-1].session_id,
+        turn=calls[-1].turn,
+        status="succeeded",
+        step_count=max(c.step for c in calls),
+        model_call_count=len(calls),
+        tool_call_count=len(tools),
+        rejected_batch_count=0,
+        compaction_count=0,
+        usage=ModelUsage(
+            input_tokens=inp, output_tokens=out, cached_input_tokens=cached
+        ),
+        final_content=None,
+        final_message_id=None,
+        error=None,
+        recovered=False,
+        started_at=None,
+        ended_at=None,
+        duration_ms=_calls_duration_ms(calls, elapsed_ms),
+        timing_source=timing,
+        model_calls=tuple(calls),
+        tool_calls=tuple(tools),
+    )
+    return format_turn_telemetry(synth)
+
+
+async def latest_turn_telemetry(
+    store: Any, session_id: str, *, elapsed_ms: float | None = None
+) -> str:
+    """Project turn telemetry from full session_events, including live turns."""
+    from nextloop import project_traces
+
+    loader = getattr(store, "load_recovery", None) or store.load_surface
+    try:
+        traces = project_traces(await loader(session_id))
+    except Exception:  # noqa: BLE001
+        logger.debug("Turn telemetry unavailable", exc_info=True)
+        return ""
+    return telemetry_from_traces(traces, elapsed_ms=elapsed_ms)
