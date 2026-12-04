@@ -501,6 +501,11 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
     if target.is_file():
         with target.open("rb") as fp:
             raw = tomllib.load(fp)
+    from .model_catalog import ModelCatalogStore
+
+    ModelCatalogStore(target.parent / "model_catalog.toml").apply_to_raw(
+        raw, base_default=DEFAULT_MODEL_ALIAS
+    )
     _reject_removed_sandbox_config(raw)
     runtime = _parse_runtime(_section(raw, "runtime"))
     asr_defaults = AsrConfig()

@@ -13,10 +13,11 @@ import asyncio
 import inspect
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 from nextloop import (
     AnthropicProvider,
     CandidateRequest,
@@ -28,6 +29,11 @@ from nextloop import (
 )
 
 from .config import DEFAULT_MODEL_ALIAS, ModelEntry, NikaConfig, ProviderEntry
+from .model_catalog import (
+    CatalogEntry,
+    ModelCatalogStore,
+    validate_catalog_entry,
+)
 from .model_routes import ModelRouteStore
 
 
@@ -47,6 +53,7 @@ class UsageEvent:
 UsageRecorder = Callable[[UsageEvent], Awaitable[float]]
 BudgetAlertCallback = Callable[[float, float], Awaitable[None]]
 ProviderFactory = Callable[[ProviderEntry, ModelEntry, str], ModelProvider]
+RemoteModelFetcher = Callable[[ProviderEntry, str], Awaitable[list[str]]]
 
 
 def _default_provider_factory(
@@ -65,6 +72,79 @@ def _default_provider_factory(
         api_key=api_key,
         timeout_seconds=entry.timeout_seconds,
     )
+
+
+async def _default_remote_fetcher(
+    entry: ProviderEntry,
+    api_key: str,
+    *,
+    client_factory: Callable[..., httpx.AsyncClient] = httpx.AsyncClient,
+) -> list[str]:
+    """List live model IDs from an OpenAI-compatible `{base_url}/models`."""
+    url = entry.base_url.rstrip("/") + "/models"
+    async with client_factory(timeout=10.0) as client:
+        resp = await client.get(
+            url, headers={"Authorization": f"Bearer {api_key}"}
+        )
+    if resp.status_code >= 400:
+        raise ValueError(
+            f"gateway /models returned HTTP {resp.status_code}"
+        )
+    data = resp.json().get("data", [])
+    if not isinstance(data, list):
+        return []
+    return sorted(
+        {
+            str(m["id"]).strip()
+            for m in data
+            if isinstance(m, Mapping) and m.get("id")
+        }
+    )
+
+
+def _build_backend(
+    entry: ProviderEntry,
+    model: ModelEntry,
+    api_key: str,
+    factory: ProviderFactory,
+) -> ModelProvider:
+    backend = factory(entry, model, api_key)
+    if not model.vision:
+        return backend
+    return VisionModelProvider(
+        backend,
+        vision=True,
+        protocol=entry.protocol,
+        base_url=entry.base_url,
+        api_key=api_key,
+        model_id=model.model_id,
+    )
+
+
+async def _close_one_backend(backend: ModelProvider) -> None:
+    close_fn = getattr(backend, "close", None) or getattr(
+        backend, "aclose", None
+    )
+    if close_fn is None:
+        return
+    result = close_fn()
+    if inspect.isawaitable(result):
+        await result
+
+
+@dataclass
+class _GraphState:
+    """Shared model/backend registry across all specialist clones."""
+
+    models: dict[str, ModelEntry]
+    backends: dict[str, ModelProvider]
+    providers: dict[str, ProviderEntry] = field(default_factory=dict)
+    env: Mapping[str, str] = field(default_factory=dict)
+    factory: ProviderFactory = _default_provider_factory
+    catalog_store: ModelCatalogStore | None = None
+    remote_fetcher: RemoteModelFetcher = _default_remote_fetcher
+    default_alias: str = DEFAULT_MODEL_ALIAS
+    base_default: str = DEFAULT_MODEL_ALIAS
 
 
 def estimate_cost_usd(model: ModelEntry, usage: ModelUsage | None) -> float:
@@ -106,9 +186,26 @@ class RoutingModelProvider:
         daily_warn_usd: float = 0.0,
         budget_alert: BudgetAlertCallback | None = None,
         route_store: ModelRouteStore | None = None,
+        providers: Mapping[str, ProviderEntry] | None = None,
+        env: Mapping[str, str] | None = None,
+        factory: ProviderFactory = _default_provider_factory,
+        catalog_store: ModelCatalogStore | None = None,
+        remote_fetcher: RemoteModelFetcher = _default_remote_fetcher,
+        _graph: _GraphState | None = None,
     ) -> None:
-        self._models = dict(models)
-        self._backends = dict(backends)
+        self._graph = _graph or _GraphState(
+            models=dict(models),
+            backends=dict(backends),
+            providers=dict(providers or {}),
+            env=env or {},
+            factory=factory,
+            catalog_store=catalog_store,
+            remote_fetcher=remote_fetcher,
+            default_alias=model_alias,
+            base_default=model_alias,
+        )
+        self._models = self._graph.models
+        self._backends = self._graph.backends
         self._specialist = specialist
         self._model_alias = model_alias
         self._route_store = route_store
@@ -128,6 +225,8 @@ class RoutingModelProvider:
         budget_alert: BudgetAlertCallback | None = None,
         factory: ProviderFactory = _default_provider_factory,
         route_store: ModelRouteStore | None = None,
+        catalog_store: ModelCatalogStore | None = None,
+        remote_fetcher: RemoteModelFetcher = _default_remote_fetcher,
     ) -> RoutingModelProvider:
         """Build a RoutingModelProvider for one specialist from NikaConfig."""
         backends: dict[str, ModelProvider] = {}
@@ -138,20 +237,11 @@ class RoutingModelProvider:
             api_key = env.get(p_entry.api_key_env, "").strip()
             if not api_key:
                 continue
-            backend = factory(p_entry, m_entry, api_key)
-            backends[alias] = (
-                VisionModelProvider(
-                    backend,
-                    vision=True,
-                    protocol=p_entry.protocol,
-                    base_url=p_entry.base_url,
-                    api_key=api_key,
-                    model_id=m_entry.model_id,
-                )
-                if m_entry.vision
-                else backend
+            backends[alias] = _build_backend(
+                p_entry, m_entry, api_key, factory
             )
         alias = configured_model_alias(config, specialist)
+        main_alias = configured_model_alias(config, "main")
         return cls(
             models=config.models,
             backends=backends,
@@ -161,6 +251,22 @@ class RoutingModelProvider:
             daily_warn_usd=config.budget.daily_warn_usd,
             budget_alert=budget_alert,
             route_store=route_store,
+            providers=config.providers,
+            env=env,
+            factory=factory,
+            catalog_store=catalog_store,
+            remote_fetcher=remote_fetcher,
+            _graph=_GraphState(
+                models=dict(config.models),
+                backends=backends,
+                providers=dict(config.providers),
+                env=env,
+                factory=factory,
+                catalog_store=catalog_store,
+                remote_fetcher=remote_fetcher,
+                default_alias=main_alias,
+                base_default=main_alias,
+            ),
         )
 
     def for_specialist(
@@ -176,6 +282,7 @@ class RoutingModelProvider:
             daily_warn_usd=self._daily_warn_usd,
             budget_alert=self._budget_alert,
             route_store=self._route_store,
+            _graph=self._graph,
         )
         cloned._alerted_day = self._alerted_day
         return cloned
@@ -186,6 +293,11 @@ class RoutingModelProvider:
             override = self._route_store.get(self._specialist)
             if override in self._backends:
                 return override
+        explicit = self._model_alias != self._graph.base_default
+        if explicit:
+            return self._model_alias
+        if self._graph.default_alias in self._backends:
+            return self._graph.default_alias
         return self._model_alias
 
     @property
@@ -231,6 +343,137 @@ class RoutingModelProvider:
             raise ValueError(f"unknown or unconfigured model alias '{alias}'")
         self._route_store.set(self._specialist, cleaned)
         return self.describe_models()
+
+    def _provider_and_key(self, name: str) -> tuple[ProviderEntry, str]:
+        cleaned = name.strip() or self._default_provider_name()
+        p_entry = self._graph.providers.get(cleaned)
+        if p_entry is None:
+            raise ValueError(f"unknown provider '{cleaned}'")
+        api_key = self._graph.env.get(p_entry.api_key_env, "").strip()
+        if not api_key:
+            raise ValueError(
+                f"provider '{cleaned}' missing API key "
+                f"({p_entry.api_key_env})"
+            )
+        return p_entry, api_key
+
+    def _default_provider_name(self) -> str:
+        cur = self._models.get(self.current_alias())
+        if cur is not None and cur.provider in self._graph.providers:
+            return cur.provider
+        return next(iter(self._graph.providers), "")
+
+    def catalog_info(self) -> dict[str, Any]:
+        """Describe all configured models and secret-safe provider metadata."""
+        return {
+            "default": self._graph.default_alias,
+            "models": [
+                {
+                    "alias": alias,
+                    "model_id": m.model_id,
+                    "provider": m.provider,
+                    "vision": m.vision,
+                    "fallback": m.fallback,
+                    "usable": alias in self._backends,
+                }
+                for alias, m in self._graph.models.items()
+            ],
+            "providers": [
+                {
+                    "name": p.name,
+                    "protocol": p.protocol,
+                    "base_url": p.base_url,
+                    "has_api_key": bool(
+                        self._graph.env.get(p.api_key_env, "").strip()
+                    ),
+                }
+                for p in self._graph.providers.values()
+            ],
+        }
+
+    async def upsert_model(
+        self,
+        alias: str,
+        *,
+        model_id: str,
+        provider: str = "",
+        vision: bool = False,
+        fallback: str = "",
+        input_cost_per_1m: float = 0.0,
+        output_cost_per_1m: float = 0.0,
+    ) -> dict[str, Any]:
+        """Add or update a model alias live across all specialists."""
+        clean = validate_catalog_entry(
+            CatalogEntry(
+                alias=alias,
+                provider=provider.strip() or self._default_provider_name(),
+                model_id=model_id,
+                fallback=fallback,
+                vision=vision,
+                input_cost_per_1m=input_cost_per_1m,
+                output_cost_per_1m=output_cost_per_1m,
+            )
+        )
+        p_entry, api_key = self._provider_and_key(clean.provider)
+        entry = ModelEntry(
+            alias=clean.alias,
+            provider=clean.provider,
+            model_id=clean.model_id,
+            fallback=clean.fallback,
+            vision=clean.vision,
+            input_cost_per_1m=clean.input_cost_per_1m,
+            output_cost_per_1m=clean.output_cost_per_1m,
+        )
+        backend = _build_backend(
+            p_entry, entry, api_key, self._graph.factory
+        )
+        old = self._backends.get(clean.alias)
+        self._models[clean.alias] = entry
+        self._backends[clean.alias] = backend
+        if self._graph.catalog_store is not None:
+            self._graph.catalog_store.upsert(clean)
+        if old is not None:
+            await _close_one_backend(old)
+        return self.for_specialist(
+            self._specialist, clean.alias
+        ).describe_models()
+
+    async def remove_model(self, alias: str) -> None:
+        """Remove an alias live, clear routes pointing to it, and persist."""
+        cleaned = alias.strip()
+        if cleaned not in self._models:
+            raise ValueError(f"unknown model alias '{alias}'")
+        usable = [a for a in self._models if a in self._backends]
+        if cleaned in self._backends and len(usable) <= 1:
+            raise ValueError("cannot remove the last usable model")
+        self._models.pop(cleaned, None)
+        old = self._backends.pop(cleaned, None)
+        if self._graph.default_alias == cleaned:
+            self._graph.default_alias = next(iter(self._backends), "")
+        if self._graph.catalog_store is not None:
+            self._graph.catalog_store.remove(cleaned)
+        if self._route_store is not None:
+            for role, mapped in self._route_store.all().items():
+                if mapped == cleaned:
+                    self._route_store.set(role, None)
+        if old is not None:
+            await _close_one_backend(old)
+
+    def set_default_model(self, alias: str) -> dict[str, Any]:
+        """Set the shared default model for all default-following roles."""
+        cleaned = alias.strip()
+        if cleaned not in self._backends:
+            raise ValueError(f"unknown or unconfigured model alias '{alias}'")
+        self._graph.default_alias = cleaned
+        if self._graph.catalog_store is not None:
+            self._graph.catalog_store.set_default(cleaned)
+        return self.catalog_info()
+
+    async def fetch_remote_models(self, provider: str = "") -> list[str]:
+        """Fetch live model IDs from the configured provider gateway."""
+        p_entry, api_key = self._provider_and_key(provider)
+        raw = await self._graph.remote_fetcher(p_entry, api_key)
+        return sorted({m.strip() for m in raw if m.strip()})
 
     def has_usable_backend(self) -> bool:
         """Return whether this specialist has a callable model/backend chain."""

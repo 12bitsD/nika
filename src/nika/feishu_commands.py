@@ -15,6 +15,9 @@ HELP_TEXT = (
     "- `/stop`：停止当前任务卡上的所有执行\n"
     "- `/agent [角色]`：查看或切换对话分身（如 `/agent coder`）\n"
     "- `/model [别名]`：查看或切换当前分身的模型（如 `/model k28`）\n"
+    "- `/model add <别名> <模型ID> [vision]`：新增模型并切换（免重启）\n"
+    "- `/model remote`：拉取网关可选模型列表\n"
+    "- `/model default <别名>` / `/model del <别名>`：设默认 / 删除模型\n"
     "- `/ws [目录]`：查看或切换当前工作区\n"
     "- `/archive`：归档当前话题\n"
     "- `/help`：查看本帮助"
@@ -114,6 +117,93 @@ def _model_router_for(scheduler: Any, ledger: Any) -> Any:
     return None
 
 
+async def _model_remote(router: Any) -> str:
+    try:
+        models = await router.fetch_remote_models()
+    except ValueError as exc:
+        return f"拉取失败：{exc}"
+    except Exception:  # noqa: BLE001
+        return "拉取失败：网关暂不可达，请稍后重试。"
+    if not models:
+        return "网关未返回可用模型。"
+    listed = " / ".join(f"`{m}`" for m in models[:30])
+    return (
+        f"🌐 网关可用模型（{len(models)} 个）：\n{listed}\n"
+        "添加用法：`/model add <别名> <模型ID> [vision]`"
+    )
+
+
+async def _model_add(
+    router: Any, target: Any, rest: list[str], role: str
+) -> str:
+    if len(rest) < 2:
+        return "用法：`/model add <别名> <模型ID> [vision]`"
+    alias, model_id = rest[0], rest[1]
+    flags = {f.lower() for f in rest[2:]}
+    try:
+        info = await router.upsert_model(
+            alias,
+            model_id=model_id,
+            vision=bool(flags & {"vision", "vl", "1", "true"}),
+            fallback="",
+        )
+        target.switch_model(alias)
+    except ValueError as exc:
+        return f"添加模型失败：{exc}"
+    return (
+        f"✅ 已新增模型 `{info['model']}`（{info['model_id']}）"
+        f"{' · 视觉' if info['vision'] else ''}，"
+        f"并把 {specialist_label(role)} 切到该模型，下一轮生效。"
+    )
+
+
+async def _model_default(router: Any, rest: list[str]) -> str:
+    if not rest:
+        return "用法：`/model default <别名>`"
+    try:
+        info = router.set_default_model(rest[0])
+    except ValueError as exc:
+        return f"设置默认失败：{exc}"
+    return f"🧠 默认模型已设为 `{info['default']}`（所有未单独指定模型的分身跟随）。"
+
+
+async def _model_remove(router: Any, rest: list[str]) -> str:
+    if not rest:
+        return "用法：`/model del <别名>`"
+    try:
+        await router.remove_model(rest[0])
+    except ValueError as exc:
+        return f"删除模型失败：{exc}"
+    return f"🗑 已删除模型别名 `{rest[0]}`（相关分身自动回退默认模型）。"
+
+
+def _model_status(target: Any, role: str) -> str:
+    info = target.describe_models()
+    options = " / ".join(
+        f"`{m['alias']}`（{m['model_id']}）" for m in info["available"]
+    )
+    cur = f"`{info['model']}`（{info['model_id']}）"
+    return (
+        f"🧠 当前 {specialist_label(role)} 模型：{cur}\n"
+        f"可切换：{options}\n用法：`/model <别名>` 切换 · "
+        "`/model remote` 查看网关模型 · `/model add <别名> <模型ID>` 新增"
+    )
+
+
+async def _model_subcommand(
+    router: Any, target: Any, sub: str, rest: list[str], role: str
+) -> str | None:
+    if sub in ("remote", "discover", "ls-remote"):
+        return await _model_remote(router)
+    if sub == "add":
+        return await _model_add(router, target, rest, role)
+    if sub == "default":
+        return await _model_default(router, rest)
+    if sub in ("del", "rm", "remove"):
+        return await _model_remove(router, rest)
+    return None
+
+
 async def _cmd_model(arg: str, tk: str, scheduler: Any, ledger: Any) -> str:
     router = _model_router_for(scheduler, ledger)
     if router is None:
@@ -122,16 +212,15 @@ async def _cmd_model(arg: str, tk: str, scheduler: Any, ledger: Any) -> str:
     if ledger is not None:
         role = (await ledger.get_focus_specialist(tk)) or "main"
     target = router.for_specialist(role, "fast")
+    parts = arg.split()
+    if parts:
+        handled = await _model_subcommand(
+            router, target, parts[0].lower(), parts[1:], role
+        )
+        if handled is not None:
+            return handled
     if not arg:
-        info = target.describe_models()
-        options = " / ".join(
-            f"`{m['alias']}`（{m['model_id']}）" for m in info["available"]
-        )
-        cur = f"`{info['model']}`（{info['model_id']}）"
-        return (
-            f"🧠 当前 {specialist_label(role)} 模型：{cur}\n"
-            f"可切换：{options}\n用法：`/model <别名>`（下轮生效）"
-        )
+        return _model_status(target, role)
     try:
         info = target.switch_model(arg)
     except ValueError as exc:

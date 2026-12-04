@@ -428,6 +428,7 @@ async def _log_budget_alert(total: float, warn: float) -> None:
 def _build_routing_provider_graph(
     config: NikaConfig, env: Mapping[str, str], ledger: NikaLedger
 ) -> tuple[RoutingModelProvider, Callable[[str], ModelProvider]]:
+    from ..model_catalog import ModelCatalogStore
     from ..model_routes import ModelRouteStore
 
     main = RoutingModelProvider.from_config(
@@ -438,6 +439,9 @@ def _build_routing_provider_graph(
         budget_alert=_log_budget_alert,
         route_store=ModelRouteStore(
             config.runtime.home_dir / "model_routes.toml"
+        ),
+        catalog_store=ModelCatalogStore(
+            config.runtime.home_dir / "model_catalog.toml"
         ),
     )
     if not main.has_usable_backend():

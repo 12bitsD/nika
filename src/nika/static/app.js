@@ -13,8 +13,12 @@ import {
   threadFromHash,
 } from './controls.js';
 import { hydrateIcons, setIconText } from './icons.js';
+import { ModelSettingsController } from './model_settings.js';
 import { CommandPalette } from './palette.js';
-import { buildSlashDefinitions } from './palette_items.js';
+import {
+  buildModelPaletteItems,
+  buildSlashDefinitions,
+} from './palette_items.js';
 import { ThreadSession } from './session.js';
 import {
   SidebarView,
@@ -154,6 +158,21 @@ class NikaApp {
       stopCurrent: () => byId(this.doc, IDS.stopBtn).click(),
       showHelp: () => this.showHelp(),
     });
+    this.modelSettings = new ModelSettingsController(this.doc, {}, {
+      api: this.api,
+      getSpecialist: () => this.composer.specialist || 'main',
+      notify: (msg) => this.feed.appendSystem(
+        msg,
+        this.agentBar?.activeSessionId() || '',
+      ),
+      focusComposer: () => this.composer.focus(),
+      onChanged: () => {
+        if (this.palette) {
+          this.palette._modelCache = [];
+        }
+        void this.syncModelChip();
+      },
+    });
   }
 
   isMobile() {
@@ -235,6 +254,7 @@ class NikaApp {
     byId(this.doc, IDS.appView).classList.remove('hidden');
     void this.nav.refresh();
     void this.loadStatus();
+    void this.syncModelChip();
     this.nav.open(this.nav.curThread);
     this.composer.focus();
   }
@@ -258,6 +278,7 @@ class NikaApp {
       );
       return;
     }
+    this.updateModelChip(data, role);
     this.feed.appendSystem(
       '🧠 ' + role + ' 模型 → ' + data.model + ' (' + data.model_id + ')',
       this.agentBar?.activeSessionId() || '',
@@ -283,19 +304,45 @@ class NikaApp {
       ];
     }
     const data = await r.json();
-    return (data.available || []).map((m) => ({
-      label:
-        (m.alias === data.model ? '● ' : '○ ') +
-        m.alias +
-        ' · ' +
-        m.model_id +
-        (m.alias === data.model ? ' (当前)' : ''),
-      hint: role + (m.vision ? ' · 视觉' : ''),
-      run: () => {
+    this.updateModelChip(data, role);
+    return buildModelPaletteItems(data, role, {
+      onSwitch: (alias) => {
         this.palette.close();
-        void this.switchModel(m.alias, role);
+        void this.switchModel(alias, role);
       },
-    }));
+      onConfigure: () => {
+        this.palette.close();
+        void this.modelSettings.open();
+      },
+    });
+  }
+
+  updateModelChip(data, role) {
+    const btn = byId(this.doc, 'modelBtn');
+    if (!btn || !data) {
+      return;
+    }
+    const active = this.composer.specialist || 'main';
+    if (active !== role) {
+      return;
+    }
+    const label = byId(this.doc, 'modelBtnLabel') || btn;
+    label.textContent = data.model || '模型';
+    btn.title =
+      '当前模型: ' + (data.model_id || data.model) + ' · 点击切换或配置 (/model)';
+  }
+
+  async syncModelChip() {
+    const role = this.composer.specialist || 'main';
+    const r = await this.api(
+      '/api/threads/' +
+        encodeURIComponent(this.nav.curThread) +
+        '/model?specialist=' +
+        encodeURIComponent(role),
+    ).catch(() => null);
+    if (r && r.ok) {
+      this.updateModelChip(await r.json(), role);
+    }
   }
 
   applyTheme(name) {

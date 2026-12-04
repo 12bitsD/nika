@@ -92,6 +92,30 @@ export function buildRootCommands(getContext, actions) {
   ];
 }
 
+export function buildModelPaletteItems(
+  data,
+  role,
+  { onSwitch, onConfigure },
+) {
+  const items = (data.available || []).map((m) => ({
+    label:
+      (m.alias === data.model ? '● ' : '○ ') +
+      m.alias +
+      ' · ' +
+      m.model_id +
+      (m.alias === data.model ? ' (当前)' : ''),
+    hint: role + (m.vision ? ' · 视觉' : ''),
+    run: () => onSwitch(m.alias),
+  }));
+  items.push({
+    section: '管理',
+    label: '＋ 配置模型…',
+    hint: '从网关添加 / 设默认',
+    run: () => onConfigure(),
+  });
+  return items;
+}
+
 export function buildStarterPaletteItems(onPick) {
   return STARTERS.map((s) => ({
     section: '快捷指令',

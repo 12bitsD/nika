@@ -153,6 +153,10 @@ export function bindConfigEvents(composer, palette, actions) {
   bindSearchInput(doc, IDS.sideSearch, actions);
   bindSearchInput(doc, IDS.mSearch, actions);
   doc.getElementById('paletteBtn').onclick = () => palette.open('root');
+  const modelBtn = doc.getElementById('modelBtn');
+  if (modelBtn) {
+    modelBtn.onclick = () => palette.open('model');
+  }
   doc.getElementById(IDS.threadTitleBtn).onclick = actions.openSessions;
   doc.getElementById(IDS.themeBtn).onclick = () => palette.open('theme');
   doc.getElementById('wsBtn').onclick = actions.focusWorkspace;

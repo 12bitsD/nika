@@ -103,6 +103,7 @@ export class ComposerController {
     const hideCursor =
       this.doc.activeElement === input || input.value.length > 0;
     this.cursor.classList.toggle('hidden', hideCursor);
+    input.parentNode?.classList.toggle('is-idle-empty', !hideCursor);
     this.hooks.onSlashInput(input.value);
   }
 

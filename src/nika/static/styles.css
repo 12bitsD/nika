@@ -763,8 +763,10 @@ a:hover { border-bottom-color: var(--accent); }
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .composer-box .icon-btn { width: 36px; height: 36px; flex-shrink: 0; }
+.composer-input-wrap { position: relative; flex: 1; min-width: 0; display: flex; align-items: flex-start; }
 #msgInput {
-  flex: 1;
+  display: block;
+  width: 100%;
   min-width: 0;
   background: transparent;
   border: 0;
@@ -772,13 +774,28 @@ a:hover { border-bottom-color: var(--accent); }
   color: var(--fg);
   font-family: var(--font-ui);
   font-size: 14px;
-  line-height: 1.6;
+  line-height: 22px;
   max-height: 180px;
   padding: 7px 2px;
   caret-color: var(--accent);
+  transition: padding-left var(--dur-1) var(--ease-out);
 }
+#msgInput:focus, #msgInput:focus-visible { outline: none; }
+.composer-input-wrap.is-idle-empty #msgInput { padding-left: 14px; }
 #msgInput::placeholder { color: var(--muted); }
-.block-cursor { width: 8px; height: 18px; margin: 9px 0 0 2px; background: var(--accent); opacity: 0.75; border-radius: 2px; animation: blink 1.2s steps(1) infinite; pointer-events: none; }
+.block-cursor {
+  position: absolute;
+  left: 2px;
+  top: 9px;
+  width: 8px;
+  height: 18px;
+  margin: 0;
+  background: var(--accent);
+  opacity: 0.75;
+  border-radius: 2px;
+  animation: blink 1.2s steps(1) infinite;
+  pointer-events: none;
+}
 .studio-statusbar { margin: 8px auto 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--muted); }
 .status-left, .status-right { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
 .status-chip {
@@ -932,7 +949,9 @@ button.status-chip:hover, label.status-chip:hover { background: var(--surface); 
   .decision-actions { width: 100%; justify-content: flex-end; }
   .decision-actions .btn { min-height: 44px; flex: 1; }
   .composer-box .icon-btn { width: 44px; height: 44px; }
-  #msgInput { font-size: 16px; }
+  #msgInput { font-size: 16px; line-height: 24px; padding: 10px 2px; }
+  .composer-input-wrap.is-idle-empty #msgInput { padding-left: 14px; }
+  .block-cursor { top: 13px; }
   .m-page {
     display: flex;
     flex-direction: column;
@@ -971,4 +990,49 @@ button.status-chip:hover, label.status-chip:hover { background: var(--surface); 
     transition: none !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Model catalog settings dialog */
+.model-cfg-overlay { z-index: 60; padding-top: 8vh; }
+.model-cfg-card {
+  width: 100%;
+  max-width: 640px;
+  max-height: 84vh;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-pop);
+  padding: 20px;
+  display: grid;
+  gap: 16px;
+}
+.model-cfg-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.model-cfg-title { font-size: 16px; font-weight: 600; margin-bottom: 4px; }
+.model-cfg-form { display: grid; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.model-cfg-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.model-cfg-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
+.model-cfg-grid .field-label { display: grid; gap: 5px; }
+.model-cfg-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.model-cfg-check { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--fg-dim); }
+.model-cfg-status { font-size: 12.5px; min-height: 18px; }
+.model-cfg-list-wrap { display: grid; gap: 8px; }
+.model-cfg-list { display: grid; gap: 6px; }
+.model-cfg-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  font-size: 12.5px;
+}
+.model-cfg-meta { word-break: break-all; }
+.model-cfg-actions { display: flex; gap: 4px; flex-shrink: 0; }
+@media (max-width: 760px) {
+  .model-cfg-grid { grid-template-columns: 1fr; }
+  .model-cfg-row { flex-direction: column; align-items: stretch; }
+  .model-cfg-actions { justify-content: flex-end; }
 }

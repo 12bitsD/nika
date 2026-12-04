@@ -26,6 +26,7 @@ from .http_errors import (
     ERR_ATTACHMENTS_UNAVAILABLE,
     ERR_INVALID_JSON,
 )
+from .http_model_api import _resolve_model_router
 from .http_sse import (
     _event_wire_dict,
     _parse_after_seq,
@@ -333,7 +334,8 @@ class ClientThreadApi:
         deny = _require_web_auth(deps, request)
         if deny is not None:
             return deny
-        if deps.model_router is None:
+        router = _resolve_model_router(deps)
+        if router is None:
             return JSONResponse(
                 {"error": "model_routing_unavailable"}, status_code=503
             )
@@ -341,7 +343,7 @@ class ClientThreadApi:
         role = await self._focused_role(
             tk, request.query_params.get("specialist", "")
         )
-        target = deps.model_router.for_specialist(role, "fast")
+        target = router.for_specialist(role, "fast")
         return JSONResponse(target.describe_models())
 
     async def post_model(self, request: Request) -> Response:
@@ -349,7 +351,8 @@ class ClientThreadApi:
         deny = _require_web_auth(deps, request)
         if deny is not None:
             return deny
-        if deps.model_router is None:
+        router = _resolve_model_router(deps)
+        if router is None:
             return JSONResponse(
                 {"error": "model_routing_unavailable"}, status_code=503
             )
@@ -365,9 +368,7 @@ class ClientThreadApi:
         role = await self._focused_role(tk, _str_field(payload, "specialist"))
         alias = _str_field(payload, "model")
         try:
-            info = deps.model_router.for_specialist(role, "fast").switch_model(
-                alias
-            )
+            info = router.for_specialist(role, "fast").switch_model(alias)
         except ValueError as exc:
             return JSONResponse(
                 {"ok": False, "error": str(exc)}, status_code=400
