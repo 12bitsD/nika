@@ -218,9 +218,9 @@ try {
         <button type="button" id="modelCfgRemoteBtn" class="ghost-btn sm">从网关拉取模型列表</button>
       </div>
       <div class="model-cfg-grid">
-        <label class="field-label">模型 ID
-          <input id="modelCfgId" class="text-input" list="remoteModelList" placeholder="如 kimi-k3 / deepseek-v4.1-flash" autocomplete="off" />
-          <datalist id="remoteModelList"></datalist>
+        <label class="field-label model-cfg-id-field">模型 ID
+          <input id="modelCfgId" class="text-input" placeholder="选择或输入模型 ID，如 kimi-k3" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="modelCfgSuggest" aria-autocomplete="list" />
+          <div id="modelCfgSuggest" class="model-cfg-suggest hidden" role="listbox" aria-label="网关可选模型"></div>
         </label>
         <label class="field-label">别名（/model 切换用）
           <input id="modelCfgAlias" class="text-input" placeholder="如 k3" autocomplete="off" />

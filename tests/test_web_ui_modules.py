@@ -1985,7 +1985,7 @@ def test_web_model_settings_controller_and_palette_entry() -> None:
         "const opened = !fakeDoc.getElementById('modelCfgOverlay').classList.contains('hidden');\n"
         "const rowText = fakeDoc.getElementById('modelCfgList').textContent;\n"
         "await ctl.loadRemote();\n"
-        "const remoteCount = fakeDoc.getElementById('remoteModelList').children.length;\n"
+        "const remoteCount = ctl.remoteModels.length;\n"
         "fakeDoc.getElementById('modelCfgId').value = 'kimi-k3';\n"
         "ctl.onModelIdInput();\n"
         "const autoAlias = fakeDoc.getElementById('modelCfgAlias').value;\n"
@@ -2093,3 +2093,68 @@ def test_composer_block_cursor_anchored_to_input_wrap() -> None:
         "process.stdout.write(JSON.stringify({ idle, focused, typed }));"
     )
     assert out == {"idle": True, "focused": True, "typed": True}
+
+
+def test_web_model_suggest_dropdown_anchored_and_keyboard() -> None:
+    """网关模型下拉挂在输入框下方（不用原生 datalist），支持过滤与键盘。"""
+    from support import REPO_ROOT
+
+    index_path = REPO_ROOT / "src/nika/static/index.html"
+    html = index_path.read_text(encoding="utf-8")
+    assert "<datalist" not in html and 'list="remoteModelList"' not in html
+    assert 'id="modelCfgSuggest"' in html
+
+    out = _run_node(
+        "import { ModelSettingsController } from "
+        f"'{_STATIC}model_settings.js';\n"
+        "const remote = [\n"
+        "  'kimi-k3', 'gpt-6-sol', 'gpt-6.2-sol', 'gpt-6-luna', 'gpt-5.5'\n"
+        "];\n"
+        "const api = async (url) => {\n"
+        "  if (url.startsWith('/api/models/remote')) {\n"
+        "    return { ok: true, json: async () => ({ ok: true, models: remote }) };\n"
+        "  }\n"
+        "  return { ok: true, json: async () => ({ ok: true, default: 'fast', providers: [{ name: 'p' }], models: [{ alias: 'fast', model_id: 'm', provider: 'p' }] }) };\n"
+        "};\n"
+        "const ctl = new ModelSettingsController(fakeDoc, {}, { api });\n"
+        "await ctl.open();\n"
+        "await ctl.loadRemote();\n"
+        "const suggest = ctl.els.suggest;\n"
+        "const openAfterLoad = !suggest.classList.contains('hidden');\n"
+        "const loadedCount = suggest.children.length;\n"
+        "ctl.els.modelId.value = 'gpt-6';\n"
+        "ctl.onModelIdInput();\n"
+        "const filtered = suggest.children.map((c) => c.dataset.value || c.textContent);\n"
+        "const noop = () => {};\n"
+        "ctl.handleIdKey({ key: 'ArrowDown', preventDefault: noop });\n"
+        "ctl.handleIdKey({ key: 'Enter', preventDefault: noop });\n"
+        "const pickedId = ctl.els.modelId.value;\n"
+        "const pickedAlias = ctl.els.alias.value;\n"
+        "const closedAfterPick = suggest.classList.contains('hidden');\n"
+        "ctl.els.modelId.value = 'custom/xyz-1';\n"
+        "ctl._aliasTouched = true;\n"
+        "ctl.onModelIdInput();\n"
+        "const customShown = suggest.textContent.includes('custom/xyz-1');\n"
+        "let stopped = false;\n"
+        "ctl.els.overlay.listeners.keydown({ key: 'Escape', preventDefault: noop, stopPropagation: () => { stopped = true; } });\n"
+        "const esc1DropdownClosed = suggest.classList.contains('hidden');\n"
+        "const esc1ModalStillOpen = ctl.isOpen();\n"
+        "ctl.els.overlay.listeners.keydown({ key: 'Escape', preventDefault: noop, stopPropagation: noop });\n"
+        "const esc2ModalClosed = !ctl.isOpen();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  openAfterLoad, loadedCount, filtered, pickedId, pickedAlias,\n"
+        "  closedAfterPick, customShown, stopped, esc1DropdownClosed,\n"
+        "  esc1ModalStillOpen, esc2ModalClosed,\n"
+        "}));"
+    )
+    assert out["openAfterLoad"] is True
+    assert out["loadedCount"] == 5
+    assert out["filtered"] == ["gpt-6-sol", "gpt-6.2-sol", "gpt-6-luna"]
+    assert out["pickedId"] == "gpt-6.2-sol"
+    assert out["pickedAlias"] == "gpt-6.2-sol"
+    assert out["closedAfterPick"] is True
+    assert out["customShown"] is True
+    assert out["stopped"] is True
+    assert out["esc1DropdownClosed"] is True
+    assert out["esc1ModalStillOpen"] is True
+    assert out["esc2ModalClosed"] is True

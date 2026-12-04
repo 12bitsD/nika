@@ -6,7 +6,7 @@ const DEFAULT_IDS = {
   provider: 'modelCfgProvider',
   vision: 'modelCfgVision',
   fallback: 'modelCfgFallback',
-  remoteList: 'remoteModelList',
+  suggest: 'modelCfgSuggest',
   status: 'modelCfgStatus',
   closeBtn: 'modelCfgCloseBtn',
   saveBtn: 'modelCfgSaveBtn',
@@ -43,12 +43,18 @@ export class ModelSettingsController {
       this.els[key] = els[key] || doc.getElementById(id);
     });
     this.data = { default: '', models: [], providers: [] };
+    this.remoteModels = [];
+    this.suggestIndex = 0;
     this._aliasTouched = false;
     this.bind();
   }
 
   isOpen() {
     return !this.els.overlay.classList.contains('hidden');
+  }
+
+  isSuggestOpen() {
+    return !this.els.suggest.classList.contains('hidden');
   }
 
   bind() {
@@ -63,18 +69,42 @@ export class ModelSettingsController {
       this._aliasTouched = true;
     });
     this.els.modelId.addEventListener('input', () => this.onModelIdInput());
-    this.els.overlay.addEventListener('mousedown', (e) => {
-      if (e.target === this.els.overlay) {
-        this.close();
+    this.els.modelId.addEventListener('focus', () => {
+      if (this.remoteModels.length) {
+        this.openSuggest();
       }
+    });
+    this.els.modelId.addEventListener('keydown', (e) => this.handleIdKey(e));
+    this.els.overlay.addEventListener('mousedown', (e) => {
+      this.handleOverlayMouseDown(e);
     });
     this.els.overlay.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation?.();
-        this.close();
-      }
+      this.handleOverlayKeyDown(e);
     });
+  }
+
+  handleOverlayMouseDown(e) {
+    const insideSuggest =
+      e.target === this.els.modelId || this.els.suggest.contains?.(e.target);
+    if (!insideSuggest) {
+      this.closeSuggest();
+    }
+    if (e.target === this.els.overlay) {
+      this.close();
+    }
+  }
+
+  handleOverlayKeyDown(e) {
+    if (e.key !== 'Escape') {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation?.();
+    if (this.isSuggestOpen()) {
+      this.closeSuggest();
+    } else {
+      this.close();
+    }
   }
 
   setStatus(msg, isError = false) {
@@ -86,12 +116,115 @@ export class ModelSettingsController {
     return (this.data.models || []).map((m) => m.alias);
   }
 
-  onModelIdInput() {
+  syncAlias() {
     if (!this._aliasTouched) {
       this.els.alias.value = suggestAlias(
         this.els.modelId.value,
         this.existingAliases(),
       );
+    }
+  }
+
+  onModelIdInput() {
+    this.syncAlias();
+    if (this.remoteModels.length) {
+      this.openSuggest();
+    } else {
+      this.closeSuggest();
+    }
+  }
+
+  suggestValues() {
+    const raw = this.els.modelId.value.trim();
+    const q = raw.toLowerCase();
+    if (!q) {
+      return this.remoteModels;
+    }
+    const hits = this.remoteModels.filter((id) =>
+      id.toLowerCase().includes(q),
+    );
+    return hits.length ? hits : [raw];
+  }
+
+  openSuggest() {
+    if (!this.remoteModels.length) {
+      return;
+    }
+    this.suggestIndex = 0;
+    this.els.suggest.classList.remove('hidden');
+    this.els.modelId.setAttribute('aria-expanded', 'true');
+    this.renderSuggest();
+  }
+
+  closeSuggest() {
+    this.els.suggest.classList.add('hidden');
+    this.els.modelId.setAttribute('aria-expanded', 'false');
+  }
+
+  renderSuggest() {
+    const box = this.els.suggest;
+    box.textContent = '';
+    const raw = this.els.modelId.value.trim();
+    const values = this.suggestValues();
+    values.forEach((id, i) => {
+      const isCustom = !this.remoteModels.includes(id);
+      const row = this.doc.createElement('div');
+      row.className =
+        'model-cfg-suggest-item' +
+        (isCustom ? ' custom' : '') +
+        (i === this.suggestIndex ? ' active' : '');
+      row.dataset.value = id;
+      row.setAttribute('role', 'option');
+      row.textContent = isCustom ? '使用自定义模型 ID: ' + id : id;
+      row.onmousedown = (e) => {
+        e.preventDefault();
+        this.pickRemote(id);
+      };
+      box.appendChild(row);
+    });
+  }
+
+  pickRemote(id) {
+    if (!id) {
+      return;
+    }
+    this.els.modelId.value = id;
+    this.syncAlias();
+    this.closeSuggest();
+    this.els.alias.focus();
+  }
+
+  moveSuggest(delta) {
+    const count = this.els.suggest.children.length;
+    if (!count) {
+      return;
+    }
+    this.suggestIndex = (this.suggestIndex + delta + count) % count;
+    this.renderSuggest();
+    this.els.suggest.children[this.suggestIndex]?.scrollIntoView?.({
+      block: 'nearest',
+    });
+  }
+
+  handleIdKey(e) {
+    if (!this.isSuggestOpen()) {
+      if (e.key === 'ArrowDown' && this.remoteModels.length) {
+        e.preventDefault();
+        this.openSuggest();
+      }
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      this.moveSuggest(e.key === 'ArrowDown' ? 1 : -1);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const active = this.els.suggest.children[this.suggestIndex];
+      this.pickRemote(active?.dataset.value || this.els.modelId.value.trim());
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation?.();
+      this.closeSuggest();
     }
   }
 
@@ -121,6 +254,7 @@ export class ModelSettingsController {
   }
 
   close() {
+    this.closeSuggest();
     this.els.overlay.classList.add('hidden');
     this.hooks.focusComposer?.();
   }
@@ -225,18 +359,12 @@ export class ModelSettingsController {
       this.setStatus('拉取失败: ' + (data.error || String(r.status)), true);
       return;
     }
-    const dl = this.els.remoteList;
-    dl.textContent = '';
-    (data.models || []).forEach((id) => {
-      const opt = this.doc.createElement('option');
-      opt.value = id;
-      dl.appendChild(opt);
-    });
+    this.remoteModels = data.models || [];
+    this.openSuggest();
     this.setStatus(
-      '已拉取 ' + String((data.models || []).length) +
-        ' 个网关模型：在「模型 ID」输入框下拉选择或直接输入。',
+      '已拉取 ' + String(this.remoteModels.length) +
+        ' 个网关模型：输入关键字过滤，↑↓ 选择，也可直接填写自定义 ID。',
     );
-    this.els.modelId.focus();
   }
 
   async save() {
