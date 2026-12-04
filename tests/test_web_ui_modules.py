@@ -2158,3 +2158,61 @@ def test_web_model_suggest_dropdown_anchored_and_keyboard() -> None:
     assert out["esc1DropdownClosed"] is True
     assert out["esc1ModalStillOpen"] is True
     assert out["esc2ModalClosed"] is True
+
+
+def test_web_remote_models_render_visible_section_and_survive_refresh() -> (
+    None
+):
+    """拉取后展示常驻网关模型列表，一键填入，保存后保留且不挡提示。"""
+    import re
+
+    from support import REPO_ROOT
+
+    index_path = REPO_ROOT / "src/nika/static/index.html"
+    html = index_path.read_text(encoding="utf-8")
+    status_pos = html.index('id="modelCfgStatus"')
+    grid_pos = html.index('class="model-cfg-grid"')
+    assert status_pos < grid_pos, "status hint must sit above the dropdown zone"
+    assert 'id="modelCfgRemoteSection"' in html
+    assert 'id="modelCfgRemoteList"' in html
+
+    out = _run_node(
+        "import { ModelSettingsController } from "
+        f"'{_STATIC}model_settings.js';\n"
+        "let saved = false;\n"
+        "const api = async (url, opt = {}) => {\n"
+        "  if (url.startsWith('/api/models/remote')) {\n"
+        "    return { ok: true, json: async () => ({ ok: true, models: ['kimi-k3', 'gpt-6.2-sol'] }) };\n"
+        "  }\n"
+        "  if (opt.method === 'PUT') {\n"
+        "    saved = true;\n"
+        "  }\n"
+        "  const models = [{ alias: 'fast', model_id: 'kimi-k3.1-pro', provider: 'p' }];\n"
+        "  if (saved) {\n"
+        "    models.push({ alias: 'k3', model_id: 'kimi-k3', provider: 'p' });\n"
+        "  }\n"
+        "  return { ok: true, json: async () => ({ ok: true, default: 'fast', providers: [{ name: 'p' }], models }) };\n"
+        "};\n"
+        "const ctl = new ModelSettingsController(fakeDoc, {}, { api });\n"
+        "await ctl.open();\n"
+        "const hiddenBefore = ctl.els.remoteSection.classList.contains('hidden');\n"
+        "await ctl.loadRemote();\n"
+        "ctl.closeSuggest();\n"
+        "const visibleAfterLoad = !ctl.els.remoteSection.classList.contains('hidden');\n"
+        "const rowCount = ctl.els.remoteList.children.length;\n"
+        "const btnLabel = ctl.els.remoteBtn.textContent;\n"
+        "ctl.pickRemote('kimi-k3');\n"
+        "await ctl.save();\n"
+        "const stillVisibleAfterSave = !ctl.els.remoteSection.classList.contains('hidden');\n"
+        "const listTextAfterSave = ctl.els.remoteList.textContent;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  hiddenBefore, visibleAfterLoad, rowCount, btnLabel,\n"
+        "  stillVisibleAfterSave, listTextAfterSave,\n"
+        "}));"
+    )
+    assert out["hiddenBefore"] is True
+    assert out["visibleAfterLoad"] is True
+    assert out["rowCount"] == 2
+    assert "30" not in out["btnLabel"] and "2" in out["btnLabel"]
+    assert out["stillVisibleAfterSave"] is True
+    assert re.search(r"kimi-k3.*已配置", out["listTextAfterSave"])
