@@ -619,13 +619,7 @@ async def serve_async(
                 status_provider=_status_provider,
                 feishu_allowlist=allowlist,
                 feishu_transport=tx,
-                model_router=(
-                    resources.active_provider
-                    if isinstance(
-                        resources.active_provider, RoutingModelProvider
-                    )
-                    else None
-                ),
+                model_router=lambda: resources.active_provider,
             )
             listener.start()
             loop.add_signal_handler(signal.SIGHUP, _reload_config)

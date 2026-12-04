@@ -2714,3 +2714,395 @@ async def test_telemetry_reads_recovery_log_and_shows_model() -> None:
     assert "1.5s" in footer and "1 步" in footer
     assert "kimi-k2.8-highspeed" in footer
     assert "缓存 0%" not in footer
+
+
+def test_model_catalog_store_roundtrip_and_validation(tmp_path: Path) -> None:
+    """模型目录原子落盘（0600）、增删改与默认模型持久化、非法输入拒绝。"""
+    import os
+
+    import pytest
+
+    from nika.model_catalog import CatalogEntry, ModelCatalogStore
+
+    path = tmp_path / "model_catalog.toml"
+    store = ModelCatalogStore(path)
+    empty = store.load()
+    assert empty.entries == {} and empty.default == ""
+
+    entry = CatalogEntry(
+        alias="k3",
+        provider="free_tokens",
+        model_id="kimi-k3",
+        vision=True,
+        fallback="fast",
+        input_cost_per_1m=1.5,
+        output_cost_per_1m=6.0,
+    )
+    store.upsert(entry)
+    store.set_default("k3")
+    assert (os.stat(path).st_mode & 0o777) == 0o600
+
+    reloaded = ModelCatalogStore(path).load()
+    assert reloaded.entries == {"k3": entry}
+    assert reloaded.default == "k3"
+    assert reloaded.removed == frozenset()
+
+    store.remove("k3")
+    after_rm = store.load()
+    assert "k3" not in after_rm.entries
+    assert "k3" in after_rm.removed
+    assert after_rm.default == ""
+
+    with pytest.raises(ValueError, match="alias"):
+        store.upsert(
+            CatalogEntry(alias="bad alias!", provider="p", model_id="m")
+        )
+    with pytest.raises(ValueError, match="model_id"):
+        store.upsert(CatalogEntry(alias="ok", provider="p", model_id="  "))
+
+    dotted = CatalogEntry(
+        alias="gpt-6.2-sol", provider="free_tokens", model_id="gpt-6.2-sol"
+    )
+    store.upsert(dotted)
+    assert store.load().entries["gpt-6.2-sol"] == dotted
+
+
+def test_load_nika_config_merges_model_catalog_overlay(tmp_path: Path) -> None:
+    """load_nika_config 合并 model_catalog.toml：新增、删除墓碑、默认继承。"""
+    from nika.config import load_nika_config
+    from nika.model_catalog import CatalogEntry, ModelCatalogStore
+    from nika.models import configured_model_alias
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        "[providers.free_tokens]\n"
+        'protocol = "openai"\n'
+        'base_url = "https://gateway.example.com/v1"\n'
+        'api_key_env = "NIKA_FREE_TOKENS_API_KEY"\n'
+        "[models.fast]\n"
+        'provider = "free_tokens"\n'
+        'model_id = "kimi-k3.1-pro"\n'
+        "[models.k28]\n"
+        'provider = "free_tokens"\n'
+        'model_id = "kimi-k2.8-highspeed"\n'
+        "[specialists.main]\n"
+        'model = "fast"\n'
+        "[specialists.coder]\n"
+        'model = "k28"\n',
+        encoding="utf-8",
+    )
+    store = ModelCatalogStore(tmp_path / "model_catalog.toml")
+    store.upsert(
+        CatalogEntry(alias="k3", provider="free_tokens", model_id="kimi-k3")
+    )
+    store.set_default("k3")
+    store.remove("k28")
+
+    cfg = load_nika_config(cfg_path)
+    assert set(cfg.models) == {"fast", "k3"}
+    assert cfg.specialists["main"].model == "k3"
+    assert configured_model_alias(cfg, "main") == "k3"
+    assert configured_model_alias(cfg, "coder") == "k3"
+    assert configured_model_alias(cfg, "eval") == "k3"
+
+
+async def test_routing_provider_live_model_crud_and_remote_fetch(
+    tmp_path: Path,
+) -> None:
+    """免重启配模型：新增别名所有分身立即可见、拉网关模型、设默认、删除回退。"""
+    from dataclasses import replace
+
+    import httpx
+    import pytest
+
+    from nika.config import ModelEntry, ProviderEntry, load_nika_config
+    from nika.model_catalog import ModelCatalogStore
+    from nika.model_routes import ModelRouteStore
+    from nika.models import RoutingModelProvider
+
+    cfg = replace(
+        load_nika_config(tmp_path / "absent.toml"),
+        providers={
+            "free_tokens": ProviderEntry(
+                name="free_tokens",
+                protocol="openai",
+                base_url="https://gateway.example.com/v1",
+                api_key_env="KTH_KEY",
+            )
+        },
+        models={
+            "fast": ModelEntry(
+                alias="fast", provider="free_tokens", model_id="kimi-k3.1-pro"
+            )
+        },
+    )
+    seen_ids: list[str] = []
+
+    def _factory(
+        p: ProviderEntry, m: ModelEntry, key: str
+    ) -> StaticModelProvider:
+        del p, key
+        seen_ids.append(m.model_id)
+        return StaticModelProvider(m.model_id)
+
+    async def _remote(p: ProviderEntry, key: str) -> list[str]:
+        assert p.name == "free_tokens" and key == "secret"
+        return ["kimi-k3", "coding-model-1201", "kimi-k3"]
+
+    catalog = ModelCatalogStore(tmp_path / "model_catalog.toml")
+    routes = ModelRouteStore(tmp_path / "model_routes.toml")
+    main = RoutingModelProvider.from_config(
+        cfg,
+        {"KTH_KEY": "secret"},
+        factory=_factory,
+        remote_fetcher=_remote,
+        route_store=routes,
+        catalog_store=catalog,
+    )
+    coder = main.for_specialist("coder", "fast")
+
+    remote = await main.fetch_remote_models()
+    assert remote == ["coding-model-1201", "kimi-k3"]
+
+    info = await main.upsert_model(
+        "k3", model_id="kimi-k3", vision=True, fallback="fast"
+    )
+    assert info["model"] == "k3"
+    assert "kimi-k3" in seen_ids
+    assert {m["alias"] for m in coder.describe_models()["available"]} == {
+        "fast",
+        "k3",
+    }
+    assert catalog.load().entries["k3"].vision is True
+
+    main.set_default_model("k3")
+    assert main.current_alias() == "k3"
+    assert coder.current_alias() == "k3"
+    assert main.model_id == "kimi-k3"
+
+    coder.switch_model("k3")
+    await main.remove_model("k3")
+    assert "k3" not in main.describe_models()["available"]
+    assert routes.get("coder") == ""
+    assert coder.current_alias() == "fast"
+    with pytest.raises(ValueError, match="last usable"):
+        await main.remove_model("fast")
+
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(
+            200, json={"data": [{"id": "gpt-6.2-sol"}, {"id": "grok-4.7"}]}
+        )
+    )
+    from nika.models import _default_remote_fetcher
+
+    listed = await _default_remote_fetcher(
+        cfg.providers["free_tokens"],
+        "secret",
+        client_factory=lambda **kw: httpx.AsyncClient(
+            transport=transport, **kw
+        ),
+    )
+    assert listed == ["gpt-6.2-sol", "grok-4.7"]
+
+
+async def test_http_model_catalog_crud_api(tmp_path: Path) -> None:
+    """Web /api/models 支持目录查询、拉网关列表、新增、设默认、删除且不泄密。"""
+    from dataclasses import replace
+
+    import httpx
+
+    from nika.auth import SingleUserAuth
+    from nika.config import (
+        ModelEntry,
+        ProviderEntry,
+        load_nika_config,
+    )
+    from nika.http_app import HttpDaemonDeps, create_http_app
+    from nika.model_catalog import ModelCatalogStore
+    from nika.model_routes import ModelRouteStore
+    from nika.models import RoutingModelProvider
+
+    cfg = replace(
+        load_nika_config(tmp_path / "absent.toml"),
+        providers={
+            "free_tokens": ProviderEntry(
+                name="free_tokens",
+                protocol="openai",
+                base_url="https://gateway.example.com/v1",
+                api_key_env="KTH_KEY",
+            )
+        },
+        models={
+            "fast": ModelEntry(
+                alias="fast", provider="free_tokens", model_id="kimi-k3.1-pro"
+            )
+        },
+    )
+
+    async def _remote(p: ProviderEntry, key: str) -> list[str]:
+        del p, key
+        return ["deepseek-v4.1-flash", "kimi-k3"]
+
+    router = RoutingModelProvider.from_config(
+        cfg,
+        {"KTH_KEY": "top-secret-token"},
+        factory=lambda p, m, k: StaticModelProvider(m.model_id),
+        remote_fetcher=_remote,
+        route_store=ModelRouteStore(tmp_path / "routes.toml"),
+        catalog_store=ModelCatalogStore(tmp_path / "catalog.toml"),
+    )
+    auth = SingleUserAuth.from_plaintext("050220")
+    tx = RecordedFeishuTransport()
+    storage = build_ledger_store(tmp_path / "h.db")
+    deps = make_scheduler_deps(
+        storage, router, NikaToolRuntime(), feishu_transport=tx
+    )
+    sched = NikaScheduler(deps)
+    adapter = FeishuAdapter(
+        scheduler=sched, allowlist=frozenset({"ou_owner"}), transport=tx
+    )
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=adapter,
+            auth=auth,
+            scheduler=sched,
+            model_router=lambda: router,
+        )
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            anon = await client.get("/api/models")
+            assert anon.status_code == 401
+
+            tok = auth.login("127.0.0.1", "050220").token
+            client.cookies.set("nika_session", tok)
+            r_list = await client.get("/api/models")
+            assert r_list.status_code == 200
+            assert "top-secret-token" not in r_list.text
+            assert r_list.json()["providers"][0]["has_api_key"] is True
+
+            r_remote = await client.get("/api/models/remote")
+            assert r_remote.status_code == 200
+            assert "kimi-k3" in r_remote.json()["models"]
+
+            r_put = await client.put(
+                "/api/models/ds",
+                json={"model_id": "deepseek-v4.1-flash", "fallback": "fast"},
+            )
+            assert r_put.status_code == 200 and r_put.json()["ok"] is True
+            assert router.catalog_info()["models"][-1]["alias"] == "ds"
+
+            r_def = await client.post(
+                "/api/models/default", json={"alias": "ds"}
+            )
+            assert r_def.status_code == 200 and r_def.json()["default"] == "ds"
+
+            r_del = await client.delete("/api/models/ds")
+            assert r_del.status_code == 200
+            aliases = {m["alias"] for m in r_del.json()["models"]}
+            assert aliases == {"fast"}
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_feishu_model_config_subcommands(tmp_path: Path) -> None:
+    """飞书 /model add|remote|default|del 免重启管理模型。"""
+    from dataclasses import replace
+
+    from nika.config import (
+        ModelEntry,
+        ProviderEntry,
+        load_nika_config,
+    )
+    from nika.feishu_commands import HELP_TEXT
+    from nika.model_catalog import ModelCatalogStore
+    from nika.model_routes import ModelRouteStore
+    from nika.models import RoutingModelProvider
+
+    cfg = replace(
+        load_nika_config(tmp_path / "absent.toml"),
+        providers={
+            "free_tokens": ProviderEntry(
+                name="free_tokens",
+                protocol="openai",
+                base_url="https://gateway.example.com/v1",
+                api_key_env="KTH_KEY",
+            )
+        },
+        models={
+            "fast": ModelEntry(
+                alias="fast", provider="free_tokens", model_id="kimi-k3.1-pro"
+            )
+        },
+    )
+
+    async def _remote(p: ProviderEntry, key: str) -> list[str]:
+        del p, key
+        return ["gpt-6.2-sol", "kimi-k3"]
+
+    router = RoutingModelProvider.from_config(
+        cfg,
+        {"KTH_KEY": "secret"},
+        factory=lambda p, m, k: StaticModelProvider(m.model_id),
+        remote_fetcher=_remote,
+        route_store=ModelRouteStore(tmp_path / "routes.toml"),
+        catalog_store=ModelCatalogStore(tmp_path / "catalog.toml"),
+    )
+    storage = build_ledger_store(tmp_path / "f.db")
+    tx = RecordedFeishuTransport()
+    deps = make_scheduler_deps(
+        storage, router, NikaToolRuntime(), feishu_transport=tx
+    )
+    sched = NikaScheduler(deps)
+    adapter = FeishuAdapter(
+        scheduler=sched, allowlist=frozenset({"ou_owner"}), transport=tx
+    )
+    try:
+        assert "/model add" in HELP_TEXT
+        await adapter.handle_event(
+            FeishuInboundEvent(
+                message_id="om_r",
+                actor_id="ou_owner",
+                chat_id="oc_m",
+                text="/model remote",
+            )
+        )
+        assert any("gpt-6.2-sol" in t for _, _, t in tx.created_cards)
+
+        await adapter.handle_event(
+            FeishuInboundEvent(
+                message_id="om_a",
+                actor_id="ou_owner",
+                chat_id="oc_m",
+                text="/model add k3 kimi-k3 vision",
+            )
+        )
+        assert router.catalog_info()["models"][-1]["vision"] is True
+        assert router.current_alias() == "k3"
+
+        await adapter.handle_event(
+            FeishuInboundEvent(
+                message_id="om_d",
+                actor_id="ou_owner",
+                chat_id="oc_m",
+                text="/model default k3",
+            )
+        )
+        assert router.catalog_info()["default"] == "k3"
+
+        await adapter.handle_event(
+            FeishuInboundEvent(
+                message_id="om_x",
+                actor_id="ou_owner",
+                chat_id="oc_m",
+                text="/model del k3",
+            )
+        )
+        aliases = {m["alias"] for m in router.catalog_info()["models"]}
+        assert aliases == {"fast"}
+    finally:
+        await sched.close()
+        await storage.close()

@@ -32,6 +32,7 @@ from .http_attachments import AttachmentApi
 from .http_auth import _auth_routes
 from .http_client_api import ClientThreadApi
 from .http_errors import CACHE_NO_CACHE
+from .http_model_api import ModelCatalogApi
 from .http_sse import _sse_event_stream as _sse_event_stream
 from .http_webhooks import _build_feishu_route, _build_pocket_route
 from .pocket import PocketAdapter
@@ -103,6 +104,7 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
         *_auth_routes(deps),
         *AttachmentApi(deps).routes(),
         *ClientThreadApi(deps).routes(),
+        *ModelCatalogApi(deps).routes(),
     ]
     return Starlette(
         routes=routes,

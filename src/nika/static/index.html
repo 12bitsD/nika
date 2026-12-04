@@ -115,8 +115,10 @@ try {
           <div id="attBar" class="att-bar" aria-label="待发送附件"></div>
           <div class="composer-box prompt-box">
             <button type="button" id="pickFileBtn" class="icon-btn compose-icon" data-icon="clip" title="上传附件（支持粘贴/拖拽）" aria-label="上传附件"></button>
-            <span id="blockCursor" class="block-cursor" aria-hidden="true"></span>
-            <textarea id="msgInput" rows="1" placeholder="向 Nika 发送消息… 输入 / 查看命令" aria-label="消息输入" aria-autocomplete="list" aria-controls="slashMenu" aria-expanded="false"></textarea>
+            <div class="composer-input-wrap is-idle-empty">
+              <span id="blockCursor" class="block-cursor" aria-hidden="true"></span>
+              <textarea id="msgInput" rows="1" placeholder="向 Nika 发送消息… 输入 / 查看命令" aria-label="消息输入" aria-autocomplete="list" aria-controls="slashMenu" aria-expanded="false"></textarea>
+            </div>
             <input id="fileInput" type="file" multiple class="hidden" />
             <button type="button" id="stopBtn" class="icon-btn danger hidden" data-icon="stop" title="停止运行" aria-label="停止运行"></button>
             <button type="submit" id="sendBtn" class="icon-btn primary send-btn" data-icon="send" title="发送 (Enter)" aria-label="发送消息"></button>
@@ -124,6 +126,7 @@ try {
           <div class="studio-statusbar tty-statusbar desktop-only">
             <div class="status-left">
               <label class="status-chip status-item" title="指定分身 (/agent)"><span data-icon="bot"></span><select id="specSel" aria-label="选择分身"></select></label>
+              <button type="button" id="modelBtn" class="status-chip status-item" title="切换或配置模型 (/model)"><span data-icon="sparkle"></span><span id="modelBtnLabel">模型</span></button>
               <button type="button" id="wsBtn" class="status-chip status-item" data-icon="folder" title="目标代码仓 (/ws)">本地</button>
               <input id="wsInput" class="ws-input hidden" placeholder="仓库名称 ↵ 确认 · Esc 取消" aria-label="目标代码仓" />
               <button type="button" id="guideFocusBtn" class="status-chip status-item" data-icon="sparkle" title="查看快捷指令">快捷指令</button>
@@ -197,6 +200,48 @@ try {
     </div>
     <div id="paletteList" class="palette-list" role="listbox"></div>
     <div class="palette-foot"><span><kbd>↑↓</kbd> 移动</span><span><kbd>↵</kbd> 选择</span><span><kbd>esc</kbd> 返回</span><span class="muted">/new /sessions /theme /agent /ws</span></div>
+  </div>
+</div>
+
+<div id="modelCfgOverlay" class="palette-overlay model-cfg-overlay hidden">
+  <div class="model-cfg-card" role="dialog" aria-modal="true" aria-label="模型配置">
+    <div class="model-cfg-head">
+      <div>
+        <div class="model-cfg-title">模型配置</div>
+        <div class="muted">从网关添加模型、设置视觉与降级，保存后立即生效</div>
+      </div>
+      <button type="button" id="modelCfgCloseBtn" class="icon-btn" aria-label="关闭模型配置">✕</button>
+    </div>
+    <div class="model-cfg-form">
+      <div class="model-cfg-row-head">
+        <span class="field-label">新增 / 编辑模型别名</span>
+        <button type="button" id="modelCfgRemoteBtn" class="ghost-btn sm">从网关拉取模型列表</button>
+      </div>
+      <div class="model-cfg-grid">
+        <label class="field-label">模型 ID
+          <input id="modelCfgId" class="text-input" list="remoteModelList" placeholder="如 kimi-k3 / deepseek-v4.1-flash" autocomplete="off" />
+          <datalist id="remoteModelList"></datalist>
+        </label>
+        <label class="field-label">别名（/model 切换用）
+          <input id="modelCfgAlias" class="text-input" placeholder="如 k3" autocomplete="off" />
+        </label>
+        <label class="field-label">Provider
+          <select id="modelCfgProvider" class="text-input"></select>
+        </label>
+        <label class="field-label">失败降级到
+          <select id="modelCfgFallback" class="text-input"></select>
+        </label>
+      </div>
+      <div class="model-cfg-foot">
+        <label class="model-cfg-check"><input id="modelCfgVision" type="checkbox" /> 支持视觉（图片直通）</label>
+        <button type="button" id="modelCfgSaveBtn" class="btn primary sm">保存模型</button>
+      </div>
+      <div id="modelCfgStatus" class="muted model-cfg-status" role="status"></div>
+    </div>
+    <div class="model-cfg-list-wrap">
+      <div class="field-label">已配置模型</div>
+      <div id="modelCfgList" class="model-cfg-list"></div>
+    </div>
   </div>
 </div>
 

@@ -1952,3 +1952,144 @@ def test_web_model_palette_and_slash_switch() -> None:
     )
     assert any("kimi-k3.1-pro" in s for s in out["labels"])
     assert out["switched"] == ["k28", "slash:k28", "palette:model"]
+
+
+def test_web_model_settings_controller_and_palette_entry() -> None:
+    """Web 模型配置弹窗：拉取网关模型、自动建议别名、保存/设默认/删除。"""
+    out = _run_node(
+        f"import {{ buildModelPaletteItems }} from '{_STATIC}palette_items.js';\n"
+        "import { ModelSettingsController, suggestAlias } from "
+        f"'{_STATIC}model_settings.js';\n"
+        "const calls = [];\n"
+        "const notices = [];\n"
+        "let changed = 0;\n"
+        "const api = async (url, opt = {}) => {\n"
+        "  calls.push((opt.method || 'GET') + ' ' + url + ' ' + (opt.body || ''));\n"
+        "  if (url.startsWith('/api/models/remote')) {\n"
+        "    return { ok: true, json: async () => ({ ok: true, models: ['kimi-k3', 'deepseek-v4.1-flash'] }) };\n"
+        "  }\n"
+        "  if (url.startsWith('/api/models?')) {\n"
+        "    return { ok: true, json: async () => ({\n"
+        "      ok: true, default: 'fast',\n"
+        "      providers: [{ name: 'free_tokens', base_url: 'https://gateway.example.com/v1', has_api_key: true }],\n"
+        "      models: [{ alias: 'fast', model_id: 'kimi-k3.1-pro', provider: 'free_tokens', vision: true, fallback: '', usable: true }],\n"
+        "    }) };\n"
+        "  }\n"
+        "  return { ok: true, json: async () => ({ ok: true, default: 'fast', providers: [], models: [] }) };\n"
+        "};\n"
+        "const ctl = new ModelSettingsController(fakeDoc, {}, {\n"
+        "  api, notify: (m) => notices.push(m), onChanged: () => { changed += 1; },\n"
+        "  getSpecialist: () => 'main',\n"
+        "});\n"
+        "await ctl.open();\n"
+        "const opened = !fakeDoc.getElementById('modelCfgOverlay').classList.contains('hidden');\n"
+        "const rowText = fakeDoc.getElementById('modelCfgList').textContent;\n"
+        "await ctl.loadRemote();\n"
+        "const remoteCount = fakeDoc.getElementById('remoteModelList').children.length;\n"
+        "fakeDoc.getElementById('modelCfgId').value = 'kimi-k3';\n"
+        "ctl.onModelIdInput();\n"
+        "const autoAlias = fakeDoc.getElementById('modelCfgAlias').value;\n"
+        "fakeDoc.getElementById('modelCfgVision').checked = true;\n"
+        "await ctl.save();\n"
+        "await ctl.setDefault('k3');\n"
+        "await ctl.remove('k3');\n"
+        "const palCalls = [];\n"
+        "const items = buildModelPaletteItems(\n"
+        "  { model: 'fast', available: [{ alias: 'fast', model_id: 'kimi-k3.1-pro', vision: true }] },\n"
+        "  'coder',\n"
+        "  { onSwitch: (a) => palCalls.push('switch:' + a), onConfigure: () => palCalls.push('configure') },\n"
+        ");\n"
+        "items[items.length - 1].run();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  opened, rowText, remoteCount, autoAlias, calls, notices, changed, palCalls,\n"
+        "  s1: suggestAlias('kimi-k3'), s2: suggestAlias('kimi-k3', ['k3']),\n"
+        "  s3: suggestAlias('gpt-6.2-sol'),\n"
+        "}));"
+    )
+    assert out["opened"] is True
+    assert "kimi-k3.1-pro" in out["rowText"]
+    assert out["remoteCount"] == 2
+    assert out["autoAlias"] == "k3"
+    assert out["s1"] == "k3" and out["s2"] == "k3-2"
+    assert out["s3"] == "gpt-6.2-sol"
+    assert any(
+        c.startswith("PUT /api/models/k3 ") and '"model_id":"kimi-k3"' in c
+        for c in out["calls"]
+    )
+    assert any(
+        c.startswith("POST /api/models/default ") and '"alias":"k3"' in c
+        for c in out["calls"]
+    )
+    assert any(c.startswith("DELETE /api/models/k3") for c in out["calls"])
+    assert out["changed"] >= 3
+    assert out["palCalls"] == ["configure"]
+
+
+def test_composer_block_cursor_anchored_to_input_wrap() -> None:
+    """块光标锚定输入框首行（不随外层 flex 底部对齐下沉），idle 缩进同步。"""
+    import re
+    from html.parser import HTMLParser
+
+    from support import REPO_ROOT
+
+    static_dir = REPO_ROOT / "src" / "nika" / "static"
+
+    class _Tree(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stack: list[tuple[str, dict[str, str]]] = []
+            self.parents: dict[str, dict[str, str]] = {}
+
+        def handle_starttag(
+            self, tag: str, attrs: list[tuple[str, str | None]]
+        ) -> None:
+            attr = {k: (v or "") for k, v in attrs}
+            node_id = attr.get("id", "")
+            if node_id and self.stack:
+                self.parents[node_id] = self.stack[-1][1]
+            if tag not in ("input", "br", "img", "hr", "meta", "link"):
+                self.stack.append((tag, attr))
+
+        def handle_endtag(self, tag: str) -> None:
+            for i in range(len(self.stack) - 1, -1, -1):
+                if self.stack[i][0] == tag:
+                    del self.stack[i:]
+                    break
+
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    tree = _Tree()
+    tree.feed(html)
+    cursor_parent = tree.parents["blockCursor"]
+    input_parent = tree.parents["msgInput"]
+    assert cursor_parent is input_parent
+    assert "composer-input-wrap" in input_parent.get("class", "")
+
+    css = (static_dir / "styles.css").read_text(encoding="utf-8")
+    block_rule = re.search(r"\.block-cursor\s*\{([^}]+)\}", css)
+    assert block_rule is not None
+    assert "position: absolute" in block_rule.group(1)
+    assert re.search(
+        r"#msgInput:focus[^{]*\{[^}]*outline:\s*none", css
+    ), "textarea must not draw an inner boxy outline inside .composer-box"
+
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const composer = makeComposer(ComposerController, {});\n"
+        "const wrap = new FakeEl('div');\n"
+        "wrap.classList.add('composer-input-wrap');\n"
+        "wrap.append(composer.cursor, composer.input);\n"
+        "fakeDoc.activeElement = null;\n"
+        "composer.setInputValue('');\n"
+        "const idle = wrap.classList.contains('is-idle-empty') && "
+        "!composer.cursor.classList.contains('hidden');\n"
+        "composer.input.focus();\n"
+        "composer.updateChrome();\n"
+        "const focused = !wrap.classList.contains('is-idle-empty') && "
+        "composer.cursor.classList.contains('hidden');\n"
+        "fakeDoc.activeElement = null;\n"
+        "composer.setInputValue('hi');\n"
+        "const typed = !wrap.classList.contains('is-idle-empty') && "
+        "composer.cursor.classList.contains('hidden');\n"
+        "process.stdout.write(JSON.stringify({ idle, focused, typed }));"
+    )
+    assert out == {"idle": True, "focused": True, "typed": True}
