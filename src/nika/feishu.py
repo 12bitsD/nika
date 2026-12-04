@@ -94,6 +94,8 @@ class CardMeta:
     state: str = CardState.RUNNING
     approval_id: str = ""
     agents: Sequence[tuple[str, str, bool]] = ()
+    model_choices: Sequence[tuple[str, str, bool]] = ()
+    model_role: str = "main"
     steps: Sequence[str] = ()
     footer: str = ""
     panels: Sequence[tuple[str, str]] = ()
@@ -189,6 +191,30 @@ def _card_agent_switch_buttons(
     ]
 
 
+def _card_model_switch_buttons(
+    thread_key: str,
+    role: str,
+    choices: Sequence[tuple[str, str, bool]],
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "tag": "button",
+            "type": "primary" if active else "default",
+            "text": {
+                "tag": "plain_text",
+                "content": f"{'● ' if active else ''}{alias}",
+            },
+            "value": {
+                "action": "switch_model",
+                "thread_key": thread_key,
+                "target": alias,
+                "specialist": role,
+            },
+        }
+        for alias, _model_id, active in choices
+    ]
+
+
 _PANEL_MAX_BYTES = 8_000
 _STEPS_MAX_BYTES = 6_000
 _STEP_LINE_MAX_BYTES = 300
@@ -254,6 +280,8 @@ def _card_interactive_elements(
     thread_key: str,
     approval_id: str,
     agents: Sequence[tuple[str, str, bool]],
+    model_choices: Sequence[tuple[str, str, bool]],
+    model_role: str,
     footer: str,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
@@ -262,6 +290,15 @@ def _card_interactive_elements(
             {
                 "tag": "action",
                 "actions": _card_agent_switch_buttons(thread_key, agents),
+            }
+        )
+    if model_choices and thread_key.strip():
+        out.append(
+            {
+                "tag": "action",
+                "actions": _card_model_switch_buttons(
+                    thread_key, model_role, model_choices
+                ),
             }
         )
     actions = _card_action_buttons(state, thread_key, approval_id)
@@ -288,6 +325,8 @@ def build_cardkit2_payload(
     state: str = CardState.RUNNING,
     approval_id: str = "",
     agents: Sequence[tuple[str, str, bool]] = (),
+    model_choices: Sequence[tuple[str, str, bool]] = (),
+    model_role: str = "main",
     footer: str = "",
     panels: Sequence[tuple[str, str]] = (),
 ) -> dict[str, Any]:
@@ -312,6 +351,8 @@ def build_cardkit2_payload(
             thread_key=thread_key,
             approval_id=approval_id,
             agents=agents,
+            model_choices=model_choices,
+            model_role=model_role,
             footer=footer,
         )
     )
@@ -465,6 +506,8 @@ def _encode_action_card(text: str, meta: CardMeta | None) -> str:
             state=m.state,
             approval_id=m.approval_id,
             agents=m.agents,
+            model_choices=m.model_choices,
+            model_role=m.model_role,
             footer=m.footer,
             panels=m.panels,
         ),
@@ -825,6 +868,7 @@ class RecordedFeishuTransport:
         self.final_card_texts: list[str] = []
         self.action_card_states: list[tuple[str, str, str, str, str]] = []
         self.last_agents: list[tuple[str, str, bool]] = []
+        self.last_model_choices: list[tuple[str, str, bool]] = []
         self.last_footer: str = ""
         self.reactions: list[tuple[str, str]] = []
         self.sent_images: list[tuple[str, bytes, str]] = []
@@ -869,6 +913,7 @@ class RecordedFeishuTransport:
             ("send", m.thread_key, m.state, m.approval_id, text)
         )
         self.last_agents = list(m.agents)
+        self.last_model_choices = list(m.model_choices)
         self.last_footer = m.footer
         return await self.send_card(channel_id, text)
 
@@ -884,6 +929,7 @@ class RecordedFeishuTransport:
             ("patch", m.thread_key, m.state, m.approval_id, text)
         )
         self.last_agents = list(m.agents)
+        self.last_model_choices = list(m.model_choices)
         self.last_footer = m.footer
         await self.patch_card(card_id, text)
 
@@ -1301,10 +1347,12 @@ class FeishuAdapter:
         scheduler: StopAndIngestTarget,
         allowlist: frozenset[str],
         transport: FeishuTransport | None = None,
+        im_settings_store: Any | None = None,
     ) -> None:
         self._scheduler = scheduler
         self._allowlist = frozenset(x.strip() for x in allowlist if x.strip())
         self._transport = transport
+        self._im_settings_store = im_settings_store
 
     async def _ack_receipt(self, message_id: str) -> None:
         if (
@@ -1344,11 +1392,73 @@ class FeishuAdapter:
             scheduler=sched_any,
             packs=deps.packs if deps is not None else None,
             ledger=deps.ledger if deps is not None else None,
+            im_settings_store=self._im_settings_store,
+            chat_id=chat_id,
         )
         if reply is None:
             return text == "/stop"
+        if await self._try_picker_card(text, thread_key, chat_id, reply):
+            return True
         if self._transport is not None:
             await self._transport.send_card(chat_id, reply)
+        return True
+
+    async def _focused_role(self, thread_key: str) -> tuple[Any, str]:
+        sched_any = cast(Any, self._scheduler)
+        deps = getattr(sched_any, "_deps", None)
+        ledger = getattr(deps, "ledger", None) if deps is not None else None
+        if ledger is None:
+            return deps, "main"
+        role = (await ledger.get_focus_specialist(thread_key)) or "main"
+        return deps, role
+
+    def _agent_picker_meta(
+        self, deps: Any, thread_key: str, role: str
+    ) -> CardMeta:
+        from .progress import specialist_label
+
+        packs = getattr(deps, "packs", None) if deps is not None else None
+        roles = list(packs) if packs else ["main", "coder"]
+        agents = [
+            (str(r), specialist_label(str(r)), str(r) == role) for r in roles
+        ]
+        return CardMeta(thread_key=thread_key, state="picker", agents=agents)
+
+    def _model_picker_meta(
+        self, deps: Any, thread_key: str, role: str
+    ) -> CardMeta | None:
+        router = getattr(deps, "provider", None) if deps is not None else None
+        if router is None or not hasattr(router, "describe_models"):
+            return None
+        info = router.for_specialist(role, "fast").describe_models()
+        choices = [
+            (m["alias"], m["model_id"], m["alias"] == info["model"])
+            for m in info["available"]
+        ]
+        return CardMeta(
+            thread_key=thread_key,
+            state="picker",
+            model_choices=choices,
+            model_role=role,
+        )
+
+    async def _try_picker_card(
+        self, text: str, thread_key: str, chat_id: str, reply: str
+    ) -> bool:
+        if not isinstance(self._transport, ActionCardTransport):
+            return False
+        cmd = text.strip()
+        if cmd not in ("/agent", "/model"):
+            return False
+        deps, role = await self._focused_role(thread_key)
+        meta = (
+            self._agent_picker_meta(deps, thread_key, role)
+            if cmd == "/agent"
+            else self._model_picker_meta(deps, thread_key, role)
+        )
+        if meta is None:
+            return False
+        await self._transport.send_action_card(chat_id, reply, meta=meta)
         return True
 
     async def handle_event(self, event: FeishuInboundEvent) -> bool:

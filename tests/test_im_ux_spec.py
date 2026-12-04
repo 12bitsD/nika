@@ -3106,3 +3106,401 @@ async def test_feishu_model_config_subcommands(tmp_path: Path) -> None:
     finally:
         await sched.close()
         await storage.close()
+
+
+def test_im_settings_store_and_config_overlay(tmp_path: Path) -> None:
+    """IM 设置原子落盘（0600）、校验连接模式，并覆盖到 load_nika_config。"""
+    import os
+
+    import pytest
+
+    from nika.config import load_nika_config
+    from nika.im_settings import ImSettings, ImSettingsStore
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        "[feishu]\n"
+        'credentials_source = "lark_cli"\n'
+        'ws_transport = "lark_cli_event"\n',
+        encoding="utf-8",
+    )
+    store = ImSettingsStore(tmp_path / "im_settings.toml")
+    default = store.load()
+    assert default.enabled is True and default.burst_window_ms == 800
+
+    store.save(
+        ImSettings(
+            enabled=True,
+            ws_transport="lark_oapi",
+            owner_open_id="ou_owner",
+            allowlist=("ou_owner", "ou_peer"),
+            burst_window_ms=600,
+        )
+    )
+    store.set_home("feishu:dm:oc_1", "oc_1")
+    assert (os.stat(tmp_path / "im_settings.toml").st_mode & 0o777) == 0o600
+
+    loaded = store.load()
+    assert loaded.ws_transport == "lark_oapi"
+    assert loaded.allowlist == ("ou_owner", "ou_peer")
+    assert loaded.home_channel_id == "oc_1"
+
+    cfg = load_nika_config(cfg_path)
+    assert cfg.feishu.ws_transport == "lark_oapi"
+    assert cfg.feishu.owner_open_id == "ou_owner"
+    assert cfg.feishu.allowlist == ("ou_owner", "ou_peer")
+    assert cfg.feishu.burst_window_ms == 600
+
+    store.save(ImSettings(enabled=False))
+    assert load_nika_config(cfg_path).feishu.credentials_source == "none"
+
+    store.clear_home()
+    assert store.load().home_channel_id == ""
+    with pytest.raises(ValueError, match="ws_transport"):
+        store.save(ImSettings(ws_transport="bogus"))
+
+
+def test_im_diagnostics_gives_actionable_console_hints() -> None:
+    """自检明确区分消息事件与卡片回调缺失，给出飞书后台点击路径并脱敏。"""
+    from nika.im_health import build_im_diagnostics
+
+    report = build_im_diagnostics(
+        enabled=True,
+        ws_transport="lark_cli_event",
+        owner_open_id="ou_owner",
+        app_id="cli_abcd12345678",
+        has_app_secret=True,
+        lark_cli_installed=True,
+        bridge_connected=True,
+        card_actions_ready=False,
+    )
+    by_id = {c["id"]: c for c in report["checks"]}
+    assert by_id["credentials"]["ok"] is True
+    assert "cli_abcd12345678" not in str(report)
+    assert by_id["message_event"]["ok"] is True
+    assert by_id["card_callback"]["ok"] is False
+    hint = by_id["card_callback"]["hint"]
+    assert "回调配置" in hint and "card.action.trigger" in hint
+    assert "发布" in hint
+
+
+async def test_http_im_settings_api_and_hot_reconnect(tmp_path: Path) -> None:
+    """Web /api/im/status 与 /api/im/config 保存后触发热重连且无需重启。"""
+    import httpx
+
+    from nika.auth import SingleUserAuth
+    from nika.http_app import HttpDaemonDeps, create_http_app
+    from nika.im_settings import ImSettingsStore
+
+    store = ImSettingsStore(tmp_path / "im_settings.toml")
+    reconnects: list[dict[str, Any]] = []
+
+    async def _reconnect() -> dict[str, Any]:
+        s = store.load()
+        reconnects.append({"enabled": s.enabled, "mode": s.ws_transport})
+        return {"connected": s.enabled, "card_actions_ready": False}
+
+    auth = SingleUserAuth.from_plaintext("050220")
+    tx = RecordedFeishuTransport()
+    storage = build_ledger_store(tmp_path / "im.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage, StaticModelProvider("ok"), NikaToolRuntime()
+        )
+    )
+    adapter = FeishuAdapter(
+        scheduler=sched, allowlist=frozenset({"ou_owner"}), transport=tx
+    )
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=adapter,
+            auth=auth,
+            im_settings_store=store,
+            im_reconnect=_reconnect,
+            im_bridge_status=lambda: {
+                "connected": True,
+                "card_actions_ready": False,
+                "mode": store.load().ws_transport or "lark_cli_event",
+            },
+        )
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            assert (await client.get("/api/im/status")).status_code == 401
+            tok = auth.login("127.0.0.1", "050220").token
+            client.cookies.set("nika_session", tok)
+
+            r = await client.get("/api/im/status")
+            assert r.status_code == 200 and r.json()["ok"] is True
+            assert r.json()["bridge"]["connected"] is True
+
+            r_put = await client.put(
+                "/api/im/config",
+                json={
+                    "enabled": True,
+                    "ws_transport": "lark_oapi",
+                    "owner_open_id": "ou_owner",
+                    "allowlist": ["ou_owner", "ou_helper"],
+                    "burst_window_ms": 700,
+                },
+            )
+            assert r_put.status_code == 200 and r_put.json()["ok"] is True
+            assert reconnects == [{"enabled": True, "mode": "lark_oapi"}]
+
+            await client.post(
+                "/api/im/home",
+                json={
+                    "action": "set",
+                    "thread_key": "feishu:dm:oc_9",
+                    "channel_id": "oc_9",
+                },
+            )
+            assert store.load().home_channel_id == "oc_9"
+            await client.post("/api/im/home", json={"action": "clear"})
+            assert store.load().home_channel_id == ""
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_feishu_burst_batcher_merges_rapid_text_and_media() -> None:
+    """飞书连发：0.8s 窗口内同会话多段文字/多图合并一轮；斜杠命令立即直通。"""
+    from nika.contracts import AttachmentRef
+    from nika.feishu_burst import FeishuBurstBatcher
+
+    delivered: list[FeishuInboundEvent] = []
+
+    async def _handler(ev: FeishuInboundEvent) -> None:
+        delivered.append(ev)
+
+    batcher = FeishuBurstBatcher(
+        _handler, window_ms=60, max_messages=4, max_chars=200
+    )
+    att1 = AttachmentRef(
+        attachment_id="a1",
+        kind="image",
+        filename="1.png",
+        mime_type="image/png",
+        size_bytes=10,
+        local_path="/tmp/1.png",
+    )
+    att2 = AttachmentRef(
+        attachment_id="a2",
+        kind="image",
+        filename="2.png",
+        mime_type="image/png",
+        size_bytes=10,
+        local_path="/tmp/2.png",
+    )
+    try:
+        await batcher.submit(
+            FeishuInboundEvent(
+                message_id="om_1",
+                actor_id="ou_owner",
+                chat_id="oc_1",
+                text="看下这两张图",
+                attachments=(att1,),
+            )
+        )
+        await batcher.submit(
+            FeishuInboundEvent(
+                message_id="om_2",
+                actor_id="ou_owner",
+                chat_id="oc_1",
+                text="第二张是报错",
+                attachments=(att2,),
+            )
+        )
+        await batcher.submit(
+            FeishuInboundEvent(
+                message_id="om_cmd",
+                actor_id="ou_owner",
+                chat_id="oc_1",
+                text="/stop",
+            )
+        )
+        assert len(delivered) == 2, "slash command flushes pending burst first"
+        assert delivered[0].text == "看下这两张图\n第二张是报错"
+        att_ids = [a.attachment_id for a in delivered[0].attachments]
+        assert att_ids == ["a1", "a2"]
+        assert delivered[1].text == "/stop"
+
+        await batcher.submit(
+            FeishuInboundEvent(
+                message_id="om_3",
+                actor_id="ou_owner",
+                chat_id="oc_1",
+                text="单独一条",
+            )
+        )
+        await asyncio.sleep(0.12)
+        assert [e.text for e in delivered] == [
+            "看下这两张图\n第二张是报错",
+            "/stop",
+            "单独一条",
+        ]
+    finally:
+        await batcher.close()
+
+
+async def test_feishu_picker_cards_for_model_and_agent(tmp_path: Path) -> None:
+    """飞书 /agent 与 /model 无参数时发可点击选择卡，点模型按钮直接切换。"""
+    from nika.config import ModelEntry
+    from nika.contracts import ControlActionKind
+    from nika.feishu import build_cardkit2_payload
+    from nika.feishu_live import parse_lark_card_action
+    from nika.model_routes import ModelRouteStore
+    from nika.models import RoutingModelProvider
+
+    router = RoutingModelProvider(
+        models={
+            "fast": ModelEntry(
+                alias="fast", provider="p", model_id="m-fast"
+            ),
+            "k28": ModelEntry(alias="k28", provider="p", model_id="m-k28"),
+        },
+        backends={
+            "fast": StaticModelProvider("a"),
+            "k28": StaticModelProvider("b"),
+        },
+        route_store=ModelRouteStore(tmp_path / "routes.toml"),
+    )
+    storage = build_ledger_store(tmp_path / "pick.db")
+    tx = RecordedFeishuTransport()
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage, router, NikaToolRuntime(), feishu_transport=tx
+        )
+    )
+    adapter = FeishuAdapter(
+        scheduler=sched, allowlist=frozenset({"ou_owner"}), transport=tx
+    )
+    try:
+        await adapter.handle_event(
+            FeishuInboundEvent(
+                message_id="om_ag",
+                actor_id="ou_owner",
+                chat_id="oc_m",
+                text="/agent",
+            )
+        )
+        agent_payload = build_cardkit2_payload(
+            "pick", thread_key="feishu:dm:oc_m", agents=tx.last_agents
+        )
+        assert '"action": "switch"' in json.dumps(agent_payload)
+        assert any(a[0] == "coder" for a in tx.last_agents)
+
+        await adapter.handle_event(
+            FeishuInboundEvent(
+                message_id="om_md",
+                actor_id="ou_owner",
+                chat_id="oc_m",
+                text="/model",
+            )
+        )
+        model_payload = build_cardkit2_payload(
+            "pick",
+            thread_key="feishu:dm:oc_m",
+            model_choices=tx.last_model_choices,
+        )
+        dumped = json.dumps(model_payload)
+        assert '"action": "switch_model"' in dumped
+        assert '"target": "k28"' in dumped
+
+        action = parse_lark_card_action(
+            {
+                "event": {
+                    "operator": {"open_id": "ou_owner"},
+                    "action": {
+                        "value": {
+                            "action": "switch_model",
+                            "thread_key": "feishu:dm:oc_m",
+                            "target": "k28",
+                            "specialist": "main",
+                        }
+                    },
+                }
+            }
+        )
+        assert action is not None
+        assert action.action == ControlActionKind.SWITCH_MODEL
+        res = await sched.apply_control(action)
+        assert res["ok"] is True
+        assert router.current_alias() == "k28"
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_feishu_set_home_binds_and_routes_schedules(
+    tmp_path: Path,
+) -> None:
+    """飞书 /set-home 绑定默认投递会话，定时任务动态路由到该会话，可解绑。"""
+    from nika.im_settings import ImSettingsStore
+    from nika.schedules import ScheduleRunner
+
+    store = ImSettingsStore(tmp_path / "im_settings.toml")
+    storage = build_ledger_store(tmp_path / "home.db")
+    tx = RecordedFeishuTransport()
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage,
+            StaticModelProvider("ok"),
+            NikaToolRuntime(),
+            feishu_transport=tx,
+        )
+    )
+    adapter = FeishuAdapter(
+        scheduler=sched,
+        allowlist=frozenset({"ou_owner"}),
+        transport=tx,
+        im_settings_store=store,
+    )
+    try:
+        await adapter.handle_event(
+            FeishuInboundEvent(
+                message_id="om_h1",
+                actor_id="ou_owner",
+                chat_id="oc_home",
+                text="/set-home",
+            )
+        )
+        assert store.load().home_channel_id == "oc_home"
+        assert any("🏠" in t for _, _, t in tx.created_cards)
+
+        runner = ScheduleRunner(
+            storage.ledger,
+            sched.ingest,
+            home_channel_resolver=lambda: store.load().home_channel_id,
+        )
+        from nika.ledger_records import ScheduleRecord
+
+        rec = ScheduleRecord(
+            schedule_id="sch_1",
+            prompt="ping",
+            kind="cron",
+            expr="0 9 * * *",
+            next_run_at="2026-12-05T01:00:00Z",
+            target_source="feishu",
+            enabled=True,
+            last_run_at=None,
+            created_at="2026-12-04T00:00:00Z",
+        )
+        target = runner._reply_target_for(rec)
+        assert target.channel_id == "oc_home"
+
+        await adapter.handle_event(
+            FeishuInboundEvent(
+                message_id="om_h2",
+                actor_id="ou_owner",
+                chat_id="oc_home",
+                text="/set-home off",
+            )
+        )
+        assert store.load().home_channel_id == ""
+        assert runner._reply_target_for(rec).channel_id == ""
+    finally:
+        await sched.close()
+        await storage.close()

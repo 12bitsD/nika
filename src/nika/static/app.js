@@ -13,6 +13,7 @@ import {
   threadFromHash,
 } from './controls.js';
 import { hydrateIcons, setIconText } from './icons.js';
+import { ImSettingsController, switchSettingsTab } from './im_settings.js';
 import { ModelSettingsController } from './model_settings.js';
 import { CommandPalette } from './palette.js';
 import {
@@ -158,8 +159,16 @@ class NikaApp {
       stopCurrent: () => byId(this.doc, IDS.stopBtn).click(),
       showHelp: () => this.showHelp(),
     });
+    this.imSettings = new ImSettingsController(this.doc, {}, {
+      api: this.api,
+      notify: (msg) => this.feed.appendSystem(
+        msg,
+        this.agentBar?.activeSessionId() || '',
+      ),
+    });
     this.modelSettings = new ModelSettingsController(this.doc, {}, {
       api: this.api,
+      onTabChange: (tab) => switchSettingsTab(this.doc, tab),
       getSpecialist: () => this.composer.specialist || 'main',
       notify: (msg) => this.feed.appendSystem(
         msg,
@@ -332,6 +341,16 @@ class NikaApp {
       '当前模型: ' + (data.model_id || data.model) + ' · 点击切换或配置 (/model)';
   }
 
+  openSettingsTab(tab) {
+    if (tab === 'im') {
+      switchSettingsTab(this.doc, 'im');
+      this.modelSettings.els.overlay.classList.remove('hidden');
+      void this.imSettings.load();
+      return;
+    }
+    void this.modelSettings.open('model');
+  }
+
   async syncModelChip() {
     const role = this.composer.specialist || 'main';
     const r = await this.api(
@@ -418,6 +437,7 @@ class NikaApp {
       firstMatch: (q) => this.model.filtered(q)[0],
       selectThread: (tk) => this.nav.select(tk),
       openSessions: () => this.openSessions(),
+      openSettingsTab: (tab) => this.openSettingsTab(tab),
       focusWorkspace: () => this.focusWorkspace(),
       switchAgent: (spec) => {
         if (spec) {

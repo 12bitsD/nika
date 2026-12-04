@@ -182,6 +182,7 @@ class ControlActionKind(StrEnum):
     DECIDE = "decide"
     ARCHIVE = "archive"
     SWITCH = "switch"
+    SWITCH_MODEL = "switch_model"
     RESUME = "resume"
     RETRY = "retry"
 

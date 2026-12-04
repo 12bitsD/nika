@@ -19,6 +19,7 @@ HELP_TEXT = (
     "- `/model remote`：拉取网关可选模型列表\n"
     "- `/model default <别名>` / `/model del <别名>`：设默认 / 删除模型\n"
     "- `/ws [目录]`：查看或切换当前工作区\n"
+    "- `/set-home [off]`：把当前会话设为定时任务与提醒的默认投递口\n"
     "- `/archive`：归档当前话题\n"
     "- `/help`：查看本帮助"
 )
@@ -231,6 +232,51 @@ async def _cmd_model(arg: str, tk: str, scheduler: Any, ledger: Any) -> str:
     )
 
 
+def _cmd_set_home(arg: str, tk: str, chat_id: str, store: Any) -> str:
+    if store is None:
+        return "当前未启用 IM 设置存储，无法绑定默认投递口。"
+    if arg.lower() in ("off", "clear", "unset"):
+        store.clear_home()
+        return "🏠 已解绑默认投递会话。"
+    try:
+        saved = store.set_home(tk, chat_id)
+    except ValueError as exc:
+        return f"绑定失败：{exc}"
+    return (
+        f"🏠 已把当前会话设为默认投递口（`{saved.home_channel_id}`）。\n"
+        "定时任务与提醒将发到这里；发 `/set-home off` 可解绑。"
+    )
+
+
+async def _cmd_local_setting(
+    name: str,
+    arg: str,
+    tk: str,
+    chat_id: str,
+    ledger: Any,
+    store: Any,
+) -> str | None:
+    if name == "/ws":
+        return await _cmd_workspace(arg, tk, ledger)
+    if name == "/set-home":
+        return _cmd_set_home(arg, tk, chat_id, store)
+    return None
+
+
+async def _cmd_stop(
+    tk: str, actor: str, scheduler: SlashControlTarget
+) -> str | None:
+    res = await scheduler.apply_control(
+        ControlAction(
+            action=ControlActionKind.STOP,
+            thread_key=tk,
+            source="feishu_text",
+            actor_id=actor,
+        )
+    )
+    return None if res.get("ok") else "⏹ 当前没有正在执行的任务"
+
+
 async def handle_feishu_slash_command(
     cleaned_text: str,
     *,
@@ -239,6 +285,8 @@ async def handle_feishu_slash_command(
     scheduler: SlashControlTarget,
     packs: Mapping[Any, Any] | None = None,
     ledger: Any = None,
+    im_settings_store: Any = None,
+    chat_id: str = "",
 ) -> str | None:
     """Return a user-facing reply for handled slash commands, else None."""
     if not cleaned_text.startswith("/"):
@@ -250,23 +298,18 @@ async def handle_feishu_slash_command(
     if name == "/help":
         return HELP_TEXT
     if name == "/stop":
-        res = await scheduler.apply_control(
-            ControlAction(
-                action=ControlActionKind.STOP,
-                thread_key=thread_key,
-                source="feishu_text",
-                actor_id=actor_id,
-            )
-        )
-        return None if res.get("ok") else "⏹ 当前没有正在执行的任务"
+        return await _cmd_stop(thread_key, actor_id, scheduler)
     if name in ("/new", "/archive"):
         return await _cmd_archive(name, thread_key, actor_id, scheduler)
     if name == "/agent":
         return await _cmd_agent(
             arg, thread_key, actor_id, scheduler, packs, ledger
         )
-    if name == "/ws":
-        return await _cmd_workspace(arg, thread_key, ledger)
+    local = await _cmd_local_setting(
+        name, arg, thread_key, chat_id, ledger, im_settings_store
+    )
+    if local is not None:
+        return local
     if name == "/model":
         return await _cmd_model(arg, thread_key, scheduler, ledger)
     return f"未知命令 `{name}`，发 `/help` 查看可用命令。"

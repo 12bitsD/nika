@@ -1072,3 +1072,32 @@ button.status-chip:hover, label.status-chip:hover { background: var(--surface); 
 .model-cfg-remote-row:hover { border-color: var(--accent); }
 .model-cfg-remote-row.configured { cursor: default; opacity: 0.7; }
 .model-cfg-badge { font-size: 11.5px; color: var(--muted); padding: 2px 6px; flex-shrink: 0; }
+
+/* Unified settings tabs & Feishu IM health panel */
+.settings-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); padding-bottom: 8px; }
+.settings-tab {
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  color: var(--fg-dim);
+  background: transparent;
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+.settings-tab:hover { background: var(--surface-2); color: var(--fg); }
+.settings-tab.active { background: var(--accent-soft); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); }
+.model-cfg-body { display: grid; gap: 14px; }
+.im-checks { display: grid; gap: 6px; }
+.im-check-row {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  font-size: 12.5px;
+  display: grid;
+  gap: 4px;
+}
+.im-check-row.ok .im-check-head { color: var(--fg); }
+.im-check-row.fail { border-color: color-mix(in srgb, var(--err) 35%, var(--line)); }
+.im-check-row.fail .im-check-head { color: var(--err); font-weight: 500; }
+.im-check-hint { color: var(--fg-dim); line-height: 1.55; }

@@ -42,6 +42,7 @@ from ..feishu_live import (
     FeishuWsBridge,
 )
 from ..http_app import NikaHttpServer
+from ..im_runtime import FeishuBridgeSupervisor, stop_bridge_safely
 from ..models import RoutingModelProvider
 from ..scheduler import NikaScheduler
 from ..schedules import ScheduleRunner
@@ -219,7 +220,7 @@ async def _stop_serve_background(
         resources.poll_task.cancel()
         await asyncio.gather(resources.poll_task, return_exceptions=True)
     if resources.ws_bridge is not None:
-        await asyncio.to_thread(resources.ws_bridge.stop)
+        await stop_bridge_safely(resources.ws_bridge)
     if resources.listener is not None:
         await resources.listener.stop()
     for task in tuple(resources.config_reload_tasks):
@@ -448,10 +449,15 @@ async def serve_async(
                 )
             )
             _apply_boot_grants(runtime, cfg)
-            schedule_runner = ScheduleRunner(
-                ledger,
-                sched.ingest,
-                owner_dm_channel=merged_env.get("NIKA_OWNER_DM_CHANNEL", ""),
+            im_supervisor = FeishuBridgeSupervisor(
+                home_dir=home.root,
+                env=merged_env,
+                scheduler=sched,
+                listener=listener,
+                attachments=atts,
+                bridge=None,
+                mode=cfg.feishu.ws_transport,
+                configure_ws=runtime_hooks.configure_ws,
             )
             ws_bridge = runtime_hooks.configure_ws(
                 cfg=cfg,
@@ -461,6 +467,14 @@ async def serve_async(
                 attachments=atts,
                 allowlist=allowlist,
                 env=merged_env,
+                im_settings_store=im_supervisor.im_store,
+            )
+            im_supervisor._bridge = ws_bridge
+            schedule_runner = ScheduleRunner(
+                ledger,
+                sched.ingest,
+                owner_dm_channel=merged_env.get("NIKA_OWNER_DM_CHANNEL", ""),
+                home_channel_resolver=im_supervisor.home_channel,
             )
             maintenance = runtime_hooks.maintenance_type(
                 cfg=cfg,
@@ -620,6 +634,10 @@ async def serve_async(
                 feishu_allowlist=allowlist,
                 feishu_transport=tx,
                 model_router=lambda: resources.active_provider,
+                im_settings_store=im_supervisor.im_store,
+                im_reconnect=im_supervisor.reconnect,
+                im_bridge_status=im_supervisor.status,
+                im_credential_probe=im_supervisor.credential_probe,
             )
             listener.start()
             loop.add_signal_handler(signal.SIGHUP, _reload_config)
