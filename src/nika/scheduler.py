@@ -1181,6 +1181,23 @@ class NikaScheduler:
             )
         return {"ok": archived, "action": "archive"}
 
+    async def _control_unarchive(self, action: ControlAction) -> dict[str, Any]:
+        restored = await self._deps.ledger.unarchive_thread(action.thread_key)
+        if not restored:
+            return {
+                "ok": False,
+                "action": "unarchive",
+                "error": f"thread '{action.thread_key}' not found",
+            }
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=None,
+            state=StateSyncState.NOTICE,
+            source=action.source,
+            detail={"text": "已取消归档，会话已恢复到列表"},
+        )
+        return {"ok": True, "action": "unarchive"}
+
     async def _control_steer(self, action: ControlAction) -> dict[str, Any]:
         active = await self._deps.ledger.get_active_task(action.thread_key)
         if (
@@ -1468,6 +1485,7 @@ class NikaScheduler:
         handlers = {
             ControlActionKind.STOP: self._control_stop,
             ControlActionKind.ARCHIVE: self._control_archive,
+            ControlActionKind.UNARCHIVE: self._control_unarchive,
             ControlActionKind.STEER: self._control_steer,
             ControlActionKind.DECIDE: self._control_decide,
             ControlActionKind.SEND: self._control_send,

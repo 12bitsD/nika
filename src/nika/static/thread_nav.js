@@ -1,4 +1,5 @@
 import { byId, setRunningUi } from './controls.js';
+import { setIconText } from './icons.js';
 import { syncSourceTabs } from './sidebar.js';
 import { IDS, STORAGE_KEYS, writeText } from './store.js';
 
@@ -96,6 +97,13 @@ export class ThreadNavigator {
     const { doc, model, feed } = this.deps;
     const title = model.titleFor(this.curThread);
     byId(doc, IDS.threadTitleBtn).textContent = title;
+    const archived = Boolean(model.byKey.get(this.curThread)?.archived_at);
+    const archBtn = byId(doc, 'archBtn');
+    if (archBtn) {
+      const label = archived ? '取消归档' : '归档';
+      setIconText(archBtn, 'archive', label, doc);
+      archBtn.title = archived ? '取消归档当前会话' : '归档当前会话';
+    }
     this.syncRunningUi(feed.activeTasks.size > 0, '');
     this.renderLists();
   }
