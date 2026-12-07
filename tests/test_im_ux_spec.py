@@ -3712,3 +3712,66 @@ async def test_model_context_window_roundtrip_and_loop_config_passthrough(
         await sched.close()
         bundle.store.close()
         await bundle.ledger.close()
+
+
+async def test_dreaming_digests_memory_without_archiving_idle_threads(
+    tmp_path: Path,
+) -> None:
+    from nextloop import EventType, NewEvent, SurfaceOp
+
+    from nika.dreaming import DreamingEngine, DreamingProposal
+
+    bundle = build_ledger_store(tmp_path / "dream_keep.db")
+    mem_dir = tmp_path / "memory"
+    mem_dir.mkdir()
+    try:
+        dec = await bundle.ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="web:dream_keep_1",
+                source="web",
+                thread_key="web:dream_keep",
+                prompt="remember this",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        sid = dec.task.session_id
+        epoch, seq, _ = await bundle.store.attach_writer(sid, force=True)
+        await bundle.store.append(
+            sid,
+            epoch,
+            seq + 1,
+            [
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    1,
+                    0,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "message": {"role": "user", "content": "remember"}
+                    },
+                )
+            ],
+        )
+        await bundle.ledger.settle_delivered(dec.task.task_id, "fm1", "ok")
+
+        async def _analyzer(_text: str) -> DreamingProposal:
+            return DreamingProposal(facts=("user likes clean history",))
+
+        engine = DreamingEngine(
+            ledger=bundle.ledger,
+            store=bundle.store,
+            memory_dir=mem_dir,
+            analyzer=_analyzer,
+        )
+        result = await engine.run_once()
+        assert result.digested_threads == ("web:dream_keep",)
+        th = await bundle.ledger.get_thread("web:dream_keep")
+        assert th is not None
+        assert th.dreamed_at is not None
+        assert th.archived_at is None
+        visible = await bundle.ledger.list_threads()
+        assert "web:dream_keep" in {t.thread_key for t in visible}
+    finally:
+        bundle.store.close()
+        await bundle.ledger.close()

@@ -180,7 +180,7 @@ CREATE INDEX IF NOT EXISTS usage_stats_day_idx ON usage_stats(day_utc, specialis
 ```
 
 ### 3.3 两阶段会话清理不变量
-- **阶段 1（UI 归档）**：Dreaming 消化完一次性会话后写 `threads.archived_at` 与 `dreamed_at`（侧栏默认折叠）。
+- **阶段 1（UI 归档）**：Dreaming 消化完空闲会话后仅写 `threads.dreamed_at`（记忆已蒸馏），**不自动归档**；仅用户显式 `/archive`、飞书 `/new` 或 Pocket 一次性通知写 `threads.archived_at`（侧栏默认折叠）。
 - **阶段 2（物理清理）**：仅当 `archived_at IS NOT NULL AND dreamed_at IS NOT NULL AND (exported_at IS NOT NULL OR julianday('now') - julianday(archived_at) >= retention_days)` 时，按序执行：`store.delete_session(sid)` → 清理 `trace_search_fts` / `output_events` / `~/.nika/attachments/<sid>` → 写 `purged_at`。
 
 ---
