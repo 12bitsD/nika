@@ -169,3 +169,23 @@
   - **Critical**：`VisionModelProvider` 改为复用 `nextloop` 原生序列化保留 `tools` / `tool_calls` / `tool_call_id` 与 `finish_reason`；`lark_cli_event` 对齐真实 `lark-cli event schema`（`reply_to`、预渲染文本、`get_message_raw` 补拉媒体 key、`form_value` 附言）；Card 2.0 表单按钮唯一 `name`、`markdown notation` 灰字页脚、UTF-8 字节预算与 `230025`/`19036` 永久错误码；全格式密钥脱敏与 `logger.exception`。
   - **Important**：状态同步保留 `steps`/`footer`/`panels`、新卡清旧横幅、终态拒绝迟到 running patch；审批按 `thread_key` 加锁串行化且重复点击必有 `NOTICE`；Webhook 入站接通多模态与预注水；Web 工具完成态（✓/✗ + 耗时）真实推送；`queued` 不再回显附件路径、SSE 重放续跑按钮去重。
 - 最终门禁：`./scripts/verify.sh` → `727 passed in 47.10s`，`VERIFY_ALL_GREEN`。
+
+
+---
+
+## 线上实测复盘与二次加固（Post-100 实战修补）
+
+R01–R100 完成后，在真实日常多分身协作、长上下文 Code Review、进程滚动重启等场景中继续暴露出一批跨端状态与配置问题。以下为脱敏后的复盘记录（仅描述通用场景与技术契约）：
+
+| 编号 | 真实场景暴露的问题 | 根因定位 | 修复契约 | 验证 |
+| --- | --- | --- | --- | --- |
+| P01 | 无法按需切模型，长审查任务跑到一半被截断 | 缺少双端 `/model` 入口；5 个分身的 `pack.toml` 写死 `max_steps = 20~28` | 飞书 `/model` 与 Web 模型面板支持切换/新增/设默认；移除全部 `max_steps` 配置，调度器统一强制 `max_steps=None` | `test_builtin_packs_have_no_max_steps_and_default_970k_context` |
+| P02 | 长对话稍长就报 `Compaction returned an empty or non-shrinking summary`，整轮打挂 | `pack.toml` 硬编码 `context_window = 128000`，远小于实际模型窗口，过早触发压缩 | `ModelEntry` / `CatalogEntry` 新增 `context_window`（默认 `970000`，Web 可改并落盘），调度器按当前模型透传至 `LoopConfig.context_window` | `test_model_context_window_roundtrip_and_loop_config_passthrough` |
+| P03 | 模型配置弹窗拉取网关列表后，下拉框跑到屏幕左下角，且列表无法直接选用 | 原生 `<datalist>` 弹层脱离模态框定位上下文 | 改为锚定在输入框正下方的可搜索下拉 + 常驻网关模型列表（一键「＋ 添加」填入表单） | `tests/test_web_ui_modules.py` 模型设置交互测试 |
+| P04 | 同一会话里切到 `eval`，`main` 的问答被改标或消失；切到没用过的分身时所有人的消息全混在一起 | ① `_emit_state_sync(SWITCHED)` 把当前活跃任务的 `task_id`/`session_id` 与目标分身名拼在同一事件；② 前端按 `session_id === activeSessionId` 过滤，空 `session_id` 视为全可见；③ `TurnView.setSpecialist` 无法改回 `main` | ① `SWITCHED` 改为纯线程级事件（不携带 `task_id`/`session_id`）；② `FeedView` 按 `specialist` 严格隔离回合与系统提示；③ 修复 `setSpecialist` 对称更新 | `test_feed_isolates_turns_by_focused_agent_without_session_id`、`test_state_sync_switch_does_not_relabel_existing_turn`、`test_control_switch_state_sync_does_not_bind_foreign_task` |
+| P05 | 正在看某个分身时，后台派单结束把焦点强行拽回 `main`；底部选 `auto` 后输入框与顶部页签不一致 | `AgentBar` 无条件响应 `dispatch` / `dispatch_done` 的 `switched`；`switchAgent('')` 被空值跳过 | `AgentBar` 仅在用户主动切换（`source === 'web'`）时移动焦点；后台事件只更新页签状态；`auto` 归一为 `main` | `test_agent_bar_ignores_background_dispatch_focus_steal` |
+| P06 | 隔几分钟不看，侧栏历史会话全部“消失”，飞书私聊也被迫另起新话题 | `DreamingEngine.run_once` 消化完空闲会话后执行 `archive=th.archived_at is None`，把所有未归档会话自动折叠 | Dreaming 仅写 `dreamed_at` 标记记忆已蒸馏，**绝不自动归档**；归档仅由用户显式操作、`/new` 或一次性通知产生 | `test_dreaming_digests_memory_without_archiving_idle_threads` |
+| P07 | 误归档后无法在 Web 恢复；直接打开根域名总是进空的 `web:default`，以为历史丢了 | 缺少 `unarchive` 控制动作与入口；`threadFromHash()` 空 hash 固定回退 `DEFAULT_THREAD` | 新增 `ControlActionKind.UNARCHIVE` 与顶栏「归档 / 取消归档」切换；本地持久化 `lastThread`，无 hash 时自动回到上次会话 | `test_unarchive_control_restores_thread_to_default_list`、`test_archived_thread_shows_unarchive_button_and_posts_unarchive`、`test_root_url_restores_last_opened_thread_instead_of_default` |
+| P08 | 无桌面 Keychain 的常驻容器环境无法读取飞书凭证；桌面侧栏快捷指令与空态卡片重复 | 凭证加载仅认 `~/.lark-cli/config.json`；侧栏快捷指令挤压会话列表 | 支持 `NIKA_FEISHU_APP_ID` / `NIKA_FEISHU_APP_SECRET` / `NIKA_FEISHU_OWNER_OPEN_ID` 环境变量直读；移除桌面侧栏冗余快捷指令区，底部「快捷指令」直达命令面板；新增飞书 IM 连接自检面板 | `tests/test_im_ux_spec.py` 凭证与 IM 设置测试、`test_web_ui_shell_has_module_entry_landmarks_and_themes` |
+
+- 本轮全量门禁：`./scripts/verify.sh` → `759 passed`，`HYGIENE_OK`（零死代码、零敏感端点/密钥泄漏），`VERIFY_ALL_GREEN`。

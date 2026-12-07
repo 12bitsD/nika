@@ -2390,7 +2390,7 @@ def test_agent_bar_ignores_background_dispatch_focus_steal() -> None:
 def test_root_url_restores_last_opened_thread_instead_of_default() -> None:
     out = _run_node(
         f"import {{ threadFromHash }} from '{_STATIC}controls.js';\n"
-        "const saved = new Map([['nika-last-thread', 'web:1796627879007']]);\n"
+        "const saved = new Map([['nika-last-thread', 'web:1700000000123']]);\n"
         "globalThis.localStorage = {\n"
         "  getItem: (k) => saved.get(k) ?? null,\n"
         "  setItem: (k, v) => saved.set(k, v),\n"
@@ -2404,7 +2404,7 @@ def test_root_url_restores_last_opened_thread_instead_of_default() -> None:
         "const fallback = threadFromHash();\n"
         "process.stdout.write(JSON.stringify({ restored, explicit, fallback }));"
     )
-    assert out["restored"] == "web:1796627879007"
+    assert out["restored"] == "web:1700000000123"
     assert out["explicit"] == "web:explicit"
     assert out["fallback"] == "web:default"
 
