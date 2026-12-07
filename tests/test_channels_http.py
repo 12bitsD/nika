@@ -1688,13 +1688,14 @@ def test_web_ui_shell_has_module_entry_landmarks_and_themes() -> None:
         assert f'data-theme="{theme}"' in css
     for landmark in (
         'id="sidebar"',
-        'id="starterList"',
+        'id="mStarterList"',
         'id="sourceTabs"',
         'id="themeDots"',
         'id="mobileSessions"',
         'id="mobileGuide"',
     ):
         assert landmark in html
+    assert 'id="starterList"' not in html
     assert "prefers-reduced-motion" in css
 
 

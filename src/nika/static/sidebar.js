@@ -128,7 +128,7 @@ export function buildBootBanner(doc, starters) {
 }
 
 export function renderStarterLists(doc, starters, onPick) {
-  renderPaired(doc, ['starterList', 'mStarterList'], starters, (s) => {
+  renderPaired(doc, ['mStarterList'], starters, (s) => {
     return buildStarterButton(doc, s, 'starter-item', onPick);
   });
 }
