@@ -33,7 +33,7 @@ from .http_sse import (
     _read_history_events,
     _sse_event_stream,
 )
-from .ledger_records import task_prompt_preview
+from .ledger_records import display_thread_title, task_prompt_preview
 from .webhook_ingress import (
     _parse_ascii_uint,
     _parse_json_object,
@@ -65,10 +65,11 @@ def _turn_wire_dict(task: Any) -> dict[str, Any]:
     }
 
 
-def _thread_wire_dict(row: Any, title: str) -> dict[str, Any]:
+def _thread_wire_dict(row: Any, auto_title: str) -> dict[str, Any]:
     return {
         "thread_key": row.thread_key,
-        "title": title,
+        "title": display_thread_title(row, auto_title) or row.thread_key,
+        "custom_title": row.custom_title,
         "source": row.source,
         "workspace": row.workspace,
         "active_task_id": row.active_task_id,
@@ -288,6 +289,59 @@ class ClientThreadApi:
             deps, str(request.path_params["thread_key"]), payload
         )
 
+    async def put_thread_title(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        raw_body, within_limit = await _read_bounded_body(
+            request, _MAX_CLIENT_JSON_BYTES
+        )
+        if not within_limit:
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
+        payload, ok = _parse_json_object(raw_body)
+        if not ok:
+            return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
+        tk = str(request.path_params["thread_key"])
+        raw_title = payload.get("title", "")
+        if not isinstance(raw_title, str):
+            return JSONResponse({"error": "invalid_title"}, status_code=400)
+        try:
+            updated = await deps.ledger.set_thread_title(tk, raw_title)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400
+            )
+        if not updated:
+            return JSONResponse(
+                {"ok": False, "error": "thread_not_found"}, status_code=404
+            )
+        thread = await deps.ledger.get_thread(tk)
+        assert thread is not None
+        auto_map = await deps.ledger.first_prompts_for_threads([tk])
+        title = display_thread_title(thread, auto_map.get(tk, "")) or tk
+        if deps.event_bus is not None:
+            await deps.event_bus.emit(
+                thread_key=tk,
+                task_id="",
+                session_id="",
+                specialist="",
+                kind="title_updated",
+                payload={"title": title, "custom_title": thread.custom_title},
+            )
+        return JSONResponse(
+            {
+                "ok": True,
+                "thread_key": tk,
+                "title": title,
+                "custom_title": thread.custom_title,
+            }
+        )
+
     async def post_control(self, request: Request) -> Response:
         deps = self._deps
         deny = _require_web_auth(deps, request)
@@ -419,6 +473,11 @@ class ClientThreadApi:
                 "/api/threads/{thread_key:path}/control",
                 self.post_control,
                 methods=["POST"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/title",
+                self.put_thread_title,
+                methods=["PUT"],
             ),
             Route(
                 "/api/threads/{thread_key:path}/events",

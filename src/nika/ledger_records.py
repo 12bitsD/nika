@@ -22,7 +22,8 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
+THREAD_TITLE_MAX = 20
 APPROVAL_SCOPES = frozenset(ApprovalScope)
 
 _APPROVAL_DENIAL_PATTERNS = (
@@ -136,6 +137,47 @@ class ThreadRecord:
     last_output_seq: int
     updated_at: str
     focus_specialist: str = "main"
+    custom_title: str = ""
+
+
+@dataclass(frozen=True)
+class ThreadTitleMatch:
+    """A thread matched by custom/auto title with its resumable session_id."""
+
+    thread: ThreadRecord
+    title: str
+    session_id: str
+
+
+def truncate_thread_title(text: str, *, limit: int = THREAD_TITLE_MAX) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: limit - 1].rstrip() + "…"
+
+
+def normalize_custom_title(raw: str) -> str:
+    cleaned = " ".join(raw.split())
+    if len(cleaned) > THREAD_TITLE_MAX:
+        raise ValueError(f"会话标题最长 {THREAD_TITLE_MAX} 个字符")
+    return cleaned
+
+
+def auto_title_from_prompt(prompt: str) -> str:
+    for line in prompt.splitlines():
+        cleaned = line.strip()
+        if not cleaned or cleaned in ("[Quoted Message]", "None"):
+            continue
+        if cleaned.startswith(("[Attachments", "[附件]")):
+            continue
+        return truncate_thread_title(cleaned)
+    return ""
+
+
+def display_thread_title(thread: ThreadRecord, auto_title: str = "") -> str:
+    if thread.custom_title:
+        return thread.custom_title
+    return truncate_thread_title(auto_title) if auto_title else ""
 
 
 @dataclass(frozen=True)
@@ -285,6 +327,7 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
         last_output_seq=int(row["last_output_seq"]),
         updated_at=str(row["updated_at"]),
         focus_specialist=str(row["focus_specialist"]),
+        custom_title=str(row["custom_title"] or ""),
     )
 
 

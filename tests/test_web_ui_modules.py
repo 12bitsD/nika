@@ -2481,3 +2481,55 @@ def test_feed_live_task_started_renders_prompt_and_origin_badge() -> None:
     assert out["sign"] == "派单"
     assert "API looks good" in out["bodyText"]
     assert out["running"] is False
+
+
+def test_sidebar_truncates_titles_to_20_chars_and_renames_inline() -> None:
+    out = _run_node(
+        f"import {{ SidebarView, ThreadListModel }} from '{_STATIC}sidebar.js';\n"
+        "const calls = [];\n"
+        "const model = new ThreadListModel();\n"
+        "model.setThreads([\n"
+        "  {\n"
+        "    thread_key: 'web:1', source: 'web',\n"
+        "    title: '你的wiki是热加载的吗？里面有没有配置git手段？',\n"
+        "    updated_at: '',\n"
+        "  },\n"
+        "]);\n"
+        "const display = model.titleFor('web:1');\n"
+        "const view = new SidebarView(fakeDoc, model);\n"
+        "const box = new FakeEl();\n"
+        "view.renderContainer(box, '', () => {}, {\n"
+        "  onRename: async (tk, title) => {\n"
+        "    calls.push({ tk, title });\n"
+        "    model.setCustomTitle(tk, title);\n"
+        "  },\n"
+        "});\n"
+        "const row = box.children[0];\n"
+        "const titleEl = row.querySelector('.th-title');\n"
+        "titleEl.ondblclick({ stopPropagation() {} });\n"
+        "const input = row.querySelector('.th-rename-input');\n"
+        "const maxLen = input?.getAttribute('maxlength');\n"
+        "input.value = '发布复盘';\n"
+        "await input.onkeydown({ key: 'Enter', preventDefault() {}, stopPropagation() {} });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  display, len: [...display].length, maxLen, calls,\n"
+        "  renamed: model.titleFor('web:1'),\n"
+        "}));"
+    )
+    assert out["len"] <= 20
+    assert out["display"].endswith("…")
+    assert out["maxLen"] == "20"
+    assert out["calls"] == [{"tk": "web:1", "title": "发布复盘"}]
+    assert out["renamed"] == "发布复盘"
+
+
+def test_thread_list_css_prevents_horizontal_overflow() -> None:
+    from support import REPO_ROOT
+
+    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(
+        encoding="utf-8"
+    )
+    list_rule = css.split(".thread-list {", 1)[1].split("}", 1)[0]
+    item_rule = css.split(".thread-item {", 1)[1].split("}", 1)[0]
+    assert "minmax(0, 1fr)" in list_rule
+    assert "min-width: 0" in item_rule

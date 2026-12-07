@@ -98,7 +98,7 @@ async def test_ledger_v5_resident_session_spawns_new_task_per_run(
     ledger = NikaLedger(db_path)
     try:
         ver = ledger._conn.execute("PRAGMA user_version").fetchone()
-        assert ver is not None and int(ver[0]) == 5
+        assert ver is not None and int(ver[0]) == 6
         assert await ledger.get_focus_specialist("web:card1") == "coder"
         assert await ledger.set_focus_specialist("web:card1", "main") is True
         t1 = await ledger.create_card_agent_task(

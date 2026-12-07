@@ -353,8 +353,10 @@ a:hover { border-bottom-color: var(--accent); }
 }
 .src-tab:hover { color: var(--fg); }
 .src-tab.active { background: var(--surface-2); color: var(--fg); box-shadow: var(--shadow-card); }
-.thread-list { flex: 1; overflow-y: auto; display: grid; gap: 3px; align-content: start; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.thread-list { flex: 1; overflow-y: auto; overflow-x: hidden; display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; align-content: start; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 .thread-item {
+  position: relative;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -367,7 +369,37 @@ a:hover { border-bottom-color: var(--accent); }
 }
 .thread-item:hover { background: var(--surface-2); }
 .thread-item.active { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 28%, transparent); color: var(--fg); }
-.th-title { font-size: 13px; font-weight: 500; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.th-title { min-width: 0; padding-right: 20px; font-size: 13px; font-weight: 500; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.th-rename-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 22px;
+  text-align: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--dur-1) var(--ease-out);
+}
+.thread-item:hover .th-rename-btn, .th-rename-btn:focus-visible { opacity: 1; }
+.th-rename-btn:hover { background: var(--surface); color: var(--fg); }
+.th-rename-input {
+  width: 100%;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
 .th-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); }
 .th-empty { padding: 20px 10px; color: var(--muted); font-size: 12.5px; text-align: center; }
 .side-foot { padding: 12px 14px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 8px; }

@@ -65,6 +65,9 @@ from .ledger_records import (
     ThreadRecord as ThreadRecord,
 )
 from .ledger_records import (
+    ThreadTitleMatch as ThreadTitleMatch,
+)
+from .ledger_records import (
     TraceHit as TraceHit,
 )
 from .ledger_records import (
@@ -76,6 +79,9 @@ from .ledger_records import (
     _row_to_task,
     _row_to_thread,
     _validated_approval_scope,
+    auto_title_from_prompt,
+    display_thread_title,
+    normalize_custom_title,
 )
 from .models import UsageEvent
 
@@ -162,7 +168,8 @@ CREATE TABLE IF NOT EXISTS threads (
     purged_at       TEXT,
     last_output_seq INTEGER NOT NULL DEFAULT 0,
     updated_at      TEXT NOT NULL,
-    focus_specialist TEXT NOT NULL DEFAULT 'main'
+    focus_specialist TEXT NOT NULL DEFAULT 'main',
+    custom_title    TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS tasks_thread_specialist_idx
     ON tasks(thread_key, specialist) WHERE kind != 'consult';
@@ -524,6 +531,19 @@ class NikaLedger:
         if statements:
             self._run_migration_statements(statements)
 
+    def _migrate_v6_locked(self) -> None:
+        thread_cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(threads)")
+        }
+        if "custom_title" not in thread_cols:
+            self._run_migration_statements(
+                [
+                    "ALTER TABLE threads ADD COLUMN "
+                    "custom_title TEXT NOT NULL DEFAULT ''"
+                ]
+            )
+
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
@@ -548,6 +568,8 @@ class NikaLedger:
             self._migrate_v4_locked()
         if version < 5:
             self._migrate_v5_locked()
+        if version < 6:
+            self._migrate_v6_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -1723,11 +1745,74 @@ class NikaLedger:
             for row in rows:
                 tk = str(row["thread_key"])
                 if tk not in titles:
-                    first_line = str(row["prompt"]).split("\n", 1)[0].strip()
-                    titles[tk] = first_line[:80]
+                    titles[tk] = auto_title_from_prompt(str(row["prompt"]))
             return titles
 
         return await self._locked(_query)
+
+    async def set_thread_title(self, thread_key: str, title: str) -> bool:
+        """Persist a user-defined title (<=20 chars; empty clears override)."""
+        cleaned = normalize_custom_title(title)
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE threads SET custom_title = ?, updated_at = ? "
+                "WHERE thread_key = ?",
+                (cleaned, utc_now(), thread_key),
+            ).rowcount
+            > 0
+        )
+
+    async def search_threads_by_title(
+        self, query: str, *, limit: int = 10
+    ) -> list[ThreadTitleMatch]:
+        """Find threads by custom title, thread_key, or first ingress prompt."""
+        cleaned = query.strip()
+        if not cleaned:
+            return []
+        like = f"%{cleaned}%"
+        prefix = f"{cleaned}%"
+
+        def _search() -> list[ThreadTitleMatch]:
+            rows = self._conn.execute(
+                "SELECT th.*, ("
+                "  SELECT prompt FROM tasks t "
+                "  WHERE t.thread_key = th.thread_key AND t.kind = 'ingress' "
+                "  ORDER BY created_at ASC, rowid ASC LIMIT 1"
+                ") AS first_prompt, COALESCE(th.last_session_id, ("
+                "  SELECT session_id FROM tasks lt "
+                "  WHERE lt.thread_key = th.thread_key "
+                "  ORDER BY created_at DESC, rowid DESC LIMIT 1"
+                "), '') AS resolved_sid "
+                "FROM threads th WHERE th.purged_at IS NULL AND ("
+                "  LOWER(th.custom_title) LIKE LOWER(?) "
+                "  OR LOWER(th.thread_key) LIKE LOWER(?) "
+                "  OR EXISTS ("
+                "    SELECT 1 FROM tasks t "
+                "    WHERE t.thread_key = th.thread_key AND t.kind = 'ingress' "
+                "    AND LOWER(t.prompt) LIKE LOWER(?)"
+                "  )"
+                ") ORDER BY "
+                "  CASE WHEN LOWER(th.custom_title) = LOWER(?) THEN 0 "
+                "       WHEN LOWER(th.custom_title) LIKE LOWER(?) THEN 1 "
+                "       ELSE 2 END, "
+                "  th.updated_at DESC LIMIT ?",
+                (like, like, like, cleaned, prefix, limit),
+            ).fetchall()
+            out: list[ThreadTitleMatch] = []
+            for row in rows:
+                th = _row_to_thread(row)
+                auto = auto_title_from_prompt(str(row["first_prompt"] or ""))
+                out.append(
+                    ThreadTitleMatch(
+                        thread=th,
+                        title=display_thread_title(th, auto)
+                        or th.thread_key,
+                        session_id=str(row["resolved_sid"] or ""),
+                    )
+                )
+            return out
+
+        return await self._locked(_search)
 
     async def upsert_trace_fts(
         self,

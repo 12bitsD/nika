@@ -52,6 +52,7 @@ OutputEventKind = Literal[
     "attachment",
     "need_decision",
     "state_sync",
+    "title_updated",
     "agent_report",
     "final",
     "error",
