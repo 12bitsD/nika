@@ -31,6 +31,11 @@ from nextloop.events.project import (
 )
 
 from .db import NikaLedger
+from .ledger_records import (
+    ThreadTitleMatch,
+    display_thread_title,
+    normalize_custom_title,
+)
 from .tool_actions import ActionSchema, ActionSpec
 from .tools import NikaToolRuntime
 
@@ -85,6 +90,16 @@ def _extract_turns(events: Sequence[Event]) -> list[tuple[str, str, str]]:
     ]
 
 
+async def _thread_title_for(ledger: NikaLedger, thread_key: str) -> str:
+    thread = await ledger.get_thread(thread_key)
+    if thread is None:
+        return thread_key
+    auto = (await ledger.first_prompts_for_threads([thread_key])).get(
+        thread_key, ""
+    )
+    return display_thread_title(thread, auto) or thread_key
+
+
 async def _summarize_session(
     store: EventStore, ledger: NikaLedger, sid: str
 ) -> tuple[str, str] | None:
@@ -94,11 +109,77 @@ async def _summarize_session(
     updated_at = turns[-1][0]
     task = await ledger.get_task_by_session(sid)
     identity = task.thread_key if task is not None else sid
+    title = (
+        await _thread_title_for(ledger, identity)
+        if task is not None
+        else sid
+    )
     line = (
-        f"- session_id={sid} | entry={identity} | updated={updated_at}\n"
+        f'- title="{title}" | session_id={sid} | entry={identity} '
+        f"| updated={updated_at}\n"
         f"  first_user: {turns[0][1][:120]}\n  last_reply: {turns[-1][2][:120]}"
     )
     return updated_at, line
+
+
+def _format_title_matches(matches: Sequence[ThreadTitleMatch]) -> str:
+    if not matches:
+        return "没有找到匹配的会话。"
+    lines = [
+        f'- title="{m.title}" | thread_key={m.thread.thread_key} '
+        f"| session_id={m.session_id} | updated={m.thread.updated_at}"
+        for m in matches
+    ]
+    return "\n".join(lines)
+
+
+async def _resolve_session_id_by_title(
+    ledger: NikaLedger, title: str
+) -> str:
+    matches = await ledger.search_threads_by_title(title, limit=5)
+    if not matches:
+        raise ValueError(f"未找到名为「{title}」的会话")
+    exact = [m for m in matches if m.title == title]
+    chosen: ThreadTitleMatch | None = None
+    if exact:
+        chosen = exact[0]
+    elif len(matches) == 1:
+        chosen = matches[0]
+    if chosen is None:
+        raise ValueError(
+            f"「{title}」匹配到多个会话，请精确指定：\n"
+            + _format_title_matches(matches)
+        )
+    if not chosen.session_id:
+        raise ValueError(f"会话「{chosen.title}」还没有可读取的对话记录")
+    return chosen.session_id
+
+
+async def _rename_session(
+    ledger: NikaLedger,
+    current_session_id: str,
+    new_title: str,
+    *,
+    target_title: str = "",
+) -> Completed:
+    cleaned = normalize_custom_title(new_title)
+    if not cleaned:
+        raise ValueError("新会话标题不能为空")
+    if target_title.strip():
+        matches = await ledger.search_threads_by_title(
+            target_title.strip(), limit=5
+        )
+        if not matches:
+            raise ValueError(f"未找到名为「{target_title}」的会话")
+        tk = matches[0].thread.thread_key
+    else:
+        task = await ledger.get_task_by_session(current_session_id)
+        if task is None:
+            raise ValueError("无法确定当前会话，请提供 target_title")
+        tk = task.thread_key
+    if not await ledger.set_thread_title(tk, cleaned):
+        raise ValueError(f"会话 {tk} 不存在")
+    return Completed(f'已将会话 {tk} 命名为「{cleaned}」（{len(cleaned)}/20 字）。')
 
 
 async def _recent_sessions(
@@ -121,12 +202,19 @@ async def _recent_sessions(
 
 
 async def _inspect_session(
-    store: EventStore, session_id: str, last_turns: int
+    store: EventStore,
+    ledger: NikaLedger,
+    session_id: str,
+    last_turns: int,
+    *,
+    title: str = "",
 ) -> Completed:
     """Return the last `last_turns` user/assistant exchanges of a session."""
     cleaned = session_id.strip()
+    if not cleaned and title.strip():
+        cleaned = await _resolve_session_id_by_title(ledger, title.strip())
     if not cleaned:
-        raise ValueError("session_id is required for inspect")
+        raise ValueError("session_id or title is required for inspect")
     turns = _extract_turns(await store.load_surface(cleaned))
     if not turns:
         return Completed(f"Session '{cleaned}' has no recorded turns.")
@@ -157,13 +245,42 @@ SESSION_CTL_ACTION_SCHEMA = ActionSchema(
                 }
             }
         ),
+        "find": ActionSpec(
+            required=("query",),
+            properties={
+                "query": {
+                    "type": "string",
+                    "description": "按会话标题关键字查找，返回标题、thread_key 与 session_id",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "返回条数（1-20，默认 10）",
+                },
+            },
+        ),
         "inspect": ActionSpec(
-            required=("session_id",),
             properties={
                 "session_id": {"type": "string", "description": "目标会话 ID"},
+                "title": {
+                    "type": "string",
+                    "description": "会话标题（无 session_id 时可按标题查找）",
+                },
                 "last_turns": {
                     "type": "integer",
                     "description": "最近轮数（1-10，默认 2）",
+                },
+            },
+        ),
+        "rename": ActionSpec(
+            required=("title",),
+            properties={
+                "title": {
+                    "type": "string",
+                    "description": "新会话标题（20 字以内）",
+                },
+                "target_title": {
+                    "type": "string",
+                    "description": "要改名的目标会话原标题；留空则改当前所在会话",
                 },
             },
         ),
@@ -180,18 +297,39 @@ SESSION_CTL_ACTION_SCHEMA = ActionSchema(
 
 SESSION_CTL_SPEC = ToolSpec(
     name="session_ctl",
-    description="查询近期会话记录或设置当前会话的工作上下文",
+    description=(
+        "按标题查找、查看或重命名会话（标题≤20字，与会话 ID 绑定），"
+        "或设置当前会话的工作上下文"
+    ),
     parameters={
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["recent", "inspect", "working_context"],
-                "description": "recent 查列表，inspect 看详情，working_context 设上下文",
+                "enum": [
+                    "recent",
+                    "find",
+                    "inspect",
+                    "rename",
+                    "working_context",
+                ],
+                "description": (
+                    "recent 查列表，find 按名查找，inspect 看详情，"
+                    "rename 重命名，working_context 设上下文"
+                ),
             },
             "session_id": {
                 "type": "string",
                 "description": "inspect 时的目标会话 ID",
+            },
+            "query": {"type": "string", "description": "find 时的标题关键字"},
+            "title": {
+                "type": "string",
+                "description": "inspect 按标题查找，或 rename 的新标题（≤20字）",
+            },
+            "target_title": {
+                "type": "string",
+                "description": "rename 时要修改的原会话标题（留空改当前会话）",
             },
             "limit": {"type": "integer", "minimum": 1, "maximum": 20},
             "last_turns": {"type": "integer", "minimum": 1, "maximum": 10},
@@ -206,7 +344,7 @@ SESSION_CTL_SPEC = ToolSpec(
 
 
 def _refine_session_spec(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
-    if args.get("action") == "working_context":
+    if args.get("action") in ("working_context", "rename"):
         return replace(
             spec,
             mode=ToolExecutionMode.EXCLUSIVE,
@@ -228,11 +366,25 @@ def register_session_tools(
             return await _recent_sessions(
                 store, ledger, ctx.session_id, int(args.get("limit", 5))
             )
+        if action == "find":
+            matches = await ledger.search_threads_by_title(
+                str(args.get("query", "")), limit=int(args.get("limit", 10))
+            )
+            return Completed(_format_title_matches(matches))
         if action == "inspect":
             return await _inspect_session(
                 store,
+                ledger,
                 str(args.get("session_id", "")),
                 int(args.get("last_turns", 2)),
+                title=str(args.get("title", "")),
+            )
+        if action == "rename":
+            return await _rename_session(
+                ledger,
+                ctx.session_id,
+                str(args.get("title", "")),
+                target_title=str(args.get("target_title", "")),
             )
         return _update_working_context(str(args.get("content", "")))
 

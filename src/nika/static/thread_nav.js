@@ -1,7 +1,7 @@
 import { byId, setRunningUi } from './controls.js';
 import { setIconText } from './icons.js';
 import { syncSourceTabs } from './sidebar.js';
-import { IDS, STORAGE_KEYS, writeText } from './store.js';
+import { IDS, STORAGE_KEYS, threadApiUrl, writeText } from './store.js';
 
 export class ThreadNavigator {
   constructor(initialThread, deps) {
@@ -108,6 +108,30 @@ export class ThreadNavigator {
     this.renderLists();
   }
 
+  async renameThread(tk, title) {
+    const { api, model, feed } = this.deps;
+    const r = await api(threadApiUrl(tk, '/title'), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data.ok) {
+      feed?.appendSystem(
+        '重命名失败: ' + (data.error || String(r.status)),
+      );
+      return;
+    }
+    model.setCustomTitle(tk, data.custom_title || '');
+    if (data.title) {
+      const row = model.byKey.get(tk);
+      if (row) {
+        row.title = data.title;
+      }
+    }
+    this.syncTitlebar();
+  }
+
   renderLists() {
     const { doc, sidebar, isMobile } = this.deps;
     const mobile = Boolean(isMobile?.());
@@ -117,6 +141,7 @@ export class ThreadNavigator {
       byId(doc, listId),
       byId(doc, searchId)?.value || '',
       (tk) => this.select(tk),
+      { onRename: (tk, title) => this.renameThread(tk, title) },
     );
   }
 
@@ -154,6 +179,19 @@ export class ThreadNavigator {
         feed.applyHistory(data.turns, data.events);
       },
       onEvent: (ev) => {
+        if (ev.kind === 'title_updated') {
+          const tk = ev.thread_key || this.curThread;
+          const row = this.deps.model.byKey.get(tk);
+          this.deps.model.setCustomTitle(
+            tk,
+            ev.payload?.custom_title || '',
+          );
+          if (row && ev.payload?.title) {
+            row.title = ev.payload.title;
+          }
+          this.syncTitlebar();
+          return;
+        }
         if (agentBar) {
           agentBar.applyEvent(ev);
         }

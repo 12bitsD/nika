@@ -117,9 +117,10 @@ class OutputEvent:
 **铁律**：`nextloop` 独占 `session_events` / `session_writers` / `session_leases` / `session_tombstones`，Nika **绝不**对其执行 `ALTER`/`TRIGGER`/`DELETE`；物理删除会话时唯一合法入口是 `await store.delete_session(session_id)`。
 
 ### 3.1 迁移策略（向后兼容旧版 Stage 4 数据库）
-- 通过 `PRAGMA user_version` 管理迁移版本号（当前 `SCHEMA_VERSION = 5`）：v2 重建三表放开硬编码 `CHECK` 并引入 `interrupted` 与生命周期字段；v3 增加 `pending_approval_scope` / `live_card_id`；v4 增量新增 `threads.focus_specialist`、`tasks.handoff_target` 与 `tasks_thread_specialist_idx`；v5 事务内重建 `tasks` 去掉 `session_id` 全局 `UNIQUE`，改为：
+- 通过 `PRAGMA user_version` 管理迁移版本号（当前 `SCHEMA_VERSION = 6`）：v2 重建三表放开硬编码 `CHECK` 并引入 `interrupted` 与生命周期字段；v3 增加 `pending_approval_scope` / `live_card_id`；v4 增量新增 `threads.focus_specialist`、`tasks.handoff_target` 与 `tasks_thread_specialist_idx`；v5 事务内重建 `tasks` 去掉 `session_id` 全局 `UNIQUE`，改为：
   - 普通索引 `tasks_session_idx ON tasks(session_id)` + 部分唯一索引 `tasks_running_session_idx ON tasks(session_id) WHERE status = 'running'`（同一常驻 session 可同时有多行历史/排队任务，但最多只有一行在跑）；
   - 重建 `trace_search_fts` 增加 `task_id UNINDEXED`，按 `task_id` 幂等写入每轮问答，保留同一常驻 session 的全部轮次检索。
+- v6 增量新增 `threads.custom_title TEXT NOT NULL DEFAULT ''`（≤20 字符用户命名，与会话 ID 绑定；未设置时展示首条入站消息截断至 ≤20 字符的自动标题，跳过 `[Quoted Message]` 占位行）。支持 Web 侧栏双击/悬停 ✎ 内联改名（`PUT /api/threads/<tk>/title`）、飞书 `/rename <名称>`，以及 `session_ctl` 的 `find` / `inspect(title=...)` / `rename` 按名检索与改名。
 - **主控编排派单（单模式）**：一张任务卡内每个分身持有独立的常驻 `session_id`，每次派单/追问/打回都在该 `session_id` 下追加新的 `tasks` 行，由 `RunQueue`（`run_queue.py`）串行执行；`dispatch_task(mode="queue"|"steer")` 支持忙时排队或插话。`main` 派单后同步等待子分身汇报、验收后再统一交付，子分身结单发 `OutputEvent(kind="agent_report")` 并共享父卡刷新进度，不直接触发整卡 `final`；交卷回切焦点采用 CAS，不覆盖用户手动切换或转交。（旧 1-hop `handoff` 模式与 `dispatch_mode` 开关已移除。）
 
 ### 3.2 新增 Nika 独立表

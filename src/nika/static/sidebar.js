@@ -7,6 +7,7 @@ import {
   promptTitle,
   readJson,
   sourceLabel,
+  truncateTitle,
   writeJson,
 } from './store.js';
 
@@ -144,8 +145,7 @@ export function syncSourceTabs(doc, sourceFilter) {
 function fallbackTitle(threadKey) {
   const src = threadKey.split(':', 1)[0] || 'web';
   const rest = threadKey.slice(src.length + 1);
-  const short = rest.length > 22 ? rest.slice(0, 22) + '…' : rest;
-  return src + '/' + short;
+  return truncateTitle(src + '/' + rest);
 }
 
 export class ThreadListModel {
@@ -180,10 +180,27 @@ export class ThreadListModel {
 
   titleFor(threadKey) {
     const row = this.byKey.get(threadKey);
+    if (row && row.custom_title) {
+      return truncateTitle(row.custom_title);
+    }
     if (row && row.title) {
-      return row.title;
+      return truncateTitle(row.title);
     }
     return this.localTitles[threadKey] || fallbackTitle(threadKey);
+  }
+
+  setCustomTitle(threadKey, title) {
+    const cleaned = truncateTitle(title);
+    const row = this.byKey.get(threadKey);
+    if (row) {
+      row.custom_title = cleaned;
+      if (cleaned) {
+        row.title = cleaned;
+      }
+    } else if (cleaned) {
+      this.localTitles[threadKey] = cleaned;
+      writeJson(STORAGE_KEYS.titles, this.localTitles);
+    }
   }
 
   filtered(query) {
@@ -215,7 +232,62 @@ export class ThreadListModel {
   }
 }
 
-function buildThreadRow(doc, model, row) {
+function startInlineRename(doc, model, item, titleEl, row, onRename) {
+  if (item.querySelector('.th-rename-input')) {
+    return;
+  }
+  const dot = row.active_task_id ? '● ' : '○ ';
+  const current = model.titleFor(row.thread_key);
+  const input = doc.createElement('input');
+  input.type = 'text';
+  input.className = 'th-rename-input';
+  input.setAttribute('maxlength', '20');
+  input.setAttribute('aria-label', '重命名会话（20 字以内）');
+  input.value = current;
+  let done = false;
+  const restore = () => {
+    titleEl.textContent = dot + model.titleFor(row.thread_key);
+  };
+  const commit = async () => {
+    if (done) {
+      return;
+    }
+    done = true;
+    const next = input.value.trim().replace(/\s+/g, ' ');
+    if (!next || next === current) {
+      restore();
+      return;
+    }
+    titleEl.textContent = dot + truncateTitle(next);
+    try {
+      await onRename(row.thread_key, next);
+    } catch (err) {
+      restore();
+    }
+  };
+  input.onclick = (e) => e.stopPropagation();
+  input.ondblclick = (e) => e.stopPropagation();
+  input.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void commit();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      done = true;
+      restore();
+    }
+  };
+  input.onblur = () => {
+    void commit();
+  };
+  titleEl.textContent = '';
+  titleEl.appendChild(input);
+  input.focus();
+  input.select();
+}
+
+function buildThreadRow(doc, model, row, hooks = {}) {
   const active = row.thread_key === model.curThread;
   const item = doc.createElement('div');
   item.className = 'thread-item' + (active ? ' active' : '');
@@ -236,6 +308,22 @@ function buildThreadRow(doc, model, row) {
   time.textContent = formatTime(row.updated_at);
   meta.append(src, time);
   item.append(title, meta);
+  if (hooks.onRename) {
+    const begin = (e) => {
+      e.stopPropagation();
+      startInlineRename(doc, model, item, title, row, hooks.onRename);
+    };
+    title.title = '双击重命名（20 字以内）';
+    title.ondblclick = begin;
+    const editBtn = doc.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'th-rename-btn';
+    editBtn.textContent = '✎';
+    editBtn.title = '重命名会话（20 字以内）';
+    editBtn.setAttribute('aria-label', '重命名会话');
+    editBtn.onclick = begin;
+    item.appendChild(editBtn);
+  }
   return item;
 }
 
@@ -280,7 +368,7 @@ export class SidebarView {
     });
   }
 
-  renderContainer(container, query, onSelect) {
+  renderContainer(container, query, onSelect, hooks = {}) {
     if (!container) {
       return;
     }
@@ -297,7 +385,9 @@ export class SidebarView {
       return;
     }
     for (const row of rows) {
-      container.appendChild(buildThreadRow(this.doc, this.model, row));
+      container.appendChild(
+        buildThreadRow(this.doc, this.model, row, hooks),
+      );
     }
   }
 }

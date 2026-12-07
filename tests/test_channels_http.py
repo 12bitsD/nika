@@ -2305,3 +2305,56 @@ async def test_http_orchestrate_message_steers_focused_running_specialist(
         await sched.close()
         store.close()
         await ledger.close()
+
+
+async def test_http_put_thread_title_and_list_returns_custom_title(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "http_title.db")
+    bus = OutputEventBus(ledger)
+    auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
+    try:
+        await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="web:title_1",
+                source="web",
+                thread_key="web:title",
+                prompt="这是一个特别特别长的会话标题用来验证二十字截断功能是否生效",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        app = create_http_app(
+            HttpDaemonDeps(
+                feishu_adapter=FeishuAdapter(
+                    scheduler=_m1_RecordingHttpScheduler(),
+                    allowlist=frozenset({"ou_owner"}),
+                ),
+                auth=auth,
+                ledger=ledger,
+                event_bus=bus,
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+            before = (await client.get("/api/threads")).json()["threads"][0]
+            assert len(before["title"]) <= 20
+            assert before["title"].endswith("…")
+
+            bad = await client.put(
+                "/api/threads/web:title/title", json={"title": "长" * 21}
+            )
+            assert bad.status_code == 400
+
+            resp = await client.put(
+                "/api/threads/web:title/title", json={"title": "发布复盘"}
+            )
+            assert resp.status_code == 200
+            assert resp.json()["title"] == "发布复盘"
+            rows = (await client.get("/api/threads")).json()["threads"]
+            assert rows[0]["title"] == "发布复盘"
+            assert rows[0]["custom_title"] == "发布复盘"
+    finally:
+        await ledger.close()

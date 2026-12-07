@@ -1215,7 +1215,7 @@ def test_v2_schema_migrates_with_safe_empty_approval_scope(
             for row in ledger._conn.execute("PRAGMA table_info(tasks)")
         }
         assert {"pending_approval_scope", "live_card_id"} <= columns
-        assert ledger._conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert ledger._conn.execute("PRAGMA user_version").fetchone()[0] == 6
     finally:
         asyncio.run(ledger.close())
 

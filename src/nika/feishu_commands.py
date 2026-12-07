@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any, Protocol
 
 from .contracts import ControlAction, ControlActionKind
+from .ledger_records import display_thread_title
 from .progress import SPECIALIST_LABELS, specialist_label
 
 HELP_TEXT = (
@@ -19,6 +20,7 @@ HELP_TEXT = (
     "- `/model remote`：拉取网关可选模型列表\n"
     "- `/model default <别名>` / `/model del <别名>`：设默认 / 删除模型\n"
     "- `/ws [目录]`：查看或切换当前工作区\n"
+    "- `/rename [名称]`：查看或重命名当前会话（20 字以内）\n"
     "- `/set-home [off]`：把当前会话设为定时任务与提醒的默认投递口\n"
     "- `/archive`：归档当前话题\n"
     "- `/help`：查看本帮助"
@@ -248,6 +250,26 @@ def _cmd_set_home(arg: str, tk: str, chat_id: str, store: Any) -> str:
     )
 
 
+async def _cmd_rename(arg: str, tk: str, ledger: Any) -> str:
+    if ledger is None:
+        return "当前未连接账本，无法重命名会话。"
+    if not arg:
+        thread = await ledger.get_thread(tk)
+        auto = (await ledger.first_prompts_for_threads([tk])).get(tk, "")
+        cur = (
+            (display_thread_title(thread, auto) or tk)
+            if thread is not None
+            else tk
+        )
+        return f"当前会话名称：`{cur}`（用法：`/rename <20字以内名称>`）"
+    await ledger.ensure_thread(tk, "feishu_dm")
+    try:
+        await ledger.set_thread_title(tk, arg)
+    except ValueError as exc:
+        return f"重命名失败：{exc}"
+    return f"🏷️ 当前会话已命名为「{' '.join(arg.split())}」，之后可以直接叫我找这个会话。"
+
+
 async def _cmd_local_setting(
     name: str,
     arg: str,
@@ -258,6 +280,8 @@ async def _cmd_local_setting(
 ) -> str | None:
     if name == "/ws":
         return await _cmd_workspace(arg, tk, ledger)
+    if name == "/rename":
+        return await _cmd_rename(arg, tk, ledger)
     if name == "/set-home":
         return _cmd_set_home(arg, tk, chat_id, store)
     return None

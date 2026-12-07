@@ -4025,3 +4025,188 @@ async def test_dispatch_emits_task_started_with_goal(tmp_path: Path) -> None:
         await sched.close()
         bundle.store.close()
         await bundle.ledger.close()
+
+
+async def test_thread_custom_title_persists_and_auto_title_truncates_to_20(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from nika.db import NikaLedger
+    from nika.ledger_records import THREAD_TITLE_MAX, display_thread_title
+
+    db_path = tmp_path / "titles.db"
+    ledger = NikaLedger(db_path)
+    long_prompt = "你的wiki是热加载的吗？里面有没有配置git手段？我们一起来看看"
+    quoted_prompt = "[Quoted Message]\nNone\n\n帮我检查一下发布流水线的配置"
+    try:
+        await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="e_long",
+                source="web",
+                thread_key="web:long",
+                prompt=long_prompt,
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="e_quoted",
+                source="feishu",
+                thread_key="feishu:thread:q",
+                prompt=quoted_prompt,
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert THREAD_TITLE_MAX == 20
+        titles = await ledger.first_prompts_for_threads(
+            ["web:long", "feishu:thread:q"]
+        )
+        assert len(titles["web:long"]) <= 20
+        assert titles["web:long"].endswith("…")
+        assert titles["feishu:thread:q"].startswith("帮我检查一下发布")
+        assert len(titles["feishu:thread:q"]) <= 20
+
+        assert await ledger.set_thread_title("web:long", "  架构评审  ") is True
+        th = await ledger.get_thread("web:long")
+        assert th is not None
+        assert th.custom_title == "架构评审"
+        assert display_thread_title(th, titles["web:long"]) == "架构评审"
+        with pytest.raises(ValueError, match="20"):
+            await ledger.set_thread_title("web:long", "超" * 21)
+    finally:
+        await ledger.close()
+
+    reopened = NikaLedger(db_path)
+    try:
+        th = await reopened.get_thread("web:long")
+        assert th is not None
+        assert th.custom_title == "架构评审"
+    finally:
+        await reopened.close()
+
+
+async def test_session_ctl_find_inspect_and_rename_by_title(
+    tmp_path: Path,
+) -> None:
+    bundle = build_ledger_store(tmp_path / "session_names.db")
+    runtime = NikaToolRuntime()
+    from nika.sessions import register_session_tools
+
+    register_session_tools(runtime, bundle.store, bundle.ledger)
+    try:
+        dec = await bundle.ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="e_named",
+                source="web",
+                thread_key="web:named",
+                prompt="先随便说点什么",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        sid = dec.task.session_id
+        epoch, seq, _ = await bundle.store.attach_writer(sid, force=True)
+        from nextloop import EventType, NewEvent, SurfaceOp
+
+        await bundle.store.append(
+            sid,
+            epoch,
+            seq + 1,
+            [
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    1,
+                    0,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "message": {"role": "user", "content": "发布 checklist"}
+                    },
+                ),
+                NewEvent(
+                    EventType.ASSISTANT_MESSAGE,
+                    1,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "message": {
+                            "role": "assistant",
+                            "content": "checklist 已核对完毕",
+                        }
+                    },
+                ),
+            ],
+        )
+        await bundle.ledger.set_thread_title("web:named", "发布复盘")
+
+        found = await runtime.invoke_direct(
+            "session_ctl", {"action": "find", "query": "发布"}
+        )
+        assert "发布复盘" in found.content
+        assert "web:named" in found.content
+        assert sid in found.content
+
+        inspected = await runtime.invoke_direct(
+            "session_ctl", {"action": "inspect", "title": "发布复盘"}
+        )
+        assert "checklist 已核对完毕" in inspected.content
+
+        renamed = await runtime.invoke_direct(
+            "session_ctl",
+            {
+                "action": "rename",
+                "target_title": "发布复盘",
+                "title": "上线复盘",
+            },
+        )
+        assert "上线复盘" in renamed.content
+        th = await bundle.ledger.get_thread("web:named")
+        assert th is not None and th.custom_title == "上线复盘"
+
+        recent = await runtime.invoke_direct(
+            "session_ctl", {"action": "recent"}
+        )
+        assert "上线复盘" in recent.content
+    finally:
+        bundle.store.close()
+        await bundle.ledger.close()
+
+
+async def test_feishu_rename_slash_command(tmp_path: Path) -> None:
+    from support import make_minimal_packs
+
+    from nika.feishu_commands import handle_feishu_slash_command
+
+    bundle = build_ledger_store(tmp_path / "feishu_rename.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            bundle,
+            StaticModelProvider("ok"),
+            NikaToolRuntime(),
+            packs=make_minimal_packs(),
+        )
+    )
+    try:
+        await bundle.ledger.ensure_thread("feishu:dm:oc_r", "feishu_dm")
+        reply = await handle_feishu_slash_command(
+            "/rename 飞书改名",
+            thread_key="feishu:dm:oc_r",
+            actor_id="ou_owner",
+            scheduler=sched,
+            ledger=bundle.ledger,
+        )
+        assert reply is not None and "飞书改名" in reply
+        th = await bundle.ledger.get_thread("feishu:dm:oc_r")
+        assert th is not None and th.custom_title == "飞书改名"
+        empty = await handle_feishu_slash_command(
+            "/rename",
+            thread_key="feishu:dm:oc_r",
+            actor_id="ou_owner",
+            scheduler=sched,
+            ledger=bundle.ledger,
+        )
+        assert empty is not None and "飞书改名" in empty
+    finally:
+        await sched.close()
+        bundle.store.close()
+        await bundle.ledger.close()

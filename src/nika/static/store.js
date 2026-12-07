@@ -6,7 +6,7 @@ export const TERMINAL_SYNC_STATES = new Set([
 ]);
 export const APPROVAL_CLEAR_STATES = new Set(['decided', 'stopped']);
 const API_THREADS = '/api/threads/';
-const TITLE_MAX = 80;
+const TITLE_MAX = 20;
 
 export const IDS = {
   appView: 'appView',
@@ -164,8 +164,17 @@ export function sourceLabel(src) {
   return SOURCE_LABELS[src] || src || 'web';
 }
 
+export function truncateTitle(raw) {
+  const cleaned = String(raw || '').trim().replace(/\s+/g, ' ');
+  const chars = [...cleaned];
+  if (chars.length <= TITLE_MAX) {
+    return cleaned;
+  }
+  return chars.slice(0, TITLE_MAX - 1).join('').trimEnd() + '…';
+}
+
 export function promptTitle(prompt) {
-  return String(prompt || '').split('\n', 1)[0].trim().slice(0, TITLE_MAX);
+  return truncateTitle(String(prompt || '').split('\n', 1)[0]);
 }
 
 export function formatTime(iso) {
