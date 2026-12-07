@@ -114,7 +114,9 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
     ]
     return Starlette(
         routes=routes,
-        middleware=[Middleware(GZipMiddleware, minimum_size=500)],
+        middleware=[
+            Middleware(GZipMiddleware, minimum_size=500, compresslevel=5)
+        ],
     )
 
 

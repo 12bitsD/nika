@@ -26,6 +26,11 @@ export class TurnSteps {
     this.toolByStep = new Map();
     this.settled = false;
     this.awaitingResume = false;
+    this.deferDom = false;
+    this.rowsRendered = false;
+    this.lastNum = 0;
+    this.prevLastNum = 0;
+    this.lastLabel = '';
     this.box = doc.createElement('div');
     this.box.className = 'steps-box hidden';
     this.toggle = doc.createElement('button');
@@ -34,25 +39,89 @@ export class TurnSteps {
     this.list = doc.createElement('div');
     this.list.className = 'steps-list hidden';
     this.toggle.onclick = () => {
-      this.list.classList.toggle('hidden');
+      const hidden = this.list.classList.toggle('hidden');
+      if (!hidden) {
+        this.render();
+      }
     };
     this.box.append(this.toggle, this.list);
   }
 
-  render() {
-    const nums = [...this.byNum.keys()];
+  isCollapsed() {
+    return this.list.classList.contains('hidden');
+  }
+
+  rowHtml(info, isLast) {
     const mark = this.settled
       ? '<span class="ok">✓</span> '
       : '<span class="running">●</span> ';
-    nums.forEach((num, i) => {
-      const info = this.byNum.get(num);
-      const prefix = i === nums.length - 1 ? '└─ ' : '├─ ';
-      const html = prefix + mark + escapeHtml(info.label);
-      if (info.html !== html) {
-        info.html = html;
+    const prefix = isLast ? '└─ ' : '├─ ';
+    return prefix + mark + escapeHtml(info.label);
+  }
+
+  writeRow(info, isLast) {
+    const html = this.rowHtml(info, isLast);
+    if (info.html !== html) {
+      info.html = html;
+      if (!info.row && !this.isCollapsed()) {
+        info.row = this.doc.createElement('div');
+        info.row.className = 'step-row';
+        this.list.appendChild(info.row);
+      }
+      if (info.row) {
         info.row.innerHTML = html;
       }
-    });
+    }
+  }
+
+  render() {
+    if (this.isCollapsed()) {
+      return;
+    }
+    const entries = [...this.byNum.values()];
+    const lastIdx = entries.length - 1;
+    if (!this.rowsRendered) {
+      const html = entries
+        .map((info, i) => {
+          info.html = this.rowHtml(info, i === lastIdx);
+          return '<div class="step-row">' + info.html + '</div>';
+        })
+        .join('');
+      this.list.innerHTML = html;
+      if (this.list.children.length !== entries.length) {
+        this.list.innerHTML = '';
+        for (const info of entries) {
+          const row = this.doc.createElement('div');
+          row.className = 'step-row';
+          row.innerHTML = info.html;
+          this.list.appendChild(row);
+        }
+      }
+      entries.forEach((info, i) => {
+        info.row = this.list.children[i] || null;
+      });
+      this.rowsRendered = true;
+      return;
+    }
+    entries.forEach((info, i) => this.writeRow(info, i === lastIdx));
+  }
+
+  renderIncremental(stepNum) {
+    if (this.deferDom || this.isCollapsed()) {
+      return;
+    }
+    if (!this.rowsRendered) {
+      this.render();
+      return;
+    }
+    const info = this.byNum.get(stepNum);
+    if (info) {
+      this.writeRow(info, stepNum === this.lastNum);
+    }
+    const prev = this.byNum.get(this.prevLastNum);
+    if (prev && this.prevLastNum !== this.lastNum) {
+      this.writeRow(prev, false);
+    }
   }
 
   ensureRow(stepNum) {
@@ -60,10 +129,9 @@ export class TurnSteps {
     if (existing) {
       return existing;
     }
-    const row = this.doc.createElement('div');
-    row.className = 'step-row';
-    this.list.appendChild(row);
-    const info = { row, label: 'step ' + String(stepNum) + ' · running' };
+    this.prevLastNum = this.lastNum;
+    this.lastNum = stepNum;
+    const info = { row: null, label: 'step ' + String(stepNum) + ' · running' };
     this.byNum.set(stepNum, info);
     return info;
   }
@@ -125,6 +193,9 @@ export class TurnSteps {
     this.awaitingResume = false;
     this.byNum.clear();
     this.toolByStep.clear();
+    this.rowsRendered = false;
+    this.lastNum = 0;
+    this.prevLastNum = 0;
     this.list.innerHTML = '';
   }
 
@@ -144,9 +215,17 @@ export class TurnSteps {
     this.box.classList.remove('hidden');
     const info = this.ensureRow(stepNum);
     info.label = this.labelFor(stepNum, payload);
-    this.render();
+    this.lastLabel = info.label;
     this.toggle.textContent = stepSummary(this.byNum.size, info.label);
+    this.renderIncremental(stepNum);
     return true;
+  }
+
+  flush() {
+    this.deferDom = false;
+    if (!this.isCollapsed() && this.byNum.size) {
+      this.render();
+    }
   }
 
   seal() {
@@ -158,7 +237,9 @@ export class TurnSteps {
       return;
     }
     this.settled = true;
-    this.render();
     this.toggle.textContent = stepSummary(this.byNum.size, stateLabel);
+    if (!this.deferDom) {
+      this.render();
+    }
   }
 }

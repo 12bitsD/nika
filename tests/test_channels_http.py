@@ -1577,7 +1577,9 @@ async def test_thread_history_paginates_all_events_and_scopes_turns(
         ) as client:
             login = await client.post("/auth/login", json={"password": "pw"})
             client.cookies.set("nika_session", login.cookies["nika_session"])
-            full = (await client.get("/api/threads/web:paged/history")).json()
+            full = (
+                await client.get("/api/threads/web:paged/history?compact=0")
+            ).json()
             assert len(full["events"]) == 205
             assert [t["task_id"] for t in full["turns"]] == task_ids
             tail = (
@@ -1585,6 +1587,14 @@ async def test_thread_history_paginates_all_events_and_scopes_turns(
             ).json()
             assert [e["seq"] for e in tail["events"]] == list(range(151, 206))
             assert [t["task_id"] for t in tail["turns"]] == [task_ids[1]]
+
+            compacted = (
+                await client.get("/api/threads/web:paged/history")
+            ).json()
+            assert len(compacted["events"]) == 2
+            assert "".join(
+                e["payload"]["delta"] for e in compacted["events"]
+            ) == "".join(e["payload"]["delta"] for e in full["events"])
     finally:
         await ledger.close()
 

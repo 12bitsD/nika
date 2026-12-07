@@ -224,3 +224,116 @@ def test_feed_delta_scrolls_once_per_frame_not_per_token() -> None:
     )
     assert out["beforeFlush"] == 0
     assert out["afterFlush"] == 1
+
+
+def test_turn_steps_replay_defers_dom_writes_and_renders_rows_lazily() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "let innerSets = 0;\n"
+        "const desc = Object.getOwnPropertyDescriptor(FakeEl.prototype, 'innerHTML');\n"
+        "Object.defineProperty(FakeEl.prototype, 'innerHTML', {\n"
+        "  get() { return desc.get.call(this); },\n"
+        "  set(v) { innerSets++; desc.set.call(this, v); },\n"
+        "});\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const events = [];\n"
+        "let seq = 0;\n"
+        "for (let s = 1; s <= 400; s++) {\n"
+        "  events.push({ kind: 'step', task_id: 't1', specialist: 'main', seq: ++seq, payload: { step: s, status: 'running' } });\n"
+        "  events.push({ kind: 'step', task_id: 't1', specialist: 'main', seq: ++seq, payload: { step: s, channel: 'tool_call', index: 0, name: 'bash', args_summary: '`ls`' } });\n"
+        "  events.push({ kind: 'step', task_id: 't1', specialist: 'main', seq: ++seq, payload: { step: s, tools: [{ index: 0, name: 'bash', args_summary: '`ls`', done: true, is_error: false, duration_ms: 10 }] } });\n"
+        "}\n"
+        "events.push({ kind: 'final', task_id: 't1', specialist: 'main', seq: ++seq, payload: { text: 'done' } });\n"
+        "feed.applyHistory([{ task_id: 't1', specialist: 'main', prompt: 'go', status: 'done' }], events);\n"
+        "const steps = feed.turns.get('t1').steps;\n"
+        "const collapsedRows = steps.list.children.length;\n"
+        "const replayWrites = innerSets;\n"
+        "const header = steps.toggle.textContent;\n"
+        "steps.toggle.onclick();\n"
+        "const expandedRows = steps.list.children.length;\n"
+        "const firstRow = steps.list.children[0].innerHTML;\n"
+        "const lastRow = steps.list.children[399].innerHTML;\n"
+        "process.stdout.write(JSON.stringify({ collapsedRows, replayWrites, header, expandedRows, firstRow, lastRow }));"
+    )
+    assert out["collapsedRows"] == 0
+    assert out["replayWrites"] <= 10
+    assert out["header"] == "▸ 400 steps · done"
+    assert out["expandedRows"] == 400
+    assert out["firstRow"].startswith("├─ ")
+    assert out["lastRow"].startswith("└─ ")
+    assert "✓" in out["lastRow"]
+
+
+def test_turn_steps_live_record_updates_only_touched_rows() -> None:
+    out = _run_node(
+        f"import {{ TurnSteps }} from '{_STATIC}steps.js';\n"
+        "const steps = new TurnSteps(fakeDoc);\n"
+        "steps.list.classList.remove('hidden');\n"
+        "for (let s = 1; s <= 100; s++) {\n"
+        "  steps.record({ step: s, status: 'running' });\n"
+        "}\n"
+        "let writes = 0;\n"
+        "for (const info of steps.byNum.values()) {\n"
+        "  const desc = Object.getOwnPropertyDescriptor(FakeEl.prototype, 'innerHTML');\n"
+        "  Object.defineProperty(info.row, 'innerHTML', {\n"
+        "    get() { return desc.get.call(this); },\n"
+        "    set(v) { writes++; desc.set.call(this, v); },\n"
+        "  });\n"
+        "}\n"
+        "steps.record({ step: 50, tools: [{ index: 0, name: 'bash', done: true, is_error: false, duration_ms: 5 }] });\n"
+        "process.stdout.write(JSON.stringify({ writes }));"
+    )
+    assert out["writes"] <= 2
+
+
+def test_index_preloads_critical_modules() -> None:
+    html = (REPO_ROOT / "src/nika/static/index.html").read_text(
+        encoding="utf-8"
+    )
+    for mod in ("app.js", "store.js", "turns.js", "sidebar.js", "composer.js"):
+        assert f'<link rel="modulepreload" href="/static/{mod}" />' in html
+
+
+async def test_static_gzip_cache_avoids_recompressing_unchanged_assets(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    import gzip
+
+    import pytest
+
+    mp = pytest.MonkeyPatch()
+    counter = {"calls": 0}
+    original = gzip.compress
+
+    def _counting_compress(data: bytes, *a: object, **kw: object) -> bytes:
+        counter["calls"] += 1
+        return original(data, *a, **kw)  # type: ignore[arg-type]
+
+    mp.setattr(gzip, "compress", _counting_compress)
+    try:
+        app = create_http_app(
+            HttpDaemonDeps(
+                feishu_adapter=FeishuAdapter(
+                    scheduler=_NoopScheduler(),  # type: ignore[arg-type]
+                    allowlist=frozenset({"ou_owner"}),
+                )
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            for _ in range(3):
+                r = await client.get(
+                    "/static/styles.css", headers={"Accept-Encoding": "gzip"}
+                )
+                assert r.status_code == 200
+                assert r.headers.get("content-encoding") == "gzip"
+                raw_cl = [
+                    v
+                    for k, v in r.headers.raw
+                    if k.lower() == b"content-length"
+                ]
+                assert len(raw_cl) == 1
+    finally:
+        mp.undo()
+    assert counter["calls"] <= 1

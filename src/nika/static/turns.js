@@ -49,6 +49,7 @@ export class FeedView {
     this.inner = null;
     this.bootBanner = null;
     this.emptyHint = null;
+    this.loadMoreBtn = null;
     this.activeTasks = new Set();
     this.waitingTasks = new Set();
     this.awaitingResume = new Map();
@@ -108,6 +109,7 @@ export class FeedView {
     this.pendingResumeIds.clear();
     this.scroller.reset();
     this.emptyHint = null;
+    this.loadMoreBtn = null;
     this.feedEl.innerHTML = '';
     this.inner = this.doc.createElement('div');
     this.inner.className = 'feed-inner';
@@ -184,6 +186,9 @@ export class FeedView {
     }
     this.hideBoot();
     const view = new TurnView(this.doc, key, specialist);
+    if (this.replaying) {
+      view.steps.deferDom = true;
+    }
     view.sessionId = sessionId || '';
     view.root.dataset.sessionId = view.sessionId;
     view.root.classList.toggle('hidden', !this.isTurnVisible(view));
@@ -325,10 +330,57 @@ export class FeedView {
     view.placed = true;
   }
 
-  applyHistory(turns, events) {
+  oldestTurnId() {
+    let oldest = null;
+    for (const view of new Set(this.turns.values())) {
+      if (view.key === SYS_TURN) {
+        continue;
+      }
+      if (!oldest || view.firstSeq < oldest.firstSeq) {
+        oldest = view;
+      }
+    }
+    return oldest ? oldest.key : '';
+  }
+
+  syncLoadMore(hasMore, onLoadEarlier) {
+    if (!hasMore || !onLoadEarlier) {
+      this.loadMoreBtn?.remove();
+      this.loadMoreBtn = null;
+      return;
+    }
+    if (!this.loadMoreBtn) {
+      const btn = this.doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'load-earlier-btn ghost-btn sm';
+      btn.textContent = '↑ 加载更早的会话记录';
+      btn.onclick = () => {
+        const oldest = this.oldestTurnId();
+        if (!oldest || btn.disabled) {
+          return;
+        }
+        btn.disabled = true;
+        btn.textContent = '正在加载更早记录…';
+        Promise.resolve(onLoadEarlier(oldest)).finally(() => {
+          btn.disabled = false;
+          btn.textContent = '↑ 加载更早的会话记录';
+        });
+      };
+      this.loadMoreBtn = btn;
+    }
+    if (!this.loadMoreBtn.parentNode && this.inner) {
+      const first = this.inner.children[0] || null;
+      this.inner.insertBefore(this.loadMoreBtn, first);
+    }
+  }
+
+  applyHistory(turns, events, meta = {}) {
     const live = this.hooks;
     const nil = () => {};
     this.replaying = true;
+    for (const view of new Set(this.turns.values())) {
+      view.steps.deferDom = true;
+    }
     this.hooks = { ...live, onSettled: nil, onUserPrompt: nil, onRunning: nil };
     try {
       this.loadTurns(turns);
@@ -338,20 +390,24 @@ export class FeedView {
     } finally {
       this.hooks = live;
       this.replaying = false;
-      this.finishHistory();
+      this.syncLoadMore(meta.hasMoreTurns, meta.onLoadEarlier);
+      this.finishHistory(meta.preserveScroll);
     }
   }
 
-  finishHistory() {
+  finishHistory(preserveScroll = false) {
     const placed = new Set(this.turns.values());
     for (const view of placed) {
+      view.steps.flush();
       if (!view.placed) {
         this.placeTurn(view, Number.POSITIVE_INFINITY);
       }
     }
     this.applyFilter();
     this.syncRunning();
-    this.scroller.follow();
+    if (!preserveScroll) {
+      this.scroller.follow();
+    }
   }
 
   findPriorSessionTurn(sessionId) {

@@ -196,6 +196,8 @@ CREATE TABLE IF NOT EXISTS output_events (
 );
 CREATE INDEX IF NOT EXISTS output_events_thread_seq_idx
     ON output_events(thread_key, seq);
+CREATE INDEX IF NOT EXISTS output_events_thread_task_seq_idx
+    ON output_events(thread_key, task_id, seq);
 
 CREATE TABLE IF NOT EXISTS schedules (
     schedule_id   TEXT PRIMARY KEY,
@@ -1395,6 +1397,33 @@ class NikaLedger:
                 ).fetchall()
             )
         )
+
+    async def list_output_events_for_tasks(
+        self,
+        thread_key: str,
+        task_ids: Sequence[str],
+        *,
+        include_thread_events: bool = True,
+    ) -> list[OutputEvent]:
+        """Read events for selected tasks via (thread_key, task_id, seq) index."""
+
+        def _read() -> list[OutputEvent]:
+            keys = list(dict.fromkeys(k for k in task_ids if k))
+            if include_thread_events:
+                keys.insert(0, "")
+            rows: list[sqlite3.Row] = []
+            for key in keys:
+                rows.extend(
+                    self._conn.execute(
+                        "SELECT * FROM output_events "
+                        "WHERE thread_key = ? AND task_id = ? ORDER BY seq ASC",
+                        (thread_key, key),
+                    ).fetchall()
+                )
+            rows.sort(key=lambda r: int(r["seq"]))
+            return [_row_to_output(r) for r in rows]
+
+        return await self._locked(_read)
 
     async def record_usage(self, event: UsageEvent) -> float:
         """Insert one usage_stats row and return cumulative daily USD total."""

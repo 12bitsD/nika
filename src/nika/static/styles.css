@@ -501,6 +501,11 @@ a:hover { border-bottom-color: var(--accent); }
   margin-top: 24px;
   animation: rise-in var(--dur-3) var(--ease-out);
 }
+.load-earlier-btn {
+  display: block;
+  margin: 8px auto 16px;
+  color: var(--muted);
+}
 .agent-empty {
   margin-top: 48px;
   padding: 24px 16px;

@@ -166,6 +166,30 @@ export class ThreadNavigator {
     location.hash = target;
   }
 
+  async loadEarlier(beforeTurn) {
+    const { api, feed } = this.deps;
+    const tk = this.curThread;
+    const url =
+      threadApiUrl(tk, '/history?turn_limit=0&before_turn=') +
+      encodeURIComponent(beforeTurn);
+    const r = await api(url);
+    if (!r.ok || tk !== this.curThread) {
+      return;
+    }
+    const data = await r.json();
+    const feedEl = byId(this.deps.doc, 'feed');
+    const prevHeight = feedEl ? feedEl.scrollHeight : 0;
+    const prevTop = feedEl ? feedEl.scrollTop : 0;
+    feed.applyHistory(data.turns || [], data.events || [], {
+      hasMoreTurns: Boolean(data.has_more_turns),
+      onLoadEarlier: (tid) => this.loadEarlier(tid),
+      preserveScroll: true,
+    });
+    if (feedEl) {
+      feedEl.scrollTop = prevTop + (feedEl.scrollHeight - prevHeight);
+    }
+  }
+
   sessionHandlers() {
     const { doc, feed, session, agentBar } = this.deps;
     return {
@@ -173,10 +197,14 @@ export class ThreadNavigator {
         if (agentBar) {
           agentBar.load(data);
         }
+        session.noteSeq(data.latest_seq || 0);
         for (const ev of data.events || []) {
           session.noteSeq(ev.seq);
         }
-        feed.applyHistory(data.turns, data.events);
+        feed.applyHistory(data.turns, data.events, {
+          hasMoreTurns: Boolean(data.has_more_turns),
+          onLoadEarlier: (tid) => this.loadEarlier(tid),
+        });
       },
       onEvent: (ev) => {
         if (ev.kind === 'title_updated') {
