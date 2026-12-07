@@ -74,6 +74,7 @@ class NikaApp {
       onRetry: () => this.actions.runControl({ action: 'retry' }, '重试'),
       onResume: () => this.actions.runControl({ action: 'resume' }, '续跑'),
       onSettled: () => this.nav.refresh(),
+      activeAgent: () => this.agentBar.focus,
       activeSession: () => this.agentBar.activeSessionId(),
     });
     this.composer = new ComposerController(doc, createComposerHooks(this));
@@ -424,6 +425,7 @@ class NikaApp {
     });
     bindNavEvents(this.doc, {
       newSession: () => this.nav.newSession(),
+      openPalette: (mode) => this.palette.open(mode),
       setMobilePage: (p) => this.setMobilePage(p),
       archiveCurrent: () => this.actions.archiveCurrent(),
       doLogout: () => this.actions.doLogout(),
@@ -440,9 +442,7 @@ class NikaApp {
       openSettingsTab: (tab) => this.openSettingsTab(tab),
       focusWorkspace: () => this.focusWorkspace(),
       switchAgent: (spec) => {
-        if (spec) {
-          void this.agentBar.switchTo(spec);
-        }
+        void this.agentBar.switchTo(spec || 'main');
       },
     });
     bindGlobalUi(this.doc, this.win, {

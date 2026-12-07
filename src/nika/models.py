@@ -28,8 +28,14 @@ from nextloop import (
     ProviderError,
 )
 
-from .config import DEFAULT_MODEL_ALIAS, ModelEntry, NikaConfig, ProviderEntry
+from .config import (
+    DEFAULT_MODEL_ALIAS,
+    ModelEntry,
+    NikaConfig,
+    ProviderEntry,
+)
 from .model_catalog import (
+    DEFAULT_CONTEXT_WINDOW,
     CatalogEntry,
     ModelCatalogStore,
     validate_catalog_entry,
@@ -320,6 +326,10 @@ class RoutingModelProvider:
             "model": cur,
             "model_id": entry.model_id if entry is not None else cur,
             "vision": bool(entry and entry.vision),
+            "context_window": (
+                entry.context_window if entry is not None
+                else DEFAULT_CONTEXT_WINDOW
+            ),
             "override": overridden,
             "available": [
                 {
@@ -327,6 +337,7 @@ class RoutingModelProvider:
                     "model_id": m.model_id,
                     "vision": m.vision,
                     "fallback": m.fallback,
+                    "context_window": m.context_window,
                 }
                 for alias, m in self._models.items()
                 if alias in self._backends
@@ -374,6 +385,7 @@ class RoutingModelProvider:
                     "provider": m.provider,
                     "vision": m.vision,
                     "fallback": m.fallback,
+                    "context_window": m.context_window,
                     "usable": alias in self._backends,
                 }
                 for alias, m in self._graph.models.items()
@@ -401,6 +413,7 @@ class RoutingModelProvider:
         fallback: str = "",
         input_cost_per_1m: float = 0.0,
         output_cost_per_1m: float = 0.0,
+        context_window: int = DEFAULT_CONTEXT_WINDOW,
     ) -> dict[str, Any]:
         """Add or update a model alias live across all specialists."""
         clean = validate_catalog_entry(
@@ -412,6 +425,7 @@ class RoutingModelProvider:
                 vision=vision,
                 input_cost_per_1m=input_cost_per_1m,
                 output_cost_per_1m=output_cost_per_1m,
+                context_window=context_window,
             )
         )
         p_entry, api_key = self._provider_and_key(clean.provider)
@@ -423,6 +437,7 @@ class RoutingModelProvider:
             vision=clean.vision,
             input_cost_per_1m=clean.input_cost_per_1m,
             output_cost_per_1m=clean.output_cost_per_1m,
+            context_window=clean.context_window,
         )
         backend = _build_backend(
             p_entry, entry, api_key, self._graph.factory

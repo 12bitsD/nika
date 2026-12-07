@@ -469,6 +469,13 @@ a:hover { border-bottom-color: var(--accent); }
   margin-top: 24px;
   animation: rise-in var(--dur-3) var(--ease-out);
 }
+.agent-empty {
+  margin-top: 48px;
+  padding: 24px 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+}
 .boot-banner .boot-title { color: var(--fg); font-family: var(--font-display); font-weight: 650; font-size: 20px; letter-spacing: -0.02em; margin-bottom: 6px; }
 .boot-sub { color: var(--muted); font-size: 13px; margin-bottom: 18px; }
 .boot-starters { display: grid; gap: 8px; }

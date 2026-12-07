@@ -15,6 +15,4 @@ tools = [
 skills = []
 
 [loop]
-context_window = 128000
 output_reserve = 4096
-max_steps = 20

@@ -2197,6 +2197,15 @@ async def test_http_control_switch_and_history_agents(tmp_path: Path) -> None:
             specs = {a["specialist"]: a for a in body["agents"]}
             assert specs["main"]["focused"] is False
             assert specs["coder"]["focused"] is True
+            switched = [
+                e
+                for e in body["events"]
+                if e["kind"] == "state_sync"
+                and e["payload"].get("state") == "switched"
+            ]
+            assert switched[-1]["specialist"] == "coder"
+            assert switched[-1]["task_id"] == ""
+            assert switched[-1]["session_id"] == ""
     finally:
         await sched.close()
         store.close()

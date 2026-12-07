@@ -1,6 +1,6 @@
 import { byId, setRunningUi } from './controls.js';
 import { syncSourceTabs } from './sidebar.js';
-import { IDS } from './store.js';
+import { IDS, STORAGE_KEYS, writeText } from './store.js';
 
 export class ThreadNavigator {
   constructor(initialThread, deps) {
@@ -165,6 +165,7 @@ export class ThreadNavigator {
   open(tk) {
     const { feed, session, composer, model, agentBar } = this.deps;
     this.curThread = tk;
+    writeText(STORAGE_KEYS.lastThread, tk);
     model.select(tk);
     const targetHash = '#' + encodeURIComponent(tk);
     if (location.hash !== targetHash) {

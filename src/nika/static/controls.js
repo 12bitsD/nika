@@ -1,5 +1,11 @@
 import { headingSlug } from './escape.js';
-import { DEFAULT_THREAD, IDS, threadApiUrl } from './store.js';
+import {
+  DEFAULT_THREAD,
+  IDS,
+  STORAGE_KEYS,
+  readText,
+  threadApiUrl,
+} from './store.js';
 
 export function isImeComposing(event) {
   return Boolean(event.isComposing || event.keyCode === 229);
@@ -10,11 +16,16 @@ export function byId(doc, id) {
 }
 
 export function threadFromHash() {
+  let fromHash = '';
   try {
-    return decodeURIComponent(location.hash.slice(1)) || DEFAULT_THREAD;
+    fromHash = decodeURIComponent(location.hash.slice(1));
   } catch (err) {
-    return DEFAULT_THREAD;
+    fromHash = '';
   }
+  if (fromHash) {
+    return fromHash;
+  }
+  return readText(STORAGE_KEYS.lastThread, '') || DEFAULT_THREAD;
 }
 
 export function postControl(threadKey, payload, api = fetch) {

@@ -8,15 +8,16 @@ import {
 function handleSent(app, label, steered, taskId) {
   const id = taskId || app.feed.lastTaskId;
   const resumed = steered && Boolean(app.feed.approvalId);
+  const agent = app.agentBar?.focus || app.composer.specialist || 'main';
   const sessionId = app.agentBar?.activeSessionId() || '';
   app.feed.appendUserMessage(label, id, {
     isSteer: steered,
-    specialist: steered ? '' : app.composer.specialist,
+    specialist: steered ? '' : agent,
     sessionId,
   });
   if (steered) {
     const note = resumed ? '已恢复等待中的任务' : '已注入当前运行中的任务';
-    app.feed.appendSystem(note, sessionId);
+    app.feed.appendSystem(note, sessionId, agent);
     return;
   }
   if (app.feed.turns.get(id)?.terminal) {

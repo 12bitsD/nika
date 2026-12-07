@@ -3535,3 +3535,180 @@ def test_select_feishu_transport_reads_env_credentials(tmp_path: Path) -> None:
     assert creds.app_id == "cli_env_test_123"
     assert creds.app_secret == "env-secret-value"
     assert _feishu_allowlist(cfg, creds, env) == frozenset({"ou_owner"})
+
+
+def test_builtin_packs_have_no_max_steps_and_default_970k_context() -> None:
+    from support import load_integration_packs
+
+    packs = load_integration_packs(NikaToolRuntime())
+    assert len(packs) == 5
+    for pack in packs.values():
+        assert pack.loop_config.max_steps is None
+        assert pack.loop_config.context_window == 970_000
+
+
+async def test_control_switch_state_sync_does_not_bind_foreign_task(
+    tmp_path: Path,
+) -> None:
+    from nextloop import CandidateRequest
+    from support import make_minimal_packs
+
+    from nika.contracts import SpecialistId
+
+    bundle = build_ledger_store(tmp_path / "switch_iso.db")
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _HoldingProvider:
+        async def complete(
+            self,
+            _request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del attempt, cancel
+            started.set()
+            await release.wait()
+            return ModelResponse(
+                content="done", finish_reason=FinishReason.STOP
+            )
+
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            bundle,
+            _HoldingProvider(),
+            NikaToolRuntime(),
+            packs=make_minimal_packs(SpecialistId.MAIN, SpecialistId.EVAL),
+        )
+    )
+    try:
+        task_id = await sched.ingest(
+            IngressEnvelope(
+                event_id="web:sw_iso_1",
+                source="web",
+                thread_key="web:sw_iso",
+                prompt="hello main",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        res = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key="web:sw_iso",
+                source="web",
+                actor_id="web_owner",
+                target="eval",
+            )
+        )
+        assert res["ok"] is True
+        evs = await bundle.ledger.list_output_events("web:sw_iso", limit=100)
+        switched = [
+            e
+            for e in evs
+            if e.kind == "state_sync" and e.payload.get("state") == "switched"
+        ]
+        assert switched
+        last = switched[-1]
+        assert last.specialist == "eval"
+        assert last.task_id == ""
+        assert last.session_id == ""
+        assert last.task_id != task_id
+    finally:
+        release.set()
+        await sched.close()
+        bundle.store.close()
+        await bundle.ledger.close()
+
+
+async def test_model_context_window_roundtrip_and_loop_config_passthrough(
+    tmp_path: Path,
+) -> None:
+    from support import load_integration_packs, make_scheduler_deps
+
+    from nika.config import ModelEntry, ProviderEntry
+    from nika.contracts import SpecialistId
+    from nika.model_catalog import (
+        CatalogEntry,
+        ModelCatalogStore,
+        validate_catalog_entry,
+    )
+    from nika.models import RoutingModelProvider
+
+    store = ModelCatalogStore(tmp_path / "model_catalog.toml")
+    default_entry = validate_catalog_entry(
+        CatalogEntry(alias="std", provider="free_tokens", model_id="m-std")
+    )
+    assert default_entry.context_window == 970_000
+    big_entry = store.upsert(
+        CatalogEntry(
+            alias="big",
+            provider="free_tokens",
+            model_id="m-big",
+            context_window=512_000,
+        )
+    )
+    assert store.load().entries["big"] == big_entry
+
+    providers = {
+        "free_tokens": ProviderEntry(
+            name="free_tokens",
+            protocol="openai",
+            base_url="https://gateway.example.com/v1",
+            api_key_env="GW_KEY",
+        )
+    }
+    models = {
+        "fast": ModelEntry(
+            alias="fast", provider="free_tokens", model_id="m-std"
+        )
+    }
+    router = RoutingModelProvider(
+        models=models,
+        backends={},
+        providers=providers,
+        env={"GW_KEY": "test-key"},
+        catalog_store=store,
+    )
+    assert router.describe_models()["context_window"] == 970_000
+    await router.upsert_model(
+        "big",
+        model_id="m-big",
+        provider="free_tokens",
+        context_window=512_000,
+    )
+    catalog_models = {
+        m["alias"]: m for m in router.catalog_info()["models"]
+    }
+    assert catalog_models["big"]["context_window"] == 512_000
+
+    child = router.for_specialist("main", "big")
+    assert child.describe_models()["context_window"] == 512_000
+
+    bundle = build_ledger_store(tmp_path / "ctx_pass.db")
+    runtime = NikaToolRuntime()
+    packs = load_integration_packs(runtime)
+    deps = make_scheduler_deps(bundle, router, runtime, packs=packs)
+    sched = NikaScheduler(deps)
+    try:
+        sched.set_provider_resolver(lambda _role: child)
+        decision = await bundle.ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="web:ctx_1",
+                source="web",
+                thread_key="web:ctx",
+                prompt="hi",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        task = decision.task
+        assert task is not None
+        pack = packs[SpecialistId.MAIN]
+        _tools, loop_cfg = sched._assemble_runtime_and_config(task, pack)
+        assert loop_cfg.max_steps is None
+        assert loop_cfg.context_window == 512_000
+    finally:
+        await sched.close()
+        bundle.store.close()
+        await bundle.ledger.close()

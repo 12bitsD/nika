@@ -48,6 +48,7 @@ export class FeedView {
     this.lastTaskId = '';
     this.inner = null;
     this.bootBanner = null;
+    this.emptyHint = null;
     this.activeTasks = new Set();
     this.waitingTasks = new Set();
     this.awaitingResume = new Map();
@@ -105,6 +106,7 @@ export class FeedView {
     this.awaitingResume.clear();
     this.pendingResumeIds.clear();
     this.scroller.reset();
+    this.emptyHint = null;
     this.feedEl.innerHTML = '';
     this.inner = this.doc.createElement('div');
     this.inner.className = 'feed-inner';
@@ -199,25 +201,90 @@ export class FeedView {
     return sessionId === active;
   }
 
+  sessionOwner(sessionId) {
+    if (!sessionId) {
+      return '';
+    }
+    for (const view of this.turns.values()) {
+      if (view.sessionId === sessionId && view.spec) {
+        return view.spec;
+      }
+    }
+    return '';
+  }
+
   isTurnVisible(view) {
+    const agent = this.hooks.activeAgent ? this.hooks.activeAgent() : '';
+    if (agent) {
+      return (view.spec || 'main') === agent;
+    }
     return this.isSessionVisible(view.sessionId);
+  }
+
+  isSysLineVisible(el) {
+    const agent = this.hooks.activeAgent ? this.hooks.activeAgent() : '';
+    if (!agent) {
+      return this.isSessionVisible(el.dataset.sessionId);
+    }
+    const owner =
+      el.dataset.specialist || this.sessionOwner(el.dataset.sessionId);
+    return !owner || owner === agent;
+  }
+
+  syncEmptyState(visibleCount) {
+    if (visibleCount > 0) {
+      this.hideBoot();
+      this.emptyHint?.remove();
+      this.emptyHint = null;
+      return;
+    }
+    if (!this.inner) {
+      return;
+    }
+    if (this.turns.size === 0) {
+      this.emptyHint?.remove();
+      this.emptyHint = null;
+      if (this.bootBanner && !this.bootBanner.parentNode) {
+        const first = this.inner.children[0] || null;
+        this.inner.insertBefore(this.bootBanner, first);
+      }
+      return;
+    }
+    this.hideBoot();
+    if (!this.emptyHint) {
+      this.emptyHint = this.doc.createElement('div');
+      this.emptyHint.className = 'agent-empty muted';
+      this.inner.appendChild(this.emptyHint);
+    }
+    const agent = this.hooks.activeAgent ? this.hooks.activeAgent() : '';
+    const who = agent || '当前分身';
+    this.emptyHint.textContent =
+      who + ' 还没有对话记录，直接在下方输入即可开始';
   }
 
   applyFilter() {
     let pending = null;
-    for (const view of this.turns.values()) {
+    let visibleCount = 0;
+    for (const view of new Set(this.turns.values())) {
       const visible = this.isTurnVisible(view);
       view.root.classList.toggle('hidden', !visible);
-      if (visible && view.approval) {
-        pending = view.approval;
+      if (visible) {
+        visibleCount += 1;
+        if (view.approval) {
+          pending = view.approval;
+        }
       }
     }
     for (const el of this.sysLines) {
-      const visible = this.isSessionVisible(el.dataset.sessionId);
+      const visible = this.isSysLineVisible(el);
       el.classList.toggle('hidden', !visible);
+      if (visible) {
+        visibleCount += 1;
+      }
     }
+    this.syncEmptyState(visibleCount);
     const nextId = pending ? pending.id : '';
-    const changed = nextId !== this.approvalId || Boolean(pending);
+    const changed = nextId !== this.approvalId;
     this.approvalId = nextId;
     if (changed) {
       this.hooks.onApproval(pending);
@@ -331,18 +398,22 @@ export class FeedView {
     }
   }
 
-  appendSystem(text, sessionId) {
-    this.hideBoot();
+  appendSystem(text, sessionId, specialist = '') {
     const el = this.doc.createElement('div');
     el.className = 'sys-line';
     el.dataset.sessionId = sessionId || '';
-    const visible = this.isSessionVisible(el.dataset.sessionId);
+    el.dataset.specialist =
+      specialist || this.sessionOwner(sessionId) || '';
+    const visible = this.isSysLineVisible(el);
     el.classList.toggle('hidden', !visible);
     el.textContent = text;
     this.sysLines.push(el);
     this.inner.appendChild(el);
-    if (!this.replaying && visible) {
-      this.scroller.follow();
+    if (!this.replaying) {
+      this.applyFilter();
+      if (visible) {
+        this.scroller.follow();
+      }
     }
   }
 
@@ -382,7 +453,7 @@ export class FeedView {
   }
 
   applyEvent(ev) {
-    const id = ev.task_id || (ev.kind === 'state_sync' ? this.lastTaskId : '');
+    const id = ev.task_id || '';
     const key = id || SYS_TURN;
     const existing = this.turns.get(key);
     if (existing) {
@@ -394,6 +465,7 @@ export class FeedView {
       this.placeTurn(view, ev.seq);
     }
     if (!this.replaying && ev.kind !== 'text_delta') {
+      this.applyFilter();
       this.scroller.follow();
     }
   }
@@ -599,15 +671,19 @@ export class FeedView {
     });
   }
 
+  syncOwnerFor(ev, p) {
+    return ev.specialist || p.specialist || '';
+  }
+
   onStateSync(ev) {
     const p = ev.payload || {};
-    const id = ev.task_id || this.lastTaskId;
+    const id = ev.task_id || '';
     const sessionId = ev.session_id || this.turns.get(id)?.sessionId || '';
     if (this.handleSteerSync(ev, p, id, sessionId)) {
       return;
     }
     if (p.state !== 'switched') {
-      this.appendSystem(syncNoteText(p), sessionId);
+      this.appendSystem(syncNoteText(p), sessionId, this.syncOwnerFor(ev, p));
     }
     this.renderInterruptedResume(p, id);
     if (p.state === 'archived') {

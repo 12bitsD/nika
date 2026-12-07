@@ -35,6 +35,7 @@ export const STORAGE_KEYS = {
   workspace: 'nika-ws',
   titles: 'nika-titles',
   sidebar: 'nika-sidebar-collapsed',
+  lastThread: 'nika-last-thread',
 };
 
 export const THEMES = [

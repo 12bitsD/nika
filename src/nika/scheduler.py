@@ -137,6 +137,31 @@ def _lookup_pack(
     return found if found is not None else by_str.get(str(specialist))
 
 
+def _with_provider_context_window(
+    loop_cfg: LoopConfig, provider: ModelProvider
+) -> LoopConfig:
+    describe = getattr(provider, "describe_models", None)
+    if not callable(describe):
+        return replace(loop_cfg, max_steps=None)
+    info = describe()
+    raw_window = (
+        info.get("context_window") if isinstance(info, Mapping) else None
+    )
+    if (
+        not isinstance(raw_window, int)
+        or isinstance(raw_window, bool)
+        or raw_window <= 0
+    ):
+        return replace(loop_cfg, max_steps=None)
+    reserve = min(loop_cfg.output_reserve, max(0, raw_window // 4))
+    return replace(
+        loop_cfg,
+        context_window=raw_window,
+        output_reserve=reserve,
+        max_steps=None,
+    )
+
+
 def _parse_dispatch_request(args: Mapping[str, Any]) -> DispatchRequest:
     return DispatchRequest(
         specialist=SpecialistId(str(args["specialist"])),
@@ -526,9 +551,9 @@ class NikaScheduler:
             session_id=task.session_id,
             base_system_prompt=pack.loop_config.system_prompt,
         )
-        loop_cfg = replace(
-            pack.loop_config,
-            system_prompt=frozen_sys,
+        loop_cfg = _with_provider_context_window(
+            replace(pack.loop_config, system_prompt=frozen_sys),
+            self._provider_for(task),
         )
         if pack.skill_registry is not None:
             skill_reg = ToolRegistry()
@@ -1102,10 +1127,11 @@ class NikaScheduler:
         )
         active = await self._deps.ledger.get_active_task(thread_key)
         focus = await self._deps.ledger.get_focus_specialist(thread_key)
+        bound = task if state != StateSyncState.SWITCHED else None
         await self._deps.event_bus.emit(
             thread_key=thread_key,
-            task_id=task.task_id if task is not None else "",
-            session_id=task.session_id if task is not None else "",
+            task_id=bound.task_id if bound is not None else "",
+            session_id=bound.session_id if bound is not None else "",
             specialist=specialist,
             kind="state_sync",
             payload={
@@ -1345,10 +1371,9 @@ class NikaScheduler:
                 "action": "switch",
                 "error": f"thread '{action.thread_key}' not found",
             }
-        active = await self._deps.ledger.get_active_task(action.thread_key)
         await self._emit_state_sync(
             thread_key=action.thread_key,
-            task=active,
+            task=None,
             state=StateSyncState.SWITCHED,
             source=action.source,
             detail={"specialist": target},
@@ -1377,10 +1402,9 @@ class NikaScheduler:
             f"🧠 已把 {specialist_label(role)} 的模型切到 `{info['model']}`"
             f"（{info['model_id']}），下一轮生效。"
         )
-        active = await self._deps.ledger.get_active_task(action.thread_key)
         await self._emit_state_sync(
             thread_key=action.thread_key,
-            task=active,
+            task=None,
             state=StateSyncState.NOTICE,
             source=action.source,
             detail={"specialist": role, "text": text},

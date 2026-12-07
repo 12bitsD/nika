@@ -15,6 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from .model_catalog import DEFAULT_CONTEXT_WINDOW
 from .tool_compact import normalize_disclosure_mode
 
 
@@ -126,6 +127,7 @@ class ModelEntry:
     vision: bool = False
     input_cost_per_1m: float = 0.0
     output_cost_per_1m: float = 0.0
+    context_window: int = DEFAULT_CONTEXT_WINDOW
 
 
 @dataclass(frozen=True)
@@ -340,6 +342,12 @@ def _parse_models(raw: Mapping[str, Any]) -> dict[str, ModelEntry]:
             ),
             output_cost_per_1m=float(
                 cfg.get("output_cost_per_1m", d.output_cost_per_1m)
+            ),
+            context_window=int(
+                cfg.get(
+                    "context_window",
+                    cfg.get("context_size", d.context_window),
+                )
             ),
         )
         for alias, cfg in raw.items()
