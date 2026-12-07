@@ -46,6 +46,7 @@ ORCHESTRATION_TOOLS = ("dispatch_task", "report_task", "consult_peer")
 
 AttachmentKind = Literal["image", "audio", "file"]
 OutputEventKind = Literal[
+    "task_started",
     "step",
     "text_delta",
     "attachment",

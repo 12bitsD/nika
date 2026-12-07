@@ -3827,3 +3827,201 @@ async def test_unarchive_control_restores_thread_to_default_list(
         await sched.close()
         bundle.store.close()
         await bundle.ledger.close()
+
+
+async def test_consult_and_ingress_emit_live_prompt_and_report_events(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    from nextloop import ToolCall
+    from support import ScriptedModelProvider, make_minimal_packs
+
+    from nika.contracts import SpecialistId, TaskKind
+    from nika.http_client_api import _visible_turn_dicts
+
+    bundle = build_ledger_store(tmp_path / "consult_feed.db")
+    provider = ScriptedModelProvider(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "call_1",
+                        "consult_peer",
+                        json.dumps(
+                            {
+                                "specialist": "eval",
+                                "question": "Find readability issues",
+                                "artifact": "X" * 5000,
+                            }
+                        ),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            ),
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "rep_1",
+                        "report_task",
+                        json.dumps(
+                            {
+                                "status": "done",
+                                "summary": "盲审结论：结构需精简",
+                            }
+                        ),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            ),
+            "汇总完毕",
+        ]
+    )
+    deps = make_scheduler_deps(
+        bundle,
+        provider,
+        NikaToolRuntime(),
+        packs=make_minimal_packs(SpecialistId.MAIN, SpecialistId.EVAL),
+    )
+    sched = NikaScheduler(
+        replace(
+            deps,
+            specialist_tools={
+                "main": frozenset({"consult_peer"}),
+                "eval": frozenset({"report_task"}),
+            },
+        )
+    )
+    try:
+        await sched.ingest(
+            IngressEnvelope(
+                event_id="web:consult_feed_1",
+                source="web",
+                thread_key="web:consult_feed",
+                prompt="帮我看看这篇",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await sched.drain()
+        evs = await bundle.ledger.list_output_events(
+            "web:consult_feed", limit=500
+        )
+        started = [e for e in evs if e.kind == "task_started"]
+        assert any(
+            e.specialist == "main"
+            and e.payload.get("prompt") == "帮我看看这篇"
+            for e in started
+        )
+        consult_started = [
+            e
+            for e in started
+            if e.specialist == "eval" and e.payload.get("kind") == "consult"
+        ]
+        assert len(consult_started) == 1
+        preview = str(consult_started[0].payload.get("prompt") or "")
+        assert "Find readability issues" in preview
+        assert len(preview) <= 1000
+
+        reports = [
+            e
+            for e in evs
+            if e.specialist == "eval" and e.kind == "agent_report"
+        ]
+        assert len(reports) == 1
+        assert "盲审结论：结构需精简" in str(reports[0].payload.get("text"))
+        assert reports[0].task_id == consult_started[0].task_id
+
+        tasks = await bundle.ledger.list_tasks_for_thread("web:consult_feed")
+        wire_turns = _visible_turn_dicts(tasks, evs, after=0)
+        consult_turns = [
+            t for t in wire_turns if t.get("kind") == TaskKind.CONSULT.value
+        ]
+        assert len(consult_turns) == 1
+        assert "Find readability issues" in consult_turns[0]["prompt"]
+        assert len(consult_turns[0]["prompt"]) <= 1000
+    finally:
+        await sched.close()
+        bundle.store.close()
+        await bundle.ledger.close()
+
+
+async def test_dispatch_emits_task_started_with_goal(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from nextloop import ToolCall
+    from support import ScriptedModelProvider, make_minimal_packs
+
+    from nika.contracts import SpecialistId
+
+    bundle = build_ledger_store(tmp_path / "dispatch_feed.db")
+    provider = ScriptedModelProvider(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "d_1",
+                        "dispatch_task",
+                        json.dumps(
+                            {
+                                "specialist": "eval",
+                                "goal": "Review the API contract",
+                            }
+                        ),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            ),
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "r_1",
+                        "report_task",
+                        json.dumps(
+                            {"status": "done", "summary": "API looks good"}
+                        ),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            ),
+            "done",
+        ]
+    )
+    deps = make_scheduler_deps(
+        bundle,
+        provider,
+        NikaToolRuntime(),
+        packs=make_minimal_packs(SpecialistId.MAIN, SpecialistId.EVAL),
+    )
+    sched = NikaScheduler(
+        replace(
+            deps,
+            specialist_tools={
+                "main": frozenset({"dispatch_task"}),
+                "eval": frozenset({"report_task"}),
+            },
+        )
+    )
+    try:
+        await sched.ingest(
+            IngressEnvelope(
+                event_id="web:disp_feed_1",
+                source="web",
+                thread_key="web:disp_feed",
+                prompt="check api",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await sched.drain()
+        evs = await bundle.ledger.list_output_events("web:disp_feed", limit=500)
+        child_started = [
+            e
+            for e in evs
+            if e.kind == "task_started" and e.specialist == "eval"
+        ]
+        assert len(child_started) == 1
+        assert child_started[0].payload["kind"] == "dispatch"
+        assert child_started[0].payload["prompt"] == "Review the API contract"
+    finally:
+        await sched.close()
+        bundle.store.close()
+        await bundle.ledger.close()

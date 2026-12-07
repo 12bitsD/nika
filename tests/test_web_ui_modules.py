@@ -2448,3 +2448,36 @@ def test_archived_thread_shows_unarchive_button_and_posts_unarchive() -> None:
     )
     assert out["label"] == "取消归档"
     assert out["bodies"] == [{"action": "unarchive"}]
+
+
+def test_feed_live_task_started_renders_prompt_and_origin_badge() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const ev = {\n"
+        "  kind: 'task_started', task_id: 'c1', specialist: 'eval',\n"
+        "  session_id: 'sess_e', seq: 1,\n"
+        "  payload: { kind: 'dispatch', prompt: 'Review the API contract' },\n"
+        "};\n"
+        "feed.applyEvent(ev);\n"
+        "feed.applyEvent({ ...ev, seq: 2 });\n"
+        "const view = feed.turns.get('c1');\n"
+        "const lines = view.root.querySelectorAll('.user-line');\n"
+        "const sign = view.root.querySelector('.prompt-sign')?.textContent;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'agent_report', task_id: 'c1', specialist: 'eval',\n"
+        "  session_id: 'sess_e', seq: 3,\n"
+        "  payload: { text: 'API looks good' },\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  lineCount: lines.length, sign,\n"
+        "  hasTurn: Boolean(view),\n"
+        "  bodyText: view.body?.innerHTML || '',\n"
+        "  running: feed.activeTasks.has('c1'),\n"
+        "}));"
+    )
+    assert out["hasTurn"] is True
+    assert out["lineCount"] == 1
+    assert out["sign"] == "派单"
+    assert "API looks good" in out["bodyText"]
+    assert out["running"] is False
