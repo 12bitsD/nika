@@ -1528,27 +1528,16 @@ class NikaLedger:
         """Mark a thread archived (UI-hidden; not physically purged)."""
         return await self._set_thread_stamp(thread_key, "archived_at")
 
-    async def mark_thread_dreamed_if_idle(
-        self, thread_key: str, *, archive: bool = False
-    ) -> bool:
-        """Mark dreamed (and optionally archive) only if thread is still idle."""
+    async def mark_thread_dreamed_if_idle(self, thread_key: str) -> bool:
+        """Mark dreamed only if thread is still idle; never auto-archives."""
 
         def _upd(conn: sqlite3.Connection) -> bool:
             now = utc_now()
-            archive_sql = (
-                ", archived_at = COALESCE(archived_at, ?)" if archive else ""
-            )
-            params: tuple[Any, ...] = (
-                (now, now, now, thread_key)
-                if archive
-                else (now, now, thread_key)
-            )
             cur = conn.execute(
-                f"UPDATE threads SET dreamed_at = ?{archive_sql}, "
-                "updated_at = ? WHERE thread_key = ? "
-                "AND active_task_id IS NULL "
+                "UPDATE threads SET dreamed_at = ?, updated_at = ? "
+                "WHERE thread_key = ? AND active_task_id IS NULL "
                 f"AND {_NO_OPEN_CARD_TASKS_SQL}",
-                params,
+                (now, now, thread_key),
             )
             return cur.rowcount > 0
 

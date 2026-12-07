@@ -455,9 +455,7 @@ class DreamingEngine:
                 proposal.wiki_candidates, rejected
             )
             for th in threads:
-                await self._ledger.mark_thread_dreamed_if_idle(
-                    th.thread_key, archive=th.archived_at is None
-                )
+                await self._ledger.mark_thread_dreamed_if_idle(th.thread_key)
             self._last_run_at = stamp
             return DreamingRunResult(
                 digested_threads=keys,
