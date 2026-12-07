@@ -3775,3 +3775,55 @@ async def test_dreaming_digests_memory_without_archiving_idle_threads(
     finally:
         bundle.store.close()
         await bundle.ledger.close()
+
+
+async def test_unarchive_control_restores_thread_to_default_list(
+    tmp_path: Path,
+) -> None:
+    from support import make_minimal_packs
+
+    bundle = build_ledger_store(tmp_path / "unarchive.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            bundle,
+            StaticModelProvider("ok"),
+            NikaToolRuntime(),
+            packs=make_minimal_packs(),
+        )
+    )
+    try:
+        await sched.ingest(
+            IngressEnvelope(
+                event_id="web:unarch_1",
+                source="web",
+                thread_key="web:unarch",
+                prompt="hello",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await asyncio.gather(*sched.active_tasks)
+        arch = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.ARCHIVE,
+                thread_key="web:unarch",
+                source="web",
+                actor_id="web_owner",
+            )
+        )
+        assert arch["ok"] is True
+        assert await bundle.ledger.list_threads() == ()
+        unarch = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.UNARCHIVE,
+                thread_key="web:unarch",
+                source="web",
+                actor_id="web_owner",
+            )
+        )
+        assert unarch["ok"] is True
+        restored = await bundle.ledger.list_threads()
+        assert [t.thread_key for t in restored] == ["web:unarch"]
+    finally:
+        await sched.close()
+        bundle.store.close()
+        await bundle.ledger.close()

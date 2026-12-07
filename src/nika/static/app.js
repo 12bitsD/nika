@@ -143,6 +143,8 @@ class NikaApp {
       session: this.session,
       model: this.model,
       currentThread: () => this.nav.curThread,
+      isCurrentArchived: () =>
+        Boolean(this.model.byKey.get(this.nav.curThread)?.archived_at),
       notify: (msg) => this.feed.appendSystem(
         msg,
         this.agentBar.activeSessionId(),

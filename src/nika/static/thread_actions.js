@@ -35,7 +35,10 @@ export class ThreadActions {
 
   async archiveCurrent() {
     this.deps.closePalette();
-    const res = await this.runControl({ action: 'archive' }, '归档');
+    const archived = Boolean(this.deps.isCurrentArchived?.());
+    const action = archived ? 'unarchive' : 'archive';
+    const label = archived ? '取消归档' : '归档';
+    const res = await this.runControl({ action }, label);
     if (res?.isCurrent()) {
       await this.deps.refreshThreads();
     }

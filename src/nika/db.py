@@ -1528,6 +1528,17 @@ class NikaLedger:
         """Mark a thread archived (UI-hidden; not physically purged)."""
         return await self._set_thread_stamp(thread_key, "archived_at")
 
+    async def unarchive_thread(self, thread_key: str) -> bool:
+        """Restore an archived thread back to the default sidebar list."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE threads SET archived_at = NULL, updated_at = ? "
+                "WHERE thread_key = ?",
+                (utc_now(), thread_key),
+            ).rowcount
+            > 0
+        )
+
     async def mark_thread_dreamed_if_idle(self, thread_key: str) -> bool:
         """Mark dreamed only if thread is still idle; never auto-archives."""
 

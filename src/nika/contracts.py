@@ -181,6 +181,7 @@ class ControlActionKind(StrEnum):
     STOP = "stop"
     DECIDE = "decide"
     ARCHIVE = "archive"
+    UNARCHIVE = "unarchive"
     SWITCH = "switch"
     SWITCH_MODEL = "switch_model"
     RESUME = "resume"
