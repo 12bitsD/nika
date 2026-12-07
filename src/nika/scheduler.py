@@ -65,7 +65,12 @@ from .delivery import (
 )
 from .events import UnifiedPreviewBridge
 from .feishu import LiveStatusCardSession, PreviewProgressBridge
-from .ledger_records import ChildTaskSpec, IngressAction, TaskRecord
+from .ledger_records import (
+    ChildTaskSpec,
+    IngressAction,
+    TaskRecord,
+    task_prompt_preview,
+)
 from .memory_prefix import (
     FrozenPrefixAssembler,
     SoftAwareness,
@@ -274,6 +279,7 @@ class NikaScheduler:
     async def _run_consult_child(self, child: TaskRecord) -> str | None:
         """Run an isolated depth=1 consult child synchronously for its parent."""
         try:
+            await self._emit_task_started(child)
             await self._run_task(child, child.task_id)
         except asyncio.CancelledError:
             await self._deps.ledger.cancel_task_if_open(child.task_id)
@@ -428,6 +434,7 @@ class NikaScheduler:
                 reply_target=None,
             )
         )
+        await self._emit_task_started(child)
         await self._emit_focus_switch(
             parent.thread_key, child, specialist=str(spec_id), source="dispatch"
         )
@@ -499,6 +506,7 @@ class NikaScheduler:
                 self._spawn_runner(task)
                 return IngestOutcome(task.task_id)
             case IngressAction.START_NEW:
+                await self._emit_task_started(task)
                 open_tasks = await self._deps.ledger.list_open_card_tasks(
                     envelope.thread_key
                 )
@@ -1108,6 +1116,25 @@ class NikaScheduler:
                     thread.workspace if thread is not None else None
                 ),
             )
+        )
+
+    async def _emit_task_started(self, task: TaskRecord) -> None:
+        if self._deps.event_bus is None:
+            return
+        limit = 2000 if task.kind == TaskKind.INGRESS else 800
+        await self._deps.event_bus.emit(
+            thread_key=task.thread_key,
+            task_id=task.task_id,
+            session_id=task.session_id,
+            specialist=str(task.specialist),
+            kind="task_started",
+            payload={
+                "prompt": task_prompt_preview(task, limit=limit),
+                "kind": task.kind.value,
+                "parent_task_id": task.parent_task_id or "",
+                "status": task.status.value,
+                "created_at": task.created_at,
+            },
         )
 
     async def _emit_state_sync(

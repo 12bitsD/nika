@@ -325,6 +325,7 @@ class TaskDeliveryOwner:
             ReportStatus.DISPATCHED,
         )
         if task.kind == TaskKind.CONSULT:
+            await self._emit_child_report(task, text)
             return
         if (
             task.specialist == SpecialistId.MAIN

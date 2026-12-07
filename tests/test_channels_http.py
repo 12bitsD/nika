@@ -1503,6 +1503,7 @@ async def test_thread_history_includes_card_dispatch_turns(
                 {
                     "task_id": parent.task_id,
                     "session_id": parent.session_id,
+                    "kind": "ingress",
                     "prompt": "check latest issues",
                     "specialist": "main",
                     "created_at": parent.created_at,
@@ -1511,6 +1512,7 @@ async def test_thread_history_includes_card_dispatch_turns(
                 {
                     "task_id": child.task_id,
                     "session_id": child.session_id,
+                    "kind": "dispatch",
                     "prompt": "internal child prompt",
                     "specialist": "coder",
                     "created_at": child.created_at,

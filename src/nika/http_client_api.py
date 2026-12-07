@@ -33,6 +33,7 @@ from .http_sse import (
     _read_history_events,
     _sse_event_stream,
 )
+from .ledger_records import task_prompt_preview
 from .webhook_ingress import (
     _parse_ascii_uint,
     _parse_json_object,
@@ -52,10 +53,12 @@ if TYPE_CHECKING:
 
 
 def _turn_wire_dict(task: Any) -> dict[str, Any]:
+    limit = 2000 if task.kind == TaskKind.INGRESS else 800
     return {
         "task_id": task.task_id,
         "session_id": task.session_id,
-        "prompt": task.prompt,
+        "kind": task.kind.value,
+        "prompt": task_prompt_preview(task, limit=limit),
         "specialist": str(task.specialist),
         "created_at": task.created_at,
         "status": task.status.value,
@@ -191,7 +194,7 @@ def _visible_turn_dicts(
     after: int,
 ) -> list[dict[str, Any]]:
     visible = {e.task_id for e in evs} if after else None
-    kinds = {TaskKind.INGRESS, TaskKind.DISPATCH}
+    kinds = {TaskKind.INGRESS, TaskKind.DISPATCH, TaskKind.CONSULT}
     return [
         _turn_wire_dict(t)
         for t in tasks

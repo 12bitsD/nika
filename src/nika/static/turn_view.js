@@ -189,7 +189,7 @@ export class TurnView {
     return !matched;
   }
 
-  addUserLine(text, { isSteer = false, isEcho = false } = {}) {
+  addUserLine(text, { isSteer = false, isEcho = false, origin = '' } = {}) {
     if (!isSteer) {
       if (this.promptRendered) {
         return false;
@@ -202,7 +202,7 @@ export class TurnView {
     el.className = 'user-line';
     const sign = this.doc.createElement('span');
     sign.className = 'prompt-sign';
-    sign.textContent = isSteer ? '↳' : '你';
+    sign.textContent = isSteer ? '↳' : origin || '你';
     const content = this.doc.createElement('span');
     content.textContent = text;
     el.append(sign, content);

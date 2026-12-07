@@ -66,6 +66,7 @@ export class FeedView {
     this.codePreview = new CodePreviewController(doc, feedEl);
     bindInternalAnchors(feedEl, doc);
     this.handlers = {
+      task_started: (ev) => this.onTaskStarted(ev),
       step: (ev) => this.onStep(ev),
       text_delta: (ev) => this.onDelta(ev),
       final: (ev) => this.onFinal(ev),
@@ -381,9 +382,30 @@ export class FeedView {
     );
     view.createdAt = turn.created_at || '';
     if (prompt) {
-      view.addUserLine(prompt);
+      view.addUserLine(prompt, {
+        origin: this.originForKind(turn.kind),
+      });
     }
     return view;
+  }
+
+  originForKind(kind) {
+    if (kind === 'consult') {
+      return '盲审';
+    }
+    if (kind === 'dispatch') {
+      return '派单';
+    }
+    return '';
+  }
+
+  onTaskStarted(ev) {
+    const p = ev.payload || {};
+    const view = this.ensureTurn(ev.task_id, ev.specialist, ev.session_id);
+    view.setCreatedAt(p.created_at || ev.created_at);
+    if (p.prompt) {
+      view.addUserLine(p.prompt, { origin: this.originForKind(p.kind) });
+    }
   }
 
   loadTurns(turns) {

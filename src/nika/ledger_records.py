@@ -103,6 +103,21 @@ class TaskRecord:
     handoff_target: str = ""
 
 
+_CONSULT_Q_PREFIX = "[Peer Review Question]\n"
+_CONSULT_ARTIFACT_MARK = "\n\n[Artifact Under Review]"
+
+
+def task_prompt_preview(task: TaskRecord, *, limit: int = 800) -> str:
+    """Return a bounded display prompt without dumping full review artifacts."""
+    text = task.prompt.strip()
+    if task.kind == TaskKind.CONSULT and text.startswith(_CONSULT_Q_PREFIX):
+        body = text[len(_CONSULT_Q_PREFIX) :]
+        text = body.split(_CONSULT_ARTIFACT_MARK, 1)[0].strip()
+    if len(text) > limit:
+        return text[:limit].rstrip() + "…"
+    return text
+
+
 @dataclass(frozen=True)
 class ThreadRecord:
     """Immutable snapshot of one row in the threads table."""
