@@ -2571,7 +2571,7 @@ async def test_feishu_model_slash_command_and_http_api(
 
 
 def test_auth_cli_accepts_six_digit_pin(tmp_path: Path) -> None:
-    """本地单用户 PIN 允许 6 位（050220），仍拒绝过短口令。"""
+    """本地单用户 PIN 允许 6 位（739104），仍拒绝过短口令。"""
     import argparse
 
     import pytest
@@ -2580,11 +2580,11 @@ def test_auth_cli_accepts_six_digit_pin(tmp_path: Path) -> None:
     from nika.ops import _cmd_auth
 
     ns = argparse.Namespace(
-        home=str(tmp_path), password="050220", auth_action="init"
+        home=str(tmp_path), password="739104", auth_action="init"
     )
     assert _cmd_auth(ns, {}) == 0
     auth = SingleUserAuth.from_file(tmp_path / "auth.json")
-    assert auth.login("127.0.0.1", "050220").token
+    assert auth.login("127.0.0.1", "739104").token
 
     bad = argparse.Namespace(
         home=str(tmp_path), password="123", auth_action="init"
@@ -2951,7 +2951,7 @@ async def test_http_model_catalog_crud_api(tmp_path: Path) -> None:
         route_store=ModelRouteStore(tmp_path / "routes.toml"),
         catalog_store=ModelCatalogStore(tmp_path / "catalog.toml"),
     )
-    auth = SingleUserAuth.from_plaintext("050220")
+    auth = SingleUserAuth.from_plaintext("739104")
     tx = RecordedFeishuTransport()
     storage = build_ledger_store(tmp_path / "h.db")
     deps = make_scheduler_deps(
@@ -2976,7 +2976,7 @@ async def test_http_model_catalog_crud_api(tmp_path: Path) -> None:
             anon = await client.get("/api/models")
             assert anon.status_code == 401
 
-            tok = auth.login("127.0.0.1", "050220").token
+            tok = auth.login("127.0.0.1", "739104").token
             client.cookies.set("nika_session", tok)
             r_list = await client.get("/api/models")
             assert r_list.status_code == 200
@@ -3200,7 +3200,7 @@ async def test_http_im_settings_api_and_hot_reconnect(tmp_path: Path) -> None:
         reconnects.append({"enabled": s.enabled, "mode": s.ws_transport})
         return {"connected": s.enabled, "card_actions_ready": False}
 
-    auth = SingleUserAuth.from_plaintext("050220")
+    auth = SingleUserAuth.from_plaintext("739104")
     tx = RecordedFeishuTransport()
     storage = build_ledger_store(tmp_path / "im.db")
     sched = NikaScheduler(
@@ -3229,7 +3229,7 @@ async def test_http_im_settings_api_and_hot_reconnect(tmp_path: Path) -> None:
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
             assert (await client.get("/api/im/status")).status_code == 401
-            tok = auth.login("127.0.0.1", "050220").token
+            tok = auth.login("127.0.0.1", "739104").token
             client.cookies.set("nika_session", tok)
 
             r = await client.get("/api/im/status")

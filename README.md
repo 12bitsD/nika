@@ -37,8 +37,9 @@ Nika 只服务一个用户，把职责拆成两半：**调度、权限和状态�
 
 任务卡与派单路由由代码保证：
 
-- **任务卡多分身与 Switch**：一个 Task 对应一张任务卡（或 Web 会话），卡内每个分身持有各自的常驻 Session，上下文互相隔离。`main` 派单后同步等待分身汇报，亲自验收或打回重做后再向你交付；你可以随时点击飞书卡片按钮或 Web 顶部 Agent 切换条（`/agent`）在 `main` 与各分身之间切换对话对象，分身也可通过 `report_task(status="handoff", target="...")` 把对话转交给其他分身（默认退回 `main`）。
-- **IM 交互细节**：收到飞书消息立即打 👀 表情回执；飞书支持 `/new`（开独立新话题）、`/agent`、`/ws`、`/archive`、`/stop`、`/help`；回复消息自动带原文锚点，群内自动带转义后的最近上下文；卡片实时折叠面板展示各分身工具名、参数摘要、耗时与 ✓/✗；最终卡片底部小字展示耗时/缓存遥测与 Wiki/Doc 回执。
+- **任务卡多分身与 Switch**：一个 Task 对应一张任务卡（或 Web 会话），卡内每个分身持有各自的常驻 Session，上下文互相隔离。`main` 派单后同步等待分身汇报，亲自验收或打回重做后再向你交付；你可以随时点击飞书卡片按钮或 Web 顶部 Agent 切换条（`/agent`）在 `main` 与各分身之间切换对话对象——Web 端按分身严格隔离展示各自的问答历史（`main` 只看 `main`，`eval` 只看 `eval`），后台派单不会抢占你正在看的页签；分身也可通过 `report_task(status="handoff", target="...")` 把对话转交给其他分身（默认退回 `main`）。
+- **IM 交互细节**：收到飞书消息立即打 👀 表情回执；飞书支持 `/new`（开独立新话题）、`/agent`、`/ws`、`/archive`、`/stop`、`/model`、`/help`；回复消息自动带原文锚点，群内自动带转义后的最近上下文；卡片实时折叠面板展示各分身工具名、参数摘要、耗时与 ✓/✗；最终卡片底部小字展示耗时/缓存遥测与 Wiki/Doc 回执。Web 设置弹窗内置「飞书 IM」连接自检（凭证、白名单、消息事件、卡片回调），保存后热重连无需重启。
+- **模型热切换与无界执行**：飞书 `/model` 或 Web 底部模型按钮可随时切换模型、从网关拉取模型列表并配置别名、视觉、失败降级与**上下文窗口 `context_window`（默认 `970000`，可改）**，保存后免重启生效；所有分身默认不限制最大步数（`max_steps = None`），长任务不会被步数硬上限截断。
 - **多模态与产物回传**：飞书与 Web 的图片、文件、语音（可配 Whisper ASR）、表情包统一落盘进入上下文；`models.*.vision = true` 时图片以原生多模态块送入模型。生成的图表、PDF、CSV 等产物自动回传为飞书图片/文件和 Web 可点击附件。
 - **结构化拍板与一键恢复**：审批卡片直接展示待批工具、参数与风险范围，支持附言批准/拒绝；失败自动脱敏并说人话，提供「重试」按钮；进程重启中断后提供「一键续跑」。
 - **评论锚点（Comment-as-Anchor）**：从飞书文档评论触发时，自动带上被评论段落及前后文；修改按二级标题定位章节局部替换，写入后强制回读校验并附回执。
@@ -56,7 +57,7 @@ Nika 只服务一个用户，把职责拆成两半：**调度、权限和状态�
 
 长期上下文分两层，全部保存在本地纯文本 Git 仓中：
 
-- **三段式前缀 + 一层 Memory**：新会话按 `specialists/SYSTEM.md`（全局共享背景与协作约定）→ `specialists/<name>/AGENTS.md`（该分身的身份、底层逻辑、主动性与表达方式，仓库内唯一真相源）→ `~/.nika/memory/MEMORY.md`（≤200 行共享记忆）拼装**冻结前缀（Frozen Prefix：会话期间字节不变，直接复用模型的前缀缓存 KV Cache）**。后台 **Dreaming** 定期读取已归档会话，把可复用事实与经验写入 `MEMORY.md` 或 `topics/`，不改写分身的 `AGENTS.md`；每次变更生成独立 Git commit，可用 `git revert` 撤回。
+- **三段式前缀 + 一层 Memory**：新会话按 `specialists/SYSTEM.md`（全局共享背景与协作约定）→ `specialists/<name>/AGENTS.md`（该分身的身份、底层逻辑、主动性与表达方式，仓库内唯一真相源）→ `~/.nika/memory/MEMORY.md`（≤200 行共享记忆）拼装**冻结前缀（Frozen Prefix：会话期间字节不变，直接复用模型的前缀缓存 KV Cache）**。后台 **Dreaming** 定期消化已收尾的空闲会话（仅标记 `dreamed_at`，**不会自动归档或隐藏会话**；归档仅由你手动触发、飞书 `/new` 或 Pocket 一次性通知产生，且 Web 端支持一键「取消归档」），把可复用事实与经验写入 `MEMORY.md` 或 `topics/`，不改写分身的 `AGENTS.md`；每次变更生成独立 Git commit，可用 `git revert` 撤回。
 - **Wiki Registry**：在 `[wiki.<name>]` 中挂载现有的个人 Wiki（如 `0h`）或工作 Wiki（如 `WorkWiki`）。分身先用 `wiki_locate` 查页面元信息与二级标题大纲，再用 `wiki_read` 按范围精读；写入通过 `wiki_propose_or_write` 走各仓校验规则，完成后返回真实 Git commit hash。
 
 跨话题查证走 `session_ctl`（读取近期会话记录）和 `search_trace`（查询本地 SQLite FTS5 全文索引），直接读库返回。
@@ -119,6 +120,7 @@ api_key_env = "OPENAI_API_KEY"
 [models.fast]
 provider = "primary"
 model_id = "replace-with-your-model-id"
+context_window = 970000  # 可选，默认 970000；透传给 AgentLoop 的压缩阈值
 
 [specialists.main]
 model = "fast"
@@ -138,11 +140,11 @@ nika check
 nika serve
 ```
 
-浏览器打开 `http://127.0.0.1:8787` 登录。缺少后端配置的工具会自动隐藏，`nika check` 的 `disabled_tools` 字段会列出原因；若 `[specialists.<name>].tools` 显式声明了缺失后端的工具，启动时会 fail-fast 并指出缺少的配置项。
+浏览器打开 `http://127.0.0.1:8787` 登录（无 `#hash` 访问时自动恢复上次打开的会话）。缺少后端配置的工具会自动隐藏，`nika check` 的 `disabled_tools` 字段会列出原因；若 `[specialists.<name>].tools` 显式声明了缺失后端的工具，启动时会 fail-fast 并指出缺少的配置项。
 
 ### 外部能力配置
 
-- **飞书**：安装并登录 `lark-cli`，设置 `[feishu]` 的 `credentials_source = "lark_cli"` 与 `owner_open_id`，复用 `~/.lark-cli/config.json` 凭证。
+- **飞书**：本机使用时安装并登录 `lark-cli`，设置 `[feishu]` 的 `credentials_source = "lark_cli"` 与 `owner_open_id`，复用 `~/.lark-cli/config.json` 凭证；无 Keychain 的容器/服务器环境可直接在 `~/.nika/secrets.env` 注入 `NIKA_FEISHU_APP_ID`、`NIKA_FEISHU_APP_SECRET` 与 `NIKA_FEISHU_OWNER_OPEN_ID`（配合 `ws_transport = "lark_oapi"` 长连接）。
 - **Git Wiki**：添加 `[wiki.<name>]` 并设置 `root_path` 为目标 Git 仓路径。
 - **代码仓与 Workspace**：在 `[workspace]` 的 `roots` 中声明文件工具可访问的代码目录；`scratch_root` 默认为 `~/.nika/scratch`。宿主 `bash` 不依赖这些目录，也不要求 Docker。
 - **Pocket**：配置 `NIKA_POCKET_BASE_URL` 与 `NIKA_POCKET_TOKEN` 环境变量。
