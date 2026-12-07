@@ -2278,3 +2278,132 @@ def test_web_im_settings_tab_and_controller() -> None:
     )
     assert any(c.startswith("POST /api/im/home") for c in out["calls"])
     assert out["modelTabBack"] is True
+
+
+def test_feed_isolates_turns_by_focused_agent_without_session_id() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "let focus = 'main';\n"
+        "const sessions = { main: 'sess_m', eval: '', coder: '' };\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  activeAgent: () => focus,\n"
+        "  activeSession: () => sessions[focus] || '',\n"
+        "});\n"
+        "const visibleIds = () => [...feed.turns.values()]\n"
+        "  .filter((v) => !v.root.classList.contains('hidden'))\n"
+        "  .map((v) => v.key);\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 'm1', specialist: 'main', session_id: 'sess_m', prompt: 'q main', status: 'done' },\n"
+        "  { task_id: 'e1', specialist: 'eval', session_id: 'sess_e', prompt: 'q eval', status: 'done' },\n"
+        "], [\n"
+        "  { kind: 'final', task_id: 'm1', specialist: 'main', session_id: 'sess_m', seq: 2, payload: { text: 'a main' } },\n"
+        "  { kind: 'final', task_id: 'e1', specialist: 'eval', session_id: 'sess_e', seq: 4, payload: { text: 'a eval' } },\n"
+        "]);\n"
+        "const mainVisible = visibleIds();\n"
+        "focus = 'eval';\n"
+        "feed.applyFilter();\n"
+        "const evalVisible = visibleIds();\n"
+        "focus = 'coder';\n"
+        "feed.applyFilter();\n"
+        "const unusedVisible = visibleIds();\n"
+        "feed.appendUserMessage('hi coder', 'c1', { specialist: 'coder' });\n"
+        "const coderAfterSend = visibleIds();\n"
+        "focus = 'main';\n"
+        "feed.applyFilter();\n"
+        "const mainAfterCoderSend = visibleIds();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  mainVisible, evalVisible, unusedVisible, coderAfterSend, mainAfterCoderSend,\n"
+        "}));"
+    )
+    assert out["mainVisible"] == ["m1"]
+    assert out["evalVisible"] == ["e1"]
+    assert out["unusedVisible"] == []
+    assert out["coderAfterSend"] == ["c1"]
+    assert out["mainAfterCoderSend"] == ["m1"]
+
+
+def test_state_sync_switch_does_not_relabel_existing_turn() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.appendUserMessage('main q', 'm1', {\n"
+        "  specialist: 'main', sessionId: 'sess_m',\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'final', task_id: 'm1', specialist: 'main', session_id: 'sess_m',\n"
+        "  seq: 2, payload: { text: 'main a' },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 'm1', session_id: 'sess_m',\n"
+        "  specialist: 'eval', seq: 3,\n"
+        "  payload: { state: 'switched', specialist: 'eval' },\n"
+        "});\n"
+        "const afterSync = feed.turns.get('m1').spec;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 't2', specialist: 'coder', session_id: 'sess_c',\n"
+        "  seq: 4, payload: { step: 1 },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 't2', specialist: 'main', session_id: 'sess_m',\n"
+        "  seq: 5, payload: { step: 2 },\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterSync, reassignedToMain: feed.turns.get('t2').spec,\n"
+        "}));"
+    )
+    assert out["afterSync"] == "main"
+    assert out["reassignedToMain"] == "main"
+
+
+def test_agent_bar_ignores_background_dispatch_focus_steal() -> None:
+    out = _run_node(
+        f"import {{ AgentBar }} from '{_STATIC}agent_bar.js';\n"
+        "globalThis.fetch = async () => ({\n"
+        "  ok: true, json: async () => ({ ok: true }),\n"
+        "});\n"
+        "const bar = new AgentBar(fakeDoc, new FakeEl(), { onFocus: () => {} });\n"
+        "bar.threadKey = 'web:t';\n"
+        "bar.load({\n"
+        "  focus_specialist: 'main',\n"
+        "  agents: [\n"
+        "    { specialist: 'main', session_id: 'sess_m', status: 'running' },\n"
+        "  ],\n"
+        "});\n"
+        "bar.applyEvent({\n"
+        "  kind: 'state_sync', seq: 2,\n"
+        "  payload: { state: 'switched', source: 'dispatch', specialist: 'coder' },\n"
+        "});\n"
+        "const afterDispatch = bar.focus;\n"
+        "await bar.switchTo('coder');\n"
+        "bar.applyEvent({\n"
+        "  kind: 'state_sync', seq: 3,\n"
+        "  payload: { state: 'switched', source: 'dispatch_done', specialist: 'main' },\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterDispatch, afterDone: bar.focus,\n"
+        "}));"
+    )
+    assert out["afterDispatch"] == "main"
+    assert out["afterDone"] == "coder"
+
+
+def test_root_url_restores_last_opened_thread_instead_of_default() -> None:
+    out = _run_node(
+        f"import {{ threadFromHash }} from '{_STATIC}controls.js';\n"
+        "const saved = new Map([['nika-last-thread', 'web:1796627879007']]);\n"
+        "globalThis.localStorage = {\n"
+        "  getItem: (k) => saved.get(k) ?? null,\n"
+        "  setItem: (k, v) => saved.set(k, v),\n"
+        "};\n"
+        "globalThis.location = { hash: '' };\n"
+        "const restored = threadFromHash();\n"
+        "globalThis.location = { hash: '#web%3Aexplicit' };\n"
+        "const explicit = threadFromHash();\n"
+        "saved.clear();\n"
+        "globalThis.location = { hash: '' };\n"
+        "const fallback = threadFromHash();\n"
+        "process.stdout.write(JSON.stringify({ restored, explicit, fallback }));"
+    )
+    assert out["restored"] == "web:1796627879007"
+    assert out["explicit"] == "web:explicit"
+    assert out["fallback"] == "web:default"

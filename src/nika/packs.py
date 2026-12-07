@@ -24,6 +24,7 @@ from .contracts import (
     SpecialistId,
     parse_specialist,
 )
+from .model_catalog import DEFAULT_CONTEXT_WINDOW
 
 PACK_SCHEMA = "nika.specialist/v1"
 DEFAULT_COMPACTION_PROMPT = (
@@ -73,25 +74,21 @@ def _build_loop_config(
         raise HarnessError("pack loop config must be a table")
     loop_raw = dict(raw_loop)
     context_window = _loop_int(
-        loop_raw.get("context_window", 128_000), "context_window", 1
+        loop_raw.get("context_window", DEFAULT_CONTEXT_WINDOW),
+        "context_window",
+        1,
     )
     output_reserve = _loop_int(
         loop_raw.get("output_reserve", 4_096), "output_reserve", 0
     )
     if output_reserve >= context_window:
         raise HarnessError("loop.output_reserve must be below context_window")
-    raw_max_steps = loop_raw.get("max_steps")
-    max_steps = (
-        None
-        if raw_max_steps is None
-        else _loop_int(raw_max_steps, "max_steps", 1)
-    )
     return LoopConfig(
         system_prompt=full_prompt,
         compaction_prompt=compaction_prompt,
         context_window=context_window,
         output_reserve=output_reserve,
-        max_steps=max_steps,
+        max_steps=None,
     )
 
 

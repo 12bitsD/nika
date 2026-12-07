@@ -16,6 +16,4 @@ tools = [
 skills = ["wiki", "feishu_doc"]
 
 [loop]
-context_window = 128000
 output_reserve = 4096
-max_steps = 24

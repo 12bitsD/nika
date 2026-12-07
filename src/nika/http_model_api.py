@@ -10,6 +10,7 @@ from starlette.routing import Route
 
 from .http_auth import _require_web_auth
 from .http_errors import ERR_INVALID_JSON
+from .model_catalog import DEFAULT_CONTEXT_WINDOW, normalize_context_window
 from .webhook_ingress import (
     _parse_json_object,
     _read_bounded_body,
@@ -60,6 +61,16 @@ def _float_field(payload: dict[str, Any], key: str) -> float:
         return float(payload.get(key, 0.0) or 0.0)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"invalid number for {key}") from exc
+
+
+def _context_window_field(payload: dict[str, Any]) -> int:
+    raw = payload.get(
+        "context_window",
+        payload.get("context_size", DEFAULT_CONTEXT_WINDOW),
+    )
+    if raw in (None, ""):
+        return DEFAULT_CONTEXT_WINDOW
+    return normalize_context_window(raw)
 
 
 class ModelCatalogApi:
@@ -121,6 +132,7 @@ class ModelCatalogApi:
                 fallback=_str_field(payload, "fallback"),
                 input_cost_per_1m=_float_field(payload, "input_cost_per_1m"),
                 output_cost_per_1m=_float_field(payload, "output_cost_per_1m"),
+                context_window=_context_window_field(payload),
             )
         except ValueError as exc:
             return JSONResponse(

@@ -14,6 +14,8 @@ from typing import Any
 
 _ALIAS_RE = re.compile(r"[A-Za-z0-9_.-]+")
 _MODEL_ID_RE = re.compile(r"[A-Za-z0-9_.:/-]+")
+DEFAULT_CONTEXT_WINDOW = 970_000
+MIN_CONTEXT_WINDOW = 1024
 
 
 @dataclass(frozen=True)
@@ -27,6 +29,7 @@ class CatalogEntry:
     vision: bool = False
     input_cost_per_1m: float = 0.0
     output_cost_per_1m: float = 0.0
+    context_window: int = DEFAULT_CONTEXT_WINDOW
 
 
 @dataclass(frozen=True)
@@ -36,6 +39,23 @@ class ModelCatalog:
     entries: dict[str, CatalogEntry]
     default: str = ""
     removed: frozenset[str] = frozenset()
+
+
+def normalize_context_window(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError("context_window must be an integer")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("context_window must be an integer") from exc
+    if not number.is_integer():
+        raise ValueError("context_window must be an integer")
+    window = int(number)
+    if window < MIN_CONTEXT_WINDOW:
+        raise ValueError(
+            f"context_window must be at least {MIN_CONTEXT_WINDOW}"
+        )
+    return window
 
 
 def validate_catalog_entry(entry: CatalogEntry) -> CatalogEntry:
@@ -62,6 +82,7 @@ def validate_catalog_entry(entry: CatalogEntry) -> CatalogEntry:
         vision=bool(entry.vision),
         input_cost_per_1m=max(0.0, float(entry.input_cost_per_1m)),
         output_cost_per_1m=max(0.0, float(entry.output_cost_per_1m)),
+        context_window=normalize_context_window(entry.context_window),
     )
 
 
@@ -75,6 +96,10 @@ def _parse_catalog_entry(alias: str, raw: Mapping[str, Any]) -> CatalogEntry:
             vision=bool(raw.get("vision", False)),
             input_cost_per_1m=float(raw.get("input_cost_per_1m", 0.0)),
             output_cost_per_1m=float(raw.get("output_cost_per_1m", 0.0)),
+            context_window=raw.get(
+                "context_window",
+                raw.get("context_size", DEFAULT_CONTEXT_WINDOW),
+            ),
         )
     )
 
@@ -85,6 +110,7 @@ def _serialize_entry(entry: CatalogEntry) -> list[str]:
         f"provider = {json.dumps(entry.provider)}",
         f"model_id = {json.dumps(entry.model_id)}",
         f"vision = {'true' if entry.vision else 'false'}",
+        f"context_window = {entry.context_window}",
     ]
     if entry.fallback:
         lines.append(f"fallback = {json.dumps(entry.fallback)}")
@@ -231,6 +257,7 @@ class ModelCatalogStore:
                 "vision": entry.vision,
                 "input_cost_per_1m": entry.input_cost_per_1m,
                 "output_cost_per_1m": entry.output_cost_per_1m,
+                "context_window": entry.context_window,
             }
         raw["models"] = models
         if cat.default and cat.default in models:

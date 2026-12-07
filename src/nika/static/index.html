@@ -233,6 +233,9 @@ try {
         <label class="field-label">失败降级到
           <select id="modelCfgFallback" class="text-input"></select>
         </label>
+        <label class="field-label">上下文窗口（tokens，默认 970K）
+          <input id="modelCfgContextWindow" class="text-input" type="number" min="1024" step="1000" value="970000" placeholder="970000" inputmode="numeric" />
+        </label>
       </div>
       <div class="model-cfg-foot">
         <label class="model-cfg-check"><input id="modelCfgVision" type="checkbox" /> 支持视觉（图片直通）</label>

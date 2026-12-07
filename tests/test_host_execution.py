@@ -1311,9 +1311,6 @@ def test_load_specialist_packs_requires_system_and_agents_md(
         {"output_reserve": "0"},
         {"output_reserve": -1},
         {"context_window": 10, "output_reserve": 10},
-        {"max_steps": True},
-        {"max_steps": "2"},
-        {"max_steps": 0},
     ],
 )
 def test_pack_loop_rejects_invalid_types_and_ranges(
@@ -1321,6 +1318,14 @@ def test_pack_loop_rejects_invalid_types_and_ranges(
 ) -> None:
     with pytest.raises(HarnessError):
         packs_module._build_loop_config({"loop": loop}, "system", "compact")
+
+
+def test_pack_loop_ignores_legacy_max_steps_and_defaults_to_970k() -> None:
+    cfg = packs_module._build_loop_config(
+        {"loop": {"max_steps": 5}}, "system", "compact"
+    )
+    assert cfg.max_steps is None
+    assert cfg.context_window == 970_000
 
 
 @pytest.mark.parametrize("args", _UNSAFE_RAW_API_CASES)

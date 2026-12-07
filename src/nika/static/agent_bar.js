@@ -80,15 +80,27 @@ export class AgentBar {
     this.render();
   }
 
-  applySync(payload) {
-    if (payload.state === 'switched' && payload.specialist) {
-      if (this.switchSeq > 0 && payload.specialist !== this.focus) {
-        return;
-      }
-      this.focus = payload.specialist;
-      this.agents.set(this.focus, this.agents.get(this.focus) || 'idle');
-      this.hooks.onFocus(this.focus);
+  applySwitchSync(payload) {
+    if (payload.state !== 'switched' || !payload.specialist) {
+      return;
     }
+    const known = this.agents.get(payload.specialist);
+    this.agents.set(payload.specialist, known || 'idle');
+    if (payload.source !== 'web') {
+      return;
+    }
+    if (this.switchSeq > 0 && payload.specialist !== this.focus) {
+      return;
+    }
+    if (this.focus === payload.specialist) {
+      return;
+    }
+    this.focus = payload.specialist;
+    this.hooks.onFocus(this.focus);
+  }
+
+  applySync(payload) {
+    this.applySwitchSync(payload);
     if (CLOSED_STATES.has(payload.state)) {
       for (const [k, v] of this.agents) {
         if (v === 'running') {

@@ -35,7 +35,7 @@ export class TurnView {
   }
 
   setSpecialist(specialist) {
-    if (!specialist || specialist === 'main' || this.spec === specialist) {
+    if (!specialist || this.spec === specialist) {
       return;
     }
     this.spec = specialist;

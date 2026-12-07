@@ -1,3 +1,5 @@
+const DEFAULT_CONTEXT_WINDOW = 970000;
+
 const DEFAULT_IDS = {
   overlay: 'modelCfgOverlay',
   list: 'modelCfgList',
@@ -6,6 +8,7 @@ const DEFAULT_IDS = {
   provider: 'modelCfgProvider',
   vision: 'modelCfgVision',
   fallback: 'modelCfgFallback',
+  contextWindow: 'modelCfgContextWindow',
   suggest: 'modelCfgSuggest',
   remoteSection: 'modelCfgRemoteSection',
   remoteList: 'modelCfgRemoteList',
@@ -14,6 +17,26 @@ const DEFAULT_IDS = {
   saveBtn: 'modelCfgSaveBtn',
   remoteBtn: 'modelCfgRemoteBtn',
 };
+
+function formatContextWindow(value) {
+  const n = Number(value) || DEFAULT_CONTEXT_WINDOW;
+  if (n >= 1000 && n % 1000 === 0) {
+    return String(n / 1000) + 'K';
+  }
+  return String(n);
+}
+
+function parseContextWindow(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) {
+    return DEFAULT_CONTEXT_WINDOW;
+  }
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < 1024) {
+    return null;
+  }
+  return n;
+}
 
 export function suggestAlias(modelId, existing = []) {
   const taken = new Set(existing);
@@ -249,6 +272,9 @@ export class ModelSettingsController {
 
   async open(tab = 'model') {
     this._aliasTouched = false;
+    if (this.els.contextWindow && !this.els.contextWindow.value) {
+      this.els.contextWindow.value = String(DEFAULT_CONTEXT_WINDOW);
+    }
     this.hooks.onTabChange?.(tab);
     this.els.overlay.classList.remove('hidden');
     this.setStatus('正在加载模型配置…');
@@ -360,6 +386,7 @@ export class ModelSettingsController {
       m.alias + ' · ' + m.model_id,
       isDef ? '默认' : '',
       m.vision ? '视觉' : '',
+      '上下文 ' + formatContextWindow(m.context_window),
       m.fallback ? '降级→' + m.fallback : '',
     ]
       .filter(Boolean)
@@ -395,6 +422,11 @@ export class ModelSettingsController {
     this.els.modelId.value = m.model_id;
     this.els.provider.value = m.provider;
     this.els.vision.checked = Boolean(m.vision);
+    if (this.els.contextWindow) {
+      this.els.contextWindow.value = String(
+        m.context_window || DEFAULT_CONTEXT_WINDOW,
+      );
+    }
     this.fillSelect(
       this.els.fallback,
       this.existingAliases().filter((a) => a !== m.alias),
@@ -433,6 +465,11 @@ export class ModelSettingsController {
       this.setStatus('请填写别名和模型 ID', true);
       return;
     }
+    const contextWindow = parseContextWindow(this.els.contextWindow?.value);
+    if (contextWindow === null) {
+      this.setStatus('上下文窗口需为不小于 1024 的整数（默认 970000）', true);
+      return;
+    }
     const r = await this.hooks.api(
       '/api/models/' + encodeURIComponent(alias),
       {
@@ -443,6 +480,7 @@ export class ModelSettingsController {
           provider: this.els.provider.value,
           vision: Boolean(this.els.vision.checked),
           fallback: this.els.fallback.value,
+          context_window: contextWindow,
         }),
       },
     );
