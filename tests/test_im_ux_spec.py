@@ -3504,3 +3504,34 @@ async def test_feishu_set_home_binds_and_routes_schedules(
     finally:
         await sched.close()
         await storage.close()
+
+
+def test_select_feishu_transport_reads_env_credentials(tmp_path: Path) -> None:
+    """K8s/无 macOS Keychain 场景：支持 NIKA_FEISHU_APP_ID/SECRET 环境变量直读。"""
+    from dataclasses import replace
+
+    from nika.config import load_nika_config
+    from nika.daemon.assembly import _feishu_allowlist, _select_feishu_transport
+    from nika.feishu import LarkApiFeishuTransport
+
+    base = load_nika_config(tmp_path / "absent.toml")
+    cfg = replace(
+        base,
+        feishu=replace(
+            base.feishu,
+            credentials_source="lark_cli",
+            lark_cli_config=tmp_path / "missing-lark-config.json",
+            ws_transport="lark_oapi",
+            owner_open_id="ou_owner",
+        ),
+    )
+    env = {
+        "NIKA_FEISHU_APP_ID": "cli_env_test_123",
+        "NIKA_FEISHU_APP_SECRET": "env-secret-value",
+    }
+    tx, creds = _select_feishu_transport(cfg, env)
+    assert isinstance(tx, LarkApiFeishuTransport)
+    assert creds is not None
+    assert creds.app_id == "cli_env_test_123"
+    assert creds.app_secret == "env-secret-value"
+    assert _feishu_allowlist(cfg, creds, env) == frozenset({"ou_owner"})

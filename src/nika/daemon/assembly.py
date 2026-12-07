@@ -199,6 +199,20 @@ def _select_feishu_transport(
             f"Unsupported feishu.credentials_source '{source}'; "
             "use 'lark_cli', 'recorded', or 'none'"
         )
+    env_app_id = feishu_env.get("NIKA_FEISHU_APP_ID", "").strip()
+    env_app_secret = feishu_env.get("NIKA_FEISHU_APP_SECRET", "").strip()
+    if env_app_id and env_app_secret:
+        credentials = FeishuAppCredentials(
+            app_id=env_app_id,
+            app_secret=env_app_secret,
+            owner_open_id=feishu_env.get(
+                "NIKA_FEISHU_OWNER_OPEN_ID", ""
+            ).strip(),
+        )
+        return (
+            LarkApiFeishuTransport(env_app_id, env_app_secret),
+            credentials,
+        )
     config_path = cfg.feishu.lark_cli_config.expanduser()
     if not config_path.is_file():
         raise FileNotFoundError(
