@@ -73,6 +73,11 @@ class FeishuBridgeSupervisor:
         return bridge_status_of(self._bridge, self._mode)
 
     def credential_probe(self) -> tuple[str, bool, str]:
+        app_id = self._env.get("NIKA_FEISHU_APP_ID", "").strip()
+        secret = self._env.get("NIKA_FEISHU_APP_SECRET", "").strip()
+        if app_id and secret:
+            owner = self._env.get("NIKA_FEISHU_OWNER_OPEN_ID", "").strip()
+            return app_id, True, owner
         cfg = load_nika_config(self._home_dir / "config.toml")
         path = cfg.feishu.lark_cli_config.expanduser()
         if not path.is_file():
