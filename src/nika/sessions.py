@@ -182,6 +182,27 @@ async def _rename_session(
     return Completed(f'已将会话 {tk} 命名为「{cleaned}」（{len(cleaned)}/20 字）。')
 
 
+async def _candidate_session_ids(
+    store: EventStore,
+    ledger: NikaLedger,
+    current_session_id: str,
+    limit: int,
+) -> list[str]:
+    threads = await ledger.list_threads(limit=limit * 2)
+    sids: list[str] = []
+    for th in threads:
+        sid = th.last_session_id or ""
+        if sid and sid != current_session_id and sid not in sids:
+            sids.append(sid)
+        if len(sids) >= limit:
+            return sids
+    if sids:
+        return sids
+    return [
+        sid for sid in await store.session_ids() if sid != current_session_id
+    ]
+
+
 async def _recent_sessions(
     store: EventStore,
     ledger: NikaLedger,
@@ -189,9 +210,9 @@ async def _recent_sessions(
     limit: int,
 ) -> Completed:
     """List up to `limit` most recently updated non-current sessions."""
-    sids = [
-        sid for sid in await store.session_ids() if sid != current_session_id
-    ]
+    sids = await _candidate_session_ids(
+        store, ledger, current_session_id, limit
+    )
     raw_items = [await _summarize_session(store, ledger, sid) for sid in sids]
     summaries = [item for item in raw_items if item is not None]
     summaries.sort(key=lambda item: item[0], reverse=True)

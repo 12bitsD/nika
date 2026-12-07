@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -19,6 +20,11 @@ from .contracts import (
     ReplyTarget,
     SpeakerContext,
     TaskKind,
+)
+from .history_view import (
+    HISTORY_TURN_WINDOW,
+    load_windowed_events,
+    select_turn_window,
 )
 from .http_auth import _require_web_auth
 from .http_errors import (
@@ -234,6 +240,54 @@ class ClientThreadApi:
             }
         )
 
+    def _history_cache_headers(
+        self, request: Request, thread: Any, tk: str
+    ) -> tuple[dict[str, str], int, int, bool, str]:
+        qp = request.query_params
+        after = _parse_after_seq(request)
+        compact = qp.get("compact", "1") not in ("0", "false")
+        raw_limit = _parse_ascii_uint(qp.get("turn_limit", ""))
+        turn_limit = HISTORY_TURN_WINDOW if raw_limit is None else raw_limit
+        before_turn = qp.get("before_turn", "").strip()
+        latest_seq = thread.last_output_seq if thread is not None else 0
+        stamp = thread.updated_at if thread is not None else ""
+        etag_src = (
+            f"v1|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
+            f"|{turn_limit}|{before_turn}"
+        )
+        etag = '"' + hashlib.sha256(etag_src.encode()).hexdigest()[:20] + '"'
+        headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+        return headers, latest_seq, turn_limit, compact, before_turn
+
+    async def _history_events_and_turns(
+        self,
+        tk: str,
+        tasks: Sequence[TaskRecord],
+        *,
+        after: int,
+        compact: bool,
+        turn_limit: int,
+        before_turn: str,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, bool]:
+        assert self._deps.ledger is not None
+        ledger = self._deps.ledger
+        if after or not compact:
+            raw_evs = await _read_history_events(ledger, tk, after_seq=after)
+            turns = _visible_turn_dicts(tasks, raw_evs, after=after)
+            return (
+                [_event_wire_dict(e) for e in raw_evs],
+                turns,
+                len(turns),
+                False,
+            )
+        kept, total_turns, has_more = select_turn_window(
+            tasks, turn_limit=turn_limit, before_turn=before_turn
+        )
+        evs = await load_windowed_events(
+            ledger, tk, kept, include_thread_events=not before_turn
+        )
+        return evs, [_turn_wire_dict(t) for t in kept], total_turns, has_more
+
     async def get_history(self, request: Request) -> Response:
         deps = self._deps
         deny = _require_web_auth(deps, request)
@@ -250,22 +304,37 @@ class ClientThreadApi:
             )
         tk = str(request.path_params["thread_key"])
         after = _parse_after_seq(request)
-        evs = await _read_history_events(deps.ledger, tk, after_seq=after)
         thread = await deps.ledger.get_thread(tk)
+        headers, latest_seq, turn_limit, compact, before_turn = (
+            self._history_cache_headers(request, thread, tk)
+        )
+        inm = request.headers.get("if-none-match", "")
+        etag = headers["ETag"]
+        if inm and (inm == "*" or etag in inm):
+            return Response(status_code=304, headers=headers)
+        tasks = await deps.ledger.list_tasks_for_thread(tk)
         focus = thread.focus_specialist if thread is not None else "main"
         agents = await _card_agents_payload(deps.ledger, tk=tk, focus=focus)
-        turns = _visible_turn_dicts(
-            await deps.ledger.list_tasks_for_thread(tk),
-            evs,
+        loaded = await self._history_events_and_turns(
+            tk,
+            tasks,
             after=after,
+            compact=compact,
+            turn_limit=turn_limit,
+            before_turn=before_turn,
         )
+        evs, turns, total_turns, has_more = loaded
         return JSONResponse(
             {
-                "events": [_event_wire_dict(e) for e in evs],
+                "events": evs,
                 "turns": turns,
                 "agents": agents,
                 "focus_specialist": focus,
-            }
+                "latest_seq": latest_seq,
+                "total_turns": total_turns,
+                "has_more_turns": has_more,
+            },
+            headers=headers,
         )
 
     async def post_message(self, request: Request) -> Response:

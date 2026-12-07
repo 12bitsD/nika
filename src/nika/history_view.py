@@ -1,0 +1,240 @@
+"""Lossless history compaction and bounded initial turn windowing.
+
+Only drops or coalesces OutputEvents whose rendered state is provably
+overwritten or ignored by FeedView during history replay:
+- `task_started`: prompts are already rendered from `/history` `turns`.
+- `text_delta` for tasks with a non-empty `final`/`agent_report` body: replaced.
+- Remaining `text_delta`s per task: concatenated into one byte-identical delta.
+- `step` events: TurnSteps keeps only the latest state per step number and the
+  latest tool-name delta per (step, tool index).
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Sequence
+from dataclasses import replace
+from typing import Any
+
+from .contracts import OutputEvent, TaskKind, TaskStatus
+from .http_sse import _event_wire_dict
+
+HISTORY_TURN_WINDOW = 40
+_VISIBLE_KINDS = frozenset(
+    {TaskKind.INGRESS, TaskKind.DISPATCH, TaskKind.CONSULT}
+)
+_ACTIVE_STATUSES = frozenset(
+    {
+        TaskStatus.QUEUED,
+        TaskStatus.RUNNING,
+        TaskStatus.NEED_DECISION,
+        TaskStatus.BLOCKED,
+    }
+)
+_TERMINAL_STATUSES = frozenset(
+    {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.INTERRUPTED}
+)
+
+
+class CompactedTaskCache:
+    """LRU cache of compacted wire-dict events for immutable terminal tasks."""
+
+    def __init__(self, maxsize: int = 512) -> None:
+        self._maxsize = maxsize
+        self._items: OrderedDict[tuple[str, str], list[dict[str, Any]]] = (
+            OrderedDict()
+        )
+        self.hits = 0
+        self.misses = 0
+
+    def clear(self) -> None:
+        self._items.clear()
+        self.hits = 0
+        self.misses = 0
+
+    def get(
+        self, task_id: str, updated_at: str
+    ) -> list[dict[str, Any]] | None:
+        key = (task_id, updated_at)
+        found = self._items.get(key)
+        if found is None:
+            self.misses += 1
+            return None
+        self.hits += 1
+        self._items.move_to_end(key)
+        return found
+
+    def put(
+        self, task_id: str, updated_at: str, events: list[OutputEvent]
+    ) -> None:
+        key = (task_id, updated_at)
+        if key in self._items:
+            self._items.move_to_end(key)
+        elif len(self._items) >= self._maxsize:
+            self._items.popitem(last=False)
+        self._items[key] = [_event_wire_dict(e) for e in events]
+
+
+HISTORY_CACHE = CompactedTaskCache()
+
+
+def select_turn_window(
+    tasks: Sequence[Any],
+    *,
+    turn_limit: int = HISTORY_TURN_WINDOW,
+    before_turn: str = "",
+) -> tuple[list[Any], int, bool]:
+    """Return (kept_visible_tasks, total_visible, has_more)."""
+    visible = [t for t in tasks if t.kind in _VISIBLE_KINDS]
+    total = len(visible)
+    if before_turn:
+        idx = next(
+            (
+                i
+                for i, t in enumerate(visible)
+                if t.task_id == before_turn
+            ),
+            0,
+        )
+        start = 0 if turn_limit <= 0 else max(0, idx - turn_limit)
+        kept = visible[start:idx]
+        return kept, total, idx > len(kept)
+    if turn_limit <= 0 or total <= turn_limit:
+        return list(visible), total, False
+    tail = visible[-turn_limit:]
+    keep_ids = {t.task_id for t in tail}
+    for t in visible[:-turn_limit]:
+        if t.status in _ACTIVE_STATUSES:
+            keep_ids.add(t.task_id)
+    kept = [t for t in visible if t.task_id in keep_ids]
+    return kept, total, len(kept) < total
+
+
+def _final_body_task_ids(events: Sequence[OutputEvent]) -> set[str]:
+    return {
+        e.task_id
+        for e in events
+        if e.kind in ("final", "agent_report")
+        and str(e.payload.get("text") or "").strip()
+    }
+
+
+def _skip_replay_event(
+    ev: OutputEvent,
+    *,
+    kept_task_ids: frozenset[str] | None,
+    final_body_tasks: set[str],
+) -> bool:
+    if kept_task_ids is not None and ev.task_id:
+        if ev.task_id not in kept_task_ids:
+            return True
+    if ev.kind == "task_started":
+        return True
+    if ev.kind == "text_delta":
+        return ev.task_id in final_body_tasks
+    return False
+
+
+class _EventCompactor:
+    def __init__(self) -> None:
+        self.kept: list[OutputEvent] = []
+        self.tool_steps: dict[tuple[str, int, int], OutputEvent] = {}
+        self.state_steps: dict[tuple[str, int], OutputEvent] = {}
+        self.deltas: dict[str, tuple[OutputEvent, list[str]]] = {}
+
+    def add_step(self, ev: OutputEvent) -> None:
+        p = ev.payload
+        snum = int(p.get("step") or 0)
+        if p.get("channel") == "tool_call" and not p.get("tools"):
+            idx = int(p.get("index") or 0)
+            self.tool_steps[(ev.task_id, snum, idx)] = ev
+        else:
+            self.state_steps[(ev.task_id, snum)] = ev
+
+    def add_delta(self, ev: OutputEvent) -> None:
+        _prev, chunks = self.deltas.get(ev.task_id, (ev, []))
+        chunks.append(str(ev.payload.get("delta") or ""))
+        self.deltas[ev.task_id] = (ev, chunks)
+
+    def add(self, ev: OutputEvent) -> None:
+        if ev.kind == "step":
+            self.add_step(ev)
+        elif ev.kind == "text_delta":
+            self.add_delta(ev)
+        else:
+            self.kept.append(ev)
+
+    def finish(self) -> list[OutputEvent]:
+        out = list(self.kept)
+        for (tid, snum, _idx), ev in self.tool_steps.items():
+            state_ev = self.state_steps.get((tid, snum))
+            if state_ev is None or ev.seq > state_ev.seq:
+                out.append(ev)
+        for last_ev, chunks in self.deltas.values():
+            out.append(replace(last_ev, payload={"delta": "".join(chunks)}))
+        out.extend(self.state_steps.values())
+        out.sort(key=lambda e: e.seq)
+        return out
+
+
+def compact_history_events(
+    events: Sequence[OutputEvent],
+    *,
+    kept_task_ids: frozenset[str] | None = None,
+) -> list[OutputEvent]:
+    """Coalesce redundant replay events while preserving rendered output."""
+    final_body_tasks = _final_body_task_ids(events)
+    compactor = _EventCompactor()
+    for ev in events:
+        skip = _skip_replay_event(
+            ev,
+            kept_task_ids=kept_task_ids,
+            final_body_tasks=final_body_tasks,
+        )
+        if not skip:
+            compactor.add(ev)
+    return compactor.finish()
+
+
+async def load_windowed_events(
+    ledger: Any,
+    thread_key: str,
+    kept_tasks: Sequence[Any],
+    *,
+    include_thread_events: bool = True,
+) -> list[dict[str, Any]]:
+    """Read only uncached/active tasks and merge with cached terminal turns."""
+    by_id = {t.task_id: t for t in kept_tasks}
+    cached: list[dict[str, Any]] = []
+    need_ids: list[str] = []
+    for t in kept_tasks:
+        hit = (
+            HISTORY_CACHE.get(t.task_id, t.updated_at)
+            if t.status in _TERMINAL_STATUSES
+            else None
+        )
+        if hit is not None:
+            cached.extend(hit)
+        else:
+            need_ids.append(t.task_id)
+    raw = await ledger.list_output_events_for_tasks(
+        thread_key, need_ids, include_thread_events=include_thread_events
+    )
+    grouped: dict[str, list[OutputEvent]] = {}
+    live: list[OutputEvent] = []
+    for e in raw:
+        t = by_id.get(e.task_id)
+        if t is not None and t.status in _TERMINAL_STATUSES:
+            grouped.setdefault(e.task_id, []).append(e)
+        else:
+            live.append(e)
+    for tid, evs in grouped.items():
+        compacted = compact_history_events(
+            evs, kept_task_ids=frozenset({tid})
+        )
+        HISTORY_CACHE.put(tid, by_id[tid].updated_at, compacted)
+        cached.extend(_event_wire_dict(e) for e in compacted)
+    live_wire = [_event_wire_dict(e) for e in compact_history_events(live)]
+    merged = [*cached, *live_wire]
+    merged.sort(key=lambda e: int(e["seq"]))
+    return merged
