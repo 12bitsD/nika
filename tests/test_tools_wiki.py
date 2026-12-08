@@ -593,6 +593,18 @@ async def test_live_card_finalized_guard_and_skill_allowlist(
     (extra_skills / "feishu_doc" / "SKILL.md").write_text(
         "---\nname: feishu_doc\ndescription: d\nrequires_tools: [feishu_doc]\n---\nbody\n"
     )
+    (extra_skills / "team_ops").mkdir(parents=True)
+    (extra_skills / "team_ops" / "SKILL.md").write_text(
+        "---\nname: team_ops\ndescription: t\n"
+        "requires_tools: [dispatch_task, team_ctl, consult_peer, report_task]\n"
+        "---\nbody\n"
+    )
+    (extra_skills / "doc_craft").mkdir(parents=True)
+    (extra_skills / "doc_craft" / "SKILL.md").write_text(
+        "---\nname: doc_craft\ndescription: dc\n"
+        "requires_tools: [wiki]\n"
+        "---\nbody\n"
+    )
     (extra_skills / "secret_other").mkdir(parents=True)
     (extra_skills / "secret_other" / "SKILL.md").write_text(
         "---\nname: secret_other\ndescription: s\n---\nbody\n"
@@ -617,7 +629,7 @@ async def test_live_card_finalized_guard_and_skill_allowlist(
     )
     reg = packs[SpecialistId.MAIN].skill_registry
     assert reg is not None
-    assert [s.name for s in reg.list()] == ["feishu_doc", "wiki"]
+    assert [s.name for s in reg.list()] == ["feishu_doc", "team_ops", "wiki"]
 
 
 async def test_resume_decision_runs_fresh_turn_not_replay(
@@ -1871,8 +1883,11 @@ def test_serve_packs_and_skills_narrow_to_available_capabilities() -> None:
     available = _serve_available_tool_names(runtime)
     for pack in packs.values():
         assert pack.tools <= available
-        assert pack.skills == ()
-        assert pack.skill_registry is None
+        assert "wiki" not in pack.skills
+        assert "feishu_doc" not in pack.skills
+        if pack.specialist != SpecialistId.MAIN:
+            assert pack.skills == ()
+            assert pack.skill_registry is None
 
 
 def test_explicit_route_tools_report_missing_backend_configuration(
@@ -1980,3 +1995,90 @@ def test_single_wiki_root_does_not_register_wiki_or_read(
     assert {"wiki", "read"}.isdisjoint(
         {spec.name for spec in runtime.catalog()}
     )
+
+
+async def test_wiki_and_feishu_doc_emit_soft_doc_lint_notice(
+    tmp_path: Path,
+) -> None:
+    work_repo = tmp_path / "work"
+    personal_repo = tmp_path / "personal"
+    init_git_repo(work_repo, {"notes/doc.md": "# Doc\n"})
+    init_git_repo(personal_repo, {"notes/p.md": "# P\n"})
+    store = InMemoryFeishuDocStore(
+        {"dox_lint": "# Spec\n\n## Status\nold\n\n## Next\nkeep\n"}
+    )
+    runtime = NikaToolRuntime()
+    register_wiki_tools(
+        runtime, WikiMount(work=work_repo, personal=personal_repo)
+    )
+    register_feishu_doc_tools(runtime, store)
+    sid = "doc_lint_sid"
+    runtime.bind_session(
+        SessionIdentity(
+            session_id=sid,
+            task_id="task_doc_lint",
+            specialist=SpecialistId.DOC_RESEARCH,
+            kind=TaskKind.INGRESS,
+            depth=0,
+        )
+    )
+
+    dirty_wiki = await runtime.invoke_direct(
+        "wiki",
+        {
+            "action": "upsert",
+            "repo": "work",
+            "path": "notes/doc.md",
+            "content": "# Doc\n\n## Details\nSee https://example.com/a and src/a.py:10-20\n",
+        },
+        session_id=sid,
+    )
+    assert dirty_wiki.is_error is False
+    assert "[doc_lint:" in dirty_wiki.content
+    receipts = runtime.pop_wiki_receipts(sid)
+    assert len(receipts) == 1
+    assert "[doc_lint:" not in receipts[0]
+
+    clean_wiki = await runtime.invoke_direct(
+        "wiki",
+        {
+            "action": "upsert",
+            "repo": "work",
+            "path": "notes/doc.md",
+            "content": (
+                "# Doc\n\n## Details\n- 接口说明 [>>](https://example.com/a)\n"
+                "\n```mermaid\n%%{init: {'theme': 'neutral'}}%%\nflowchart LR\n"
+                "  A([请求]) --> B[服务]\n```\n"
+            ),
+        },
+        session_id=sid,
+    )
+    assert clean_wiki.is_error is False
+    assert "[doc_lint:" not in clean_wiki.content
+
+    dirty_doc = await runtime.invoke_direct(
+        "feishu_doc",
+        {
+            "action": "replace_section",
+            "doc_token": "dox_lint",
+            "heading": "Status",
+            "content": "See https://example.com/raw at src/b.py:1-9",
+        },
+        session_id=sid,
+    )
+    assert dirty_doc.is_error is False
+    assert "[doc_lint:" in dirty_doc.content
+
+    clean_doc = await runtime.invoke_direct(
+        "feishu_doc",
+        {
+            "action": "replace_section",
+            "doc_token": "dox_lint",
+            "heading": "Status",
+            "content": "- 进度已同步 [>>](https://example.com/raw)",
+        },
+        session_id=sid,
+    )
+    assert clean_doc.is_error is False
+    assert "[doc_lint:" not in clean_doc.content
+
