@@ -194,6 +194,8 @@ export class ThreadNavigator {
     const { doc, feed, session, agentBar } = this.deps;
     return {
       onHistory: (data) => {
+        feed.setConnectionNotice?.('');
+        feed.reset();
         if (agentBar) {
           agentBar.load(data);
         }
@@ -232,7 +234,7 @@ export class ThreadNavigator {
           mobile.textContent = text;
         }
       },
-      onError: (msg) => feed.appendSystem(msg),
+      onError: (msg) => feed.setConnectionNotice?.(msg),
     };
   }
 

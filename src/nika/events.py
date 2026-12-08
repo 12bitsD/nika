@@ -309,7 +309,7 @@ class UnifiedPreviewBridge:
         if event.kind == PreviewKind.ATTEMPT_STARTED and event.step > 1:
             prev_step = event.step - 1
             self._loop.call_soon_threadsafe(
-                self._emit_settled_tools_safe, prev_step
+                self._spawn_settled_tools, prev_step
             )
         mapped = self._map_preview(event)
         if mapped is None:
@@ -319,6 +319,12 @@ class UnifiedPreviewBridge:
             if self._closed:
                 return
             self._loop.call_soon_threadsafe(self._enqueue, kind, payload)
+
+    def _spawn_settled_tools(self, upto_step: int) -> None:
+        with self._lock:
+            if self._closed or self._loop.is_closed():
+                return
+        self._loop.create_task(self._emit_settled_tools_safe(upto_step))
 
     async def _emit_settled_tools_safe(self, upto_step: int) -> None:
         try:

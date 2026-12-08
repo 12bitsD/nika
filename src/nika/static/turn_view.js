@@ -94,8 +94,9 @@ export class TurnView {
       this.longExpanded = !this.longExpanded;
       this.syncLongReply(this.composeText(), false);
     };
-    const idx = this.slot.children.indexOf(this.body);
-    this.slot.insertBefore(btn, this.slot.children[idx + 1] ?? null);
+    const children = Array.from(this.slot.children);
+    const idx = children.indexOf(this.body);
+    this.slot.insertBefore(btn, children[idx + 1] ?? null);
     this.longToggle = btn;
     return btn;
   }

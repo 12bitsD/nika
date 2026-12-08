@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from support import REPO_ROOT
 from support import STATIC_URI as _STATIC
 from support import run_web_module as _run_node
@@ -132,3 +134,105 @@ def test_workbench_shell_has_prompt_rail_and_fluid_wide_breakpoints() -> None:
     assert ".agent-body.is-collapsed" in css
     assert "max-width: 1440px" not in css
     assert "@media (min-width: 1680px)" in css
+
+
+def test_long_reply_toggle_works_with_htmlcollection_children() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const view = feed.ensureTurn('t1', 'main', 's1');\n"
+        "view.ensureBody();\n"
+        "const errBox = feed.doc.createElement('div');\n"
+        "errBox.className = 'err-box';\n"
+        "view.slot.appendChild(errBox);\n"
+        "const inserted = [];\n"
+        "view.slot.children = { 0: view.head, 1: view.body, 2: errBox, length: 3 };\n"
+        "view.slot.insertBefore = (node, ref) => { inserted.push({ cls: node.className, beforeErr: ref === errBox }); };\n"
+        "let err = null;\n"
+        "try { view.syncLongReply('长'.repeat(1600), false); } catch (e) { err = String(e); }\n"
+        "process.stdout.write(JSON.stringify({ err, inserted }));"
+    )
+    assert out["err"] is None
+    assert out["inserted"] == [
+        {"cls": "long-reply-toggle", "beforeErr": True}
+    ]
+
+
+def test_history_retry_clears_notice_and_reapplies_idempotently() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
+        "const root = new FakeEl('main');\n"
+        "const feed = makeFeedView(FeedView, {}, root);\n"
+        "const nav = new ThreadNavigator('web:r', {\n"
+        "  doc: fakeDoc, feed, model: { byKey: new Map(), select() {}, setCustomTitle() {} },\n"
+        "  session: { noteSeq() {} },\n"
+        "});\n"
+        "const h = nav.sessionHandlers();\n"
+        "h.onError('历史加载失败，请重试');\n"
+        "h.onError('历史加载失败: 503');\n"
+        "const noticesDuringError = root.querySelectorAll('.conn-notice').length;\n"
+        "const data = {\n"
+        "  latest_seq: 2,\n"
+        "  turns: [{ task_id: 't1', specialist: 'main', session_id: 's1', status: 'done', prompt: '你好' }],\n"
+        "  events: [{ seq: 2, kind: 'final', task_id: 't1', specialist: 'main', session_id: 's1', payload: { text: '回复正文' } }],\n"
+        "};\n"
+        "h.onHistory(data);\n"
+        "h.onHistory(data);\n"
+        "const view = feed.turns.get('t1');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  noticesDuringError,\n"
+        "  noticesAfter: root.querySelectorAll('.conn-notice').length,\n"
+        "  promptCount: view.userInputs.length,\n"
+        "  bodyHtml: view.body.innerHTML,\n"
+        "}));"
+    )
+    assert out["noticesDuringError"] == 1
+    assert out["noticesAfter"] == 0
+    assert out["promptCount"] == 1
+    assert "回复正文" in out["bodyHtml"]
+
+
+async def test_preview_bridge_step_advance_emits_no_unawaited_warning(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import gc
+    import warnings
+
+    from nextloop import PreviewEvent, PreviewKind
+
+    from nika.db import NikaLedger
+    from nika.events import OutputEventBus, UnifiedPreviewBridge
+
+    ledger = NikaLedger(tmp_path / "bridge.db")
+    bridge = UnifiedPreviewBridge(
+        bus=OutputEventBus(ledger),
+        thread_key="web:bridge",
+        task_id="task_b",
+        session_id="sess_b",
+        specialist="main",
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        bridge.publish(
+            PreviewEvent(
+                stream_id="st",
+                seq=1,
+                session_id="sess_b",
+                turn=1,
+                step=2,
+                attempt=1,
+                kind=PreviewKind.ATTEMPT_STARTED,
+            )
+        )
+        await asyncio.sleep(0.02)
+        gc.collect()
+        await bridge.flush()
+    await ledger.close()
+    unawaited = [
+        str(w.message)
+        for w in caught
+        if "was never awaited" in str(w.message)
+    ]
+    assert unawaited == []

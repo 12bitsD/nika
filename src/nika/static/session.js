@@ -20,6 +20,7 @@ export class ThreadSession {
     this.abortController = null;
     this.source = null;
     this.reconnectTimer = null;
+    this.retryFailures = 0;
   }
 
   isCurrent(ctx) {
@@ -49,6 +50,7 @@ export class ThreadSession {
     this.close();
     this.threadKey = threadKey;
     this.lastSeq = 0;
+    this.retryFailures = 0;
     this.abortController = new AbortController();
     return this.generation;
   }
@@ -65,12 +67,15 @@ export class ThreadSession {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
     }
+    this.retryFailures += 1;
+    const backoff = Math.min(this.retryFailures - 1, 3);
+    const delay = Math.min(15000, RECONNECT_MS * 2 ** backoff);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.isCurrent(ctx)) {
         void this.open(ctx.threadKey, ctx.handlers, true);
       }
-    }, RECONNECT_MS);
+    }, delay);
   }
 
   open(threadKey, handlers, isRetry = false) {
@@ -102,12 +107,14 @@ export class ThreadSession {
       if (!this.isCurrent(ctx)) {
         return;
       }
+      this.retryFailures = 0;
       this.connect(ctx);
     } catch (err) {
       const aborted = err?.name === 'AbortError';
       if (aborted || !this.isCurrent(ctx)) {
         return;
       }
+      console.error('[nika] history load failed', err);
       this.scheduleHistoryRetry(ctx, '历史加载失败，请重试', isRetry);
     }
   }
