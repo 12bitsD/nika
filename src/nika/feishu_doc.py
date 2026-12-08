@@ -28,6 +28,7 @@ from nextloop import (
 )
 
 from .contracts import TaskKind
+from .doc_lint import format_doc_lint_notice, lint_document_markdown
 from .lark_tools import (
     CliResult,
     _default_lark_cli_runner,
@@ -436,8 +437,14 @@ async def _mutate_doc_locked(
                 "verification mismatched. Query current state before retrying."
             )
     clean_h = _normalize_heading(edit.heading)
+    lint_target = expected_md if edit.action == "append" else edit.content
+    notice = format_doc_lint_notice(
+        lint_document_markdown(
+            lint_target, check_section_count=edit.action == "append"
+        )
+    )
     return Completed(
-        f"Updated {token} section '## {clean_h}' (read-back verified)"
+        f"Updated {token} section '## {clean_h}' (read-back verified){notice}"
     )
 
 

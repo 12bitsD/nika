@@ -26,6 +26,7 @@ from nextloop import (
 )
 
 from .contracts import SpecialistId, TaskKind
+from .doc_lint import format_doc_lint_notice, lint_document_markdown
 from .markdown_sections import h2_outline
 from .tool_actions import ActionSchema, ActionSpec
 from .tools import WIKI_GIT_LOCK, NikaToolRuntime
@@ -189,7 +190,8 @@ def _upsert_sync(root: Path, spec: WikiUpsertSpec) -> str:
         commit_msg = spec.message.strip() or f"wiki: update {rel_clean}"
         _git_run(root, ["commit", "-m", commit_msg, "--", rel_clean])
         sha = git_head_sha(root)
-        return f"📝 Wiki: {spec.repo_name}:{rel_clean} · rev {sha}"
+        notice = format_doc_lint_notice(lint_document_markdown(spec.content))
+        return f"📝 Wiki: {spec.repo_name}:{rel_clean} · rev {sha}{notice}"
     except Exception:
         if prior_bytes is None:
             target.unlink(missing_ok=True)
@@ -444,7 +446,7 @@ def register_wiki_tools(
             receipt = await _run_wiki_write(
                 action, repo_name, repos[repo_name], args
             )
-        runtime.record_wiki_receipt(ctx.session_id, receipt)
+        runtime.record_wiki_receipt(ctx.session_id, receipt.splitlines()[0])
         return Completed(receipt)
 
     runtime.register(
