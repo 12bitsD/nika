@@ -13,6 +13,7 @@ tools = [
   "feishu_doc",
   "session_ctl",
   "dispatch_task",
+  "report_task",
   "consult_peer",
 ]
 skills = ["wiki", "feishu_doc"]
