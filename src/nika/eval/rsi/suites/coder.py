@@ -20,6 +20,11 @@ from .eval_p2 import EVAL_P2_CASES
 from .eval_p3 import EVAL_P3_CASES
 from .eval_p4 import EVAL_P4_CASES
 from .eval_p5 import EVAL_P5_CASES
+from .main_collab_p1 import MAIN_COLLAB_P1_CASES
+from .main_collab_p2 import MAIN_COLLAB_P2_CASES
+from .main_collab_p3 import MAIN_COLLAB_P3_CASES
+from .main_collab_p4 import MAIN_COLLAB_P4_CASES
+from .main_collab_p5 import MAIN_COLLAB_P5_CASES
 from .main_p1 import MAIN_P1_CASES
 from .main_p2 import MAIN_P2_CASES
 from .main_p3 import MAIN_P3_CASES
@@ -71,6 +76,14 @@ MAIN_CASES: tuple[RsiCase, ...] = (
     *MAIN_P5_CASES,
 )
 
+MAIN_COLLAB_CASES: tuple[RsiCase, ...] = (
+    *MAIN_COLLAB_P1_CASES,
+    *MAIN_COLLAB_P2_CASES,
+    *MAIN_COLLAB_P3_CASES,
+    *MAIN_COLLAB_P4_CASES,
+    *MAIN_COLLAB_P5_CASES,
+)
+
 SUITE_REGISTRY = MappingProxyType(
     {
         "coder": CODER_CASES,
@@ -80,6 +93,8 @@ SUITE_REGISTRY = MappingProxyType(
         "main": MAIN_CASES,
     }
 )
+
+EXTRA_SUITE_REGISTRY = MappingProxyType({"main_collab": MAIN_COLLAB_CASES})
 
 
 def select_cases(
@@ -92,6 +107,8 @@ def select_cases(
         pool = [c for cases in SUITE_REGISTRY.values() for c in cases]
     elif specialist in SUITE_REGISTRY:
         pool = list(SUITE_REGISTRY[specialist])
+    elif specialist in EXTRA_SUITE_REGISTRY:
+        pool = list(EXTRA_SUITE_REGISTRY[specialist])
     else:
         raise ValueError(f"no RSI suite registered for '{specialist}'")
 

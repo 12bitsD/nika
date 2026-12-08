@@ -201,3 +201,26 @@ def test_doc_research_and_main_suites_250_total(tmp_path: Path) -> None:
             assert tiers.count(CaseTier.CANARY) == 2, pillar
             assert tiers.count(CaseTier.DEV) == 5, pillar
             assert tiers.count(CaseTier.HOLDOUT) == 3, pillar
+
+
+def test_main_collab_suite_30_cases_non_tautological(tmp_path: Path) -> None:
+    all_cases = select_cases("main_collab", "all")
+    assert len(all_cases) == 30
+    assert len({c.case_id for c in all_cases}) == 30
+    assert len(select_cases("main_collab", "canary")) == 10
+    assert len(select_cases("main_collab", "dev")) == 25
+    assert len(select_cases("main_collab", "holdout")) == 5
+    by_pillar: dict[str, list[CaseTier]] = {}
+    for case in all_cases:
+        by_pillar.setdefault(case.pillar, []).append(case.tier)
+        ws = tmp_path / case.case_id
+        ws.mkdir()
+        meta = case.setup(ws)
+        report = case.verify(ws, _empty_artifacts(meta))
+        assert not report.hard_gate_passed, f"{case.case_id} passed empty!"
+    assert len(by_pillar) == 5
+    for pillar, tiers in by_pillar.items():
+        assert len(tiers) == 6, pillar
+        assert tiers.count(CaseTier.CANARY) == 2, pillar
+        assert tiers.count(CaseTier.DEV) == 3, pillar
+        assert tiers.count(CaseTier.HOLDOUT) == 1, pillar
