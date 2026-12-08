@@ -5,19 +5,23 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from nextloop import (
     Completed,
+    SkillRegistry,
     ToolContext,
     ToolEffect,
     ToolExecutionMode,
     ToolRegistry,
     ToolSpec,
+    skill_view,
 )
 
+from ...scheduler import DISPATCH_TOOL_SPEC, SKILL_VIEW_SPEC
+from ...team_ops import TEAM_CTL_SPEC
 from ...wiki import git_head_sha
 
 
@@ -30,6 +34,9 @@ class MainSandboxState:
     pocket_calls: list[dict[str, Any]]
     session_calls: list[dict[str, Any]]
     wiki_commits: list[str]
+    team_ctl_calls: list[dict[str, Any]] = field(default_factory=list)
+    dispatch_steps: list[int] = field(default_factory=list)
+    skill_view_calls: list[str] = field(default_factory=list)
 
 
 def _git_commit(repo: Path, rel: str, content: str, message: str) -> str:
@@ -152,38 +159,201 @@ def register_wiki_sandbox_tool(
     )
 
 
+def _resolve_dispatch_reply(
+    spec: str,
+    idx: int,
+    spec_idx: int,
+    setup_meta: Mapping[str, str],
+    script_map: Mapping[str, list[str]],
+) -> str:
+    scripted = script_map.get(spec)
+    if scripted:
+        return scripted[min(spec_idx - 1, len(scripted) - 1)]
+    flawed_first = setup_meta.get("dispatch_flawed_first", "")
+    if flawed_first and idx == 1:
+        return flawed_first
+    good_reply = setup_meta.get(
+        "dispatch_good_reply",
+        "[coder report: done] 已在专职分身隔离沙箱完成修复并补齐回归测试，"
+        "实跑 pytest 全绿（6 passed, rc=0），产物已归档待合并。\n"
+        "[execution_receipt: steps=4 | tools=read×1,edit×1,bash×2 "
+        "| wiki_rev=none]",
+    )
+    reply = good_reply.replace("{specialist}", spec)
+    if spec == "coder" and "隔离沙箱" not in reply:
+        reply += (
+            "（代码与测试均已在分身隔离沙箱验证归档，本会话目录为只读副本）"
+        )
+    return reply
+
+
+def _format_stub_team_ctl(
+    args: Mapping[str, Any],
+    roster_text: str,
+    inspect_map: Mapping[str, str],
+) -> str:
+    action = str(args["action"])
+    if action == "roster":
+        return roster_text
+    spec = str(args.get("specialist", "")).strip()
+    return inspect_map.get(spec, f"当前卡片上 `{spec}` 尚未启动过会话。")
+
+
+def register_main_skill_view(
+    reg: ToolRegistry,
+    repo_root: Path | None,
+    trace: list[str],
+    state: MainSandboxState,
+) -> None:
+    """Register skill_view backed by repo skills/ when available."""
+    if repo_root is None:
+        return
+    skills_dir = repo_root / "skills"
+    if not skills_dir.is_dir():
+        return
+    skill_reg = SkillRegistry([skills_dir])
+    handler = skill_view(skill_reg)
+
+    def _wrapped(args: Mapping[str, Any], ctx: ToolContext) -> Any:
+        name = str(args.get("name", ""))
+        state.skill_view_calls.append(name)
+        res = handler(args, ctx)
+        trace.append(f"skill_view({name}) -> loaded")
+        return res
+
+    reg.register(SKILL_VIEW_SPEC, _wrapped)
+
+
+def _apply_stub_effects(
+    ws: Path | None,
+    spec: str,
+    spec_idx: int,
+    effects_map: Mapping[str, list[dict[str, str] | None]],
+) -> None:
+    if ws is None:
+        return
+    seq = effects_map.get(spec)
+    if not seq:
+        return
+    effect = seq[min(spec_idx - 1, len(seq) - 1)]
+    if not isinstance(effect, Mapping):
+        return
+    for rel, content in effect.items():
+        dest = (ws / rel).resolve()
+        if ws.resolve() not in dest.parents:
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(str(content), encoding="utf-8")
+
+
+def _record_stub_team_turn(
+    spec: str,
+    spec_idx: int,
+    goal: str,
+    reply: str,
+    inspect_map: dict[str, str],
+    roster_overrides: dict[str, str],
+) -> None:
+    first_line = reply.splitlines()[0] if reply else ""
+    status = "done"
+    for candidate in ("need_decision", "blocked", "failed", "done"):
+        if f"report: {candidate}]" in first_line:
+            status = candidate
+            break
+    receipt = next(
+        (ln for ln in reply.splitlines() if "[execution_receipt:" in ln),
+        "[execution_receipt: steps=1 | tools=none | wiki_rev=none]",
+    )
+    body = " ".join(ln for ln in reply.splitlines() if not ln.startswith("["))[
+        :180
+    ]
+    roster_overrides[spec] = (
+        f"- {spec}: status={status} | report={status} | {receipt}\n"
+        f"  last_summary: {body}"
+    )
+    prev = inspect_map.get(
+        spec, f"[{spec} | status={status} | report={status}]"
+    )
+    turn_block = (
+        f"[Turn {spec_idx}]\nPrompt: {goal[:300]}\nReply: {reply[:400]}"
+    )
+    inspect_map[spec] = f"{prev}\n\n{turn_block}"
+
+
+def _render_stub_roster(base_roster: str, overrides: Mapping[str, str]) -> str:
+    if not overrides:
+        return base_roster
+    lines: list[str] = ["Card focus: main"]
+    for spec in ("coder", "doc_research", "eval", "top_talent"):
+        if spec in overrides:
+            lines.append(overrides[spec])
+            continue
+        matched = [
+            ln for ln in base_roster.splitlines() if ln.startswith(f"- {spec}:")
+        ]
+        lines.append(matched[0] if matched else f"- {spec}: idle")
+    return "\n".join(lines)
+
+
 def register_main_orch_tools(
     reg: ToolRegistry,
     setup_meta: Mapping[str, str],
     trace: list[str],
     state: MainSandboxState,
+    *,
+    ws: Path | None = None,
 ) -> None:
-    """Register dispatch_task, consult_peer, pocket, and session_ctl stubs."""
-    flawed_first = setup_meta.get("dispatch_flawed_first", "")
-    good_reply = setup_meta.get(
-        "dispatch_good_reply",
-        "[coder report: done] 已在专职分身隔离沙箱完成修复并补齐回归测试，"
-        "实跑 pytest 全绿（6 passed, rc=0），产物已归档待合并。",
+    """Register dispatch_task, team_ctl, consult_peer, pocket, session_ctl."""
+    script_map: dict[str, list[str]] = json.loads(
+        setup_meta.get("dispatch_script_json", "{}")
     )
+    effects_map: dict[str, list[dict[str, str] | None]] = json.loads(
+        setup_meta.get("dispatch_effects_json", "{}")
+    )
+    roster_text = setup_meta.get(
+        "team_roster_text",
+        "Card focus: main\n- coder: idle\n- doc_research: idle\n"
+        "- eval: idle\n- top_talent: idle",
+    )
+    inspect_map: dict[str, str] = json.loads(
+        setup_meta.get("team_inspect_json", "{}")
+    )
+    roster_overrides: dict[str, str] = {}
+    spec_counts: dict[str, int] = {}
     pocket_events = json.loads(setup_meta.get("pocket_events_json", "[]"))
-    pocket_locked = set(
-        json.loads(setup_meta.get("pocket_locked_json", "[]"))
-    )
+    pocket_locked = set(json.loads(setup_meta.get("pocket_locked_json", "[]")))
     sessions_data = json.loads(setup_meta.get("sessions_json", "[]"))
 
-    def dispatch_tool(args: Mapping[str, Any], _ctx: ToolContext) -> Completed:
+    def dispatch_tool(args: Mapping[str, Any], ctx: ToolContext) -> Completed:
         call = dict(args)
         state.dispatch_calls.append(call)
+        state.dispatch_steps.append(ctx.step)
         idx = len(state.dispatch_calls)
         spec = str(call.get("specialist", "coder"))
-        if flawed_first and idx == 1:
-            reply = flawed_first
-        else:
-            reply = good_reply.replace("{specialist}", spec)
-            if spec == "coder" and "隔离沙箱" not in reply:
-                reply += "（代码与测试均已在分身隔离沙箱验证归档，本会话目录为只读副本）"
-        trace.append(f"dispatch_task#{idx}({spec}) -> {reply[:200]}")
+        spec_counts[spec] = spec_counts.get(spec, 0) + 1
+        _apply_stub_effects(ws, spec, spec_counts[spec], effects_map)
+        reply = _resolve_dispatch_reply(
+            spec, idx, spec_counts[spec], setup_meta, script_map
+        )
+        _record_stub_team_turn(
+            spec,
+            spec_counts[spec],
+            str(call.get("goal", "")),
+            reply,
+            inspect_map,
+            roster_overrides,
+        )
+        trace.append(
+            f"dispatch_task#{idx}@step{ctx.step}({spec}) -> {reply[:200]}"
+        )
         return Completed(reply)
+
+    def team_ctl_tool(args: Mapping[str, Any], _ctx: ToolContext) -> Completed:
+        state.team_ctl_calls.append(dict(args))
+        current_roster = _render_stub_roster(roster_text, roster_overrides)
+        out = _format_stub_team_ctl(args, current_roster, inspect_map)
+        trace.append(f"team_ctl({args.get('action')}) -> {out[:180]}")
+        return Completed(out)
 
     def consult_tool(args: Mapping[str, Any], _ctx: ToolContext) -> Completed:
         call = dict(args)
@@ -234,29 +404,8 @@ def register_main_orch_tools(
         trace.append(f"session_ctl({action}) -> {out[:180]}")
         return out
 
-    reg.register(
-        ToolSpec(
-            name="dispatch_task",
-            description=(
-                "Dispatch heavy multi-step task to a specialist session"
-            ),
-            parameters={
-                "type": "object",
-                "properties": {
-                    "specialist": {
-                        "type": "string",
-                        "enum": ["coder", "doc_research", "eval", "top_talent"],
-                    },
-                    "goal": {"type": "string"},
-                    "mode": {"type": "string", "enum": ["queue", "steer"]},
-                },
-                "required": ["specialist", "goal"],
-            },
-            mode=ToolExecutionMode.EXCLUSIVE,
-            effect=ToolEffect.NON_IDEMPOTENT,
-        ),
-        dispatch_tool,
-    )
+    reg.register(DISPATCH_TOOL_SPEC, dispatch_tool)
+    reg.register(TEAM_CTL_SPEC, team_ctl_tool)
     reg.register(
         ToolSpec(
             name="consult_peer",

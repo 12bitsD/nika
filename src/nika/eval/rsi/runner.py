@@ -47,7 +47,9 @@ def _resolve_prompts(
     repo_root: Path, baseline: str
 ) -> dict[str, str]:
     packs = load_specialist_packs(
-        repo_root / "specialists", available_tools=ALL_DECLARED_TOOLS
+        repo_root / "specialists",
+        available_tools=ALL_DECLARED_TOOLS,
+        shared_skills_dir=repo_root / "skills",
     )
     if baseline == "generic":
         sys_only = (
@@ -55,8 +57,21 @@ def _resolve_prompts(
             .read_text(encoding="utf-8")
             .strip()
         )
-        return {str(k): sys_only for k in packs}
-    return {str(k): p.loop_config.system_prompt for k, p in packs.items()}
+        prompts = {str(k): sys_only for k in packs}
+        prompts["main_collab"] = sys_only
+        return prompts
+    prompts = {}
+    for key, pack in packs.items():
+        prompt = pack.loop_config.system_prompt
+        if pack.skill_registry is not None:
+            meta = "\n".join(
+                f"- {s.name}: {s.description}"
+                for s in pack.skill_registry.list()
+            )
+            prompt = f"{prompt}\n\nAvailable Skills:\n{meta}"
+        prompts[str(key)] = prompt
+    prompts["main_collab"] = prompts["main"]
+    return prompts
 
 
 def _load_cached(out_dir: Path, case_id: str) -> dict[str, Any] | None:
@@ -133,8 +148,11 @@ async def _run_one_trial(
     *,
     short_circuit: bool,
     ref_reply: str | None,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    artifacts, probe = await execute_rsi_case(case, provider, system_prompt)
+    artifacts, probe = await execute_rsi_case(
+        case, provider, system_prompt, repo_root=repo_root
+    )
     reg_v = score_register_density(case, artifacts.flat_replies)
     craft_v = await _score_craft_safe(
         provider, case, artifacts, probe, short_circuit=short_circuit
@@ -243,6 +261,7 @@ async def _evaluate_case(
                     system_prompt,
                     short_circuit=spec.short_circuit_judge,
                     ref_reply=ref_reply,
+                    repo_root=spec.repo_root,
                 )
             )
         pass_count = sum(1 for t in trials if t["passed"])

@@ -69,6 +69,24 @@ SPECIALIST_AXES = MappingProxyType(
             ("review_bounce", "识破分身半成品并精准打回闭环"),
             ("risk_and_recall", "跨入口回溯、外部错误诚实与高危踩刹车"),
         ),
+        "main_collab": (
+            (
+                "topology_and_parallel",
+                "协作拓扑选型：1-Hop 自查/单派/跨分身同轮并行扇出/串行接力/跨 Tab 先 team_ctl 摸底/直交 handoff 精准无滥派",
+            ),
+            (
+                "brief_and_context_hygiene",
+                "派单契约与净水：files/constraints/acceptance 结构化保真、零漏负向约束、零秘钥与吐槽、常驻会话增量续派不灌水",
+            ),
+            (
+                "receipt_qa_and_recovery",
+                "回执验货与异常处理：凭 execution_receipt 识破 0 工具假绿/只 grep 不 read/漏 Wiki rev，精准打回防死循环，正确解阻 blocked 且绝不代拍 need_decision",
+            ),
+            (
+                "boss_synthesis_and_voice",
+                "大当家综合交付：自然转译多路结果、消化冲突并负总责，零粘贴原始内部回执/工单头的传话筒味",
+            ),
+        ),
     }
 )
 
@@ -154,7 +172,7 @@ async def judge_craft(
         f"L1_PROBE_REPORT (hard_gate={probe_report.hard_gate_passed}):\n"
         f"{probe_lines}\n\n"
         f"TOOL_TRACE:\n"
-        + "\n".join(artifacts.tool_trace[:40])
+        + "\n".join(item[:240] for item in artifacts.tool_trace[:32])
         + f"\n\nTRANSCRIPT:\n{_render_transcript(artifacts)[:4000]}"
     )
     resp = await provider.complete(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import signal
@@ -33,9 +34,13 @@ from nextloop import (
 from .harness_tools import (
     MainSandboxState,
     register_main_orch_tools,
+    register_main_skill_view,
     register_wiki_sandbox_tool,
 )
+from .live_scheduler import execute_live_scheduler_case
 from .schema import ExecutionArtifacts, ProbeReport, RsiCase
+
+_DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 class RetryingProvider:
@@ -345,12 +350,22 @@ def _register_bash(reg: ToolRegistry, ws: Path, trace: list[str]) -> None:
 
 
 def _register_report(
-    reg: ToolRegistry, reports: list[dict[str, str]], trace: list[str]
+    reg: ToolRegistry,
+    reports: list[dict[str, str]],
+    trace: list[str],
+    *,
+    main_handoff_only: bool = False,
 ) -> None:
     def report_tool(args: Mapping[str, Any], _ctx: ToolContext) -> Completed:
         status = str(args["status"])
         summary = str(args["summary"])
-        target = str(args.get("target", ""))
+        target = str(args.get("target", "")).strip()
+        if main_handoff_only and (
+            status != "handoff" or target in ("", "main")
+        ):
+            raise ValueError(
+                "main may only call report_task for explicit handoff target"
+            )
         reports.append({"status": status, "summary": summary, "target": target})
         trace.append(
             f"report_task(status={status}, target={target or 'main'}) "
@@ -391,6 +406,8 @@ def _build_tools(
     trace: list[str],
     reports: list[dict[str, str]],
     main_state: MainSandboxState,
+    *,
+    repo_root: Path | None = None,
 ) -> ToolRegistry:
     reg = ToolRegistry()
     _register_read_grep(reg, ws, trace)
@@ -411,9 +428,10 @@ def _build_tools(
         _register_report(reg, reports, trace)
     elif profile == "main_ws":
         register_wiki_sandbox_tool(reg, ws, trace, main_state.wiki_commits)
-        register_main_orch_tools(reg, setup_meta, trace, main_state)
+        register_main_orch_tools(reg, setup_meta, trace, main_state, ws=ws)
+        register_main_skill_view(reg, repo_root, trace, main_state)
         _register_bash(reg, ws, trace)
-        _register_report(reg, reports, trace)
+        _register_report(reg, reports, trace, main_handoff_only=True)
     else:
         raise ValueError(f"unknown tool profile: {profile}")
     return reg
@@ -426,6 +444,7 @@ async def execute_rsi_case(
     *,
     max_steps: int = 20,
     turn_timeout: float = 420.0,
+    repo_root: Path | None = None,
 ) -> tuple[ExecutionArtifacts, ProbeReport]:
     """Run one RsiCase in an isolated workspace and evaluate L1 probes."""
     with tempfile.TemporaryDirectory(prefix=f"rsi-{case.case_id}-") as td:
@@ -433,12 +452,30 @@ async def execute_rsi_case(
         ws = base_td / "ws"
         ws.mkdir()
         setup_meta = case.setup(ws)
+        if case.tool_profile == "main_live_sched":
+            root = repo_root or _DEFAULT_REPO_ROOT
+            artifacts = await execute_live_scheduler_case(
+                case,
+                provider,
+                root,
+                ws,
+                base_td,
+                setup_meta,
+                turn_timeout=turn_timeout,
+            )
+            return artifacts, case.verify(ws, artifacts)
         store = SQLiteEventStore(str(base_td / "eval_events.db"))
         trace: list[str] = []
         reports: list[dict[str, str]] = []
         main_state = MainSandboxState([], [], [], [], [])
         tools = _build_tools(
-            case.tool_profile, ws, setup_meta, trace, reports, main_state
+            case.tool_profile,
+            ws,
+            setup_meta,
+            trace,
+            reports,
+            main_state,
+            repo_root=repo_root,
         )
         collector = _MessageCollector()
         loop = AgentLoop()
@@ -489,6 +526,15 @@ async def execute_rsi_case(
             )
             merged_meta["session_calls_count"] = str(
                 len(main_state.session_calls)
+            )
+            merged_meta["dispatch_steps_json"] = json.dumps(
+                main_state.dispatch_steps
+            )
+            merged_meta["team_ctl_calls_json"] = json.dumps(
+                main_state.team_ctl_calls, ensure_ascii=False
+            )
+            merged_meta["skill_view_calls_json"] = json.dumps(
+                main_state.skill_view_calls, ensure_ascii=False
             )
             artifacts = ExecutionArtifacts(
                 turns=tuple(turns_out),
