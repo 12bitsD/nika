@@ -19,6 +19,7 @@
 <link rel="modulepreload" href="/static/markdown.js" />
 <link rel="modulepreload" href="/static/session.js" />
 <link rel="modulepreload" href="/static/thread_nav.js" />
+<link rel="modulepreload" href="/static/prompt_nav.js" />
 <script>
 try {
   const savedTheme = localStorage.getItem('nika-theme');
@@ -94,13 +95,17 @@ try {
           <button id="mobileNewBtn" class="icon-btn mobile-only" data-icon="plus" title="新对话" aria-label="新对话"></button>
           <button id="archBtn" class="btn subtle sm" data-icon="archive" title="归档当前会话">归档</button>
           <button id="imBtn" class="btn subtle sm" title="飞书 IM 连接与自检设置">飞书 IM</button>
+          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="我的输入索引（点击提问快速定位，Alt+↑/↓ 逐条跳转）" aria-label="我的输入索引" aria-expanded="false"></button>
           <button id="paletteBtn" class="btn subtle sm desktop-only" title="命令面板 (Cmd/Ctrl+K)"><span data-icon="command"></span><kbd>⌘K</kbd></button>
           <span id="healthDot" class="health-badge desktop-only" title="系统状态"><span class="dot-ok">●</span> 就绪</span>
         </div>
       </header>
       <div id="agentBar" class="agent-bar hidden" role="tablist" aria-label="任务分身"></div>
 
-      <main id="feed" class="studio-feed tty-feed"></main>
+      <div class="studio-body">
+        <main id="feed" class="studio-feed tty-feed"></main>
+        <aside id="promptNav" class="prompt-nav" aria-label="我的输入索引"></aside>
+      </div>
 
       <div class="studio-bottom tty-bottom">
         <div id="decisionBar" class="decision-card decision-box hidden" role="region" aria-label="需要人工拍板">

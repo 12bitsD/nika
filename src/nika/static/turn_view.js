@@ -1,6 +1,9 @@
 import { TurnSteps } from './steps.js';
 import { MarkdownStreamView } from './stream_markdown.js';
 
+const LONG_REPLY_CHARS = 1500;
+const LONG_REPLY_BLOCKS = 16;
+
 export class TurnView {
   constructor(doc, taskId, specialist) {
     this.doc = doc;
@@ -9,10 +12,14 @@ export class TurnView {
     this.sessionId = '';
     this.approval = null;
     this._rawText = '';
+    this._lastStep = 0;
     this._segments = [];
     this.createdAt = '';
     this.steerBalance = new Map();
+    this.userInputs = [];
+    this.longExpanded = false;
     this.body = null;
+    this.longToggle = null;
     this.md = null;
     this.head = null;
     this.steps = new TurnSteps(doc);
@@ -76,6 +83,43 @@ export class TurnView {
     return this.body;
   }
 
+  ensureLongToggle() {
+    if (this.longToggle) {
+      return this.longToggle;
+    }
+    const btn = this.doc.createElement('button');
+    btn.type = 'button';
+    btn.className = 'long-reply-toggle';
+    btn.onclick = () => {
+      this.longExpanded = !this.longExpanded;
+      this.syncLongReply(this.composeText(), false);
+    };
+    const idx = this.slot.children.indexOf(this.body);
+    this.slot.insertBefore(btn, this.slot.children[idx + 1] ?? null);
+    this.longToggle = btn;
+    return btn;
+  }
+
+  syncLongReply(text, streaming) {
+    if (!this.body) {
+      return;
+    }
+    const blocks = this.md?.slots?.length || 0;
+    const isLong =
+      text.length >= LONG_REPLY_CHARS || blocks >= LONG_REPLY_BLOCKS;
+    const collapsed = isLong && !streaming && !this.longExpanded;
+    this.body.classList.toggle('is-collapsed', collapsed);
+    if (!isLong && !this.longToggle) {
+      return;
+    }
+    const btn = this.ensureLongToggle();
+    btn.classList.toggle('hidden', !isLong);
+    btn.textContent = collapsed
+      ? '展开全文（约 ' + String(text.length) + ' 字）⌄'
+      : '收起长回复 ⌃';
+    btn.setAttribute('aria-expanded', String(!collapsed));
+  }
+
   composeText() {
     const prior = this._segments.join('\n\n---\n\n');
     if (!prior) {
@@ -92,13 +136,26 @@ export class TurnView {
     } else {
       this.md.finish(text);
     }
+    this.syncLongReply(text, streaming);
   }
 
-  ingestDelta(delta) {
+  ingestDelta(delta, step = 0) {
     if (this.finalized) {
       return 'ignore';
     }
-    this._rawText += String(delta || '');
+    const chunk = String(delta || '');
+    const crossedStep =
+      step > 0 &&
+      this._lastStep > 0 &&
+      step !== this._lastStep &&
+      Boolean(this._rawText.trim());
+    if (chunk && crossedStep) {
+      this._rawText = this._rawText.replace(/\n+$/, '') + '\n\n';
+    }
+    if (step > 0) {
+      this._lastStep = step;
+    }
+    this._rawText += chunk;
     if (this.terminal) {
       this.finalizeStreaming();
       return 'final';
@@ -207,6 +264,7 @@ export class TurnView {
     content.textContent = text;
     el.append(sign, content);
     this.root.insertBefore(el, this.steps.box);
+    this.userInputs.push({ el, text: String(text || ''), isSteer });
     return true;
   }
 
