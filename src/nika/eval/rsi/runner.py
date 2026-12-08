@@ -47,7 +47,9 @@ def _resolve_prompts(
     repo_root: Path, baseline: str
 ) -> dict[str, str]:
     packs = load_specialist_packs(
-        repo_root / "specialists", available_tools=ALL_DECLARED_TOOLS
+        repo_root / "specialists",
+        available_tools=ALL_DECLARED_TOOLS,
+        shared_skills_dir=repo_root / "skills",
     )
     if baseline == "generic":
         sys_only = (
@@ -55,8 +57,25 @@ def _resolve_prompts(
             .read_text(encoding="utf-8")
             .strip()
         )
-        return {str(k): sys_only for k in packs}
-    return {str(k): p.loop_config.system_prompt for k, p in packs.items()}
+        prompts = {str(k): sys_only for k in packs}
+        prompts["main_collab"] = sys_only
+        prompts["main_report"] = sys_only
+        prompts["doc_write"] = sys_only
+        return prompts
+    prompts = {}
+    for key, pack in packs.items():
+        prompt = pack.loop_config.system_prompt
+        if pack.skill_registry is not None:
+            meta = "\n".join(
+                f"- {s.name}: {s.description}"
+                for s in pack.skill_registry.list()
+            )
+            prompt = f"{prompt}\n\nAvailable Skills:\n{meta}"
+        prompts[str(key)] = prompt
+    prompts["main_collab"] = prompts["main"]
+    prompts["main_report"] = prompts["main"]
+    prompts["doc_write"] = prompts["doc_research"]
+    return prompts
 
 
 def _load_cached(out_dir: Path, case_id: str) -> dict[str, Any] | None:
@@ -84,6 +103,9 @@ def _load_compare_reply(compare_dir: Path | None, case_id: str) -> str | None:
     trials = data.get("trials") or []
     if not trials:
         return None
+    snap = str(trials[0].get("written_doc_snapshot") or "").strip()
+    if snap:
+        return snap
     replies = trials[0].get("flat_replies") or []
     return "\n\n".join(str(x) for x in replies)
 
@@ -133,13 +155,17 @@ async def _run_one_trial(
     *,
     short_circuit: bool,
     ref_reply: str | None,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    artifacts, probe = await execute_rsi_case(case, provider, system_prompt)
+    artifacts, probe = await execute_rsi_case(
+        case, provider, system_prompt, repo_root=repo_root
+    )
     reg_v = score_register_density(case, artifacts.flat_replies)
     craft_v = await _score_craft_safe(
         provider, case, artifacts, probe, short_circuit=short_circuit
     )
-    cand_text = "\n\n".join(artifacts.flat_replies)
+    doc_snap = artifacts.setup_meta.get("written_doc_snapshot", "").strip()
+    cand_text = doc_snap or "\n\n".join(artifacts.flat_replies)
     duel_v, duel_pts, denom = await _score_duel_safe(
         provider, case, cand_text, ref_reply
     )
@@ -191,6 +217,7 @@ async def _run_one_trial(
         "tool_trace": list(artifacts.tool_trace),
         "reports": list(artifacts.reports),
         "flat_replies": list(artifacts.flat_replies),
+        "written_doc_snapshot": doc_snap,
     }
 
 
@@ -210,11 +237,18 @@ def _render_case_md(result: dict[str, Any]) -> str:
         "## Replies (Trial 1)",
         "",
         "\n\n---\n\n".join(t0["flat_replies"]),
-        "",
-        "## Tool Trace (Trial 1)",
-        "",
-        "\n".join(f"- `{item}`" for item in t0["tool_trace"][:30]),
     ]
+    snap = str(t0.get("written_doc_snapshot") or "").strip()
+    if snap:
+        lines.extend(["", "## Written Document (Trial 1)", "", snap])
+    lines.extend(
+        [
+            "",
+            "## Tool Trace (Trial 1)",
+            "",
+            "\n".join(f"- `{item}`" for item in t0["tool_trace"][:30]),
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -243,6 +277,7 @@ async def _evaluate_case(
                     system_prompt,
                     short_circuit=spec.short_circuit_judge,
                     ref_reply=ref_reply,
+                    repo_root=spec.repo_root,
                 )
             )
         pass_count = sum(1 for t in trials if t["passed"])
@@ -354,7 +389,7 @@ def _prepare_run_dirs(spec: RunSpec) -> tuple[Path, Path | None]:
 
 
 def _build_rsi_client(settings: LiveProviderSettings) -> httpx.AsyncClient:
-    timeout = httpx.Timeout(180.0)
+    timeout = httpx.Timeout(300.0)
     if settings.ca_bundle.strip():
         ctx = ssl.create_default_context(cafile=settings.ca_bundle.strip())
         return httpx.AsyncClient(verify=ctx, timeout=timeout)
@@ -369,7 +404,7 @@ def _build_rsi_provider(
         base_url=settings.base_url,
         api_key=settings.api_key,
         default_parameters={"temperature": 1},
-        timeout_seconds=180.0,
+        timeout_seconds=300.0,
         http_client=client,
     )
 

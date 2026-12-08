@@ -1,0 +1,355 @@
+"""Intra-card team awareness ('team_ctl') and child execution receipts.
+
+Spec / Ownership:
+- Exposes read-only 'team_ctl' (main-only) with actions 'roster' and 'inspect'
+  so main can inspect fellow specialists' status, resident session turns, and
+  objective tool-call telemetry on the active card/thread.
+- Projects nextloop ToolCallTrace records via project_traces() to append an
+  objective [execution_receipt: ...] footer to child dispatch reports.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from nextloop import (
+    Completed,
+    Event,
+    EventStore,
+    ToolCallTrace,
+    ToolContext,
+    ToolEffect,
+    ToolExecutionMode,
+    ToolSpec,
+    project_traces,
+)
+
+from .contracts import SessionIdentity, SpecialistId, TaskKind, TaskStatus
+from .db import NikaLedger, TaskRecord
+from .sessions import iter_surface_messages
+from .tool_actions import ActionSchema, ActionSpec
+from .tools import NikaToolRuntime
+
+_TEAM_SPECIALISTS = ("coder", "doc_research", "eval", "top_talent")
+_FILE_MUTATION_TOOLS = frozenset({"edit", "write"})
+_IGNORED_RECEIPT_TOOLS = frozenset({"report_task"})
+_WIKI_REV_RE = re.compile(r"\brev\s+([0-9a-f]{6,40})\b", re.IGNORECASE)
+_NONZERO_RC_RE = re.compile(
+    r"(?:exit_code|returncode|exit status)\s*[=:]\s*(-?[1-9]\d*)"
+    r"|\(exit\s+(-?[1-9]\d*)\)",
+    re.IGNORECASE,
+)
+
+TEAM_CTL_ACTION_SCHEMA = ActionSchema(
+    field="action",
+    actions={
+        "roster": ActionSpec(properties={}),
+        "inspect": ActionSpec(
+            required=("specialist",),
+            properties={
+                "specialist": {
+                    "type": "string",
+                    "description": "目标分身（coder/doc_research/eval/top_talent）",
+                },
+                "last_turns": {
+                    "type": "integer",
+                    "description": "查看最近轮数（1-8，默认 2）",
+                },
+            },
+        ),
+    },
+)
+
+TEAM_CTL_SPEC = ToolSpec(
+    name="team_ctl",
+    description="查看当前卡片各分身状态或最近对话与工具回执",
+    parameters={
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["roster", "inspect"],
+                "description": "roster 看全队状态，inspect 读指定分身最近轮次",
+            },
+            "specialist": {
+                "type": "string",
+                "enum": list(_TEAM_SPECIALISTS),
+                "description": "inspect 时的目标分身",
+            },
+            "last_turns": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8,
+                "description": "inspect 返回的最近轮数（默认 2）",
+            },
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
+    mode=ToolExecutionMode.PARALLEL,
+    effect=ToolEffect.READ_ONLY,
+)
+
+
+@dataclass(frozen=True)
+class TurnTelemetry:
+    """Objective tool execution telemetry extracted from one EventStore turn."""
+
+    steps: int
+    tool_counts: tuple[tuple[str, int], ...]
+    files_touched: tuple[str, ...]
+    bash_nonzero: bool
+    wiki_revs: tuple[str, ...]
+
+
+def _extract_path_arg(raw_args: str) -> str:
+    try:
+        parsed = json.loads(raw_args)
+    except ValueError:
+        return ""
+    if not isinstance(parsed, Mapping):
+        return ""
+    return str(parsed.get("path") or "").strip()
+
+
+def _select_turn_traces(
+    events: Sequence[Event], turn: int | None
+) -> list[ToolCallTrace]:
+    if not events:
+        return []
+    target_turn = max(ev.turn for ev in events) if turn is None else turn
+    return [
+        tr
+        for tr in project_traces(events)
+        if isinstance(tr, ToolCallTrace) and tr.turn == target_turn
+    ]
+
+
+def _append_unique(items: list[str], value: str) -> None:
+    if value and value not in items:
+        items.append(value)
+
+
+def _is_bash_failure(tr: ToolCallTrace) -> bool:
+    if tr.name != "bash":
+        return False
+    return bool(tr.is_error or _NONZERO_RC_RE.search(str(tr.result or "")))
+
+
+def extract_turn_telemetry(
+    events: Sequence[Event], *, turn: int | None = None
+) -> TurnTelemetry:
+    """Summarize objective tool execution for one turn (defaults to latest)."""
+    traces = _select_turn_traces(events, turn)
+    counts: Counter[str] = Counter()
+    steps: set[int] = set()
+    files: list[str] = []
+    wiki_revs: list[str] = []
+    bash_nonzero = False
+    for tr in traces:
+        if tr.name in _IGNORED_RECEIPT_TOOLS:
+            continue
+        counts[tr.name] += 1
+        steps.add(tr.step)
+        if tr.name in _FILE_MUTATION_TOOLS:
+            _append_unique(files, _extract_path_arg(tr.arguments))
+        if tr.name == "wiki":
+            for match in _WIKI_REV_RE.finditer(str(tr.result or "")):
+                _append_unique(wiki_revs, match.group(1))
+        if tr.name == "bash":
+            bash_nonzero = _is_bash_failure(tr)
+    return TurnTelemetry(
+        steps=len(steps),
+        tool_counts=tuple(counts.items()),
+        files_touched=tuple(files[:5]),
+        bash_nonzero=bash_nonzero,
+        wiki_revs=tuple(wiki_revs[:4]),
+    )
+
+
+def format_execution_receipt(
+    telemetry: TurnTelemetry,
+    *,
+    extra_wiki_revs: Sequence[str] = (),
+) -> str:
+    """Format one-line objective harness receipt for main QA verification."""
+    tools_str = (
+        ",".join(f"{name}×{cnt}" for name, cnt in telemetry.tool_counts)
+        if telemetry.tool_counts
+        else "none"
+    )
+    parts = [f"steps={telemetry.steps}", f"tools={tools_str}"]
+    if telemetry.files_touched:
+        parts.append(f"files={','.join(telemetry.files_touched)}")
+    if telemetry.bash_nonzero:
+        parts.append("bash_nonzero=true")
+    revs = list(telemetry.wiki_revs)
+    for raw in extra_wiki_revs:
+        _append_unique(revs, str(raw).strip())
+    parts.append(f"wiki_rev={','.join(revs) if revs else 'none'}")
+    return f"[execution_receipt: {' | '.join(parts)}]"
+
+
+async def _load_surface_safe(store: EventStore, session_id: str) -> list[Event]:
+    try:
+        return list(await store.load_surface(session_id))
+    except (OSError, RuntimeError, ValueError):
+        return []
+
+
+async def format_child_report_with_receipt(
+    store: EventStore,
+    spec_id: SpecialistId,
+    settled: TaskRecord | None,
+) -> Completed:
+    """Build dispatch_task result with child report and objective receipt."""
+    if settled is None or settled.status == TaskStatus.FAILED:
+        raise RuntimeError(f"Dispatch to {spec_id.value} failed")
+    report = (
+        settled.report_status.value
+        if settled.report_status
+        else settled.status.value
+    )
+    events = await _load_surface_safe(store, settled.session_id)
+    receipt = format_execution_receipt(extract_turn_telemetry(events))
+    body = settled.summary or "(empty summary)"
+    return Completed(f"[{spec_id.value} report: {report}]\n{body}\n{receipt}")
+
+
+def _require_main_caller(ident: SessionIdentity | None) -> SessionIdentity:
+    if ident is None:
+        raise ValueError("Unbound session identity")
+    if ident.specialist != SpecialistId.MAIN or ident.kind == TaskKind.CONSULT:
+        raise ValueError("Only 'main' may call team_ctl")
+    return ident
+
+
+def _group_turns_with_tools(
+    events: Sequence[Event],
+) -> list[tuple[int, str, str, str, str]]:
+    """Group surface events into (turn, ts, user, assistant, receipt) rows."""
+    users: dict[int, str] = {}
+    assistants: dict[int, str] = {}
+    timestamps: dict[int, str] = {}
+    for turn, ts, role, content in iter_surface_messages(events):
+        timestamps[turn] = ts
+        text = content.strip()
+        if role == "user":
+            users.setdefault(turn, text)
+        elif role == "assistant":
+            assistants[turn] = text
+    return [
+        (
+            turn,
+            timestamps.get(turn, ""),
+            users.get(turn, ""),
+            assistants.get(turn, ""),
+            format_execution_receipt(extract_turn_telemetry(events, turn=turn)),
+        )
+        for turn in sorted(set(users) | set(assistants))
+    ]
+
+
+async def _format_roster_entry(
+    store: EventStore, spec: str, task: TaskRecord | None
+) -> list[str]:
+    if task is None:
+        return [f"- {spec}: idle (尚未在本卡启动会话)"]
+    events = await _load_surface_safe(store, task.session_id)
+    receipt = format_execution_receipt(extract_turn_telemetry(events))
+    rep = task.report_status.value if task.report_status else "-"
+    summary = (task.summary or "").strip().replace("\n", " ")[:180]
+    lines = [
+        f"- {spec}: status={task.status.value} | report={rep} "
+        f"| updated={task.updated_at} | {receipt}"
+    ]
+    if summary:
+        lines.append(f"  last_summary: {summary}")
+    return lines
+
+
+async def _handle_roster(
+    ledger: NikaLedger, store: EventStore, thread_key: str
+) -> Completed:
+    thread = await ledger.get_thread(thread_key)
+    focus = thread.focus_specialist if thread is not None else "main"
+    agents = await ledger.get_card_agents(thread_key)
+    by_spec = {
+        str(task.specialist): task
+        for task in agents
+        if task.specialist != SpecialistId.MAIN
+    }
+    lines: list[str] = [f"Card focus: {focus}"]
+    for spec in _TEAM_SPECIALISTS:
+        lines.extend(await _format_roster_entry(store, spec, by_spec.get(spec)))
+    return Completed("\n".join(lines))
+
+
+async def _handle_inspect(
+    ledger: NikaLedger,
+    store: EventStore,
+    *,
+    thread_key: str,
+    specialist: str,
+    last_turns: int,
+) -> Completed:
+    cleaned = specialist.strip()
+    if cleaned not in _TEAM_SPECIALISTS:
+        raise ValueError(f"Unsupported specialist '{cleaned}'")
+    resident = await ledger.get_latest_card_agent(thread_key, cleaned)
+    if resident is None:
+        return Completed(f"当前卡片上 `{cleaned}` 尚未启动过会话。")
+    events = await _load_surface_safe(store, resident.session_id)
+    rows = _group_turns_with_tools(events)
+    rep = resident.report_status.value if resident.report_status else "-"
+    header = (
+        f"[{cleaned} | status={resident.status.value} | report={rep} "
+        f"| session={resident.session_id}]"
+    )
+    if not rows:
+        fallback = (resident.summary or "(无记录)").strip()
+        return Completed(f"{header}\nlast_summary: {fallback}")
+    blocks = [header]
+    for turn, ts, user_txt, asst_txt, receipt in rows[-last_turns:]:
+        blocks.append(
+            f"[Turn {turn} @ {ts}]\n"
+            f"Prompt: {user_txt[:400]}\n"
+            f"Reply: {asst_txt[:500]}\n"
+            f"{receipt}"
+        )
+    return Completed("\n\n".join(blocks))
+
+
+def register_team_ops(
+    runtime: NikaToolRuntime, ledger: NikaLedger, store: EventStore
+) -> None:
+    """Register read-only 'team_ctl' onto runtime for main."""
+    if "team_ctl" in {spec.name for spec in runtime.catalog()}:
+        return
+
+    async def _handle(args: Mapping[str, Any], ctx: ToolContext) -> Completed:
+        ident = _require_main_caller(runtime.get_identity(ctx.session_id))
+        parent = await ledger.get_task(ident.task_id)
+        if parent is None:
+            raise LookupError("Parent task not found")
+        if str(args["action"]) == "roster":
+            return await _handle_roster(ledger, store, parent.thread_key)
+        return await _handle_inspect(
+            ledger,
+            store,
+            thread_key=parent.thread_key,
+            specialist=str(args.get("specialist", "")),
+            last_turns=int(args.get("last_turns", 2)),
+        )
+
+    runtime.register(
+        TEAM_CTL_SPEC,
+        _handle,
+        roles=["main"],
+        actions=TEAM_CTL_ACTION_SCHEMA,
+    )

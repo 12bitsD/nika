@@ -13,10 +13,11 @@ tools = [
   "feishu_doc",
   "session_ctl",
   "dispatch_task",
+  "team_ctl",
   "report_task",
   "consult_peer",
 ]
-skills = ["wiki", "feishu_doc"]
+skills = ["wiki", "feishu_doc", "team_ops"]
 
 [loop]
 output_reserve = 4096
