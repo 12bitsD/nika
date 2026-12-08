@@ -82,6 +82,13 @@ from .orchestration import (
 )
 from .packs import SpecialistPack
 from .run_queue import RunQueue
+from .team_ops import (
+    TEAM_CTL_SPEC as TEAM_CTL_SPEC,
+)
+from .team_ops import (
+    format_child_report_with_receipt,
+    register_team_ops,
+)
 from .tool_compact import normalize_disclosure_mode
 
 _COMPLETED_PREFIX_LIMIT = 256
@@ -101,7 +108,7 @@ SKILL_VIEW_SPEC = ToolSpec(
 
 DISPATCH_TOOL_SPEC = ToolSpec(
     name="dispatch_task",
-    description="将多步骤重任务派发给专职角色执行",
+    description="将多步骤重任务派发给专职角色执行（跨分身可并行）",
     parameters={
         "type": "object",
         "properties": {
@@ -112,7 +119,20 @@ DISPATCH_TOOL_SPEC = ToolSpec(
             "goal": {
                 "type": "string",
                 "minLength": 1,
-                "description": "完整目标、验收条件与禁止项",
+                "description": "客观任务目标（不含人设闲聊或密钥）",
+            },
+            "files": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "已定位的关键文件路径或行号列表（可选）",
+            },
+            "constraints": {
+                "type": "string",
+                "description": "硬禁止项与必须守住的边界（可选）",
+            },
+            "acceptance": {
+                "type": "string",
+                "description": "验收标准与必报实证（可选）",
             },
             "mode": {
                 "type": "string",
@@ -126,7 +146,7 @@ DISPATCH_TOOL_SPEC = ToolSpec(
         "required": ["specialist", "goal"],
         "additionalProperties": False,
     },
-    mode=ToolExecutionMode.EXCLUSIVE,
+    mode=ToolExecutionMode.PARALLEL,
     effect=ToolEffect.NON_IDEMPOTENT,
 )
 
@@ -168,26 +188,19 @@ def _with_provider_context_window(
 
 
 def _parse_dispatch_request(args: Mapping[str, Any]) -> DispatchRequest:
+    raw_files = args.get("files") or ()
+    files = (
+        tuple(str(item) for item in raw_files)
+        if isinstance(raw_files, (list, tuple))
+        else ()
+    )
     return DispatchRequest(
         specialist=SpecialistId(str(args["specialist"])),
         goal=str(args["goal"]),
         mode=str(args.get("mode") or "queue"),
-    )
-
-
-def _format_child_report(
-    spec_id: SpecialistId, settled: TaskRecord | None
-) -> Completed:
-    if settled is None or settled.status == TaskStatus.FAILED:
-        raise RuntimeError(f"Dispatch to {spec_id.value} failed")
-    report = (
-        settled.report_status.value
-        if settled.report_status
-        else settled.status.value
-    )
-    return Completed(
-        f"[{spec_id.value} report: {report}]\n"
-        f"{settled.summary or '(empty summary)'}"
+        files=files,
+        constraints=str(args.get("constraints") or ""),
+        acceptance=str(args.get("acceptance") or ""),
     )
 
 
@@ -222,6 +235,8 @@ class NikaScheduler:
         self._live_prefix_sessions: set[str] = set()
         self._completed_prefix_sessions: deque[str] = deque()
         self._control_locks: dict[str, asyncio.Lock] = {}
+        self._dispatch_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._active_dispatches: dict[str, set[str]] = {}
         self._register_orchestration_tools()
 
     @property
@@ -274,6 +289,11 @@ class NikaScheduler:
             self._deps.ledger,
             self._deps.packs,
             self._run_consult_child,
+        )
+        register_team_ops(
+            self._deps.runtime,
+            self._deps.ledger,
+            self._deps.store,
         )
 
     async def _run_consult_child(self, child: TaskRecord) -> str | None:
@@ -383,12 +403,18 @@ class NikaScheduler:
         *,
         settled: TaskRecord | None,
     ) -> None:
+        active = self._active_dispatches.get(parent.thread_key)
+        if active is not None:
+            active.discard(spec_id.value)
+            if not active:
+                self._active_dispatches.pop(parent.thread_key, None)
         if settled is not None and settled.report_status == (
             ReportStatus.NEED_DECISION
         ):
             return
+        next_focus = next(iter(active)) if active else "main"
         restored = await self._deps.ledger.compare_and_set_focus_specialist(
-            parent.thread_key, str(spec_id), "main"
+            parent.thread_key, str(spec_id), next_focus
         )
         if restored:
             await self._emit_state_sync(
@@ -396,8 +422,53 @@ class NikaScheduler:
                 task=parent,
                 state=StateSyncState.SWITCHED,
                 source="dispatch_done",
-                detail={"specialist": "main"},
+                detail={"specialist": next_focus},
             )
+
+    async def _execute_dispatch_child(
+        self,
+        parent: TaskRecord,
+        req: DispatchRequest,
+        *,
+        call_key: str,
+    ) -> TaskRecord | None:
+        spec_id = req.specialist
+        prompt = req.render_prompt()
+        if req.mode == "steer":
+            steered = await self._steer_running_specialist(
+                parent, spec_id, goal=prompt, call_key=call_key
+            )
+            if steered is not None:
+                return steered
+        child = await self._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=parent.task_id,
+                origin_event_id=parent.origin_event_id or parent.task_id,
+                origin_call_id=call_key,
+                thread_key=parent.thread_key,
+                kind=TaskKind.DISPATCH,
+                specialist=spec_id,
+                depth=0,
+                prompt=prompt,
+                reply_target=None,
+            )
+        )
+        await self._emit_task_started(child)
+        self._active_dispatches.setdefault(parent.thread_key, set()).add(
+            spec_id.value
+        )
+        await self._emit_focus_switch(
+            parent.thread_key, child, specialist=str(spec_id), source="dispatch"
+        )
+        settled: TaskRecord | None = None
+        try:
+            self._runs.ensure_session(child.session_id)
+            settled = await self._runs.wait_settled(child.task_id)
+        finally:
+            await self._restore_focus_after_dispatch(
+                parent, spec_id, settled=settled
+            )
+        return settled
 
     async def _handle_dispatch_tool(
         self, args: Mapping[str, Any], ctx: ToolContext
@@ -413,40 +484,16 @@ class NikaScheduler:
         parent = await self._deps.ledger.get_task(identity.task_id)
         if parent is None:
             raise LookupError("Parent task not found")
-        spec_id = req.specialist
         call_key = ctx.operation_id or f"dispatch_{ctx.turn}_{ctx.step}"
-        if req.mode == "steer":
-            steered = await self._steer_running_specialist(
-                parent, spec_id, goal=req.goal, call_key=call_key
+        lock_key = (parent.thread_key, req.specialist.value)
+        lock = self._dispatch_locks.setdefault(lock_key, asyncio.Lock())
+        async with lock:
+            settled = await self._execute_dispatch_child(
+                parent, req, call_key=call_key
             )
-            if steered is not None:
-                return _format_child_report(spec_id, steered)
-        child = await self._deps.ledger.create_card_agent_task(
-            ChildTaskSpec(
-                parent_task_id=parent.task_id,
-                origin_event_id=parent.origin_event_id or parent.task_id,
-                origin_call_id=call_key,
-                thread_key=parent.thread_key,
-                kind=TaskKind.DISPATCH,
-                specialist=spec_id,
-                depth=0,
-                prompt=req.goal,
-                reply_target=None,
-            )
+        return await format_child_report_with_receipt(
+            self._deps.store, req.specialist, settled
         )
-        await self._emit_task_started(child)
-        await self._emit_focus_switch(
-            parent.thread_key, child, specialist=str(spec_id), source="dispatch"
-        )
-        settled: TaskRecord | None = None
-        try:
-            self._runs.ensure_session(child.session_id)
-            settled = await self._runs.wait_settled(child.task_id)
-        finally:
-            await self._restore_focus_after_dispatch(
-                parent, spec_id, settled=settled
-            )
-        return _format_child_report(spec_id, settled)
 
     async def resolve_dm_thread_key(self, chat_id: str) -> str:
         """Resolve the active (or freshly rotated) DM topic for one chat."""
