@@ -236,3 +236,12 @@ async def test_preview_bridge_step_advance_emits_no_unawaited_warning(
         if "was never awaited" in str(w.message)
     ]
     assert unawaited == []
+
+
+def test_composer_bottom_aligns_with_feed_column_when_rail_open() -> None:
+    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(
+        encoding="utf-8"
+    )
+    assert ".studio-body.prompt-nav-closed ~ .studio-bottom" in css
+    assert "padding-right: calc(224px + 28px)" in css
+    assert "padding: 0 28px 14px;" in css
