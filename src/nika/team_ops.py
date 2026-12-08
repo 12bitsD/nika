@@ -161,8 +161,8 @@ def extract_turn_telemetry(
         if tr.name == "wiki":
             for match in _WIKI_REV_RE.finditer(str(tr.result or "")):
                 _append_unique(wiki_revs, match.group(1))
-        if _is_bash_failure(tr):
-            bash_nonzero = True
+        if tr.name == "bash":
+            bash_nonzero = _is_bash_failure(tr)
     return TurnTelemetry(
         steps=len(steps),
         tool_counts=tuple(counts.items()),

@@ -8,8 +8,12 @@ from pathlib import Path
 
 from nextloop import (
     CandidateRequest,
+    EventType,
     FinishReason,
     ModelResponse,
+    NewEvent,
+    SQLiteEventStore,
+    SurfaceOp,
     ToolCall,
 )
 from support import (
@@ -85,6 +89,59 @@ def test_format_execution_receipt_flags_zero_tools_and_bash_errors() -> None:
     assert "files=src/a.py" in receipt
     assert "bash_nonzero=true" in receipt
     assert "wiki_rev=abc1234" in receipt
+
+
+async def test_extract_turn_telemetry_clears_bash_nonzero_after_green_bash(
+    tmp_path: Path,
+) -> None:
+    def _pair(
+        step: int, cid: str, cmd: str, out: str, *, err: bool
+    ) -> list[NewEvent]:
+        outcome = {"kind": "completed", "content": out, "is_error": err}
+        return [
+            NewEvent(
+                EventType.TOOL_CALL,
+                1,
+                step,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "call_id": cid,
+                    "name": "bash",
+                    "arguments": json.dumps({"command": cmd}),
+                },
+            ),
+            NewEvent(
+                EventType.TOOL_RESULT,
+                1,
+                step,
+                surface_op=SurfaceOp.APPEND,
+                payload={"call_id": cid, "outcome": outcome},
+            ),
+        ]
+
+    store = SQLiteEventStore(str(tmp_path / "ev.db"))
+    try:
+        ev_fail = _pair(
+            1, "b1", "git status", "fatal: not a git repo (exit 128)", err=True
+        )
+        ev_ok = _pair(2, "b2", "pytest -q", "3 passed in 0.01s", err=False)
+
+        ep1, seq1, _ = await store.attach_writer("s_fail", force=True)
+        await store.append("s_fail", ep1, seq1 + 1, ev_fail)
+        tel_fail = extract_turn_telemetry(await store.load_surface("s_fail"))
+        assert tel_fail.bash_nonzero is True
+        assert "bash_nonzero=true" in format_execution_receipt(tel_fail)
+
+        ep2, seq2, _ = await store.attach_writer("s_rec", force=True)
+        ev_fail_2 = _pair(
+            1, "b1", "git status", "fatal: not a git repo (exit 128)", err=True
+        )
+        await store.append("s_rec", ep2, seq2 + 1, [*ev_fail_2, *ev_ok])
+        tel_ok = extract_turn_telemetry(await store.load_surface("s_rec"))
+        assert tel_ok.bash_nonzero is False
+        assert "bash_nonzero=true" not in format_execution_receipt(tel_ok)
+    finally:
+        store.close()
 
 
 class _ParallelDispatchProvider:
