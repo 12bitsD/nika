@@ -110,6 +110,7 @@ export class FeedView {
     this.scroller.reset();
     this.emptyHint = null;
     this.loadMoreBtn = null;
+    this.connNoticeEl = null;
     this.feedEl.innerHTML = '';
     this.inner = this.doc.createElement('div');
     this.inner.className = 'feed-inner';
@@ -476,6 +477,26 @@ export class FeedView {
     if (!this.replaying) {
       this.applyFilter();
     }
+  }
+
+  setConnectionNotice(text) {
+    if (!text) {
+      this.connNoticeEl?.remove();
+      this.connNoticeEl = null;
+      return;
+    }
+    if (this.connNoticeEl && this.connNoticeEl.parentNode) {
+      this.connNoticeEl.textContent = text;
+      return;
+    }
+    if (!this.inner) {
+      return;
+    }
+    const el = this.doc.createElement('div');
+    el.className = 'sys-line conn-notice';
+    el.textContent = text;
+    this.inner.appendChild(el);
+    this.connNoticeEl = el;
   }
 
   appendSystem(text, sessionId, specialist = '') {
