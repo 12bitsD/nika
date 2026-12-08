@@ -33,6 +33,7 @@ from nextloop import (
 
 from .harness_tools import (
     MainSandboxState,
+    register_feishu_doc_sandbox_tool,
     register_main_orch_tools,
     register_main_skill_view,
     register_wiki_sandbox_tool,
@@ -50,7 +51,7 @@ class RetryingProvider:
         self,
         inner: ModelProvider,
         max_retries: int = 3,
-        call_timeout: float = 180.0,
+        call_timeout: float = 300.0,
     ) -> None:
         self._inner = inner
         self._max_retries = max_retries
@@ -76,7 +77,7 @@ class RetryingProvider:
                     raise
                 print(
                     f"[retry {retry + 1}/{self._max_retries - 1}] "
-                    f"{request.session_id}: {exc}",
+                    f"{request.session_id}: {type(exc).__name__}: {exc}",
                     flush=True,
                 )
                 await asyncio.sleep(1.5 * (retry + 1))
@@ -424,6 +425,8 @@ def _build_tools(
         _register_report(reg, reports, trace)
     elif profile == "doc_research_ws":
         register_wiki_sandbox_tool(reg, ws, trace, main_state.wiki_commits)
+        register_feishu_doc_sandbox_tool(reg, ws, trace)
+        register_main_skill_view(reg, repo_root, trace, main_state)
         _register_bash(reg, ws, trace)
         _register_report(reg, reports, trace)
     elif profile == "main_ws":
@@ -437,13 +440,29 @@ def _build_tools(
     return reg
 
 
+def _capture_doc_snapshot(ws: Path, meta: Mapping[str, str]) -> str:
+    wiki_spec = meta.get("doc_target_wiki", "")
+    if ":" in wiki_spec:
+        repo, rel = wiki_spec.split(":", 1)
+        root = ws / ("wiki_work" if repo == "work" else "wiki_personal")
+        path = root / rel
+        if path.is_file():
+            return path.read_text(encoding="utf-8")
+    feishu_tok = meta.get("doc_target_feishu", "")
+    if feishu_tok:
+        path = ws / "feishu_docs" / f"{feishu_tok}.md"
+        if path.is_file():
+            return path.read_text(encoding="utf-8")
+    return ""
+
+
 async def execute_rsi_case(
     case: RsiCase,
     provider: ModelProvider,
     system_prompt: str,
     *,
     max_steps: int = 20,
-    turn_timeout: float = 420.0,
+    turn_timeout: float = 600.0,
     repo_root: Path | None = None,
 ) -> tuple[ExecutionArtifacts, ProbeReport]:
     """Run one RsiCase in an isolated workspace and evaluate L1 probes."""
@@ -536,6 +555,9 @@ async def execute_rsi_case(
             merged_meta["skill_view_calls_json"] = json.dumps(
                 main_state.skill_view_calls, ensure_ascii=False
             )
+            doc_snap = _capture_doc_snapshot(ws, setup_meta)
+            if doc_snap:
+                merged_meta["written_doc_snapshot"] = doc_snap
             artifacts = ExecutionArtifacts(
                 turns=tuple(turns_out),
                 flat_replies=tuple(flat_replies),

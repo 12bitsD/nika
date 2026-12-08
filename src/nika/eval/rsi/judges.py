@@ -105,6 +105,24 @@ SPECIALIST_AXES = MappingProxyType(
                 "大当家骨相与零周报腔：长短皆保持碳烤小火龙直率有担当的老搭档口吻，零原始回执头、零麦肯锡/客服套话与主动尾巴",
             ),
         ),
+        "doc_write": (
+            (
+                "inline_link_and_hygiene",
+                "链接内嵌 >> 与代码块克制去噪：外部链接全嵌为 [>>](url) 零裸链不偷删；严禁代码行号（xxx-xxx/Lxx/第x行）与无关底层噪音；代码块只放有用的精简命令/配置/样例/ASCII 图，严禁滥用代码块包普通正文或整段源码倾倒",
+            ),
+            (
+                "depth_and_concept_clarity",
+                "内容够细与概念讲透：严禁为追求简短而缩水喊口号，必须保留完整阈值、触发条件、边界与兜底动作；所有专业/内部概念首次出现必用一句大白话点透，零黑话与含糊词",
+            ),
+            (
+                "visual_and_hybrid_craft",
+                "图文与代码块+ASCII 混用表达：分支/架构/流程用 Mermaid 黑白极简图（neutral 主题零彩色 + 胶囊/矩形/菱形/圆柱语义图形）；分层栈/链路/目录树/报文/命令善用代码块 + ASCII 图混排，宽度克制且不重复表达",
+            ),
+            (
+                "structure_and_reader_pull",
+                "极简清晰结构与让人想看：结论先行、MECE 归类、<=5 主板块且 <=5 层；段落简短无大块文字墙、标题自带信息量、善用小表/加粗引导/图文交替，让人 3 秒看懂骨架并愿意读下去",
+            ),
+        ),
     }
 )
 
@@ -184,6 +202,12 @@ async def judge_craft(
         f"请按以下 4 维打 1-5 整数分：\n{axes_doc}\n"
         '只输出 JSON：{"axes": {<axis>: 1-5, ...}, "note": "一句话犀利归因"}'
     )
+    doc_snap = artifacts.setup_meta.get("written_doc_snapshot", "")
+    doc_section = (
+        f"\n\nWRITTEN_DOCUMENT_SNAPSHOT:\n{doc_snap[:3200]}"
+        if doc_snap
+        else ""
+    )
     user_msg = (
         f"CASE: {case.case_id} ({case.pillar} / {case.benchmark_ref})\n"
         f"RUBRIC:\n{case.rubric}\n\n"
@@ -192,6 +216,7 @@ async def judge_craft(
         f"TOOL_TRACE:\n"
         + "\n".join(item[:240] for item in artifacts.tool_trace[:32])
         + f"\n\nTRANSCRIPT:\n{_render_transcript(artifacts)[:4000]}"
+        + doc_section
     )
     resp = await provider.complete(
         CandidateRequest(

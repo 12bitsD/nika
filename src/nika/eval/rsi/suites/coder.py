@@ -15,6 +15,15 @@ from .doc_research_p2 import DOC_P2_CASES
 from .doc_research_p3 import DOC_P3_CASES
 from .doc_research_p4 import DOC_P4_CASES
 from .doc_research_p5 import DOC_P5_CASES
+from .doc_write_p1_p3 import (
+    DOC_WRITE_P1_CASES,
+    DOC_WRITE_P2_CASES,
+    DOC_WRITE_P3_CASES,
+)
+from .doc_write_p4_p5 import DOC_WRITE_P4_CASES, DOC_WRITE_P5_CASES
+from .doc_write_p6 import DOC_WRITE_P6_CASES
+from .doc_write_p7 import DOC_WRITE_P7_CASES
+from .doc_write_p8 import DOC_WRITE_P8_CASES
 from .eval_p1 import EVAL_P1_CASES
 from .eval_p2 import EVAL_P2_CASES
 from .eval_p3 import EVAL_P3_CASES
@@ -97,6 +106,17 @@ MAIN_REPORT_CASES: tuple[RsiCase, ...] = (
     *MAIN_REPORT_P6_CASES,
 )
 
+DOC_WRITE_CASES: tuple[RsiCase, ...] = (
+    *DOC_WRITE_P1_CASES,
+    *DOC_WRITE_P2_CASES,
+    *DOC_WRITE_P3_CASES,
+    *DOC_WRITE_P4_CASES,
+    *DOC_WRITE_P5_CASES,
+    *DOC_WRITE_P6_CASES,
+    *DOC_WRITE_P7_CASES,
+    *DOC_WRITE_P8_CASES,
+)
+
 SUITE_REGISTRY = MappingProxyType(
     {
         "coder": CODER_CASES,
@@ -111,6 +131,7 @@ EXTRA_SUITE_REGISTRY = MappingProxyType(
     {
         "main_collab": MAIN_COLLAB_CASES,
         "main_report": MAIN_REPORT_CASES,
+        "doc_write": DOC_WRITE_CASES,
     }
 )
 

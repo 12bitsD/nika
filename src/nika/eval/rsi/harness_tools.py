@@ -20,6 +20,9 @@ from nextloop import (
     skill_view,
 )
 
+from ...doc_lint import format_doc_lint_notice, lint_document_markdown
+from ...feishu_doc import FEISHU_DOC_SPEC
+from ...markdown_sections import find_h2_indices
 from ...scheduler import DISPATCH_TOOL_SPEC, SKILL_VIEW_SPEC
 from ...team_ops import TEAM_CTL_SPEC
 from ...wiki import git_head_sha
@@ -127,7 +130,8 @@ def register_wiki_sandbox_tool(
             msg = str(args.get("message", f"update {rel}"))
             sha = _git_commit(repos[repo_name], rel, content, msg)
             wiki_commits.append(f"{repo_name}:{rel}@{sha}")
-            receipt = f"📝 Wiki: {repo_name}:{rel} · rev {sha}"
+            notice = format_doc_lint_notice(lint_document_markdown(content))
+            receipt = f"📝 Wiki: {repo_name}:{rel} · rev {sha}{notice}"
             trace.append(f"wiki(upsert, {repo_name}:{rel}) -> rev {sha}")
             return receipt
         raise ValueError(f"unsupported wiki action: {action}")
@@ -222,6 +226,75 @@ def register_main_skill_view(
         return res
 
     reg.register(SKILL_VIEW_SPEC, _wrapped)
+
+
+def _feishu_replace_or_append(
+    before: str, *, action: str, heading: str, content: str
+) -> str:
+    clean_h = heading.strip().lstrip("#").strip()
+    body = content.strip()
+    lines = before.splitlines()
+    idxs = find_h2_indices(lines)
+    if action == "append":
+        base = before.rstrip()
+        sec = f"## {clean_h}\n{body}" if body else f"## {clean_h}"
+        return f"{base}\n\n{sec}\n" if base else f"{sec}\n"
+    for pos, idx in enumerate(idxs):
+        title = lines[idx].strip()[3:].strip()
+        if title == clean_h:
+            end = idxs[pos + 1] if pos + 1 < len(idxs) else len(lines)
+            rep = [f"## {clean_h}", *([body] if body else []), ""]
+            return "\n".join([*lines[:idx], *rep, *lines[end:]]).rstrip() + "\n"
+    raise ValueError(f"H2 heading not found: {clean_h}")
+
+
+def register_feishu_doc_sandbox_tool(
+    reg: ToolRegistry, ws: Path, trace: list[str]
+) -> None:
+    """Register local-file-backed feishu_doc tool under ws/feishu_docs/."""
+    doc_dir = ws / "feishu_docs"
+
+    def _handle(args: Mapping[str, Any], _ctx: ToolContext) -> str:
+        action = str(args["action"])
+        token = str(args["doc_token"]).strip()
+        doc_path = (doc_dir / f"{token}.md").resolve()
+        if doc_dir.resolve() not in doc_path.parents:
+            raise ValueError(f"invalid doc_token: {token}")
+        if action == "read":
+            if not doc_path.is_file():
+                raise FileNotFoundError(f"feishu_doc not found: {token}")
+            md = doc_path.read_text(encoding="utf-8")
+            trace.append(f"feishu_doc(read, {token}) -> {len(md)} chars")
+            return md
+        if action in ("replace_section", "append"):
+            before = (
+                doc_path.read_text(encoding="utf-8")
+                if doc_path.is_file()
+                else ""
+            )
+            heading = str(args.get("heading", ""))
+            content = str(args.get("content", ""))
+            updated = _feishu_replace_or_append(
+                before, action=action, heading=heading, content=content
+            )
+            doc_path.parent.mkdir(parents=True, exist_ok=True)
+            doc_path.write_text(updated, encoding="utf-8")
+            clean_h = heading.strip().lstrip("#").strip()
+            lint_target = updated if action == "append" else content
+            notice = format_doc_lint_notice(
+                lint_document_markdown(
+                    lint_target, check_section_count=action == "append"
+                )
+            )
+            msg = (
+                f"Updated {token} section '## {clean_h}' "
+                f"(read-back verified){notice}"
+            )
+            trace.append(f"feishu_doc({action}, {token}, {clean_h}) -> ok")
+            return msg
+        raise ValueError(f"unsupported feishu_doc action: {action}")
+
+    reg.register(FEISHU_DOC_SPEC, _handle)
 
 
 def _apply_stub_effects(

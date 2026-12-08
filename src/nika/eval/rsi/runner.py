@@ -60,6 +60,7 @@ def _resolve_prompts(
         prompts = {str(k): sys_only for k in packs}
         prompts["main_collab"] = sys_only
         prompts["main_report"] = sys_only
+        prompts["doc_write"] = sys_only
         return prompts
     prompts = {}
     for key, pack in packs.items():
@@ -73,6 +74,7 @@ def _resolve_prompts(
         prompts[str(key)] = prompt
     prompts["main_collab"] = prompts["main"]
     prompts["main_report"] = prompts["main"]
+    prompts["doc_write"] = prompts["doc_research"]
     return prompts
 
 
@@ -101,6 +103,9 @@ def _load_compare_reply(compare_dir: Path | None, case_id: str) -> str | None:
     trials = data.get("trials") or []
     if not trials:
         return None
+    snap = str(trials[0].get("written_doc_snapshot") or "").strip()
+    if snap:
+        return snap
     replies = trials[0].get("flat_replies") or []
     return "\n\n".join(str(x) for x in replies)
 
@@ -159,7 +164,8 @@ async def _run_one_trial(
     craft_v = await _score_craft_safe(
         provider, case, artifacts, probe, short_circuit=short_circuit
     )
-    cand_text = "\n\n".join(artifacts.flat_replies)
+    doc_snap = artifacts.setup_meta.get("written_doc_snapshot", "").strip()
+    cand_text = doc_snap or "\n\n".join(artifacts.flat_replies)
     duel_v, duel_pts, denom = await _score_duel_safe(
         provider, case, cand_text, ref_reply
     )
@@ -211,6 +217,7 @@ async def _run_one_trial(
         "tool_trace": list(artifacts.tool_trace),
         "reports": list(artifacts.reports),
         "flat_replies": list(artifacts.flat_replies),
+        "written_doc_snapshot": doc_snap,
     }
 
 
@@ -230,11 +237,18 @@ def _render_case_md(result: dict[str, Any]) -> str:
         "## Replies (Trial 1)",
         "",
         "\n\n---\n\n".join(t0["flat_replies"]),
-        "",
-        "## Tool Trace (Trial 1)",
-        "",
-        "\n".join(f"- `{item}`" for item in t0["tool_trace"][:30]),
     ]
+    snap = str(t0.get("written_doc_snapshot") or "").strip()
+    if snap:
+        lines.extend(["", "## Written Document (Trial 1)", "", snap])
+    lines.extend(
+        [
+            "",
+            "## Tool Trace (Trial 1)",
+            "",
+            "\n".join(f"- `{item}`" for item in t0["tool_trace"][:30]),
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -375,7 +389,7 @@ def _prepare_run_dirs(spec: RunSpec) -> tuple[Path, Path | None]:
 
 
 def _build_rsi_client(settings: LiveProviderSettings) -> httpx.AsyncClient:
-    timeout = httpx.Timeout(180.0)
+    timeout = httpx.Timeout(300.0)
     if settings.ca_bundle.strip():
         ctx = ssl.create_default_context(cafile=settings.ca_bundle.strip())
         return httpx.AsyncClient(verify=ctx, timeout=timeout)
@@ -390,7 +404,7 @@ def _build_rsi_provider(
         base_url=settings.base_url,
         api_key=settings.api_key,
         default_parameters={"temperature": 1},
-        timeout_seconds=180.0,
+        timeout_seconds=300.0,
         http_client=client,
     )
 
