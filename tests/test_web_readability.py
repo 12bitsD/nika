@@ -1,0 +1,134 @@
+"""Long-reply readability, prompt quick-index rail, and responsive layout contracts."""
+
+from __future__ import annotations
+
+from support import REPO_ROOT
+from support import STATIC_URI as _STATIC
+from support import run_web_module as _run_node
+
+from nika.contracts import OutputEvent
+from nika.history_view import compact_history_events
+
+
+def _ev(step: int, delta: str, seq: int) -> OutputEvent:
+    return OutputEvent(
+        seq=seq,
+        thread_key="web:read",
+        task_id="t1",
+        session_id="s1",
+        specialist="main",
+        kind="text_delta",
+        payload={"step": step, "delta": delta},
+        created_at="2026-12-08T00:00:00Z",
+    )
+
+
+def test_history_compaction_separates_deltas_across_steps() -> None:
+    events = [
+        _ev(1, "第一步先查配置。", 1),
+        _ev(1, "继续看细节。", 2),
+        _ev(2, "第二步发现兼容雷。\n", 3),
+        _ev(3, "第三步给出方案。", 4),
+    ]
+    out = compact_history_events(events)
+    assert len(out) == 1
+    delta = out[0].payload["delta"]
+    expected = "第一步先查配置。继续看细节。\n\n第二步发现兼容雷。\n\n第三步给出方案。"
+    assert delta == expected
+
+
+def test_markdown_single_newline_renders_line_break() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "process.stdout.write(JSON.stringify({ html: renderMarkdown('先查配置\\n再写清单') }));"
+    )
+    assert "<br" in out["html"]
+
+
+def test_streaming_steps_break_paragraphs_and_long_reply_collapses() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.onDelta({ task_id: 't1', specialist: 'main', session_id: 's1', payload: { step: 1, delta: '先查 trigger。' } });\n"
+        "feed.onDelta({ task_id: 't1', specialist: 'main', session_id: 's1', payload: { step: 1, delta: '再查 canopy。' } });\n"
+        "feed.onDelta({ task_id: 't1', specialist: 'main', session_id: 's1', payload: { step: 2, delta: '发现版本雷。' } });\n"
+        "const view = feed.turns.get('t1');\n"
+        "const composed = view.composeText();\n"
+        "const longText = Array.from({ length: 18 }, (_, i) => '第 ' + (i + 1) + ' 段：' + '核对配置与接口细节'.repeat(8)).join('\\n\\n');\n"
+        "feed.onFinal({ task_id: 't1', specialist: 'main', session_id: 's1', payload: { text: longText } });\n"
+        "const firstBlock = view.body.children[0];\n"
+        "const collapsedBefore = view.body.classList.contains('is-collapsed');\n"
+        "const btn = view.slot.querySelector('.long-reply-toggle');\n"
+        "const labelBefore = btn ? btn.textContent : '';\n"
+        "if (btn) { btn.onclick(); }\n"
+        "const expandedAfter = !view.body.classList.contains('is-collapsed');\n"
+        "const sameBlock = view.body.children[0] === firstBlock;\n"
+        "feed.onFinal({ task_id: 't2', specialist: 'main', session_id: 's1', payload: { text: '短回复不需要折叠。' } });\n"
+        "const shortView = feed.turns.get('t2');\n"
+        "const shortCollapsed = shortView.body.classList.contains('is-collapsed');\n"
+        "const shortBtn = shortView.slot.querySelector('.long-reply-toggle');\n"
+        "process.stdout.write(JSON.stringify({ composed, collapsedBefore, labelBefore, expandedAfter, sameBlock, shortCollapsed, shortBtn: Boolean(shortBtn) }));"
+    )
+    assert "先查 trigger。再查 canopy。\n\n发现版本雷。" in out["composed"]
+    assert out["collapsedBefore"] is True
+    assert "展开全文" in out["labelBefore"]
+    assert out["expandedAfter"] is True
+    assert out["sameBlock"] is True
+    assert out["shortCollapsed"] is False
+    assert out["shortBtn"] is False
+
+
+def test_prompt_navigator_indexes_inputs_filters_agent_and_jumps() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ PromptNavigator }} from '{_STATIC}prompt_nav.js';\n"
+        "let agent = 'main';\n"
+        "const root = new FakeEl('main');\n"
+        "const feed = makeFeedView(FeedView, { activeAgent: () => agent }, root);\n"
+        "const nav = new PromptNavigator(fakeDoc, root);\n"
+        "feed.onTaskStarted({ task_id: 'm1', specialist: 'main', session_id: 'sm', payload: { prompt: '先把评测环境整套 ready 掉，核对 trigger 和 kitty 的注册接口细节再写清单' } });\n"
+        "feed.onTaskStarted({ task_id: 'c1', specialist: 'coder', session_id: 'sc', payload: { prompt: '检查代码仓改动' } });\n"
+        "feed.onTaskStarted({ task_id: 'm2', specialist: 'main', session_id: 'sm', payload: { prompt: '继续把假电脑池部署上去' } });\n"
+        "nav.sync(feed);\n"
+        "const mainLabels = nav.list.children.map((b) => b.textContent);\n"
+        "const jumped = [];\n"
+        "const target = feed.turns.get('m1').userInputs[0].el;\n"
+        "target.scrollIntoView = (opts) => jumped.push(opts.block);\n"
+        "nav.list.children[0].onclick();\n"
+        "const activeAfterClick = nav.list.children[0].classList.contains('active');\n"
+        "const pinnedAfterJump = feed.scroller.pinned;\n"
+        "nav.step(1);\n"
+        "const activeAfterNext = nav.list.children[1].classList.contains('active');\n"
+        "agent = 'coder';\n"
+        "feed.applyFilter();\n"
+        "nav.sync(feed);\n"
+        "const coderLabels = nav.list.children.map((b) => b.textContent);\n"
+        "process.stdout.write(JSON.stringify({ mainLabels, jumped, activeAfterClick, pinnedAfterJump, activeAfterNext, coderLabels }));"
+    )
+    assert len(out["mainLabels"]) == 2
+    assert "#1" in out["mainLabels"][0]
+    assert "评测环境" in out["mainLabels"][0]
+    assert "#2" in out["mainLabels"][1]
+    assert out["jumped"] == ["start"]
+    assert out["activeAfterClick"] is True
+    assert out["pinnedAfterJump"] is False
+    assert out["activeAfterNext"] is True
+    assert len(out["coderLabels"]) == 1
+    assert "检查代码仓改动" in out["coderLabels"][0]
+
+
+def test_workbench_shell_has_prompt_rail_and_fluid_wide_breakpoints() -> None:
+    html = (REPO_ROOT / "src/nika/static/index.html").read_text(
+        encoding="utf-8"
+    )
+    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(
+        encoding="utf-8"
+    )
+    assert 'id="promptNavBtn"' in html
+    assert 'id="promptNav"' in html
+    assert 'class="studio-body"' in html
+    assert ".prompt-nav" in css
+    assert ".user-line.is-anchor-target" in css
+    assert ".agent-body.is-collapsed" in css
+    assert "max-width: 1440px" not in css
+    assert "@media (min-width: 1680px)" in css

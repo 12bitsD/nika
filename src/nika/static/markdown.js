@@ -98,7 +98,7 @@ function buildRenderer({ escapeRawHtml }) {
 function createMarked(escapeRawHtml) {
   return new Marked({
     gfm: true,
-    breaks: false,
+    breaks: true,
     renderer: buildRenderer({ escapeRawHtml }),
   });
 }

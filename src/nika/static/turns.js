@@ -295,6 +295,7 @@ export class FeedView {
     if (changed) {
       this.hooks.onApproval(pending);
     }
+    this.hooks.onPromptIndex?.();
   }
 
   taskIdForApproval(approvalId) {
@@ -408,6 +409,7 @@ export class FeedView {
     if (!preserveScroll) {
       this.scroller.follow();
     }
+    this.hooks.onPromptIndex?.();
   }
 
   findPriorSessionTurn(sessionId) {
@@ -513,6 +515,7 @@ export class FeedView {
     this.placeTurn(view, Number.POSITIVE_INFINITY);
     this.hooks.onUserPrompt(text);
     this.scroller.scrollToBottom();
+    this.hooks.onPromptIndex?.();
   }
 
   clearApproval(taskId = '') {
@@ -599,7 +602,8 @@ export class FeedView {
 
   onDelta(ev) {
     const view = this.ensureEventTurn(ev);
-    if (view.ingestDelta(ev.payload?.delta) !== 'stream') {
+    const step = Number(ev.payload?.step) || 0;
+    if (view.ingestDelta(ev.payload?.delta, step) !== 'stream') {
       return;
     }
     this.markActive(ev.task_id, ev.specialist);
@@ -690,6 +694,7 @@ export class FeedView {
     const view = this.ensureTurn(id, specialist, sessionId);
     if (view.addUserLine(text, { isSteer: true, isEcho: true })) {
       this.hooks.onUserPrompt(text);
+      this.hooks.onPromptIndex?.();
     }
   }
 

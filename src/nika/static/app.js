@@ -16,6 +16,7 @@ import { hydrateIcons, setIconText } from './icons.js';
 import { ImSettingsController, switchSettingsTab } from './im_settings.js';
 import { ModelSettingsController } from './model_settings.js';
 import { CommandPalette } from './palette.js';
+import { PromptNavigator } from './prompt_nav.js';
 import {
   buildModelPaletteItems,
   buildSlashDefinitions,
@@ -77,6 +78,12 @@ class NikaApp {
       activeAgent: () => this.agentBar.focus,
       activeSession: () => this.agentBar.activeSessionId(),
     });
+    this.promptNav = new PromptNavigator(
+      doc,
+      byId(doc, 'feed'),
+      byId(doc, 'promptNav'),
+    );
+    this.feed.hooks.onPromptIndex = () => this.promptNav.sync(this.feed);
     this.composer = new ComposerController(doc, createComposerHooks(this));
     this.sessionScroll = new Map();
     let prevSession = '';
@@ -461,6 +468,18 @@ class NikaApp {
         }
       },
     });
+    byId(this.doc, 'promptNavBtn')?.addEventListener('click', () => {
+      this.promptNav.toggle();
+    });
+    this.doc.addEventListener('keydown', (ev) => {
+      if (!ev.altKey || ev.metaKey || ev.ctrlKey || this.palette.isOpen()) {
+        return;
+      }
+      if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        this.promptNav.step(ev.key === 'ArrowUp' ? -1 : 1);
+      }
+    });
     let wasMobile = this.isMobile();
     this.win.addEventListener('resize', () => {
       const mobile = this.isMobile();
@@ -484,6 +503,8 @@ class NikaApp {
     if (this.palette.isOpen()) {
       this.palette.backOrClose();
       this.syncInert();
+    } else if (this.promptNav.root.classList.contains('is-open')) {
+      this.promptNav.closeOverlay();
     } else if (byId(this.doc, IDS.appView).dataset.mobilePage !== 'chat') {
       this.setMobilePage('chat');
     }

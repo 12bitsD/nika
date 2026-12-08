@@ -4,7 +4,8 @@ Only drops or coalesces OutputEvents whose rendered state is provably
 overwritten or ignored by FeedView during history replay:
 - `task_started`: prompts are already rendered from `/history` `turns`.
 - `text_delta` for tasks with a non-empty `final`/`agent_report` body: replaced.
-- Remaining `text_delta`s per task: concatenated into one byte-identical delta.
+- Remaining `text_delta`s per task: concatenated within each step, separated by
+  a blank line across model steps (matching live TurnView step breaks).
 - `step` events: TurnSteps keeps only the latest state per step number and the
   latest tool-name delta per (step, tool index).
 """
@@ -135,12 +136,36 @@ def _skip_replay_event(
     return False
 
 
+def _merged_task_deltas(
+    entries: list[tuple[OutputEvent, list[str]]],
+) -> OutputEvent:
+    last_ev = entries[-1][0]
+    parts = ["".join(chunks).rstrip("\n") for _ev, chunks in entries]
+    body = "\n\n".join(p for p in parts if p)
+    return replace(
+        last_ev,
+        payload={"step": int(last_ev.payload.get("step") or 0), "delta": body},
+    )
+
+
+def _merged_deltas(
+    deltas: dict[tuple[str, int], tuple[OutputEvent, list[str]]],
+) -> list[OutputEvent]:
+    by_task: dict[str, list[tuple[OutputEvent, list[str]]]] = {}
+    for (tid, _step), entry in deltas.items():
+        by_task.setdefault(tid, []).append(entry)
+    merged = [
+        _merged_task_deltas(entries) for entries in by_task.values()
+    ]
+    return [ev for ev in merged if ev.payload["delta"]]
+
+
 class _EventCompactor:
     def __init__(self) -> None:
         self.kept: list[OutputEvent] = []
         self.tool_steps: dict[tuple[str, int, int], OutputEvent] = {}
         self.state_steps: dict[tuple[str, int], OutputEvent] = {}
-        self.deltas: dict[str, tuple[OutputEvent, list[str]]] = {}
+        self.deltas: dict[tuple[str, int], tuple[OutputEvent, list[str]]] = {}
 
     def add_step(self, ev: OutputEvent) -> None:
         p = ev.payload
@@ -152,9 +177,11 @@ class _EventCompactor:
             self.state_steps[(ev.task_id, snum)] = ev
 
     def add_delta(self, ev: OutputEvent) -> None:
-        _prev, chunks = self.deltas.get(ev.task_id, (ev, []))
+        snum = int(ev.payload.get("step") or 0)
+        key = (ev.task_id, snum)
+        _prev, chunks = self.deltas.get(key, (ev, []))
         chunks.append(str(ev.payload.get("delta") or ""))
-        self.deltas[ev.task_id] = (ev, chunks)
+        self.deltas[key] = (ev, chunks)
 
     def add(self, ev: OutputEvent) -> None:
         if ev.kind == "step":
@@ -170,8 +197,7 @@ class _EventCompactor:
             state_ev = self.state_steps.get((tid, snum))
             if state_ev is None or ev.seq > state_ev.seq:
                 out.append(ev)
-        for last_ev, chunks in self.deltas.values():
-            out.append(replace(last_ev, payload={"delta": "".join(chunks)}))
+        out.extend(_merged_deltas(self.deltas))
         out.extend(self.state_steps.values())
         out.sort(key=lambda e: e.seq)
         return out
