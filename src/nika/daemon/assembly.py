@@ -64,7 +64,12 @@ from ..pocket import (
     PocketRpcClient,
     register_pocket_tools,
 )
-from ..scheduler import DISPATCH_TOOL_SPEC, ORCHESTRATION_TOOLS, NikaScheduler
+from ..scheduler import (
+    DISPATCH_TOOL_SPEC,
+    ORCHESTRATION_TOOLS,
+    TEAM_CTL_SPEC,
+    NikaScheduler,
+)
 from ..schedules import SCHEDULE_CTL_SPEC, register_schedule_tools
 from ..sessions import SESSION_CTL_SPEC, register_session_tools
 from ..tool_admin import (
@@ -118,6 +123,7 @@ _DECLARED_TOOL_SPECS = (
     DISPATCH_TOOL_SPEC,
     REPORT_TASK_SPEC,
     CONSULT_PEER_SPEC,
+    TEAM_CTL_SPEC,
     TOOL_MANAGE_SPEC,
     DEVICE_LINK_SPEC,
     DEVICE_TRANSFER_SPEC,

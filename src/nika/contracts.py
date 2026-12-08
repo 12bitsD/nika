@@ -36,13 +36,19 @@ CONSULT_FORBIDDEN_TOOLS = frozenset(
         "schedule_ctl",
         "session_ctl",
         "dispatch_task",
+        "team_ctl",
         "tool_manage",
     }
 )
 CONSULT_GUARDED_TOOLS = frozenset(
     {"wiki", "feishu_doc", "report_task", "consult_peer"}
 )
-ORCHESTRATION_TOOLS = ("dispatch_task", "report_task", "consult_peer")
+ORCHESTRATION_TOOLS = (
+    "dispatch_task",
+    "report_task",
+    "consult_peer",
+    "team_ctl",
+)
 
 AttachmentKind = Literal["image", "audio", "file"]
 OutputEventKind = Literal[
@@ -149,6 +155,9 @@ class DispatchRequest:
     specialist: SpecialistId
     goal: str
     mode: str = "queue"
+    files: tuple[str, ...] = ()
+    constraints: str = ""
+    acceptance: str = ""
 
     def __post_init__(self) -> None:
         goal = self.goal.strip()
@@ -156,7 +165,27 @@ class DispatchRequest:
             raise ValueError("goal must be non-empty")
         if self.mode not in DISPATCH_BUSY_MODES:
             raise ValueError(f"Invalid dispatch mode '{self.mode}'")
+        cleaned_files = tuple(
+            str(item).strip() for item in self.files if str(item).strip()
+        )
         object.__setattr__(self, "goal", goal)
+        object.__setattr__(self, "files", cleaned_files)
+        object.__setattr__(self, "constraints", self.constraints.strip())
+        object.__setattr__(self, "acceptance", self.acceptance.strip())
+
+    def render_prompt(self) -> str:
+        """Render structured dispatch brief; preserves plain goal when minimal."""
+        if not (self.files or self.constraints or self.acceptance):
+            return self.goal
+        sections = [self.goal]
+        if self.files:
+            file_lines = "\n".join(f"- {path}" for path in self.files)
+            sections.append(f"[Files]\n{file_lines}")
+        if self.constraints:
+            sections.append(f"[Constraints]\n{self.constraints}")
+        if self.acceptance:
+            sections.append(f"[Acceptance]\n{self.acceptance}")
+        return "\n\n".join(sections)
 
 
 class TaskStatus(StrEnum):

@@ -1,0 +1,456 @@
+"""Tests for main orchestration tools: team_ctl, parallel dispatch, receipts."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+from nextloop import (
+    CandidateRequest,
+    FinishReason,
+    ModelResponse,
+    ToolCall,
+)
+from support import (
+    REPO_ROOT,
+    LocalPocketContractServer,
+    build_ledger_store,
+    load_integration_packs,
+    pocket_http_client,
+    register_integration_tools,
+)
+
+from nika.contracts import (
+    DispatchRequest,
+    IngressEnvelope,
+    ReplyKind,
+    ReplyTarget,
+    SessionIdentity,
+    SpecialistId,
+    TaskKind,
+)
+from nika.delivery import SchedulerDeps
+from nika.feishu import RecordedFeishuTransport
+from nika.scheduler import NikaScheduler
+from nika.team_ops import (
+    TurnTelemetry,
+    extract_turn_telemetry,
+    format_execution_receipt,
+)
+from nika.tools import NikaToolRuntime
+
+
+def test_dispatch_request_renders_structured_brief_and_plain_goal() -> None:
+    plain = DispatchRequest(specialist=SpecialistId.CODER, goal="  fix bug  ")
+    assert plain.render_prompt() == "fix bug"
+
+    structured = DispatchRequest(
+        specialist=SpecialistId.CODER,
+        goal="Fix timeout parser",
+        files=("src/cfg.py:12-28", "tests/test_cfg.py"),
+        constraints="Keep parse_timeout signature unchanged",
+        acceptance="pytest tests/test_cfg.py exits 0",
+    )
+    rendered = structured.render_prompt()
+    assert "Fix timeout parser" in rendered
+    assert "[Files]\n- src/cfg.py:12-28\n- tests/test_cfg.py" in rendered
+    assert "[Constraints]\nKeep parse_timeout signature unchanged" in rendered
+    assert "[Acceptance]\npytest tests/test_cfg.py exits 0" in rendered
+
+
+def test_format_execution_receipt_flags_zero_tools_and_bash_errors() -> None:
+    empty = TurnTelemetry(
+        steps=0,
+        tool_counts=(),
+        files_touched=(),
+        bash_nonzero=False,
+        wiki_revs=(),
+    )
+    assert (
+        format_execution_receipt(empty)
+        == "[execution_receipt: steps=0 | tools=none | wiki_rev=none]"
+    )
+
+    rich = TurnTelemetry(
+        steps=4,
+        tool_counts=(("read", 2), ("edit", 1), ("bash", 1)),
+        files_touched=("src/a.py",),
+        bash_nonzero=True,
+        wiki_revs=("abc1234",),
+    )
+    receipt = format_execution_receipt(rich)
+    assert "steps=4" in receipt
+    assert "tools=read×2,edit×1,bash×1" in receipt
+    assert "files=src/a.py" in receipt
+    assert "bash_nonzero=true" in receipt
+    assert "wiki_rev=abc1234" in receipt
+
+
+class _ParallelDispatchProvider:
+    """Proves coder and doc_research overlap in wall-clock time."""
+
+    def __init__(self) -> None:
+        self.coder_entered = asyncio.Event()
+        self.doc_entered = asyncio.Event()
+        self.overlapped = False
+        self.main_tool_outputs: list[str] = []
+        self.child_prompts: dict[str, str] = {}
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        tool_msgs = [
+            m.content or "" for m in request.messages if m.role == "tool"
+        ]
+        user_p = next(
+            (m.content or "" for m in request.messages if m.role == "user"),
+            "",
+        )
+        if "你是 coder" in sys_p:
+            self.child_prompts["coder"] = user_p
+            self.coder_entered.set()
+            await asyncio.wait_for(self.doc_entered.wait(), timeout=2.0)
+            self.overlapped = True
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "c_rep",
+                        "report_task",
+                        json.dumps({"status": "done", "summary": "coder ok"}),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if "你是 `doc_research`" in sys_p:
+            self.child_prompts["doc_research"] = user_p
+            self.doc_entered.set()
+            await asyncio.wait_for(self.coder_entered.wait(), timeout=2.0)
+            self.overlapped = True
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "d_rep",
+                        "report_task",
+                        json.dumps({"status": "done", "summary": "doc ok"}),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if not tool_msgs:
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "dp_c",
+                        "dispatch_task",
+                        json.dumps(
+                            {
+                                "specialist": "coder",
+                                "goal": "Build repro",
+                                "files": ["app.py"],
+                                "constraints": "Do not change API",
+                                "acceptance": "pytest rc=0",
+                            }
+                        ),
+                    ),
+                    ToolCall(
+                        "dp_d",
+                        "dispatch_task",
+                        json.dumps(
+                            {
+                                "specialist": "doc_research",
+                                "goal": "Check spec",
+                            }
+                        ),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        self.main_tool_outputs = tool_msgs
+        return ModelResponse(
+            content="both done", finish_reason=FinishReason.STOP
+        )
+
+
+async def test_dispatch_task_parallel_fanout_structured_brief_and_receipts(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "nika.db")
+    provider = _ParallelDispatchProvider()
+    runtime = NikaToolRuntime()
+    srv = LocalPocketContractServer(agent_token="tok")
+    try:
+        async with pocket_http_client(srv) as client:
+            register_integration_tools(
+                tmp_path,
+                runtime,
+                storage.store,
+                storage.ledger,
+                client=client,
+                isolated_mounts=True,
+            )
+            packs = load_integration_packs(runtime)
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=storage.ledger,
+                    store=storage.store,
+                    provider=provider,
+                    runtime=runtime,
+                    packs=packs,
+                    feishu_transport=RecordedFeishuTransport(),
+                )
+            )
+            try:
+                await sched.ingest(
+                    IngressEnvelope(
+                        event_id="ev_par",
+                        source="web",
+                        thread_key="web:par",
+                        prompt="run both in parallel",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+                await sched.drain()
+                assert provider.overlapped is True
+                assert "[Files]\n- app.py" in provider.child_prompts["coder"]
+                assert (
+                    "[Constraints]\nDo not change API"
+                    in provider.child_prompts["coder"]
+                )
+                assert any(
+                    "[execution_receipt:" in out and "tools=none" in out
+                    for out in provider.main_tool_outputs
+                )
+                thread = await storage.ledger.get_thread("web:par")
+                assert thread is not None
+                assert thread.focus_specialist == "main"
+            finally:
+                await sched.close()
+    finally:
+        await storage.close()
+
+
+class _TeamCtlAndReceiptProvider:
+    """Coder runs real read/edit/bash; main inspects via team_ctl + receipt."""
+
+    def __init__(self, target_file: str) -> None:
+        self._target_file = target_file
+        self.roster_output = ""
+        self.inspect_output = ""
+        self.dispatch_output = ""
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        tool_msgs = [
+            m.content or "" for m in request.messages if m.role == "tool"
+        ]
+        if "你是 coder" in sys_p:
+            if len(tool_msgs) == 0:
+                return ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            "c_read",
+                            "read",
+                            json.dumps({"path": self._target_file}),
+                        ),
+                    ),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            if len(tool_msgs) == 1:
+                return ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            "c_edit",
+                            "edit",
+                            json.dumps(
+                                {
+                                    "path": self._target_file,
+                                    "old_text": "VALUE = 1",
+                                    "new_text": "VALUE = 2",
+                                }
+                            ),
+                        ),
+                    ),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "c_done",
+                        "report_task",
+                        json.dumps({"status": "done", "summary": "updated 2"}),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if len(tool_msgs) == 0:
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "m_disp",
+                        "dispatch_task",
+                        json.dumps(
+                            {"specialist": "coder", "goal": "bump VALUE"}
+                        ),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if len(tool_msgs) == 1:
+            self.dispatch_output = tool_msgs[0]
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "m_roster",
+                        "team_ctl",
+                        json.dumps({"action": "roster"}),
+                    ),
+                    ToolCall(
+                        "m_insp",
+                        "team_ctl",
+                        json.dumps(
+                            {
+                                "action": "inspect",
+                                "specialist": "coder",
+                                "last_turns": 2,
+                            }
+                        ),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        self.roster_output = tool_msgs[1]
+        self.inspect_output = tool_msgs[2]
+        return ModelResponse(
+            content="verified", finish_reason=FinishReason.STOP
+        )
+
+
+async def test_team_ctl_roster_inspect_and_real_tool_telemetry(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "nika.db")
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    sample = ws_dir / "sample.py"
+    sample.write_text("VALUE = 1\n", encoding="utf-8")
+    provider = _TeamCtlAndReceiptProvider(str(sample))
+    runtime = NikaToolRuntime()
+    srv = LocalPocketContractServer(agent_token="tok")
+    try:
+        async with pocket_http_client(srv) as client:
+            register_integration_tools(
+                tmp_path,
+                runtime,
+                storage.store,
+                storage.ledger,
+                client=client,
+                isolated_mounts=True,
+            )
+            packs = load_integration_packs(runtime)
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=storage.ledger,
+                    store=storage.store,
+                    provider=provider,
+                    runtime=runtime,
+                    packs=packs,
+                    feishu_transport=RecordedFeishuTransport(),
+                )
+            )
+            try:
+                await sched.ingest(
+                    IngressEnvelope(
+                        event_id="ev_tc",
+                        source="web",
+                        thread_key="web:tc",
+                        prompt="dispatch and inspect coder",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+                await sched.drain()
+                assert "tools=read×1,edit×1" in provider.dispatch_output
+                assert "sample.py" in provider.dispatch_output
+                assert "coder: status=done" in provider.roster_output
+                assert "eval: idle" in provider.roster_output
+                assert "bump VALUE" in provider.inspect_output
+                assert "tools=read×1,edit×1" in provider.inspect_output
+                coder_agent = await storage.ledger.get_latest_card_agent(
+                    "web:tc", "coder"
+                )
+                assert coder_agent is not None
+                events = await storage.store.load_surface(
+                    coder_agent.session_id
+                )
+                tel = extract_turn_telemetry(events)
+                assert dict(tel.tool_counts) == {"read": 1, "edit": 1}
+            finally:
+                await sched.close()
+    finally:
+        await storage.close()
+
+
+async def test_team_ctl_rejects_non_main_and_pack_loads_team_ops_skill(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "nika.db")
+    runtime = NikaToolRuntime()
+    srv = LocalPocketContractServer(agent_token="tok")
+    try:
+        async with pocket_http_client(srv) as client:
+            register_integration_tools(
+                tmp_path,
+                runtime,
+                storage.store,
+                storage.ledger,
+                client=client,
+                isolated_mounts=True,
+            )
+            packs = load_integration_packs(runtime)
+            main_pack = packs[SpecialistId.MAIN]
+            assert "team_ctl" in main_pack.tools
+            assert main_pack.skill_registry is not None
+            skill_names = {s.name for s in main_pack.skill_registry.list()}
+            assert "team_ops" in skill_names
+            assert (REPO_ROOT / "skills" / "team_ops" / "SKILL.md").is_file()
+
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=storage.ledger,
+                    store=storage.store,
+                    provider=_ParallelDispatchProvider(),
+                    runtime=runtime,
+                    packs=packs,
+                    feishu_transport=RecordedFeishuTransport(),
+                )
+            )
+            try:
+                coder_ident = SessionIdentity(
+                    session_id="s_coder_deny",
+                    task_id="t_coder_deny",
+                    specialist=SpecialistId.CODER,
+                    kind=TaskKind.DISPATCH,
+                    depth=0,
+                )
+                scoped_coder = runtime.scope(
+                    coder_ident, frozenset({"team_ctl"})
+                )
+                res = await scoped_coder.execute(
+                    ToolCall("tc_bad", "team_ctl", '{"action":"roster"}'),
+                    {"action": "roster"},
+                    session_id="s_coder_deny",
+                    turn=1,
+                    step=1,
+                    cancel=asyncio.Event(),
+                )
+                assert getattr(res, "is_error", False) is True
+                assert "Only 'main'" in str(getattr(res, "content", ""))
+            finally:
+                await sched.close()
+    finally:
+        await storage.close()
