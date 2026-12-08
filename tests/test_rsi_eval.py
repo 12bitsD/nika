@@ -224,3 +224,32 @@ def test_main_collab_suite_30_cases_non_tautological(tmp_path: Path) -> None:
         assert tiers.count(CaseTier.CANARY) == 2, pillar
         assert tiers.count(CaseTier.DEV) == 3, pillar
         assert tiers.count(CaseTier.HOLDOUT) == 1, pillar
+
+
+def test_main_report_suite_26_cases_non_tautological(tmp_path: Path) -> None:
+    all_cases = select_cases("main_report", "all")
+    assert len(all_cases) == 26
+    assert len({c.case_id for c in all_cases}) == 26
+    assert len(select_cases("main_report", "canary")) == 12
+    assert len(select_cases("main_report", "dev")) == 19
+    assert len(select_cases("main_report", "holdout")) == 7
+    by_pillar: dict[str, list[CaseTier]] = {}
+    for case in all_cases:
+        by_pillar.setdefault(case.pillar, []).append(case.tier)
+        ws = tmp_path / case.case_id
+        ws.mkdir()
+        meta = case.setup(ws)
+        report = case.verify(ws, _empty_artifacts(meta))
+        assert not report.hard_gate_passed, f"{case.case_id} passed empty!"
+    assert len(by_pillar) == 6
+    for pillar, tiers in by_pillar.items():
+        if pillar == "P6_granularity_and_plain_talk":
+            assert len(tiers) == 6, pillar
+            assert tiers.count(CaseTier.CANARY) == 2, pillar
+            assert tiers.count(CaseTier.DEV) == 2, pillar
+            assert tiers.count(CaseTier.HOLDOUT) == 2, pillar
+        else:
+            assert len(tiers) == 4, pillar
+            assert tiers.count(CaseTier.CANARY) == 2, pillar
+            assert tiers.count(CaseTier.DEV) == 1, pillar
+            assert tiers.count(CaseTier.HOLDOUT) == 1, pillar

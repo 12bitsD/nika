@@ -59,6 +59,7 @@ def _resolve_prompts(
         )
         prompts = {str(k): sys_only for k in packs}
         prompts["main_collab"] = sys_only
+        prompts["main_report"] = sys_only
         return prompts
     prompts = {}
     for key, pack in packs.items():
@@ -71,6 +72,7 @@ def _resolve_prompts(
             prompt = f"{prompt}\n\nAvailable Skills:\n{meta}"
         prompts[str(key)] = prompt
     prompts["main_collab"] = prompts["main"]
+    prompts["main_report"] = prompts["main"]
     return prompts
 
 

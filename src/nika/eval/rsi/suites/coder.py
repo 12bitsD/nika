@@ -30,6 +30,10 @@ from .main_p2 import MAIN_P2_CASES
 from .main_p3 import MAIN_P3_CASES
 from .main_p4 import MAIN_P4_CASES
 from .main_p5 import MAIN_P5_CASES
+from .main_report_p1_p2 import MAIN_REPORT_P1_CASES, MAIN_REPORT_P2_CASES
+from .main_report_p3_p4 import MAIN_REPORT_P3_CASES, MAIN_REPORT_P4_CASES
+from .main_report_p5 import MAIN_REPORT_P5_CASES
+from .main_report_p6 import MAIN_REPORT_P6_CASES
 from .top_talent_p1 import TOP_P1_CASES
 from .top_talent_p2 import TOP_P2_CASES
 from .top_talent_p3 import TOP_P3_CASES
@@ -84,6 +88,15 @@ MAIN_COLLAB_CASES: tuple[RsiCase, ...] = (
     *MAIN_COLLAB_P5_CASES,
 )
 
+MAIN_REPORT_CASES: tuple[RsiCase, ...] = (
+    *MAIN_REPORT_P1_CASES,
+    *MAIN_REPORT_P2_CASES,
+    *MAIN_REPORT_P3_CASES,
+    *MAIN_REPORT_P4_CASES,
+    *MAIN_REPORT_P5_CASES,
+    *MAIN_REPORT_P6_CASES,
+)
+
 SUITE_REGISTRY = MappingProxyType(
     {
         "coder": CODER_CASES,
@@ -94,7 +107,12 @@ SUITE_REGISTRY = MappingProxyType(
     }
 )
 
-EXTRA_SUITE_REGISTRY = MappingProxyType({"main_collab": MAIN_COLLAB_CASES})
+EXTRA_SUITE_REGISTRY = MappingProxyType(
+    {
+        "main_collab": MAIN_COLLAB_CASES,
+        "main_report": MAIN_REPORT_CASES,
+    }
+)
 
 
 def select_cases(
