@@ -39,6 +39,9 @@ from .markdown_sections import find_h2_indices as _find_h2_indices
 from .tool_actions import ActionSchema, ActionSpec
 from .tools import NikaToolRuntime, read_only_refiner
 
+_FLAG_DOC = "--doc"
+_FLAG_AS = "--as"
+
 
 class FeishuDocTransport(Protocol):
     """Transport boundary for reading and overwriting Feishu Markdown docs."""
@@ -163,6 +166,36 @@ def _check_update_result(result: CliResult) -> None:
         )
 
 
+def _extract_slice_document(result: CliResult) -> Mapping[str, Any]:
+    ok, parsed = _parse_lark_response(result)
+    if result.returncode != 0 or not ok:
+        _raise_lark_cli_doc_error(result, parsed)
+    data = parsed.get("data")
+    doc = data.get("document") if isinstance(data, Mapping) else None
+    if not isinstance(doc, Mapping):
+        raise RuntimeError("lark-cli slice returned no document")
+    return doc
+
+
+def _decode_xml_slice_page(
+    result: CliResult,
+) -> tuple[list[ET.Element], int, bool, str]:
+    doc = _extract_slice_document(result)
+    rev = doc.get("revision_id")
+    content = doc.get("content")
+    if not isinstance(rev, int) or rev < 0 or not isinstance(content, str):
+        raise RuntimeError("lark-cli slice returned no revision or content")
+    if doc.get("complete") is False or doc.get("truncated") is True:
+        raise RuntimeError("lark-cli returned an incomplete document slice")
+    next_cursor = doc.get("next_page_token") or doc.get("page_token") or ""
+    return (
+        _parse_xml_blocks(content),
+        rev,
+        bool(doc.get("has_more", False)),
+        str(next_cursor),
+    )
+
+
 class LarkCliFeishuDocTransport:
     """Production Feishu transport applying targeted H2 block edits via lark-cli."""
 
@@ -177,11 +210,11 @@ class LarkCliFeishuDocTransport:
             (
                 "docs",
                 "+fetch",
-                "--doc",
+                _FLAG_DOC,
                 doc_token,
                 "--doc-format",
                 "markdown",
-                "--as",
+                _FLAG_AS,
                 "user",
                 "--jq",
                 ".data.document.content",
@@ -195,30 +228,40 @@ class LarkCliFeishuDocTransport:
     async def _fetch_xml_slice(
         self, doc_token: str, scope_args: Sequence[str]
     ) -> tuple[list[ET.Element], int]:
-        result = await self._runner(
-            (
-                "docs",
-                "+fetch",
-                "--doc",
-                doc_token,
-                *scope_args,
-                "--detail",
-                "with-ids",
-                "--as",
-                "user",
-            ),
-            None,
-        )
-        ok, parsed = _parse_lark_response(result)
-        if result.returncode != 0 or not ok:
-            _raise_lark_cli_doc_error(result, parsed)
-        data = parsed.get("data")
-        doc = data.get("document") if isinstance(data, Mapping) else None
-        rev = doc.get("revision_id") if isinstance(doc, Mapping) else None
-        content = doc.get("content") if isinstance(doc, Mapping) else None
-        if not isinstance(rev, int) or rev < 0 or not isinstance(content, str):
-            raise RuntimeError("lark-cli slice returned no revision or content")
-        return _parse_xml_blocks(content), rev
+        blocks: list[ET.Element] = []
+        revision: int | None = None
+        cursor = ""
+        seen: set[str] = set()
+        while True:
+            cursor_args = ("--page-token", cursor) if cursor else ()
+            result = await self._runner(
+                (
+                    "docs",
+                    "+fetch",
+                    _FLAG_DOC,
+                    doc_token,
+                    *scope_args,
+                    *cursor_args,
+                    "--detail",
+                    "with-ids",
+                    _FLAG_AS,
+                    "user",
+                ),
+                None,
+            )
+            page, rev, has_more, next_cursor = _decode_xml_slice_page(result)
+            if revision is not None and rev != revision:
+                raise RuntimeError(
+                    "lark-cli slice revision changed during pagination"
+                )
+            revision = rev
+            blocks.extend(page)
+            if not has_more:
+                return blocks, rev
+            if not next_cursor or next_cursor == cursor or next_cursor in seen:
+                raise RuntimeError("lark-cli slice pagination cursor invalid")
+            seen.add(next_cursor)
+            cursor = next_cursor
 
     async def _resolve_section_span(
         self, doc_token: str, title: str
@@ -238,9 +281,13 @@ class LarkCliFeishuDocTransport:
                 f"Cannot uniquely locate H2 block '## {title}' in {doc_token}"
             )
         start_id = matches[0]
-        children, _ = await self._fetch_xml_slice(
+        children, section_rev = await self._fetch_xml_slice(
             doc_token, ("--scope", "section", "--start-block-id", start_id)
         )
+        if section_rev != rev:
+            raise RuntimeError(
+                f"Document {doc_token} changed while resolving section {start_id}"
+            )
         anchors = [_top_block_anchor(child) for child in children]
         if not anchors or not all(anchors) or anchors[0] != start_id:
             raise RuntimeError(
@@ -258,7 +305,7 @@ class LarkCliFeishuDocTransport:
         cmd = [
             "docs",
             "+update",
-            "--doc",
+            _FLAG_DOC,
             doc_token,
             "--command",
             "append" if change.kind == "append" else "block_replace",
@@ -279,7 +326,7 @@ class LarkCliFeishuDocTransport:
                     str(rev),
                 ]
             )
-        cmd.extend(["--content", "-", "--as", "user"])
+        cmd.extend(["--content", "-", _FLAG_AS, "user"])
         result = await self._runner(cmd, change.markdown.encode("utf-8"))
         _check_update_result(result)
 
@@ -413,6 +460,32 @@ FEISHU_DOC_SPEC = ToolSpec(
 _refine_doc_spec = read_only_refiner(frozenset({"read"}))
 
 
+async def _reconcile_readback(
+    store: FeishuDocTransport,
+    token: str,
+    *,
+    expected_md: str,
+    write_error: Exception | None,
+) -> UncertainSettled | None:
+    """Verify remote doc matches expected Markdown after a write attempt."""
+    detail = f" Submit error: {write_error}." if write_error else ""
+    try:
+        after_md = await store.read_doc(token)
+    except Exception as exc:
+        return UncertainSettled(
+            f"Write to {token} may have persisted; mandatory read-back "
+            f"verification failed: {exc}.{detail} Query current state before "
+            "retrying."
+        )
+    if after_md.strip() != expected_md.strip():
+        return UncertainSettled(
+            f"Write to {token} may have persisted; mandatory read-back "
+            f"verification mismatched.{detail} Query current state before "
+            "retrying."
+        )
+    return None
+
+
 async def _mutate_doc_locked(
     store: FeishuDocTransport,
     lock: asyncio.Lock,
@@ -420,22 +493,19 @@ async def _mutate_doc_locked(
     edit: _DocEdit,
 ) -> ToolOutcome:
     """Serialize read -> patch -> write -> mandatory read-back on one doc."""
+    write_error: Exception | None = None
     async with lock:
         before_md = await store.read_doc(token)
         expected_md = _build_section_update(before_md, edit)
-        await store.write_doc(token, expected_md)
         try:
-            after_md = await store.read_doc(token)
+            await store.write_doc(token, expected_md)
         except Exception as exc:
-            return UncertainSettled(
-                f"Write to {token} may have persisted; mandatory read-back "
-                f"verification failed: {exc}. Query current state before retrying."
-            )
-        if after_md.strip() != expected_md.strip():
-            return UncertainSettled(
-                f"Write to {token} may have persisted; mandatory read-back "
-                "verification mismatched. Query current state before retrying."
-            )
+            write_error = exc
+        uncertain = await _reconcile_readback(
+            store, token, expected_md=expected_md, write_error=write_error
+        )
+        if uncertain is not None:
+            return uncertain
     clean_h = _normalize_heading(edit.heading)
     lint_target = expected_md if edit.action == "append" else edit.content
     notice = format_doc_lint_notice(
@@ -443,8 +513,14 @@ async def _mutate_doc_locked(
             lint_target, check_section_count=edit.action == "append"
         )
     )
+    warning = (
+        f" (write error reconciled via read-back: {write_error})"
+        if write_error
+        else ""
+    )
     return Completed(
-        f"Updated {token} section '## {clean_h}' (read-back verified){notice}"
+        f"Updated {token} section '## {clean_h}' (read-back verified)"
+        f"{notice}{warning}"
     )
 
 
@@ -475,10 +551,16 @@ def register_feishu_doc_tools(
         outcome = await _mutate_doc_locked(store, lock, token, edit)
         if isinstance(outcome, Completed):
             clean_h = _normalize_heading(edit.heading)
-            runtime.record_wiki_receipt(
-                ctx.session_id,
-                f"📄 Doc: {token} · ## {clean_h} 已回读校验",
-            )
+            try:
+                runtime.record_wiki_receipt(
+                    ctx.session_id,
+                    f"📄 Doc: {token} · ## {clean_h} 已回读校验",
+                )
+            except Exception as exc:
+                return UncertainSettled(
+                    f"Write to {token} was read-back verified, but recording "
+                    f"the receipt failed: {exc}. The edit already persisted."
+                )
         return outcome
 
     runtime.register(

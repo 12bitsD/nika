@@ -10,7 +10,11 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import re
+import secrets
+import stat
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -37,6 +41,8 @@ from .workspace import (
 )
 
 HEX_REV_RE = re.compile(r"^[0-9a-fA-F]{6,40}$")
+_GIT_TIMEOUT_S = 30.0
+_GIT_REV_PARSE = "rev-parse"
 
 
 @dataclass(frozen=True)
@@ -98,7 +104,11 @@ def _matching_snippets(lines: Sequence[str], terms: Sequence[str]) -> str:
 def _score_and_format_file(
     repo_name: str, root: Path, md_file: Path, terms: Sequence[str]
 ) -> tuple[int, str] | None:
-    lines = md_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+    try:
+        raw_text = md_file.read_text(encoding="utf-8", errors="ignore")
+    except (FileNotFoundError, IsADirectoryError):
+        return None
+    lines = raw_text.splitlines()
     rel = str(md_file.relative_to(root))
     haystack = f"{rel.lower()}\n" + "\n".join(lines).lower()
     matched_count = sum(1 for t in terms if t in haystack)
@@ -164,47 +174,147 @@ def _git_run(cwd: Path, args: Sequence[str]) -> str:
         check=True,
         capture_output=True,
         text=True,
-        timeout=30.0,
+        timeout=_GIT_TIMEOUT_S,
     )
     return proc.stdout.strip()
 
 
 def git_head_sha(root: Path) -> str:
     """Return short HEAD SHA of a Wiki repository."""
-    return _git_run(root, ["rev-parse", "--short", "HEAD"])
+    return _git_run(root, [_GIT_REV_PARSE, "--short", "HEAD"])
+
+
+def _open_parent_nofollow(target: Path) -> int:
+    return os.open(
+        target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    )
+
+
+def _read_file_nofollow(target: Path, max_bytes: int | None = None) -> bytes:
+    """Read one regular file without following a swapped-in final symlink."""
+    parent_fd = _open_parent_nofollow(target)
+    try:
+        file_fd = os.open(
+            target.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd
+        )
+        with os.fdopen(file_fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode):
+                raise ValueError(f"Not a regular file: {target}")
+            if max_bytes is not None and opened.st_size > max_bytes:
+                raise ValueError(f"File exceeds 4 MiB read limit: {target}")
+            data = stream.read()
+            current = os.stat(
+                target.name, dir_fd=parent_fd, follow_symlinks=False
+            )
+            if (current.st_dev, current.st_ino) != (
+                opened.st_dev,
+                opened.st_ino,
+            ):
+                raise OSError(f"File changed while reading: {target}")
+            return data
+    finally:
+        os.close(parent_fd)
+
+
+def _atomic_write_nofollow(target: Path, content: bytes) -> None:
+    """Atomically replace target via a no-follow parent dirfd and temp file."""
+    parent_fd = _open_parent_nofollow(target)
+    temp_name: str | None = None
+    try:
+        for _ in range(16):
+            candidate = f".{target.name}.{secrets.token_hex(8)}.tmp"
+            try:
+                temp_fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=parent_fd,
+                )
+            except FileExistsError:
+                continue
+            temp_name = candidate
+            with os.fdopen(temp_fd, "wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            break
+        if temp_name is None:
+            raise FileExistsError(f"Cannot create temp file for {target}")
+        os.replace(
+            temp_name, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd
+        )
+        temp_name = None
+    finally:
+        if temp_name is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temp_name, dir_fd=parent_fd)
+        os.close(parent_fd)
+
+
+def _git_path(root: Path, name: str) -> Path:
+    raw = Path(_git_run(root, [_GIT_REV_PARSE, "--git-path", name]))
+    return raw if raw.is_absolute() else root / raw
+
+
+def _restore_uncommitted(
+    target: Path,
+    *,
+    prior_bytes: bytes | None,
+    index_path: Path,
+    index_bytes: bytes | None,
+) -> None:
+    if prior_bytes is None:
+        parent_fd = _open_parent_nofollow(target)
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(target.name, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+    else:
+        _atomic_write_nofollow(target, prior_bytes)
+    if index_bytes is None:
+        index_path.unlink(missing_ok=True)
+    else:
+        index_path.write_bytes(index_bytes)
 
 
 def _upsert_sync(root: Path, spec: WikiUpsertSpec) -> str:
     """Write a Wiki page within its configured root and return a Git receipt."""
     target = _resolve_wiki_write(root, spec.rel_path)
-    prior_bytes = target.read_bytes() if target.is_file() else None
+    try:
+        prior_bytes: bytes | None = _read_file_nofollow(target)
+    except FileNotFoundError:
+        prior_bytes = None
+    content_bytes = spec.content.encode("utf-8")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(spec.content, encoding="utf-8")
-    rel_clean = str(target.relative_to(root))
+    index_path = _git_path(root, "index")
+    index_bytes = index_path.read_bytes() if index_path.exists() else None
+    _atomic_write_nofollow(target, content_bytes)
+    rel_clean = target.relative_to(root).as_posix()
+    committed = False
     try:
         _git_run(root, ["add", "--", rel_clean])
-        status = _git_run(root, ["status", "--porcelain", "--", rel_clean])
-        if not status:
-            sha = git_head_sha(root)
-            return format_unchanged_receipt(spec.repo_name, rel_clean, sha)
+        if not _git_run(root, ["status", "--porcelain", "--", rel_clean]):
+            return format_unchanged_receipt(
+                spec.repo_name, rel_clean, git_head_sha(root)
+            )
         commit_msg = spec.message.strip() or f"wiki: update {rel_clean}"
         _git_run(root, ["commit", "-m", commit_msg, "--", rel_clean])
-        sha = git_head_sha(root)
+        committed = True
         notice = format_doc_lint_notice(lint_document_markdown(spec.content))
-        return f"📝 Wiki: {spec.repo_name}:{rel_clean} · rev {sha}{notice}"
-    except Exception:
-        if prior_bytes is None:
-            target.unlink(missing_ok=True)
-        else:
-            target.write_bytes(prior_bytes)
-        subprocess.run(
-            ["git", "reset", "-q", "--", rel_clean],
-            cwd=root,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30.0,
+        return (
+            f"📝 Wiki: {spec.repo_name}:{rel_clean} · rev "
+            f"{git_head_sha(root)}{notice}"
         )
+    except Exception:
+        if not committed:
+            _restore_uncommitted(
+                target,
+                prior_bytes=prior_bytes,
+                index_path=index_path,
+                index_bytes=index_bytes,
+            )
         raise
 
 
@@ -213,23 +323,55 @@ def format_unchanged_receipt(repo_name: str, rel_path: str, sha: str) -> str:
     return f"📝 Wiki: {repo_name}:{rel_path} · rev {sha} (unchanged)"
 
 
+def _validate_revert_targets(root: Path, cleaned: str) -> None:
+    toplevel = Path(
+        _git_run(root, [_GIT_REV_PARSE, "--show-toplevel"])
+    ).resolve()
+    if toplevel != root.resolve():
+        raise ValueError(f"Wiki root is not a Git repository root: {root}")
+    if _git_path(root, "REVERT_HEAD").exists():
+        raise RuntimeError("A git revert is already in progress")
+    proc = subprocess.run(
+        [
+            "git",
+            "diff-tree",
+            "--no-commit-id",
+            "-r",
+            "--root",
+            "--no-renames",
+            "-z",
+            cleaned,
+        ],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        timeout=_GIT_TIMEOUT_S,
+    )
+    tokens = [tok for tok in proc.stdout.split(b"\0") if tok]
+    for idx in range(0, len(tokens) - 1, 2):
+        meta = tokens[idx].decode("utf-8", errors="replace").split()
+        rel_path = tokens[idx + 1].decode("utf-8", errors="surrogateescape")
+        old_mode = meta[0].lstrip(":") if meta else ""
+        new_mode = meta[1] if len(meta) > 1 else ""
+        if "120000" in (old_mode, new_mode):
+            raise ValueError(f"Refusing to revert symlink entry: {rel_path}")
+        _resolve_wiki_write(root, rel_path)
+
+
 def _revert_sync(root: Path, repo_name: str, rev: str) -> str:
     """Revert a commit after verifying none of its touched files are protected."""
     cleaned = rev.strip()
     if not HEX_REV_RE.fullmatch(cleaned):
         raise ValueError(f"Invalid git revision: {rev}")
-    touched = _git_run(
-        root,
-        ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", cleaned],
-    )
-    for rel_line in touched.splitlines():
-        if rel_line.strip():
-            _resolve_wiki_write(root, rel_line.strip())
+    _validate_revert_targets(root, cleaned)
     try:
         _git_run(root, ["revert", "--no-edit", cleaned])
-    except subprocess.CalledProcessError:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         subprocess.run(
-            ["git", "revert", "--abort"], cwd=root, capture_output=True
+            ["git", "revert", "--abort"],
+            cwd=root,
+            capture_output=True,
+            timeout=_GIT_TIMEOUT_S,
         )
         raise
     sha = git_head_sha(root)
@@ -248,22 +390,40 @@ def _read_target_path(
     return resolve_read_path(raw_path, (*repos.values(), *extra_roots))
 
 
+def _list_dir_nofollow(target: Path) -> str | None:
+    try:
+        dir_fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except NotADirectoryError:
+        return None
+    try:
+        entries = sorted(
+            name
+            + (
+                "/"
+                if stat.S_ISDIR(
+                    os.stat(
+                        name, dir_fd=dir_fd, follow_symlinks=False
+                    ).st_mode
+                )
+                else ""
+            )
+            for name in os.listdir(dir_fd)
+            if name != ".git"
+        )
+        return "\n".join(entries) if entries else "(empty directory)"
+    finally:
+        os.close(dir_fd)
+
+
 def format_read_slice(
     target: Path, start_line: int | None, end_line: int | None
 ) -> str:
     """Format a directory listing or 1-indexed line slice from target."""
-    if target.is_dir():
-        entries = sorted(
-            p.name + ("/" if p.is_dir() else "")
-            for p in target.iterdir()
-            if p.name != ".git"
-        )
-        return "\n".join(entries) if entries else "(empty directory)"
-    if not target.is_file():
-        raise FileNotFoundError(f"Not found: {target}")
-    if target.stat().st_size > 4 * 1024 * 1024:
-        raise ValueError(f"File exceeds 4 MiB read limit: {target}")
-    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    listing = _list_dir_nofollow(target)
+    if listing is not None:
+        return listing
+    data = _read_file_nofollow(target, max_bytes=4 * 1024 * 1024)
+    lines = data.decode("utf-8", errors="replace").splitlines()
     lo = max(1, start_line or 1)
     hi = min(len(lines), end_line or len(lines))
     selected = [f"L{idx}: {lines[idx - 1]}" for idx in range(lo, hi + 1)]
@@ -442,11 +602,21 @@ def register_wiki_tools(
         ident = runtime.get_identity(ctx.session_id)
         if ident is not None and ident.kind == TaskKind.CONSULT:
             return Completed("Consult peer review is read-only", is_error=True)
-        async with wiki_lock:
+        async def _write_and_record() -> str:
             receipt = await _run_wiki_write(
                 action, repo_name, repos[repo_name], args
             )
-        runtime.record_wiki_receipt(ctx.session_id, receipt.splitlines()[0])
+            runtime.record_wiki_receipt(ctx.session_id, receipt.splitlines()[0])
+            return receipt
+
+        async with wiki_lock:
+            write_task = asyncio.create_task(_write_and_record())
+            try:
+                receipt = await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    await write_task
+                raise
         return Completed(receipt)
 
     runtime.register(
