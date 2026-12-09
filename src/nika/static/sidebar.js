@@ -1,3 +1,4 @@
+import { setIconText } from './icons.js';
 import {
   AGENTS,
   SOURCES,
@@ -52,25 +53,24 @@ export function renderThemeControls(doc, onPick) {
   dots.innerHTML = '';
   mobileList.innerHTML = '';
   for (const t of THEMES) {
-    const dot = doc.createElement('button');
-    dot.type = 'button';
-    dot.className = 'theme-dot';
-    dot.dataset.themeId = t.id;
-    dot.style.setProperty?.('--swatch', t.swatch);
-    dot.style['--swatch'] = t.swatch;
-    dot.title = t.label + ' — ' + t.hint;
-    dot.setAttribute('aria-label', '切换到主题 ' + t.id);
-    dot.onclick = () => {
+    const seg = doc.createElement('button');
+    seg.type = 'button';
+    seg.className = 'theme-seg';
+    seg.dataset.themeId = t.id;
+    seg.title = t.hint;
+    seg.setAttribute('aria-pressed', 'false');
+    setIconText(seg, t.icon, t.label, doc);
+    seg.onclick = () => {
       onPick(t.id);
     };
-    dots.appendChild(dot);
+    dots.appendChild(seg);
 
     const row = doc.createElement('button');
     row.type = 'button';
     row.className = 'm-theme-row';
     row.dataset.themeId = t.id;
     const left = doc.createElement('span');
-    left.textContent = t.id + ' · ' + t.hint;
+    left.textContent = t.label + ' · ' + t.hint;
     const state = doc.createElement('span');
     state.className = 'm-theme-state muted';
     row.append(left, state);
@@ -82,15 +82,17 @@ export function renderThemeControls(doc, onPick) {
 }
 
 export function syncThemeControls(doc, themeId) {
-  doc.querySelectorAll('.theme-dot').forEach((el) => {
-    el.classList.toggle('active', el.dataset.themeId === themeId);
+  doc.querySelectorAll('.theme-seg').forEach((el) => {
+    const active = el.dataset.themeId === themeId;
+    el.classList.toggle('active', active);
+    el.setAttribute('aria-pressed', String(active));
   });
   doc.querySelectorAll('.m-theme-row').forEach((el) => {
     const active = el.dataset.themeId === themeId;
     el.classList.toggle('active', active);
     const state = el.querySelector('.m-theme-state');
     if (state) {
-      state.textContent = active ? '● active' : '○';
+      state.textContent = active ? '✓ 使用中' : '';
     }
   });
 }

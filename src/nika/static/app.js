@@ -37,6 +37,7 @@ import {
   STARTERS,
   STORAGE_KEYS,
   THEMES,
+  applyThemeName,
   readText,
   writeText,
 } from './store.js';
@@ -375,7 +376,8 @@ class NikaApp {
   }
 
   applyTheme(name) {
-    const found = THEMES.find((t) => t.id === name) || THEMES[0];
+    const id = applyThemeName(name);
+    const found = THEMES.find((t) => t.id === id) || THEMES[0];
     this.curTheme = found.id;
     this.doc.documentElement.dataset.theme = found.id;
     const meta = this.doc.querySelector('meta[name="theme-color"]');
