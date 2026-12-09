@@ -21,6 +21,15 @@ export class SlashCommandRouter {
     }
     const [name, ...rest] = text.split(/\s+/);
     const arg = rest.join(' ').trim();
+    if (name === '/wish') {
+      if (arg) {
+        return false;
+      }
+      this.composer?.setInputValue?.('/wish ');
+      this.composer?.focus?.();
+      this.hooks.notify('用法: /wish <愿望或目标文件>');
+      return 'handled';
+    }
     const handlers = {
       '/theme': () => this.theme(arg),
       '/agent': () => this.agent(arg),
