@@ -202,6 +202,31 @@ def _apply_edit(target: Path, old_text: str, new_text: str) -> Completed:
     return Completed(f"Edited {target}")
 
 
+def apply_batch_edit(
+    target: Path, edits: Sequence[Mapping[str, Any]]
+) -> Completed:
+    """Atomically apply multiple sequential replacements to one file."""
+    if not target.is_file():
+        return Completed(f"File not found: {target}", is_error=True)
+    if not edits:
+        return Completed("edits must be a non-empty list", is_error=True)
+    body = target.read_text(encoding="utf-8")
+    for idx, item in enumerate(edits):
+        old = str(item.get("old_text", ""))
+        new = str(item.get("new_text", ""))
+        count = body.count(old) if old else 0
+        if count == 0:
+            return Completed(f"edit[{idx}] old_text not found", is_error=True)
+        if count > 1:
+            return Completed(
+                f"edit[{idx}] old_text matched {count} times; add context",
+                is_error=True,
+            )
+        body = body.replace(old, new, 1)
+    target.write_text(body, encoding="utf-8")
+    return Completed(f"Applied {len(edits)} edits to {target}")
+
+
 def _grep_single_file(
     file_path: Path, rx: re.Pattern[str], max_hits: int = 60
 ) -> list[str]:
@@ -350,6 +375,34 @@ EDIT_SPEC = ToolSpec(
             "new_text": {"type": "string"},
         },
         "required": ["path", "old_text", "new_text"],
+        "additionalProperties": False,
+    },
+    mode=ToolExecutionMode.EXCLUSIVE,
+    effect=ToolEffect.NON_IDEMPOTENT,
+)
+
+BATCH_EDIT_SPEC = ToolSpec(
+    name="batch_edit",
+    description="单次原子应用多段 old_text/new_text 替换到同一工作区文件",
+    parameters={
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "minLength": 1},
+            "edits": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "old_text": {"type": "string", "minLength": 1},
+                        "new_text": {"type": "string"},
+                    },
+                    "required": ["old_text", "new_text"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["path", "edits"],
         "additionalProperties": False,
     },
     mode=ToolExecutionMode.EXCLUSIVE,
