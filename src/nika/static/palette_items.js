@@ -4,6 +4,11 @@ export function buildSlashDefinitions(actions) {
   return [
     { cmd: '/new', desc: '新建 Web 会话', run: actions.newSession },
     {
+      cmd: '/wish',
+      desc: '破界许愿模式 (/wish 愿望或目标文件)',
+      run: actions.startWish,
+    },
+    {
       cmd: '/sessions',
       desc: '浏览并切换会话',
       run: actions.openSessions,

@@ -178,6 +178,23 @@ def configured_model_alias(config: NikaConfig, specialist: str) -> str:
     return next(iter(config.models), DEFAULT_MODEL_ALIAS)
 
 
+def _overlay_backend_params(
+    backend: ModelProvider,
+    extra: Mapping[str, Any],
+) -> ModelProvider:
+    if not extra or not isinstance(backend, OpenAIProvider):
+        return backend
+    merged = {**backend.default_parameters, **extra}
+    return OpenAIProvider(
+        model_id=backend.model_id,
+        base_url=backend.base_url,
+        api_key=backend.api_key,
+        default_parameters=merged,
+        timeout_seconds=backend.timeout_seconds,
+        http_client=backend.http_client,
+    )
+
+
 class RoutingModelProvider:
     """Role-aware ModelProvider with cycle-safe fallback and usage accounting."""
 
@@ -197,6 +214,7 @@ class RoutingModelProvider:
         factory: ProviderFactory = _default_provider_factory,
         catalog_store: ModelCatalogStore | None = None,
         remote_fetcher: RemoteModelFetcher = _default_remote_fetcher,
+        extra_parameters: Mapping[str, Any] | None = None,
         _graph: _GraphState | None = None,
     ) -> None:
         self._graph = _graph or _GraphState(
@@ -218,6 +236,8 @@ class RoutingModelProvider:
         self._usage_recorder = usage_recorder
         self._daily_warn_usd = daily_warn_usd
         self._budget_alert = budget_alert
+        self._extra_parameters = dict(extra_parameters or {})
+        self._param_overlays: dict[int, ModelProvider] = {}
         self._alerted_day: list[str] = [""]
 
     @classmethod
@@ -288,10 +308,38 @@ class RoutingModelProvider:
             daily_warn_usd=self._daily_warn_usd,
             budget_alert=self._budget_alert,
             route_store=self._route_store,
+            extra_parameters=self._extra_parameters,
             _graph=self._graph,
         )
         cloned._alerted_day = self._alerted_day
         return cloned
+
+    def with_parameters(
+        self, extra_parameters: Mapping[str, Any]
+    ) -> RoutingModelProvider:
+        """Clone route with merged OpenAI default_parameters (e.g. reasoning tier)."""
+        merged = {**self._extra_parameters, **extra_parameters}
+        cloned = RoutingModelProvider(
+            models=self._models,
+            backends=self._backends,
+            specialist=self._specialist,
+            model_alias=self._model_alias,
+            usage_recorder=self._usage_recorder,
+            daily_warn_usd=self._daily_warn_usd,
+            budget_alert=self._budget_alert,
+            route_store=self._route_store,
+            extra_parameters=merged,
+            _graph=self._graph,
+        )
+        cloned._alerted_day = self._alerted_day
+        return cloned
+
+    async def close_overlays(self) -> None:
+        """Close only ephemeral parameter-overlay clients owned by this view."""
+        for overlay in self._param_overlays.values():
+            if overlay not in self._backends.values():
+                await _close_one_backend(overlay)
+        self._param_overlays.clear()
 
     def current_alias(self) -> str:
         """Resolve the effective alias, honoring live /model overrides."""
@@ -560,13 +608,23 @@ class RoutingModelProvider:
         cancel: asyncio.Event,
         emit: Callable[[Mapping[str, Any]], None] | None,
     ) -> ModelResponse:
-        if emit is not None and hasattr(backend, "complete_with_preview"):
-            preview_fn = backend.complete_with_preview
+        target = backend
+        if self._extra_parameters:
+            key = id(backend)
+            cached = self._param_overlays.get(key)
+            if cached is None:
+                cached = _overlay_backend_params(
+                    backend, self._extra_parameters
+                )
+                self._param_overlays[key] = cached
+            target = cached
+        if emit is not None and hasattr(target, "complete_with_preview"):
+            preview_fn = target.complete_with_preview
             res: ModelResponse = await preview_fn(
                 request, attempt=attempt, cancel=cancel, emit=emit
             )
             return res
-        return await backend.complete(request, attempt=attempt, cancel=cancel)
+        return await target.complete(request, attempt=attempt, cancel=cancel)
 
     async def _run_with_fallback(
         self,

@@ -9,11 +9,13 @@ from typing import Any, Protocol
 from .contracts import ControlAction, ControlActionKind
 from .ledger_records import display_thread_title
 from .progress import SPECIALIST_LABELS, specialist_label
+from .wish_prompts import WISH_USAGE_TEXT
 
 HELP_TEXT = (
     "**Nika 快捷命令**\n"
     "- `/new`：归档当前话题，下一条消息开启全新会话\n"
     "- `/stop`：停止当前任务卡上的所有执行\n"
+    "- `/wish <愿望>`：启动破界许愿模式（并发多视角深挖 + 独立验真 + ROI 裁剪）\n"
     "- `/agent [角色]`：查看或切换对话分身（如 `/agent coder`）\n"
     "- `/model [别名]`：查看或切换当前分身的模型（如 `/model k28`）\n"
     "- `/model add <别名> <模型ID> [vision]`：新增模型并切换（免重启）\n"
@@ -301,6 +303,18 @@ async def _cmd_stop(
     return None if res.get("ok") else "⏹ 当前没有正在执行的任务"
 
 
+def _passthrough_slash(name: str, arg: str) -> bool:
+    return is_path_like(name) or (name == "/wish" and bool(arg))
+
+
+def _static_slash_reply(name: str) -> str | None:
+    if name == "/help":
+        return HELP_TEXT
+    if name == "/wish":
+        return WISH_USAGE_TEXT
+    return None
+
+
 async def handle_feishu_slash_command(
     cleaned_text: str,
     *,
@@ -317,10 +331,11 @@ async def handle_feishu_slash_command(
         return None
     name, _, raw_arg = cleaned_text.partition(" ")
     arg = raw_arg.strip()
-    if is_path_like(name):
+    if _passthrough_slash(name, arg):
         return None
-    if name == "/help":
-        return HELP_TEXT
+    static = _static_slash_reply(name)
+    if static is not None:
+        return static
     if name == "/stop":
         return await _cmd_stop(thread_key, actor_id, scheduler)
     if name in ("/new", "/archive"):

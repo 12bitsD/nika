@@ -163,6 +163,10 @@ class NikaApp {
     });
     this.slashDefs = buildSlashDefinitions({
       newSession: () => this.nav.newSession(),
+      startWish: () => {
+        this.composer.setInputValue('/wish ');
+        this.composer.focus();
+      },
       openSessions: () => this.openSessions(),
       openPalette: (mode) => this.palette.open(mode),
       focusWorkspace: () => this.focusWorkspace(),
