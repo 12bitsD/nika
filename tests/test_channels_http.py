@@ -1696,8 +1696,10 @@ def test_web_ui_shell_has_module_entry_landmarks_and_themes() -> None:
     html = (static_dir / "index.html").read_text(encoding="utf-8")
     css = (static_dir / "styles.css").read_text(encoding="utf-8")
     assert '<script type="module" src="/static/app.js"></script>' in html
-    for theme in ("amber", "paper", "phosphor", "midnight", "oxocarbon"):
+    for theme in ("amber", "paper"):
         assert f'data-theme="{theme}"' in css
+    for removed in ("phosphor", "midnight", "oxocarbon"):
+        assert f'data-theme="{removed}"' not in css
     for landmark in (
         'id="sidebar"',
         'id="mStarterList"',

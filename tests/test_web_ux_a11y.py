@@ -25,14 +25,12 @@ def _contrast(a: str, b: str) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
-def test_all_five_themes_meet_wcag_aa_text_contrast() -> None:
+def test_dual_themes_meet_wcag_aa_text_contrast() -> None:
     css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
     blocks = re.findall(
         r'\[data-theme="([a-z]+)"\]\s*\{(.*?)\}', css, re.S
     )
-    assert {name for name, _ in blocks} >= {
-        "amber", "paper", "phosphor", "midnight", "oxocarbon"
-    }
+    assert {name for name, _ in blocks} == {"amber", "paper"}
     for name, body in blocks:
         tokens = dict(re.findall(r"--([\w-]+):\s*(#[0-9a-fA-F]{6})\s*;", body))
         surfaces = [

@@ -41,40 +41,25 @@ export const STORAGE_KEYS = {
 export const THEMES = [
   {
     id: 'amber',
-    label: 'Amber Phosphor',
-    hint: '琥珀磷光 · 暖炭黑',
-    bg: '#13110d',
-    swatch: '#e8a848',
+    label: '深色',
+    hint: '暖炭黑 · 琥珀强调',
+    bg: '#12100d',
+    swatch: '#e8a84c',
+    icon: 'moon',
   },
   {
     id: 'paper',
-    label: 'Warm Paper TTY',
-    hint: '暖纸终端 · 日间可读',
-    bg: '#ece8de',
-    swatch: '#d9cbb2',
-  },
-  {
-    id: 'phosphor',
-    label: 'VT100 Green',
-    hint: '经典荧光绿',
-    bg: '#080f0a',
-    swatch: '#52ff8f',
-  },
-  {
-    id: 'midnight',
-    label: 'Tokyo Night',
-    hint: '极夜蓝紫',
-    bg: '#15161e',
-    swatch: '#7aa2f7',
-  },
-  {
-    id: 'oxocarbon',
-    label: 'Carbon Mono',
-    hint: '碳黑极简',
-    bg: '#101112',
-    swatch: '#52b6c2',
+    label: '浅色',
+    hint: '暖纸白 · 日间阅读',
+    bg: '#f3efe6',
+    swatch: '#e5dcc9',
+    icon: 'sun',
   },
 ];
+
+export function applyThemeName(name) {
+  return THEMES.some((t) => t.id === name) ? name : THEMES[0].id;
+}
 
 export const AGENTS = ['main', 'coder', 'doc_research', 'top_talent', 'eval'];
 

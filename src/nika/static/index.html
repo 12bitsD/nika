@@ -23,9 +23,7 @@
 <script>
 try {
   const savedTheme = localStorage.getItem('nika-theme');
-  if (savedTheme) {
-    document.documentElement.dataset.theme = savedTheme;
-  }
+  document.documentElement.dataset.theme = savedTheme === 'paper' ? 'paper' : 'amber';
 } catch {
   document.documentElement.dataset.theme = 'amber';
 }

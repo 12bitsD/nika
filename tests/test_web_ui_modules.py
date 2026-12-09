@@ -1025,7 +1025,7 @@ def test_palette_debounce_skips_local_modes_and_closed_state() -> None:
         "  palette.els.input.listeners.input();\n"
         "  const fn = pending; pending = null; fn?.();\n"
         "};\n"
-        "palette.els.input.value = 'midnight';\n"
+        "palette.els.input.value = 'amber';\n"
         "fire();\n"
         "palette.mode = 'root';\n"
         "palette.open = false;\n"
