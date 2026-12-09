@@ -84,7 +84,7 @@ def _resp(
 # ---------------------------------------------------------------------------
 
 
-async def test_reasoning_tier_overlays_openai_parameters_without_mutating_base() -> None:
+async def test_reasoning_tier_overlays_openai_params_keep_base() -> None:
     base_openai = OpenAIProvider(
         model_id="kimi-k3.1-pro",
         base_url="http://127.0.0.1:9999/v1",
@@ -135,7 +135,9 @@ def test_fold_superseded_gate_messages_keeps_only_latest_gate_output() -> None:
             content="",
             tool_calls=(ToolCall("c_read", "read", '{"path":"a.py"}'),),
         ),
-        Message(role="tool", content="L1: important code", tool_call_id="c_read"),
+        Message(
+            role="tool", content="L1: important code", tool_call_id="c_read"
+        ),
         Message(
             role="assistant",
             content="",
@@ -311,7 +313,9 @@ def test_wish_prompt_detection_and_domain_routing(tmp_path: Path) -> None:
     assert not is_wish_prompt("/wishlist foo")
     assert not is_wish_prompt("normal chat")
 
-    r_audit = parse_wish_request("/wish 深度 review app.py", workspace_root=tmp_path)
+    r_audit = parse_wish_request(
+        "/wish 深度 review app.py", workspace_root=tmp_path
+    )
     assert r_audit.domain == "code_audit"
     assert r_audit.target_files == ("app.py",)
 
@@ -406,7 +410,9 @@ async def test_wish_code_workflow_end_to_end_with_batch_edit_and_verify_gate(
                                 "write",
                                 json.dumps(
                                     {
-                                        "path": "tests/test_wish_fixes_math_ops.py",
+                                        "path": (
+                                            "tests/test_wish_fixes_math_ops.py"
+                                        ),
                                         "content": (
                                             "from math_ops import add\n\n"
                                             "def test_add() -> None:\n"
@@ -514,7 +520,7 @@ async def test_wish_code_workflow_stage6_conditional_polish_recovers_gate(
             if sid.endswith(":roi"):
                 return _resp("## FILE: src/math_ops.py\n- P0 fix return a + b")
             if ":coder" in sid:
-                # Simulate coder finishing without fixing the bug -> Stage 6 gate fails.
+                # Coder finishes without fixing bug -> Stage 6 gate fails.
                 return _resp("Coder stopped early.")
             if sid.endswith(":polish"):
                 self.polish_step += 1
@@ -572,8 +578,14 @@ async def test_wish_doc_workflow_triggers_doc_lint_auto_fix() -> None:
                         {
                             "axes": [
                                 {"id": 1, "name": "结构", "extreme_wish": "100问"},
-                                {"id": 2, "name": "表达", "extreme_wish": "1000问"},
-                                {"id": 3, "name": "排版", "extreme_wish": "1000问"},
+                                {
+                                    "id": 2, "name": "表达",
+                                    "extreme_wish": "1000问",
+                                },
+                                {
+                                    "id": 3, "name": "排版",
+                                    "extreme_wish": "1000问",
+                                },
                             ]
                         }
                     )
@@ -583,7 +595,7 @@ async def test_wish_doc_workflow_triggers_doc_lint_auto_fix() -> None:
             if sid.endswith(":doc_roi"):
                 return _resp("Top 1: 修复裸链接并精简结构")
             if sid.endswith(":doc_exec"):
-                # Intentionally includes a bare URL to verify automatic doc_lint fix!
+                # Bare URL included to verify automatic doc_lint fix!
                 return _resp("# 指南\n\n## 核心\n见 https://example.com/spec\n")
             if sid.endswith(":doc_lint_fix"):
                 return _resp("# 指南\n\n## 核心\n见规范 [>>](https://example.com/spec)\n")
@@ -613,7 +625,10 @@ async def test_feishu_slash_command_wish_passthrough_and_help() -> None:
 
     assert "/wish" in HELP_TEXT
     usage = await handle_feishu_slash_command(
-        "/wish", thread_key="feishu:dm:1", actor_id="u1", scheduler=_DummyScheduler()
+        "/wish",
+        thread_key="feishu:dm:1",
+        actor_id="u1",
+        scheduler=_DummyScheduler(),
     )
     assert usage == WISH_USAGE_TEXT
 
@@ -720,7 +735,10 @@ async def test_scheduler_routes_wish_prompt_and_settles_with_live_steps(
                             "north_star": "100x resilient queue",
                             "axes": [
                                 {"id": 1, "name": "容错", "extreme_wish": "100问"},
-                                {"id": 2, "name": "性能", "extreme_wish": "1000问"},
+                                {
+                                    "id": 2, "name": "性能",
+                                    "extreme_wish": "1000问",
+                                },
                                 {"id": 3, "name": "落地", "extreme_wish": "100问"},
                             ],
                         }
