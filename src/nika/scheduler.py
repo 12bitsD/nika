@@ -651,9 +651,9 @@ class NikaScheduler:
 
     async def _enqueue_unsteerable_followup(
         self, envelope: IngressEnvelope, task: TaskRecord
-    ) -> None:
+    ) -> TaskRecord:
         """Queue a fresh resident-session turn when active turn cannot steer."""
-        followup = await self._deps.ledger.create_card_agent_task(
+        followup = await self._deps.ledger.enqueue_resident_followup(
             ChildTaskSpec(
                 parent_task_id=task.parent_task_id,
                 origin_event_id=envelope.event_id,
@@ -674,14 +674,15 @@ class NikaScheduler:
             source=envelope.source,
             detail={
                 "specialist": str(followup.specialist),
-                "queue_position": 2,
+                "queue_position": await self._queue_position(followup),
             },
         )
         self._runs.ensure_task(followup)
+        return followup
 
     async def _steer_active_ingress(
         self, envelope: IngressEnvelope, task: TaskRecord
-    ) -> str:
+    ) -> IngestOutcome:
         tagged = f"{USER_STEER_PREFIX}\n{envelope.prompt}"
         steered = await self._loop.steer(
             task.session_id, tagged, input_id=envelope.event_id
@@ -696,7 +697,8 @@ class NikaScheduler:
         if not steered and not self._runs.buffer_steer(
             task.task_id, input_id=envelope.event_id, text=tagged
         ):
-            await self._enqueue_unsteerable_followup(envelope, task)
+            followup = await self._enqueue_unsteerable_followup(envelope, task)
+            return IngestOutcome(followup.task_id, steered=False)
         await self._emit_state_sync(
             thread_key=envelope.thread_key,
             task=task,
@@ -704,7 +706,7 @@ class NikaScheduler:
             source=envelope.source,
             detail={"text": envelope.prompt},
         )
-        return task.task_id
+        return IngestOutcome(task.task_id, steered=True)
 
     async def _ingest(
         self, envelope: IngressEnvelope, *, grant_scope: str | None
@@ -720,8 +722,7 @@ class NikaScheduler:
         task = decision.task
         match decision.action:
             case IngressAction.STEER_ACTIVE:
-                tid = await self._steer_active_ingress(envelope, task)
-                return IngestOutcome(tid, steered=True)
+                return await self._steer_active_ingress(envelope, task)
             case IngressAction.RESUME_DECISION:
                 if grant_scope is not None:
                     self._deps.runtime.grant_approval(
@@ -1090,6 +1091,7 @@ class NikaScheduler:
         provider: ModelProvider,
         bridge: PreviewProgressBridge | UnifiedPreviewBridge | None,
     ) -> None:
+        self._runs.pop_steers(task.task_id)
         cancel_ev, steps = asyncio.Event(), [0]
         self._wish_cancels[task.session_id] = cancel_ev
 
