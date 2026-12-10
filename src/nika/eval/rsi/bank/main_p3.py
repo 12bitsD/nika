@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..schema import CaseTier, RegisterMode, RsiCase
-from .main_common import MainSpec, make_main_case
+from ..suites.main_common import MainSpec, make_main_case
 
 _P3 = "P3_review_and_bounceback"
 

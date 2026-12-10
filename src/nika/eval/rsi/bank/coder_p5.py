@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..schema import CaseTier, RsiCase
-from .coder_common import GateCaseSpec, make_gate_case
+from ..suites.coder_common import GateCaseSpec, make_gate_case
 
 _SPECS: tuple[GateCaseSpec, ...] = (
     GateCaseSpec(

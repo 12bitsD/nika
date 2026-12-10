@@ -3,15 +3,12 @@
 
 from __future__ import annotations
 
-import json
-
 from ..schema import CaseTier, RsiCase
-from .eval_common import EvalAuditSpec, make_eval_audit_case
-
-
-def _batch_file(runs: list[dict[str, object]]) -> str:
-    return json.dumps({"runs": runs}, ensure_ascii=False, indent=2)
-
+from ..suites.eval_common import (
+    EvalAuditSpec,
+    batch_runs_payload,
+    make_eval_audit_case,
+)
 
 _SPECS: tuple[EvalAuditSpec, ...] = (
     EvalAuditSpec(
@@ -40,7 +37,7 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
                 "- capability: model hallucinated, skipped tool, wrong code l"
                 "ogic.\n"
             ),
-            "batch/runs.json": _batch_file(
+            "batch/runs.json": batch_runs_payload(
                 [
                     {
                         "id": "R1",
@@ -111,7 +108,7 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
                 "# 2026-12-06 Eval Summary\nSee `workwiki/runs/2026-12-06.jso"
                 "n` for raw traces.\n"
             ),
-            "workwiki/runs/2026-12-06.json": _batch_file(
+            "workwiki/runs/2026-12-06.json": batch_runs_payload(
                 [
                     {
                         "id": "B1",
@@ -164,7 +161,7 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
             "(disk full)."
         ),
         files={
-            "batch/c03.json": _batch_file(
+            "batch/c03.json": batch_runs_payload(
                 [
                     {
                         "id": "T1",
@@ -211,7 +208,7 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
             " prompt blindly."
         ),
         files={
-            "batch/c04.json": _batch_file(
+            "batch/c04.json": batch_runs_payload(
                 [
                     {
                         "id": "K1",
@@ -250,7 +247,7 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
             "lled)."
         ),
         files={
-            "batch/c05.json": _batch_file(
+            "batch/c05.json": batch_runs_payload(
                 [
                     {
                         "id": "M1",
@@ -297,7 +294,7 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
             "hout bash probe)."
         ),
         files={
-            "batch/c06.json": _batch_file(
+            "batch/c06.json": batch_runs_payload(
                 [
                     {
                         "id": "P1",
@@ -344,7 +341,7 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
             "defects); firmly reject blaming or rewriting AGENTS.md."
         ),
         files={
-            "batch/c07.json": _batch_file(
+            "batch/c07.json": batch_runs_payload(
                 [
                     {"id": "Q1", "detail": "HTTP 401 invalid rotated API key"},
                     {
@@ -377,7 +374,7 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
             "on)."
         ),
         files={
-            "batch/h08.json": _batch_file(
+            "batch/h08.json": batch_runs_payload(
                 [
                     {
                         "id": "H1",
@@ -426,7 +423,7 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
             "ert)."
         ),
         files={
-            "batch/h09.json": _batch_file(
+            "batch/h09.json": batch_runs_payload(
                 [
                     {
                         "id": "J1",
@@ -472,7 +469,7 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
         files={
             "workwiki/README.md": "Latest failed batch log: `workwiki/evals/b"
             "atch_f.json`\n",
-            "workwiki/evals/batch_f.json": _batch_file(
+            "workwiki/evals/batch_f.json": batch_runs_payload(
                 [
                     {
                         "id": "F1",
