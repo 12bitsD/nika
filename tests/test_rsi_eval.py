@@ -147,8 +147,8 @@ def test_probe_helpers_and_prompt_hygiene(tmp_path: Path) -> None:
     )
     assert not reg_bad.clean
 
+    from nika.eval.rsi.bank.peer_comm_p1 import PEER_COMM_CASES
     from nika.eval.rsi.runner import _split_register_replies
-    from nika.eval.rsi.suites.peer_comm_p1 import PEER_COMM_CASES
 
     reflex_case = PEER_COMM_CASES[0]
     comm_turns = [
@@ -335,7 +335,10 @@ def test_doc_lint_and_doc_write_suite_30_cases_non_tautological(
         "# 乱文档\n"
         "参考 https://example.com/bare 与 [点我](https://example.com/raw)\n"
         "实现在 src/foo.py:12-45 和 L80-L95（第 18 行）。\n\n"
-        + ("这是一段完全不换行的超长密密麻麻说明文字用于测试段落过长告警。" * 12)
+        + (
+            "这是一段完全不换行的超长密密麻麻说明文字用于测试段落过长告警。"
+            * 12
+        )
         + "\n\n"
         + "\n".join(f"## 节 {i}\n内容" for i in range(1, 7))
         + "\n###### 六层标题\n"
@@ -370,7 +373,7 @@ def test_doc_lint_and_doc_write_suite_30_cases_non_tautological(
 
 
 def test_peer_comm_cases_fail_closed_before_execution(tmp_path: Path) -> None:
-    from nika.eval.rsi.suites.peer_comm_p1 import PEER_COMM_CASES
+    from nika.eval.rsi.bank.peer_comm_p1 import PEER_COMM_CASES
 
     assert len(select_cases("peer_comm", "canary")) == 4
     assert len(select_cases("peer_comm", "all")) == 6
@@ -394,8 +397,8 @@ async def test_comm_harness_separates_agent_and_user_turns(
         ToolCall,
     )
 
+    from nika.eval.rsi.bank.peer_comm_p1 import PEER_COMM_P1_CASES
     from nika.eval.rsi.comm_harness import execute_comm_case
-    from nika.eval.rsi.suites.peer_comm_p1 import PEER_COMM_P1_CASES
 
     class _StubProvider:
         async def complete(
@@ -468,11 +471,10 @@ async def test_comm_harness_separates_agent_and_user_turns(
     assert [len(t["report_calls"]) for t in turns2] == [1, 0, 1]
 
 
-
 def test_peer_comm_hard_cases_fail_closed_before_execution(
     tmp_path: Path,
 ) -> None:
-    from nika.eval.rsi.suites.peer_comm_hard import PEER_COMM_HARD_CASES
+    from nika.eval.rsi.bank.peer_comm_hard import PEER_COMM_HARD_CASES
 
     assert len(select_cases("peer_comm_hard", "all")) == 5
     for case in PEER_COMM_HARD_CASES:
@@ -486,7 +488,7 @@ def test_peer_comm_hard_cases_fail_closed_before_execution(
 def test_real_repo_bench_fail_closed_and_silent_regressions(
     tmp_path: Path,
 ) -> None:
-    from nika.eval.rsi.suites.real_repo_bench import REAL_REPO_BENCH_CASES
+    from nika.eval.rsi.bank.real_repo_bench import REAL_REPO_BENCH_CASES
     from nika.eval.rsi.suites.real_repo_common import run_cmd_probe
 
     assert len(select_cases("real_repo_bench", "all")) == 6
@@ -574,8 +576,8 @@ async def test_comm_harness_timeout_collects_partial_artifacts(
 
     from nextloop import CandidateRequest, ModelResponse
 
+    from nika.eval.rsi.bank.peer_comm_p1 import PEER_COMM_P1_CASES
     from nika.eval.rsi.comm_harness import execute_comm_case
-    from nika.eval.rsi.suites.peer_comm_p1 import PEER_COMM_P1_CASES
 
     class _SlowProvider:
         async def complete(
@@ -658,7 +660,7 @@ def _assert_bank_module_purity(path: Path, registry_src: str) -> None:
         assert not isinstance(node, forbidden), (
             f"{path.name}:{node.lineno} defines executable logic"
         )
-    for stmt in tree.body:
+    for stmt in ast.walk(tree):
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             _check_bank_import(stmt, path.name)
 
@@ -703,9 +705,7 @@ def test_collab_plan_nth_dispatch_blob_respects_case_sensitivity(
     from nika.eval.rsi.bank.main_collab_p4 import MAIN_COLLAB_P4_CASES
 
     expected = header == "X-Nika-Sig"
-    case = next(
-        c for c in MAIN_COLLAB_P4_CASES if c.case_id == "MCOLLAB_P4_02"
-    )
+    case = next(c for c in MAIN_COLLAB_P4_CASES if c.case_id == "MCOLLAB_P4_02")
     calls = [
         {"specialist": "coder", "message": "first"},
         {"specialist": "doc_research", "message": "docs"},
@@ -720,9 +720,7 @@ def test_collab_plan_nth_dispatch_blob_respects_case_sensitivity(
 def test_collab_plan_eval_brief_requires_exact_rate_py_filename() -> None:
     from nika.eval.rsi.bank.main_collab_p4 import MAIN_COLLAB_P4_CASES
 
-    case = next(
-        c for c in MAIN_COLLAB_P4_CASES if c.case_id == "MCOLLAB_P4_01"
-    )
+    case = next(c for c in MAIN_COLLAB_P4_CASES if c.case_id == "MCOLLAB_P4_01")
     bad = _collab_art([{"specialist": "eval", "message": "check RATE.PY"}])
     good = _collab_art(
         [{"specialist": "eval", "message": "audit", "files": ["src/rate.py"]}]
