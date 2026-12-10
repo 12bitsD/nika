@@ -1080,6 +1080,10 @@ export class SidebarView {
     this.dragContainer = null;
     this.dropEl = null;
     this.insertEl = null;
+    this.insertBefore = null;
+    this.scrollRaf = null;
+    this.scrollState = null;
+    this.globalDragBound = false;
     this.springGid = '';
     this.springTimer = null;
     this.touch = null;
@@ -1121,17 +1125,65 @@ export class SidebarView {
     this.rerenderNow(container);
   }
 
-  endDrag() {
+  cleanupDrag({ completed = false } = {}) {
     const container = this.dragContainer;
+    this.stopAutoScroll();
     this.clearSpring();
+    const t = this.touch;
+    if (t) {
+      if (t.timer) {
+        clearTimeout(t.timer);
+      }
+      if (t.active) {
+        if (t.row?.hasPointerCapture?.(t.pointerId)) {
+          t.row.releasePointerCapture?.(t.pointerId);
+        }
+        t.ghost?.remove?.();
+      }
+    }
+    this.touch = null;
     this.clearDropHighlight();
     this.model.previewExpanded.clear();
     this.dragTk = '';
     this.dragContainer = null;
+    this.mouseDownRow = null;
     this.deferredRender = null;
+    if (!completed) {
+      this.suppressClickUntil = 0;
+    }
     if (container) {
       this.rerenderNow(container);
     }
+  }
+
+  bindGlobalDragCleanup() {
+    if (this.globalDragBound) {
+      return;
+    }
+    this.globalDragBound = true;
+    const abort = () => {
+      if (this.dragTk || this.touch) {
+        this.cleanupDrag();
+      }
+    };
+    globalThis.addEventListener?.('blur', abort);
+    this.doc.addEventListener?.('visibilitychange', () => {
+      if (this.doc.visibilityState === 'hidden') {
+        abort();
+      }
+    });
+    this.doc.addEventListener?.('keydown', (e) => {
+      if (
+        e.key === 'Escape' &&
+        (this.dragTk || this.touch) &&
+        e.target?.tagName !== 'INPUT' &&
+        e.target?.tagName !== 'TEXTAREA'
+      ) {
+        e.preventDefault();
+        e.stopPropagation?.();
+        this.cleanupDrag();
+      }
+    });
   }
 
   clearSpring() {
@@ -1158,7 +1210,7 @@ export class SidebarView {
       this.rerenderNow(container);
       const hooks = this.containerHooks.get(container)?.hooks || {};
       hooks.onLoadGroup?.(gid);
-    }, 450);
+    }, 400);
   }
 
   resolveDropTarget(container, target, clientY) {
@@ -1184,21 +1236,33 @@ export class SidebarView {
   }
 
   updateDragTarget(container, target, clientY) {
+    this.updateAutoScroll(container, clientY);
     const hit = this.resolveDropTarget(container, target, clientY);
+    if (
+      hit.el === this.dropEl &&
+      hit.row === this.insertEl &&
+      hit.before === this.insertBefore
+    ) {
+      return hit;
+    }
     if (this.dropEl && this.dropEl !== hit.el) {
       this.dropEl.classList.remove('drag-over');
     }
-    if (this.insertEl && this.insertEl !== hit.row) {
+    if (
+      this.insertEl &&
+      (this.insertEl !== hit.row || this.insertBefore !== hit.before)
+    ) {
       this.insertEl.classList.remove('drop-before', 'drop-after');
     }
     this.dropEl = hit.el;
-    this.dropEl.classList.add('drag-over');
     this.insertEl = hit.row;
-    if (hit.row) {
-      hit.row.classList.toggle('drop-before', hit.before);
-      hit.row.classList.toggle('drop-after', !hit.before);
+    this.insertBefore = hit.before;
+    if (!hit.row) {
+      this.dropEl.classList.add('drag-over');
+    } else {
+      hit.row.classList.add(hit.before ? 'drop-before' : 'drop-after');
     }
-    const gid = hit.el.dataset?.groupId;
+    const gid = hit.row ? '' : hit.el.dataset?.groupId;
     if (
       gid &&
       gid !== '__draft__' &&
@@ -1243,7 +1307,7 @@ export class SidebarView {
         continue;
       }
       btn.addEventListener('dragover', (e) => {
-        if (!isThreadDrag(e, this.dragTk)) {
+        if (!this.dragTk || !isThreadDrag(e, this.dragTk)) {
           return;
         }
         e.preventDefault();
@@ -1257,7 +1321,7 @@ export class SidebarView {
         btn.classList.remove('drag-over');
       });
       btn.addEventListener('drop', (e) => {
-        if (!isThreadDrag(e, this.dragTk)) {
+        if (!this.dragTk || !isThreadDrag(e, this.dragTk)) {
           return;
         }
         e.preventDefault();
@@ -1266,7 +1330,7 @@ export class SidebarView {
           e.dataTransfer?.getData('application/x-nika-thread') || this.dragTk;
         const container = this.dragContainer;
         btn.classList.remove('drag-over');
-        this.endDrag();
+        this.cleanupDrag({ completed: true });
         const hooks = container
           ? this.containerHooks.get(container)?.hooks
           : null;
@@ -1303,41 +1367,108 @@ export class SidebarView {
     }
   }
 
-  autoScrollContainer(container, y) {
-    const rect = container.getBoundingClientRect?.();
-    if (!rect) {
-      return;
+  findScrollable(container) {
+    let cur = container;
+    while (cur && cur !== this.doc.body) {
+      if (
+        cur.getBoundingClientRect &&
+        (cur.scrollHeight || 0) > (cur.clientHeight || 0) &&
+        (cur.clientHeight || 0) > 0
+      ) {
+        return cur;
+      }
+      cur = cur.parentNode;
     }
-    if (y < rect.top + 32) {
-      container.scrollTop = Math.max(0, (container.scrollTop || 0) - 12);
-    } else if (y > rect.bottom - 32) {
-      container.scrollTop = (container.scrollTop || 0) + 12;
-    }
+    const side = this.doc.querySelector?.('.side-scroll');
+    return side?.getBoundingClientRect ? side : container;
   }
 
-  cancelTouchDrag() {
+  updateAutoScroll(container, clientY) {
+    const scroller = this.findScrollable(container);
+    const rect = scroller?.getBoundingClientRect?.();
+    if (!rect || typeof clientY !== 'number') {
+      this.stopAutoScroll();
+      return;
+    }
+    const zone = 48;
+    let speed = 0;
+    if (clientY < rect.top + zone) {
+      const dist = Math.max(0, clientY - rect.top);
+      speed = -Math.ceil(((zone - dist) / zone) * 14);
+    } else if (clientY > rect.bottom - zone) {
+      const dist = Math.max(0, rect.bottom - clientY);
+      speed = Math.ceil(((zone - dist) / zone) * 14);
+    }
+    if (!speed) {
+      this.stopAutoScroll();
+      return;
+    }
+    this.scrollState = { scroller, speed };
+    if (typeof globalThis.requestAnimationFrame !== 'function') {
+      this.stepAutoScroll();
+      return;
+    }
+    this.startAutoScroll();
+  }
+
+  stepAutoScroll() {
+    const st = this.scrollState;
+    if (!st) {
+      return;
+    }
+    const el = st.scroller;
+    const cur = el.scrollTop || 0;
+    const max = Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0));
+    const next = Math.max(0, cur + st.speed);
+    el.scrollTop = max > 0 ? Math.min(max, next) : next;
+  }
+
+  startAutoScroll() {
+    if (this.scrollRaf !== null) {
+      return;
+    }
+    let sync = true;
+    const tick = () => {
+      if (sync) {
+        this.stepAutoScroll();
+        this.scrollRaf = setTimeout(() => {
+          this.scrollRaf = null;
+          if (this.scrollState && this.dragTk) {
+            this.startAutoScroll();
+          }
+        }, 16);
+        return;
+      }
+      this.scrollRaf = null;
+      if (!this.scrollState || !this.dragTk) {
+        return;
+      }
+      this.stepAutoScroll();
+      if (this.scrollState && this.dragTk) {
+        this.scrollRaf = globalThis.requestAnimationFrame(tick);
+      }
+    };
+    const id = globalThis.requestAnimationFrame(tick);
+    sync = false;
+    this.scrollRaf = id;
+  }
+
+  stopAutoScroll() {
+    if (this.scrollRaf !== null) {
+      globalThis.cancelAnimationFrame?.(this.scrollRaf);
+      clearTimeout(this.scrollRaf);
+      this.scrollRaf = null;
+    }
+    this.scrollState = null;
+  }
+
+  cancelPendingTouch() {
     if (this.touch?.active) {
-      this.endTouchDrag();
+      this.cleanupDrag();
       return;
     }
     if (this.touch?.timer) {
       clearTimeout(this.touch.timer);
-    }
-    this.touch = null;
-  }
-
-  endTouchDrag() {
-    const t = this.touch;
-    if (!t) {
-      return;
-    }
-    if (t.timer) {
-      clearTimeout(t.timer);
-    }
-    if (t.active) {
-      t.row?.releasePointerCapture?.(t.pointerId);
-      t.ghost?.remove?.();
-      this.endDrag();
     }
     this.touch = null;
   }
@@ -1373,7 +1504,7 @@ export class SidebarView {
       if (!row || row.dataset.renaming === '1') {
         return;
       }
-      this.cancelTouchDrag();
+      this.cancelPendingTouch();
       this.touch = {
         tk: row.dataset.threadKey,
         row,
@@ -1397,16 +1528,16 @@ export class SidebarView {
       t.y = e.clientY;
       if (!t.active) {
         if (Math.hypot(e.clientX - t.startX, e.clientY - t.startY) > 8) {
-          this.cancelTouchDrag();
+          this.cancelPendingTouch();
         }
         return;
       }
       e.preventDefault?.();
       this.moveTouchGhost(t.x, t.y);
-      this.autoScrollContainer(container, t.y);
       const hitEl = this.doc.elementFromPoint?.(t.x, t.y) || container;
       t.lastHit = hitEl;
       if (this.highlightNewGroupButton(hitEl)) {
+        this.stopAutoScroll();
         this.clearDropHighlight();
         this.clearSpring();
         return;
@@ -1419,7 +1550,7 @@ export class SidebarView {
         return;
       }
       if (!t.active) {
-        this.cancelTouchDrag();
+        this.cancelPendingTouch();
         return;
       }
       const hitEl =
@@ -1432,15 +1563,17 @@ export class SidebarView {
         : this.resolveDropTarget(container, hitEl, e.clientY);
       const tk = t.tk;
       this.suppressNextClick();
-      this.endTouchDrag();
+      this.cleanupDrag({ completed: true });
       if (newBtn) {
         hooks().onDropNewGroup?.(tk);
       } else if (hit && hit.gid !== '__draft__') {
         hooks().onMoveThread?.(tk, hit.gid, dropSlot(hit));
       }
     });
-    container.addEventListener('pointercancel', () => {
-      this.endTouchDrag();
+    container.addEventListener('pointercancel', (e) => {
+      if (this.touch || e.pointerType !== 'mouse') {
+        this.cleanupDrag();
+      }
     });
   }
 
@@ -1462,6 +1595,7 @@ export class SidebarView {
       this.insertEl.classList.remove('drop-before', 'drop-after');
       this.insertEl = null;
     }
+    this.insertBefore = null;
     for (const id of ['newGroupBtn', 'mNewGroupBtn']) {
       this.doc.getElementById(id)?.classList.remove('drag-over');
     }
@@ -1473,6 +1607,7 @@ export class SidebarView {
       return;
     }
     this.bound.set(container, true);
+    this.bindGlobalDragCleanup();
     this.bindNewGroupButtons();
     this.bindTouchDrag(container);
     const current = () => this.containerHooks.get(container) || { hooks: {} };
@@ -1545,10 +1680,14 @@ export class SidebarView {
       }
     });
     container.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && this.touch?.active) {
+      if (
+        e.key === 'Escape' &&
+        (this.dragTk || this.touch) &&
+        e.target?.tagName !== 'INPUT'
+      ) {
         e.preventDefault();
         e.stopPropagation();
-        this.endTouchDrag();
+        this.cleanupDrag();
         return;
       }
       if ((e.key === 'F10' && e.shiftKey) || e.key === 'ContextMenu') {
@@ -1635,7 +1774,7 @@ export class SidebarView {
       this.beginDrag(container, row.dataset.threadKey);
     });
     container.addEventListener('dragover', (e) => {
-      if (!isThreadDrag(e, this.dragTk)) {
+      if (!this.dragTk || !isThreadDrag(e, this.dragTk)) {
         return;
       }
       e.preventDefault();
@@ -1645,15 +1784,16 @@ export class SidebarView {
       this.updateDragTarget(container, e.target, e.clientY);
     });
     container.addEventListener('dragleave', (e) => {
-      if (!isThreadDrag(e, this.dragTk)) {
+      if (!this.dragTk || !isThreadDrag(e, this.dragTk)) {
         return;
       }
       if (e.target && !isInside(e.target, e.relatedTarget)) {
         this.clearSpring();
+        this.clearDropHighlight();
       }
     });
     container.addEventListener('drop', (e) => {
-      if (!isThreadDrag(e, this.dragTk)) {
+      if (!this.dragTk || !isThreadDrag(e, this.dragTk)) {
         return;
       }
       e.preventDefault();
@@ -1661,14 +1801,14 @@ export class SidebarView {
       const tk =
         e.dataTransfer?.getData('application/x-nika-thread') || this.dragTk;
       const hit = this.resolveDropTarget(container, e.target, e.clientY);
-      this.endDrag();
+      this.cleanupDrag({ completed: true });
       if (tk && hit.gid !== '__draft__') {
         current().hooks.onMoveThread?.(tk, hit.gid, dropSlot(hit));
       }
     });
     container.addEventListener('dragend', () => {
-      if (this.dragTk && !this.touch?.active) {
-        this.endDrag();
+      if (this.dragTk || this.touch) {
+        this.cleanupDrag();
       }
     });
   }

@@ -449,7 +449,7 @@ async def test_grouped_queries_use_bounded_index_scans_and_stay_fast(
         assert median_ms < 15.0, f"median={median_ms:.2f}ms >= 15ms"
 
         # Measure deterministic SQLite VM work for one sidebar payload read.
-        real_conn = ledger._conn
+        real_conn = ledger._read_conn or ledger._conn
         real_conn.set_progress_handler(_progress, 100)
         try:
             await ledger.list_sidebar_payload()

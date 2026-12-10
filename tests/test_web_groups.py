@@ -847,6 +847,8 @@ model.setThreads([
 const view = new SidebarView(fakeDoc, model);
 const box = new FakeEl();
 box.getBoundingClientRect = () => ({ top: 0, bottom: 200 });
+box.scrollHeight = 800;
+box.clientHeight = 200;
 box.scrollTop = 50;
 const moves = [];
 const hooks = { onMoveThread: (tk, gid) => moves.push({ tk, gid }) };
@@ -1074,4 +1076,148 @@ process.stdout.write(JSON.stringify({
         "tightOrder": ["web:a", "web:c", "web:b"],
         "picked": [],
         "clickStopped": True,
+    }
+
+
+def test_drag_cleanup_on_blur_and_escape_raf_autoscroll_and_hover_churn() -> None:
+    out = _run_node(
+        _groups_prelude()
+        + """
+globalThis.matchMedia = () => ({ matches: true });
+const winListeners = {};
+globalThis.addEventListener = (t, fn) => { winListeners[t] = fn; };
+const rafs = mockAnimationFrames();
+const model = new ThreadListModel();
+model.setThreads([
+  { thread_key: 'web:1', source: 'web', title: 'One', group_id: 'g1', updated_at: '2026-03-03' },
+  { thread_key: 'web:2', source: 'web', title: 'Two', group_id: 'g1', updated_at: '2026-03-02' },
+  { thread_key: 'web:3', source: 'web', title: 'Three', group_id: null, updated_at: '2026-03-01' },
+], '', [
+  { group_id: 'g1', name: 'G1', sort_order: 0, collapsed: false, thread_count: 2 },
+]);
+const view = new SidebarView(fakeDoc, model);
+const box = fakeDoc.getElementById('threadList');
+box.clientHeight = 200;
+box.scrollHeight = 800;
+box.scrollTop = 0;
+box.getBoundingClientRect = () => ({ top: 0, bottom: 200, height: 200 });
+view.renderContainer(box, '', () => {}, {});
+const body = box.querySelector('.th-group-body');
+const head = box.querySelector('.th-group-head');
+const row1 = body.querySelectorAll('.thread-item')[0];
+const row2 = body.querySelectorAll('.thread-item')[1];
+const row3 = box.children.find((c) => c.dataset.threadKey === 'web:3');
+row2.getBoundingClientRect = () => ({ top: 100, bottom: 140, height: 40 });
+const dt = { types: ['application/x-nika-thread'], setData() {}, getData: () => 'web:3' };
+
+// (c)+(d) Hover row2: ONLY insertion line, body NOT .drag-over; repeated hover = zero class writes
+box.listeners.dragstart({ target: row3, dataTransfer: dt, preventDefault() {} });
+let classWrites = 0;
+for (const el of [body, row2, head]) {
+  for (const m of ['add', 'remove', 'toggle']) {
+    const orig = el.classList[m].bind(el.classList);
+    el.classList[m] = (...args) => { classWrites += 1; return orig(...args); };
+  }
+}
+box.listeners.dragover({ target: row2.children[0], clientY: 108, dataTransfer: dt, preventDefault() {} });
+const writesFirst = classWrites;
+const rowOnlyInsertion = row2.classList.contains('drop-before') && !body.classList.contains('drag-over');
+box.listeners.dragover({ target: row2.children[0], clientY: 109, dataTransfer: dt, preventDefault() {} });
+box.listeners.dragover({ target: row2.children[0], clientY: 110, dataTransfer: dt, preventDefault() {} });
+const writesRepeat = classWrites - writesFirst;
+
+// Hover header: header gets .drag-over, row indicator cleared
+box.listeners.dragover({ target: head.querySelector('.th-group-name'), clientY: 30, dataTransfer: dt, preventDefault() {} });
+const headerHighlight = head.classList.contains('drag-over') && !row2.classList.contains('drop-before');
+
+// (b) Edge auto-scroll: near bottom (y=195, bottom=200) starts RAF; stepping frames scrolls down
+const topBefore = box.scrollTop;
+box.listeners.dragover({ target: head, clientY: 195, dataTransfer: dt, preventDefault() {} });
+const rafStartedBottom = rafs.size > 0 && view.scrollRaf !== null;
+const frame1 = [...rafs.entries()][0];
+rafs.delete(frame1[0]);
+frame1[1]();
+const frame2 = [...rafs.entries()][0];
+rafs.delete(frame2[0]);
+frame2[1]();
+const scrolledDown = box.scrollTop > topBefore;
+// Leaving the 48px zone (y=100) cancels RAF immediately
+box.listeners.dragover({ target: head, clientY: 100, dataTransfer: dt, preventDefault() {} });
+const rafStoppedOutsideZone = view.scrollRaf === null && rafs.size === 0;
+
+// (a1) Escape during desktop drag cleans up everything and unfreezes renders
+box.listeners.dragover({ target: head, clientY: 195, dataTransfer: dt, preventDefault() {} });
+box.listeners.keydown({ key: 'Escape', target: head, preventDefault() {}, stopPropagation() {} });
+const escapeClean = !view.dragTk && !head.classList.contains('drag-over') && view.scrollRaf === null && rafs.size === 0;
+view.renderContainer(box, '', () => {}, {});
+const renderUnfrozenAfterEsc = box.querySelectorAll('.thread-item').length === 3;
+
+// (a2) window.blur during desktop drag also cleans up (including insertion line + RAF)
+box.listeners.dragstart({ target: row3, dataTransfer: dt, preventDefault() {} });
+box.listeners.dragover({ target: row2.children[0], clientY: 132, dataTransfer: dt, preventDefault() {} });
+const hadInsertBeforeBlur = row2.classList.contains('drop-after');
+winListeners.blur();
+const blurClean = !view.dragTk && !row2.classList.contains('drop-after') && !row2.classList.contains('drop-before') && view.scrollRaf === null;
+process.stdout.write(JSON.stringify({
+  rowOnlyInsertion, writesRepeat, headerHighlight,
+  rafStartedBottom, scrolledDown, rafStoppedOutsideZone,
+  escapeClean, renderUnfrozenAfterEsc, hadInsertBeforeBlur, blurClean,
+}));
+"""
+    )
+    assert out == {
+        "rowOnlyInsertion": True,
+        "writesRepeat": 0,
+        "headerHighlight": True,
+        "rafStartedBottom": True,
+        "scrolledDown": True,
+        "rafStoppedOutsideZone": True,
+        "escapeClean": True,
+        "renderUnfrozenAfterEsc": True,
+        "hadInsertBeforeBlur": True,
+        "blurClean": True,
+    }
+
+
+def test_mouse_pointercancel_keeps_desktop_drag_and_late_dragover_ignored() -> None:
+    out = _run_node(
+        _groups_prelude()
+        + """
+globalThis.matchMedia = () => ({ matches: true });
+const model = new ThreadListModel();
+model.setThreads([
+  { thread_key: 'web:1', source: 'web', title: 'One', group_id: null, updated_at: '' },
+], '', [
+  { group_id: 'g1', name: 'G1', sort_order: 0, collapsed: false, thread_count: 0 },
+]);
+const view = new SidebarView(fakeDoc, model);
+const box = fakeDoc.getElementById('threadList');
+view.renderContainer(box, '', () => {}, {});
+const row = box.children.find((c) => c.dataset.threadKey === 'web:1');
+const head = box.querySelector('.th-group-head');
+const dt = { types: ['application/x-nika-thread'], setData() {}, getData: () => 'web:1' };
+box.listeners.pointerdown({ pointerId: 1, pointerType: 'mouse', target: row.children[0] });
+box.listeners.dragstart({ target: row, dataTransfer: dt, preventDefault() {} });
+// Browser hands pointer to HTML5 drag session -> mouse pointercancel must NOT kill desktop drag
+box.listeners.pointercancel({ pointerId: 1, pointerType: 'mouse' });
+box.listeners.dragover({ target: head, clientY: 10, dataTransfer: dt, preventDefault() {} });
+const mouseDragSurvived = view.dragTk === 'web:1' && head.classList.contains('drag-over');
+// Escape cleans up; a late queued dragover afterwards must NOT re-highlight
+box.listeners.keydown({ key: 'Escape', target: head, preventDefault() {}, stopPropagation() {} });
+box.listeners.dragover({ target: head, clientY: 10, dataTransfer: dt, preventDefault() {} });
+const lateDragoverIgnored = !head.classList.contains('drag-over') && !view.dragTk;
+// Touch pointercancel DOES clean up an active touch drag
+box.listeners.pointerdown({ pointerId: 2, pointerType: 'touch', clientX: 20, clientY: 60, target: row.children[0] });
+await new Promise((r) => setTimeout(r, 340));
+const touchActive = Boolean(view.dragTk);
+box.listeners.pointercancel({ pointerId: 2, pointerType: 'touch' });
+const touchCanceled = !view.dragTk && !view.touch;
+process.stdout.write(JSON.stringify({ mouseDragSurvived, lateDragoverIgnored, touchActive, touchCanceled }));
+"""
+    )
+    assert out == {
+        "mouseDragSurvived": True,
+        "lateDragoverIgnored": True,
+        "touchActive": True,
+        "touchCanceled": True,
     }

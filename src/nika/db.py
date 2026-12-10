@@ -826,6 +826,7 @@ class NikaLedger:
         if statements:
             self._run_migration_statements(statements)
 
+    def _migrate_v8_locked(self) -> None:
         thread_cols = {
             str(row["name"])
             for row in self._conn.execute("PRAGMA table_info(threads)")
