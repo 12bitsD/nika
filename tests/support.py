@@ -582,6 +582,7 @@ class FakeEl {
   }
   removeChild(n) {
     this.children = this.children.filter((c) => c !== n);
+    n.parentNode = null;
     return n;
   }
   replaceChildren(...nodes) { this.children = []; this.append(...nodes); }

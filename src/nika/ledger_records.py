@@ -22,8 +22,9 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 THREAD_TITLE_MAX = 20
+THREAD_GROUP_NAME_MAX = 20
 APPROVAL_SCOPES = frozenset(ApprovalScope)
 
 _APPROVAL_DENIAL_PATTERNS = (
@@ -140,6 +141,22 @@ class ThreadRecord:
     updated_at: str
     focus_specialist: str = "main"
     custom_title: str = ""
+    group_id: str | None = None
+    sort_order: int = 0
+
+
+@dataclass(frozen=True)
+class ThreadGroupRecord:
+    """Immutable snapshot of one sidebar session group."""
+
+    group_id: str
+    name: str
+    sort_order: int
+    collapsed: bool
+    created_at: str
+    thread_count: int = 0
+    active_count: int = 0
+    total_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -163,6 +180,13 @@ def normalize_custom_title(raw: str) -> str:
     if len(cleaned) > THREAD_TITLE_MAX:
         raise ValueError(f"会话标题最长 {THREAD_TITLE_MAX} 个字符")
     return cleaned
+
+
+def normalize_group_name(raw: str) -> str:
+    stripped = raw.strip()
+    if not stripped or len(stripped) > THREAD_GROUP_NAME_MAX:
+        raise ValueError("invalid_group_name")
+    return " ".join(stripped.split())
 
 
 def auto_title_from_prompt(prompt: str) -> str:
@@ -333,6 +357,30 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
         updated_at=str(row["updated_at"]),
         focus_specialist=str(row["focus_specialist"]),
         custom_title=str(row["custom_title"] or ""),
+        group_id=str(row["group_id"]) if row["group_id"] else None,
+        sort_order=int(row["sort_order"] or 0)
+        if "sort_order" in set(row.keys())
+        else 0,
+    )
+
+
+def _row_to_thread_group(row: sqlite3.Row) -> ThreadGroupRecord:
+    keys = set(row.keys())
+    return ThreadGroupRecord(
+        group_id=str(row["group_id"]),
+        name=str(row["name"]),
+        sort_order=int(row["sort_order"]),
+        collapsed=bool(row["collapsed"]),
+        created_at=str(row["created_at"]),
+        thread_count=int(row["thread_count"] or 0)
+        if "thread_count" in keys
+        else 0,
+        active_count=int(row["active_count"] or 0)
+        if "active_count" in keys
+        else 0,
+        total_count=int(row["total_count"] or 0)
+        if "total_count" in keys
+        else 0,
     )
 
 

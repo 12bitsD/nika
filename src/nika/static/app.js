@@ -43,6 +43,7 @@ import {
 } from './store.js';
 import { ThreadActions } from './thread_actions.js';
 import { ThreadNavigator } from './thread_nav.js';
+import { GroupMenuController } from './group_menu.js';
 import { FeedView } from './turns.js';
 import { createComposerHooks, createPaletteActions } from './wiring.js';
 
@@ -128,6 +129,26 @@ class NikaApp {
       },
       this.paletteActions,
     );
+    this.groupMenu = new GroupMenuController(doc, {
+      isMobile: () => this.isMobile(),
+      getGroups: () => this.model.groups,
+      getThreadGroup: (tk) => this.model.groupOf(tk),
+      onMoveThread: (tk, gid) => this.nav.moveThreadToGroup(tk, gid),
+      onCreateGroupForThread: (tk) => {
+        this.sidebar.beginNewGroup(this.nav.activeList(), (gid) =>
+          this.nav.moveThreadToGroup(tk, gid),
+        );
+      },
+      onRenameThread: (tk) => {
+        this.sidebar.beginRename(this.nav.activeList(), tk);
+      },
+      onNewInGroup: (gid) => this.nav.newSessionInGroup(gid),
+      onRenameGroup: (gid) => {
+        this.sidebar.beginGroupRename(this.nav.activeList(), gid);
+      },
+      onDissolveGroup: (gid) => this.nav.dissolveGroup(gid),
+      onSortGroup: (gid) => this.nav.sortGroupByActivity(gid),
+    });
     this.initActions();
   }
 
@@ -140,6 +161,7 @@ class NikaApp {
       session: this.session,
       composer: this.composer,
       palette: this.palette,
+      groupMenu: this.groupMenu,
       agentBar: this.agentBar,
       api: this.api,
       isMobile: () => this.isMobile(),
@@ -440,6 +462,9 @@ class NikaApp {
     });
     bindNavEvents(this.doc, {
       newSession: () => this.nav.newSession(),
+      newGroup: () => {
+        this.sidebar.beginNewGroup(this.nav.activeList());
+      },
       openPalette: (mode) => this.palette.open(mode),
       setMobilePage: (p) => this.setMobilePage(p),
       archiveCurrent: () => this.actions.archiveCurrent(),
@@ -506,7 +531,9 @@ class NikaApp {
   }
 
   handleEscape() {
-    if (this.palette.isOpen()) {
+    if (this.groupMenu.isOpen()) {
+      this.groupMenu.close();
+    } else if (this.palette.isOpen()) {
       this.palette.backOrClose();
       this.syncInert();
     } else if (this.promptNav.root.classList.contains('is-open')) {

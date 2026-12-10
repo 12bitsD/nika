@@ -20,6 +20,7 @@
 <link rel="modulepreload" href="/static/session.js" />
 <link rel="modulepreload" href="/static/thread_nav.js" />
 <link rel="modulepreload" href="/static/prompt_nav.js" />
+<link rel="modulepreload" href="/static/group_menu.js" />
 <script>
 try {
   const savedTheme = localStorage.getItem('nika-theme');
@@ -68,7 +69,10 @@ try {
         <section class="side-section sessions-section">
           <div class="side-sec-title">
             <span>会话</span>
-            <button id="archToggleBtn" class="ghost-btn sm" title="显示/隐藏已归档">显示归档</button>
+            <div class="side-sec-actions">
+              <button id="archToggleBtn" class="ghost-btn sm" title="显示/隐藏已归档">显示归档</button>
+              <button id="newGroupBtn" class="ghost-btn sm" title="新建分组" aria-label="新建分组">＋</button>
+            </div>
           </div>
           <div id="sourceTabs" class="source-tabs" role="tablist" aria-label="会话来源"></div>
           <div id="threadList" class="thread-list"></div>
@@ -155,6 +159,7 @@ try {
         <button class="btn subtle sm" data-icon="back" data-m-back>返回</button>
         <span class="m-title">会话</span>
         <div class="m-head-actions">
+          <button id="mNewGroupBtn" class="btn subtle sm" title="新建分组" aria-label="新建分组">＋</button>
           <button id="mArchToggleBtn" class="btn subtle sm" title="显示/隐藏已归档">显示归档</button>
           <button id="mNewBtn" class="btn primary sm" data-icon="plus">新对话</button>
         </div>
@@ -199,6 +204,10 @@ try {
 
 <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
   <div class="drop-card"><span data-icon="clip"></span><strong>松开以上传附件</strong><span>支持多文件同时上传</span></div>
+</div>
+
+<div id="groupMenuOverlay" class="th-menu-overlay hidden">
+  <div id="groupMenuCard" class="th-menu-card" role="menu" aria-label="分组与会话操作"></div>
 </div>
 
 <div id="paletteOverlay" class="palette-overlay hidden">
