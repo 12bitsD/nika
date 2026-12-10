@@ -2075,3 +2075,103 @@ async def test_preview_bridge_preserves_delta_events_and_slices_latest_turn(
         assert "echo 2-1" in summary
     finally:
         await storage.close()
+
+
+async def test_preview_bridge_flush_waits_for_inflight_tool_projection(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from collections.abc import Sequence
+
+    from nextloop import (
+        Event,
+        EventType,
+        NewEvent,
+        PreviewEvent,
+        PreviewKind,
+        SurfaceOp,
+    )
+
+    from nika.events import OutputEventBus, UnifiedPreviewBridge
+
+    storage = build_ledger_store(tmp_path / "bridge_flush_race.db")
+    store = storage.store
+    sid = "sess_flush_race"
+    epoch, seq, _ = await store.attach_writer(sid, force=True)
+    await store.append(
+        sid,
+        epoch,
+        seq + 1,
+        [
+            NewEvent(EventType.TURN_START, 1, 0),
+            NewEvent(EventType.STEP_START, 1, 1),
+            NewEvent(
+                EventType.TOOL_CALL,
+                1,
+                1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "call_id": "c1",
+                    "name": "bash",
+                    "arguments": json.dumps({"command": "echo settled"}),
+                },
+            ),
+            NewEvent(
+                EventType.TOOL_RESULT,
+                1,
+                1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "call_id": "c1",
+                    "outcome": {"kind": "completed", "content": "ok"},
+                },
+            ),
+        ],
+    )
+    orig_load = store.load_surface
+    entered, release = asyncio.Event(), asyncio.Event()
+    loads: list[int] = []
+
+    async def _gated_load(session_id: str) -> Sequence[Event]:
+        loads.append(1)
+        entered.set()
+        await release.wait()
+        return await orig_load(session_id)
+
+    monkeypatch.setattr(store, "load_surface", _gated_load)
+    bus = OutputEventBus(storage.ledger)
+    bridge = UnifiedPreviewBridge(
+        bus=bus,
+        thread_key="web:flush_race",
+        task_id="task_fr",
+        session_id=sid,
+        specialist="coder",
+        store=store,
+    )
+    try:
+        bridge.publish(
+            PreviewEvent("st", 1, sid, 1, 2, 1, PreviewKind.ATTEMPT_STARTED)
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        flush_task = asyncio.create_task(bridge.flush())
+        await asyncio.sleep(0.02)
+        assert not flush_task.done(), "flush returned before tools drained"
+        release.set()
+        await asyncio.wait_for(flush_task, timeout=2)
+        await bus.emit(
+            thread_key="web:flush_race",
+            task_id="task_fr",
+            session_id=sid,
+            specialist="coder",
+            kind="final",
+            payload={"text": "FINAL REPLY"},
+        )
+        await asyncio.sleep(0.02)
+        events = await bus.replay("web:flush_race", limit=100)
+        kinds = [
+            (e.kind, bool(e.payload.get("tools"))) for e in events
+        ]
+        assert ("step", True) in kinds
+        assert kinds.index(("step", True)) < kinds.index(("final", False))
+        assert len(loads) <= 2
+    finally:
+        await storage.close()
