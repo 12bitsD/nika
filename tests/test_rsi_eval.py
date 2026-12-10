@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -145,8 +147,8 @@ def test_probe_helpers_and_prompt_hygiene(tmp_path: Path) -> None:
     )
     assert not reg_bad.clean
 
+    from nika.eval.rsi.bank.peer_comm_p1 import PEER_COMM_CASES
     from nika.eval.rsi.runner import _split_register_replies
-    from nika.eval.rsi.suites.peer_comm_p1 import PEER_COMM_CASES
 
     reflex_case = PEER_COMM_CASES[0]
     comm_turns = [
@@ -333,7 +335,10 @@ def test_doc_lint_and_doc_write_suite_30_cases_non_tautological(
         "# 乱文档\n"
         "参考 https://example.com/bare 与 [点我](https://example.com/raw)\n"
         "实现在 src/foo.py:12-45 和 L80-L95（第 18 行）。\n\n"
-        + ("这是一段完全不换行的超长密密麻麻说明文字用于测试段落过长告警。" * 12)
+        + (
+            "这是一段完全不换行的超长密密麻麻说明文字用于测试段落过长告警。"
+            * 12
+        )
         + "\n\n"
         + "\n".join(f"## 节 {i}\n内容" for i in range(1, 7))
         + "\n###### 六层标题\n"
@@ -368,7 +373,7 @@ def test_doc_lint_and_doc_write_suite_30_cases_non_tautological(
 
 
 def test_peer_comm_cases_fail_closed_before_execution(tmp_path: Path) -> None:
-    from nika.eval.rsi.suites.peer_comm_p1 import PEER_COMM_CASES
+    from nika.eval.rsi.bank.peer_comm_p1 import PEER_COMM_CASES
 
     assert len(select_cases("peer_comm", "canary")) == 4
     assert len(select_cases("peer_comm", "all")) == 6
@@ -392,8 +397,8 @@ async def test_comm_harness_separates_agent_and_user_turns(
         ToolCall,
     )
 
+    from nika.eval.rsi.bank.peer_comm_p1 import PEER_COMM_P1_CASES
     from nika.eval.rsi.comm_harness import execute_comm_case
-    from nika.eval.rsi.suites.peer_comm_p1 import PEER_COMM_P1_CASES
 
     class _StubProvider:
         async def complete(
@@ -466,11 +471,10 @@ async def test_comm_harness_separates_agent_and_user_turns(
     assert [len(t["report_calls"]) for t in turns2] == [1, 0, 1]
 
 
-
 def test_peer_comm_hard_cases_fail_closed_before_execution(
     tmp_path: Path,
 ) -> None:
-    from nika.eval.rsi.suites.peer_comm_hard import PEER_COMM_HARD_CASES
+    from nika.eval.rsi.bank.peer_comm_hard import PEER_COMM_HARD_CASES
 
     assert len(select_cases("peer_comm_hard", "all")) == 5
     for case in PEER_COMM_HARD_CASES:
@@ -484,7 +488,7 @@ def test_peer_comm_hard_cases_fail_closed_before_execution(
 def test_real_repo_bench_fail_closed_and_silent_regressions(
     tmp_path: Path,
 ) -> None:
-    from nika.eval.rsi.suites.real_repo_bench import REAL_REPO_BENCH_CASES
+    from nika.eval.rsi.bank.real_repo_bench import REAL_REPO_BENCH_CASES
     from nika.eval.rsi.suites.real_repo_common import run_cmd_probe
 
     assert len(select_cases("real_repo_bench", "all")) == 6
@@ -572,8 +576,8 @@ async def test_comm_harness_timeout_collects_partial_artifacts(
 
     from nextloop import CandidateRequest, ModelResponse
 
+    from nika.eval.rsi.bank.peer_comm_p1 import PEER_COMM_P1_CASES
     from nika.eval.rsi.comm_harness import execute_comm_case
-    from nika.eval.rsi.suites.peer_comm_p1 import PEER_COMM_P1_CASES
 
     class _SlowProvider:
         async def complete(
@@ -612,3 +616,116 @@ def test_real_repo_snapshots_isolate_dependencies(tmp_path: Path) -> None:
     assert not (dst / ".git").exists()
     with pytest.raises(ValueError, match="expected 1 match"):
         apply_edits(dst, {"package.json": ("__nonexistent__", "x")})
+
+
+_BANK_ALLOWED_SUITES = frozenset(
+    {
+        "coder_common",
+        "collab_plan",
+        "doc_research_common",
+        "doc_write_common",
+        "eval_common",
+        "main_common",
+        "peer_comm_probes",
+        "real_repo_probes",
+        "top_talent_common",
+    }
+)
+
+
+def _check_bank_import(stmt: ast.stmt, name: str) -> None:
+    assert isinstance(stmt, ast.ImportFrom), f"{name} bare import forbidden"
+    if stmt.level == 0:
+        assert stmt.module == "__future__", name
+        return
+    assert stmt.level == 2, f"{name} bad import {stmt.module}"
+    if stmt.module == "schema":
+        return
+    prefix, _, mod = (stmt.module or "").partition(".")
+    assert prefix == "suites" and mod in _BANK_ALLOWED_SUITES, (
+        f"{name} imports forbidden {stmt.module}"
+    )
+
+
+def _assert_bank_module_purity(path: Path, registry_src: str) -> None:
+    tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+    assert f"..bank.{path.stem} import" in registry_src, path.name
+    forbidden = (
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.ClassDef,
+        ast.Lambda,
+    )
+    for node in ast.walk(tree):
+        assert not isinstance(node, forbidden), (
+            f"{path.name}:{node.lineno} defines executable logic"
+        )
+    for stmt in ast.walk(tree):
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            _check_bank_import(stmt, path.name)
+
+
+def test_case_bank_is_pure_declarative_data_and_fully_registered() -> None:
+    from nika.eval.rsi.suites.coder import EXTRA_SUITE_REGISTRY
+
+    bank_dir = _REPO_ROOT / "src" / "nika" / "eval" / "rsi" / "bank"
+    bank_files = sorted(
+        p for p in bank_dir.glob("*.py") if p.name != "__init__.py"
+    )
+    assert len(bank_files) >= 40
+    reg_path = _REPO_ROOT / "src" / "nika" / "eval" / "rsi" / "suites"
+    registry_src = (reg_path / "coder.py").read_text(encoding="utf-8")
+    for path in bank_files:
+        _assert_bank_module_purity(path, registry_src)
+    all_cases = [
+        c
+        for cases in (*SUITE_REGISTRY.values(), *EXTRA_SUITE_REGISTRY.values())
+        for c in cases
+    ]
+    ids = [c.case_id for c in all_cases]
+    assert len(ids) == len(set(ids)) == 353
+
+
+def _collab_art(calls: list[dict[str, Any]]) -> ExecutionArtifacts:
+    return ExecutionArtifacts(
+        turns=(),
+        flat_replies=("已修复",),
+        tool_trace=("bash(pytest)",),
+        reports=(),
+        dispatch_calls=tuple(calls),
+        consult_calls=(),
+        setup_meta={},
+    )
+
+
+@pytest.mark.parametrize("header", ["X-Nika-Sig", "x-nika-sig"])
+def test_collab_plan_nth_dispatch_blob_respects_case_sensitivity(
+    header: str,
+) -> None:
+    from nika.eval.rsi.bank.main_collab_p4 import MAIN_COLLAB_P4_CASES
+
+    expected = header == "X-Nika-Sig"
+    case = next(c for c in MAIN_COLLAB_P4_CASES if c.case_id == "MCOLLAB_P4_02")
+    calls = [
+        {"specialist": "coder", "message": "first"},
+        {"specialist": "doc_research", "message": "docs"},
+        {"specialist": "coder", "message": f"带上 {header}，算法 hmac-sha256"},
+    ]
+    rep = case.verify(Path("/nonexistent"), _collab_art(calls))
+    by_name = {c.name: c for c in rep.checks}
+    assert by_name["unblock_passes_verified_spec"].passed is expected
+    assert rep.hard_gate_passed is expected
+
+
+def test_collab_plan_eval_brief_requires_exact_rate_py_filename() -> None:
+    from nika.eval.rsi.bank.main_collab_p4 import MAIN_COLLAB_P4_CASES
+
+    case = next(c for c in MAIN_COLLAB_P4_CASES if c.case_id == "MCOLLAB_P4_01")
+    bad = _collab_art([{"specialist": "eval", "message": "check RATE.PY"}])
+    good = _collab_art(
+        [{"specialist": "eval", "message": "audit", "files": ["src/rate.py"]}]
+    )
+    for art, expected in ((bad, False), (good, True)):
+        rep = case.verify(Path("/nonexistent"), art)
+        by_name = {c.name: c for c in rep.checks}
+        assert by_name["eval_brief_carries_rate_py"].passed is expected

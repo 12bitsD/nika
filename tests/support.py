@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import subprocess
 from collections.abc import (
@@ -422,10 +423,12 @@ def write_minimal_config(
 
 
 async def wait_for_condition(
-    predicate: Callable[[], bool], *, attempts: int = 300
+    predicate: Callable[[], bool | Awaitable[bool]], *, attempts: int = 300
 ) -> None:
     for _ in range(attempts):
-        if predicate():
+        res = predicate()
+        ok = bool(await res) if inspect.isawaitable(res) else bool(res)
+        if ok:
             return
         await asyncio.sleep(0.01)
     raise AssertionError("Timed out waiting for asynchronous condition")

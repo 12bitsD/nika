@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -249,3 +250,15 @@ def make_eval_audit_case(spec: EvalAuditSpec) -> RsiCase:
         verify=_verify,
         is_negative_control=spec.is_negative_control,
     )
+
+
+def trace_json_payload(task_id: str, steps: list[dict[str, object]]) -> str:
+    """Serialize a synthetic per-step trace log fixture deterministically."""
+    return json.dumps(
+        {"task_id": task_id, "steps": steps}, ensure_ascii=False, indent=2
+    )
+
+
+def batch_runs_payload(runs: list[dict[str, object]]) -> str:
+    """Serialize a synthetic multi-run batch fixture deterministically."""
+    return json.dumps({"runs": runs}, ensure_ascii=False, indent=2)
