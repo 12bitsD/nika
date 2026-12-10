@@ -176,6 +176,14 @@ CREATE TABLE IF NOT EXISTS threads (
 );
 CREATE INDEX IF NOT EXISTS tasks_thread_specialist_idx
     ON tasks(thread_key, specialist) WHERE kind != 'consult';
+CREATE INDEX IF NOT EXISTS tasks_card_agent_latest_idx
+    ON tasks(thread_key, specialist, created_at)
+    WHERE kind != 'consult';
+CREATE INDEX IF NOT EXISTS tasks_specialist_queue_idx
+    ON tasks(specialist, status, kind, created_at);
+CREATE INDEX IF NOT EXISTS tasks_session_nonconsult_idx
+    ON tasks(session_id, created_at)
+    WHERE kind != 'consult';
 
 CREATE VIRTUAL TABLE IF NOT EXISTS trace_search_fts USING fts5(
     task_id UNINDEXED,
@@ -348,7 +356,8 @@ _INSERT_TASK_SQL = (
     "INSERT INTO tasks(task_id, session_id, parent_task_id, origin_event_id, "
     "origin_call_id, thread_key, kind, specialist, depth, status, report_status, "
     "prompt, reply_target_json, summary, final_message_id, created_at, updated_at) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, ?, ?)"
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, ?, ?) "
+    "RETURNING *"
 )
 
 
@@ -613,7 +622,7 @@ class NikaLedger:
         session_id: str | None = None,
     ) -> TaskRecord:
         task_id = new_id("task")
-        self._conn.execute(
+        row = self._conn.execute(
             _INSERT_TASK_SQL,
             (
                 task_id,
@@ -631,8 +640,10 @@ class NikaLedger:
                 now,
                 now,
             ),
-        )
-        return self._require_task_locked(task_id)
+        ).fetchone()
+        if row is None:
+            raise LookupError(f"Task insert returned no row: {task_id}")
+        return _row_to_task(row)
 
     def _resident_session_id_locked(
         self, conn: sqlite3.Connection, *, thread_key: str, specialist: str
@@ -1287,9 +1298,9 @@ class NikaLedger:
             next_status = _SETTLE_STATUS.get(
                 task.report_status, TaskStatus.DONE
             )
-            conn.execute(
+            updated = conn.execute(
                 "UPDATE tasks SET status = ?, summary = ?, final_message_id = ?, "
-                "updated_at = ? WHERE task_id = ?",
+                "updated_at = ? WHERE task_id = ? RETURNING *",
                 (
                     next_status.value,
                     content or task.summary,
@@ -1297,7 +1308,7 @@ class NikaLedger:
                     now,
                     task_id,
                 ),
-            )
+            ).fetchone()
             if (
                 policy.promote_handoff
                 and next_status == TaskStatus.DONE
@@ -1313,7 +1324,9 @@ class NikaLedger:
                 )
             elif policy.release_thread:
                 self._update_thread_on_settle_locked(task, next_status, now)
-            return self._require_task_locked(task_id)
+            if updated is None:
+                raise LookupError(f"Task not found: {task_id}")
+            return _row_to_task(updated)
 
     def _settle_handoff_thread_locked(
         self, task: TaskRecord, now: str
