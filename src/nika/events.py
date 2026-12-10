@@ -186,7 +186,7 @@ class UnifiedPreviewBridge:
         self._store = store
         self._last_emitted_tool_step = 0
         self._requested_tool_step = 0
-        self._trace_lock = asyncio.Lock()
+        self._trace_task: asyncio.Task[None] | None = None
         self._loop = asyncio.get_running_loop()
         self._lock = threading.Lock()
         self._flush_lock = asyncio.Lock()
@@ -333,24 +333,25 @@ class UnifiedPreviewBridge:
         with self._lock:
             if self._closed or self._loop.is_closed():
                 return
-        self._loop.create_task(self._emit_settled_tools_safe(upto_step))
+        self._request_settled_tools(upto_step)
 
-    async def _emit_settled_tools_safe(self, upto_step: int) -> None:
+    def _request_settled_tools(self, upto_step: int) -> None:
         self._requested_tool_step = max(self._requested_tool_step, upto_step)
-        if self._trace_lock.locked():
+        if self._trace_task is not None and not self._trace_task.done():
             return
-        try:
-            async with self._trace_lock:
-                while self._last_emitted_tool_step < self._requested_tool_step:
-                    target = self._requested_tool_step
-                    try:
-                        await self._emit_settled_tools(target)
-                    finally:
-                        self._last_emitted_tool_step = max(
-                            self._last_emitted_tool_step, target
-                        )
-        except Exception:  # noqa: BLE001
-            logger.debug("Settled tool step emit skipped", exc_info=True)
+        self._trace_task = asyncio.create_task(self._drain_tool_steps())
+
+    async def _drain_tool_steps(self) -> None:
+        while self._last_emitted_tool_step < self._requested_tool_step:
+            target = self._requested_tool_step
+            try:
+                await self._emit_settled_tools(target)
+            except Exception:  # noqa: BLE001
+                logger.debug("Settled tool step emit skipped", exc_info=True)
+            finally:
+                self._last_emitted_tool_step = max(
+                    self._last_emitted_tool_step, target
+                )
 
     @staticmethod
     def _map_preview(
@@ -420,4 +421,6 @@ class UnifiedPreviewBridge:
                 self._drainer = None
             if self.card_bridge is not None:
                 await self.card_bridge.flush()
-            await self._emit_settled_tools_safe(10_000)
+            self._request_settled_tools(10_000)
+            if self._trace_task is not None:
+                await self._trace_task
