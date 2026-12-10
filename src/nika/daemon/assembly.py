@@ -577,13 +577,24 @@ def _register_configured_wiki_tools(
     cfg: NikaConfig,
     wiki_registry: WikiRegistry | None,
 ) -> None:
-    if "work" in cfg.wikis and "personal" in cfg.wikis:
+    if cfg.wikis:
         register_wiki_tool(
             runtime,
             WikiMount(
-                work=cfg.wikis["work"].root_path,
-                personal=cfg.wikis["personal"].root_path,
+                work=(
+                    cfg.wikis["work"].root_path
+                    if "work" in cfg.wikis
+                    else None
+                ),
+                personal=(
+                    cfg.wikis["personal"].root_path
+                    if "personal" in cfg.wikis
+                    else None
+                ),
                 scratch_roots=(cfg.workspace.scratch_root,),
+                repos={
+                    name: repo.root_path for name, repo in cfg.wikis.items()
+                },
             ),
         )
     if wiki_registry is not None:
@@ -775,7 +786,7 @@ def _tool_backend_hint(tool: str) -> str:
     if tool in {"write", "edit", "grep", "bash"}:
         return "configure workspace.roots"
     if tool == "wiki":
-        return "configure both [wiki.work] and [wiki.personal]"
+        return "configure at least one [wiki.<name>] repository"
     if tool in {"wiki_locate", "wiki_read", "wiki_propose_or_write"}:
         return "configure at least one [wiki.<name>] repository"
     if tool == "feishu_doc":

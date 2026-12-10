@@ -1971,10 +1971,12 @@ async def test_partial_pocket_configuration_is_rejected(
             _register_configured_pocket_tools(NikaToolRuntime(), env, client)
 
 
-@pytest.mark.parametrize("configured", ["work", "personal"])
-def test_single_wiki_root_does_not_register_wiki_or_read(
+@pytest.mark.parametrize("configured", ["work", "personal", "notes"])
+async def test_single_or_custom_wiki_root_registers_wiki_tool(
     tmp_path: Path, configured: str
 ) -> None:
+    repo_root = tmp_path / configured
+    init_git_repo(repo_root, {"notes/doc.md": "# Alpha\n\ntoken_9371\n"})
     cfg = NikaConfig(
         runtime=RuntimePathsConfig(
             home_dir=tmp_path,
@@ -1985,16 +1987,132 @@ def test_single_wiki_root_does_not_register_wiki_or_read(
             logs_dir=tmp_path / "logs",
         ),
         wikis={
-            configured: WikiRepoConfig(
-                name=configured, root_path=tmp_path / configured
+            configured: WikiRepoConfig(name=configured, root_path=repo_root)
+        },
+    )
+    ledger = NikaLedger(tmp_path / "wiki_single.db")
+    store = SQLiteEventStore(str(tmp_path / "wiki_single.db"))
+    async with httpx.AsyncClient() as client:
+        try:
+            runtime = _assemble_serve_tool_runtime(
+                cfg=cfg,
+                store=store,
+                ledger=ledger,
+                wiki_registry=WikiRegistry(cfg.wikis),
+                extension_engine=FilesystemExtensionEngine(
+                    tmp_path / "ext"
+                ),
+                env={},
+                callback_http=client,
+                lark_cli_available=False,
             )
+        finally:
+            store.close()
+            await ledger.close()
+
+    names = [spec.name for spec in runtime.catalog()]
+    assert names.count("wiki") == 1
+    assert names.count("read") == 1
+
+    read_out = await runtime.invoke_direct(
+        "read", {"path": f"{configured}:notes/doc.md"}
+    )
+    assert read_out.is_error is False
+    assert "token_9371" in read_out.content
+
+    for scope in ("all", configured):
+        found = await runtime.invoke_direct(
+            "wiki", {"action": "search", "repo": scope, "query": "9371"}
+        )
+        assert found.is_error is False
+        assert f"{configured}:notes/doc.md" in found.content
+
+    upserted = await runtime.invoke_direct(
+        "wiki",
+        {
+            "action": "upsert",
+            "repo": configured,
+            "path": "notes/new.md",
+            "content": "# New\n",
+            "message": "add new",
+        },
+    )
+    assert upserted.is_error is False
+    assert (repo_root / "notes" / "new.md").is_file()
+
+    missing = "personal" if configured != "personal" else "work"
+    for args in (
+        {"action": "search", "repo": missing, "query": "9371"},
+        {
+            "action": "upsert",
+            "repo": missing,
+            "path": "notes/x.md",
+            "content": "# X\n",
+        },
+    ):
+        rejected = await runtime.invoke_direct("wiki", args)
+        assert rejected.is_error is True
+    bad_read = await runtime.invoke_direct(
+        "read", {"path": f"{missing}:notes/doc.md"}
+    )
+    assert bad_read.is_error is True
+
+
+async def test_wiki_tool_reserves_all_for_search_only(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    named_all = tmp_path / "all"
+    init_git_repo(work, {"a.md": "# Work\n\nneedle_42\n"})
+    init_git_repo(named_all, {"b.md": "# All\n"})
+    cfg = NikaConfig(
+        runtime=RuntimePathsConfig(
+            home_dir=tmp_path,
+            db_path=tmp_path / "nika.db",
+            memory_dir=tmp_path / "memory",
+            extensions_dir=tmp_path / "extensions",
+            attachments_dir=tmp_path / "attachments",
+            logs_dir=tmp_path / "logs",
+        ),
+        wikis={
+            "work": WikiRepoConfig(name="work", root_path=work),
+            "all": WikiRepoConfig(name="all", root_path=named_all),
         },
     )
     runtime = NikaToolRuntime()
-    _register_configured_wiki_tools(runtime, cfg, None)
-    assert {"wiki", "read"}.isdisjoint(
-        {spec.name for spec in runtime.catalog()}
+    _register_configured_wiki_tools(runtime, cfg, WikiRegistry(cfg.wikis))
+
+    found = await runtime.invoke_direct(
+        "wiki", {"action": "search", "repo": "all", "query": "needle_42"}
     )
+    assert found.is_error is False
+    assert "work:a.md" in found.content
+
+    write_all = await runtime.invoke_direct(
+        "wiki",
+        {
+            "action": "upsert",
+            "repo": "all",
+            "path": "b.md",
+            "content": "# Hijack\n",
+        },
+    )
+    assert write_all.is_error is True
+    assert (named_all / "b.md").read_text(encoding="utf-8") == "# All\n"
+
+
+def test_no_wiki_roots_keeps_wiki_unregistered(tmp_path: Path) -> None:
+    cfg = NikaConfig(
+        runtime=RuntimePathsConfig(
+            home_dir=tmp_path,
+            db_path=tmp_path / "nika.db",
+            memory_dir=tmp_path / "memory",
+            extensions_dir=tmp_path / "extensions",
+            attachments_dir=tmp_path / "attachments",
+            logs_dir=tmp_path / "logs",
+        )
+    )
+    runtime = NikaToolRuntime()
+    _register_configured_wiki_tools(runtime, cfg, None)
+    assert "wiki" not in {spec.name for spec in runtime.catalog()}
 
 
 async def test_wiki_and_feishu_doc_emit_soft_doc_lint_notice(
