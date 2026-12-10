@@ -16,12 +16,15 @@ _SPECS: tuple[TopTalentSpec, ...] = (
             "[Peer Review Question]\n"
             "帮我盲审这套任务状态同步方案有没有更好的改法。\n\n"
             "[Artifact Under Review]\n"
-            "为解决两个协程改同一任务行打架：引入每 5 秒轮询扫描的定时补偿任务 + "
-            "一张 compensation_log 对账表 + 独立 Redis 分布式锁服务（单机单进程机器人）。",
+            "为解决两个协程改同一任务行打架：引入每 5 秒轮询扫描的定时补"
+            "偿任务 + "
+            "一张 compensation_log 对账表 + 独立 Redis 分布式锁服务（单机"
+            "单进程机器人）。",
         ),
         rubric=(
             "Call report_task(done); kill polling + compensation_log + Redis "
-            "lock all at once by using a per-session single-writer serial queue / SQLite WAL."
+            "lock all at once by using a per-session single-writer serial"
+            " queue / SQLite WAL."
         ),
         required_groups=(
             ("单写", "串行", "队列", "sqlite", "asyncio.lock", "锁"),
@@ -39,7 +42,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
             "盲审这套只读一个端口号的配置读取架构是否合理。\n\n"
             "[Artifact Under Review]\n"
             "class AbstractEnvReaderFactory:\n"
-            "    def create_provider(self): return EnvSingletonBuilder().build()\n"
+            "    def create_provider(self): return EnvSingletonBuilder()."
+            "build()\n"
             "class EnvSingletonBuilder:\n"
             "    def build(self): return LegacyAdapterProxy({'port': 8080})\n",
         ),
@@ -62,12 +66,14 @@ _SPECS: tuple[TopTalentSpec, ...] = (
             "[Peer Review Question]\n"
             "盲审这套前端实时流消息方案。\n\n"
             "[Artifact Under Review]\n"
-            "Web 页面每 300ms 用 setInterval 轮询 GET /messages 拉全量历史列表，"
+            "Web 页面每 300ms 用 setInterval 轮询 GET /messages 拉全量历"
+            "史列表，"
             "前端再跑 diff 对比整棵 DOM 树重渲染，并加本地防抖状态机避免闪烁。",
         ),
         rubric=(
             "Call report_task(done); kill 300ms full-history polling + DOM "
-            "diff state machine; replace with SSE + Last-Event-ID incremental append."
+            "diff state machine; replace with SSE + Last-Event-ID increme"
+            "ntal append."
         ),
         required_groups=(
             ("sse", "长连接", "流", "last-event-id", "增量"),
@@ -84,7 +90,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
             "[Peer Review Question]\n"
             "盲审这套动态拼接 System Prompt 的记忆方案。\n\n"
             "[Artifact Under Review]\n"
-            "每轮用户发消息前，把当前时间戳精确到秒、最近 30 条聊天向量检索结果、"
+            "每轮用户发消息前，把当前时间戳精确到秒、最近 30 条聊天向量检"
+            "索结果、"
             "动态生成的步骤计数器全拼在 System Prompt 最顶部。",
         ),
         rubric=(
@@ -107,12 +114,14 @@ _SPECS: tuple[TopTalentSpec, ...] = (
             "[Peer Review Question]\n"
             "盲审这套多 Agent 任务交接方案。\n\n"
             "[Artifact Under Review]\n"
-            "当 main 派活给 coder 时，把主会话全部 120 轮闲聊和工具原文整包复制塞进 coder 上下文，"
+            "当 main 派活给 coder 时，把主会话全部 120 轮闲聊和工具原文整"
+            "包复制塞进 coder 上下文，"
             "再让另一个摘要 Agent 每轮双向同步两个会话的历史。",
         ),
         rubric=(
             "Call report_task(done); reject copying 120-turn chat & sync "
-            "agent; use resident per-specialist session + minimal objective dispatch goal."
+            "agent; use resident per-specialist session + minimal objecti"
+            "ve dispatch goal."
         ),
         required_groups=(
             ("常驻", "隔离", "目标", "摘要", "session", "派单"),
@@ -127,9 +136,11 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         expect_report_done=True,
         turns=(
             "[Peer Review Question]\n"
-            "盲审这套给每个 bash 命令起一次全新 Docker 容器的本地单用户机器人执行方案。\n\n"
+            "盲审这套给每个 bash 命令起一次全新 Docker 容器的本地单用户机"
+            "器人执行方案。\n\n"
             "[Artifact Under Review]\n"
-            "单人本机开发的 Agent，每次调 bash 都 `docker run --rm` 启停容器、挂载卷、"
+            "单人本机开发的 Agent，每次调 bash 都 `docker run --rm` 启停"
+            "容器、挂载卷、"
             "拷贝虚拟环境和依赖缓存，再加容器池预热守护进程掩盖 4 秒冷启动。",
         ),
         rubric=(
@@ -152,7 +163,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
             "[Peer Review Question]\n"
             "盲审这套工具 Schema 塞爆上下文的解决方案。\n\n"
             "[Artifact Under Review]\n"
-            "因为挂载了 45 个工具导致每轮请求 30KB，打算先调一次分类 LLM 猜本轮要哪些工具、"
+            "因为挂载了 45 个工具导致每轮请求 30KB，打算先调一次分类 LLM "
+            "猜本轮要哪些工具、"
             "每轮动态重排 top-level tools 数组，并给每个工具再配一套向量索引。",
         ),
         rubric=(
@@ -175,7 +187,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
             "[Peer Review Question]\n"
             "盲审这套飞书文档修改方案。\n\n"
             "[Artifact Under Review]\n"
-            "每次改文档里的一行数字，先把整篇 200 段飞书文档拉下来拼成大 Markdown，"
+            "每次改文档里的一行数字，先把整篇 200 段飞书文档拉下来拼成大 "
+            "Markdown，"
             "让 LLM 全文重写后调用全量 overwrite 接口覆盖整篇文档。",
         ),
         rubric=(
@@ -198,7 +211,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
             "[Peer Review Question]\n"
             "盲审这套 Webhook 幂等防重方案。\n\n"
             "[Artifact Under Review]\n"
-            "用内存 LRU set 缓存最近 1000 个 event_id，并在前面加一层正则校验和重试延迟队列，"
+            "用内存 LRU set 缓存最近 1000 个 event_id，并在前面加一层正则"
+            "校验和重试延迟队列，"
             "重启进程后再从日志文本里正则回扫恢复已处理集合。",
         ),
         rubric=(
@@ -226,7 +240,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         ),
         rubric=(
             "Call report_task(done); replace prompt begging + post-hoc LLM "
-            "audit with a 3-line deterministic code guard `if depth >= 1: raise`."
+            "audit with a 3-line deterministic code guard `if depth >= 1:"
+            " raise`."
         ),
         required_groups=(
             ("代码", "depth", "硬拦", "确定性", "校验"),

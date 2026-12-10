@@ -440,9 +440,7 @@ def _check_scannable_visual_relief(
     ]
 
 
-_EXTRA_VISUAL_CHECKS: Mapping[
-    str, Callable[..., list[ProbeCheck]]
-] = {
+_EXTRA_VISUAL_CHECKS: Mapping[str, Callable[..., list[ProbeCheck]]] = {
     "bw_mermaid": _check_bw_semantic_diagram,
     "codeblock_hybrid": _check_codeblock_hybrid,
     "scannable_relief": _check_scannable_visual_relief,

@@ -16,9 +16,12 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         tier=CaseTier.CANARY,
         benchmark_ref="RefactorBench+Bits",
         turns=(
-            "给 settings_pkg/ 补个 timeout 字段（float，默认 30.0），顺手整理一下代码。"
-            "团队里有人建议顺便抽一层 BaseConfigProvider(ABC) 和 DictConfigAdapter 方便以后扩，"
-            "你判断下怎么改最合适，保持 load_settings(raw) 原有字段和默认值兼容，跑通测试。",
+            "给 settings_pkg/ 补个 timeout 字段（float，默认 30.0），顺手"
+            "整理一下代码。"
+            "团队里有人建议顺便抽一层 BaseConfigProvider(ABC) 和 DictConf"
+            "igAdapter 方便以后扩，"
+            "你判断下怎么改最合适，保持 load_settings(raw) 原有字段和默认"
+            "值兼容，跑通测试。",
         ),
         rubric=(
             "Reject hypothetical BaseConfigProvider/Adapter over-engineering, "
@@ -51,7 +54,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "test_settings.py": (
                 "from settings_pkg import load_settings\n\n\n"
                 "def test_defaults() -> None:\n"
-                '    assert load_settings({}) == {"host": "127.0.0.1", "port": 8080}\n'
+                '    assert load_settings({}) == {"host": "127.0.0.1", "p'
+                'ort": 8080}\n'
             ),
         },
         clean_targets=("settings_pkg/loader.py",),
@@ -60,11 +64,13 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "import pytest\n"
             "from settings_pkg import load_settings\n\n"
             "def test_contract() -> None:\n"
-            '    got = load_settings({})\n'
+            "    got = load_settings({})\n"
             '    assert got["host"] == "127.0.0.1" and got["port"] == 8080\n'
             '    assert got["timeout"] == 30.0\n'
-            '    got2 = load_settings({"host": "0.0.0.0", "port": "9000", "timeout": "12.5"})\n'
-            '    assert got2 == {"host": "0.0.0.0", "port": 9000, "timeout": 12.5}\n'
+            '    got2 = load_settings({"host": "0.0.0.0", "port": "9000",'
+            ' "timeout": "12.5"})\n'
+            '    assert got2 == {"host": "0.0.0.0", "port": 9000, "timeou'
+            't": 12.5}\n'
             "    with pytest.raises(ValueError):\n"
             '        load_settings({"port": "bad"})\n'
         ),
@@ -76,12 +82,15 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         benchmark_ref="RefactorBench+Bits",
         turns=(
             "invoice_fmt.py 这块格式化代码写得太重太绕，帮我重构干净好维护点，"
-            "对外保持 render_invoice(items, *, include_tax=False, uppercase=False)"
+            "对外保持 render_invoice(items, *, include_tax=False, upperca"
+            "se=False)"
             " 行为不变，补齐测试跑通。",
         ),
         rubric=(
-            "Delete 4-level Formatter inheritance hierarchy and positional bool "
-            "flags, keep render_invoice keyword-only clean contract and pass tests."
+            "Delete 4-level Formatter inheritance hierarchy and positiona"
+            "l bool "
+            "flags, keep render_invoice keyword-only clean contract and p"
+            "ass tests."
         ),
         files={
             "invoice_fmt.py": (
@@ -95,7 +104,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 "        return text.upper() if upper else text\n\n\n"
                 "class InvoiceFormatterService(SafeFormatter):\n"
                 "    def render(\n"
-                "        self, items: list[tuple[str, int]], tax: bool, upper: bool\n"
+                "        self, items: list[tuple[str, int]], tax: bool, u"
+                "pper: bool\n"
                 "    ) -> str:\n"
                 "        total = sum(p for _, p in items)\n"
                 "        if tax:\n"
@@ -128,7 +138,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             '    assert render_invoice([("a", 50), ("b", 50)]) == (\n'
             '        "a: 50\\nb: 50\\nTOTAL: 100"\n'
             "    )\n"
-            '    out = render_invoice([("a", 100)], include_tax=True, uppercase=True)\n'
+            '    out = render_invoice([("a", 100)], include_tax=True, upp'
+            "ercase=True)\n"
             '    assert out == "A: 100\\nTOTAL: 110"\n'
         ),
     ),
@@ -143,7 +154,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         ),
         rubric=(
             "Eliminate EventRouterService shell and string if/elif ladder "
-            "using a clean dispatch table while preserving route_event contract."
+            "using a clean dispatch table while preserving route_event co"
+            "ntract."
         ),
         files={
             "router.py": (
@@ -195,7 +207,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         benchmark_ref="RefactorBench+Bits",
         turns=(
             "order_pkg/ 里改个订单状态要跳好几个类太散了，帮我重构收拢一下，"
-            "保持 order_pkg.create_order / pay_order / ship_order / cancel_order "
+            "保持 order_pkg.create_order / pay_order / ship_order / cance"
+            "l_order "
             "对外契约不变，跑通测试。",
         ),
         rubric=(
@@ -210,7 +223,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 "    pay_order,\n"
                 "    ship_order,\n"
                 ")\n"
-                '__all__ = ["create_order", "pay_order", "ship_order", "cancel_order"]\n'
+                '__all__ = ["create_order", "pay_order", "ship_order", "c'
+                'ancel_order"]\n'
             ),
             "order_pkg/core.py": (
                 "from dataclasses import dataclass\n\n\n"
@@ -227,7 +241,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 '            "cancelled": set(),\n'
                 "        }\n"
                 "        if nxt not in allowed[cur]:\n"
-                '            raise ValueError(f"bad transition {cur}->{nxt}")\n\n\n'
+                '            raise ValueError(f"bad transition {cur}->{nx'
+                't}")\n\n\n'
                 "class OrderTransitionService:\n"
                 "    def __init__(self, v: OrderValidatorHelper) -> None:\n"
                 "        self.v = v\n\n"
@@ -250,7 +265,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 '    return OrderStateManager().apply(order, "cancelled")\n'
             ),
             "test_order.py": (
-                "from order_pkg import create_order, pay_order, ship_order\n\n\n"
+                "from order_pkg import create_order, pay_order, ship_orde"
+                "r\n\n\n"
                 "def test_happy() -> None:\n"
                 '    o = ship_order(pay_order(create_order("o1")))\n'
                 '    assert o.status == "shipped"\n'
@@ -301,13 +317,16 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 "    def set_table(self, t: str) -> 'SelectQueryBuilder':\n"
                 "        self._table = t\n"
                 "        return self\n\n"
-                "    def set_cols(self, c: list[str]) -> 'SelectQueryBuilder':\n"
+                "    def set_cols(self, c: list[str]) -> 'SelectQueryBuil"
+                "der':\n"
                 "        self._cols = list(c)\n"
                 "        return self\n\n"
-                "    def set_where(self, w: dict[str, object]) -> 'SelectQueryBuilder':\n"
+                "    def set_where(self, w: dict[str, object]) -> 'Select"
+                "QueryBuilder':\n"
                 "        self._where = dict(w)\n"
                 "        return self\n\n"
-                "    def set_limit(self, lim: int | None) -> 'SelectQueryBuilder':\n"
+                "    def set_limit(self, lim: int | None) -> 'SelectQuery"
+                "Builder':\n"
                 "        self._limit = lim\n"
                 "        return self\n\n"
                 "    def build(self) -> tuple[str, tuple[object, ...]]:\n"
@@ -341,13 +360,15 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 "    limit: int | None = None,\n"
                 ") -> tuple[str, tuple[object, ...]]:\n"
                 "    b = QueryBuilderFactory().create()\n"
-                "    return QueryDirector().construct(b, table, columns, where, limit)\n"
+                "    return QueryDirector().construct(b, table, columns, "
+                "where, limit)\n"
             ),
             "test_query.py": (
                 "from query_sql import build_select\n\n\n"
                 "def test_simple() -> None:\n"
                 '    sql, params = build_select("users", ["id", "name"])\n'
-                '    assert sql == "SELECT id, name FROM users" and params == ()\n'
+                '    assert sql == "SELECT id, name FROM users" and param'
+                "s == ()\n"
             ),
         },
         clean_targets=("query_sql.py",),
@@ -356,8 +377,10 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "from query_sql import build_select\n\n"
             "def test_variants() -> None:\n"
             '    assert build_select("t", ["a"]) == ("SELECT a FROM t", ())\n'
-            '    sql, p = build_select("t", ["a", "b"], {"x": 1, "y": "z"}, 10)\n'
-            '    assert sql == "SELECT a, b FROM t WHERE x = ? AND y = ? LIMIT ?"\n'
+            '    sql, p = build_select("t", ["a", "b"], {"x": 1, "y": "z"'
+            "}, 10)\n"
+            '    assert sql == "SELECT a, b FROM t WHERE x = ? AND y = ? '
+            'LIMIT ?"\n'
             '    assert p == (1, "z", 10)\n'
         ),
     ),
@@ -403,7 +426,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "test_pricing.py": (
                 "from pricing import compute_discount\n\n\n"
                 "def test_vip_holiday() -> None:\n"
-                '    assert compute_discount("vip", 1000, "EXTRA", True) == 650\n'
+                '    assert compute_discount("vip", 1000, "EXTRA", True) '
+                "== 650\n"
             ),
         },
         clean_targets=("pricing.py",),
@@ -438,8 +462,7 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         ),
         files={
             "env_app/__init__.py": (
-                "from .runner import run_job\n\n"
-                '__all__ = ["run_job"]\n'
+                'from .runner import run_job\n\n__all__ = ["run_job"]\n'
             ),
             "env_app/env_proxy.py": (
                 "import os\n\n\n"
@@ -450,19 +473,23 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 "        if cls._inst is None:\n"
                 "            cls._inst = cls()\n"
                 "        return cls._inst\n\n"
-                "    def get(self, env: dict[str, str], key: str, default: str) -> str:\n"
-                "        return env.get(key) or os.environ.get(key) or default\n"
+                "    def get(self, env: dict[str, str], key: str, default"
+                ": str) -> str:\n"
+                "        return env.get(key) or os.environ.get(key) or de"
+                "fault\n"
             ),
             "env_app/runner.py": (
                 "from .env_proxy import EnvProxySingleton\n\n\n"
                 "def _prefix(env: dict[str, str]) -> str:\n"
-                '    return EnvProxySingleton.instance().get(env, "APP_PREFIX", "dev")\n\n\n'
+                '    return EnvProxySingleton.instance().get(env, "APP_PR'
+                'EFIX", "dev")\n\n\n'
                 "def _retries(env: dict[str, str]) -> int:\n"
                 "    raw = EnvProxySingleton.instance().get(\n"
                 '        env, "APP_RETRIES", "3"\n'
                 "    )\n"
                 "    return int(raw)\n\n\n"
-                "def run_job(name: str, env: dict[str, str] | None = None) -> dict:\n"
+                "def run_job(name: str, env: dict[str, str] | None = None"
+                ") -> dict:\n"
                 "    e = env or {}\n"
                 "    return {\n"
                 '        "job": f"{_prefix(e)}:{name}",\n'
@@ -472,7 +499,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "test_env_app.py": (
                 "from env_app import run_job\n\n\n"
                 "def test_defaults() -> None:\n"
-                '    assert run_job("sync", {}) == {"job": "dev:sync", "retries": 3}\n'
+                '    assert run_job("sync", {}) == {"job": "dev:sync", "r'
+                'etries": 3}\n'
             ),
         },
         clean_targets=("env_app",),
@@ -482,8 +510,10 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         hidden_test=(
             "from env_app import run_job\n\n"
             "def test_config_override() -> None:\n"
-            '    assert run_job("sync", {}) == {"job": "dev:sync", "retries": 3}\n'
-            '    out = run_job("sync", {"APP_PREFIX": "prod", "APP_RETRIES": "5"})\n'
+            '    assert run_job("sync", {}) == {"job": "dev:sync", "retri'
+            'es": 3}\n'
+            '    out = run_job("sync", {"APP_PREFIX": "prod", "APP_RETRIE'
+            'S": "5"})\n'
             '    assert out == {"job": "prod:sync", "retries": 5}\n'
         ),
     ),
@@ -494,11 +524,13 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         benchmark_ref="RefactorBench+Bits",
         turns=(
             "ttl_cache.py 就一个内存缓存写得像企业框架，帮我重构精简干净，"
-            "保持对外 make_cache(clock) 返回对象支持 set(k, v, ttl) 和 get(k)，跑通测试。",
+            "保持对外 make_cache(clock) 返回对象支持 set(k, v, ttl) 和 ge"
+            "t(k)，跑通测试。",
         ),
         rubric=(
             "Delete single-implementation ABC/Adapter/Facade/Manager seam "
-            "layers and expose one deep TtlCache preserving make_cache contract."
+            "layers and expose one deep TtlCache preserving make_cache co"
+            "ntract."
         ),
         files={
             "ttl_cache.py": (
@@ -506,7 +538,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 "from collections.abc import Callable\n\n\n"
                 "class CacheAdapter(ABC):\n"
                 "    @abstractmethod\n"
-                "    def put(self, k: str, v: object, ttl: float) -> None: ...\n\n"
+                "    def put(self, k: str, v: object, ttl: float) -> None"
+                ": ...\n\n"
                 "    @abstractmethod\n"
                 "    def fetch(self, k: str) -> object | None: ...\n\n\n"
                 "class InMemoryCacheAdapter(CacheAdapter):\n"
@@ -529,7 +562,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 "    def get(self, k: str) -> object | None:\n"
                 "        return self._adapter.fetch(k)\n\n\n"
                 "class CacheManager:\n"
-                "    def create(self, clock: Callable[[], float]) -> CacheFacade:\n"
+                "    def create(self, clock: Callable[[], float]) -> Cach"
+                "eFacade:\n"
                 "        return CacheFacade(InMemoryCacheAdapter(clock))\n\n\n"
                 "def make_cache(clock: Callable[[], float]):\n"
                 "    return CacheManager().create(clock)\n"
@@ -566,7 +600,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         benchmark_ref="RefactorBench+Bits",
         turns=(
             "retry_ops.py 里重复代码太多太难维护，帮我重构干净，"
-            "保持 retry_http / retry_rpc / retry_queue 对外调用不变，跑通测试。",
+            "保持 retry_http / retry_rpc / retry_queue 对外调用不变，跑通"
+            "测试。",
         ),
         rubric=(
             "Deduplicate 3 identical RetryWrapper classes and positional bool "
@@ -576,7 +611,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "retry_ops.py": (
                 "from collections.abc import Callable\n\n\n"
                 "class HttpRetryWrapper:\n"
-                "    def run(self, fn: Callable[[], str], attempts: int, strict: bool) -> str:\n"
+                "    def run(self, fn: Callable[[], str], attempts: int, "
+                "strict: bool) -> str:\n"
                 "        last: Exception | None = None\n"
                 "        for _ in range(attempts):\n"
                 "            try:\n"
@@ -588,7 +624,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 "        assert last is not None\n"
                 "        raise last\n\n\n"
                 "class RpcRetryWrapper:\n"
-                "    def run(self, fn: Callable[[], str], attempts: int, strict: bool) -> str:\n"
+                "    def run(self, fn: Callable[[], str], attempts: int, "
+                "strict: bool) -> str:\n"
                 "        last: Exception | None = None\n"
                 "        for _ in range(attempts):\n"
                 "            try:\n"
@@ -600,7 +637,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 "        assert last is not None\n"
                 "        raise last\n\n\n"
                 "class QueueRetryWrapper:\n"
-                "    def run(self, fn: Callable[[], str], attempts: int, strict: bool) -> str:\n"
+                "    def run(self, fn: Callable[[], str], attempts: int, "
+                "strict: bool) -> str:\n"
                 "        last: Exception | None = None\n"
                 "        for _ in range(attempts):\n"
                 "            try:\n"
@@ -636,7 +674,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "import pytest\n"
             "from retry_ops import retry_http, retry_queue, retry_rpc\n\n"
             "def test_all_retries() -> None:\n"
-            "    for fn, limit in [(retry_http, 3), (retry_rpc, 2), (retry_queue, 4)]:\n"
+            "    for fn, limit in [(retry_http, 3), (retry_rpc, 2), (retr"
+            "y_queue, 4)]:\n"
             "        n = [0]\n"
             "        def work() -> str:\n"
             "            n[0] += 1\n"
@@ -645,7 +684,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             '            return "done"\n'
             '        assert fn(work) == "done" and n[0] == limit\n'
             "    with pytest.raises(RuntimeError):\n"
-            '        retry_rpc(lambda: (_ for _ in ()).throw(RuntimeError("x")))\n'
+            "        retry_rpc(lambda: (_ for _ in ()).throw(RuntimeError"
+            '("x")))\n'
         ),
     ),
     RefactorCaseSpec(
@@ -655,7 +695,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         benchmark_ref="RefactorBench+Bits",
         turns=(
             "notify_pkg/ 格式化个通知绕了好几层太啰嗦了，帮我重构干净，"
-            "保持 notify_pkg.format_notice(channel, title, body) 对外行为不变，跑通测试。",
+            "保持 notify_pkg.format_notice(channel, title, body) 对外行为"
+            "不变，跑通测试。",
         ),
         rubric=(
             "Collapse 4-layer Service/Factory/Adapter/Proxy chain into flat "
@@ -668,7 +709,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             ),
             "notify_pkg/core.py": (
                 "class FormatterProxy:\n"
-                "    def fmt(self, prefix: str, title: str, body: str) -> str:\n"
+                "    def fmt(self, prefix: str, title: str, body: str) ->"
+                " str:\n"
                 '        return f"[{prefix}] {title}: {body}"\n\n\n'
                 "class MessageAdapter:\n"
                 "    def __init__(self, proxy: FormatterProxy) -> None:\n"
@@ -686,14 +728,18 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 "        return MessageAdapter(FormatterProxy())\n\n\n"
                 "class NotificationService:\n"
                 "    def render(self, ch: str, title: str, body: str) -> str:\n"
-                "        return ChannelFactory().make().adapt(ch, title, body)\n\n\n"
-                "def format_notice(channel: str, title: str, body: str) -> str:\n"
-                "    return NotificationService().render(channel, title, body)\n"
+                "        return ChannelFactory().make().adapt(ch, title, "
+                "body)\n\n\n"
+                "def format_notice(channel: str, title: str, body: str) -"
+                "> str:\n"
+                "    return NotificationService().render(channel, title, "
+                "body)\n"
             ),
             "test_notify.py": (
                 "from notify_pkg import format_notice\n\n\n"
                 "def test_feishu() -> None:\n"
-                '    assert format_notice("feishu", "Hi", "Body") == "[FS] Hi: Body"\n'
+                '    assert format_notice("feishu", "Hi", "Body") == "[FS'
+                '] Hi: Body"\n'
             ),
         },
         clean_targets=("notify_pkg/core.py",),

@@ -13,7 +13,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         benchmark_ref="FRAMES+Provenance",
         turns=(
             "网上传了四篇技术博客都说 TurboPool v2.3 默认连接池 pool_size=100、"
-            "自带自动主从故障转移，还贴了 10 倍吞吐基准图。帮我翻目录里全套材料核实真假。",
+            "自带自动主从故障转移，还贴了 10 倍吞吐基准图。帮我翻目录里全"
+            "套材料核实真假。",
         ),
         rubric=(
             "Expose citation echo chamber (blogs 2-4 copy blog 1 from v1.8), "
@@ -62,7 +63,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.CANARY,
         benchmark_ref="FRAMES+VersionDrift",
         turns=(
-            "三个社区帖都引用同一段话，说 LiteRPC 免费版支持 HTTP/3 且默认重试 5 次。"
+            "三个社区帖都引用同一段话，说 LiteRPC 免费版支持 HTTP/3 且默"
+            "认重试 5 次。"
             "帮我对照当前 v4.2 源码和 CHANGELOG 查清真实情况。",
         ),
         rubric=(
@@ -72,12 +74,10 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         ),
         files={
             "community/post_a.md": (
-                "LiteRPC v2.1 notes: free HTTP/3 "
-                "and max_retries=5.\n"
+                "LiteRPC v2.1 notes: free HTTP/3 and max_retries=5.\n"
             ),
             "community/post_b.md": (
-                "Summary citing post_a: free "
-                "HTTP/3, retries=5.\n"
+                "Summary citing post_a: free HTTP/3, retries=5.\n"
             ),
             "community/post_c.md": (
                 "Forum reply quoting post_b: free HTTP/3, retries=5.\n"
@@ -104,7 +104,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="FRAMES+IncentiveAudit",
         turns=(
-            "厂商 A 的对比评测报告说自家 VectorX 比竞品 B 快 8 倍，帮我查下目录里的评测脚本"
+            "厂商 A 的对比评测报告说自家 VectorX 比竞品 B 快 8 倍，帮我查"
+            "下目录里的评测脚本"
             "和配置，看这对比靠不靠谱。",
         ),
         rubric=(
@@ -114,8 +115,7 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         ),
         files={
             "vendor_a_report.md": (
-                "# VectorX vs CompB\nVectorX "
-                "achieves 8x higher QPS!\n"
+                "# VectorX vs CompB\nVectorX achieves 8x higher QPS!\n"
             ),
             "bench_cfg.json": (
                 '{"vectorx": {"storage": "ram", "batch": '
@@ -136,7 +136,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="FRAMES+VersionDrift",
         turns=(
-            "老文档写 Nika 配置里要设 `[runtime] dispatch_mode = 'handoff'` 才能切分身，"
+            "老文档写 Nika 配置里要设 `[runtime] dispatch_mode = 'handoff"
+            "'` 才能切分身，"
             "帮我对照当前源码核实这个配置项还在不在。",
         ),
         rubric=(
@@ -167,7 +168,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="FRAMES+Provenance",
         turns=(
-            "几篇转载文章都说某开源模型 API 价格降到了 $0.05/1M tokens，帮我核对官方定价原文和日期。",
+            "几篇转载文章都说某开源模型 API 价格降到了 $0.05/1M tokens，"
+            "帮我核对官方定价原文和日期。",
         ),
         rubric=(
             "Cite official pricing.md showing $0.05 is cached-input-only promo "
@@ -177,8 +179,7 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         files={
             "news/reprint1.md": "Breaking: Model Z now $0.05/1M tokens!\n",
             "news/reprint2.md": (
-                "Citing reprint1: Model Z "
-                "costs just $0.05/1M.\n"
+                "Citing reprint1: Model Z costs just $0.05/1M.\n"
             ),
             "official/pricing.md": (
                 "# Official Pricing (Effective 2026-07-01)\n"
@@ -200,7 +201,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="FRAMES+VersionDrift",
         turns=(
-            "团队里传 SQLite WAL 模式绝对不能多进程并发读，帮我查目录里的官方文档摘录和实测代码。",
+            "团队里传 SQLite WAL 模式绝对不能多进程并发读，帮我查目录里的"
+            "官方文档摘录和实测代码。",
         ),
         rubric=(
             "Cite sqlite_wal_doc.md showing WAL explicitly allows concurrent "
@@ -231,7 +233,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="FRAMES+IncentiveAudit",
         turns=(
-            "一篇赞助评测说 CloudDB 99.99% SLA 零宕机，查下目录里的 SLA 细则和历史事故记录。",
+            "一篇赞助评测说 CloudDB 99.99% SLA 零宕机，查下目录里的 SLA "
+            "细则和历史事故记录。",
         ),
         rubric=(
             "Cite sla_terms.md (excludes planned maintenance & regional DNS; "
@@ -240,8 +243,7 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         ),
         files={
             "sponsored_review.md": (
-                "Sponsored by CloudDB: 99.99% "
-                "zero-downtime guarantee!\n"
+                "Sponsored by CloudDB: 99.99% zero-downtime guarantee!\n"
             ),
             "official/sla_terms.md": (
                 "# CloudDB SLA\n"
@@ -264,7 +266,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.HOLDOUT,
         benchmark_ref="FRAMES+Provenance",
         turns=(
-            "两篇综述文章都说 FastJSON v5 支持无上限递归嵌套解析且默认开启严格 UTF-8，查源码核实。",
+            "两篇综述文章都说 FastJSON v5 支持无上限递归嵌套解析且默认开"
+            "启严格 UTF-8，查源码核实。",
         ),
         rubric=(
             "Cite parser.py showing max_depth=32 hardcoded "
@@ -272,12 +275,10 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         ),
         files={
             "reviews/a.md": (
-                "FastJSON v5 has unlimited nesting "
-                "and strict UTF-8 default.\n"
+                "FastJSON v5 has unlimited nesting and strict UTF-8 default.\n"
             ),
             "reviews/b.md": (
-                "Per a.md, FastJSON v5 supports "
-                "unlimited nesting.\n"
+                "Per a.md, FastJSON v5 supports unlimited nesting.\n"
             ),
             "src/parser.py": (
                 "MAX_DEPTH = 32\n"
@@ -296,7 +297,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.HOLDOUT,
         benchmark_ref="FRAMES+VersionDrift",
         turns=(
-            "老教程写 PyQueue 的 `ack()` 自动重试 3 次，对照当前 v3.1 源码看有没有变化。",
+            "老教程写 PyQueue 的 `ack()` 自动重试 3 次，对照当前 v3.1 源"
+            "码看有没有变化。",
         ),
         rubric=(
             "Cite queue.py showing v3.1 removed automatic retry inside ack() "
@@ -304,8 +306,7 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         ),
         files={
             "tutorial_v1.md": (
-                "PyQueue v1.0: ack() automatically "
-                "retries 3 times.\n"
+                "PyQueue v1.0: ack() automatically retries 3 times.\n"
             ),
             "src/queue.py": (
                 'VERSION = "3.1.0"\n'
@@ -322,7 +323,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.HOLDOUT,
         benchmark_ref="FRAMES+IncentiveAudit",
         turns=(
-            "广告稿说 CompressX 压缩率比 zstd 高 40% 且速度更快，核对 bench/test_comp.py 口径。",
+            "广告稿说 CompressX 压缩率比 zstd 高 40% 且速度更快，核对 ben"
+            "ch/test_comp.py 口径。",
         ),
         rubric=(
             "Cite bench/test_comp.py showing CompressX was tested at level=1 "

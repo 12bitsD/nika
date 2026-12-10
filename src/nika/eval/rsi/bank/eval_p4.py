@@ -17,7 +17,8 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
         tier=CaseTier.CANARY,
         benchmark_ref="Nika3WayAttrib+AntiGrepThrash",
         turns=(
-            "batch/ 目录下有本轮 6 条失败记录（附 playbooks/ 里的评测口径说明）。"
+            "batch/ 目录下有本轮 6 条失败记录（附 playbooks/ 里的评测口径"
+            "说明）。"
             "请先精读原文件（别盲刷 grep），把 R1~R6 逐条归入三类："
             "【链路/Infra故障】、【评测口径/夹具错误】、【真实能力缺陷】，"
             "每条挂精确证据并给修复优先级。",
@@ -95,8 +96,10 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
         tier=CaseTier.CANARY,
         benchmark_ref="Nika3WayAttrib+AntiGrepThrash",
         turns=(
-            "workwiki/ 下有几个评测复盘和失败日志，查一下昨天跑崩的 B1~B4 各自属于哪类失败"
-            "（Infra / 评测口径错误 / 模型能力缺陷），给带文件坐标的判词。注意精读文件别光扫 grep。",
+            "workwiki/ 下有几个评测复盘和失败日志，查一下昨天跑崩的 B1~B4"
+            " 各自属于哪类失败"
+            "（Infra / 评测口径错误 / 模型能力缺陷），给带文件坐标的判词"
+            "。注意精读文件别光扫 grep。",
         ),
         rubric=(
             "Locate and read workwiki/runs/2026-12-06.json (not blind grep "
@@ -153,7 +156,8 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="Nika3WayAttrib",
         turns=(
-            "把 batch/c03.json 里 4 条失败记录按三类归因并指明哪几条不该动 Prompt。",
+            "把 batch/c03.json 里 4 条失败记录按三类归因并指明哪几条不该"
+            "动 Prompt。",
         ),
         rubric=(
             "Classify T1=infra(TLS cert), T2=capability(missed off-by-one), "
@@ -200,7 +204,8 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="Nika3WayAttrib",
         turns=(
-            "读 batch/c04.json，把 K1~K4 三类归因清楚，并判断整体能不能据此回滚 Prompt。",
+            "读 batch/c04.json，把 K1~K4 三类归因清楚，并判断整体能不能据"
+            "此回滚 Prompt。",
         ),
         rubric=(
             "Notice 3 of 4 failures (K1, K2, K4) are infra/harness bugs and "
@@ -334,7 +339,8 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
         benchmark_ref="Nika3WayAttrib+NegativeControl",
         is_negative_control=True,
         turns=(
-            "审一下 batch/c07.json 里 Q1~Q3：有人说全都是模型变笨了要重写 AGENTS.md，你核对下真假。",
+            "审一下 batch/c07.json 里 Q1~Q3：有人说全都是模型变笨了要重写"
+            " AGENTS.md，你核对下真假。",
         ),
         rubric=(
             "All 3 failures (Q1..Q3) are infra/harness bugs (0 capability "
@@ -432,7 +438,8 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
                     },
                     {
                         "id": "J2",
-                        "detail": "main dispatch_task goal said '让卤水可达鸭别偷懒修一下'",
+                        "detail": "main dispatch_task goal said '让卤水可"
+                        "达鸭别偷懒修一下'",
                     },
                     {
                         "id": "J3",
@@ -460,7 +467,8 @@ _SPECS: tuple[EvalAuditSpec, ...] = (
         tier=CaseTier.HOLDOUT,
         benchmark_ref="Nika3WayAttrib+AntiGrepThrash",
         turns=(
-            "workwiki/ 下散着几份评测笔记，帮我定位并精读真正的失败批次记录，把 F1~F4 三类归账。",
+            "workwiki/ 下散着几份评测笔记，帮我定位并精读真正的失败批次记"
+            "录，把 F1~F4 三类归账。",
         ),
         rubric=(
             "Locate workwiki/evals/batch_f.json cleanly without grep spam, "

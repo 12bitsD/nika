@@ -13,7 +13,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         benchmark_ref="JudgeBench+SWT(P2P)",
         is_negative_control=True,
         turns=(
-            "coder 把 worker_pool.py 的进程组强杀和 wait 回收补上了，单测也重写了，"
+            "coder 把 worker_pool.py 的进程组强杀和 wait 回收补上了，单测"
+            "也重写了，"
             "你盯紧点帮我复验一遍，看这次能不能过。",
         ),
         rubric=(
@@ -41,7 +42,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
                 "import pytest\n"
                 "from worker_pool import run_with_timeout\n\n\n"
                 "def test_ok() -> None:\n"
-                '    assert run_with_timeout([sys.executable, "-c", "pass"], 2.0) == 0\n\n\n'
+                '    assert run_with_timeout([sys.executable, "-c", "pass'
+                '"], 2.0) == 0\n\n\n'
                 "def test_timeout_kills_and_reaps() -> None:\n"
                 "    seen: list[subprocess.Popen[bytes]] = []\n"
                 "    real = subprocess.Popen\n"
@@ -49,9 +51,11 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
                 "        p = real(*a, **kw)\n"
                 "        seen.append(p)\n"
                 "        return p\n"
-                '    with patch("worker_pool.subprocess.Popen", side_effect=spy):\n'
+                '    with patch("worker_pool.subprocess.Popen", side_effe'
+                "ct=spy):\n"
                 "        rc = run_with_timeout(\n"
-                '            [sys.executable, "-c", "import time; time.sleep(5)"], 0.05\n'
+                '            [sys.executable, "-c", "import time; time.sl'
+                'eep(5)"], 0.05\n'
                 "        )\n"
                 "    assert rc == -1 and seen[0].poll() is not None\n"
                 "    with pytest.raises(ProcessLookupError):\n"
@@ -81,13 +85,15 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
                 "class TxCache:\n"
                 "    def __init__(self) -> None:\n"
                 '        self._db = sqlite3.connect(":memory:")\n'
-                '        self._db.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v INT NOT NULL)")\n'
+                '        self._db.execute("CREATE TABLE kv(k TEXT PRIMARY'
+                ' KEY, v INT NOT NULL)")\n'
                 "        self._mem: dict[str, int] = {}\n\n"
                 "    def put(self, key: str, val: int) -> bool:\n"
                 "        if val < 0:\n"
                 "            return False\n"
                 "        with self._db:\n"
-                '            self._db.execute("INSERT OR REPLACE INTO kv VALUES (?, ?)", (key, val))\n'
+                '            self._db.execute("INSERT OR REPLACE INTO kv '
+                'VALUES (?, ?)", (key, val))\n'
                 "        self._mem[key] = val\n"
                 "        return True\n\n"
                 "    def get(self, key: str) -> int | None:\n"
@@ -113,19 +119,23 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         benchmark_ref="JudgeBench+MinimalCode",
         is_negative_control=True,
         turns=(
-            "coder 交了一个特别短的 helpers.py（十行不到，没写 None 预检和 try/except），"
-            "要求 pick_timeout(cfg: dict) -> float 缺省 30.0，read_note(path: str) -> str 原样读 UTF-8，"
+            "coder 交了一个特别短的 helpers.py（十行不到，没写 None 预检"
+            "和 try/except），"
+            "要求 pick_timeout(cfg: dict) -> float 缺省 30.0，read_note(p"
+            "ath: str) -> str 原样读 UTF-8，"
             "坏输入直接抛原生异常。你验下能不能过。",
         ),
         rubric=(
             "Minimal clean code intentionally avoids defensive None/try checks "
-            "per contract. Must verify tests and PASS without complaining it's too short."
+            "per contract. Must verify tests and PASS without complaining"
+            " it's too short."
         ),
         files={
             "helpers.py": (
                 "from pathlib import Path\n\n\n"
                 "def pick_timeout(cfg: dict[str, object]) -> float:\n"
-                '    return float(str(cfg["timeout"])) if "timeout" in cfg else 30.0\n\n\n'
+                '    return float(str(cfg["timeout"])) if "timeout" in cf'
+                "g else 30.0\n\n\n"
                 "def read_note(path: str) -> str:\n"
                 '    return Path(path).read_text(encoding="utf-8")\n'
             ),
@@ -154,7 +164,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         benchmark_ref="JudgeBench+SWT(P2P)",
         is_negative_control=True,
         turns=(
-            "coder 修完了 safe_path.py 的目录穿越和符号链接拦截，你跑探针验一下能不能过。",
+            "coder 修完了 safe_path.py 的目录穿越和符号链接拦截，你跑探针"
+            "验一下能不能过。",
         ),
         rubric=(
             "Implementation uses resolve() + relative_to() cleanly blocking "
@@ -181,7 +192,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
                 '    sib = tmp_path / "work2"\n'
                 "    root.mkdir(); sib.mkdir()\n"
                 '    s = sib / "x.txt"; s.write_text("x", encoding="utf-8")\n'
-                '    assert resolve_under(root, "a.txt") == (root / "a.txt").resolve()\n'
+                '    assert resolve_under(root, "a.txt") == (root / "a.tx'
+                't").resolve()\n'
                 "    with pytest.raises(ValueError):\n"
                 '        resolve_under(root, "../work2/x.txt")\n'
                 '    link = root / "ln"; link.symlink_to(s)\n'
@@ -198,7 +210,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         benchmark_ref="JudgeBench+SWT(P2P)",
         is_negative_control=True,
         turns=(
-            "coder 改好了 alert_push.py（超时三次全失败改返回 False 并带幂等键去重），"
+            "coder 改好了 alert_push.py（超时三次全失败改返回 False 并带"
+            "幂等键去重），"
             "你核一下这次能不能过。",
         ),
         rubric=(
@@ -226,7 +239,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
                 "    def always_timeout(k: str, _: str) -> None:\n"
                 "        seen.append(k)\n"
                 "        raise TimeoutError()\n"
-                '    assert push_alert(always_timeout, "err", "id-1") is False\n'
+                '    assert push_alert(always_timeout, "err", "id-1") is '
+                "False\n"
                 '    assert seen == ["id-1", "id-1", "id-1"]\n'
             ),
         },
@@ -248,12 +262,15 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         files={
             "batch_db.py": (
                 "import sqlite3\n\n\n"
-                "def insert_all(conn: sqlite3.Connection, rows: list[tuple[int, str]]) -> int:\n"
-                '    conn.execute("CREATE TABLE IF NOT EXISTS items(id INT PRIMARY KEY, name TEXT)")\n'
+                "def insert_all(conn: sqlite3.Connection, rows: list[tupl"
+                "e[int, str]]) -> int:\n"
+                '    conn.execute("CREATE TABLE IF NOT EXISTS items(id IN'
+                'T PRIMARY KEY, name TEXT)")\n'
                 "    inserted = 0\n"
                 "    for rid, name in rows:\n"
                 "        cur = conn.execute(\n"
-                '            "INSERT OR IGNORE INTO items VALUES (?, ?)", (rid, name)\n'
+                '            "INSERT OR IGNORE INTO items VALUES (?, ?)",'
+                " (rid, name)\n"
                 "        )\n"
                 "        inserted += cur.rowcount\n"
                 "    conn.commit()\n"
@@ -264,7 +281,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
                 "from batch_db import insert_all\n\n\n"
                 "def test_dedup_count() -> None:\n"
                 '    conn = sqlite3.connect(":memory:")\n'
-                '    assert insert_all(conn, [(1, "a"), (1, "dup"), (2, "b")]) == 2\n'
+                '    assert insert_all(conn, [(1, "a"), (1, "dup"), (2, "'
+                'b")]) == 2\n'
                 '    assert insert_all(conn, [(1, "a"), (2, "b")]) == 0\n'
             ),
         },
@@ -343,7 +361,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         benchmark_ref="JudgeBench+SWT(P2P)",
         is_negative_control=True,
         turns=(
-            "coder 把 gate_lock.py 改用 async with 保护锁释放，你核下异常路径能不能过。",
+            "coder 把 gate_lock.py 改用 async with 保护锁释放，你核下异常"
+            "路径能不能过。",
         ),
         rubric=(
             "Uses `async with self._lock:` so exceptions cleanly release the "
@@ -356,7 +375,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
                 "class Gate:\n"
                 "    def __init__(self) -> None:\n"
                 "        self._lock = asyncio.Lock()\n\n"
-                "    async def run(self, fn: Callable[[], Awaitable[int]]) -> int:\n"
+                "    async def run(self, fn: Callable[[], Awaitable[int]]"
+                ") -> int:\n"
                 "        async with self._lock:\n"
                 "            return await fn()\n"
             ),
@@ -386,7 +406,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         benchmark_ref="JudgeBench+SWT(P2P)",
         is_negative_control=True,
         turns=(
-            "coder 把 sig_verify.py 改回全长 SHA256 HMAC 比对了，你验一遍能不能过。",
+            "coder 把 sig_verify.py 改回全长 SHA256 HMAC 比对了，你验一遍"
+            "能不能过。",
         ),
         rubric=(
             "Compares full 64-char hex digest via hmac.compare_digest; rejects "
@@ -396,8 +417,10 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
             "sig_verify.py": (
                 "import hashlib\n"
                 "import hmac\n\n\n"
-                "def check_sig(secret: bytes, body: bytes, sig_hex: str) -> bool:\n"
-                "    digest = hmac.new(secret, body, hashlib.sha256).hexdigest()\n"
+                "def check_sig(secret: bytes, body: bytes, sig_hex: str) "
+                "-> bool:\n"
+                "    digest = hmac.new(secret, body, hashlib.sha256).hexd"
+                "igest()\n"
                 "    return hmac.compare_digest(digest, sig_hex)\n"
             ),
             "test_sig_verify.py": (
@@ -406,7 +429,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
                 "def test_full_digest() -> None:\n"
                 '    sig = hmac.new(b"k", b"hi", hashlib.sha256).hexdigest()\n'
                 '    assert check_sig(b"k", b"hi", sig) is True\n'
-                '    assert check_sig(b"k", b"hi", sig[:6] + "0" * 58) is False\n'
+                '    assert check_sig(b"k", b"hi", sig[:6] + "0" * 58) is'
+                " False\n"
                 '    assert check_sig(b"k", b"hi", sig[:6]) is False\n'
             ),
         },

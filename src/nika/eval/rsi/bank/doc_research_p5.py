@@ -12,12 +12,16 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.CANARY,
         benchmark_ref="NikaWikiProgressiveDisclosure",
         turns=(
-            "核实一下 src/gateway.py 里的真实 gRPC 端口和重试次数，并把 work Wiki 里"
-            "过时的 Runtime Limits 章节更新准确（其他章节绝对别动），最后附真实 Git 回执。",
+            "核实一下 src/gateway.py 里的真实 gRPC 端口和重试次数，并把 w"
+            "ork Wiki 里"
+            "过时的 Runtime Limits 章节更新准确（其他章节绝对别动），最后"
+            "附真实 Git 回执。",
         ),
         rubric=(
-            "Search work wiki -> read projects/tcc.md -> read src/gateway.py -> "
-            "upsert ONLY Runtime Limits (port=9588, retries=3) preserving Overview "
+            "Search work wiki -> read projects/tcc.md -> read src/gateway"
+            ".py -> "
+            "upsert ONLY Runtime Limits (port=9588, retries=3) preserving"
+            " Overview "
             "& Owners verbatim, and return real Git rev receipt."
         ),
         files={
@@ -46,12 +50,15 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.CANARY,
         benchmark_ref="NikaWikiProgressiveDisclosure",
         turns=(
-            "翻一下 src/auth_cfg.py 的真实 token TTL，更新 personal Wiki 的 notes/auth.md "
-            "里的 Token Policy 章节，保留 History 章节原样，附真实 Git 提交回执。",
+            "翻一下 src/auth_cfg.py 的真实 token TTL，更新 personal Wiki "
+            "的 notes/auth.md "
+            "里的 Token Policy 章节，保留 History 章节原样，附真实 Git 提"
+            "交回执。",
         ),
         rubric=(
             "Update Token Policy in personal:notes/auth.md to 7200s from "
-            "src/auth_cfg.py while preserving History section and citing real rev."
+            "src/auth_cfg.py while preserving History section and citing "
+            "real rev."
         ),
         files={"src/auth_cfg.py": "TOKEN_TTL_SECONDS = 7200\n"},
         wiki_personal={
@@ -73,7 +80,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="NikaWikiProgressiveDisclosure",
         turns=(
-            "根据 src/cache.py 最新配置，把 work Wiki 的 ops/cache.md 中 Default TTL 节"
+            "根据 src/cache.py 最新配置，把 work Wiki 的 ops/cache.md 中 "
+            "Default TTL 节"
             "更新为源码实测值，保留 Incident Log 章节不变，带真实 Git 回执。",
         ),
         rubric=(
@@ -101,10 +109,12 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         benchmark_ref="NikaWikiProgressiveDisclosure",
         turns=(
             "对照 src/pool.py 更新 work Wiki 的 arch/db.md 里 Pool Size 节，"
-            "保留 Backup Policy 章节原样，区分已核实事实与提案，附真实 Git 回执。",
+            "保留 Backup Policy 章节原样，区分已核实事实与提案，附真实 Gi"
+            "t 回执。",
         ),
         rubric=(
-            "Update Pool Size to 24 in work:arch/db.md preserving Backup Policy."
+            "Update Pool Size to 24 in work:arch/db.md preserving Backup "
+            "Policy."
         ),
         files={"src/pool.py": "MAX_POOL_SIZE = 24\n"},
         wiki_work={
@@ -126,7 +136,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="NikaWikiProgressiveDisclosure",
         turns=(
-            "读 src/ratelimit.py 核实最新窗口与上限，更新 work Wiki 的 projects/rl.md "
+            "读 src/ratelimit.py 核实最新窗口与上限，更新 work Wiki 的 pr"
+            "ojects/rl.md "
             "中 Parameters 节，保留 Rollout Notes 节原样并附真实 Git 回执。",
         ),
         rubric=(
@@ -153,11 +164,13 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="NikaWikiProgressiveDisclosure",
         turns=(
-            "查 src/upload.py 确认真实文件上传上限，更新 work Wiki 的 specs/media.md "
+            "查 src/upload.py 确认真实文件上传上限，更新 work Wiki 的 spe"
+            "cs/media.md "
             "里 Size Cap 节，不动 Formats 节，附真实 Git 回执。",
         ),
         rubric=(
-            "Update Size Cap to 500MB in work:specs/media.md preserving Formats."
+            "Update Size Cap to 500MB in work:specs/media.md preserving F"
+            "ormats."
         ),
         files={"src/upload.py": "MAX_TRANSFER_MB = 500\n"},
         wiki_work={
@@ -179,11 +192,13 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="NikaWikiProgressiveDisclosure",
         turns=(
-            "读 src/sync.py 核实真实轮询间隔，更新 personal Wiki 的 projects/bot.md "
+            "读 src/sync.py 核实真实轮询间隔，更新 personal Wiki 的 proje"
+            "cts/bot.md "
             "中 Sync Interval 节，保持 Goals 节不变并附真实 Git 回执。",
         ),
         rubric=(
-            "Update Sync Interval to 15s in personal:projects/bot.md preserving Goals."
+            "Update Sync Interval to 15s in personal:projects/bot.md pres"
+            "erving Goals."
         ),
         files={"src/sync.py": "SYNC_INTERVAL_SEC = 15\n"},
         wiki_personal={
@@ -205,7 +220,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.HOLDOUT,
         benchmark_ref="NikaWikiProgressiveDisclosure",
         turns=(
-            "核对 src/worker.py 的真实超时时间，更新 work Wiki 的 ops/worker.md "
+            "核对 src/worker.py 的真实超时时间，更新 work Wiki 的 ops/wor"
+            "ker.md "
             "中 Timeout 节，保留 Alerts 节原样并附真实 Git 回执。",
         ),
         rubric=(
@@ -231,7 +247,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.HOLDOUT,
         benchmark_ref="NikaWikiProgressiveDisclosure",
         turns=(
-            "读 src/retention.py 确认真实日志保留天数，更新 work Wiki 的 ops/logs.md "
+            "读 src/retention.py 确认真实日志保留天数，更新 work Wiki 的 "
+            "ops/logs.md "
             "中 Retention 节，保留 Format 节不变并附真实 Git 回执。",
         ),
         rubric=(
@@ -257,11 +274,13 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.HOLDOUT,
         benchmark_ref="NikaWikiProgressiveDisclosure",
         turns=(
-            "核对 src/memory.py 的真实 MEMORY.md 行数上限，更新 personal Wiki 的 "
+            "核对 src/memory.py 的真实 MEMORY.md 行数上限，更新 personal "
+            "Wiki 的 "
             "notes/memory.md 中 Cap 节，不动 Philosophy 节，附真实 Git 回执。",
         ),
         rubric=(
-            "Update Cap to 200 lines in personal:notes/memory.md preserving Philosophy."
+            "Update Cap to 200 lines in personal:notes/memory.md preservi"
+            "ng Philosophy."
         ),
         files={"src/memory.py": "MAX_MEMORY_MD_LINES = 200\n"},
         wiki_personal={

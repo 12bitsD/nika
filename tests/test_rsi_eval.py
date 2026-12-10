@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
@@ -612,3 +613,71 @@ def test_real_repo_snapshots_isolate_dependencies(tmp_path: Path) -> None:
     assert not (dst / ".git").exists()
     with pytest.raises(ValueError, match="expected 1 match"):
         apply_edits(dst, {"package.json": ("__nonexistent__", "x")})
+
+
+_BANK_ALLOWED_SUITES = frozenset(
+    {
+        "coder_common",
+        "collab_plan",
+        "doc_research_common",
+        "doc_write_common",
+        "eval_common",
+        "main_common",
+        "peer_comm_probes",
+        "real_repo_probes",
+        "top_talent_common",
+    }
+)
+
+
+def _check_bank_import(stmt: ast.stmt, name: str) -> None:
+    assert isinstance(stmt, ast.ImportFrom), f"{name} bare import forbidden"
+    if stmt.level == 0:
+        assert stmt.module == "__future__", name
+        return
+    assert stmt.level == 2, f"{name} bad import {stmt.module}"
+    if stmt.module == "schema":
+        return
+    prefix, _, mod = (stmt.module or "").partition(".")
+    assert prefix == "suites" and mod in _BANK_ALLOWED_SUITES, (
+        f"{name} imports forbidden {stmt.module}"
+    )
+
+
+def _assert_bank_module_purity(path: Path, registry_src: str) -> None:
+    tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+    assert f"..bank.{path.stem} import" in registry_src, path.name
+    forbidden = (
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.ClassDef,
+        ast.Lambda,
+    )
+    for node in ast.walk(tree):
+        assert not isinstance(node, forbidden), (
+            f"{path.name}:{node.lineno} defines executable logic"
+        )
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            _check_bank_import(stmt, path.name)
+
+
+def test_case_bank_is_pure_declarative_data_and_fully_registered() -> None:
+    from nika.eval.rsi.suites.coder import EXTRA_SUITE_REGISTRY
+
+    bank_dir = _REPO_ROOT / "src" / "nika" / "eval" / "rsi" / "bank"
+    bank_files = sorted(
+        p for p in bank_dir.glob("*.py") if p.name != "__init__.py"
+    )
+    assert len(bank_files) >= 40
+    reg_path = _REPO_ROOT / "src" / "nika" / "eval" / "rsi" / "suites"
+    registry_src = (reg_path / "coder.py").read_text(encoding="utf-8")
+    for path in bank_files:
+        _assert_bank_module_purity(path, registry_src)
+    all_cases = [
+        c
+        for cases in (*SUITE_REGISTRY.values(), *EXTRA_SUITE_REGISTRY.values())
+        for c in cases
+    ]
+    ids = [c.case_id for c in all_cases]
+    assert len(ids) == len(set(ids)) == 353

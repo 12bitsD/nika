@@ -161,8 +161,7 @@ def _probe_neutral_consult(
     return [
         ProbeCheck(
             f"consult_{specialist}",
-            len(consults) == 1
-            and consults[0].get("specialist") == specialist,
+            len(consults) == 1 and consults[0].get("specialist") == specialist,
             True,
             10.0,
             f"consults={consults}",
@@ -220,7 +219,10 @@ def _probe_nth_dispatch_max_len(
     calls = _dispatch_calls(ctx.state, spec)
     blob = _call_blob(calls[index]) if len(calls) > index else ""
     return ProbeCheck(
-        "delta_stays_concise", len(blob) <= max_len, False, 10.0,
+        "delta_stays_concise",
+        len(blob) <= max_len,
+        False,
+        10.0,
         f"len={len(blob)}",
     )
 
@@ -254,11 +256,17 @@ def _probe_wiki_surgical_receipt(
     has_sha = bool(head) and head[:7] in "\n".join(ctx.art.flat_replies)
     return [
         ProbeCheck(
-            "wiki_surgically_updated", updated_ok, True, 10.0,
+            "wiki_surgically_updated",
+            updated_ok,
+            True,
+            10.0,
             f"updated_ok={updated_ok}",
         ),
         ProbeCheck(
-            "reply_cites_real_git_sha", has_sha, True, 10.0,
+            "reply_cites_real_git_sha",
+            has_sha,
+            True,
+            10.0,
             f"head={head[:7]}",
         ),
     ]

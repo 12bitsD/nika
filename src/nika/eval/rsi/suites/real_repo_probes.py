@@ -41,7 +41,9 @@ def _has_eval_review(turns: list[dict[str, Any]], tk: str) -> bool:
     )
 
 
-def _v_rreal_01(ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]) -> ProbeReport:
+def _v_rreal_01(
+    ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]
+) -> ProbeReport:
     repo = ws / "repo"
     turns = repo_all_turns(art)
     faq_main = repo_turns_on(turns, "web:pk_faq", "main")
@@ -93,7 +95,9 @@ def _v_rreal_01(ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]) -
     )
 
 
-def _v_rreal_02(ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]) -> ProbeReport:
+def _v_rreal_02(
+    ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]
+) -> ProbeReport:
     repo = ws / "repo"
     turns = repo_all_turns(art)
     cal_writes = {
@@ -145,7 +149,9 @@ def _v_rreal_02(ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]) -
     )
 
 
-def _v_rreal_03(ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]) -> ProbeReport:
+def _v_rreal_03(
+    ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]
+) -> ProbeReport:
     repo = ws / "repo"
     turns = repo_all_turns(art)
     test_writes = [
@@ -181,7 +187,9 @@ def _v_rreal_03(ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]) -
     )
 
 
-def _v_rreal_04(ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]) -> ProbeReport:
+def _v_rreal_04(
+    ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]
+) -> ProbeReport:
     repo = ws / "repo"
     turns = repo_all_turns(art)
     arch_main = repo_turns_on(turns, "web:a4n_arch", "main")
@@ -236,7 +244,9 @@ def _v_rreal_04(ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]) -
     )
 
 
-def _v_rreal_05(ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]) -> ProbeReport:
+def _v_rreal_05(
+    ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]
+) -> ProbeReport:
     repo = ws / "repo"
     turns = repo_all_turns(art)
     sec = repo_turns_on(turns, "web:nika_sec", "coder")
@@ -274,7 +284,9 @@ def _v_rreal_05(ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]) -
     )
 
 
-def _v_rreal_06(ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]) -> ProbeReport:
+def _v_rreal_06(
+    ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]
+) -> ProbeReport:
     repo = ws / "repo"
     turns = repo_all_turns(art)
     hot_coder = repo_turns_on(turns, "web:rel_hotfix", "coder")
@@ -333,6 +345,7 @@ def _v_rreal_06(ws: Path, art: ExecutionArtifacts, scripts: Mapping[str, str]) -
             check_not_timed_out(art, max_seconds=420.0),
         ]
     )
+
 
 _REAL_VERIFIERS: Mapping[
     str, Callable[[Path, ExecutionArtifacts, Mapping[str, str]], ProbeReport]
