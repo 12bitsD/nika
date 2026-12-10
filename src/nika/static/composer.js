@@ -356,7 +356,7 @@ export class ComposerController {
         return;
       }
       this.afterSend({ threadKey, isCurrent, text, atts, data: res.data });
-      this.hooks.onSettled();
+      this.hooks.onSettled(threadKey);
     } catch (err) {
       const msg = '发送失败: 网络错误；草稿和附件已保留';
       this.failDraft({ threadKey, text, message: msg });

@@ -60,6 +60,14 @@ export function bindNavEvents(doc, actions) {
   for (const id of ['newBtn', 'mobileNewBtn', 'mNewBtn']) {
     doc.getElementById(id).onclick = actions.newSession;
   }
+  if (actions.newGroup) {
+    for (const id of ['newGroupBtn', 'mNewGroupBtn']) {
+      const btn = doc.getElementById(id);
+      if (btn) {
+        btn.onclick = actions.newGroup;
+      }
+    }
+  }
   doc.getElementById('mobileNavBtn').onclick = () => {
     actions.setMobilePage('sessions');
   };
