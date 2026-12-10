@@ -1857,17 +1857,19 @@ class NikaLedger:
         self, thread_key: str, *, after_seq: int = 0, limit: int = 200
     ) -> tuple[OutputEvent, ...]:
         """Read ordered output events strictly after after_seq for SSE resume."""
-        return await self._locked(
-            lambda: tuple(
+
+        def _read(conn: sqlite3.Connection) -> tuple[OutputEvent, ...]:
+            return tuple(
                 _row_to_output(r)
-                for r in self._conn.execute(
+                for r in conn.execute(
                     "SELECT * FROM output_events "
                     "WHERE thread_key = ? AND seq > ? "
                     "ORDER BY seq ASC LIMIT ?",
                     (thread_key, after_seq, limit),
                 ).fetchall()
             )
-        )
+
+        return await self._read_fast(_read)
 
     async def list_output_events_for_tasks(
         self,

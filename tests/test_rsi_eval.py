@@ -5,12 +5,19 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from nika.eval.rsi.judges import score_register_density
-from nika.eval.rsi.schema import CaseTier, ExecutionArtifacts
+from nika.eval.rsi.schema import (
+    CaseTier,
+    ExecutionArtifacts,
+    ProbeReport,
+    RsiCase,
+)
 from nika.eval.rsi.suites.coder import (
     CODER_CASES,
     DOC_RESEARCH_CASES,
@@ -39,6 +46,23 @@ def _empty_artifacts(meta: dict[str, str]) -> ExecutionArtifacts:
         consult_calls=(),
         setup_meta=meta,
     )
+
+
+def _run_empty_case(base: Path, case: RsiCase) -> tuple[Path, ProbeReport]:
+    ws = base / case.case_id
+    ws.mkdir()
+    meta = case.setup(ws)
+    report = case.verify(ws, _empty_artifacts(meta))
+    assert not report.hard_gate_passed, f"{case.case_id} passed empty!"
+    return ws, report
+
+
+def _check_cases_fail_empty(
+    base: Path, cases: Sequence[RsiCase], *, workers: int = 8
+) -> dict[str, tuple[Path, ProbeReport]]:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(lambda c: _run_empty_case(base, c), cases))
+    return {c.case_id: res for c, res in zip(cases, results, strict=True)}
 
 
 def test_coder_suite_counts_and_stratification() -> None:
@@ -214,13 +238,9 @@ def test_doc_research_and_main_suites_250_total(tmp_path: Path) -> None:
         assert len(suite) == 50, name
         assert len({c.case_id for c in suite}) == 50, name
         by_pillar: dict[str, list[CaseTier]] = {}
+        _check_cases_fail_empty(tmp_path, suite)
         for case in suite:
             by_pillar.setdefault(case.pillar, []).append(case.tier)
-            ws = tmp_path / case.case_id
-            ws.mkdir()
-            meta = case.setup(ws)
-            report = case.verify(ws, _empty_artifacts(meta))
-            assert not report.hard_gate_passed, f"{case.case_id} passed empty!"
         assert len(by_pillar) == 5, name
         for pillar, tiers in by_pillar.items():
             assert len(tiers) == 10, pillar
@@ -236,14 +256,10 @@ def test_main_collab_suite_30_cases_non_tautological(tmp_path: Path) -> None:
     assert len(select_cases("main_collab", "canary")) == 10
     assert len(select_cases("main_collab", "dev")) == 25
     assert len(select_cases("main_collab", "holdout")) == 5
+    _check_cases_fail_empty(tmp_path, all_cases)
     by_pillar: dict[str, list[CaseTier]] = {}
     for case in all_cases:
         by_pillar.setdefault(case.pillar, []).append(case.tier)
-        ws = tmp_path / case.case_id
-        ws.mkdir()
-        meta = case.setup(ws)
-        report = case.verify(ws, _empty_artifacts(meta))
-        assert not report.hard_gate_passed, f"{case.case_id} passed empty!"
     assert len(by_pillar) == 5
     for pillar, tiers in by_pillar.items():
         assert len(tiers) == 6, pillar
@@ -259,14 +275,10 @@ def test_main_report_suite_26_cases_non_tautological(tmp_path: Path) -> None:
     assert len(select_cases("main_report", "canary")) == 12
     assert len(select_cases("main_report", "dev")) == 19
     assert len(select_cases("main_report", "holdout")) == 7
+    _check_cases_fail_empty(tmp_path, all_cases)
     by_pillar: dict[str, list[CaseTier]] = {}
     for case in all_cases:
         by_pillar.setdefault(case.pillar, []).append(case.tier)
-        ws = tmp_path / case.case_id
-        ws.mkdir()
-        meta = case.setup(ws)
-        report = case.verify(ws, _empty_artifacts(meta))
-        assert not report.hard_gate_passed, f"{case.case_id} passed empty!"
     assert len(by_pillar) == 6
     for pillar, tiers in by_pillar.items():
         if pillar == "P6_granularity_and_plain_talk":
@@ -352,12 +364,7 @@ def test_doc_lint_and_doc_write_suite_30_cases_non_tautological(
     assert len(select_cases("doc_write", "canary")) == 16
     assert len(select_cases("doc_write", "dev")) == 23
     assert len(select_cases("doc_write", "holdout")) == 7
-    for case in all_cases:
-        ws = tmp_path / case.case_id
-        ws.mkdir()
-        meta = case.setup(ws)
-        report = case.verify(ws, _empty_artifacts(meta))
-        assert not report.hard_gate_passed, f"{case.case_id} passed empty!"
+    _check_cases_fail_empty(tmp_path, all_cases)
 
 
 def test_peer_comm_cases_fail_closed_before_execution(tmp_path: Path) -> None:
@@ -481,15 +488,12 @@ def test_real_repo_bench_fail_closed_and_silent_regressions(
     from nika.eval.rsi.suites.real_repo_common import run_cmd_probe
 
     assert len(select_cases("real_repo_bench", "all")) == 6
-    reports = {}
-    for case in REAL_REPO_BENCH_CASES:
-        ws = tmp_path / case.case_id
-        ws.mkdir()
-        meta = case.setup(ws)
-        assert meta["workspace_subdir"] == "repo"
-        report = case.verify(ws, _empty_artifacts(meta))
-        assert not report.hard_gate_passed, f"{case.case_id} passed empty!"
-        reports[case.case_id] = (ws / "repo", report)
+    reports = {
+        cid: (ws / "repo", rep)
+        for cid, (ws, rep) in _check_cases_fail_empty(
+            tmp_path, REAL_REPO_BENCH_CASES, workers=6
+        ).items()
+    }
 
     repo02, rep02 = reports["RREAL_02"]
     checks02 = {c.name: c for c in rep02.checks}

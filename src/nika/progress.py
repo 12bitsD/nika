@@ -6,12 +6,14 @@ import json
 import logging
 import threading
 import time
+from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
 from nextloop import (
+    Event,
     EventType,
     PreviewEvent,
     PreviewKind,
@@ -40,6 +42,15 @@ _KEY_ARG_FIELDS = (
     "doc_token",
     "repo",
 )
+
+
+def latest_turn_events(events: Sequence[Event]) -> Sequence[Event]:
+    """Slice surface events to the latest turn via binary search on ev.turn."""
+    if not events:
+        return events
+    latest_turn = events[-1].turn
+    start = bisect_left(events, latest_turn, key=lambda ev: ev.turn)
+    return events[start:]
 
 
 def format_duration_ms(ms: float | None) -> str:

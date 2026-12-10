@@ -161,8 +161,12 @@ class TaskDeliveryOwner:
     async def _trace_assets(self, session_id: str) -> tuple[str, ...]:
         from nextloop import ToolCallTrace, project_traces
 
+        from .progress import latest_turn_events
+
         try:
-            surface = await self._deps.store.load_surface(session_id)
+            surface = latest_turn_events(
+                await self._deps.store.load_surface(session_id)
+            )
             traces = project_traces(surface)
         except Exception:  # noqa: BLE001
             return ()
