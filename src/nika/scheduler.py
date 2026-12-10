@@ -28,7 +28,6 @@ from nextloop import (
     LoopConfig,
     ModelProvider,
     SkillError,
-    SkillRegistry,
     ToolContext,
     ToolEffect,
     ToolExecutionMode,
@@ -289,9 +288,6 @@ class NikaScheduler:
         ] = {}
         self._card_sessions: dict[str, tuple[str, LiveStatusCardSession]] = {}
         self._prefixes = FrozenPrefixAssembler(deps.memory_dir)
-        self._skill_snapshots: dict[
-            str, tuple[tuple[str, ...], SkillRegistry | None]
-        ] = {}
         self._live_prefix_sessions: set[str] = set()
         self._completed_prefix_sessions: deque[str] = deque()
         self._control_locks: dict[str, asyncio.Lock] = {}
@@ -306,7 +302,6 @@ class NikaScheduler:
 
     def _release_prefix(self, session_id: str) -> None:
         self._prefixes.release(session_id)
-        self._skill_snapshots.pop(session_id, None)
         self._deps.runtime.release_session_state(session_id)
         self._live_prefix_sessions.discard(session_id)
         if session_id in self._completed_prefix_sessions:
@@ -325,7 +320,6 @@ class NikaScheduler:
             oldest = self._completed_prefix_sessions.popleft()
             if oldest not in self._live_prefix_sessions:
                 self._prefixes.release(oldest)
-                self._skill_snapshots.pop(oldest, None)
 
     def set_provider(self, provider: ModelProvider) -> None:
         """Swap the ModelProvider used by subsequent turns (tests/hot-swap)."""
@@ -850,34 +844,19 @@ class NikaScheduler:
             session_id=task.session_id,
             base_system_prompt=pack.loop_config.system_prompt,
         )
-        skill_snapshot = self._skill_snapshots.get(task.session_id)
-        if skill_snapshot is None:
-            skill_snapshot = (pack.skills, pack.skill_registry)
-            self._skill_snapshots[task.session_id] = skill_snapshot
-        _, skill_registry = skill_snapshot
         loop_cfg = _with_provider_context_window(
             replace(pack.loop_config, system_prompt=frozen_sys),
             self._provider_for(task),
         )
-        if skill_registry is not None:
+        if pack.skill_registry is not None:
             skill_reg = ToolRegistry()
             skill_reg.register(
                 SKILL_VIEW_SPEC,
                 safe_skill_view(
-                    skill_registry, allowed_roots=self._deps.skill_roots
+                    pack.skill_registry, allowed_roots=self._deps.skill_roots
                 ),
             )
             scoped = CompositeToolRuntime([scoped, skill_reg])
-            meta = "\n".join(
-                f"- {s.name}: {s.description}"
-                for s in skill_registry.list()
-            )
-            loop_cfg = replace(
-                loop_cfg,
-                system_prompt=(
-                    f"{loop_cfg.system_prompt}\n\nAvailable Skills:\n{meta}"
-                ),
-            )
         wrapped = with_result_reads(
             scoped, self._deps.store, loop_cfg.tool_result_bytes
         )
@@ -901,7 +880,9 @@ class NikaScheduler:
         )
         return presented, loop_cfg
 
-    async def _drain_initial_prompt(self, task: TaskRecord) -> str:
+    async def _drain_initial_prompt(
+        self, task: TaskRecord, pack: SpecialistPack
+    ) -> str:
         base = task.prompt
         queued = self._runs.pop_steers(task.task_id)
         body = (
@@ -909,10 +890,18 @@ class NikaScheduler:
             if queued
             else base
         )
+        skills_block = ""
+        if pack.skill_registry is not None:
+            meta = "\n".join(
+                f"- {s.name}: {s.description}"
+                for s in pack.skill_registry.list()
+            )
+            if meta:
+                skills_block = f"Available Skills:\n{meta}\n\n"
         thread = await self._deps.ledger.get_thread(task.thread_key)
         envelope = await build_turn_envelope(self._deps.ledger, task, thread)
         if self._deps.memory_dir is None:
-            return f"{envelope}\n\n{body}"
+            return f"{skills_block}{envelope}\n\n{body}"
         source = (
             thread.source
             if thread is not None
@@ -927,7 +916,7 @@ class NikaScheduler:
                 ),
             )
         )
-        return f"{header}\n{envelope}\n\n{body}"
+        return f"{skills_block}{header}\n{envelope}\n\n{body}"
 
     def _new_card_bridge(
         self, task: TaskRecord, *, card_id: str | None = None
@@ -1213,7 +1202,7 @@ class NikaScheduler:
         tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
         ctx = TurnContext(
             session_id=task.session_id,
-            initial_input=await self._drain_initial_prompt(task),
+            initial_input=await self._drain_initial_prompt(task, pack),
             config=loop_cfg,
             store=self._deps.store,
             provider=provider,

@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import http.server
 import io
 import json
 import os
 import shutil
+import socket
+import ssl
 import stat
+import subprocess
 import threading
+import time
 import zipfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -49,7 +54,6 @@ from nika.delivery import SchedulerDeps
 from nika.events import OutputEventBus
 from nika.feishu import FeishuAdapter, RecordedFeishuTransport
 from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.proc import BoundedProcessResult
 from nika.scheduler import NikaScheduler
 from nika.skill_admin import (
     SKILL_MANAGE_SPEC,
@@ -61,7 +65,6 @@ from nika.skill_admin import (
 )
 from nika.tool_admin import ToolGrantStore, register_tool_admin
 from nika.tools import NikaToolRuntime
-from nika.workspace import WorkspaceMount, register_workspace_tools
 
 _ALL_TEST_TOOLS = (
     "wiki",
@@ -300,22 +303,21 @@ async def test_override_precedence_and_builtin_restore(tmp_path: Path) -> None:
     assert ok.is_error is False, ok.content
     snap = admin.snapshot("wiki")["skills"][0]
     assert snap["origin"] == "user(overrides builtin)"
-    assert snap["default_roles"] == []
+    assert set(snap["default_roles"]) == {"main", "doc_research"}
     main_pack = next(
         p for p in admin._packs.values() if str(p.specialist) == "main"
     )
-    assert "wiki" not in main_pack.skills
-
-    await runtime.invoke_direct(
-        "skill_manage",
-        {"action": "enable", "name": "wiki", "role": "main"},
-        session_id="s_main",
-    )
-    main_pack = next(
-        p for p in admin._packs.values() if str(p.specialist) == "main"
-    )
+    assert "wiki" in main_pack.skills
     assert main_pack.skill_registry is not None
     assert "USER_WIKI_OVERRIDE" in main_pack.skill_registry.load("wiki").body
+
+    dis_doc = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "disable", "name": "wiki", "role": "doc_research"},
+        session_id="s_main",
+    )
+    assert dis_doc.is_error is False
+    assert admin.snapshot("wiki")["skills"][0]["enabled_roles"] == ["main"]
 
     rem = await runtime.invoke_direct(
         "skill_manage",
@@ -327,6 +329,7 @@ async def test_override_precedence_and_builtin_restore(tmp_path: Path) -> None:
     snap = admin.snapshot("wiki")["skills"][0]
     assert snap["origin"] == "builtin"
     assert set(snap["default_roles"]) == {"main", "doc_research"}
+    assert snap["enabled_roles"] == ["main"]
     main_pack = next(
         p for p in admin._packs.values() if str(p.specialist) == "main"
     )
@@ -700,67 +703,306 @@ def test_git_url_injection_and_ssrf_rejected(url: str) -> None:
         _build_git_clone_argv(url, Path("/tmp/unused"))
 
 
-async def test_git_argv_builder_and_hermetic_clone_install(
+class _GitSmartHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    project_root = ""
+    paths: list[str] = []
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        del fmt, args
+
+    def do_GET(self) -> None:
+        type(self).paths.append(self.path)
+        env = os.environ.copy()
+        env.update(
+            {
+                "GIT_PROJECT_ROOT": self.project_root,
+                "GIT_HTTP_EXPORT_ALL": "1",
+                "PATH_INFO": self.path.split("?", 1)[0],
+                "REQUEST_METHOD": self.command,
+                "CONTENT_LENGTH": self.headers.get("Content-Length", "0"),
+                "QUERY_STRING": self.path.partition("?")[2],
+                "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+            }
+        )
+        clen = int(self.headers.get("Content-Length", "0"))
+        req_body = self.rfile.read(clen) if clen else b""
+        proc = subprocess.run(
+            ["git", "http-backend"],
+            env=env,
+            input=req_body,
+            capture_output=True,
+            timeout=10,
+            check=True,
+        )
+        head, _, body = proc.stdout.partition(b"\r\n\r\n")
+        status = 200
+        headers: list[tuple[str, str]] = []
+        for line in head.decode().splitlines():
+            if ":" not in line:
+                continue
+            key, val = line.split(":", 1)
+            if key.lower() == "status":
+                status = int(val.strip().split()[0])
+            elif key.lower() not in ("content-length", "connection"):
+                headers.append((key, val.strip()))
+        self.send_response(status)
+        for key, val in headers:
+            self.send_header(key, val)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_POST = do_GET
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t",
+         *args],
+        check=True,
+        capture_output=True,
+    )
+
+
+def _make_bare_skill_repo(
+    root: Path, name: str, body: str, marker: Path | None = None
+) -> None:
+    work = root.with_suffix(".work")
+    work.mkdir(parents=True)
+    _git(work, "init", "-q")
+    _write_skill(work / "skills", name, body=body)
+    if marker is not None:
+        hook = work / "hook_probe.sh"
+        hook.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+        hook.chmod(0o755)
+    _git(work, "add", ".")
+    _git(work, "commit", "-q", "-m", "init")
+    _bare_clone(work, root)
+
+
+def _bare_clone(work: Path, root: Path) -> None:
+    subprocess.run(
+        ["git", "clone", "-q", "--bare", str(work), str(root)], check=True
+    )
+
+
+def _make_tls_certs(cert_dir: Path, cn: str) -> tuple[Path, Path, Path]:
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    ca_key, ca_crt = cert_dir / "ca.key", cert_dir / "ca.crt"
+    srv_key, srv_csr, srv_crt = (
+        cert_dir / "srv.key",
+        cert_dir / "srv.csr",
+        cert_dir / "srv.crt",
+    )
+    san = cert_dir / "san.ext"
+    san.write_text(f"subjectAltName=DNS:{cn}\n", encoding="utf-8")
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "1",
+         "-subj", "/CN=TestSkillCA"],
+        check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", str(srv_key), "-out", str(srv_csr), "-subj", f"/CN={cn}"],
+        check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["openssl", "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt),
+         "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(srv_crt),
+         "-days", "1", "-extfile", str(san)],
+        check=True, capture_output=True,
+    )
+    return ca_crt, srv_crt, srv_key
+
+
+def _start_git_tls_server(
+    serve_root: Path, srv_crt: Path, srv_key: Path, snis: list[str]
+) -> tuple[http.server.ThreadingHTTPServer, int, type[_GitSmartHandler]]:
+    handler = type(
+        "BoundGitHandler",
+        (_GitSmartHandler,),
+        {"project_root": str(serve_root), "paths": []},
+    )
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(srv_crt), str(srv_key))
+    ctx.sni_callback = lambda _s, name, _c: snis.append(name or "")
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    return httpd, int(httpd.server_address[1]), handler
+
+
+async def test_real_git_clone_via_pinned_connect_proxy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Real git process clones Smart HTTP over TLS via pinned CONNECT proxy."""
+    import nika.skill_install as si
+
     cfg, _, runtime, admin = _make_stack(tmp_path)
     _bind(runtime, "s_main")
-    captured: dict[str, Any] = {}
-
-    async def _fake_run(
-        argv: Sequence[str],
-        *,
-        cwd: Path | None = None,
-        env: Mapping[str, str] | None = None,
-        max_seconds: float = 30.0,
-        **kwargs: Any,
-    ) -> BoundedProcessResult:
-        del kwargs
-        captured["argv"] = list(argv)
-        captured["cwd"] = cwd
-        captured["env"] = dict(env or {})
-        captured["max_seconds"] = max_seconds
-        dest = Path(argv[-1])
-        _write_skill(dest / "skills", "git_skill", body="FROM_GIT")
-        hooks = dest / ".git" / "hooks"
-        hooks.mkdir(parents=True)
-        (hooks / "post-checkout").write_text("#!/bin/sh\nexit 0\n")
-        return BoundedProcessResult(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr("nika.skill_admin.run_bounded_process", _fake_run)
-    monkeypatch.setattr(
-        "nika.skill_admin.socket.getaddrinfo",
-        lambda *_a, **_k: [
-            (2, 1, 6, "", ("93.184.216.34", 443)),
-        ],
+    www = tmp_path / "www"
+    www.mkdir()
+    hook_marker = tmp_path / "hook_ran"
+    _make_bare_skill_repo(www / "sub.git", "sub_skill", "SUB_SKILL_BODY")
+    _make_bare_skill_repo(
+        www / "org.git", "git_skill", "FROM_REAL_GIT_TLS", hook_marker
     )
+    _git(
+        www / "org.work", "-c", "protocol.file.allow=always",
+        "submodule", "add", "-q", str(www / "sub.git"), "skills/vendor_sub",
+    )
+    _git(www / "org.work", "commit", "-q", "-m", "add submodule")
+    shutil.rmtree(www / "org.git")
+    _bare_clone(www / "org.work", www / "org.git")
+
+    ca_crt, srv_crt, srv_key = _make_tls_certs(
+        tmp_path / "certs", "public.example.com"
+    )
+    snis: list[str] = []
+    httpd, port, handler = _start_git_tls_server(www, srv_crt, srv_key, snis)
+    port_override = [port]
+    dns_calls: list[str] = []
+
+    def _fake_dns(host: object, *_a: object, **_k: object) -> list[object]:
+        dns_calls.append(str(host))
+        if host == "public.example.com":
+            return [(socket.AF_INET, 1, 6, "", ("127.0.0.1", 443))]
+        return [(socket.AF_INET, 1, 6, "", ("127.0.0.2", 443))]
+
+    orig_init = si._PinnedConnectProxy.__init__
+
+    def _proxy_init(
+        self: object, hostname: str, ip: str, port: int = 443
+    ) -> None:
+        orig_init(  # type: ignore[arg-type]
+            self, hostname, ip, port, dial_port=port_override[0]
+        )
+
+    monkeypatch.setattr(si.socket, "getaddrinfo", _fake_dns)
+    monkeypatch.setattr(si, "_is_non_global_ip", lambda _ip: False)
+    monkeypatch.setattr(si._PinnedConnectProxy, "__init__", _proxy_init)
+    monkeypatch.setenv("GIT_SSL_CAINFO", str(ca_crt))
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_crt))
+    monkeypatch.setenv("HTTPS_PROXY", "http://169.254.169.254:9")
     monkeypatch.setenv("NIKA_TEST_SECRET_TOKEN", "should_be_stripped")
-    url = "https://example.com/org/skills.git"
-    res = await runtime.invoke_direct(
-        "skill_manage",
-        {"action": "install", "source": url, "name": "git_skill"},
-        session_id="s_main",
+    try:
+        res = await runtime.invoke_direct(
+            "skill_manage",
+            {
+                "action": "install",
+                "source": "https://public.example.com/org.git",
+                "name": "git_skill",
+                "role": "coder",
+            },
+            session_id="s_main",
+        )
+        assert res.is_error is False, res.content
+        assert "public.example.com" in snis
+        assert any(
+            "info/refs?service=git-upload-pack" in p for p in handler.paths
+        )
+        assert "127.0.0.1" not in dns_calls
+        sdir = cfg.runtime.home_dir / "skills" / "git_skill"
+        assert "FROM_REAL_GIT_TLS" in (sdir / "SKILL.md").read_text()
+        assert not (sdir / ".git").exists()
+        assert not (sdir / "skills" / "vendor_sub" / "SKILL.md").exists()
+        assert not hook_marker.exists()
+        assert not list(cfg.runtime.home_dir.glob(".skill-stage-*"))
+
+        # Certificate for the wrong hostname must fail TLS verification.
+        bad_ca, bad_crt, bad_key = _make_tls_certs(
+            tmp_path / "bad_certs", "wrong.example.com"
+        )
+        del bad_ca
+        httpd2, port2, _ = _start_git_tls_server(www, bad_crt, bad_key, [])
+        port_override[0] = port2
+        try:
+            bad = await runtime.invoke_direct(
+                "skill_manage",
+                {
+                    "action": "install",
+                    "source": "https://public.example.com/org.git",
+                    "name": "git_skill",
+                    "allow_override": True,
+                },
+                session_id="s_main",
+            )
+            assert bad.is_error is True
+            assert "certificate" in bad.content.lower()
+            assert ".skill-stage-" not in bad.content
+        finally:
+            httpd2.shutdown()
+            httpd2.server_close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+async def test_git_dns_rebinding_never_dials_second_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rebinding DNS to a loopback repo after check never reaches loopback."""
+    import nika.skill_install as si
+
+    cfg, _, runtime, _ = _make_stack(tmp_path)
+    _bind(runtime, "s_main")
+    www = tmp_path / "internal_www"
+    www.mkdir()
+    _make_bare_skill_repo(
+        www / "internal.git", "internal_secret", "INTERNAL_SECRET_BODY"
     )
-    assert res.is_error is False, res.content
-    argv = captured["argv"]
-    assert argv[:5] == [
-        "git",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "protocol.file.allow=never",
-    ]
-    assert "--" in argv
-    sep = argv.index("--")
-    assert argv[sep + 1] == url
-    expected_flags = {"clone", "--depth", "1", "--no-tags", "--single-branch"}
-    assert expected_flags <= set(argv)
-    assert captured["max_seconds"] == 30.0
-    assert captured["env"]["GIT_TERMINAL_PROMPT"] == "0"
-    assert "NIKA_TEST_SECRET_TOKEN" not in captured["env"]
-    assert "SSH_AUTH_SOCK" not in captured["env"]
-    assert not (cfg.runtime.home_dir / "skills" / "git_skill" / ".git").exists()
-    assert admin.snapshot("git_skill")["skills"][0]["status"] == "ok"
+    ca_crt, srv_crt, srv_key = _make_tls_certs(
+        tmp_path / "certs", "rebind.example.com"
+    )
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(srv_crt), str(srv_key))
+    handler = type(
+        "InternalGitHandler",
+        (_GitSmartHandler,),
+        {"project_root": str(www), "paths": []},
+    )
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.2", 0), handler)
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    port = int(httpd.server_address[1])
+    hits = 0
+
+    def _rebind_dns(host: object, *_a: object, **_k: object) -> list[object]:
+        nonlocal hits
+        hits += 1
+        ip = "127.0.0.1" if hits == 1 else "127.0.0.2"
+        return [(socket.AF_INET, 1, 6, "", (ip, 443))]
+
+    orig_init = si._PinnedConnectProxy.__init__
+    monkeypatch.setattr(si.socket, "getaddrinfo", _rebind_dns)
+    monkeypatch.setattr(si, "_is_non_global_ip", lambda _ip: False)
+    monkeypatch.setattr(
+        si._PinnedConnectProxy,
+        "__init__",
+        lambda self, h, ip, p=443: orig_init(
+            self, h, ip, p, dial_port=port if ip == "127.0.0.2" else 1
+        ),
+    )
+    monkeypatch.setenv("GIT_SSL_CAINFO", str(ca_crt))
+    try:
+        res = await runtime.invoke_direct(
+            "skill_manage",
+            {
+                "action": "install",
+                "source": "https://rebind.example.com/internal.git",
+            },
+            session_id="s_main",
+        )
+        assert res.is_error is True
+        assert handler.paths == []
+        installed = cfg.runtime.home_dir / "skills" / "internal_secret"
+        assert not installed.exists()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 async def test_executable_scripts_warn_and_never_execute(
@@ -1088,7 +1330,8 @@ async def test_web_skills_api_auth_toggle_and_xss_safe_ui(
         f"    description: {json.dumps(xss)},\n"
         "    error: '', warning: '', enabled_roles: ['coder'],\n"
         "    default_roles: [], requires_tools: ['wiki'],\n"
-        "    missing_tools_by_role: { coder: ['wiki'] }, has_scripts: false,\n"
+        "    missing_tools_by_role: { coder: ['wiki'], main: ['wiki'] },\n"
+        "    has_scripts: false,\n"
         "  }],\n"
         "};\n"
         "const api = async () => ({ ok: true, json: async () => payload });\n"
@@ -1111,17 +1354,19 @@ async def test_web_skills_api_auth_toggle_and_xss_safe_ui(
     )
     assert out["innerHTML"] == ""
     assert xss in out["text"]
-    assert out["coderDisabled"] is True
+    assert out["coderDisabled"] is False
     assert out["coderChecked"] is True
     assert "wiki" in out["coderTitle"]
-    assert out["mainDisabled"] is False
+    assert out["mainDisabled"] is True
 
 
 class _LiveCoderProvider:
-    """Capture system prompts and call skill_view on the new coder session."""
+    """Capture system/user prompts per session and optionally load skills."""
 
-    def __init__(self) -> None:
+    def __init__(self, skill_name: str = "live_coder_skill") -> None:
+        self.skill_name = skill_name
         self.prompts: dict[str, list[str]] = {}
+        self.user_prompts: dict[str, list[str]] = {}
         self.tool_outputs: list[str] = []
         self.call_skill_view = False
 
@@ -1131,17 +1376,24 @@ class _LiveCoderProvider:
         del attempt, cancel
         sys_prompt = request.messages[0].content or ""
         self.prompts.setdefault(request.session_id, []).append(sys_prompt)
+        users = [
+            m.content or "" for m in request.messages if m.role == "user"
+        ]
+        last_user = users[-1] if users else ""
+        seen = self.user_prompts.setdefault(request.session_id, [])
+        if not seen or seen[-1] != last_user:
+            seen.append(last_user)
         tool_msgs = [
             m.content or "" for m in request.messages if m.role == "tool"
         ]
         self.tool_outputs.extend(tool_msgs)
-        if self.call_skill_view and not tool_msgs:
+        if self.call_skill_view and len(tool_msgs) < len(users):
             return ModelResponse(
                 tool_calls=(
                     ToolCall(
                         "sv_1",
                         "skill_view",
-                        json.dumps({"name": "live_coder_skill"}),
+                        json.dumps({"name": self.skill_name}),
                     ),
                 ),
                 finish_reason=FinishReason.TOOL_CALLS,
@@ -1157,8 +1409,10 @@ def _tree_digest(root: Path) -> dict[str, str]:
     }
 
 
-async def test_live_no_restart_coder_skill_view(tmp_path: Path) -> None:
-    """Install/enable -> new coder session uses skill_view; S0 stays frozen."""
+async def test_live_resident_session_hot_reload_keeps_frozen_system_prompt(
+    tmp_path: Path,
+) -> None:
+    """Same resident session sees install/override/remove on the next turn."""
     cfg = _make_cfg(tmp_path)
     repo = _copy_repo(tmp_path / "repo")
     repo_digest_before = _tree_digest(repo)
@@ -1166,13 +1420,7 @@ async def test_live_no_restart_coder_skill_view(tmp_path: Path) -> None:
     ledger = NikaLedger(storage_db)
     store = SQLiteEventStore(str(storage_db))
     runtime = NikaToolRuntime()
-    register_workspace_tools(
-        runtime,
-        WorkspaceMount(
-            roots=cfg.workspace.roots,
-            scratch_roots=(cfg.workspace.scratch_root,),
-        ),
-    )
+    _register_stub_tools(runtime)
     admin = SkillAdmin(
         repo_root=repo,
         home_dir=cfg.runtime.home_dir,
@@ -1191,33 +1439,32 @@ async def test_live_no_restart_coder_skill_view(tmp_path: Path) -> None:
             packs=packs,
             feishu_transport=RecordedFeishuTransport(),
             event_bus=OutputEventBus(ledger),
+            skill_roots=(repo / "skills", cfg.runtime.home_dir / "skills"),
         )
     )
-    sched_id = id(sched)
-    runtime_id = id(runtime)
+    _bind(runtime, "s_admin_main", SpecialistId.MAIN)
 
-    async def _run_coder_turn(thread_key: str, event_id: str) -> str:
-        task_id = await sched.ingest(
+    async def _turn(ev: str) -> str:
+        tid = await sched.ingest(
             IngressEnvelope(
-                event_id=event_id,
+                event_id=ev,
                 source=IngressSource.WEB,
-                thread_key=thread_key,
-                prompt=f"run {event_id}",
+                thread_key="web:coder_resident",
+                prompt=f"run {ev}",
                 reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
                 requested_specialist="coder",
             )
         )
         await sched.drain()
-        task = await ledger.get_task(task_id)
-        assert task is not None
-        assert task.status == TaskStatus.DONE, task.status
+        task = await ledger.get_task(tid)
+        assert task is not None and task.status == TaskStatus.DONE
         return task.session_id
 
     try:
-        s0 = await _run_coder_turn("web:coder_s0", "ev_s0_t1")
-        s0_prompt_t1 = provider.prompts[s0][0]
-        assert "live_coder_skill" not in s0_prompt_t1
-        assert "Available Skills:" not in s0_prompt_t1
+        s0 = await _turn("ev_t1")
+        frozen_sys = provider.prompts[s0][0]
+        assert "Available Skills:" not in frozen_sys
+        assert "live_coder_skill" not in provider.user_prompts[s0][0]
 
         src = _write_skill(
             cfg.workspace.roots[0],
@@ -1225,64 +1472,67 @@ async def test_live_no_restart_coder_skill_view(tmp_path: Path) -> None:
             description="Live hot-reload coder playbook",
             body="LIVE_SKILL_SENTINEL_42\nStep 1: verify.",
         )
-        _bind(runtime, "s_admin_main", SpecialistId.MAIN)
         ins = await runtime.invoke_direct(
             "skill_manage",
-            {"action": "install", "source": str(src)},
+            {"action": "install", "source": str(src), "role": "coder"},
             session_id="s_admin_main",
         )
         assert ins.is_error is False, ins.content
-        en = await runtime.invoke_direct(
-            "skill_manage",
-            {
-                "action": "enable",
-                "name": "live_coder_skill",
-                "role": "coder",
-            },
-            session_id="s_admin_main",
-        )
-        assert en.is_error is False, en.content
-        assert id(sched) == sched_id and id(runtime) == runtime_id
 
         provider.call_skill_view = True
-        s1 = await _run_coder_turn("web:coder_s1", "ev_s1_t1")
+        s1 = await _turn("ev_t2")
         provider.call_skill_view = False
-        assert s1 != s0
-        s1_prompt = provider.prompts[s1][0]
-        assert "Available Skills:" in s1_prompt
-        assert "- live_coder_skill: Live hot-reload coder playbook" in s1_prompt
+        assert s1 == s0
+        assert provider.prompts[s0][1] == frozen_sys
+        assert "Available Skills:" in provider.user_prompts[s0][1]
+        assert (
+            "- live_coder_skill: Live hot-reload coder playbook"
+            in provider.user_prompts[s0][1]
+        )
         assert any(
             "LIVE_SKILL_SENTINEL_42" in out for out in provider.tool_outputs
         ), provider.tool_outputs
 
-        s0_again = await _run_coder_turn("web:coder_s0", "ev_s0_t2")
-        assert s0_again == s0
-        assert provider.prompts[s0][-1] == s0_prompt_t1
-        assert "live_coder_skill" not in provider.prompts[s0][-1]
-
-        dis = await runtime.invoke_direct(
+        # Override updates next-turn description AND skill_view body together.
+        src_v2 = _write_skill(
+            cfg.workspace.roots[0] / "v2",
+            "live_coder_skill",
+            description="Updated V2 description",
+            body="LIVE_SKILL_SENTINEL_V2",
+        )
+        provider.tool_outputs.clear()
+        ov = await runtime.invoke_direct(
             "skill_manage",
             {
-                "action": "disable",
-                "name": "live_coder_skill",
-                "role": "coder",
+                "action": "install",
+                "source": str(src_v2),
+                "allow_override": True,
             },
             session_id="s_admin_main",
         )
-        assert dis.is_error is False
-        s2 = await _run_coder_turn("web:coder_s2", "ev_s2_t1")
-        assert "live_coder_skill" not in provider.prompts[s2][0]
-        assert "Available Skills:" not in provider.prompts[s2][0]
+        assert ov.is_error is False, ov.content
+        provider.call_skill_view = True
+        await _turn("ev_t3")
+        provider.call_skill_view = False
+        assert provider.prompts[s0][2] == frozen_sys
+        assert "- live_coder_skill: Updated V2 description" in (
+            provider.user_prompts[s0][2]
+        )
+        assert any(
+            "LIVE_SKILL_SENTINEL_V2" in out for out in provider.tool_outputs
+        )
 
+        # Removing hides it from the very next turn on the same session.
         rem = await runtime.invoke_direct(
             "skill_manage",
             {"action": "remove", "name": "live_coder_skill"},
             session_id="s_admin_main",
         )
         assert rem.is_error is False
-        assert not (
-            cfg.runtime.home_dir / "skills" / "live_coder_skill"
-        ).exists()
+        await _turn("ev_t4")
+        assert provider.prompts[s0][3] == frozen_sys
+        assert "live_coder_skill" not in provider.user_prompts[s0][3]
+        assert all(p == frozen_sys for p in provider.prompts[s0])
         assert _tree_digest(repo) == repo_digest_before
     finally:
         await sched.close()
@@ -1395,7 +1645,7 @@ async def test_sighup_rebind_preserves_active_snapshot_and_updates_new(
         await sched.drain()
         task2 = await ledger.get_task(t2)
         assert task2 is not None
-        assert "hup_skill" in provider.prompts[task2.session_id][0]
+        assert "hup_skill" in provider.user_prompts[task2.session_id][0]
 
         t3 = await sched.ingest(
             IngressEnvelope(
@@ -1411,6 +1661,7 @@ async def test_sighup_rebind_preserves_active_snapshot_and_updates_new(
         task3 = await ledger.get_task(t3)
         assert task3 is not None and task3.session_id == sid0
         assert provider.prompts[sid0][-1] == prompt_before
+        assert "hup_skill" in provider.user_prompts[sid0][-1]
     finally:
         await sched.close()
         store.close()
@@ -1630,9 +1881,9 @@ async def test_p2_broken_user_override_keeps_builtin_active(
     admin.refresh()
 
     entries = admin.snapshot("wiki")["skills"]
+    assert len(entries) == 1
     assert entries[0]["origin"] == "builtin" and entries[0]["status"] == "ok"
-    assert entries[1]["origin"] == "user" and entries[1]["status"] == "invalid"
-    assert "remains active" in entries[1]["error"]
+    assert "remains active" in entries[0]["shadow_error"]
     for role in ("main", "doc_research"):
         pack = next(
             p for p in admin._packs.values() if str(p.specialist) == role
@@ -1655,16 +1906,16 @@ async def test_p2_broken_user_override_keeps_builtin_active(
     (user_wiki / "SKILL.md").write_text("malformed frontmatter\n")
     admin.refresh()
     entries = admin.snapshot("wiki")["skills"]
-    assert len(entries) == 2
+    assert len(entries) == 1
     assert entries[0]["origin"] == "builtin" and entries[0]["status"] == "ok"
-    assert entries[1]["status"] == "invalid"
+    assert "invalid user override ignored" in entries[0]["shadow_error"]
     ls = await runtime.invoke_direct(
         "skill_manage",
         {"action": "ls", "name": "wiki"},
         session_id="s_main",
     )
     assert ls.is_error is False
-    assert "status=ok" in ls.content and "status=invalid" in ls.content
+    assert "status=ok" in ls.content and "shadow_error=" in ls.content
 
 
 async def test_p2_stray_regular_file_target_refused_atomically(
@@ -1780,3 +2031,337 @@ def test_git_url_dns_timeout_and_public_host(
         _validate_git_url("https://example.com/org/repo.git")
         == "https://example.com/org/repo.git"
     )
+
+
+async def test_disable_invalid_user_skill_allowed(tmp_path: Path) -> None:
+    cfg, _, runtime, admin = _make_stack(tmp_path)
+    _bind(runtime, "s_main")
+    src = _write_skill(cfg.workspace.roots[0], "fragile")
+    ins = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "install", "source": str(src), "role": "coder"},
+        session_id="s_main",
+    )
+    assert ins.is_error is False
+    (cfg.runtime.home_dir / "skills" / "fragile" / "SKILL.md").write_text(
+        "corrupted without frontmatter", encoding="utf-8"
+    )
+    admin.refresh()
+    snap = admin.snapshot("fragile")["skills"][0]
+    assert snap["status"] == "invalid"
+    assert snap["enabled_roles"] == ["coder"]
+    en_bad = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "enable", "name": "fragile", "role": "main"},
+        session_id="s_main",
+    )
+    assert en_bad.is_error is True
+    dis = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "disable", "name": "fragile", "role": "coder"},
+        session_id="s_main",
+    )
+    assert dis.is_error is False, dis.content
+    assert admin.snapshot("fragile")["skills"][0]["enabled_roles"] == []
+
+
+async def test_event_loop_not_blocked_and_pin_skips_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    repo = _copy_repo(tmp_path / "repo")
+    runtime = NikaToolRuntime()
+    _register_stub_tools(runtime)
+    admin = SkillAdmin(
+        repo_root=repo,
+        home_dir=cfg.runtime.home_dir,
+        workspace_roots=cfg.workspace.roots,
+    )
+    _load_serve_packs(repo, runtime, cfg, skill_admin=admin)
+    register_skill_admin(runtime, admin=admin)
+    _bind(runtime, "s_main")
+    src = _write_skill(cfg.workspace.roots[0], "loop_skill")
+    await admin.install(str(src))
+    refreshes = 0
+
+    def _counting_refresh() -> None:
+        nonlocal refreshes
+        refreshes += 1
+        admin.refresh()
+
+    register_tool_admin(
+        runtime,
+        store=ToolGrantStore(cfg.runtime.home_dir / "tool_grants.toml"),
+        on_change=_counting_refresh,
+    )
+    gaps: list[float] = []
+    stop = asyncio.Event()
+
+    async def _heartbeat() -> None:
+        while not stop.is_set():
+            t0 = time.perf_counter()
+            await asyncio.sleep(0.02)
+            gaps.append((time.perf_counter() - t0) * 1000)
+
+    hb = asyncio.create_task(_heartbeat())
+    await asyncio.sleep(0.03)
+    try:
+        r_pin = await runtime.invoke_direct(
+            "tool_manage",
+            {"action": "pin", "tool": "wiki", "role": "main"},
+            session_id="s_main",
+        )
+        assert r_pin.is_error is False
+        assert refreshes == 0
+        r_en = await runtime.invoke_direct(
+            "skill_manage",
+            {"action": "enable", "name": "loop_skill", "role": "coder"},
+            session_id="s_main",
+        )
+        assert r_en.is_error is False
+        r_rm = await runtime.invoke_direct(
+            "skill_manage",
+            {"action": "remove", "name": "loop_skill"},
+            session_id="s_main",
+        )
+        assert r_rm.is_error is False
+        await asyncio.sleep(0.03)
+    finally:
+        stop.set()
+        await hb
+    assert max(gaps) < 150.0, f"event loop stalled: {max(gaps):.1f}ms"
+
+
+async def test_symlinked_home_dir_and_attachments_zip_install(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    repo = _copy_repo(tmp_path / "repo")
+    real_home = tmp_path / "data_disk" / "nika_home"
+    real_home.mkdir(parents=True)
+    linked_home = tmp_path / "linked_home"
+    linked_home.symlink_to(real_home, target_is_directory=True)
+    att = cfg.runtime.attachments_dir / "sess1"
+    att.mkdir(parents=True)
+    archive = att / "uploaded.zip"
+    archive.write_bytes(
+        _zip_bytes([("SKILL.md", _skill_md_bytes("uploaded_skill"), 0o100644)])
+    )
+    runtime = NikaToolRuntime()
+    _register_stub_tools(runtime)
+    admin = SkillAdmin(
+        repo_root=repo,
+        home_dir=linked_home,
+        workspace_roots=cfg.workspace.roots,
+        scratch_root=cfg.workspace.scratch_root,
+        attachments_dir=cfg.runtime.attachments_dir,
+    )
+    packs = _load_serve_packs(repo, runtime, cfg, skill_admin=admin)
+    register_skill_admin(runtime, admin=admin)
+    _bind(runtime, "s_main")
+
+    res = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "install", "source": str(archive), "role": "coder"},
+        session_id="s_main",
+    )
+    assert res.is_error is False, res.content
+    installed = real_home / "skills" / "uploaded_skill" / "SKILL.md"
+    assert installed.is_file()
+
+    # Secrets elsewhere inside home_dir remain off-limits as install sources.
+    secret = _write_skill(real_home / "private", "secret_skill")
+    denied = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "install", "source": str(secret)},
+        session_id="s_main",
+    )
+    assert denied.is_error is True
+
+    # skill_view works across the symlinked home_dir.
+    coder_pack = next(
+        p for p in packs.values() if str(p.specialist) == "coder"
+    )
+    assert coder_pack.skill_registry is not None
+    from nika.skill_admin import safe_skill_view
+
+    view = safe_skill_view(
+        coder_pack.skill_registry,
+        allowed_roots=(repo / "skills", linked_home / "skills"),
+    )
+    loaded = view({"name": "uploaded_skill"}, None)
+    assert loaded.is_error is False
+    assert "ZIPPED" in loaded.content
+
+
+async def test_errors_redact_paths_and_stale_staging_cleaned(
+    tmp_path: Path,
+) -> None:
+    cfg, repo, runtime, admin = _make_stack(tmp_path)
+    home = cfg.runtime.home_dir
+    orphan = home / ".skill-stage-orphan123" / "payload"
+    orphan.mkdir(parents=True)
+    (orphan / "junk.txt").write_text("junk", encoding="utf-8")
+    admin2 = SkillAdmin(
+        repo_root=repo,
+        home_dir=home,
+        workspace_roots=cfg.workspace.roots,
+    )
+    assert not (home / ".skill-stage-orphan123").exists()
+
+    bad = home / "skills" / "broken_paths"
+    bad.mkdir(parents=True)
+    (bad / "SKILL.md").write_text("no frontmatter\n", encoding="utf-8")
+    (home / "skills.toml").write_text("[skills.\nbroken", encoding="utf-8")
+    admin2.refresh()
+    snap = admin2.snapshot()
+    assert str(home) not in snap["registry_error"]
+    assert str(home) not in json.dumps(snap)
+    assert str(repo) not in json.dumps(snap)
+
+    auth = SingleUserAuth.from_plaintext("pass-123")
+    adapter = FeishuAdapter(
+        scheduler=None,  # type: ignore[arg-type]
+        allowlist=frozenset(),
+        transport=RecordedFeishuTransport(),
+    )
+    app = create_http_app(
+        HttpDaemonDeps(feishu_adapter=adapter, auth=auth, skill_admin=admin2)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test.local"
+    ) as client:
+        client.cookies.set(
+            "nika_session", auth.login("127.0.0.1", "pass-123").token
+        )
+        resp = await client.post(
+            "/api/skills/toggle",
+            json={"name": "wiki", "role": "coder", "enabled": True},
+        )
+        assert resp.status_code == 400
+        assert str(home) not in resp.text
+        listing = await client.get("/api/skills")
+        assert str(home) not in listing.text
+        assert str(repo) not in listing.text
+    del runtime
+
+
+async def test_skill_view_rejects_oversized_and_invalid_utf8(
+    tmp_path: Path,
+) -> None:
+    from nika.skill_admin import safe_skill_view
+
+    cfg, repo, runtime, admin = _make_stack(tmp_path)
+    _bind(runtime, "s_main")
+    src = _write_skill(cfg.workspace.roots[0], "mutable_skill")
+    ins = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "install", "source": str(src), "role": "coder"},
+        session_id="s_main",
+    )
+    assert ins.is_error is False
+    coder_pack = next(
+        p for p in admin._packs.values() if str(p.specialist) == "coder"
+    )
+    assert coder_pack.skill_registry is not None
+    view = safe_skill_view(
+        coder_pack.skill_registry,
+        allowed_roots=(repo / "skills", cfg.runtime.home_dir / "skills"),
+    )
+    md = cfg.runtime.home_dir / "skills" / "mutable_skill" / "SKILL.md"
+    md.write_bytes(b"\xff\xfeinvalid-utf8")
+    bad_utf8 = view({"name": "mutable_skill"}, None)
+    assert bad_utf8.is_error is True and "UTF-8" in bad_utf8.content
+
+    md.write_text(
+        "---\nname: mutable_skill\ndescription: d\n---\n" + "x" * (300 * 1024),
+        encoding="utf-8",
+    )
+    too_big = view({"name": "mutable_skill"}, None)
+    assert too_big.is_error is True and "256 KiB" in too_big.content
+    assert str(cfg.runtime.home_dir) not in too_big.content
+
+
+def test_frontend_toggle_failure_keeps_error_after_rollback() -> None:
+    snapshot = {
+        "ok": True,
+        "roles": ["main", "coder"],
+        "skills": [
+            {
+                "name": "demo",
+                "origin": "user",
+                "status": "ok",
+                "description": "d",
+                "error": "",
+                "warning": "",
+                "enabled_roles": [],
+                "default_roles": [],
+                "requires_tools": [],
+                "missing_tools_by_role": {},
+                "has_scripts": False,
+            }
+        ],
+    }
+    out = run_web_module(
+        "import { SkillSettingsController } from "
+        f"'{STATIC_URI}skill_settings.js';\n"
+        f"const snap = {json.dumps(snapshot)};\n"
+        "let calls = 0;\n"
+        "const api = async (url) => {\n"
+        "  calls += 1;\n"
+        "  if (url.endsWith('/toggle')) {\n"
+        "    return { ok: false, status: 400, "
+        "json: async () => ({ ok: false, error: '缺少工具 wiki' }) };\n"
+        "  }\n"
+        "  return { ok: true, status: 200, json: async () => snap };\n"
+        "};\n"
+        "const ctl = new SkillSettingsController(fakeDoc, {}, { api });\n"
+        "await ctl.load();\n"
+        "await ctl.toggle('demo', 'coder', true, null);\n"
+        "const status = fakeDoc.getElementById('skillsCfgStatus');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  calls, text: status.textContent,\n"
+        "  isErr: status.classList.contains('err-text'),\n"
+        "}));"
+    )
+    assert out["calls"] == 3
+    assert out["isErr"] is True
+    assert "缺少工具 wiki" in out["text"]
+
+
+def test_frontend_stale_toggle_response_discarded() -> None:
+    old_snap = {
+        "ok": True, "roles": ["coder"],
+        "skills": [{"name": "demo", "origin": "user", "status": "ok",
+                    "description": "OLD", "enabled_roles": ["coder"]}],
+    }
+    new_snap = {
+        "ok": True, "roles": ["coder"],
+        "skills": [{"name": "demo", "origin": "user", "status": "ok",
+                    "description": "NEW", "enabled_roles": []}],
+    }
+    out = run_web_module(
+        "import { SkillSettingsController } from "
+        f"'{STATIC_URI}skill_settings.js';\n"
+        f"const oldSnap = {json.dumps(old_snap)};\n"
+        f"const newSnap = {json.dumps(new_snap)};\n"
+        "let releaseOld;\n"
+        "const gate = new Promise((r) => { releaseOld = r; });\n"
+        "const api = async (url) => {\n"
+        "  if (url.endsWith('/toggle')) {\n"
+        "    await gate;\n"
+        "    return { ok: true, status: 200, json: async () => oldSnap };\n"
+        "  }\n"
+        "  return { ok: true, status: 200, json: async () => newSnap };\n"
+        "};\n"
+        "const ctl = new SkillSettingsController(fakeDoc, {}, { api });\n"
+        "const pending = ctl.toggle('demo', 'coder', true, null);\n"
+        "await ctl.load();\n"
+        "releaseOld();\n"
+        "await pending;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  text: fakeDoc.getElementById('skillsCfgList').textContent,\n"
+        "}));"
+    )
+    assert "NEW" in out["text"]
+    assert "OLD" not in out["text"]

@@ -748,7 +748,8 @@ async def test_prop_skill_random_lifecycle_matches_reference_model(
                 ref_user.discard(sname)
                 ref_corrupt.discard(sname)
                 ref_enabled[sname].clear()
-                ref_disabled[sname].clear()
+                if sname not in builtin_defaults:
+                    ref_disabled[sname].clear()
         elif op in ("enable", "disable"):
             res = await runtime.invoke_direct(
                 "skill_manage",
@@ -792,16 +793,18 @@ async def test_prop_skill_random_lifecycle_matches_reference_model(
                 assert name not in by_name
                 continue
             item = by_name[name]
+            defaults = builtin_defaults.get(name, set())
             if name in ref_user:
                 expected_origin = (
                     "user(overrides builtin)"
                     if name in builtin_defaults
                     else "user"
                 )
-                defaults: set[str] = set()
             else:
                 expected_origin = "builtin"
-                defaults = builtin_defaults[name]
+                if name in ref_corrupt:
+                    assert item["shadow_error"]
+                    expected_valid = True
             assert item["origin"] == expected_origin
             expected_valid = name not in ref_corrupt
             assert (item["status"] == "ok") is expected_valid
@@ -825,8 +828,12 @@ async def test_prop_skill_random_lifecycle_matches_reference_model(
 
 
 def test_prop_skill_malicious_archives_and_paths_never_escape(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *_a, **_k: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
     """Random malicious archive member names never escape user skills root."""
     import io
     import zipfile
