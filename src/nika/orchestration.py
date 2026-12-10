@@ -59,7 +59,7 @@ CONSULT_TARGETS = (
 )
 REPORT_TASK_SPEC = ToolSpec(
     name="report_task",
-    description="结束当前专职任务并汇报结果或请求拍板",
+    description="回复发起方：交回协作/盲审结果、请求拍板或转交对话",
     parameters={
         "type": "object",
         "properties": {

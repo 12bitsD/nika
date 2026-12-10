@@ -254,8 +254,8 @@ class _stage3_ConsultIsolationAndSelfBlockProvider:
                 tool_calls=(
                     ToolCall(
                         "d_self",
-                        "dispatch_task",
-                        '{"specialist":"coder","goal":"try self consult"}',
+                        "message_peer",
+                        '{"specialist":"coder","message":"try self consult"}',
                     ),
                 ),
                 finish_reason=FinishReason.TOOL_CALLS,
@@ -1261,8 +1261,8 @@ class _OrchestrateReviewProvider:
                 tool_calls=(
                     ToolCall(
                         "d_1",
-                        "dispatch_task",
-                        '{"specialist":"coder","goal":"write fn"}',
+                        "message_peer",
+                        '{"specialist":"coder","message":"write fn"}',
                     ),
                 ),
                 finish_reason=FinishReason.TOOL_CALLS,
@@ -1274,8 +1274,8 @@ class _OrchestrateReviewProvider:
                 tool_calls=(
                     ToolCall(
                         "d_2",
-                        "dispatch_task",
-                        '{"specialist":"coder","goal":"补上边界情况"}',
+                        "message_peer",
+                        '{"specialist":"coder","message":"补上边界情况"}',
                     ),
                 ),
                 finish_reason=FinishReason.TOOL_CALLS,
@@ -1376,8 +1376,8 @@ class _SwitchAndPeerHandoffProvider:
             tool_calls=(
                 ToolCall(
                     "d_c",
-                    "dispatch_task",
-                    '{"specialist":"coder","goal":"initial coding task"}',
+                    "message_peer",
+                    '{"specialist":"coder","message":"initial coding task"}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -1605,8 +1605,8 @@ class _HangingCoderProvider:
             tool_calls=(
                 ToolCall(
                     "d_hang",
-                    "dispatch_task",
-                    '{"specialist":"coder","goal":"long running task"}',
+                    "message_peer",
+                    '{"specialist":"coder","message":"long running task"}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -1719,8 +1719,8 @@ class _DirectThenMainProvider:
             tool_calls=(
                 ToolCall(
                     "d_1",
-                    "dispatch_task",
-                    '{"specialist":"coder","goal":"from main goal"}',
+                    "message_peer",
+                    '{"specialist":"coder","message":"from main goal"}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -1825,8 +1825,8 @@ class _ChildHandoffProvider:
             tool_calls=(
                 ToolCall(
                     "d_1",
-                    "dispatch_task",
-                    '{"specialist":"coder","goal":"do work"}',
+                    "message_peer",
+                    '{"specialist":"coder","message":"do work"}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -1864,7 +1864,7 @@ class _BlockingCoderProvider:
         self.release = asyncio.Event()
         self.coder_sessions: list[str] = []
         self.coder_prompts: list[str] = []
-        self.queue_followup = queue_followup
+        del queue_followup
 
     async def complete(
         self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
@@ -1892,15 +1892,12 @@ class _BlockingCoderProvider:
             return ModelResponse(
                 content="main done", finish_reason=FinishReason.STOP
             )
-        mode_arg = ',"mode":"queue"' if self.queue_followup else ""
         return ModelResponse(
             tool_calls=(
                 ToolCall(
                     "d_1",
-                    "dispatch_task",
-                    '{"specialist":"coder","goal":"second goal"'
-                    + mode_arg
-                    + "}",
+                    "message_peer",
+                    '{"specialist":"coder","message":"second goal"}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -2089,8 +2086,8 @@ class _TwoStepCoderProvider:
             tool_calls=(
                 ToolCall(
                     "d_1",
-                    "dispatch_task",
-                    '{"specialist":"coder","goal":"two steps"}',
+                    "message_peer",
+                    '{"specialist":"coder","message":"two steps"}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -2160,8 +2157,8 @@ class _IsolationCheckProvider:
             tool_calls=(
                 ToolCall(
                     "d_1",
-                    "dispatch_task",
-                    '{"specialist":"coder","goal":"just this goal"}',
+                    "message_peer",
+                    '{"specialist":"coder","message":"just this goal"}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -2230,8 +2227,8 @@ class _NeedDecisionChildProvider:
             tool_calls=(
                 ToolCall(
                     "d_1",
-                    "dispatch_task",
-                    '{"specialist":"coder","goal":"deploy"}',
+                    "message_peer",
+                    '{"specialist":"coder","message":"deploy"}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -2330,8 +2327,8 @@ class _MultiBusyProvider:
             tool_calls=(
                 ToolCall(
                     "d_1",
-                    "dispatch_task",
-                    '{"specialist":"coder","goal":"work"}',
+                    "message_peer",
+                    '{"specialist":"coder","message":"work"}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -2596,8 +2593,8 @@ class _FeishuSharedCardProvider:
             tool_calls=(
                 ToolCall(
                     "d_1",
-                    "dispatch_task",
-                    '{"specialist":"coder","goal":"work"}',
+                    "message_peer",
+                    '{"specialist":"coder","message":"work"}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -2773,7 +2770,7 @@ async def test_run_session_continues_after_single_turn_failure(
             )
         )
         rq = RunQueue(ledger, AgentLoop(), _run_turn)
-        rq.ensure_session(t1.session_id)
+        rq.ensure_task(t1)
         settled2 = await asyncio.wait_for(
             rq.wait_settled(t2.task_id), timeout=2
         )
@@ -2867,8 +2864,8 @@ class _ChildDefaultHandoffProvider:
             tool_calls=(
                 ToolCall(
                     "d_1",
-                    "dispatch_task",
-                    '{"specialist":"coder","goal":"do schedule"}',
+                    "message_peer",
+                    '{"specialist":"coder","message":"do schedule"}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -3129,3 +3126,324 @@ async def test_orchestrate_direct_chat_on_degraded_card_sends_new_card(
         assert any(
             "doc direct done" in text for text in h.tx.final_card_texts
         )
+
+
+async def test_specialist_queue_serializes_same_specialist_across_threads(
+    tmp_path: Path,
+) -> None:
+    from nextloop import AgentLoop
+
+    from nika.run_queue import RunQueue
+
+    ledger = NikaLedger(tmp_path / "spec_queue.db")
+
+    @dataclass
+    class _Probe:
+        order: list[str]
+        first_started: asyncio.Event
+        release_first: asyncio.Event
+        active_coders: int = 0
+        max_coders: int = 0
+        main_ran_while_busy: bool = False
+
+    probe = _Probe(
+        order=[],
+        first_started=asyncio.Event(),
+        release_first=asyncio.Event(),
+    )
+
+    async def _run_turn(task: TaskRecord, input_id: str | None) -> None:
+        del input_id
+        await ledger.mark_task_running(task.task_id)
+        if str(task.specialist) == "main":
+            probe.main_ran_while_busy = not probe.release_first.is_set()
+            probe.order.append(task.prompt)
+            await ledger.settle_delivered(
+                task.task_id, f"fm_{task.task_id}", "ok"
+            )
+            return
+        probe.active_coders += 1
+        probe.max_coders = max(probe.max_coders, probe.active_coders)
+        probe.order.append(task.prompt)
+        try:
+            if task.prompt == "a1":
+                probe.first_started.set()
+                await asyncio.wait_for(probe.release_first.wait(), timeout=2)
+        finally:
+            probe.active_coders -= 1
+        await ledger.settle_delivered(
+            task.task_id, f"fm_{task.task_id}", "ok"
+        )
+
+    def _spec(
+        thread_key: str, ev: str, spec: str, prompt: str
+    ) -> ChildTaskSpec:
+        return ChildTaskSpec(
+            parent_task_id=None,
+            origin_event_id=ev,
+            origin_call_id=None,
+            thread_key=thread_key,
+            kind=TaskKind.INGRESS,
+            specialist=spec,
+            depth=0,
+            prompt=prompt,
+        )
+
+    try:
+        a1 = await ledger.create_card_agent_task(
+            _spec("web:card_a", "ev_a1", "coder", "a1")
+        )
+        a2 = await ledger.create_card_agent_task(
+            _spec("web:card_b", "ev_a2", "coder", "a2")
+        )
+        m1 = await ledger.create_card_agent_task(
+            _spec("web:card_c", "ev_m1", "main", "m1")
+        )
+        rq = RunQueue(ledger, AgentLoop(), _run_turn)
+        rq.ensure_task(a1)
+        await asyncio.wait_for(probe.first_started.wait(), timeout=2)
+        rq.ensure_task(a2)
+        rq.ensure_task(m1)
+        await asyncio.sleep(0.05)
+        assert probe.order == ["a1", "m1"]
+        a2_now = await ledger.get_task(a2.task_id)
+        assert a2_now is not None and a2_now.status == TaskStatus.QUEUED
+        assert probe.main_ran_while_busy is True
+        probe.release_first.set()
+        await asyncio.wait_for(rq.wait_settled(a2.task_id), timeout=2)
+        await rq.drain()
+        assert probe.order == ["a1", "m1", "a2"]
+        assert probe.max_coders == 1
+        assert a1.session_id != a2.session_id
+    finally:
+        await ledger.close()
+
+
+async def test_ledger_specialist_queue_queries_and_running_guard(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "spec_ledger.db")
+
+    def _spec(
+        thread_key: str, ev: str, spec: str, prompt: str
+    ) -> ChildTaskSpec:
+        return ChildTaskSpec(
+            parent_task_id=None,
+            origin_event_id=ev,
+            origin_call_id=None,
+            thread_key=thread_key,
+            kind=TaskKind.INGRESS,
+            specialist=spec,
+            depth=0,
+            prompt=prompt,
+        )
+
+    try:
+        t1 = await ledger.create_card_agent_task(
+            _spec("web:q_a", "q1", "coder", "first")
+        )
+        t2 = await ledger.create_card_agent_task(
+            _spec("web:q_b", "q2", "coder", "second")
+        )
+        assert await ledger.mark_task_running(t1.task_id) is True
+        assert await ledger.get_next_queued_specialist_task("coder") is None
+        assert await ledger.mark_task_running(t2.task_id) is False
+        queue = await ledger.list_specialist_queue("coder")
+        assert [t.task_id for t in queue] == [t1.task_id, t2.task_id]
+        await ledger.settle_delivered(t1.task_id, "fm_q1", "done")
+        nxt = await ledger.get_next_queued_specialist_task("coder")
+        assert nxt is not None and nxt.task_id == t2.task_id
+    finally:
+        await ledger.close()
+
+
+class _EnvelopeProbeProvider:
+    def __init__(self) -> None:
+        self.coder_calls: list[list[tuple[str, str]]] = []
+        self.first_coder_started = asyncio.Event()
+        self.release_first_coder = asyncio.Event()
+        self.coder_turn = 0
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        if "你是 coder" in sys_p:
+            self.coder_turn += 1
+            snapshot = [
+                (m.role, m.content or "") for m in request.messages[1:]
+            ]
+            self.coder_calls.append(snapshot)
+            if self.coder_turn == 1 and not self.release_first_coder.is_set():
+                self.first_coder_started.set()
+                await self.release_first_coder.wait()
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        f"r_{self.coder_turn}",
+                        "report_task",
+                        json.dumps({"status": "done", "summary": "coder done"}),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        user_p = request.messages[-1].content or ""
+        if any(m.role == "tool" for m in request.messages) or (
+            "dispatch" not in user_p
+        ):
+            return ModelResponse(
+                content="main done", finish_reason=FinishReason.STOP
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    f"d_{len(self.coder_calls)}",
+                    "message_peer",
+                    '{"specialist":"coder","message":"fix retry bug"}',
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_message_envelope_distinguishes_agent_queue_and_user_switch(
+    tmp_path: Path,
+) -> None:
+    provider = _EnvelopeProbeProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        tk_a = "web:env_a"
+        tk_b = "web:env_b"
+        tk_c = "web:env_c"
+        for eid, tk, text, spec in (
+            ("web:env_a1", tk_a, "dispatch from main a", "main"),
+            ("web:env_c1", tk_c, "warm up card c", "main"),
+        ):
+            await h.sched.ingest(
+                IngressEnvelope(
+                    event_id=eid,
+                    source="web",
+                    thread_key=tk,
+                    prompt=text,
+                    requested_specialist=spec,
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+        await asyncio.wait_for(provider.first_coder_started.wait(), timeout=5)
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:env_b1",
+                source="web",
+                thread_key=tk_b,
+                prompt="dispatch from main b",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key=tk_c,
+                source="web",
+                target="coder",
+            )
+        )
+        for _ in range(50):
+            open_b = await h.ledger.list_open_card_tasks(tk_b)
+            if any(
+                str(t.specialist) == "coder" and t.status == TaskStatus.QUEUED
+                for t in open_b
+            ):
+                break
+            await asyncio.sleep(0.01)
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:env_c2",
+                source="web",
+                thread_key=tk_c,
+                prompt="牢大直接问一句",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        provider.release_first_coder.set()
+        await asyncio.wait_for(h.sched.drain(), timeout=5)
+
+        assert len(provider.coder_calls) == 3
+        first_prompt = provider.coder_calls[0][0][1]
+        assert "from: main（分身协作 · Web 会话「web:env_a」）" in first_prompt
+        assert "report_task" in first_prompt
+
+        second_prompt = provider.coder_calls[1][0][1]
+        assert "from: 牢大（本人直聊 · Web 会话「web:env_c」）" in second_prompt
+        assert "不要调用 report_task" in second_prompt
+        assert "queue: 正在处理第 1 条，后面还有 1 条排队" in second_prompt
+        assert "[等待中] main" in second_prompt
+        assert "[QueueReminder]" in second_prompt
+
+        third_prompt = provider.coder_calls[2][0][1]
+        assert "from: main（分身协作 · Web 会话「web:env_b」）" in third_prompt
+        assert "report_task" in third_prompt
+
+        await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key=tk_c,
+                source="web",
+                target="main",
+            )
+        )
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:env_c3",
+                source="web",
+                thread_key=tk_c,
+                prompt="dispatch main c followup",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await asyncio.wait_for(h.sched.drain(), timeout=5)
+        fourth_prompt = provider.coder_calls[-1][-1][1]
+        assert "from: main（分身协作 · Web 会话「web:env_c」）" in fourth_prompt
+        assert "[QueueReminder]" in fourth_prompt
+
+
+async def test_user_steer_into_running_specialist_is_tagged_as_boss(
+    tmp_path: Path,
+) -> None:
+    provider = _EnvelopeProbeProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        tk = "web:steer_tag"
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:st_1",
+                source="web",
+                thread_key=tk,
+                prompt="dispatch start",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await asyncio.wait_for(provider.first_coder_started.wait(), timeout=5)
+        await h.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.SWITCH,
+                thread_key=tk,
+                source="web",
+                target="coder",
+            )
+        )
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:st_2",
+                source="web",
+                thread_key=tk,
+                prompt="先停一下改别的",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        provider.release_first_coder.set()
+        await asyncio.wait_for(h.sched.drain(), timeout=5)
+        all_text = "\n".join(
+            content
+            for call in provider.coder_calls
+            for _, content in call
+        )
+        assert "[来自 牢大（本人插话，优先响应）]" in all_text

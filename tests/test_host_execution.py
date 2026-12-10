@@ -3097,7 +3097,7 @@ async def test_bash_remote_timeout_and_guardrails(tmp_path: Path) -> None:
 def test_extension_dynamic_tool_skips_reserved_and_duplicate_names(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    for name in ("dispatch_task", "read", "unique_ext"):
+    for name in ("message_peer", "read", "unique_ext"):
         tool = tmp_path / "extensions" / "tools" / name
         tool.mkdir(parents=True)
         (tool / "tool.json").write_text(
@@ -3120,7 +3120,7 @@ def test_extension_dynamic_tool_skips_reserved_and_duplicate_names(
     engine = FilesystemExtensionEngine(tmp_path / "extensions")
     caplog.set_level(logging.WARNING, logger="nika.extensions")
     assert engine.register_dynamic_tools(runtime) == ["unique_ext"]
-    assert "dispatch_task" in caplog.text
+    assert "message_peer" in caplog.text
     assert "read" in caplog.text
 
 

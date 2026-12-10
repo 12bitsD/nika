@@ -148,12 +148,26 @@ def _check_protected_rel(rel_parts: Sequence[str], raw_path: str) -> None:
         raise PermissionError(f"Protected behavior path denied: {raw_path}")
 
 
+def _first_existing_in_roots(raw: Path, roots: Sequence[Path]) -> Path | None:
+    if raw.is_absolute():
+        return None
+    for root in roots:
+        candidate = (root / raw).resolve()
+        contained = candidate == root or root in candidate.parents
+        if contained and candidate.exists():
+            return candidate
+    return None
+
+
 def resolve_read_path(raw_path: str, allowed_roots: Sequence[Path]) -> Path:
     """Resolve a read target and enforce containment within allowed_roots."""
     roots = [r.expanduser().resolve() for r in allowed_roots]
     if not roots or not raw_path.strip():
         raise PermissionError("No permitted read roots or empty path")
     raw = Path(raw_path).expanduser()
+    existing = _first_existing_in_roots(raw, roots)
+    if existing is not None:
+        return existing
     resolved = (raw if raw.is_absolute() else (roots[0] / raw)).resolve()
     if any(resolved == root or root in resolved.parents for root in roots):
         return resolved
@@ -508,13 +522,21 @@ class _WorkspaceToolSet:
         self._env = clean_env
         self._device_link = device_link
 
+    def _journal_task_id(self, session_id: str) -> str:
+        ident = self._runtime.get_identity(session_id)
+        return ident.task_id if ident is not None else ""
+
     def write(self, args: Mapping[str, Any], ctx: ToolContext) -> Completed:
         roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
         target = resolve_write_path(
             str(args["path"]), roots, self._mount.denied_write_roots
         )
+        journal = self._runtime.write_journal
+        task_id = self._journal_task_id(ctx.session_id)
+        journal.capture_before(task_id, target)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(str(args["content"]), encoding="utf-8")
+        journal.record_after(task_id, target)
         return Completed(f"Wrote {target}")
 
     def edit(self, args: Mapping[str, Any], ctx: ToolContext) -> Completed:
@@ -522,7 +544,15 @@ class _WorkspaceToolSet:
         target = resolve_write_path(
             str(args["path"]), roots, self._mount.denied_write_roots
         )
-        return _apply_edit(target, str(args["old_text"]), str(args["new_text"]))
+        journal = self._runtime.write_journal
+        task_id = self._journal_task_id(ctx.session_id)
+        journal.capture_before(task_id, target)
+        result = _apply_edit(
+            target, str(args["old_text"]), str(args["new_text"])
+        )
+        if not result.is_error:
+            journal.record_after(task_id, target)
+        return result
 
     async def grep(
         self, args: Mapping[str, Any], ctx: ToolContext

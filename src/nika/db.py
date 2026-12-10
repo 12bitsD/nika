@@ -145,6 +145,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS tasks_consult_call_idx
 CREATE INDEX IF NOT EXISTS tasks_session_idx ON tasks(session_id);
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_running_session_idx
     ON tasks(session_id) WHERE status = 'running';
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_running_specialist_idx
+    ON tasks(specialist) WHERE status = 'running'
+    AND kind != 'consult' AND specialist != 'main';
 CREATE INDEX IF NOT EXISTS tasks_status_created_idx
     ON tasks(status, created_at);
 CREATE INDEX IF NOT EXISTS tasks_thread_created_idx
@@ -996,6 +999,68 @@ class NikaLedger:
             (session_id,),
         )
 
+    async def get_next_queued_specialist_task(
+        self, specialist: str
+    ) -> TaskRecord | None:
+        """Return next queued task: human ingress first, then background FIFO."""
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE specialist = ? AND kind != 'consult' "
+            "AND status = 'queued' AND NOT EXISTS ("
+            "  SELECT 1 FROM tasks r WHERE r.specialist = tasks.specialist "
+            "  AND r.kind != 'consult' AND r.status = 'running'"
+            ") ORDER BY CASE WHEN kind = 'ingress' THEN 0 ELSE 1 END, "
+            "created_at ASC, rowid ASC LIMIT 1",
+            (specialist,),
+        )
+
+    async def list_specialist_queue(
+        self, specialist: str, *, limit: int = 6
+    ) -> tuple[TaskRecord, ...]:
+        """Return running task then queued tasks (human priority, then FIFO)."""
+        return await self._query_tasks(
+            "SELECT * FROM tasks WHERE specialist = ? AND kind != 'consult' "
+            "AND status IN ('running', 'queued') "
+            "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, "
+            "CASE WHEN kind = 'ingress' THEN 0 ELSE 1 END, "
+            "created_at ASC, rowid ASC LIMIT ?",
+            (specialist, max(1, limit)),
+        )
+
+    async def cancel_dispatch_task(
+        self, task_id: str, *, thread_key: str
+    ) -> TaskRecord | None:
+        """Atomically cancel a queued or running dispatch task; return prior row."""
+
+        def _cancel(conn: sqlite3.Connection) -> TaskRecord | None:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE task_id = ? AND thread_key = ? "
+                "AND kind = 'dispatch' AND status IN ('queued', 'running')",
+                (task_id, thread_key),
+            ).fetchone()
+            if row is None:
+                return None
+            prior = _row_to_task(row)
+            conn.execute(
+                "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?",
+                (TaskStatus.FAILED.value, utc_now(), task_id),
+            )
+            return prior
+
+        return await self._run_write(_cancel)
+
+    async def cancel_queued_task(
+        self, task_id: str, *, thread_key: str
+    ) -> bool:
+        """Atomically cancel a still-queued task on thread_key."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET status = ?, updated_at = ? "
+                "WHERE task_id = ? AND thread_key = ? AND status = 'queued'",
+                (TaskStatus.FAILED.value, utc_now(), task_id, thread_key),
+            ).rowcount
+            > 0
+        )
+
     async def get_card_agents(self, thread_key: str) -> list[TaskRecord]:
         """List the latest resident task per specialist on one card/thread."""
 
@@ -1021,14 +1086,17 @@ class NikaLedger:
         return await asyncio.to_thread(_call)
 
     async def mark_task_running(self, task_id: str) -> bool:
-        """Atomically transition a QUEUED task to RUNNING; False if not queued."""
+        """Atomically transition QUEUED to RUNNING; False if occupied."""
 
         def _update(conn: sqlite3.Connection) -> bool:
-            cur = conn.execute(
-                "UPDATE tasks SET status = ?, updated_at = ? "
-                "WHERE task_id = ? AND status = 'queued'",
-                (TaskStatus.RUNNING.value, utc_now(), task_id),
-            )
+            try:
+                cur = conn.execute(
+                    "UPDATE tasks SET status = ?, updated_at = ? "
+                    "WHERE task_id = ? AND status = 'queued'",
+                    (TaskStatus.RUNNING.value, utc_now(), task_id),
+                )
+            except sqlite3.IntegrityError:
+                return False
             return cur.rowcount > 0
 
         return await self._run_write(_update)
@@ -1089,7 +1157,7 @@ class NikaLedger:
         approval_scope: str | None = None,
         handoff_target: str = "",
     ) -> None:
-        """Persist a specialist report_task / dispatch_task outcome."""
+        """Persist a specialist report_task / message_peer outcome."""
 
         def _update(conn: sqlite3.Connection) -> None:
             task = self._require_task_locked(task_id)
@@ -2051,6 +2119,52 @@ class NikaLedger:
             "ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (session_id,),
         )
+
+    async def get_previous_session_task(
+        self, session_id: str, *, exclude_task_id: str
+    ) -> TaskRecord | None:
+        """Fetch the prior non-consult task on session_id before exclude_task_id."""
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE session_id = ? AND task_id != ? "
+            "AND kind != 'consult' "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (session_id, exclude_task_id),
+        )
+
+    async def get_tasks_by_ids(
+        self, task_ids: Sequence[str]
+    ) -> dict[str, TaskRecord]:
+        """Batch-fetch tasks by task_id."""
+        ids = [tid for tid in dict.fromkeys(task_ids) if tid]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+
+        def _query() -> dict[str, TaskRecord]:
+            rows = self._conn.execute(
+                f"SELECT * FROM tasks WHERE task_id IN ({placeholders})", ids
+            ).fetchall()
+            return {str(r["task_id"]): _row_to_task(r) for r in rows}
+
+        return await self._locked(_query)
+
+    async def get_threads_by_keys(
+        self, thread_keys: Sequence[str]
+    ) -> dict[str, ThreadRecord]:
+        """Batch-fetch threads by thread_key."""
+        keys = [k for k in dict.fromkeys(thread_keys) if k]
+        if not keys:
+            return {}
+        placeholders = ",".join("?" for _ in keys)
+
+        def _query() -> dict[str, ThreadRecord]:
+            rows = self._conn.execute(
+                f"SELECT * FROM threads WHERE thread_key IN ({placeholders})",
+                keys,
+            ).fetchall()
+            return {str(r["thread_key"]): _row_to_thread(r) for r in rows}
+
+        return await self._locked(_query)
 
     async def get_thread_reply_target(
         self, thread_key: str

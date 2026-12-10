@@ -364,8 +364,7 @@ async def test_r09_allowlist_and_mention_stripping_keep_prompt_clean(
         assert provider.requests
         user_msg = provider.requests[0].messages[-1].content or ""
         assert "@_user_1" not in user_msg
-        assert user_msg.startswith("看下这个报错")
-        assert "@ou_colleague" in user_msg
+        assert user_msg.endswith("看下这个报错 @ou_colleague")
     finally:
         await sched.close()
         await storage.close()
@@ -849,7 +848,7 @@ async def test_r25_r26_shared_card_board_keeps_parent_and_child_steps() -> None:
             delta={
                 "channel": "tool_call",
                 "index": 0,
-                "name_delta": "dispatch_task",
+                "name_delta": "message_peer",
             },
         )
     )
@@ -889,7 +888,7 @@ async def test_r25_r26_shared_card_board_keeps_parent_and_child_steps() -> None:
 
     meta = await card._card_meta(CardState.RUNNING, "")
     joined = "\n".join(meta.steps)
-    assert "dispatch_task" in joined
+    assert "message_peer" in joined
     assert "可达鸭" in joined and "src/nika/scheduler.py" in joined
     assert "耿鬼 盲审" in joined and "grep" in joined
 
@@ -3962,11 +3961,11 @@ async def test_dispatch_emits_task_started_with_goal(tmp_path: Path) -> None:
                 tool_calls=(
                     ToolCall(
                         "d_1",
-                        "dispatch_task",
+                        "message_peer",
                         json.dumps(
                             {
                                 "specialist": "eval",
-                                "goal": "Review the API contract",
+                                "message": "Review the API contract",
                             }
                         ),
                     ),
@@ -3998,7 +3997,7 @@ async def test_dispatch_emits_task_started_with_goal(tmp_path: Path) -> None:
         replace(
             deps,
             specialist_tools={
-                "main": frozenset({"dispatch_task"}),
+                "main": frozenset({"message_peer"}),
                 "eval": frozenset({"report_task"}),
             },
         )

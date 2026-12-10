@@ -1,0 +1,711 @@
+"""Hard efficiency & edge-case contracts for specialist message queues."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+
+from nextloop import (
+    AgentLoop,
+    CandidateRequest,
+    FinishReason,
+    ModelResponse,
+    ToolCall,
+)
+from support import (
+    LocalPocketContractServer,
+    build_ledger_store,
+    load_integration_packs,
+    pocket_http_client,
+    register_integration_tools,
+)
+
+from nika.contracts import (
+    ControlAction,
+    ControlActionKind,
+    IngressEnvelope,
+    ReplyKind,
+    ReplyTarget,
+    SpecialistId,
+    TaskKind,
+    TaskStatus,
+)
+from nika.delivery import SchedulerDeps
+from nika.feishu import RecordedFeishuTransport
+from nika.ledger_records import ChildTaskSpec, TaskRecord
+from nika.run_queue import RunQueue
+from nika.scheduler import NikaScheduler
+from nika.tools import NikaToolRuntime
+
+
+def _child_spec(
+    tk: str, ev: str, kind: TaskKind, spec: str, prompt: str
+) -> ChildTaskSpec:
+    return ChildTaskSpec(
+        parent_task_id="task_parent" if kind == TaskKind.DISPATCH else None,
+        origin_event_id=ev,
+        origin_call_id=f"call_{ev}" if kind == TaskKind.DISPATCH else None,
+        thread_key=tk,
+        kind=kind,
+        specialist=spec,
+        depth=0,
+        prompt=prompt,
+    )
+
+
+async def test_human_ingress_jumps_ahead_of_queued_background_dispatches(
+    tmp_path: Path,
+) -> None:
+    ledger = build_ledger_store(tmp_path / "prio.db").ledger
+    try:
+        running = await ledger.create_card_agent_task(
+            _child_spec("web:a", "a1", TaskKind.DISPATCH, "coder", "bg running")
+        )
+        bg1 = await ledger.create_card_agent_task(
+            _child_spec(
+                "web:b", "b1", TaskKind.DISPATCH, "coder", "bg queued 1"
+            )
+        )
+        bg2 = await ledger.create_card_agent_task(
+            _child_spec(
+                "web:c", "c1", TaskKind.DISPATCH, "coder", "bg queued 2"
+            )
+        )
+        human = await ledger.create_card_agent_task(
+            _child_spec("web:d", "u1", TaskKind.INGRESS, "coder", "boss urgent")
+        )
+        await ledger.mark_task_running(running.task_id)
+        queue = await ledger.list_specialist_queue("coder")
+        assert [t.task_id for t in queue] == [
+            running.task_id,
+            human.task_id,
+            bg1.task_id,
+            bg2.task_id,
+        ]
+        await ledger.settle_delivered(running.task_id, "fm_a", "ok")
+        nxt = await ledger.get_next_queued_specialist_task("coder")
+        assert nxt is not None and nxt.task_id == human.task_id
+    finally:
+        await ledger.close()
+
+
+async def test_cancel_queued_peer_message_skips_execution(
+    tmp_path: Path,
+) -> None:
+    ledger = build_ledger_store(tmp_path / "cancel.db").ledger
+    ran: list[str] = []
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def _run_turn(task: TaskRecord, input_id: str | None) -> None:
+        del input_id
+        ran.append(task.prompt)
+        await ledger.mark_task_running(task.task_id)
+        if task.prompt == "blocking":
+            started.set()
+            await release.wait()
+        await ledger.settle_delivered(task.task_id, f"fm_{task.task_id}", "ok")
+
+    try:
+        t0 = await ledger.create_card_agent_task(
+            _child_spec("web:a", "a0", TaskKind.DISPATCH, "coder", "blocking")
+        )
+        stale = await ledger.create_card_agent_task(
+            _child_spec("web:a", "a1", TaskKind.DISPATCH, "coder", "stale work")
+        )
+        rq = RunQueue(ledger, AgentLoop(), _run_turn)
+        rq.ensure_task(t0)
+        await asyncio.wait_for(started.wait(), timeout=2)
+        cancelled = await ledger.cancel_queued_task(
+            stale.task_id, thread_key="web:a"
+        )
+        assert cancelled is True
+        rq.wake_all()
+        release.set()
+        await rq.drain()
+        assert ran == ["blocking"]
+        after = await ledger.get_task(stale.task_id)
+        assert after is not None and after.status == TaskStatus.FAILED
+    finally:
+        await ledger.close()
+
+
+class _ScriptedMainCoderProvider:
+    def __init__(self, *, async_mode: bool = False) -> None:
+        self.async_mode = async_mode
+        self.coder_started = asyncio.Event()
+        self.release_coder = asyncio.Event()
+        self.main_tool_results: list[str] = []
+        self.main_user_prompts: list[str] = []
+        self.main_finals: list[str] = []
+        self.coder_calls = 0
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        last = request.messages[-1].content or ""
+        if "你是 coder" in sys_p:
+            self.coder_calls += 1
+            self.coder_started.set()
+            await self.release_coder.wait()
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        f"r_{self.coder_calls}",
+                        "report_task",
+                        json.dumps(
+                            {"status": "done", "summary": "only edited auth.py"}
+                        ),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        self.main_user_prompts.append(last)
+        if "peer_reply_" in last:
+            return ModelResponse(
+                content="异步结果已交付", finish_reason=FinishReason.STOP
+            )
+        tool_msgs = [
+            m.content or "" for m in request.messages if m.role == "tool"
+        ]
+        if tool_msgs:
+            self.main_tool_results.extend(tool_msgs)
+            if self.async_mode and len(tool_msgs) == 1:
+                return ModelResponse(
+                    content="SLA 阈值是 500ms，可达鸭那边排上队了",
+                    finish_reason=FinishReason.STOP,
+                )
+            return ModelResponse(
+                content="已交付", finish_reason=FinishReason.STOP
+            )
+        payload: dict[str, object] = {
+            "specialist": "coder",
+            "message": "edit auth.py and session.py",
+        }
+        if self.async_mode:
+            payload["wait"] = False
+        return ModelResponse(
+            tool_calls=(
+                ToolCall("mp_1", "message_peer", json.dumps(payload)),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_boss_steer_into_child_is_surfaced_to_main_report(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "steer_vis.db")
+    provider = _ScriptedMainCoderProvider()
+    runtime = NikaToolRuntime()
+    srv = LocalPocketContractServer(agent_token="tok")
+    try:
+        async with pocket_http_client(srv) as client:
+            register_integration_tools(
+                tmp_path, runtime, storage.store, storage.ledger, client=client
+            )
+            packs = load_integration_packs(runtime)
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=storage.ledger,
+                    store=storage.store,
+                    provider=provider,
+                    runtime=runtime,
+                    packs=packs,
+                    feishu_transport=RecordedFeishuTransport(),
+                )
+            )
+            try:
+                tk = "web:boss_steer"
+                await sched.ingest(
+                    IngressEnvelope(
+                        event_id="ev_bs_1",
+                        source="web",
+                        thread_key=tk,
+                        prompt="dispatch",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+                await asyncio.wait_for(provider.coder_started.wait(), timeout=3)
+                await sched.apply_control(
+                    ControlAction(
+                        action=ControlActionKind.SWITCH,
+                        thread_key=tk,
+                        source="web",
+                        target="coder",
+                    )
+                )
+                await sched.ingest(
+                    IngressEnvelope(
+                        event_id="ev_bs_2",
+                        source="web",
+                        thread_key=tk,
+                        prompt="别碰 session.py，只改 auth.py",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+                provider.release_coder.set()
+                await asyncio.wait_for(sched.drain(), timeout=3)
+                joined = "\n".join(provider.main_tool_results)
+                assert "[user_intervention:" in joined
+                assert "别碰 session.py" in joined
+            finally:
+                await sched.close()
+    finally:
+        await storage.close()
+
+
+async def test_async_message_peer_returns_immediately_and_wakes_main_on_settle(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "async_mp.db")
+    provider = _ScriptedMainCoderProvider(async_mode=True)
+    runtime = NikaToolRuntime()
+    srv = LocalPocketContractServer(agent_token="tok")
+    try:
+        async with pocket_http_client(srv) as client:
+            register_integration_tools(
+                tmp_path, runtime, storage.store, storage.ledger, client=client
+            )
+            packs = load_integration_packs(runtime)
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=storage.ledger,
+                    store=storage.store,
+                    provider=provider,
+                    runtime=runtime,
+                    packs=packs,
+                    feishu_transport=RecordedFeishuTransport(),
+                )
+            )
+            try:
+                tk = "web:async_mp"
+                t0 = time.monotonic()
+                await sched.ingest(
+                    IngressEnvelope(
+                        event_id="ev_am_1",
+                        source="web",
+                        thread_key=tk,
+                        prompt="queue fix and check SLA",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+                await asyncio.wait_for(provider.coder_started.wait(), timeout=3)
+                for _ in range(100):
+                    tasks = await storage.ledger.list_tasks_for_thread(tk)
+                    main_tasks = [
+                        t for t in tasks if t.specialist == SpecialistId.MAIN
+                    ]
+                    if main_tasks and main_tasks[-1].status == TaskStatus.DONE:
+                        break
+                    await asyncio.sleep(0.02)
+                elapsed = time.monotonic() - t0
+                assert elapsed < 2.0, f"main blocked for {elapsed:.2f}s"
+                assert main_tasks[-1].status == TaskStatus.DONE
+                assert any(
+                    "queued" in r or "排队" in r
+                    for r in provider.main_tool_results
+                )
+                provider.release_coder.set()
+                for _ in range(150):
+                    prompts = "\n".join(provider.main_user_prompts)
+                    if "peer_reply_" in prompts or "异步回包" in prompts:
+                        break
+                    await asyncio.sleep(0.02)
+                await asyncio.wait_for(sched.drain(), timeout=3)
+                all_prompts = "\n".join(provider.main_user_prompts)
+                assert "异步回包" in all_prompts
+                assert "only edited auth.py" in all_prompts
+            finally:
+                await sched.close()
+    finally:
+        await storage.close()
+
+
+
+async def test_cancel_running_child_task_stops_execution(
+    tmp_path: Path,
+) -> None:
+    ledger = build_ledger_store(tmp_path / "cancel_run.db").ledger
+    started = asyncio.Event()
+    cancel_seen = asyncio.Event()
+    ran: list[str] = []
+
+    async def _run_turn(task: TaskRecord, input_id: str | None) -> None:
+        del input_id
+        await ledger.mark_task_running(task.task_id)
+        if task.prompt == "long child":
+            started.set()
+            await asyncio.wait_for(cancel_seen.wait(), timeout=2)
+            return
+        ran.append(task.prompt)
+        await ledger.settle_delivered(task.task_id, f"fm_{task.task_id}", "ok")
+
+    try:
+        child = await ledger.create_card_agent_task(
+            _child_spec(
+                "web:a", "cr1", TaskKind.DISPATCH, "coder", "long child"
+            )
+        )
+        rq = RunQueue(ledger, AgentLoop(), _run_turn)
+        rq.ensure_task(child)
+        await asyncio.wait_for(started.wait(), timeout=2)
+        rec = await ledger.cancel_dispatch_task(
+            child.task_id, thread_key="web:a"
+        )
+        assert rec is not None and rec.status == TaskStatus.RUNNING
+        cancel_seen.set()
+        await asyncio.sleep(0.02)
+        after = await ledger.get_task(child.task_id)
+        assert after is not None and after.status == TaskStatus.FAILED
+    finally:
+        await ledger.close()
+
+
+
+def test_relative_read_falls_back_to_workspace_root(tmp_path: Path) -> None:
+    from nika.wiki import WikiMount, _read_target_path
+
+    ws = tmp_path / "ws"
+    wiki_work = ws / "wiki_work"
+    wiki_personal = ws / "wiki_personal"
+    (ws / "src").mkdir(parents=True)
+    wiki_work.mkdir()
+    wiki_personal.mkdir()
+    target = ws / "src" / "app.py"
+    target.write_text("X = 1\n", encoding="utf-8")
+    mount = WikiMount(wiki_work, wiki_personal)
+    resolved = _read_target_path("src/app.py", mount, (ws,))
+    assert resolved.read_text(encoding="utf-8") == "X = 1\n"
+
+
+def test_user_intervention_extracted_from_live_surface_user_message() -> None:
+    from nextloop import EventType, NewEvent
+
+    from nika.team_ops import _extract_user_interventions
+
+    ev = NewEvent(
+        event_type=EventType.USER_MESSAGE,
+        turn=1,
+        step=2,
+        payload={
+            "message": {
+                "role": "user",
+                "content": "[来自 牢大（本人插话，优先响应）]\n别改 session.py",
+            }
+        },
+    )
+    notes = _extract_user_interventions(
+        "original goal", [ev]  # type: ignore[list-item]
+    )
+    assert notes == ["别改 session.py"]
+
+
+async def test_steer_arriving_during_turn_setup_is_not_dropped(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "setup_race.db")
+    provider = _ScriptedMainCoderProvider()
+    runtime = NikaToolRuntime()
+    srv = LocalPocketContractServer(agent_token="tok")
+    seen_by_coder: list[str] = []
+    orig_complete = provider.complete
+
+    async def _spy_complete(
+        request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        sys_p = request.messages[0].content or ""
+        if "你是 coder" in sys_p and provider.coder_calls > 0:
+            seen_by_coder.append(request.messages[-1].content or "")
+        return await orig_complete(request, attempt=attempt, cancel=cancel)
+
+    provider.complete = _spy_complete  # type: ignore[method-assign]
+    try:
+        async with pocket_http_client(srv) as client:
+            register_integration_tools(
+                tmp_path, runtime, storage.store, storage.ledger, client=client
+            )
+            packs = load_integration_packs(runtime)
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=storage.ledger,
+                    store=storage.store,
+                    provider=provider,
+                    runtime=runtime,
+                    packs=packs,
+                    feishu_transport=RecordedFeishuTransport(),
+                )
+            )
+            orig_drain = sched._drain_initial_prompt
+
+            async def _slow_drain(task: TaskRecord) -> str:
+                prompt = await orig_drain(task)
+                if task.specialist == SpecialistId.CODER:
+                    await asyncio.sleep(0.2)
+                return prompt
+
+            sched._drain_initial_prompt = (  # type: ignore[method-assign]
+                _slow_drain
+            )
+            try:
+                tk = "web:setup_race"
+                await sched.ingest(
+                    IngressEnvelope(
+                        event_id="ev_sr_1",
+                        source="web",
+                        thread_key=tk,
+                        prompt="dispatch",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+                for _ in range(100):
+                    agent = await storage.ledger.get_latest_card_agent(
+                        tk, "coder"
+                    )
+                    if agent is not None and agent.status == TaskStatus.RUNNING:
+                        break
+                    await asyncio.sleep(0.01)
+                await sched.apply_control(
+                    ControlAction(
+                        action=ControlActionKind.SWITCH,
+                        thread_key=tk,
+                        source="web",
+                        target="coder",
+                    )
+                )
+                await sched.ingest(
+                    IngressEnvelope(
+                        event_id="ev_sr_2",
+                        source="web",
+                        thread_key=tk,
+                        prompt="窗口期插话别丢",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+                await asyncio.wait_for(provider.coder_started.wait(), timeout=3)
+                provider.release_coder.set()
+                await asyncio.wait_for(sched.drain(), timeout=3)
+                assert any("窗口期插话别丢" in m for m in seen_by_coder)
+                assert "[user_intervention:" in "\n".join(
+                    provider.main_tool_results
+                )
+            finally:
+                await sched.close()
+    finally:
+        await storage.close()
+
+
+class _RollbackProvider:
+    def __init__(self) -> None:
+        self.edited = asyncio.Event()
+        self.old_task_id = ""
+        self.seen_config = ""
+
+    async def complete(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        last = request.messages[-1].content or ""
+        if "你是 coder" in sys_p:
+            return self._coder_reply(last)
+        return self._main_reply(last, request.messages[-1].role)
+
+    def _main_reply(self, last: str, role: str) -> ModelResponse:
+        if "start old" in last and role != "tool":
+            payload = {
+                "specialist": "coder",
+                "message": "old task",
+                "wait": False,
+            }
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall("mp_old", "message_peer", json.dumps(payload)),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if "redo" in last and role != "tool":
+            payload = {
+                "specialist": "coder",
+                "message": "new task",
+                "cancel_task_id": self.old_task_id,
+            }
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall("mp_new", "message_peer", json.dumps(payload)),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        return ModelResponse(content="ok", finish_reason=FinishReason.STOP)
+
+    def _coder_reply(self, last: str) -> ModelResponse:
+        if "old task" in last:
+            edits = (
+                ToolCall(
+                    "e1",
+                    "edit",
+                    json.dumps(
+                        {
+                            "path": "config.py",
+                            "old_text": "TIMEOUT = 10",
+                            "new_text": "TIMEOUT = 60",
+                        }
+                    ),
+                ),
+                ToolCall(
+                    "w1",
+                    "write",
+                    json.dumps({"path": "stale.txt", "content": "stale"}),
+                ),
+            )
+            return ModelResponse(
+                tool_calls=edits, finish_reason=FinishReason.TOOL_CALLS
+            )
+        if "stale.txt" in last:
+            self.edited.set()
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall("b1", "bash", json.dumps({"command": "sleep 30"})),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if "new task" in last:
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall("r1", "read", json.dumps({"path": "config.py"})),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        if "TIMEOUT" in last and "Edited" not in last:
+            self.seen_config = last
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "e2",
+                        "edit",
+                        json.dumps(
+                            {
+                                "path": "config.py",
+                                "old_text": "TIMEOUT = 10",
+                                "new_text": "TIMEOUT = 30",
+                            }
+                        ),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "rep",
+                    "report_task",
+                    json.dumps({"status": "done", "summary": "set to 30"}),
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_superseded_running_task_restores_files_before_next_task(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "rollback.db")
+    provider = _RollbackProvider()
+    runtime = NikaToolRuntime()
+    srv = LocalPocketContractServer(agent_token="tok")
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True)
+    cfg = ws / "config.py"
+    cfg.write_text("TIMEOUT = 10\n", encoding="utf-8")
+    try:
+        async with pocket_http_client(srv) as client:
+            register_integration_tools(
+                tmp_path,
+                runtime,
+                storage.store,
+                storage.ledger,
+                client=client,
+                isolated_mounts=True,
+            )
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=storage.ledger,
+                    store=storage.store,
+                    provider=provider,
+                    runtime=runtime,
+                    packs=load_integration_packs(runtime),
+                    feishu_transport=RecordedFeishuTransport(),
+                )
+            )
+            try:
+                tk = "web:rollback"
+                await storage.ledger.ensure_thread(tk, source="web")
+                await storage.ledger.set_thread_workspace(tk, str(ws))
+                await sched.ingest(
+                    IngressEnvelope(
+                        event_id="ev_rb_1",
+                        source="web",
+                        thread_key=tk,
+                        prompt="start old",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+                await asyncio.wait_for(provider.edited.wait(), timeout=3)
+                old = await storage.ledger.get_latest_card_agent(tk, "coder")
+                assert old is not None
+                provider.old_task_id = old.task_id
+                assert "60" in cfg.read_text(encoding="utf-8")
+                assert (ws / "stale.txt").is_file()
+
+                await sched.ingest(
+                    IngressEnvelope(
+                        event_id="ev_rb_2",
+                        source="web",
+                        thread_key=tk,
+                        prompt="redo",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                        requested_specialist="main",
+                    )
+                )
+                await asyncio.wait_for(sched.drain(), timeout=8)
+                assert "TIMEOUT = 10" in provider.seen_config
+                assert "60" not in provider.seen_config
+                assert not (ws / "stale.txt").exists()
+                assert cfg.read_text(encoding="utf-8") == "TIMEOUT = 30\n"
+            finally:
+                await sched.close()
+    finally:
+        await storage.close()
+
+
+def test_file_write_journal_skips_external_edits_and_noop(
+    tmp_path: Path,
+) -> None:
+    from nika.write_journal import FileWriteJournal
+
+    journal = FileWriteJournal()
+    target = tmp_path / "a.py"
+    target.write_text("v0\n", encoding="utf-8")
+    journal.capture_before("t1", target)
+    target.write_text("v1\n", encoding="utf-8")
+    journal.record_after("t1", target)
+    journal.discard("t1")
+    assert journal.rollback("t1").restored == ()
+    assert target.read_text(encoding="utf-8") == "v1\n"
+
+    journal.capture_before("t2", target)
+    target.write_text("v2\n", encoding="utf-8")
+    journal.record_after("t2", target)
+    target.write_text("external\n", encoding="utf-8")
+    res = journal.rollback("t2")
+    assert res.restored == ()
+    assert len(res.conflicts) == 1
+    assert target.read_text(encoding="utf-8") == "external\n"

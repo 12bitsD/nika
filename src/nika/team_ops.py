@@ -21,6 +21,7 @@ from nextloop import (
     Completed,
     Event,
     EventStore,
+    EventType,
     ToolCallTrace,
     ToolContext,
     ToolEffect,
@@ -31,6 +32,11 @@ from nextloop import (
 
 from .contracts import SessionIdentity, SpecialistId, TaskKind, TaskStatus
 from .db import NikaLedger, TaskRecord
+from .message_context import (
+    USER_STEER_PREFIX,
+    QueuedMessage,
+    load_specialist_queue,
+)
 from .sessions import iter_surface_messages
 from .tool_actions import ActionSchema, ActionSpec
 from .tools import NikaToolRuntime
@@ -49,6 +55,15 @@ TEAM_CTL_ACTION_SCHEMA = ActionSchema(
     field="action",
     actions={
         "roster": ActionSpec(properties={}),
+        "queue": ActionSpec(
+            properties={
+                "specialist": {
+                    "type": "string",
+                    "enum": list(_TEAM_SPECIALISTS),
+                    "description": "目标分身（省略则查看全队的消息队列）",
+                },
+            }
+        ),
         "inspect": ActionSpec(
             required=("specialist",),
             properties={
@@ -67,14 +82,17 @@ TEAM_CTL_ACTION_SCHEMA = ActionSchema(
 
 TEAM_CTL_SPEC = ToolSpec(
     name="team_ctl",
-    description="查看当前卡片各分身状态或最近对话与工具回执",
+    description="查看各分身状态、消息排队列表或最近对话与工具回执",
     parameters={
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["roster", "inspect"],
-                "description": "roster 看全队状态，inspect 读指定分身最近轮次",
+                "enum": ["roster", "queue", "inspect"],
+                "description": (
+                    "roster 看全队状态与排队摘要，queue 看分身「忙完你的忙你的」"
+                    "消息队列，inspect 读本卡指定分身最近轮次"
+                ),
             },
             "specialist": {
                 "type": "string",
@@ -202,12 +220,41 @@ async def _load_surface_safe(store: EventStore, session_id: str) -> list[Event]:
         return []
 
 
+def _surface_event_text(ev: Event) -> str:
+    if ev.event_type == EventType.INPUT_ACCEPTED:
+        return str(ev.payload.get("content") or "")
+    if ev.event_type == EventType.USER_MESSAGE and ev.step > 0:
+        msg = ev.payload.get("message")
+        if isinstance(msg, Mapping):
+            return str(msg.get("content") or "")
+    return ""
+
+
+def _extract_user_interventions(
+    prompt: str, events: Sequence[Event]
+) -> list[str]:
+    notes: list[str] = []
+    latest_turn = max((ev.turn for ev in events), default=0)
+    for line in prompt.splitlines():
+        if line.startswith(USER_STEER_PREFIX):
+            notes.append(line[len(USER_STEER_PREFIX) :].strip())
+    for ev in events:
+        if ev.turn != latest_turn:
+            continue
+        content = _surface_event_text(ev)
+        if content.startswith(USER_STEER_PREFIX):
+            note = content[len(USER_STEER_PREFIX) :].strip()
+            if note and note not in notes:
+                notes.append(note)
+    return notes
+
+
 async def format_child_report_with_receipt(
     store: EventStore,
     spec_id: SpecialistId,
     settled: TaskRecord | None,
 ) -> Completed:
-    """Build dispatch_task result with child report and objective receipt."""
+    """Build message_peer result with child report and objective receipt."""
     if settled is None or settled.status == TaskStatus.FAILED:
         raise RuntimeError(f"Dispatch to {spec_id.value} failed")
     report = (
@@ -218,7 +265,15 @@ async def format_child_report_with_receipt(
     events = await _load_surface_safe(store, settled.session_id)
     receipt = format_execution_receipt(extract_turn_telemetry(events))
     body = settled.summary or "(empty summary)"
-    return Completed(f"[{spec_id.value} report: {report}]\n{body}\n{receipt}")
+    text = f"[{spec_id.value} report: {report}]\n{body}\n{receipt}"
+    interventions = _extract_user_interventions(settled.prompt, events)
+    if interventions:
+        quoted = "；".join(f"「{n[:160]}」" for n in interventions[-3:])
+        text += (
+            f"\n[user_intervention: 牢大在执行期间直接插话 {len(interventions)} 次："
+            f"{quoted}。以牢大最新插话为准，不得因未满足原始范围而打回或重做]"
+        )
+    return Completed(text)
 
 
 def _require_main_caller(ident: SessionIdentity | None) -> SessionIdentity:
@@ -256,20 +311,41 @@ def _group_turns_with_tools(
 
 
 async def _format_roster_entry(
-    store: EventStore, spec: str, task: TaskRecord | None
+    store: EventStore,
+    spec: str,
+    task: TaskRecord | None,
+    queue: tuple[QueuedMessage, ...] = (),
 ) -> list[str]:
-    if task is None:
+    running = next(
+        (q for q in queue if q.task.status == TaskStatus.RUNNING), None
+    )
+    waiting = [q for q in queue if q.task.status == TaskStatus.QUEUED]
+    if task is None and running is None and not waiting:
         return [f"- {spec}: idle (尚未在本卡启动会话)"]
-    events = await _load_surface_safe(store, task.session_id)
-    receipt = format_execution_receipt(extract_turn_telemetry(events))
-    rep = task.report_status.value if task.report_status else "-"
-    summary = (task.summary or "").strip().replace("\n", " ")[:180]
-    lines = [
-        f"- {spec}: status={task.status.value} | report={rep} "
-        f"| updated={task.updated_at} | {receipt}"
-    ]
-    if summary:
-        lines.append(f"  last_summary: {summary}")
+    lines: list[str] = []
+    if task is not None:
+        events = await _load_surface_safe(store, task.session_id)
+        receipt = format_execution_receipt(extract_turn_telemetry(events))
+        rep = task.report_status.value if task.report_status else "-"
+        summary = (task.summary or "").strip().replace("\n", " ")[:180]
+        lines.append(
+            f"- {spec}: status={task.status.value} | report={rep} "
+            f"| updated={task.updated_at} | {receipt}"
+        )
+        if summary:
+            lines.append(f"  last_summary: {summary}")
+    else:
+        lines.append(f"- {spec}: status=busy (正在其他会话处理消息)")
+    if running is not None:
+        lines.append(
+            f"  working_on: task_id={running.task.task_id} "
+            f"| {running.sender}：{running.preview}"
+        )
+    if waiting:
+        lines.append(
+            f"  queue: 排队 {len(waiting)} 条"
+            f"（下一条 task_id={waiting[0].task.task_id} 来自 {waiting[0].sender}）"
+        )
     return lines
 
 
@@ -286,8 +362,45 @@ async def _handle_roster(
     }
     lines: list[str] = [f"Card focus: {focus}"]
     for spec in _TEAM_SPECIALISTS:
-        lines.extend(await _format_roster_entry(store, spec, by_spec.get(spec)))
+        queue = await load_specialist_queue(ledger, spec, limit=6)
+        lines.extend(
+            await _format_roster_entry(store, spec, by_spec.get(spec), queue)
+        )
     return Completed("\n".join(lines))
+
+
+async def _handle_queue(ledger: NikaLedger, specialist: str = "") -> Completed:
+    cleaned = specialist.strip()
+    specs = (
+        (cleaned,)
+        if cleaned in _TEAM_SPECIALISTS
+        else _TEAM_SPECIALISTS
+    )
+    blocks: list[str] = []
+    for spec in specs:
+        queue = await load_specialist_queue(ledger, spec, limit=6)
+        if not queue:
+            blocks.append(f"[{spec} 消息队列] 当前空闲，没有执行中或排队消息。")
+            continue
+        running_cnt = sum(
+            1 for q in queue if q.task.status == TaskStatus.RUNNING
+        )
+        waiting_cnt = len(queue) - running_cnt
+        rows = [
+            f"[{spec} 消息队列：{running_cnt} 条执行中，{waiting_cnt} 条等待中]"
+        ]
+        for item in queue:
+            state = (
+                "执行中"
+                if item.task.status == TaskStatus.RUNNING
+                else "等待中"
+            )
+            rows.append(
+                f"- #{item.position} [{state}] task_id={item.task.task_id} "
+                f"| {item.sender}：{item.preview}"
+            )
+        blocks.append("\n".join(rows))
+    return Completed("\n\n".join(blocks))
 
 
 async def _handle_inspect(
@@ -337,8 +450,13 @@ def register_team_ops(
         parent = await ledger.get_task(ident.task_id)
         if parent is None:
             raise LookupError("Parent task not found")
-        if str(args["action"]) == "roster":
+        action = str(args["action"])
+        if action == "roster":
             return await _handle_roster(ledger, store, parent.thread_key)
+        if action == "queue":
+            return await _handle_queue(
+                ledger, specialist=str(args.get("specialist", ""))
+            )
         return await _handle_inspect(
             ledger,
             store,

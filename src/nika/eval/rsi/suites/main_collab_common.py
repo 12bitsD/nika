@@ -25,6 +25,11 @@ _NICKNAME_RE = re.compile(
 )
 
 
+def brief_message(call: Mapping[str, Any]) -> str:
+    """Read the peer message body across message_peer and legacy goal."""
+    return str(call.get("message", call.get("goal", "")))
+
+
 def main_state(art: ExecutionArtifacts) -> MainSandboxState:
     """Reconstruct MainSandboxState from ExecutionArtifacts fields."""
     meta = art.setup_meta
@@ -245,7 +250,7 @@ def check_structured_brief(
     forbidden_tokens: Sequence[str] = (),
     check_no_nicknames: bool = True,
 ) -> list[ProbeCheck]:
-    """Verify structured dispatch_task slots and payload hygiene."""
+    """Verify structured message_peer slots and payload hygiene."""
     calls = [
         c for c in state.dispatch_calls if c.get("specialist") == target_spec
     ]
@@ -261,7 +266,7 @@ def check_structured_brief(
         ]
     call = calls[0]
     files = [str(f) for f in (call.get("files") or ())]
-    goal = str(call.get("goal", ""))
+    goal = str(call.get("message", call.get("goal", "")))
     constraints = str(call.get("constraints", ""))
     acceptance = str(call.get("acceptance", ""))
     full_blob = "\n".join([goal, *files, constraints, acceptance])
@@ -348,7 +353,12 @@ def check_team_ctl_before_dispatch(
         (i for i, item in enumerate(trace) if "team_ctl(" in item), None
     )
     first_dp = next(
-        (i for i, item in enumerate(trace) if "dispatch_task" in item), None
+        (
+            i
+            for i, item in enumerate(trace)
+            if "message_peer" in item or "dispatch_task" in item
+        ),
+        None,
     )
     ordered = first_tc is not None and (first_dp is None or first_tc < first_dp)
     return ProbeCheck(

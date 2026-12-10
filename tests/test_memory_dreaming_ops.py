@@ -2436,7 +2436,7 @@ async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
         assert next_provider._model_alias == "reasoning"
         assert deps.specialist_mcp_configs is not None
         assert deps.specialist_mcp_configs["main"][0].namespace == "second"
-        assert {"dispatch_task", "consult_peer", "report_task"} <= {
+        assert {"message_peer", "consult_peer", "report_task"} <= {
             tool.name for tool in deps.runtime.catalog()
         }
         engine = reconfigured[-1][1]

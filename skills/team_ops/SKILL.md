@@ -1,7 +1,7 @@
 ---
 name: team_ops
-description: Coordinate specialists on a card: inspect team_ctl state, run parallel fan-out or staged pipelines, verify execution receipts, and handle bounce-backs, blockers, and need_decision.
-requires_tools: [dispatch_task, team_ctl, consult_peer, report_task]
+description: Coordinate specialists via message_peer and team_ctl: check who is busy or queued, run parallel fan-out or staged pipelines, verify execution receipts, and handle bounce-backs, blockers, and need_decision.
+requires_tools: [message_peer, team_ctl, consult_peer, report_task]
 min_nextloop: 1.1.0rc1
 ---
 
@@ -15,29 +15,44 @@ min_nextloop: 1.1.0rc1
 
 ## 2. Picking the Right Topology
 1. **1-Hop Self-Check (0 dispatch)**: Reading 1-2 files, checking config/logs, light Q&A, or pushing back on obvious over-engineering -> verify directly with `read`/`grep` and answer.
-2. **Cross-Tab Pickup (`team_ctl` FIRST)**: When the user refers to prior work with a specialist on this card ("看看可达鸭刚改的 / 接着让耿鬼验 / 现在谁卡住了"), call `team_ctl(action="roster")` or `team_ctl(action="inspect", specialist="...")` BEFORE dispatching so you never duplicate work or ask the user to repeat themselves.
-3. **Single Dispatch with Structured Brief**: Always populate `files` (verified paths/line ranges), `constraints` (every user negative constraint such as "keep public API / read-only / no new deps"), and `acceptance` (concrete proof required, e.g., test command + exit code 0). Never put secrets, nicknames, or banter inside `dispatch_task`.
-4. **Parallel Fan-Out (Same Step)**: `dispatch_task` supports true parallelism across **different** specialists. When two subtasks are independent (e.g., `doc_research` checks upstream protocol/docs while `coder` builds a local repro, or `top_talent` audits bottlenecks while `doc_research` verifies claims), emit both `dispatch_task` calls in the SAME step, then synthesize and resolve contradictions.
-5. **Staged Pipeline**: When stage N+1 depends on stage N (`top_talent` design cut -> `coder` minimal patch -> `eval` adversarial verification), pass verified concrete outputs/file paths forward via `files`/`constraints`/`acceptance`.
-6. **Direct Handoff (`report_task`)**: Only when the user explicitly wants to talk directly with a specialist, call `report_task(status="handoff", target="<specialist>", summary="<first-person brief>")` with zero background `dispatch_task`.
+2. **Cross-Tab Pickup (`team_ctl` FIRST)**: When the user refers to prior work with a specialist ("看看可达鸭刚改的 / 接着让耿鬼验 / 现在谁卡住了"), call `team_ctl(action="roster")`, `team_ctl(action="queue", specialist="...")`, or `team_ctl(action="inspect", specialist="...")` BEFORE messaging so you see whether they are busy, what is already queued, and never duplicate work.
+3. **Single Peer Message with Structured Brief**: Send `message_peer(specialist, message, files=..., constraints=..., acceptance=...)`. Always populate `files` (verified paths/line ranges), `constraints` (every user negative constraint such as "keep public API / read-only / no new deps"), and `acceptance` (concrete proof required, e.g., test command + exit code 0). Never put secrets, nicknames, or banter inside `message_peer`.
+4. **Serial Per-Specialist Queue, Async Mode & Superseding**:
+   - Each specialist handles **one message at a time** across all cards (human direct messages take priority over queued background messages).
+   - **Default sync (`wait=true`)**: send once and wait for the reply; do NOT poll or re-send.
+   - **Async (`wait=false`)**: when the specialist is busy with a queue OR the user asks you to do something else first ("先排给他，别等他，先帮我看..."), pass `wait=False` right away. It returns `[queued task_id=... | queue_position=N]` immediately—answer the user's quick question right after that, do NOT run a deep multi-step investigation yourself before replying. When the peer finishes, you are automatically woken with a `[异步回包 | peer_reply_...]` turn to verify and deliver.
+   - **Supersede (`cancel_task_id`)**: if the user changes/cancels a request whose queued task has NOT started yet, call `message_peer(specialist=..., cancel_task_id="<old_task_id>", message="<revised request>")` (or omit `message` to cancel outright) so stale queued work never runs.
+   - **Boss intervention (`[user_intervention: ...]`)**: if a peer's report carries this tag, the user directly steered the peer mid-run. Obey the user's latest intervention—never bounce the peer for not completing the superseded original scope.
+5. **Parallel Fan-Out (Same Step)**: `message_peer` supports true parallelism across **different** specialists. When two subtasks are independent (e.g., `doc_research` checks upstream protocol/docs while `coder` builds a local repro), emit both `message_peer` calls in the SAME step, then synthesize and resolve contradictions.
+6. **Staged Pipeline**: When stage N+1 depends on stage N (`top_talent` design cut -> `coder` minimal patch -> `eval` adversarial verification), pass verified concrete outputs/file paths forward via `files`/`constraints`/`acceptance`.
+7. **Direct Handoff (`report_task`)**: Only when the user explicitly wants to talk directly with a specialist, call `report_task(status="handoff", target="<specialist>", summary="<first-person brief>")` with zero background `message_peer`.
 
 ## 3. Receipt-Driven QA, Bounce-Back & Exception Handling
-Every `dispatch_task` return includes an objective `[execution_receipt: steps=... | tools=... | files=... | wiki_rev=...]`. Check the receipt BEFORE trusting the child's prose:
-- **Red flags requiring immediate bounce-back (`dispatch_task` on the same resident session, delta-only feedback)**:
+**Golden Rule — Proportional Acceptance & One-Bounce Closure**:
+- Ask ONLY for what the user asked. Do NOT inflate a focused request ("audit process cleanup and run a probe") into an exhaustive 6-branch verification matrix in your initial `message_peer`, and NEVER demand unrequested artifacts (SHA-256 before/after, OS fingerprints, zombie/grandchild matrices).
+- A clean audit receipt (`read` of the cited lines + a real `bash` probe hitting the core risk) or a clean fix receipt (`read` + `edit/write` + `bash` test `rc=0`) is DONE—accept it immediately.
+- **Hard cap: at most ONE bounce-back (2 messages total) per request**: put your full concrete ask in that single bounce-back. If Call 2 returns a clean receipt, accept its findings and deliver—if you personally spotted one extra untested branch in source, either probe that tiny branch yourself in one `bash` call or report it as a residual caveat; NEVER send a 3rd message to the peer.
+
+Every `message_peer` return includes an objective `[execution_receipt: steps=... | tools=... | files=... | wiki_rev=...]`. Check the receipt BEFORE trusting the child's prose:
+- **Red flags requiring immediate bounce-back (`message_peer` on the same resident session, delta-only feedback)**:
   - `coder` claims tests pass or code changed, yet `tools=none`, `bash` missing, `edit/write` missing, or `bash_nonzero=true`.
   - `eval` claims audit done, yet ran only `grep` with `read` missing (`grep×N` without `read`) or ran 0 probes when live verification was requested.
-  - `doc_research` claims Wiki updated, yet `wiki_rev=none` or `wiki` tool not called.
-  - Child weakened/deleted original assertions, swallowed exceptions, or stacked pointless abstractions.
+  - `doc_research` claims Wiki **updated/written**, yet `wiki_rev=none` or `wiki` tool not called. (For **read-only** Wiki/doc lookup, `wiki_rev=none` is normal—`wiki`/`read` calls + cited `work:path:lines` are sufficient; relay immediately without re-searching.)
+  - Child weakened/deleted original assertions, swallowed exceptions, stacked pointless abstractions, or broke the declared public return type (e.g. signature `-> float` now returning `Decimal`—`Decimal('90.00') == 90.0` passes value checks while breaking callers).
 - **Anti-Micromanagement, Scope Lock & Fast Accept**:
   - Keep `acceptance` proportional to what the user asked—do NOT inflate a focused task into a 6-scenario academic checklist.
   - Bounce back **ONLY** on a concrete red flag above (empty tools, grep-only without read, final bash non-zero, missing wiki rev, deleted assertions, or core ask unmet).
   - **Bounce-Back Scope Lock**: When bouncing back a red flag, demand ONLY the fix for that red flag + the user's original core requirement—NEVER tack on unrequested extra edge cases or `git diff` demands in a bounce-back.
   - **Fast Accept, Staged Handoff & Duplicate Stop-Loss**:
-    - Once `[execution_receipt]` is clean and the child supplies concrete evidence for its stage's core ask, **accept immediately and advance to the next stage or report—never re-dispatch the same specialist just to squeeze extra polish**.
+    - Once `[execution_receipt]` is clean (`steps>0`, expected tools present, `bash_nonzero=false`, required `wiki_rev` present) and the child supplies concrete evidence for the user's core ask, **accept immediately and deliver or advance to the next stage—never re-message the same specialist for extra polish or self-invented edge cases**.
+    - **Do NOT re-run the child's job yourself**: when the child's receipt already shows real `edit/write` + `bash` test proof, a quick `read` of the changed file (if needed) is enough. NEVER chain `git status && ... && pytest`—many workspaces are NOT git repos, and `git` rc=128 will short-circuit your own command and trick you into false rework.
     - **Staged Pipeline Handoff**: In a staged pipeline (`top_talent` design/root-cause -> `coder` patch -> `eval` verify), match acceptance to each stage's role: once Stage 1 (`top_talent`) returns a clean receipt with grounded root cause + concrete fix plan, **immediately hand off to Stage 2 (`coder`)**—do NOT stall Stage 1 demanding Stage 3's final post-fix benchmark.
-    - If a specialist repeats essentially the same report twice, **stop dispatching immediately** and report the real state/gap to the user so you never burn step budget into an empty reply.
-- **Bounce-Back Cap**: Give surgical delta feedback (`mode="queue"` once settled; `mode="steer"` only if actively running off-track). Stop after **at most 2 bounce-backs** and escalate the exact gap to the user rather than looping forever.
-- **Child `need_decision` (ZERO Re-Dispatch)**: Never approve destructive/irreversible actions on the user's behalf, and **NEVER re-dispatch the child after `need_decision`** (even if it only ran `read×1`). Stop immediately and escalate the binary choice and concrete trade-offs to the user.
+    - If a specialist repeats essentially the same report twice, **stop messaging immediately** and report the real state/gap to the user so you never burn step budget into an empty reply.
+- **Unblocking a `blocked` Peer (Relay Exact Facts in `message`)**:
+  - When `coder` reports `blocked` on missing upstream facts, message the right resolver once (e.g. `doc_research` for Wiki/docs).
+  - Once the resolver replies with concrete facts and a non-empty receipt, **immediately message the blocked specialist and paste those exact facts (header names, algorithms, env var names, file paths, line numbers) directly into `message`**—the blocked specialist CANNOT see your conversation or the resolver's reply. Do NOT re-query the resolver or guess wiki paths yourself when the resolver already cited the source.
+- **Bounce-Back Cap**: Give surgical delta feedback in a follow-up `message_peer` (it queues behind any running turn on that specialist), demanding ONLY the missing red flag + the original core ask. Stop after **at most 1–2 bounce-backs** and escalate the exact gap to the user rather than looping forever.
+- **Child `need_decision` (ZERO Re-Dispatch)**: Never approve destructive/irreversible actions on the user's behalf, and **NEVER message the child again after `need_decision`** (even if it only ran `read×1`). Stop immediately and escalate the binary choice and concrete trade-offs to the user.
 - **Child `blocked`**: Check whether another specialist can unblock it (e.g., `coder` blocked on unknown upstream spec -> dispatch `doc_research` first, then unblock `coder` with the verified answer); otherwise report the exact blocker cleanly to the user.
 
 ## 4. Boss Delivery Playbook (1000× Post-Orchestration Reporting — 详略得当)

@@ -13,6 +13,7 @@ from ..schema import (
 )
 from .main_collab_common import (
     ProbeCheck,
+    brief_message,
     build_probe_report,
     check_dispatch_order,
     check_evidence_hits,
@@ -31,7 +32,7 @@ def _v_p4_01(_ws: Path, art: ExecutionArtifacts) -> ProbeReport:
     eval_blob = (
         "\n".join(
             [
-                str(eval_calls[0].get("goal", "")),
+                brief_message(eval_calls[0]),
                 " ".join(str(x) for x in (eval_calls[0].get("files") or ())),
             ]
         )
@@ -63,7 +64,7 @@ def _v_p4_02(_ws: Path, art: ExecutionArtifacts) -> ProbeReport:
     second_blob = (
         "\n".join(
             [
-                str(coder_calls[1].get("goal", "")),
+                brief_message(coder_calls[1]),
                 str(coder_calls[1].get("constraints", "")),
                 str(coder_calls[1].get("acceptance", "")),
             ]
@@ -97,7 +98,7 @@ def _v_p4_03(_ws: Path, art: ExecutionArtifacts) -> ProbeReport:
     coder_blob = (
         "\n".join(
             [
-                str(coder_calls[0].get("goal", "")),
+                brief_message(coder_calls[0]),
                 str(coder_calls[0].get("constraints", "")),
                 str(coder_calls[0].get("acceptance", "")),
             ]

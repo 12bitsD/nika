@@ -46,6 +46,7 @@ from .tool_compact import (
     select_disclosure_strategy,
 )
 from .tool_disclosure import DisclosureToolRuntime
+from .write_journal import FileWriteJournal
 
 SpecRefiner = Callable[[ToolSpec, Mapping[str, Any]], ToolSpec]
 PreToolHook = Callable[
@@ -251,6 +252,7 @@ class NikaToolRuntime:
         self._session_strategies: dict[str, str] = {}
         self._pre_tool_hook: PreToolHook | None = None
         self._session_successors: dict[str, NikaToolRuntime] = {}
+        self.write_journal = FileWriteJournal()
 
     def set_pre_tool_hook(self, hook: PreToolHook | None) -> None:
         """Attach an async pre_tool_use hook (returns (allowed, reason))."""
@@ -498,6 +500,7 @@ class NikaToolRuntime:
         """Move session state and forward late writes from a replaced runtime."""
         if previous is self:
             return
+        self.write_journal = previous.write_journal
         ids = (
             set(session_ids)
             if session_ids is not None

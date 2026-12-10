@@ -26,8 +26,8 @@ from support import (
 )
 
 from nika.contracts import (
-    DispatchRequest,
     IngressEnvelope,
+    PeerMessageRequest,
     ReplyKind,
     ReplyTarget,
     SessionIdentity,
@@ -45,13 +45,15 @@ from nika.team_ops import (
 from nika.tools import NikaToolRuntime
 
 
-def test_dispatch_request_renders_structured_brief_and_plain_goal() -> None:
-    plain = DispatchRequest(specialist=SpecialistId.CODER, goal="  fix bug  ")
+def test_peer_message_request_renders_structured_brief() -> None:
+    plain = PeerMessageRequest(
+        specialist=SpecialistId.CODER, message="  fix bug  "
+    )
     assert plain.render_prompt() == "fix bug"
 
-    structured = DispatchRequest(
+    structured = PeerMessageRequest(
         specialist=SpecialistId.CODER,
-        goal="Fix timeout parser",
+        message="Fix timeout parser",
         files=("src/cfg.py:12-28", "tests/test_cfg.py"),
         constraints="Keep parse_timeout signature unchanged",
         acceptance="pytest tests/test_cfg.py exits 0",
@@ -61,6 +63,37 @@ def test_dispatch_request_renders_structured_brief_and_plain_goal() -> None:
     assert "[Files]\n- src/cfg.py:12-28\n- tests/test_cfg.py" in rendered
     assert "[Constraints]\nKeep parse_timeout signature unchanged" in rendered
     assert "[Acceptance]\npytest tests/test_cfg.py exits 0" in rendered
+
+
+async def test_message_peer_replaces_dispatch_task_in_main_catalog(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "mp_cat.db")
+    runtime = NikaToolRuntime()
+    try:
+        packs = load_integration_packs(runtime)
+        NikaScheduler(
+            SchedulerDeps(
+                ledger=storage.ledger,
+                store=storage.store,
+                provider=None,  # type: ignore[arg-type]
+                runtime=runtime,
+                packs=packs,
+                feishu_transport=RecordedFeishuTransport(),
+            )
+        )
+        names = {spec.name for spec in runtime.catalog()}
+        assert "message_peer" in names
+        assert "dispatch_task" not in names
+        spec = next(s for s in runtime.catalog() if s.name == "message_peer")
+        props = spec.parameters["properties"]
+        assert "message" in props
+        assert "mode" not in props
+        assert "goal" not in props
+        assert spec.parameters["required"] == ["specialist"]
+    finally:
+        storage.store.close()
+        await storage.ledger.close()
 
 
 def test_format_execution_receipt_flags_zero_tools_and_bash_errors() -> None:
@@ -201,11 +234,11 @@ class _ParallelDispatchProvider:
                 tool_calls=(
                     ToolCall(
                         "dp_c",
-                        "dispatch_task",
+                        "message_peer",
                         json.dumps(
                             {
                                 "specialist": "coder",
-                                "goal": "Build repro",
+                                "message": "Build repro",
                                 "files": ["app.py"],
                                 "constraints": "Do not change API",
                                 "acceptance": "pytest rc=0",
@@ -214,11 +247,11 @@ class _ParallelDispatchProvider:
                     ),
                     ToolCall(
                         "dp_d",
-                        "dispatch_task",
+                        "message_peer",
                         json.dumps(
                             {
                                 "specialist": "doc_research",
-                                "goal": "Check spec",
+                                "message": "Check spec",
                             }
                         ),
                     ),
@@ -350,9 +383,9 @@ class _TeamCtlAndReceiptProvider:
                 tool_calls=(
                     ToolCall(
                         "m_disp",
-                        "dispatch_task",
+                        "message_peer",
                         json.dumps(
-                            {"specialist": "coder", "goal": "bump VALUE"}
+                            {"specialist": "coder", "message": "bump VALUE"}
                         ),
                     ),
                 ),
@@ -509,5 +542,128 @@ async def test_team_ctl_rejects_non_main_and_pack_loads_team_ops_skill(
                 assert "Only 'main'" in str(getattr(res, "content", ""))
             finally:
                 await sched.close()
+    finally:
+        await storage.close()
+
+
+async def test_team_ctl_queue_lists_running_and_waiting_messages(
+    tmp_path: Path,
+) -> None:
+    from nika.ledger_records import ChildTaskSpec
+
+    storage = build_ledger_store(tmp_path / "tc_queue.db")
+    runtime = NikaToolRuntime()
+    try:
+        packs = load_integration_packs(runtime)
+        sched = NikaScheduler(
+            SchedulerDeps(
+                ledger=storage.ledger,
+                store=storage.store,
+                provider=_ParallelDispatchProvider(),
+                runtime=runtime,
+                packs=packs,
+                feishu_transport=RecordedFeishuTransport(),
+            )
+        )
+        try:
+            ledger = storage.ledger
+            parents: dict[str, str] = {}
+            for tk in ("web:qa", "web:qb"):
+                p = await ledger.create_card_agent_task(
+                    ChildTaskSpec(
+                        parent_task_id=None,
+                        origin_event_id=f"ev_p_{tk}",
+                        origin_call_id=None,
+                        thread_key=tk,
+                        kind=TaskKind.INGRESS,
+                        specialist="main",
+                        depth=0,
+                        prompt="main work",
+                    )
+                )
+                parents[tk] = p.task_id
+            t1 = await ledger.create_card_agent_task(
+                ChildTaskSpec(
+                    parent_task_id=parents["web:qa"],
+                    origin_event_id="ev_c1",
+                    origin_call_id="m_1",
+                    thread_key="web:qa",
+                    kind=TaskKind.DISPATCH,
+                    specialist="coder",
+                    depth=0,
+                    prompt="fix export bug",
+                )
+            )
+            await ledger.mark_task_running(t1.task_id)
+            await ledger.create_card_agent_task(
+                ChildTaskSpec(
+                    parent_task_id=parents["web:qb"],
+                    origin_event_id="ev_c2",
+                    origin_call_id="m_2",
+                    thread_key="web:qb",
+                    kind=TaskKind.DISPATCH,
+                    specialist="coder",
+                    depth=0,
+                    prompt="audit retry logic",
+                )
+            )
+            await ledger.create_card_agent_task(
+                ChildTaskSpec(
+                    parent_task_id=None,
+                    origin_event_id="ev_c3",
+                    origin_call_id=None,
+                    thread_key="web:qc",
+                    kind=TaskKind.INGRESS,
+                    specialist="coder",
+                    depth=0,
+                    prompt="看看日志",
+                )
+            )
+            ident = SessionIdentity(
+                session_id="s_main_qa",
+                task_id=parents["web:qa"],
+                specialist=SpecialistId.MAIN,
+                kind=TaskKind.INGRESS,
+                depth=0,
+            )
+            scoped = runtime.scope(ident, frozenset({"team_ctl"}))
+            queue_res = await scoped.execute(
+                ToolCall(
+                    "tc_q",
+                    "team_ctl",
+                    '{"action":"queue","specialist":"coder"}',
+                ),
+                {"action": "queue", "specialist": "coder"},
+                session_id="s_main_qa",
+                turn=1,
+                step=1,
+                cancel=asyncio.Event(),
+            )
+            text = str(getattr(queue_res, "content", ""))
+            assert (
+                f"#1 [执行中] task_id={t1.task_id} "
+                "| main（分身协作 · Web 会话「web:qa」）：fix export bug" in text
+            )
+            assert "#2 [等待中] task_id=" in text
+            assert "| 牢大（本人直聊 · Web 会话「web:qc」）：看看日志" in text
+            assert "#3 [等待中] task_id=" in text
+            assert (
+                "| main（分身协作 · Web 会话「web:qb」）：audit retry logic"
+                in text
+            )
+
+            roster_res = await scoped.execute(
+                ToolCall("tc_r", "team_ctl", '{"action":"roster"}'),
+                {"action": "roster"},
+                session_id="s_main_qa",
+                turn=1,
+                step=1,
+                cancel=asyncio.Event(),
+            )
+            roster_text = str(getattr(roster_res, "content", ""))
+            assert "coder:" in roster_text
+            assert "排队 2 条" in roster_text
+        finally:
+            await sched.close()
     finally:
         await storage.close()
