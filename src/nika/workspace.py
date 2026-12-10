@@ -15,7 +15,10 @@ import asyncio
 import math
 import os
 import re
+import stat
+import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -186,6 +189,25 @@ def resolve_write_path(
     return resolved
 
 
+def write_text_atomic(target: Path, content: str) -> None:
+    """Atomically write UTF-8 text via sibling temp + replace, keeping mode."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode: int | None = None
+    with suppress(FileNotFoundError):
+        mode = stat.S_IMODE(target.stat().st_mode)
+    fd, tmp = tempfile.mkstemp(prefix=".wish_", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        with suppress(OSError):
+            Path(tmp).unlink()
+        raise
+
+
 def _apply_edit(target: Path, old_text: str, new_text: str) -> Completed:
     """Replace an exact unique block in target; fail if missing or ambiguous."""
     if not target.is_file():
@@ -198,7 +220,7 @@ def _apply_edit(target: Path, old_text: str, new_text: str) -> Completed:
         return Completed(
             f"old_text matched {occurrences} times; add context", is_error=True
         )
-    target.write_text(content.replace(old_text, new_text, 1), encoding="utf-8")
+    write_text_atomic(target, content.replace(old_text, new_text, 1))
     return Completed(f"Edited {target}")
 
 
@@ -223,7 +245,7 @@ def apply_batch_edit(
                 is_error=True,
             )
         body = body.replace(old, new, 1)
-    target.write_text(body, encoding="utf-8")
+    write_text_atomic(target, body)
     return Completed(f"Applied {len(edits)} edits to {target}")
 
 

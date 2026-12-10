@@ -186,15 +186,13 @@ def overlay_backend_params(
     if not extra or not isinstance(backend, OpenAIProvider):
         return backend
     merged = {**backend.default_parameters, **extra}
-    owner = getattr(backend, "_clients", None)
-    shared_http = backend.http_client or getattr(owner, "_owned", None)
     return OpenAIProvider(
         model_id=backend.model_id,
         base_url=backend.base_url,
         api_key=backend.api_key,
         default_parameters=merged,
         timeout_seconds=backend.timeout_seconds,
-        http_client=shared_http,
+        http_client=backend.http_client,
     )
 
 
