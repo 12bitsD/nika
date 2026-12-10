@@ -139,7 +139,7 @@ def _extract_path_arg(raw_args: str) -> str:
 def _slice_turn_events(
     events: Sequence[Event], target_turn: int
 ) -> Sequence[Event]:
-    """Binary-search the target turn's contiguous slice in seq-ordered events."""
+    """Binary-search target_turn in surface events (non-decreasing ev.turn)."""
     start = bisect_left(events, target_turn, key=lambda ev: ev.turn)
     end = bisect_right(events, target_turn, key=lambda ev: ev.turn)
     return events[start:end]
@@ -294,7 +294,7 @@ def _require_main_caller(ident: SessionIdentity | None) -> SessionIdentity:
 
 
 def _group_turns_with_tools(
-    events: Sequence[Event],
+    events: Sequence[Event], *, tail: int | None = None
 ) -> list[tuple[int, str, str, str, str]]:
     """Group surface events into (turn, ts, user, assistant, receipt) rows."""
     users: dict[int, str] = {}
@@ -307,6 +307,9 @@ def _group_turns_with_tools(
             users.setdefault(turn, text)
         elif role == "assistant":
             assistants[turn] = text
+    ordered = sorted(set(users) | set(assistants))
+    if tail is not None:
+        ordered = ordered[-max(1, tail) :]
     return [
         (
             turn,
@@ -315,7 +318,7 @@ def _group_turns_with_tools(
             assistants.get(turn, ""),
             format_execution_receipt(extract_turn_telemetry(events, turn=turn)),
         )
-        for turn in sorted(set(users) | set(assistants))
+        for turn in ordered
     ]
 
 
@@ -429,7 +432,7 @@ async def _handle_inspect(
     if resident is None:
         return Completed(f"当前卡片上 `{cleaned}` 尚未启动过会话。")
     events = await _load_surface_safe(store, resident.session_id)
-    rows = _group_turns_with_tools(events)
+    rows = _group_turns_with_tools(events, tail=last_turns)
     rep = resident.report_status.value if resident.report_status else "-"
     header = (
         f"[{cleaned} | status={resident.status.value} | report={rep} "
@@ -439,7 +442,7 @@ async def _handle_inspect(
         fallback = (resident.summary or "(无记录)").strip()
         return Completed(f"{header}\nlast_summary: {fallback}")
     blocks = [header]
-    for turn, ts, user_txt, asst_txt, receipt in rows[-last_turns:]:
+    for turn, ts, user_txt, asst_txt, receipt in rows:
         blocks.append(
             f"[Turn {turn} @ {ts}]\n"
             f"Prompt: {user_txt[:400]}\n"
