@@ -195,12 +195,15 @@ def write_text_atomic(target: Path, content: str) -> None:
     mode: int | None = None
     with suppress(FileNotFoundError):
         mode = stat.S_IMODE(target.stat().st_mode)
+    if mode is None:
+        mask = os.umask(0)
+        os.umask(mask)
+        mode = 0o666 & ~mask
     fd, tmp = tempfile.mkstemp(prefix=".wish_", dir=target.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
-        if mode is not None:
-            os.chmod(tmp, mode)
+        os.chmod(tmp, mode)
         os.replace(tmp, target)
     except BaseException:
         with suppress(OSError):

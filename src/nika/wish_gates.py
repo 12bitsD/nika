@@ -167,8 +167,8 @@ async def _run_cmd(
 
 
 def _positive_metric(out: str, name: str) -> bool:
-    m = re.search(rf"{re.escape(name)}:\s*(\d+)", out)
-    return m is not None and int(m.group(1)) > 0
+    hits = re.findall(rf"{re.escape(name)}:\s*(\d+)", out)
+    return any(int(v) > 0 for v in hits)
 
 
 async def _check(
@@ -181,6 +181,9 @@ async def _check(
             or _positive_metric(out, "Scan errors")
             or _positive_metric(out, "Violations")
         )
+    elif label == "PYTEST" and rc == 5:
+        # pytest exit code 5 means no tests collected, not a code defect.
+        bad = False
     else:
         bad = rc != 0
     if bad:

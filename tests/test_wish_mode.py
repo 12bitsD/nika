@@ -1676,8 +1676,10 @@ async def test_roi_orders_skip_shard_errors_and_unapproved_files(
         _NoOrderProvider(), WishWorkflowConfig(workspace_root=tmp_path)
     ).run("/wish review src/a.py src/b.py", session_id="s-no-orders")
     assert seen_coders == []
-    assert out.gate_passed is True
-    assert "无批准变更项" in out.final_text
+    assert out.gate_passed is False
+    assert "PARTIAL" in out.final_text
+    assert "验真分片失败" in out.final_text
+    assert "PASS（全门禁全绿）" not in out.final_text
 
 
 async def test_bits_missing_fail_closed_and_bits_bin_env_lookup(
@@ -2078,3 +2080,213 @@ async def test_tfile_dotted_stem_is_collectable_by_pytest(
 
 async def _noop_async(_line: str) -> None:
     return None
+
+
+async def test_hunter_partial_failure_marks_partial_and_filters_errors(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "math_ops.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a - b\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "b.py").write_text(
+        "def sub(a: int, b: int) -> int:\n    return a - b\n",
+        encoding="utf-8",
+    )
+    roi_inputs: list[str] = []
+    seen_sids: list[str] = []
+
+    class _HunterFailProvider(_ScriptedCodeProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            sid = request.session_id
+            seen_sids.append(sid)
+            if sid.endswith(":planner"):
+                return _resp("{}")
+            if sid.endswith(":wk2"):
+                raise ProviderError("HTTP 502 hunter down", retryable=False)
+            if sid.endswith(":roi"):
+                roi_inputs.append(request.messages[-1].content or "")
+                return _resp("## FILE: src/math_ops.py\n- fix return a + b\n")
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    out = await WishWorkflowRunner(
+        _HunterFailProvider(), WishWorkflowConfig(workspace_root=tmp_path)
+    ).run(
+        "/wish review src/math_ops.py src/b.py", session_id="s-hunt-part"
+    )
+    assert out.gate_passed is False
+    assert "PARTIAL" in out.final_text
+    assert "扫雷分片失败" in out.final_text
+    assert "PASS（全门禁全绿）" not in out.final_text
+    assert not any(s.endswith(":ver2") for s in seen_sids)
+    assert roi_inputs and "[SHARD_ERROR]" not in roi_inputs[0]
+    assert "return a + b" in (
+        tmp_path / "src" / "math_ops.py"
+    ).read_text(encoding="utf-8")
+
+
+async def test_polish_skipped_without_approved_orders_and_crash_degrades(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    mod = tmp_path / "src" / "a.py"
+    mod.write_text("import os\n\n\ndef f() -> int:\n    return 1\n")
+    seen_sids: list[str] = []
+
+    class _ZeroRoiProvider(_ScriptedCodeProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            sid = request.session_id
+            seen_sids.append(sid)
+            if sid.endswith(":roi"):
+                return _resp("## DEFERRED_BACKLOG\n- all deferred\n")
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    out_zero = await WishWorkflowRunner(
+        _ZeroRoiProvider(), WishWorkflowConfig(workspace_root=tmp_path)
+    ).run("/wish 优化性能 src/a.py", session_id="s-zero-roi")
+    assert out_zero.gate_passed is False
+    assert "PARTIAL" in out_zero.final_text
+    assert not any(s.endswith(":polish") for s in seen_sids)
+    assert "import os" in mod.read_text(encoding="utf-8")
+
+    (tmp_path / "src" / "math_ops.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a - b\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_math_ops.py").write_text(
+        "from math_ops import add\n\n\ndef test_add() -> None:\n"
+        "    assert add(2, 3) == 5\n"
+    )
+
+    class _CrashingPolishProvider(_ScriptedCodeProvider):
+        def __init__(self) -> None:
+            super().__init__(polish_mode=True)
+            self.polish_scope_paths: frozenset[Path] | None = None
+
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            if request.session_id.endswith(":polish"):
+                raise ProviderError("HTTP 503 overloaded", retryable=False)
+            if request.session_id.endswith(":roi"):
+                return _resp("## FILE: src/math_ops.py\n- fix add\n")
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    out_crash = await WishWorkflowRunner(
+        _CrashingPolishProvider(), WishWorkflowConfig(workspace_root=tmp_path)
+    ).run(
+        "/wish review src/math_ops.py src/a.py", session_id="s-pol-crash"
+    )
+    assert out_crash.gate_passed is False
+    assert "PARTIAL" in out_crash.final_text
+    assert "POLISH:" in out_crash.final_text
+    assert "PYTEST:" in out_crash.final_text
+
+
+async def test_polish_airlock_limited_to_approved_files(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "math_ops.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a - b\n",
+        encoding="utf-8",
+    )
+    unapproved = tmp_path / "src" / "unapproved.py"
+    unapproved.write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_math_ops.py").write_text(
+        "from math_ops import add\n\n\ndef test_add() -> None:\n"
+        "    assert add(2, 3) == 5\n"
+    )
+
+    class _ProbingPolishProvider(_ScriptedCodeProvider):
+        def __init__(self) -> None:
+            super().__init__(polish_mode=True)
+            self.probed = False
+
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            sid = request.session_id
+            if sid.endswith(":roi"):
+                return _resp("## FILE: src/math_ops.py\n- fix add\n")
+            if sid.endswith(":polish") and not self.probed:
+                self.probed = True
+                bad = json.dumps({
+                    "path": "src/unapproved.py",
+                    "edits": [{"old_text": "x = 1", "new_text": "x = 2"}],
+                })
+                return _resp(tool_calls=(ToolCall("p0", "batch_edit", bad),))
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    out = await WishWorkflowRunner(
+        _ProbingPolishProvider(), WishWorkflowConfig(workspace_root=tmp_path)
+    ).run(
+        "/wish review src/math_ops.py src/unapproved.py",
+        session_id="s-pol-airlock",
+    )
+    assert out.gate_passed is True
+    assert unapproved.read_text(encoding="utf-8") == "x = 1\n"
+
+
+async def test_pytest_no_tests_collected_and_multi_bits_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    rep = await run_verify_gate_async(
+        tmp_path,
+        files=["a.py"],
+        test_files=["tests"],
+        scope=WishToolScope(test_fallback="skip"),
+    )
+    assert rep.passed, rep.summary
+
+    from nika.wish_gates import _positive_metric
+
+    out = "Violations: 0\nScan errors: 0\nScan errors: 3\n"
+    assert _positive_metric(out, "Scan errors") is True
+    assert _positive_metric("Scan errors: 0", "Scan errors") is False
+
+
+def test_write_text_atomic_new_file_respects_umask(tmp_path: Path) -> None:
+    import os
+    import stat
+
+    old = os.umask(0o022)
+    try:
+        target = tmp_path / "new_script.py"
+        write_text_atomic(target, "x = 1\n")
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    finally:
+        os.umask(old)
