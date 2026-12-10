@@ -2592,6 +2592,16 @@ class NikaLedger:
 
         return await self._locked(_count)
 
+    async def get_child_by_call_id(
+        self, parent_task_id: str, call_id: str
+    ) -> TaskRecord | None:
+        """Look up a child task by (parent_task_id, origin_call_id)."""
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE parent_task_id = ? "
+            "AND origin_call_id = ?",
+            (parent_task_id, call_id),
+        )
+
     async def get_handoff_child(self, parent_task_id: str) -> TaskRecord | None:
         """Look up the main handoff child created for parent_task_id."""
         return await self._query_one_task(

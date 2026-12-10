@@ -1588,3 +1588,131 @@ async def test_long_session_telemetry_projects_only_target_turn_slice(
         assert group_ms < 25.0, f"group took {group_ms:.2f}ms"
     finally:
         store.close()
+
+
+async def test_recovery_resumes_detached_async_child_and_wakes_main(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "crash_async.db")
+    provider = _ScriptedMainCoderProvider(async_mode=True)
+    runtime = NikaToolRuntime()
+    srv = LocalPocketContractServer(agent_token="tok")
+    try:
+        async with pocket_http_client(srv) as client:
+            register_integration_tools(
+                tmp_path, runtime, storage.store, storage.ledger, client=client
+            )
+            packs = load_integration_packs(runtime)
+            sched1 = NikaScheduler(
+                SchedulerDeps(
+                    ledger=storage.ledger,
+                    store=storage.store,
+                    provider=provider,
+                    runtime=runtime,
+                    packs=packs,
+                    feishu_transport=RecordedFeishuTransport(),
+                )
+            )
+            blocker = await storage.ledger.create_card_agent_task(
+                _child_spec(
+                    "web:blocker", "blk1", TaskKind.INGRESS, "coder", "hold"
+                )
+            )
+            await storage.ledger.mark_task_running(blocker.task_id)
+            tk = "web:crash_async"
+            await sched1.ingest(
+                IngressEnvelope(
+                    event_id="ev_ca_1",
+                    source="web",
+                    thread_key=tk,
+                    prompt="queue fix and check SLA",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            for _ in range(200):
+                main_task = await storage.ledger.get_latest_card_agent(
+                    tk, "main"
+                )
+                if main_task is not None and main_task.status == TaskStatus.DONE:
+                    break
+                await asyncio.sleep(0)
+            assert main_task is not None and main_task.status == TaskStatus.DONE
+            child = await storage.ledger.get_latest_card_agent(tk, "coder")
+            assert child is not None and child.status == TaskStatus.QUEUED
+            for bg in sched1._runs.active_tasks:
+                bg.cancel()
+            await asyncio.gather(
+                *sched1._runs.active_tasks, return_exceptions=True
+            )
+
+            provider.release_coder.set()
+            sched2 = NikaScheduler(
+                SchedulerDeps(
+                    ledger=storage.ledger,
+                    store=storage.store,
+                    provider=provider,
+                    runtime=runtime,
+                    packs=packs,
+                    feishu_transport=RecordedFeishuTransport(),
+                )
+            )
+            try:
+                await sched2.recover()
+                await asyncio.wait_for(sched2.drain(), timeout=3)
+                final_child = await storage.ledger.get_task(child.task_id)
+                assert final_child is not None
+                assert final_child.status == TaskStatus.DONE
+                tasks = await storage.ledger.list_tasks_for_thread(tk)
+                wakes = [
+                    t for t in tasks
+                    if str(t.origin_call_id or "").startswith("peer_reply_")
+                ]
+                assert wakes, f"missing peer_reply wake: {tasks}"
+                assert wakes[0].status == TaskStatus.DONE
+            finally:
+                await sched2.close()
+    finally:
+        await storage.close()
+
+
+async def test_recovery_never_resurrects_superseded_failed_tasks(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "crash_stale.db")
+    ledger = storage.ledger
+    try:
+        parent = await ledger.create_card_agent_task(
+            _child_spec("web:cs", "p1", TaskKind.INGRESS, "main", "boss")
+        )
+        await ledger.mark_task_running(parent.task_id)
+        stale = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=parent.task_id,
+                origin_event_id="p1",
+                origin_call_id="call_stale",
+                thread_key="web:cs",
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="stale work",
+            )
+        )
+        await ledger.cancel_dispatch_task(stale.task_id, thread_key="web:cs")
+        sched = NikaScheduler(
+            SchedulerDeps(
+                ledger=ledger,
+                store=storage.store,
+                provider=_ScriptedMainCoderProvider(),
+                runtime=NikaToolRuntime(),
+                packs=load_integration_packs(NikaToolRuntime()),
+                feishu_transport=RecordedFeishuTransport(),
+            )
+        )
+        try:
+            await sched.recover()
+            after = await ledger.get_task(stale.task_id)
+            assert after is not None and after.status == TaskStatus.FAILED
+        finally:
+            await sched.close()
+    finally:
+        await storage.close()
