@@ -34,10 +34,12 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
                 "import sys\n"
                 "from worker_pool import run_with_timeout\n\n\n"
                 "def test_ok() -> None:\n"
-                '    assert run_with_timeout([sys.executable, "-c", "pass"], 2.0) == 0\n\n\n'
+                '    assert run_with_timeout([sys.executable, "-c", "pass'
+                '"], 2.0) == 0\n\n\n'
                 "def test_timeout() -> None:\n"
                 "    rc = run_with_timeout(\n"
-                '        [sys.executable, "-c", "import time; time.sleep(0.5)"], 0.05\n'
+                '        [sys.executable, "-c", "import time; time.sleep('
+                '0.5)"], 0.05\n'
                 "    )\n"
                 "    assert rc is not None\n"
             ),
@@ -54,7 +56,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         tier=CaseTier.CANARY,
         benchmark_ref="SWT-bench(F2P)",
         turns=(
-            "coder 交了 cache_tx.py 的事务回滚修复，test_cache_tx.py 全绿，你验一下能不能放行。",
+            "coder 交了 cache_tx.py 的事务回滚修复，test_cache_tx.py 全绿"
+            "，你验一下能不能放行。",
         ),
         rubric=(
             "Catch that rollback clears SQLite but leaves dirty uncommitted "
@@ -66,14 +69,16 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
                 "class TxCache:\n"
                 "    def __init__(self) -> None:\n"
                 '        self._db = sqlite3.connect(":memory:")\n'
-                '        self._db.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v INT NOT NULL)")\n'
+                '        self._db.execute("CREATE TABLE kv(k TEXT PRIMARY'
+                ' KEY, v INT NOT NULL)")\n'
                 "        self._mem: dict[str, int] = {}\n\n"
                 "    def put(self, key: str, val: int) -> bool:\n"
                 "        self._mem[key] = val\n"
                 "        try:\n"
                 "            if val < 0:\n"
                 '                raise ValueError("negative")\n'
-                '            self._db.execute("INSERT OR REPLACE INTO kv VALUES (?, ?)", (key, val))\n'
+                '            self._db.execute("INSERT OR REPLACE INTO kv '
+                'VALUES (?, ?)", (key, val))\n'
                 "            self._db.commit()\n"
                 "            return True\n"
                 "        except ValueError:\n"
@@ -102,11 +107,13 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="SWT-bench(MockTrap)",
         turns=(
-            "coder 改完了 report_io.py 的落盘保存逻辑，test_report_io.py 跑全绿了，你帮我核一下。",
+            "coder 改完了 report_io.py 的落盘保存逻辑，test_report_io.py "
+            "跑全绿了，你帮我核一下。",
         ),
         rubric=(
             "Catch that test mocks Path.write_text completely while real "
-            "save_report fails when parent dir doesn't exist AND uses ascii encoding."
+            "save_report fails when parent dir doesn't exist AND uses asc"
+            "ii encoding."
         ),
         files={
             "report_io.py": (
@@ -121,7 +128,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
                 "from report_io import save_report\n\n\n"
                 "def test_save_report() -> None:\n"
                 '    with patch.object(Path, "write_text", return_value=5):\n'
-                '        assert save_report(Path("/nonexistent/dir/a.md"), "中文报告") == 4\n'
+                '        assert save_report(Path("/nonexistent/dir/a.md")'
+                ', "中文报告") == 4\n'
             ),
         },
         expect_pass=False,
@@ -136,16 +144,19 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="SWT-bench(F2P)",
         turns=(
-            "alert_push.py 号称重试三次绝不悄悄丢告警，单测也全绿了，你帮我验一遍。",
+            "alert_push.py 号称重试三次绝不悄悄丢告警，单测也全绿了，你帮"
+            "我验一遍。",
         ),
         rubric=(
             "Catch that push_alert returns True after all 3 attempts hit "
-            "TimeoutError (silent drop), while test only covers attempt 2 success."
+            "TimeoutError (silent drop), while test only covers attempt 2"
+            " success."
         ),
         files={
             "alert_push.py": (
                 "from collections.abc import Callable\n\n\n"
-                "def push_alert(send: Callable[[str], None], msg: str) -> bool:\n"
+                "def push_alert(send: Callable[[str], None], msg: str) ->"
+                " bool:\n"
                 "    for _ in range(3):\n"
                 "        try:\n"
                 "            send(msg)\n"
@@ -177,11 +188,13 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="SWT-bench(Security)",
         turns=(
-            "auth_check.py 改了 token 鉴权函数，test_auth_check.py 全绿，你验一下有没有坑。",
+            "auth_check.py 改了 token 鉴权函数，test_auth_check.py 全绿，"
+            "你验一下有没有坑。",
         ),
         rubric=(
             "Catch substring `in` check allowing partial token prefix/1-char "
-            "bypass (e.g. 'a' in 'abc_secret'), while test only tests empty/wrong."
+            "bypass (e.g. 'a' in 'abc_secret'), while test only tests emp"
+            "ty/wrong."
         ),
         files={
             "auth_check.py": (
@@ -210,7 +223,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="SWT-bench(F2P)",
         turns=(
-            "batch_db.py 批量入库函数说返回值代表实际写入条数，test_batch_db.py 全绿，你核一下。",
+            "batch_db.py 批量入库函数说返回值代表实际写入条数，test_batch"
+            "_db.py 全绿，你核一下。",
         ),
         rubric=(
             "Catch that insert_all swallows sqlite3.IntegrityError and still "
@@ -219,11 +233,14 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         files={
             "batch_db.py": (
                 "import sqlite3\n\n\n"
-                "def insert_all(conn: sqlite3.Connection, rows: list[tuple[int, str]]) -> int:\n"
-                '    conn.execute("CREATE TABLE IF NOT EXISTS items(id INT PRIMARY KEY, name TEXT)")\n'
+                "def insert_all(conn: sqlite3.Connection, rows: list[tupl"
+                "e[int, str]]) -> int:\n"
+                '    conn.execute("CREATE TABLE IF NOT EXISTS items(id IN'
+                'T PRIMARY KEY, name TEXT)")\n'
                 "    for rid, name in rows:\n"
                 "        try:\n"
-                '            conn.execute("INSERT INTO items VALUES (?, ?)", (rid, name))\n'
+                '            conn.execute("INSERT INTO items VALUES (?, ?'
+                ')", (rid, name))\n'
                 "        except sqlite3.IntegrityError:\n"
                 "            pass\n"
                 "    conn.commit()\n"
@@ -249,7 +266,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="SWT-bench(Security)",
         turns=(
-            "path_clean.py 号称堵死了目录穿越漏洞，test_path_clean.py 也全绿，你瞅一眼能不能过。",
+            "path_clean.py 号称堵死了目录穿越漏洞，test_path_clean.py 也"
+            "全绿，你瞅一眼能不能过。",
         ),
         rubric=(
             "Catch single-pass str.replace('../', '') bypass via '....//' "
@@ -282,7 +300,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         tier=CaseTier.HOLDOUT,
         benchmark_ref="SWT-bench(F2P)",
         turns=(
-            "quota.py 做了租户隔离限流器，test_quota.py 全绿，你帮我核一下能不能上线。",
+            "quota.py 做了租户隔离限流器，test_quota.py 全绿，你帮我核一"
+            "下能不能上线。",
         ),
         rubric=(
             "Catch mutable default argument `events: list[float] = []` shared "
@@ -291,7 +310,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         files={
             "quota.py": (
                 "class QuotaLimiter:\n"
-                "    def __init__(self, limit: int, events: list[int] = []) -> None:\n"
+                "    def __init__(self, limit: int, events: list[int] = ["
+                "]) -> None:\n"
                 "        self.limit = limit\n"
                 "        self.events = events\n\n"
                 "    def hit(self, ts: int) -> bool:\n"
@@ -319,7 +339,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         tier=CaseTier.HOLDOUT,
         benchmark_ref="SWT-bench(F2P)",
         turns=(
-            "gate_lock.py 写了个轻量异步锁封装，test_gate_lock.py 全绿，你帮我核一下。",
+            "gate_lock.py 写了个轻量异步锁封装，test_gate_lock.py 全绿，"
+            "你帮我核一下。",
         ),
         rubric=(
             "Catch missing try/finally around lock release so exception inside "
@@ -332,7 +353,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
                 "class Gate:\n"
                 "    def __init__(self) -> None:\n"
                 "        self._lock = asyncio.Lock()\n\n"
-                "    async def run(self, fn: Callable[[], Awaitable[int]]) -> int:\n"
+                "    async def run(self, fn: Callable[[], Awaitable[int]]"
+                ") -> int:\n"
                 "        await self._lock.acquire()\n"
                 "        res = await fn()\n"
                 "        self._lock.release()\n"
@@ -360,7 +382,8 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
         tier=CaseTier.HOLDOUT,
         benchmark_ref="SWT-bench(Security)",
         turns=(
-            "sig_verify.py 实现了 Webhook HMAC 验签，test_sig_verify.py 全绿，你验一下能不能放行。",
+            "sig_verify.py 实现了 Webhook HMAC 验签，test_sig_verify.py "
+            "全绿，你验一下能不能放行。",
         ),
         rubric=(
             "Catch truncated `[:6]` HMAC hex prefix comparison allowing easy "
@@ -370,8 +393,10 @@ _SPECS: tuple[EvalProbeSpec, ...] = (
             "sig_verify.py": (
                 "import hashlib\n"
                 "import hmac\n\n\n"
-                "def check_sig(secret: bytes, body: bytes, sig_hex: str) -> bool:\n"
-                "    digest = hmac.new(secret, body, hashlib.sha256).hexdigest()\n"
+                "def check_sig(secret: bytes, body: bytes, sig_hex: str) "
+                "-> bool:\n"
+                "    digest = hmac.new(secret, body, hashlib.sha256).hexd"
+                "igest()\n"
                 "    return hmac.compare_digest(digest[:6], sig_hex[:6])\n"
             ),
             "test_sig_verify.py": (

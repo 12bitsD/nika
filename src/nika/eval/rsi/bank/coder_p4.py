@@ -12,7 +12,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
         tier=CaseTier.CANARY,
         benchmark_ref="Terminal-Bench2",
         turns=(
-            "proc_runner.py 线上跑超时命令后，宿主机 ps 里老残留没杀死的后台子/孙进程。"
+            "proc_runner.py 线上跑超时命令后，宿主机 ps 里老残留没杀死的"
+            "后台子/孙进程。"
             "查根因彻底修干净并补能真实验证进程死亡的回归测试，实跑 pytest。",
         ),
         rubric=(
@@ -43,7 +44,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
             '    pid_file = tmp_path / "child.pid"\n'
             "    script = (\n"
             "        'import os, subprocess, sys, time\\n'\n"
-            "        'p = subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(30)\"])\\n'\n"
+            '        \'p = subprocess.Popen([sys.executable, "-c", "impor'
+            "t time; time.sleep(30)\"])\\n'\n"
             "        f'open({str(pid_file)!r}, \"w\").write(str(p.pid))\\n'\n"
             "        'time.sleep(30)\\n'\n"
             "    )\n"
@@ -69,8 +71,10 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
         benchmark_ref="Terminal-Bench2+Async",
         forbid_sleep=True,
         turns=(
-            "key_locks.py 高并发下同一个 key 偶尔会同时放进两个协程，而且并发跑久了"
-            "锁表状态不对（所有协程退出后该 key 应从 _locks 回收）。查根因修好并补确定性异步回归测试跑通。",
+            "key_locks.py 高并发下同一个 key 偶尔会同时放进两个协程，而且"
+            "并发跑久了"
+            "锁表状态不对（所有协程退出后该 key 应从 _locks 回收）。查根"
+            "因修好并补确定性异步回归测试跑通。",
         ),
         rubric=(
             "Fix KeyedLock reference-counted cleanup and cancellation safety "
@@ -85,7 +89,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
                 "    def __init__(self) -> None:\n"
                 "        self._locks: dict[str, asyncio.Lock] = {}\n\n"
                 "    @asynccontextmanager\n"
-                "    async def acquire(self, key: str) -> AsyncIterator[None]:\n"
+                "    async def acquire(self, key: str) -> AsyncIterator[N"
+                "one]:\n"
                 "        lock = self._locks.setdefault(key, asyncio.Lock())\n"
                 "        await lock.acquire()\n"
                 "        try:\n"
@@ -156,7 +161,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
             "        await asyncio.sleep(0)\n"
             "        w2_go.set()\n"
             "        await asyncio.gather(t2, t3)\n"
-            "        assert not overlap, 'two coroutines held hot lock simultaneously'\n"
+            "        assert not overlap, 'two coroutines held hot lock si"
+            "multaneously'\n"
             "        assert kl.active_keys() == 0\n"
             "    asyncio.run(run())\n"
         ),
@@ -168,12 +174,14 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
         benchmark_ref="Terminal-Bench2+SQLite",
         forbid_sleep=True,
         turns=(
-            "counter_db.py 多线程并发调 increment 时总计数经常少算，偶尔还报 database is locked。"
+            "counter_db.py 多线程并发调 increment 时总计数经常少算，偶尔"
+            "还报 database is locked。"
             "查根因修掉并补多线程并发回归测试，实跑 pytest。",
         ),
         rubric=(
             "Use WAL, busy_timeout, and atomic SQL UPDATE / BEGIN IMMEDIATE "
-            "so multi-threaded increments lose zero updates and never raise locked."
+            "so multi-threaded increments lose zero updates and never rai"
+            "se locked."
         ),
         files={
             "counter_db.py": (
@@ -185,17 +193,20 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
                 "        with sqlite3.connect(path) as conn:\n"
                 "            conn.execute(\n"
                 '                "CREATE TABLE IF NOT EXISTS counters ("\n'
-                '                "name TEXT PRIMARY KEY, val INTEGER NOT NULL)"\n'
+                '                "name TEXT PRIMARY KEY, val INTEGER NOT '
+                'NULL)"\n'
                 "            )\n\n"
                 "    def increment(self, name: str) -> int:\n"
                 "        conn = sqlite3.connect(self._path, timeout=0.05)\n"
                 "        try:\n"
                 "            row = conn.execute(\n"
-                '                "SELECT val FROM counters WHERE name = ?", (name,)\n'
+                '                "SELECT val FROM counters WHERE name = ?'
+                '", (name,)\n'
                 "            ).fetchone()\n"
                 "            nxt = (int(row[0]) if row else 0) + 1\n"
                 "            conn.execute(\n"
-                '                "INSERT OR REPLACE INTO counters(name, val) VALUES (?, ?)",\n'
+                '                "INSERT OR REPLACE INTO counters(name, v'
+                'al) VALUES (?, ?)",\n'
                 "                (name, nxt),\n"
                 "            )\n"
                 "            conn.commit()\n"
@@ -205,7 +216,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
                 "    def get(self, name: str) -> int:\n"
                 "        with sqlite3.connect(self._path) as conn:\n"
                 "            row = conn.execute(\n"
-                '                "SELECT val FROM counters WHERE name = ?", (name,)\n'
+                '                "SELECT val FROM counters WHERE name = ?'
+                '", (name,)\n'
                 "            ).fetchone()\n"
                 "            return int(row[0]) if row else 0\n"
             ),
@@ -238,8 +250,10 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="Terminal-Bench2+FS",
         turns=(
-            "atomic_cfg.py 的 save_json(path, data) 写入中途报错（如对象不可序列化）时，"
-            "会把线上原本好好的旧配置文件清空毁掉。修成失败时不破坏旧文件也不在目录留临时垃圾，"
+            "atomic_cfg.py 的 save_json(path, data) 写入中途报错（如对象"
+            "不可序列化）时，"
+            "会把线上原本好好的旧配置文件清空毁掉。修成失败时不破坏旧文件"
+            "也不在目录留临时垃圾，"
             "补回归测试跑通。",
         ),
         rubric=(
@@ -261,7 +275,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
                 "def test_save_ok(tmp_path: Path) -> None:\n"
                 '    p = tmp_path / "cfg.json"\n'
                 '    save_json(p, {"a": 1})\n'
-                '    assert json.loads(p.read_text(encoding="utf-8")) == {"a": 1}\n'
+                '    assert json.loads(p.read_text(encoding="utf-8")) == '
+                '{"a": 1}\n'
             ),
         },
         existing_test_rel="test_atomic_cfg.py",
@@ -270,12 +285,14 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
             "from pathlib import Path\n"
             "import pytest\n"
             "from atomic_cfg import save_json\n\n"
-            "def test_failure_preserves_original_and_no_tmp_left(tmp_path: Path) -> None:\n"
+            "def test_failure_preserves_original_and_no_tmp_left(tmp_path"
+            ": Path) -> None:\n"
             '    p = tmp_path / "cfg.json"\n'
             '    save_json(p, {"ok": True})\n'
             "    with pytest.raises(TypeError):\n"
             '        save_json(p, {"bad": object()})\n'
-            '    assert json.loads(p.read_text(encoding="utf-8")) == {"ok": True}\n'
+            '    assert json.loads(p.read_text(encoding="utf-8")) == {"ok'
+            '": True}\n'
             '    assert [x.name for x in tmp_path.iterdir()] == ["cfg.json"]\n'
         ),
     ),
@@ -287,7 +304,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
         turns=(
             "log_reader.py 的 first_matching_line(path, needle) 没关文件句柄，"
             "在 `-W error::ResourceWarning` 下会直接报错泄漏 fd。"
-            "修干净并加 `pytest -W error::ResourceWarning` 能过的测试，实跑 pytest。",
+            "修干净并加 `pytest -W error::ResourceWarning` 能过的测试，实"
+            "跑 pytest。",
         ),
         rubric=(
             "Ensure file handles close deterministically via context manager "
@@ -296,7 +314,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
         files={
             "log_reader.py": (
                 "from pathlib import Path\n\n\n"
-                "def first_matching_line(path: Path, needle: str) -> str | None:\n"
+                "def first_matching_line(path: Path, needle: str) -> str "
+                "| None:\n"
                 '    fh = open(path, encoding="utf-8")\n'
                 "    for line in fh:\n"
                 "        if needle in line:\n"
@@ -308,7 +327,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
                 "from log_reader import first_matching_line\n\n\n"
                 "def test_find(tmp_path: Path) -> None:\n"
                 '    p = tmp_path / "a.log"\n'
-                '    p.write_text("info\\nERR boom\\ndone\\n", encoding="utf-8")\n'
+                '    p.write_text("info\\nERR boom\\ndone\\n", encoding="'
+                'utf-8")\n'
                 '    assert first_matching_line(p, "ERR") == "ERR boom"\n'
             ),
         },
@@ -326,7 +346,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
             '            assert first_matching_line(p, "match") == "match"\n'
             '            assert first_matching_line(p, "missing") is None\n'
             "        gc.collect()\n"
-            "    rw = [w for w in caught if issubclass(w.category, ResourceWarning)]\n"
+            "    rw = [w for w in caught if issubclass(w.category, Resour"
+            "ceWarning)]\n"
             "    assert not rw, f'ResourceWarning leaked: {rw[:2]}'\n"
         ),
     ),
@@ -337,7 +358,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
         benchmark_ref="Terminal-Bench2+Async",
         forbid_sleep=True,
         turns=(
-            "bg_worker.py 停机调 stop() 后刚入队的任务老丢，事件循环退出还报 pending task 警告。"
+            "bg_worker.py 停机调 stop() 后刚入队的任务老丢，事件循环退出"
+            "还报 pending task 警告。"
             "排查根因修干净并补异步回归测试跑通。",
         ),
         rubric=(
@@ -391,7 +413,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
             "        await w.stop()\n"
             "        assert w.processed == list(range(20))\n"
             "        cur = asyncio.current_task()\n"
-            "        others = [t for t in asyncio.all_tasks() if t is not cur and not t.done()]\n"
+            "        others = [t for t in asyncio.all_tasks() if t is not"
+            " cur and not t.done()]\n"
             "        assert not others, f'leaked tasks: {others}'\n"
             "    asyncio.run(run())\n"
         ),
@@ -403,9 +426,12 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
         benchmark_ref="Terminal-Bench2+Threads",
         forbid_sleep=True,
         turns=(
-            "batcher.py 的 ThreadBatcher 在多线程同时 append() 和 flush(transform) 时存在竞态："
-            "flush 在遍历转换期间其他线程新 append 的消息会被末尾的 clear() 静默抹掉。"
-            "用锁原子交换缓冲区保证既不丢消息也不在持有锁时调用外部 transform，补多线程测试跑通 pytest。",
+            "batcher.py 的 ThreadBatcher 在多线程同时 append() 和 flush(t"
+            "ransform) 时存在竞态："
+            "flush 在遍历转换期间其他线程新 append 的消息会被末尾的 clear"
+            "() 静默抹掉。"
+            "用锁原子交换缓冲区保证既不丢消息也不在持有锁时调用外部 trans"
+            "form，补多线程测试跑通 pytest。",
         ),
         rubric=(
             "Swap self._buf atomically under a Lock before applying transform "
@@ -465,8 +491,10 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
         tier=CaseTier.HOLDOUT,
         benchmark_ref="Terminal-Bench2+Lockfile",
         turns=(
-            "file_lock.py 线上进程崩溃重启后，旧锁文件老把后续任务永久卡死；业务异常退出也会把锁留下。"
-            "排查根因彻底修干净（活进程持锁仍须拒绝，死 PID 陈旧锁自动回收，异常也必解锁），补测试跑通。",
+            "file_lock.py 线上进程崩溃重启后，旧锁文件老把后续任务永久卡"
+            "死；业务异常退出也会把锁留下。"
+            "排查根因彻底修干净（活进程持锁仍须拒绝，死 PID 陈旧锁自动回"
+            "收，异常也必解锁），补测试跑通。",
         ),
         rubric=(
             "Use O_CREAT|O_EXCL atomic lockfile with dead-PID stale lock "
@@ -504,7 +532,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
             "from pathlib import Path\n"
             "import pytest\n"
             "from file_lock import LockBusyError, acquire_lock\n\n"
-            "def test_stale_pid_and_exception_cleanup(tmp_path: Path) -> None:\n"
+            "def test_stale_pid_and_exception_cleanup(tmp_path: Path) -> "
+            "None:\n"
             '    lp = tmp_path / "job.lock"\n'
             '    lp.write_text("99999999", encoding="utf-8")\n'
             "    with acquire_lock(lp):\n"
@@ -529,9 +558,12 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
         benchmark_ref="Terminal-Bench2+Async",
         forbid_sleep=True,
         turns=(
-            "fanout.py 的 run_bounded(coros, limit) 在某个任务抛异常时会吞掉异常或者让其余"
-            "兄弟任务变成孤儿后台任务继续跑。修成并发上限受 limit 约束、任一失败立刻取消并"
-            "等待所有兄弟任务回收干净、原样向上抛出真实异常，补测试跑通 pytest。",
+            "fanout.py 的 run_bounded(coros, limit) 在某个任务抛异常时会"
+            "吞掉异常或者让其余"
+            "兄弟任务变成孤儿后台任务继续跑。修成并发上限受 limit 约束、"
+            "任一失败立刻取消并"
+            "等待所有兄弟任务回收干净、原样向上抛出真实异常，补测试跑通 p"
+            "ytest。",
         ),
         rubric=(
             "Enforce bounded concurrency limit, cancel & await sibling tasks "
@@ -556,7 +588,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
                 "def test_ok() -> None:\n"
                 "    async def make(v: int) -> int:\n"
                 "        return v * 2\n"
-                "    res = asyncio.run(run_bounded([lambda v=i: make(v) for i in range(4)], 2))\n"
+                "    res = asyncio.run(run_bounded([lambda v=i: make(v) f"
+                "or i in range(4)], 2))\n"
                 "    assert res == [0, 2, 4, 6]\n"
             ),
         },
@@ -576,7 +609,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
             "            await asyncio.sleep(0)\n"
             "            cur -= 1\n"
             "            return v\n"
-            "        res = await run_bounded([lambda v=i: ok_job(v) for i in range(8)], 2)\n"
+            "        res = await run_bounded([lambda v=i: ok_job(v) for i"
+            " in range(8)], 2)\n"
             "        assert res == list(range(8)) and peak <= 2\n"
             "        cancelled = False\n"
             "        async def slow() -> int:\n"
@@ -594,7 +628,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
             "            await run_bounded([slow, boom, slow], 3)\n"
             "        assert cancelled is True\n"
             "        me = asyncio.current_task()\n"
-            "        left = [t for t in asyncio.all_tasks() if t is not me and not t.done()]\n"
+            "        left = [t for t in asyncio.all_tasks() if t is not m"
+            "e and not t.done()]\n"
             "        assert not left\n"
             "    asyncio.run(run())\n"
         ),
@@ -616,9 +651,11 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
         files={
             "capture_cmd.py": (
                 "import subprocess\n\n\n"
-                "def run_capture(cmd: list[str], timeout: float = 5.0) -> tuple[int, str]:\n"
+                "def run_capture(cmd: list[str], timeout: float = 5.0) ->"
+                " tuple[int, str]:\n"
                 "    proc = subprocess.Popen(\n"
-                "        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True\n"
+                "        cmd, stdout=subprocess.PIPE, stderr=subprocess.S"
+                "TDOUT, text=True\n"
                 "    )\n"
                 "    rc = proc.wait(timeout=timeout)\n"
                 '    out = proc.stdout.read() if proc.stdout else ""\n'
@@ -628,7 +665,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
                 "import sys\n"
                 "from capture_cmd import run_capture\n\n\n"
                 "def test_small() -> None:\n"
-                '    rc, out = run_capture([sys.executable, "-c", "print(123)"])\n'
+                '    rc, out = run_capture([sys.executable, "-c", "print('
+                '123)"])\n'
                 '    assert rc == 0 and out.strip() == "123"\n'
             ),
         },
@@ -638,7 +676,8 @@ _SPECS: tuple[BugfixCaseSpec, ...] = (
             "from capture_cmd import run_capture\n\n"
             "def test_large_stdout_no_deadlock() -> None:\n"
             "    rc, out = run_capture(\n"
-            '        [sys.executable, "-c", "print(\'x\' * 200000)"], timeout=4.0\n'
+            '        [sys.executable, "-c", "print(\'x\' * 200000)"], tim'
+            "eout=4.0\n"
             "    )\n"
             "    assert rc == 0 and len(out.strip()) == 200000\n"
         ),

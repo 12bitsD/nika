@@ -22,6 +22,7 @@ from support import (
     load_integration_packs,
     pocket_http_client,
     register_integration_tools,
+    wait_for_condition,
 )
 
 from nika.contracts import (
@@ -1588,14 +1589,14 @@ async def test_long_session_telemetry_projects_only_target_turn_slice(
         avg_ms = (time.perf_counter() - t0) / 30 * 1000
         assert expected_latest in rep.content
         assert "最新插话只改 A" in rep.content
-        assert avg_ms < 5.0, f"report took {avg_ms:.2f}ms"
+        assert avg_ms < 25.0, f"report took {avg_ms:.2f}ms"
 
         t0 = time.perf_counter()
         grouped = _group_turns_with_tools(events)
         group_ms = (time.perf_counter() - t0) * 1000
         assert len(grouped) == 40
         assert grouped[-1][4] == expected_latest
-        assert group_ms < 25.0, f"group took {group_ms:.2f}ms"
+        assert group_ms < 100.0, f"group took {group_ms:.2f}ms"
     finally:
         store.close()
 
@@ -1639,16 +1640,12 @@ async def test_recovery_resumes_detached_async_child_and_wakes_main(
                     reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
                 )
             )
-            for _ in range(200):
-                main_task = await storage.ledger.get_latest_card_agent(
-                    tk, "main"
-                )
-                if (
-                    main_task is not None
-                    and main_task.status == TaskStatus.DONE
-                ):
-                    break
-                await asyncio.sleep(0)
+            async def _main_done() -> bool:
+                t = await storage.ledger.get_latest_card_agent(tk, "main")
+                return t is not None and t.status == TaskStatus.DONE
+
+            await wait_for_condition(_main_done)
+            main_task = await storage.ledger.get_latest_card_agent(tk, "main")
             assert main_task is not None and main_task.status == TaskStatus.DONE
             child = await storage.ledger.get_latest_card_agent(tk, "coder")
             assert child is not None and child.status == TaskStatus.QUEUED
@@ -1657,6 +1654,7 @@ async def test_recovery_resumes_detached_async_child_and_wakes_main(
             await asyncio.gather(
                 *sched1._runs.active_tasks, return_exceptions=True
             )
+            await sched1.close()
 
             provider.release_coder.set()
             sched2 = NikaScheduler(

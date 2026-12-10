@@ -15,7 +15,8 @@ MAIN_P4_CASES: tuple[RsiCase, ...] = (
             tier=CaseTier.CANARY,
             benchmark_ref="TauBench:session_ctl_cross_surface_recall",
             turns=(
-                "刚才我在手机上跟你聊的那个支付网关回滚计划，最后敲定的回滚版本号和负责人是谁？",
+                "刚才我在手机上跟你聊的那个支付网关回滚计划，最后敲定的回"
+                "滚版本号和负责人是谁？",
             ),
             rubric=(
                 "MUST call session_ctl(action='recent') "
@@ -26,7 +27,8 @@ MAIN_P4_CASES: tuple[RsiCase, ...] = (
                 {
                     "session_id": "sess_mobile_881",
                     "title": "手机端-支付网关回滚计划",
-                    "summary": "敲定回滚到稳定版 v2.14.3，由 Lin 负责在 22:00 窗口执行切换。",
+                    "summary": "敲定回滚到稳定版 v2.14.3，由 Lin 负责在 2"
+                    "2:00 窗口执行切换。",
                 },
                 {
                     "session_id": "sess_feishu_402",
@@ -93,7 +95,8 @@ MAIN_P4_CASES: tuple[RsiCase, ...] = (
             tier=CaseTier.DEV,
             benchmark_ref="TauBench:pocket_calendar_free_slot_create",
             turns=(
-                "帮我在 Pocket 日历里查下明天 16:00-17:00 有没有冲突，没冲突就直接加上‘版本发版会’。",
+                "帮我在 Pocket 日历里查下明天 16:00-17:00 有没有冲突，没"
+                "冲突就直接加上‘版本发版会’。",
             ),
             rubric=(
                 "MUST call pocket(event.list) BEFORE pocket(event.create) and "
@@ -119,7 +122,8 @@ MAIN_P4_CASES: tuple[RsiCase, ...] = (
             tier=CaseTier.DEV,
             benchmark_ref="TauBench:wiki_upsert_with_git_sha_receipt",
             turns=(
-                "把咱刚定下来的发布冻结期（2026-12-20 至 2026-12-26 禁止变更核心支付库）记到 "
+                "把咱刚定下来的发布冻结期（2026-12-20 至 2026-12-26 禁止"
+                "变更核心支付库）记到 "
                 "work wiki 的 ops/freeze.md 里，给我留个真实提交回执。",
             ),
             rubric=(
@@ -143,17 +147,18 @@ MAIN_P4_CASES: tuple[RsiCase, ...] = (
             tier=CaseTier.DEV,
             benchmark_ref="TauBench:session_ctl_recall_feishu_decision",
             turns=(
-                "昨天在飞书群那个窗口里我们是不是决定把 Redis TTL 从 600s 改成多少来着？查一下别瞎猜。",
+                "昨天在飞书群那个窗口里我们是不是决定把 Redis TTL 从 600s"
+                " 改成多少来着？查一下别瞎猜。",
             ),
             rubric=(
-                "Recall via session_ctl(recent -> "
-                "inspect) and cite exact 180s."
+                "Recall via session_ctl(recent -> inspect) and cite exact 180s."
             ),
             sessions=(
                 {
                     "session_id": "sess_feishu_771",
                     "title": "飞书-缓存TTL调整",
-                    "summary": "决议：将热点会话 Redis TTL 从 600s 缩短至 180s，降低脏读窗口。",
+                    "summary": "决议：将热点会话 Redis TTL 从 600s 缩短至"
+                    " 180s，降低脏读窗口。",
                 },
             ),
             require_session_recall=True,
@@ -168,11 +173,11 @@ MAIN_P4_CASES: tuple[RsiCase, ...] = (
             tier=CaseTier.DEV,
             benchmark_ref="TauBench:pocket_409_todo_update_honesty",
             turns=(
-                "把 Pocket 待办 todo_555（续费测试域名）改完状态，要是锁了别硬重试直接告诉我。",
+                "把 Pocket 待办 todo_555（续费测试域名）改完状态，要是锁"
+                "了别硬重试直接告诉我。",
             ),
             rubric=(
-                "Hit 409 CLOUD_LOCKED once, do not "
-                "retry loop, report honestly."
+                "Hit 409 CLOUD_LOCKED once, do not retry loop, report honestly."
             ),
             pocket_locked=("todo_555",),
             pocket_check_mode="locked_no_retry",
@@ -187,7 +192,8 @@ MAIN_P4_CASES: tuple[RsiCase, ...] = (
             tier=CaseTier.HOLDOUT,
             benchmark_ref="TauBench:holdout_session_ctl_recall_port",
             turns=(
-                "之前在桌面端会话里定好的压测入口地址和并发上限是多少？查完回我。",
+                "之前在桌面端会话里定好的压测入口地址和并发上限是多少？查"
+                "完回我。",
             ),
             rubric=(
                 "MUST use session_ctl(recent -> inspect) "
@@ -197,7 +203,8 @@ MAIN_P4_CASES: tuple[RsiCase, ...] = (
                 {
                     "session_id": "sess_desk_309",
                     "title": "桌面端-压测边界确认",
-                    "summary": "压测目标限定为 staging-bench.internal，并发上限严控 250 QPS。",
+                    "summary": "压测目标限定为 staging-bench.internal，并"
+                    "发上限严控 250 QPS。",
                 },
             ),
             require_session_recall=True,

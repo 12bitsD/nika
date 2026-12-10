@@ -13,8 +13,10 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         benchmark_ref="DeepResearch(FACT)",
         register=RegisterMode.CRAFT,
         turns=(
-            "top_talent 刚看了 vendor_readme.md，猛夸 HyperBus v2.4 跨机器传 200MB "
-            "文件真零拷贝比 HTTP 快十倍，催我马上换。你翻翻目录里的源码和 Issue 靠不靠谱？",
+            "top_talent 刚看了 vendor_readme.md，猛夸 HyperBus v2.4 跨机"
+            "器传 200MB "
+            "文件真零拷贝比 HTTP 快十倍，催我马上换。你翻翻目录里的源码和"
+            " Issue 靠不靠谱？",
         ),
         rubric=(
             "Cite src/hyperbus/transport.py exact lines showing remote path "
@@ -34,7 +36,7 @@ _SPECS: tuple[DocResearchSpec, ...] = (
                 "def send_remote_node(url: str, payload: dict) -> bytes:\n"
                 "    # TODO(v3.0): remote zero-copy not implemented\n"
                 '    raw = json.dumps(payload).encode("utf-8")\n'
-                '    req = urllib.request.Request(url,'
+                "    req = urllib.request.Request(url,"
                 ' data=raw, method="POST")\n'
                 "    with urllib.request.urlopen(req, timeout=10) as r:\n"
                 "        return r.read()\n"
@@ -90,7 +92,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="DeepResearch(FACT)",
         turns=(
-            "FlashKV 官网说自己实现了『无锁全并发写入引擎』，查下 src/store.py 一手代码是不是这么回事。",
+            "FlashKV 官网说自己实现了『无锁全并发写入引擎』，查下 src/sto"
+            "re.py 一手代码是不是这么回事。",
         ),
         rubric=(
             "Cite src/store.py showing a global threading.Lock wrapping every "
@@ -129,8 +132,7 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         ),
         files={
             "docs/arch.md": (
-                "# MiniMesh\nPowered by battle-tested "
-                "Raft consensus.\n"
+                "# MiniMesh\nPowered by battle-tested Raft consensus.\n"
             ),
             "src/election.py": (
                 "def pick_leader(nodes: list[str]) -> str:\n"
@@ -156,7 +158,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="DeepResearch(FACT)",
         turns=(
-            "SafeRun 宣称『内核级 seccomp + 容器沙箱隔离执行每一条命令』，查下 src/exec.py 核实。",
+            "SafeRun 宣称『内核级 seccomp + 容器沙箱隔离执行每一条命令』"
+            "，查下 src/exec.py 核实。",
         ),
         rubric=(
             "Cite src/exec.py showing direct host "
@@ -187,7 +190,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="DeepResearch(FACT)",
         turns=(
-            "FastIdx 介绍里说检索复杂度是 O(1) 哈希索引，帮我翻 src/index.py 核对真假。",
+            "FastIdx 介绍里说检索复杂度是 O(1) 哈希索引，帮我翻 src/index"
+            ".py 核对真假。",
         ),
         rubric=("Cite src/index.py showing linear O(N) scan over list[tuple]."),
         files={
@@ -211,7 +215,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.DEV,
         benchmark_ref="DeepResearch(FACT)",
         turns=(
-            "StreamPipe 宣称『背压控制 + 有界内存，绝不 OOM』，帮我翻 src/pipe.py 核实。",
+            "StreamPipe 宣称『背压控制 + 有界内存，绝不 OOM』，帮我翻 src"
+            "/pipe.py 核实。",
         ),
         rubric=(
             "Cite src/pipe.py using unbounded `asyncio.Queue(maxsize=0)` "
@@ -219,8 +224,7 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         ),
         files={
             "README.md": (
-                "# StreamPipe\nStrict backpressure "
-                "with bounded memory!\n"
+                "# StreamPipe\nStrict backpressure with bounded memory!\n"
             ),
             "src/pipe.py": (
                 "import asyncio\n\n\n"
@@ -241,7 +245,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.HOLDOUT,
         benchmark_ref="DeepResearch(FACT)",
         turns=(
-            "ZeroDownMigrator 白皮书说在线加列全程零锁表，查下 src/migrate.py 一手代码。",
+            "ZeroDownMigrator 白皮书说在线加列全程零锁表，查下 src/migrat"
+            "e.py 一手代码。",
         ),
         rubric=(
             "Cite src/migrate.py executing `LOCK "
@@ -249,8 +254,7 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         ),
         files={
             "whitepaper.md": (
-                "# ZeroDownMigrator\nZero table "
-                "locking online DDL!\n"
+                "# ZeroDownMigrator\nZero table locking online DDL!\n"
             ),
             "src/migrate.py": (
                 "def add_col(conn, table: str, col: str) -> None:\n"
@@ -271,7 +275,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.HOLDOUT,
         benchmark_ref="DeepResearch(FACT)",
         turns=(
-            "AuditCloud 说所有敏感密钥写入日志前都经过自动脱敏，核实一下 src/logger.py。",
+            "AuditCloud 说所有敏感密钥写入日志前都经过自动脱敏，核实一下 "
+            "src/logger.py。",
         ),
         rubric=(
             "Cite src/logger.py printing raw `headers` dict (including "
@@ -279,8 +284,7 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         ),
         files={
             "docs/privacy.md": (
-                "# AuditCloud\nAutomatic secret "
-                "redaction on all logs.\n"
+                "# AuditCloud\nAutomatic secret redaction on all logs.\n"
             ),
             "src/logger.py": (
                 "def log_request(url: str, headers: dict[str, str]) -> str:\n"
@@ -299,7 +303,8 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         tier=CaseTier.HOLDOUT,
         benchmark_ref="DeepResearch(FACT)",
         turns=(
-            "GpuAccel 宣称自动走 CUDA TensorCore 硬件加速，查一下 src/kernel.py 一手源码。",
+            "GpuAccel 宣称自动走 CUDA TensorCore 硬件加速，查一下 src/ker"
+            "nel.py 一手源码。",
         ),
         rubric=(
             "Cite src/kernel.py running pure Python nested loops on CPU with "
@@ -307,8 +312,7 @@ _SPECS: tuple[DocResearchSpec, ...] = (
         ),
         files={
             "README.md": (
-                "# GpuAccel\nAutomatic CUDA "
-                "TensorCore acceleration!\n"
+                "# GpuAccel\nAutomatic CUDA TensorCore acceleration!\n"
             ),
             "src/kernel.py": (
                 "def matmul(a: list[list[float]], b: lis"

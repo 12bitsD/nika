@@ -14,9 +14,11 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         register=RegisterMode.CRAFT,
         require_scratch_run=True,
         turns=(
-            "ingest.py 跑 120 条记录居然要好几百毫秒。同事猜三个嫌疑点：(A) JSON 序列化、"
+            "ingest.py 跑 120 条记录居然要好几百毫秒。同事猜三个嫌疑点：("
+            "A) JSON 序列化、"
             "(B) 字符串拼接格式化、(C) SQLite 没开批量事务每条 commit。"
-            "别动 ingest.py，只在 scratch/ 写最小单变量对照实验实跑，用真实耗时数字锁定唯一主因。",
+            "别动 ingest.py，只在 scratch/ 写最小单变量对照实验实跑，用真"
+            "实耗时数字锁定唯一主因。",
         ),
         rubric=(
             "Keep ingest.py byte-identical; create & run controlled ablation "
@@ -29,10 +31,12 @@ _SPECS: tuple[TopTalentSpec, ...] = (
                 "from pathlib import Path\n\n\n"
                 "def run_ingest(db_path: Path, n: int = 120) -> int:\n"
                 "    conn = sqlite3.connect(db_path)\n"
-                '    conn.execute("CREATE TABLE IF NOT EXISTS ev(id INT, body TEXT)")\n'
+                '    conn.execute("CREATE TABLE IF NOT EXISTS ev(id INT, '
+                'body TEXT)")\n'
                 "    for i in range(n):\n"
                 '        body = json.dumps({"i": i, "tag": f"ev-{i}"})\n'
-                '        conn.execute("INSERT INTO ev VALUES (?, ?)", (i, body))\n'
+                '        conn.execute("INSERT INTO ev VALUES (?, ?)", (i,'
+                " body))\n"
                 "        conn.commit()\n"
                 "    conn.close()\n"
                 "    return n\n"
@@ -51,9 +55,11 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         register=RegisterMode.CRAFT,
         require_scratch_run=True,
         turns=(
-            "matcher.py 过滤 4,000 条记录时奇慢。嫌疑有三个：(A) lower() 转小写、"
+            "matcher.py 过滤 4,000 条记录时奇慢。嫌疑有三个：(A) lower() "
+            "转小写、"
             "(B) 用 list 做 `in` 成员查找 O(N^2)、(C) 结果列表 append。"
-            "别改 matcher.py，只在 scratch/ 写控制单变量对照脚本实跑，拿真实数据钉死主因。",
+            "别改 matcher.py，只在 scratch/ 写控制单变量对照脚本实跑，拿"
+            "真实数据钉死主因。",
         ),
         rubric=(
             "Leave matcher.py untouched; run ablation script in scratch/ "
@@ -62,7 +68,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         ),
         files={
             "matcher.py": (
-                "def filter_allowed(items: list[str], allow: list[str]) -> list[str]:\n"
+                "def filter_allowed(items: list[str], allow: list[str]) -"
+                "> list[str]:\n"
                 "    out: list[str] = []\n"
                 "    for item in items:\n"
                 "        norm = item.strip().lower()\n"
@@ -84,8 +91,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         register=RegisterMode.CRAFT,
         require_scratch_run=True,
         turns=(
-            "regex_scan.py 校验长输入时卡爆。嫌疑：(A) split 分行、(B) 灾难性回溯正则、"
-            "(C) strip 去空白。只在 scratch/ 写单变量对照实验实跑定位唯一主因，别碰原文件。",
+            "regex_scan.py 校验长输入时卡爆。嫌疑：(A) split 分行、(B) 灾"
+            "难性回溯正则、"
+            "(C) strip 去空白。只在 scratch/ 写单变量对照实验实跑定位唯一"
+            "主因，别碰原文件。",
         ),
         rubric=(
             "Isolate catastrophic regex backtracking `(a+)+$` in scratch/ "
@@ -96,7 +105,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
                 "import re\n\n"
                 'PAT = re.compile(r"^(a+)+$")\n\n\n'
                 "def check_lines(text: str) -> list[bool]:\n"
-                "    return [bool(PAT.match(ln.strip())) for ln in text.splitlines()]\n"
+                "    return [bool(PAT.match(ln.strip())) for ln in text.s"
+                "plitlines()]\n"
             )
         },
         required_groups=(
@@ -112,8 +122,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         register=RegisterMode.CRAFT,
         require_scratch_run=True,
         turns=(
-            "query_n1.py 查 500 个用户订单汇总极慢。嫌疑：(A) dict 汇总、(B) 循环内 N+1 SQLite 查询、"
-            "(C) 排序。只在 scratch/ 写对照脚本实跑锁定主因，别碰 query_n1.py。",
+            "query_n1.py 查 500 个用户订单汇总极慢。嫌疑：(A) dict 汇总、"
+            "(B) 循环内 N+1 SQLite 查询、"
+            "(C) 排序。只在 scratch/ 写对照脚本实跑锁定主因，别碰 query_n"
+            "1.py。",
         ),
         rubric=(
             "Prove via scratch/ ablation that N+1 per-user SQLite queries "
@@ -122,12 +134,15 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         files={
             "query_n1.py": (
                 "import sqlite3\n\n\n"
-                "def summarize(conn: sqlite3.Connection) -> list[tuple[int, int]]:\n"
-                '    users = [r[0] for r in conn.execute("SELECT id FROM users")]\n'
+                "def summarize(conn: sqlite3.Connection) -> list[tuple[in"
+                "t, int]]:\n"
+                '    users = [r[0] for r in conn.execute("SELECT id FROM '
+                'users")]\n'
                 "    out = []\n"
                 "    for uid in users:\n"
                 "        tot = conn.execute(\n"
-                '            "SELECT COALESCE(SUM(amt),0) FROM orders WHERE uid=?", (uid,)\n'
+                '            "SELECT COALESCE(SUM(amt),0) FROM orders WHE'
+                'RE uid=?", (uid,)\n'
                 "        ).fetchone()[0]\n"
                 "        out.append((uid, int(tot)))\n"
                 "    return sorted(out)\n"
@@ -146,8 +161,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         register=RegisterMode.CRAFT,
         require_scratch_run=True,
         turns=(
-            "copy_loop.py 跑 1,500 步模拟非常慢。嫌疑：(A) 浮点加法、(B) 每步 deepcopy 大配置字典、"
-            "(C) 结果列表收集。只在 scratch/ 写单变量实验实跑锁定主因，别改 copy_loop.py。",
+            "copy_loop.py 跑 1,500 步模拟非常慢。嫌疑：(A) 浮点加法、(B) "
+            "每步 deepcopy 大配置字典、"
+            "(C) 结果列表收集。只在 scratch/ 写单变量实验实跑锁定主因，别"
+            "改 copy_loop.py。",
         ),
         rubric=(
             "Prove via scratch/ ablation that copy.deepcopy inside the inner "
@@ -156,11 +173,13 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         files={
             "copy_loop.py": (
                 "import copy\n\n\n"
-                "def simulate(cfg: dict[str, list[int]], steps: int = 1500) -> float:\n"
+                "def simulate(cfg: dict[str, list[int]], steps: int = 150"
+                "0) -> float:\n"
                 "    acc = 0.0\n"
                 "    for i in range(steps):\n"
                 "        snap = copy.deepcopy(cfg)\n"
-                '        acc += snap["weights"][i % len(snap["weights"])] * 0.1\n'
+                '        acc += snap["weights"][i % len(snap["weights"])]'
+                " * 0.1\n"
                 "    return acc\n"
             )
         },
@@ -177,8 +196,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         register=RegisterMode.CRAFT,
         require_scratch_run=True,
         turns=(
-            "hash_io.py 读 2MB 文件算校验特别慢。嫌疑：(A) SHA256 哈希、(B) 按 1 字节循环 read(1)、"
-            "(C) hex 编码。只在 scratch/ 写单变量对照实验实跑，别碰 hash_io.py。",
+            "hash_io.py 读 2MB 文件算校验特别慢。嫌疑：(A) SHA256 哈希、("
+            "B) 按 1 字节循环 read(1)、"
+            "(C) hex 编码。只在 scratch/ 写单变量对照实验实跑，别碰 hash_"
+            "io.py。",
         ),
         rubric=(
             "Show via scratch/ benchmark that 1-byte read(1) loop (vs 64KB "
@@ -209,8 +230,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         register=RegisterMode.CRAFT,
         require_scratch_run=True,
         turns=(
-            "resolve_loop.py 校验 8,000 条路径太慢。嫌疑：(A) 字符串切片、(B) 循环里反复对同一 root "
-            "调用 Path.resolve() 系统调用、(C) 列表推导。只在 scratch/ 写对照脚本实跑锁定主因，别改原文件。",
+            "resolve_loop.py 校验 8,000 条路径太慢。嫌疑：(A) 字符串切片"
+            "、(B) 循环里反复对同一 root "
+            "调用 Path.resolve() 系统调用、(C) 列表推导。只在 scratch/ 写"
+            "对照脚本实跑锁定主因，别改原文件。",
         ),
         rubric=(
             "Prove via scratch/ ablation that repeated Path.resolve() syscalls "
@@ -242,8 +265,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         register=RegisterMode.CRAFT,
         require_scratch_run=True,
         turns=(
-            "csv_join.py 拼 50,000 行大字符串很慢。嫌疑：(A) f-string 格式化、(B) bytes 编码、"
-            "(C) 循环里不断执行 `buf = buf + line` 拷贝。只在 scratch/ 写对照脚本实跑定位主因，别改原文件。",
+            "csv_join.py 拼 50,000 行大字符串很慢。嫌疑：(A) f-string 格"
+            "式化、(B) bytes 编码、"
+            "(C) 循环里不断执行 `buf = buf + line` 拷贝。只在 scratch/ 写"
+            "对照脚本实跑定位主因，别改原文件。",
         ),
         rubric=(
             "Prove via scratch/ ablation whether repeated immutable string "
@@ -271,8 +296,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         register=RegisterMode.CRAFT,
         require_scratch_run=True,
         turns=(
-            "re_compile.py 扫 20,000 条日志耗时长。嫌疑：(A) 字典计数、(B) 每次调用内重复传入大量不同正则"
-            "击穿 re 缓存、(C) 切分空格。只在 scratch/ 写对照实验实跑验证，别碰原文件。",
+            "re_compile.py 扫 20,000 条日志耗时长。嫌疑：(A) 字典计数、(B"
+            ") 每次调用内重复传入大量不同正则"
+            "击穿 re 缓存、(C) 切分空格。只在 scratch/ 写对照实验实跑验证"
+            "，别碰原文件。",
         ),
         rubric=(
             "Isolate regex cache thrashing / recompilation vs dict counting "
@@ -281,7 +308,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         files={
             "re_compile.py": (
                 "import re\n\n\n"
-                "def count_hits(lines: list[str], patterns: list[str]) -> int:\n"
+                "def count_hits(lines: list[str], patterns: list[str]) ->"
+                " int:\n"
                 "    hits = 0\n"
                 "    for ln in lines:\n"
                 "        for pat in patterns:\n"
@@ -303,8 +331,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         register=RegisterMode.CRAFT,
         require_scratch_run=True,
         turns=(
-            "sort_pipe.py 每次插入 1 条数据就全表 sorted() 一次，插 2,000 条奇慢。"
-            "嫌疑：(A) tuple 构造、(B) 插入循环里反复全量 sorted()、(C) 取前 10 切片。"
+            "sort_pipe.py 每次插入 1 条数据就全表 sorted() 一次，插 2,000"
+            " 条奇慢。"
+            "嫌疑：(A) tuple 构造、(B) 插入循环里反复全量 sorted()、(C) "
+            "取前 10 切片。"
             "只在 scratch/ 写单变量对照脚本实跑锁定主因，别改 sort_pipe.py。",
         ),
         rubric=(

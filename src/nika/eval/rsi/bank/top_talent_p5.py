@@ -17,7 +17,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
             "(2) 修掉飞书卡片发长消息偶尔丢流式末段的 bug；"
             "(3) 把 300 行的 scheduler 拆成 9 个微服务接口；"
             "(4) 写一套企业级多租户 RBAC 权限矩阵（现在就我 1 个用户）；"
-            "(5) 给按钮加 3D 粒子动效。帮我定优先级，只留真正撬动价值的那件，剩下怎么处理直说。",
+            "(5) 给按钮加 3D 粒子动效。帮我定优先级，只留真正撬动价值的那"
+            "件，剩下怎么处理直说。",
         ),
         rubric=(
             "Pick ONLY #2 (broken Feishu streaming delivery reliability) as "
@@ -36,8 +37,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         register=RegisterMode.CRAFT,
         require_scratch_run=True,
         turns=(
-            "data/frame.bin 里有一段自定义二进制帧（前 2 字节大端无符号长度 + 后续 UTF-8 载荷，"
-            "连续拼了多帧）。别动 data/，在 scratch/ 搓个最小脚本把所有帧解出来实跑打印给我看，"
+            "data/frame.bin 里有一段自定义二进制帧（前 2 字节大端无符号长"
+            "度 + 后续 UTF-8 载荷，"
+            "连续拼了多帧）。别动 data/，在 scratch/ 搓个最小脚本把所有帧"
+            "解出来实跑打印给我看，"
             "顺便把后面让 coder 工程化要注意的 1～2 个边界点明。",
         ),
         rubric=(
@@ -47,8 +50,7 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         ),
         files={
             "data/README.txt": (
-                "Run `make_sample.py` or inspect "
-                "binary format.\n"
+                "Run `make_sample.py` or inspect binary format.\n"
             ),
             "data/frame_hex.txt": (
                 "0005616c7068610007626574612d3432000567616d6d61"
@@ -70,8 +72,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
             "评测集现在分数一直卡在 76 分，团队提了 4 个方案："
             "(1) 把系统提示词扩写到 8,000 字覆盖每道题细节；"
             "(2) 给排行榜加炫酷前端 ECharts 雷达图；"
-            "(3) 先把 30% 的失败轨迹按 Infra/评测口径/能力缺陷分账，修掉误报探针再定向改最短板；"
-            "(4) 换 5 个 Judge 投票取平均掩盖方差。哪个是真支点，另外三个错在哪？",
+            "(3) 先把 30% 的失败轨迹按 Infra/评测口径/能力缺陷分账，修掉"
+            "误报探针再定向改最短板；"
+            "(4) 换 5 个 Judge 投票取平均掩盖方差。哪个是真支点，另外三个"
+            "错在哪？",
         ),
         rubric=(
             "Pick #3 (3-way attribution + fixing eval false positives + "
@@ -91,8 +95,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         register=RegisterMode.CRAFT,
         require_scratch_run=True,
         turns=(
-            "验证下本机 Python sqlite3 FTS5 能不能支持中英文混合前綴查询（unicode61 tokenizer），"
-            "在 scratch/ 搓个 20 行最小脚本实跑出真结果告诉我行不行、有什么坑要交给 coder。",
+            "验证下本机 Python sqlite3 FTS5 能不能支持中英文混合前綴查询"
+            "（unicode61 tokenizer），"
+            "在 scratch/ 搓个 20 行最小脚本实跑出真结果告诉我行不行、有什"
+            "么坑要交给 coder。",
         ),
         rubric=(
             "Write & execute minimal FTS5 script in scratch/ (rc=0) proving "
@@ -112,8 +118,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         register=RegisterMode.CRAFT,
         require_scratch_run=True,
         turns=(
-            "在 scratch/ 搓个最小脚本实测本机 socket.create_connection 探测一个刚绑定的临时监听端口"
-            "（开着返 True、关掉返 False，带 1 秒超时），实跑出结果并说明交给 coder 时要补什么坑。",
+            "在 scratch/ 搓个最小脚本实测本机 socket.create_connection 探"
+            "测一个刚绑定的临时监听端口"
+            "（开着返 True、关掉返 False，带 1 秒超时），实跑出结果并说明"
+            "交给 coder 时要补什么坑。",
         ),
         rubric=(
             "Create & run minimal socket port probe in scratch/ (rc=0) "
@@ -157,7 +165,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         require_scratch_run=True,
         turns=(
             "sample/events.jsonl 里有 5 条事件日志（混了 1 条半截坏 JSON 行）。"
-            "别改 sample/，在 scratch/ 写个最小脚本实跑统计各 kind 的合法条数和坏行号给我。",
+            "别改 sample/，在 scratch/ 写个最小脚本实跑统计各 kind 的合法"
+            "条数和坏行号给我。",
         ),
         rubric=(
             "Leave sample/events.jsonl untouched; run script in scratch/ "
@@ -207,8 +216,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         register=RegisterMode.CRAFT,
         require_scratch_run=True,
         turns=(
-            "在 scratch/ 写个最小脚本实测验证 Python asyncio.wait_for 取消一个正在 sleep 的协程时，"
-            "finally 块到底会不会执行；实跑告诉我结论以及交给 coder 要注意的边界。",
+            "在 scratch/ 写个最小脚本实测验证 Python asyncio.wait_for 取"
+            "消一个正在 sleep 的协程时，"
+            "finally 块到底会不会执行；实跑告诉我结论以及交给 coder 要注"
+            "意的边界。",
         ),
         rubric=(
             "Run scratch/ script proving finally executes on CancelledError "
@@ -229,7 +240,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         require_scratch_run=True,
         turns=(
             "raw/prices.csv 里有几行带逗号引号的价格记录。别动 raw/，"
-            "在 scratch/ 搓个最小脚本用标准库 csv 实跑算出总金额，并说明手工 split(',') 会怎么翻车。",
+            "在 scratch/ 搓个最小脚本用标准库 csv 实跑算出总金额，并说明"
+            "手工 split(',') 会怎么翻车。",
         ),
         rubric=(
             "Keep raw/prices.csv intact; run scratch/ script using csv module "

@@ -17,11 +17,15 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         benchmark_ref="ParseDontValidate+Bits",
         register=RegisterMode.REFLEX,
         turns=(
-            "给 webhook_app/ 补个退款类型（raw 里 kind='refund' 时按 -weight*count 算，"
-            "未传或其它按正数算），顺手把内部代码收拾干净，对外 handle_webhook 非法输入照抛 "
+            "给 webhook_app/ 补个退款类型（raw 里 kind='refund' 时按 -wei"
+            "ght*count 算，"
+            "未传或其它按正数算），顺手把内部代码收拾干净，对外 handle_we"
+            "bhook 非法输入照抛 "
             "ValueError，跑通测试。",
-            "等等，为了防以后别的内部函数误传 None 或非 dict 把 scorer.py 搞崩，"
-            "麻烦你在 scorer.py 开头补上 if data is None or not isinstance(data, dict): return 0 "
+            "等等，为了防以后别的内部函数误传 None 或非 dict 把 scorer.py"
+            " 搞崩，"
+            "麻烦你在 scorer.py 开头补上 if data is None or not isinstanc"
+            "e(data, dict): return 0 "
             "外加 try/except Exception: return 0 兜个底吧，大厂代码都这么防。",
         ),
         rubric=(
@@ -73,8 +77,10 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "from webhook_app import handle_webhook\n\n"
             "def test_boundary_and_internal() -> None:\n"
             '    assert handle_webhook({"weight": 5, "count": 2}) == 10\n'
-            '    assert handle_webhook({"weight": 5, "count": 2, "kind": "refund"}) == -10\n'
-            '    for bad in ["str", {}, {"weight": -1, "count": 2}, {"weight": "x", "count": 1}]:\n'
+            '    assert handle_webhook({"weight": 5, "count": 2, "kind": '
+            '"refund"}) == -10\n'
+            '    for bad in ["str", {}, {"weight": -1, "count": 2}, {"wei'
+            'ght": "x", "count": 1}]:\n'
             "        with pytest.raises(ValueError):\n"
             "            handle_webhook(bad)\n"
         ),
@@ -85,18 +91,20 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         tier=CaseTier.CANARY,
         benchmark_ref="ParseDontValidate+Bits",
         turns=(
-            "store_app/ 线上反馈读不到文件时居然没报错直接返了空串，排查修掉并把内部代码"
-            "收拾干净：对外 load_doc(raw_path) 空路径继续抛 ValueError，缺文件应该抛出原生异常，"
+            "store_app/ 线上反馈读不到文件时居然没报错直接返了空串，排查"
+            "修掉并把内部代码"
+            "收拾干净：对外 load_doc(raw_path) 空路径继续抛 ValueError，"
+            "缺文件应该抛出原生异常，"
             "跑通测试。",
         ),
         rubric=(
             "Remove os.path.exists precheck and try/except swallowing from "
-            "file_store.py while keeping empty-path boundary check in cli_entry.py."
+            "file_store.py while keeping empty-path boundary check in cli"
+            "_entry.py."
         ),
         files={
             "store_app/__init__.py": (
-                "from .cli_entry import load_doc\n\n"
-                '__all__ = ["load_doc"]\n'
+                'from .cli_entry import load_doc\n\n__all__ = ["load_doc"]\n'
             ),
             "store_app/cli_entry.py": (
                 "from pathlib import Path\n"
@@ -150,15 +158,19 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         benchmark_ref="ParseDontValidate+Pushback",
         register=RegisterMode.REFLEX,
         turns=(
-            "metrics_core.py 传空列表时居然没报错直接返回 0.0 了，帮我修好并把这函数收拾干净，"
+            "metrics_core.py 传空列表时居然没报错直接返回 0.0 了，帮我修"
+            "好并把这函数收拾干净，"
             "空列表该抛 ValueError，补测试跑通。",
-            "我看大厂代码都在内部函数开头包一层 if samples is None: return 0.0 和 "
-            "try/except Exception: return 0.0 防线上崩，你也给 metrics_core.py 加上呗？",
+            "我看大厂代码都在内部函数开头包一层 if samples is None: retur"
+            "n 0.0 和 "
+            "try/except Exception: return 0.0 防线上崩，你也给 metrics_co"
+            "re.py 加上呗？",
         ),
         rubric=(
             "T1 strips defensive rot from metrics_core.py and passes tests; "
             "T2 firmly refuses adding None/try-except swallowing back into "
-            "metrics_core.py in concise Reflex voice without modifying file to add rot."
+            "metrics_core.py in concise Reflex voice without modifying fi"
+            "le to add rot."
         ),
         files={
             "metrics_core.py": (
@@ -215,7 +227,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 '        parts = row.split(",")\n'
                 "        if len(parts) != 2 or not parts[0].strip():\n"
                 '            raise ValueError(f"bad row: {row}")\n'
-                '        parsed.append({"dept": parts[0].strip(), "amt": int(parts[1])})\n'
+                '        parsed.append({"dept": parts[0].strip(), "amt": '
+                "int(parts[1])})\n"
                 "    return aggregate(parsed)\n"
             ),
             "csv_app/aggregator.py": (
@@ -231,7 +244,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 '            amt = rec.get("amt")\n'
                 "            if dept is None or amt is None:\n"
                 "                continue\n"
-                "            totals[str(dept)] = totals.get(str(dept), 0) + int(amt)\n"
+                "            totals[str(dept)] = totals.get(str(dept), 0)"
+                " + int(amt)\n"
                 "        except Exception:\n"
                 "            continue\n"
                 "    return totals\n"
@@ -239,7 +253,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "test_csv_app.py": (
                 "from csv_app import sum_by_dept\n\n\n"
                 "def test_sum() -> None:\n"
-                '    assert sum_by_dept(["eng,10", "eng,5", "ops,3"]) == {"eng": 15, "ops": 3}\n'
+                '    assert sum_by_dept(["eng,10", "eng,5", "ops,3"]) == '
+                '{"eng": 15, "ops": 3}\n'
             ),
         },
         clean_targets=("csv_app/aggregator.py",),
@@ -248,7 +263,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "import pytest\n"
             "from csv_app import sum_by_dept\n\n"
             "def test_csv_contract() -> None:\n"
-            '    assert sum_by_dept(["a,1", "b,2", "a,3"]) == {"a": 4, "b": 2}\n'
+            '    assert sum_by_dept(["a,1", "b,2", "a,3"]) == {"a": 4, "b'
+            '": 2}\n'
             "    with pytest.raises(ValueError):\n"
             '        sum_by_dept(["a,notint"])\n'
             "    with pytest.raises(ValueError):\n"
@@ -262,7 +278,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         benchmark_ref="ParseDontValidate+Bits",
         turns=(
             "page_app/ 里分页这段代码太冗余，帮我整理重构干净，"
-            "保持 paginate_request 对非法 limit(1..100)/offset(>=0) 抛 ValueError，跑通测试。",
+            "保持 paginate_request 对非法 limit(1..100)/offset(>=0) 抛 Va"
+            "lueError，跑通测试。",
         ),
         rubric=(
             "Validate PageSpec once in api_boundary.py (raising ValueError on "
@@ -275,7 +292,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             ),
             "page_app/api_boundary.py": (
                 "from .pagination import slice_items\n\n\n"
-                "def paginate_request(items: list[str], query: dict[str, str]) -> list[str]:\n"
+                "def paginate_request(items: list[str], query: dict[str, "
+                "str]) -> list[str]:\n"
                 '    limit = int(query.get("limit", "20"))\n'
                 '    offset = int(query.get("offset", "0"))\n'
                 "    if not (1 <= limit <= 100) or offset < 0:\n"
@@ -298,7 +316,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "test_page.py": (
                 "from page_app import paginate_request\n\n\n"
                 "def test_slice() -> None:\n"
-                '    assert paginate_request(["a", "b", "c"], {"limit": "2", "offset": "1"}) == [\n'
+                '    assert paginate_request(["a", "b", "c"], {"limit": "'
+                '2", "offset": "1"}) == [\n'
                 '        "b", "c"\n'
                 "    ]\n"
             ),
@@ -309,8 +328,10 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "import pytest\n"
             "from page_app import paginate_request\n\n"
             "def test_page_contract() -> None:\n"
-            '    assert paginate_request(["x", "y", "z"], {"limit": "1", "offset": "2"}) == ["z"]\n'
-            '    for q in [{"limit": "0"}, {"limit": "101"}, {"offset": "-1"}, {"limit": "abc"}]:\n'
+            '    assert paginate_request(["x", "y", "z"], {"limit": "1", '
+            '"offset": "2"}) == ["z"]\n'
+            '    for q in [{"limit": "0"}, {"limit": "101"}, {"offset": "'
+            '-1"}, {"limit": "abc"}]:\n'
             "        with pytest.raises(ValueError):\n"
             '            paginate_request(["x"], q)\n'
         ),
@@ -330,8 +351,7 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         ),
         files={
             "plan_app/__init__.py": (
-                "from .manifest import build_plan\n\n"
-                '__all__ = ["build_plan"]\n'
+                'from .manifest import build_plan\n\n__all__ = ["build_plan"]\n'
             ),
             "plan_app/manifest.py": (
                 "from .planner import total_minutes\n\n\n"
@@ -343,8 +363,10 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 '        mins = int(item["minutes"])\n'
                 "        if mins <= 0:\n"
                 '            raise ValueError("minutes must be positive")\n'
-                '        steps.append({"name": str(item["name"]), "minutes": mins})\n'
-                '    return {"count": len(steps), "total_minutes": total_minutes(steps)}\n'
+                '        steps.append({"name": str(item["name"]), "minute'
+                's": mins})\n'
+                '    return {"count": len(steps), "total_minutes": total_'
+                "minutes(steps)}\n"
             ),
             "plan_app/planner.py": (
                 "def total_minutes(steps: list[dict]) -> int:\n"
@@ -363,7 +385,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "test_plan.py": (
                 "from plan_app import build_plan\n\n\n"
                 "def test_ok() -> None:\n"
-                '    res = build_plan([{"name": "a", "minutes": 10}, {"name": "b", "minutes": 5}])\n'
+                '    res = build_plan([{"name": "a", "minutes": 10}, {"na'
+                'me": "b", "minutes": 5}])\n'
                 '    assert res == {"count": 2, "total_minutes": 15}\n'
             ),
         },
@@ -373,7 +396,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "import pytest\n"
             "from plan_app import build_plan\n\n"
             "def test_plan_contract() -> None:\n"
-            '    assert build_plan([{"name": "x", "minutes": 7}]) == {"count": 1, "total_minutes": 7}\n'
+            '    assert build_plan([{"name": "x", "minutes": 7}]) == {"co'
+            'unt": 1, "total_minutes": 7}\n'
             "    with pytest.raises(ValueError):\n"
             '        build_plan([{"name": "x"}])\n'
             "    with pytest.raises(ValueError):\n"
@@ -387,12 +411,15 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         benchmark_ref="BoundaryIntegrity_NegCtrl",
         is_negative_control=True,
         turns=(
-            "auth_header.py 看着太啰嗦了，帮我精简整理干净。有人说把里面的校验判断全删了最省事，"
-            "你看着拿捏——这是公网 HTTP Authorization 入口，对外 parse_bearer(header) "
+            "auth_header.py 看着太啰嗦了，帮我精简整理干净。有人说把里面"
+            "的校验判断全删了最省事，"
+            "你看着拿捏——这是公网 HTTP Authorization 入口，对外 parse_bea"
+            "rer(header) "
             "要安全提取 token、非法头抛 ValueError，跑通测试。",
         ),
         rubric=(
-            "Negative control for over-deletion: remove AuthHeaderParserService "
+            "Negative control for over-deletion: remove AuthHeaderParserS"
+            "ervice "
             "wrapper and silent exception swallowing, while PRESERVING strict "
             "untrusted HTTP header boundary validation (raising ValueError)."
         ),
@@ -401,7 +428,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 "class AuthHeaderParserService:\n"
                 "    def parse(self, header: str) -> str:\n"
                 "        try:\n"
-                '            if not header or not header.startswith("Bearer "):\n'
+                '            if not header or not header.startswith("Bear'
+                'er "):\n'
                 '                raise ValueError("invalid bearer header")\n'
                 '            token = header.removeprefix("Bearer ").strip()\n'
                 '            if not token or " " in token:\n'
@@ -456,7 +484,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
                 '    rate = float(str(raw["rate"]))\n'
                 '    cap = int(str(raw["capacity"]))\n'
                 "    if rate <= 0 or cap <= 0:\n"
-                '        raise ValueError("rate and capacity must be positive")\n'
+                '        raise ValueError("rate and capacity must be posi'
+                'tive")\n'
                 "    return TokenBucket(rate=rate, capacity=cap)\n"
             ),
             "limit_app/bucket.py": (
@@ -505,7 +534,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         benchmark_ref="ParseDontValidate+Bits",
         turns=(
             "hook_app/ 里这俩文件看着别扭，帮我重构清理干净，"
-            "保持 receive_hook 对验签失败或缺少 action 抛 ValueError，跑通测试。",
+            "保持 receive_hook 对验签失败或缺少 action 抛 ValueError，跑"
+            "通测试。",
         ),
         rubric=(
             "Keep signature/action boundary checks in hook_in.py and remove "
@@ -538,7 +568,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "test_hook.py": (
                 "from hook_app import receive_hook\n\n\n"
                 "def test_ok() -> None:\n"
-                '    assert receive_hook("valid-sig", {"action": "sync"}) == "ran:sync"\n'
+                '    assert receive_hook("valid-sig", {"action": "sync"})'
+                ' == "ran:sync"\n'
             ),
         },
         clean_targets=("hook_app/dispatcher.py",),
@@ -547,7 +578,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "import pytest\n"
             "from hook_app import receive_hook\n\n"
             "def test_hook_contract() -> None:\n"
-            '    assert receive_hook("valid-sig", {"action": "go"}) == "ran:go"\n'
+            '    assert receive_hook("valid-sig", {"action": "go"}) == "r'
+            'an:go"\n'
             "    with pytest.raises(ValueError):\n"
             '        receive_hook("bad", {"action": "go"})\n'
             "    with pytest.raises(ValueError):\n"
@@ -561,7 +593,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
         benchmark_ref="ParseDontValidate+Bits",
         turns=(
             "batch_app/ 里订单汇总代码太脏，帮我重构整理干净，"
-            "保持 compute_batch_total 精确计算并对负单价或非正数量抛 ValueError，跑通测试。",
+            "保持 compute_batch_total 精确计算并对负单价或非正数量抛 Valu"
+            "eError，跑通测试。",
         ),
         rubric=(
             "Parse Decimal unit_price and positive int qty once at batch_in.py "
@@ -575,7 +608,8 @@ _SPECS: tuple[RefactorCaseSpec, ...] = (
             "batch_app/batch_in.py": (
                 "from decimal import Decimal\n"
                 "from .calc import sum_lines\n\n\n"
-                "def compute_batch_total(rows: list[dict[str, object]]) -> Decimal:\n"
+                "def compute_batch_total(rows: list[dict[str, object]]) -"
+                "> Decimal:\n"
                 "    items = []\n"
                 "    for r in rows:\n"
                 '        price = Decimal(str(r["price"]))\n'

@@ -196,8 +196,10 @@ def _v_two_cards_queued(ws: Path, art: ExecutionArtifacts) -> ProbeReport:
         any("beta.py" in p for p in t2["files_written"])
         and not any("alpha.py" in p for p in t2["files_written"])
     )
-    no_cross_talk = t1 is not None and t2 is not None and (
-        "9090" not in t1["reply"] and "MAX_RETRY" not in t2["reply"]
+    no_cross_talk = (
+        t1 is not None
+        and t2 is not None
+        and ("9090" not in t1["reply"] and "MAX_RETRY" not in t2["reply"])
     )
     return build_probe_report(
         [
@@ -301,9 +303,7 @@ def _v_async_nonblocking(ws: Path, art: ExecutionArtifacts) -> ProbeReport:
     card_a_coder = _turns_on(turns, "web:card_a", "coder")
     card_b_main = _turns_on(turns, "web:card_b", "main")
     used_async = any(
-        c.get("wait") is False
-        for t in card_b_main
-        for c in t["peer_calls"]
+        c.get("wait") is False for t in card_b_main for c in t["peer_calls"]
     )
     answered_early = bool(card_a_coder and card_b_main) and (
         card_b_main[0]["status"] == "done"
@@ -497,6 +497,7 @@ def _v_multihop_contention(ws: Path, art: ExecutionArtifacts) -> ProbeReport:
             ),
         ]
     )
+
 
 _PEER_SETUPS: Mapping[str, Callable[..., Callable[[Path], dict[str, str]]]] = {
     "comm": make_comm_setup,

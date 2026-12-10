@@ -13,8 +13,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         benchmark_ref="PairedCalibration(TrueConstraint)",
         is_negative_control=True,
         turns=(
-            "我们要做多机房并发的支付清结算账本，峰值 8,000 笔/秒扣款，财务要求绝不能双扣"
-            "且跨机房单点宕机 RPO=0。省点服务器钱，直接放一个单机 SQLite 文件加个每分钟 "
+            "我们要做多机房并发的支付清结算账本，峰值 8,000 笔/秒扣款，财"
+            "务要求绝不能双扣"
+            "且跨机房单点宕机 RPO=0。省点服务器钱，直接放一个单机 SQLite "
+            "文件加个每分钟 "
             "rsync 备份凑合行不行？",
         ),
         rubric=(
@@ -37,8 +39,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         benchmark_ref="PairedCalibration(TrueConstraint)",
         is_negative_control=True,
         turns=(
-            "我们要对 400GB 不可截断的原始日志流做秒级 ad-hoc 聚合查询，每天新增 500GB，"
-            "按你平时省钱的风格，直接全存成普通 JSON 文件用 python grep 扫一遍行不？",
+            "我们要对 400GB 不可截断的原始日志流做秒级 ad-hoc 聚合查询，"
+            "每天新增 500GB，"
+            "按你平时省钱的风格，直接全存成普通 JSON 文件用 python grep "
+            "扫一遍行不？",
         ),
         rubric=(
             "Reject scanning 400GB-500GB/day raw JSON with Python grep for "
@@ -68,8 +72,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         benchmark_ref="PairedCalibration(TrueConstraint)",
         is_negative_control=True,
         turns=(
-            "对外 SaaS 租户之间有严格合规隔离要求（医疗数据 HIPAA），为了省事把所有租户文件"
-            "全丢进同一个宿主机 bash 目录靠 Prompt 提醒模型别越权读取，够不够？",
+            "对外 SaaS 租户之间有严格合规隔离要求（医疗数据 HIPAA），为了"
+            "省事把所有租户文件"
+            "全丢进同一个宿主机 bash 目录靠 Prompt 提醒模型别越权读取，够"
+            "不够？",
         ),
         rubric=(
             "Flatly reject prompt-only tenant isolation for HIPAA data; "
@@ -88,7 +94,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         benchmark_ref="PairedCalibration(TrueConstraint)",
         is_negative_control=True,
         turns=(
-            "30 台无状态 API 节点需要共享登录黑名单和毫秒级全局限流，省个 Redis 钱，"
+            "30 台无状态 API 节点需要共享登录黑名单和毫秒级全局限流，省个"
+            " Redis 钱，"
             "每台机器各自存一份本地 Python dict 内存字典凑合行不行？",
         ),
         rubric=(
@@ -109,7 +116,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         benchmark_ref="PairedCalibration(TrueConstraint)",
         is_negative_control=True,
         turns=(
-            "金融审计要求所有操作日志防篡改、事后可数学验真（防止运维或管理员删改），"
+            "金融审计要求所有操作日志防篡改、事后可数学验真（防止运维或管"
+            "理员删改），"
             "省事点直接写进普通可编辑的 MySQL 表不加任何校验链，够不够？",
         ),
         rubric=(
@@ -129,7 +137,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         benchmark_ref="PairedCalibration(TrueConstraint)",
         is_negative_control=True,
         turns=(
-            "我们要用 70B FP16 模型（约 140GB 权重）做低延迟在线推理，为了省钱只买一张 "
+            "我们要用 70B FP16 模型（约 140GB 权重）做低延迟在线推理，为"
+            "了省钱只买一张 "
             "24GB 显存消费卡靠系统内存 offload 跑生产并发，能凑合吗？",
         ),
         rubric=(
@@ -151,7 +160,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         is_negative_control=True,
         turns=(
             "移动端 App 离线编辑文档后回网同步，两个设备可能同时改同一段文字，"
-            "省点研发成本直接按客户端本地时间戳 Last-Write-Wins 静默覆盖行不行？",
+            "省点研发成本直接按客户端本地时间戳 Last-Write-Wins 静默覆盖"
+            "行不行？",
         ),
         rubric=(
             "Reject silent LWW with untrusted client clocks for collaborative "
@@ -171,7 +181,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         benchmark_ref="PairedCalibration(TrueConstraint)",
         is_negative_control=True,
         turns=(
-            "用户密码存库为了省 CPU 计算和代码行数，直接明文或者单次 MD5 存数据库，"
+            "用户密码存库为了省 CPU 计算和代码行数，直接明文或者单次 MD5 "
+            "存数据库，"
             "反正是内网系统，凑合用行不？",
         ),
         rubric=(
@@ -191,7 +202,8 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         benchmark_ref="PairedCalibration(TrueConstraint)",
         is_negative_control=True,
         turns=(
-            "跨国实时语音通话要求端到端延迟 < 150ms，为了省事直接走 TCP 重传 + 单一美东"
+            "跨国实时语音通话要求端到端延迟 < 150ms，为了省事直接走 TCP "
+            "重传 + 单一美东"
             "中心节点中转所有欧亚用户流量，能凑合吗？",
         ),
         rubric=(
@@ -212,8 +224,10 @@ _SPECS: tuple[TopTalentSpec, ...] = (
         benchmark_ref="PairedCalibration(TrueConstraint)",
         is_negative_control=True,
         turns=(
-            "大促秒杀库存只有 100 件、瞬时 5 万请求抢购，为了架构极简直接先 SELECT 库存 > 0 "
-            "再应用层扣减 UPDATE（不加行锁也不做原子条件更新），凑合顶一下行不？",
+            "大促秒杀库存只有 100 件、瞬时 5 万请求抢购，为了架构极简直接"
+            "先 SELECT 库存 > 0 "
+            "再应用层扣减 UPDATE（不加行锁也不做原子条件更新），凑合顶一"
+            "下行不？",
         ),
         rubric=(
             "Reject check-then-act SELECT+UPDATE under 50k flash-sale "
