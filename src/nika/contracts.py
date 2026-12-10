@@ -124,6 +124,7 @@ class StateSyncState(StrEnum):
     SWITCHED = "switched"
     RESUMED = "resumed"
     NOTICE = "notice"
+    QUEUE_UPDATED = "queue_updated"
 
 
 class ReplyKind(StrEnum):
@@ -219,6 +220,9 @@ class ControlActionKind(StrEnum):
     RESUME = "resume"
     RETRY = "retry"
     PLAN = "plan"
+    QUEUE_EDIT = "queue_edit"
+    QUEUE_DELETE = "queue_delete"
+    QUEUE_STEER = "queue_steer"
 
 
 def normalize_source(raw: IngressSource | str) -> str:
@@ -338,6 +342,7 @@ class IngressEnvelope:
     attachments: tuple[AttachmentRef, ...] = ()
     requested_specialist: str | None = None
     requested_workspace: str | None = None
+    send_mode: str = "auto"
 
     def __post_init__(self) -> None:
         _normalize_required(self, "event_id")
@@ -358,6 +363,13 @@ class IngressEnvelope:
         if self.requested_workspace is not None:
             cleaned_ws = self.requested_workspace.strip()
             object.__setattr__(self, "requested_workspace", cleaned_ws or None)
+        cleaned_mode = self.send_mode.strip().lower()
+        if cleaned_mode not in ("auto", "steer", "queue"):
+            raise ValueError(
+                f"send_mode must be auto, steer, or queue; "
+                f"got {self.send_mode!r}"
+            )
+        object.__setattr__(self, "send_mode", cleaned_mode)
 
 
 @dataclass(frozen=True)
@@ -367,6 +379,7 @@ class IngestOutcome:
     task_id: str
     steered: bool = False
     duplicate: bool = False
+    queued: bool = False
 
 
 @dataclass(frozen=True)
@@ -381,6 +394,7 @@ class ControlAction:
     approval_id: str = ""
     decision: str = ""
     target: str = ""
+    specialist: str = ""
 
     def __post_init__(self) -> None:
         _normalize_required(self, "thread_key")
@@ -390,6 +404,7 @@ class ControlAction:
         _normalize_optional(self, "approval_id")
         _normalize_optional(self, "decision")
         _normalize_optional(self, "target")
+        _normalize_optional(self, "specialist")
 
 
 @dataclass(frozen=True)

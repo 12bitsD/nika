@@ -5,16 +5,28 @@ from __future__ import annotations
 import re
 
 _KV_SECRET_RE = re.compile(
-    r"(?i)([A-Za-z0-9_]*(?:api[_-]?key|apikey|token|secret|password"
-    r"|authorization)[A-Za-z0-9_]*[\"']?\s*[:=]\s*)"
+    r"(?i)(?<![A-Za-z0-9_])([A-Za-z0-9_]{0,128}"
+    r"(?:api[_-]?key|apikey|token|secret|password|authorization)"
+    r"[A-Za-z0-9_]{0,128}[\"']?\s*[:=]\s*)"
     r"[\"']?[^\s\"',}&]+"
 )
 _URL_SECRET_RE = re.compile(r"(?i)([?&](?:key|token|api_key|secret)=)[^&\s]+")
 _BARE_SECRET_RES = (
+    re.compile(
+        r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?"
+        r"(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)"
+    ),
     re.compile(r"\bsk-[A-Za-z0-9_-]{6,}"),
-    re.compile(r"\bghp_[A-Za-z0-9]{6,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{6,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{12,}"),
     re.compile(r"\bcli_[A-Za-z0-9]{6,}"),
-    re.compile(r"Bearer\s+\S+", re.IGNORECASE),
+    re.compile(r"\bAKIA[0-9A-Z]{16}"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{12,}"),
+    re.compile(r"\bhf_[A-Za-z0-9]{30,}"),
+    re.compile(r"\bpypi-[A-Za-z0-9_-]{30,}"),
+    re.compile(r"\bnpm_[A-Za-z0-9]{30,}"),
+    re.compile(r"(?:Bearer|Basic)\s+\S+", re.IGNORECASE),
 )
 
 

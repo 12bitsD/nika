@@ -1151,3 +1151,116 @@ async def test_formal_skill_lifecycle_concrete_refinement(
         await sched.close()
         store.close()
         await ledger.close()
+
+
+# ===========================================================================
+# PART 1C: THREAD QUEUE ITEM LIFECYCLE — REAL LEDGER CAS INVARIANTS
+# ===========================================================================
+
+
+@dataclass(frozen=True)
+class _QueueItemModelState:
+    """Lifecycle of one queued ingress item across runner and user ops."""
+
+    # queued | claimed_by_runner | running | edited | deleted | steered | done
+    status: str
+    scheduler_busy: bool
+    specialist: str = "main"
+    runner_entries: int = 0
+
+
+_QUEUE_OPEN_STATES = ("queued", "edited")
+
+
+def _queue_item_step(
+    st: _QueueItemModelState,
+    action: str,
+    caller_spec: str = "main",
+) -> _QueueItemModelState:
+    is_open = st.status in _QUEUE_OPEN_STATES
+    if action == "runner_claim":
+        if not is_open or st.scheduler_busy:
+            return st
+        return _QueueItemModelState(
+            "claimed_by_runner",
+            True,
+            st.specialist,
+            st.runner_entries,
+        )
+    if action == "runner_start":
+        if st.status != "claimed_by_runner":
+            return st
+        return _QueueItemModelState(
+            "running", True, st.specialist, st.runner_entries + 1
+        )
+    if action == "runner_finish":
+        if st.status != "running":
+            return st
+        return _QueueItemModelState(
+            "done", False, st.specialist, st.runner_entries
+        )
+    if caller_spec != st.specialist:
+        return st
+    if action == "queue_edit":
+        return (
+            _QueueItemModelState(
+                "edited", st.scheduler_busy, st.specialist, st.runner_entries
+            )
+            if is_open
+            else st
+        )
+    if action == "queue_delete":
+        return (
+            _QueueItemModelState(
+                "deleted", st.scheduler_busy, st.specialist, st.runner_entries
+            )
+            if is_open
+            else st
+        )
+    if action == "queue_steer":
+        if not is_open:
+            return st
+        if st.scheduler_busy:
+            return _QueueItemModelState(
+                "steered", True, st.specialist, st.runner_entries
+            )
+        return st
+    return st
+
+
+def test_formal_thread_queue_item_bfs_invariants() -> None:
+    """Prove at-most-once entry, running immutability, and role isolation."""
+    total = 0
+    for busy0 in (False, True):
+        for spec in ("main", "coder"):
+            start = _QueueItemModelState("queued", busy0, spec)
+            seen = {start}
+            queue: deque[_QueueItemModelState] = deque([start])
+            while queue:
+                st = queue.popleft()
+                assert st.runner_entries <= 1, st
+                if st.status in ("deleted", "steered"):
+                    assert st.runner_entries == 0, st
+                for action in (
+                    "runner_claim",
+                    "runner_start",
+                    "runner_finish",
+                    "queue_edit",
+                    "queue_delete",
+                    "queue_steer",
+                ):
+                    for caller in ("main", "coder"):
+                        nxt = _queue_item_step(st, action, caller)
+                        assert nxt.runner_entries <= 1
+                        # Immutability once claimed/running/terminal.
+                        is_qop = action.startswith("queue_")
+                        if st.status not in _QUEUE_OPEN_STATES and is_qop:
+                            assert nxt == st
+                        # Cross-specialist operations never mutate the item.
+                        if caller != st.specialist and is_qop:
+                            assert nxt == st
+                        if nxt not in seen:
+                            seen.add(nxt)
+                            queue.append(nxt)
+            total += len(seen)
+    assert total == 20

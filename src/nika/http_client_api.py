@@ -21,6 +21,7 @@ from .contracts import (
     ReplyTarget,
     SpeakerContext,
     TaskKind,
+    TaskStatus,
 )
 from .fork_ops import (
     ForkBoundaryError,
@@ -29,6 +30,7 @@ from .fork_ops import (
     ForkValidationError,
     fork_thread,
 )
+from .error_view import redact_error_text
 from .history_view import (
     HISTORY_TURN_WINDOW,
     load_windowed_events,
@@ -69,7 +71,7 @@ if TYPE_CHECKING:
 
 def _turn_wire_dict(task: Any) -> dict[str, Any]:
     limit = 2000 if task.kind == TaskKind.INGRESS else 800
-    return {
+    out: dict[str, Any] = {
         "task_id": task.task_id,
         "session_id": task.session_id,
         "kind": task.kind.value,
@@ -79,6 +81,21 @@ def _turn_wire_dict(task: Any) -> dict[str, Any]:
         "created_at": task.created_at,
         "status": task.status.value,
     }
+    if (
+        task.status == TaskStatus.INTERRUPTED
+        and task.summary in ("queue_deleted", "queue_steered")
+    ):
+        out["queue_state"] = task.summary
+    return out
+
+
+def _queue_counts(tasks: Sequence[TaskRecord]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for t in tasks:
+        if t.status == TaskStatus.QUEUED and t.kind == TaskKind.INGRESS:
+            key = str(t.specialist)
+            counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
 def _thread_wire_dict(row: Any, auto_title: str) -> dict[str, Any]:
@@ -157,6 +174,9 @@ def _web_envelope(
 
     att_block = format_attachments_block(refs)
     prompt = "\n\n".join(p for p in (text.strip(), att_block) if p) or "[附件]"
+    mode = _str_field(payload, "send_mode").lower() or "auto"
+    if mode not in ("auto", "steer", "queue"):
+        mode = "auto"
     return IngressEnvelope(
         event_id=f"web:{tk}:{time.time_ns()}",
         source=IngressSource.WEB,
@@ -168,6 +188,7 @@ def _web_envelope(
         attachments=refs,
         requested_specialist=_str_field(payload, "specialist") or None,
         requested_workspace=_str_field(payload, "workspace") or None,
+        send_mode=mode,
     )
 
 
@@ -188,6 +209,7 @@ async def _dispatch_web_message(
             "ok": True,
             "task_id": outcome.task_id,
             "steered": outcome.steered,
+            "queued": outcome.queued,
         }
     )
 
@@ -368,7 +390,7 @@ class ClientThreadApi:
                 "latest_seq": latest_seq,
                 "total_turns": total_turns,
                 "has_more_turns": has_more,
-                "execution_mode": execution_mode,
+                "execution_mode": execution_mode,                "queue_counts": _queue_counts(tasks),
             },
             headers=headers,
         )
@@ -742,9 +764,42 @@ class ClientThreadApi:
                 approval_id=_str_field(payload, "approval_id"),
                 decision=_str_field(payload, "decision"),
                 target=_str_field(payload, "target"),
+                specialist=_str_field(payload, "specialist"),
             )
         )
         return JSONResponse(res)
+
+    async def get_thread_queue(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        tk = str(request.path_params["thread_key"])
+        spec = request.query_params.get("specialist", "").strip()
+        if not spec:
+            spec = (await deps.ledger.get_focus_specialist(tk)) or "main"
+        rows = await deps.ledger.list_thread_queue(tk, spec)
+        running = await deps.ledger.get_running_specialist_task(tk, spec)
+        return JSONResponse(
+            {
+                "ok": True,
+                "specialist": spec,
+                "running_task_id": running.task_id if running else "",
+                "items": [
+                    {
+                        "task_id": t.task_id,
+                        "prompt": redact_error_text(t.prompt),
+                        "created_at": t.created_at,
+                        "position": idx,
+                    }
+                    for idx, t in enumerate(rows, start=1)
+                ],
+            }
+        )
 
     async def _focused_role(self, tk: str, explicit: str = "") -> str:
         if explicit.strip():
@@ -831,6 +886,11 @@ class ClientThreadApi:
             Route(
                 "/api/threads/{thread_key:path}/history",
                 self.get_history,
+                methods=["GET"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/queue",
+                self.get_thread_queue,
                 methods=["GET"],
             ),
             Route(
