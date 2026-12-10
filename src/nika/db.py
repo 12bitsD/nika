@@ -65,6 +65,9 @@ from .ledger_records import (
     TaskRecord as TaskRecord,
 )
 from .ledger_records import (
+    ThreadGroupRecord as ThreadGroupRecord,
+)
+from .ledger_records import (
     ThreadRecord as ThreadRecord,
 )
 from .ledger_records import (
@@ -81,10 +84,12 @@ from .ledger_records import (
     _row_to_schedule,
     _row_to_task,
     _row_to_thread,
+    _row_to_thread_group,
     _validated_approval_scope,
     auto_title_from_prompt,
     display_thread_title,
     normalize_custom_title,
+    normalize_group_name,
 )
 from .models import UsageEvent
 
@@ -133,7 +138,28 @@ _TASKS_TABLE_BODY = """(
     reply_delivered_at TEXT
 )"""
 
+_THREAD_GROUPS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS thread_groups (
+    group_id   TEXT PRIMARY KEY,
+    name       TEXT NOT NULL CHECK (
+        length(trim(name)) > 0 AND length(name) <= 20
+    ),
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    collapsed  INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+"""
+
+_THREAD_GROUP_INDEXES_SQL = (
+    "CREATE INDEX IF NOT EXISTS threads_group_idx "
+    "ON threads(group_id, sort_order DESC, updated_at DESC) "
+    "WHERE purged_at IS NULL",
+    "CREATE INDEX IF NOT EXISTS threads_active_updated_idx "
+    "ON threads(updated_at DESC) WHERE purged_at IS NULL",
+)
+
 SCHEMA_SQL = f"""
+{_THREAD_GROUPS_TABLE_SQL}
 CREATE TABLE IF NOT EXISTS ingress_events (
     event_id    TEXT PRIMARY KEY,
     source      TEXT NOT NULL CHECK (length(trim(source)) > 0),
@@ -177,7 +203,9 @@ CREATE TABLE IF NOT EXISTS threads (
     last_output_seq INTEGER NOT NULL DEFAULT 0,
     updated_at      TEXT NOT NULL,
     focus_specialist TEXT NOT NULL DEFAULT 'main',
-    custom_title    TEXT NOT NULL DEFAULT ''
+    custom_title    TEXT NOT NULL DEFAULT '',
+    group_id        TEXT REFERENCES thread_groups(group_id) ON DELETE SET NULL,
+    sort_order      INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS tasks_thread_specialist_idx
     ON tasks(thread_key, specialist) WHERE kind != 'consult';
@@ -247,7 +275,49 @@ CREATE TABLE IF NOT EXISTS usage_stats (
 );
 CREATE INDEX IF NOT EXISTS usage_stats_day_idx
     ON usage_stats(day_utc, specialist);
+CREATE INDEX IF NOT EXISTS threads_group_idx
+    ON threads(group_id, sort_order DESC, updated_at DESC) WHERE purged_at IS NULL;
+CREATE INDEX IF NOT EXISTS threads_active_updated_idx
+    ON threads(updated_at DESC) WHERE purged_at IS NULL;
 """
+
+def _thread_filter_clauses(
+    source: str | None,
+    include_archived: bool,
+    query: str | None,
+) -> tuple[list[str], list[Any]]:
+    clauses: list[str] = ["purged_at IS NULL"]
+    params: list[Any] = []
+    if source:
+        normalized = normalize_source(source)
+        if normalized == "feishu":
+            clauses.append(
+                "(source = 'feishu' OR "
+                "source LIKE 'feishu\\_%' ESCAPE '\\')"
+            )
+        else:
+            clauses.append("source = ?")
+            params.append(normalized)
+    if query and query.strip():
+        escaped = (
+            query.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        like = f"%{escaped}%"
+        clauses.append(
+            "(thread_key LIKE ? ESCAPE '\\' OR EXISTS ("
+            "SELECT 1 FROM tasks "
+            "WHERE tasks.thread_key = threads.thread_key "
+            "AND tasks.kind = 'ingress' "
+            "AND tasks.prompt LIKE ? ESCAPE '\\'))"
+        )
+        params.extend([like, like])
+    if not include_archived:
+        clauses.append("archived_at IS NULL")
+    return clauses, params
+
 
 _MIGRATE_V2_SQL = """
 CREATE TABLE ingress_events_v2 (
@@ -756,6 +826,28 @@ class NikaLedger:
         if statements:
             self._run_migration_statements(statements)
 
+        thread_cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(threads)")
+        }
+        statements = [
+            _THREAD_GROUPS_TABLE_SQL.strip().rstrip(";"),
+            "DROP INDEX IF EXISTS threads_group_idx",
+        ]
+        if "group_id" not in thread_cols:
+            statements.append(
+                "ALTER TABLE threads ADD COLUMN "
+                "group_id TEXT REFERENCES thread_groups(group_id) "
+                "ON DELETE SET NULL"
+            )
+        if "sort_order" not in thread_cols:
+            statements.append(
+                "ALTER TABLE threads ADD COLUMN "
+                "sort_order INTEGER NOT NULL DEFAULT 0"
+            )
+        statements.extend(_THREAD_GROUP_INDEXES_SQL)
+        self._run_migration_statements(statements)
+
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
@@ -784,6 +876,8 @@ class NikaLedger:
             self._migrate_v6_locked()
         if version < 7:
             self._migrate_v7_locked()
+        if version < 8:
+            self._migrate_v8_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -2189,36 +2283,9 @@ class NikaLedger:
         query: str | None = None,
     ) -> tuple[ThreadRecord, ...]:
         """List threads newest-first with optional source, archive, and text filters."""
-        clauses: list[str] = ["purged_at IS NULL"]
-        params: list[Any] = []
-        if source:
-            normalized = normalize_source(source)
-            if normalized == "feishu":
-                clauses.append(
-                    "(source = 'feishu' OR "
-                    "source LIKE 'feishu\\_%' ESCAPE '\\')"
-                )
-            else:
-                clauses.append("source = ?")
-                params.append(normalized)
-        if query and query.strip():
-            escaped = (
-                query.strip()
-                .replace("\\", "\\\\")
-                .replace("%", "\\%")
-                .replace("_", "\\_")
-            )
-            like = f"%{escaped}%"
-            clauses.append(
-                "(thread_key LIKE ? ESCAPE '\\' OR EXISTS ("
-                "SELECT 1 FROM tasks "
-                "WHERE tasks.thread_key = threads.thread_key "
-                "AND tasks.kind = 'ingress' "
-                "AND tasks.prompt LIKE ? ESCAPE '\\'))"
-            )
-            params.extend([like, like])
-        if not include_archived:
-            clauses.append("archived_at IS NULL")
+        clauses, params = _thread_filter_clauses(
+            source, include_archived, query
+        )
         params.append(limit)
         sql = (
             f"SELECT * FROM threads WHERE {' AND '.join(clauses)} "
@@ -2230,6 +2297,320 @@ class NikaLedger:
                 for r in self._conn.execute(sql, params).fetchall()
             )
         )
+
+    async def list_sidebar_payload(
+        self,
+        *,
+        source: str | None = None,
+        include_archived: bool = False,
+        query: str | None = None,
+        group_id: str | None = None,
+        limit: int = 50,
+    ) -> tuple[tuple[ThreadRecord, ...], tuple[ThreadGroupRecord, ...]]:
+        """Load sidebar threads and group metadata under a single lock."""
+        bounded = max(1, min(int(limit), 200))
+        clauses, base_params = _thread_filter_clauses(
+            source, include_archived, None
+        )
+        where_sql = " AND ".join(clauses)
+        term = (query or "").strip()
+
+        def _load(
+            conn: sqlite3.Connection,
+        ) -> tuple[
+            tuple[ThreadRecord, ...], tuple[ThreadGroupRecord, ...]
+        ]:
+            join_cond = "t.group_id = g.group_id AND t.purged_at IS NULL"
+            join_params: list[Any] = []
+            if source:
+                norm = normalize_source(source)
+                if norm == "feishu":
+                    join_cond += (
+                        " AND (t.source = 'feishu' OR "
+                        "t.source LIKE 'feishu\\_%' ESCAPE '\\')"
+                    )
+                else:
+                    join_cond += " AND t.source = ?"
+                    join_params.append(norm)
+            visible_cond = (
+                "1 = 1" if include_archived else "t.archived_at IS NULL"
+            )
+            group_rows = conn.execute(
+                "SELECT g.group_id, g.name, g.sort_order, g.collapsed, "
+                "g.created_at, "
+                "COUNT(t.thread_key) AS total_count, "
+                "COUNT(CASE WHEN " + visible_cond
+                + " THEN t.thread_key END) AS thread_count, "
+                "COALESCE(SUM(CASE WHEN " + visible_cond
+                + " AND t.active_task_id IS NOT NULL "
+                "THEN 1 ELSE 0 END), 0) AS active_count "
+                "FROM thread_groups g LEFT JOIN threads t ON "
+                + join_cond
+                + " GROUP BY g.group_id "
+                "ORDER BY g.sort_order ASC, g.created_at ASC",
+                join_params,
+            ).fetchall()
+            groups = tuple(_row_to_thread_group(r) for r in group_rows)
+            if term:
+                q_clauses, q_params = _thread_filter_clauses(
+                    source, include_archived, term
+                )
+                q_params.append(bounded)
+                rows = conn.execute(
+                    f"SELECT * FROM threads WHERE {' AND '.join(q_clauses)} "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    q_params,
+                ).fetchall()
+            elif group_id:
+                rows = conn.execute(
+                    f"SELECT * FROM threads WHERE {where_sql} "
+                    "AND group_id = ? "
+                    "ORDER BY sort_order DESC, updated_at DESC LIMIT ?",
+                    [*base_params, group_id, bounded],
+                ).fetchall()
+            elif not groups:
+                rows = conn.execute(
+                    f"SELECT * FROM threads WHERE {where_sql} "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    [*base_params, bounded],
+                ).fetchall()
+            else:
+                expanded = [g.group_id for g in groups if not g.collapsed][
+                    :25
+                ]
+                branch_sql = (
+                    "SELECT rowid AS _rid, updated_at, sort_order FROM threads "
+                    f"WHERE {where_sql} "
+                    "AND {gid_cond} "
+                    "ORDER BY sort_order DESC, updated_at DESC LIMIT ?"
+                )
+                parts = [
+                    "SELECT * FROM ("
+                    + branch_sql.format(gid_cond="group_id IS NULL")
+                    + ")"
+                ]
+                params: list[Any] = [*base_params, bounded]
+                for gid in expanded:
+                    parts.append(
+                        "SELECT * FROM ("
+                        + branch_sql.format(gid_cond="group_id = ?")
+                        + ")"
+                    )
+                    params.extend([*base_params, gid, bounded])
+                params.append(200)
+                rows = conn.execute(
+                    "SELECT th.* FROM threads th JOIN (SELECT * FROM ("
+                    + " UNION ALL ".join(parts)
+                    + ") ORDER BY updated_at DESC LIMIT ?) u "
+                    "ON th.rowid = u._rid ORDER BY u.updated_at DESC",
+                    params,
+                ).fetchall()
+            threads = tuple(_row_to_thread(r) for r in rows)
+            return threads, groups
+
+        return await self._read_fast(_load)
+
+    async def create_thread_group(self, name: str) -> ThreadGroupRecord:
+        """Create a sidebar session group appended after existing groups."""
+        cleaned = normalize_group_name(name)
+
+        def _create(conn: sqlite3.Connection) -> ThreadGroupRecord:
+            gid = new_id("grp")
+            now = utc_now()
+            row = conn.execute(
+                "SELECT COALESCE(MAX(sort_order) + 1, 0) AS nxt "
+                "FROM thread_groups"
+            ).fetchone()
+            nxt = int(row["nxt"]) if row is not None else 0
+            conn.execute(
+                "INSERT INTO thread_groups("
+                "group_id, name, sort_order, collapsed, created_at) "
+                "VALUES (?, ?, ?, 0, ?)",
+                (gid, cleaned, nxt, now),
+            )
+            return ThreadGroupRecord(gid, cleaned, nxt, False, now)
+
+        return await self._run_write(_create)
+
+    async def update_thread_group(
+        self,
+        group_id: str,
+        *,
+        name: str | None = None,
+        collapsed: bool | None = None,
+    ) -> ThreadGroupRecord | None:
+        """Rename or collapse/expand a group; None if it does not exist."""
+        cleaned: str | None = None
+        if name is not None:
+            cleaned = normalize_group_name(name)
+
+        def _update(conn: sqlite3.Connection) -> ThreadGroupRecord | None:
+            sets: list[str] = []
+            params: list[Any] = []
+            if cleaned is not None:
+                sets.append("name = ?")
+                params.append(cleaned)
+            if collapsed is not None:
+                sets.append("collapsed = ?")
+                params.append(1 if collapsed else 0)
+            if sets:
+                params.append(group_id)
+                cur = conn.execute(
+                    "UPDATE thread_groups SET " + ", ".join(sets)
+                    + " WHERE group_id = ?",
+                    params,
+                )
+                if cur.rowcount == 0:
+                    return None
+            row = conn.execute(
+                "SELECT * FROM thread_groups WHERE group_id = ?",
+                (group_id,),
+            ).fetchone()
+            return _row_to_thread_group(row) if row is not None else None
+
+        return await self._run_write(_update)
+
+    async def delete_thread_group(self, group_id: str) -> bool:
+        """Dissolve a group: unassign members without touching timestamps."""
+
+        def _delete(conn: sqlite3.Connection) -> bool:
+            conn.execute(
+                "UPDATE threads SET group_id = NULL, sort_order = 0 "
+                "WHERE group_id = ?",
+                (group_id,),
+            )
+            return (
+                conn.execute(
+                    "DELETE FROM thread_groups WHERE group_id = ?",
+                    (group_id,),
+                ).rowcount
+                > 0
+            )
+
+        return await self._run_write(_delete)
+
+    async def set_thread_group(
+        self,
+        thread_key: str,
+        group_id: str | None,
+        *,
+        target_thread_key: str | None = None,
+        position: str = "before",
+    ) -> bool:
+        """Move a thread into a group slot (or ungroup) without touching updated_at."""
+        if position not in ("before", "after"):
+            raise ValueError("invalid_position")
+
+        def _set(conn: sqlite3.Connection) -> bool:
+            if group_id is not None:
+                found = conn.execute(
+                    "SELECT 1 FROM thread_groups WHERE group_id = ?",
+                    (group_id,),
+                ).fetchone()
+                if found is None:
+                    raise ValueError("group_not_found")
+            exists = conn.execute(
+                "SELECT 1 FROM threads WHERE thread_key = ?",
+                (thread_key,),
+            ).fetchone()
+            if exists is None:
+                return False
+            if group_id is None:
+                conn.execute(
+                    "UPDATE threads SET group_id = NULL, sort_order = 0 "
+                    "WHERE thread_key = ?",
+                    (thread_key,),
+                )
+                return True
+
+            if target_thread_key:
+                target_row = conn.execute(
+                    "SELECT group_id FROM threads "
+                    "WHERE thread_key = ? AND purged_at IS NULL",
+                    (target_thread_key,),
+                ).fetchone()
+                if (
+                    target_row is None
+                    or str(target_row["group_id"] or "") != group_id
+                ):
+                    raise ValueError("invalid_drop_target")
+            members = [
+                (str(r["thread_key"]), int(r["sort_order"] or 0))
+                for r in conn.execute(
+                    "SELECT thread_key, sort_order FROM threads "
+                    "WHERE group_id = ? AND purged_at IS NULL "
+                    "AND thread_key != ? "
+                    "ORDER BY sort_order DESC, updated_at DESC, thread_key ASC",
+                    (group_id, thread_key),
+                ).fetchall()
+            ]
+            idx = 0
+            if target_thread_key:
+                keys = [k for k, _ in members]
+                if target_thread_key in keys:
+                    hit = keys.index(target_thread_key)
+                    idx = hit if position == "before" else hit + 1
+
+            if not members:
+                new_order = 1024
+            elif idx <= 0:
+                new_order = members[0][1] + 1024
+            elif idx >= len(members):
+                new_order = members[-1][1] - 1024
+            else:
+                upper = members[idx - 1][1]
+                lower = members[idx][1]
+                new_order = (upper + lower) // 2
+
+            if (
+                len(members) >= 2
+                and 0 < idx < len(members)
+                and members[idx - 1][1] - members[idx][1] < 2
+            ):
+                ordered = [k for k, _ in members]
+                ordered.insert(idx, thread_key)
+                count = len(ordered)
+                for pos, tk in enumerate(ordered):
+                    conn.execute(
+                        "UPDATE threads SET sort_order = ? WHERE thread_key = ?",
+                        ((count - pos) * 1024, tk),
+                    )
+                new_order = (count - idx) * 1024
+
+            conn.execute(
+                "UPDATE threads SET group_id = ?, sort_order = ? "
+                "WHERE thread_key = ?",
+                (group_id, new_order, thread_key),
+            )
+            return True
+
+        return await self._run_write(_set)
+
+    async def sort_thread_group_by_activity(self, group_id: str) -> bool:
+        """Rewrite one group's manual order to match updated_at DESC."""
+
+        def _sort(conn: sqlite3.Connection) -> bool:
+            exists = conn.execute(
+                "SELECT 1 FROM thread_groups WHERE group_id = ?",
+                (group_id,),
+            ).fetchone()
+            if exists is None:
+                return False
+            rows = conn.execute(
+                "SELECT thread_key FROM threads "
+                "WHERE group_id = ? AND purged_at IS NULL "
+                "ORDER BY updated_at DESC, thread_key ASC",
+                (group_id,),
+            ).fetchall()
+            count = len(rows)
+            for idx, row in enumerate(rows):
+                conn.execute(
+                    "UPDATE threads SET sort_order = ? WHERE thread_key = ?",
+                    ((count - idx) * 1024, str(row["thread_key"])),
+                )
+            return True
+
+        return await self._run_write(_sort)
 
     async def first_prompts_for_threads(
         self, thread_keys: list[str]

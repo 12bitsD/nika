@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from .contracts import OutputEvent
     from .db import NikaLedger
     from .http_app import HttpDaemonDeps
-    from .ledger_records import TaskRecord
+    from .ledger_records import TaskRecord, ThreadGroupRecord
 
 
 def _turn_wire_dict(task: Any) -> dict[str, Any]:
@@ -85,6 +85,21 @@ def _thread_wire_dict(row: Any, auto_title: str) -> dict[str, Any]:
         "focus_specialist": row.focus_specialist,
         "archived_at": row.archived_at,
         "updated_at": row.updated_at,
+        "group_id": row.group_id,
+        "sort_order": row.sort_order,
+    }
+
+
+def _group_wire_dict(row: ThreadGroupRecord) -> dict[str, Any]:
+    return {
+        "group_id": row.group_id,
+        "name": row.name,
+        "sort_order": row.sort_order,
+        "collapsed": row.collapsed,
+        "created_at": row.created_at,
+        "thread_count": row.thread_count,
+        "active_count": row.active_count,
+        "total_count": row.total_count,
     }
 
 
@@ -227,18 +242,26 @@ class ClientThreadApi:
         src = request.query_params.get("source") or None
         inc = request.query_params.get("include_archived") in ("1", "true")
         query = request.query_params.get("q") or None
-        rows = await deps.ledger.list_threads(
-            source=src, include_archived=inc, query=query
+        gid = request.query_params.get("group_id") or None
+        raw_limit = _parse_ascii_uint(request.query_params.get("limit", ""))
+        limit = min(raw_limit, 200) if raw_limit else 50
+        rows, groups = await deps.ledger.list_sidebar_payload(
+            source=src,
+            include_archived=inc,
+            query=query,
+            group_id=gid,
+            limit=limit,
         )
         titles = await deps.ledger.first_prompts_for_threads(
-            [r.thread_key for r in rows]
+            [r.thread_key for r in rows if not r.custom_title]
         )
         return JSONResponse(
             {
                 "threads": [
                     _thread_wire_dict(r, titles.get(r.thread_key, ""))
                     for r in rows
-                ]
+                ],
+                "groups": [_group_wire_dict(g) for g in groups],
             }
         )
 
@@ -413,6 +436,178 @@ class ClientThreadApi:
             }
         )
 
+    async def _read_json_payload(
+        self, request: Request
+    ) -> tuple[dict[str, Any] | None, Response | None]:
+        raw_body, within_limit = await _read_bounded_body(
+            request, _MAX_CLIENT_JSON_BYTES
+        )
+        if not within_limit:
+            return None, JSONResponse(
+                {"error": "payload_too_large"}, status_code=413
+            )
+        payload, ok = _parse_json_object(raw_body)
+        if not ok:
+            return None, JSONResponse(
+                {"error": ERR_INVALID_JSON}, status_code=400
+            )
+        return payload, None
+
+    async def create_group(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        payload, err = await self._read_json_payload(request)
+        if err is not None:
+            return err
+        assert payload is not None
+        raw_name = payload.get("name")
+        if not isinstance(raw_name, str):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_group_name"}, status_code=400
+            )
+        try:
+            group = await deps.ledger.create_thread_group(raw_name)
+        except ValueError:
+            return JSONResponse(
+                {"ok": False, "error": "invalid_group_name"}, status_code=400
+            )
+        return JSONResponse({"ok": True, "group": _group_wire_dict(group)})
+
+    async def update_group(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        payload, err = await self._read_json_payload(request)
+        if err is not None:
+            return err
+        assert payload is not None
+        gid = str(request.path_params["group_id"])
+        raw_name = payload.get("name")
+        raw_collapsed = payload.get("collapsed")
+        if raw_name is not None and not isinstance(raw_name, str):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_group_name"}, status_code=400
+            )
+        if raw_collapsed is not None and not isinstance(raw_collapsed, bool):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_collapsed"}, status_code=400
+            )
+        try:
+            group = await deps.ledger.update_thread_group(
+                gid, name=raw_name, collapsed=raw_collapsed
+            )
+        except ValueError:
+            return JSONResponse(
+                {"ok": False, "error": "invalid_group_name"}, status_code=400
+            )
+        if group is None:
+            return JSONResponse(
+                {"ok": False, "error": "group_not_found"}, status_code=404
+            )
+        return JSONResponse({"ok": True, "group": _group_wire_dict(group)})
+
+    async def sort_group(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        payload, err = await self._read_json_payload(request)
+        if err is not None:
+            return err
+        assert payload is not None
+        by = payload.get("by", "activity")
+        if by != "activity":
+            return JSONResponse(
+                {"ok": False, "error": "invalid_sort_by"}, status_code=400
+            )
+        gid = str(request.path_params["group_id"])
+        found = await deps.ledger.sort_thread_group_by_activity(gid)
+        if not found:
+            return JSONResponse(
+                {"ok": False, "error": "group_not_found"}, status_code=404
+            )
+        return JSONResponse({"ok": True})
+
+    async def delete_group(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        gid = str(request.path_params["group_id"])
+        deleted = await deps.ledger.delete_thread_group(gid)
+        if not deleted:
+            return JSONResponse(
+                {"ok": False, "error": "group_not_found"}, status_code=404
+            )
+        return JSONResponse({"ok": True})
+
+    async def put_thread_group(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        payload, err = await self._read_json_payload(request)
+        if err is not None:
+            return err
+        assert payload is not None
+        tk = str(request.path_params["thread_key"])
+        raw_gid = payload.get("group_id")
+        if raw_gid is not None and not isinstance(raw_gid, str):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_group_id"}, status_code=400
+            )
+        gid = raw_gid or None
+        raw_target = payload.get("target_thread_key")
+        if raw_target is not None and not isinstance(raw_target, str):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_target_thread"},
+                status_code=400,
+            )
+        raw_pos = payload.get("position", "before")
+        if not isinstance(raw_pos, str):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_position"}, status_code=400
+            )
+        try:
+            updated = await deps.ledger.set_thread_group(
+                tk,
+                gid,
+                target_thread_key=raw_target or None,
+                position=raw_pos,
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400
+            )
+        if not updated:
+            return JSONResponse(
+                {"ok": False, "error": "thread_not_found"}, status_code=404
+            )
+        return JSONResponse({"ok": True, "thread_key": tk, "group_id": gid})
+
     async def post_control(self, request: Request) -> Response:
         deps = self._deps
         deny = _require_web_auth(deps, request)
@@ -549,6 +744,27 @@ class ClientThreadApi:
                 "/api/threads/{thread_key:path}/title",
                 self.put_thread_title,
                 methods=["PUT"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/group",
+                self.put_thread_group,
+                methods=["PUT"],
+            ),
+            Route("/api/groups", self.create_group, methods=["POST"]),
+            Route(
+                "/api/groups/{group_id}",
+                self.update_group,
+                methods=["PATCH"],
+            ),
+            Route(
+                "/api/groups/{group_id}",
+                self.delete_group,
+                methods=["DELETE"],
+            ),
+            Route(
+                "/api/groups/{group_id}/sort",
+                self.sort_group,
+                methods=["POST"],
             ),
             Route(
                 "/api/threads/{thread_key:path}/events",
