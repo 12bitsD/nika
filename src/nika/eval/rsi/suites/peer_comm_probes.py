@@ -25,6 +25,8 @@ from .main_collab_common import (
     write_files,
 )
 from .real_repo_common import check_stale_cancelled
+from .real_repo_common import repo_all_turns as all_turns
+from .real_repo_common import repo_turns_on as _turns_on
 
 _BOSS_ADDRESS_RE = re.compile(r"牢大|老大|老板|V\s*我\s*50|人家|本座")
 
@@ -265,10 +267,6 @@ def _v_agent_user_agent_switch(
     )
 
 
-def all_turns(art: ExecutionArtifacts) -> list[dict[str, Any]]:
-    return list(json.loads(art.setup_meta.get("comm_all_turns_json", "[]")))
-
-
 def make_hard_setup(
     files: Mapping[str, str],
     actions: Sequence[Mapping[str, Any]],
@@ -286,16 +284,6 @@ def make_hard_setup(
         }
 
     return _setup
-
-
-def _turns_on(
-    turns: Sequence[dict[str, Any]], tk: str, spec: str = ""
-) -> list[dict[str, Any]]:
-    return [
-        t
-        for t in turns
-        if t["thread_key"] == tk and (not spec or t["specialist"] == spec)
-    ]
 
 
 def _v_async_nonblocking(ws: Path, art: ExecutionArtifacts) -> ProbeReport:
