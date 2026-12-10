@@ -2592,6 +2592,42 @@ class NikaLedger:
 
         return await self._locked(_count)
 
+    async def list_unwoken_detached_children(
+        self, *, limit: int = 100
+    ) -> tuple[tuple[TaskRecord, TaskRecord], ...]:
+        """Find settled wait=False children (main DONE) lacking any peer_reply row."""
+        sql = (
+            "SELECT c.task_id AS cid, p.task_id AS pid FROM tasks c "
+            "JOIN tasks p ON p.task_id = c.parent_task_id "
+            "WHERE c.kind = 'dispatch' AND p.specialist = 'main' "
+            "AND p.status = 'done' "
+            "AND c.status IN ('done', 'need_decision', 'blocked') "
+            "AND c.origin_call_id != 'handoff_' || c.parent_task_id "
+            "AND c.origin_call_id NOT LIKE 'peer_reply_%' "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM tasks r WHERE r.parent_task_id = c.task_id "
+            "  AND r.origin_call_id = 'peer_reply_' || c.task_id"
+            ") ORDER BY c.updated_at DESC LIMIT ?"
+        )
+
+        def _read(
+            conn: sqlite3.Connection,
+        ) -> tuple[tuple[TaskRecord, TaskRecord], ...]:
+            pairs = conn.execute(sql, (max(1, limit),)).fetchall()
+            out: list[tuple[TaskRecord, TaskRecord]] = []
+            for row in pairs:
+                crow = conn.execute(
+                    "SELECT * FROM tasks WHERE task_id = ?", (row["cid"],)
+                ).fetchone()
+                prow = conn.execute(
+                    "SELECT * FROM tasks WHERE task_id = ?", (row["pid"],)
+                ).fetchone()
+                if crow is not None and prow is not None:
+                    out.append((_row_to_task(crow), _row_to_task(prow)))
+            return tuple(out)
+
+        return await self._read_fast(_read)
+
     async def get_child_by_call_id(
         self, parent_task_id: str, call_id: str
     ) -> TaskRecord | None:

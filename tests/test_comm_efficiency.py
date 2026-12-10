@@ -1716,3 +1716,120 @@ async def test_recovery_never_resurrects_superseded_failed_tasks(
             await sched.close()
     finally:
         await storage.close()
+
+
+async def test_recovery_backfills_missing_peer_reply_for_settled_async_child(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "backfill.db")
+    ledger = storage.ledger
+    provider = _ScriptedMainCoderProvider()
+    provider.release_coder.set()
+    runtime = NikaToolRuntime()
+    srv = LocalPocketContractServer(agent_token="tok")
+    try:
+        async with pocket_http_client(srv) as client:
+            register_integration_tools(
+                tmp_path, runtime, storage.store, storage.ledger, client=client
+            )
+            tk = "web:backfill"
+            parent = await ledger.create_card_agent_task(
+                _child_spec(tk, "bp1", TaskKind.INGRESS, "main", "async boss")
+            )
+            await ledger.mark_task_running(parent.task_id)
+            await ledger.settle_delivered(parent.task_id, "fm_bp1", "queued")
+            child = await ledger.create_card_agent_task(
+                ChildTaskSpec(
+                    parent_task_id=parent.task_id,
+                    origin_event_id="bp1",
+                    origin_call_id="call_async",
+                    thread_key=tk,
+                    kind=TaskKind.DISPATCH,
+                    specialist="coder",
+                    depth=0,
+                    prompt="async work",
+                )
+            )
+            await ledger.mark_task_running(child.task_id)
+            await ledger.settle_delivered(child.task_id, "fm_c1", "child ok")
+            # Simulate crash BEFORE peer_reply_ row was ever inserted.
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=ledger,
+                    store=storage.store,
+                    provider=provider,
+                    runtime=runtime,
+                    packs=load_integration_packs(runtime),
+                    feishu_transport=RecordedFeishuTransport(),
+                )
+            )
+            try:
+                await sched.recover()
+                await asyncio.wait_for(sched.drain(), timeout=3)
+                wakes = [
+                    t for t in await ledger.list_tasks_for_thread(tk)
+                    if str(t.origin_call_id or "").startswith("peer_reply_")
+                ]
+                assert len(wakes) == 1 and wakes[0].status == TaskStatus.DONE
+                summary2 = await sched.recover()
+                await asyncio.wait_for(sched.drain(), timeout=3)
+                wakes2 = [
+                    t for t in await ledger.list_tasks_for_thread(tk)
+                    if str(t.origin_call_id or "").startswith("peer_reply_")
+                ]
+                assert len(wakes2) == 1
+                assert summary2.resumed_queued == 0
+            finally:
+                await sched.close()
+    finally:
+        await storage.close()
+
+
+async def test_offline_recovery_and_interrupted_async_child_never_wake_main(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "offline.db")
+    ledger = storage.ledger
+    try:
+        tk = "web:offline"
+        parent = await ledger.create_card_agent_task(
+            _child_spec(tk, "op1", TaskKind.INGRESS, "main", "async boss")
+        )
+        await ledger.mark_task_running(parent.task_id)
+        await ledger.settle_delivered(parent.task_id, "fm_op1", "queued")
+        child = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=parent.task_id,
+                origin_event_id="op1",
+                origin_call_id="call_off",
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="mid-tool work",
+            )
+        )
+        await ledger.mark_task_running(child.task_id)
+        sched = NikaScheduler(
+            SchedulerDeps(
+                ledger=ledger,
+                store=storage.store,
+                provider=_ScriptedMainCoderProvider(),
+                runtime=NikaToolRuntime(),
+                packs=load_integration_packs(NikaToolRuntime()),
+                feishu_transport=RecordedFeishuTransport(),
+            )
+        )
+        try:
+            await sched.recover_offline()
+            after = await ledger.get_task(child.task_id)
+            assert after is not None and after.status == TaskStatus.INTERRUPTED
+            wakes = [
+                t for t in await ledger.list_tasks_for_thread(tk)
+                if str(t.origin_call_id or "").startswith("peer_reply_")
+            ]
+            assert wakes == []
+        finally:
+            await sched.close()
+    finally:
+        await storage.close()
