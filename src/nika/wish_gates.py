@@ -1,107 +1,60 @@
-"""Deterministic recon, non-short-circuiting verify_gate, and shard tools.
-
-Spec / Ownership:
-- Zero-LLM Stage 0 recon (`numbered_source`, `bits_report_text`).
-- Unified non-short-circuiting `verify_gate` tool running `ruff --fix`,
-  `pytest`, `ruff check`, `mypy`, and `bits style check` in one call.
-- Ephemeral `/wish` worker `ToolRegistry` with atomic `batch_edit` and
-  per-shard disjoint write-path airlock.
-"""
+"""Async non-short-circuiting verify_gate, batch recon, and shard airlock."""
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import hashlib
 import os
+import re
 import shutil
-import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from weakref import WeakKeyDictionary
 
-from nextloop import (
-    Completed,
-    ToolContext,
-    ToolEffect,
-    ToolExecutionMode,
-    ToolRegistry,
-    ToolSpec,
+import nextloop as nl
+
+from nika import workspace as ws
+
+from .proc import run_bounded_process
+from .wish_prompts import CODE_EXTS, clean_workspace_files, write_text_atomic
+from .wish_prompts import numbered_source as numbered_source
+
+_BITS_TOML, _TESTS_DIR, _PY_EXT, _PATH_KEY = "bits.toml", "tests", ".py", "PATH"
+_TOOL_BINS = ("node", "bits", "ruff", "mypy", "pytest")
+_MYPY_LOCKS: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
+TestFallback = Literal["all", "skip"]
+_Args = Mapping[str, Any]
+_ARR = {"type": "array", "items": {"type": "string"}}
+_STR = {"type": "string", "minLength": 1}
+_INT = {"type": ["integer", "null"], "minimum": 1}
+
+
+def _spec(name: str, *, desc: str, props: dict[str, Any]) -> nl.ToolSpec:
+    ro, m, e = name == "read", nl.ToolExecutionMode, nl.ToolEffect
+    sch = {
+        "type": "object", "properties": props,
+        "required": [next(iter(props))], "additionalProperties": False,
+    }
+    return nl.ToolSpec(
+        name, desc, sch, mode=m.PARALLEL if ro else m.EXCLUSIVE,
+        effect=e.READ_ONLY if ro else e.NON_IDEMPOTENT,
+    )
+
+
+_GATE_SPEC = _spec(
+    "verify_gate", desc="非短路并行门禁：ruff --fix + 并行 pytest/mypy/bits",
+    props={"files": _ARR, "test_files": _ARR},
 )
-
-from .workspace import (
-    BATCH_EDIT_SPEC,
-    EDIT_SPEC,
-    GREP_SPEC,
-    WRITE_SPEC,
-    _apply_edit,
-    _run_grep_sync,
-    apply_batch_edit,
-    resolve_read_path,
-    resolve_write_path,
+_READ_SPEC = _spec(
+    "read", desc="按行号读取工作区文件（最多 400 行）",
+    props={"path": _STR, "start_line": _INT, "end_line": _INT},
 )
-
-_BITS_TOML = "bits.toml"
-_CMD_TIMEOUT_S = 180.0
-_MAX_SNIPPET_CHARS = 1200
-
-VERIFY_GATE_SPEC = ToolSpec(
-    name="verify_gate",
-    description=(
-        "非短路聚合门禁：先自动 ruff --fix，再一次跑完 pytest/ruff/mypy/bits "
-        "并汇总全部报错"
-    ),
-    parameters={
-        "type": "object",
-        "properties": {
-            "files": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "要检查的源码相对路径列表",
-            },
-            "test_files": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "要运行的测试相对路径列表（可选）",
-            },
-        },
-        "required": ["files"],
-        "additionalProperties": False,
-    },
-    mode=ToolExecutionMode.EXCLUSIVE,
-    effect=ToolEffect.NON_IDEMPOTENT,
-)
-
-_WISH_READ_SPEC = ToolSpec(
-    name="read",
-    description="按行号读取工作区文件（最多 400 行）",
-    parameters={
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "minLength": 1},
-            "start_line": {"type": "integer"},
-            "end_line": {"type": "integer"},
-        },
-        "required": ["path"],
-        "additionalProperties": False,
-    },
-    mode=ToolExecutionMode.PARALLEL,
-    effect=ToolEffect.READ_ONLY,
-)
-
-_WISH_BASH_SPEC = ToolSpec(
-    name="bash",
-    description="在目标工作区运行单次批处理验证或 PoC 脚本",
-    parameters={
-        "type": "object",
-        "properties": {"command": {"type": "string", "minLength": 1}},
-        "required": ["command"],
-        "additionalProperties": False,
-    },
-    mode=ToolExecutionMode.EXCLUSIVE,
-    effect=ToolEffect.NON_IDEMPOTENT,
-)
+_BASH_SPEC = _spec("bash", desc="运行验证或 PoC 脚本", props={"command": _STR})
 
 
 @dataclass(frozen=True)
@@ -111,6 +64,10 @@ class GateReport:
     passed: bool
     failures: tuple[str, ...]
     summary: str
+    cached: bool = False
+
+
+GateCache = dict[str, GateReport]
 
 
 @dataclass(frozen=True)
@@ -121,236 +78,311 @@ class WishToolScope:
     allow_bash: bool = False
     allowed_write_paths: frozenset[Path] | None = None
     worker_tag: str = "wish"
+    base_env: Mapping[str, str] | None = None
+    gate_cache: GateCache | None = None
+    test_fallback: TestFallback = "all"
+    cancel: asyncio.Event | None = None
 
 
-def numbered_source(root: Path, rel_path: str, *, max_lines: int = 800) -> str:
-    """Format a workspace file with 1-indexed `L<n>:` line numbers."""
-    target = resolve_read_path(rel_path, (root,))
-    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-    shown = lines[:max_lines]
-    body = "\n".join(f"L{idx}: {ln}" for idx, ln in enumerate(shown, 1))
-    suffix = (
-        f"\n... (truncated {len(lines) - max_lines} lines)"
-        if len(lines) > max_lines
-        else ""
-    )
-    return f"### File: `{rel_path}` ({len(lines)} lines)\n{body}{suffix}"
+def _abs(path: Path) -> Path: return path.expanduser().resolve()
 
 
-def _bin_path(root: Path, name: str) -> str | None:
-    venv_bin = Path(sys.executable).parent / name
-    if venv_bin.is_file():
-        return str(venv_bin)
-    local_venv = root / ".venv" / "bin" / name
-    if local_venv.is_file():
-        return str(local_venv)
+@functools.lru_cache(maxsize=64)
+def _bin(rr: Path, name: str) -> str | None:
+    for c in (Path(sys.executable).parent / name, rr / ".venv/bin" / name):
+        if c.is_file():
+            return str(c)
     return shutil.which(name)
 
 
-def _tool_env(root: Path) -> dict[str, str]:
-    py_paths: list[str] = []
-    src_dir = root / "src"
-    if src_dir.is_dir() and not (src_dir / "__init__.py").is_file():
-        py_paths.append(str(src_dir))
-    py_paths.append(str(root))
-    home = Path.home()
-    bin_dirs = [
-        str(Path(sys.executable).parent),
-        str(root / ".venv" / "bin"),
-        str(home / ".local" / "bin"),
-        str(home / ".cargo" / "bin"),
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
+@functools.lru_cache(maxsize=16)
+def _base_env(rr: Path) -> tuple[tuple[str, str], ...]:
+    host = (str(Path(h).parent) for h in map(shutil.which, _TOOL_BINS) if h)
+    bins = [
+        str(Path(sys.executable).parent), str(rr / ".venv/bin"), *host,
+        "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
     ]
-    return {
-        "PATH": os.pathsep.join(bin_dirs),
-        "HOME": str(home),
-        "TMPDIR": tempfile.gettempdir(),
-        "LANG": "en_US.UTF-8",
-        "PYTHONPATH": os.pathsep.join(py_paths),
-        "PYTHONDONTWRITEBYTECODE": "1",
-    }
-
-
-def _run_tool_cmd(root: Path, cmd: Sequence[str]) -> tuple[int, str]:
-    proc = subprocess.run(
-        list(cmd),
-        cwd=root,
-        env=_tool_env(root),
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=_CMD_TIMEOUT_S,
+    src = rr / "src"
+    use_src = src.is_dir() and not (src / "__init__.py").is_file()
+    pp = os.pathsep.join([str(src), str(rr)] if use_src else [str(rr)])
+    return (
+        ("HOME", str(Path.home())), ("TMPDIR", tempfile.gettempdir()),
+        ("LANG", "en_US.UTF-8"), ("NO_COLOR", "1"), ("PYTHONPATH", pp),
+        (_PATH_KEY, os.pathsep.join(dict.fromkeys(bins))),
+        ("PYTHONDONTWRITEBYTECODE", "1"),
     )
-    return proc.returncode, (proc.stdout + "\n" + proc.stderr).strip()
 
 
-def bits_report_text(root: Path, rel_path: str) -> str:
-    """Return `bits style check` output for one file when configured."""
-    bits_bin = _bin_path(root, "bits")
-    cfg = root / _BITS_TOML
-    if bits_bin is None or not cfg.is_file():
-        return ""
-    _, out = _run_tool_cmd(
-        root, [bits_bin, "style", "check", "--config", str(cfg), rel_path]
+def _tool_env(
+    rr: Path, base: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    env = dict(_base_env(rr))
+    if not base:
+        return env
+    clean = ws._sanitize_env(base)
+    if clean.get(_PATH_KEY):
+        parts = [*env[_PATH_KEY].split(os.pathsep), clean[_PATH_KEY]]
+        clean[_PATH_KEY] = os.pathsep.join(dict.fromkeys(parts))
+    return {**env, **clean}
+
+
+def _clip(out: str, cap: int = 1200) -> str:
+    h = cap // 2
+    return out if len(out) <= cap else f"{out[:h]}\n...\n{out[-h:]}"
+
+
+async def _run_cmd(
+    rr: Path, cmd: Sequence[str], sc: WishToolScope
+) -> tuple[int, str]:
+    if sc.cancel is not None and sc.cancel.is_set():
+        raise asyncio.CancelledError
+    res = await run_bounded_process(
+        cmd, cwd=rr, env=_tool_env(rr, sc.base_env),
+        max_seconds=120.0, cancel=sc.cancel,
     )
-    return out[-_MAX_SNIPPET_CHARS:]
+    if res.cancelled:
+        raise asyncio.CancelledError
+    if res.timed_out:
+        return 124, "Timed out after 120s"
+    rc = 1 if res.returncode is None else res.returncode
+    return rc, (res.stdout + "\n" + res.stderr).strip()
 
 
-def _gate_cache_dir(root: Path, worker_tag: str) -> str:
-    digest = hashlib.sha256(f"{root}:{worker_tag}".encode()).hexdigest()[:12]
-    return str(Path(tempfile.gettempdir()) / f"nika_wish_mypy_{digest}")
-
-
-def _check_ruff(root: Path, targets: Sequence[str]) -> str | None:
-    ruff_bin = _bin_path(root, "ruff")
-    if not ruff_bin or not targets:
-        return None
-    _run_tool_cmd(root, [ruff_bin, "check", "--fix", *targets])
-    rc, out = _run_tool_cmd(root, [ruff_bin, "check", *targets])
-    return f"RUFF:\n{out[-_MAX_SNIPPET_CHARS:]}" if rc != 0 else None
-
-
-def _check_pytest(root: Path, test_files: Sequence[str]) -> str | None:
-    pytest_bin = _bin_path(root, "pytest")
-    if not pytest_bin:
-        return None
-    has_tests = (root / "tests").is_dir()
-    targets = list(test_files) or (["tests"] if has_tests else [])
-    if not targets:
-        return None
-    rc, out = _run_tool_cmd(
-        root, [pytest_bin, "-p", "no:cacheprovider", "-q", *targets]
-    )
-    return f"PYTEST:\n{out[-_MAX_SNIPPET_CHARS:]}" if rc != 0 else None
-
-
-def _check_mypy(
-    root: Path, targets: Sequence[str], *, worker_tag: str
+async def _check(
+    rr: Path, label: str, cmd: Sequence[str], sc: WishToolScope
 ) -> str | None:
-    mypy_bin = _bin_path(root, "mypy")
-    if not mypy_bin or not targets:
+    rc, out = await _run_cmd(rr, cmd, sc)
+    bits_ok = label == "BITS" and "Violations: 0" in out
+    if rc == 0 or (bits_ok and "Scan errors: 0" in out):
         return None
-    cache = _gate_cache_dir(root, worker_tag)
-    rc, out = _run_tool_cmd(root, [mypy_bin, f"--cache-dir={cache}", *targets])
-    return f"MYPY:\n{out[-_MAX_SNIPPET_CHARS:]}" if rc != 0 else None
+    return f"{label}:\n{_clip(out)}"
 
 
-def _check_bits(root: Path, files: Sequence[str]) -> str | None:
-    bits_bin = _bin_path(root, "bits")
-    if not bits_bin or not files or not (root / _BITS_TOML).is_file():
+def _match_test(stem: str, tstem: str) -> bool:
+    lo, ts = stem.lower(), tstem.lower()
+    flat = lo.replace("_", "")
+    return f"_{lo}_" in f"_{ts}_" or (len(flat) >= 5 and flat in ts)
+
+
+def _resolve_tests(
+    rr: Path, clean: Sequence[str], test_files: Sequence[str], fb: TestFallback
+) -> list[str]:
+    explicit = clean_workspace_files(rr, test_files)
+    stems = [Path(f).stem for f in clean if f.endswith(_PY_EXT)]
+    if not stems or not (rr / _TESTS_DIR).is_dir():
+        return explicit
+    matched = [
+        str(p.relative_to(rr))
+        for p in sorted((rr / _TESTS_DIR).rglob("test_*.py"))
+        if not p.is_symlink() and "__pycache__" not in p.parts
+        and any(_match_test(s, p.stem) for s in stems)
+    ]
+    return list(dict.fromkeys([*explicit, *matched])) or (
+        [] if fb == "skip" else [_TESTS_DIR]
+    )
+
+
+def _prep_gate(
+    rr: Path, files: Sequence[str], test_files: Sequence[str], fb: TestFallback
+) -> tuple[list[str], list[str]]:
+    clean = clean_workspace_files(rr, files)
+    return clean, _resolve_tests(rr, clean, test_files, fb)
+
+
+def _code_only(files: Sequence[str]) -> list[str]:
+    return [f for f in files if Path(f).suffix.lower() in CODE_EXTS]
+
+
+def _gate_digest(rr: Path, clean: Sequence[str], tests: Sequence[str]) -> str:
+    h = hashlib.sha256()
+    tagged = [*(f"C:{r}" for r in clean), *(f"T:{r}" for r in tests)]
+    if (rr / _BITS_TOML).is_file():
+        tagged.append(f"B:{_BITS_TOML}")
+    for entry in sorted(set(tagged)):
+        p = rr / entry[2:]
+        h.update(entry.encode("utf-8") + b"\0")
+        if p.is_file():
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def _bits_lines_for(lines: Sequence[str], fp: str) -> str:
+    for raw in (fp, Path(fp).name):
+        rx = re.compile(rf"(?:^|[/\\]){re.escape(raw)}:")
+        hits = [ln for ln in lines if rx.search(ln)]
+        if hits:
+            return "\n".join(hits)[-1200:]
+    return ""
+
+
+async def bits_reports_batch(
+    root: Path, files: Sequence[str], *, scope: WishToolScope | None = None
+) -> dict[str, str]:
+    """Run one async `bits style check` for all files and split per file."""
+    rr, eff = _abs(root), scope or WishToolScope()
+    bt, cfg = _bin(rr, "bits"), rr / _BITS_TOML
+    clean = _code_only(clean_workspace_files(rr, files))
+    if not bt or not clean or not cfg.is_file():
+        return {}
+    _, out = await _run_cmd(
+        rr, [bt, "style", "check", "--config", str(cfg), *clean], eff
+    )
+    lines = out.splitlines()
+    return {fp: _bits_lines_for(lines, fp) for fp in clean}
+
+
+async def _mypy_check(
+    rr: Path, py_targets: Sequence[str], sc: WishToolScope
+) -> str | None:
+    mypy_bin = _bin(rr, "mypy")
+    if not mypy_bin or not py_targets:
         return None
-    cmd = [bits_bin, "style", "check", "--config", _BITS_TOML, *files]
-    rc, out = _run_tool_cmd(root, cmd)
-    if rc != 0 and "Violations: 0" not in out:
-        return f"BITS:\n{out[-_MAX_SNIPPET_CHARS:]}"
-    return None
+    tag = hashlib.sha256(str(rr).encode()).hexdigest()[:12]
+    cands = (rr / ".local/cache/mypy", rr / ".mypy_cache")
+    fb = str(Path(tempfile.gettempdir()) / f"nika_wish_mypy_{tag}")
+    cache = next((str(c) for c in cands if c.is_dir()), fb)
+    locks = _MYPY_LOCKS.setdefault(asyncio.get_running_loop(), {})
+    cmd = [mypy_bin, f"--cache-dir={cache}", *py_targets]
+    async with locks.setdefault(rr, asyncio.Lock()):
+        return await _check(rr, "MYPY", cmd, sc)
+
+
+async def _run_checks(
+    rr: Path, clean: Sequence[str], tests: Sequence[str], eff: WishToolScope
+) -> tuple[str, ...]:
+    py_t = list(dict.fromkeys(
+        f for f in (*clean, *(t for t in tests if t != _TESTS_DIR))
+        if f.endswith(_PY_EXT)
+    ))
+    rf, pt, bt = _bin(rr, "ruff"), _bin(rr, "pytest"), _bin(rr, "bits")
+    r_err = await _check(
+        rr, "RUFF", [rf, "check", "--fix", "--output-format=concise", *py_t],
+        eff,
+    ) if rf and py_t else None
+    coros: list[Awaitable[str | None]] = [_mypy_check(rr, py_t, eff)]
+    if tests and pt:
+        seed = f"{rr}:{os.getpid()}:{eff.worker_tag}:{id(eff.gate_cache)}"
+        uid = hashlib.sha256(seed.encode()).hexdigest()[:10]
+        pc = f"cache_dir={Path(tempfile.gettempdir()) / f'nika_wish_pt_{uid}'}"
+        coros.append(_check(
+            rr, "PYTEST",
+            [pt, "-o", pc, "-q", "--tb=short", "--no-header", *tests], eff,
+        ))
+    code = _code_only(clean)
+    if code and bt and (rr / _BITS_TOML).is_file():
+        coros.append(_check(
+            rr, "BITS", [bt, "style", "check", "--config", _BITS_TOML, *code],
+            eff,
+        ))
+    return tuple(m for m in (r_err, *(await asyncio.gather(*coros))) if m)
+
+
+async def run_verify_gate_async(
+    root: Path, *, files: Sequence[str],
+    test_files: Sequence[str] = (), scope: WishToolScope | None = None,
+) -> GateReport:
+    """Async non-short-circuiting gate: ruff --fix then parallel checks."""
+    eff, rr = scope or WishToolScope(), _abs(root)
+    clean, tests = await asyncio.to_thread(
+        _prep_gate, rr, files, test_files, eff.test_fallback
+    )
+    if not clean and (files or not tests):
+        err = "VERIFY_GATE: no existing workspace files matched"
+        return GateReport(False, (err,), err)
+    cache = None if tests == [_TESTS_DIR] else eff.gate_cache
+    if cache is not None:
+        key = await asyncio.to_thread(_gate_digest, rr, clean, tests)
+        if key in cache:
+            return cache[key]
+    fails = await _run_checks(rr, clean, tests, eff)
+    if fails:
+        return GateReport(False, fails, "\n\n".join(fails))
+    rep = GateReport(True, (), "GATE_PASS: all checks green")
+    if cache is not None:
+        post = await asyncio.to_thread(_gate_digest, rr, clean, tests)
+        cache[post] = replace(rep, cached=True)
+    return rep
 
 
 def run_verify_gate(
-    root: Path,
-    *,
-    files: Sequence[str],
-    test_files: Sequence[str] = (),
-    worker_tag: str = "main",
+    root: Path, *, files: Sequence[str],
+    test_files: Sequence[str] = (), worker_tag: str = "main",
 ) -> GateReport:
-    """Run ruff --fix, pytest, ruff, mypy, and bits without short-circuit."""
-    clean_files = [f for f in files if (root / f).exists()]
-    clean_tests = [t for t in test_files if (root / t).exists()]
-    all_targets = [*clean_files, *clean_tests]
-    raw_checks = (
-        _check_ruff(root, all_targets),
-        _check_pytest(root, clean_tests),
-        _check_mypy(root, all_targets, worker_tag=worker_tag),
-        _check_bits(root, clean_files),
-    )
-    failures = tuple(msg for msg in raw_checks if msg is not None)
-    if not failures:
-        return GateReport(
-            passed=True, failures=(), summary="GATE_PASS: all checks green"
+    """Synchronous convenience wrapper around `run_verify_gate_async`."""
+    return asyncio.run(run_verify_gate_async(
+        root, files=files, test_files=test_files,
+        scope=WishToolScope(worker_tag=worker_tag),
+    ))
+
+
+@dataclass(frozen=True)
+class _WishTools:
+    rr: Path
+    sc: WishToolScope
+
+    def _wt(self, args: _Args) -> Path:
+        t = ws.resolve_write_path(str(args["path"]), (self.rr,))
+        allowed = self.sc.allowed_write_paths
+        if allowed is not None and t not in allowed:
+            raise PermissionError(f"Write denied outside shard airlock: {t}")
+        return t
+
+    async def read(self, a: _Args, _c: nl.ToolContext) -> nl.Completed:
+        lo = max(1, int(a.get("start_line") or 1))
+        cap = max(1, min(400, int(a.get("end_line") or (lo + 399)) - lo + 1))
+        return nl.Completed(await asyncio.to_thread(
+            numbered_source, self.rr, str(a["path"]), start=lo, max_lines=cap
+        ))
+
+    async def grep(self, a: _Args, _c: nl.ToolContext) -> nl.Completed:
+        t = ws.resolve_read_path(str(a.get("path") or self.rr), (self.rr,))
+        return await asyncio.to_thread(ws._run_grep_sync, t, str(a["pattern"]))
+
+    def write(self, a: _Args, _c: nl.ToolContext) -> nl.Completed:
+        t = self._wt(a)
+        write_text_atomic(t, str(a["content"]))
+        return nl.Completed(f"Wrote {t}")
+
+    def edit(self, a: _Args, _c: nl.ToolContext) -> nl.Completed:
+        o, n = str(a["old_text"]), str(a["new_text"])
+        return ws._apply_edit(self._wt(a), o, n)
+
+    def batch(self, a: _Args, _c: nl.ToolContext) -> nl.Completed:
+        return ws.apply_batch_edit(self._wt(a), a["edits"])
+
+    async def gate(self, a: _Args, c: nl.ToolContext) -> nl.Completed:
+        files = [str(f) for f in a.get("files", ())]
+        if self.sc.allowed_write_paths is not None:
+            for fp in files:
+                self._wt({"path": fp})
+        rep = await run_verify_gate_async(
+            self.rr, files=files,
+            test_files=[str(t) for t in a.get("test_files", ())],
+            scope=replace(self.sc, cancel=c.cancel),
         )
-    return GateReport(
-        passed=False, failures=failures, summary="\n\n".join(failures)
-    )
+        return nl.Completed(rep.summary, is_error=not rep.passed)
 
-
-def _enforce_write_airlock(
-    target: Path, allowed_paths: frozenset[Path] | None
-) -> None:
-    if allowed_paths is not None and target not in allowed_paths:
-        raise PermissionError(f"Write denied outside shard airlock: {target}")
-
-
-def _register_write_tools(
-    reg: ToolRegistry, resolved_root: Path, scope: WishToolScope
-) -> None:
-    def _write(args: Mapping[str, Any], _ctx: ToolContext) -> Completed:
-        target = resolve_write_path(str(args["path"]), (resolved_root,))
-        _enforce_write_airlock(target, scope.allowed_write_paths)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(str(args["content"]), encoding="utf-8")
-        return Completed(f"Wrote {target}")
-
-    def _edit(args: Mapping[str, Any], _ctx: ToolContext) -> Completed:
-        target = resolve_write_path(str(args["path"]), (resolved_root,))
-        _enforce_write_airlock(target, scope.allowed_write_paths)
-        return _apply_edit(target, str(args["old_text"]), str(args["new_text"]))
-
-    def _batch(args: Mapping[str, Any], _ctx: ToolContext) -> Completed:
-        target = resolve_write_path(str(args["path"]), (resolved_root,))
-        _enforce_write_airlock(target, scope.allowed_write_paths)
-        return apply_batch_edit(target, args["edits"])
-
-    def _gate(args: Mapping[str, Any], _ctx: ToolContext) -> Completed:
-        rep = run_verify_gate(
-            resolved_root,
-            files=[str(f) for f in args.get("files", ())],
-            test_files=[str(t) for t in args.get("test_files", ())],
-            worker_tag=scope.worker_tag,
+    async def bash(self, a: _Args, c: nl.ToolContext) -> nl.Completed:
+        rc, out = await _run_cmd(
+            self.rr, ["/bin/bash", "-c", str(a["command"])],
+            replace(self.sc, cancel=c.cancel),
         )
-        return Completed(rep.summary, is_error=not rep.passed)
-
-    reg.register(WRITE_SPEC, _write)
-    reg.register(EDIT_SPEC, _edit)
-    reg.register(BATCH_EDIT_SPEC, _batch)
-    reg.register(VERIFY_GATE_SPEC, _gate)
+        return nl.Completed(out[-4000:] or f"(exit {rc})", is_error=rc != 0)
 
 
-def _read_slice(resolved_root: Path, args: Mapping[str, Any]) -> Completed:
-    target = resolve_read_path(str(args["path"]), (resolved_root,))
-    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-    lo = max(1, int(args.get("start_line") or 1))
-    cap = min(len(lines), lo + 399)
-    hi = min(len(lines), int(args.get("end_line") or cap))
-    body = "\n".join(f"L{i}: {lines[i - 1]}" for i in range(lo, hi + 1))
-    return Completed(body or "(empty)")
-
-
-def build_wish_tool_registry(root: Path, scope: WishToolScope) -> ToolRegistry:
-    """Build an isolated ephemeral ToolRegistry for one `/wish` worker."""
-    reg = ToolRegistry()
-    resolved_root = root.expanduser().resolve()
-
-    def _read(args: Mapping[str, Any], _ctx: ToolContext) -> Completed:
-        return _read_slice(resolved_root, args)
-
-    def _grep(args: Mapping[str, Any], _ctx: ToolContext) -> Completed:
-        raw_p = str(args.get("path") or "") or str(resolved_root)
-        target = resolve_read_path(raw_p, (resolved_root,))
-        return _run_grep_sync(target, str(args["pattern"]))
-
-    reg.register(_WISH_READ_SPEC, _read)
-    reg.register(GREP_SPEC, _grep)
+def build_wish_tool_registry(
+    root: Path, scope: WishToolScope
+) -> nl.ToolRegistry:
+    """Build an isolated async ToolRegistry for one ephemeral `/wish` worker."""
+    reg, ts = nl.ToolRegistry(), _WishTools(_abs(root), scope)
+    reg.register(_READ_SPEC, ts.read)
+    reg.register(ws.GREP_SPEC, ts.grep)
     if scope.allow_write:
-        _register_write_tools(reg, resolved_root, scope)
+        for sp, fn in (
+            (ws.WRITE_SPEC, ts.write), (ws.EDIT_SPEC, ts.edit),
+            (ws.BATCH_EDIT_SPEC, ts.batch), (_GATE_SPEC, ts.gate),
+        ):
+            reg.register(sp, fn)
     if scope.allow_bash:
-        def _bash(args: Mapping[str, Any], _ctx: ToolContext) -> Completed:
-            rc, out = _run_tool_cmd(
-                resolved_root, ["/bin/bash", "-lc", str(args["command"])]
-            )
-            return Completed(out[-4000:] or f"(exit {rc})", is_error=(rc != 0))
-
-        reg.register(_WISH_BASH_SPEC, _bash)
+        reg.register(_BASH_SPEC, ts.bash)
     return reg

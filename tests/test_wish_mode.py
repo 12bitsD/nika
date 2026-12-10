@@ -5,19 +5,23 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import pytest
 from nextloop import (
     CandidateRequest,
     FinishReason,
     InMemoryEventStore,
     LoopConfig,
     Message,
+    ModelProvider,
     ModelResponse,
     ModelUsage,
     OpenAIProvider,
+    ProviderError,
     ToolCall,
 )
 
@@ -39,13 +43,16 @@ from nika.packs import SpecialistPack
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
 from nika.wish_gates import (
+    GateCache,
     WishToolScope,
     build_wish_tool_registry,
     run_verify_gate,
+    run_verify_gate_async,
 )
 from nika.wish_harness import (
     SlidingGateContextProvider,
     WishMeter,
+    WishRunCtx,
     close_tiered_provider,
     fold_superseded_gate_messages,
     tier_provider,
@@ -53,8 +60,12 @@ from nika.wish_harness import (
 from nika.wish_mode import WishWorkflowConfig, WishWorkflowRunner
 from nika.wish_prompts import (
     WISH_USAGE_TEXT,
+    clean_workspace_files,
     is_wish_prompt,
+    parse_json_slices,
     parse_wish_request,
+    split_roi_orders,
+    strip_outer_md_fence,
 )
 from nika.workspace import apply_batch_edit
 
@@ -334,6 +345,87 @@ def test_wish_prompt_detection_and_domain_routing(tmp_path: Path) -> None:
     assert r_gen.domain == "general"
 
 
+_MATH_PLAN = json.dumps({
+    "north_star": "Zero arithmetic bugs",
+    "shards": [{
+        "file": "src/math_ops.py",
+        "extreme_lens": "arithmetic invariants",
+        "verify_rule": "pytest PoC",
+    }],
+})
+_FIX_EDIT_ARGS = json.dumps({
+    "path": "src/math_ops.py",
+    "edits": [{"old_text": "return a - b", "new_text": "return a + b"}],
+})
+_FIX_TEST_ARGS = json.dumps({
+    "path": "tests/test_wish_fixes_math_ops.py",
+    "content": (
+        "from math_ops import add\n\n"
+        "def test_add() -> None:\n    assert add(2, 3) == 5\n"
+    ),
+})
+_GATE_ARGS = json.dumps({
+    "files": ["src/math_ops.py"],
+    "test_files": ["tests/test_wish_fixes_math_ops.py"],
+})
+
+
+class _ScriptedCodeProvider:
+    def __init__(self, *, polish_mode: bool = False) -> None:
+        self.polish_mode = polish_mode
+        self.coder_step = 0
+        self.polish_step = 0
+        self.seen_sids: list[str] = []
+
+    def _coder_reply(self) -> ModelResponse:
+        if self.polish_mode:
+            return _resp("Coder stopped early.")
+        self.coder_step += 1
+        if self.coder_step == 1:
+            return _resp(tool_calls=(
+                ToolCall("be1", "batch_edit", _FIX_EDIT_ARGS),
+                ToolCall("wr1", "write", _FIX_TEST_ARGS),
+            ))
+        if self.coder_step == 2:
+            call = ToolCall("vg1", "verify_gate", _GATE_ARGS)
+            return _resp(tool_calls=(call,))
+        return _resp("Fixed add() and verified via verify_gate.")
+
+    def _polish_reply(self) -> ModelResponse:
+        self.polish_step += 1
+        if self.polish_step == 1:
+            call = ToolCall("p1", "batch_edit", _FIX_EDIT_ARGS)
+            return _resp(tool_calls=(call,))
+        return _resp("Polish fixed add().")
+
+    async def complete(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+    ) -> ModelResponse:
+        del attempt, cancel
+        sid = request.session_id
+        self.seen_sids.append(sid)
+        if sid.endswith(":planner"):
+            return _resp(_MATH_PLAN)
+        if ":wk" in sid:
+            return _resp("H1 | src/math_ops.py:2:add | returns a - b")
+        if ":ver" in sid:
+            return _resp("## CONFIRMED DEFECTS\nP0 add returns a - b")
+        if sid.endswith(":roi"):
+            return _resp(
+                "## FILE: src/math_ops.py\n- P0 fix return a + b\n"
+                "## DEFERRED_BACKLOG\n- none"
+            )
+        if ":coder" in sid:
+            return self._coder_reply()
+        if sid.endswith(":polish"):
+            return self._polish_reply()
+        return _resp("unexpected")
+
+
 async def test_wish_code_workflow_end_to_end_with_batch_edit_and_verify_gate(
     tmp_path: Path,
 ) -> None:
@@ -341,108 +433,6 @@ async def test_wish_code_workflow_end_to_end_with_batch_edit_and_verify_gate(
     (tmp_path / "tests").mkdir()
     mod = tmp_path / "src" / "math_ops.py"
     mod.write_text("def add(a: int, b: int) -> int:\n    return a - b\n")
-
-    class _ScriptedCodeProvider:
-        def __init__(self) -> None:
-            self.coder_step = 0
-
-        async def complete(
-            self,
-            request: CandidateRequest,
-            *,
-            attempt: int,
-            cancel: asyncio.Event,
-        ) -> ModelResponse:
-            del attempt, cancel
-            sid = request.session_id
-            if sid.endswith(":planner"):
-                return _resp(
-                    json.dumps(
-                        {
-                            "north_star": "Zero arithmetic bugs",
-                            "shards": [
-                                {
-                                    "file": "src/math_ops.py",
-                                    "extreme_lens": "arithmetic invariants",
-                                    "verify_rule": "pytest PoC",
-                                }
-                            ],
-                        }
-                    )
-                )
-            if ":wk" in sid:
-                return _resp(
-                    "H1 | src/math_ops.py:2:add | returns a - b | violates sum"
-                )
-            if ":ver" in sid:
-                return _resp(
-                    "## CONFIRMED DEFECTS\nP0 src/math_ops.py:2 add returns a-b"
-                )
-            if sid.endswith(":roi"):
-                return _resp(
-                    "## FILE: src/math_ops.py\n"
-                    "- P0 L2: change `return a - b` to `return a + b`\n"
-                    "## DEFERRED_BACKLOG\n- none\n"
-                    'ROI_STATS: {"verified_in": 1, "approved": 1, "deferred": 0}'
-                )
-            if ":coder" in sid:
-                self.coder_step += 1
-                if self.coder_step == 1:
-                    return _resp(
-                        tool_calls=(
-                            ToolCall(
-                                "be1",
-                                "batch_edit",
-                                json.dumps(
-                                    {
-                                        "path": "src/math_ops.py",
-                                        "edits": [
-                                            {
-                                                "old_text": "return a - b",
-                                                "new_text": "return a + b",
-                                            }
-                                        ],
-                                    }
-                                ),
-                            ),
-                            ToolCall(
-                                "wr1",
-                                "write",
-                                json.dumps(
-                                    {
-                                        "path": (
-                                            "tests/test_wish_fixes_math_ops.py"
-                                        ),
-                                        "content": (
-                                            "from math_ops import add\n\n"
-                                            "def test_add() -> None:\n"
-                                            "    assert add(2, 3) == 5\n"
-                                        ),
-                                    }
-                                ),
-                            ),
-                        )
-                    )
-                if self.coder_step == 2:
-                    return _resp(
-                        tool_calls=(
-                            ToolCall(
-                                "vg1",
-                                "verify_gate",
-                                json.dumps(
-                                    {
-                                        "files": ["src/math_ops.py"],
-                                        "test_files": [
-                                            "tests/test_wish_fixes_math_ops.py"
-                                        ],
-                                    }
-                                ),
-                            ),
-                        )
-                    )
-                return _resp("Fixed add() and verified via verify_gate.")
-            return _resp("unexpected")
-
     stages: list[str] = []
 
     async def _emit(line: str) -> None:
@@ -461,14 +451,11 @@ async def test_wish_code_workflow_end_to_end_with_batch_edit_and_verify_gate(
     assert (tmp_path / "tests" / "test_wish_fixes_math_ops.py").is_file()
     assert "PASS" in outcome.final_text
     assert len(stages) >= 6
+    assert outcome.stage_metrics["6_gate_and_polish"]["wall_s"] < 0.25
     assert set(outcome.stage_metrics) >= {
-        "0_recon",
-        "1_planner",
-        "2_hunters_parallel",
-        "3_verifiers_parallel",
-        "4_main_roi_gate",
-        "5_coders_parallel",
-        "6_gate_and_polish",
+        "0_recon", "1_planner", "2_hunters_parallel",
+        "3_verifiers_parallel", "4_main_roi_gate",
+        "5_coders_parallel", "6_gate_and_polish",
     }
 
 
@@ -480,136 +467,62 @@ async def test_wish_code_workflow_stage6_conditional_polish_recovers_gate(
     mod = tmp_path / "src" / "math_ops.py"
     mod.write_text("def add(a: int, b: int) -> int:\n    return a - b\n")
     (tmp_path / "tests" / "test_math_ops.py").write_text(
-        "from math_ops import add\n\ndef test_add() -> None:\n    assert add(2, 3) == 5\n"
+        "from math_ops import add\n\n"
+        "def test_add() -> None:\n    assert add(2, 3) == 5\n"
     )
-    seen_sids: list[str] = []
-
-    class _PolishProvider:
-        def __init__(self) -> None:
-            self.polish_step = 0
-
-        async def complete(
-            self,
-            request: CandidateRequest,
-            *,
-            attempt: int,
-            cancel: asyncio.Event,
-        ) -> ModelResponse:
-            del attempt, cancel
-            sid = request.session_id
-            seen_sids.append(sid)
-            if sid.endswith(":planner"):
-                return _resp(
-                    json.dumps(
-                        {
-                            "north_star": "Fix add()",
-                            "shards": [
-                                {
-                                    "file": "src/math_ops.py",
-                                    "extreme_lens": "arithmetic",
-                                    "verify_rule": "pytest",
-                                }
-                            ],
-                        }
-                    )
-                )
-            if ":wk" in sid:
-                return _resp("H1 | src/math_ops.py:2:add | returns a - b")
-            if ":ver" in sid:
-                return _resp("## CONFIRMED\nP0 add returns a - b")
-            if sid.endswith(":roi"):
-                return _resp("## FILE: src/math_ops.py\n- P0 fix return a + b")
-            if ":coder" in sid:
-                # Coder finishes without fixing bug -> Stage 6 gate fails.
-                return _resp("Coder stopped early.")
-            if sid.endswith(":polish"):
-                self.polish_step += 1
-                if self.polish_step == 1:
-                    return _resp(
-                        tool_calls=(
-                            ToolCall(
-                                "p1",
-                                "batch_edit",
-                                json.dumps(
-                                    {
-                                        "path": "src/math_ops.py",
-                                        "edits": [
-                                            {
-                                                "old_text": "return a - b",
-                                                "new_text": "return a + b",
-                                            }
-                                        ],
-                                    }
-                                ),
-                            ),
-                        )
-                    )
-                return _resp("Polish fixed add().")
-            return _resp("ok")
-
-    runner = WishWorkflowRunner(
-        _PolishProvider(), WishWorkflowConfig(workspace_root=tmp_path)
-    )
-    outcome = await runner.run(
+    prov = _ScriptedCodeProvider(polish_mode=True)
+    cfg = WishWorkflowConfig(workspace_root=tmp_path)
+    outcome = await WishWorkflowRunner(prov, cfg).run(
         "/wish review src/math_ops.py", session_id="s-pol"
     )
     assert outcome.gate_passed is True
     assert "return a + b" in mod.read_text(encoding="utf-8")
-    assert any(sid.endswith(":polish") for sid in seen_sids)
+    assert any(sid.endswith(":polish") for sid in prov.seen_sids)
+
+
+class _DocProvider:
+    def __init__(self) -> None:
+        self.seen_sids: list[str] = []
+
+    async def complete(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+    ) -> ModelResponse:
+        del attempt, cancel
+        sid = request.session_id
+        self.seen_sids.append(sid)
+        if sid.endswith(":doc_plan"):
+            return _resp(json.dumps({"axes": [
+                {"id": 1, "name": "结构", "extreme_wish": "100问"},
+                {"id": 2, "name": "表达", "extreme_wish": "1000问"},
+                {"id": 3, "name": "排版", "extreme_wish": "1000问"},
+            ]}))
+        if ":ax" in sid:
+            return _resp("P1 去掉裸链接，改用内嵌 [>>](url)")
+        if sid.endswith(":doc_roi"):
+            return _resp("Top 1: 修复裸链接并精简结构")
+        if sid.endswith(":doc_exec"):
+            return _resp("# 指南\n\n## 核心\n见 https://example.com/spec\n")
+        if sid.endswith(":doc_lint_fix"):
+            return _resp(
+                "# 指南\n\n## 核心\n见规范 [>>](https://example.com/spec)\n"
+            )
+        return _resp("ok")
 
 
 async def test_wish_doc_workflow_triggers_doc_lint_auto_fix() -> None:
-    seen_sids: list[str] = []
-
-    class _DocProvider:
-        async def complete(
-            self,
-            request: CandidateRequest,
-            *,
-            attempt: int,
-            cancel: asyncio.Event,
-        ) -> ModelResponse:
-            del attempt, cancel
-            sid = request.session_id
-            seen_sids.append(sid)
-            if sid.endswith(":doc_plan"):
-                return _resp(
-                    json.dumps(
-                        {
-                            "axes": [
-                                {"id": 1, "name": "结构", "extreme_wish": "100问"},
-                                {
-                                    "id": 2, "name": "表达",
-                                    "extreme_wish": "1000问",
-                                },
-                                {
-                                    "id": 3, "name": "排版",
-                                    "extreme_wish": "1000问",
-                                },
-                            ]
-                        }
-                    )
-                )
-            if ":ax" in sid:
-                return _resp("P1 去掉裸链接，改用内嵌 [>>](url)")
-            if sid.endswith(":doc_roi"):
-                return _resp("Top 1: 修复裸链接并精简结构")
-            if sid.endswith(":doc_exec"):
-                # Bare URL included to verify automatic doc_lint fix!
-                return _resp("# 指南\n\n## 核心\n见 https://example.com/spec\n")
-            if sid.endswith(":doc_lint_fix"):
-                return _resp("# 指南\n\n## 核心\n见规范 [>>](https://example.com/spec)\n")
-            return _resp("ok")
-
-    runner = WishWorkflowRunner(_DocProvider())
-    outcome = await runner.run(
+    prov = _DocProvider()
+    outcome = await WishWorkflowRunner(prov).run(
         "/wish 把这篇文档改写好一点\n\n# 草稿\n详见 https://example.com/spec",
         session_id="s-doc",
     )
     assert outcome.domain == "doc_polish"
     assert outcome.gate_passed is True
     assert "[>>](https://example.com/spec)" in outcome.final_text
-    assert any(s.endswith(":doc_lint_fix") for s in seen_sids)
+    assert any(s.endswith(":doc_lint_fix") for s in prov.seen_sids)
 
 
 # ---------------------------------------------------------------------------
@@ -673,12 +586,64 @@ def test_web_slash_router_and_palette_support_wish() -> None:
     assert "/wish " in data["values"]
 
 
-async def test_scheduler_routes_wish_prompt_and_settles_with_live_steps(
-    tmp_path: Path,
-) -> None:
+class _FakeFeishu:
+    async def send_text(self, channel_id: str, text: str) -> str:
+        del channel_id, text
+        return "om_1"
+
+    async def send_card(
+        self, channel_id: str, card: Mapping[str, Any]
+    ) -> str:
+        del channel_id, card
+        return "om_card"
+
+    async def update_card(
+        self, message_id: str, card: Mapping[str, Any]
+    ) -> None:
+        del message_id, card
+
+    async def send_image(self, channel_id: str, image_bytes: bytes) -> str:
+        del channel_id, image_bytes
+        return "om_img"
+
+    async def send_file(
+        self, channel_id: str, filename: str, data: bytes
+    ) -> str:
+        del channel_id, filename, data
+        return "om_file"
+
+
+class _GenWishProvider:
+    async def complete(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+    ) -> ModelResponse:
+        del attempt, cancel
+        sid = request.session_id
+        if sid.endswith(":gen_plan"):
+            return _resp(json.dumps({
+                "north_star": "100x resilient queue",
+                "axes": [
+                    {"id": 1, "name": "容错", "extreme_wish": "100问"},
+                    {"id": 2, "name": "性能", "extreme_wish": "1000问"},
+                    {"id": 3, "name": "落地", "extreme_wish": "100问"},
+                ],
+            }))
+        if ":ax" in sid:
+            return _resp("- P1 分片队列 + 背压控制")
+        if sid.endswith(":gen_synth"):
+            return _resp("## 最终架构方案\n采用分片 WAL 队列与背压限流。")
+        return _resp("normal-reply")
+
+
+def _make_wish_scheduler(
+    tmp_path: Path, provider: ModelProvider
+) -> tuple[NikaScheduler, NikaLedger, OutputEventBus]:
     ledger = NikaLedger(tmp_path / "nika.db")
-    store = InMemoryEventStore()
-    runtime = NikaToolRuntime()
+    bus = OutputEventBus(ledger)
     packs = {
         SpecialistId.MAIN: SpecialistPack(
             specialist=SpecialistId.MAIN,
@@ -687,38 +652,119 @@ async def test_scheduler_routes_wish_prompt_and_settles_with_live_steps(
             loop_config=LoopConfig(system_prompt="test main"),
         )
     }
-    bus = OutputEventBus(ledger)
+    sched = NikaScheduler(SchedulerDeps(
+        ledger=ledger,
+        store=InMemoryEventStore(),
+        provider=provider,
+        runtime=NikaToolRuntime(),
+        packs=packs,
+        feishu_transport=_FakeFeishu(),  # type: ignore[arg-type]
+        event_bus=bus,
+    ))
+    return sched, ledger, bus
+
+
+async def test_scheduler_routes_wish_prompt_and_settles_with_live_steps(
+    tmp_path: Path,
+) -> None:
+    sched, ledger, bus = _make_wish_scheduler(tmp_path, _GenWishProvider())
     emitted: list[OutputEvent] = []
-    sent_feishu: list[str] = []
+    try:
+        async with bus.subscribe("web:wish-1") as sub:
+            tid = await sched.ingest(IngressEnvelope(
+                event_id="evt_wish_1",
+                thread_key="web:wish-1",
+                source="web",
+                actor_id="user_1",
+                prompt="/wish 设计高并发异步任务队列架构",
+                reply_target=ReplyTarget(kind=ReplyKind.WEB_ONLY),
+                requested_specialist="main",
+            ))
+            await sched.drain()
+            while not sub.empty():
+                emitted.append(sub.get_nowait())
+        settled = await ledger.get_task(tid)
+        assert settled is not None and settled.status == TaskStatus.DONE
+        assert {"step", "final"} <= {str(e.kind) for e in emitted}
+        final_ev = next(e for e in emitted if str(e.kind) == "final")
+        text = str(final_ev.payload.get("text", ""))
+        assert "最终架构方案" in text and "`/wish` (`general`)" in text
+    finally:
+        await sched.close()
+        await ledger.close()
 
-    class _FakeFeishu:
-        async def send_text(self, channel_id: str, text: str) -> str:
-            del channel_id
-            sent_feishu.append(text)
-            return "om_1"
 
-        async def send_card(
-            self, channel_id: str, card: Mapping[str, Any]
-        ) -> str:
-            del channel_id, card
-            return "om_card"
+# ---------------------------------------------------------------------------
+# 5. V2 Perf & Stability Guarantees (GateCache, Smart Tests, Retry, Cancel)
+# ---------------------------------------------------------------------------
 
-        async def update_card(
-            self, message_id: str, card: Mapping[str, Any]
-        ) -> None:
-            del message_id, card
 
-        async def send_image(self, channel_id: str, image_bytes: bytes) -> str:
-            del channel_id, image_bytes
-            return "om_img"
+async def test_verify_gate_cache_hit_and_invalidation(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    mod = tmp_path / "src" / "ok_mod.py"
+    mod.write_text("def val() -> int:\n    return 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_ok_mod.py").write_text(
+        "from ok_mod import val\n\ndef test_v() -> None:\n    assert val() == 1\n",
+        encoding="utf-8",
+    )
+    cache: GateCache = {}
+    sc = WishToolScope(gate_cache=cache, test_fallback="skip")
+    files = ["src/ok_mod.py"]
+    r1 = await run_verify_gate_async(tmp_path, files=files, scope=sc)
+    assert r1.passed and not r1.cached
 
-        async def send_file(
-            self, channel_id: str, filename: str, data: bytes
-        ) -> str:
-            del channel_id, filename, data
-            return "om_file"
+    t0 = time.monotonic()
+    r2 = await run_verify_gate_async(tmp_path, files=files, scope=sc)
+    assert r2.passed and r2.cached
+    assert (time.monotonic() - t0) < 0.05
 
-    class _GenWishProvider:
+    mod.write_text("def val() -> int:\n    return 2\n", encoding="utf-8")
+    r3 = await run_verify_gate_async(tmp_path, files=files, scope=sc)
+    assert not r3.passed and not r3.cached
+    assert "PYTEST:" in r3.summary
+
+
+async def test_verify_gate_smart_shard_targeting(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "alpha.py").write_text(
+        "def hi() -> int:\n    return 1\n", encoding="utf-8"
+    )
+    (tmp_path / "src" / "solo.py").write_text(
+        "def one() -> int:\n    return 1\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "test_alpha.py").write_text(
+        "from alpha import hi\n\ndef test_hi() -> None:\n    assert hi() == 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_unrelated.py").write_text(
+        "def test_boom() -> None:\n    assert False\n", encoding="utf-8"
+    )
+    sc_skip = WishToolScope(test_fallback="skip")
+    r_match = await run_verify_gate_async(
+        tmp_path, files=["src/alpha.py"], scope=sc_skip
+    )
+    assert r_match.passed
+
+    r_solo_skip = await run_verify_gate_async(
+        tmp_path, files=["src/solo.py"], scope=sc_skip
+    )
+    assert r_solo_skip.passed
+
+    r_solo_all = await run_verify_gate_async(
+        tmp_path,
+        files=["src/solo.py"],
+        scope=WishToolScope(test_fallback="all"),
+    )
+    assert not r_solo_all.passed and "PYTEST:" in r_solo_all.summary
+
+
+async def test_wish_fanout_fault_isolation_and_shot_timeout_retry() -> None:
+    class _FlakyProvider:
+        def __init__(self) -> None:
+            self.attempts = 0
+
         async def complete(
             self,
             request: CandidateRequest,
@@ -726,67 +772,770 @@ async def test_scheduler_routes_wish_prompt_and_settles_with_live_steps(
             attempt: int,
             cancel: asyncio.Event,
         ) -> ModelResponse:
-            del attempt, cancel
-            sid = request.session_id
-            if sid.endswith(":gen_plan"):
-                return _resp(
-                    json.dumps(
-                        {
-                            "north_star": "100x resilient queue",
-                            "axes": [
-                                {"id": 1, "name": "容错", "extreme_wish": "100问"},
-                                {
-                                    "id": 2, "name": "性能",
-                                    "extreme_wish": "1000问",
-                                },
-                                {"id": 3, "name": "落地", "extreme_wish": "100问"},
-                            ],
-                        }
-                    )
-                )
-            if ":ax" in sid:
-                return _resp("- P1 分片队列 + 背压控制")
-            if sid.endswith(":gen_synth"):
-                return _resp("## 最终架构方案\n采用分片 WAL 队列与背压限流。")
-            return _resp("normal-reply")
+            del request, attempt, cancel
+            self.attempts += 1
+            if self.attempts == 1:
+                await asyncio.sleep(0.25)
+            return _resp("recovered")
 
+    async def _noop(_line: str) -> None:
+        return None
+
+    prov = _FlakyProvider()
+    cfg = WishWorkflowConfig(call_timeout_s=0.05)
+    ctx = WishRunCtx(
+        cfg, prov, prov, WishMeter(), "s-retry", asyncio.Event(), _noop, {}
+    )
+    text = await ctx.shot("t1", sp="sys", up="usr", stage="retry_test")
+    assert text == "recovered" and prov.attempts == 2
+
+    async def _fail() -> str:
+        raise RuntimeError("shard_boom")
+
+    async def _ok() -> str:
+        return "ok_sibling"
+
+    out = await ctx.fanout("iso_test", [_fail(), _ok()])
+    assert out[0] == "[SHARD_ERROR] RuntimeError: shard_boom"
+    assert out[1] == "ok_sibling"
+
+
+async def test_worker_cancel_kills_running_subprocess_promptly(
+    tmp_path: Path,
+) -> None:
+    class _SleepToolProvider:
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt, cancel
+            return _resp(
+                tool_calls=(
+                    ToolCall("b1", "bash", '{"command":"sleep 30"}'),
+                )
+            )
+
+    async def _noop(_line: str) -> None:
+        return None
+
+    cancel, prov = asyncio.Event(), _SleepToolProvider()
+    ctx = WishRunCtx(
+        WishWorkflowConfig(workspace_root=tmp_path),
+        prov,
+        prov,
+        WishMeter(),
+        "s-kill",
+        cancel,
+        _noop,
+        {},
+    )
+    t0 = time.monotonic()
+
+    async def _trigger() -> None:
+        await asyncio.sleep(0.15)
+        cancel.set()
+
+    trig = asyncio.create_task(_trigger())
+    with pytest.raises(asyncio.CancelledError):
+        await ctx.worker(
+            tmp_path,
+            "ver1",
+            sp="sys",
+            prompt="run sleep",
+            scope=ctx.scope("ver1"),
+            max_steps=4,
+        )
+    await trig
+    assert (time.monotonic() - t0) < 2.0
+
+
+class _BlockingWishProvider:
+    def __init__(self, started: asyncio.Event) -> None:
+        self._started = started
+
+    async def complete(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+    ) -> ModelResponse:
+        del request, attempt
+        self._started.set()
+        await cancel.wait()
+        raise asyncio.CancelledError
+
+
+async def test_scheduler_stop_cancels_active_wish_turn_promptly(
+    tmp_path: Path,
+) -> None:
+    started = asyncio.Event()
+    ledger = NikaLedger(tmp_path / "nika.db")
+    packs = {
+        SpecialistId.MAIN: SpecialistPack(
+            specialist=SpecialistId.MAIN,
+            tools=frozenset(),
+            skills=(),
+            loop_config=LoopConfig(system_prompt="test main"),
+        )
+    }
     sched = NikaScheduler(
         SchedulerDeps(
             ledger=ledger,
-            store=store,
-            provider=_GenWishProvider(),
-            runtime=runtime,
+            store=InMemoryEventStore(),
+            provider=_BlockingWishProvider(started),
+            runtime=NikaToolRuntime(),
             packs=packs,
-            feishu_transport=_FakeFeishu(),  # type: ignore[arg-type]
-            event_bus=bus,
+            feishu_transport=None,  # type: ignore[arg-type]
+            event_bus=OutputEventBus(ledger),
         )
     )
     try:
-        async with bus.subscribe("web:wish-1") as sub:
-            tid = await sched.ingest(
-                IngressEnvelope(
-                    event_id="evt_wish_1",
-                    thread_key="web:wish-1",
-                    source="web",
-                    actor_id="user_1",
-                    prompt="/wish 设计高并发异步任务队列架构",
-                    reply_target=ReplyTarget(kind=ReplyKind.WEB_ONLY),
-                    requested_specialist="main",
-                )
+        tid = await sched.ingest(
+            IngressEnvelope(
+                event_id="evt_wish_stop",
+                thread_key="web:wish-stop",
+                source="web",
+                actor_id="u1",
+                prompt="/wish 设计高可用分布式调度系统",
+                reply_target=ReplyTarget(kind=ReplyKind.WEB_ONLY),
+                requested_specialist="main",
             )
-            await sched.drain()
-            while not sub.empty():
-                emitted.append(sub.get_nowait())
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        t0 = time.monotonic()
+        assert await sched.stop("web:wish-stop") is True
+        await asyncio.wait_for(sched.drain(), timeout=2.0)
+        assert (time.monotonic() - t0) < 2.0 and sched._wish_cancels == {}
         settled = await ledger.get_task(tid)
-        assert settled is not None
-        assert settled.status == TaskStatus.DONE
-        kinds = [str(e.kind) for e in emitted]
-        assert "step" in kinds
-        assert "final" in kinds
-        final_ev = next(e for e in emitted if str(e.kind) == "final")
-        final_text = str(final_ev.payload.get("text", ""))
-        assert "最终架构方案" in final_text
-        assert "`/wish` (`general`)" in final_text
+        assert settled is not None and settled.status == TaskStatus.FAILED
     finally:
         await sched.close()
         await ledger.close()
+
+
+async def test_verify_gate_non_python_path_traversal_and_missing_files(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "app.js").write_text("export const x = 1;\n")
+    (tmp_path / "tests" / "test_boom.py").write_text("assert False\n")
+
+    rep_js = await run_verify_gate_async(tmp_path, files=["src/app.js"])
+    assert rep_js.passed
+
+    rep_esc = await run_verify_gate_async(
+        tmp_path, files=["/etc/passwd", "../outside.py", "missing.py"]
+    )
+    assert not rep_esc.passed
+    assert "no existing workspace files" in rep_esc.summary
+
+
+async def test_sliding_gate_provider_timeout_retryable_fast_cancel() -> None:
+    class _SlowProvider:
+        def __init__(self) -> None:
+            self.called = 0
+
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt, cancel
+            self.called += 1
+            await asyncio.sleep(0.3)
+            return _resp("late")
+
+    inner = _SlowProvider()
+    wrapped = SlidingGateContextProvider(inner, WishMeter(), timeout_s=0.05)
+    req = CandidateRequest("s1", 1, 1, (Message("user", "hi"),), ())
+    with pytest.raises(ProviderError) as err:
+        await wrapped.complete(req, attempt=1, cancel=asyncio.Event())
+    assert err.value.retryable is True and inner.called == 1
+
+    preset = asyncio.Event()
+    preset.set()
+    with pytest.raises(asyncio.CancelledError):
+        await wrapped.complete(req, attempt=2, cancel=preset)
+    assert inner.called == 1
+
+
+async def test_wish_code_stage0_recon_runs_concurrently_with_stage1_planner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import nika.wish_gates as wg
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "mod.py").write_text("def f() -> int:\n    return 1\n")
+    real_num, marks = wg.numbered_source, [0.0]
+
+    def _slow_num(root: Path, rel: str, **kw: Any) -> str:
+        time.sleep(0.2)
+        return real_num(root, rel, **kw)
+
+    monkeypatch.setattr(wg, "numbered_source", _slow_num)
+
+    class _SlowPlanProvider(_ScriptedCodeProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            if request.session_id.endswith(":planner"):
+                await asyncio.sleep(0.2)
+                return _resp('{"shards":[{"file":"src/mod.py"}]}')
+            if ":wk" in request.session_id and marks[0] == 0.0:
+                marks[0] = time.monotonic()
+            if ":coder" in request.session_id:
+                return _resp("done")
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    t0 = time.monotonic()
+    outcome = await WishWorkflowRunner(
+        _SlowPlanProvider(), WishWorkflowConfig(workspace_root=tmp_path)
+    ).run("/wish review src/mod.py", session_id="s-par")
+    assert outcome.stage_metrics["0_recon"]["calls"] == 0
+    assert outcome.stage_metrics["1_planner"]["calls"] == 1
+    assert outcome.stage_metrics["0_recon"]["wall_s"] >= 0.18
+    assert outcome.stage_metrics["1_planner"]["wall_s"] >= 0.18
+    # Concurrent: 0.2s recon || 0.2s planner finishes in ~0.2s, NOT >= 0.4s!
+    assert (marks[0] - t0) < 0.35
+
+
+def test_wish_prompts_round3_edge_cases(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("x = 1\n")
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github" / "ci.yml").write_text("name: ci\n")
+
+    # Trailing Mermaid block MUST NOT be corrupted by strip_outer_md_fence.
+    doc = "# T\n\n```mermaid\nflowchart LR\n  A --> B\n```"
+    assert strip_outer_md_fence(doc) == doc
+    assert strip_outer_md_fence(f"```markdown\n{doc}\n```") == doc
+
+    # Planner JSON with trailing prose `{braces}` parses cleanly.
+    txt = 'Plan: {"shards":[{"file":"a.py","extreme_lens":"L"}]} note {x}'
+    sl = parse_json_slices(txt, key="shards", defaults=[("a.py", "D", "V")])
+    assert sl[0][1] == "L"
+
+    # split_roi_orders resists prefix collision & stops before ## ROI_STATS.
+    roi = (
+        "## FILE: src/a.py_x.py\nwrong\n"
+        "## FILE: src/a.py\nright\n## ROI_STATS\n{}"
+    )
+    assert split_roi_orders(roi, ["src/a.py"], {})["src/a.py"] == "right"
+
+    # Trailing space after /wish -> empty body; dotfiles kept; dedupe works.
+    assert is_wish_prompt("/wish ")
+    assert parse_wish_request("/wish ").body == ""
+    assert clean_workspace_files(tmp_path, [".github/ci.yml"]) == [
+        ".github/ci.yml"
+    ]
+    req = parse_wish_request(
+        "/wish review src/a.py ./src/a.py src//a.py", workspace_root=tmp_path
+    )
+    assert req.target_files == ("src/a.py",)
+
+
+async def test_wish_airlock_empty_set_and_no_bash_for_writers(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.py").write_text("x = 1\n")
+    empty_reg = build_wish_tool_registry(
+        tmp_path,
+        WishToolScope(allow_write=True, allowed_write_paths=frozenset()),
+    )
+    denied = await empty_reg.execute(
+        ToolCall("w0", "write", "{}"),
+        {"path": "a.py", "content": "x = 2\n"},
+        session_id="w0",
+        turn=1,
+        step=1,
+        cancel=asyncio.Event(),
+    )
+    assert denied.is_error  # type: ignore[union-attr]
+    assert "airlock" in denied.content  # type: ignore[union-attr]
+
+    async def _noop(_line: str) -> None:
+        return None
+
+    prov = _ScriptedCodeProvider()
+    ctx = WishRunCtx(
+        WishWorkflowConfig(workspace_root=tmp_path),
+        prov, prov, WishMeter(), "s-air", asyncio.Event(), _noop, {},
+    )
+    a_path = frozenset({(tmp_path / "a.py").resolve()})
+    coder_sc = ctx.scope("coder1", paths=a_path)
+    assert coder_sc.allow_write is True and coder_sc.allow_bash is False
+    ver_sc = ctx.scope("ver1")
+    assert ver_sc.allow_write is False and ver_sc.allow_bash is True
+
+
+async def test_verify_gate_empty_files_bits_scan_error_and_match_boundary(
+    tmp_path: Path,
+) -> None:
+    from nika.wish_gates import _match_test
+
+    rep_empty = await run_verify_gate_async(tmp_path, files=[])
+    assert not rep_empty.passed
+
+    (tmp_path / "bits.toml").write_text('min_version = "0.7.1"\n')
+    (tmp_path / "broken.js").write_text("function {{{ invalid\n")
+    rep_bad_js = await run_verify_gate_async(tmp_path, files=["broken.js"])
+    assert not rep_bad_js.passed and "BITS:" in rep_bad_js.summary
+
+    assert _match_test("ops", "test_loops") is False
+    assert _match_test("app", "test_approval") is False
+    assert _match_test("doc_lint", "test_wiki_feishu_doclint_hardening") is True
+    assert _match_test("db", "test_db") is True
+
+
+async def test_feishu_wish_newline_and_case_insensitive() -> None:
+    class _DummySched:
+        async def apply_control(self, action: Any) -> dict[str, Any]:
+            del action
+            return {"ok": True}
+
+    nl_pass = await handle_feishu_slash_command(
+        "/wish\n# 我的文章\n正文",
+        thread_key="feishu:dm:2",
+        actor_id="u1",
+        scheduler=_DummySched(),
+    )
+    assert nl_pass is None
+    up_usage = await handle_feishu_slash_command(
+        "/WISH",
+        thread_key="feishu:dm:2",
+        actor_id="u1",
+        scheduler=_DummySched(),
+    )
+    assert up_usage == WISH_USAGE_TEXT
+    up_pass = await handle_feishu_slash_command(
+        "/WISH 优化性能",
+        thread_key="feishu:dm:2",
+        actor_id="u1",
+        scheduler=_DummySched(),
+    )
+    assert up_pass is None
+
+
+def test_web_slash_router_wish_case_insensitive() -> None:
+    script = (
+        f"import {{ SlashCommandRouter }} from '{_STATIC}slash_commands.js';\n"
+        "const r = new SlashCommandRouter({}, { notify: () => {}, "
+        "slashCommands: () => [] });\n"
+        "process.stdout.write(JSON.stringify("
+        "[r.execute('/WISH'), r.execute('/WISH foo')]));\n"
+    )
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        check=True, capture_output=True, text=True,
+    )
+    assert json.loads(proc.stdout) == ["handled", False]
+
+
+async def test_doc_polish_kv_prefix_cache_shares_system_doc_prefix() -> None:
+    seen_ax: list[tuple[str, str]] = []
+
+    class _CaptureDocProvider(_DocProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            if ":ax" in request.session_id:
+                seen_ax.append((
+                    request.messages[0].content or "",
+                    request.messages[1].content or "",
+                ))
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    raw_doc = "# 长文原稿\n" + ("核心内容段。" * 40)
+    await WishWorkflowRunner(_CaptureDocProvider()).run(
+        f"/wish 润色这篇文档\n\n{raw_doc}", session_id="s-kv"
+    )
+    assert len(seen_ax) == 3
+    assert len({sp for sp, _ in seen_ax}) == 1
+    prefixes = [up.split("\n\n---\n分身#")[0] for _, up in seen_ax]
+    assert len(set(prefixes)) == 1 and raw_doc in prefixes[0]
+
+
+async def test_worker_turn_failed_isolated_as_shard_error(
+    tmp_path: Path,
+) -> None:
+    class _ErrProvider:
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt, cancel
+            raise ProviderError("HTTP 401 unauthorized", retryable=False)
+
+    async def _noop(_line: str) -> None:
+        return None
+
+    prov = _ErrProvider()
+    ctx = WishRunCtx(
+        WishWorkflowConfig(workspace_root=tmp_path),
+        prov, prov, WishMeter(), "s-fail", asyncio.Event(), _noop, {},
+    )
+    w_coro = ctx.worker(
+        tmp_path, "ver1", sp="sys", prompt="check",
+        scope=ctx.scope("ver1"), max_steps=2,
+    )
+
+    async def _ok() -> str:
+        return "sibling_ok"
+
+    outs = await ctx.fanout("ver_iso", [w_coro, _ok()])
+    assert outs[0].startswith("[SHARD_ERROR] RuntimeError:")
+    assert "401" in outs[0] and outs[1] == "sibling_ok"
+
+
+async def test_wish_flaky_emit_and_empty_doc_and_all_shard_short_circuit(
+    tmp_path: Path,
+) -> None:
+    async def _broken_emit(_line: str) -> None:
+        raise ConnectionError("feishu 429")
+
+    ok = await WishWorkflowRunner(_DocProvider()).run(
+        "/wish 润色\n\n# 标题\n见 https://example.com/a",
+        session_id="s-flaky", emit_progress=_broken_emit,
+    )
+    assert ok.gate_passed is True
+
+    class _EmptyDocProv(_DocProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            if request.session_id.endswith((":doc_exec", ":doc_lint_fix")):
+                return _resp("")
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    empty_out = await WishWorkflowRunner(_EmptyDocProv()).run(
+        "/wish 润色\n\n# 原稿\n内容", session_id="s-empty"
+    )
+    assert empty_out.gate_passed is False and "# 原稿" in empty_out.final_text
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "x.py").write_text("x = 1\n")
+
+    class _AllHuntFailProv(_ScriptedCodeProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            if ":wk" in request.session_id:
+                raise ProviderError("down", retryable=False)
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    fail_p = _AllHuntFailProv()
+    res = await WishWorkflowRunner(
+        fail_p, WishWorkflowConfig(workspace_root=tmp_path)
+    ).run("/wish review src/x.py", session_id="s-allfail")
+    assert res.gate_passed is False and "全部分片失败" in res.final_text
+    assert not any(":roi" in s for s in fail_p.seen_sids)
+
+
+async def test_same_stem_tfile_nested_tests_stream_and_warm_http_reuse(
+    tmp_path: Path,
+) -> None:
+    from nika.wish_gates import _resolve_tests, numbered_source
+    from nika.wish_mode import _CodePipeline
+    from nika.wish_prompts import WishRequest
+
+    (tmp_path / "src" / "a").mkdir(parents=True)
+    (tmp_path / "src" / "b").mkdir(parents=True)
+    (tmp_path / "tests" / "unit").mkdir(parents=True)
+    (tmp_path / "src" / "auth.py").write_text("a\nb\nc\nd\n")
+    (tmp_path / "tests" / "unit" / "test_auth.py").write_text(
+        "def test_ok() -> None:\n    assert True\n"
+    )
+    assert numbered_source(tmp_path, "src/auth.py", start=2, max_lines=2) == (
+        "L2: b\nL3: c"
+    )
+    assert _resolve_tests(tmp_path, ["src/auth.py"], (), "skip") == [
+        "tests/unit/test_auth.py"
+    ]
+
+    async def _noop(_line: str) -> None:
+        return None
+
+    prov = _ScriptedCodeProvider()
+    ctx = WishRunCtx(
+        WishWorkflowConfig(workspace_root=tmp_path),
+        prov, prov, WishMeter(), "s-st", asyncio.Event(), _noop, {},
+    )
+    req = WishRequest(
+        "review", "code_audit", ("src/a/utils.py", "src/b/utils.py")
+    )
+    pipe = _CodePipeline(ctx, tmp_path, req)
+    assert pipe._tfile("src/a/utils.py") != pipe._tfile("src/b/utils.py")
+
+    base = OpenAIProvider(
+        model_id="m", base_url="http://127.0.0.1:9/v1", api_key="k"
+    )
+    warm = await base._clients.client()
+    ov, owns = tier_provider(base, "off")
+    assert isinstance(ov, OpenAIProvider) and ov.http_client is warm
+    assert owns is False
+    await close_tiered_provider(ov, owns_overlay=owns)
+    assert not warm.is_closed
+    await base.close()
+
+
+def test_round6_prompts_git_maxfiles_case_planner_and_roi(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "hook.py").write_text("x = 1\n")
+    for nm in ("a.md", "b.md", "c.toml", "d.yml", "README.MD", "App.PY"):
+        (tmp_path / nm).write_text("x = 1\n")
+
+    assert clean_workspace_files(tmp_path, [".git/hook.py"]) == []
+    r_code = parse_wish_request(
+        "/wish 参照 a.md b.md c.toml d.yml 优化 App.PY",
+        workspace_root=tmp_path, max_files=4,
+    )
+    assert r_code.domain == "code_perf" and r_code.target_files == ("App.PY",)
+    r_md = parse_wish_request("/wish 润色 README.MD", workspace_root=tmp_path)
+    assert r_md.domain == "doc_polish" and r_md.target_files == ("README.MD",)
+
+    plan = '{"shards":[{"file":"`./src/a.py`","extreme_lens":"LOCK"}]}'
+    sl = parse_json_slices(
+        plan, key="shards", defaults=[("src/a.py", "D", "V")]
+    )
+    assert sl[0][1] == "LOCK"
+
+    roi = "### FILE：src/a.py:\nfix lock\n### DEFERRED\nlater"
+    assert split_roi_orders(roi, ["src/a.py"], {})["src/a.py"] == "fix lock"
+
+
+async def test_round6_gates_airlock_verify_atomic_write_clip_cancel(
+    tmp_path: Path,
+) -> None:
+    from nika.wish_gates import _clip, _run_cmd
+
+    f1 = (tmp_path / "a.py").resolve()
+    f2 = (tmp_path / "b.py").resolve()
+    f1.write_text("x = 1\n")
+    f2.write_text("import os\ny = 2\n")
+    reg = build_wish_tool_registry(
+        tmp_path,
+        WishToolScope(allow_write=True, allowed_write_paths=frozenset({f1})),
+    )
+    wr = await reg.execute(
+        ToolCall("w1", "write", "{}"),
+        {"path": "a.py", "content": "x = 42\n"},
+        session_id="w1", turn=1, step=1, cancel=asyncio.Event(),
+    )
+    assert not wr.is_error  # type: ignore[union-attr]
+    assert f1.read_text() == "x = 42\n"
+    leftovers = await asyncio.to_thread(lambda: list(tmp_path.glob(".wish_*")))
+    assert not leftovers
+
+    # verify_gate MUST NOT run ruff --fix on b.py outside shard airlock!
+    bad_g = await reg.execute(
+        ToolCall("g1", "verify_gate", "{}"),
+        {"files": ["b.py"]},
+        session_id="w1", turn=1, step=2, cancel=asyncio.Event(),
+    )
+    assert bad_g.is_error  # type: ignore[union-attr]
+    assert "airlock" in bad_g.content  # type: ignore[union-attr]
+    assert "import os" in f2.read_text()
+
+    clipped = _clip("FIRST_ERR" + ("x" * 2000) + "LAST_SUM")
+    assert "FIRST_ERR" in clipped and "LAST_SUM" in clipped
+
+    ev = asyncio.Event()
+    ev.set()
+    with pytest.raises(asyncio.CancelledError):
+        await _run_cmd(tmp_path, ["true"], WishToolScope(cancel=ev))
+
+
+async def test_round6_timeout_cancel_race_and_outer_task_cancel(
+    tmp_path: Path,
+) -> None:
+    class _SlowSleepProv:
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt
+            cancel.set()
+            await asyncio.sleep(0.3)
+            return _resp("late")
+
+    wrapped = SlidingGateContextProvider(
+        _SlowSleepProv(), WishMeter(), timeout_s=0.05
+    )
+    req = CandidateRequest("s1", 1, 1, (Message("user", "hi"),), ())
+    with pytest.raises(asyncio.CancelledError):
+        await wrapped.complete(req, attempt=1, cancel=asyncio.Event())
+
+    class _SleepToolProv:
+        async def complete(
+            self, request: CandidateRequest, *,
+            attempt: int, cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt, cancel
+            return _resp(tool_calls=(
+                ToolCall("b1", "bash", '{"command":"sleep 30"}'),
+            ))
+
+    async def _noop(_line: str) -> None:
+        return None
+
+    prov = _SleepToolProv()
+    ctx = WishRunCtx(
+        WishWorkflowConfig(workspace_root=tmp_path),
+        prov, prov, WishMeter(), "s-outer", asyncio.Event(), _noop, {},
+    )
+    t0 = time.monotonic()
+    task = asyncio.create_task(ctx.worker(
+        tmp_path, "ver1", sp="sys", prompt="sleep",
+        scope=ctx.scope("ver1"), max_steps=2,
+    ))
+    await asyncio.sleep(0.15)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (time.monotonic() - t0) < 2.0
+
+
+async def test_round6_taskgroup_unwrap_and_stage3_short_circuit(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "m.py").write_text("x = 1\n")
+
+    class _PlanBoom(_ScriptedCodeProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            if request.session_id.endswith(":planner"):
+                raise ProviderError("HTTP 503", retryable=False)
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    with pytest.raises(ProviderError, match="HTTP 503"):
+        await WishWorkflowRunner(
+            _PlanBoom(), WishWorkflowConfig(workspace_root=tmp_path)
+        ).run("/wish review src/m.py", session_id="s-eg")
+
+    class _VerBoom(_ScriptedCodeProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            if ":ver" in request.session_id:
+                raise ProviderError("ver down", retryable=False)
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    vp = _VerBoom()
+    out = await WishWorkflowRunner(
+        vp, WishWorkflowConfig(workspace_root=tmp_path)
+    ).run("/wish review src/m.py", session_id="s-vb")
+    assert out.gate_passed is False
+    assert not any(":roi" in s for s in vp.seen_sids)
+
+
+async def test_round6_general_empty_synth_and_scheduler_ws_and_palette(
+    tmp_path: Path,
+) -> None:
+    class _EmptyGen(_GenWishProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            if request.session_id.endswith(":gen_synth"):
+                return _resp("")
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    res = await WishWorkflowRunner(_EmptyGen()).run(
+        "/wish 设计异步调度系统", session_id="s-eg2"
+    )
+    assert res.gate_passed is False and "分片队列" in res.final_text
+
+    allowed = tmp_path / "allowed"
+    sub = allowed / "repo"
+    outside = tmp_path / "outside"
+    sub.mkdir(parents=True)
+    outside.mkdir()
+    sched, ledger, _ = _make_wish_scheduler(tmp_path, _GenWishProvider())
+    try:
+        sched._deps = SchedulerDeps(
+            ledger=ledger,
+            store=InMemoryEventStore(),
+            provider=_GenWishProvider(),
+            runtime=NikaToolRuntime(),
+            packs=sched._deps.packs,
+            feishu_transport=_FakeFeishu(),  # type: ignore[arg-type]
+            outbound_roots=(allowed,),
+        )
+        assert sched._resolve_wish_workspace("repo") == sub.resolve()
+        assert sched._resolve_wish_workspace(str(outside)) is None
+        assert sched._resolve_wish_workspace("../outside") is None
+    finally:
+        await sched.close()
+        await ledger.close()
+
+
+def test_round6_web_root_palette_contains_wish() -> None:
+    script = (
+        f"import {{ buildRootCommands }} from '{_STATIC}palette_items.js';\n"
+        "const items = buildRootCommands(() => ({}), { startWish: () => {} });\n"
+        "process.stdout.write(JSON.stringify("
+        "items.some((i) => i.hint === '/wish')));\n"
+    )
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        check=True, capture_output=True, text=True,
+    )
+    assert json.loads(proc.stdout) is True

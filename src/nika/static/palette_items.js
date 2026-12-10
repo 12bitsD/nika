@@ -47,52 +47,34 @@ export function buildRootCommands(getContext, actions) {
   const ctx = getContext();
   const archLabel = ctx.showArchived ? '隐藏已归档会话' : '显示已归档会话';
   return [
+    { section: '命令', label: '新建会话', hint: '/new', run: actions.newSession },
+    { label: '许愿模式', hint: '/wish', run: actions.startWish },
     {
-      section: '命令',
-      label: '新建会话',
-      hint: '/new',
-      run: actions.newSession,
-    },
-    {
-      label: '浏览全部会话',
-      hint: '/sessions',
+      label: '浏览全部会话', hint: '/sessions',
       run: () => actions.openPalette('sessions'),
     },
     {
-      label: '切换界面主题',
-      hint: ctx.theme,
+      label: '切换界面主题', hint: ctx.theme,
       run: () => actions.openPalette('theme'),
     },
     {
-      label: '指定执行分身',
-      hint: ctx.specialist,
+      label: '指定执行分身', hint: ctx.specialist,
       run: () => actions.openPalette('agent'),
     },
     {
-      label: '设置目标代码仓',
-      hint: ctx.workspace || '本地',
+      label: '设置目标代码仓', hint: ctx.workspace || '本地',
       run: actions.focusWorkspace,
     },
     {
-      label: '切换当前分身模型',
-      hint: '/model',
+      label: '切换当前分身模型', hint: '/model',
       run: () => actions.openPalette('model'),
     },
     {
-      label: '按来源筛选会话',
-      hint: ctx.sourceFilter || '全部',
+      label: '按来源筛选会话', hint: ctx.sourceFilter || '全部',
       run: () => actions.openPalette('source'),
     },
-    {
-      label: archLabel,
-      hint: '归档',
-      run: actions.toggleArchived,
-    },
-    {
-      label: '归档当前会话',
-      hint: '/archive',
-      run: actions.archiveCurrent,
-    },
+    { label: archLabel, hint: '归档', run: actions.toggleArchived },
+    { label: '归档当前会话', hint: '/archive', run: actions.archiveCurrent },
     { label: '退出登录', hint: '', run: actions.doLogout },
   ];
 }

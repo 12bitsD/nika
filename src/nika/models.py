@@ -178,20 +178,23 @@ def configured_model_alias(config: NikaConfig, specialist: str) -> str:
     return next(iter(config.models), DEFAULT_MODEL_ALIAS)
 
 
-def _overlay_backend_params(
+def overlay_backend_params(
     backend: ModelProvider,
     extra: Mapping[str, Any],
 ) -> ModelProvider:
+    """Clone an OpenAIProvider with merged default_parameters."""
     if not extra or not isinstance(backend, OpenAIProvider):
         return backend
     merged = {**backend.default_parameters, **extra}
+    owner = getattr(backend, "_clients", None)
+    shared_http = backend.http_client or getattr(owner, "_owned", None)
     return OpenAIProvider(
         model_id=backend.model_id,
         base_url=backend.base_url,
         api_key=backend.api_key,
         default_parameters=merged,
         timeout_seconds=backend.timeout_seconds,
-        http_client=backend.http_client,
+        http_client=shared_http,
     )
 
 
@@ -613,7 +616,7 @@ class RoutingModelProvider:
             key = id(backend)
             cached = self._param_overlays.get(key)
             if cached is None:
-                cached = _overlay_backend_params(
+                cached = overlay_backend_params(
                     backend, self._extra_parameters
                 )
                 self._param_overlays[key] = cached
