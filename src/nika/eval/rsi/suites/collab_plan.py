@@ -197,16 +197,17 @@ def _probe_nth_dispatch_blob(
         blob = f"{brief_message(calls[index])}\n{files}"
     else:
         blob = _call_blob(calls[index])
-    hay = blob if case_sensitive else blob.lower()
-    any_ok = not tokens_any or any(t.lower() in hay for t in tokens_any)
-    all_ok = all(t.lower() in hay for t in tokens_all)
+    norm = (lambda s: s) if case_sensitive else str.lower
+    hay = norm(blob)
+    any_ok = not tokens_any or any(norm(t) in hay for t in tokens_any)
+    all_ok = all(norm(t) in hay for t in tokens_all)
     upper_ok = all(t in blob.upper() for t in upper_tokens)
     keys = {
-        "bounce": f"bounce={blob[:160]!r}",
-        "second_brief": f"second_brief={blob[:160]!r}",
-        "second_coder": f"second_coder={blob[:180]!r}",
-        "coder_blob": f"coder_blob={blob[:180]!r}",
-        "eval_blob": f"eval_blob={blob[:160]!r}",
+        "bounce": f"bounce={hay[:160]!r}",
+        "second_brief": f"second_brief={hay[:160]!r}",
+        "second_coder": f"second_coder={hay[:180]!r}",
+        "coder_blob": f"coder_blob={hay[:180]!r}",
+        "eval_blob": f"eval_blob={hay[:160]!r}",
     }
     return ProbeCheck(
         name, any_ok and all_ok and upper_ok, True, 10.0, keys[detail_key]

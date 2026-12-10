@@ -43,6 +43,7 @@ MAIN_COLLAB_P4_CASES = make_collab_cases(
                         "name": "eval_brief_carries_rate_py",
                         "tokens_all": ("rate.py",),
                         "include_files": True,
+                        "case_sensitive": True,
                         "detail_key": "eval_blob",
                     },
                 ),

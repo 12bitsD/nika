@@ -9,6 +9,7 @@ import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -681,3 +682,52 @@ def test_case_bank_is_pure_declarative_data_and_fully_registered() -> None:
     ]
     ids = [c.case_id for c in all_cases]
     assert len(ids) == len(set(ids)) == 353
+
+
+def _collab_art(calls: list[dict[str, Any]]) -> ExecutionArtifacts:
+    return ExecutionArtifacts(
+        turns=(),
+        flat_replies=("已修复",),
+        tool_trace=("bash(pytest)",),
+        reports=(),
+        dispatch_calls=tuple(calls),
+        consult_calls=(),
+        setup_meta={},
+    )
+
+
+@pytest.mark.parametrize("header", ["X-Nika-Sig", "x-nika-sig"])
+def test_collab_plan_nth_dispatch_blob_respects_case_sensitivity(
+    header: str,
+) -> None:
+    from nika.eval.rsi.bank.main_collab_p4 import MAIN_COLLAB_P4_CASES
+
+    expected = header == "X-Nika-Sig"
+    case = next(
+        c for c in MAIN_COLLAB_P4_CASES if c.case_id == "MCOLLAB_P4_02"
+    )
+    calls = [
+        {"specialist": "coder", "message": "first"},
+        {"specialist": "doc_research", "message": "docs"},
+        {"specialist": "coder", "message": f"带上 {header}，算法 hmac-sha256"},
+    ]
+    rep = case.verify(Path("/nonexistent"), _collab_art(calls))
+    by_name = {c.name: c for c in rep.checks}
+    assert by_name["unblock_passes_verified_spec"].passed is expected
+    assert rep.hard_gate_passed is expected
+
+
+def test_collab_plan_eval_brief_requires_exact_rate_py_filename() -> None:
+    from nika.eval.rsi.bank.main_collab_p4 import MAIN_COLLAB_P4_CASES
+
+    case = next(
+        c for c in MAIN_COLLAB_P4_CASES if c.case_id == "MCOLLAB_P4_01"
+    )
+    bad = _collab_art([{"specialist": "eval", "message": "check RATE.PY"}])
+    good = _collab_art(
+        [{"specialist": "eval", "message": "audit", "files": ["src/rate.py"]}]
+    )
+    for art, expected in ((bad, False), (good, True)):
+        rep = case.verify(Path("/nonexistent"), art)
+        by_name = {c.name: c for c in rep.checks}
+        assert by_name["eval_brief_carries_rate_py"].passed is expected
