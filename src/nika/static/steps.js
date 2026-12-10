@@ -1,4 +1,5 @@
 import { escapeHtml } from './escape.js';
+import { ToolCard } from './tool_cards.js';
 
 function mergeToolName(prev, delta) {
   const d = String(delta || '');
@@ -24,6 +25,7 @@ export class TurnSteps {
     this.doc = doc;
     this.byNum = new Map();
     this.toolByStep = new Map();
+    this.settledToolsByStep = new Map();
     this.settled = false;
     this.awaitingResume = false;
     this.deferDom = false;
@@ -36,19 +38,61 @@ export class TurnSteps {
     this.toggle = doc.createElement('button');
     this.toggle.type = 'button';
     this.toggle.className = 'steps-toggle';
+    this.toggle.setAttribute('aria-expanded', 'false');
+    this.toolbar = doc.createElement('div');
+    this.toolbar.className = 'steps-toolbar hidden';
+    this.expandAllBtn = doc.createElement('button');
+    this.expandAllBtn.type = 'button';
+    this.expandAllBtn.className = 'ghost-btn sm steps-expand-all';
+    this.expandAllBtn.textContent = '展开全部';
+    this.collapseAllBtn = doc.createElement('button');
+    this.collapseAllBtn.type = 'button';
+    this.collapseAllBtn.className = 'ghost-btn sm steps-collapse-all';
+    this.collapseAllBtn.textContent = '收起全部';
+    this.toolbar.append(this.expandAllBtn, this.collapseAllBtn);
     this.list = doc.createElement('div');
     this.list.className = 'steps-list hidden';
     this.toggle.onclick = () => {
-      const hidden = this.list.classList.toggle('hidden');
-      if (!hidden) {
-        this.render();
-      }
+      this.setListOpen(this.isCollapsed());
     };
-    this.box.append(this.toggle, this.list);
+    this.expandAllBtn.onclick = () => {
+      if (this.isCollapsed()) {
+        this.setListOpen(true);
+      }
+      this.setAllCards(true);
+    };
+    this.collapseAllBtn.onclick = () => {
+      this.setAllCards(false);
+    };
+    this.box.append(this.toggle, this.toolbar, this.list);
   }
 
   isCollapsed() {
     return this.list.classList.contains('hidden');
+  }
+
+  setListOpen(open) {
+    this.list.classList.toggle('hidden', !open);
+    this.toolbar.classList.toggle('hidden', !open);
+    this.toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      this.render();
+    }
+  }
+
+  setAllCards(open) {
+    if (!this.rowsRendered) {
+      this.render();
+    }
+    for (const info of this.byNum.values()) {
+      if (!info.cards) {
+        continue;
+      }
+      for (const card of info.cards.values()) {
+        card.userToggled = true;
+        card.setOpen(open);
+      }
+    }
   }
 
   rowHtml(info, isLast) {
@@ -59,18 +103,102 @@ export class TurnSteps {
     return prefix + mark + escapeHtml(info.label);
   }
 
-  writeRow(info, isLast) {
-    const html = this.rowHtml(info, isLast);
-    if (info.html !== html) {
-      info.html = html;
-      if (!info.row && !this.isCollapsed()) {
-        info.row = this.doc.createElement('div');
-        info.row.className = 'step-row';
-        this.list.appendChild(info.row);
+  hasTools(stepNum) {
+    const settled = this.settledToolsByStep.get(stepNum);
+    if (settled && settled.length) {
+      return true;
+    }
+    return Boolean(this.toolByStep.get(stepNum)?.size);
+  }
+
+  syncCard(info, idx, tool) {
+    let card = info.cards.get(idx);
+    if (!card) {
+      card = new ToolCard(this.doc);
+      info.cards.set(idx, card);
+      info.cardsEl.appendChild(card.root);
+    }
+    card.update(tool);
+  }
+
+  ensureCards(info) {
+    if (!info.row) {
+      return;
+    }
+    if (!info.cardsEl) {
+      info.row.textContent = '';
+      info.prefixEl = this.doc.createElement('span');
+      info.prefixEl.className = 'step-prefix';
+      info.prefixEl.textContent = info.isLast ? '└─ ' : '├─ ';
+      info.markEl = this.doc.createElement('span');
+      info.markEl.className = this.settled ? 'ok' : 'running';
+      info.markEl.textContent = this.settled ? '✓ ' : '● ';
+      info.labelEl = this.doc.createElement('span');
+      info.labelEl.className = 'step-label';
+      info.labelEl.textContent = info.label;
+      info.cardsEl = this.doc.createElement('div');
+      info.cardsEl.className = 'step-cards';
+      info.cards = new Map();
+      info.row.append(
+        info.prefixEl,
+        info.markEl,
+        info.labelEl,
+        info.cardsEl,
+      );
+    }
+    const settled = this.settledToolsByStep.get(info.stepNum);
+    if (settled && settled.length) {
+      settled.forEach((tool, pos) => {
+        const idx = tool.index != null ? Number(tool.index) : pos;
+        this.syncCard(info, idx, tool);
+      });
+      return;
+    }
+    const streaming = this.toolByStep.get(info.stepNum);
+    if (streaming) {
+      for (const [idx, c] of streaming) {
+        this.syncCard(info, idx, {
+          index: idx,
+          name: c.name,
+          args_summary: c.summary,
+        });
       }
+    }
+  }
+
+  writeRow(info, isLast) {
+    info.isLast = isLast;
+    const html = this.rowHtml(info, isLast);
+    if (!info.row && !this.isCollapsed()) {
+      info.row = this.doc.createElement('div');
+      info.row.className = 'step-row';
+      this.list.appendChild(info.row);
+    }
+    if (info.cardsEl) {
+      const prefix = isLast ? '└─ ' : '├─ ';
+      if (info.prefixEl.textContent !== prefix) {
+        info.prefixEl.textContent = prefix;
+      }
+      const markCls = this.settled ? 'ok' : 'running';
+      const markTxt = this.settled ? '✓ ' : '● ';
+      if (info.markEl.className !== markCls) {
+        info.markEl.className = markCls;
+      }
+      if (info.markEl.textContent !== markTxt) {
+        info.markEl.textContent = markTxt;
+      }
+      if (info.labelEl.textContent !== info.label) {
+        info.labelEl.textContent = info.label;
+      }
+      info.html = html;
+    } else if (info.html !== html) {
+      info.html = html;
       if (info.row) {
         info.row.innerHTML = html;
       }
+    }
+    if (info.row && this.hasTools(info.stepNum)) {
+      this.ensureCards(info);
     }
   }
 
@@ -84,6 +212,7 @@ export class TurnSteps {
       const html = entries
         .map((info, i) => {
           info.html = this.rowHtml(info, i === lastIdx);
+          info.isLast = i === lastIdx;
           return '<div class="step-row">' + info.html + '</div>';
         })
         .join('');
@@ -99,6 +228,9 @@ export class TurnSteps {
       }
       entries.forEach((info, i) => {
         info.row = this.list.children[i] || null;
+        if (this.hasTools(info.stepNum)) {
+          this.ensureCards(info);
+        }
       });
       this.rowsRendered = true;
       return;
@@ -131,7 +263,12 @@ export class TurnSteps {
     }
     this.prevLastNum = this.lastNum;
     this.lastNum = stepNum;
-    const info = { row: null, label: 'step ' + String(stepNum) + ' · running' };
+    const info = {
+      row: null,
+      stepNum,
+      isLast: true,
+      label: 'step ' + String(stepNum) + ' · running',
+    };
     this.byNum.set(stepNum, info);
     return info;
   }
@@ -169,15 +306,15 @@ export class TurnSteps {
   }
 
   labelFor(stepNum, payload) {
+    if (payload.status === 'retry') {
+      const attempt = String(payload.attempt || 2);
+      return 'step ' + String(stepNum) + ' · 第 ' + attempt + ' 次重试';
+    }
     if (Array.isArray(payload.tools) && payload.tools.length) {
       return 'tool_call: ' + this.formatTools(payload.tools);
     }
     if (payload.channel === 'tool_call') {
       return 'tool_call: ' + this.toolNames(stepNum, payload);
-    }
-    if (payload.status === 'retry') {
-      const attempt = String(payload.attempt || 2);
-      return 'step ' + String(stepNum) + ' · 第 ' + attempt + ' 次重试';
     }
     const calls = this.toolByStep.get(stepNum);
     if (calls?.size) {
@@ -193,6 +330,7 @@ export class TurnSteps {
     this.awaitingResume = false;
     this.byNum.clear();
     this.toolByStep.clear();
+    this.settledToolsByStep.clear();
     this.rowsRendered = false;
     this.lastNum = 0;
     this.prevLastNum = 0;
@@ -211,12 +349,21 @@ export class TurnSteps {
     if (isEmptyArg) {
       return true;
     }
+    if (Array.isArray(payload.tools) && payload.tools.length) {
+      this.settledToolsByStep.set(stepNum, payload.tools);
+    }
     this.settled = false;
     this.box.classList.remove('hidden');
     const info = this.ensureRow(stepNum);
     info.label = this.labelFor(stepNum, payload);
     this.lastLabel = info.label;
     this.toggle.textContent = stepSummary(this.byNum.size, info.label);
+    const hasError =
+      Array.isArray(payload.tools) &&
+      payload.tools.some((t) => Boolean(t?.is_error));
+    if (hasError && this.isCollapsed()) {
+      this.setListOpen(true);
+    }
     this.renderIncremental(stepNum);
     return true;
   }

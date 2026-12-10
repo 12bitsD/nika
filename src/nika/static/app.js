@@ -105,6 +105,15 @@ class NikaApp {
       activeAgent: () => this.agentBar.focus,
       activeSession: () => this.agentBar.activeSessionId(),
       onQueueEvent: (ev) => this.queueBar?.onEvent(ev),
+      api: (url, opt) => this.api(url, opt),
+      currentThread: () => this.nav.curThread,
+      onSwitchSpecialist: (spec) => this.agentBar?.switchTo(spec),
+      onFileChip: (file) => {
+        const clip = globalThis.navigator?.clipboard;
+        if (clip && typeof clip.writeText === 'function') {
+          void Promise.resolve(clip.writeText(file)).catch(() => {});
+        }
+      },
     });
     this.promptNav = new PromptNavigator(
       doc,

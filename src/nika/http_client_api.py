@@ -34,6 +34,9 @@ from .fork_ops import (
     ForkValidationError,
     fork_thread,
 )
+from .dispatch_view import dispatch_preview, recover_dispatch_brief
+from .error_view import redact_display_text
+from .events import _clip
 from .history_view import (
     HISTORY_TURN_WINDOW,
     load_windowed_events,
@@ -78,21 +81,38 @@ if TYPE_CHECKING:
 
 def _turn_wire_dict(task: Any) -> dict[str, Any]:
     limit = 2000 if task.kind == TaskKind.INGRESS else 800
+    full_preview = task_prompt_preview(task, limit=1_048_576)
+    prompt_truncated = len(full_preview) > limit
+    summary = redact_display_text(str(task.summary or "").strip())
     out: dict[str, Any] = {
         "task_id": task.task_id,
         "session_id": task.session_id,
         "kind": task.kind.value,
         "sender": sender_kind(task).value,
-        "prompt": task_prompt_preview(task, limit=limit),
+        "prompt": redact_display_text(task_prompt_preview(task, limit=limit)),
+        "prompt_truncated": prompt_truncated,
         "specialist": str(task.specialist),
         "created_at": task.created_at,
+        "updated_at": task.updated_at,
         "status": task.status.value,
+        "parent_task_id": task.parent_task_id or "",
+        "origin_call_id": task.origin_call_id or "",
+        "report_status": (
+            task.report_status.value if task.report_status else ""
+        ),
+        "summary_preview": summary[:400],
     }
     if (
         task.status == TaskStatus.FAILED
         and task.summary in QUEUE_TOMBSTONE_MARKERS
     ):
         out["queue_state"] = task.summary
+    if task.kind == TaskKind.DISPATCH:
+        out["dispatch"] = dispatch_preview(
+            task.prompt,
+            mode="async" if task.async_wait else "sync",
+            truncated=prompt_truncated,
+        )
     return out
 
 
@@ -518,6 +538,74 @@ class ClientThreadApi:
             },
             headers=headers,
         )
+
+    async def _dispatch_detail(self, task: TaskRecord) -> dict[str, Any]:
+        mode = "async" if task.async_wait else "sync"
+        parent_id = task.parent_task_id or ""
+        origin_call_id = task.origin_call_id or ""
+        if not parent_id or not origin_call_id or self._deps.ledger is None:
+            return recover_dispatch_brief(
+                (),
+                origin_call_id=origin_call_id,
+                fallback_prompt=task.prompt,
+                mode=mode,
+            )
+        parent = await self._deps.ledger.get_task(parent_id)
+        sched_deps = getattr(self._deps.scheduler, "_deps", None)
+        store = getattr(sched_deps, "store", None)
+        if parent is None or store is None:
+            return recover_dispatch_brief(
+                (),
+                origin_call_id=origin_call_id,
+                fallback_prompt=task.prompt,
+                mode=mode,
+            )
+        events = await store.load_surface(parent.session_id)
+        return recover_dispatch_brief(
+            events,
+            origin_call_id=origin_call_id,
+            fallback_prompt=task.prompt,
+            mode=mode,
+        )
+
+    async def get_task_detail(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        tk = str(request.path_params["thread_key"])
+        task_id = str(request.path_params["task_id"])
+        task = await deps.ledger.get_task(task_id)
+        if task is None or task.thread_key != tk:
+            return JSONResponse({"error": "task_not_found"}, status_code=404)
+        prompt, prompt_clipped, _ = _clip(task.prompt, 64 * 1024)
+        summary, _, _ = _clip(str(task.summary or ""), 32 * 1024)
+        payload: dict[str, Any] = {
+            "ok": True,
+            "task_id": task.task_id,
+            "thread_key": tk,
+            "session_id": task.session_id,
+            "kind": task.kind.value,
+            "specialist": str(task.specialist),
+            "status": task.status.value,
+            "report_status": (
+                task.report_status.value if task.report_status else ""
+            ),
+            "parent_task_id": task.parent_task_id or "",
+            "origin_call_id": task.origin_call_id or "",
+            "created_at": task.created_at,
+            "updated_at": task.updated_at,
+            "prompt": prompt,
+            "prompt_truncated": prompt_clipped,
+            "summary": summary,
+        }
+        if task.kind == TaskKind.DISPATCH:
+            payload["dispatch"] = await self._dispatch_detail(task)
+        return JSONResponse(payload)
 
     async def post_message(self, request: Request) -> Response:
         deps = self._deps
@@ -1038,6 +1126,11 @@ class ClientThreadApi:
                 "/api/threads/{thread_key:path}/fork",
                 self.post_fork,
                 methods=["POST"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/tasks/{task_id}",
+                self.get_task_detail,
+                methods=["GET"],
             ),
             Route(
                 "/api/threads/{thread_key:path}/control",

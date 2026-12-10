@@ -174,7 +174,17 @@ class _EventCompactor:
             idx = int(p.get("index") or 0)
             self.tool_steps[(ev.task_id, snum, idx)] = ev
         else:
-            self.state_steps[(ev.task_id, snum)] = ev
+            key = (ev.task_id, snum)
+            prev = self.state_steps.get(key)
+            if (
+                prev is not None
+                and prev.payload.get("tools")
+                and not p.get("tools")
+            ):
+                ev = replace(
+                    ev, payload={**p, "tools": prev.payload["tools"]}
+                )
+            self.state_steps[key] = ev
 
     def add_delta(self, ev: OutputEvent) -> None:
         snum = int(ev.payload.get("step") or 0)

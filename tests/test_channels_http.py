@@ -1500,7 +1500,7 @@ async def test_thread_history_includes_card_dispatch_turns(
             assert resp.status_code == 200
             body = resp.json()
             assert len(body["events"]) == 1
-            assert body["turns"] == [
+            expected_turns = [
                 {
                     "task_id": parent.task_id,
                     "session_id": parent.session_id,
@@ -1522,6 +1522,11 @@ async def test_thread_history_includes_card_dispatch_turns(
                     "status": "queued",
                 },
             ]
+            assert len(body["turns"]) == len(expected_turns)
+            for expected, actual in zip(
+                expected_turns, body["turns"], strict=True
+            ):
+                assert expected.items() <= actual.items()
     finally:
         await ledger.close()
 
