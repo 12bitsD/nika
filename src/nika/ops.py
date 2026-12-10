@@ -6,11 +6,14 @@ import argparse
 import asyncio
 import getpass
 import json
+import logging
 import os
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import warnings
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
@@ -41,6 +44,7 @@ from .daemon.assembly import (
     ConfiguredServeRuntime,
     _build_routing_provider_graph,
     _FailClosedTransport,
+    _feishu_allowlist,
     _select_feishu_transport,
     _serve_available_tool_names,
     _tool_backend_hint,
@@ -57,10 +61,12 @@ from .eval.runner import (
     load_provider_settings,
 )
 from .extensions import FilesystemExtensionEngine
-from .feishu import FeishuTransport
+from .feishu import FeishuTransport, LarkApiFeishuTransport
 from .packs import load_specialist_packs
 from .scheduler import NikaScheduler, SchedulerDeps
 from .tools import NikaToolRuntime
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -138,7 +144,18 @@ async def _check_serve_assembly(
     provider: ModelProvider | None = None
     provider_http: httpx.AsyncClient | None = None
     try:
-        _select_feishu_transport(cfg, merged_env)
+        feishu_tx, feishu_creds = _select_feishu_transport(cfg, merged_env)
+        feishu_enabled = isinstance(feishu_tx, LarkApiFeishuTransport)
+        feishu_allow = _feishu_allowlist(cfg, feishu_creds, merged_env)
+        warnings_out: list[str] = []
+        if feishu_enabled and not feishu_allow:
+            warn_msg = (
+                "Feishu transport is active but the allowlist is empty; "
+                "set [feishu].owner_open_id, NIKA_FEISHU_OWNER_OPEN_ID, "
+                "or allowlist, otherwise all inbound messages will be ignored"
+            )
+            logger.warning(warn_msg)
+            warnings_out.append(warn_msg)
         configured = build_configured_serve_runtime(
             repo_root=repo_root,
             cfg=cfg,
@@ -178,12 +195,13 @@ async def _check_serve_assembly(
                     for alias, entry in cfg.models.items()
                     if entry.vision
                 ),
-                "feishu_enabled": cfg.feishu.credentials_source != "none",
+                "feishu_enabled": feishu_enabled,
                 "outbound_roots": [
                     str(cfg.workspace.scratch_root),
                     *(str(r) for r in cfg.workspace.roots),
                 ],
             },
+            **({"warnings": warnings_out} if warnings_out else {}),
         }
     finally:
         if provider is not None:
@@ -262,8 +280,12 @@ def _cmd_status(
     memory_head: Callable[[Path | None], str] = _memory_git_head,
 ) -> int:
     """Print structured JSON runtime health: DB, usage, and memory."""
-    del env
-    cfg_path = Path(ns.config).expanduser() if ns.config else None
+    cfg_arg = str(getattr(ns, "config", "") or "").strip()
+    cfg_path = (
+        Path(cfg_arg).expanduser()
+        if cfg_arg
+        else _CliEnv(env).home.config_path
+    )
     cfg = load_nika_config(cfg_path)
     db_path = Path(ns.db).expanduser() if ns.db else cfg.runtime.db_path
     day = datetime.now(UTC).strftime("%Y-%m-%d")
@@ -300,11 +322,21 @@ def _cmd_status(
 def _cmd_auth(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     """Initialize or reset single-user Web/PWA auth.json (0o600)."""
     home = ensure_nika_home(Path(ns.home))
-    password = (
-        str(ns.password or "").strip()
-        or _CliEnv(env).auth_password
-        or getpass.getpass("Nika Web password/PIN (min 6 chars): ")
-    )
+    password = str(ns.password or "").strip() or _CliEnv(env).auth_password
+    if not password:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                password = getpass.getpass(
+                    "Nika Web password/PIN (min 6 chars): "
+                )
+        except (EOFError, getpass.GetPassWarning):
+            print(
+                "error: interactive password prompt requires a TTY; "
+                "set NIKA_AUTH_PASSWORD or pass --password",
+                file=sys.stderr,
+            )
+            return 1
     if len(password) < 6:
         raise ValueError("Password/PIN must be at least 6 characters")
     auth_file = write_auth_hash(home / "auth.json", password)

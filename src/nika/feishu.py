@@ -1354,6 +1354,16 @@ class FeishuAdapter:
         self._transport = transport
         self._im_settings_store = im_settings_store
 
+    def configure(
+        self,
+        *,
+        allowlist: frozenset[str],
+        transport: FeishuTransport | None,
+    ) -> None:
+        """Refresh allowlist and outbound transport in place on hot reload."""
+        self._allowlist = frozenset(x.strip() for x in allowlist if x.strip())
+        self._transport = transport
+
     async def _ack_receipt(self, message_id: str) -> None:
         if (
             self._transport is not None
