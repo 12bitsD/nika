@@ -115,7 +115,7 @@ class RunQueue:
         try:
             await self._run_turn(task, input_id)
         finally:
-            self._pending_steers.pop(task.task_id, None)
+            self.pop_steers(task.task_id)
             self.notify_settled(task.task_id)
 
     def _settle_journal(self, task_id: str) -> None:

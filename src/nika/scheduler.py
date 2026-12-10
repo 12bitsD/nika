@@ -667,6 +667,7 @@ class NikaScheduler:
             )
         )
         await self._emit_task_started(followup)
+        position = max(2, await self._queue_position(followup))
         await self._emit_state_sync(
             thread_key=envelope.thread_key,
             task=followup,
@@ -674,7 +675,7 @@ class NikaScheduler:
             source=envelope.source,
             detail={
                 "specialist": str(followup.specialist),
-                "queue_position": await self._queue_position(followup),
+                "queue_position": position,
             },
         )
         self._runs.ensure_task(followup)
