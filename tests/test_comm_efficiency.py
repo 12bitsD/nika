@@ -778,17 +778,16 @@ async def test_ledger_hot_paths_use_composite_indexes_and_returning(
 
 
 async def test_ledger_wal_fast_reader_skips_thread_hop_and_sees_writes(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: Any
 ) -> None:
     from collections.abc import Callable
 
     ledger = NikaLedger(tmp_path / "fast_read.db")
-    submits = 0
+    submits: list[int] = []
     orig_submit = ledger._submit
 
     async def _counting(fn: Callable[[], Any]) -> Any:
-        nonlocal submits
-        submits += 1
+        submits.append(1)
         return await orig_submit(fn)
 
     try:
@@ -803,7 +802,7 @@ async def test_ledger_wal_fast_reader_skips_thread_hop_and_sees_writes(
             )
         )
         assert dec.task is not None
-        ledger._submit = _counting  # type: ignore[method-assign]
+        monkeypatch.setattr(ledger, "_submit", _counting)
         got = await ledger.get_task(dec.task.task_id)
         thread = await ledger.get_thread("web:fr")
         queue = await ledger.list_specialist_queue("coder")
@@ -812,7 +811,7 @@ async def test_ledger_wal_fast_reader_skips_thread_hop_and_sees_writes(
         assert thread is not None and thread.thread_key == "web:fr"
         assert [t.task_id for t in queue] == [dec.task.task_id]
         assert latest is not None and latest.task_id == dec.task.task_id
-        assert submits == 0, f"hot reads offloaded {submits} times"
+        assert len(submits) == 0, f"hot reads offloaded {len(submits)} times"
     finally:
         await ledger.close()
 
@@ -875,7 +874,7 @@ async def test_ledger_close_is_exception_safe_and_idempotent(
 
 
 async def test_envelope_and_team_queue_use_single_snapshot_reads(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: Any
 ) -> None:
     from collections.abc import Callable
 
@@ -961,23 +960,22 @@ async def test_envelope_and_team_queue_use_single_snapshot_reads(
             )
             expected_lines.append(f"- #{idx} [等待中] {sender}")
 
-        reads = 0
+        reads: list[int] = []
         orig_fast = ledger._read_fast
 
         async def _counting_fast(fn: Callable[[Any], Any]) -> Any:
-            nonlocal reads
-            reads += 1
+            reads.append(1)
             return await orig_fast(fn)
 
-        ledger._read_fast = _counting_fast  # type: ignore[method-assign]
+        monkeypatch.setattr(ledger, "_read_fast", _counting_fast)
         from nika.message_context import build_turn_envelope
 
         env = await build_turn_envelope(ledger, active, thread)
-        env_reads = reads
-        reads = 0
+        env_reads = len(reads)
+        reads.clear()
         team_out = await _handle_queue(ledger)
-        team_reads = reads
-        ledger._read_fast = orig_fast  # type: ignore[method-assign]
+        team_reads = len(reads)
+        monkeypatch.setattr(ledger, "_read_fast", orig_fast)
 
         assert env_reads == 1, f"envelope did {env_reads} reads"
         assert team_reads == 1, f"team queue did {team_reads} reads"
@@ -1036,7 +1034,7 @@ async def test_team_queue_snapshot_defers_payload_fetch_and_strips_ws(
 
 
 async def test_startup_window_steer_ingest_returns_without_50ms_poll(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: Any
 ) -> None:
     storage = build_ledger_store(tmp_path / "fast_steer.db")
     provider = _ScriptedMainCoderProvider()
@@ -1071,7 +1069,7 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
                 )
             )
             orig_drain = sched._drain_initial_prompt
-            activation_waits = 0
+            activation_waits: list[int] = []
             orig_wait = sched._await_loop_activation_steer
 
             async def _slow_drain(task: TaskRecord) -> str:
@@ -1080,13 +1078,16 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
                     await asyncio.sleep(0.01)
                 return body
 
-            async def _count_wait(*args: object, **kwargs: object) -> bool:
-                nonlocal activation_waits
-                activation_waits += 1
-                return await orig_wait(*args, **kwargs)  # type: ignore[arg-type]
+            async def _count_wait(
+                task: TaskRecord, tagged: str, event_id: str
+            ) -> bool:
+                activation_waits.append(1)
+                return await orig_wait(task, tagged, event_id)
 
-            sched._drain_initial_prompt = _slow_drain  # type: ignore[method-assign]
-            sched._await_loop_activation_steer = _count_wait  # type: ignore[method-assign]
+            monkeypatch.setattr(sched, "_drain_initial_prompt", _slow_drain)
+            monkeypatch.setattr(
+                sched, "_await_loop_activation_steer", _count_wait
+            )
             try:
                 tk = "web:fast_steer"
                 await sched.ingest(
@@ -1124,7 +1125,7 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
                     )
                 )
                 elapsed_ms = (time.perf_counter() - t0) * 1000
-                assert activation_waits == 1
+                assert len(activation_waits) == 1
                 assert elapsed_ms < 250.0, f"steer took {elapsed_ms:.2f}ms"
                 tasks_now = await storage.ledger.list_tasks_for_thread(tk)
                 followups = [
@@ -1456,11 +1457,79 @@ async def test_real_wish_turn_requeues_followup_and_binds_active_task(
         await storage.close()
 
 
+def _long_step_drafts(t: int, s: int) -> list[Any]:
+    from nextloop import EventType, NewEvent, SurfaceOp
+
+    cid = f"c_{t}_{s}"
+    tool = "edit" if s == 2 else "bash"
+    args = (
+        {"path": f"src/m_{t}.py", "old_text": "a", "new_text": "b"}
+        if tool == "edit"
+        else {"command": f"echo {s}"}
+    )
+    bad = t == 40 and s == 12
+    return [
+        NewEvent(EventType.STEP_START, t, s),
+        NewEvent(
+            EventType.TOOL_CALL,
+            t,
+            s,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "call_id": cid,
+                "name": tool,
+                "arguments": json.dumps(args),
+            },
+        ),
+        NewEvent(
+            EventType.TOOL_RESULT,
+            t,
+            s,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "call_id": cid,
+                "outcome": {
+                    "kind": "completed",
+                    "content": "rc=1" if bad else "ok " * 500,
+                    "is_error": bad,
+                },
+            },
+        ),
+    ]
+
+
+def _long_turn_drafts(t: int, steer: str) -> list[Any]:
+    from nextloop import EventType, NewEvent, SurfaceOp
+
+    drafts: list[Any] = [
+        NewEvent(EventType.TURN_START, t, 0),
+        NewEvent(
+            EventType.USER_MESSAGE,
+            t,
+            0,
+            surface_op=SurfaceOp.APPEND,
+            payload={"message": {"role": "user", "content": steer}},
+        ),
+    ]
+    for s in range(1, 13):
+        drafts.extend(_long_step_drafts(t, s))
+    if t == 40:
+        drafts.append(
+            NewEvent(
+                EventType.USER_MESSAGE,
+                t,
+                3,
+                surface_op=SurfaceOp.APPEND,
+                payload={"message": {"role": "user", "content": steer}},
+            )
+        )
+    drafts.append(NewEvent(EventType.TURN_END, t, 13))
+    return drafts
+
+
 async def test_long_session_telemetry_projects_only_target_turn_slice(
     tmp_path: Path,
 ) -> None:
-    from nextloop import EventType, NewEvent, SurfaceOp
-
     from nika.message_context import USER_STEER_PREFIX
     from nika.team_ops import (
         _extract_user_interventions,
@@ -1475,74 +1544,10 @@ async def test_long_session_telemetry_projects_only_target_turn_slice(
     epoch, seq, _ = await store.attach_writer(sid, force=True)
     drafts = []
     for t in range(1, 41):
-        drafts.append(NewEvent(EventType.TURN_START, t, 0))
         steer = f"{USER_STEER_PREFIX}\n旧插话" if t == 3 else f"task {t}"
         if t == 40:
             steer = f"{USER_STEER_PREFIX}\n最新插话只改 A"
-        drafts.append(
-            NewEvent(
-                EventType.USER_MESSAGE,
-                t,
-                0,
-                surface_op=SurfaceOp.APPEND,
-                payload={"message": {"role": "user", "content": steer}},
-            )
-        )
-        for s in range(1, 13):
-            cid = f"c_{t}_{s}"
-            tool = "edit" if s == 2 else "bash"
-            args = (
-                {"path": f"src/m_{t}.py", "old_text": "a", "new_text": "b"}
-                if tool == "edit"
-                else {"command": f"echo {s}"}
-            )
-            bad = t == 40 and s == 12
-            drafts.append(NewEvent(EventType.STEP_START, t, s))
-            drafts.append(
-                NewEvent(
-                    EventType.TOOL_CALL,
-                    t,
-                    s,
-                    surface_op=SurfaceOp.APPEND,
-                    payload={
-                        "call_id": cid,
-                        "name": tool,
-                        "arguments": json.dumps(args),
-                    },
-                )
-            )
-            drafts.append(
-                NewEvent(
-                    EventType.TOOL_RESULT,
-                    t,
-                    s,
-                    surface_op=SurfaceOp.APPEND,
-                    payload={
-                        "call_id": cid,
-                        "outcome": {
-                            "kind": "completed",
-                            "content": "rc=1" if bad else "ok " * 500,
-                            "is_error": bad,
-                        },
-                    },
-                )
-            )
-        if t == 40:
-            drafts.append(
-                NewEvent(
-                    EventType.USER_MESSAGE,
-                    t,
-                    3,
-                    surface_op=SurfaceOp.APPEND,
-                    payload={
-                        "message": {
-                            "role": "user",
-                            "content": f"{USER_STEER_PREFIX}\n最新插话只改 A",
-                        }
-                    },
-                )
-            )
-        drafts.append(NewEvent(EventType.TURN_END, t, 13))
+        drafts.extend(_long_turn_drafts(t, steer))
     await store.append(sid, epoch, seq + 1, drafts)
     events = list(await store.load_surface(sid))
     try:
@@ -1638,7 +1643,10 @@ async def test_recovery_resumes_detached_async_child_and_wakes_main(
                 main_task = await storage.ledger.get_latest_card_agent(
                     tk, "main"
                 )
-                if main_task is not None and main_task.status == TaskStatus.DONE:
+                if (
+                    main_task is not None
+                    and main_task.status == TaskStatus.DONE
+                ):
                     break
                 await asyncio.sleep(0)
             assert main_task is not None and main_task.status == TaskStatus.DONE

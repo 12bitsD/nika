@@ -15,7 +15,7 @@ import asyncio
 import logging
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, assert_never
@@ -168,6 +168,38 @@ MESSAGE_PEER_SPEC = ToolSpec(
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _is_within_roots(cand: Path, roots: Sequence[Path]) -> bool:
+    return cand.is_dir() and any(
+        cand == r or r in cand.parents for r in roots
+    )
+
+
+def _resolve_unrooted_workspace(raw_ws: str) -> Path | None:
+    if not raw_ws:
+        return None
+    direct = Path(raw_ws).expanduser()
+    return direct.resolve() if direct.is_dir() else None
+
+
+def _resolve_wish_workspace_path(
+    raw_ws: str, roots: Sequence[Path]
+) -> Path | None:
+    if not roots:
+        return _resolve_unrooted_workspace(raw_ws)
+    if raw_ws:
+        raw_p = Path(raw_ws).expanduser()
+        if ".." in raw_p.parts:
+            return None
+        if raw_p.is_absolute():
+            cand = raw_p.resolve()
+            return cand if _is_within_roots(cand, roots) else None
+    for r in roots:
+        cand = (r / raw_ws).resolve() if raw_ws else r
+        if _is_within_roots(cand, roots):
+            return cand
+    return None
 
 
 def _lookup_pack(
@@ -707,8 +739,8 @@ class NikaScheduler:
         steered = await self._loop.steer(
             task.session_id, tagged, input_id=envelope.event_id
         )
-        can_activate = (
-            task.status == TaskStatus.RUNNING and not is_wish_prompt(task.prompt)
+        can_activate = task.status == TaskStatus.RUNNING and (
+            not is_wish_prompt(task.prompt)
         )
         if not steered and can_activate:
             steered = await self._await_loop_activation_steer(
@@ -1035,26 +1067,7 @@ class NikaScheduler:
 
     def _resolve_wish_workspace(self, raw_ws: str) -> Path | None:
         roots = [r.expanduser().resolve() for r in self._deps.outbound_roots]
-        if not roots:
-            if not raw_ws:
-                return None
-            direct = Path(raw_ws).expanduser()
-            return direct.resolve() if direct.is_dir() else None
-        if raw_ws:
-            raw_p = Path(raw_ws).expanduser()
-            if ".." in raw_p.parts:
-                return None
-            if raw_p.is_absolute():
-                cand = raw_p.resolve()
-                ok = cand.is_dir() and any(
-                    cand == r or r in cand.parents for r in roots
-                )
-                return cand if ok else None
-        for r in roots:
-            cand = (r / raw_ws).resolve() if raw_ws else r
-            if cand.is_dir() and (cand == r or r in cand.parents):
-                return cand
-        return None
+        return _resolve_wish_workspace_path(raw_ws, roots)
 
     def _load_wish_doc_prompts(self) -> tuple[str, str]:
         doc_pack = _lookup_pack(self._deps.packs, SpecialistId.DOC_RESEARCH)
