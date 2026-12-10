@@ -10,6 +10,7 @@ Spec / Ownership:
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -30,7 +31,10 @@ from nextloop.events.project import (
     make_working_context_message,
 )
 
+from .attachments import AttachmentStore
+from .contracts import TaskKind, TaskStatus
 from .db import NikaLedger
+from .fork_ops import ForkError, fork_thread
 from .ledger_records import (
     ThreadTitleMatch,
     display_thread_title,
@@ -133,23 +137,26 @@ def _format_title_matches(matches: Sequence[ThreadTitleMatch]) -> str:
     return "\n".join(lines)
 
 
-async def _resolve_session_id_by_title(
+async def _resolve_thread_match_by_title(
     ledger: NikaLedger, title: str
-) -> str:
+) -> ThreadTitleMatch:
     matches = await ledger.search_threads_by_title(title, limit=5)
     if not matches:
         raise ValueError(f"未找到名为「{title}」的会话")
     exact = [m for m in matches if m.title == title]
-    chosen: ThreadTitleMatch | None = None
-    if exact:
-        chosen = exact[0]
-    elif len(matches) == 1:
-        chosen = matches[0]
+    chosen = exact[0] if exact else (matches[0] if len(matches) == 1 else None)
     if chosen is None:
         raise ValueError(
             f"「{title}」匹配到多个会话，请精确指定：\n"
             + _format_title_matches(matches)
         )
+    return chosen
+
+
+async def _resolve_session_id_by_title(
+    ledger: NikaLedger, title: str
+) -> str:
+    chosen = await _resolve_thread_match_by_title(ledger, title)
     if not chosen.session_id:
         raise ValueError(f"会话「{chosen.title}」还没有可读取的对话记录")
     return chosen.session_id
@@ -255,6 +262,69 @@ def _update_working_context(content: str) -> Completed:
     return Completed("WorkingContext updated.", additional_messages=(msg,))
 
 
+def _latest_settled_task_id(tasks: Sequence[Any]) -> str:
+    terminal = {
+        TaskStatus.DONE.value,
+        TaskStatus.FAILED.value,
+        TaskStatus.INTERRUPTED.value,
+    }
+    settled = [
+        str(t.task_id)
+        for t in tasks
+        if t.kind == TaskKind.INGRESS
+        and t.parent_task_id is None
+        and t.status.value in terminal
+    ]
+    return settled[-1] if settled else ""
+
+
+async def _fork_session(
+    ledger: NikaLedger,
+    store: EventStore,
+    attachments: AttachmentStore | None,
+    current_session_id: str,
+    operation_id: str | None,
+    *,
+    title: str = "",
+    target_title: str = "",
+) -> Completed:
+    cleaned = normalize_custom_title(title) if title.strip() else ""
+    if target_title.strip():
+        match = await _resolve_thread_match_by_title(
+            ledger, target_title.strip()
+        )
+        tk = match.thread.thread_key
+        anchor = ""
+    else:
+        task = await ledger.get_task_by_session(current_session_id)
+        if task is None:
+            raise ValueError("无法确定当前会话，请提供 target_title")
+        tk = task.thread_key
+        anchor = _latest_settled_task_id(
+            await ledger.list_tasks_for_thread(tk)
+        )
+        if not anchor:
+            raise ValueError("当前会话还没有已结束的轮次，暂时无法分叉")
+    call_id = operation_id or uuid.uuid4().hex
+    try:
+        result = await fork_thread(
+            ledger,
+            store,
+            attachments,
+            thread_key=tk,
+            anchor_task_id=anchor,
+            title=cleaned,
+            idempotency_key=f"session_ctl_fork:{current_session_id}:{call_id}",
+        )
+    except ForkError as exc:
+        raise ValueError(f"分叉失败（{exc}）") from exc
+    child_sid = result.session_map.get(current_session_id, "")
+    suffix = f" | session_id={child_sid}" if child_sid else ""
+    return Completed(
+        f"已分叉会话「{result.title}」 | thread_key={result.thread_key}{suffix}"
+    )
+
+
 SESSION_CTL_ACTION_SCHEMA = ActionSchema(
     field="action",
     actions={
@@ -305,6 +375,18 @@ SESSION_CTL_ACTION_SCHEMA = ActionSchema(
                 },
             },
         ),
+        "fork": ActionSpec(
+            properties={
+                "title": {
+                    "type": "string",
+                    "description": "新分支会话标题（20 字以内，可选）",
+                },
+                "target_title": {
+                    "type": "string",
+                    "description": "要分叉的目标会话标题；留空分叉当前会话最近已结束轮次",
+                },
+            },
+        ),
         "working_context": ActionSpec(
             properties={
                 "content": {
@@ -319,7 +401,7 @@ SESSION_CTL_ACTION_SCHEMA = ActionSchema(
 SESSION_CTL_SPEC = ToolSpec(
     name="session_ctl",
     description=(
-        "按标题查找、查看或重命名会话（标题≤20字，与会话 ID 绑定），"
+        "按标题查找、查看、重命名或分叉会话（标题≤20字，与会话 ID 绑定），"
         "或设置当前会话的工作上下文"
     ),
     parameters={
@@ -332,11 +414,12 @@ SESSION_CTL_SPEC = ToolSpec(
                     "find",
                     "inspect",
                     "rename",
+                    "fork",
                     "working_context",
                 ],
                 "description": (
                     "recent 查列表，find 按名查找，inspect 看详情，"
-                    "rename 重命名，working_context 设上下文"
+                    "rename 重命名，fork 分叉会话，working_context 设上下文"
                 ),
             },
             "session_id": {
@@ -346,11 +429,11 @@ SESSION_CTL_SPEC = ToolSpec(
             "query": {"type": "string", "description": "find 时的标题关键字"},
             "title": {
                 "type": "string",
-                "description": "inspect 按标题查找，或 rename 的新标题（≤20字）",
+                "description": "inspect 按标题查找，或 rename/fork 的新标题（≤20字）",
             },
             "target_title": {
                 "type": "string",
-                "description": "rename 时要修改的原会话标题（留空改当前会话）",
+                "description": "rename/fork 的目标会话原标题（留空用当前会话）",
             },
             "limit": {"type": "integer", "minimum": 1, "maximum": 20},
             "last_turns": {"type": "integer", "minimum": 1, "maximum": 10},
@@ -365,7 +448,14 @@ SESSION_CTL_SPEC = ToolSpec(
 
 
 def _refine_session_spec(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
-    if args.get("action") in ("working_context", "rename"):
+    action = args.get("action")
+    if action == "fork":
+        return replace(
+            spec,
+            mode=ToolExecutionMode.EXCLUSIVE,
+            effect=ToolEffect.NON_IDEMPOTENT,
+        )
+    if action in ("working_context", "rename"):
         return replace(
             spec,
             mode=ToolExecutionMode.EXCLUSIVE,
@@ -375,7 +465,10 @@ def _refine_session_spec(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
 
 
 def register_session_tools(
-    runtime: NikaToolRuntime, store: EventStore, ledger: NikaLedger
+    runtime: NikaToolRuntime,
+    store: EventStore,
+    ledger: NikaLedger,
+    attachments: AttachmentStore | None = None,
 ) -> None:
     """Register 'session_ctl' onto runtime."""
 
@@ -405,6 +498,16 @@ def register_session_tools(
                 ledger,
                 ctx.session_id,
                 str(args.get("title", "")),
+                target_title=str(args.get("target_title", "")),
+            )
+        if action == "fork":
+            return await _fork_session(
+                ledger,
+                store,
+                attachments,
+                ctx.session_id,
+                ctx.operation_id,
+                title=str(args.get("title", "")),
                 target_title=str(args.get("target_title", "")),
             )
         return _update_working_context(str(args.get("content", "")))

@@ -11,6 +11,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from .attachments import AttachmentStore
 from .contracts import (
     ControlAction,
     ControlActionKind,
@@ -20,6 +21,13 @@ from .contracts import (
     ReplyTarget,
     SpeakerContext,
     TaskKind,
+)
+from .fork_ops import (
+    ForkBoundaryError,
+    ForkBusyError,
+    ForkNotFoundError,
+    ForkValidationError,
+    fork_thread,
 )
 from .history_view import (
     HISTORY_TURN_WINDOW,
@@ -87,6 +95,7 @@ def _thread_wire_dict(row: Any, auto_title: str) -> dict[str, Any]:
         "updated_at": row.updated_at,
         "group_id": row.group_id,
         "sort_order": row.sort_order,
+        "forked_from_thread_key": getattr(row, "forked_from_thread_key", None),
     }
 
 
@@ -608,6 +617,98 @@ class ClientThreadApi:
             )
         return JSONResponse({"ok": True, "thread_key": tk, "group_id": gid})
 
+    async def post_fork(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"ok": False, "error": "ledger_unavailable"}, status_code=503
+            )
+        raw_body, within_limit = await _read_bounded_body(
+            request, _MAX_CLIENT_JSON_BYTES
+        )
+        if not within_limit:
+            return JSONResponse(
+                {"ok": False, "error": "payload_too_large"}, status_code=413
+            )
+        if raw_body.strip():
+            payload, ok = _parse_json_object(raw_body)
+            if not ok:
+                return JSONResponse(
+                    {"ok": False, "error": ERR_INVALID_JSON}, status_code=400
+                )
+        else:
+            payload = {}
+        fields = ("anchor_task_id", "title", "idempotency_key")
+        if any(
+            key in payload and not isinstance(payload[key], str)
+            for key in fields
+        ):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_fork_request"}, status_code=400
+            )
+        store = (
+            deps.scheduler._deps.store if deps.scheduler is not None else None
+        )
+        attachments = (
+            deps.attachments
+            if isinstance(deps.attachments, AttachmentStore)
+            else None
+        )
+        tk = str(request.path_params["thread_key"])
+        try:
+            result = await fork_thread(
+                deps.ledger,
+                store,
+                attachments,
+                thread_key=tk,
+                anchor_task_id=str(payload.get("anchor_task_id", "")),
+                title=str(payload.get("title", "")),
+                idempotency_key=str(payload.get("idempotency_key", "")),
+            )
+        except ForkNotFoundError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=404
+            )
+        except ForkBusyError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=409
+            )
+        except ForkBoundaryError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=422
+            )
+        except ForkValidationError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400
+            )
+        if deps.event_bus is not None and not result.reused:
+            await deps.event_bus.emit(
+                thread_key=result.thread_key,
+                task_id="",
+                session_id="",
+                specialist="",
+                kind="title_updated",
+                payload={
+                    "title": result.title,
+                    "custom_title": result.custom_title,
+                },
+            )
+        return JSONResponse(
+            {
+                "ok": True,
+                "thread_key": result.thread_key,
+                "title": result.title,
+                "custom_title": result.custom_title,
+                "anchor_task_id": result.anchor_task_id,
+                "forked_from_thread_key": tk,
+                "group_id": result.group_id,
+                "reused": result.reused,
+            }
+        )
+
     async def post_control(self, request: Request) -> Response:
         deps = self._deps
         deny = _require_web_auth(deps, request)
@@ -733,6 +834,11 @@ class ClientThreadApi:
             Route(
                 "/api/threads/{thread_key:path}/messages",
                 self.post_message,
+                methods=["POST"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/fork",
+                self.post_fork,
                 methods=["POST"],
             ),
             Route(

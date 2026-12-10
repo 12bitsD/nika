@@ -87,6 +87,10 @@ export function bindNavEvents(doc, actions) {
     writeText(STORAGE_KEYS.sidebar, collapsed ? '1' : '0');
   };
   doc.getElementById('archBtn').onclick = actions.archiveCurrent;
+  const forkBtn = doc.getElementById('forkBtn');
+  if (forkBtn && actions.forkCurrent) {
+    forkBtn.onclick = actions.forkCurrent;
+  }
   doc.getElementById('logoutBtn').onclick = actions.doLogout;
   const mLogout = doc.getElementById('mLogoutBtn');
   if (mLogout) {

@@ -3,7 +3,7 @@
 Spec / Ownership:
 - Owns atomic ingress dedupe, per-thread active_task_id exclusivity, child
   task idempotency (consult_peer unique index), atomic handoff creation,
-  schema migrations (user_version=5), output_events, trace_search_fts,
+  schema migrations (user_version=7), output_events, trace_search_fts,
   schedules, and usage_stats.
 - Never mutates nextloop-owned internal tables (session_events/session_writers).
 """
@@ -205,7 +205,10 @@ CREATE TABLE IF NOT EXISTS threads (
     focus_specialist TEXT NOT NULL DEFAULT 'main',
     custom_title    TEXT NOT NULL DEFAULT '',
     group_id        TEXT REFERENCES thread_groups(group_id) ON DELETE SET NULL,
-    sort_order      INTEGER NOT NULL DEFAULT 0
+    sort_order      INTEGER NOT NULL DEFAULT 0,
+    forked_from_thread_key TEXT,
+    forked_from_task_id TEXT,
+    fork_request_id TEXT
 );
 CREATE INDEX IF NOT EXISTS tasks_thread_specialist_idx
     ON tasks(thread_key, specialist) WHERE kind != 'consult';
@@ -849,6 +852,26 @@ class NikaLedger:
         statements.extend(_THREAD_GROUP_INDEXES_SQL)
         self._run_migration_statements(statements)
 
+    def _migrate_v9_locked(self) -> None:
+        thread_cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(threads)")
+        }
+        statements = [
+            f"ALTER TABLE threads ADD COLUMN {col} TEXT"
+            for col in (
+                "forked_from_thread_key",
+                "forked_from_task_id",
+                "fork_request_id",
+            )
+            if col not in thread_cols
+        ]
+        statements.append(
+            "CREATE UNIQUE INDEX IF NOT EXISTS threads_fork_request_idx "
+            "ON threads(fork_request_id) WHERE fork_request_id IS NOT NULL"
+        )
+        self._run_migration_statements(statements)
+
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
@@ -879,6 +902,8 @@ class NikaLedger:
             self._migrate_v7_locked()
         if version < 8:
             self._migrate_v8_locked()
+        if version < 9:
+            self._migrate_v9_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -886,6 +911,8 @@ class NikaLedger:
         if self._has_legacy_tasks_locked():
             self._run_legacy_migrations_locked(version)
         self._conn.executescript(SCHEMA_SQL)
+        if version < 9:
+            self._migrate_v9_locked()
         if version < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 

@@ -334,7 +334,7 @@ process.stdout.write(JSON.stringify({
         "f10Prevented": True,
         "initialIndex": 0,
         "midIndex": 1,
-        "labels": ["Alpha", "新建分组…", "重命名会话"],
+        "labels": ["Alpha", "新建分组…", "重命名会话", "分叉会话"],
         "moves": [
             {"tk": "web:1", "gid": "g1"},
             {"tk": "web:2", "gid": ""},
