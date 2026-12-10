@@ -84,7 +84,8 @@ from ..wiki import (
     READ_TOOL_SPEC,
     WIKI_TOOL_SPEC,
     WikiMount,
-    register_wiki_tools,
+    register_read_tool,
+    register_wiki_tool,
 )
 from ..wiki_registry import (
     WIKI_LOCATE_SPEC,
@@ -187,14 +188,19 @@ def _select_feishu_transport(
 ) -> tuple[FeishuTransport, FeishuAppCredentials | None]:
     source = cfg.feishu.credentials_source.strip().lower()
     feishu_env = env or {}
+    env_app_id = feishu_env.get("NIKA_FEISHU_APP_ID", "").strip()
+    env_app_secret = feishu_env.get("NIKA_FEISHU_APP_SECRET", "").strip()
+    has_env_app = bool(env_app_id and env_app_secret)
     env_expects_feishu = any(
         feishu_env.get(key, "").strip()
         for key in ("NIKA_FEISHU_ALLOWLIST", "NIKA_OWNER_DM_CHANNEL")
     )
-    if source in ("none", "disabled") and not env_expects_feishu:
+    if source == "disabled" or (
+        source == "none" and not env_expects_feishu and not has_env_app
+    ):
         return (
             _FailClosedTransport(
-                "Feishu is disabled by credentials_source='none'"
+                f"Feishu is disabled by credentials_source='{source}'"
             ),
             None,
         )
@@ -205,8 +211,6 @@ def _select_feishu_transport(
             f"Unsupported feishu.credentials_source '{source}'; "
             "use 'lark_cli', 'recorded', or 'none'"
         )
-    env_app_id = feishu_env.get("NIKA_FEISHU_APP_ID", "").strip()
-    env_app_secret = feishu_env.get("NIKA_FEISHU_APP_SECRET", "").strip()
     if env_app_id and env_app_secret:
         credentials = FeishuAppCredentials(
             app_id=env_app_id,
@@ -475,6 +479,52 @@ async def _log_budget_alert(total: float, warn: float) -> None:
     logger.warning("Daily model budget exceeded: $%.6f >= $%.6f", total, warn)
 
 
+def _unusable_backend_reason(
+    config: NikaConfig, env: Mapping[str, str], specialist: str = "main"
+) -> str:
+    home = config.runtime.home_dir.expanduser()
+    config_path = home / "config.toml"
+    secrets_path = home / "secrets.env"
+    route = config.specialists.get(specialist)
+    explicit = route.model.strip() if route is not None else ""
+    if explicit and explicit not in config.models:
+        return (
+            f"model alias '{explicit}' is not defined in "
+            f"[models.{explicit}] (check {config_path})"
+        )
+    alias = configured_model_alias(config, specialist)
+    seen: set[str] = set()
+    reason = ""
+    while alias and alias not in seen:
+        seen.add(alias)
+        entry = config.models.get(alias)
+        if entry is None:
+            reason = reason or (
+                f"model alias '{alias}' is not defined in [models.{alias}] "
+                f"(add it to {config_path})"
+            )
+            break
+        provider = config.providers.get(entry.provider)
+        if provider is None:
+            reason = reason or (
+                f"model '{alias}' references unknown provider "
+                f"'{entry.provider}' (check {config_path})"
+            )
+        elif not provider.api_key_env.strip():
+            reason = reason or (
+                f"provider '{provider.name}' has no api_key_env configured "
+                f"(check [providers.{provider.name}] in {config_path})"
+            )
+        elif not env.get(provider.api_key_env, "").strip():
+            reason = reason or (
+                f"provider '{provider.name}' is missing API key env "
+                f"'{provider.api_key_env}' (set it in {secrets_path} "
+                "or environment)"
+            )
+        alias = entry.fallback.strip()
+    return reason or f"no models configured for specialist '{specialist}'"
+
+
 def _build_routing_provider_graph(
     config: NikaConfig, env: Mapping[str, str], ledger: NikaLedger
 ) -> tuple[RoutingModelProvider, Callable[[str], ModelProvider]]:
@@ -495,7 +545,10 @@ def _build_routing_provider_graph(
         ),
     )
     if not main.has_usable_backend():
-        raise ValueError("No usable model backend for specialist 'main'")
+        reason = _unusable_backend_reason(config, env)
+        raise ValueError(
+            f"No usable model backend for specialist 'main': {reason}"
+        )
     providers: dict[str, ModelProvider] = {"main": main}
 
     def _resolve(specialist: str) -> ModelProvider:
@@ -521,16 +574,12 @@ def _register_configured_wiki_tools(
     wiki_registry: WikiRegistry | None,
 ) -> None:
     if "work" in cfg.wikis and "personal" in cfg.wikis:
-        register_wiki_tools(
+        register_wiki_tool(
             runtime,
             WikiMount(
                 work=cfg.wikis["work"].root_path,
                 personal=cfg.wikis["personal"].root_path,
                 scratch_roots=(cfg.workspace.scratch_root,),
-            ),
-            extra_read_roots=(
-                *cfg.workspace.roots,
-                cfg.workspace.scratch_root,
             ),
         )
     if wiki_registry is not None:
@@ -620,6 +669,12 @@ def _assemble_serve_tool_runtime(
         ),
         base_env=env,
         device_link=dl_runner,
+    )
+    register_read_tool(
+        runtime,
+        read_roots=(*cfg.workspace.roots, cfg.workspace.scratch_root),
+        scratch_roots=(cfg.workspace.scratch_root,),
+        wiki_repos={name: repo.root_path for name, repo in cfg.wikis.items()},
     )
     _register_configured_wiki_tools(runtime, cfg, wiki_registry)
     _register_configured_feishu_doc_tools(

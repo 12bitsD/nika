@@ -171,7 +171,7 @@ owner_open_id = "ou_你的飞书用户ID"
 allowlist = ["ou_你的飞书用户ID"]
 ```
 
-3. 无桌面的服务器使用：配置文件同样改为读取本机命令行工具登录状态，再把下面三项追加到 ~/.nika/secrets.env。只要检测到应用 ID 和密钥，就会优先走环境变量，不需要安装命令行工具。
+3. 无桌面的服务器使用：直接把下面三项追加到 ~/.nika/secrets.env。只要检测到应用 ID 和密钥，即使配置文件里没开飞书也会自动启用（除非显式把飞书凭证来源设为禁用），不需要安装命令行工具。
 
 ```sh
 NIKA_FEISHU_APP_ID=cli_你的应用ID
@@ -181,13 +181,16 @@ NIKA_FEISHU_OWNER_OPEN_ID=ou_你的飞书用户ID
 
 注意：飞书用户 ID 按应用隔离，同一个账号在不同自建应用下的 ID 不同，可通过飞书命令行工具的用户信息查询，或查看服务启动日志与自检结果拿到正确的 ID。
 
-修改飞书凭证来源或往密钥文件里新增环境变量后，必须重启服务进程才会生效（热加载不会重连飞书，也不会重新读取环境变量）。前台运行可按 Ctrl+C 停掉后重新启动；开机自启服务用下面的命令重启：
+修改飞书凭证来源或往密钥文件里新增环境变量后，执行热加载命令即可重新读取密钥并重连飞书，不用中断正在跑的任务；如果重连失败会保留原连接并记录日志。也可以直接重启服务进程：
 
 ```sh
-# Linux 用户服务
+# 热加载（前台或自启服务通用）
+nika reload
+
+# 或者重启 Linux 用户服务
 systemctl --user restart nika.service
 
-# macOS 启动服务
+# 或者重启 macOS 启动服务
 launchctl kickstart -k gui/$UID/com.nika.daemon
 ```
 
@@ -280,7 +283,7 @@ systemctl --user enable --now nika.service
 | 命令 | 作用 |
 | --- | --- |
 | `nika status` | 查看数据库状态、当日 Token 用量和记忆整理进度 |
-| `nika reload` | 不重启服务，热加载模型路由、知识库和工具配置 |
+| `nika reload` | 不重启服务，热加载模型路由、密钥文件、飞书连接、知识库和工具配置 |
 | `nika backup --out backup.db --memory-dir ~/.nika/memory` | 在线备份数据库（先做完整性校验）并打包记忆仓 |
 | `nika export --out ./traces` | 按分身导出脱敏后的对话记录到指定目录，用于离线评测 |
 | `nika recover` | 离线修复中断的任务状态，只改数据库记录 |
