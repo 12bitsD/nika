@@ -51,7 +51,12 @@ export function createComposerHooks(app) {
       }
     },
     onSlashInput: (val) => app.palette.updateSlash(val),
-    onSettled: () => app.nav.refresh(),
+    onSettled: (tk) => {
+      if (tk) {
+        void app.nav.flushPendingGroup(tk);
+      }
+      void app.nav.refresh();
+    },
     onSent: (label, steered, taskId) => {
       handleSent(app, label, steered, taskId);
     },
