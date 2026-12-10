@@ -261,6 +261,8 @@ class NikaScheduler:
         self._control_locks: dict[str, asyncio.Lock] = {}
         self._active_dispatches: dict[str, set[str]] = {}
         self._wish_cancels: dict[str, asyncio.Event] = {}
+        self._async_children: set[str] = set()
+        self._async_watchers: set[str] = set()
         self._register_orchestration_tools()
 
     @property
@@ -484,10 +486,7 @@ class NikaScheduler:
         )
         self._runs.ensure_task(child)
         if not req.wait:
-            watcher = asyncio.create_task(
-                self._watch_async_child(parent, child)
-            )
-            self._runs.track(watcher)
+            self._track_async_watcher(parent, child)
             return Completed(
                 f"[queued task_id={child.task_id} | specialist={spec_id.value} "
                 f"| queue_position={position}]\n"
@@ -505,30 +504,44 @@ class NikaScheduler:
             self._deps.store, spec_id, settled
         )
 
+    def _track_async_watcher(
+        self, parent: TaskRecord, child: TaskRecord
+    ) -> None:
+        self._async_children.add(child.task_id)
+        if child.task_id in self._async_watchers:
+            return
+        self._async_watchers.add(child.task_id)
+        watcher = asyncio.create_task(self._watch_async_child(parent, child))
+        self._runs.track(watcher)
+
     async def _watch_async_child(
         self, parent: TaskRecord, child: TaskRecord
     ) -> None:
-        settled = await self._runs.wait_settled(child.task_id)
-        spec_id = (
-            child.specialist
-            if isinstance(child.specialist, SpecialistId)
-            else SpecialistId(str(child.specialist))
-        )
-        await self._restore_focus_after_dispatch(
-            parent, spec_id, settled=settled
-        )
-        if settled is None or settled.status == TaskStatus.FAILED:
-            return
-        report = await format_child_report_with_receipt(
-            self._deps.store, spec_id, settled
-        )
-        prompt = (
-            f"[异步回包 | peer_reply_{child.task_id}]\n"
-            f"你之前通过 message_peer(wait=False) 发给 {spec_id.value} 的排队任务"
-            f"（task_id={child.task_id}）已完成：\n{report.content}\n"
-            "请验收后直接向牢大交付/汇总，或推进下一棒。"
-        )
-        await self._deliver_async_reply(parent, child, prompt)
+        try:
+            settled = await self._runs.wait_settled(child.task_id)
+            spec_id = (
+                child.specialist
+                if isinstance(child.specialist, SpecialistId)
+                else SpecialistId(str(child.specialist))
+            )
+            await self._restore_focus_after_dispatch(
+                parent, spec_id, settled=settled
+            )
+            if settled is None or settled.status == TaskStatus.FAILED:
+                return
+            report = await format_child_report_with_receipt(
+                self._deps.store, spec_id, settled
+            )
+            prompt = (
+                f"[异步回包 | peer_reply_{child.task_id}]\n"
+                f"你之前通过 message_peer(wait=False) 发给 {spec_id.value} "
+                f"的排队任务（task_id={child.task_id}）已完成：\n"
+                f"{report.content}\n"
+                "请验收后直接向牢大交付/汇总，或推进下一棒。"
+            )
+            await self._deliver_async_reply(parent, child, prompt)
+        finally:
+            self._async_watchers.discard(child.task_id)
 
     async def _deliver_async_reply(
         self, parent: TaskRecord, child: TaskRecord, prompt: str
@@ -1198,7 +1211,15 @@ class NikaScheduler:
                 await start_fn()
             return await self._loop.run(ctx)
         except asyncio.CancelledError:
-            await self._deps.ledger.set_task_status(task_id, TaskStatus.FAILED)
+            latest = await self._deps.ledger.get_task(task_id)
+            if latest is not None and latest.status not in (
+                TaskStatus.DONE,
+                TaskStatus.NEED_DECISION,
+                TaskStatus.BLOCKED,
+            ):
+                await self._deps.ledger.set_task_status(
+                    task_id, TaskStatus.FAILED
+                )
             raise
         except Exception as exc:
             logger.exception("Turn for task %s crashed", task_id)
@@ -1386,10 +1407,41 @@ class NikaScheduler:
         parents: list[TaskRecord] = []
         for t in running:
             if t.kind == TaskKind.DISPATCH and t.parent_task_id in open_ids:
-                outcomes.append(await self._recover_running_task(t))
+                outcomes.append(await self._recover_and_watch_running(t))
             else:
                 parents.append(t)
         return parents, outcomes
+
+    def _is_detached_async_child(
+        self, task: TaskRecord, parent: TaskRecord | None
+    ) -> bool:
+        if task.kind != TaskKind.DISPATCH or not task.parent_task_id:
+            return False
+        call_id = str(task.origin_call_id or "")
+        if call_id == f"handoff_{task.parent_task_id}" or call_id.startswith(
+            "peer_reply_"
+        ):
+            return False
+        if task.task_id in self._async_children:
+            return True
+        return (
+            parent is not None
+            and parent.specialist == SpecialistId.MAIN
+            and parent.status == TaskStatus.DONE
+            and parent.report_status != ReportStatus.HANDOFF
+        )
+
+    async def _reattach_async_watcher(
+        self, parent: TaskRecord | None, child: TaskRecord
+    ) -> None:
+        if parent is None or not self._is_detached_async_child(child, parent):
+            return
+        reply = await self._deps.ledger.get_child_by_call_id(
+            child.task_id, f"peer_reply_{child.task_id}"
+        )
+        if reply is not None and reply.status == TaskStatus.DONE:
+            return
+        self._track_async_watcher(parent, child)
 
     async def _is_orphaned_dispatch(self, task: TaskRecord) -> bool:
         if task.kind != TaskKind.DISPATCH or not task.parent_task_id:
@@ -1409,10 +1461,19 @@ class NikaScheduler:
                 TaskStatus.NEED_DECISION,
                 TaskStatus.BLOCKED,
             )
+        if self._is_detached_async_child(task, parent):
+            return False
         return parent.status not in (
             TaskStatus.QUEUED,
             TaskStatus.RUNNING,
         )
+
+    async def _resume_and_watch_queued(self, task: TaskRecord) -> int:
+        resumed = await self._resume_queued_online(task)
+        if resumed and task.parent_task_id:
+            parent = await self._deps.ledger.get_task(task.parent_task_id)
+            await self._reattach_async_watcher(parent, task)
+        return int(resumed)
 
     async def _recover_queued(self, *, resume_queued: bool) -> tuple[int, int]:
         remaining = await self._deps.ledger.list_unfinished_tasks()
@@ -1429,11 +1490,20 @@ class NikaScheduler:
                 resumable.append(t)
         if resume_queued:
             resumed = sum(
-                [await self._resume_queued_online(t) for t in resumable]
+                [await self._resume_and_watch_queued(t) for t in resumable]
             )
             return resumed, orphans
         failed = sum([await self._fail_orphan_consult(t) for t in resumable])
         return 0, orphans + failed
+
+    async def _recover_and_watch_running(self, task: TaskRecord) -> str:
+        outcome = await self._recover_running_task(task)
+        if task.parent_task_id:
+            parent = await self._deps.ledger.get_task(task.parent_task_id)
+            latest = await self._deps.ledger.get_task(task.task_id)
+            if latest is not None:
+                await self._reattach_async_watcher(parent, latest)
+        return outcome
 
     async def _recover(self, *, resume_queued: bool) -> RecoverySummary:
         """Two-phase recovery: settle RUNNING tasks, then handle QUEUED."""
@@ -1443,7 +1513,7 @@ class NikaScheduler:
             running, {t.task_id for t in initial}
         )
         outcomes = child_outcomes + [
-            await self._recover_running_task(t) for t in running
+            await self._recover_and_watch_running(t) for t in running
         ]
         redelivered = outcomes.count("redelivered")
         failed = outcomes.count("failed")
