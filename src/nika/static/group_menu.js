@@ -273,6 +273,10 @@ export class GroupMenuController {
       keepFocus: true,
       run: () => this.hooks.onRenameThread?.(tk),
     });
+    items.push({
+      label: '分叉会话',
+      run: () => this.hooks.onForkThread?.(tk),
+    });
     this.open(items, anchor, coords);
   }
 

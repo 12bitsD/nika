@@ -75,6 +75,7 @@ class NikaApp {
       onRunning: (running, label) => this.nav.syncRunningUi(running, label),
       onApproval: (approval) => showApprovalUi(doc, approval),
       onRetry: () => this.actions.runControl({ action: 'retry' }, '重试'),
+      onFork: (taskId) => this.nav.forkThread(this.nav.curThread, taskId),
       onResume: () => this.actions.runControl({ action: 'resume' }, '续跑'),
       onSettled: () => this.nav.refresh(),
       activeAgent: () => this.agentBar.focus,
@@ -142,6 +143,7 @@ class NikaApp {
       onRenameThread: (tk) => {
         this.sidebar.beginRename(this.nav.activeList(), tk);
       },
+      onForkThread: (tk) => this.nav.forkThread(tk),
       onNewInGroup: (gid) => this.nav.newSessionInGroup(gid),
       onRenameGroup: (gid) => {
         this.sidebar.beginGroupRename(this.nav.activeList(), gid);
@@ -468,6 +470,7 @@ class NikaApp {
       openPalette: (mode) => this.palette.open(mode),
       setMobilePage: (p) => this.setMobilePage(p),
       archiveCurrent: () => this.actions.archiveCurrent(),
+      forkCurrent: () => this.nav.forkThread(this.nav.curThread),
       doLogout: () => this.actions.doLogout(),
       toggleArchived: () => this.actions.toggleArchived(),
       selectSource: (src) => this.nav.selectSource(src),

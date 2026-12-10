@@ -28,6 +28,9 @@ export class TurnView {
     this.promptRendered = false;
     this.terminal = false;
     this.finalized = false;
+    this.onFork = null;
+    this.forkBtn = null;
+    this.isTopLevel = true;
 
     this.root = doc.createElement('section');
     this.root.className = 'turn';
@@ -178,6 +181,9 @@ export class TurnView {
       this.finalizeStreaming();
     }
     this.steps.settle(label);
+    if (terminal) {
+      this.markSettled();
+    }
     if (telemetry) {
       if (!this.telemetryEl) {
         this.telemetryEl = this.doc.createElement('div');
@@ -186,6 +192,29 @@ export class TurnView {
       }
       this.telemetryEl.textContent = telemetry;
     }
+  }
+
+  markSettled() {
+    const sysTurn = this.key === '__sys__';
+    if (this.forkBtn || !this.onFork || !this.isTopLevel || sysTurn) {
+      return;
+    }
+    const host = this.userInputs[0]?.el || this.head;
+    if (!host) {
+      return;
+    }
+    const btn = this.doc.createElement('button');
+    btn.type = 'button';
+    btn.className = 'turn-fork-btn';
+    btn.textContent = '分叉';
+    btn.title = '从此轮分叉为新会话';
+    btn.setAttribute('aria-label', '从此轮分叉');
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      void this.onFork(this.key);
+    };
+    host.appendChild(btn);
+    this.forkBtn = btn;
   }
 
   sealSegment(text) {
@@ -266,6 +295,9 @@ export class TurnView {
     el.append(sign, content);
     this.root.insertBefore(el, this.steps.box);
     this.userInputs.push({ el, text: String(text || ''), isSteer });
+    if (this.terminal) {
+      this.markSettled();
+    }
     return true;
   }
 

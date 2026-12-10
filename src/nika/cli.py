@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -97,6 +98,7 @@ from .export import (
 from .export import (
     _write_grouped_jsonl as _write_grouped_jsonl,
 )
+from .fork_ops import fork_thread
 from .models import RoutingModelProvider
 from .ops import (
     _atomic_output as _atomic_output,
@@ -223,6 +225,36 @@ def _cmd_serve(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     )
 
 
+def _cmd_fork(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
+    """Fork a thread (or a settled anchor turn) into an independent branch."""
+    db_path = _resolve_db_path(ns.db, Path(ns.home).expanduser(), env)
+    att_dir = db_path.parent / "attachments"
+    if not att_dir.is_dir():
+        att_dir = Path(ns.home).expanduser() / "attachments"
+    attachments = AttachmentStore(att_dir) if att_dir.is_dir() else None
+
+    async def _run() -> str:
+        ledger = NikaLedger(db_path)
+        store = SQLiteEventStore(str(db_path))
+        try:
+            result = await fork_thread(
+                ledger,
+                store,
+                attachments,
+                thread_key=str(ns.thread_key),
+                anchor_task_id=str(ns.anchor_task_id or ""),
+                title=str(ns.title or ""),
+                idempotency_key=str(ns.idempotency_key or ""),
+            )
+            return result.thread_key
+        finally:
+            store.close()
+            await ledger.close()
+
+    print(asyncio.run(_run()))
+    return 0
+
+
 def _build_parser(env: Mapping[str, str]) -> argparse.ArgumentParser:
     """Build single-source argparse subcommands bound directly to handlers."""
     default_repo = str(Path(__file__).resolve().parents[2])
@@ -270,6 +302,15 @@ def _build_parser(env: Mapping[str, str]) -> argparse.ArgumentParser:
     p_rec.add_argument("--db", default="")
     p_rec.add_argument("--home", default=str(home.root))
     p_rec.set_defaults(handler=_cmd_recover)
+
+    p_fork = sub.add_parser("fork")
+    p_fork.add_argument("thread_key")
+    p_fork.add_argument("--anchor-task-id", default="")
+    p_fork.add_argument("--title", default="")
+    p_fork.add_argument("--idempotency-key", default="")
+    p_fork.add_argument("--db", default="")
+    p_fork.add_argument("--home", default=str(home.root))
+    p_fork.set_defaults(handler=_cmd_fork)
 
     p_srv = sub.add_parser("serve")
     p_srv.add_argument("--repo-root", default=default_repo)

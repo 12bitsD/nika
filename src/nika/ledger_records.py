@@ -22,7 +22,7 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 THREAD_TITLE_MAX = 20
 THREAD_GROUP_NAME_MAX = 20
 APPROVAL_SCOPES = frozenset(ApprovalScope)
@@ -143,6 +143,8 @@ class ThreadRecord:
     custom_title: str = ""
     group_id: str | None = None
     sort_order: int = 0
+    forked_from_thread_key: str | None = None
+    forked_from_task_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -341,6 +343,7 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
 
 
 def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
+    keys = set(row.keys())
     return ThreadRecord(
         thread_key=str(row["thread_key"]),
         source=str(row["source"]),
@@ -357,10 +360,24 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
         updated_at=str(row["updated_at"]),
         focus_specialist=str(row["focus_specialist"]),
         custom_title=str(row["custom_title"] or ""),
-        group_id=str(row["group_id"]) if row["group_id"] else None,
-        sort_order=int(row["sort_order"] or 0)
-        if "sort_order" in set(row.keys())
-        else 0,
+        group_id=(
+            str(row["group_id"])
+            if "group_id" in keys and row["group_id"]
+            else None
+        ),
+        sort_order=(
+            int(row["sort_order"] or 0) if "sort_order" in keys else 0
+        ),
+        forked_from_thread_key=(
+            row["forked_from_thread_key"]
+            if "forked_from_thread_key" in keys
+            else None
+        ),
+        forked_from_task_id=(
+            row["forked_from_task_id"]
+            if "forked_from_task_id" in keys
+            else None
+        ),
     )
 
 

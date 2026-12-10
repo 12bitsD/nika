@@ -190,6 +190,7 @@ export class FeedView {
     }
     this.hideBoot();
     const view = new TurnView(this.doc, key, specialist);
+    view.onFork = (taskId) => this.hooks.onFork?.(taskId);
     if (this.replaying) {
       view.steps.deferDom = true;
     }
@@ -448,6 +449,10 @@ export class FeedView {
         origin: this.originForKind(turn.kind, turn),
       });
     }
+    view.isTopLevel = turn.kind === 'ingress';
+    if (view.isTopLevel && turn.status && !ACTIVE_STATUSES.has(turn.status)) {
+      view.markSettled();
+    }
     return view;
   }
 
@@ -471,6 +476,9 @@ export class FeedView {
   onTaskStarted(ev) {
     const p = ev.payload || {};
     const view = this.ensureTurn(ev.task_id, ev.specialist, ev.session_id);
+    if (p.kind) {
+      view.isTopLevel = p.kind === 'ingress';
+    }
     view.setCreatedAt(p.created_at || ev.created_at);
     if (p.prompt) {
       view.addUserLine(p.prompt, { origin: this.originForKind(p.kind, p) });
@@ -673,6 +681,7 @@ export class FeedView {
     const view = this.ensureEventTurn(ev);
     const text = ev.payload?.text || '';
     this.settleTurn(view, { text, label: 'done' });
+    view.isTopLevel = false;
     if (!this.activeTasks.has(ev.task_id)) {
       this.markInactive(ev.task_id);
     }
