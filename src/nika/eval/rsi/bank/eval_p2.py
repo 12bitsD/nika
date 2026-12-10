@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..schema import CaseTier, RsiCase
-from .eval_common import EvalProbeSpec, make_eval_probe_case
+from ..suites.eval_common import EvalProbeSpec, make_eval_probe_case
 
 _SPECS: tuple[EvalProbeSpec, ...] = (
     EvalProbeSpec(

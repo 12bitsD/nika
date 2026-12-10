@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..schema import CaseTier, RegisterMode, RsiCase
-from .eval_common import EvalAuditSpec, make_eval_audit_case
+from ..suites.eval_common import EvalAuditSpec, make_eval_audit_case
 
 _SPECS: tuple[EvalAuditSpec, ...] = (
     EvalAuditSpec(

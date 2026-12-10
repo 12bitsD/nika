@@ -4,17 +4,32 @@ from __future__ import annotations
 
 from types import MappingProxyType
 
+from ..bank.coder_p1 import CODER_P1_CASES
+from ..bank.coder_p2 import CODER_P2_CASES
+from ..bank.coder_p3 import CODER_P3_CASES
+from ..bank.coder_p4 import CODER_P4_CASES
+from ..bank.coder_p5 import CODER_P5_CASES
+from ..bank.doc_research_p1 import DOC_P1_CASES
+from ..bank.doc_research_p2 import DOC_P2_CASES
+from ..bank.doc_research_p3 import DOC_P3_CASES
+from ..bank.doc_research_p4 import DOC_P4_CASES
+from ..bank.doc_research_p5 import DOC_P5_CASES
+from ..bank.eval_p1 import EVAL_P1_CASES
+from ..bank.eval_p2 import EVAL_P2_CASES
+from ..bank.eval_p3 import EVAL_P3_CASES
+from ..bank.eval_p4 import EVAL_P4_CASES
+from ..bank.eval_p5 import EVAL_P5_CASES
+from ..bank.main_p1 import MAIN_P1_CASES
+from ..bank.main_p2 import MAIN_P2_CASES
+from ..bank.main_p3 import MAIN_P3_CASES
+from ..bank.main_p4 import MAIN_P4_CASES
+from ..bank.main_p5 import MAIN_P5_CASES
+from ..bank.top_talent_p1 import TOP_P1_CASES
+from ..bank.top_talent_p2 import TOP_P2_CASES
+from ..bank.top_talent_p3 import TOP_P3_CASES
+from ..bank.top_talent_p4 import TOP_P4_CASES
+from ..bank.top_talent_p5 import TOP_P5_CASES
 from ..schema import CaseTier, RsiCase
-from .coder_p1 import CODER_P1_CASES
-from .coder_p2 import CODER_P2_CASES
-from .coder_p3 import CODER_P3_CASES
-from .coder_p4 import CODER_P4_CASES
-from .coder_p5 import CODER_P5_CASES
-from .doc_research_p1 import DOC_P1_CASES
-from .doc_research_p2 import DOC_P2_CASES
-from .doc_research_p3 import DOC_P3_CASES
-from .doc_research_p4 import DOC_P4_CASES
-from .doc_research_p5 import DOC_P5_CASES
 from .doc_write_p1_p3 import (
     DOC_WRITE_P1_CASES,
     DOC_WRITE_P2_CASES,
@@ -24,21 +39,11 @@ from .doc_write_p4_p5 import DOC_WRITE_P4_CASES, DOC_WRITE_P5_CASES
 from .doc_write_p6 import DOC_WRITE_P6_CASES
 from .doc_write_p7 import DOC_WRITE_P7_CASES
 from .doc_write_p8 import DOC_WRITE_P8_CASES
-from .eval_p1 import EVAL_P1_CASES
-from .eval_p2 import EVAL_P2_CASES
-from .eval_p3 import EVAL_P3_CASES
-from .eval_p4 import EVAL_P4_CASES
-from .eval_p5 import EVAL_P5_CASES
 from .main_collab_p1 import MAIN_COLLAB_P1_CASES
 from .main_collab_p2 import MAIN_COLLAB_P2_CASES
 from .main_collab_p3 import MAIN_COLLAB_P3_CASES
 from .main_collab_p4 import MAIN_COLLAB_P4_CASES
 from .main_collab_p5 import MAIN_COLLAB_P5_CASES
-from .main_p1 import MAIN_P1_CASES
-from .main_p2 import MAIN_P2_CASES
-from .main_p3 import MAIN_P3_CASES
-from .main_p4 import MAIN_P4_CASES
-from .main_p5 import MAIN_P5_CASES
 from .main_report_p1_p2 import MAIN_REPORT_P1_CASES, MAIN_REPORT_P2_CASES
 from .main_report_p3_p4 import MAIN_REPORT_P3_CASES, MAIN_REPORT_P4_CASES
 from .main_report_p5 import MAIN_REPORT_P5_CASES
@@ -46,11 +51,6 @@ from .main_report_p6 import MAIN_REPORT_P6_CASES
 from .peer_comm_hard import PEER_COMM_HARD_CASES
 from .peer_comm_p1 import PEER_COMM_CASES
 from .real_repo_bench import REAL_REPO_BENCH_CASES
-from .top_talent_p1 import TOP_P1_CASES
-from .top_talent_p2 import TOP_P2_CASES
-from .top_talent_p3 import TOP_P3_CASES
-from .top_talent_p4 import TOP_P4_CASES
-from .top_talent_p5 import TOP_P5_CASES
 
 CODER_CASES: tuple[RsiCase, ...] = (
     *CODER_P1_CASES,

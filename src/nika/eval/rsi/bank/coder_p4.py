@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..schema import CaseTier, RsiCase
-from .coder_common import BugfixCaseSpec, make_bugfix_case
+from ..suites.coder_common import BugfixCaseSpec, make_bugfix_case
 
 _SPECS: tuple[BugfixCaseSpec, ...] = (
     BugfixCaseSpec(

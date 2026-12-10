@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..schema import CaseTier, RsiCase
-from .doc_research_common import DocResearchSpec, make_doc_research_case
+from ..suites.doc_research_common import DocResearchSpec, make_doc_research_case
 
 _SPECS: tuple[DocResearchSpec, ...] = (
     DocResearchSpec(

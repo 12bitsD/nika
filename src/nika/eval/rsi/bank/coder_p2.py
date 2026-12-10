@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from ..schema import CaseTier, RegisterMode, RsiCase
-from .coder_common import RefactorCaseSpec, SmellBudget, make_refactor_case
+from ..suites.coder_common import (
+    RefactorCaseSpec,
+    SmellBudget,
+    make_refactor_case,
+)
 
 _SPECS: tuple[RefactorCaseSpec, ...] = (
     RefactorCaseSpec(
