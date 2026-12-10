@@ -28,6 +28,7 @@ from nextloop import (
     LoopConfig,
     ModelProvider,
     SkillError,
+    SkillRegistry,
     ToolContext,
     ToolEffect,
     ToolExecutionMode,
@@ -38,7 +39,6 @@ from nextloop import (
     TurnOutcome,
     TurnStatus,
     new_id,
-    skill_view,
 )
 from nextloop.execute.result_read import with_result_reads
 
@@ -92,6 +92,7 @@ from .orchestration import (
 )
 from .packs import SpecialistPack
 from .run_queue import RunQueue
+from .skill_admin import safe_skill_view
 from .team_ops import (
     TEAM_CTL_SPEC as TEAM_CTL_SPEC,
 )
@@ -288,6 +289,9 @@ class NikaScheduler:
         ] = {}
         self._card_sessions: dict[str, tuple[str, LiveStatusCardSession]] = {}
         self._prefixes = FrozenPrefixAssembler(deps.memory_dir)
+        self._skill_snapshots: dict[
+            str, tuple[tuple[str, ...], SkillRegistry | None]
+        ] = {}
         self._live_prefix_sessions: set[str] = set()
         self._completed_prefix_sessions: deque[str] = deque()
         self._control_locks: dict[str, asyncio.Lock] = {}
@@ -302,6 +306,7 @@ class NikaScheduler:
 
     def _release_prefix(self, session_id: str) -> None:
         self._prefixes.release(session_id)
+        self._skill_snapshots.pop(session_id, None)
         self._deps.runtime.release_session_state(session_id)
         self._live_prefix_sessions.discard(session_id)
         if session_id in self._completed_prefix_sessions:
@@ -320,6 +325,7 @@ class NikaScheduler:
             oldest = self._completed_prefix_sessions.popleft()
             if oldest not in self._live_prefix_sessions:
                 self._prefixes.release(oldest)
+                self._skill_snapshots.pop(oldest, None)
 
     def set_provider(self, provider: ModelProvider) -> None:
         """Swap the ModelProvider used by subsequent turns (tests/hot-swap)."""
@@ -844,17 +850,27 @@ class NikaScheduler:
             session_id=task.session_id,
             base_system_prompt=pack.loop_config.system_prompt,
         )
+        skill_snapshot = self._skill_snapshots.get(task.session_id)
+        if skill_snapshot is None:
+            skill_snapshot = (pack.skills, pack.skill_registry)
+            self._skill_snapshots[task.session_id] = skill_snapshot
+        _, skill_registry = skill_snapshot
         loop_cfg = _with_provider_context_window(
             replace(pack.loop_config, system_prompt=frozen_sys),
             self._provider_for(task),
         )
-        if pack.skill_registry is not None:
+        if skill_registry is not None:
             skill_reg = ToolRegistry()
-            skill_reg.register(SKILL_VIEW_SPEC, skill_view(pack.skill_registry))
+            skill_reg.register(
+                SKILL_VIEW_SPEC,
+                safe_skill_view(
+                    skill_registry, allowed_roots=self._deps.skill_roots
+                ),
+            )
             scoped = CompositeToolRuntime([scoped, skill_reg])
             meta = "\n".join(
                 f"- {s.name}: {s.description}"
-                for s in pack.skill_registry.list()
+                for s in skill_registry.list()
             )
             loop_cfg = replace(
                 loop_cfg,

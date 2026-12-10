@@ -477,9 +477,18 @@ async def serve_async(
                     specialist_tools=specialist_tools,
                     specialist_mcp_configs=specialist_mcp_configs,
                     tool_disclosure=cfg.runtime.tool_disclosure,
+                    skill_roots=(
+                        spec.repo / "skills",
+                        cfg.runtime.home_dir / "skills",
+                    ),
                 )
             )
-            _apply_boot_grants(runtime, cfg)
+            _apply_boot_grants(
+                runtime, cfg, skill_admin=configured.skill_admin
+            )
+            if configured.skill_admin is not None:
+                configured.skill_admin.rebind(packs=packs, runtime=runtime)
+                configured.skill_admin.refresh()
             im_supervisor = FeishuBridgeSupervisor(
                 home_dir=home.root,
                 env=merged_env,
@@ -661,7 +670,22 @@ async def serve_async(
                         next_configured.specialist_mcp_configs
                     )
                     sched._register_orchestration_tools()
-                    _apply_boot_grants(deps.runtime, next_cfg)
+                    _apply_boot_grants(
+                        deps.runtime,
+                        next_cfg,
+                        skill_admin=next_configured.skill_admin,
+                    )
+                    if next_configured.skill_admin is not None:
+                        next_configured.skill_admin.rebind(
+                            packs=deps.packs, runtime=deps.runtime
+                        )
+                        next_configured.skill_admin.refresh()
+                    if server is not None:
+                        object.__setattr__(
+                            server._deps,
+                            "skill_admin",
+                            next_configured.skill_admin,
+                        )
                     sched.set_tool_disclosure(next_cfg.runtime.tool_disclosure)
                     resources.active_provider = next_provider
                     resources.provider_http = next_http
@@ -711,6 +735,7 @@ async def serve_async(
                 im_reconnect=_reconnect_im,
                 im_bridge_status=im_supervisor.status,
                 im_credential_probe=im_supervisor.credential_probe,
+                skill_admin=configured.skill_admin,
             )
             listener.start()
             loop.add_signal_handler(signal.SIGHUP, _reload_config)

@@ -1,0 +1,158 @@
+const SKILL_IDS = {
+  panel: 'skillsCfgPanel',
+  list: 'skillsCfgList',
+  status: 'skillsCfgStatus',
+  refreshBtn: 'skillsCfgRefreshBtn',
+};
+
+function makeEl(doc, tag, className, text) {
+  const el = doc.createElement(tag);
+  if (className) {
+    el.className = className;
+  }
+  if (text !== undefined && text !== null) {
+    el.textContent = String(text);
+  }
+  return el;
+}
+
+export class SkillSettingsController {
+  constructor(doc, els = {}, hooks = {}) {
+    this.doc = doc;
+    this.hooks = hooks;
+    this.els = {};
+    Object.entries(SKILL_IDS).forEach(([key, id]) => {
+      this.els[key] = els[key] || doc.getElementById(id);
+    });
+    if (this.els.refreshBtn) {
+      this.els.refreshBtn.onclick = () => {
+        void this.load();
+      };
+    }
+  }
+
+  setStatus(msg, isError = false) {
+    if (!this.els.status) {
+      return;
+    }
+    this.els.status.textContent = msg;
+    this.els.status.classList.toggle('err-text', isError);
+  }
+
+  async toggle(name, role, enabled) {
+    const r = await this.hooks
+      .api('/api/skills/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, role, enabled }),
+      })
+      .catch(() => null);
+    const data = r ? await r.json().catch(() => ({})) : {};
+    if (!r || !r.ok || !data.ok) {
+      const reason = data.error || String(r?.status || '网络错误');
+      this.setStatus('切换失败: ' + reason, true);
+      await this.load();
+      return;
+    }
+    this.render(data);
+    this.setStatus('已更新，新会话立即生效。');
+  }
+
+  renderRoleCheckbox(skill, role) {
+    const missing = (skill.missing_tools_by_role || {})[role] || [];
+    const invalid = skill.status !== 'ok';
+    const checked = (skill.enabled_roles || []).includes(role);
+    const label = makeEl(this.doc, 'label', 'model-cfg-check');
+    const input = this.doc.createElement('input');
+    input.type = 'checkbox';
+    input.checked = checked;
+    input.disabled = invalid || missing.length > 0;
+    input.dataset.skill = skill.name;
+    input.dataset.role = role;
+    let tip = invalid
+      ? '技能无效: ' + (skill.error || 'SKILL.md 解析失败')
+      : '';
+    if (!invalid && missing.length > 0) {
+      tip =
+        role +
+        ' 缺少必需工具: ' +
+        missing.join(', ') +
+        '（请先用 tool_manage 开通）';
+    }
+    if (tip) {
+      label.title = tip;
+      input.title = tip;
+    }
+    input.onchange = () => {
+      void this.toggle(skill.name, role, Boolean(input.checked));
+    };
+    label.appendChild(input);
+    label.appendChild(makeEl(this.doc, 'span', '', ' ' + role));
+    return label;
+  }
+
+  renderSkill(skill) {
+    const ok = skill.status === 'ok';
+    const row = makeEl(this.doc, 'div', 'im-check-row' + (ok ? ' ok' : ' fail'));
+    const origin = skill.origin || 'builtin';
+    const head = makeEl(
+      this.doc,
+      'div',
+      'im-check-head',
+      (ok ? '' : '! ') + skill.name + ' · ' + origin,
+    );
+    row.appendChild(head);
+    if (skill.description) {
+      row.appendChild(makeEl(this.doc, 'div', 'im-check-hint', skill.description));
+    }
+    if (skill.error) {
+      row.appendChild(makeEl(this.doc, 'div', 'err-text', skill.error));
+    }
+    if (skill.warning) {
+      row.appendChild(makeEl(this.doc, 'div', 'im-check-hint', '⚠ ' + skill.warning));
+    }
+    const roles = makeEl(this.doc, 'div', 'model-cfg-row-head');
+    (this.roles || []).forEach((role) => {
+      roles.appendChild(this.renderRoleCheckbox(skill, role));
+    });
+    row.appendChild(roles);
+    return row;
+  }
+
+  render(data) {
+    const box = this.els.list;
+    box.textContent = '';
+    this.roles = data.roles || [];
+    const skills = data.skills || [];
+    if (data.registry_error) {
+      box.appendChild(
+        makeEl(
+          this.doc,
+          'div',
+          'im-check-row fail',
+          'skills.toml 配置异常（修改已锁定，请先修复文件）: ' + data.registry_error,
+        ),
+      );
+    }
+    if (!skills.length) {
+      box.appendChild(makeEl(this.doc, 'div', 'muted', '暂无技能'));
+      return;
+    }
+    skills.forEach((skill) => {
+      box.appendChild(this.renderSkill(skill));
+    });
+  }
+
+  async load() {
+    this.setStatus('正在加载技能目录…');
+    const r = await this.hooks.api('/api/skills').catch(() => null);
+    const data = r ? await r.json().catch(() => ({})) : {};
+    if (!r || !r.ok || !data.ok) {
+      const reason = data.error || String(r?.status || '网络错误');
+      this.setStatus('加载失败: ' + reason, true);
+      return;
+    }
+    this.render(data);
+    this.setStatus('勾选后立即对新会话生效；安装新技能请让 main 使用 skill_manage。');
+  }
+}

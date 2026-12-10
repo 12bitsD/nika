@@ -184,13 +184,20 @@ def _apply_role_tools(
             )
 
 
-def apply_tool_grants(runtime: NikaToolRuntime, store: ToolGrantStore) -> None:
+def apply_tool_grants(
+    runtime: NikaToolRuntime,
+    store: ToolGrantStore,
+    *,
+    on_change: Callable[[], None] | None = None,
+) -> None:
     """Apply persisted revocations, grants, and pins on boot."""
     registered = set(runtime.roles_map())
     for role, cfg in store.read_all().items():
         _apply_role_tools(registered, role, cfg.revoked, runtime.revoke_role)
         _apply_role_tools(registered, role, cfg.tools, runtime.grant_role)
         _apply_role_tools(registered, role, cfg.pinned, runtime.pin_role)
+    if on_change is not None:
+        on_change()
 
 
 TOOL_MANAGE_ACTION_SCHEMA = ActionSchema(
@@ -321,6 +328,7 @@ def register_tool_admin(
     *,
     store: ToolGrantStore,
     roles: Iterable[str] = ("main",),
+    on_change: Callable[[], None] | None = None,
 ) -> None:
     """Register the self-service `tool_manage` tool onto runtime."""
 
@@ -336,6 +344,8 @@ def register_tool_admin(
             return Completed(f"Unknown tool: {tool}", is_error=True)
         updated = store.update(role=role, action=action, tool=tool)
         _apply_runtime_change(runtime, role=role, action=action, tool=tool)
+        if on_change is not None:
+            on_change()
         return Completed(
             f"{action} {tool} for '{role}' ok "
             f"(tools={sorted(updated.tools)}, pinned={sorted(updated.pinned)}); "
