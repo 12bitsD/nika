@@ -1108,3 +1108,57 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
                 await sched.close()
     finally:
         await storage.close()
+
+
+def test_workspace_grep_prunes_heavy_dirs_and_stops_at_60_hits(
+    tmp_path: Path,
+) -> None:
+    import re
+
+    from nika import workspace as w
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.py").write_text(
+        "".join(f"needle_{i}\n" for i in range(80)), encoding="utf-8"
+    )
+    (repo / "src" / "b.py").write_text("needle_b\n", encoding="utf-8")
+    for heavy in ("node_modules", ".venv", "__pycache__", "dist"):
+        d = repo / heavy / "sub"
+        d.mkdir(parents=True)
+        (d / "decoy.py").write_text("needle_decoy\n", encoding="utf-8")
+    (repo / "blob.bin").write_bytes(b"\x00\x01needle_bin")
+
+    opened: list[str] = []
+    orig_single = w._grep_single_file
+
+    def _spy_single(
+        file_path: Path, rx: re.Pattern[str], max_hits: int = 60
+    ) -> list[str]:
+        opened.append(file_path.name)
+        return orig_single(file_path, rx, max_hits)
+
+    w._grep_single_file = _spy_single
+    try:
+        res = w._run_grep_sync(repo, "needle_")
+    finally:
+        w._grep_single_file = orig_single
+    assert len(res.content.splitlines()) == 60
+    assert opened == ["blob.bin", "a.py"], f"kept scanning: {opened}"
+    assert "decoy" not in res.content and "bin" not in res.content
+
+    explicit = w._run_grep_sync(repo / "node_modules", "needle_decoy")
+    assert "needle_decoy" in explicit.content
+
+    big = tmp_path / "big"
+    for heavy in (".venv", "node_modules"):
+        for i in range(1500):
+            fp = big / heavy / f"pkg{i}"
+            fp.mkdir(parents=True)
+            (fp / "f.py").write_text("x = 1\n", encoding="utf-8")
+    (big / "app.py").write_text("needle_app\n", encoding="utf-8")
+    t0 = time.perf_counter()
+    for _ in range(10):
+        assert "needle_app" in w._run_grep_sync(big, "needle_app").content
+    avg_ms = (time.perf_counter() - t0) / 10 * 1000
+    assert avg_ms < 5.0, f"grep on 3000-file tree took {avg_ms:.2f}ms"

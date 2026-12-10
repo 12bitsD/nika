@@ -40,14 +40,20 @@ class FileWriteJournal:
         original = target.read_bytes() if target.is_file() else None
         bucket[target] = _FileBackup(original=original, last_hash="")
 
-    def record_after(self, task_id: str, target: Path) -> None:
+    def record_after(
+        self, task_id: str, target: Path, *, data: bytes | None = None
+    ) -> None:
         bucket = self._backups.get(task_id)
-        if not bucket or target not in bucket or not target.is_file():
+        if not bucket or target not in bucket:
             return
+        if data is None:
+            if not target.is_file():
+                return
+            data = target.read_bytes()
         prior = bucket[target]
         bucket[target] = _FileBackup(
             original=prior.original,
-            last_hash=_digest(target.read_bytes()),
+            last_hash=_digest(data),
         )
 
     def discard(self, task_id: str) -> None:
