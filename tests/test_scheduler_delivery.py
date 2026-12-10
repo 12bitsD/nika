@@ -80,7 +80,7 @@ from nika.feishu import (
 )
 from nika.feishu_live import FeishuStateSyncListener
 from nika.lark_tools import CliResult, register_lark_cli_tools
-from nika.ledger_records import ChildTaskSpec, TaskRecord
+from nika.ledger_records import SCHEMA_VERSION, ChildTaskSpec, TaskRecord
 from nika.orchestration import CONSULT_FORBIDDEN_TOOLS, _require_consult_args
 from nika.packs import SpecialistPack
 from nika.pocket import (
@@ -1214,8 +1214,14 @@ def test_v2_schema_migrates_with_safe_empty_approval_scope(
             str(row["name"])
             for row in ledger._conn.execute("PRAGMA table_info(tasks)")
         }
-        assert {"pending_approval_scope", "live_card_id"} <= columns
-        assert ledger._conn.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert {
+            "pending_approval_scope",
+            "live_card_id",
+            "async_wait",
+            "reply_delivered_at",
+        } <= columns
+        ver = ledger._conn.execute("PRAGMA user_version").fetchone()[0]
+        assert ver == SCHEMA_VERSION
     finally:
         asyncio.run(ledger.close())
 

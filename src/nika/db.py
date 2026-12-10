@@ -128,7 +128,9 @@ _TASKS_TABLE_BODY = """(
     updated_at        TEXT NOT NULL,
     pending_approval_scope TEXT NOT NULL DEFAULT '',
     live_card_id      TEXT,
-    handoff_target    TEXT NOT NULL DEFAULT ''
+    handoff_target    TEXT NOT NULL DEFAULT '',
+    async_wait        INTEGER NOT NULL DEFAULT 0,
+    reply_delivered_at TEXT
 )"""
 
 SCHEMA_SQL = f"""
@@ -187,6 +189,10 @@ CREATE INDEX IF NOT EXISTS tasks_specialist_queue_idx
 CREATE INDEX IF NOT EXISTS tasks_session_nonconsult_idx
     ON tasks(session_id, created_at)
     WHERE kind != 'consult';
+CREATE INDEX IF NOT EXISTS tasks_async_unwoken_idx
+    ON tasks(updated_at DESC)
+    WHERE async_wait = 1 AND kind = 'dispatch'
+    AND reply_delivered_at IS NULL;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS trace_search_fts USING fts5(
     task_id UNINDEXED,
@@ -358,8 +364,9 @@ _SETTLE_STATUS: dict[ReportStatus | None, TaskStatus] = {
 _INSERT_TASK_SQL = (
     "INSERT INTO tasks(task_id, session_id, parent_task_id, origin_event_id, "
     "origin_call_id, thread_key, kind, specialist, depth, status, report_status, "
-    "prompt, reply_target_json, summary, final_message_id, created_at, updated_at) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, ?, ?) "
+    "prompt, reply_target_json, summary, final_message_id, created_at, "
+    "updated_at, async_wait) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, ?, ?, ?) "
     "RETURNING *"
 )
 
@@ -731,6 +738,24 @@ class NikaLedger:
                 ]
             )
 
+    def _migrate_v7_locked(self) -> None:
+        task_cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(tasks)")
+        }
+        statements: list[str] = []
+        if "async_wait" not in task_cols:
+            statements.append(
+                "ALTER TABLE tasks ADD COLUMN "
+                "async_wait INTEGER NOT NULL DEFAULT 0"
+            )
+        if "reply_delivered_at" not in task_cols:
+            statements.append(
+                "ALTER TABLE tasks ADD COLUMN reply_delivered_at TEXT"
+            )
+        if statements:
+            self._run_migration_statements(statements)
+
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
@@ -757,6 +782,8 @@ class NikaLedger:
             self._migrate_v5_locked()
         if version < 6:
             self._migrate_v6_locked()
+        if version < 7:
+            self._migrate_v7_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -864,6 +891,7 @@ class NikaLedger:
                 _encode_target(spec.reply_target),
                 now,
                 now,
+                int(spec.async_wait),
             ),
         ).fetchone()
         if row is None:
@@ -2592,18 +2620,29 @@ class NikaLedger:
 
         return await self._locked(_count)
 
+    async def mark_async_reply_delivered(self, task_id: str) -> bool:
+        """Record that an async child result was steered or queued to main."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET reply_delivered_at = ? "
+                "WHERE task_id = ? AND reply_delivered_at IS NULL",
+                (utc_now(), task_id),
+            ).rowcount
+            > 0
+        )
+
     async def list_unwoken_detached_children(
         self, *, limit: int = 100
     ) -> tuple[tuple[TaskRecord, TaskRecord], ...]:
-        """Find settled wait=False children (main DONE) lacking any peer_reply row."""
+        """Find settled async_wait children (main DONE) never replied to main."""
         sql = (
-            "SELECT c.task_id AS cid, p.task_id AS pid FROM tasks c "
+            "SELECT c.*, p.task_id AS pid "
+            "FROM tasks c INDEXED BY tasks_async_unwoken_idx "
             "JOIN tasks p ON p.task_id = c.parent_task_id "
-            "WHERE c.kind = 'dispatch' AND p.specialist = 'main' "
-            "AND p.status = 'done' "
+            "WHERE c.async_wait = 1 AND c.kind = 'dispatch' "
+            "AND c.reply_delivered_at IS NULL "
+            "AND p.specialist = 'main' AND p.status = 'done' "
             "AND c.status IN ('done', 'need_decision', 'blocked') "
-            "AND c.origin_call_id != 'handoff_' || c.parent_task_id "
-            "AND c.origin_call_id NOT LIKE 'peer_reply_%' "
             "AND NOT EXISTS ("
             "  SELECT 1 FROM tasks r WHERE r.parent_task_id = c.task_id "
             "  AND r.origin_call_id = 'peer_reply_' || c.task_id"
@@ -2613,18 +2652,23 @@ class NikaLedger:
         def _read(
             conn: sqlite3.Connection,
         ) -> tuple[tuple[TaskRecord, TaskRecord], ...]:
-            pairs = conn.execute(sql, (max(1, limit),)).fetchall()
-            out: list[tuple[TaskRecord, TaskRecord]] = []
-            for row in pairs:
-                crow = conn.execute(
-                    "SELECT * FROM tasks WHERE task_id = ?", (row["cid"],)
-                ).fetchone()
-                prow = conn.execute(
-                    "SELECT * FROM tasks WHERE task_id = ?", (row["pid"],)
-                ).fetchone()
-                if crow is not None and prow is not None:
-                    out.append((_row_to_task(crow), _row_to_task(prow)))
-            return tuple(out)
+            rows = conn.execute(sql, (max(1, limit),)).fetchall()
+            pids = list(dict.fromkeys(str(r["pid"]) for r in rows))
+            if not pids:
+                return ()
+            marks = ",".join("?" for _ in pids)
+            parents = {
+                str(r["task_id"]): _row_to_task(r)
+                for r in conn.execute(
+                    f"SELECT * FROM tasks WHERE task_id IN ({marks})",
+                    pids,
+                ).fetchall()
+            }
+            return tuple(
+                (_row_to_task(r), parents[str(r["pid"])])
+                for r in rows
+                if str(r["pid"]) in parents
+            )
 
         return await self._read_fast(_read)
 
