@@ -17,7 +17,7 @@ import os
 import re
 import stat
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -266,49 +266,82 @@ def apply_batch_edit(
     return Completed(f"Applied {len(edits)} edits to {target}")
 
 
+_PRUNED_WALK_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+        ".next",
+        ".worktrees",
+        ".tower",
+        ".idea",
+        ".local",
+        ".ryugi",
+        ".artideck",
+    }
+)
+_MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
+
+
 def _grep_single_file(
     file_path: Path, rx: re.Pattern[str], max_hits: int = 60
 ) -> list[str]:
-    lines = file_path.read_text(encoding="utf-8", errors="ignore").splitlines()
     hits: list[str] = []
-    for idx, line in enumerate(lines, start=1):
-        if not rx.search(line):
-            continue
-        hits.append(f"{file_path}:L{idx}: {line.strip()[:140]}")
-        if len(hits) >= max_hits:
-            break
+    with file_path.open("rb") as raw:
+        first = raw.read(4096)
+        if b"\x00" in first:
+            return []
+        raw.seek(0)
+        for idx, raw_line in enumerate(raw, start=1):
+            line = raw_line.decode("utf-8", errors="ignore")
+            if not rx.search(line):
+                continue
+            hits.append(f"{file_path}:L{idx}: {line.strip()[:140]}")
+            if len(hits) >= max_hits:
+                break
     return hits
 
 
+def _is_pruned_dir(name: str) -> bool:
+    return name in _PRUNED_WALK_DIRS or name.endswith(".egg-info")
+
+
+def _iter_safe_files(root: Path, *, suffix: str = "") -> Iterator[Path]:
+    with os.scandir(root) as entries:
+        ordered = sorted(entries, key=lambda e: e.name)
+    for entry in ordered:
+        if entry.is_dir(follow_symlinks=False):
+            if not _is_pruned_dir(entry.name):
+                yield from _iter_safe_files(
+                    Path(entry.path), suffix=suffix
+                )
+        elif entry.is_file(follow_symlinks=False):
+            if not suffix or entry.name.endswith(suffix):
+                yield Path(entry.path)
+
+
 def walk_safe_files(root: Path, *, suffix: str = "") -> list[Path]:
-    """Walk regular non-symlink, non-.git files under root via os.walk."""
+    """Walk regular non-symlink files, pruning VCS/dependency/build dirs."""
     resolved_root = root.expanduser().resolve()
     if not resolved_root.is_dir():
         return []
-    found: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(
-        resolved_root, followlinks=False
-    ):
-        dir_p = Path(dirpath)
-        dirnames[:] = sorted(
-            d
-            for d in dirnames
-            if d != ".git" and not (dir_p / d).is_symlink()
-        )
-        for name in sorted(filenames):
-            if suffix and not name.endswith(suffix):
-                continue
-            cand = dir_p / name
-            if not cand.is_symlink() and cand.is_file():
-                found.append(cand)
-    return found
+    return list(_iter_safe_files(resolved_root, suffix=suffix))
 
 
-def _collect_grep_files(target: Path) -> list[Path]:
-    """Collect regular non-symlink, non-.git files under target."""
+def _collect_grep_files(target: Path) -> Iterable[Path]:
+    """Lazily yield regular files under target, pruning heavy directories."""
     if target.is_file():
-        return [] if target.is_symlink() else [target]
-    return walk_safe_files(target)
+        return () if target.is_symlink() else (target,)
+    if not target.is_dir():
+        return ()
+    return _iter_safe_files(target)
 
 
 def _run_grep_sync(target: Path, pattern: str) -> Completed:
@@ -317,7 +350,7 @@ def _run_grep_sync(target: Path, pattern: str) -> Completed:
     hits: list[str] = []
     for f in _collect_grep_files(target):
         try:
-            if f.stat().st_size > 2 * 1024 * 1024:
+            if f.stat().st_size > _MAX_GREP_FILE_BYTES:
                 continue
             hits.extend(_grep_single_file(f, rx, 60 - len(hits)))
         except OSError:
@@ -535,8 +568,9 @@ class _WorkspaceToolSet:
         task_id = self._journal_task_id(ctx.session_id)
         journal.capture_before(task_id, target)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(str(args["content"]), encoding="utf-8")
-        journal.record_after(task_id, target)
+        raw = str(args["content"]).encode("utf-8")
+        target.write_bytes(raw)
+        journal.record_after(task_id, target, data=raw)
         return Completed(f"Wrote {target}")
 
     def edit(self, args: Mapping[str, Any], ctx: ToolContext) -> Completed:
