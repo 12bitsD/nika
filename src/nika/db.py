@@ -116,7 +116,7 @@ from .watch_fsm import (
     WatchSnapshot,
     step_watch,
 )
-from .wish_mode import WISH_SPECIALIST, is_wish_prompt
+from .wish_mode import WISH_SPECIALIST, is_wish_prompt, wish_requests_fix
 
 _T = TypeVar("_T")
 
@@ -1726,6 +1726,51 @@ class NikaLedger:
                 (thread_key, WISH_SPECIALIST, exclude_task_id),
             ).fetchone()
             return _row_to_task(row) if row is not None else None
+
+        return await self._read_fast(_read)
+
+    async def list_unfollowed_done_wish_tasks(self) -> tuple[TaskRecord, ...]:
+        """List settled `wish` ingress tasks whose main follow-up is missing."""
+        return await self._query_tasks(
+            "SELECT * FROM tasks w WHERE w.specialist = ? "
+            "AND w.kind = 'ingress' AND w.status = 'done' "
+            "AND COALESCE(w.report_status, '') "
+            "NOT IN ('handoff', 'dispatched') "
+            "AND COALESCE(w.summary, '') != '' AND NOT EXISTS ("
+            "  SELECT 1 FROM tasks c WHERE c.parent_task_id = w.task_id "
+            "  AND c.origin_call_id = 'wish_mission_' || w.task_id"
+            ") ORDER BY w.created_at ASC, w.rowid ASC",
+            (WISH_SPECIALIST,),
+        )
+
+    async def get_wish_chain_mode(self, task: TaskRecord) -> str | None:
+        """Classify a task's `/wish` ancestry as 'read_only', 'fix', or None."""
+
+        def _read(conn: sqlite3.Connection) -> str | None:
+            cur: TaskRecord | None = task
+            missions: list[str] = []
+            for _ in range(8):
+                if cur is None:
+                    return None
+                if str(cur.origin_call_id or "").startswith("wish_mission_"):
+                    missions.append(cur.prompt)
+                if not cur.parent_task_id:
+                    break
+                row = conn.execute(
+                    "SELECT * FROM tasks WHERE task_id = ?",
+                    (cur.parent_task_id,),
+                ).fetchone()
+                cur = _row_to_task(row) if row is not None else None
+            if (
+                cur is None
+                or str(cur.specialist) != WISH_SPECIALIST
+                or not is_wish_prompt(cur.prompt)
+            ):
+                return None
+            mission_blob = "\n".join(missions)
+            if wish_requests_fix(cur.prompt, mission_blob):
+                return "fix"
+            return "read_only"
 
         return await self._read_fast(_read)
 

@@ -10,22 +10,34 @@ Spec / Ownership:
 
 from __future__ import annotations
 
+import asyncio
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from nextloop import (
+    Completed,
     Event,
     EventStore,
     EventType,
     Message,
     NewEvent,
     SurfaceOp,
+    ToolCall,
+    ToolOutcome,
+    ToolRuntime,
+    ToolSpec,
+    ValidatedCall,
+    ValidationIssue,
 )
 from nextloop.events.codec import message_from_data, message_to_data
 
 WISH_SPECIALIST = "wish"
 _CONTEXT_BUDGET_CHARS = 20_000
 _SUMMARY_BUDGET_CHARS = 4_000
+_WISH_WRITE_TOOLS = frozenset(
+    {"write", "edit", "wiki_propose_or_write", "lark_full", "git_host_push"}
+)
 
 WISH_USAGE_TEXT = (
     "✨ **许愿模式（`/wish`）用法**\n"
@@ -36,6 +48,18 @@ WISH_USAGE_TEXT = (
 )
 
 _WISH_RE = re.compile(r"^\s*/wish(?:\s+([\s\S]*))?$", re.IGNORECASE)
+_MISSION_FIX_RE = re.compile(
+    r'"fix_requested"\s*:\s*true|"read_only"\s*:\s*false', re.IGNORECASE
+)
+_READONLY_HINT_RE = re.compile(
+    r"只读|不要改|别改|不改代码|严禁修改|read[-_ ]?only|don'?t (?:fix|edit|modify)",
+    re.IGNORECASE,
+)
+_FIX_INTENT_RE = re.compile(
+    r"修复|修一下|改掉|改代码|直接改|落地修|重构|打个补丁"
+    r"|\bfix(?:ing|es)?\b|\bpatch\b|\brefactor\b|\bimplement\b|\bapply\b",
+    re.IGNORECASE,
+)
 _MSG_CTX_RE = re.compile(r"\[MessageContext\]\n[\s\S]*?(?:\n\n|\Z)")
 _QUEUE_REMINDER_RE = re.compile(r"\[QueueReminder\]\n[\s\S]*?(?:\n\n|\Z)")
 _RUNTIME_CTX_RE = re.compile(r"^\[RuntimeContext:[^\n]*\]\n?", re.MULTILINE)
@@ -51,6 +75,73 @@ def extract_wish_body(raw: str) -> str:
     """Strip the leading `/wish` token and return trimmed wish text."""
     match = _WISH_RE.match(raw)
     return (match.group(1) or "").strip() if match else raw.strip()
+
+
+def wish_requests_fix(wish_prompt: str, mission_text: str = "") -> bool:
+    """Return True only when `/wish` or its mission requests code fixes."""
+    if _MISSION_FIX_RE.search(mission_text):
+        return True
+    body = extract_wish_body(wish_prompt)
+    if not body or _READONLY_HINT_RE.search(body):
+        return False
+    return bool(_FIX_INTENT_RE.search(body))
+
+
+class ReadOnlyToolView:
+    """Hide and block write-capable tools for read-only `/wish` chains."""
+
+    def __init__(self, inner: ToolRuntime) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def catalog(self) -> Sequence[ToolSpec]:
+        return [
+            spec
+            for spec in self._inner.catalog()
+            if spec.name not in _WISH_WRITE_TOOLS
+        ]
+
+    def validate(
+        self, calls: Sequence[ToolCall]
+    ) -> tuple[tuple[ValidatedCall, ...], tuple[ValidationIssue, ...]]:
+        allowed_calls = [c for c in calls if c.name not in _WISH_WRITE_TOOLS]
+        valid, issues = self._inner.validate(allowed_calls)
+        denied = tuple(
+            ValidationIssue(
+                call_id=c.call_id,
+                name=c.name,
+                message="Read-only /wish mode: write tools are disabled",
+            )
+            for c in calls
+            if c.name in _WISH_WRITE_TOOLS
+        )
+        return valid, (*issues, *denied)
+
+    async def execute(
+        self,
+        call: ToolCall,
+        arguments: Mapping[str, Any],
+        *,
+        session_id: str,
+        turn: int,
+        step: int,
+        cancel: asyncio.Event,
+    ) -> ToolOutcome:
+        if call.name in _WISH_WRITE_TOOLS:
+            return Completed(
+                "Read-only /wish mode: write tools are disabled",
+                is_error=True,
+            )
+        return await self._inner.execute(
+            call,
+            arguments,
+            session_id=session_id,
+            turn=turn,
+            step=step,
+            cancel=cancel,
+        )
 
 
 def _clean_user_text(text: str) -> str:

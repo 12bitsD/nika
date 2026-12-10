@@ -31,7 +31,9 @@ from nika.contracts import (
     IngressEnvelope,
     ReplyKind,
     ReplyTarget,
+    SessionIdentity,
     SpecialistId,
+    TaskKind,
     TaskStatus,
 )
 from nika.daemon.assembly import ALL_DECLARED_TOOLS
@@ -61,6 +63,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_wish_prompt_detection_and_body() -> None:
+    from nika.wish_mode import wish_requests_fix
+
+    assert wish_requests_fix("/wish 修复 src/a.py 的重试 bug")
+    assert wish_requests_fix(
+        "/wish 看看 a.py", '{"read_only": false, "fix_requested": true}'
+    )
+    assert not wish_requests_fix("/wish 深度 review src/a.py")
+    assert not wish_requests_fix("/wish 只读 review，别改代码 fix 思路")
     assert is_wish_prompt("/wish review a.py")
     assert is_wish_prompt("  /WISH\n放大一下这个方案  ")
     assert is_wish_prompt("/wish")
@@ -345,7 +355,7 @@ class _WishFlowProvider:
             return ModelResponse(
                 content=mission, finish_reason=FinishReason.STOP
             )
-        if "你是 `coder`" in sys_p or "你是 `eval`" in sys_p:
+        if "你是 coder" in sys_p or "你是 `eval`" in sys_p:
             return ModelResponse(
                 tool_calls=(
                     ToolCall(
@@ -649,3 +659,356 @@ async def test_v10_index_migrates_to_v11_allowing_concurrent_wish(
             )
     finally:
         await ledger.close()
+
+
+async def test_recovery_resumes_queued_wish_followup_after_crash(
+    tmp_path: Path,
+) -> None:
+    """Crash window A: wish DONE, wish_mission_ QUEUED behind busy main."""
+    storage = build_ledger_store(tmp_path / "crash_a.db")
+    runtime = NikaToolRuntime()
+    register_integration_tools(tmp_path, runtime, storage.store, storage.ledger)
+    packs = load_integration_packs(runtime)
+    provider = _WishFlowProvider()
+    tk = "web:crash_a"
+    target = ReplyTarget(ReplyKind.WEB_ONLY)
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=storage.ledger,
+            store=storage.store,
+            provider=provider,
+            runtime=runtime,
+            packs=packs,  # type: ignore[arg-type]
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    # Occupy main's resident session in the ledger so the follow-up stays
+    # QUEUED (exact post-crash DB state), without a live coroutine to leak.
+    main_decision = await storage.ledger.accept_ingress(
+        IngressEnvelope(
+            event_id="ev_ca_0",
+            source="web",
+            thread_key=tk,
+            prompt="先聊着",
+            reply_target=target,
+        )
+    )
+    assert main_decision.task is not None
+    await storage.ledger.mark_task_running(main_decision.task.task_id)
+    t_wish = await sched.ingest(
+        IngressEnvelope(
+            event_id="ev_ca_1",
+            source="web",
+            thread_key=tk,
+            prompt="/wish review src/demo.py",
+            reply_target=target,
+        )
+    )
+    await _wait_tasks(sched, [t_wish])
+    fu = await storage.ledger.get_child_by_call_id(
+        t_wish, f"wish_mission_{t_wish}"
+    )
+    assert fu is not None and fu.status == TaskStatus.QUEUED
+    await storage.ledger.set_task_status(
+        main_decision.task.task_id, TaskStatus.INTERRUPTED
+    )
+    await sched.close()
+
+    live_provider = _WishFlowProvider()
+    sched2 = NikaScheduler(
+        SchedulerDeps(
+            ledger=storage.ledger,
+            store=storage.store,
+            provider=live_provider,
+            runtime=runtime,
+            packs=packs,  # type: ignore[arg-type]
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    try:
+        summary = await sched2.recover()
+        assert summary.resumed_queued >= 1
+        await _wait_tasks(sched2, [fu.task_id])
+        await asyncio.wait_for(sched2.drain(), timeout=5)
+        settled_fu = await storage.ledger.get_task(fu.task_id)
+        assert settled_fu is not None
+        assert settled_fu.status == TaskStatus.DONE
+    finally:
+        await sched2.close()
+        await storage.close()
+
+
+async def test_recovery_sweep_creates_missing_wish_followup_idempotently(
+    tmp_path: Path,
+) -> None:
+    """Crash window B: wish settled DONE before follow-up row was inserted."""
+    storage = build_ledger_store(tmp_path / "crash_b.db")
+    runtime = NikaToolRuntime()
+    register_integration_tools(tmp_path, runtime, storage.store, storage.ledger)
+    packs = load_integration_packs(runtime)
+    provider = _WishFlowProvider()
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=storage.ledger,
+            store=storage.store,
+            provider=provider,
+            runtime=runtime,
+            packs=packs,  # type: ignore[arg-type]
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    tk = "web:crash_b"
+    try:
+        decision = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev_cb_wish",
+                source="web",
+                thread_key=tk,
+                prompt="/wish 深度 review src/demo.py",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert decision.task is not None
+        wish_task = decision.task
+        await storage.ledger.mark_task_running(wish_task.task_id)
+        await storage.ledger.settle_delivered(
+            wish_task.task_id,
+            "fm_wish_crash",
+            "放大任务书：找出 100 个稳定性隐患",
+        )
+        assert (
+            await storage.ledger.get_child_by_call_id(
+                wish_task.task_id, f"wish_mission_{wish_task.task_id}"
+            )
+            is None
+        )
+        await sched.recover()
+        await asyncio.wait_for(sched.drain(), timeout=5)
+        fu = await storage.ledger.get_child_by_call_id(
+            wish_task.task_id, f"wish_mission_{wish_task.task_id}"
+        )
+        assert fu is not None and fu.status == TaskStatus.DONE
+        assert provider.peer_calls == ["coder", "eval"]
+        await sched.recover()
+        remaining = await storage.ledger.list_unfollowed_done_wish_tasks()
+        assert remaining == ()
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_readonly_wish_chain_strips_write_tools_unless_fix_requested(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "ro_guard.db")
+    runtime = NikaToolRuntime()
+    register_integration_tools(tmp_path, runtime, storage.store, storage.ledger)
+    ws_dir = tmp_path / "src"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    target_py = ws_dir / "demo.py"
+    original = "def retry():\n    return 1\n"
+    target_py.write_text(original)
+    packs = load_integration_packs(runtime)
+
+    class _WriteAttemptProvider(_WishFlowProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.coder_tools: list[set[str]] = []
+            self.write_results: list[str] = []
+
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            sys_p = request.messages[0].content or ""
+            if "你是 coder" in sys_p:
+                self.coder_tools.append({t.name for t in request.tools})
+                if any(m.role == "tool" for m in request.messages):
+                    for m in request.messages:
+                        if m.role == "tool":
+                            self.write_results.append(m.content or "")
+                    return ModelResponse(
+                        tool_calls=(
+                            ToolCall(
+                                "rep_ro",
+                                "report_task",
+                                json.dumps(
+                                    {"status": "done", "summary": "只读完成"}
+                                ),
+                            ),
+                        ),
+                        finish_reason=FinishReason.TOOL_CALLS,
+                    )
+                return ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            "w_try",
+                            "write",
+                            json.dumps(
+                                {
+                                    "path": str(target_py),
+                                    "content": "# silent edit\n",
+                                }
+                            ),
+                        ),
+                    ),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    provider = _WriteAttemptProvider()
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=storage.ledger,
+            store=storage.store,
+            provider=provider,
+            runtime=runtime,
+            packs=packs,  # type: ignore[arg-type]
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    try:
+        prompts = (
+            "/wish 深度 review src/demo.py",
+            "/wish 修复 src/demo.py 的重试 bug",
+        )
+        for idx, prompt in enumerate(prompts):
+            provider.coder_tools = []
+            tid = await sched.ingest(
+                IngressEnvelope(
+                    event_id=f"ev_ro_{idx}",
+                    source="web",
+                    thread_key=f"web:ro_{idx}",
+                    prompt=prompt,
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            await _wait_tasks(sched, [tid])
+            await asyncio.wait_for(sched.drain(), timeout=5)
+            if idx == 0:
+                ro_tools = provider.coder_tools[0]
+                assert "write" not in ro_tools and "edit" not in ro_tools
+                assert "wiki_propose_or_write" not in ro_tools
+                assert "read" in ro_tools and "bash" in ro_tools
+                assert target_py.read_text() == original
+                from nika.wish_mode import ReadOnlyToolView
+
+                blocked = await ReadOnlyToolView(runtime).execute(
+                    ToolCall("w_direct", "write", "{}"),
+                    {"path": str(target_py), "content": "x"},
+                    session_id="s",
+                    turn=1,
+                    step=1,
+                    cancel=asyncio.Event(),
+                )
+                assert blocked.is_error is True
+                assert "Read-only /wish" in blocked.content
+        assert provider.coder_tools
+        fix_tools = provider.coder_tools[0]
+        assert "write" in fix_tools and "edit" in fix_tools
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_wish_followup_message_context_tells_main_to_deliver_to_user(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "msg_ctx.db")
+    runtime = NikaToolRuntime()
+    register_integration_tools(tmp_path, runtime, storage.store, storage.ledger)
+    packs = load_integration_packs(runtime)
+    provider = _WishFlowProvider()
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=storage.ledger,
+            store=storage.store,
+            provider=provider,
+            runtime=runtime,
+            packs=packs,  # type: ignore[arg-type]
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    try:
+        tid = await sched.ingest(
+            IngressEnvelope(
+                event_id="ev_mc_1",
+                source="web",
+                thread_key="web:mc",
+                prompt="/wish 深度 review src/demo.py",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await _wait_tasks(sched, [tid])
+        await asyncio.wait_for(sched.drain(), timeout=5)
+        wish_followup_req = next(
+            r
+            for r in provider.main_requests
+            if any(
+                "[wish 放大任务书]" in (m.content or "")
+                for m in r.messages
+                if m.role == "user"
+            )
+        )
+        first_step_user = next(
+            m.content or ""
+            for m in reversed(wish_followup_req.messages)
+            if m.role == "user" and "[MessageContext]" in (m.content or "")
+        )
+        assert "from: wish（许愿任务书" in first_step_user
+        assert "按 /wish 编排手册调度分身" in first_step_user
+        assert '不要调用 report_task(status="done") 结束本轮' in first_step_user
+        assert "summary 控制在 350 字以内" not in first_step_user
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+def test_wish_playbook_routes_cross_file_to_eval_and_embeds_doc_source(
+    tmp_path: Path,
+) -> None:
+    from nika.workspace import WorkspaceMount, _allowed_roots_for
+
+    runtime = NikaToolRuntime()
+    ws_root = tmp_path / "ws"
+    scratch_root = tmp_path / "scratch"
+    ws_root.mkdir()
+    scratch_root.mkdir()
+    runtime.bind_session(
+        SessionIdentity(
+            session_id="tt_s",
+            task_id="tt_t",
+            specialist=SpecialistId.TOP_TALENT,
+            kind=TaskKind.INGRESS,
+            depth=0,
+        )
+    )
+    roots = _allowed_roots_for(
+        runtime,
+        "tt_s",
+        WorkspaceMount(roots=(ws_root,), scratch_roots=(scratch_root,)),
+    )
+    assert roots == (scratch_root.resolve(),)
+
+    skill = (REPO_ROOT / "skills" / "team_ops" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    wish_sec = skill.split("## 5. `/wish` Mode Playbook", 1)[1]
+    assert 'specialist="eval"' in wish_sec
+    assert "sandboxed to `scratch_roots`" in wish_sec
+    assert "absolute path" in wish_sec
+    assert "cd /abs/workspace" in wish_sec
+    assert "doc_research" in wish_sec
+    assert "skip `eval` bash PoC" in wish_sec
+    assert "JSON footer is missing" in wish_sec
+
+    wish_agents = (REPO_ROOT / "specialists" / "wish" / "AGENTS.md").read_text(
+        encoding="utf-8"
+    )
+    assert "原稿全文" in wish_agents
+    assert "下游分身看不到" in wish_agents
