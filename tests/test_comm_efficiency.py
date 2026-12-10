@@ -32,6 +32,7 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
+from nika.db import NikaLedger
 from nika.delivery import SchedulerDeps
 from nika.feishu import RecordedFeishuTransport
 from nika.ledger_records import ChildTaskSpec, TaskRecord
@@ -770,5 +771,75 @@ async def test_ledger_hot_paths_use_composite_indexes_and_returning(
             if s.startswith("SELECT * FROM tasks WHERE task_id =")
         ]
         assert len(rereads) <= 1, statements
+    finally:
+        await ledger.close()
+
+
+async def test_ledger_wal_fast_reader_skips_thread_hop_and_sees_writes(
+    tmp_path: Path,
+) -> None:
+    from collections.abc import Callable
+    from typing import Any
+
+    ledger = NikaLedger(tmp_path / "fast_read.db")
+    submits = 0
+    orig_submit = ledger._submit
+
+    async def _counting(fn: Callable[[], Any]) -> Any:
+        nonlocal submits
+        submits += 1
+        return await orig_submit(fn)
+
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev_fr_1",
+                source="web",
+                thread_key="web:fr",
+                prompt="fast read",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                requested_specialist="coder",
+            )
+        )
+        assert dec.task is not None
+        ledger._submit = _counting  # type: ignore[method-assign]
+        got = await ledger.get_task(dec.task.task_id)
+        thread = await ledger.get_thread("web:fr")
+        queue = await ledger.list_specialist_queue("coder")
+        latest = await ledger.get_latest_card_agent("web:fr", "coder")
+        assert got is not None and got.prompt == "fast read"
+        assert thread is not None and thread.thread_key == "web:fr"
+        assert [t.task_id for t in queue] == [dec.task.task_id]
+        assert latest is not None and latest.task_id == dec.task.task_id
+        assert submits == 0, f"hot reads offloaded {submits} times"
+    finally:
+        await ledger.close()
+
+
+async def test_ledger_concurrent_ingress_and_settle_serialize_cleanly(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "conc.db")
+    try:
+        async def _one(i: int) -> None:
+            dec = await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"ev_cc_{i}",
+                    source="web",
+                    thread_key=f"web:cc_{i % 5}",
+                    prompt=f"q{i}",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            assert dec.task is not None
+            if dec.task.status == TaskStatus.QUEUED:
+                await ledger.mark_task_running(dec.task.task_id)
+                await ledger.settle_delivered(
+                    dec.task.task_id, f"fm_{i}", "ok"
+                )
+
+        await asyncio.gather(*(_one(i) for i in range(60)))
+        open_tasks = await ledger.list_unfinished_tasks()
+        assert open_tasks == ()
     finally:
         await ledger.close()
