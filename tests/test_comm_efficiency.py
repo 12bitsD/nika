@@ -1070,6 +1070,23 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
                     feishu_transport=RecordedFeishuTransport(),
                 )
             )
+            orig_drain = sched._drain_initial_prompt
+            activation_waits = 0
+            orig_wait = sched._await_loop_activation_steer
+
+            async def _slow_drain(task: TaskRecord) -> str:
+                body = await orig_drain(task)
+                if task.specialist == SpecialistId.CODER:
+                    await asyncio.sleep(0.01)
+                return body
+
+            async def _count_wait(*args: object, **kwargs: object) -> bool:
+                nonlocal activation_waits
+                activation_waits += 1
+                return await orig_wait(*args, **kwargs)  # type: ignore[arg-type]
+
+            sched._drain_initial_prompt = _slow_drain  # type: ignore[method-assign]
+            sched._await_loop_activation_steer = _count_wait  # type: ignore[method-assign]
             try:
                 tk = "web:fast_steer"
                 await sched.ingest(
@@ -1089,6 +1106,13 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
                         target="coder",
                     )
                 )
+                for _ in range(200):
+                    agent = await storage.ledger.get_latest_card_agent(
+                        tk, "coder"
+                    )
+                    if agent is not None and agent.status == TaskStatus.RUNNING:
+                        break
+                    await asyncio.sleep(0)
                 t0 = time.perf_counter()
                 await sched.ingest(
                     IngressEnvelope(
@@ -1100,10 +1124,136 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
                     )
                 )
                 elapsed_ms = (time.perf_counter() - t0) * 1000
-                assert elapsed_ms < 15.0, f"steer took {elapsed_ms:.2f}ms"
+                assert activation_waits == 1
+                assert elapsed_ms < 30.0, f"steer took {elapsed_ms:.2f}ms"
                 provider.release_coder.set()
                 await asyncio.wait_for(sched.drain(), timeout=3)
                 assert any("别碰 session.py" in m for m in seen_by_coder)
+            finally:
+                await sched.close()
+    finally:
+        await storage.close()
+
+
+async def test_post_drain_unsteerable_message_requeues_without_orphan(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "orphan.db")
+    ledger = storage.ledger
+    ran: list[str] = []
+    release = asyncio.Event()
+
+    async def _run_turn(task: TaskRecord, input_id: str | None) -> None:
+        del input_id
+        await ledger.mark_task_running(task.task_id)
+        if task.prompt.startswith("/wish"):
+            await release.wait()
+        ran.append(task.prompt)
+        await ledger.settle_delivered(task.task_id, f"fm_{task.task_id}", "ok")
+
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=storage.store,
+            provider=_ScriptedMainCoderProvider(),
+            runtime=NikaToolRuntime(),
+            packs=load_integration_packs(NikaToolRuntime()),
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    sched._runs = RunQueue(ledger, AgentLoop(), _run_turn)
+    try:
+        first = await ledger.create_card_agent_task(
+            _child_spec(
+                "web:orphan", "ev_or_1", TaskKind.INGRESS,
+                "coder", "/wish first",
+            )
+        )
+        sched._runs.ensure_task(first)
+        for _ in range(200):
+            cur = await ledger.get_task(first.task_id)
+            if cur is not None and cur.status == TaskStatus.RUNNING:
+                break
+            await asyncio.sleep(0)
+        sched._runs.pop_steers(first.task_id)
+        t0 = time.perf_counter()
+        await sched._steer_active_ingress(
+            IngressEnvelope(
+                event_id="ev_or_2",
+                source="web",
+                thread_key="web:orphan",
+                prompt="must queue as new turn",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            ),
+            first,
+        )
+        assert time.perf_counter() - t0 < 0.2
+        assert sched._runs._pending_steers == {}
+        release.set()
+        await asyncio.wait_for(sched.drain(), timeout=2)
+        assert ran == ["/wish first", "must queue as new turn"]
+        assert await ledger.list_unfinished_tasks() == ()
+    finally:
+        release.set()
+        await sched.close()
+        await storage.close()
+
+
+async def test_concurrent_cards_dispatch_steer_supersede_stress(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "stress.db")
+    provider = _ScriptedMainCoderProvider(async_mode=True)
+    provider.release_coder.set()
+    runtime = NikaToolRuntime()
+    srv = LocalPocketContractServer(agent_token="tok")
+    try:
+        async with pocket_http_client(srv) as client:
+            register_integration_tools(
+                tmp_path, runtime, storage.store, storage.ledger, client=client
+            )
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=storage.ledger,
+                    store=storage.store,
+                    provider=provider,
+                    runtime=runtime,
+                    packs=load_integration_packs(runtime),
+                    feishu_transport=RecordedFeishuTransport(),
+                )
+            )
+            try:
+                async def _card(i: int) -> None:
+                    tk = f"web:stress_{i}"
+                    await sched.ingest(
+                        IngressEnvelope(
+                            event_id=f"ev_st_{i}_1",
+                            source="web",
+                            thread_key=tk,
+                            prompt="dispatch",
+                            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                        )
+                    )
+                    child = await storage.ledger.get_latest_card_agent(
+                        tk, "coder"
+                    )
+                    if child is not None:
+                        await sched._cancel_peer_task(tk, child.task_id)
+                    await sched.ingest(
+                        IngressEnvelope(
+                            event_id=f"ev_st_{i}_2",
+                            source="web",
+                            thread_key=tk,
+                            prompt="followup",
+                            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                            requested_specialist="main",
+                        )
+                    )
+
+                await asyncio.gather(*(_card(i) for i in range(30)))
+                await asyncio.wait_for(sched.drain(), timeout=5)
+                assert await storage.ledger.list_unfinished_tasks() == ()
+                assert sched._runs._pending_steers == {}
             finally:
                 await sched.close()
     finally:

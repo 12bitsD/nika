@@ -155,16 +155,21 @@ class NikaHttpServer:
         server = uvicorn.Server(config)
         self._socket = sock
         self._server = server
-        self._serve_task = asyncio.create_task(server.serve(sockets=[sock]))
+        serve_task = asyncio.create_task(server.serve(sockets=[sock]))
+        self._serve_task = serve_task
         deadline = time.monotonic() + 5.0
         tick = 0
-        while (
-            not server.started
-            and not self._serve_task.done()
-            and time.monotonic() < deadline
-        ):
-            await asyncio.sleep(0 if tick < 100 else 0.001)
-            tick += 1
+        try:
+            while (
+                not server.started
+                and not serve_task.done()
+                and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0 if tick < 100 else 0.001)
+                tick += 1
+        except BaseException:
+            await asyncio.shield(self.close())
+            raise
         if not server.started:
             await self.close()
             raise RuntimeError("uvicorn server failed to start")
