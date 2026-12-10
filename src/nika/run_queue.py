@@ -52,6 +52,7 @@ class RunQueue:
         self._wakes: dict[str, asyncio.Event] = {}
         self._settled_events: dict[str, set[asyncio.Event]] = {}
         self._pending_steers: dict[str, list[tuple[str, str]]] = {}
+        self._prompt_drained: set[str] = set()
 
     def _on_runner_done(self, key: str, done: asyncio.Task[None]) -> None:
         self._bg_tasks.discard(done)
@@ -113,6 +114,7 @@ class RunQueue:
             await self._run_turn(task, input_id)
         finally:
             self._pending_steers.pop(task.task_id, None)
+            self._prompt_drained.discard(task.task_id)
             self.notify_settled(task.task_id)
 
     def _settle_journal(self, task_id: str) -> None:
@@ -180,10 +182,15 @@ class RunQueue:
 
     def buffer_steer(
         self, task_id: str, *, input_id: str, text: str
-    ) -> None:
+    ) -> bool:
+        """Buffer only before initial prompt drain; False if already drained."""
+        if task_id in self._prompt_drained:
+            return False
         self._pending_steers.setdefault(task_id, []).append((input_id, text))
+        return True
 
     def pop_steers(self, task_id: str) -> list[tuple[str, str]]:
+        self._prompt_drained.add(task_id)
         return self._pending_steers.pop(task_id, [])
 
     def notify_settled(self, task_id: str) -> None:

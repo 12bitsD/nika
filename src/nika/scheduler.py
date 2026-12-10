@@ -649,6 +649,36 @@ class NikaScheduler:
                 return True
         return False
 
+    async def _enqueue_unsteerable_followup(
+        self, envelope: IngressEnvelope, task: TaskRecord
+    ) -> None:
+        """Queue a fresh resident-session turn when active turn cannot steer."""
+        followup = await self._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=task.parent_task_id,
+                origin_event_id=envelope.event_id,
+                origin_call_id=None,
+                thread_key=envelope.thread_key,
+                kind=TaskKind.INGRESS,
+                specialist=task.specialist,
+                depth=0,
+                prompt=envelope.prompt,
+                reply_target=envelope.reply_target,
+            )
+        )
+        await self._emit_task_started(followup)
+        await self._emit_state_sync(
+            thread_key=envelope.thread_key,
+            task=followup,
+            state=StateSyncState.QUEUED,
+            source=envelope.source,
+            detail={
+                "specialist": str(followup.specialist),
+                "queue_position": 2,
+            },
+        )
+        self._runs.ensure_task(followup)
+
     async def _steer_active_ingress(
         self, envelope: IngressEnvelope, task: TaskRecord
     ) -> str:
@@ -656,14 +686,17 @@ class NikaScheduler:
         steered = await self._loop.steer(
             task.session_id, tagged, input_id=envelope.event_id
         )
-        if not steered and task.status == TaskStatus.RUNNING:
+        can_activate = (
+            task.status == TaskStatus.RUNNING and not is_wish_prompt(task.prompt)
+        )
+        if not steered and can_activate:
             steered = await self._await_loop_activation_steer(
                 task, tagged, envelope.event_id
             )
-        if not steered:
-            self._runs.buffer_steer(
-                task.task_id, input_id=envelope.event_id, text=tagged
-            )
+        if not steered and not self._runs.buffer_steer(
+            task.task_id, input_id=envelope.event_id, text=tagged
+        ):
+            await self._enqueue_unsteerable_followup(envelope, task)
         await self._emit_state_sync(
             thread_key=envelope.thread_key,
             task=task,
@@ -1585,12 +1618,16 @@ class NikaScheduler:
         ):
             return {"ok": False, "action": "steer"}
         steered = await self._loop.steer(active.session_id, action.text)
-        if not steered:
-            self._runs.buffer_steer(
-                active.task_id,
-                input_id=f"steer:{action.source}",
-                text=action.text,
-            )
+        if not steered and not self._runs.buffer_steer(
+            active.task_id,
+            input_id=f"steer:{action.source}",
+            text=action.text,
+        ):
+            return {
+                "ok": False,
+                "action": "steer",
+                "error": "turn_already_started",
+            }
         await self._emit_state_sync(
             thread_key=action.thread_key,
             task=active,
