@@ -41,6 +41,7 @@ class SpecialistPack:
     skills: tuple[str, ...]
     loop_config: LoopConfig
     skill_registry: SkillRegistry | None = None
+    hidden: bool = False
 
 
 def _load_shared_texts(root: Path) -> tuple[str, str]:
@@ -119,6 +120,9 @@ def _parse_single_pack(
         raise HarnessError(
             f"{toml_path}: unknown tools in allowlist: {', '.join(missing)}"
         )
+    raw_hidden = raw.get("hidden", False)
+    if not isinstance(raw_hidden, bool):
+        raise HarnessError(f"{toml_path}: hidden must be a boolean")
     agents_prompt = agents_path.read_text(encoding="utf-8").strip()
     return SpecialistPack(
         specialist=specialist,
@@ -127,6 +131,7 @@ def _parse_single_pack(
         loop_config=_build_loop_config(
             raw, f"{system_prompt}\n\n{agents_prompt}", compaction_prompt
         ),
+        hidden=raw_hidden,
     )
 
 
