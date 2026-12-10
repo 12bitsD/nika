@@ -104,6 +104,7 @@ from .team_ops import (
 from .tool_compact import normalize_disclosure_mode
 from .wish_mode import (
     WISH_SPECIALIST,
+    ReadOnlyToolView,
     extract_wish_body,
     seed_wish_session,
 )
@@ -1050,6 +1051,20 @@ class NikaScheduler:
         if entry is not None and entry[0] == task_id:
             self._card_sessions.pop(thread_key, None)
 
+    async def _runtime_for_task(
+        self, task: TaskRecord, pack: SpecialistPack
+    ) -> tuple[ToolRuntime, LoopConfig]:
+        tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
+        if task.kind == TaskKind.CONSULT or str(task.specialist) in (
+            SpecialistId.MAIN.value,
+            WISH_SPECIALIST,
+        ):
+            return tools, loop_cfg
+        mode = await self._deps.ledger.get_wish_chain_mode(task)
+        if mode == "read_only":
+            return ReadOnlyToolView(tools), loop_cfg
+        return tools, loop_cfg
+
     async def _seed_wish_context(self, task: TaskRecord) -> None:
         if await self._deps.store.load_surface(task.session_id):
             return
@@ -1064,7 +1079,9 @@ class NikaScheduler:
             wish_session_id=task.session_id,
         )
 
-    async def _spawn_wish_main_followup(self, settled: TaskRecord) -> None:
+    async def _spawn_wish_main_followup(
+        self, settled: TaskRecord, *, start: bool = True
+    ) -> None:
         if (
             str(settled.specialist) != WISH_SPECIALIST
             or settled.status != TaskStatus.DONE
@@ -1096,7 +1113,7 @@ class NikaScheduler:
                 reply_target=reply_target,
             )
         )
-        if followup.status != TaskStatus.QUEUED:
+        if not start or followup.status != TaskStatus.QUEUED:
             return
         self._transfer_live_card(settled.thread_key, followup.task_id)
         await self._emit_focus_switch(
@@ -1127,9 +1144,7 @@ class NikaScheduler:
         try:
             if str(task.specialist) == WISH_SPECIALIST:
                 await self._seed_wish_context(task)
-            tools, loop_cfg = self._assemble_runtime_and_config(
-                task, pack
-            )
+            tools, loop_cfg = await self._runtime_for_task(task, pack)
             skills_block = self._skills_prompt_block(pack)
             initial_input = await self._drain_initial_prompt(task)
             ctx = TurnContext(
@@ -1415,6 +1430,8 @@ class NikaScheduler:
             and parent.report_status == ReportStatus.HANDOFF
         ):
             return False
+        if str(task.origin_call_id or "").startswith("wish_mission_"):
+            return parent.status != TaskStatus.DONE
         if str(task.origin_call_id or "").startswith("peer_reply_"):
             return parent.status not in (
                 TaskStatus.DONE,
@@ -1472,6 +1489,11 @@ class NikaScheduler:
         for child, parent in pending:
             self._track_async_watcher(parent, child)
 
+    async def _recover_wish_followups(self) -> None:
+        pending = await self._deps.ledger.list_unfollowed_done_wish_tasks()
+        for settled in pending:
+            await self._spawn_wish_main_followup(settled, start=False)
+
     async def _recover(self, *, resume_queued: bool) -> RecoverySummary:
         """Two-phase recovery: settle RUNNING tasks, then handle QUEUED."""
         initial = await self._deps.ledger.list_unfinished_tasks()
@@ -1487,6 +1509,7 @@ class NikaScheduler:
         ]
         if resume_queued:
             await self._recover_unwoken_async_replies()
+        await self._recover_wish_followups()
         redelivered = outcomes.count("redelivered")
         failed = outcomes.count("failed")
         resumed, orphans = await self._recover_queued(

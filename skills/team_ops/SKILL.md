@@ -101,17 +101,26 @@ Specialists dive deep into code and routinely dump telegraphic code shorthand, a
    - Keep every hard numeric anchor intact when translating (`3 passed, rc=0`, `920ms → 14ms`, `10 并发全 2.64s`, `rev a81c4f9`)—NEVER dilute `3 passed, rc=0` into vague "测试全过", and do NOT silently replace the specialist's benchmark metric with a different local micro-probe without reconciling both.
 
 ## 5. `/wish` Mode Playbook (`[wish 放大任务书]`)
-When a turn opens with `[wish 放大任务书]` and `[原始愿望]`, the hidden `wish` specialist has already resolved scope and amplified the mission. Parse its trailing JSON (`target_files`, `workspace`, `read_only`, `fix_requested`) and orchestrate with real tool-backed peers:
-1. **Parallel Candidate Hunt (same step)**:
-   - `message_peer(specialist="coder", ...)`: close per-file audit. Require full line-numbered `read` of each target file; return **≤10 high-confidence candidates per file**, each with exact `file:line`, concrete trigger, violated invariant, and root cause (no generic advice).
-   - `message_peer(specialist="top_talent", ...)`: cross-file concurrency/cancellation/lock/state-consistency/contract chains across the target files and their callers; return concrete `file:line` candidates with triggers.
-   - For doc-polish wishes, substitute `doc_research` for structure/expression/layout critique.
-2. **Deduplicate & Batch PoC Verification**:
+When a turn opens with `[wish 放大任务书]` and `[原始愿望]`, the hidden `wish` specialist has already amplified the mission. Parse its trailing JSON (`target_files`, `workspace`, `read_only`, `fix_requested`); **if the JSON footer is missing, fall back to `[原始愿望]` plus your own chat context to resolve scope**.
+
+### A. Code Audit / Fix Wishes (`target_files` contains code files)
+1. **Resolve Paths & Explicit `cwd`**:
+   - Resolve every target file to an **absolute path** (using `workspace` or your configured workspace roots) and pass them in `message_peer(..., files=[...])`.
+   - In `constraints`, remind peers to pass an **explicit working directory in `bash`** (e.g. `cd /abs/workspace && ...`), because `thread.workspace` is only a soft hint and peers may start in a different directory.
+2. **Parallel Candidate Hunt (same step)**:
+   - `message_peer(specialist="coder", ...)`: close per-file audit. Require full line-numbered `read` of each target file; return **≤10 high-confidence candidates per file**, each with exact `file:line`, concrete trigger, violated invariant, and root cause.
+   - `message_peer(specialist="eval", ...)`: cross-file concurrency/cancellation/lock/state-consistency/contract chains across the target files and their callers. (`eval` has full repo `read`/`grep`/`bash`; **do NOT assign repo file reads to `top_talent`**, whose `read`/`grep` are sandboxed to `scratch_roots`—use `top_talent` only for scratch experiments or architecture trade-offs with material pasted inline.)
+3. **Deduplicate & Batch PoC Verification**:
    - Merge candidates, deduplicate by `(file, line range, claim)`, and send **≤10 candidates per file per batch** to `message_peer(specialist="eval", ...)`.
-   - Require `eval` to run real `bash` PoCs against the workspace (wrap each candidate probe in its own `try/except` so one error never aborts the batch; do not fold away prior probe outputs). Default **REJECTED**: confirm only with real repro output or direct source proof; report confirmed vs rejected counts.
-3. **Full Delivery, No Silent Truncation or Edits**:
+   - Require `eval` to run real `bash` PoCs against the workspace (wrap each candidate probe in its own `try/except` so one error never aborts the batch). Default **REJECTED**: confirm only with real repro output or direct source proof; report confirmed vs rejected counts.
+4. **Full Delivery, No Silent Truncation or Edits**:
    - Deliver **ALL confirmed findings** grouped by severity (P0/P1/P2) with `file:line` + trigger + PoC summary, plus the rejected count. **Never truncate to Top-3 per file.**
-   - **Default is read-only (`read_only=true`)**: do NOT edit user code unless `fix_requested=true` or the user explicitly asked to fix/apply.
-4. **When Fixes Are Explicitly Requested (`fix_requested=true`)**:
+   - **Default is read-only (`read_only=true`)**: do NOT edit user code (write tools are also blocked at the runtime layer on read-only `/wish` chains) unless `fix_requested=true` or the user explicitly asked to fix/apply.
+5. **When Fixes Are Explicitly Requested (`fix_requested=true`)**:
    - `coder` must add a regression test that **fails before / passes after** the fix, and run **related existing test files** (not only newly written tests) plus `ruff check` on touched files.
    - Before reporting green, send `eval` to independently re-run the new and existing tests and inspect the diff for regressions or weakened assertions.
+
+### B. Document Polish & Open-Ended Wishes (no code files)
+- `wish` embeds the source draft or essential chat context directly in the mission brief because peers cannot see `main`'s session.
+- Paste that material directly into `message_peer` to **`doc_research`** (orthogonal structure, plain-language expression, and layout critique) and/or **`top_talent`** (open architecture trade-offs and failure-mode teardown).
+- Synthesize/rewrite and deliver the final document or design directly to the user; **skip `eval` bash PoC verification and `coder`/`ruff` code gates** for non-code wishes.

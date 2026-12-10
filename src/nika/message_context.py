@@ -45,6 +45,7 @@ class SenderKind(StrEnum):
     HANDOFF = "handoff"
     CONSULT = "consult"
     PEER_REPLY = "peer_reply"
+    WISH = "wish"
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,8 @@ def sender_kind(task: TaskRecord) -> SenderKind:
         return SenderKind.CONSULT
     if task.kind == TaskKind.DISPATCH:
         call_id = str(task.origin_call_id or "")
+        if call_id.startswith("wish_mission_"):
+            return SenderKind.WISH
         if call_id.startswith("peer_reply_"):
             return SenderKind.PEER_REPLY
         if call_id == f"handoff_{task.parent_task_id}":
@@ -103,6 +106,8 @@ def describe_sender(
         return f"牢大（由 {by} 转交给你直接对话 · {ref}）"
     if kind == SenderKind.PEER_REPLY:
         return f"{by}（异步回包 · {ref}）"
+    if kind == SenderKind.WISH:
+        return f"wish（许愿任务书 · {ref}）"
     return f"牢大（本人直聊 · {ref}）"
 
 
@@ -128,6 +133,12 @@ def _reply_instruction(kind: SenderKind) -> str:
         return (
             "这是分身完成排队任务后的异步回包（不是牢大新发的消息）。"
             "请验收后直接以你的口吻向牢大交付/汇总，不要调用 report_task。"
+        )
+    if kind == SenderKind.WISH:
+        return (
+            "这是 wish 分身放大后的许愿任务书。请按 /wish 编排手册调度分身"
+            "并行深挖与验真，把完整结果直接交付给牢大；"
+            '不要调用 report_task(status="done") 结束本轮。'
         )
     return (
         '直接输出正文回复牢大，不要调用 report_task(status="done")；'
