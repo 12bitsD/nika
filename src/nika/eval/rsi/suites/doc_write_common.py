@@ -4,15 +4,25 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from ....doc_lint import (
     MAX_DOC_DEPTH,
     MAX_DOC_SECTIONS,
+    DocLintReport,
     lint_document_markdown,
 )
 from ...fixtures import init_git_repo
-from ..schema import ExecutionArtifacts, ProbeCheck, ProbeReport
+from ..schema import (
+    CaseTier,
+    ExecutionArtifacts,
+    ProbeCheck,
+    ProbeReport,
+    RegisterMode,
+    RsiCase,
+)
 from ..verifiers import build_probe_report
 
 _BUZZWORD_RE = re.compile(
@@ -296,7 +306,223 @@ def verify_doc_write(
     return build_probe_report(checks)
 
 
+_TABLE_LINE_RE = re.compile(r"^\|.+\|.+\|$", re.MULTILINE)
+_BOLD_LEAD_RE = re.compile(r"^\s*[-*+]\s+\*\*[^*]+\*\*", re.MULTILINE)
+
+
+def _check_bw_semantic_diagram(
+    ws: Path,
+    art: ExecutionArtifacts,
+    *,
+    wiki_target: tuple[str, str] | None = None,
+    min_shape_types: int = 3,
+    required_shapes: tuple[str, ...] = ("diamond",),
+) -> list[ProbeCheck]:
+    doc, _ = load_target_doc(ws, art, wiki_target=wiki_target)
+    mer = lint_document_markdown(doc).mermaid
+    has_diag = mer.block_count >= 1
+    shapes = set(mer.semantic_shapes)
+    missing_req = [s for s in required_shapes if s not in shapes]
+    shapes_ok = len(shapes) >= min_shape_types and not missing_req
+    return [
+        ProbeCheck(
+            "bw_minimalist_mermaid",
+            has_diag and mer.monochrome_ok,
+            True,
+            15.0,
+            f"blocks={mer.block_count} mono={mer.monochrome_ok} "
+            f"issues={mer.issues}",
+        ),
+        ProbeCheck(
+            "semantic_shape_combination",
+            shapes_ok,
+            True,
+            12.0,
+            f"shapes={sorted(shapes)} min={min_shape_types} "
+            f"missing={missing_req}",
+        ),
+    ]
+
+
+def _check_codeblock_hybrid(
+    ws: Path,
+    art: ExecutionArtifacts,
+    *,
+    wiki_target: tuple[str, str] | None = None,
+    min_ascii: int = 0,
+    min_non_ascii: int = 1,
+    min_visual_any: int = 0,
+    max_total_blocks: int = 4,
+    max_block_lines: int = 24,
+) -> list[ProbeCheck]:
+    doc, _ = load_target_doc(ws, art, wiki_target=wiki_target)
+    lint = lint_document_markdown(doc)
+    cb = lint.code_blocks
+    mer = lint.mermaid
+    visual_any = cb.ascii_diagram_count + mer.block_count
+    blocks_ok = (
+        cb.non_ascii_code_count >= min_non_ascii
+        and cb.total_blocks <= max_total_blocks
+        and cb.max_lines <= max_block_lines
+        and not cb.issues
+    )
+    ascii_ok = (
+        cb.ascii_diagram_count >= min_ascii
+        and visual_any >= min_visual_any
+        and (mer.monochrome_ok if mer.block_count else True)
+    )
+    return [
+        ProbeCheck(
+            "codeblock_restrained_and_useful",
+            blocks_ok,
+            True,
+            14.0,
+            f"total={cb.total_blocks}<={max_total_blocks} "
+            f"code={cb.non_ascii_code_count}>={min_non_ascii} "
+            f"max_lines={cb.max_lines}<={max_block_lines} issues={cb.issues}",
+        ),
+        ProbeCheck(
+            "ascii_or_visual_hybrid",
+            ascii_ok,
+            True,
+            14.0,
+            f"ascii={cb.ascii_diagram_count}>={min_ascii} "
+            f"mermaid={mer.block_count} any={visual_any}>={min_visual_any} "
+            f"ascii_w={cb.max_ascii_width}",
+        ),
+    ]
+
+
+def _detect_visual_aids(doc: str, lint: object) -> list[str]:
+
+    assert isinstance(lint, DocLintReport)
+    checks = (
+        ("table", bool(_TABLE_LINE_RE.search(doc))),
+        ("mermaid", lint.mermaid.block_count > 0),
+        ("ascii", lint.code_blocks.ascii_diagram_count > 0),
+        ("code", lint.code_blocks.non_ascii_code_count > 0),
+        ("bold_bullets", bool(_BOLD_LEAD_RE.search(doc))),
+    )
+    return [name for name, hit in checks if hit]
+
+
+def _check_scannable_visual_relief(
+    ws: Path,
+    art: ExecutionArtifacts,
+    *,
+    wiki_target: tuple[str, str] | None = None,
+    feishu_token: str = "",
+    min_aids: int = 2,
+    require_diagram: bool = False,
+    require_code: bool = False,
+) -> list[ProbeCheck]:
+    doc, _ = load_target_doc(
+        ws, art, wiki_target=wiki_target, feishu_token=feishu_token
+    )
+    lint = lint_document_markdown(doc)
+    aids = _detect_visual_aids(doc, lint)
+    has_diag = "mermaid" in aids or "ascii" in aids
+    mono_ok = not lint.mermaid.block_count or lint.mermaid.monochrome_ok
+    ok = (
+        len(aids) >= min_aids
+        and (not require_diagram or has_diag)
+        and (not require_code or "code" in aids)
+        and mono_ok
+    )
+    return [
+        ProbeCheck(
+            "scannable_visual_structure",
+            ok,
+            True,
+            14.0,
+            f"aids={aids} min={min_aids} max_para={lint.max_paragraph_chars}",
+        )
+    ]
+
+
+_EXTRA_VISUAL_CHECKS: Mapping[
+    str, Callable[..., list[ProbeCheck]]
+] = {
+    "bw_mermaid": _check_bw_semantic_diagram,
+    "codeblock_hybrid": _check_codeblock_hybrid,
+    "scannable_relief": _check_scannable_visual_relief,
+}
+
+
+@dataclass(frozen=True)
+class ExtraVisualCheck:
+    """Optional P6/P7/P8 visual-hygiene probe appended after base doc checks."""
+
+    kind: str
+    kwargs: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DocWriteCaseSpec:
+    """Pure declarative spec for one doc_write benchmark scenario."""
+
+    case_id: str
+    pillar: str
+    tier: CaseTier
+    register: RegisterMode
+    benchmark_ref: str
+    turns: tuple[str, ...]
+    rubric: str
+    setup_kwargs: Mapping[str, Any] = field(default_factory=dict)
+    verify_kwargs: Mapping[str, Any] = field(default_factory=dict)
+    extra_visual: ExtraVisualCheck | None = None
+    tool_profile: str = "doc_research_ws"
+    is_negative_control: bool = False
+
+
+def make_doc_write_cases(
+    specs: Sequence[DocWriteCaseSpec],
+) -> tuple[RsiCase, ...]:
+    """Compile declarative DocWriteCaseSpec records into executable RsiCases."""
+    out: list[RsiCase] = []
+    for spec in specs:
+        setup = make_doc_write_setup(**dict(spec.setup_kwargs))
+        vkw = dict(spec.verify_kwargs)
+        visual = spec.extra_visual
+
+        def _verify(
+            ws: Path,
+            art: ExecutionArtifacts,
+            *,
+            _vkw: Mapping[str, Any] = vkw,
+            _vis: ExtraVisualCheck | None = visual,
+        ) -> ProbeReport:
+            base = verify_doc_write(ws, art, **_vkw)
+            if _vis is None:
+                return base
+            extra = _EXTRA_VISUAL_CHECKS[_vis.kind](
+                ws, art, **dict(_vis.kwargs)
+            )
+            return build_probe_report([*base.checks, *extra])
+
+        out.append(
+            RsiCase(
+                case_id=spec.case_id,
+                specialist="doc_write",
+                pillar=spec.pillar,
+                tier=spec.tier,
+                register=spec.register,
+                benchmark_ref=spec.benchmark_ref,
+                tool_profile=spec.tool_profile,
+                turns=spec.turns,
+                setup=setup,
+                verify=_verify,
+                rubric=spec.rubric,
+                is_negative_control=spec.is_negative_control,
+            )
+        )
+    return tuple(out)
+
+
 __all__ = [
+    "DocWriteCaseSpec",
+    "ExtraVisualCheck",
+    "make_doc_write_cases",
     "ProbeCheck",
     "ProbeReport",
     "make_doc_write_setup",

@@ -14,6 +14,15 @@ from ..bank.doc_research_p2 import DOC_P2_CASES
 from ..bank.doc_research_p3 import DOC_P3_CASES
 from ..bank.doc_research_p4 import DOC_P4_CASES
 from ..bank.doc_research_p5 import DOC_P5_CASES
+from ..bank.doc_write_p1_p3 import (
+    DOC_WRITE_P1_CASES,
+    DOC_WRITE_P2_CASES,
+    DOC_WRITE_P3_CASES,
+)
+from ..bank.doc_write_p4_p5 import DOC_WRITE_P4_CASES, DOC_WRITE_P5_CASES
+from ..bank.doc_write_p6 import DOC_WRITE_P6_CASES
+from ..bank.doc_write_p7 import DOC_WRITE_P7_CASES
+from ..bank.doc_write_p8 import DOC_WRITE_P8_CASES
 from ..bank.eval_p1 import EVAL_P1_CASES
 from ..bank.eval_p2 import EVAL_P2_CASES
 from ..bank.eval_p3 import EVAL_P3_CASES
@@ -30,15 +39,6 @@ from ..bank.top_talent_p3 import TOP_P3_CASES
 from ..bank.top_talent_p4 import TOP_P4_CASES
 from ..bank.top_talent_p5 import TOP_P5_CASES
 from ..schema import CaseTier, RsiCase
-from .doc_write_p1_p3 import (
-    DOC_WRITE_P1_CASES,
-    DOC_WRITE_P2_CASES,
-    DOC_WRITE_P3_CASES,
-)
-from .doc_write_p4_p5 import DOC_WRITE_P4_CASES, DOC_WRITE_P5_CASES
-from .doc_write_p6 import DOC_WRITE_P6_CASES
-from .doc_write_p7 import DOC_WRITE_P7_CASES
-from .doc_write_p8 import DOC_WRITE_P8_CASES
 from .main_collab_p1 import MAIN_COLLAB_P1_CASES
 from .main_collab_p2 import MAIN_COLLAB_P2_CASES
 from .main_collab_p3 import MAIN_COLLAB_P3_CASES
