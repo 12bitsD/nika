@@ -13,63 +13,11 @@ from typing import Any
 from nextloop import SQLiteEventStore
 
 from .db import NikaLedger, TaskRecord
+from .error_view import redact_secrets
 from .ops import _atomic_output, _resolve_db_path
 from .sessions import iter_surface_messages
 
-REDACT_TOKEN_RE = re.compile(
-    r"(-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?"
-    r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
-    r"|sk-[A-Za-z0-9_-]{12,}"
-    r"|(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"
-    r"|gh[pousr]_[A-Za-z0-9_]{16,}"
-    r"|github_pat_[A-Za-z0-9_]{16,}"
-    r"|xox[baprs]-[A-Za-z0-9-]{12,}"
-    r"|AKIA[0-9A-Z]{16}"
-    r"|AIza[0-9A-Za-z_-]{30,})",
-    re.IGNORECASE,
-)
-
-_SECRET_KEY_PATTERN = (
-    r"(?:[A-Za-z_][A-Za-z0-9_]*"
-    r"(?:_API_KEY|_ACCESS_KEY|_PRIVATE_KEY|_SECRET|_SECRET_KEY|_TOKEN"
-    r"|_PASSWORD|_ENCRYPT_KEY)"
-    r"|token|access_token|refresh_token|callback_token|verification_token"
-    r"|encrypt_key|api_key|secret|app_secret|client_secret|password"
-    r"|private_key|nika_session"
-    r"|accessToken|refreshToken|callbackToken|verificationToken|encryptKey"
-    r"|apiKey|appSecret|clientSecret)"
-)
-
-REDACT_KV_RE = re.compile(
-    rf'("{_SECRET_KEY_PATTERN}"\s*:\s*")((?:\\.|[^"\\])*)(")',
-    re.IGNORECASE,
-)
-
-REDACT_ENV_KV_RE = re.compile(
-    rf"(?P<prefix>(?<![A-Za-z0-9_])(?:export\s+)?(?P<quote>[\"']?)"
-    rf"{_SECRET_KEY_PATTERN}"
-    r"(?P=quote))(?P<spacing>\s*(?:=|:)\s*)"
-    r"(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"
-    r"|[^\r\n,;\"'\]\}]+?(?=\s+#|\r?$|[\"'\]\},;]))",
-    re.IGNORECASE | re.MULTILINE,
-)
-
-
-def _redact_secrets(text: str) -> str:
-    """Scrub bearer tokens and JSON, shell, env, or YAML secret fields."""
-    step1 = REDACT_TOKEN_RE.sub("[REDACTED]", text)
-    step2 = REDACT_KV_RE.sub(r"\1[REDACTED]\3", step1)
-
-    def _replace_env_secret(match: re.Match[str]) -> str:
-        value = match.group("value")
-        redacted = (
-            f"{value[0]}[REDACTED]{value[0]}"
-            if value[:1] in ('"', "'")
-            else "[REDACTED]"
-        )
-        return f"{match.group('prefix')}{match.group('spacing')}{redacted}"
-
-    return REDACT_ENV_KV_RE.sub(_replace_env_secret, step2)
+_redact_secrets = redact_secrets
 
 
 async def _export_task_row(

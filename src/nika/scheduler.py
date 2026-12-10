@@ -68,6 +68,8 @@ from .delivery import (
 from .delivery import (
     SchedulerDeps as SchedulerDeps,
 )
+from .dispatch_view import dispatch_preview
+from .error_view import redact_display_text
 from .events import UnifiedPreviewBridge
 from .feishu import LiveStatusCardSession, PreviewProgressBridge
 from .ledger_records import (
@@ -624,7 +626,15 @@ class NikaScheduler:
                 async_wait=not req.wait,
             )
         )
-        await self._emit_task_started(child)
+        rendered = req.render_prompt()
+        await self._emit_task_started(
+            child,
+            dispatch=dispatch_preview(
+                req,
+                mode="sync" if req.wait else "async",
+                truncated=len(rendered) > 800,
+            ),
+        )
         position = await self._emit_queued_if_waiting(child, source="dispatch")
         self._active_dispatches.setdefault(parent.thread_key, set()).add(
             spec_id.value
@@ -1796,31 +1806,56 @@ class NikaScheduler:
             )
         )
 
-    async def _emit_task_started(self, task: TaskRecord) -> None:
+    async def _emit_task_started(
+        self,
+        task: TaskRecord,
+        *,
+        dispatch: Mapping[str, Any] | None = None,
+    ) -> None:
         if self._deps.event_bus is None:
             return
         limit = 2000 if task.kind == TaskKind.INGRESS else 800
+        full_preview = task_prompt_preview(task, limit=1_048_576)
+        prompt_truncated = len(full_preview) > limit
         by = ""
         if task.parent_task_id:
             parent = await self._deps.ledger.get_task(task.parent_task_id)
             if parent is not None:
                 by = str(parent.specialist)
+        payload: dict[str, Any] = {
+            "prompt": redact_display_text(
+                task_prompt_preview(task, limit=limit)
+            ),
+            "prompt_truncated": prompt_truncated,
+            "kind": task.kind.value,
+            "sender": sender_kind(task).value,
+            "sender_specialist": by,
+            "queue_position": await self._queue_position(task),
+            "parent_task_id": task.parent_task_id or "",
+            "origin_call_id": task.origin_call_id or "",
+            "report_status": (
+                task.report_status.value if task.report_status else ""
+            ),
+            "status": task.status.value,
+            "created_at": task.created_at,
+        }
+        if task.kind == TaskKind.DISPATCH:
+            payload["dispatch"] = (
+                dict(dispatch)
+                if dispatch is not None
+                else dispatch_preview(
+                    task.prompt,
+                    mode="async" if task.async_wait else "sync",
+                    truncated=prompt_truncated,
+                )
+            )
         await self._deps.event_bus.emit(
             thread_key=task.thread_key,
             task_id=task.task_id,
             session_id=task.session_id,
             specialist=str(task.specialist),
             kind="task_started",
-            payload={
-                "prompt": task_prompt_preview(task, limit=limit),
-                "kind": task.kind.value,
-                "sender": sender_kind(task).value,
-                "sender_specialist": by,
-                "queue_position": await self._queue_position(task),
-                "parent_task_id": task.parent_task_id or "",
-                "status": task.status.value,
-                "created_at": task.created_at,
-            },
+            payload=payload,
         )
 
     async def _emit_state_sync(

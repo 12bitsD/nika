@@ -852,3 +852,327 @@ process.stdout.write(JSON.stringify(out));
                     assert frame["srcdoc"].startswith(
                         '<!doctype html><meta http-equiv="Content-Security-Policy"'
                     ), frame["srcdoc"][:120]
+
+
+# ===========================================================================
+# PART 1D: TOOLCARD & DISPATCH CARD FSMs — EXHAUSTIVE BFS (#14/#15/#16)
+# ===========================================================================
+
+
+@dataclass(frozen=True)
+class _ToolCardState:
+    phase: str  # idle | streaming | settled_ok | settled_err
+    list_open: bool = False
+    card_open: bool = False
+    body_built: bool = False
+    build_count: int = 0
+    user_closed_err: bool = False
+    channel: str = "live"  # live | replay
+
+
+def _toolcard_open_card(st: _ToolCardState) -> _ToolCardState:
+    return _ToolCardState(
+        phase=st.phase,
+        list_open=st.list_open,
+        card_open=True,
+        body_built=True,
+        build_count=max(1, st.build_count),
+        user_closed_err=st.user_closed_err,
+        channel=st.channel,
+    )
+
+
+def _toolcard_close_card(st: _ToolCardState) -> _ToolCardState:
+    return _ToolCardState(
+        phase=st.phase,
+        list_open=st.list_open,
+        card_open=False,
+        body_built=False,
+        build_count=st.build_count,
+        user_closed_err=st.user_closed_err or st.phase == "settled_err",
+        channel=st.channel,
+    )
+
+
+def _toolcard_step(st: _ToolCardState, action: str) -> _ToolCardState | None:
+    if action == "stream" and st.phase == "idle":
+        return _ToolCardState(
+            "streaming", st.list_open, channel=st.channel
+        )
+    if action in ("settle_ok", "settle_err") and st.phase in (
+        "idle",
+        "streaming",
+    ):
+        phase = "settled_ok" if action == "settle_ok" else "settled_err"
+        if phase == "settled_err":
+            opened = _toolcard_open_card(st)
+            return _ToolCardState(
+                phase,
+                list_open=True,
+                card_open=True,
+                body_built=True,
+                build_count=opened.build_count,
+                user_closed_err=False,
+                channel=st.channel,
+            )
+        return _ToolCardState(
+            phase,
+            st.list_open,
+            st.card_open,
+            st.body_built,
+            st.build_count,
+            st.user_closed_err,
+            st.channel,
+        )
+    if st.phase == "idle":
+        return None
+    if action == "toggle_list":
+        closing_err = st.list_open and st.phase == "settled_err"
+        return _ToolCardState(
+            st.phase,
+            not st.list_open,
+            st.card_open,
+            st.body_built,
+            st.build_count,
+            st.user_closed_err or closing_err,
+            st.channel,
+        )
+    if action == "toggle_card" and st.list_open:
+        return (
+            _toolcard_close_card(st)
+            if st.card_open
+            else _toolcard_open_card(st)
+        )
+    if action == "expand_all":
+        opened = _toolcard_open_card(st)
+        return _ToolCardState(
+            st.phase,
+            True,
+            True,
+            True,
+            opened.build_count,
+            False,
+            st.channel,
+        )
+    if action == "collapse_all":
+        return _toolcard_close_card(st)
+    if action == "replay_flush" and st.channel == "live":
+        return _ToolCardState(
+            st.phase,
+            st.list_open,
+            st.card_open,
+            st.body_built,
+            st.build_count,
+            st.user_closed_err,
+            "replay",
+        )
+    return None
+
+
+_TOOLCARD_ACTIONS = (
+    "stream",
+    "settle_ok",
+    "settle_err",
+    "toggle_list",
+    "toggle_card",
+    "expand_all",
+    "collapse_all",
+    "replay_flush",
+)
+
+
+def test_formal_bfs_toolcard_fsm_invariants() -> None:
+    """Prove lazy body=>open, 1 build, error auto-expand, live==replay."""
+    init = _ToolCardState("idle")
+    seen = {init}
+    queue: deque[_ToolCardState] = deque([init])
+    replay_pairs = 0
+    while queue:
+        st = queue.popleft()
+        assert not st.body_built or st.card_open, st
+        assert st.build_count <= 1, st
+        if st.phase == "idle":
+            assert not st.body_built and st.build_count == 0, st
+        if st.phase == "settled_err" and not st.user_closed_err:
+            assert st.list_open and st.card_open and st.body_built, st
+        for action in _TOOLCARD_ACTIONS:
+            nxt = _toolcard_step(st, action)
+            if nxt is None:
+                continue
+            if action not in ("toggle_card", "collapse_all") and st.card_open:
+                assert nxt.card_open, (st, action, nxt)
+            if action == "replay_flush":
+                replay_pairs += 1
+                live_proj = (
+                    st.phase,
+                    st.list_open,
+                    st.card_open,
+                    st.body_built,
+                    st.build_count,
+                    st.user_closed_err,
+                )
+                replay_proj = (
+                    nxt.phase,
+                    nxt.list_open,
+                    nxt.card_open,
+                    nxt.body_built,
+                    nxt.build_count,
+                    nxt.user_closed_err,
+                )
+                assert replay_proj == live_proj
+            if nxt not in seen:
+                seen.add(nxt)
+                queue.append(nxt)
+    assert len(seen) >= 30
+    assert replay_pairs >= 15
+
+
+@dataclass(frozen=True)
+class _DispatchCardState:
+    truncated: bool
+    goal_open: bool = False
+    detail_fetched: bool = False
+    fetch_count: int = 0
+    report: str = ""
+    summary: str = ""
+    channel: str = "live"
+
+
+def _dispatch_step(
+    st: _DispatchCardState, action: str
+) -> _DispatchCardState | None:
+    if action == "toggle_goal":
+        if st.goal_open:
+            return _DispatchCardState(
+                st.truncated,
+                False,
+                st.detail_fetched,
+                st.fetch_count,
+                st.report,
+                st.summary,
+                st.channel,
+            )
+        need = st.truncated and not st.detail_fetched and st.fetch_count == 0
+        return _DispatchCardState(
+            False if need else st.truncated,
+            True,
+            st.detail_fetched or need,
+            st.fetch_count + (1 if need else 0),
+            st.report,
+            st.summary,
+            st.channel,
+        )
+    if action == "report_running" and not st.report:
+        return _DispatchCardState(
+            st.truncated,
+            st.goal_open,
+            st.detail_fetched,
+            st.fetch_count,
+            "running",
+            "",
+            st.channel,
+        )
+    if action == "report_done" and st.report != "done":
+        return _DispatchCardState(
+            st.truncated,
+            st.goal_open,
+            st.detail_fetched,
+            st.fetch_count,
+            "done",
+            "receipt",
+            st.channel,
+        )
+    if action == "replay_flush" and st.channel == "live":
+        return _DispatchCardState(
+            st.truncated,
+            st.goal_open,
+            st.detail_fetched,
+            st.fetch_count,
+            st.report,
+            st.summary,
+            "replay",
+        )
+    return None
+
+
+def test_formal_bfs_dispatch_card_fsm_invariants() -> None:
+    """Prove detail fetched <=1 time and footer matches terminal status."""
+    total = 0
+    for truncated in (False, True):
+        init = _DispatchCardState(truncated)
+        seen = {init}
+        queue: deque[_DispatchCardState] = deque([init])
+        while queue:
+            st = queue.popleft()
+            assert st.fetch_count <= 1, st
+            assert not st.detail_fetched or st.fetch_count == 1, st
+            if st.report == "done":
+                assert st.summary == "receipt", st
+            for action in (
+                "toggle_goal",
+                "report_running",
+                "report_done",
+                "replay_flush",
+            ):
+                nxt = _dispatch_step(st, action)
+                if nxt is not None and nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(nxt)
+        total += len(seen)
+    assert total >= 20
+
+
+def test_toolcard_and_dispatch_fsm_concrete_refinement() -> None:
+    """Cross-check real ES modules against the proven FSM invariants."""
+    out = _run_node(
+        f"import {{ TurnSteps }} from '{_STATIC}steps.js';\n"
+        f"import {{ DispatchCard }} from '{_STATIC}dispatch_card.js';\n"
+        "const s = new TurnSteps(fakeDoc);\n"
+        "s.record({ step: 1, channel: 'tool_call', index: 0, name: 'bash' });\n"
+        "const beforeOpen = !s.byNum.get(1).cards;\n"
+        "const errTools = [{ index: 0, call_id: 'c', name: 'bash',\n"
+        "  args: '{}', output: 'boom', done: true, is_error: true }];\n"
+        "s.record({ step: 1, tools: errTools });\n"
+        "const card = s.byNum.get(1).cards.get(0);\n"
+        "const errAutoOpen = card.open && !s.isCollapsed() && card.bodyBuilt;\n"
+        "card.header.onclick();\n"
+        "const closedByUser = !card.open;\n"
+        "s.settle('done');\n"
+        "const staysClosedAfterSettle = !card.open;\n"
+        "card.header.onclick();\n"
+        "const bodyBefore = card.body.children[0];\n"
+        "s.record({ step: 1, tools: errTools });\n"
+        "const preservedOpen = card.open\n"
+        "  && card.body.children[0] === bodyBefore;\n"
+        "let fetches = 0;\n"
+        "const dc = new DispatchCard(fakeDoc, {\n"
+        "  threadKey: () => 'web:t',\n"
+        "  api: async () => {\n"
+        "    fetches++;\n"
+        "    const dispatch = { goal: 'full', files: [],\n"
+        "      constraints: '', acceptance: '', truncated: false };\n"
+        "    return { ok: true, json: async () => ({ ok: true, dispatch }) };\n"
+        "  },\n"
+        "});\n"
+        "dc.update({ taskId: 'dt', specialist: 'coder', dispatch: {\n"
+        "  goal: 'prev', files: [], constraints: '',\n"
+        "  acceptance: '', truncated: true,\n"
+        "} });\n"
+        "await dc.toggleGoal();\n"
+        "await dc.toggleGoal();\n"
+        "await dc.toggleGoal();\n"
+        "dc.update({\n"
+        "  status: 'done', reportStatus: 'done', summary: 'receipt',\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  beforeOpen, errAutoOpen, closedByUser, staysClosedAfterSettle,\n"
+        "  preservedOpen, fetches, footer: dc.foot.textContent,\n"
+        "}));"
+    )
+    assert out["beforeOpen"] is True
+    assert out["errAutoOpen"] is True
+    assert out["closedByUser"] is True
+    assert out["staysClosedAfterSettle"] is True
+    assert out["preservedOpen"] is True
+    assert out["fetches"] == 1
+    assert "已完成" in out["footer"] and "receipt" in out["footer"]
