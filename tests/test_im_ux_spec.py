@@ -1680,6 +1680,8 @@ async def test_r83_r89_stop_is_not_error_and_failure_has_retry(
         storage, StaticModelProvider(), NikaToolRuntime(), feishu_transport=tx
     )
     sched = NikaScheduler(deps)
+    # Drive _run_task manually below; avoid racing the ingest background runner.
+    monkeypatch.setattr(sched, "_spawn_runner", lambda _task: None)
     try:
         await sched.ingest(
             IngressEnvelope(
