@@ -527,7 +527,10 @@ class NikaScheduler:
             await self._restore_focus_after_dispatch(
                 parent, spec_id, settled=settled
             )
-            if settled is None or settled.status == TaskStatus.FAILED:
+            if settled is None or settled.status in (
+                TaskStatus.FAILED,
+                TaskStatus.INTERRUPTED,
+            ):
                 return
             report = await format_child_report_with_receipt(
                 self._deps.store, spec_id, settled
@@ -1401,13 +1404,17 @@ class NikaScheduler:
         return True
 
     async def _defer_orchestrated_children(
-        self, running: list[TaskRecord], open_ids: set[str]
+        self, running: list[TaskRecord], open_ids: set[str], *, online: bool
     ) -> tuple[list[TaskRecord], list[str]]:
         outcomes: list[str] = []
         parents: list[TaskRecord] = []
         for t in running:
             if t.kind == TaskKind.DISPATCH and t.parent_task_id in open_ids:
-                outcomes.append(await self._recover_and_watch_running(t))
+                outcomes.append(
+                    await self._recover_and_watch_running(
+                        t, attach_watchers=online
+                    )
+                )
             else:
                 parents.append(t)
         return parents, outcomes
@@ -1428,7 +1435,6 @@ class NikaScheduler:
             parent is not None
             and parent.specialist == SpecialistId.MAIN
             and parent.status == TaskStatus.DONE
-            and parent.report_status != ReportStatus.HANDOFF
         )
 
     async def _reattach_async_watcher(
@@ -1496,25 +1502,37 @@ class NikaScheduler:
         failed = sum([await self._fail_orphan_consult(t) for t in resumable])
         return 0, orphans + failed
 
-    async def _recover_and_watch_running(self, task: TaskRecord) -> str:
+    async def _recover_and_watch_running(
+        self, task: TaskRecord, *, attach_watchers: bool
+    ) -> str:
         outcome = await self._recover_running_task(task)
-        if task.parent_task_id:
+        if attach_watchers and task.parent_task_id:
             parent = await self._deps.ledger.get_task(task.parent_task_id)
             latest = await self._deps.ledger.get_task(task.task_id)
             if latest is not None:
                 await self._reattach_async_watcher(parent, latest)
         return outcome
 
+    async def _recover_unwoken_async_replies(self) -> None:
+        pending = await self._deps.ledger.list_unwoken_detached_children()
+        for child, parent in pending:
+            self._track_async_watcher(parent, child)
+
     async def _recover(self, *, resume_queued: bool) -> RecoverySummary:
         """Two-phase recovery: settle RUNNING tasks, then handle QUEUED."""
         initial = await self._deps.ledger.list_unfinished_tasks()
         running = [t for t in initial if t.status == TaskStatus.RUNNING]
         running, child_outcomes = await self._defer_orchestrated_children(
-            running, {t.task_id for t in initial}
+            running, {t.task_id for t in initial}, online=resume_queued
         )
         outcomes = child_outcomes + [
-            await self._recover_and_watch_running(t) for t in running
+            await self._recover_and_watch_running(
+                t, attach_watchers=resume_queued
+            )
+            for t in running
         ]
+        if resume_queued:
+            await self._recover_unwoken_async_replies()
         redelivered = outcomes.count("redelivered")
         failed = outcomes.count("failed")
         resumed, orphans = await self._recover_queued(
