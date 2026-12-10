@@ -18,14 +18,18 @@ from typing import Any
 
 import httpx
 
-from ..wiki import git_head_sha
+_SEED_GIT_SH = (
+    "git add . && "
+    "git -c commit.gpgsign=false -c core.hooksPath=/dev/null "
+    "commit -q -m seed && git rev-parse --short HEAD"
+)
 
 
 def init_git_repo(root: Path, files: Mapping[str, str]) -> str:
-    """Initialize a temporary Git repo seeded with files; return HEAD SHA."""
+    """Initialize a temporary Git repo seeded with files; return short SHA."""
     root.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        ["git", "init"],
+        ["git", "init", "-q"],
         cwd=root,
         check=True,
         capture_output=True,
@@ -41,32 +45,15 @@ def init_git_repo(root: Path, files: Mapping[str, str]) -> str:
         dest = root / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(body, encoding="utf-8")
-    subprocess.run(
-        ["git", "add", "."],
+    proc = subprocess.run(
+        ["/bin/sh", "-c", _SEED_GIT_SH],
         cwd=root,
         check=True,
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=30,
     )
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "commit",
-            "-m",
-            "seed",
-        ],
-        cwd=root,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    return git_head_sha(root)
+    return proc.stdout.strip()
 
 
 async def close_eval_resources(*resources: Any) -> None:

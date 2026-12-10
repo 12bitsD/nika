@@ -1,42 +1,66 @@
-"""Background task runners, per-session serial queues, and steer buffering."""
+"""Background runners, per-specialist serial queues, and steer buffering."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections import deque
 from collections.abc import Awaitable, Callable
 
 from nextloop import AgentLoop
 
-from .contracts import TaskKind, TaskStatus
+from .contracts import SpecialistId, TaskKind, TaskStatus
 from .db import NikaLedger
 from .ledger_records import TaskRecord
+from .write_journal import FileWriteJournal
+
+logger = logging.getLogger(__name__)
 
 TurnRunner = Callable[[TaskRecord, str | None], Awaitable[None]]
+NextTask = Callable[[], Awaitable[TaskRecord | None]]
 USER_STOP_REASON = "user_stop"
 _OPEN_STATUSES = (TaskStatus.QUEUED, TaskStatus.RUNNING)
 
 
+def _queue_key(task: TaskRecord) -> str:
+    if (
+        task.kind == TaskKind.CONSULT
+        or str(task.specialist) == SpecialistId.MAIN.value
+    ):
+        return f"sess:{task.session_id}"
+    return f"spec:{task.specialist}"
+
+
 class RunQueue:
-    """Owns background runners, per-session serial queues, and settle signals."""
+    """Serializes each worker specialist globally and main per session."""
 
     def __init__(
-        self, ledger: NikaLedger, loop: AgentLoop, run_turn: TurnRunner
+        self,
+        ledger: NikaLedger,
+        loop: AgentLoop,
+        run_turn: TurnRunner,
+        *,
+        journal: FileWriteJournal | None = None,
     ) -> None:
         self._ledger = ledger
         self._loop = loop
         self._run_turn = run_turn
+        self._journal = journal
+        self._superseded: set[str] = set()
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._failures: list[BaseException] = []
-        self._session_runners: dict[str, asyncio.Task[None]] = {}
+        self._runners: dict[str, asyncio.Task[None]] = {}
+        self._wakes: dict[str, asyncio.Event] = {}
         self._settled_events: dict[str, set[asyncio.Event]] = {}
         self._pending_steers: dict[str, list[tuple[str, str]]] = {}
+        self._prompt_drained: set[str] = set()
+        self._drained_order: deque[str] = deque()
 
-    def _on_session_done(
-        self, session_id: str, done: asyncio.Task[None]
-    ) -> None:
+    def _on_runner_done(self, key: str, done: asyncio.Task[None]) -> None:
         self._bg_tasks.discard(done)
-        if self._session_runners.get(session_id) is done:
-            self._session_runners.pop(session_id, None)
+        if self._runners.get(key) is done:
+            self._runners.pop(key, None)
+        self._wakes.pop(key, None)
         if done.cancelled():
             return
         exc = done.exception()
@@ -51,40 +75,107 @@ class RunQueue:
         self._bg_tasks.add(bg)
         bg.add_done_callback(self._bg_tasks.discard)
 
-    def ensure_session(self, session_id: str) -> asyncio.Task[None]:
-        existing = self._session_runners.get(session_id)
+    def _make_fetcher(self, task: TaskRecord) -> NextTask:
+        if (
+            str(task.specialist) == SpecialistId.MAIN.value
+            or task.kind == TaskKind.CONSULT
+        ):
+            sid = task.session_id
+
+            async def fetch_session() -> TaskRecord | None:
+                return await self._ledger.get_next_queued_session_task(sid)
+
+            return fetch_session
+        spec = str(task.specialist)
+
+        async def fetch_specialist() -> TaskRecord | None:
+            return await self._ledger.get_next_queued_specialist_task(spec)
+
+        return fetch_specialist
+
+    def ensure_task(self, task: TaskRecord) -> asyncio.Task[None]:
+        key = _queue_key(task)
+        existing = self._runners.get(key)
         if existing is not None and not existing.done():
+            wake = self._wakes.get(key)
+            if wake is not None:
+                wake.set()
             return existing
-        bg = asyncio.create_task(self._run_session(session_id))
-        self._session_runners[session_id] = bg
-        self._bg_tasks.add(bg)
-        bg.add_done_callback(
-            lambda done: self._on_session_done(session_id, done)
+        wake = asyncio.Event()
+        self._wakes[key] = wake
+        bg = asyncio.create_task(
+            self._run_queue(key, self._make_fetcher(task), wake)
         )
+        self._runners[key] = bg
+        self._bg_tasks.add(bg)
+        bg.add_done_callback(lambda done: self._on_runner_done(key, done))
         return bg
 
     async def _execute(self, task: TaskRecord, input_id: str) -> None:
         try:
             await self._run_turn(task, input_id)
         finally:
-            self._pending_steers.pop(task.task_id, None)
+            self.pop_steers(task.task_id)
             self.notify_settled(task.task_id)
 
-    async def _run_session(self, session_id: str) -> None:
-        errors: list[Exception] = []
+    def _settle_journal(self, task_id: str) -> None:
+        if self._journal is None:
+            return
+        if task_id not in self._superseded:
+            self._journal.discard(task_id)
+            return
+        self._superseded.discard(task_id)
+        result = self._journal.rollback(task_id)
+        if result.restored:
+            logger.info(
+                "Restored %d file(s) for superseded task %s",
+                len(result.restored),
+                task_id,
+            )
+        if result.conflicts:
+            logger.warning(
+                "Skipped externally modified file(s) for task %s: %s",
+                task_id,
+                result.conflicts,
+            )
+
+    async def _run_one(self, task: TaskRecord, errors: list[Exception]) -> None:
+        input_id = task.origin_call_id or task.origin_event_id or task.task_id
+        try:
+            await self._execute(task, input_id)
+        except Exception as exc:
+            await self._ledger.set_task_status(task.task_id, TaskStatus.FAILED)
+            self.notify_settled(task.task_id)
+            errors.append(exc)
+            return
+        finally:
+            self._settle_journal(task.task_id)
+        after = await self._ledger.get_task(task.task_id)
+        if after is not None and after.status == TaskStatus.QUEUED:
+            await asyncio.sleep(0.001)
+
+    async def _drain_ready(
+        self, fetch_next: NextTask, errors: list[Exception]
+    ) -> None:
         while True:
-            nxt = await self._ledger.get_next_queued_session_task(session_id)
+            nxt = await fetch_next()
             if nxt is None or nxt.kind == TaskKind.CONSULT:
-                break
-            input_id = nxt.origin_call_id or nxt.origin_event_id or nxt.task_id
-            try:
-                await self._execute(nxt, input_id)
-            except Exception as exc:
-                await self._ledger.set_task_status(
-                    nxt.task_id, TaskStatus.FAILED
-                )
-                self.notify_settled(nxt.task_id)
-                errors.append(exc)
+                return
+            await self._run_one(nxt, errors)
+
+    async def _run_queue(
+        self, key: str, fetch_next: NextTask, wake: asyncio.Event
+    ) -> None:
+        errors: list[Exception] = []
+        try:
+            while True:
+                wake.clear()
+                await self._drain_ready(fetch_next, errors)
+                if not wake.is_set():
+                    break
+        finally:
+            if self._runners.get(key) is asyncio.current_task():
+                self._runners.pop(key, None)
         if len(errors) == 1:
             raise errors[0]
         if errors:
@@ -92,10 +183,20 @@ class RunQueue:
 
     def buffer_steer(
         self, task_id: str, *, input_id: str, text: str
-    ) -> None:
+    ) -> bool:
+        """Buffer only before initial prompt drain; False if already drained."""
+        if task_id in self._prompt_drained:
+            return False
         self._pending_steers.setdefault(task_id, []).append((input_id, text))
+        return True
 
     def pop_steers(self, task_id: str) -> list[tuple[str, str]]:
+        if task_id not in self._prompt_drained:
+            self._prompt_drained.add(task_id)
+            self._drained_order.append(task_id)
+            if len(self._drained_order) > 4096:
+                oldest = self._drained_order.popleft()
+                self._prompt_drained.discard(oldest)
         return self._pending_steers.pop(task_id, [])
 
     def notify_settled(self, task_id: str) -> None:
@@ -125,9 +226,13 @@ class RunQueue:
                 if not bucket:
                     self._settled_events.pop(task_id, None)
 
-    async def cancel_session(self, session_id: str) -> None:
+    async def cancel_session(
+        self, session_id: str, *, supersede_task_id: str = ""
+    ) -> None:
+        if supersede_task_id:
+            self._superseded.add(supersede_task_id)
         cancelled = await self._loop.cancel(session_id, USER_STOP_REASON)
-        runner = self._session_runners.get(session_id)
+        runner = self._runners.get(f"sess:{session_id}")
         if not cancelled and runner is not None and not runner.done():
             runner.cancel()
 

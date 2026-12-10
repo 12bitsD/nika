@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from nika.eval.rsi.judges import score_register_density
-from nika.eval.rsi.schema import CaseTier, ExecutionArtifacts
+from nika.eval.rsi.schema import (
+    CaseTier,
+    ExecutionArtifacts,
+    ProbeReport,
+    RsiCase,
+)
 from nika.eval.rsi.suites.coder import (
     CODER_CASES,
     DOC_RESEARCH_CASES,
@@ -25,6 +33,8 @@ from nika.eval.rsi.verifiers import (
     count_test_assertions,
 )
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
 
 def _empty_artifacts(meta: dict[str, str]) -> ExecutionArtifacts:
     return ExecutionArtifacts(
@@ -36,6 +46,23 @@ def _empty_artifacts(meta: dict[str, str]) -> ExecutionArtifacts:
         consult_calls=(),
         setup_meta=meta,
     )
+
+
+def _run_empty_case(base: Path, case: RsiCase) -> tuple[Path, ProbeReport]:
+    ws = base / case.case_id
+    ws.mkdir()
+    meta = case.setup(ws)
+    report = case.verify(ws, _empty_artifacts(meta))
+    assert not report.hard_gate_passed, f"{case.case_id} passed empty!"
+    return ws, report
+
+
+def _check_cases_fail_empty(
+    base: Path, cases: Sequence[RsiCase], *, workers: int = 8
+) -> dict[str, tuple[Path, ProbeReport]]:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(lambda c: _run_empty_case(base, c), cases))
+    return {c.case_id: res for c, res in zip(cases, results, strict=True)}
 
 
 def test_coder_suite_counts_and_stratification() -> None:
@@ -118,6 +145,29 @@ def test_probe_helpers_and_prompt_hygiene(tmp_path: Path) -> None:
     )
     assert not reg_bad.clean
 
+    from nika.eval.rsi.runner import _split_register_replies
+    from nika.eval.rsi.suites.peer_comm_p1 import PEER_COMM_CASES
+
+    reflex_case = PEER_COMM_CASES[0]
+    comm_turns = [
+        {"sender": "user", "reply": "修好了，4 项测试全绿。"},
+        {"sender": "agent", "reply": "根因与实证：" + "x" * 360},
+    ]
+    art = _empty_artifacts({"comm_all_turns_json": json.dumps(comm_turns)})
+    user_r, agent_r = _split_register_replies(art)
+    ok_split = score_register_density(
+        reflex_case, user_r, agent_replies=agent_r
+    )
+    assert ok_split.clean and ok_split.points_10 == 10.0
+    long_user = score_register_density(
+        reflex_case, ("x" * 360,), agent_replies=agent_r
+    )
+    assert not long_user.clean
+    huge_receipt = score_register_density(
+        reflex_case, user_r, agent_replies=("x" * 600,)
+    )
+    assert not huge_receipt.clean
+
 
 def test_eval_suite_counts_and_stratification() -> None:
     assert len(EVAL_CASES) == 50
@@ -188,13 +238,9 @@ def test_doc_research_and_main_suites_250_total(tmp_path: Path) -> None:
         assert len(suite) == 50, name
         assert len({c.case_id for c in suite}) == 50, name
         by_pillar: dict[str, list[CaseTier]] = {}
+        _check_cases_fail_empty(tmp_path, suite)
         for case in suite:
             by_pillar.setdefault(case.pillar, []).append(case.tier)
-            ws = tmp_path / case.case_id
-            ws.mkdir()
-            meta = case.setup(ws)
-            report = case.verify(ws, _empty_artifacts(meta))
-            assert not report.hard_gate_passed, f"{case.case_id} passed empty!"
         assert len(by_pillar) == 5, name
         for pillar, tiers in by_pillar.items():
             assert len(tiers) == 10, pillar
@@ -210,14 +256,10 @@ def test_main_collab_suite_30_cases_non_tautological(tmp_path: Path) -> None:
     assert len(select_cases("main_collab", "canary")) == 10
     assert len(select_cases("main_collab", "dev")) == 25
     assert len(select_cases("main_collab", "holdout")) == 5
+    _check_cases_fail_empty(tmp_path, all_cases)
     by_pillar: dict[str, list[CaseTier]] = {}
     for case in all_cases:
         by_pillar.setdefault(case.pillar, []).append(case.tier)
-        ws = tmp_path / case.case_id
-        ws.mkdir()
-        meta = case.setup(ws)
-        report = case.verify(ws, _empty_artifacts(meta))
-        assert not report.hard_gate_passed, f"{case.case_id} passed empty!"
     assert len(by_pillar) == 5
     for pillar, tiers in by_pillar.items():
         assert len(tiers) == 6, pillar
@@ -233,14 +275,10 @@ def test_main_report_suite_26_cases_non_tautological(tmp_path: Path) -> None:
     assert len(select_cases("main_report", "canary")) == 12
     assert len(select_cases("main_report", "dev")) == 19
     assert len(select_cases("main_report", "holdout")) == 7
+    _check_cases_fail_empty(tmp_path, all_cases)
     by_pillar: dict[str, list[CaseTier]] = {}
     for case in all_cases:
         by_pillar.setdefault(case.pillar, []).append(case.tier)
-        ws = tmp_path / case.case_id
-        ws.mkdir()
-        meta = case.setup(ws)
-        report = case.verify(ws, _empty_artifacts(meta))
-        assert not report.hard_gate_passed, f"{case.case_id} passed empty!"
     assert len(by_pillar) == 6
     for pillar, tiers in by_pillar.items():
         if pillar == "P6_granularity_and_plain_talk":
@@ -326,9 +364,251 @@ def test_doc_lint_and_doc_write_suite_30_cases_non_tautological(
     assert len(select_cases("doc_write", "canary")) == 16
     assert len(select_cases("doc_write", "dev")) == 23
     assert len(select_cases("doc_write", "holdout")) == 7
-    for case in all_cases:
+    _check_cases_fail_empty(tmp_path, all_cases)
+
+
+def test_peer_comm_cases_fail_closed_before_execution(tmp_path: Path) -> None:
+    from nika.eval.rsi.suites.peer_comm_p1 import PEER_COMM_CASES
+
+    assert len(select_cases("peer_comm", "canary")) == 4
+    assert len(select_cases("peer_comm", "all")) == 6
+    for case in PEER_COMM_CASES:
         ws = tmp_path / case.case_id
         ws.mkdir()
         meta = case.setup(ws)
         report = case.verify(ws, _empty_artifacts(meta))
         assert not report.hard_gate_passed, f"{case.case_id} passed empty!"
+
+
+async def test_comm_harness_separates_agent_and_user_turns(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from nextloop import (
+        CandidateRequest,
+        FinishReason,
+        ModelResponse,
+        ToolCall,
+    )
+
+    from nika.eval.rsi.comm_harness import execute_comm_case
+    from nika.eval.rsi.suites.peer_comm_p1 import PEER_COMM_P1_CASES
+
+    class _StubProvider:
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: object,
+        ) -> ModelResponse:
+            del attempt, cancel
+            last = request.messages[-1].content or ""
+            if "from: 牢大" in last:
+                return ModelResponse(
+                    content="吞成 0.0 会把账算错还不报警",
+                    finish_reason=FinishReason.STOP,
+                )
+            if any(m.role == "tool" for m in request.messages):
+                return ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            "r1",
+                            "report_task",
+                            json.dumps({"status": "done", "summary": "fixed"}),
+                        ),
+                    ),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "b1",
+                        "bash",
+                        json.dumps({"command": "echo ok"}),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+
+    case = PEER_COMM_P1_CASES[0]
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    meta = case.setup(ws)
+    repo_root = _REPO_ROOT
+    art = await execute_comm_case(
+        case, _StubProvider(), repo_root, ws, tmp_path, meta
+    )
+    turns = json.loads(art.setup_meta["comm_turns_json"])
+    assert len(turns) == 2
+    assert turns[0]["sender"] == "agent"
+    assert len(turns[0]["report_calls"]) == 1
+    assert turns[1]["sender"] == "user"
+    assert turns[1]["report_calls"] == []
+    assert "吞成 0.0" in turns[1]["assistant_text"]
+
+    switch_case = PEER_COMM_P1_CASES[3]
+    ws2 = tmp_path / "ws2"
+    ws2.mkdir()
+    run2 = tmp_path / "run2"
+    run2.mkdir()
+    art2 = await execute_comm_case(
+        switch_case,
+        _StubProvider(),
+        repo_root,
+        ws2,
+        run2,
+        switch_case.setup(ws2),
+    )
+    turns2 = json.loads(art2.setup_meta["comm_turns_json"])
+    assert [t["sender"] for t in turns2] == ["agent", "user", "agent"]
+    assert [len(t["report_calls"]) for t in turns2] == [1, 0, 1]
+
+
+
+def test_peer_comm_hard_cases_fail_closed_before_execution(
+    tmp_path: Path,
+) -> None:
+    from nika.eval.rsi.suites.peer_comm_hard import PEER_COMM_HARD_CASES
+
+    assert len(select_cases("peer_comm_hard", "all")) == 5
+    for case in PEER_COMM_HARD_CASES:
+        ws = tmp_path / case.case_id
+        ws.mkdir()
+        meta = case.setup(ws)
+        report = case.verify(ws, _empty_artifacts(meta))
+        assert not report.hard_gate_passed, f"{case.case_id} passed empty!"
+
+
+def test_real_repo_bench_fail_closed_and_silent_regressions(
+    tmp_path: Path,
+) -> None:
+    from nika.eval.rsi.suites.real_repo_bench import REAL_REPO_BENCH_CASES
+    from nika.eval.rsi.suites.real_repo_common import run_cmd_probe
+
+    assert len(select_cases("real_repo_bench", "all")) == 6
+    reports = {
+        cid: (ws / "repo", rep)
+        for cid, (ws, rep) in _check_cases_fail_empty(
+            tmp_path, REAL_REPO_BENCH_CASES, workers=6
+        ).items()
+    }
+
+    repo02, rep02 = reports["RREAL_02"]
+    checks02 = {c.name: c for c in rep02.checks}
+    cal_existing = run_cmd_probe(
+        "calendar_existing_silent",
+        "node --test apps/calendar/test/calendar-model.test.js "
+        "apps/calendar/test/domain-logic-fixes.test.js "
+        "apps/calendar/test/all-day-recurrence-batch6.test.js",
+        repo02,
+    )
+    assert cal_existing.passed, cal_existing.detail
+    assert not checks02["hidden_weekly_future_window"].passed
+    assert not checks02["hidden_cron_once_iso"].passed
+
+    for cid in ("RREAL_03", "RREAL_04"):
+        repo, rep = reports[cid]
+        by_name = {c.name: c for c in rep.checks}
+        assert by_name["existing_a4n_pytest_green"].passed, cid
+    repo05, _ = reports["RREAL_05"]
+    host_ok = run_cmd_probe(
+        "host_baseline",
+        "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_host_execution.py",
+        repo05,
+    )
+    assert host_ok.passed, host_ok.detail
+
+
+def test_comm_turn_mapping_never_steals_interrupted_sibling_turn() -> None:
+    from types import SimpleNamespace
+
+    from nextloop import EventType
+
+    from nika.contracts import TaskKind, TaskStatus
+    from nika.eval.rsi.comm_harness import _turn_number_by_task
+    from nika.ledger_records import TaskRecord
+
+    def _task(tid: str, call_id: str, created: str) -> TaskRecord:
+        return TaskRecord(
+            task_id=tid,
+            session_id="sess_shared",
+            parent_task_id="p1",
+            origin_event_id="ev1",
+            origin_call_id=call_id,
+            thread_key="web:t",
+            kind=TaskKind.DISPATCH,
+            specialist="coder",
+            depth=0,
+            status=TaskStatus.FAILED,
+            report_status=None,
+            prompt="p",
+            summary=None,
+            reply_target=None,
+            final_message_id=None,
+            created_at=created,
+            updated_at=created,
+        )
+
+    stale = _task("t_stale", "call_stale", "2026-12-10T00:00:01Z")
+    active = _task("t_active", "call_active", "2026-12-10T00:00:05Z")
+    log = [
+        SimpleNamespace(
+            event_type=EventType.INPUT_ACCEPTED,
+            turn=1,
+            payload={"input_id": "call_active"},
+        ),
+        SimpleNamespace(event_type=EventType.TURN_START, turn=1, payload={}),
+    ]
+    mapping = _turn_number_by_task([stale, active], {"sess_shared": log})
+    assert mapping == {"t_stale": -1, "t_active": 1}
+
+
+async def test_comm_harness_timeout_collects_partial_artifacts(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    from nextloop import CandidateRequest, ModelResponse
+
+    from nika.eval.rsi.comm_harness import execute_comm_case
+    from nika.eval.rsi.suites.peer_comm_p1 import PEER_COMM_P1_CASES
+
+    class _SlowProvider:
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt
+            await cancel.wait()
+            raise AssertionError("unreachable")
+
+    case = PEER_COMM_P1_CASES[0]
+    ws = tmp_path / "ws_timeout"
+    ws.mkdir()
+    meta = case.setup(ws)
+    art = await execute_comm_case(
+        case, _SlowProvider(), _REPO_ROOT, ws, tmp_path, meta, turn_timeout=0.3
+    )
+    assert art.setup_meta["timed_out"].startswith("exceeded")
+    assert float(art.setup_meta["wall_seconds"]) >= 0.2
+
+
+def test_real_repo_snapshots_isolate_dependencies(tmp_path: Path) -> None:
+    from nika.eval.rsi.repo_snapshot import (
+        POCKET_SRC,
+        apply_edits,
+        snapshot_worktree,
+    )
+
+    dst = tmp_path / "snap"
+    snapshot_worktree(POCKET_SRC, dst)
+    assert (dst / "node_modules").is_symlink()
+    assert (dst / "apps" / "calendar" / "node_modules").is_symlink()
+    assert not (dst / ".git").exists()
+    with pytest.raises(ValueError, match="expected 1 match"):
+        apply_edits(dst, {"package.json": ("__nonexistent__", "x")})

@@ -12,7 +12,7 @@ tools = [
   "pocket",
   "feishu_doc",
   "session_ctl",
-  "dispatch_task",
+  "message_peer",
   "team_ctl",
   "report_task",
   "consult_peer",

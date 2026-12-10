@@ -17,8 +17,11 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -125,7 +128,9 @@ _TASKS_TABLE_BODY = """(
     updated_at        TEXT NOT NULL,
     pending_approval_scope TEXT NOT NULL DEFAULT '',
     live_card_id      TEXT,
-    handoff_target    TEXT NOT NULL DEFAULT ''
+    handoff_target    TEXT NOT NULL DEFAULT '',
+    async_wait        INTEGER NOT NULL DEFAULT 0,
+    reply_delivered_at TEXT
 )"""
 
 SCHEMA_SQL = f"""
@@ -145,6 +150,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS tasks_consult_call_idx
 CREATE INDEX IF NOT EXISTS tasks_session_idx ON tasks(session_id);
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_running_session_idx
     ON tasks(session_id) WHERE status = 'running';
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_running_specialist_idx
+    ON tasks(specialist) WHERE status = 'running'
+    AND kind != 'consult' AND specialist != 'main';
 CREATE INDEX IF NOT EXISTS tasks_status_created_idx
     ON tasks(status, created_at);
 CREATE INDEX IF NOT EXISTS tasks_thread_created_idx
@@ -173,6 +181,18 @@ CREATE TABLE IF NOT EXISTS threads (
 );
 CREATE INDEX IF NOT EXISTS tasks_thread_specialist_idx
     ON tasks(thread_key, specialist) WHERE kind != 'consult';
+CREATE INDEX IF NOT EXISTS tasks_card_agent_latest_idx
+    ON tasks(thread_key, specialist, created_at)
+    WHERE kind != 'consult';
+CREATE INDEX IF NOT EXISTS tasks_specialist_queue_idx
+    ON tasks(specialist, status, kind, created_at);
+CREATE INDEX IF NOT EXISTS tasks_session_nonconsult_idx
+    ON tasks(session_id, created_at)
+    WHERE kind != 'consult';
+CREATE INDEX IF NOT EXISTS tasks_async_unwoken_idx
+    ON tasks(updated_at DESC)
+    WHERE async_wait = 1 AND kind = 'dispatch'
+    AND reply_delivered_at IS NULL;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS trace_search_fts USING fts5(
     task_id UNINDEXED,
@@ -344,8 +364,10 @@ _SETTLE_STATUS: dict[ReportStatus | None, TaskStatus] = {
 _INSERT_TASK_SQL = (
     "INSERT INTO tasks(task_id, session_id, parent_task_id, origin_event_id, "
     "origin_call_id, thread_key, kind, specialist, depth, status, report_status, "
-    "prompt, reply_target_json, summary, final_message_id, created_at, updated_at) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, ?, ?)"
+    "prompt, reply_target_json, summary, final_message_id, created_at, "
+    "updated_at, async_wait) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, ?, ?, ?) "
+    "RETURNING *"
 )
 
 
@@ -402,6 +424,150 @@ def _resolve_card_focus(
     return specialist
 
 
+@dataclass(frozen=True)
+class QueueRowSnapshot:
+    """Narrow queue row joined with parent specialist and thread title."""
+
+    task: TaskRecord
+    parent: TaskRecord | None
+    thread: ThreadRecord | None
+
+
+@dataclass(frozen=True)
+class EnvelopeSnapshot:
+    """All reads needed to render one turn's MessageContext envelope."""
+
+    parent: TaskRecord | None
+    previous: TaskRecord | None
+    queue: tuple[QueueRowSnapshot, ...]
+
+
+_QUEUE_PREVIEW_EXPR = (
+    "substr(ltrim(t.prompt, ' ' || char(9) || char(10) "
+    "|| char(11) || char(12) || char(13)), 1, 64)"
+)
+_QUEUE_SNAPSHOT_SELECT = (
+    "SELECT t.task_id, t.session_id, t.parent_task_id, t.origin_call_id, "
+    "t.thread_key, t.kind, t.specialist, t.status, "
+    f"{_QUEUE_PREVIEW_EXPR} AS prompt, t.created_at, t.updated_at, "
+    "p.specialist AS parent_specialist, "
+    "th.source AS thread_source, th.custom_title AS thread_custom_title "
+    "FROM picked "
+    "JOIN tasks t ON t.rowid = picked.rid "
+    "LEFT JOIN tasks p ON p.task_id = t.parent_task_id "
+    "LEFT JOIN threads th ON th.thread_key = t.thread_key "
+)
+_QUEUE_ORDER_SQL = (
+    "CASE t.status WHEN 'running' THEN 0 ELSE 1 END, "
+    "CASE WHEN t.kind = 'ingress' THEN 0 ELSE 1 END, "
+    "t.created_at ASC, t.rowid ASC"
+)
+_PICKED_SPECIALIST_CTE = (
+    "WITH picked AS (SELECT t.rowid AS rid FROM tasks t "
+    "WHERE t.specialist = ? AND t.kind != 'consult' "
+    f"AND t.status IN ('running', 'queued') ORDER BY {_QUEUE_ORDER_SQL} LIMIT ?) "
+)
+
+
+def _queue_task_from_row(row: sqlite3.Row) -> TaskRecord:
+    return TaskRecord(
+        task_id=str(row["task_id"]),
+        session_id=str(row["session_id"]),
+        parent_task_id=row["parent_task_id"],
+        origin_event_id=None,
+        origin_call_id=row["origin_call_id"],
+        thread_key=str(row["thread_key"]),
+        kind=TaskKind(row["kind"]),
+        specialist=parse_specialist(str(row["specialist"])),
+        depth=0,
+        status=TaskStatus(row["status"]),
+        report_status=None,
+        prompt=str(row["prompt"]),
+        reply_target=None,
+        summary=None,
+        final_message_id=None,
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+def _queue_parent_from_row(row: sqlite3.Row) -> TaskRecord | None:
+    spec = row["parent_specialist"]
+    if spec is None:
+        return None
+    return TaskRecord(
+        task_id=str(row["parent_task_id"] or ""),
+        session_id="",
+        parent_task_id=None,
+        origin_event_id=None,
+        origin_call_id=None,
+        thread_key=str(row["thread_key"]),
+        kind=TaskKind.INGRESS,
+        specialist=parse_specialist(str(spec)),
+        depth=0,
+        status=TaskStatus.DONE,
+        report_status=None,
+        prompt="",
+        reply_target=None,
+        summary=None,
+        final_message_id=None,
+        created_at="",
+        updated_at="",
+    )
+
+
+def _queue_thread_from_row(row: sqlite3.Row) -> ThreadRecord | None:
+    src = row["thread_source"]
+    if src is None:
+        return None
+    return ThreadRecord(
+        thread_key=str(row["thread_key"]),
+        source=str(src),
+        workspace=None,
+        active_task_id=None,
+        last_session_id=None,
+        last_specialist=None,
+        last_task_id=None,
+        archived_at=None,
+        dreamed_at=None,
+        exported_at=None,
+        purged_at=None,
+        last_output_seq=0,
+        updated_at="",
+        custom_title=str(row["thread_custom_title"] or ""),
+    )
+
+
+def _prev_task_from_row(row: sqlite3.Row) -> TaskRecord:
+    return TaskRecord(
+        task_id=str(row["task_id"]),
+        session_id="",
+        parent_task_id=row["parent_task_id"],
+        origin_event_id=None,
+        origin_call_id=row["origin_call_id"],
+        thread_key="",
+        kind=TaskKind(row["kind"]),
+        specialist=parse_specialist(str(row["specialist"])),
+        depth=0,
+        status=TaskStatus.DONE,
+        report_status=None,
+        prompt="",
+        reply_target=None,
+        summary=None,
+        final_message_id=None,
+        created_at="",
+        updated_at="",
+    )
+
+
+def _row_to_queue_snapshot(row: sqlite3.Row) -> QueueRowSnapshot:
+    return QueueRowSnapshot(
+        task=_queue_task_from_row(row),
+        parent=_queue_parent_from_row(row),
+        thread=_queue_thread_from_row(row),
+    )
+
+
 class NikaLedger:
     """Thread-safe SQLite WAL ledger backing NikaScheduler and CLI tools."""
 
@@ -414,13 +580,39 @@ class NikaLedger:
         )
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA synchronous=FULL")
-            self._conn.execute("PRAGMA foreign_keys=ON")
-            self._conn.execute("PRAGMA busy_timeout=5000")
-            self._init_or_migrate_locked()
-            self._secure_db_files()
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="nika-ledger"
+        )
+        self._read_conn: sqlite3.Connection | None = None
+        self._close_task: asyncio.Task[None] | None = None
+        try:
+            with self._lock:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.execute("PRAGMA synchronous=FULL")
+                self._conn.execute("PRAGMA foreign_keys=ON")
+                self._conn.execute("PRAGMA busy_timeout=5000")
+                self._init_or_migrate_locked()
+                self._secure_db_files()
+                self._read_conn = self._open_fast_reader()
+        except BaseException:
+            self._conn.close()
+            self._executor.shutdown(wait=False)
+            raise
+
+    def _open_fast_reader(self) -> sqlite3.Connection | None:
+        """Open a query_only WAL snapshot reader for in-loop bounded reads."""
+        if str(self.path) == ":memory:":
+            return None
+        mode = self._conn.execute("PRAGMA journal_mode").fetchone()
+        if mode is None or str(mode[0]).lower() != "wal":
+            return None
+        conn = sqlite3.connect(
+            str(self.path), check_same_thread=False, isolation_level=None
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA busy_timeout=0")
+        return conn
 
     def _secure_db_files(self) -> None:
         if str(self.path) == ":memory:":
@@ -546,6 +738,24 @@ class NikaLedger:
                 ]
             )
 
+    def _migrate_v7_locked(self) -> None:
+        task_cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(tasks)")
+        }
+        statements: list[str] = []
+        if "async_wait" not in task_cols:
+            statements.append(
+                "ALTER TABLE tasks ADD COLUMN "
+                "async_wait INTEGER NOT NULL DEFAULT 0"
+            )
+        if "reply_delivered_at" not in task_cols:
+            statements.append(
+                "ALTER TABLE tasks ADD COLUMN reply_delivered_at TEXT"
+            )
+        if statements:
+            self._run_migration_statements(statements)
+
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
@@ -572,6 +782,8 @@ class NikaLedger:
             self._migrate_v5_locked()
         if version < 6:
             self._migrate_v6_locked()
+        if version < 7:
+            self._migrate_v7_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -595,12 +807,64 @@ class NikaLedger:
                 raise
             self._secure_db_files_after_commit()
 
+    def _is_closed_for_caller(self) -> bool:
+        return (
+            self._close_task is not None
+            and self._close_task is not asyncio.current_task()
+        )
+
+    async def _submit(self, fn: Callable[[], _T]) -> _T:
+        """Run on the single ledger thread without wrap_future/context churn."""
+        if self._is_closed_for_caller():
+            raise RuntimeError("NikaLedger is closed")
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[_T] = loop.create_future()
+
+        def _deliver(outcome: tuple[bool, Any]) -> None:
+            if fut.done():
+                return
+            ok, payload = outcome
+            if ok:
+                fut.set_result(payload)
+            else:
+                fut.set_exception(payload)
+
+        def _work() -> None:
+            try:
+                res = fn()
+            except BaseException as exc:
+                loop.call_soon_threadsafe(_deliver, (False, exc))
+            else:
+                loop.call_soon_threadsafe(_deliver, (True, res))
+
+        self._executor.submit(_work)
+        return await fut
+
     async def _locked(self, fn: Callable[[], _T]) -> _T:
         def _call() -> _T:
             with self._lock:
                 return fn()
 
-        return await asyncio.to_thread(_call)
+        return await self._submit(_call)
+
+    @staticmethod
+    def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
+        msg = str(exc).lower()
+        return "locked" in msg or "busy" in msg
+
+    async def _read_fast(
+        self, fn: Callable[[sqlite3.Connection], _T]
+    ) -> _T:
+        """Serve bounded reads on the in-loop WAL snapshot when available."""
+        if self._is_closed_for_caller():
+            raise RuntimeError("NikaLedger is closed")
+        if self._read_conn is not None:
+            try:
+                return fn(self._read_conn)
+            except sqlite3.OperationalError as exc:
+                if not self._is_busy_error(exc):
+                    raise
+        return await self._locked(lambda: fn(self._conn))
 
     def _insert_task_locked(
         self,
@@ -610,7 +874,7 @@ class NikaLedger:
         session_id: str | None = None,
     ) -> TaskRecord:
         task_id = new_id("task")
-        self._conn.execute(
+        row = self._conn.execute(
             _INSERT_TASK_SQL,
             (
                 task_id,
@@ -627,9 +891,12 @@ class NikaLedger:
                 _encode_target(spec.reply_target),
                 now,
                 now,
+                int(spec.async_wait),
             ),
-        )
-        return self._require_task_locked(task_id)
+        ).fetchone()
+        if row is None:
+            raise LookupError(f"Task insert returned no row: {task_id}")
+        return _row_to_task(row)
 
     def _resident_session_id_locked(
         self, conn: sqlite3.Connection, *, thread_key: str, specialist: str
@@ -706,11 +973,11 @@ class NikaLedger:
     async def _query_one_task(
         self, sql: str, params: Sequence[Any] = ()
     ) -> TaskRecord | None:
-        def _fetch() -> TaskRecord | None:
-            row = self._conn.execute(sql, params).fetchone()
+        def _fetch(conn: sqlite3.Connection) -> TaskRecord | None:
+            row = conn.execute(sql, params).fetchone()
             return _row_to_task(row) if row is not None else None
 
-        return await self._locked(_fetch)
+        return await self._read_fast(_fetch)
 
     async def _query_tasks(
         self, sql: str, params: Sequence[Any] = ()
@@ -723,19 +990,33 @@ class NikaLedger:
         )
 
     async def close(self) -> None:
-        """Close the underlying SQLite connection safely off the event loop."""
+        """Close connections and worker thread exactly once, safely on errors."""
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_impl())
+        await asyncio.shield(self._close_task)
 
+    async def _close_impl(self) -> None:
         def _close() -> None:
-            self._secure_db_files()
-            self._conn.close()
+            try:
+                self._secure_db_files()
+            except OSError as exc:
+                logger.warning("Close-time database chmod failed: %s", exc)
+            finally:
+                self._conn.close()
 
-        await self._locked(_close)
+        try:
+            await self._locked(_close)
+        finally:
+            if self._read_conn is not None:
+                self._read_conn.close()
+                self._read_conn = None
+            await asyncio.to_thread(self._executor.shutdown, wait=True)
 
     async def accept_ingress(
         self, envelope: IngressEnvelope
     ) -> IngressDecision:
         """Deduplicate event_id and route to the focused resident session."""
-        return await asyncio.to_thread(self._accept_ingress_sync, envelope)
+        return await self._submit(partial(self._accept_ingress_sync, envelope))
 
     def _insert_ingress_locked(
         self,
@@ -840,7 +1121,7 @@ class NikaLedger:
 
     async def create_child_task(self, spec: ChildTaskSpec) -> TaskRecord:
         """Insert a dispatch or idempotent consult child task atomically."""
-        return await asyncio.to_thread(self._create_child_sync, spec)
+        return await self._submit(partial(self._create_child_sync, spec))
 
     def _create_child_sync(self, spec: ChildTaskSpec) -> TaskRecord:
         now = utc_now()
@@ -866,14 +1147,14 @@ class NikaLedger:
     async def get_focus_specialist(self, thread_key: str) -> str:
         """Return the specialist currently receiving user input on thread_key."""
 
-        def _read() -> str:
-            row = self._conn.execute(
+        def _read(conn: sqlite3.Connection) -> str:
+            row = conn.execute(
                 "SELECT focus_specialist FROM threads WHERE thread_key = ?",
                 (thread_key,),
             ).fetchone()
             return str(row["focus_specialist"]) if row is not None else "main"
 
-        return await self._locked(_read)
+        return await self._read_fast(_read)
 
     async def set_focus_specialist(
         self, thread_key: str, specialist: str
@@ -923,6 +1204,26 @@ class NikaLedger:
 
         return await self._run_write(_create)
 
+    async def enqueue_resident_followup(
+        self, spec: ChildTaskSpec
+    ) -> TaskRecord:
+        """Queue a follow-up on the resident session and bind active_task_id."""
+
+        def _create(conn: sqlite3.Connection) -> TaskRecord:
+            now = utc_now()
+            sid = self._resident_session_id_locked(
+                conn,
+                thread_key=spec.thread_key,
+                specialist=str(spec.specialist),
+            )
+            created = self._insert_task_locked(spec, now, session_id=sid)
+            self._bind_active_thread_locked(
+                spec.thread_key, created.task_id, now
+            )
+            return created
+
+        return await self._run_write(_create)
+
     async def get_latest_need_decision_task(
         self, thread_key: str
     ) -> TaskRecord | None:
@@ -965,7 +1266,7 @@ class NikaLedger:
                 )
                 return cur.rowcount > 0
 
-        return await asyncio.to_thread(_cancel)
+        return await self._submit(_cancel)
 
     async def get_latest_card_agent(
         self, thread_key: str, specialist: str
@@ -996,6 +1297,173 @@ class NikaLedger:
             (session_id,),
         )
 
+    async def get_next_queued_specialist_task(
+        self, specialist: str
+    ) -> TaskRecord | None:
+        """Return next queued task: human ingress first, then background FIFO."""
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE specialist = ? AND kind != 'consult' "
+            "AND status = 'queued' AND NOT EXISTS ("
+            "  SELECT 1 FROM tasks r WHERE r.specialist = tasks.specialist "
+            "  AND r.kind != 'consult' AND r.status = 'running'"
+            ") ORDER BY CASE WHEN kind = 'ingress' THEN 0 ELSE 1 END, "
+            "created_at ASC, rowid ASC LIMIT 1",
+            (specialist,),
+        )
+
+    async def list_specialist_queue(
+        self, specialist: str, *, limit: int = 6
+    ) -> tuple[TaskRecord, ...]:
+        """Return running task then queued tasks (human priority, then FIFO)."""
+        sql = (
+            "SELECT * FROM tasks WHERE specialist = ? AND kind != 'consult' "
+            "AND status IN ('running', 'queued') "
+            "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, "
+            "CASE WHEN kind = 'ingress' THEN 0 ELSE 1 END, "
+            "created_at ASC, rowid ASC LIMIT ?"
+        )
+
+        def _read(conn: sqlite3.Connection) -> tuple[TaskRecord, ...]:
+            rows = conn.execute(sql, (specialist, max(1, limit))).fetchall()
+            return tuple(_row_to_task(r) for r in rows)
+
+        return await self._read_fast(_read)
+
+    async def list_specialist_queue_snapshot(
+        self, specialist: str, *, limit: int = 6
+    ) -> tuple[QueueRowSnapshot, ...]:
+        """Fetch queue + parent specialist + thread title in one narrow read."""
+        sql = (
+            _PICKED_SPECIALIST_CTE
+            + _QUEUE_SNAPSHOT_SELECT
+            + f"ORDER BY {_QUEUE_ORDER_SQL}"
+        )
+
+        def _read(conn: sqlite3.Connection) -> tuple[QueueRowSnapshot, ...]:
+            rows = conn.execute(sql, (specialist, max(1, limit))).fetchall()
+            return tuple(_row_to_queue_snapshot(r) for r in rows)
+
+        return await self._read_fast(_read)
+
+    async def list_team_queue_snapshots(
+        self, specialists: Sequence[str], *, limit: int = 6
+    ) -> dict[str, tuple[QueueRowSnapshot, ...]]:
+        """Fetch all worker queues in one windowed SQL query."""
+        specs = list(dict.fromkeys(specialists))
+        if not specs:
+            return {}
+        marks = ",".join("?" for _ in specs)
+        sql = (
+            "WITH ranked AS ("
+            "SELECT t.rowid AS rid, t.specialist AS rk_spec, "
+            "ROW_NUMBER() OVER (PARTITION BY t.specialist ORDER BY "
+            f"{_QUEUE_ORDER_SQL}) AS rn "
+            "FROM tasks t "
+            f"WHERE t.specialist IN ({marks}) AND t.kind != 'consult' "
+            "AND t.status IN ('running', 'queued')"
+            ") "
+            "SELECT r.rk_spec, t.task_id, t.session_id, t.parent_task_id, "
+            "t.origin_call_id, t.thread_key, t.kind, t.specialist, t.status, "
+            f"{_QUEUE_PREVIEW_EXPR} AS prompt, t.created_at, t.updated_at, "
+            "p.specialist AS parent_specialist, "
+            "th.source AS thread_source, th.custom_title AS thread_custom_title "
+            "FROM ranked r "
+            "JOIN tasks t ON t.rowid = r.rid "
+            "LEFT JOIN tasks p ON p.task_id = t.parent_task_id "
+            "LEFT JOIN threads th ON th.thread_key = t.thread_key "
+            "WHERE r.rn <= ? ORDER BY r.rk_spec, r.rn"
+        )
+
+        def _read(
+            conn: sqlite3.Connection,
+        ) -> dict[str, tuple[QueueRowSnapshot, ...]]:
+            out: dict[str, list[QueueRowSnapshot]] = {s: [] for s in specs}
+            rows = conn.execute(sql, (*specs, max(1, limit))).fetchall()
+            for row in rows:
+                out[str(row["rk_spec"])].append(_row_to_queue_snapshot(row))
+            return {k: tuple(v) for k, v in out.items()}
+
+        return await self._read_fast(_read)
+
+    async def load_envelope_snapshot(
+        self,
+        task: TaskRecord,
+        *,
+        queue_limit: int = 5,
+        with_queue: bool = True,
+    ) -> EnvelopeSnapshot:
+        """Load parent, previous session task kind, and queue in one read."""
+
+        def _read(conn: sqlite3.Connection) -> EnvelopeSnapshot:
+            parent = None
+            if task.parent_task_id:
+                prow = conn.execute(
+                    "SELECT * FROM tasks WHERE task_id = ?",
+                    (task.parent_task_id,),
+                ).fetchone()
+                parent = _row_to_task(prow) if prow is not None else None
+            prev_row = conn.execute(
+                "SELECT task_id, kind, parent_task_id, origin_call_id, "
+                "specialist FROM tasks "
+                "WHERE session_id = ? AND task_id != ? AND kind != 'consult' "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (task.session_id, task.task_id),
+            ).fetchone()
+            previous = (
+                _prev_task_from_row(prev_row) if prev_row is not None else None
+            )
+            queue: tuple[QueueRowSnapshot, ...] = ()
+            if with_queue:
+                qsql = (
+                    _PICKED_SPECIALIST_CTE
+                    + _QUEUE_SNAPSHOT_SELECT
+                    + f"ORDER BY {_QUEUE_ORDER_SQL}"
+                )
+                qrows = conn.execute(
+                    qsql, (str(task.specialist), max(1, queue_limit))
+                ).fetchall()
+                queue = tuple(_row_to_queue_snapshot(r) for r in qrows)
+            return EnvelopeSnapshot(
+                parent=parent, previous=previous, queue=queue
+            )
+
+        return await self._read_fast(_read)
+
+    async def cancel_dispatch_task(
+        self, task_id: str, *, thread_key: str
+    ) -> TaskRecord | None:
+        """Atomically cancel a queued or running dispatch task; return prior row."""
+
+        def _cancel(conn: sqlite3.Connection) -> TaskRecord | None:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE task_id = ? AND thread_key = ? "
+                "AND kind = 'dispatch' AND status IN ('queued', 'running')",
+                (task_id, thread_key),
+            ).fetchone()
+            if row is None:
+                return None
+            prior = _row_to_task(row)
+            conn.execute(
+                "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?",
+                (TaskStatus.FAILED.value, utc_now(), task_id),
+            )
+            return prior
+
+        return await self._run_write(_cancel)
+
+    async def cancel_queued_task(
+        self, task_id: str, *, thread_key: str
+    ) -> bool:
+        """Atomically cancel a still-queued task on thread_key."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET status = ?, updated_at = ? "
+                "WHERE task_id = ? AND thread_key = ? AND status = 'queued'",
+                (TaskStatus.FAILED.value, utc_now(), task_id, thread_key),
+            ).rowcount
+            > 0
+        )
+
     async def get_card_agents(self, thread_key: str) -> list[TaskRecord]:
         """List the latest resident task per specialist on one card/thread."""
 
@@ -1018,17 +1486,20 @@ class NikaLedger:
             with self._write_tx() as conn:
                 return fn(conn)
 
-        return await asyncio.to_thread(_call)
+        return await self._submit(_call)
 
     async def mark_task_running(self, task_id: str) -> bool:
-        """Atomically transition a QUEUED task to RUNNING; False if not queued."""
+        """Atomically transition QUEUED to RUNNING; False if occupied."""
 
         def _update(conn: sqlite3.Connection) -> bool:
-            cur = conn.execute(
-                "UPDATE tasks SET status = ?, updated_at = ? "
-                "WHERE task_id = ? AND status = 'queued'",
-                (TaskStatus.RUNNING.value, utc_now(), task_id),
-            )
+            try:
+                cur = conn.execute(
+                    "UPDATE tasks SET status = ?, updated_at = ? "
+                    "WHERE task_id = ? AND status = 'queued'",
+                    (TaskStatus.RUNNING.value, utc_now(), task_id),
+                )
+            except sqlite3.IntegrityError:
+                return False
             return cur.rowcount > 0
 
         return await self._run_write(_update)
@@ -1089,7 +1560,7 @@ class NikaLedger:
         approval_scope: str | None = None,
         handoff_target: str = "",
     ) -> None:
-        """Persist a specialist report_task / dispatch_task outcome."""
+        """Persist a specialist report_task / message_peer outcome."""
 
         def _update(conn: sqlite3.Connection) -> None:
             task = self._require_task_locked(task_id)
@@ -1138,17 +1609,19 @@ class NikaLedger:
         policy: SettlePolicy | None = None,
     ) -> TaskRecord:
         """Settle a delivered task under the given thread/handoff policy."""
-        return await asyncio.to_thread(
-            self._settle_delivered_sync,
-            task_id,
-            final_message_id,
-            content,
-            policy or SettlePolicy(),
+        return await self._submit(
+            partial(
+                self._settle_delivered_sync,
+                task_id,
+                final_message_id,
+                content,
+                policy or SettlePolicy(),
+            )
         )
 
     async def cancel_task_if_open(self, task_id: str) -> bool:
         """Mark an open task and its open children FAILED and release thread."""
-        return await asyncio.to_thread(self._cancel_open_sync, task_id)
+        return await self._submit(partial(self._cancel_open_sync, task_id))
 
     def _cancel_open_sync(self, task_id: str) -> bool:
         now = utc_now()
@@ -1219,9 +1692,9 @@ class NikaLedger:
             next_status = _SETTLE_STATUS.get(
                 task.report_status, TaskStatus.DONE
             )
-            conn.execute(
+            updated = conn.execute(
                 "UPDATE tasks SET status = ?, summary = ?, final_message_id = ?, "
-                "updated_at = ? WHERE task_id = ?",
+                "updated_at = ? WHERE task_id = ? RETURNING *",
                 (
                     next_status.value,
                     content or task.summary,
@@ -1229,7 +1702,7 @@ class NikaLedger:
                     now,
                     task_id,
                 ),
-            )
+            ).fetchone()
             if (
                 policy.promote_handoff
                 and next_status == TaskStatus.DONE
@@ -1245,7 +1718,9 @@ class NikaLedger:
                 )
             elif policy.release_thread:
                 self._update_thread_on_settle_locked(task, next_status, now)
-            return self._require_task_locked(task_id)
+            if updated is None:
+                raise LookupError(f"Task not found: {task_id}")
+            return _row_to_task(updated)
 
     def _settle_handoff_thread_locked(
         self, task: TaskRecord, now: str
@@ -1386,17 +1861,19 @@ class NikaLedger:
         self, thread_key: str, *, after_seq: int = 0, limit: int = 200
     ) -> tuple[OutputEvent, ...]:
         """Read ordered output events strictly after after_seq for SSE resume."""
-        return await self._locked(
-            lambda: tuple(
+
+        def _read(conn: sqlite3.Connection) -> tuple[OutputEvent, ...]:
+            return tuple(
                 _row_to_output(r)
-                for r in self._conn.execute(
+                for r in conn.execute(
                     "SELECT * FROM output_events "
                     "WHERE thread_key = ? AND seq > ? "
                     "ORDER BY seq ASC LIMIT ?",
                     (thread_key, after_seq, limit),
                 ).fetchall()
             )
-        )
+
+        return await self._read_fast(_read)
 
     async def list_output_events_for_tasks(
         self,
@@ -1457,7 +1934,7 @@ class NikaLedger:
                 ).fetchone()
                 return float(row["total"]) if row is not None else 0.0
 
-        return await asyncio.to_thread(_insert)
+        return await self._submit(_insert)
 
     async def daily_usage_summary(self, day_utc: str) -> dict[str, Any]:
         """Return token & estimated cost totals for one UTC day."""
@@ -1654,7 +2131,7 @@ class NikaLedger:
                         (sid,),
                     )
 
-        await asyncio.to_thread(_delete)
+        await self._submit(_delete)
 
     async def list_undreamed_threads(
         self, *, limit: int | None = 50
@@ -1884,7 +2361,7 @@ class NikaLedger:
                     ),
                 )
 
-        await asyncio.to_thread(_write)
+        await self._submit(_write)
 
     async def search_trace_fts(
         self, query: str, *, source: str | None = None, limit: int = 10
@@ -1957,7 +2434,7 @@ class NikaLedger:
                 assert row is not None
                 return _row_to_schedule(row)
 
-        return await asyncio.to_thread(_insert)
+        return await self._submit(_insert)
 
     async def list_due_schedules(
         self, now_iso: str
@@ -2052,12 +2529,58 @@ class NikaLedger:
             (session_id,),
         )
 
+    async def get_previous_session_task(
+        self, session_id: str, *, exclude_task_id: str
+    ) -> TaskRecord | None:
+        """Fetch the prior non-consult task on session_id before exclude_task_id."""
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE session_id = ? AND task_id != ? "
+            "AND kind != 'consult' "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (session_id, exclude_task_id),
+        )
+
+    async def get_tasks_by_ids(
+        self, task_ids: Sequence[str]
+    ) -> dict[str, TaskRecord]:
+        """Batch-fetch tasks by task_id."""
+        ids = [tid for tid in dict.fromkeys(task_ids) if tid]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+
+        def _query(conn: sqlite3.Connection) -> dict[str, TaskRecord]:
+            rows = conn.execute(
+                f"SELECT * FROM tasks WHERE task_id IN ({placeholders})", ids
+            ).fetchall()
+            return {str(r["task_id"]): _row_to_task(r) for r in rows}
+
+        return await self._read_fast(_query)
+
+    async def get_threads_by_keys(
+        self, thread_keys: Sequence[str]
+    ) -> dict[str, ThreadRecord]:
+        """Batch-fetch threads by thread_key."""
+        keys = [k for k in dict.fromkeys(thread_keys) if k]
+        if not keys:
+            return {}
+        placeholders = ",".join("?" for _ in keys)
+
+        def _query(conn: sqlite3.Connection) -> dict[str, ThreadRecord]:
+            rows = conn.execute(
+                f"SELECT * FROM threads WHERE thread_key IN ({placeholders})",
+                keys,
+            ).fetchall()
+            return {str(r["thread_key"]): _row_to_thread(r) for r in rows}
+
+        return await self._read_fast(_query)
+
     async def get_thread_reply_target(
         self, thread_key: str
     ) -> ReplyTarget | None:
         """Return the most recent external reply target seen on thread_key."""
-        return await self._locked(
-            lambda: _thread_reply_target_locked(self._conn, thread_key)
+        return await self._read_fast(
+            lambda conn: _thread_reply_target_locked(conn, thread_key)
         )
 
     async def get_active_task(self, thread_key: str) -> TaskRecord | None:
@@ -2072,13 +2595,13 @@ class NikaLedger:
     async def get_thread(self, thread_key: str) -> ThreadRecord | None:
         """Fetch a single thread by thread_key."""
 
-        def _fetch() -> ThreadRecord | None:
-            row = self._conn.execute(
+        def _fetch(conn: sqlite3.Connection) -> ThreadRecord | None:
+            row = conn.execute(
                 "SELECT * FROM threads WHERE thread_key = ?", (thread_key,)
             ).fetchone()
             return _row_to_thread(row) if row is not None else None
 
-        return await self._locked(_fetch)
+        return await self._read_fast(_fetch)
 
     async def list_tasks_for_thread(
         self, thread_key: str
@@ -2102,6 +2625,68 @@ class NikaLedger:
             return int(row["cnt"]) if row is not None else 0
 
         return await self._locked(_count)
+
+    async def mark_async_reply_delivered(self, task_id: str) -> bool:
+        """Record that an async child result was steered or queued to main."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET reply_delivered_at = ? "
+                "WHERE task_id = ? AND reply_delivered_at IS NULL",
+                (utc_now(), task_id),
+            ).rowcount
+            > 0
+        )
+
+    async def list_unwoken_detached_children(
+        self, *, limit: int = 100
+    ) -> tuple[tuple[TaskRecord, TaskRecord], ...]:
+        """Find settled async_wait children (main DONE) never replied to main."""
+        sql = (
+            "SELECT c.*, p.task_id AS pid "
+            "FROM tasks c INDEXED BY tasks_async_unwoken_idx "
+            "JOIN tasks p ON p.task_id = c.parent_task_id "
+            "WHERE c.async_wait = 1 AND c.kind = 'dispatch' "
+            "AND c.reply_delivered_at IS NULL "
+            "AND p.specialist = 'main' AND p.status = 'done' "
+            "AND c.status IN ('done', 'need_decision', 'blocked') "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM tasks r WHERE r.parent_task_id = c.task_id "
+            "  AND r.origin_call_id = 'peer_reply_' || c.task_id"
+            ") ORDER BY c.updated_at DESC LIMIT ?"
+        )
+
+        def _read(
+            conn: sqlite3.Connection,
+        ) -> tuple[tuple[TaskRecord, TaskRecord], ...]:
+            rows = conn.execute(sql, (max(1, limit),)).fetchall()
+            pids = list(dict.fromkeys(str(r["pid"]) for r in rows))
+            if not pids:
+                return ()
+            marks = ",".join("?" for _ in pids)
+            parents = {
+                str(r["task_id"]): _row_to_task(r)
+                for r in conn.execute(
+                    f"SELECT * FROM tasks WHERE task_id IN ({marks})",
+                    pids,
+                ).fetchall()
+            }
+            return tuple(
+                (_row_to_task(r), parents[str(r["pid"])])
+                for r in rows
+                if str(r["pid"]) in parents
+            )
+
+        return await self._read_fast(_read)
+
+    async def get_child_by_call_id(
+        self, parent_task_id: str, call_id: str
+    ) -> TaskRecord | None:
+        """Look up a child task by (parent_task_id, origin_call_id)."""
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE parent_task_id = ? "
+            "AND origin_call_id = ?",
+            (parent_task_id, call_id),
+        )
 
     async def get_handoff_child(self, parent_task_id: str) -> TaskRecord | None:
         """Look up the main handoff child created for parent_task_id."""

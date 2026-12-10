@@ -161,8 +161,12 @@ class TaskDeliveryOwner:
     async def _trace_assets(self, session_id: str) -> tuple[str, ...]:
         from nextloop import ToolCallTrace, project_traces
 
+        from .progress import latest_turn_events
+
         try:
-            surface = await self._deps.store.load_surface(session_id)
+            surface = latest_turn_events(
+                await self._deps.store.load_surface(session_id)
+            )
             traces = project_traces(surface)
         except Exception:  # noqa: BLE001
             return ()
@@ -369,8 +373,10 @@ class TaskDeliveryOwner:
             latest.summary or message.content, receipts
         )
         thread = await self._deps.ledger.get_thread(latest.thread_key)
-        child = latest.kind == TaskKind.DISPATCH and (
-            thread is None or thread.active_task_id != latest.task_id
+        child = (
+            latest.kind == TaskKind.DISPATCH
+            and latest.specialist != SpecialistId.MAIN
+            and (thread is None or thread.active_task_id != latest.task_id)
         )
         if not child and latest.kind != TaskKind.CONSULT:
             text = await self._publish_outbound(latest, text)

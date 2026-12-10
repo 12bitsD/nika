@@ -23,7 +23,7 @@ from nextloop import (
 from ...doc_lint import format_doc_lint_notice, lint_document_markdown
 from ...feishu_doc import FEISHU_DOC_SPEC
 from ...markdown_sections import find_h2_indices
-from ...scheduler import DISPATCH_TOOL_SPEC, SKILL_VIEW_SPEC
+from ...scheduler import MESSAGE_PEER_SPEC, SKILL_VIEW_SPEC
 from ...team_ops import TEAM_CTL_SPEC
 from ...wiki import git_head_sha
 
@@ -200,6 +200,9 @@ def _format_stub_team_ctl(
     if action == "roster":
         return roster_text
     spec = str(args.get("specialist", "")).strip()
+    if action == "queue":
+        label = spec or "全队"
+        return f"[{label} 消息队列] 当前空闲，没有执行中或排队消息。"
     return inspect_map.get(spec, f"当前卡片上 `{spec}` 尚未启动过会话。")
 
 
@@ -376,7 +379,7 @@ def register_main_orch_tools(
     *,
     ws: Path | None = None,
 ) -> None:
-    """Register dispatch_task, team_ctl, consult_peer, pocket, session_ctl."""
+    """Register message_peer, team_ctl, consult_peer, pocket, session_ctl."""
     script_map: dict[str, list[str]] = json.loads(
         setup_meta.get("dispatch_script_json", "{}")
     )
@@ -411,13 +414,13 @@ def register_main_orch_tools(
         _record_stub_team_turn(
             spec,
             spec_counts[spec],
-            str(call.get("goal", "")),
+            str(call.get("message") or call.get("goal") or ""),
             reply,
             inspect_map,
             roster_overrides,
         )
         trace.append(
-            f"dispatch_task#{idx}@step{ctx.step}({spec}) -> {reply[:200]}"
+            f"message_peer#{idx}@step{ctx.step}({spec}) -> {reply[:200]}"
         )
         return Completed(reply)
 
@@ -477,7 +480,7 @@ def register_main_orch_tools(
         trace.append(f"session_ctl({action}) -> {out[:180]}")
         return out
 
-    reg.register(DISPATCH_TOOL_SPEC, dispatch_tool)
+    reg.register(MESSAGE_PEER_SPEC, dispatch_tool)
     reg.register(TEAM_CTL_SPEC, team_ctl_tool)
     reg.register(
         ToolSpec(

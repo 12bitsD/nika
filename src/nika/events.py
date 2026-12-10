@@ -25,6 +25,7 @@ from .feishu import PreviewProgressBridge
 
 _SUBSCRIBER_QUEUE_MAX = 256
 _SSE_REPLAY_PAGE_SIZE = 200
+_BRIDGE_BATCH_MAX = 128
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +185,8 @@ class UnifiedPreviewBridge:
         self.card_bridge = card_bridge
         self._store = store
         self._last_emitted_tool_step = 0
+        self._requested_tool_step = 0
+        self._trace_task: asyncio.Task[None] | None = None
         self._loop = asyncio.get_running_loop()
         self._lock = threading.Lock()
         self._flush_lock = asyncio.Lock()
@@ -206,16 +209,19 @@ class UnifiedPreviewBridge:
 
     def _pop_ready_batch(
         self, first: tuple[OutputEventKind, dict[str, Any]]
-    ) -> tuple[list[tuple[OutputEventKind, Mapping[str, Any]]], bool]:
+    ) -> tuple[list[tuple[OutputEventKind, Mapping[str, Any]]], int, bool]:
         batch: list[tuple[OutputEventKind, Mapping[str, Any]]] = [first]
-        while True:
+        consumed = 1
+        while consumed < _BRIDGE_BATCH_MAX:
             try:
                 nxt = self._queue.get_nowait()
             except asyncio.QueueEmpty:
-                return batch, False
+                break
+            consumed += 1
             if nxt is None:
-                return batch, True
+                return batch, consumed, True
             batch.append(nxt)
+        return batch, consumed, False
 
     async def _emit_batch_safely(
         self, batch: list[tuple[OutputEventKind, Mapping[str, Any]]]
@@ -251,11 +257,11 @@ class UnifiedPreviewBridge:
             if first is None:
                 self._queue.task_done()
                 return
-            batch, stop = self._pop_ready_batch(first)
+            batch, consumed, stop = self._pop_ready_batch(first)
             try:
                 await self._emit_batch_safely(batch)
             finally:
-                for _ in range(len(batch) + int(stop)):
+                for _ in range(consumed):
                     self._queue.task_done()
             if stop:
                 return
@@ -265,10 +271,12 @@ class UnifiedPreviewBridge:
             return
         from nextloop import ToolCallTrace, project_traces
 
-        from .progress import summarize_tool_args
+        from .progress import latest_turn_events, summarize_tool_args
 
         try:
-            events = await self._store.load_surface(self._session_id)
+            events = latest_turn_events(
+                await self._store.load_surface(self._session_id)
+            )
             traces = project_traces(events)
         except Exception:  # noqa: BLE001
             logger.debug("Tool trace projection unavailable", exc_info=True)
@@ -299,8 +307,9 @@ class UnifiedPreviewBridge:
                 kind="step",
                 payload={"step": step, "tools": by_step[step]},
             )
-        if by_step:
-            self._last_emitted_tool_step = max(by_step)
+        self._last_emitted_tool_step = max(
+            self._last_emitted_tool_step, upto_step
+        )
 
     def publish(self, event: PreviewEvent) -> None:
         """Translate nextloop token deltas and step starts into OutputEvents."""
@@ -324,13 +333,25 @@ class UnifiedPreviewBridge:
         with self._lock:
             if self._closed or self._loop.is_closed():
                 return
-        self._loop.create_task(self._emit_settled_tools_safe(upto_step))
+        self._request_settled_tools(upto_step)
 
-    async def _emit_settled_tools_safe(self, upto_step: int) -> None:
-        try:
-            await self._emit_settled_tools(upto_step)
-        except Exception:  # noqa: BLE001
-            logger.debug("Settled tool step emit skipped", exc_info=True)
+    def _request_settled_tools(self, upto_step: int) -> None:
+        self._requested_tool_step = max(self._requested_tool_step, upto_step)
+        if self._trace_task is not None and not self._trace_task.done():
+            return
+        self._trace_task = asyncio.create_task(self._drain_tool_steps())
+
+    async def _drain_tool_steps(self) -> None:
+        while self._last_emitted_tool_step < self._requested_tool_step:
+            target = self._requested_tool_step
+            try:
+                await self._emit_settled_tools(target)
+            except Exception:  # noqa: BLE001
+                logger.debug("Settled tool step emit skipped", exc_info=True)
+            finally:
+                self._last_emitted_tool_step = max(
+                    self._last_emitted_tool_step, target
+                )
 
     @staticmethod
     def _map_preview(
@@ -400,4 +421,6 @@ class UnifiedPreviewBridge:
                 self._drainer = None
             if self.card_bridge is not None:
                 await self.card_bridge.flush()
-            await self._emit_settled_tools_safe(10_000)
+            self._request_settled_tools(10_000)
+            if self._trace_task is not None:
+                await self._trace_task

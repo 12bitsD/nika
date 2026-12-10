@@ -16,6 +16,9 @@ const ACTIVE_STATUSES = new Set([
 const DECISION_PROMPT_RE = /^\[Decision from [^\]]+\]$/;
 
 function syncNoteText(p) {
+  if (p.state === 'queued' && Number(p.queue_position) > 1) {
+    return `⏳ 排队 #${Number(p.queue_position)}：等分身忙完手头的事`;
+  }
   const labels = {
     queued: '⏳ 已排队：等当前任务收尾后接着处理',
     resumed: '♻️ 已从中断处恢复执行',
@@ -442,18 +445,25 @@ export class FeedView {
     view.createdAt = turn.created_at || '';
     if (prompt) {
       view.addUserLine(prompt, {
-        origin: this.originForKind(turn.kind),
+        origin: this.originForKind(turn.kind, turn),
       });
     }
     return view;
   }
 
-  originForKind(kind) {
-    if (kind === 'consult') {
-      return '盲审';
+  originForKind(kind, meta = {}) {
+    const by = meta.sender_specialist || 'main';
+    if (kind === 'consult' || meta.sender === 'consult') {
+      return `来自 ${by} · 盲审`;
     }
-    if (kind === 'dispatch') {
-      return '派单';
+    if (meta.sender === 'handoff') {
+      return `转交自 ${by}`;
+    }
+    if (meta.sender === 'peer_reply') {
+      return `来自 ${by} · 异步回包`;
+    }
+    if (kind === 'dispatch' || meta.sender === 'agent') {
+      return `来自 ${by}`;
     }
     return '';
   }
@@ -463,7 +473,7 @@ export class FeedView {
     const view = this.ensureTurn(ev.task_id, ev.specialist, ev.session_id);
     view.setCreatedAt(p.created_at || ev.created_at);
     if (p.prompt) {
-      view.addUserLine(p.prompt, { origin: this.originForKind(p.kind) });
+      view.addUserLine(p.prompt, { origin: this.originForKind(p.kind, p) });
     }
   }
 

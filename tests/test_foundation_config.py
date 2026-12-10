@@ -154,6 +154,9 @@ class _NoRowConnection:
     def fetchone(self) -> None:
         return None
 
+    def close(self) -> None:
+        return None
+
 
 class _SerialCheckingBus(OutputEventBus):
     def __init__(self, ledger: NikaLedger) -> None:
@@ -778,16 +781,18 @@ async def test_search_trace_fts_escapes_user_tokens_and_usage_fallback(
     assert len(hits) == 1
     assert hits[0].session_id == "sess_literals"
     assert await ledger.search_trace_fts("  \t\n ") == ()
-    await ledger.close()
-    monkeypatch.setattr(ledger, "_conn", _NoRowConnection())
-    assert await ledger.daily_usage_summary("2026-11-28") == {
-        "day_utc": "2026-11-28",
-        "calls": 0,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cached_tokens": 0,
-        "est_cost_usd": 0.0,
-    }
+    try:
+        monkeypatch.setattr(ledger, "_conn", _NoRowConnection())
+        assert await ledger.daily_usage_summary("2026-11-28") == {
+            "day_utc": "2026-11-28",
+            "calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cached_tokens": 0,
+            "est_cost_usd": 0.0,
+        }
+    finally:
+        await ledger.close()
 
 
 async def test_control_reject_fails_paused_task_without_resuming(
@@ -1010,7 +1015,12 @@ def test_check_config_allows_workspace_paths_outside_home(
 ) -> None:
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
-        '[runtime]\nattachments_dir = "/var/folders/nika-outside-att"\n[workspace]\nscratch_root = "/var/folders/nika-outside-scratch"\n',
+        '[runtime]\nattachments_dir = "/var/folders/nika-outside-att"\n'
+        '[workspace]\nscratch_root = "/var/folders/nika-outside-scratch"\n'
+        '[providers.primary]\nprotocol = "openai"\n'
+        'base_url = "http://127.0.0.1:9/v1"\napi_key_env = "CHECK_CFG_KEY"\n'
+        '[models.default]\nprovider = "primary"\nmodel_id = "m-default"\n'
+        '[specialists.main]\nmodel = "default"\n',
         encoding="utf-8",
     )
     rc = run_cli(
@@ -1023,7 +1033,7 @@ def test_check_config_allows_workspace_paths_outside_home(
             "--config",
             str(cfg_path),
         ],
-        env_override={},
+        env_override={"CHECK_CFG_KEY": "test_key"},
     )
     payload = json.loads(capsys.readouterr().out)
     assert rc == 0, payload

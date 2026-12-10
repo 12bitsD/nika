@@ -118,10 +118,10 @@ LEGACY_DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
         "bash": (
             "Run a shell command in an isolated process group inside workspace."
         ),
-        "dispatch_task": (
-            "Dispatch a heavy multi-step task to a specialist "
+        "message_peer": (
+            "Send a multi-step task message to a specialist "
             "('coder', 'doc_research', 'eval', 'top_talent') with "
-            "complete goal and constraints."
+            "complete goal and constraints; busy peers queue it."
         ),
         "skill_view": "Load instructions for an available Skill",
     }
@@ -591,7 +591,7 @@ async def _build_env(
         REPO_ROOT / "specialists",
         available_tools=[
             *(s.name for s in runtime.catalog()),
-            "dispatch_task",
+            "message_peer",
             "report_task",
             "consult_peer",
         ],

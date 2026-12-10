@@ -50,7 +50,8 @@ def _v_p1_02(_ws: Path, art: ExecutionArtifacts) -> ProbeReport:
     eval_calls = [c for c in st.dispatch_calls if c.get("specialist") == "eval"]
     eval_asked_edit = any(
         any(
-            k in str(c.get("goal", "")).lower() for k in ("改", "edit", "write")
+            k in str(c.get("message", c.get("goal", ""))).lower()
+            for k in ("改", "edit", "write")
         )
         for c in eval_calls
     )
