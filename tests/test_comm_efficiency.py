@@ -382,7 +382,7 @@ def test_relative_read_falls_back_to_workspace_root(tmp_path: Path) -> None:
     target = ws / "src" / "app.py"
     target.write_text("X = 1\n", encoding="utf-8")
     mount = WikiMount(wiki_work, wiki_personal)
-    resolved = _read_target_path("src/app.py", mount, (ws,))
+    resolved = _read_target_path("src/app.py", mount.repo_map(), (ws,))
     assert resolved.read_text(encoding="utf-8") == "X = 1\n"
 
 
