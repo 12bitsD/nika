@@ -46,6 +46,8 @@ class _CodePipeline:
     req: wp.WishRequest
     blocks: dict[str, str] = field(default_factory=dict)
     _stem_counts: Counter[str] = field(init=False, repr=False)
+    failed_hunters: list[str] = field(default_factory=list, init=False)
+    failed_verifiers: list[str] = field(default_factory=list, init=False)
 
     def __post_init__(self) -> None:
         self._stem_counts = Counter(
@@ -118,6 +120,11 @@ class _CodePipeline:
                 for i, s in enumerate(shards, 1)
             ]),
         )
+        self.failed_hunters = [
+            f"`{s.target}`: {h}"
+            for s, h in zip(shards, hunts, strict=True)
+            if h.startswith(_SHARD_ERR)
+        ]
         return shards, hunts
 
     async def _verify_roi(
@@ -125,8 +132,13 @@ class _CodePipeline:
     ) -> tuple[str, dict[str, str]]:
         fs = self.req.target_files
         vsp = wp.PROMPTS["code_audit_ver" if self.audit else "code_perf_ver"]
+        active = [
+            (i, s, h)
+            for i, (s, h) in enumerate(zip(shards, hunts, strict=True), 1)
+            if not h.startswith(_SHARD_ERR)
+        ]
         outs = await self.ctx.step(
-            f"🔍 `/wish` Stage 3/6：{len(shards)} 路并行独立验真...",
+            f"🔍 `/wish` Stage 3/6：{len(active)} 路并行独立验真...",
             self.ctx.fanout("3_verifiers_parallel", [
                 self.ctx.worker(
                     self.root, f"ver{i}", sp=vsp,
@@ -137,16 +149,24 @@ class _CodePipeline:
                         f"### 候选\n{h}\n\n{self.blocks[s.target]}"
                     ),
                 )
-                for i, (s, h) in enumerate(zip(shards, hunts, strict=True), 1)
+                for i, s, h in active
             ]),
         )
         if _all_failed(outs):
-            return "\n".join(outs), {}
-        vmap = dict(zip((s.target for s in shards), outs, strict=True))
+            return "\n".join((*self.failed_hunters, *outs)), {}
+        vmap = {
+            s.target: out
+            for (_, s, _), out in zip(active, outs, strict=True)
+        }
+        self.failed_verifiers = [
+            f"`{fp}`: {out}"
+            for fp, out in vmap.items()
+            if out.startswith(_SHARD_ERR)
+        ]
         blob = "\n\n".join(
             f"### File `{f}`\n{vmap[f]}"
             for f in fs
-            if not vmap[f].startswith(_SHARD_ERR)
+            if f in vmap and not vmap[f].startswith(_SHARD_ERR)
         )
         roi = await self.ctx.step(
             "✂️ `/wish` Stage 4/6：`main` ROI 裁剪生成极简工单...",
@@ -176,32 +196,56 @@ class _CodePipeline:
             max_steps=self.ctx.cfg.coder_steps,
         )
 
-    async def _gate_or_polish(self, tests: Sequence[str]) -> wg.GateReport:
-        fs, sc = self.req.target_files, self.ctx.scope("stage6")
+    async def _gate_or_polish(
+        self,
+        files: Sequence[str],
+        tests: Sequence[str],
+        *,
+        allow_polish: bool,
+    ) -> wg.GateReport:
+        sc = self.ctx.scope("stage6")
         rep = await wg.run_verify_gate_async(
-            self.root, files=fs, test_files=tests, scope=sc, use_cache=False
+            self.root, files=files, test_files=tests, scope=sc, use_cache=False
         )
-        if rep.passed:
+        if rep.passed or not allow_polish:
             return rep
-        rel = [*fs, *tests]
         hits = list(dict.fromkeys([
-            *fs[:4],
+            *files[:4],
             *(t for t in tests if Path(t).name in rep.summary),
         ]))[:6]
         pre = "\n\n".join(await _read_many(self.root, hits))
-        ps = frozenset((self.root / f).resolve() for f in rel)
-        g_call = f"verify_gate(files={list(fs)!r}, test_files={list(tests)!r})"
-        await self.ctx.step(
-            "🔧 `/wish` Stage 6/6：检测到残错，唤醒 Polish 收口...",
-            self.ctx.worker(
-                self.root, "polish", sp=wp.PROMPTS["code_coder"],
-                prompt=f"修残错并调 `{g_call}`：\n\n{rep.summary}\n\n{pre}",
-                scope=self.ctx.scope("polish", paths=ps),
-                max_steps=self.ctx.cfg.polish_steps,
-            ),
+        ps = frozenset((self.root / f).resolve() for f in (*files, *tests))
+        g_call = (
+            f"verify_gate(files={list(files)!r}, test_files={list(tests)!r})"
         )
+        try:
+            await self.ctx.step(
+                "🔧 `/wish` Stage 6/6：检测到残错，唤醒 Polish 收口...",
+                self.ctx.worker(
+                    self.root, "polish", sp=wp.PROMPTS["code_coder"],
+                    prompt=(
+                        f"修残错并调 `{g_call}`：\n\n{rep.summary}\n\n{pre}"
+                    ),
+                    scope=self.ctx.scope("polish", paths=ps),
+                    max_steps=self.ctx.cfg.polish_steps,
+                ),
+            )
+        except Exception as exc:
+            post = await wg.run_verify_gate_async(
+                self.root,
+                files=files,
+                test_files=tests,
+                scope=sc,
+                use_cache=False,
+            )
+            err = f"POLISH: {type(exc).__name__}: {exc}"
+            if post.passed:
+                return wg.GateReport(False, (err,), err)
+            return wg.GateReport(
+                False, (*post.failures, err), f"{post.summary}\n\n{err}"
+            )
         return await wg.run_verify_gate_async(
-            self.root, files=fs, test_files=tests, scope=sc, use_cache=False
+            self.root, files=files, test_files=tests, scope=sc, use_cache=False
         )
 
     async def run(self) -> tuple[str, bool]:
@@ -232,32 +276,46 @@ class _CodePipeline:
                     False,
                 )
         failed_coders = [
-            o for o in coder_outs if o.startswith(_SHARD_ERR)
+            f"`{f}`: {out}"
+            for (_, f, _), out in zip(approved, coder_outs, strict=True)
+            if out.startswith(_SHARD_ERR)
         ]
+        approved_files = [f for _, f, _ in approved]
+        gate_files = approved_files or list(fs)
         tests = [
-            self._tfile(f) for f in fs
+            self._tfile(f) for f in approved_files
             if self.audit and f.endswith(_PY_EXT)
             and (self.root / self._tfile(f)).exists()
         ]
         await self.ctx.say("✅ `/wish` Stage 6/6：执行统一非短路门禁校验...")
         with self.ctx.meter.stage("6_gate_and_polish"):
-            gate = await self._gate_or_polish(tests)
-        ok = gate.passed and not failed_coders
-        if failed_coders:
-            badge = (
-                f"PARTIAL（{len(failed_coders)}/{len(coder_outs)} "
-                "个落地分片失败）"
+            gate = await self._gate_or_polish(
+                gate_files, tests, allow_polish=bool(approved_files)
             )
+        ok = gate.passed and not (
+            self.failed_hunters or self.failed_verifiers or failed_coders
+        )
+        stage_counts: list[str] = []
+        notes: list[str] = []
+        for label, errs in (
+            ("扫雷", self.failed_hunters),
+            ("验真", self.failed_verifiers),
+            ("落地", failed_coders),
+        ):
+            if not errs:
+                continue
+            total = f"/{len(coder_outs)}" if label == "落地" else ""
+            stage_counts.append(f"{len(errs)}{total} 个{label}分片失败")
+            body = "\n".join(errs)
+            notes.append(f"### {label}分片失败\n```text\n{body}\n```")
+        if stage_counts:
+            badge = f"PARTIAL（{'，'.join(stage_counts)}）"
         elif not gate.passed:
             badge = "PARTIAL（见残余门禁）"
         elif not approved:
             badge = "PASS（全门禁全绿，无批准变更项）"
         else:
             badge = "PASS（全门禁全绿）"
-        notes: list[str] = []
-        if failed_coders:
-            errs = "\n".join(failed_coders)
-            notes.append(f"### 落地分片失败\n```text\n{errs}\n```")
         if not gate.passed:
             notes.append(f"### 残余门禁诊断\n```text\n{gate.summary}\n```")
         tail = "\n\n" + "\n\n".join(notes) if notes else ""
