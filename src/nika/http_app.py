@@ -139,8 +139,12 @@ class NikaHttpServer:
     async def start(self, host: str, port: int) -> int:
         """Bind TCP socket, launch uvicorn on current loop, return bound port."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((host, port))
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+        except BaseException:
+            sock.close()
+            raise
         sock.set_inheritable(True)
         bound_port = int(sock.getsockname()[1])
         config = uvicorn.Config(

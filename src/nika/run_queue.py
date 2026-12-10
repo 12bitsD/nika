@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Awaitable, Callable
 
 from nextloop import AgentLoop
@@ -53,6 +54,7 @@ class RunQueue:
         self._settled_events: dict[str, set[asyncio.Event]] = {}
         self._pending_steers: dict[str, list[tuple[str, str]]] = {}
         self._prompt_drained: set[str] = set()
+        self._drained_order: deque[str] = deque()
 
     def _on_runner_done(self, key: str, done: asyncio.Task[None]) -> None:
         self._bg_tasks.discard(done)
@@ -114,7 +116,6 @@ class RunQueue:
             await self._run_turn(task, input_id)
         finally:
             self._pending_steers.pop(task.task_id, None)
-            self._prompt_drained.discard(task.task_id)
             self.notify_settled(task.task_id)
 
     def _settle_journal(self, task_id: str) -> None:
@@ -190,7 +191,12 @@ class RunQueue:
         return True
 
     def pop_steers(self, task_id: str) -> list[tuple[str, str]]:
-        self._prompt_drained.add(task_id)
+        if task_id not in self._prompt_drained:
+            self._prompt_drained.add(task_id)
+            self._drained_order.append(task_id)
+            if len(self._drained_order) > 4096:
+                oldest = self._drained_order.popleft()
+                self._prompt_drained.discard(oldest)
         return self._pending_steers.pop(task_id, [])
 
     def notify_settled(self, task_id: str) -> None:

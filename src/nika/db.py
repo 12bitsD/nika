@@ -1176,6 +1176,24 @@ class NikaLedger:
 
         return await self._run_write(_create)
 
+    async def enqueue_resident_followup(self, spec: ChildTaskSpec) -> TaskRecord:
+        """Queue a follow-up on the resident session and bind active_task_id."""
+
+        def _create(conn: sqlite3.Connection) -> TaskRecord:
+            now = utc_now()
+            sid = self._resident_session_id_locked(
+                conn,
+                thread_key=spec.thread_key,
+                specialist=str(spec.specialist),
+            )
+            created = self._insert_task_locked(spec, now, session_id=sid)
+            self._bind_active_thread_locked(
+                spec.thread_key, created.task_id, now
+            )
+            return created
+
+        return await self._run_write(_create)
+
     async def get_latest_need_decision_task(
         self, thread_key: str
     ) -> TaskRecord | None:
