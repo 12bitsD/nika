@@ -3,20 +3,27 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import tempfile
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from nika import workspace as ws
+from nika.workspace import write_text_atomic as write_text_atomic
 
 WishDomain = Literal["code_audit", "code_perf", "doc_polish", "general"]
-WishSlice = tuple[str, str, str]
+_SHARD_ERROR = "[SHARD_ERROR]"
+
+
+class WishSlice(NamedTuple):
+    """One planned shard (target file, hunt lens, verification rule)."""
+
+    target: str
+    lens: str
+    rule: str
+
 
 WISH_USAGE_TEXT = (
     "✨ **许愿模式（`/wish`）用法**\n"
@@ -50,28 +57,39 @@ PROMPTS = MappingProxyType({
         '"shards":[{"file":"...","extreme_lens":"...","verify_rule":"..."}]}'
     ),
     "code_audit_hunt": (
-        "你是`/wish` Bug猎手（源码已预注入，禁工具）。按100×扫雷（路径/符号链接/"
-        "原子写/锁/取消/解析/吞错），出Top 10：`H1|位置|触发|不变量`。"
+        "你是 `/wish` 的 Bug 猎手。目标文件源码已在下方给出，不要调用任何工具。"
+        "围绕指定视角排查路径、符号链接、原子写、锁、取消、解析与吞错问题，"
+        "最多输出 10 条高置信缺陷，每行格式："
+        "`H1|文件:行号|触发条件|破坏的不变量`。"
     ),
     "code_perf_hunt": (
-        "你是`/wish`质量/性能猎手（源码与`bits`已预注入，禁工具）。消`bits`"
-        "告警并挖热路径，出Top 10：`H1|quality/perf|位置|瓶颈|收益`。"
+        "你是 `/wish` 的质量与性能猎手。源码和 `bits` 报告已在下方给出，"
+        "不要调用任何工具。消除 `bits` 告警并定位真实热路径瓶颈，"
+        "最多输出 10 条，每行格式：`H1|quality/perf|文件:行号|瓶颈|预期收益`。"
     ),
     "code_audit_ver": (
-        "你是`/wish`验真官（默认REJECTED，禁重读）。1次`bash`跑合并PoC，"
-        "直出`## CONFIRMED DEFECTS`、`## REJECTED SUMMARY`与`VERIFIER_STATS`。"
+        "你是 `/wish` 独立验真官，默认所有候选均为 REJECTED。源码已在下方给出，"
+        "不要重复 read。用一次 `bash` 运行合并的 PoC 脚本逐条验证候选，"
+        "只保留可稳定复现的真缺陷，输出 `## CONFIRMED DEFECTS`、"
+        "`## REJECTED SUMMARY` 与 `VERIFIER_STATS`。"
     ),
     "code_perf_ver": (
-        "你是`/wish`量化验真官（默认REJECTED，禁重读）。1次`bash`跑微基准，"
-        "毙破API/过度包装/<10%伪优化，出`## CONFIRMED IMPROVEMENTS`与统计。"
+        "你是 `/wish` 量化验真官，默认所有候选均为 REJECTED。源码已在下方给出，"
+        "不要重复 read。用一次 `bash` 运行微基准验证候选，剔除破坏 API、"
+        "过度包装或收益不足 10% 的伪优化，输出 `## CONFIRMED IMPROVEMENTS` 与统计。"
     ),
     "code_roi": (
-        "你是`main` ROI裁剪官。每文件精选Top 3-5项，砍臃肿或`bits` Violation。"
-        "按`## FILE: <path>`出工单，末附`## DEFERRED_BACKLOG`与`ROI_STATS`。"
+        "你是 `main` 的 ROI 裁剪官。每个有批准项的文件精选 Top 3-5 条高价值修改，"
+        "砍掉过度包装或引入新 `bits` 告警的改动。仅对需要修改的文件输出 "
+        "`## FILE: <path>` 工单（无批准项的文件不要输出该标题），"
+        "末尾附 `## DEFERRED_BACKLOG` 与 `ROI_STATS`。"
     ),
     "code_coder": (
-        "你是`/wish`并行执行分身（禁重读预注入文件）。按工单用`batch_edit`"
-        "一次落完批准项，并按指示调`verify_gate`校验全绿。"
+        "你是 `/wish` 的单文件执行分身，只能修改分配给你的文件。"
+        "预注入源码已在下方，不要重复 read。先用一次 `batch_edit`"
+        "（针对单个 `path` 提交多段 `edits`）完成当前源码文件的工单修改；"
+        "若要求补测试，再用 `write` 新建指定测试文件；"
+        "最后按指示调用 `verify_gate` 校验，有报错就继续修到全绿。"
     ),
     "doc_plan": (
         "你是`/wish`文档规划器，拆3个正交维度（结构/表达/排版），输出JSON："
@@ -91,14 +109,14 @@ PROMPTS = MappingProxyType({
     ),
 })
 DOC_AXES: tuple[WishSlice, ...] = (
-    ("结构与逻辑", "挑出结构冗余、超5层与逻辑跳步的100个痛点", ""),
-    ("表达与概念白话", "挑出黑话、未点透术语与遗漏数字的1000个痛点", ""),
-    ("排版与黑白图文", "挑出文字墙、代码块滥用与缺黑白图表的1000个痛点", ""),
+    WishSlice("结构与逻辑", "挑出结构冗余、超5层与逻辑跳步的100个痛点", ""),
+    WishSlice("表达与概念白话", "挑出黑话、未点透术语与遗漏数字的痛点", ""),
+    WishSlice("排版与黑白图文", "挑出文字墙、代码块滥用与缺黑白图表的痛点", ""),
 )
 GEN_AXES: tuple[WishSlice, ...] = (
-    ("边界与失效模式", "挑出100个极端边界、并发/安全隐患", ""),
-    ("架构与性能杠杆", "找出1000个吞吐、耗时与成本优化杠杆", ""),
-    ("落地路径与取舍", "挑出100个过度设计陷阱与最小闭环路径", ""),
+    WishSlice("边界与失效模式", "挑出100个极端边界、并发/安全隐患", ""),
+    WishSlice("架构与性能杠杆", "找出1000个吞吐、耗时与成本优化杠杆", ""),
+    WishSlice("落地路径与取舍", "挑出100个过度设计陷阱与最小闭环路径", ""),
 )
 FALLBACK_DOC_SP = (
     "你是极简高品味技术文档作者：结论先行、≤5板块、链接内嵌`[>>](url)`、"
@@ -146,20 +164,6 @@ def clean_workspace_files(
             if limit and len(out) >= limit:
                 break
     return out
-
-
-def write_text_atomic(target: Path, content: str) -> None:
-    """Atomically write UTF-8 text to `target` via sibling temp + replace."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".wish_", dir=target.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        os.replace(tmp, target)
-    except BaseException:
-        with suppress(OSError):
-            Path(tmp).unlink()
-        raise
 
 
 def numbered_source(
@@ -229,41 +233,54 @@ def _norm_fp(row: dict[str, object]) -> str:
 
 
 def parse_json_slices(
-    plan_txt: str, *, key: str, defaults: Sequence[WishSlice]
+    plan_txt: str,
+    *,
+    key: str,
+    defaults: Sequence[WishSlice | tuple[str, str, str]],
 ) -> list[WishSlice]:
     """Parse planner JSON shards or axes with deterministic fallback."""
     rows = _decode_json_rows(plan_txt, key)
+    fallbacks = [WishSlice(*d) for d in defaults]
     if key == "shards":
         by_f = {
-            _norm_fp(x): (
-                _norm_fp(x), _s(x, "extreme_lens", fb="100×深挖"),
+            _norm_fp(x): WishSlice(
+                _norm_fp(x),
+                _s(x, "extreme_lens", fb="100×深挖"),
                 _s(x, "verify_rule", fb="PoC/微基准"),
-            ) for x in rows
+            )
+            for x in rows
         }
-        return [by_f.get(d[0], d) for d in defaults]
+        return [by_f.get(d.target, d) for d in fallbacks]
     axes = [
-        (
+        WishSlice(
             _s(x, "name", fb=f"维度{i}"),
             _s(x, "extreme_wish", fb="100×深挖"),
             "",
         )
         for i, x in enumerate(rows[:3], 1)
     ]
-    return axes if len(axes) >= 3 else list(defaults)
+    return axes if len(axes) >= 3 else fallbacks
 
 
 def split_roi_orders(
-    roi_txt: str, files: Sequence[str], fallback: dict[str, str]
+    roi_txt: str,
+    files: Sequence[str],
+    verifier_outputs: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Split `## FILE: <path>` sections from `main` ROI output per shard."""
+    """Extract approved `## FILE: <path>` orders, skipping failed shards."""
+    outs = verifier_outputs or {}
     out: dict[str, str] = {}
     for fp in files:
+        if outs.get(fp, "").startswith(_SHARD_ERROR):
+            continue
         pat = (
             rf"(?m)^#{{2,3}}\s*FILE\s*[:：]\s*`?{re.escape(fp)}`?[:：]?"
             r"[ \t]*(?:\r?\n|$)([\s\S]*?)(?=\n#{2,3}\s|\Z)"
         )
         m = re.search(pat, roi_txt)
-        out[fp] = (m.group(1).strip() if m else "") or fallback.get(fp, "")
+        order = m.group(1).strip() if m else ""
+        if order and not order.startswith(_SHARD_ERROR):
+            out[fp] = order
     return out
 
 

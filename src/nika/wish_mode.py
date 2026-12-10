@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
@@ -44,18 +45,27 @@ class _CodePipeline:
     root: Path
     req: wp.WishRequest
     blocks: dict[str, str] = field(default_factory=dict)
+    _stem_counts: Counter[str] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._stem_counts = Counter(
+            Path(f).stem for f in self.req.target_files
+        )
 
     @property
     def audit(self) -> bool:
         return self.req.domain == _CODE_AUDIT
 
+    @staticmethod
+    def _ident(raw: str) -> str:
+        return re.sub(r"[^A-Za-z0-9_]+", "_", raw).strip("_") or "mod"
+
     def _tfile(self, fp: str) -> str:
         p = Path(fp)
-        counts = Counter(Path(f).stem for f in self.req.target_files)
-        if counts[p.stem] > 1:
-            tag = "_".join(p.with_suffix("").parts).replace("-", "_")
+        if self._stem_counts[p.stem] > 1:
+            tag = self._ident("_".join(p.with_suffix("").parts))
             return f"tests/test_wish_fixes_{tag}.py"
-        return f"tests/test_wish_fixes_{p.stem}.py"
+        return f"tests/test_wish_fixes_{self._ident(p.stem)}.py"
 
     async def _recon(self) -> dict[str, str]:
         t0, fs = time.monotonic(), list(self.req.target_files)
@@ -92,7 +102,7 @@ class _CodePipeline:
                 raise eg.exceptions[0] from None
             raise
         self.blocks, plan = recon_t.result(), plan_t.result()
-        defs = [(f, "100×深挖", "PoC/微基准") for f in fs]
+        defs = [wp.WishSlice(f, "100×深挖", "PoC/微基准") for f in fs]
         shards = wp.parse_json_slices(plan, key="shards", defaults=defs)
         hsp = wp.PROMPTS["code_audit_hunt" if self.audit else "code_perf_hunt"]
         hunts = await self.ctx.step(
@@ -100,7 +110,10 @@ class _CodePipeline:
             self.ctx.fanout("2_hunters_parallel", [
                 self.ctx.shot(
                     f"wk{i}", sp=hsp, tier="low",
-                    up=f"分身#{i} `{s[0]}` 视角:{s[1]}\n\n{self.blocks[s[0]]}",
+                    up=(
+                        f"分身#{i} 目标文件 `{s.target}`，排查视角：{s.lens}"
+                        f"\n\n{self.blocks[s.target]}"
+                    ),
                 )
                 for i, s in enumerate(shards, 1)
             ]),
@@ -120,8 +133,8 @@ class _CodePipeline:
                     scope=self.ctx.scope(f"ver{i}"),
                     max_steps=self.ctx.cfg.verifier_steps,
                     prompt=(
-                        f"验真官#{i} `{s[0]}`（禁重读）验真:{s[2]}\n"
-                        f"### 候选\n{h}\n\n{self.blocks[s[0]]}"
+                        f"验真官#{i} 目标文件 `{s.target}`，验证方式：{s.rule}\n"
+                        f"### 候选\n{h}\n\n{self.blocks[s.target]}"
                     ),
                 )
                 for i, (s, h) in enumerate(zip(shards, hunts, strict=True), 1)
@@ -129,8 +142,12 @@ class _CodePipeline:
         )
         if _all_failed(outs):
             return "\n".join(outs), {}
-        vmap = dict(zip((s[0] for s in shards), outs, strict=True))
-        blob = "\n\n".join(f"### File `{f}`\n{vmap[f]}" for f in fs)
+        vmap = dict(zip((s.target for s in shards), outs, strict=True))
+        blob = "\n\n".join(
+            f"### File `{f}`\n{vmap[f]}"
+            for f in fs
+            if not vmap[f].startswith(_SHARD_ERR)
+        )
         roi = await self.ctx.step(
             "✂️ `/wish` Stage 4/6：`main` ROI 裁剪生成极简工单...",
             self.ctx.shot(
@@ -162,13 +179,16 @@ class _CodePipeline:
     async def _gate_or_polish(self, tests: Sequence[str]) -> wg.GateReport:
         fs, sc = self.req.target_files, self.ctx.scope("stage6")
         rep = await wg.run_verify_gate_async(
-            self.root, files=fs, test_files=tests, scope=sc
+            self.root, files=fs, test_files=tests, scope=sc, use_cache=False
         )
         if rep.passed:
             return rep
         rel = [*fs, *tests]
-        hits = [f for f in rel if Path(f).name in rep.summary][:4]
-        pre = "\n\n".join(await _read_many(self.root, hits or list(fs[:4])))
+        hits = list(dict.fromkeys([
+            *fs[:4],
+            *(t for t in tests if Path(t).name in rep.summary),
+        ]))[:6]
+        pre = "\n\n".join(await _read_many(self.root, hits))
         ps = frozenset((self.root / f).resolve() for f in rel)
         g_call = f"verify_gate(files={list(fs)!r}, test_files={list(tests)!r})"
         await self.ctx.step(
@@ -181,7 +201,7 @@ class _CodePipeline:
             ),
         )
         return await wg.run_verify_gate_async(
-            self.root, files=fs, test_files=tests, scope=sc
+            self.root, files=fs, test_files=tests, scope=sc, use_cache=False
         )
 
     async def run(self) -> tuple[str, bool]:
@@ -191,15 +211,29 @@ class _CodePipeline:
             err = "\n".join(hunts)
             return f"## ⚠️ `/wish` 全部分片失败\n```text\n{err}\n```", False
         roi, orders = await self._verify_roi(shards, hunts)
-        if not orders:
+        if not orders and roi.lstrip().startswith(_SHARD_ERR):
             return f"## ⚠️ `/wish` 全部分片失败\n```text\n{roi}\n```", False
-        await self.ctx.step(
-            f"🛠️ `/wish` Stage 5/6：{len(fs)} 路并行落地...",
-            self.ctx.fanout("5_coders_parallel", [
-                self._shard_coder(i, fp=f, order=orders[f])
-                for i, f in enumerate(fs, 1)
-            ]),
-        )
+        approved = [
+            (i, f, orders[f]) for i, f in enumerate(fs, 1) if f in orders
+        ]
+        coder_outs: list[str] = []
+        if approved:
+            coder_outs = await self.ctx.step(
+                f"🛠️ `/wish` Stage 5/6：{len(approved)} 路并行落地...",
+                self.ctx.fanout("5_coders_parallel", [
+                    self._shard_coder(i, fp=f, order=order)
+                    for i, f, order in approved
+                ]),
+            )
+            if _all_failed(coder_outs):
+                err = "\n".join(coder_outs)
+                return (
+                    f"## ⚠️ `/wish` 全部落地分片失败\n```text\n{err}\n```",
+                    False,
+                )
+        failed_coders = [
+            o for o in coder_outs if o.startswith(_SHARD_ERR)
+        ]
         tests = [
             self._tfile(f) for f in fs
             if self.audit and f.endswith(_PY_EXT)
@@ -208,17 +242,31 @@ class _CodePipeline:
         await self.ctx.say("✅ `/wish` Stage 6/6：执行统一非短路门禁校验...")
         with self.ctx.meter.stage("6_gate_and_polish"):
             gate = await self._gate_or_polish(tests)
-        badge = "PASS（全门禁全绿）" if gate.passed else "PARTIAL（见残余门禁）"
-        tail = (
-            "" if gate.passed
-            else f"\n\n### 残余门禁诊断\n```text\n{gate.summary}\n```"
-        )
+        ok = gate.passed and not failed_coders
+        if failed_coders:
+            badge = (
+                f"PARTIAL（{len(failed_coders)}/{len(coder_outs)} "
+                "个落地分片失败）"
+            )
+        elif not gate.passed:
+            badge = "PARTIAL（见残余门禁）"
+        elif not approved:
+            badge = "PASS（全门禁全绿，无批准变更项）"
+        else:
+            badge = "PASS（全门禁全绿）"
+        notes: list[str] = []
+        if failed_coders:
+            errs = "\n".join(failed_coders)
+            notes.append(f"### 落地分片失败\n```text\n{errs}\n```")
+        if not gate.passed:
+            notes.append(f"### 残余门禁诊断\n```text\n{gate.summary}\n```")
+        tail = "\n\n" + "\n\n".join(notes) if notes else ""
         return (
             f"## ✨ `/wish` 模式执行交付（`{self.req.domain}`）\n"
             f"- **目标文件**：{', '.join(f'`{f}`' for f in fs)}\n"
             f"- **最终门禁**：**{badge}**\n\n### `main` ROI 批准与延后清单\n"
             f"{roi}{tail}"
-        ), gate.passed
+        ), ok
 
 
 async def _axes_plan_hunt(ctx: wh.WishRunCtx, req: wp.WishRequest) -> str:
@@ -245,7 +293,7 @@ async def _axes_plan_hunt(ctx: wh.WishRunCtx, req: wp.WishRequest) -> str:
         ctx.fanout("2_hunters_parallel", [
             ctx.shot(
                 f"ax{i}", sp=h_sp,
-                up=f"{h_base}\n\n---\n分身#{i}（{a[0]}）目标：{a[1]}",
+                up=f"{h_base}\n\n---\n分身#{i}（{a.target}）目标：{a.lens}",
             )
             for i, a in enumerate(axes, 1)
         ]),
@@ -253,7 +301,7 @@ async def _axes_plan_hunt(ctx: wh.WishRunCtx, req: wp.WishRequest) -> str:
     if _all_failed(outs):
         return ""
     return "\n\n".join(
-        f"### 维度 {i}：{a[0]}\n{t}"
+        f"### 维度 {i}：{a.target}\n{t}"
         for i, (a, t) in enumerate(zip(axes, outs, strict=True), 1)
     )
 
@@ -342,7 +390,7 @@ class WishWorkflowRunner:
         low_p, owns_l = wh.tier_provider(self._provider, "low")
         ctx = wh.WishRunCtx(
             self._config, fast_p, low_p, wh.WishMeter(), session_id,
-            cancel or asyncio.Event(), emit_progress or _noop, {},
+            cancel or asyncio.Event(), emit_progress or _noop,
         )
         try:
             text, ok = await self._dispatch(ctx, req)

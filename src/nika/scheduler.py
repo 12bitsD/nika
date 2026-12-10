@@ -928,6 +928,11 @@ class NikaScheduler:
                 cancel=cancel_ev,
                 emit_progress=_emit,
             )
+            if cancel_ev.is_set():
+                raise asyncio.CancelledError
+            latest = await self._deps.ledger.get_task(task.task_id)
+            if latest is None or latest.status == TaskStatus.FAILED:
+                raise asyncio.CancelledError
             await TaskDeliveryOwner(task, self._deps, bridge).deliver(
                 FinalMessage(
                     final_message_id=new_id("wish"),

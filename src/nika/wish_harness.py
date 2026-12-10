@@ -194,6 +194,8 @@ class SlidingGateContextProvider:
                 raise asyncio.CancelledError from exc
             msg = f"call timed out after {self._timeout_s:g}s"
             raise nl.ProviderError(msg, retryable=True) from exc
+        if cancel.is_set() or resp.finish_reason == nl.FinishReason.CANCELLED:
+            raise asyncio.CancelledError
         self._meter.record(resp)
         return resp
 
@@ -276,7 +278,10 @@ class WishRunCtx:
     session_id: str
     cancel: asyncio.Event
     emit: ProgressEmitter
-    gate_cache: GateCache
+    gate_cache: GateCache = field(default_factory=dict)
+    _worker_caches: dict[str, GateCache] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def _wrapped(self, tier: ReasoningTier) -> SlidingGateContextProvider:
         inner = self.low_p if tier == "low" else self.fast_p
@@ -296,10 +301,15 @@ class WishRunCtx:
         self, tag: str, *, paths: frozenset[Path] | None = None,
         fb: TestFallback = "all",
     ) -> WishToolScope:
+        cache = (
+            self._worker_caches.setdefault(tag, {})
+            if paths is not None
+            else None
+        )
         return WishToolScope(
             allow_write=paths is not None, allow_bash=paths is None,
             allowed_write_paths=paths, worker_tag=tag,
-            base_env=self.cfg.base_env, gate_cache=self.gate_cache,
+            base_env=self.cfg.base_env, gate_cache=cache,
             test_fallback=fb, cancel=self.cancel,
         )
 
@@ -307,17 +317,28 @@ class WishRunCtx:
         self, tag: str, *, sp: str, up: str,
         tier: ReasoningTier = "off", stage: str = "",
     ) -> str:
+        if self.cancel.is_set():
+            raise asyncio.CancelledError
         msgs = (nl.Message("system", sp), nl.Message("user", up))
         req = nl.CandidateRequest(f"{self.session_id}:{tag}", 1, 1, msgs, ())
         with self.meter.stage(stage):
             resp = await _retry_shot(self._wrapped(tier), req, self.cancel)
+            if (
+                self.cancel.is_set()
+                or resp.finish_reason == nl.FinishReason.CANCELLED
+            ):
+                raise asyncio.CancelledError
             return (resp.content or "").strip()
 
     async def fanout(
         self, stage: str, coros: Sequence[Awaitable[str]]
     ) -> list[str]:
+        if self.cancel.is_set():
+            raise asyncio.CancelledError
         with self.meter.stage(stage):
             raw = await asyncio.gather(*coros, return_exceptions=True)
+            if self.cancel.is_set():
+                raise asyncio.CancelledError
             return [_unwrap_shard(x, self.cancel) for x in raw]
 
     async def worker(

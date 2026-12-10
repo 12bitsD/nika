@@ -66,6 +66,7 @@ from nika.wish_prompts import (
     parse_wish_request,
     split_roi_orders,
     strip_outer_md_fence,
+    write_text_atomic,
 )
 from nika.workspace import apply_batch_edit
 
@@ -286,7 +287,7 @@ async def test_wish_tool_registry_enforces_disjoint_write_airlock(
     assert f2.read_text(encoding="utf-8") == "y = 2\n"
 
 
-def test_run_verify_gate_auto_fixes_ruff_and_does_not_short_circuit(
+def test_run_verify_gate_readonly_ruff_and_does_not_short_circuit(
     tmp_path: Path,
 ) -> None:
     src = tmp_path / "calc.py"
@@ -296,16 +297,18 @@ def test_run_verify_gate_auto_fixes_ruff_and_does_not_short_circuit(
     )
     tst = tmp_path / "test_calc.py"
     tst.write_text(
-        "from calc import add\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n",
+        "from calc import add\n\n\ndef test_add() -> None:\n"
+        "    assert add(1, 2) == 3\n",
         encoding="utf-8",
     )
     rep = run_verify_gate(
         tmp_path, files=["calc.py"], test_files=["test_calc.py"], worker_tag="t"
     )
     assert not rep.passed
-    # Unused `import os` auto-fixed by ruff --fix without failing RUFF
-    assert "import os" not in src.read_text(encoding="utf-8")
-    # Non-short-circuiting: BOTH pytest and mypy failures appear together!
+    # Read-only gate: unused `import os` is reported, never silently rewritten.
+    assert "import os" in src.read_text(encoding="utf-8")
+    assert "RUFF:" in rep.summary
+    # Non-short-circuiting: ruff, pytest and mypy failures appear together!
     assert "PYTEST:" in rep.summary
     assert "MYPY:" in rep.summary
 
@@ -360,7 +363,7 @@ _FIX_EDIT_ARGS = json.dumps({
 _FIX_TEST_ARGS = json.dumps({
     "path": "tests/test_wish_fixes_math_ops.py",
     "content": (
-        "from math_ops import add\n\n"
+        "from math_ops import add\n\n\n"
         "def test_add() -> None:\n    assert add(2, 3) == 5\n"
     ),
 })
@@ -438,8 +441,9 @@ async def test_wish_code_workflow_end_to_end_with_batch_edit_and_verify_gate(
     async def _emit(line: str) -> None:
         stages.append(line)
 
+    prov = _ScriptedCodeProvider()
     runner = WishWorkflowRunner(
-        _ScriptedCodeProvider(), WishWorkflowConfig(workspace_root=tmp_path)
+        prov, WishWorkflowConfig(workspace_root=tmp_path)
     )
     outcome = await runner.run(
         "/wish review src/math_ops.py", session_id="s-code", emit_progress=_emit
@@ -451,7 +455,9 @@ async def test_wish_code_workflow_end_to_end_with_batch_edit_and_verify_gate(
     assert (tmp_path / "tests" / "test_wish_fixes_math_ops.py").is_file()
     assert "PASS" in outcome.final_text
     assert len(stages) >= 6
-    assert outcome.stage_metrics["6_gate_and_polish"]["wall_s"] < 0.25
+    # Stage 6 runs one real uncached gate (<2s) and skips Polish recovery.
+    assert outcome.stage_metrics["6_gate_and_polish"]["wall_s"] < 2.0
+    assert not any(s.endswith(":polish") for s in prov.seen_sids)
     assert set(outcome.stage_metrics) >= {
         "0_recon", "1_planner", "2_hunters_parallel",
         "3_verifiers_parallel", "4_main_roi_gate",
@@ -467,7 +473,7 @@ async def test_wish_code_workflow_stage6_conditional_polish_recovers_gate(
     mod = tmp_path / "src" / "math_ops.py"
     mod.write_text("def add(a: int, b: int) -> int:\n    return a - b\n")
     (tmp_path / "tests" / "test_math_ops.py").write_text(
-        "from math_ops import add\n\n"
+        "from math_ops import add\n\n\n"
         "def test_add() -> None:\n    assert add(2, 3) == 5\n"
     )
     prov = _ScriptedCodeProvider(polish_mode=True)
@@ -705,7 +711,8 @@ async def test_verify_gate_cache_hit_and_invalidation(tmp_path: Path) -> None:
     mod = tmp_path / "src" / "ok_mod.py"
     mod.write_text("def val() -> int:\n    return 1\n", encoding="utf-8")
     (tmp_path / "tests" / "test_ok_mod.py").write_text(
-        "from ok_mod import val\n\ndef test_v() -> None:\n    assert val() == 1\n",
+        "from ok_mod import val\n\n\n"
+        "def test_v() -> None:\n    assert val() == 1\n",
         encoding="utf-8",
     )
     cache: GateCache = {}
@@ -735,7 +742,8 @@ async def test_verify_gate_smart_shard_targeting(tmp_path: Path) -> None:
         "def one() -> int:\n    return 1\n", encoding="utf-8"
     )
     (tmp_path / "tests" / "test_alpha.py").write_text(
-        "from alpha import hi\n\ndef test_hi() -> None:\n    assert hi() == 1\n",
+        "from alpha import hi\n\n\n"
+        "def test_hi() -> None:\n    assert hi() == 1\n",
         encoding="utf-8",
     )
     (tmp_path / "tests" / "test_unrelated.py").write_text(
@@ -1300,16 +1308,20 @@ async def test_same_stem_tfile_nested_tests_stream_and_warm_http_reuse(
     pipe = _CodePipeline(ctx, tmp_path, req)
     assert pipe._tfile("src/a/utils.py") != pipe._tfile("src/b/utils.py")
 
-    base = OpenAIProvider(
-        model_id="m", base_url="http://127.0.0.1:9/v1", api_key="k"
-    )
-    warm = await base._clients.client()
-    ov, owns = tier_provider(base, "off")
-    assert isinstance(ov, OpenAIProvider) and ov.http_client is warm
-    assert owns is False
-    await close_tiered_provider(ov, owns_overlay=owns)
-    assert not warm.is_closed
-    await base.close()
+    import httpx
+
+    async with httpx.AsyncClient() as ext:
+        base = OpenAIProvider(
+            model_id="m",
+            base_url="http://127.0.0.1:9/v1",
+            api_key="k",
+            http_client=ext,
+        )
+        ov, owns = tier_provider(base, "off")
+        assert isinstance(ov, OpenAIProvider) and ov.http_client is ext
+        assert owns is False
+        await close_tiered_provider(ov, owns_overlay=owns)
+        assert not ext.is_closed
 
 
 def test_round6_prompts_git_maxfiles_case_planner_and_roi(
@@ -1539,3 +1551,530 @@ def test_round6_web_root_palette_contains_wish() -> None:
         check=True, capture_output=True, text=True,
     )
     assert json.loads(proc.stdout) is True
+
+
+# ---------------------------------------------------------------------------
+# 6. Round 3 Review Blocker Regressions
+# ---------------------------------------------------------------------------
+
+
+async def test_stage5_all_coders_failed_returns_failure_not_pass(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    mod = tmp_path / "src" / "math_ops.py"
+    original = "def add(a: int, b: int) -> int:\n    return a - b\n"
+    mod.write_text(original, encoding="utf-8")
+
+    class _DeadCoderProvider(_ScriptedCodeProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            if ":coder" in request.session_id:
+                raise RuntimeError("coder worker crashed before editing")
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    outcome = await WishWorkflowRunner(
+        _DeadCoderProvider(), WishWorkflowConfig(workspace_root=tmp_path)
+    ).run("/wish review src/math_ops.py", session_id="s-dead-coder")
+    assert outcome.gate_passed is False
+    assert "全部落地分片失败" in outcome.final_text
+    assert "PASS" not in outcome.final_text
+    assert mod.read_text(encoding="utf-8") == original
+
+
+async def test_stage5_partial_coder_failure_marks_partial(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "math_ops.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a - b\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "other.py").write_text(
+        "def ping() -> int:\n    return 1\n", encoding="utf-8"
+    )
+
+    class _HalfDeadCoderProvider(_ScriptedCodeProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            sid = request.session_id
+            if sid.endswith(":planner"):
+                return _resp("{}")
+            if sid.endswith(":roi"):
+                return _resp(
+                    "## FILE: src/math_ops.py\n- fix add return a + b\n"
+                    "## FILE: src/other.py\n- add docstring\n"
+                )
+            if sid.endswith(":coder2"):
+                raise TimeoutError("coder2 timed out")
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    outcome = await WishWorkflowRunner(
+        _HalfDeadCoderProvider(), WishWorkflowConfig(workspace_root=tmp_path)
+    ).run(
+        "/wish review src/math_ops.py src/other.py", session_id="s-half-coder"
+    )
+    assert outcome.gate_passed is False
+    assert "PARTIAL" in outcome.final_text
+    assert "落地分片失败" in outcome.final_text
+    assert "return a + b" in (
+        tmp_path / "src" / "math_ops.py"
+    ).read_text(encoding="utf-8")
+
+
+async def test_roi_orders_skip_shard_errors_and_unapproved_files(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (tmp_path / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+    roi = "## DEFERRED_BACKLOG\n- none\n## ROI_STATS\n0 approved"
+    verifiers = {
+        "src/a.py": "## CONFIRMED DEFECTS\nnone\n## REJECTED SUMMARY\nclean",
+        "src/b.py": "[SHARD_ERROR] TimeoutError: worker timed out",
+    }
+    assert split_roi_orders(roi, ["src/a.py", "src/b.py"], verifiers) == {}
+
+    seen_coders: list[str] = []
+
+    class _NoOrderProvider(_ScriptedCodeProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            sid = request.session_id
+            if sid.endswith(":planner"):
+                return _resp("{}")
+            if sid.endswith(":ver2"):
+                raise RuntimeError("verifier 2 crashed")
+            if sid.endswith(":roi"):
+                return _resp(roi)
+            if ":coder" in sid:
+                seen_coders.append(sid)
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    out = await WishWorkflowRunner(
+        _NoOrderProvider(), WishWorkflowConfig(workspace_root=tmp_path)
+    ).run("/wish review src/a.py src/b.py", session_id="s-no-orders")
+    assert seen_coders == []
+    assert out.gate_passed is True
+    assert "无批准变更项" in out.final_text
+
+
+async def test_bits_missing_fail_closed_and_bits_bin_env_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "bits.toml").write_text('min_version = "0.7.1"\n')
+    (tmp_path / "app.js").write_text("export const x = 1;\n")
+    monkeypatch.delenv("BITS_BIN", raising=False)
+    monkeypatch.setattr("nika.wish_gates._bin", lambda rr, name: None)
+    missing = await run_verify_gate_async(tmp_path, files=["app.js"])
+    assert not missing.passed and "BITS:" in missing.summary
+
+    fake_bits = tmp_path / "fake_bits"
+    fake_bits.write_text(
+        "#!/bin/sh\necho 'Violations: 0'\necho 'Scan errors: 0'\nexit 0\n"
+    )
+    fake_bits.chmod(0o755)
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        "nika.wish_gates._base_env", lambda rr: (("PATH", "/usr/bin:/bin"),)
+    )
+    cargo_bits = tmp_path / "home" / ".cargo" / "bin" / "bits"
+    cargo_bits.parent.mkdir(parents=True)
+    cargo_bits.write_text(fake_bits.read_text(encoding="utf-8"))
+    cargo_bits.chmod(0o755)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    from nika.wish_gates import _bin
+
+    assert _bin(tmp_path, "bits") == str(cargo_bits)
+    found = await run_verify_gate_async(
+        tmp_path, files=["app.js"], scope=WishToolScope(test_fallback="skip")
+    )
+    assert found.passed, found.summary
+
+    monkeypatch.setenv("BITS_BIN", str(fake_bits))
+    assert _bin(tmp_path, "bits") == str(fake_bits)
+
+
+async def test_bits_scan_errors_and_nonzero_exit_fail_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nika.wish_gates import _check
+
+    fake_bits = tmp_path / "fake_bits"
+    fake_bits.write_text(
+        "#!/bin/sh\necho 'Violations: 0'\necho 'Scan errors: 2'\nexit 0\n"
+    )
+    fake_bits.chmod(0o755)
+    monkeypatch.setattr(
+        "nika.wish_gates._base_env", lambda rr: (("PATH", "/usr/bin:/bin"),)
+    )
+    scan_err = await _check(
+        tmp_path, "BITS", [str(fake_bits)], WishToolScope()
+    )
+    assert scan_err is not None and "Scan errors: 2" in scan_err
+
+    fake_bits.write_text(
+        "#!/bin/sh\necho 'Violations: 0'\necho 'Scan errors: 0'\nexit 1\n"
+    )
+    rc_err = await _check(
+        tmp_path, "BITS", [str(fake_bits)], WishToolScope()
+    )
+    assert rc_err is not None and rc_err.startswith("BITS:")
+
+
+async def test_verify_gate_test_files_enforce_airlock_and_readonly(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    outside = tmp_path / "b.py"
+    outside.write_text("import os\ny = 2\n", encoding="utf-8")
+    reg = build_wish_tool_registry(
+        tmp_path,
+        WishToolScope(
+            allow_write=True,
+            allowed_write_paths=frozenset({(tmp_path / "a.py").resolve()}),
+            test_fallback="skip",
+        ),
+    )
+    res = await reg.execute(
+        ToolCall("g1", "verify_gate", "{}"),
+        {"files": ["a.py"], "test_files": ["b.py"]},
+        session_id="s:coder1",
+        turn=1,
+        step=1,
+        cancel=asyncio.Event(),
+    )
+    assert res.is_error  # type: ignore[union-attr]
+    assert "airlock" in res.content  # type: ignore[union-attr]
+    assert "import os" in outside.read_text(encoding="utf-8")
+
+
+async def test_worker_gate_caches_isolated_and_uncached_bypass(
+    tmp_path: Path,
+) -> None:
+    from nika.wish_gates import _gate_digest
+
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "a.py").write_text(
+        "from b import val\n\n\ndef get() -> int:\n    return val\n"
+    )
+    (tmp_path / "b.py").write_text("val = 1\n")
+    (tmp_path / "tests" / "test_a.py").write_text(
+        "from a import get\n\n\ndef test_get() -> None:\n"
+        "    assert get() == 1\n"
+    )
+
+    async def _noop(_line: str) -> None:
+        return None
+
+    prov = _ScriptedCodeProvider()
+    ctx = WishRunCtx(
+        WishWorkflowConfig(workspace_root=tmp_path),
+        prov,
+        prov,
+        WishMeter(),
+        "s-cache",
+        asyncio.Event(),
+        _noop,
+    )
+    sc1 = ctx.scope("coder1", paths=frozenset({(tmp_path / "a.py").resolve()}))
+    sc2 = ctx.scope("coder2", paths=frozenset({(tmp_path / "b.py").resolve()}))
+    assert sc1.gate_cache is not None and sc2.gate_cache is not None
+    assert sc1.gate_cache is not sc2.gate_cache
+    assert ctx.scope("stage6").gate_cache is None
+
+    sc = WishToolScope(gate_cache={}, test_fallback="skip")
+    first = await run_verify_gate_async(
+        tmp_path, files=["a.py"], test_files=["tests/test_a.py"], scope=sc
+    )
+    assert first.passed
+    key = _gate_digest(tmp_path, ["a.py"], ["tests/test_a.py"])
+    assert key in sc.gate_cache  # type: ignore[operator]
+
+    (tmp_path / "b.py").write_text("val = 999\n")
+    uncached = await run_verify_gate_async(
+        tmp_path,
+        files=["a.py"],
+        test_files=["tests/test_a.py"],
+        scope=sc,
+        use_cache=False,
+    )
+    assert not uncached.passed and not uncached.cached
+    assert "PYTEST:" in uncached.summary
+
+
+async def test_stream_cancel_finish_reason_aborts_shot_without_partial(
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    class _CancelledProvider:
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt, cancel
+            return ModelResponse(
+                content="partial", finish_reason=FinishReason.CANCELLED
+            )
+
+    prov = SlidingGateContextProvider(_CancelledProvider(), WishMeter())
+    req = CandidateRequest("s:c", 1, 1, (Message("user", "hi"),), ())
+    with pytest.raises(asyncio.CancelledError):
+        await prov.complete(req, attempt=1, cancel=asyncio.Event())
+
+    cancel_ev = asyncio.Event()
+    streams: list[Any] = []
+
+    def _sse(_request: httpx.Request) -> httpx.Response:
+        async def _gen() -> Any:
+            head = {
+                "choices": [
+                    {"delta": {"content": "## 半截回答"}, "finish_reason": None}
+                ]
+            }
+            yield f"data: {json.dumps(head)}\n\n".encode()
+            await asyncio.sleep(0.02)
+            cancel_ev.set()
+            tail = {
+                "choices": [
+                    {"delta": {"content": "不应交付"}, "finish_reason": "stop"}
+                ]
+            }
+            yield f"data: {json.dumps(tail)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+        gen = _gen()
+        streams.append(gen)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=gen,
+        )
+
+    transport = httpx.MockTransport(_sse)
+    async with httpx.AsyncClient(transport=transport) as client:
+        oai = OpenAIProvider(
+            model_id="m",
+            base_url="http://127.0.0.1:9/v1",
+            api_key="dummy",
+            http_client=client,
+        )
+
+        class _HybridProvider(_GenWishProvider):
+            async def complete(
+                self,
+                request: CandidateRequest,
+                *,
+                attempt: int,
+                cancel: asyncio.Event,
+            ) -> ModelResponse:
+                if request.session_id.endswith(":gen_synth"):
+                    return await oai.complete(
+                        request, attempt=attempt, cancel=cancel
+                    )
+                return await super().complete(
+                    request, attempt=attempt, cancel=cancel
+                )
+
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await WishWorkflowRunner(_HybridProvider()).run(
+                    "/wish 设计一套高并发异步任务调度架构",
+                    session_id="s-stream-cancel",
+                    cancel=cancel_ev,
+                )
+        finally:
+            for gen in streams:
+                await gen.aclose()
+            await asyncio.sleep(0)
+
+
+async def test_scheduler_wish_never_delivers_after_cancel_event(
+    tmp_path: Path,
+) -> None:
+    emitted: list[OutputEvent] = []
+    sched_box: dict[str, NikaScheduler] = {}
+    ledger_box: dict[str, NikaLedger] = {}
+
+    class _CancelOnSynthProvider(_GenWishProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            if request.session_id.endswith(":gen_synth"):
+                await ledger_box["l"].cancel_open_card_tasks("web:w-cancel")
+                for ev in sched_box["s"]._wish_cancels.values():
+                    ev.set()
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    sched, ledger, bus = _make_wish_scheduler(
+        tmp_path, _CancelOnSynthProvider()
+    )
+    sched_box["s"] = sched
+    ledger_box["l"] = ledger
+    try:
+        async with bus.subscribe("web:w-cancel") as sub:
+            tid = await sched.ingest(IngressEnvelope(
+                event_id="evt_w_cancel",
+                thread_key="web:w-cancel",
+                source="web",
+                actor_id="u1",
+                prompt="/wish 设计高可用分布式调度系统",
+                reply_target=ReplyTarget(kind=ReplyKind.WEB_ONLY),
+                requested_specialist="main",
+            ))
+            await sched.drain()
+            while not sub.empty():
+                emitted.append(sub.get_nowait())
+        settled = await ledger.get_task(tid)
+        assert settled is not None and settled.status == TaskStatus.FAILED
+        assert "final" not in {str(e.kind) for e in emitted}
+        assert not (settled.summary or "").strip()
+    finally:
+        await sched.close()
+        await ledger.close()
+
+
+async def test_overlay_backend_params_ignores_private_owned_client() -> None:
+    from nika.models import overlay_backend_params
+
+    base = OpenAIProvider(
+        model_id="m", base_url="http://127.0.0.1:9/v1", api_key="k"
+    )
+    ov = overlay_backend_params(base, {"temperature": 0.6})
+    assert isinstance(ov, OpenAIProvider)
+    assert ov.http_client is None
+    assert ov.default_parameters["temperature"] == 0.6
+    await base.close()
+    ov_client = await ov._clients.client()
+    assert not ov_client.is_closed
+    await ov.close()
+
+
+def test_atomic_write_and_edits_preserve_mode_and_survive_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import stat
+
+    from nika.workspace import _apply_edit
+
+    script = tmp_path / "run.sh"
+    script.write_text("#!/bin/sh\necho old\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    write_text_atomic(script, "#!/bin/sh\necho new\n")
+    assert stat.S_IMODE(script.stat().st_mode) == 0o755
+    apply_batch_edit(
+        script, [{"old_text": "echo new", "new_text": "echo batch"}]
+    )
+    assert stat.S_IMODE(script.stat().st_mode) == 0o755
+    _apply_edit(script, "echo batch", "echo edit")
+    assert stat.S_IMODE(script.stat().st_mode) == 0o755
+    before = script.read_text(encoding="utf-8")
+    assert before == "#!/bin/sh\necho edit\n"
+
+    def _boom(_src: str, _dst: str) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "replace", _boom)
+    with pytest.raises(OSError):
+        apply_batch_edit(script, [{"old_text": "echo edit", "new_text": "x"}])
+    assert script.read_text(encoding="utf-8") == before
+    assert list(tmp_path.glob(".wish_*")) == []
+
+
+def test_web_palette_start_wish_closes_palette() -> None:
+    script = (
+        f"import {{ createPaletteActions }} from '{_STATIC}wiring.js';\n"
+        "const calls = [];\n"
+        "const app = {\n"
+        "  curTheme: 'dark',\n"
+        "  model: { sourceFilter: '', showArchived: false },\n"
+        "  palette: { close: () => calls.push('close'),"
+        " open: () => calls.push('open') },\n"
+        "  composer: { specialist: 'main', workspace: '',"
+        " setInputValue: (v) => calls.push('input:' + v),"
+        " focus: () => calls.push('focus') },\n"
+        "};\n"
+        "app.paletteActions = createPaletteActions(app);\n"
+        "app.paletteActions.commands().find((c) => c.hint === '/wish').run();\n"
+        "process.stdout.write(JSON.stringify(calls));\n"
+    )
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        check=True, capture_output=True, text=True,
+    )
+    assert json.loads(proc.stdout) == ["close", "input:/wish ", "focus"]
+
+
+async def test_tfile_dotted_stem_is_collectable_by_pytest(
+    tmp_path: Path,
+) -> None:
+    from nika.wish_mode import _CodePipeline
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "foo.bar.py").write_text(
+        "def val() -> int:\n    return 1\n", encoding="utf-8"
+    )
+    req = parse_wish_request(
+        "/wish review src/foo.bar.py", workspace_root=tmp_path
+    )
+    prov = _ScriptedCodeProvider()
+    ctx = WishRunCtx(
+        WishWorkflowConfig(workspace_root=tmp_path),
+        prov,
+        prov,
+        WishMeter(),
+        "s-dot",
+        asyncio.Event(),
+        _noop_async,
+    )
+    t_rel = _CodePipeline(ctx, tmp_path, req)._tfile("src/foo.bar.py")
+    assert t_rel == "tests/test_wish_fixes_foo_bar.py"
+    (tmp_path / t_rel).write_text(
+        "def test_val() -> None:\n    assert True\n", encoding="utf-8"
+    )
+    rep = await run_verify_gate_async(
+        tmp_path,
+        files=["src/foo.bar.py"],
+        test_files=[t_rel],
+        scope=WishToolScope(test_fallback="skip"),
+    )
+    assert rep.passed, rep.summary
+
+
+async def _noop_async(_line: str) -> None:
+    return None

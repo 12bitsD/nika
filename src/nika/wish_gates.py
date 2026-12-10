@@ -47,7 +47,7 @@ def _spec(name: str, *, desc: str, props: dict[str, Any]) -> nl.ToolSpec:
 
 
 _GATE_SPEC = _spec(
-    "verify_gate", desc="非短路并行门禁：ruff --fix + 并行 pytest/mypy/bits",
+    "verify_gate", desc="非短路只读并行门禁：ruff + pytest/mypy/bits",
     props={"files": _ARR, "test_files": _ARR},
 )
 _READ_SPEC = _spec(
@@ -87,20 +87,38 @@ class WishToolScope:
 def _abs(path: Path) -> Path: return path.expanduser().resolve()
 
 
-@functools.lru_cache(maxsize=64)
 def _bin(rr: Path, name: str) -> str | None:
-    for c in (Path(sys.executable).parent / name, rr / ".venv/bin" / name):
-        if c.is_file():
+    env_bin = os.environ.get("BITS_BIN", "").strip() if name == "bits" else ""
+    home = Path.home()
+    cands = [
+        *([Path(env_bin).expanduser()] if env_bin else []),
+        Path(sys.executable).parent / name,
+        rr / ".venv/bin" / name,
+        home / ".cargo/bin" / name,
+        home / ".local/bin" / name,
+    ]
+    for c in cands:
+        if c.is_file() and os.access(c, os.X_OK):
             return str(c)
     return shutil.which(name)
 
 
 @functools.lru_cache(maxsize=16)
 def _base_env(rr: Path) -> tuple[tuple[str, str], ...]:
+    home = Path.home()
     host = (str(Path(h).parent) for h in map(shutil.which, _TOOL_BINS) if h)
+    bits_env = os.environ.get("BITS_BIN", "").strip()
     bins = [
-        str(Path(sys.executable).parent), str(rr / ".venv/bin"), *host,
-        "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
+        *([str(Path(bits_env).expanduser().parent)] if bits_env else []),
+        str(Path(sys.executable).parent),
+        str(rr / ".venv/bin"),
+        *host,
+        str(home / ".cargo/bin"),
+        str(home / ".local/bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
     ]
     src = rr / "src"
     use_src = src.is_dir() and not (src / "__init__.py").is_file()
@@ -148,14 +166,26 @@ async def _run_cmd(
     return rc, (res.stdout + "\n" + res.stderr).strip()
 
 
+def _positive_metric(out: str, name: str) -> bool:
+    m = re.search(rf"{re.escape(name)}:\s*(\d+)", out)
+    return m is not None and int(m.group(1)) > 0
+
+
 async def _check(
     rr: Path, label: str, cmd: Sequence[str], sc: WishToolScope
 ) -> str | None:
     rc, out = await _run_cmd(rr, cmd, sc)
-    bits_ok = label == "BITS" and "Violations: 0" in out
-    if rc == 0 or (bits_ok and "Scan errors: 0" in out):
-        return None
-    return f"{label}:\n{_clip(out)}"
+    if label == "BITS":
+        bad = (
+            rc != 0
+            or _positive_metric(out, "Scan errors")
+            or _positive_metric(out, "Violations")
+        )
+    else:
+        bad = rc != 0
+    if bad:
+        return f"{label}:\n{_clip(out)}"
+    return None
 
 
 def _match_test(stem: str, tstem: str) -> bool:
@@ -256,9 +286,10 @@ async def _run_checks(
     ))
     rf, pt, bt = _bin(rr, "ruff"), _bin(rr, "pytest"), _bin(rr, "bits")
     r_err = await _check(
-        rr, "RUFF", [rf, "check", "--fix", "--output-format=concise", *py_t],
+        rr, "RUFF", [rf, "check", "--output-format=concise", *py_t],
         eff,
     ) if rf and py_t else None
+    fails = [r_err] if r_err else []
     coros: list[Awaitable[str | None]] = [_mypy_check(rr, py_t, eff)]
     if tests and pt:
         seed = f"{rr}:{os.getpid()}:{eff.worker_tag}:{id(eff.gate_cache)}"
@@ -269,19 +300,27 @@ async def _run_checks(
             [pt, "-o", pc, "-q", "--tb=short", "--no-header", *tests], eff,
         ))
     code = _code_only(clean)
-    if code and bt and (rr / _BITS_TOML).is_file():
-        coros.append(_check(
-            rr, "BITS", [bt, "style", "check", "--config", _BITS_TOML, *code],
-            eff,
-        ))
-    return tuple(m for m in (r_err, *(await asyncio.gather(*coros))) if m)
+    if code and (rr / _BITS_TOML).is_file():
+        if bt is None:
+            fails.append(
+                "BITS: bits.toml present but bits binary not found "
+                "(set BITS_BIN or install bits)"
+            )
+        else:
+            coros.append(_check(
+                rr, "BITS",
+                [bt, "style", "check", "--config", _BITS_TOML, *code], eff,
+            ))
+    fails.extend(m for m in await asyncio.gather(*coros) if m)
+    return tuple(fails)
 
 
 async def run_verify_gate_async(
     root: Path, *, files: Sequence[str],
     test_files: Sequence[str] = (), scope: WishToolScope | None = None,
+    use_cache: bool = True,
 ) -> GateReport:
-    """Async non-short-circuiting gate: ruff --fix then parallel checks."""
+    """Async non-short-circuiting read-only gate over ruff/mypy/pytest/bits."""
     eff, rr = scope or WishToolScope(), _abs(root)
     clean, tests = await asyncio.to_thread(
         _prep_gate, rr, files, test_files, eff.test_fallback
@@ -289,7 +328,9 @@ async def run_verify_gate_async(
     if not clean and (files or not tests):
         err = "VERIFY_GATE: no existing workspace files matched"
         return GateReport(False, (err,), err)
-    cache = None if tests == [_TESTS_DIR] else eff.gate_cache
+    cache = (
+        eff.gate_cache if use_cache and tests != [_TESTS_DIR] else None
+    )
     if cache is not None:
         key = await asyncio.to_thread(_gate_digest, rr, clean, tests)
         if key in cache:
@@ -352,12 +393,12 @@ class _WishTools:
 
     async def gate(self, a: _Args, c: nl.ToolContext) -> nl.Completed:
         files = [str(f) for f in a.get("files", ())]
+        test_files = [str(t) for t in a.get("test_files", ())]
         if self.sc.allowed_write_paths is not None:
-            for fp in files:
+            for fp in (*files, *test_files):
                 self._wt({"path": fp})
         rep = await run_verify_gate_async(
-            self.rr, files=files,
-            test_files=[str(t) for t in a.get("test_files", ())],
+            self.rr, files=files, test_files=test_files,
             scope=replace(self.sc, cancel=c.cancel),
         )
         return nl.Completed(rep.summary, is_error=not rep.passed)
