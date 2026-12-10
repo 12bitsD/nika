@@ -630,6 +630,25 @@ class NikaScheduler:
         """Route an inbound event and report whether it steered an active run."""
         return await self._ingest(envelope, grant_scope=None)
 
+    async def _await_loop_activation_steer(
+        self, task: TaskRecord, tagged: str, event_id: str
+    ) -> bool:
+        """Cooperatively yield until AgentLoop activates instead of 50ms polls."""
+        deadline = time.monotonic() + 2.0
+        tick = 0
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0 if tick < 64 else 0.001)
+            tick += 1
+            if tick % 32 == 0:
+                latest = await self._deps.ledger.get_task(task.task_id)
+                if latest is None or latest.status != TaskStatus.RUNNING:
+                    return False
+            if await self._loop.steer(
+                task.session_id, tagged, input_id=event_id
+            ):
+                return True
+        return False
+
     async def _steer_active_ingress(
         self, envelope: IngressEnvelope, task: TaskRecord
     ) -> str:
@@ -638,13 +657,9 @@ class NikaScheduler:
             task.session_id, tagged, input_id=envelope.event_id
         )
         if not steered and task.status == TaskStatus.RUNNING:
-            for _ in range(40):
-                await asyncio.sleep(0.05)
-                steered = await self._loop.steer(
-                    task.session_id, tagged, input_id=envelope.event_id
-                )
-                if steered:
-                    break
+            steered = await self._await_loop_activation_steer(
+                task, tagged, envelope.event_id
+            )
         if not steered:
             self._runs.buffer_steer(
                 task.task_id, input_id=envelope.event_id, text=tagged
