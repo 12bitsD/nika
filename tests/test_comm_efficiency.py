@@ -843,3 +843,31 @@ async def test_ledger_concurrent_ingress_and_settle_serialize_cleanly(
         assert open_tasks == ()
     finally:
         await ledger.close()
+
+
+async def test_ledger_close_is_exception_safe_and_idempotent(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    import pytest
+
+    ledger = NikaLedger(tmp_path / "close_safe.db")
+    await ledger.ensure_thread("web:cs", source="web")
+    await ledger.set_thread_title("web:cs", "warm worker")
+    await ledger.get_thread("web:cs")
+
+    def _boom_chmod(*_a: object, **_k: object) -> None:
+        raise OSError("chmod denied")
+
+    orig_chmod = Path.chmod
+    Path.chmod = _boom_chmod  # type: ignore[method-assign]
+    try:
+        await asyncio.gather(ledger.close(), ledger.close())
+    finally:
+        Path.chmod = orig_chmod  # type: ignore[method-assign]
+    assert ledger._read_conn is None
+    with pytest.raises(RuntimeError, match="NikaLedger is closed"):
+        await ledger.get_task("t1")
+    with pytest.raises(sqlite3.ProgrammingError):
+        ledger._conn.execute("SELECT 1")

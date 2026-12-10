@@ -431,15 +431,21 @@ class NikaLedger:
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="nika-ledger"
         )
-        self._closed = False
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA synchronous=FULL")
-            self._conn.execute("PRAGMA foreign_keys=ON")
-            self._conn.execute("PRAGMA busy_timeout=5000")
-            self._init_or_migrate_locked()
-            self._secure_db_files()
-            self._read_conn = self._open_fast_reader()
+        self._read_conn: sqlite3.Connection | None = None
+        self._close_task: asyncio.Task[None] | None = None
+        try:
+            with self._lock:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.execute("PRAGMA synchronous=FULL")
+                self._conn.execute("PRAGMA foreign_keys=ON")
+                self._conn.execute("PRAGMA busy_timeout=5000")
+                self._init_or_migrate_locked()
+                self._secure_db_files()
+                self._read_conn = self._open_fast_reader()
+        except BaseException:
+            self._conn.close()
+            self._executor.shutdown(wait=False)
+            raise
 
     def _open_fast_reader(self) -> sqlite3.Connection | None:
         """Open a query_only WAL snapshot reader for in-loop bounded reads."""
@@ -453,7 +459,7 @@ class NikaLedger:
         )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA busy_timeout=0")
         return conn
 
     def _secure_db_files(self) -> None:
@@ -629,8 +635,16 @@ class NikaLedger:
                 raise
             self._secure_db_files_after_commit()
 
+    def _is_closed_for_caller(self) -> bool:
+        return (
+            self._close_task is not None
+            and self._close_task is not asyncio.current_task()
+        )
+
     async def _submit(self, fn: Callable[[], _T]) -> _T:
         """Run on the single ledger thread without wrap_future/context churn."""
+        if self._is_closed_for_caller():
+            raise RuntimeError("NikaLedger is closed")
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[_T] = loop.create_future()
 
@@ -661,12 +675,23 @@ class NikaLedger:
 
         return await self._submit(_call)
 
+    @staticmethod
+    def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
+        msg = str(exc).lower()
+        return "locked" in msg or "busy" in msg
+
     async def _read_fast(
         self, fn: Callable[[sqlite3.Connection], _T]
     ) -> _T:
         """Serve bounded reads on the in-loop WAL snapshot when available."""
+        if self._is_closed_for_caller():
+            raise RuntimeError("NikaLedger is closed")
         if self._read_conn is not None:
-            return fn(self._read_conn)
+            try:
+                return fn(self._read_conn)
+            except sqlite3.OperationalError as exc:
+                if not self._is_busy_error(exc):
+                    raise
         return await self._locked(lambda: fn(self._conn))
 
     def _insert_task_locked(
@@ -792,20 +817,27 @@ class NikaLedger:
         )
 
     async def close(self) -> None:
-        """Close the underlying SQLite connection safely off the event loop."""
-        if self._closed:
-            return
-        self._closed = True
+        """Close connections and worker thread exactly once, safely on errors."""
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_impl())
+        await asyncio.shield(self._close_task)
 
+    async def _close_impl(self) -> None:
         def _close() -> None:
-            self._secure_db_files()
-            self._conn.close()
+            try:
+                self._secure_db_files()
+            except OSError as exc:
+                logger.warning("Close-time database chmod failed: %s", exc)
+            finally:
+                self._conn.close()
 
-        await self._locked(_close)
-        if self._read_conn is not None:
-            self._read_conn.close()
-            self._read_conn = None
-        self._executor.shutdown(wait=True)
+        try:
+            await self._locked(_close)
+        finally:
+            if self._read_conn is not None:
+                self._read_conn.close()
+                self._read_conn = None
+            await asyncio.to_thread(self._executor.shutdown, wait=True)
 
     async def accept_ingress(
         self, envelope: IngressEnvelope
