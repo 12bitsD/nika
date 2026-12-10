@@ -880,9 +880,16 @@ class NikaScheduler:
         )
         return presented, loop_cfg
 
-    async def _drain_initial_prompt(
-        self, task: TaskRecord, pack: SpecialistPack
-    ) -> str:
+    @staticmethod
+    def _skills_prompt_block(pack: SpecialistPack) -> str:
+        if pack.skill_registry is None:
+            return ""
+        meta = "\n".join(
+            f"- {s.name}: {s.description}" for s in pack.skill_registry.list()
+        )
+        return f"Available Skills:\n{meta}\n\n" if meta else ""
+
+    async def _drain_initial_prompt(self, task: TaskRecord) -> str:
         base = task.prompt
         queued = self._runs.pop_steers(task.task_id)
         body = (
@@ -890,18 +897,10 @@ class NikaScheduler:
             if queued
             else base
         )
-        skills_block = ""
-        if pack.skill_registry is not None:
-            meta = "\n".join(
-                f"- {s.name}: {s.description}"
-                for s in pack.skill_registry.list()
-            )
-            if meta:
-                skills_block = f"Available Skills:\n{meta}\n\n"
         thread = await self._deps.ledger.get_thread(task.thread_key)
         envelope = await build_turn_envelope(self._deps.ledger, task, thread)
         if self._deps.memory_dir is None:
-            return f"{skills_block}{envelope}\n\n{body}"
+            return f"{envelope}\n\n{body}"
         source = (
             thread.source
             if thread is not None
@@ -916,7 +915,7 @@ class NikaScheduler:
                 ),
             )
         )
-        return f"{skills_block}{header}\n{envelope}\n\n{body}"
+        return f"{header}\n{envelope}\n\n{body}"
 
     def _new_card_bridge(
         self, task: TaskRecord, *, card_id: str | None = None
@@ -1200,9 +1199,11 @@ class NikaScheduler:
             await self._run_wish_turn(task, provider, bridge)
             return
         tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
+        skills_block = self._skills_prompt_block(pack)
+        initial_input = await self._drain_initial_prompt(task)
         ctx = TurnContext(
             session_id=task.session_id,
-            initial_input=await self._drain_initial_prompt(task, pack),
+            initial_input=f"{skills_block}{initial_input}",
             config=loop_cfg,
             store=self._deps.store,
             provider=provider,
