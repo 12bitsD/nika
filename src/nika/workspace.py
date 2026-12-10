@@ -242,31 +242,6 @@ def _apply_edit(target: Path, old_text: str, new_text: str) -> Completed:
     return Completed(f"Edited {target}")
 
 
-def apply_batch_edit(
-    target: Path, edits: Sequence[Mapping[str, Any]]
-) -> Completed:
-    """Atomically apply multiple sequential replacements to one file."""
-    if not target.is_file():
-        return Completed(f"File not found: {target}", is_error=True)
-    if not edits:
-        return Completed("edits must be a non-empty list", is_error=True)
-    body = target.read_text(encoding="utf-8")
-    for idx, item in enumerate(edits):
-        old = str(item.get("old_text", ""))
-        new = str(item.get("new_text", ""))
-        count = body.count(old) if old else 0
-        if count == 0:
-            return Completed(f"edit[{idx}] old_text not found", is_error=True)
-        if count > 1:
-            return Completed(
-                f"edit[{idx}] old_text matched {count} times; add context",
-                is_error=True,
-            )
-        body = body.replace(old, new, 1)
-    write_text_atomic(target, body)
-    return Completed(f"Applied {len(edits)} edits to {target}")
-
-
 _PRUNED_WALK_DIRS = frozenset(
     {
         ".git",

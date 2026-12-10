@@ -12,6 +12,7 @@ from nextloop import AgentLoop
 from .contracts import SpecialistId, TaskKind, TaskStatus
 from .db import NikaLedger
 from .ledger_records import TaskRecord
+from .wish_mode import WISH_SPECIALIST
 from .write_journal import FileWriteJournal
 
 logger = logging.getLogger(__name__)
@@ -20,12 +21,13 @@ TurnRunner = Callable[[TaskRecord, str | None], Awaitable[None]]
 NextTask = Callable[[], Awaitable[TaskRecord | None]]
 USER_STOP_REASON = "user_stop"
 _OPEN_STATUSES = (TaskStatus.QUEUED, TaskStatus.RUNNING)
+_SESSION_ROLES = (SpecialistId.MAIN.value, WISH_SPECIALIST)
 
 
 def _queue_key(task: TaskRecord) -> str:
     if (
         task.kind == TaskKind.CONSULT
-        or str(task.specialist) == SpecialistId.MAIN.value
+        or str(task.specialist) in _SESSION_ROLES
     ):
         return f"sess:{task.session_id}"
     return f"spec:{task.specialist}"
@@ -77,7 +79,7 @@ class RunQueue:
 
     def _make_fetcher(self, task: TaskRecord) -> NextTask:
         if (
-            str(task.specialist) == SpecialistId.MAIN.value
+            str(task.specialist) in _SESSION_ROLES
             or task.kind == TaskKind.CONSULT
         ):
             sid = task.session_id

@@ -8,6 +8,7 @@ from enum import StrEnum
 from .contracts import SpecialistId, TaskKind
 from .db import NikaLedger, QueueRowSnapshot
 from .ledger_records import TaskRecord, ThreadRecord, task_prompt_preview
+from .wish_mode import WISH_SPECIALIST
 
 USER_STEER_PREFIX = "[来自 牢大（本人插话，优先响应）]"
 _QUEUE_PREVIEW_LIMIT = 3
@@ -181,7 +182,7 @@ async def build_turn_envelope(
     """Render [MessageContext] and conditional [QueueReminder] for one turn."""
     kind = sender_kind(task)
     with_queue = (
-        str(task.specialist) != SpecialistId.MAIN.value
+        str(task.specialist) not in (SpecialistId.MAIN.value, WISH_SPECIALIST)
         and kind != SenderKind.CONSULT
     )
     snap = await ledger.load_envelope_snapshot(

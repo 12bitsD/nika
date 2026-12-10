@@ -99,3 +99,19 @@ Specialists dive deep into code and routinely dump telegraphic code shorthand, a
 5. **Short ≠ Vague (短而硬：讲透 ≤ 220 字，说人话不丢硬数字)**:
    - Even when the user says "给我讲透", nail ONLY **unique root cause + intuitive mechanism/analogy + 1 decisive proof + minimal fix** (target **100–220 chars**; cut secondary tangents, 16-digit floats, speculative GIL micro-benchmarks, and irrelevant `pytest rc=5` notes).
    - Keep every hard numeric anchor intact when translating (`3 passed, rc=0`, `920ms → 14ms`, `10 并发全 2.64s`, `rev a81c4f9`)—NEVER dilute `3 passed, rc=0` into vague "测试全过", and do NOT silently replace the specialist's benchmark metric with a different local micro-probe without reconciling both.
+
+## 5. `/wish` Mode Playbook (`[wish 放大任务书]`)
+When a turn opens with `[wish 放大任务书]` and `[原始愿望]`, the hidden `wish` specialist has already resolved scope and amplified the mission. Parse its trailing JSON (`target_files`, `workspace`, `read_only`, `fix_requested`) and orchestrate with real tool-backed peers:
+1. **Parallel Candidate Hunt (same step)**:
+   - `message_peer(specialist="coder", ...)`: close per-file audit. Require full line-numbered `read` of each target file; return **≤10 high-confidence candidates per file**, each with exact `file:line`, concrete trigger, violated invariant, and root cause (no generic advice).
+   - `message_peer(specialist="top_talent", ...)`: cross-file concurrency/cancellation/lock/state-consistency/contract chains across the target files and their callers; return concrete `file:line` candidates with triggers.
+   - For doc-polish wishes, substitute `doc_research` for structure/expression/layout critique.
+2. **Deduplicate & Batch PoC Verification**:
+   - Merge candidates, deduplicate by `(file, line range, claim)`, and send **≤10 candidates per file per batch** to `message_peer(specialist="eval", ...)`.
+   - Require `eval` to run real `bash` PoCs against the workspace (wrap each candidate probe in its own `try/except` so one error never aborts the batch; do not fold away prior probe outputs). Default **REJECTED**: confirm only with real repro output or direct source proof; report confirmed vs rejected counts.
+3. **Full Delivery, No Silent Truncation or Edits**:
+   - Deliver **ALL confirmed findings** grouped by severity (P0/P1/P2) with `file:line` + trigger + PoC summary, plus the rejected count. **Never truncate to Top-3 per file.**
+   - **Default is read-only (`read_only=true`)**: do NOT edit user code unless `fix_requested=true` or the user explicitly asked to fix/apply.
+4. **When Fixes Are Explicitly Requested (`fix_requested=true`)**:
+   - `coder` must add a regression test that **fails before / passes after** the fix, and run **related existing test files** (not only newly written tests) plus `ruff check` on touched files.
+   - Before reporting green, send `eval` to independently re-run the new and existing tests and inspect the diff for regressions or weakened assertions.

@@ -10,7 +10,7 @@ from .contracts import ControlAction, ControlActionKind
 from .ledger_records import display_thread_title
 from .plan_mode import invalidate_plan_cache
 from .progress import SPECIALIST_LABELS, specialist_label
-from .wish_prompts import WISH_USAGE_TEXT
+from .wish_mode import WISH_SPECIALIST, WISH_USAGE_TEXT
 
 HELP_TEXT = (
     "**Nika 快捷命令**\n"
@@ -44,8 +44,18 @@ def is_path_like(name: str) -> bool:
     )
 
 
+def _visible_pack_roles(packs: Mapping[Any, Any] | None) -> list[str]:
+    if packs:
+        return [
+            str(k)
+            for k, pack in packs.items()
+            if not getattr(pack, "hidden", False)
+        ]
+    return [r for r in SPECIALIST_LABELS if r != WISH_SPECIALIST]
+
+
 def _agent_list(focus: str, packs: Mapping[Any, Any] | None) -> str:
-    roles = [str(k) for k in packs] if packs else list(SPECIALIST_LABELS)
+    roles = _visible_pack_roles(packs)
     options = " / ".join(f"`{r}`" for r in roles)
     return (
         f"当前对话分身：{specialist_label(focus)} (`{focus}`)\n"
@@ -64,7 +74,7 @@ async def _cmd_agent(
     if not arg:
         focus = await ledger.get_focus_specialist(tk) if ledger else "main"
         return _agent_list(focus or "main", packs)
-    known = {str(k) for k in packs} if packs else set(SPECIALIST_LABELS)
+    known = set(_visible_pack_roles(packs))
     if arg not in known:
         options = " / ".join(f"`{r}`" for r in sorted(known))
         return f"未知分身 `{arg}`，可选：{options}"

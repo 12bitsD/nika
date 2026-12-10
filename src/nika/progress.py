@@ -280,6 +280,7 @@ SPECIALIST_LABELS: Mapping[str, str] = MappingProxyType(
         "doc_research": "蒜头王八",
         "top_talent": "杰尼龟",
         "eval": "耿鬼",
+        "wish": "许愿星",
     }
 )
 _AGENT_STATUS_BADGES: Mapping[str, str] = MappingProxyType(

@@ -1172,7 +1172,7 @@ async def test_post_drain_unsteerable_message_requeues_without_orphan(
     async def _run_turn(task: TaskRecord, input_id: str | None) -> None:
         del input_id
         await ledger.mark_task_running(task.task_id)
-        if task.prompt.startswith("/wish"):
+        if task.prompt.startswith("slow turn"):
             await release.wait()
         ran.append(task.prompt)
         await ledger.settle_delivered(task.task_id, f"fm_{task.task_id}", "ok")
@@ -1192,7 +1192,7 @@ async def test_post_drain_unsteerable_message_requeues_without_orphan(
         first = await ledger.create_card_agent_task(
             _child_spec(
                 "web:orphan", "ev_or_1", TaskKind.INGRESS,
-                "coder", "/wish first",
+                "coder", "slow turn first",
             )
         )
         sched._runs.ensure_task(first)
@@ -1217,7 +1217,7 @@ async def test_post_drain_unsteerable_message_requeues_without_orphan(
         assert sched._runs._pending_steers == {}
         release.set()
         await asyncio.wait_for(sched.drain(), timeout=2)
-        assert ran == ["/wish first", "must queue as new turn"]
+        assert ran == ["slow turn first", "must queue as new turn"]
         assert await ledger.list_unfinished_tasks() == ()
     finally:
         release.set()
@@ -1399,26 +1399,34 @@ async def test_drained_tombstone_survives_execute_completion(
 async def test_real_wish_turn_requeues_followup_and_binds_active_task(
     tmp_path: Path,
 ) -> None:
-    from types import SimpleNamespace
-
-    import pytest
-
     storage = build_ledger_store(tmp_path / "wish_requeue.db")
-    provider = _ScriptedMainCoderProvider()
-    provider.release_coder.set()
     runtime = NikaToolRuntime()
     srv = LocalPocketContractServer(agent_token="tok")
     wish_started = asyncio.Event()
     release_wish = asyncio.Event()
 
-    class _FakeWishRunner:
-        def __init__(self, *_a: object, **_k: object) -> None:
-            pass
+    class _BlockingWishProvider(_ScriptedMainCoderProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            sys_p = request.messages[0].content or ""
+            if "你是 `wish`" in sys_p:
+                wish_started.set()
+                await release_wish.wait()
+                return ModelResponse(
+                    content="放大任务书：100 个风险项",
+                    finish_reason=FinishReason.STOP,
+                )
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
 
-        async def run(self, *_a: object, **_k: object) -> object:
-            wish_started.set()
-            await release_wish.wait()
-            return SimpleNamespace(delivered=True, final_text="wish done")
+    provider = _BlockingWishProvider()
+    provider.release_coder.set()
 
     try:
         async with pocket_http_client(srv) as client:
@@ -1435,44 +1443,40 @@ async def test_real_wish_turn_requeues_followup_and_binds_active_task(
                     feishu_transport=RecordedFeishuTransport(),
                 )
             )
-            with pytest.MonkeyPatch.context() as mp:
-                mp.setattr(
-                    "nika.scheduler.WishWorkflowRunner", _FakeWishRunner
+            try:
+                tk = "web:wish_rq"
+                await sched.ingest(
+                    IngressEnvelope(
+                        event_id="ev_wr_1",
+                        source="web",
+                        thread_key=tk,
+                        prompt="/wish 写一篇架构文档",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
                 )
-                try:
-                    tk = "web:wish_rq"
-                    await sched.ingest(
-                        IngressEnvelope(
-                            event_id="ev_wr_1",
-                            source="web",
-                            thread_key=tk,
-                            prompt="/wish 写一篇架构文档",
-                            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
-                        )
+                await asyncio.wait_for(wish_started.wait(), timeout=2)
+                out = await sched.ingest_with_outcome(
+                    IngressEnvelope(
+                        event_id="ev_wr_2",
+                        source="web",
+                        thread_key=tk,
+                        prompt="补充：加上风险章节",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
                     )
-                    await asyncio.wait_for(wish_started.wait(), timeout=2)
-                    out = await sched.ingest_with_outcome(
-                        IngressEnvelope(
-                            event_id="ev_wr_2",
-                            source="web",
-                            thread_key=tk,
-                            prompt="补充：加上风险章节",
-                            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
-                        )
-                    )
-                    assert not out.steered and out.task_id
-                    thread = await storage.ledger.get_thread(tk)
-                    assert thread is not None
-                    assert thread.active_task_id == out.task_id
-                    assert sched._runs._pending_steers == {}
-                    release_wish.set()
-                    await asyncio.wait_for(sched.drain(), timeout=3)
-                    after = await storage.ledger.get_thread(tk)
-                    assert after is not None and after.active_task_id is None
-                    assert await storage.ledger.list_unfinished_tasks() == ()
-                finally:
-                    release_wish.set()
-                    await sched.close()
+                )
+                assert not out.steered and out.task_id
+                thread = await storage.ledger.get_thread(tk)
+                assert thread is not None
+                assert thread.active_task_id == out.task_id
+                assert sched._runs._pending_steers == {}
+                release_wish.set()
+                await asyncio.wait_for(sched.drain(), timeout=5)
+                after = await storage.ledger.get_thread(tk)
+                assert after is not None and after.active_task_id is None
+                assert await storage.ledger.list_unfinished_tasks() == ()
+            finally:
+                release_wish.set()
+                await sched.close()
     finally:
         await storage.close()
 
