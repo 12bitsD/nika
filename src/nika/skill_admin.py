@@ -40,7 +40,12 @@ from nextloop import (
     ToolSpec,
 )
 
-from .contracts import SessionIdentity, SpecialistId, TaskKind
+from .contracts import (
+    ORCHESTRATION_TOOLS,
+    SessionIdentity,
+    SpecialistId,
+    TaskKind,
+)
 from .packs import SpecialistPack
 from .skill_install import (
     MAX_SKILL_MD_BYTES,
@@ -68,6 +73,7 @@ from .tools import NikaToolRuntime, read_only_refiner
 
 _ROLE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SKILL_CORE_TOOLS = frozenset({"skill_view", "read_tool_result"})
+_ORCHESTRATION_SET = frozenset(ORCHESTRATION_TOOLS)
 _SYSTEM_DENIED_ROOTS = (
     Path("/etc"),
     Path("/proc"),
@@ -159,6 +165,14 @@ class _ScannedSkill:
     has_scripts: bool = False
     scripts: tuple[str, ...] = ()
     error: str = ""
+
+
+def _make_registry(
+    paths: list[str], tools: tuple[str, ...]
+) -> SkillRegistry | None:
+    if not paths:
+        return None
+    return SkillRegistry(paths, available_tools=tools)
 
 
 def _assert_no_symlink_chain(path: Path) -> None:
@@ -436,7 +450,13 @@ class SkillAdmin:
             specialist=role,
             kind=TaskKind.INGRESS,
         )
-        return runtime.effective_tools(ident, allowed) | _SKILL_CORE_TOOLS
+        effective = runtime.effective_tools(ident, allowed)
+        catalog_names = {spec.name for spec in runtime.catalog()}
+        if not (catalog_names & _ORCHESTRATION_SET):
+            # Before NikaScheduler attaches orchestration handlers (e.g.
+            # check-config), honor pack-declared orchestration tools.
+            effective |= allowed & _ORCHESTRATION_SET
+        return effective | _SKILL_CORE_TOOLS
 
     def _scan_builtins(self) -> dict[str, _ScannedSkill]:
         root = self._repo_root / "skills"
@@ -642,32 +662,55 @@ class SkillAdmin:
             for key, scanned in sorted(merged.items())
         }
         rebuilt: dict[Any, tuple[tuple[str, ...], SkillRegistry | None]] = {}
-        try:
-            for key, pack in self._packs.items():
-                role = str(pack.specialist)
-                active_names = tuple(
-                    name
-                    for name, entry in catalog.items()
-                    if role in entry.active_roles
-                )
-                paths = [
-                    str(catalog[name].path / "SKILL.md")
-                    for name in active_names
-                ]
-                registry = (
-                    SkillRegistry(
-                        paths,
-                        available_tools=tuple(sorted(role_tools[role])),
-                    )
-                    if paths
-                    else None
-                )
-                rebuilt[key] = (active_names, registry)
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                "Failed to rebuild skill registries; keeping previous snapshot"
+        for key in self._packs:
+            role = str(self._packs[key].specialist)
+            tools = tuple(sorted(role_tools[role]))
+            active_names = tuple(
+                name
+                for name, entry in catalog.items()
+                if role in entry.active_roles
             )
-            return
+            paths = [
+                str(catalog[name].path / "SKILL.md") for name in active_names
+            ]
+            try:
+                registry = _make_registry(paths, tools)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Skill registry for %s hit a concurrent change: %s; "
+                    "degrading unreadable entries",
+                    role,
+                    exc,
+                )
+                good_names: list[str] = []
+                for name, path in zip(active_names, paths, strict=True):
+                    try:
+                        SkillRegistry([path], available_tools=tools)
+                    except Exception as item_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Skipping unreadable skill %s for %s: %s",
+                            name,
+                            role,
+                            item_exc,
+                        )
+                        entry = catalog[name]
+                        if not entry.error:
+                            catalog[name] = replace(
+                                entry,
+                                status="invalid",
+                                error=(
+                                    "SKILL.md changed or became unreadable "
+                                    "during refresh"
+                                ),
+                            )
+                        continue
+                    good_names.append(name)
+                active_names = tuple(good_names)
+                paths = [
+                    str(catalog[n].path / "SKILL.md") for n in active_names
+                ]
+                registry = _make_registry(paths, tools)
+            rebuilt[key] = (active_names, registry)
         self._catalog = catalog
         self._registry_error = registry_error
         self._scan_error = scan_error
@@ -868,12 +911,6 @@ class SkillAdmin:
     ) -> dict[str, Any]:
         store = self._require_store()
         configs = store.read_all()
-        existing = self._catalog.get(spec.name)
-        if existing is not None and not allow_override:
-            raise ValueError(
-                f"Skill '{spec.name}' already exists ({existing.origin}); "
-                "pass allow_override=true to replace it."
-            )
         if role:
             pack = self._require_role(role)
             tools = self._role_tools(role, pack)
@@ -894,6 +931,15 @@ class SkillAdmin:
         ):
             raise PermissionError("User skills root escapes home_dir")
         target = user_root / spec.name
+        existing = self._catalog.get(spec.name)
+        if not allow_override and (
+            existing is not None or target.exists() or target.is_symlink()
+        ):
+            origin = existing.origin if existing is not None else "on-disk"
+            raise ValueError(
+                f"Skill '{spec.name}' already exists ({origin}); "
+                "pass allow_override=true to replace it."
+            )
         if target.is_symlink():
             raise PermissionError(
                 f"Refusing to overwrite symlink skill target: {spec.name}"
@@ -935,7 +981,19 @@ class SkillAdmin:
             logger.warning("Could not remove skill backup for %s", spec.name)
         self._refresh_locked()
         warning = _script_warning(scripts)
-        result = self._catalog[spec.name].to_dict()
+        entry = self._catalog.get(spec.name)
+        result = (
+            entry.to_dict()
+            if entry is not None
+            else SkillEntry(
+                name=spec.name,
+                origin="user",
+                status="ok",
+                path=target,
+                description=spec.description,
+                enabled_roles=(role,) if role else (),
+            ).to_dict()
+        )
         result["installed"] = True
         if warning:
             result["risk_warning"] = warning

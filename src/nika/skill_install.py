@@ -625,6 +625,7 @@ class _PinnedConnectProxy:
         self._dial_port = dial_port if dial_port is not None else port
         self._server: asyncio.Server | None = None
         self._clients: set[asyncio.Task[None]] = set()
+        self._writers: set[asyncio.StreamWriter] = set()
         self.port = 0
 
     async def __aenter__(self) -> _PinnedConnectProxy:
@@ -638,13 +639,25 @@ class _PinnedConnectProxy:
     async def __aexit__(self, *exc: object) -> None:
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
-        for task in tuple(self._clients):
+        for writer in tuple(self._writers):
+            with contextlib.suppress(OSError):
+                writer.close()
+        clients = tuple(self._clients)
+        for task in clients:
             task.cancel()
-        if self._clients:
-            await asyncio.shield(
-                asyncio.gather(*self._clients, return_exceptions=True)
-            )
+        if clients:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.shield(
+                    asyncio.wait_for(
+                        asyncio.gather(*clients, return_exceptions=True),
+                        timeout=2.0,
+                    )
+                )
+        if self._server is not None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.shield(
+                    asyncio.wait_for(self._server.wait_closed(), timeout=2.0)
+                )
 
     async def _dial_pinned(
         self,
@@ -674,7 +687,7 @@ class _PinnedConnectProxy:
                     break
                 writer.write(chunk)
                 await writer.drain()
-        except (OSError, asyncio.CancelledError):
+        except OSError:
             pass
         finally:
             with contextlib.suppress(OSError):
@@ -687,6 +700,7 @@ class _PinnedConnectProxy:
         task = asyncio.current_task()
         if task is not None:
             self._clients.add(task)
+        self._writers.add(writer)
         upstream: asyncio.StreamWriter | None = None
         try:
             head = await asyncio.wait_for(
@@ -703,6 +717,7 @@ class _PinnedConnectProxy:
                 await writer.drain()
                 return
             up_reader, upstream = await self._dial_pinned()
+            self._writers.add(upstream)
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
             await asyncio.gather(
@@ -719,8 +734,12 @@ class _PinnedConnectProxy:
             pass
         finally:
             if upstream is not None:
-                upstream.close()
-            writer.close()
+                self._writers.discard(upstream)
+                with contextlib.suppress(OSError):
+                    upstream.close()
+            self._writers.discard(writer)
+            with contextlib.suppress(OSError):
+                writer.close()
             if task is not None:
                 self._clients.discard(task)
 

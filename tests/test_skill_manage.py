@@ -2365,3 +2365,168 @@ def test_frontend_stale_toggle_response_discarded() -> None:
     )
     assert "NEW" in out["text"]
     assert "OLD" not in out["text"]
+
+
+async def test_git_clone_cancel_with_silent_upstream_no_hang_or_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling clone against a keep-alive peer unwinds with no leaks."""
+    import nika.skill_install as si
+
+    cfg = _make_cfg(tmp_path)
+    repo = _copy_repo(tmp_path / "repo")
+    runtime = NikaToolRuntime()
+    _register_stub_tools(runtime)
+    admin = SkillAdmin(
+        repo_root=repo,
+        home_dir=cfg.runtime.home_dir,
+        workspace_roots=cfg.workspace.roots,
+    )
+    _load_serve_packs(repo, runtime, cfg, skill_admin=admin)
+    upstream_tasks: set[asyncio.Task[None]] = set()
+
+    async def _silent_upstream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            upstream_tasks.add(task)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            writer.close()
+
+    usrv = await asyncio.start_server(_silent_upstream, "127.0.0.1", 0)
+    port = int(usrv.sockets[0].getsockname()[1])
+    orig_init = si._PinnedConnectProxy.__init__
+
+    async def _fake_resolve(_host: str) -> str:
+        return "127.0.0.1"
+
+    monkeypatch.setattr(si, "_resolve_public_git_ip", _fake_resolve)
+    monkeypatch.setattr(
+        si._PinnedConnectProxy,
+        "__init__",
+        lambda self, h, ip, p=443: orig_init(self, h, ip, p, dial_port=port),
+    )
+    await asyncio.sleep(0.05)
+    fds_before = len(os.listdir("/proc/self/fd"))
+    try:
+        cancel = asyncio.Event()
+        install_task = asyncio.create_task(
+            admin.install("https://example.com/x.git", cancel=cancel)
+        )
+        await asyncio.sleep(0.2)
+        t0 = time.perf_counter()
+        cancel.set()
+        with pytest.raises(ValueError, match="cancelled"):
+            await asyncio.wait_for(install_task, timeout=1.0)
+        assert time.perf_counter() - t0 < 0.8
+        await asyncio.sleep(0.1)
+        leftover = [
+            t
+            for t in asyncio.all_tasks()
+            if t is not asyncio.current_task() and t not in upstream_tasks
+        ]
+        assert leftover == []
+        # Only the intentionally stuck upstream server's own accepted socket
+        # remains open; the proxy must hold zero tasks and zero extra fds.
+        extra_fds = len(os.listdir("/proc/self/fd")) - fds_before
+        assert extra_fds <= len(upstream_tasks)
+        assert not list(cfg.runtime.home_dir.glob(".skill-stage-*"))
+    finally:
+        for t in upstream_tasks:
+            t.cancel()
+        if upstream_tasks:
+            await asyncio.gather(*upstream_tasks, return_exceptions=True)
+        await asyncio.sleep(0.05)
+        assert len(os.listdir("/proc/self/fd")) == fds_before
+        usrv.close()
+        await usrv.wait_closed()
+
+
+async def test_refresh_race_degrades_per_item_and_install_checks_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nextloop import SkillError
+
+    import nika.skill_admin as sa
+
+    cfg, _, runtime, admin = _make_stack(tmp_path)
+    _bind(runtime, "s_main")
+
+    # An on-disk directory not yet in _catalog must still require override.
+    stray_dir = cfg.runtime.home_dir / "skills" / "disk_only"
+    stray_dir.mkdir(parents=True)
+    (stray_dir / "SKILL.md").write_text("stray", encoding="utf-8")
+    src = _write_skill(cfg.workspace.roots[0], "disk_only")
+    denied = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "install", "source": str(src)},
+        session_id="s_main",
+    )
+    assert denied.is_error is True
+    assert "allow_override" in denied.content
+
+    # Transient SkillRegistry failure after disk commit must not KeyError.
+    src2 = _write_skill(cfg.workspace.roots[0], "race_skill")
+    real_reg = sa.SkillRegistry
+    calls = 0
+
+    def _flaky_reg(paths: Sequence[str], **kw: object) -> object:
+        nonlocal calls
+        if any("/skills/race_skill/" in str(p) for p in paths):
+            calls += 1
+            if calls == 1:
+                raise SkillError("vanished mid-refresh")
+        return real_reg(paths, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sa, "SkillRegistry", _flaky_reg)
+    ok = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "install", "source": str(src2), "role": "coder"},
+        session_id="s_main",
+    )
+    assert ok.is_error is False, ok.content
+    assert admin.snapshot("race_skill")["skills"][0]["status"] == "ok"
+    assert (
+        cfg.runtime.home_dir / "skills" / "race_skill" / "SKILL.md"
+    ).is_file()
+
+
+async def test_check_config_pack_load_keeps_team_ops_without_false_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from nika.daemon.assembly import build_configured_serve_runtime
+    from nika.extensions import FilesystemExtensionEngine
+
+    cfg = _make_cfg(tmp_path)
+    repo = _copy_repo(tmp_path / "repo")
+    db = tmp_path / "check.db"
+    ledger = NikaLedger(db)
+    store = SQLiteEventStore(str(db))
+    try:
+        async with httpx.AsyncClient() as client:
+            with caplog.at_level("WARNING", logger="nika.skill_admin"):
+                configured = build_configured_serve_runtime(
+                    repo_root=repo,
+                    cfg=cfg,
+                    store=store,
+                    ledger=ledger,
+                    extension_engine=FilesystemExtensionEngine(
+                        cfg.runtime.extensions_dir
+                    ),
+                    env={},
+                    callback_http=client,
+                    lark_cli_available=True,
+                )
+        main_pack = next(
+            p
+            for p in configured.packs.values()
+            if str(p.specialist) == "main"
+        )
+        assert "team_ops" in main_pack.skills
+        assert "Skipping skill team_ops" not in caplog.text
+    finally:
+        store.close()
+        await ledger.close()
