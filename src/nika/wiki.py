@@ -17,7 +17,7 @@ import secrets
 import stat
 import subprocess
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -47,17 +47,23 @@ _GIT_REV_PARSE = "rev-parse"
 
 @dataclass(frozen=True)
 class WikiMount:
-    """Mounted work/personal Wiki repositories and optional scratch read roots."""
+    """Mounted Wiki repositories and optional scratch read roots."""
 
-    work: Path
-    personal: Path
+    work: Path | None = None
+    personal: Path | None = None
     scratch_roots: tuple[Path, ...] = ()
+    repos: Mapping[str, Path] = field(default_factory=dict)
 
     def repo_map(self) -> dict[str, Path]:
-        return {
-            "work": self.work.expanduser().resolve(),
-            "personal": self.personal.expanduser().resolve(),
+        mapped = {
+            str(name): root.expanduser().resolve()
+            for name, root in self.repos.items()
         }
+        if self.work is not None:
+            mapped["work"] = self.work.expanduser().resolve()
+        if self.personal is not None:
+            mapped["personal"] = self.personal.expanduser().resolve()
+        return mapped
 
 
 def _resolve_wiki_write(root: Path, rel_path: str) -> Path:
@@ -153,11 +159,16 @@ def _search_repos(mount: WikiMount, repo_filter: str, query: str) -> Completed:
     if not terms:
         return Completed("query must be non-empty", is_error=True)
     repos = mount.repo_map()
-    selected = (
-        list(repos.items())
-        if repo_filter == "all"
-        else [(repo_filter, repos[repo_filter])]
-    )
+    if repo_filter == "all":
+        selected = list(repos.items())
+    elif repo_filter in repos:
+        selected = [(repo_filter, repos[repo_filter])]
+    else:
+        known = ", ".join(repos) or "none configured"
+        return Completed(
+            f"Unknown Wiki repo '{repo_filter}' (available: {known})",
+            is_error=True,
+        )
     scored: list[tuple[int, str]] = []
     for name, root in selected:
         scored.extend(_search_single_repo(name, root, terms))
@@ -593,6 +604,29 @@ def register_read_tool(
     )
 
 
+def _wiki_specs_for_repos(
+    repo_names: Sequence[str],
+) -> tuple[ToolSpec, ActionSchema]:
+    names = [name for name in repo_names if name != "all"]
+    top_props = dict(WIKI_TOOL_SPEC.parameters["properties"])
+    top_props["repo"] = {
+        **top_props["repo"],
+        "enum": ["all", *names],
+    }
+    spec = replace(
+        WIKI_TOOL_SPEC,
+        parameters={**WIKI_TOOL_SPEC.parameters, "properties": top_props},
+    )
+    actions: dict[str, ActionSpec] = {}
+    for name, action in WIKI_ACTION_SCHEMA.actions.items():
+        props = dict(action.properties)
+        if "repo" in props:
+            allowed = ["all", *names] if name == "search" else names
+            props["repo"] = {**props["repo"], "enum": allowed}
+        actions[name] = replace(action, properties=props)
+    return spec, replace(WIKI_ACTION_SCHEMA, actions=actions)
+
+
 def _refine_wiki_spec(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
     if args.get("action") == "search":
         return replace(
@@ -605,8 +639,10 @@ def _refine_wiki_spec(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
 
 
 def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
-    """Register the dual-repo 'wiki' tool (serialized writes + search)."""
+    """Register the 'wiki' tool for the mounted Wiki repositories."""
     wiki_lock = asyncio.Lock()
+    repos = mount.repo_map()
+    wiki_spec, wiki_actions = _wiki_specs_for_repos(list(repos))
 
     async def _handle_wiki(
         args: Mapping[str, Any], ctx: ToolContext
@@ -617,9 +653,17 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
             return await asyncio.to_thread(
                 _search_repos, mount, repo_name, str(args.get("query", ""))
             )
-        repos = mount.repo_map()
+        if repo_name == "all":
+            return Completed(
+                "repo 'all' is reserved for search; specify one Wiki repo",
+                is_error=True,
+            )
         if repo_name not in repos:
-            return Completed("repo must be 'work' or 'personal'", is_error=True)
+            known = ", ".join(repos) or "none configured"
+            return Completed(
+                f"Unknown Wiki repo '{repo_name}' (available: {known})",
+                is_error=True,
+            )
         ident = runtime.get_identity(ctx.session_id)
         if ident is not None and ident.kind == TaskKind.CONSULT:
             return Completed("Consult peer review is read-only", is_error=True)
@@ -641,11 +685,11 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
         return Completed(receipt)
 
     runtime.register(
-        WIKI_TOOL_SPEC,
+        wiki_spec,
         _handle_wiki,
         refiner=_refine_wiki_spec,
         roles=["main", "doc_research"],
-        actions=WIKI_ACTION_SCHEMA,
+        actions=wiki_actions,
     )
 
 
