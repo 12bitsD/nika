@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from .contracts import SpecialistId, TaskKind
-from .db import NikaLedger
+from .db import NikaLedger, QueueRowSnapshot
 from .ledger_records import TaskRecord, ThreadRecord, task_prompt_preview
 
 USER_STEER_PREFIX = "[来自 牢大（本人插话，优先响应）]"
@@ -135,46 +135,29 @@ def _reply_instruction(kind: SenderKind) -> str:
     )
 
 
+def queue_rows_to_messages(
+    rows: tuple[QueueRowSnapshot, ...],
+) -> tuple[QueuedMessage, ...]:
+    """Map pre-joined queue snapshots to position-tagged messages."""
+    return tuple(
+        QueuedMessage(
+            position=idx,
+            task=row.task,
+            sender=describe_sender(row.task, row.parent, row.thread),
+            preview=task_prompt_preview(row.task, limit=_PREVIEW_CHARS).replace(
+                "\n", " "
+            ),
+        )
+        for idx, row in enumerate(rows, start=1)
+    )
+
+
 async def load_specialist_queue(
     ledger: NikaLedger, specialist: str, *, limit: int = 6
 ) -> tuple[QueuedMessage, ...]:
     """Load the running + waiting queue with resolved senders and titles."""
-    tasks = await ledger.list_specialist_queue(specialist, limit=limit)
-    if not tasks:
-        return ()
-    parent_ids = [t.parent_task_id for t in tasks if t.parent_task_id]
-    parents = await ledger.get_tasks_by_ids(parent_ids)
-    thread_keys = list(dict.fromkeys(t.thread_key for t in tasks))
-    threads = await ledger.get_threads_by_keys(thread_keys)
-    items: list[QueuedMessage] = []
-    for idx, item in enumerate(tasks, start=1):
-        parent = parents.get(item.parent_task_id or "")
-        thread = threads.get(item.thread_key)
-        items.append(
-            QueuedMessage(
-                position=idx,
-                task=item,
-                sender=describe_sender(item, parent, thread),
-                preview=task_prompt_preview(item, limit=_PREVIEW_CHARS).replace(
-                    "\n", " "
-                ),
-            )
-        )
-    return tuple(items)
-
-
-async def _waiting_queue(
-    ledger: NikaLedger, task: TaskRecord, kind: SenderKind
-) -> tuple[QueuedMessage, ...]:
-    if (
-        str(task.specialist) == SpecialistId.MAIN.value
-        or kind == SenderKind.CONSULT
-    ):
-        return ()
-    queue = await load_specialist_queue(
-        ledger, str(task.specialist), limit=_QUEUE_PREVIEW_LIMIT + 2
-    )
-    return tuple(q for q in queue if q.task.task_id != task.task_id)
+    rows = await ledger.list_specialist_queue_snapshot(specialist, limit=limit)
+    return queue_rows_to_messages(rows)
 
 
 def _queue_lines(waiting: tuple[QueuedMessage, ...]) -> list[str]:
@@ -196,24 +179,26 @@ async def build_turn_envelope(
     ledger: NikaLedger, task: TaskRecord, thread: ThreadRecord | None
 ) -> str:
     """Render [MessageContext] and conditional [QueueReminder] for one turn."""
-    parent = (
-        await ledger.get_task(task.parent_task_id)
-        if task.parent_task_id
-        else None
-    )
-    sender = describe_sender(task, parent, thread)
     kind = sender_kind(task)
-    waiting = await _waiting_queue(ledger, task, kind)
+    with_queue = (
+        str(task.specialist) != SpecialistId.MAIN.value
+        and kind != SenderKind.CONSULT
+    )
+    snap = await ledger.load_envelope_snapshot(
+        task,
+        queue_limit=_QUEUE_PREVIEW_LIMIT + 2,
+        with_queue=with_queue,
+    )
+    sender = describe_sender(task, snap.parent, thread)
+    queue = queue_rows_to_messages(snap.queue)
+    waiting = tuple(q for q in queue if q.task.task_id != task.task_id)
     lines = [
         "[MessageContext]",
         f"from: {sender}",
         f"reply_to: {_reply_instruction(kind)}",
         *_queue_lines(waiting),
     ]
-    previous = await ledger.get_previous_session_task(
-        task.session_id, exclude_task_id=task.task_id
-    )
-    switched = previous is not None and sender_kind(previous) != kind
+    switched = snap.previous is not None and sender_kind(snap.previous) != kind
     if (waiting or switched) and kind != SenderKind.CONSULT:
         lines.extend(["", _QUEUE_REMINDER])
     return "\n".join(lines)

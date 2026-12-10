@@ -35,7 +35,7 @@ from .db import NikaLedger, TaskRecord
 from .message_context import (
     USER_STEER_PREFIX,
     QueuedMessage,
-    load_specialist_queue,
+    queue_rows_to_messages,
 )
 from .sessions import iter_surface_messages
 from .tool_actions import ActionSchema, ActionSpec
@@ -361,8 +361,9 @@ async def _handle_roster(
         if task.specialist != SpecialistId.MAIN
     }
     lines: list[str] = [f"Card focus: {focus}"]
+    snapshots = await ledger.list_team_queue_snapshots(_TEAM_SPECIALISTS)
     for spec in _TEAM_SPECIALISTS:
-        queue = await load_specialist_queue(ledger, spec, limit=6)
+        queue = queue_rows_to_messages(snapshots.get(spec, ()))
         lines.extend(
             await _format_roster_entry(store, spec, by_spec.get(spec), queue)
         )
@@ -376,9 +377,10 @@ async def _handle_queue(ledger: NikaLedger, specialist: str = "") -> Completed:
         if cleaned in _TEAM_SPECIALISTS
         else _TEAM_SPECIALISTS
     )
+    snapshots = await ledger.list_team_queue_snapshots(specs)
     blocks: list[str] = []
     for spec in specs:
-        queue = await load_specialist_queue(ledger, spec, limit=6)
+        queue = queue_rows_to_messages(snapshots.get(spec, ()))
         if not queue:
             blocks.append(f"[{spec} 消息队列] 当前空闲，没有执行中或排队消息。")
             continue

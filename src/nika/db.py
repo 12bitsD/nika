@@ -19,6 +19,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -414,6 +415,140 @@ def _resolve_card_focus(
             (str(specialist), now, envelope.thread_key),
         )
     return specialist
+
+
+@dataclass(frozen=True)
+class QueueRowSnapshot:
+    """Narrow queue row joined with parent specialist and thread title."""
+
+    task: TaskRecord
+    parent: TaskRecord | None
+    thread: ThreadRecord | None
+
+
+@dataclass(frozen=True)
+class EnvelopeSnapshot:
+    """All reads needed to render one turn's MessageContext envelope."""
+
+    parent: TaskRecord | None
+    previous: TaskRecord | None
+    queue: tuple[QueueRowSnapshot, ...]
+
+
+_QUEUE_SNAPSHOT_SELECT = (
+    "SELECT t.task_id, t.session_id, t.parent_task_id, t.origin_call_id, "
+    "t.thread_key, t.kind, t.specialist, t.status, "
+    "substr(t.prompt, 1, 200) AS prompt, t.created_at, t.updated_at, "
+    "p.specialist AS parent_specialist, "
+    "th.source AS thread_source, th.custom_title AS thread_custom_title "
+    "FROM tasks t "
+    "LEFT JOIN tasks p ON p.task_id = t.parent_task_id "
+    "LEFT JOIN threads th ON th.thread_key = t.thread_key "
+)
+_QUEUE_ORDER_SQL = (
+    "CASE t.status WHEN 'running' THEN 0 ELSE 1 END, "
+    "CASE WHEN t.kind = 'ingress' THEN 0 ELSE 1 END, "
+    "t.created_at ASC, t.rowid ASC"
+)
+
+
+def _queue_task_from_row(row: sqlite3.Row) -> TaskRecord:
+    return TaskRecord(
+        task_id=str(row["task_id"]),
+        session_id=str(row["session_id"]),
+        parent_task_id=row["parent_task_id"],
+        origin_event_id=None,
+        origin_call_id=row["origin_call_id"],
+        thread_key=str(row["thread_key"]),
+        kind=TaskKind(row["kind"]),
+        specialist=parse_specialist(str(row["specialist"])),
+        depth=0,
+        status=TaskStatus(row["status"]),
+        report_status=None,
+        prompt=str(row["prompt"]),
+        reply_target=None,
+        summary=None,
+        final_message_id=None,
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+def _queue_parent_from_row(row: sqlite3.Row) -> TaskRecord | None:
+    spec = row["parent_specialist"]
+    if spec is None:
+        return None
+    return TaskRecord(
+        task_id=str(row["parent_task_id"] or ""),
+        session_id="",
+        parent_task_id=None,
+        origin_event_id=None,
+        origin_call_id=None,
+        thread_key=str(row["thread_key"]),
+        kind=TaskKind.INGRESS,
+        specialist=parse_specialist(str(spec)),
+        depth=0,
+        status=TaskStatus.DONE,
+        report_status=None,
+        prompt="",
+        reply_target=None,
+        summary=None,
+        final_message_id=None,
+        created_at="",
+        updated_at="",
+    )
+
+
+def _queue_thread_from_row(row: sqlite3.Row) -> ThreadRecord | None:
+    src = row["thread_source"]
+    if src is None:
+        return None
+    return ThreadRecord(
+        thread_key=str(row["thread_key"]),
+        source=str(src),
+        workspace=None,
+        active_task_id=None,
+        last_session_id=None,
+        last_specialist=None,
+        last_task_id=None,
+        archived_at=None,
+        dreamed_at=None,
+        exported_at=None,
+        purged_at=None,
+        last_output_seq=0,
+        updated_at="",
+        custom_title=str(row["thread_custom_title"] or ""),
+    )
+
+
+def _prev_task_from_row(row: sqlite3.Row) -> TaskRecord:
+    return TaskRecord(
+        task_id=str(row["task_id"]),
+        session_id="",
+        parent_task_id=row["parent_task_id"],
+        origin_event_id=None,
+        origin_call_id=row["origin_call_id"],
+        thread_key="",
+        kind=TaskKind(row["kind"]),
+        specialist=parse_specialist(str(row["specialist"])),
+        depth=0,
+        status=TaskStatus.DONE,
+        report_status=None,
+        prompt="",
+        reply_target=None,
+        summary=None,
+        final_message_id=None,
+        created_at="",
+        updated_at="",
+    )
+
+
+def _row_to_queue_snapshot(row: sqlite3.Row) -> QueueRowSnapshot:
+    return QueueRowSnapshot(
+        task=_queue_task_from_row(row),
+        parent=_queue_parent_from_row(row),
+        thread=_queue_thread_from_row(row),
+    )
 
 
 class NikaLedger:
@@ -1133,6 +1268,106 @@ class NikaLedger:
         def _read(conn: sqlite3.Connection) -> tuple[TaskRecord, ...]:
             rows = conn.execute(sql, (specialist, max(1, limit))).fetchall()
             return tuple(_row_to_task(r) for r in rows)
+
+        return await self._read_fast(_read)
+
+    async def list_specialist_queue_snapshot(
+        self, specialist: str, *, limit: int = 6
+    ) -> tuple[QueueRowSnapshot, ...]:
+        """Fetch queue + parent specialist + thread title in one narrow read."""
+        sql = (
+            _QUEUE_SNAPSHOT_SELECT
+            + "WHERE t.specialist = ? AND t.kind != 'consult' "
+            "AND t.status IN ('running', 'queued') "
+            f"ORDER BY {_QUEUE_ORDER_SQL} LIMIT ?"
+        )
+
+        def _read(conn: sqlite3.Connection) -> tuple[QueueRowSnapshot, ...]:
+            rows = conn.execute(sql, (specialist, max(1, limit))).fetchall()
+            return tuple(_row_to_queue_snapshot(r) for r in rows)
+
+        return await self._read_fast(_read)
+
+    async def list_team_queue_snapshots(
+        self, specialists: Sequence[str], *, limit: int = 6
+    ) -> dict[str, tuple[QueueRowSnapshot, ...]]:
+        """Fetch all worker queues in one windowed SQL query."""
+        specs = list(dict.fromkeys(specialists))
+        if not specs:
+            return {}
+        marks = ",".join("?" for _ in specs)
+        sql = (
+            "WITH ranked AS ("
+            "SELECT t.specialist, t.specialist AS rk_spec, "
+            "t.task_id, t.session_id, "
+            "t.parent_task_id, t.origin_call_id, t.thread_key, t.kind, "
+            "t.status, substr(t.prompt, 1, 200) AS prompt, "
+            "t.created_at, t.updated_at, "
+            "ROW_NUMBER() OVER (PARTITION BY t.specialist ORDER BY "
+            f"{_QUEUE_ORDER_SQL}) AS rn "
+            "FROM tasks t "
+            f"WHERE t.specialist IN ({marks}) AND t.kind != 'consult' "
+            "AND t.status IN ('running', 'queued')"
+            ") "
+            "SELECT r.*, p.specialist AS parent_specialist, "
+            "th.source AS thread_source, th.custom_title AS thread_custom_title "
+            "FROM ranked r "
+            "LEFT JOIN tasks p ON p.task_id = r.parent_task_id "
+            "LEFT JOIN threads th ON th.thread_key = r.thread_key "
+            "WHERE r.rn <= ? ORDER BY r.rk_spec, r.rn"
+        )
+
+        def _read(
+            conn: sqlite3.Connection,
+        ) -> dict[str, tuple[QueueRowSnapshot, ...]]:
+            out: dict[str, list[QueueRowSnapshot]] = {s: [] for s in specs}
+            rows = conn.execute(sql, (*specs, max(1, limit))).fetchall()
+            for row in rows:
+                out[str(row["rk_spec"])].append(_row_to_queue_snapshot(row))
+            return {k: tuple(v) for k, v in out.items()}
+
+        return await self._read_fast(_read)
+
+    async def load_envelope_snapshot(
+        self,
+        task: TaskRecord,
+        *,
+        queue_limit: int = 5,
+        with_queue: bool = True,
+    ) -> EnvelopeSnapshot:
+        """Load parent, previous session task kind, and queue in one read."""
+
+        def _read(conn: sqlite3.Connection) -> EnvelopeSnapshot:
+            parent = None
+            if task.parent_task_id:
+                prow = conn.execute(
+                    "SELECT * FROM tasks WHERE task_id = ?",
+                    (task.parent_task_id,),
+                ).fetchone()
+                parent = _row_to_task(prow) if prow is not None else None
+            prev_row = conn.execute(
+                "SELECT task_id, kind, parent_task_id, origin_call_id, "
+                "specialist FROM tasks "
+                "WHERE session_id = ? AND task_id != ? AND kind != 'consult' "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (task.session_id, task.task_id),
+            ).fetchone()
+            previous = (
+                _prev_task_from_row(prev_row) if prev_row is not None else None
+            )
+            queue: tuple[QueueRowSnapshot, ...] = ()
+            if with_queue:
+                qsql = (
+                    _QUEUE_SNAPSHOT_SELECT
+                    + "WHERE t.specialist = ? AND t.kind != 'consult' "
+                    "AND t.status IN ('running', 'queued') "
+                    f"ORDER BY {_QUEUE_ORDER_SQL} LIMIT ?"
+                )
+                qrows = conn.execute(
+                    qsql, (str(task.specialist), max(1, queue_limit))
+                ).fetchall()
+                queue = tuple(_row_to_queue_snapshot(r) for r in qrows)
+            return EnvelopeSnapshot(parent=parent, previous=previous, queue=queue)
 
         return await self._read_fast(_read)
 

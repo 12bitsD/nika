@@ -871,3 +871,121 @@ async def test_ledger_close_is_exception_safe_and_idempotent(
         await ledger.get_task("t1")
     with pytest.raises(sqlite3.ProgrammingError):
         ledger._conn.execute("SELECT 1")
+
+
+async def test_envelope_and_team_queue_use_single_snapshot_reads(
+    tmp_path: Path,
+) -> None:
+    from collections.abc import Callable
+    from typing import Any
+
+    from nika.message_context import (
+        describe_sender,
+        load_specialist_queue,
+    )
+    from nika.team_ops import _handle_queue
+
+    ledger = NikaLedger(tmp_path / "snap.db")
+    try:
+        await ledger.ensure_thread("web:card_x", source="web")
+        await ledger.set_thread_title("web:card_x", "发版热修")
+        main_task = await ledger.create_card_agent_task(
+            _child_spec(
+                "web:card_x", "mx1", TaskKind.INGRESS, "main", "boss"
+            )
+        )
+        running = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=main_task.task_id,
+                origin_event_id="mx1",
+                origin_call_id="call_run",
+                thread_key="web:card_x",
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="running work " + "x" * 5000,
+            )
+        )
+        await ledger.mark_task_running(running.task_id)
+        queued_agent = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=main_task.task_id,
+                origin_event_id="mx1",
+                origin_call_id="call_q",
+                thread_key="web:card_x",
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="queued peer work",
+            )
+        )
+        boss = await ledger.create_card_agent_task(
+            _child_spec(
+                "web:card_x", "ux1", TaskKind.INGRESS, "coder", "urgent"
+            )
+        )
+        await ledger.settle_delivered(boss.task_id, "fm_u", "ok")
+        await ledger.settle_delivered(queued_agent.task_id, "fm_q", "ok")
+        active = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=main_task.task_id,
+                origin_event_id="mx1",
+                origin_call_id="call_cur",
+                thread_key="web:card_x",
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="current",
+            )
+        )
+        thread = await ledger.get_thread("web:card_x")
+
+        parent = await ledger.get_task(active.parent_task_id or "")
+        q_tasks = await ledger.list_specialist_queue("coder", limit=5)
+        parents = await ledger.get_tasks_by_ids(
+            [t.parent_task_id or "" for t in q_tasks]
+        )
+        threads = await ledger.get_threads_by_keys(
+            [t.thread_key for t in q_tasks]
+        )
+        expected_lines = [
+            "[MessageContext]",
+            f"from: {describe_sender(active, parent, thread)}",
+        ]
+        waiting = [t for t in q_tasks if t.task_id != active.task_id]
+        for idx, item in enumerate(waiting, start=2):
+            sender = describe_sender(
+                item,
+                parents.get(item.parent_task_id or ""),
+                threads.get(item.thread_key),
+            )
+            expected_lines.append(f"- #{idx} [等待中] {sender}")
+
+        reads = 0
+        orig_fast = ledger._read_fast
+
+        async def _counting_fast(fn: Callable[[Any], Any]) -> Any:
+            nonlocal reads
+            reads += 1
+            return await orig_fast(fn)
+
+        ledger._read_fast = _counting_fast  # type: ignore[method-assign]
+        from nika.message_context import build_turn_envelope
+
+        env = await build_turn_envelope(ledger, active, thread)
+        env_reads = reads
+        reads = 0
+        team_out = await _handle_queue(ledger)
+        team_reads = reads
+        ledger._read_fast = orig_fast  # type: ignore[method-assign]
+
+        assert env_reads == 1, f"envelope did {env_reads} reads"
+        assert team_reads == 1, f"team queue did {team_reads} reads"
+        for line in expected_lines:
+            assert line in env
+        assert "发版热修" in env and "x" * 200 not in env
+        assert "发版热修" in team_out.content
+        queue_view = await load_specialist_queue(ledger, "coder", limit=5)
+        assert queue_view[0].task.task_id == running.task_id
+    finally:
+        await ledger.close()
