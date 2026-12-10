@@ -276,16 +276,14 @@ _PRUNED_WALK_DIRS = frozenset(
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
-        "dist",
-        "build",
         ".next",
         ".worktrees",
         ".tower",
         ".idea",
-        ".local",
-        ".ryugi",
-        ".artideck",
     }
+)
+_PRUNED_GREP_DIRS = frozenset(
+    {"dist", "build", ".local", ".ryugi", ".artideck"}
 )
 _MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
 
@@ -300,7 +298,7 @@ def _grep_single_file(
             return []
         raw.seek(0)
         for idx, raw_line in enumerate(raw, start=1):
-            line = raw_line.decode("utf-8", errors="ignore")
+            line = raw_line.decode("utf-8", errors="ignore").rstrip("\r\n")
             if not rx.search(line):
                 continue
             hits.append(f"{file_path}:L{idx}: {line.strip()[:140]}")
@@ -309,26 +307,41 @@ def _grep_single_file(
     return hits
 
 
-def _is_pruned_dir(name: str) -> bool:
-    return name in _PRUNED_WALK_DIRS or name.endswith(".egg-info")
+def _is_pruned_dir(name: str, extra: frozenset[str]) -> bool:
+    return (
+        name in _PRUNED_WALK_DIRS
+        or name in extra
+        or name.endswith(".egg-info")
+    )
 
 
-def _iter_safe_files(root: Path, *, suffix: str = "") -> Iterator[Path]:
-    with os.scandir(root) as entries:
-        ordered = sorted(entries, key=lambda e: e.name)
+def _iter_safe_files(
+    root: Path,
+    *,
+    suffix: str = "",
+    extra_prune: frozenset[str] = frozenset(),
+) -> Iterator[Path]:
+    try:
+        with os.scandir(root) as entries:
+            ordered = sorted(entries, key=lambda e: e.name)
+    except OSError:
+        return
     for entry in ordered:
-        if entry.is_dir(follow_symlinks=False):
-            if not _is_pruned_dir(entry.name):
-                yield from _iter_safe_files(
-                    Path(entry.path), suffix=suffix
-                )
-        elif entry.is_file(follow_symlinks=False):
-            if not suffix or entry.name.endswith(suffix):
-                yield Path(entry.path)
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                if not _is_pruned_dir(entry.name, extra_prune):
+                    yield from _iter_safe_files(
+                        Path(entry.path), suffix=suffix, extra_prune=extra_prune
+                    )
+            elif entry.is_file(follow_symlinks=False):
+                if not suffix or entry.name.endswith(suffix):
+                    yield Path(entry.path)
+        except OSError:
+            continue
 
 
 def walk_safe_files(root: Path, *, suffix: str = "") -> list[Path]:
-    """Walk regular non-symlink files, pruning VCS/dependency/build dirs."""
+    """Walk regular non-symlink files, pruning VCS/dependency/cache dirs."""
     resolved_root = root.expanduser().resolve()
     if not resolved_root.is_dir():
         return []
@@ -336,12 +349,12 @@ def walk_safe_files(root: Path, *, suffix: str = "") -> list[Path]:
 
 
 def _collect_grep_files(target: Path) -> Iterable[Path]:
-    """Lazily yield regular files under target, pruning heavy directories."""
+    """Lazily yield regular files under target, pruning build/output dirs."""
     if target.is_file():
         return () if target.is_symlink() else (target,)
     if not target.is_dir():
         return ()
-    return _iter_safe_files(target)
+    return _iter_safe_files(target, extra_prune=_PRUNED_GREP_DIRS)
 
 
 def _run_grep_sync(target: Path, pattern: str) -> Completed:

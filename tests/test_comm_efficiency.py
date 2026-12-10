@@ -1162,3 +1162,33 @@ def test_workspace_grep_prunes_heavy_dirs_and_stops_at_60_hits(
         assert "needle_app" in w._run_grep_sync(big, "needle_app").content
     avg_ms = (time.perf_counter() - t0) / 10 * 1000
     assert avg_ms < 5.0, f"grep on 3000-file tree took {avg_ms:.2f}ms"
+
+
+def test_workspace_grep_skips_unreadable_dirs_and_matches_crlf_anchors(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    from nika import workspace as w
+
+    root = tmp_path / "crlf"
+    (root / "build").mkdir(parents=True)
+    (root / "build" / "doc.md").write_text("# keep in wiki walk\n")
+    (root / "a.py").write_bytes(b"alpha\r\nbeta_needle\r\n")
+    locked = root / "z_locked"
+    locked.mkdir()
+    (locked / "secret.py").write_text("needle_secret\n")
+
+    assert any(
+        p.name == "doc.md" for p in w.walk_safe_files(root, suffix=".md")
+    )
+    res = w._run_grep_sync(root, "beta_needle$")
+    assert "a.py:L2: beta_needle" in res.content
+
+    if os.geteuid() != 0:
+        locked.chmod(0)
+        try:
+            safe = w._run_grep_sync(root, "alpha")
+            assert "a.py:L1: alpha" in safe.content
+        finally:
+            locked.chmod(0o700)
