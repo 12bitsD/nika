@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import socket
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -155,10 +156,15 @@ class NikaHttpServer:
         self._socket = sock
         self._server = server
         self._serve_task = asyncio.create_task(server.serve(sockets=[sock]))
-        for _ in range(100):
-            if server.started or self._serve_task.done():
-                break
-            await asyncio.sleep(0.01)
+        deadline = time.monotonic() + 5.0
+        tick = 0
+        while (
+            not server.started
+            and not self._serve_task.done()
+            and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0 if tick < 100 else 0.001)
+            tick += 1
         if not server.started:
             await self.close()
             raise RuntimeError("uvicorn server failed to start")

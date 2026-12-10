@@ -420,8 +420,8 @@ async def test_steer_arriving_during_turn_setup_is_not_dropped(
         request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
     ) -> ModelResponse:
         sys_p = request.messages[0].content or ""
-        if "你是 coder" in sys_p and provider.coder_calls > 0:
-            seen_by_coder.append(request.messages[-1].content or "")
+        if "你是 coder" in sys_p:
+            seen_by_coder.extend(m.content or "" for m in request.messages)
         return await orig_complete(request, attempt=attempt, cancel=cancel)
 
     provider.complete = _spy_complete  # type: ignore[method-assign]
@@ -1033,3 +1033,78 @@ async def test_team_queue_snapshot_defers_payload_fetch_and_strips_ws(
         assert avg_ms < 5.0, f"team queue took {avg_ms:.2f}ms"
     finally:
         await ledger.close()
+
+
+async def test_startup_window_steer_ingest_returns_without_50ms_poll(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "fast_steer.db")
+    provider = _ScriptedMainCoderProvider()
+    runtime = NikaToolRuntime()
+    srv = LocalPocketContractServer(agent_token="tok")
+    seen_by_coder: list[str] = []
+    orig_complete = provider.complete
+
+    async def _spy(
+        request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        if "你是 coder" in (request.messages[0].content or ""):
+            seen_by_coder.extend(
+                m.content or "" for m in request.messages
+            )
+        return await orig_complete(request, attempt=attempt, cancel=cancel)
+
+    provider.complete = _spy  # type: ignore[method-assign]
+    try:
+        async with pocket_http_client(srv) as client:
+            register_integration_tools(
+                tmp_path, runtime, storage.store, storage.ledger, client=client
+            )
+            sched = NikaScheduler(
+                SchedulerDeps(
+                    ledger=storage.ledger,
+                    store=storage.store,
+                    provider=provider,
+                    runtime=runtime,
+                    packs=load_integration_packs(runtime),
+                    feishu_transport=RecordedFeishuTransport(),
+                )
+            )
+            try:
+                tk = "web:fast_steer"
+                await sched.ingest(
+                    IngressEnvelope(
+                        event_id="ev_fs_1",
+                        source="web",
+                        thread_key=tk,
+                        prompt="dispatch",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+                await sched.apply_control(
+                    ControlAction(
+                        action=ControlActionKind.SWITCH,
+                        thread_key=tk,
+                        source="web",
+                        target="coder",
+                    )
+                )
+                t0 = time.perf_counter()
+                await sched.ingest(
+                    IngressEnvelope(
+                        event_id="ev_fs_2",
+                        source="web",
+                        thread_key=tk,
+                        prompt="别碰 session.py",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                assert elapsed_ms < 15.0, f"steer took {elapsed_ms:.2f}ms"
+                provider.release_coder.set()
+                await asyncio.wait_for(sched.drain(), timeout=3)
+                assert any("别碰 session.py" in m for m in seen_by_coder)
+            finally:
+                await sched.close()
+    finally:
+        await storage.close()

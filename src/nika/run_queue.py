@@ -149,7 +149,7 @@ class RunQueue:
             self._settle_journal(task.task_id)
         after = await self._ledger.get_task(task.task_id)
         if after is not None and after.status == TaskStatus.QUEUED:
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.001)
 
     async def _drain_ready(
         self, fetch_next: NextTask, errors: list[Exception]
