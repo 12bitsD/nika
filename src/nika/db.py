@@ -435,13 +435,18 @@ class EnvelopeSnapshot:
     queue: tuple[QueueRowSnapshot, ...]
 
 
+_QUEUE_PREVIEW_EXPR = (
+    "substr(ltrim(t.prompt, ' ' || char(9) || char(10) "
+    "|| char(11) || char(12) || char(13)), 1, 64)"
+)
 _QUEUE_SNAPSHOT_SELECT = (
     "SELECT t.task_id, t.session_id, t.parent_task_id, t.origin_call_id, "
     "t.thread_key, t.kind, t.specialist, t.status, "
-    "substr(t.prompt, 1, 200) AS prompt, t.created_at, t.updated_at, "
+    f"{_QUEUE_PREVIEW_EXPR} AS prompt, t.created_at, t.updated_at, "
     "p.specialist AS parent_specialist, "
     "th.source AS thread_source, th.custom_title AS thread_custom_title "
-    "FROM tasks t "
+    "FROM picked "
+    "JOIN tasks t ON t.rowid = picked.rid "
     "LEFT JOIN tasks p ON p.task_id = t.parent_task_id "
     "LEFT JOIN threads th ON th.thread_key = t.thread_key "
 )
@@ -449,6 +454,11 @@ _QUEUE_ORDER_SQL = (
     "CASE t.status WHEN 'running' THEN 0 ELSE 1 END, "
     "CASE WHEN t.kind = 'ingress' THEN 0 ELSE 1 END, "
     "t.created_at ASC, t.rowid ASC"
+)
+_PICKED_SPECIALIST_CTE = (
+    "WITH picked AS (SELECT t.rowid AS rid FROM tasks t "
+    "WHERE t.specialist = ? AND t.kind != 'consult' "
+    f"AND t.status IN ('running', 'queued') ORDER BY {_QUEUE_ORDER_SQL} LIMIT ?) "
 )
 
 
@@ -1276,10 +1286,9 @@ class NikaLedger:
     ) -> tuple[QueueRowSnapshot, ...]:
         """Fetch queue + parent specialist + thread title in one narrow read."""
         sql = (
-            _QUEUE_SNAPSHOT_SELECT
-            + "WHERE t.specialist = ? AND t.kind != 'consult' "
-            "AND t.status IN ('running', 'queued') "
-            f"ORDER BY {_QUEUE_ORDER_SQL} LIMIT ?"
+            _PICKED_SPECIALIST_CTE
+            + _QUEUE_SNAPSHOT_SELECT
+            + f"ORDER BY {_QUEUE_ORDER_SQL}"
         )
 
         def _read(conn: sqlite3.Connection) -> tuple[QueueRowSnapshot, ...]:
@@ -1298,22 +1307,22 @@ class NikaLedger:
         marks = ",".join("?" for _ in specs)
         sql = (
             "WITH ranked AS ("
-            "SELECT t.specialist, t.specialist AS rk_spec, "
-            "t.task_id, t.session_id, "
-            "t.parent_task_id, t.origin_call_id, t.thread_key, t.kind, "
-            "t.status, substr(t.prompt, 1, 200) AS prompt, "
-            "t.created_at, t.updated_at, "
+            "SELECT t.rowid AS rid, t.specialist AS rk_spec, "
             "ROW_NUMBER() OVER (PARTITION BY t.specialist ORDER BY "
             f"{_QUEUE_ORDER_SQL}) AS rn "
             "FROM tasks t "
             f"WHERE t.specialist IN ({marks}) AND t.kind != 'consult' "
             "AND t.status IN ('running', 'queued')"
             ") "
-            "SELECT r.*, p.specialist AS parent_specialist, "
+            "SELECT r.rk_spec, t.task_id, t.session_id, t.parent_task_id, "
+            "t.origin_call_id, t.thread_key, t.kind, t.specialist, t.status, "
+            f"{_QUEUE_PREVIEW_EXPR} AS prompt, t.created_at, t.updated_at, "
+            "p.specialist AS parent_specialist, "
             "th.source AS thread_source, th.custom_title AS thread_custom_title "
             "FROM ranked r "
-            "LEFT JOIN tasks p ON p.task_id = r.parent_task_id "
-            "LEFT JOIN threads th ON th.thread_key = r.thread_key "
+            "JOIN tasks t ON t.rowid = r.rid "
+            "LEFT JOIN tasks p ON p.task_id = t.parent_task_id "
+            "LEFT JOIN threads th ON th.thread_key = t.thread_key "
             "WHERE r.rn <= ? ORDER BY r.rk_spec, r.rn"
         )
 
@@ -1358,10 +1367,9 @@ class NikaLedger:
             queue: tuple[QueueRowSnapshot, ...] = ()
             if with_queue:
                 qsql = (
-                    _QUEUE_SNAPSHOT_SELECT
-                    + "WHERE t.specialist = ? AND t.kind != 'consult' "
-                    "AND t.status IN ('running', 'queued') "
-                    f"ORDER BY {_QUEUE_ORDER_SQL} LIMIT ?"
+                    _PICKED_SPECIALIST_CTE
+                    + _QUEUE_SNAPSHOT_SELECT
+                    + f"ORDER BY {_QUEUE_ORDER_SQL}"
                 )
                 qrows = conn.execute(
                     qsql, (str(task.specialist), max(1, queue_limit))

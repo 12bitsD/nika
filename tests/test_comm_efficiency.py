@@ -989,3 +989,47 @@ async def test_envelope_and_team_queue_use_single_snapshot_reads(
         assert queue_view[0].task.task_id == running.task_id
     finally:
         await ledger.close()
+
+
+async def test_team_queue_snapshot_defers_payload_fetch_and_strips_ws(
+    tmp_path: Path,
+) -> None:
+    from nika.ledger_records import task_prompt_preview
+    from nika.message_context import load_specialist_queue
+    from nika.team_ops import _TEAM_SPECIALISTS, _handle_queue
+
+    ledger = NikaLedger(tmp_path / "topn.db")
+    try:
+        await ledger.ensure_thread("web:topn", source="web")
+        ws_prompt = " \t\n" * 90 + "ws-heavy tail after whitespace"
+        await ledger.create_card_agent_task(
+            _child_spec(
+                "web:topn", "ws1", TaskKind.INGRESS, "coder", ws_prompt
+            )
+        )
+        big_prompt = "payload " + "y" * 8000
+        for spec in _TEAM_SPECIALISTS:
+            for i in range(250):
+                await ledger.create_card_agent_task(
+                    _child_spec(
+                        f"web:topn_{spec}",
+                        f"{spec}_{i}",
+                        TaskKind.DISPATCH,
+                        spec,
+                        big_prompt,
+                    )
+                )
+        resident = await ledger.get_latest_card_agent("web:topn", "coder")
+        assert resident is not None
+        expected = task_prompt_preview(resident, limit=42)
+        view = await load_specialist_queue(ledger, "coder", limit=6)
+        assert expected and view[0].preview == expected
+
+        t0 = time.perf_counter()
+        for _ in range(20):
+            out = await _handle_queue(ledger)
+        avg_ms = (time.perf_counter() - t0) / 20 * 1000
+        assert "coder 消息队列" in out.content
+        assert avg_ms < 5.0, f"team queue took {avg_ms:.2f}ms"
+    finally:
+        await ledger.close()
