@@ -57,6 +57,7 @@ class FeishuBridgeSupervisor:
         mode: str,
         configure_ws: Callable[..., Any],
         config_path: Path | None = None,
+        allowlist: frozenset[str] = frozenset(),
     ) -> None:
         self._home_dir = home_dir
         self._config_path = config_path or (home_dir / "config.toml")
@@ -65,6 +66,7 @@ class FeishuBridgeSupervisor:
         self._listener = listener
         self._attachments = attachments
         self._bridge = bridge
+        self.allowlist = allowlist
         self._mode = mode
         self._configure_ws = configure_ws
         self._lock = asyncio.Lock()
@@ -130,23 +132,37 @@ class FeishuBridgeSupervisor:
             loop = asyncio.get_running_loop()
             if next_bridge is not None:
                 next_bridge.start(loop)
+                for _ in range(12):
+                    probe = bridge_status_of(next_bridge, mode)
+                    if probe["connected"] and probe["card_actions_ready"]:
+                        break
+                    await asyncio.sleep(0.1)
         except Exception:
             logger.exception("Feishu IM reconnect failed; keeping current")
             raise
         previous = self._bridge
+        previous_live = previous is not None and bool(
+            getattr(previous, "connected", False)
+        )
+        next_ready = next_bridge is None or bool(
+            getattr(next_bridge, "connected", False)
+        )
+        if previous_live and not next_ready:
+            if next_bridge is not None and next_bridge is not previous:
+                await stop_bridge_safely(next_bridge)
+            err = RuntimeError(
+                "Feishu IM bridge did not connect; keeping current bridge"
+            )
+            logger.error("%s", err)
+            raise err
         self._bridge = next_bridge
+        self.allowlist = allow
         self._mode = mode
         self.tx = tx
         self._scheduler._deps.feishu_transport = tx
         self._listener._transport = tx
         if previous is not next_bridge:
             await stop_bridge_safely(previous)
-        if next_bridge is not None:
-            for _ in range(12):
-                status = self.status()
-                if status["connected"] and status["card_actions_ready"]:
-                    break
-                await asyncio.sleep(0.1)
         return self.status()
 
     async def close(self) -> None:
