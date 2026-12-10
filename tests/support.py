@@ -128,6 +128,12 @@ class AckModelProvider:
     ) -> ModelResponse:
         del attempt, cancel
         last = request.messages[-1].content or ""
+        if last.startswith("[RuntimeContext:"):
+            last = last.split("\n", 1)[-1]
+        if last.startswith("[MessageContext]"):
+            last = last.split("\n\n", 1)[-1]
+        if last.startswith("[QueueReminder]"):
+            last = last.split("\n\n", 1)[-1]
         return ModelResponse(
             content=f"ACK:{last[:40]}", finish_reason=FinishReason.STOP
         )

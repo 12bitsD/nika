@@ -35,7 +35,7 @@ CONSULT_FORBIDDEN_TOOLS = frozenset(
         "wiki_propose_or_write",
         "schedule_ctl",
         "session_ctl",
-        "dispatch_task",
+        "message_peer",
         "team_ctl",
         "tool_manage",
     }
@@ -44,7 +44,7 @@ CONSULT_GUARDED_TOOLS = frozenset(
     {"wiki", "feishu_doc", "report_task", "consult_peer"}
 )
 ORCHESTRATION_TOOLS = (
-    "dispatch_task",
+    "message_peer",
     "report_task",
     "consult_peer",
     "team_ctl",
@@ -145,39 +145,37 @@ class SpecialistId(StrEnum):
     EVAL = "eval"
 
 
-DISPATCH_BUSY_MODES = ("queue", "steer")
-
-
 @dataclass(frozen=True)
-class DispatchRequest:
-    """Validated dispatch_task request for one specialist."""
+class PeerMessageRequest:
+    """Validated message_peer request queued for one specialist."""
 
     specialist: SpecialistId
-    goal: str
-    mode: str = "queue"
+    message: str = ""
     files: tuple[str, ...] = ()
     constraints: str = ""
     acceptance: str = ""
+    wait: bool = True
+    cancel_task_id: str = ""
 
     def __post_init__(self) -> None:
-        goal = self.goal.strip()
-        if not goal:
-            raise ValueError("goal must be non-empty")
-        if self.mode not in DISPATCH_BUSY_MODES:
-            raise ValueError(f"Invalid dispatch mode '{self.mode}'")
+        message = self.message.strip()
+        cancel_id = self.cancel_task_id.strip()
+        if not message and not cancel_id:
+            raise ValueError("message or cancel_task_id must be non-empty")
         cleaned_files = tuple(
             str(item).strip() for item in self.files if str(item).strip()
         )
-        object.__setattr__(self, "goal", goal)
+        object.__setattr__(self, "message", message)
         object.__setattr__(self, "files", cleaned_files)
         object.__setattr__(self, "constraints", self.constraints.strip())
         object.__setattr__(self, "acceptance", self.acceptance.strip())
+        object.__setattr__(self, "cancel_task_id", cancel_id)
 
     def render_prompt(self) -> str:
-        """Render structured dispatch brief; preserves plain goal when minimal."""
+        """Render structured peer message; preserves plain message when minimal."""
         if not (self.files or self.constraints or self.acceptance):
-            return self.goal
-        sections = [self.goal]
+            return self.message
+        sections = [self.message]
         if self.files:
             file_lines = "\n".join(f"- {path}" for path in self.files)
             sections.append(f"[Files]\n{file_lines}")

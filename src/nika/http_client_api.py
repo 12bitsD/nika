@@ -40,6 +40,7 @@ from .http_sse import (
     _sse_event_stream,
 )
 from .ledger_records import display_thread_title, task_prompt_preview
+from .message_context import sender_kind
 from .webhook_ingress import (
     _parse_ascii_uint,
     _parse_json_object,
@@ -64,6 +65,7 @@ def _turn_wire_dict(task: Any) -> dict[str, Any]:
         "task_id": task.task_id,
         "session_id": task.session_id,
         "kind": task.kind.value,
+        "sender": sender_kind(task).value,
         "prompt": task_prompt_preview(task, limit=limit),
         "specialist": str(task.specialist),
         "created_at": task.created_at,

@@ -172,7 +172,7 @@ def _write_dispatch_packs(specs_dir: Path) -> None:
     (specs_dir / "SYSTEM.md").write_text("shared sp\n")
     (specs_dir / "main").mkdir()
     (specs_dir / "main" / "pack.toml").write_text(
-        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = ["dispatch_task"]\n'
+        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = ["message_peer"]\n'
     )
     (specs_dir / "main" / "AGENTS.md").write_text("main\n")
     (specs_dir / "coder").mkdir()
@@ -209,8 +209,8 @@ class _RoutingTestProvider:
             tool_calls=(
                 ToolCall(
                     call_id="d1",
-                    name="dispatch_task",
-                    arguments='{"specialist":"coder","goal":"fix bug"}',
+                    name="message_peer",
+                    arguments='{"specialist":"coder","message":"fix bug"}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -596,7 +596,7 @@ async def test_live_card_finalized_guard_and_skill_allowlist(
     (extra_skills / "team_ops").mkdir(parents=True)
     (extra_skills / "team_ops" / "SKILL.md").write_text(
         "---\nname: team_ops\ndescription: t\n"
-        "requires_tools: [dispatch_task, team_ctl, consult_peer, report_task]\n"
+        "requires_tools: [message_peer, team_ctl, consult_peer, report_task]\n"
         "---\nbody\n"
     )
     (extra_skills / "doc_craft").mkdir(parents=True)
@@ -670,7 +670,8 @@ async def test_resume_decision_runs_fresh_turn_not_replay(
             FeishuInboundEvent("om_r2", "ou_owner", "oc_r", text="turn2_choice")
         )
         await h.scheduler.drain()
-        assert "turn1_ask" in calls and "turn2_choice" in calls
+        assert any(c.endswith("\nturn1_ask") for c in calls)
+        assert any(c.endswith("\nturn2_choice") for c in calls)
     finally:
         await h.close()
 

@@ -43,6 +43,9 @@ from .main_report_p1_p2 import MAIN_REPORT_P1_CASES, MAIN_REPORT_P2_CASES
 from .main_report_p3_p4 import MAIN_REPORT_P3_CASES, MAIN_REPORT_P4_CASES
 from .main_report_p5 import MAIN_REPORT_P5_CASES
 from .main_report_p6 import MAIN_REPORT_P6_CASES
+from .peer_comm_hard import PEER_COMM_HARD_CASES
+from .peer_comm_p1 import PEER_COMM_CASES
+from .real_repo_bench import REAL_REPO_BENCH_CASES
 from .top_talent_p1 import TOP_P1_CASES
 from .top_talent_p2 import TOP_P2_CASES
 from .top_talent_p3 import TOP_P3_CASES
@@ -132,6 +135,9 @@ EXTRA_SUITE_REGISTRY = MappingProxyType(
         "main_collab": MAIN_COLLAB_CASES,
         "main_report": MAIN_REPORT_CASES,
         "doc_write": DOC_WRITE_CASES,
+        "peer_comm": PEER_COMM_CASES,
+        "peer_comm_hard": PEER_COMM_HARD_CASES,
+        "real_repo_bench": REAL_REPO_BENCH_CASES,
     }
 )
 

@@ -471,6 +471,23 @@ async def execute_rsi_case(
         ws = base_td / "ws"
         ws.mkdir()
         setup_meta = case.setup(ws)
+        case_timeout = float(
+            setup_meta.get("turn_timeout_seconds", str(turn_timeout))
+        )
+        if case.tool_profile == "peer_comm_live":
+            from .comm_harness import execute_comm_case
+
+            root = repo_root or _DEFAULT_REPO_ROOT
+            artifacts = await execute_comm_case(
+                case,
+                provider,
+                root,
+                ws,
+                base_td,
+                setup_meta,
+                turn_timeout=case_timeout,
+            )
+            return artifacts, case.verify(ws, artifacts)
         if case.tool_profile == "main_live_sched":
             root = repo_root or _DEFAULT_REPO_ROOT
             artifacts = await execute_live_scheduler_case(

@@ -1,6 +1,6 @@
 # ADR-0004: Task-Card Resident Specialist Sessions & Orchestrate Dispatch
 
-- Status: Accepted (2026-12-01)
+- Status: Accepted (2026-12-01); busy-queue & tool naming evolved by [ADR-0005](0005-specialist-message-queue.md)
 - Supersedes / extends: [ADR-0002](0002-single-agent-loop.md) single-owner thread routing
 
 ## Context

@@ -369,8 +369,10 @@ class TaskDeliveryOwner:
             latest.summary or message.content, receipts
         )
         thread = await self._deps.ledger.get_thread(latest.thread_key)
-        child = latest.kind == TaskKind.DISPATCH and (
-            thread is None or thread.active_task_id != latest.task_id
+        child = (
+            latest.kind == TaskKind.DISPATCH
+            and latest.specialist != SpecialistId.MAIN
+            and (thread is None or thread.active_task_id != latest.task_id)
         )
         if not child and latest.kind != TaskKind.CONSULT:
             text = await self._publish_outbound(latest, text)
