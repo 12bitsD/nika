@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 300" width="960" height="300" role="img" aria-labelledby="hero-title hero-desc">
   <title id="hero-title">Nika — 单用户个人 Agent 调度层</title>
-  <desc id="hero-desc">飞书与网页共用一个入口，main 加分派 4 个专职分身。派单后同话题直连执行分身；consult_peer 只读盲审 depth=1；本地 Git 记忆、先落库再执行与静默通知。</desc>
+  <desc id="hero-desc">飞书、Web 与 Pocket 共用一个入口，main 加 4 个专职分身；状态由代码与本地 SQLite 维护，推理交给 nextloop，工具在本地执行；支持只读盲审与崩溃恢复。</desc>
   <defs>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
-      .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace; }
+      .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", monospace; }
     </style>
   </defs>
 
@@ -13,52 +13,51 @@
 
   <!-- Left: identity -->
   <g id="hero-identity">
-    <text x="48" y="58" class="mono" font-size="12.5" fill="#6e685f"><tspan fill="#c44326">$</tspan> nika · personal superagent · nextloop</text>
-    <text x="46" y="108" class="sans" font-size="48" font-weight="700" fill="#1a1917" letter-spacing="-0.5">Nika</text>
-    <text x="48" y="142" class="sans" font-size="20" font-weight="600" fill="#1a1917">单用户个人 Agent 调度层。</text>
-    <text x="48" y="170" class="sans" font-size="13.5" fill="#5f5b54">飞书 / Web / Pocket 统一入口，main + 4 个专职分身；</text>
-    <text x="48" y="191" class="sans" font-size="13.5" fill="#5f5b54">状态由代码与 SQLite 维护，推理与执行交给 nextloop。</text>
+    <text x="48" y="50" class="mono" font-size="12.5" fill="#5f5b54"><tspan fill="#a8361c">$</tspan> nika · personal superagent · nextloop</text>
+    <text x="46" y="114" class="sans" font-size="48" font-weight="700" fill="#1a1917" letter-spacing="-0.5">Nika</text>
+    <text x="48" y="154" class="sans" font-size="20" font-weight="600" fill="#1a1917">单用户个人 Agent 调度层。</text>
+    <text x="48" y="180" class="sans" font-size="13.5" fill="#5f5b54">飞书 / Web / Pocket 统一入口，main + 4 个专职分身。</text>
+    <text x="48" y="202" class="sans" font-size="13.5" fill="#5f5b54">状态由代码与 SQLite 维护，推理交给 nextloop，工具在本地执行。</text>
   </g>
 
   <!-- Right: three highlights -->
   <g id="hero-highlights">
-    <rect x="536" y="36" width="376" height="166" rx="6" fill="#fbfaf6" stroke="#d6d0c3"/>
-    <text x="552" y="55" class="mono" font-size="10.5" fill="#8a847a" letter-spacing="0.6">HOW IT WORKS</text>
-    <circle cx="815" cy="51" r="3" fill="#2e7d4f"/>
-    <text x="896" y="55" class="mono" font-size="10.5" fill="#2e7d4f" text-anchor="end">WAL / ready</text>
-    <line x1="552" y1="64" x2="896" y2="64" stroke="#d6d0c3" stroke-dasharray="3 3"/>
+    <rect x="524" y="30" width="388" height="186" rx="6" fill="#fbfaf6" stroke="#d6d0c3"/>
+    <text x="540" y="51" class="mono" font-size="12" fill="#5f5b54" letter-spacing="0.5">HOW IT WORKS</text>
+    <text x="896" y="51" class="sans" font-size="12" fill="#5f5b54" text-anchor="end">SQLite · 本地存储</text>
+    <line x1="540" y1="61" x2="896" y2="61" stroke="#d6d0c3" stroke-dasharray="3 3"/>
 
     <!-- Row 1 -->
-    <rect x="552" y="74" width="42" height="20" rx="3" fill="#1a1917"/>
-    <text x="573" y="88" class="mono" font-size="10.5" font-weight="600" fill="#faf8f3" text-anchor="middle">MAIN</text>
-    <text x="606" y="85" class="sans" font-size="13.5" font-weight="600" fill="#1a1917">查询直答 · 重任务派单</text>
-    <text x="606" y="101" class="sans" font-size="11.5" fill="#8a847a">派单后同话题消息直连执行分身</text>
-    <rect x="788" y="71" width="108" height="20" rx="3" fill="#f0ece2" stroke="#ddd6c8"/>
-    <text x="842" y="84.5" class="mono" font-size="10" fill="#5f5b54" text-anchor="middle">1 main + 4 peers</text>
-    <line x1="552" y1="110" x2="896" y2="110" stroke="#ece7dc"/>
+    <rect x="540" y="69" width="52" height="21" rx="3" fill="#1a1917"/>
+    <text x="566" y="83.5" class="mono" font-size="12" font-weight="600" fill="#faf8f3" text-anchor="middle">MAIN</text>
+    <text x="602" y="84" class="sans" font-size="13.5" font-weight="600" fill="#1a1917">查询直答 · 重任务派单</text>
+    <text x="602" y="104" class="sans" font-size="12" fill="#5f5b54">派单后同话题直连执行分身</text>
+    <rect x="756" y="68" width="140" height="22" rx="3" fill="#f0ece2" stroke="#d6d0c3"/>
+    <text x="826" y="82.5" class="mono" font-size="12" fill="#5f5b54" text-anchor="middle">1 main + 4 peers</text>
+    <line x1="540" y1="113" x2="896" y2="113" stroke="#ece7dc"/>
 
     <!-- Row 2 -->
-    <rect x="552" y="120" width="42" height="20" rx="3" fill="#faf8f3" stroke="#6e685f"/>
-    <text x="573" y="134" class="mono" font-size="10.5" font-weight="600" fill="#1a1917" text-anchor="middle">PEER</text>
-    <text x="606" y="131" class="sans" font-size="13.5" font-weight="600" fill="#1a1917">只读盲审 consult_peer</text>
-    <text x="606" y="147" class="sans" font-size="11.5" fill="#8a847a">仅传产物与问题 · 移除写工具 · depth=1</text>
-    <rect x="768" y="117" width="128" height="20" rx="3" fill="#f0ece2" stroke="#ddd6c8"/>
-    <text x="832" y="130.5" class="mono" font-size="10" fill="#5f5b54" text-anchor="middle">depth=1 · read-only</text>
-    <line x1="552" y1="156" x2="896" y2="156" stroke="#ece7dc"/>
+    <rect x="540" y="121" width="52" height="21" rx="3" fill="#faf8f3" stroke="#6e685f"/>
+    <text x="566" y="135.5" class="mono" font-size="12" font-weight="600" fill="#1a1917" text-anchor="middle">PEER</text>
+    <text x="602" y="136" class="sans" font-size="13.5" font-weight="600" fill="#1a1917">只读盲审 consult_peer</text>
+    <text x="602" y="156" class="sans" font-size="12" fill="#5f5b54">仅传产物与问题 · 移除写工具</text>
+    <rect x="758" y="120" width="138" height="22" rx="3" fill="#f0ece2" stroke="#d6d0c3"/>
+    <text x="827" y="134.5" class="mono" font-size="12" fill="#5f5b54" text-anchor="middle">depth=1 · read-only</text>
+    <line x1="540" y1="165" x2="896" y2="165" stroke="#ece7dc"/>
 
     <!-- Row 3 -->
-    <rect x="552" y="166" width="42" height="20" rx="3" fill="#1a1917"/>
-    <text x="573" y="180" class="mono" font-size="10.5" font-weight="600" fill="#faf8f3" text-anchor="middle">OPS</text>
-    <text x="606" y="177" class="sans" font-size="13.5" font-weight="600" fill="#1a1917">本地记忆与静默通知</text>
-    <text x="606" y="193" class="sans" font-size="11.5" fill="#8a847a">Git 可回退 · 重启自动恢复任务</text>
-    <rect x="774" y="163" width="122" height="20" rx="3" fill="#fbefeb" stroke="#e6c5bb"/>
-    <text x="835" y="176.5" class="mono" font-size="10" fill="#c44326" text-anchor="middle">recover · silent</text>
+    <rect x="540" y="173" width="52" height="21" rx="3" fill="#1a1917"/>
+    <text x="566" y="187.5" class="mono" font-size="12" font-weight="600" fill="#faf8f3" text-anchor="middle">OPS</text>
+    <text x="602" y="188" class="sans" font-size="13.5" font-weight="600" fill="#1a1917">本地记忆与静默通知</text>
+    <text x="602" y="208" class="sans" font-size="12" fill="#5f5b54">Git 可回退 · 重启自动恢复任务</text>
+    <rect x="764" y="172" width="132" height="22" rx="3" fill="#fbefeb" stroke="#e6c5bb"/>
+    <text x="830" y="186.5" class="mono" font-size="12" fill="#a8361c" text-anchor="middle">recover · silent</text>
   </g>
 
   <!-- Footer -->
   <g id="hero-footer">
-    <line x1="48" y1="222" x2="912" y2="222" stroke="#e3ded2"/>
-    <text x="48" y="250" class="mono" font-size="11.5" fill="#6e685f">SQLite WAL · 7 tables · <tspan fill="#c44326">depth=1 只读盲审</tspan> · fail-closed</text>
-    <text x="912" y="250" class="mono" font-size="11.5" fill="#6e685f" text-anchor="end"><tspan fill="#c44326">▲</tspan> Stage 0–4 live eval</text>
+    <line x1="48" y1="232" x2="912" y2="232" stroke="#e3ded2"/>
+    <text x="48" y="258" class="mono" font-size="12" fill="#5f5b54">本地 SQLite · 零外部 MQ · <tspan fill="#a8361c">depth=1 只读盲审</tspan> · fail-closed</text>
+    <text x="910" y="258" class="mono" font-size="12" fill="#5f5b54" text-anchor="end"><tspan fill="#a8361c">▲</tspan> Stage 0–4 live eval</text>
   </g>
 </svg>

@@ -1,118 +1,103 @@
 <div align="center">
-  <img src="docs/assets/nika-hero.svg" alt="Nika — 单用户个人 Agent 调度层" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/12bitsD/nika/main/docs/assets/nika-hero-dark.svg">
+    <img src="https://raw.githubusercontent.com/12bitsD/nika/main/docs/assets/nika-hero.svg" alt="Nika — 跑在本机的单人 AI 助理" width="960">
+  </picture>
   <br>
   <p>
-    <img src="https://img.shields.io/badge/python-3.11%2B-1a1917?style=flat-square" alt="Python 3.11+">
-    <a href="https://github.com/12bitsD/nextloop"><img src="https://img.shields.io/badge/kernel-nextloop_1.1.0rc1-1a1917?style=flat-square" alt="nextloop"></a>
-    <img src="https://img.shields.io/badge/license-MIT-1a1917?style=flat-square" alt="MIT">
+    <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+">
+    <img src="https://img.shields.io/badge/版本-0.2.0-5f5b54?style=flat-square" alt="Version 0.2.0">
+    <img src="https://img.shields.io/badge/平台-macOS%20%C2%B7%20Linux-5f5b54?style=flat-square" alt="macOS and Linux">
+    <a href="https://github.com/12bitsD/nika/blob/main/LICENSE"><img src="https://img.shields.io/badge/开源协议-MIT-2e7d4f?style=flat-square" alt="MIT License"></a>
   </p>
   <p>
-    <a href="#为什么做-nika">为什么做</a> ·
-    <a href="#核心机制">核心机制</a> ·
-    <a href="#架构与分身">架构与分身</a> ·
-    <a href="#快速开始">快速开始</a> ·
-    <a href="#运维与开发">运维与开发</a>
+    <a href="#%E4%BD%BF%E7%94%A8%E5%9C%BA%E6%99%AF">使用场景</a> ·
+    <a href="#%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B">快速开始</a> ·
+    <a href="#%E5%AE%89%E5%85%A8%E9%A1%BB%E7%9F%A5">安全须知</a> ·
+    <a href="#%E5%B7%A5%E4%BD%9C%E5%8E%9F%E7%90%86%E4%B8%8E%E5%88%86%E8%BA%AB">工作原理</a> ·
+    <a href="#%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98">常见问题</a>
   </p>
 </div>
 
-Nika 是跑在本机的单用户个人 Agent。飞书（私聊、话题、文档评论）、Web/PWA 和 [Pocket](https://github.com/12bitsD/pocket) 共用一个入口，负责任务分发、文档修改、代码执行、日程待办和长期记忆。
+# Nika
 
----
+Nika 是跑在你自己电脑或服务器上的单人 AI 助理。在飞书或浏览器里发一句话，它能帮你查资料、改文档、写代码、跑本机命令、管日程待办，并记住你的长期偏好。
 
-## 为什么做 Nika
-
-多步 Agent 的常见故障出在状态管理：对话一长就丢上下文，进程一重启就重复发消息、重复执行写操作。另一种做法是给个人 Bot 配齐消息队列、向量库和多个 IM 机器人账号，维护成本远超单用户的需求。
-
-Nika 只服务一个用户，把职责拆成两半：**调度、权限和状态由代码与 SQLite 维护；推理和工具调用交给 [`nextloop`](https://github.com/12bitsD/nextloop)。** 运行态只有一个 Python 进程和 `~/.nika/` 目录。
-
----
-
-## 核心机制
-
-### 统一入口与任务路由
-
-飞书、Web、Pocket 和定时任务先经薄适配器转成**统一信封（`IngressEvent`：事件 ID、来源、话题标识、内容、回复目标）**，再进入同一个调度器。
-
-对外只有 `main` 一个入口：只读查询和日常事务由 `main` 直接处理；写代码、长篇研究、评测等任务通过 `dispatch_task` 派给对应的**分身（Specialist：按角色划分的独立 Agent，各有固定 `AGENTS.md` 和工具白名单）**。执行进度在同一张飞书任务卡或 Web 会话里实时更新。
-
-任务卡与派单路由由代码保证：
-
-- **任务卡多分身与 Switch**：一个 Task 对应一张任务卡（或 Web 会话），卡内每个分身持有各自的常驻 Session，上下文互相隔离。`main` 派单后同步等待分身汇报，亲自验收或打回重做后再向你交付；你可以随时点击飞书卡片按钮或 Web 顶部 Agent 切换条（`/agent`）在 `main` 与各分身之间切换对话对象——Web 端按分身严格隔离展示各自的问答历史（`main` 只看 `main`，`eval` 只看 `eval`），后台派单不会抢占你正在看的页签；分身也可通过 `report_task(status="handoff", target="...")` 把对话转交给其他分身（默认退回 `main`）。
-- **IM 交互细节**：收到飞书消息立即打 👀 表情回执；飞书支持 `/new`（开独立新话题）、`/agent`、`/ws`、`/rename`、`/archive`、`/stop`、`/model`、`/help`；回复消息自动带原文锚点，群内自动带转义后的最近上下文；卡片实时折叠面板展示各分身工具名、参数摘要、耗时与 ✓/✗；最终卡片底部小字展示耗时/缓存遥测与 Wiki/Doc 回执。Web 设置弹窗内置「飞书 IM」连接自检（凭证、白名单、消息事件、卡片回调），保存后热重连无需重启。
-- **会话命名与按名找回**：所有会话标题统一截断在 **20 字以内**；你可以在 Web 侧栏双击标题（或点悬停出现的 ✎）、或在飞书发 `/rename <名称>` 给任意会话命名，名称持久化绑定到会话 ID 并跨端同步；之后可以直接对 Bot 说「找一下叫 XX 的会话说了啥 / 把它改名为 YY」，由 `session_ctl` 按名定位。
-- **模型热切换与无界执行**：飞书 `/model` 或 Web 底部模型按钮可随时切换模型、从网关拉取模型列表并配置别名、视觉、失败降级与**上下文窗口 `context_window`（默认 `970000`，可改）**，保存后免重启生效；所有分身默认不限制最大步数（`max_steps = None`），长任务不会被步数硬上限截断。
-- **多模态与产物回传**：飞书与 Web 的图片、文件、语音（可配 Whisper ASR）、表情包统一落盘进入上下文；`models.*.vision = true` 时图片以原生多模态块送入模型。生成的图表、PDF、CSV 等产物自动回传为飞书图片/文件和 Web 可点击附件。
-- **结构化拍板与一键恢复**：审批卡片直接展示待批工具、参数与风险范围，支持附言批准/拒绝；失败自动脱敏并说人话，提供「重试」按钮；进程重启中断后提供「一键续跑」。
-- **评论锚点（Comment-as-Anchor）**：从飞书文档评论触发时，自动带上被评论段落及前后文；修改按二级标题定位章节局部替换，写入后强制回读校验并附回执。
-
-### 只读盲审与人工拍板
-
-`main`、`coder`、`doc_research` 可以调用 `consult_peer`，把待审产物和具体问题发给另一个分身做**盲审（被调方只拿到产物与问题，看不到对话历史）**。运行时自动移除被调方的写入与执行工具，并在代码层限制 `depth=1`：禁止嵌套盲审，也禁止同角色自审。
-
-外部执行按风险分级：
-
-- 代码命令直接运行在 Nika 的部署用户下，不经过 Docker、命令白名单或 cwd 限制；子进程仍会剥离敏感环境变量，并在超时/取消时清理整个进程组。
-- `git_host_push` 等专用高风险工具会将任务置为 `need_decision`，等你在飞书卡片或 Web 端**拍板（批准或拒绝）**后继续；这层审批只约束专用工具入口，裸 `bash` 不经过拍板。任一端发起 `/stop` 都会级联取消相关子任务并同步双端状态。
-
-### 本地记忆与 Wiki
-
-长期上下文分两层，全部保存在本地纯文本 Git 仓中：
-
-- **三段式前缀 + 一层 Memory**：新会话按 `specialists/SYSTEM.md`（全局共享背景与协作约定）→ `specialists/<name>/AGENTS.md`（该分身的身份、底层逻辑、主动性与表达方式，仓库内唯一真相源）→ `~/.nika/memory/MEMORY.md`（≤200 行共享记忆）拼装**冻结前缀（Frozen Prefix：会话期间字节不变，直接复用模型的前缀缓存 KV Cache）**。后台 **Dreaming** 定期消化已收尾的空闲会话（仅标记 `dreamed_at`，**不会自动归档或隐藏会话**；归档仅由你手动触发、飞书 `/new` 或 Pocket 一次性通知产生，且 Web 端支持一键「取消归档」），把可复用事实与经验写入 `MEMORY.md` 或 `topics/`，不改写分身的 `AGENTS.md`；每次变更生成独立 Git commit，可用 `git revert` 撤回。
-- **Wiki Registry**：在 `[wiki.<name>]` 中挂载现有的个人 Wiki（如 `0h`）或工作 Wiki（如 `WorkWiki`）。分身先用 `wiki_locate` 查页面元信息与二级标题大纲，再用 `wiki_read` 按范围精读；写入通过 `wiki_propose_or_write` 走各仓校验规则，完成后返回真实 Git commit hash。
-
-跨话题查证走 `session_ctl`（按标题 `find` / `inspect` / `rename` 或读取近期会话记录）和 `search_trace`（查询本地 SQLite FTS5 全文索引），直接读库返回。
-
-### 本机与跨设备执行、克制的工具上下文
-
-- **本机裸 bash + Device Link**：命令默认直接在部署用户下运行；配置 `[device_link]` 后，`bash(device="<设备名>")` 可在已接入的 Mac / Windows / Linux / Pod 上同步或后台（`detach=true`）执行，`device_link` 管设备与后台任务，`device_transfer` 负责 ≤500MB 跨设备传文件。
-- **按需提供工具说明**：裁掉冗余字段描述，只保留格式、单位、默认值等关键约束；工具少时直接下发，工具变多时自动切为「常用工具常驻、其余用时再查参数」（`[runtime] tool_disclosure`）。
-- **角色自主开通工具**：`main` 可通过 `tool_manage` 查看、开通或常驻工具，保存后对新的会话立即生效，无需重启服务。
-
-### 持久化、恢复与静默通知
-
-- **先落库再执行**：入站事件、任务状态和输出流统一写入 `nika.db`（SQLite WAL，共 7 张表）。调度器按 `event_id` 去重，飞书重推同一条消息只执行一次。
-- **崩溃恢复（`recover()`）**：进程重启或系统休眠唤醒后，已落库的 `queued` 任务自动拉起；未完成的 `running` 任务标记为 `interrupted` 并释放线程占用，可从原话题恢复执行。结果未知的写操作保持原状，等待核查。
-- **默认静默**：Pocket 定时任务与本地 cron 执行完毕后只回写结果；仅在到达提醒时间、遇到手机端锁（`409 CLOUD_LOCKED`）或进入 `need_decision` 时推送飞书通知。
-
----
-
-## 架构与分身
+| 30 秒速览 | 一句话说明 |
+| --- | --- |
+| **这是什么** | 一个住在飞书和网页里的私人助理，背后有 1 个主助理和 4 个专职分身分工干活 |
+| **适合谁** | 常用飞书、想要本地常驻助理、不想维护消息队列和向量数据库的个人开发者 |
+| **不适合谁** | 多人团队共用一套服务，或要求命令必须在严格隔离的沙箱里执行的场景 |
+| **跑起来要什么** | Python 3.11 以上、一个模型 API Key。不用装 Docker，也不用单独装数据库 |
 
 <p align="center">
-  <img src="docs/assets/nika-architecture.svg" alt="Nika 架构：渠道接入、确定性调度、nextloop 引擎与宿主工具执行" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/12bitsD/nika/main/docs/assets/nika-web-dark.webp">
+    <img src="https://raw.githubusercontent.com/12bitsD/nika/main/docs/assets/nika-web-light.webp" alt="Nika 网页工作台：主助理派单给研发分身，并呼叫评测分身只读盲审" width="960">
+  </picture>
 </p>
 
-Nika 复用 `nextloop` 的 AgentLoop、上下文压缩与多模型 Provider，自身实现渠道适配、调度器与工具运行时。内置 5 个分身配置包（`specialists/*/pack.toml`），可在 `~/.nika/config.toml` 中覆盖各自的模型与工具/MCP 白名单。所有分身都共享同一个宿主 `bash`：
+## 使用场景
 
-| 分身 | 职责 | 边界 |
-| --- | --- | --- |
-| `main` | 默认对话入口；澄清需求、处理日程与 Wiki、派单与发起盲审、`tool_manage` 授权 | 查询直接处理，重任务派单；可使用宿主及远端 bash |
-| `coder` | 定位问题根因、修改代码、运行测试验证 | 宿主/远端直接执行；`git_host_push` 提供独立审批路径 |
-| `doc_research` | 一手资料研究、飞书文档撰写与章节修改、维护 Wiki | 文档写入后强制回读；可使用宿主及远端 bash |
-| `top_talent` | 最小实验验证假设、零背景评审方案与代码 | 文件工具默认限定 scratch；bash 不受目录约束 |
-| `eval` | 设计评测标准、对照执行轨迹做失败归因 | 默认不暴露 write/edit；bash 可直接读写执行 |
+- **分工干活，互相挑刺**：你只管提需求，主助理把写代码、查资料、做评测分给不同分身，还能让另一个分身不看聊天记录、只盯结果盲审挑毛病。
+- **在飞书文档评论里直接改稿**：在某段话下评论喊它，它自动读懂前后文，只改对应章节，改完自己再读一遍确认没写坏。
+- **一句话深挖方案（许愿模式）**：输入 `/wish` 加上目标，它会多轮并发从多个角度找隐患、独立验证，最后只留性价比最高的改进点。适合深度审查代码仓、长文档或方案，Token 消耗明显更高。
+- **定时提醒，平时不刷屏**：到点提醒你；遇到需要你确认的高风险操作时才弹卡片，批注同意或拒绝就能继续。
+- **重启不丢事，记忆可撤回**：电脑重启后没跑完的任务可以一键接着跑；长期记忆存在本地文本仓里，每次修改都能回退。
 
----
+## 和其他工具怎么选
+
+| 对比维度 | 终端编程助手（Claude Code 等） | 多用户机器人框架 | Nika |
+| --- | --- | --- | --- |
+| **主要入口** | 终端命令行 | 聊天软件里的多人机器人 | 飞书私聊、文档评论、网页 |
+| **适合人数** | 单人 | 多人团队 | 单人专用 |
+| **状态与记忆** | 以当前代码目录和会话为主 | 通常要自建数据库和向量库 | 本地单文件数据库 + 纯文本记忆仓 |
+| **命令隔离** | 默认按操作确认，也可切自动模式 | 视具体实现而定 | 默认直接跑本机命令，无沙箱 |
+| **什么时候选它** | 只在终端里写代码，最轻量 | 要服务一整个团队 | 想要一个住在飞书里、数据全在自己手上的私人助理 |
+
+## 安全须知
+
+> [!WARNING]
+> **Nika 默认没有命令沙箱。** 它直接用运行 Nika 的系统账号执行命令，可能误删或改坏该账号能访问的文件。请只在你自己的设备上运行，建议使用单独的系统账号，不要把网页端口直接暴露到公网。
+
+| 边界 | 具体行为与建议 |
+| --- | --- |
+| **命令执行** | 不设命令白名单，也不限制工作目录。分身的文件目录限制只是防误触，不能当成安全隔离 |
+| **审批范围** | 只有专用的代码推送等少数工具会弹卡片等你点头；直接通过命令行跑等价操作不会触发审批 |
+| **谁能触发** | 只响应飞书白名单里的账号，群聊里其他人的发言会被标为不可信背景。但拥有本机命令权限的助理仍可能被恶意消息或文档里的提示词注入诱导，请勿拉进不可信的群聊，谨慎处理来源不明的文档 |
+| **网页登录** | 默认只监听本机地址，登录连续输错 5 次锁定 5 分钟。远程访问优先用 SSH 端口转发，或套一层带 HTTPS 的反向代理 |
+| **数据去向** | 聊天记录、日程和长期记忆都保存在本机目录；你发给它的消息、文件和图片会传给你配置的模型服务商 |
 
 ## 快速开始
 
-要求 Python `3.11+`（依赖会自动安装 `nextloop==1.1.0rc1`）。最小配置仅启动本地 Web 端：
+准备环境：Git、Python 3.11 或更高版本、一个兼容 OpenAI 或 Anthropic 接口的模型 API Key。
+
+**第一步：下载代码并安装依赖**
 
 ```sh
-# 1. 安装
+git clone https://github.com/12bitsD/nika.git
+cd nika
+
+# 建议使用虚拟环境，避免污染系统 Python
+python3 -m venv .venv
+source .venv/bin/activate
+
+# 内核 1.1.0rc1 是预发布版，未上传 PyPI，需先从 Git 标签安装
+python -m pip install "git+https://github.com/12bitsD/nextloop.git@v1.1.0rc1"
 python -m pip install -e .
-
-# 2. 设置 Web 登录密码（写入 0600 权限的 ~/.nika/auth.json）
-nika auth init
-
-# 3. 创建配置文件
-mkdir -p ~/.nika && $EDITOR ~/.nika/config.toml
 ```
 
-最小 `~/.nika/config.toml`（数据库默认位于 `~/.nika/nika.db`，替换 `model_id` 为实际模型）：
+**第二步：设置网页登录密码、模型与密钥**
 
-```toml
+```sh
+# 交互输入至少 6 位密码（推荐，不会留在终端历史里）
+nika auth init
+
+# 写入最小配置（把模型名和上下文长度改成你所用模型的真实参数）
+mkdir -p ~/.nika
+cat > ~/.nika/config.toml <<'EOF'
+# 接入 Anthropic 时，下面三项要一起改：
+# protocol = "anthropic"，base_url = "https://api.anthropic.com"，api_key_env = "ANTHROPIC_API_KEY"
 [providers.primary]
 protocol = "openai"
 base_url = "https://api.openai.com/v1"
@@ -120,81 +105,241 @@ api_key_env = "OPENAI_API_KEY"
 
 [models.fast]
 provider = "primary"
-model_id = "replace-with-your-model-id"
-context_window = 970000  # 可选，默认 970000；透传给 AgentLoop 的压缩阈值
+model_id = "gpt-4.1"             # 改成你的模型名
+context_window = 128000          # 改成模型的实际上下文长度，聊长了会自动压缩
+vision = true                    # 模型不支持识图时改为 false
 
+# 只指定主助理用哪个模型；不写工具列表时默认继承完整的内置工具与技能
 [specialists.main]
 model = "fast"
-tools = ["search_trace", "schedule_ctl", "session_ctl", "dispatch_task", "consult_peer", "bash"]
 
+# 先只跑本地网页端；之后要接飞书，再改为读取本机命令行工具登录状态
 [feishu]
 credentials_source = "none"
+EOF
+
+# 在子 shell 里以仅本人可读权限（0600）追加写入密钥，不改变当前终端的默认权限
+# 注意：重复执行会追加重复行，再次运行前请先打开该文件删掉旧的同名配置
+(umask 077; printf 'OPENAI_API_KEY=%s\n' 'sk-替换成你的真实密钥' >> ~/.nika/secrets.env)
 ```
 
-将 `OPENAI_API_KEY=...` 写入权限为 `0600` 的 `~/.nika/secrets.env`（或注入环境变量），然后检查并启动：
+无桌面的服务器如果不方便交互输密码，可以把密码写进密钥文件再初始化，避免密码出现在命令行参数和终端历史里：
 
 ```sh
-# 4. 检查配置、分身包与 SQLite 建表
-nika check
+(umask 077; printf 'NIKA_AUTH_PASSWORD=%s\n' '你的登录密码' >> ~/.nika/secrets.env)
+nika auth init
+```
 
-# 5. 启动服务（启动时自动执行崩溃恢复）
+**第三步：检查配置并启动**
+
+```sh
+nika check
 nika serve
 ```
 
-浏览器打开 `http://127.0.0.1:8787` 登录（无 `#hash` 访问时自动恢复上次打开的会话）。缺少后端配置的工具会自动隐藏，`nika check` 的 `disabled_tools` 字段会列出原因；若 `[specialists.<name>].tools` 显式声明了缺失后端的工具，启动时会 fail-fast 并指出缺少的配置项。
+**第四步：发第一句话试试**
 
-### 外部能力配置
+浏览器打开 http://127.0.0.1:8787 登录，先发一句「记住，我喜欢简短直接的汇报，三句话以内说完」，确认它能正常回复。过几分钟空闲后，后台记忆整理会把可复用的偏好写进本地记忆文件（~/.nika/memory/MEMORY.md），打开就能看到。
 
-- **飞书**：本机使用时安装并登录 `lark-cli`，设置 `[feishu]` 的 `credentials_source = "lark_cli"` 与 `owner_open_id`，复用 `~/.lark-cli/config.json` 凭证；无 Keychain 的容器/服务器环境可直接在 `~/.nika/secrets.env` 注入 `NIKA_FEISHU_APP_ID`、`NIKA_FEISHU_APP_SECRET` 与 `NIKA_FEISHU_OWNER_OPEN_ID`（配合 `ws_transport = "lark_oapi"` 长连接）。
-- **Git Wiki**：添加 `[wiki.<name>]` 并设置 `root_path` 为目标 Git 仓路径。
-- **代码仓与 Workspace**：在 `[workspace]` 的 `roots` 中声明文件工具可访问的代码目录；`scratch_root` 默认为 `~/.nika/scratch`。宿主 `bash` 不依赖这些目录，也不要求 Docker。
-- **Pocket**：配置 `NIKA_POCKET_BASE_URL` 与 `NIKA_POCKET_TOKEN` 环境变量。
-- **Device Link**：安装 [`dl`](https://github.com/12bitsD/device-link)，在 `[device_link]` 中设置 `hub_url`（可选 `ca_path`、`binary`、`state_dir`），并将控制器凭证写入 `~/.nika/secrets.env` 的 `NIKA_DL_TOKEN`。
+如果要让它读取或修改某个代码项目，先在输入框发送 `/ws 你的项目路径`（或在配置文件的工作区一节里声明可访问目录），再开始提需求。
 
-完整配置（多模型 Fallback、MCP、cron、Dreaming）见 [`docs/architecture/v2-contracts.md`](docs/architecture/v2-contracts.md)。
+部署在云服务器上时，默认只监听本机地址，可在自己电脑上开一条 SSH 端口转发再访问：
 
----
+```sh
+ssh -L 8787:127.0.0.1:8787 用户名@服务器地址
+```
 
-## 运维与开发
+## 接入更多能力
 
-macOS 下可使用 [`deploy/com.nika.daemon.plist`](deploy/com.nika.daemon.plist) 通过 `launchd` 常驻运行。
+| 能力 | 能干什么 | 需要准备什么 |
+| --- | --- | --- |
+| **飞书** | 私聊、群话题、文档评论改稿、实时任务卡与审批按钮 | 飞书自建应用凭证，或本机登录飞书命令行工具 |
+| **本地 Git Wiki** | 让分身查阅和更新你的知识库，每次修改留 Git 记录 | 本地的工作知识仓和个人知识仓 |
+| **跨设备执行** | 在办公室电脑、家里 Mac 之间跑命令和传文件（单文件最大 500MB） | 部署配套的 [Device Link](https://github.com/12bitsD/device-link) 服务 |
+| **手机通知** | 定时任务结果推送到手机 | 部署配套的 [Pocket](https://github.com/12bitsD/pocket) 服务 |
+| **语音转文字** | 把飞书或网页发来的语音自动转成文字 | 在配置文件中开启语音识别并填入对应接口密钥 |
+
+**接入飞书**
+
+1. 在飞书开放平台创建自建应用，添加「机器人」能力，开通读取消息、发送消息、文档读写和卡片回调权限，开启长连接事件订阅，并创建应用版本发布上线。
+2. 本机使用：安装并登录飞书命令行工具，然后把配置文件里的飞书一节改为读取本机命令行工具登录状态：
+
+```toml
+[feishu]
+credentials_source = "lark_cli"
+owner_open_id = "ou_你的飞书用户ID"
+allowlist = ["ou_你的飞书用户ID"]
+```
+
+3. 无桌面的服务器使用：配置文件同样改为读取本机命令行工具登录状态，再把下面三项追加到 ~/.nika/secrets.env。只要检测到应用 ID 和密钥，就会优先走环境变量，不需要安装命令行工具。
+
+```sh
+NIKA_FEISHU_APP_ID=cli_你的应用ID
+NIKA_FEISHU_APP_SECRET=你的应用密钥
+NIKA_FEISHU_OWNER_OPEN_ID=ou_你的飞书用户ID
+```
+
+注意：飞书用户 ID 按应用隔离，同一个账号在不同自建应用下的 ID 不同，可通过飞书命令行工具的用户信息查询，或查看服务启动日志与自检结果拿到正确的 ID。
+
+修改飞书凭证来源或往密钥文件里新增环境变量后，必须重启服务进程才会生效（热加载不会重连飞书，也不会重新读取环境变量）。前台运行可按 Ctrl+C 停掉后重新启动；开机自启服务用下面的命令重启：
+
+```sh
+# Linux 用户服务
+systemctl --user restart nika.service
+
+# macOS 启动服务
+launchctl kickstart -k gui/$UID/com.nika.daemon
+```
+
+连上之后，在网页设置弹窗里点「飞书连接自检」，即可检查凭证、白名单、消息事件和卡片回调是否正常。
+
+**接入本地 Wiki**
+
+不配知识库不会妨碍分身读取和修改工作区里的代码。如果你有自己的知识库，在配置文件中同时声明工作仓和个人仓两节，分别指向本地 Git 目录；两节都配上后，知识库工具和对应技能会一并启用：
+
+```toml
+[wiki.work]
+root_path = "~/work-wiki"
+
+[wiki.personal]
+root_path = "~/personal-wiki"
+```
+
+多模型降级、每日花费提醒、后台记忆整理等完整配置项见[配置契约文档](https://github.com/12bitsD/nika/blob/main/docs/architecture/v2-contracts.md)。
+
+## 工作原理与分身
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/12bitsD/nika/main/docs/assets/nika-architecture-dark.svg">
+    <img src="https://raw.githubusercontent.com/12bitsD/nika/main/docs/assets/nika-architecture.svg" alt="Nika 四层架构与五个内置分身" width="960">
+  </picture>
+</p>
+
+Nika 把「管状态」和「动脑推理」拆开：调度、权限和记录由代码与本地单文件数据库保证，推理和工具编排交给 [`nextloop`](https://github.com/12bitsD/nextloop) 引擎。
+
+- **先落库再干活**：收到消息先写进数据库再执行。飞书重复推送同一条消息只处理一次，进程重启或电脑休眠唤醒后，排队中的任务自动继续，中断的任务可一键续跑。
+- **角色设定全程不变**：每个分身的角色说明在会话期间一个字不改，既能一直命中模型的前缀缓存省费用，也不会聊着聊着忘了自己的职责。
+- **记忆放在纯文本 Git 仓**：空闲时后台自动消化已结束的会话，把经验写进共享记忆或专题笔记，不改写分身的角色设定。每次变更都是一次独立的 Git 提交，随时可撤回。
+
+默认由主助理统一接待和派单，你也可以随时点击飞书卡片按钮或网页顶部的切换条，直接找某个分身对话。五个内置分身的分工如下：
+
+| 分身 | 负责什么 | 默认权限边界 |
+| --- | --- | --- |
+| **主助理**（main） | 日常问答、日程与知识库、派单分工、发起盲审、管理工具授权 | 轻量查询直接答，重活派出去并验收后再交付 |
+| **研发分身**（coder） | 定位问题根因、修改代码、实跑测试验证 | 可读写代码目录和跑命令；专用推送工具需你确认 |
+| **研究分身**（doc_research） | 一手资料调研、撰写和修改飞书文档、维护知识库 | 文档写入后强制回读校验 |
+| **探索分身**（top_talent） | 做最小实验验证假设、零背景评审方案与代码 | 文件写入工具默认限定在临时目录 |
+| **评测分身**（eval） | 设计评测标准、对照执行轨迹做失败归因 | 默认不提供文件写入工具，只读核查 |
+
+## 日常使用与运维
+
+**常用斜杠命令**：
+
+| 命令 | 适用平台 | 作用 |
+| --- | --- | --- |
+| `/new` | 飞书、网页 | 飞书端归档当前话题并开启新会话；网页端直接新建会话，不归档旧会话 |
+| `/stop` | 飞书、网页 | 立即停止当前任务卡上的所有执行与子任务 |
+| `/wish <目标>` | 飞书、网页 | 多轮并发探索与独立验证，适合深度审查代码、文档或方案，Token 消耗明显更高 |
+| `/agent [分身名]` | 飞书、网页 | 查看或切换当前对话的分身 |
+| `/model [别名]` | 飞书、网页 | 查看或切换模型；网页端还能配置降级模型与上下文长度 |
+| `/ws [目录]` | 飞书、网页 | 查看或切换当前工作目录 |
+| `/rename [名称]` | 仅飞书 | 给当前会话起名（20 字以内）方便按名找回；网页端双击侧栏标题即可改名 |
+| `/set-home [off]` | 仅飞书 | 把当前会话设为定时任务和提醒的默认投递口 |
+| `/archive` | 飞书、网页 | 归档当前话题（网页端支持一键取消归档） |
+| `/help` | 飞书、网页 | 查看完整快捷命令帮助 |
+
+**开机自启与后台常驻**
+
+启用开机自启前，先按 Ctrl+C 停掉前台正在运行的服务，避免两个进程抢同一个端口。
+
+macOS 使用系统自带的启动管理服务，仓库内置了模板（假设代码放在家目录下的 nika 文件夹）：
+
+```sh
+# 把模板里的用户名占位符替换成当前用户，并放进 LaunchAgents
+mkdir -p ~/.nika/logs ~/Library/LaunchAgents
+sed "s/REPLACE_WITH_USER/$USER/g" deploy/com.nika.daemon.plist > ~/Library/LaunchAgents/com.nika.daemon.plist
+
+# 如果之前已经加载过，先卸载再重新加载
+launchctl bootout gui/$UID ~/Library/LaunchAgents/com.nika.daemon.plist 2>/dev/null || true
+launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.nika.daemon.plist
+```
+
+Linux 使用当前用户的系统服务（模板见 [`deploy/nika.service`](https://github.com/12bitsD/nika/blob/main/deploy/nika.service)，同样假设代码在家目录下的 nika 文件夹）：
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp deploy/nika.service ~/.config/systemd/user/nika.service
+sudo loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable --now nika.service
+```
+
+**常用维护命令**
 
 | 命令 | 作用 |
 | --- | --- |
-| `nika status` | 查看数据库、当日 Token 用量与 Dreaming 状态 |
-| `nika reload` | 发送 `SIGHUP` 热加载模型路由、Wiki 与工具配置，在途任务结束后切换 |
-| `nika backup` | 在线热备 SQLite（完整性校验 + 原子替换）并打包 Memory Git 仓 |
-| `nika export` | 按分身导出脱敏后的 OpenAI Chat JSONL 轨迹，用于离线评测 |
-| `nika recover` | 离线修复中断的任务状态，仅修改数据库记录 |
+| `nika status` | 查看数据库状态、当日 Token 用量和记忆整理进度 |
+| `nika reload` | 不重启服务，热加载模型路由、知识库和工具配置 |
+| `nika backup --out backup.db --memory-dir ~/.nika/memory` | 在线备份数据库（先做完整性校验）并打包记忆仓 |
+| `nika export --out ./traces` | 按分身导出脱敏后的对话记录到指定目录，用于离线评测 |
+| `nika recover` | 离线修复中断的任务状态，只改数据库记录 |
 
-提交前检查：
+对话、日程和长期记忆都集中在 ~/.nika/ 目录里，换电脑或重装时完整拷走这个目录即可迁移。外挂的本地知识库目录和飞书命令行工具的登录配置（~/.lark-cli/config.json）在这个目录之外，需要一并备份。
+
+## 常见问题
+
+**不配飞书，只用网页能跑吗？**
+可以。快速开始里的最小配置就是纯网页模式，不连接任何外部聊天软件。
+
+**支持哪些模型？怎么控制 Token 开销？**
+支持兼容 OpenAI 接口和 Anthropic 接口的模型，主助理和各分身可以分别配不同模型，也可以配失败自动降级。要统计花费，需要在模型配置里填入每百万 Token 的输入和输出单价，不填单价时花费会显示为 0 美元。每日花费提醒阈值默认 10 美元，超出后只会在服务端日志里记一条警告，不会推送通知，也不会中断正在跑的任务。
+
+**安装依赖时提示找不到 nextloop 1.1.0rc1 怎么办？**
+这个内核版本是预发布版，没有上传到 PyPI。按快速开始第一步，先用 pip 从 GitHub 的对应版本标签安装，再安装本项目即可。
+
+**启动时提示缺少某个工具的后端配置怎么办？**
+没配后端（例如没接飞书或跨设备服务）时，对应工具会自动隐藏，不影响其他功能。快速开始里的配置检查命令会列出每个工具被禁用的原因。如果你在配置里手动写死了某个分身的工具列表，缺后端时启动会直接报错并指出缺哪项配置。
+
+**默认端口被占用了怎么改？**
+在配置文件的运行配置一节里修改端口，或启动时用命令行参数临时指定：
 
 ```sh
-# bits 风格检查、ruff、mypy --strict、pytest 与敏感信息扫描
+nika serve --port 9000
+```
+
+**怎么彻底清空所有数据？**
+如果开过开机自启，先停用并卸载对应的启动服务（否则它每隔几秒会自动重启并重新创建目录），再停掉前台进程，删除 ~/.nika/ 目录。外挂的本地知识库和飞书命令行工具的登录配置位于其他目录，按需一并清理。
+
+## 参与贡献
+
+欢迎提交 Issue 和 Pull Request。修改代码请附上对应的回归测试，并确保本地检查通过。
+
+```sh
+# 在虚拟环境中安装开发检查工具
+python -m pip install ruff mypy pytest pytest-asyncio
+
+# 完整检查脚本依赖作者的 bits 风格检查器（未公开提供下载）
+# 如果你本地装有 bits，确保它在 PATH 中，或通过 BITS_BIN 指定路径后运行：
 ./scripts/verify.sh
 
-# 真实模型端到端评测（Stage 0–4，零 Mock）
+# 没有 bits 的外部贡献者，可直接运行代码规范检查、严格类型检查、单元测试与泄露扫描：
+ruff check src tests scripts
+mypy src tests scripts
+pytest
+python scripts/check_hygiene.py
+
+# 真实模型端到端评测（依次跑第 0 到第 4 阶段，不打假桩，会真实消耗 API 额度）
 python scripts/eval.py --stage 4
 ```
 
-目录结构：
+**公开仓库红线**：禁止提交真实密钥、私有知识库内容、会话轨迹、内网地址或个人账号 ID。检查脚本最后一步会自动扫描敏感信息。
 
-```text
-src/nika/        调度器、SQLite 账本、Starlette 服务、宿主与 Device Link 工具执行、tool_* 工具披露与授权
-specialists/     5 个内置分身的 Prompt 与工具白名单
-skills/          按需加载的技能（wiki、feishu_doc）
-deploy/          launchd 模板
-scripts/         静态检查（verify.sh）与评测入口（eval.py、eval_tool_disclosure.py）
-tests/           领域契约测试（含 test_tool_disclosure.py 与 test_config_wiring_ssot.py）
-docs/            架构契约、设计记录与 ADR
-```
+## 文档与许可
 
-相关文档：
+- **产品目标与设计取舍**：[VISION.md](https://github.com/12bitsD/nika/blob/main/VISION.md)
+- **配置项、数据库与安全契约**：[v2-contracts.md](https://github.com/12bitsD/nika/blob/main/docs/architecture/v2-contracts.md)
+- **领域术语表**：[CONTEXT.md](https://github.com/12bitsD/nika/blob/main/CONTEXT.md)
+- **工具压缩与按需加载决策**：[架构决策记录 0003](https://github.com/12bitsD/nika/blob/main/docs/adr/0003-tool-compaction-disclosure.md)
 
-- [`VISION.md`](VISION.md)：产品目标与设计取舍
-- [`docs/architecture/v2-contracts.md`](docs/architecture/v2-contracts.md)：配置 Schema、数据库与安全边界
-- [`docs/adr/0003-tool-compaction-disclosure.md`](docs/adr/0003-tool-compaction-disclosure.md)：工具定义压缩、按需加载与角色授权的决策依据
-- [`docs/design/harness.md`](docs/design/harness.md) · [`docs/design/agentwiki.md`](docs/design/agentwiki.md) · [`docs/design/proactive-and-feishu.md`](docs/design/proactive-and-feishu.md)：早期设计记录
-- [`CONTEXT.md`](CONTEXT.md)：领域术语表
-
-> **公开仓库边界**：禁止提交真实密钥、私有 Wiki 内容、会话轨迹、内网地址或个人 `open_id`。`./scripts/verify.sh` 包含自动化泄露扫描。
+本项目基于 [MIT 协议](https://github.com/12bitsD/nika/blob/main/LICENSE)开源。目前处于个人自用打磨阶段（v0.2.0），配置项可能随版本调整。
