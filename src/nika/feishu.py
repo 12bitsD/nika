@@ -1287,8 +1287,12 @@ class PreviewProgressBridge:
             return
         from nextloop import project_traces
 
+        from .progress import latest_turn_events
+
         try:
-            events = await self._store.load_surface(self._session_id)
+            events = latest_turn_events(
+                await self._store.load_surface(self._session_id)
+            )
             self._tracker.merge_traces(project_traces(events))
         except Exception as exc:  # noqa: BLE001
             logger.debug("Step trace projection skipped: %s", exc)

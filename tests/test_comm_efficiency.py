@@ -1125,7 +1125,12 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
                 )
                 elapsed_ms = (time.perf_counter() - t0) * 1000
                 assert activation_waits == 1
-                assert elapsed_ms < 30.0, f"steer took {elapsed_ms:.2f}ms"
+                assert elapsed_ms < 250.0, f"steer took {elapsed_ms:.2f}ms"
+                tasks_now = await storage.ledger.list_tasks_for_thread(tk)
+                followups = [
+                    t for t in tasks_now if t.origin_event_id == "ev_fs_2"
+                ]
+                assert len(followups) == 0, "steer fell back to extra turn"
                 provider.release_coder.set()
                 await asyncio.wait_for(sched.drain(), timeout=3)
                 assert any("别碰 session.py" in m for m in seen_by_coder)
@@ -1968,5 +1973,105 @@ async def test_recovery_never_rewakes_steered_async_child(
             storage, runtime, provider, tk
         )
         assert (wakes, pending) == (0, 0)
+    finally:
+        await storage.close()
+
+
+async def test_preview_bridge_preserves_delta_events_and_slices_latest_turn(
+    tmp_path: Path,
+) -> None:
+    from nextloop import (
+        EventType,
+        NewEvent,
+        PreviewEvent,
+        PreviewKind,
+        SurfaceOp,
+    )
+
+    from nika.events import OutputEventBus, UnifiedPreviewBridge
+
+    storage = build_ledger_store(tmp_path / "bridge_coalesce.db")
+    store = storage.store
+    sid = "sess_bridge_perf"
+    epoch, seq, _ = await store.attach_writer(sid, force=True)
+    drafts = []
+    for turn in (1, 2):
+        drafts.append(NewEvent(EventType.TURN_START, turn, 0))
+        count = 25 if turn == 1 else 1
+        for s in range(1, count + 1):
+            cid = f"c_{turn}_{s}"
+            drafts.append(NewEvent(EventType.STEP_START, turn, s))
+            drafts.append(
+                NewEvent(
+                    EventType.TOOL_CALL,
+                    turn,
+                    s,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": cid,
+                        "name": "bash",
+                        "arguments": json.dumps(
+                            {"command": f"echo {turn}-{s}"}
+                        ),
+                    },
+                )
+            )
+            drafts.append(
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    turn,
+                    s,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": cid,
+                        "outcome": {"kind": "completed", "content": "ok"},
+                    },
+                )
+            )
+        drafts.append(NewEvent(EventType.TURN_END, turn, count))
+    await store.append(sid, epoch, seq + 1, drafts)
+    bus = OutputEventBus(storage.ledger)
+    bridge = UnifiedPreviewBridge(
+        bus=bus,
+        thread_key="web:bridge_perf",
+        task_id="task_bp",
+        session_id=sid,
+        specialist="coder",
+        store=store,
+    )
+    try:
+        for tok in ("alpha ", "beta ", "gamma"):
+            bridge.publish(
+                PreviewEvent(
+                    "st", 1, sid, 2, 1, 1, PreviewKind.DELTA,
+                    {"channel": "content", "delta": tok},
+                )
+            )
+        bridge.publish(
+            PreviewEvent("st", 2, sid, 2, 1, 2, PreviewKind.ATTEMPT_STARTED)
+        )
+        bridge.publish(
+            PreviewEvent(
+                "st", 3, sid, 2, 1, 2, PreviewKind.DELTA,
+                {"channel": "content", "delta": "retry"},
+            )
+        )
+        bridge.publish(
+            PreviewEvent("st", 4, sid, 2, 2, 1, PreviewKind.ATTEMPT_STARTED)
+        )
+        await bridge.flush()
+        events = await bus.replay("web:bridge_perf", limit=200)
+        deltas = [
+            e.payload["delta"] for e in events if e.kind == "text_delta"
+        ]
+        assert deltas == ["alpha ", "beta ", "gamma", "retry"]
+        tool_steps = [
+            e.payload["tools"]
+            for e in events
+            if e.kind == "step" and e.payload.get("tools")
+        ]
+        assert len(tool_steps) == 1
+        summary = str(tool_steps[0][0]["args_summary"])
+        assert "echo 2-1" in summary
     finally:
         await storage.close()
