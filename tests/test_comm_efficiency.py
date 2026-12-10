@@ -6,6 +6,8 @@ import asyncio
 import json
 import time
 from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
 
 from nextloop import (
     AgentLoop,
@@ -779,7 +781,6 @@ async def test_ledger_wal_fast_reader_skips_thread_hop_and_sees_writes(
     tmp_path: Path,
 ) -> None:
     from collections.abc import Callable
-    from typing import Any
 
     ledger = NikaLedger(tmp_path / "fast_read.db")
     submits = 0
@@ -877,7 +878,6 @@ async def test_envelope_and_team_queue_use_single_snapshot_reads(
     tmp_path: Path,
 ) -> None:
     from collections.abc import Callable
-    from typing import Any
 
     from nika.message_context import (
         describe_sender,
@@ -1748,6 +1748,7 @@ async def test_recovery_backfills_missing_peer_reply_for_settled_async_child(
                     specialist="coder",
                     depth=0,
                     prompt="async work",
+                    async_wait=True,
                 )
             )
             await ledger.mark_task_running(child.task_id)
@@ -1807,6 +1808,7 @@ async def test_offline_recovery_and_interrupted_async_child_never_wake_main(
                 specialist="coder",
                 depth=0,
                 prompt="mid-tool work",
+                async_wait=True,
             )
         )
         await ledger.mark_task_running(child.task_id)
@@ -1831,5 +1833,140 @@ async def test_offline_recovery_and_interrupted_async_child_never_wake_main(
             assert wakes == []
         finally:
             await sched.close()
+    finally:
+        await storage.close()
+
+
+async def _recover_and_count_wakes(
+    storage: Any,
+    runtime: NikaToolRuntime,
+    provider: _ScriptedMainCoderProvider,
+    tk: str,
+) -> tuple[int, int]:
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=storage.ledger,
+            store=storage.store,
+            provider=provider,
+            runtime=runtime,
+            packs=load_integration_packs(runtime),
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    try:
+        await sched.recover()
+        await asyncio.wait_for(sched.drain(), timeout=3)
+        wakes = [
+            t
+            for t in await storage.ledger.list_tasks_for_thread(tk)
+            if str(t.origin_call_id or "").startswith("peer_reply_")
+        ]
+        pending = await storage.ledger.list_unwoken_detached_children()
+        return len(wakes), len(pending)
+    finally:
+        await sched.close()
+
+
+async def test_recovery_never_backfills_synchronous_message_peer(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "sync_no_backfill.db")
+    provider = _ScriptedMainCoderProvider()
+    provider.release_coder.set()
+    runtime = NikaToolRuntime()
+    srv = LocalPocketContractServer(agent_token="tok")
+    tk = "web:sync_no_backfill"
+    try:
+        async with pocket_http_client(srv) as client:
+            register_integration_tools(
+                tmp_path, runtime, storage.store, storage.ledger, client=client
+            )
+            sched1 = NikaScheduler(
+                SchedulerDeps(
+                    ledger=storage.ledger,
+                    store=storage.store,
+                    provider=provider,
+                    runtime=runtime,
+                    packs=load_integration_packs(runtime),
+                    feishu_transport=RecordedFeishuTransport(),
+                )
+            )
+            try:
+                await sched1.ingest(
+                    IngressEnvelope(
+                        event_id="ev_sync_nb",
+                        source="web",
+                        thread_key=tk,
+                        prompt="sync edit please",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+                await asyncio.wait_for(sched1.drain(), timeout=3)
+            finally:
+                await sched1.close()
+            before = len(provider.main_user_prompts)
+            assert provider.main_tool_results
+            wakes, pending = await _recover_and_count_wakes(
+                storage, runtime, provider, tk
+            )
+            assert (wakes, pending) == (0, 0)
+            assert len(provider.main_user_prompts) == before
+    finally:
+        await storage.close()
+
+
+async def test_recovery_never_rewakes_steered_async_child(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    storage = build_ledger_store(tmp_path / "steered_no_backfill.db")
+    ledger = storage.ledger
+    provider = _ScriptedMainCoderProvider(async_mode=True)
+    provider.release_coder.set()
+    runtime = NikaToolRuntime()
+    tk = "web:steered_nb"
+    try:
+        parent = await ledger.create_card_agent_task(
+            _child_spec(tk, "sp1", TaskKind.INGRESS, "main", "boss")
+        )
+        await ledger.mark_task_running(parent.task_id)
+        child = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=parent.task_id,
+                origin_event_id="sp1",
+                origin_call_id="call_steered",
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="async work",
+                async_wait=True,
+            )
+        )
+        await ledger.mark_task_running(child.task_id)
+        await ledger.settle_delivered(child.task_id, "fm_sc1", "done")
+        sched1 = NikaScheduler(
+            SchedulerDeps(
+                ledger=ledger,
+                store=storage.store,
+                provider=provider,
+                runtime=runtime,
+                packs=load_integration_packs(runtime),
+                feishu_transport=RecordedFeishuTransport(),
+            )
+        )
+        try:
+            monkeypatch.setattr(
+                sched1._loop, "steer", AsyncMock(return_value=True)
+            )
+            await sched1._deliver_async_reply(parent, child, "reply")
+            updated = await ledger.get_task(child.task_id)
+            assert updated is not None and updated.reply_delivered_at
+        finally:
+            await sched1.close()
+        await ledger.settle_delivered(parent.task_id, "fm_sp1", "boss ok")
+        wakes, pending = await _recover_and_count_wakes(
+            storage, runtime, provider, tk
+        )
+        assert (wakes, pending) == (0, 0)
     finally:
         await storage.close()

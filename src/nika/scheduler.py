@@ -474,6 +474,7 @@ class NikaScheduler:
                 depth=0,
                 prompt=req.render_prompt(),
                 reply_target=None,
+                async_wait=not req.wait,
             )
         )
         await self._emit_task_started(child)
@@ -562,6 +563,9 @@ class NikaScheduler:
                     main_agent.session_id, prompt, input_id=reply_id
                 )
                 if steered:
+                    await self._deps.ledger.mark_async_reply_delivered(
+                        child.task_id
+                    )
                     return
         wake = await self._deps.ledger.create_card_agent_task(
             ChildTaskSpec(
@@ -581,6 +585,7 @@ class NikaScheduler:
                 ),
             )
         )
+        await self._deps.ledger.mark_async_reply_delivered(child.task_id)
         await self._emit_task_started(wake)
         self._runs.ensure_task(wake)
 
@@ -1431,10 +1436,8 @@ class NikaScheduler:
             return False
         if task.task_id in self._async_children:
             return True
-        return (
-            parent is not None
-            and parent.specialist == SpecialistId.MAIN
-            and parent.status == TaskStatus.DONE
+        return task.async_wait and (
+            parent is not None and parent.specialist == SpecialistId.MAIN
         )
 
     async def _reattach_async_watcher(
