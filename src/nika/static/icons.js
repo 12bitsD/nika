@@ -11,6 +11,10 @@ const PATHS = Object.freeze({
     '<circle cx="4.5" cy="18" r="1"/>',
   back: '<path d="m15 18-6-6 6-6"/>',
   chevron: '<path d="m9 6 6 6-6 6"/>',
+  fork:
+    '<circle cx="6" cy="5" r="2"/><circle cx="18" cy="5" r="2"/>' +
+    '<circle cx="6" cy="19" r="2"/>' +
+    '<path d="M6 7v10M18 7v2a4 4 0 0 1-4 4H6"/>',
   archive:
     '<rect x="3" y="4" width="18" height="4" rx="1"/>' +
     '<path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/>',

@@ -122,7 +122,18 @@ export class ThreadNavigator {
     const { doc, model, feed } = this.deps;
     const title = model.titleFor(this.curThread);
     byId(doc, IDS.threadTitleBtn).textContent = title;
-    const archived = Boolean(model.byKey.get(this.curThread)?.archived_at);
+    const row = model.byKey.get(this.curThread);
+    const archived = Boolean(row?.archived_at);
+    const forkEl = byId(doc, 'forkOrigin');
+    if (forkEl) {
+      const parentKey = row?.forked_from_thread_key || '';
+      forkEl.classList.toggle('hidden', !parentKey);
+      if (parentKey) {
+        forkEl.textContent = '分支自 ' + model.titleFor(parentKey);
+        forkEl.title = '分叉自 ' + parentKey + '（点击跳转）';
+        forkEl.onclick = () => this.navigate(parentKey);
+      }
+    }
     const archBtn = byId(doc, 'archBtn');
     if (archBtn) {
       const label = archived ? '取消归档' : '归档';
@@ -131,6 +142,58 @@ export class ThreadNavigator {
     }
     this.syncRunningUi(feed.activeTasks.size > 0, '');
     this.renderLists();
+  }
+
+  async forkThread(tk, anchorTaskId = '') {
+    const { api, feed, model } = this.deps;
+    const notify = (msg) => feed?.appendSystem?.(msg);
+    const idempotencyKey =
+      globalThis.crypto?.randomUUID?.() ||
+      'fork-' + String(Date.now()) + '-' + Math.random().toString(16).slice(2);
+    let r;
+    try {
+      r = await api(threadApiUrl(tk, '/fork'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          anchor_task_id: anchorTaskId,
+          idempotency_key: idempotencyKey,
+        }),
+      });
+    } catch {
+      notify('分叉失败：网络错误，请重试');
+      return null;
+    }
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data.ok) {
+      if (r.status === 409) {
+        notify('当前会话正在输出，可先停止或从历史轮次分叉');
+      } else if (r.status === 422) {
+        notify('该轮次没有完整可配对的边界，无法从此处分叉');
+      } else {
+        notify('分叉失败: ' + (data.error || String(r.status)));
+      }
+      return null;
+    }
+    if (data.thread_key && !model.byKey.has(data.thread_key)) {
+      const row = {
+        thread_key: data.thread_key,
+        title: data.title || data.thread_key,
+        custom_title: data.custom_title || data.title || '',
+        source: 'web',
+        forked_from_thread_key: tk,
+        group_id: data.group_id ?? model.byKey.get(tk)?.group_id ?? null,
+        sort_order: 0,
+        updated_at: new Date().toISOString(),
+      };
+      model.threads.unshift(row);
+      model.byKey.set(data.thread_key, row);
+    }
+    if (data.thread_key) {
+      this.navigate(data.thread_key);
+      void this.refresh();
+    }
+    return data;
   }
 
   async renameThread(tk, title) {
@@ -173,6 +236,7 @@ export class ThreadNavigator {
       (tk) => this.select(tk),
       {
         onRename: (tk, title) => this.renameThread(tk, title),
+        onFork: (tk) => this.forkThread(tk),
         onToggleGroup: (gid) => this.toggleGroup(gid),
         onLoadGroup: (gid) => this.loadAllGroupThreads(gid),
         onNewInGroup: (gid) => this.newSessionInGroup(gid),
