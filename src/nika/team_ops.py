@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -135,15 +136,25 @@ def _extract_path_arg(raw_args: str) -> str:
     return str(parsed.get("path") or "").strip()
 
 
+def _slice_turn_events(
+    events: Sequence[Event], target_turn: int
+) -> Sequence[Event]:
+    """Binary-search the target turn's contiguous slice in seq-ordered events."""
+    start = bisect_left(events, target_turn, key=lambda ev: ev.turn)
+    end = bisect_right(events, target_turn, key=lambda ev: ev.turn)
+    return events[start:end]
+
+
 def _select_turn_traces(
     events: Sequence[Event], turn: int | None
 ) -> list[ToolCallTrace]:
     if not events:
         return []
     target_turn = max(ev.turn for ev in events) if turn is None else turn
+    turn_events = _slice_turn_events(events, target_turn)
     return [
         tr
-        for tr in project_traces(events)
+        for tr in project_traces(turn_events)
         if isinstance(tr, ToolCallTrace) and tr.turn == target_turn
     ]
 
@@ -238,9 +249,7 @@ def _extract_user_interventions(
     for line in prompt.splitlines():
         if line.startswith(USER_STEER_PREFIX):
             notes.append(line[len(USER_STEER_PREFIX) :].strip())
-    for ev in events:
-        if ev.turn != latest_turn:
-            continue
+    for ev in _slice_turn_events(events, latest_turn):
         content = _surface_event_text(ev)
         if content.startswith(USER_STEER_PREFIX):
             note = content[len(USER_STEER_PREFIX) :].strip()

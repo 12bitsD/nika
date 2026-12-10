@@ -1449,3 +1449,142 @@ async def test_real_wish_turn_requeues_followup_and_binds_active_task(
                     await sched.close()
     finally:
         await storage.close()
+
+
+async def test_long_session_telemetry_projects_only_target_turn_slice(
+    tmp_path: Path,
+) -> None:
+    from nextloop import EventType, NewEvent, SurfaceOp
+
+    from nika.message_context import USER_STEER_PREFIX
+    from nika.team_ops import (
+        _extract_user_interventions,
+        _group_turns_with_tools,
+        extract_turn_telemetry,
+        format_child_report_with_receipt,
+        format_execution_receipt,
+    )
+
+    store = build_ledger_store(tmp_path / "long_sess.db").store
+    sid = "sess_long_perf"
+    epoch, seq, _ = await store.attach_writer(sid, force=True)
+    drafts = []
+    for t in range(1, 41):
+        drafts.append(NewEvent(EventType.TURN_START, t, 0))
+        steer = f"{USER_STEER_PREFIX}\n旧插话" if t == 3 else f"task {t}"
+        if t == 40:
+            steer = f"{USER_STEER_PREFIX}\n最新插话只改 A"
+        drafts.append(
+            NewEvent(
+                EventType.USER_MESSAGE,
+                t,
+                0,
+                surface_op=SurfaceOp.APPEND,
+                payload={"message": {"role": "user", "content": steer}},
+            )
+        )
+        for s in range(1, 13):
+            cid = f"c_{t}_{s}"
+            tool = "edit" if s == 2 else "bash"
+            args = (
+                {"path": f"src/m_{t}.py", "old_text": "a", "new_text": "b"}
+                if tool == "edit"
+                else {"command": f"echo {s}"}
+            )
+            bad = t == 40 and s == 12
+            drafts.append(NewEvent(EventType.STEP_START, t, s))
+            drafts.append(
+                NewEvent(
+                    EventType.TOOL_CALL,
+                    t,
+                    s,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": cid,
+                        "name": tool,
+                        "arguments": json.dumps(args),
+                    },
+                )
+            )
+            drafts.append(
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    t,
+                    s,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": cid,
+                        "outcome": {
+                            "kind": "completed",
+                            "content": "rc=1" if bad else "ok " * 500,
+                            "is_error": bad,
+                        },
+                    },
+                )
+            )
+        if t == 40:
+            drafts.append(
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    t,
+                    3,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "message": {
+                            "role": "user",
+                            "content": f"{USER_STEER_PREFIX}\n最新插话只改 A",
+                        }
+                    },
+                )
+            )
+        drafts.append(NewEvent(EventType.TURN_END, t, 13))
+    await store.append(sid, epoch, seq + 1, drafts)
+    events = list(await store.load_surface(sid))
+    try:
+        expected_latest = format_execution_receipt(
+            extract_turn_telemetry(events, turn=40)
+        )
+        assert "steps=12" in expected_latest
+        assert "bash_nonzero" in expected_latest or "rc=1" in expected_latest
+        assert "m_40.py" in expected_latest and "m_39.py" not in expected_latest
+        assert _extract_user_interventions("task 40", events) == [
+            "最新插话只改 A"
+        ]
+
+        settled = TaskRecord(
+            task_id="t_perf_40",
+            session_id=sid,
+            parent_task_id=None,
+            origin_event_id="ev_40",
+            origin_call_id=None,
+            thread_key="web:perf",
+            kind=TaskKind.DISPATCH,
+            specialist="coder",
+            depth=0,
+            status=TaskStatus.DONE,
+            report_status=None,
+            prompt="task 40",
+            reply_target=None,
+            summary="ok",
+            final_message_id="fm_40",
+            created_at="2026-12-10T00:00:00Z",
+            updated_at="2026-12-10T00:00:00Z",
+        )
+        t0 = time.perf_counter()
+        for _ in range(30):
+            rep = await format_child_report_with_receipt(
+                store, SpecialistId.CODER, settled
+            )
+        avg_ms = (time.perf_counter() - t0) / 30 * 1000
+        assert expected_latest in rep.content
+        assert "最新插话只改 A" in rep.content
+        assert avg_ms < 5.0, f"report took {avg_ms:.2f}ms"
+
+        t0 = time.perf_counter()
+        grouped = _group_turns_with_tools(events)
+        group_ms = (time.perf_counter() - t0) * 1000
+        assert len(grouped) == 40
+        assert grouped[-1][4] == expected_latest
+        assert group_ms < 25.0, f"group took {group_ms:.2f}ms"
+    finally:
+        store.close()
