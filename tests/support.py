@@ -129,6 +129,8 @@ class AckModelProvider:
     ) -> ModelResponse:
         del attempt, cancel
         last = request.messages[-1].content or ""
+        if last.startswith("Available Skills:\n"):
+            last = last.split("\n\n", 1)[-1]
         if last.startswith("[RuntimeContext:"):
             last = last.split("\n", 1)[-1]
         if last.startswith("[MessageContext]"):

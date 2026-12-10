@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import TYPE_CHECKING
 
 from starlette.requests import Request
@@ -12,7 +13,10 @@ from starlette.routing import Route
 from .http_auth import _require_web_auth
 from .http_errors import ERR_INVALID_JSON, ERR_PAYLOAD_TOO_LARGE
 from .skill_admin import SkillAdmin
+from .skill_install import _redact_text
 from .webhook_ingress import _parse_json_object, _read_bounded_body
+
+logger = logging.getLogger(__name__)
 
 _MAX_SKILL_JSON_BYTES = 16 * 1024
 _ALLOWED_TOGGLE_KEYS = frozenset({"name", "role", "enabled"})
@@ -93,16 +97,22 @@ class SkillSettingsApi:
                 enabled=enabled,
             )
         except (ValueError, KeyError) as exc:
-            return JSONResponse(
-                {"ok": False, "error": str(exc)}, status_code=400
-            )
+            msg = _redact_text(str(exc), admin.home_dir)
+            return JSONResponse({"ok": False, "error": msg}, status_code=400)
         except PermissionError as exc:
-            return JSONResponse(
-                {"ok": False, "error": str(exc)}, status_code=403
-            )
+            msg = _redact_text(str(exc), admin.home_dir)
+            return JSONResponse({"ok": False, "error": msg}, status_code=403)
         except OSError as exc:
+            logger.warning("POST /api/skills/toggle failed: %s", exc)
             return JSONResponse(
-                {"ok": False, "error": str(exc)}, status_code=500
+                {
+                    "ok": False,
+                    "error": (
+                        "Failed to persist skill configuration: "
+                        f"{exc.strerror or 'I/O error'}"
+                    ),
+                },
+                status_code=500,
             )
         snap = await asyncio.to_thread(admin.snapshot)
         return JSONResponse(snap)

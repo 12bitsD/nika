@@ -21,6 +21,7 @@ export class SkillSettingsController {
     this.doc = doc;
     this.hooks = hooks;
     this.els = {};
+    this._seq = 0;
     Object.entries(SKILL_IDS).forEach(([key, id]) => {
       this.els[key] = els[key] || doc.getElementById(id);
     });
@@ -39,7 +40,11 @@ export class SkillSettingsController {
     this.els.status.classList.toggle('err-text', isError);
   }
 
-  async toggle(name, role, enabled) {
+  async toggle(name, role, enabled, input) {
+    const seq = ++this._seq;
+    if (input) {
+      input.disabled = true;
+    }
     const r = await this.hooks
       .api('/api/skills/toggle', {
         method: 'POST',
@@ -47,15 +52,20 @@ export class SkillSettingsController {
         body: JSON.stringify({ name, role, enabled }),
       })
       .catch(() => null);
+    if (seq !== this._seq) {
+      return;
+    }
     const data = r ? await r.json().catch(() => ({})) : {};
     if (!r || !r.ok || !data.ok) {
       const reason = data.error || String(r?.status || '网络错误');
-      this.setStatus('切换失败: ' + reason, true);
-      await this.load();
+      const loadSeq = await this.load({ keepStatus: true });
+      if (loadSeq === this._seq) {
+        this.setStatus('切换失败: ' + reason, true);
+      }
       return;
     }
     this.render(data);
-    this.setStatus('已更新，新会话立即生效。');
+    this.setStatus('已更新，下一轮对话生效。');
   }
 
   renderRoleCheckbox(skill, role) {
@@ -66,7 +76,7 @@ export class SkillSettingsController {
     const input = this.doc.createElement('input');
     input.type = 'checkbox';
     input.checked = checked;
-    input.disabled = invalid || missing.length > 0;
+    input.disabled = !checked && (invalid || missing.length > 0);
     input.dataset.skill = skill.name;
     input.dataset.role = role;
     let tip = invalid
@@ -84,7 +94,7 @@ export class SkillSettingsController {
       input.title = tip;
     }
     input.onchange = () => {
-      void this.toggle(skill.name, role, Boolean(input.checked));
+      void this.toggle(skill.name, role, Boolean(input.checked), input);
     };
     label.appendChild(input);
     label.appendChild(makeEl(this.doc, 'span', '', ' ' + role));
@@ -107,6 +117,11 @@ export class SkillSettingsController {
     }
     if (skill.error) {
       row.appendChild(makeEl(this.doc, 'div', 'err-text', skill.error));
+    }
+    if (skill.shadow_error) {
+      row.appendChild(
+        makeEl(this.doc, 'div', 'im-check-hint', '⚠ ' + skill.shadow_error),
+      );
     }
     if (skill.warning) {
       row.appendChild(makeEl(this.doc, 'div', 'im-check-hint', '⚠ ' + skill.warning));
@@ -134,6 +149,16 @@ export class SkillSettingsController {
         ),
       );
     }
+    if (data.scan_error) {
+      box.appendChild(
+        makeEl(
+          this.doc,
+          'div',
+          'im-check-row fail',
+          '技能目录读取警告: ' + data.scan_error,
+        ),
+      );
+    }
     if (!skills.length) {
       box.appendChild(makeEl(this.doc, 'div', 'muted', '暂无技能'));
       return;
@@ -143,16 +168,25 @@ export class SkillSettingsController {
     });
   }
 
-  async load() {
-    this.setStatus('正在加载技能目录…');
+  async load({ keepStatus = false } = {}) {
+    const seq = ++this._seq;
+    if (!keepStatus) {
+      this.setStatus('正在加载技能目录…');
+    }
     const r = await this.hooks.api('/api/skills').catch(() => null);
+    if (seq !== this._seq) {
+      return seq;
+    }
     const data = r ? await r.json().catch(() => ({})) : {};
     if (!r || !r.ok || !data.ok) {
       const reason = data.error || String(r?.status || '网络错误');
       this.setStatus('加载失败: ' + reason, true);
-      return;
+      return seq;
     }
     this.render(data);
-    this.setStatus('勾选后立即对新会话生效；安装新技能请让 main 使用 skill_manage。');
+    if (!keepStatus) {
+      this.setStatus('勾选后下一轮对话生效；安装新技能请让 main 使用 skill_manage。');
+    }
+    return seq;
   }
 }

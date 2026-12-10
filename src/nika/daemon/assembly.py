@@ -724,19 +724,10 @@ def _assemble_serve_tool_runtime(
     return runtime
 
 
-def _apply_boot_grants(
-    runtime: NikaToolRuntime,
-    cfg: NikaConfig,
-    *,
-    skill_admin: SkillAdmin | None = None,
-) -> None:
+def _apply_boot_grants(runtime: NikaToolRuntime, cfg: NikaConfig) -> None:
     """Apply persisted grants once all tools (and orchestration) register."""
     store = ToolGrantStore(cfg.runtime.home_dir / "tool_grants.toml")
-    apply_tool_grants(
-        runtime,
-        store,
-        on_change=skill_admin.refresh if skill_admin is not None else None,
-    )
+    apply_tool_grants(runtime, store)
 
 
 def _serve_available_tool_names(runtime: NikaToolRuntime) -> frozenset[str]:
@@ -785,6 +776,9 @@ def _load_serve_packs(
         home_dir=cfg.runtime.home_dir if cfg is not None else None,
         workspace_roots=cfg.workspace.roots if cfg is not None else (),
         scratch_root=cfg.workspace.scratch_root if cfg is not None else None,
+        attachments_dir=(
+            cfg.runtime.attachments_dir if cfg is not None else None
+        ),
     )
     admin.bind(
         narrowed,
@@ -855,13 +849,15 @@ def build_configured_serve_runtime(
     callback_http: httpx.AsyncClient,
     lark_cli_available: bool | None = None,
     feishu_doc_transport: FeishuDocTransport | None = None,
+    skill_admin: SkillAdmin | None = None,
 ) -> ConfiguredServeRuntime:
     wiki_registry = WikiRegistry(cfg.wikis) if cfg.wikis else None
-    skill_admin = SkillAdmin(
+    admin = skill_admin or SkillAdmin(
         repo_root=repo_root,
         home_dir=cfg.runtime.home_dir,
         workspace_roots=cfg.workspace.roots,
         scratch_root=cfg.workspace.scratch_root,
+        attachments_dir=cfg.runtime.attachments_dir,
     )
     runtime = _assemble_serve_tool_runtime(
         cfg=cfg,
@@ -873,12 +869,10 @@ def build_configured_serve_runtime(
         callback_http=callback_http,
         lark_cli_available=lark_cli_available,
         feishu_doc_transport=feishu_doc_transport,
-        skill_admin=skill_admin,
+        skill_admin=admin,
     )
-    packs = _load_serve_packs(
-        repo_root, runtime, cfg, skill_admin=skill_admin
-    )
-    register_skill_admin(runtime, admin=skill_admin)
+    packs = _load_serve_packs(repo_root, runtime, cfg, skill_admin=admin)
+    register_skill_admin(runtime, admin=admin)
     specialist_tools = _serve_specialist_tools(cfg, runtime)
     specialist_mcp_configs = {
         name: build_nextloop_mcp_configs(
@@ -893,5 +887,5 @@ def build_configured_serve_runtime(
         packs=packs,
         specialist_tools=specialist_tools,
         specialist_mcp_configs=specialist_mcp_configs,
-        skill_admin=skill_admin,
+        skill_admin=admin,
     )

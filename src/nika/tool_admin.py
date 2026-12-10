@@ -11,6 +11,7 @@ Spec / Ownership:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -332,7 +333,9 @@ def register_tool_admin(
 ) -> None:
     """Register the self-service `tool_manage` tool onto runtime."""
 
-    def _handle(args: Mapping[str, Any], ctx: ToolContext) -> Completed:
+    async def _handle(
+        args: Mapping[str, Any], ctx: ToolContext
+    ) -> Completed:
         role = _authorize_target(runtime, ctx, args)
         if isinstance(role, Completed):
             return role
@@ -344,8 +347,8 @@ def register_tool_admin(
             return Completed(f"Unknown tool: {tool}", is_error=True)
         updated = store.update(role=role, action=action, tool=tool)
         _apply_runtime_change(runtime, role=role, action=action, tool=tool)
-        if on_change is not None:
-            on_change()
+        if on_change is not None and action in ("grant", "revoke"):
+            await asyncio.to_thread(on_change)
         return Completed(
             f"{action} {tool} for '{role}' ok "
             f"(tools={sorted(updated.tools)}, pinned={sorted(updated.pinned)}); "

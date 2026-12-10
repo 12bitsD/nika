@@ -483,9 +483,7 @@ async def serve_async(
                     ),
                 )
             )
-            _apply_boot_grants(
-                runtime, cfg, skill_admin=configured.skill_admin
-            )
+            _apply_boot_grants(runtime, cfg)
             if configured.skill_admin is not None:
                 configured.skill_admin.rebind(packs=packs, runtime=runtime)
                 configured.skill_admin.refresh()
@@ -615,6 +613,7 @@ async def serve_async(
                             lark_cli_available=(
                                 runtime_hooks.lark_cli_available()
                             ),
+                            skill_admin=configured.skill_admin,
                         )
                         next_resolver: Callable[[str], ModelProvider] | None = (
                             None
@@ -670,22 +669,23 @@ async def serve_async(
                         next_configured.specialist_mcp_configs
                     )
                     sched._register_orchestration_tools()
-                    _apply_boot_grants(
-                        deps.runtime,
-                        next_cfg,
-                        skill_admin=next_configured.skill_admin,
+                    _apply_boot_grants(deps.runtime, next_cfg)
+                    deps.skill_roots = (
+                        spec.repo / "skills",
+                        next_cfg.runtime.home_dir / "skills",
                     )
-                    if next_configured.skill_admin is not None:
-                        next_configured.skill_admin.rebind(
-                            packs=deps.packs, runtime=deps.runtime
+                    admin = next_configured.skill_admin
+                    if admin is not None:
+                        admin.rebind(
+                            packs=deps.packs,
+                            runtime=deps.runtime,
+                            repo_root=spec.repo,
+                            home_dir=next_cfg.runtime.home_dir,
+                            workspace_roots=next_cfg.workspace.roots,
+                            scratch_root=next_cfg.workspace.scratch_root,
+                            attachments_dir=next_cfg.runtime.attachments_dir,
                         )
-                        next_configured.skill_admin.refresh()
-                    if server is not None:
-                        object.__setattr__(
-                            server._deps,
-                            "skill_admin",
-                            next_configured.skill_admin,
-                        )
+                        admin.refresh()
                     sched.set_tool_disclosure(next_cfg.runtime.tool_disclosure)
                     resources.active_provider = next_provider
                     resources.provider_http = next_http

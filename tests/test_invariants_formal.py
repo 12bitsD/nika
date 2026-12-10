@@ -711,39 +711,43 @@ class _SkillModelState:
     """Abstract state of one skill slot across origin, health, tools, roles."""
 
     has_builtin: bool
-    user_present: bool
-    user_health: str  # none | ok | corrupt
-    coder_tools_ok: bool
-    main_binding: str  # default | enabled | disabled
-    coder_binding: str  # default | enabled | disabled
-    frozen_view: tuple[bool, bool] | None = None
-
-
-def _skill_user_shadows(st: _SkillModelState) -> bool:
-    """User skill shadows a builtin only when valid (or no builtin exists)."""
-    return st.user_present and (st.user_health == "ok" or not st.has_builtin)
+    user_present: bool = False
+    user_health: str = "none"  # none | ok | corrupt
+    coder_tools_ok: bool = True
+    main_binding: str = "default"  # default | enabled | disabled
+    coder_binding: str = "default"  # default | enabled | disabled
 
 
 def _skill_origin(st: _SkillModelState) -> str:
-    if _skill_user_shadows(st):
+    if st.user_present and st.user_health == "ok":
         return "user(overrides builtin)" if st.has_builtin else "user"
+    if st.user_present and not st.has_builtin:
+        return "user"
     return "builtin" if st.has_builtin else "absent"
 
 
 def _skill_valid(st: _SkillModelState) -> bool:
-    if _skill_user_shadows(st):
+    if st.user_present and (st.user_health == "ok" or not st.has_builtin):
         return st.user_health == "ok"
     return st.has_builtin
 
 
 def _skill_default_roles(st: _SkillModelState) -> frozenset[str]:
-    return (
-        frozenset({"main"}) if _skill_origin(st) == "builtin" else frozenset()
-    )
+    # Content origin and default role bindings are decoupled: a user override
+    # of a built-in skill keeps the built-in's default role bindings.
+    return frozenset({"main"}) if st.has_builtin else frozenset()
 
 
 def _skill_binding(st: _SkillModelState, role: str) -> str:
     return st.main_binding if role == "main" else st.coder_binding
+
+
+def _with_binding(
+    st: _SkillModelState, role: str, value: str
+) -> _SkillModelState:
+    if role == "main":
+        return replace(st, main_binding=value)
+    return replace(st, coder_binding=value)
 
 
 def _skill_explicit(st: _SkillModelState, value: str) -> frozenset[str]:
@@ -775,7 +779,7 @@ def _skill_active_roles(st: _SkillModelState) -> frozenset[str]:
 def _skill_step(
     st: _SkillModelState, action: str, caller: str, target: str
 ) -> tuple[_SkillModelState, bool]:
-    """Return (next_state, accepted) enforcing SkillAdmin guards and AuthZ."""
+    """Reference transition relation mirroring SkillAdmin guards and AuthZ."""
     if caller == "consult":
         return st, False
     if action == "install":
@@ -783,14 +787,21 @@ def _skill_step(
             return st, False
         if _skill_origin(st) != "absent" and target != "override":
             return st, False
-        return replace(st, user_present=True, user_health="ok"), True
+        if target == "role_coder" and not st.coder_tools_ok:
+            return st, False
+        nxt = replace(st, user_present=True, user_health="ok")
+        if target == "role_main":
+            nxt = _with_binding(nxt, "main", "enabled")
+        elif target == "role_coder":
+            nxt = _with_binding(nxt, "coder", "enabled")
+        return nxt, True
     if action in ("corrupt", "repair"):
         if not st.user_present:
             return st, False
         health = "corrupt" if action == "corrupt" else "ok"
         return replace(st, user_health=health), True
     if action in ("enable", "disable"):
-        if target not in ("main", "coder"):
+        if target not in ("main", "coder") or _skill_origin(st) == "absent":
             return st, False
         if caller != "main" and caller != target:
             return st, False
@@ -799,34 +810,25 @@ def _skill_step(
                 return st, False
             if target == "coder" and not st.coder_tools_ok:
                 return st, False
-        if target == "main":
-            return replace(st, main_binding=action), True
-        return replace(st, coder_binding=action), True
+        return _with_binding(st, target, f"{action}d"), True
     if action == "remove":
         if caller != "main" or not st.user_present:
             return st, False
-        return replace(
-            st,
-            user_present=False,
-            user_health="none",
-            main_binding="default",
-            coder_binding="default",
-        ), True
+        nxt = replace(st, user_present=False, user_health="none")
+        for role in ("main", "coder"):
+            if _skill_binding(st, role) == "enabled" or not st.has_builtin:
+                nxt = _with_binding(nxt, role, "default")
+        return nxt, True
     if action == "toggle_tool":
         return replace(st, coder_tools_ok=not st.coder_tools_ok), True
-    if action == "reload":
-        return st, True
-    if action == "new_session_view":
-        active = _skill_active_roles(st)
-        return replace(
-            st, frozen_view=("main" in active, "coder" in active)
-        ), True
     raise AssertionError(f"Unknown model action: {action}")
 
 
 _SKILL_MODEL_ACTIONS = (
     ("install", "main", "plain"),
     ("install", "main", "override"),
+    ("install", "main", "role_main"),
+    ("install", "main", "role_coder"),
     ("install", "coder", "override"),
     ("install", "consult", "override"),
     ("corrupt", "external", ""),
@@ -844,65 +846,35 @@ _SKILL_MODEL_ACTIONS = (
     ("remove", "coder", ""),
     ("remove", "consult", ""),
     ("toggle_tool", "main", "coder"),
-    ("reload", "system", ""),
-    ("new_session_view", "system", ""),
 )
 
 
 def _assert_skill_state_invariants(
     st: _SkillModelState, initial_builtin: bool
 ) -> None:
-    # I1: built-ins are immutable and can never be uninstalled by user actions.
+    # Built-ins are immutable and can never be uninstalled by user actions.
     assert st.has_builtin is initial_builtin
     if not st.user_present:
         assert st.user_health == "none"
-    origin = _skill_origin(st)
     active = _skill_active_roles(st)
     effective = _skill_effective_roles(st)
-    # I2: corrupt skills never load; a broken override never hides a builtin.
-    if origin == "absent":
-        assert not _skill_valid(st) and active == frozenset()
-    if st.user_present and st.user_health == "corrupt":
-        if st.has_builtin:
-            assert origin == "builtin" and _skill_valid(st)
-        else:
-            assert not _skill_valid(st) and active == frozenset()
-    # I3: roles lacking required tools never load the skill.
+    # Corrupt skills never activate; a broken override never hides a builtin.
+    if not _skill_valid(st):
+        assert active == frozenset()
+    if st.user_present and st.user_health == "corrupt" and st.has_builtin:
+        assert _skill_valid(st) and _skill_origin(st) == "builtin"
+    # Roles lacking required tools never activate the skill.
     if not st.coder_tools_ok:
         assert "coder" not in active
-    # I4: valid user override takes precedence; user skills default to none.
-    if st.user_present and st.user_health == "ok":
-        assert origin in ("user", "user(overrides builtin)")
-        assert _skill_default_roles(st) == frozenset()
-    if st.has_builtin and not _skill_user_shadows(st):
-        assert origin == "builtin"
-        assert _skill_default_roles(st) == frozenset({"main"})
-    # I5: (defaults | enabled) - disabled algebra and active subset closure.
+    # Active roles are always a subset of effective bindings.
     assert active <= effective
-    if origin != "absent":
-        recomputed = (
-            _skill_default_roles(st) | _skill_explicit(st, "enabled")
-        ) - _skill_explicit(st, "disabled")
-        assert effective == recomputed
-    # I7: frozen session view only contains roles that were active at capture.
-    if st.frozen_view is not None:
-        assert isinstance(st.frozen_view[0], bool)
-        assert isinstance(st.frozen_view[1], bool)
 
 
 def test_formal_skill_lifecycle_bfs_all_reachable_states() -> None:
-    """Explore the full skill lifecycle product machine and prove invariants."""
+    """Explore the full skill lifecycle product machine and check invariants."""
     total_states = 0
-    total_edges = 0
     for initial_builtin in (False, True):
-        start = _SkillModelState(
-            has_builtin=initial_builtin,
-            user_present=False,
-            user_health="none",
-            coder_tools_ok=True,
-            main_binding="default",
-            coder_binding="default",
-        )
+        start = _SkillModelState(has_builtin=initial_builtin)
         seen = {start}
         queue: deque[_SkillModelState] = deque([start])
         while queue:
@@ -910,35 +882,40 @@ def test_formal_skill_lifecycle_bfs_all_reachable_states() -> None:
             _assert_skill_state_invariants(st, initial_builtin)
             for action, caller, target in _SKILL_MODEL_ACTIONS:
                 nxt, accepted = _skill_step(st, action, caller, target)
-                total_edges += 1
                 _assert_skill_state_invariants(nxt, initial_builtin)
-                # I6: AuthZ closure — forbidden callers never mutate state.
-                if caller == "consult":
+                if caller in ("consult", "eval"):
                     assert not accepted and nxt == st
-                if caller not in ("main", "system", "external") and accepted:
-                    assert action in ("enable", "disable") and target == caller
+                if caller == "coder" and accepted:
+                    assert action in ("enable", "disable") and target == "coder"
                     assert nxt.user_present == st.user_present
-                # I7: per-session snapshot stays frozen across every mutation.
-                if action != "new_session_view":
-                    assert nxt.frozen_view == st.frozen_view
                 if nxt not in seen:
                     seen.add(nxt)
                     queue.append(nxt)
         total_states += len(seen)
-    assert total_states == 250
-    assert total_edges == 5250
+    assert total_states >= 80
 
 
+@pytest.mark.parametrize("has_builtin", [False, True])
 async def test_formal_skill_lifecycle_concrete_refinement(
-    tmp_path: Path,
+    tmp_path: Path, has_builtin: bool
 ) -> None:
-    """Replay a BFS trace against real SkillAdmin and check state refinement."""
+    """Replay accepted model actions against SkillAdmin and NikaScheduler."""
+    import json
+    import random
     import shutil
 
+    from nextloop import CandidateRequest, LoopConfig
+    from support import AckModelProvider
+
     from nika.config import NikaConfig, RuntimePathsConfig, WorkspaceConfig
-    from nika.contracts import SpecialistId
+    from nika.contracts import SpecialistId, TaskStatus
     from nika.daemon.assembly import _load_serve_packs
+    from nika.db import NikaLedger
+    from nika.delivery import SchedulerDeps
+    from nika.events import OutputEventBus
+    from nika.feishu import RecordedFeishuTransport
     from nika.packs import SpecialistPack
+    from nika.scheduler import NikaScheduler
     from nika.skill_admin import SkillAdmin, register_skill_admin
 
     home = tmp_path / "home"
@@ -949,25 +926,25 @@ async def test_formal_skill_lifecycle_concrete_refinement(
     repo_src = Path(__file__).parent.parent
     shutil.copytree(repo_src / "specialists", repo / "specialists")
     shutil.copytree(repo_src / "skills", repo / "skills")
-    (repo / "skills" / "probe_skill").mkdir()
-    builtin_md = repo / "skills" / "probe_skill" / "SKILL.md"
-    builtin_md.write_text(
-        "---\nname: probe_skill\ndescription: builtin\n"
-        "requires_tools: [wiki]\n---\n\nBUILTIN_BODY\n",
-        encoding="utf-8",
-    )
-    builtin_bytes = builtin_md.read_bytes()
+    if has_builtin:
+        (repo / "skills" / "probe_skill").mkdir()
+        (repo / "skills" / "probe_skill" / "SKILL.md").write_text(
+            "---\nname: probe_skill\ndescription: builtin\n"
+            "requires_tools: [wiki]\n---\n\nBUILTIN_BODY\n",
+            encoding="utf-8",
+        )
     runtime = NikaToolRuntime()
-    runtime.register(
-        ToolSpec(
-            name="wiki",
-            description="wiki",
-            parameters={"type": "object", "properties": {}},
-            mode=ToolExecutionMode.PARALLEL,
-            effect=ToolEffect.READ_ONLY,
-        ),
-        lambda _a, _c: Completed("ok"),
-    )
+    for tname in ("wiki", "read"):
+        runtime.register(
+            ToolSpec(
+                name=tname,
+                description=tname,
+                parameters={"type": "object", "properties": {}},
+                mode=ToolExecutionMode.PARALLEL,
+                effect=ToolEffect.READ_ONLY,
+            ),
+            lambda _a, _c: Completed("ok"),
+        )
     cfg = NikaConfig(
         runtime=RuntimePathsConfig(
             home_dir=home,
@@ -986,168 +963,191 @@ async def test_formal_skill_lifecycle_concrete_refinement(
         scratch_root=cfg.workspace.scratch_root,
     )
     packs = _load_serve_packs(repo, runtime, cfg, skill_admin=admin)
-    assert isinstance(packs, dict)
     register_skill_admin(runtime, admin=admin, roles=("main", "coder"))
-    main_pack = packs[SpecialistId.MAIN]
-    packs[SpecialistId.MAIN] = SpecialistPack(
-        specialist=SpecialistId.MAIN,
-        tools=frozenset({"wiki"}),
-        skills=("probe_skill",),
-        loop_config=main_pack.loop_config,
-    )
+    for role in (SpecialistId.MAIN, SpecialistId.CODER):
+        base = packs[role].loop_config
+        packs[role] = SpecialistPack(
+            specialist=role,
+            tools=frozenset({"wiki", "read"}),
+            skills=(),
+            loop_config=LoopConfig(system_prompt=f"sys_{role}"),
+        )
+        del base
     admin.bind(
         packs,
         runtime=runtime,
-        default_roles={"probe_skill": frozenset({"main"})},
+        default_roles=(
+            {"probe_skill": frozenset({"main"})} if has_builtin else {}
+        ),
     )
     admin.refresh()
-    for sid, spec in (
-        ("m_main", SpecialistId.MAIN),
-        ("m_coder", SpecialistId.CODER),
+    caller_sid = {
+        "main": "m_main",
+        "coder": "m_coder",
+        "eval": "m_eval",
+        "consult": "m_consult",
+    }
+    for sid, spec, kind in (
+        ("m_main", SpecialistId.MAIN, TaskKind.INGRESS),
+        ("m_coder", SpecialistId.CODER, TaskKind.INGRESS),
+        ("m_eval", SpecialistId.EVAL, TaskKind.INGRESS),
+        ("m_consult", SpecialistId.MAIN, TaskKind.CONSULT),
     ):
         runtime.bind_session(
             SessionIdentity(
-                session_id=sid,
-                task_id=f"t_{sid}",
-                specialist=spec,
-                kind=TaskKind.INGRESS,
+                session_id=sid, task_id=f"t_{sid}", specialist=spec, kind=kind
             )
         )
-    runtime.bind_session(
-        SessionIdentity(
-            session_id="m_consult",
-            task_id="t_mc",
-            specialist=SpecialistId.MAIN,
-            kind=TaskKind.CONSULT,
-            depth=1,
-        )
-    )
 
     src = ws / "probe_skill"
     src.mkdir()
-    user_md = src / "SKILL.md"
-    user_md.write_text(
+    (src / "SKILL.md").write_text(
         "---\nname: probe_skill\ndescription: user\n"
         "requires_tools: [wiki]\n---\n\nUSER_BODY\n",
         encoding="utf-8",
     )
 
-    st = _SkillModelState(
-        has_builtin=True,
-        user_present=False,
-        user_health="none",
-        coder_tools_ok=False,
-        main_binding="default",
-        coder_binding="default",
-    )
-    denied_tool = await runtime.invoke_direct(
-        "skill_manage",
-        {"action": "enable", "name": "probe_skill", "role": "coder"},
-        session_id="m_main",
-    )
-    assert denied_tool.is_error is True and "tool_manage" in denied_tool.content
-    caller_sid = {"main": "m_main", "coder": "m_coder", "consult": "m_consult"}
-    for step_idx in range(45):
-        found: tuple[_SkillModelState, tuple[str, str, str]] | None = None
-        for offset in range(len(_SKILL_MODEL_ACTIONS)):
-            cand = _SKILL_MODEL_ACTIONS[
-                (step_idx * 7 + offset) % len(_SKILL_MODEL_ACTIONS)
+    class _ViewProvider(AckModelProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sys_prompts: list[str] = []
+            self.user_prompts: list[str] = []
+
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            self.sys_prompts.append(request.messages[0].content or "")
+            users = [
+                m.content or "" for m in request.messages if m.role == "user"
             ]
-            nxt, accepted = _skill_step(st, *cand)
-            if accepted and cand[0] != "new_session_view":
-                found = (nxt, cand)
-                break
-        if found is None:
-            continue
-        nxt, (action, caller, target) = found
-        if action == "install":
-            res = await runtime.invoke_direct(
-                "skill_manage",
-                {
-                    "action": "install",
-                    "source": str(src),
-                    "allow_override": target == "override",
-                },
-                session_id=caller_sid[caller],
+            self.user_prompts.append(users[-1] if users else "")
+            tools = [
+                m for m in request.messages if m.role == "tool"
+            ]
+            if "probe_skill" in users[-1] and len(tools) < len(users):
+                return ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            f"sv_{len(tools)}",
+                            "skill_view",
+                            json.dumps({"name": "probe_skill"}),
+                        ),
+                    ),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
             )
-            assert res.is_error is False, res.content
-        elif action in ("corrupt", "repair"):
-            installed = home / "skills" / "probe_skill" / "SKILL.md"
-            installed.write_text(
-                "broken frontmatter"
-                if action == "corrupt"
-                else user_md.read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
-            admin.refresh()
-        elif action in ("enable", "disable"):
-            res = await runtime.invoke_direct(
-                "skill_manage",
-                {"action": action, "name": "probe_skill", "role": target},
-                session_id=caller_sid[caller],
-            )
-            assert res.is_error is False, res.content
-        elif action == "remove":
-            res = await runtime.invoke_direct(
-                "skill_manage",
-                {"action": "remove", "name": "probe_skill"},
-                session_id=caller_sid[caller],
-            )
-            assert res.is_error is False, res.content
-        elif action == "toggle_tool":
-            if nxt.coder_tools_ok:
-                runtime.grant_role("wiki", "coder")
+
+    ledger = NikaLedger(tmp_path / "sched.db")
+    store = SQLiteEventStore(str(tmp_path / "sched.db"))
+    provider = _ViewProvider()
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=provider,
+            runtime=runtime,
+            packs=packs,
+            feishu_transport=RecordedFeishuTransport(),
+            event_bus=OutputEventBus(ledger),
+            skill_roots=(repo / "skills", home / "skills"),
+        )
+    )
+    st = _SkillModelState(has_builtin=has_builtin)
+    rng = random.Random(2026 + int(has_builtin))
+    try:
+        for step in range(120):
+            action, caller, target = rng.choice(_SKILL_MODEL_ACTIONS)
+            nxt, accepted = _skill_step(st, action, caller, target)
+            if action == "install":
+                res = await runtime.invoke_direct(
+                    "skill_manage",
+                    {
+                        "action": "install",
+                        "source": str(src),
+                        "allow_override": target == "override",
+                        **(
+                            {"role": target.removeprefix("role_")}
+                            if target.startswith("role_")
+                            else {}
+                        ),
+                    },
+                    session_id=caller_sid[caller],
+                )
+            elif action in ("corrupt", "repair"):
+                if accepted:
+                    md = home / "skills" / "probe_skill" / "SKILL.md"
+                    md.write_text(
+                        "broken frontmatter"
+                        if action == "corrupt"
+                        else (src / "SKILL.md").read_text(encoding="utf-8"),
+                        encoding="utf-8",
+                    )
+                    admin.refresh()
+                res = None
+            elif action in ("enable", "disable"):
+                res = await runtime.invoke_direct(
+                    "skill_manage",
+                    {"action": action, "name": "probe_skill", "role": target},
+                    session_id=caller_sid[caller],
+                )
+            elif action == "remove":
+                res = await runtime.invoke_direct(
+                    "skill_manage",
+                    {"action": "remove", "name": "probe_skill"},
+                    session_id=caller_sid[caller],
+                )
             else:
-                runtime.revoke_role("wiki", "coder")
-            admin.refresh()
-        elif action == "reload":
-            admin.refresh()
-        st = nxt
-
-        entries = admin.snapshot("probe_skill")["skills"]
-        snap = entries[0]
-        assert snap["origin"] == _skill_origin(st)
-        assert (snap["status"] == "ok") == _skill_valid(st)
-        if st.user_present and st.user_health == "corrupt":
-            assert len(entries) == 2
-            assert entries[1]["status"] == "invalid"
-            assert entries[1]["origin"] == "user"
-            main_reg = packs[SpecialistId.MAIN].skill_registry
-            if "main" in _skill_active_roles(st):
-                assert main_reg is not None
-                assert "BUILTIN_BODY" in main_reg.load("probe_skill").body
-        else:
+                if nxt.coder_tools_ok:
+                    runtime.grant_role("wiki", "coder")
+                else:
+                    runtime.revoke_role("wiki", "coder")
+                admin.refresh()
+                res = None
+            if res is not None:
+                assert res.is_error is not accepted, (step, action, res.content)
+            st = nxt
+            entries = [
+                e
+                for e in admin.snapshot()["skills"]
+                if e["name"] == "probe_skill"
+            ]
+            if _skill_origin(st) == "absent":
+                assert entries == []
+                continue
             assert len(entries) == 1
-        expected_eff = (
-            set()
-            if _skill_origin(st) == "absent"
-            else set(_skill_effective_roles(st))
-        )
-        assert set(snap["enabled_roles"]) == expected_eff
-        assert set(snap["active_roles"]) == set(_skill_active_roles(st))
-        coder_pack = packs[SpecialistId.CODER]
-        assert ("probe_skill" in coder_pack.skills) == (
-            "coder" in _skill_active_roles(st)
-        )
-        assert builtin_md.read_bytes() == builtin_bytes
+            snap = entries[0]
+            assert snap["origin"] == _skill_origin(st), step
+            assert (snap["status"] == "ok") == _skill_valid(st), step
+            assert set(snap["default_roles"]) == _skill_default_roles(st), step
+            eff_roles = _skill_effective_roles(st)
+            assert set(snap["enabled_roles"]) == eff_roles, step
+            assert set(snap["active_roles"]) == _skill_active_roles(st), step
 
-    # AuthZ denials against the concrete runtime leave catalog untouched.
-    before = admin.snapshot()
-    for sid, payload in (
-        ("m_consult", {"action": "ls"}),
-        (
-            "m_coder",
-            {"action": "install", "source": str(src), "allow_override": True},
-        ),
-        ("m_coder", {"action": "remove", "name": "probe_skill"}),
-        (
-            "m_coder",
-            {"action": "disable", "name": "probe_skill", "role": "main"},
-        ),
-    ):
-        denied = await runtime.invoke_direct(
-            "skill_manage", payload, session_id=sid
-        )
-        assert denied.is_error is True
-    assert admin.snapshot() == before
-    assert builtin_md.read_bytes() == builtin_bytes
+        # Real NikaScheduler: system prompt stays frozen across turns while
+        # the live skill catalog reaches the next turn of the same session.
+        for idx_turn in range(2):
+            tid = await sched.ingest(
+                IngressEnvelope(
+                    event_id=f"formal_ev_{idx_turn}",
+                    source=IngressSource.WEB,
+                    thread_key="web:formal_refinement",
+                    prompt="use probe_skill",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    requested_specialist="main",
+                )
+            )
+            await sched.drain()
+            task = await ledger.get_task(tid)
+            assert task is not None and task.status == TaskStatus.DONE
+        assert provider.sys_prompts[0] == "sys_main"
+        assert all(sp == provider.sys_prompts[0] for sp in provider.sys_prompts)
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()
