@@ -46,14 +46,15 @@ class FileWriteJournal:
         bucket = self._backups.get(task_id)
         if not bucket or target not in bucket:
             return
-        if data is None:
+        current = data
+        if current is None:
             if not target.is_file():
                 return
-            data = target.read_bytes()
+            current = target.read_bytes()
         prior = bucket[target]
         bucket[target] = _FileBackup(
             original=prior.original,
-            last_hash=_digest(data),
+            last_hash=_digest(current),
         )
 
     def discard(self, task_id: str) -> None:

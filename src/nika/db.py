@@ -1204,7 +1204,9 @@ class NikaLedger:
 
         return await self._run_write(_create)
 
-    async def enqueue_resident_followup(self, spec: ChildTaskSpec) -> TaskRecord:
+    async def enqueue_resident_followup(
+        self, spec: ChildTaskSpec
+    ) -> TaskRecord:
         """Queue a follow-up on the resident session and bind active_task_id."""
 
         def _create(conn: sqlite3.Connection) -> TaskRecord:
@@ -1421,7 +1423,9 @@ class NikaLedger:
                     qsql, (str(task.specialist), max(1, queue_limit))
                 ).fetchall()
                 queue = tuple(_row_to_queue_snapshot(r) for r in qrows)
-            return EnvelopeSnapshot(parent=parent, previous=previous, queue=queue)
+            return EnvelopeSnapshot(
+                parent=parent, previous=previous, queue=queue
+            )
 
         return await self._read_fast(_read)
 
