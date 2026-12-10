@@ -1341,6 +1341,36 @@ class NikaLedger:
             ),
         )
 
+    def _touch_thread_locked(
+        self,
+        thread_key: str,
+        now: str,
+        *,
+        source: str | None = None,
+        workspace: str | None = None,
+        focus_specialist: str | None = None,
+    ) -> None:
+        """Update thread metadata without hijacking threads.active_task_id."""
+        self._conn.execute(
+            "INSERT INTO threads("
+            "thread_key, source, workspace, active_task_id, updated_at, "
+            "focus_specialist"
+            ") VALUES (?, ?, ?, NULL, ?, ?) "
+            "ON CONFLICT(thread_key) DO UPDATE SET "
+            "workspace = COALESCE(excluded.workspace, threads.workspace), "
+            "archived_at = NULL, "
+            "updated_at = excluded.updated_at, "
+            "focus_specialist = COALESCE(?, threads.focus_specialist)",
+            (
+                thread_key,
+                source or "feishu",
+                workspace,
+                now,
+                focus_specialist or "main",
+                focus_specialist,
+            ),
+        )
+
     def _record_ingress_event_locked(
         self, envelope: IngressEnvelope, task_id: str, now: str
     ) -> None:
@@ -1425,6 +1455,7 @@ class NikaLedger:
         now: str,
         src: str,
         session_id: str | None = None,
+        bind_active: bool = True,
     ) -> TaskRecord:
         created = self._insert_task_locked(
             ChildTaskSpec(
@@ -1461,14 +1492,23 @@ class NikaLedger:
             if str(specialist) == WISH_SPECIALIST
             else str(specialist)
         )
-        self._bind_active_thread_locked(
-            envelope.thread_key,
-            created.task_id,
-            now,
-            source=src,
-            workspace=envelope.requested_workspace,
-            focus_specialist=focus,
-        )
+        if bind_active:
+            self._bind_active_thread_locked(
+                envelope.thread_key,
+                created.task_id,
+                now,
+                source=src,
+                workspace=envelope.requested_workspace,
+                focus_specialist=focus,
+            )
+        else:
+            self._touch_thread_locked(
+                envelope.thread_key,
+                now,
+                source=src,
+                workspace=envelope.requested_workspace,
+                focus_specialist=focus,
+            )
         return created
 
     def _accept_ingress_sync(
@@ -1519,6 +1559,16 @@ class NikaLedger:
         ).fetchone()
         if active_row is not None:
             active = _row_to_task(active_row)
+            if envelope.send_mode == "queue":
+                created = self._insert_ingress_locked(
+                    envelope,
+                    parse_specialist(str(agent_row["specialist"])),
+                    now=now,
+                    src=src,
+                    session_id=sid,
+                    bind_active=False,
+                )
+                return IngressDecision(IngressAction.START_NEW, created)
             self._record_ingress_event_locked(envelope, active.task_id, now)
             return IngressDecision(IngressAction.STEER_ACTIVE, active)
         status = str(agent_row["status"])
@@ -1646,6 +1696,91 @@ class NikaLedger:
             return created
 
         return await self._run_write(_create)
+
+    async def list_thread_queue(
+        self, thread_key: str, specialist: str, *, limit: int = 50
+    ) -> list[TaskRecord]:
+        """List queued human ingress rows scoped to thread + specialist."""
+        sql = (
+            "SELECT * FROM tasks WHERE thread_key = ? AND specialist = ? "
+            "AND status = 'queued' AND kind = 'ingress' "
+            "ORDER BY created_at ASC, rowid ASC LIMIT ?"
+        )
+
+        def _read(conn: sqlite3.Connection) -> list[TaskRecord]:
+            rows = conn.execute(
+                sql, (thread_key, specialist, max(1, min(limit, 200)))
+            ).fetchall()
+            return [_row_to_task(r) for r in rows]
+
+        return await self._read_fast(_read)
+
+    async def get_running_specialist_task(
+        self, thread_key: str, specialist: str
+    ) -> TaskRecord | None:
+        """Return the running non-consult task for thread + specialist."""
+
+        def _read(conn: sqlite3.Connection) -> TaskRecord | None:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE thread_key = ? AND specialist = ? "
+                "AND kind != 'consult' AND status = 'running' "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (thread_key, specialist),
+            ).fetchone()
+            return _row_to_task(row) if row is not None else None
+
+        return await self._run_write(_read)
+
+    async def update_queued_prompt(
+        self,
+        task_id: str,
+        *,
+        thread_key: str,
+        specialist: str,
+        prompt: str,
+    ) -> bool:
+        """CAS-edit a queued ingress prompt scoped to thread + specialist."""
+
+        def _update(conn: sqlite3.Connection) -> bool:
+            cur = conn.execute(
+                "UPDATE tasks SET prompt = ?, updated_at = ? "
+                "WHERE task_id = ? AND thread_key = ? AND specialist = ? "
+                "AND status = 'queued' AND kind = 'ingress'",
+                (prompt, utc_now(), task_id, thread_key, specialist),
+            )
+            return cur.rowcount > 0
+
+        return await self._run_write(_update)
+
+    async def supersede_queued_ingress(
+        self,
+        task_id: str,
+        *,
+        thread_key: str,
+        specialist: str,
+        marker: str,
+    ) -> TaskRecord | None:
+        """Atomically retire a queued ingress row once (edit/delete/steer)."""
+
+        def _update(conn: sqlite3.Connection) -> TaskRecord | None:
+            cur = conn.execute(
+                "UPDATE tasks SET status = ?, summary = ?, updated_at = ? "
+                "WHERE task_id = ? AND thread_key = ? AND specialist = ? "
+                "AND status = 'queued' AND kind = 'ingress'",
+                (
+                    TaskStatus.INTERRUPTED.value,
+                    marker,
+                    utc_now(),
+                    task_id,
+                    thread_key,
+                    specialist,
+                ),
+            )
+            if cur.rowcount == 0:
+                return None
+            return self._get_task_locked(task_id)
+
+        return await self._run_write(_update)
 
     async def get_latest_need_decision_task(
         self, thread_key: str
@@ -2015,7 +2150,20 @@ class NikaLedger:
                 )
             except sqlite3.IntegrityError:
                 return False
-            return cur.rowcount > 0
+            if cur.rowcount > 0:
+                now = utc_now()
+                conn.execute(
+                    "UPDATE threads SET active_task_id = ?, updated_at = ? "
+                    "WHERE thread_key = ("
+                    "  SELECT thread_key FROM tasks WHERE task_id = ?"
+                    ") AND (active_task_id IS NULL OR NOT EXISTS ("
+                    "  SELECT 1 FROM tasks r "
+                    "  WHERE r.task_id = threads.active_task_id "
+                    "  AND r.status = 'running'))",
+                    (task_id, now, task_id),
+                )
+                return True
+            return False
 
         return await self._run_write(_update)
 

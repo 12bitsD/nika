@@ -156,6 +156,7 @@ try {
           </div>
         </div>
 
+        <div id="queueBar" class="queue-bar hidden" aria-label="待发消息队列"></div>
         <form id="composeForm" class="studio-compose tty-compose">
           <div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="斜杠命令"></div>
           <div id="mentionMenu" class="slash-menu mention-menu hidden" role="listbox" aria-label="引用上下文"></div>
@@ -168,6 +169,7 @@ try {
               <textarea id="msgInput" rows="1" placeholder="向 Nika 发送消息… 输入 / 查看命令" aria-label="消息输入" aria-autocomplete="list" aria-controls="slashMenu" aria-expanded="false"></textarea>
             </div>
             <input id="fileInput" type="file" multiple class="hidden" />
+            <button type="button" id="sendModeToggle" class="send-mode-toggle" aria-pressed="false" title="发送模式">插话</button>
             <button type="button" id="stopBtn" class="icon-btn danger hidden" data-icon="stop" title="停止运行" aria-label="停止运行"></button>
             <button type="submit" id="sendBtn" class="icon-btn primary send-btn" data-icon="send" title="发送 (Enter)" aria-label="发送消息"></button>
           </div>

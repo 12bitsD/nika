@@ -637,6 +637,7 @@ export class ThreadNavigator {
     const { doc, feed, session, agentBar } = this.deps;
     return {
       onHistory: (data) => {
+        this.deps.onHistory?.(data);
         feed.setConnectionNotice?.('');
         feed.reset();
         this.deps.onExecutionMode?.(data.execution_mode || 'normal');
@@ -673,6 +674,7 @@ export class ThreadNavigator {
           agentBar.applyEvent(ev);
         }
         feed.applyEvent(ev);
+        this.deps.onEvent?.(ev);
       },
       onConnState: (text) => {
         byId(doc, IDS.connState).textContent = text;
