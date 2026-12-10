@@ -10,7 +10,9 @@ import os
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import warnings
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
@@ -262,8 +264,12 @@ def _cmd_status(
     memory_head: Callable[[Path | None], str] = _memory_git_head,
 ) -> int:
     """Print structured JSON runtime health: DB, usage, and memory."""
-    del env
-    cfg_path = Path(ns.config).expanduser() if ns.config else None
+    cfg_arg = str(getattr(ns, "config", "") or "").strip()
+    cfg_path = (
+        Path(cfg_arg).expanduser()
+        if cfg_arg
+        else _CliEnv(env).home.config_path
+    )
     cfg = load_nika_config(cfg_path)
     db_path = Path(ns.db).expanduser() if ns.db else cfg.runtime.db_path
     day = datetime.now(UTC).strftime("%Y-%m-%d")
@@ -300,11 +306,21 @@ def _cmd_status(
 def _cmd_auth(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     """Initialize or reset single-user Web/PWA auth.json (0o600)."""
     home = ensure_nika_home(Path(ns.home))
-    password = (
-        str(ns.password or "").strip()
-        or _CliEnv(env).auth_password
-        or getpass.getpass("Nika Web password/PIN (min 6 chars): ")
-    )
+    password = str(ns.password or "").strip() or _CliEnv(env).auth_password
+    if not password:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                password = getpass.getpass(
+                    "Nika Web password/PIN (min 6 chars): "
+                )
+        except (EOFError, getpass.GetPassWarning):
+            print(
+                "error: interactive password prompt requires a TTY; "
+                "set NIKA_AUTH_PASSWORD or pass --password",
+                file=sys.stderr,
+            )
+            return 1
     if len(password) < 6:
         raise ValueError("Password/PIN must be at least 6 characters")
     auth_file = write_auth_hash(home / "auth.json", password)

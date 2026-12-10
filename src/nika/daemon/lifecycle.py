@@ -75,6 +75,7 @@ class ServeSpec:
     extensions_dir: Path
     host: str
     port: int
+    config_path: Path | None = None
 
 
 async def _wait_stop_signal() -> None:
@@ -319,7 +320,8 @@ async def serve_async(
     """Boot clients, ledger, packs, recovery, and HTTP daemon until stopped."""
     runtime_hooks = hooks or _ServeHooks()
     home = home_layout(base_spec.home_dir)
-    cfg = runtime_hooks.load_config(home.config_path)
+    config_path = base_spec.config_path or home.config_path
+    cfg = runtime_hooks.load_config(config_path)
     spec = _resolve_serve_spec(base_spec, cfg)
     auth, mem_dir, wiki_reg = await asyncio.to_thread(
         _load_serve_assets, spec, cfg
@@ -458,6 +460,7 @@ async def serve_async(
                 bridge=None,
                 mode=cfg.feishu.ws_transport,
                 configure_ws=runtime_hooks.configure_ws,
+                config_path=config_path,
             )
             ws_bridge = runtime_hooks.configure_ws(
                 cfg=cfg,
@@ -508,7 +511,7 @@ async def serve_async(
                     "status": "ok",
                     "db": str(spec.db_path),
                     "db_ready": True,
-                    "feishu_ws": _feishu_ws_connected(ws_bridge),
+                    "feishu_ws": _feishu_ws_connected(im_supervisor._bridge),
                     "schedule_runner_running": bool(
                         poll_task is not None and not poll_task.done()
                     ),
@@ -525,7 +528,7 @@ async def serve_async(
                     next_http: httpx.AsyncClient | None = None
                     next_configured: ConfiguredServeRuntime | None = None
                     try:
-                        next_cfg = runtime_hooks.load_config(home.config_path)
+                        next_cfg = runtime_hooks.load_config(config_path)
                         next_env = {
                             **load_secrets_env(home.secrets_path),
                             **dict(env),
@@ -610,6 +613,12 @@ async def serve_async(
                         wait_for=previous_tasks,
                     )
                     status_state["config_reloads"] += 1
+                    try:
+                        await im_supervisor.reload(next_env)
+                    except Exception:
+                        logger.exception(
+                            "Failed to reload Feishu IM; keeping current bridge"
+                        )
 
             def _reload_config() -> None:
                 task = asyncio.create_task(_reload_config_async())

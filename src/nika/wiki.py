@@ -379,10 +379,9 @@ def _revert_sync(root: Path, repo_name: str, rev: str) -> str:
 
 
 def _read_target_path(
-    raw_path: str, mount: WikiMount, extra_roots: Sequence[Path]
+    raw_path: str, repos: Mapping[str, Path], extra_roots: Sequence[Path]
 ) -> Path:
     """Resolve '<repo>:<rel>' or filesystem path against allowed read roots."""
-    repos = mount.repo_map()
     if ":" in raw_path:
         prefix, rel = raw_path.split(":", 1)
         if prefix in repos:
@@ -546,16 +545,18 @@ def _optional_int(args: Mapping[str, Any], key: str) -> int | None:
 
 def _make_read_handler(
     runtime: NikaToolRuntime,
-    mount: WikiMount,
-    extra_read_roots: Sequence[Path],
+    *,
+    wiki_repos: Mapping[str, Path],
+    read_roots: Sequence[Path],
+    scratch_roots: Sequence[Path],
 ) -> Any:
     def _handle_read(args: Mapping[str, Any], ctx: ToolContext) -> Completed:
         raw_path = str(args["path"])
         ident = runtime.get_identity(ctx.session_id)
         target = (
-            resolve_read_path(raw_path, mount.scratch_roots)
+            resolve_read_path(raw_path, scratch_roots)
             if ident is not None and ident.specialist == SpecialistId.TOP_TALENT
-            else _read_target_path(raw_path, mount, extra_read_roots)
+            else _read_target_path(raw_path, wiki_repos, read_roots)
         )
         return Completed(
             format_read_slice(
@@ -566,6 +567,26 @@ def _make_read_handler(
         )
 
     return _handle_read
+
+
+def register_read_tool(
+    runtime: NikaToolRuntime,
+    *,
+    read_roots: Sequence[Path],
+    scratch_roots: Sequence[Path],
+    wiki_repos: Mapping[str, Path] | None = None,
+) -> None:
+    """Register 'read' for workspace/wiki roots; top_talent stays in scratch."""
+    runtime.register(
+        READ_TOOL_SPEC,
+        _make_read_handler(
+            runtime,
+            wiki_repos=wiki_repos or {},
+            read_roots=read_roots,
+            scratch_roots=scratch_roots,
+        ),
+        roles=["main", "coder", "doc_research", "eval", "top_talent"],
+    )
 
 
 def _refine_wiki_spec(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
@@ -579,12 +600,8 @@ def _refine_wiki_spec(spec: ToolSpec, args: Mapping[str, Any]) -> ToolSpec:
     return spec
 
 
-def register_wiki_tools(
-    runtime: NikaToolRuntime,
-    mount: WikiMount,
-    extra_read_roots: Sequence[Path] = (),
-) -> None:
-    """Register 'wiki' (serialized writes) and 'read' tools onto runtime."""
+def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
+    """Register the dual-repo 'wiki' tool (serialized writes + search)."""
     wiki_lock = asyncio.Lock()
 
     async def _handle_wiki(
@@ -626,8 +643,18 @@ def register_wiki_tools(
         roles=["main", "doc_research"],
         actions=WIKI_ACTION_SCHEMA,
     )
-    runtime.register(
-        READ_TOOL_SPEC,
-        _make_read_handler(runtime, mount, extra_read_roots),
-        roles=["main", "coder", "doc_research", "eval", "top_talent"],
+
+
+def register_wiki_tools(
+    runtime: NikaToolRuntime,
+    mount: WikiMount,
+    extra_read_roots: Sequence[Path] = (),
+) -> None:
+    """Register 'wiki' (serialized writes) and 'read' tools onto runtime."""
+    register_wiki_tool(runtime, mount)
+    register_read_tool(
+        runtime,
+        read_roots=extra_read_roots,
+        scratch_roots=mount.scratch_roots,
+        wiki_repos=mount.repo_map(),
     )

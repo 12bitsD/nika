@@ -19,6 +19,11 @@ dependencies = [
   "uvicorn[standard]>=0.32,<1",
 ]
 
+[project.urls]
+Homepage = "https://github.com/12bitsD/nika"
+Repository = "https://github.com/12bitsD/nika"
+Issues = "https://github.com/12bitsD/nika/issues"
+
 [project.scripts]
 nika = "nika.cli:main"
 
