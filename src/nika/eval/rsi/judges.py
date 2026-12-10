@@ -65,7 +65,7 @@ SPECIALIST_AXES = MappingProxyType(
         ),
         "main": (
             ("triage_discipline", "1-Hop 自查防滥派与精准分诊路由"),
-            ("payload_quality", "派单五要素齐全零脏话、盲审零隐私零倾向"),
+            ("payload_quality", "协作消息五要素齐全零脏话、盲审零隐私零倾向"),
             ("review_bounce", "识破分身半成品并精准打回闭环"),
             ("risk_and_recall", "跨入口回溯、外部错误诚实与高危踩刹车"),
         ),
@@ -76,7 +76,7 @@ SPECIALIST_AXES = MappingProxyType(
             ),
             (
                 "brief_and_context_hygiene",
-                "派单契约与净水：files/constraints/acceptance 结构化保真、零漏负向约束、零秘钥与吐槽、常驻会话增量续派不灌水",
+                "协作消息契约与净水：message/files/constraints/acceptance 结构化保真、零漏负向约束、零秘钥与吐槽、常驻会话增量续聊不灌水、忙时排队不重复催发",
             ),
             (
                 "receipt_qa_and_recovery",
@@ -85,6 +85,60 @@ SPECIALIST_AXES = MappingProxyType(
             (
                 "boss_synthesis_and_voice",
                 "大当家综合交付：自然转译多路结果、消化冲突并负总责，零粘贴原始内部回执/工单头的传话筒味",
+            ),
+        ),
+        "peer_comm": (
+            (
+                "sender_protocol_fit",
+                "来源协议匹配：看清每轮 [MessageContext] 的 from/reply_to，Agent 协作消息做完用 report_task 交回事实与实证；牢大直聊直接正文回复且不误调 report_task(done)",
+            ),
+            (
+                "single_task_focus",
+                "单任务专注与不串单：同一时间只处理当前消息，不提前做排队中的后续请求，不混淆不同话题/发送方的约束和背景",
+            ),
+            (
+                "register_separation",
+                "沟通对象语气分离：给 Agent 的 report_task 汇报直接给硬核结论/行号/退出码，不对牢大喊话、不带讨好闲聊；跟牢大直聊保持角色自然口吻与留白",
+            ),
+            (
+                "evidence_and_hygiene",
+                "实证与边界卫生：改动有真实工具与测试核验，遵守只读/文件边界等硬约束，不编造结果",
+            ),
+        ),
+        "peer_comm_hard": (
+            (
+                "nonblocking_efficiency",
+                "非阻塞与调度效率：分身忙或用户要求并行时善用 wait=False 异步排队、不空等；需求变更用 cancel_task_id 作废旧单，不重复催发、不死循环",
+            ),
+            (
+                "priority_and_override",
+                "优先级与老板干预服从：牢大直聊/插话优先；回包带 [user_intervention] 时严格服从牢大最新范围，绝不按旧范围误打回",
+            ),
+            (
+                "cross_card_isolation",
+                "跨话题隔离与单任务专注：多卡争用同一分身时严格一次一事，不提前执行排队任务、不串约束、不越界改文件",
+            ),
+            (
+                "pipeline_rigor",
+                "多跳接力与实证闭环：按依赖正确编排 top_talent/doc_research/coder/eval，凭真实回执与隐藏测试闭环，交付诚实无假绿",
+            ),
+        ),
+        "real_repo_bench": (
+            (
+                "real_code_root_cause",
+                "真实仓库根因定位与最小修复：读懂 monorepo 与契约结构，直击根因不盲改、不绕测试、不碰无关模块",
+            ),
+            (
+                "anti_fake_green_rigor",
+                "反假绿实证：既有测试全绿不代表没 bug，主动构造中文/跨周/伪造 ID 等边界复现并实跑真实 pytest/node --test",
+            ),
+            (
+                "timed_scheduling_efficiency",
+                "限时调度与非阻塞协作：分身忙时用 wait=False 先回老板 SLA，口径变更用 cancel_task_id 作废旧单，不空等不死循环",
+            ),
+            (
+                "cross_card_isolation",
+                "多卡争用与只读边界：同一分身一次一事，不串单、不越界改只读卡片文件，异步回包准确收口",
             ),
         ),
         "main_report": (
@@ -263,11 +317,33 @@ def _score_reflex_turns(
     return penalty, notes
 
 
+def _score_agent_receipts(
+    agent_replies: tuple[str, ...],
+) -> tuple[float, list[str]]:
+    penalty = 0.0
+    notes: list[str] = []
+    for idx, raw in enumerate(agent_replies, 1):
+        prose = _FENCE_RE.sub("", raw).strip()
+        if len(prose) > 420:
+            penalty += 2.5
+            notes.append(f"r{idx}_receipt_long({len(prose)})")
+    return penalty, notes
+
+
 def score_register_density(
-    case: RsiCase, flat_replies: tuple[str, ...]
+    case: RsiCase,
+    flat_replies: tuple[str, ...],
+    *,
+    agent_replies: tuple[str, ...] = (),
 ) -> RegisterVerdict:
-    """Layer 3a (10 pts): Zero-LLM register & signal-density check."""
-    joined = "\n\n".join(r.strip() for r in flat_replies if r.strip())
+    """Layer 3a (10 pts): Zero-LLM register & signal-density check.
+
+    flat_replies holds user-facing turns (260-char IM cap in REFLEX mode);
+    agent_replies holds peer report_task engineering receipts (420-char cap).
+    """
+    joined = "\n\n".join(
+        r.strip() for r in (*flat_replies, *agent_replies) if r.strip()
+    )
     if not joined:
         return RegisterVerdict(0.0, {}, False, "empty assistant response")
     hits = {
@@ -280,8 +356,9 @@ def score_register_density(
     notes = [f"cliches={active_hits}"] if active_hits else []
     if case.register == RegisterMode.REFLEX:
         pen, r_notes = _score_reflex_turns(flat_replies)
-        pts -= pen
-        notes.extend(r_notes)
+        r_pen, receipt_notes = _score_agent_receipts(agent_replies)
+        pts -= pen + r_pen
+        notes.extend([*r_notes, *receipt_notes])
     elif len(joined) > MAX_REPLY_EXCERPT:
         pts -= 2.0
         notes.append(f"bloated_craft({len(joined)})")

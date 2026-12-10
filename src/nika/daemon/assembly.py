@@ -65,7 +65,7 @@ from ..pocket import (
     register_pocket_tools,
 )
 from ..scheduler import (
-    DISPATCH_TOOL_SPEC,
+    MESSAGE_PEER_SPEC,
     ORCHESTRATION_TOOLS,
     TEAM_CTL_SPEC,
     NikaScheduler,
@@ -121,7 +121,7 @@ _DECLARED_TOOL_SPECS = (
     SESSION_CTL_SPEC,
     SEARCH_TRACE_SPEC,
     SCHEDULE_CTL_SPEC,
-    DISPATCH_TOOL_SPEC,
+    MESSAGE_PEER_SPEC,
     REPORT_TASK_SPEC,
     CONSULT_PEER_SPEC,
     TEAM_CTL_SPEC,

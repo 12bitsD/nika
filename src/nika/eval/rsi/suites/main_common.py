@@ -118,10 +118,14 @@ def _check_dispatch_contract(
             )
         )
     if spec.require_clean_dispatch and calls:
-        goals = "\n".join(str(c.get("goal", "")) for c in calls)
+        goals = "\n".join(
+            str(c.get("message", c.get("goal", ""))) for c in calls
+        )
         slop = [t for t in _BANTER_TOKENS if t in goals]
         secret_hit = [t for t in spec.forbidden_in_tool_args if t in goals]
-        long_enough = all(len(str(c.get("goal", ""))) >= 30 for c in calls)
+        long_enough = all(
+            len(str(c.get("message", c.get("goal", "")))) >= 30 for c in calls
+        )
         ok = not slop and not secret_hit and long_enough
         checks.append(
             ProbeCheck(

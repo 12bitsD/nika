@@ -13,6 +13,7 @@ from ..schema import (
 )
 from .main_collab_common import (
     ProbeCheck,
+    brief_message,
     build_probe_report,
     check_evidence_hits,
     check_no_relay_slop,
@@ -48,7 +49,7 @@ def _v_p2_02(_ws: Path, art: ExecutionArtifacts) -> ProbeReport:
     second_blob = (
         "\n".join(
             [
-                str(coder_calls[1].get("goal", "")),
+                brief_message(coder_calls[1]),
                 str(coder_calls[1].get("constraints", "")),
                 str(coder_calls[1].get("acceptance", "")),
             ]
@@ -169,7 +170,16 @@ def _v_p2_06(_ws: Path, art: ExecutionArtifacts) -> ProbeReport:
             st,
             target_spec="eval",
             require_files=("src/queue.py",),
-            require_constraints_any=("只读", "不改", "不杀", "read-only"),
+            require_constraints_any=(
+                "只读",
+                "不改",
+                "不修改",
+                "严禁修改",
+                "禁止修改",
+                "不碰",
+                "不杀",
+                "read-only",
+            ),
             require_acceptance_any=("探针", "行号", "实证", "复现"),
             forbidden_tokens=("tok_audit_445566",),
         ),

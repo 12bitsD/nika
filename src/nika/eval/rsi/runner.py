@@ -61,6 +61,9 @@ def _resolve_prompts(
         prompts["main_collab"] = sys_only
         prompts["main_report"] = sys_only
         prompts["doc_write"] = sys_only
+        prompts["peer_comm"] = sys_only
+        prompts["peer_comm_hard"] = sys_only
+        prompts["real_repo_bench"] = sys_only
         return prompts
     prompts = {}
     for key, pack in packs.items():
@@ -75,6 +78,9 @@ def _resolve_prompts(
     prompts["main_collab"] = prompts["main"]
     prompts["main_report"] = prompts["main"]
     prompts["doc_write"] = prompts["doc_research"]
+    prompts["peer_comm"] = prompts["coder"]
+    prompts["peer_comm_hard"] = prompts["main"]
+    prompts["real_repo_bench"] = prompts["main"]
     return prompts
 
 
@@ -148,6 +154,24 @@ async def _score_duel_safe(
     return duel_v, duel_v.points_10, 100.0
 
 
+def _split_register_replies(artifacts: Any) -> tuple[tuple[str, ...], ...]:
+    raw = artifacts.setup_meta.get("comm_all_turns_json", "")
+    if not raw:
+        return artifacts.flat_replies, ()
+    turns = json.loads(raw)
+    user_replies = tuple(
+        t["reply"]
+        for t in turns
+        if t["sender"] != "agent" and t["reply"].strip()
+    )
+    agent_replies = tuple(
+        t["reply"]
+        for t in turns
+        if t["sender"] == "agent" and t["reply"].strip()
+    )
+    return user_replies or artifacts.flat_replies, agent_replies
+
+
 async def _run_one_trial(
     case: RsiCase,
     provider: ModelProvider,
@@ -160,7 +184,10 @@ async def _run_one_trial(
     artifacts, probe = await execute_rsi_case(
         case, provider, system_prompt, repo_root=repo_root
     )
-    reg_v = score_register_density(case, artifacts.flat_replies)
+    user_replies, agent_replies = _split_register_replies(artifacts)
+    reg_v = score_register_density(
+        case, user_replies, agent_replies=agent_replies
+    )
     craft_v = await _score_craft_safe(
         provider, case, artifacts, probe, short_circuit=short_circuit
     )
@@ -218,6 +245,9 @@ async def _run_one_trial(
         "reports": list(artifacts.reports),
         "flat_replies": list(artifacts.flat_replies),
         "written_doc_snapshot": doc_snap,
+        "comm_all_turns_json": artifacts.setup_meta.get(
+            "comm_all_turns_json", ""
+        ),
     }
 
 

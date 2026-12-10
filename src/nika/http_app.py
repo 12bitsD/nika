@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import socket
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -138,8 +139,12 @@ class NikaHttpServer:
     async def start(self, host: str, port: int) -> int:
         """Bind TCP socket, launch uvicorn on current loop, return bound port."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((host, port))
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+        except BaseException:
+            sock.close()
+            raise
         sock.set_inheritable(True)
         bound_port = int(sock.getsockname()[1])
         config = uvicorn.Config(
@@ -154,11 +159,21 @@ class NikaHttpServer:
         server = uvicorn.Server(config)
         self._socket = sock
         self._server = server
-        self._serve_task = asyncio.create_task(server.serve(sockets=[sock]))
-        for _ in range(100):
-            if server.started or self._serve_task.done():
-                break
-            await asyncio.sleep(0.01)
+        serve_task = asyncio.create_task(server.serve(sockets=[sock]))
+        self._serve_task = serve_task
+        deadline = time.monotonic() + 5.0
+        tick = 0
+        try:
+            while (
+                not server.started
+                and not serve_task.done()
+                and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0 if tick < 100 else 0.001)
+                tick += 1
+        except BaseException:
+            await asyncio.shield(self.close())
+            raise
         if not server.started:
             await self.close()
             raise RuntimeError("uvicorn server failed to start")

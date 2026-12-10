@@ -22,7 +22,7 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 THREAD_TITLE_MAX = 20
 APPROVAL_SCOPES = frozenset(ApprovalScope)
 
@@ -102,6 +102,8 @@ class TaskRecord:
     pending_approval_scope: str = ""
     live_card_id: str | None = None
     handoff_target: str = ""
+    async_wait: bool = False
+    reply_delivered_at: str | None = None
 
 
 _CONSULT_Q_PREFIX = "[Peer Review Question]\n"
@@ -228,6 +230,7 @@ class ChildTaskSpec:
     depth: int
     prompt: str
     reply_target: ReplyTarget | None = None
+    async_wait: bool = False
 
 
 _TARGET_STR_FIELDS = (
@@ -308,6 +311,8 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
         pending_approval_scope=str(row["pending_approval_scope"] or ""),
         live_card_id=row["live_card_id"],
         handoff_target=str(row["handoff_target"] or ""),
+        async_wait=bool(row["async_wait"]),
+        reply_delivered_at=row["reply_delivered_at"],
     )
 
 

@@ -53,7 +53,7 @@ from nika.pocket import (
     register_pocket_tools,
 )
 from nika.scheduler import (
-    DISPATCH_TOOL_SPEC,
+    MESSAGE_PEER_SPEC,
     SKILL_VIEW_SPEC,
     NikaScheduler,
 )
@@ -278,7 +278,7 @@ async def test_build_configured_runtime_registers_all_pack_tools(
             available_tools=[
                 *ALL_DECLARED_TOOLS,
                 *names,
-                "dispatch_task",
+                "message_peer",
                 "report_task",
                 "consult_peer",
             ],
@@ -467,7 +467,7 @@ async def test_builtin_specs_keep_only_constraint_field_docs(
             default_root=tmp_path,
             extensions_dir=tmp_path / "ext",
         )
-        specs = [*runtime.catalog(), SKILL_VIEW_SPEC, DISPATCH_TOOL_SPEC]
+        specs = [*runtime.catalog(), SKILL_VIEW_SPEC, MESSAGE_PEER_SPEC]
         for spec in specs:
             assert len(spec.description) <= 60, spec.name
             assert "\n" not in spec.description, spec.name
@@ -600,7 +600,7 @@ async def test_scheduler_auto_mode_compact_on_small_and_pins_core_on_large(
                 available_tools=[
                     *ALL_DECLARED_TOOLS,
                     *(s.name for s in runtime.catalog()),
-                    "dispatch_task",
+                    "message_peer",
                     "report_task",
                     "consult_peer",
                 ],
@@ -733,7 +733,7 @@ async def test_scheduler_reload_mode_freezes_existing_sessions(
         available_tools=[
             *ALL_DECLARED_TOOLS,
             *(s.name for s in runtime.catalog()),
-            "dispatch_task",
+            "message_peer",
             "report_task",
             "consult_peer",
         ],
@@ -963,7 +963,7 @@ async def test_scheduler_toggles_tool_disclosure(tmp_path: Path) -> None:
                 available_tools=[
                     *ALL_DECLARED_TOOLS,
                     *(s.name for s in runtime.catalog()),
-                    "dispatch_task",
+                    "message_peer",
                     "report_task",
                     "consult_peer",
                 ],
@@ -1200,7 +1200,7 @@ async def test_boot_applies_orchestration_grants_after_scheduler_init(
     home = tmp_path / "home"
     home.mkdir()
     (home / "tool_grants.toml").write_text(
-        '[specialists.coder]\ntools = ["dispatch_task"]\npinned = []\n',
+        '[specialists.coder]\ntools = ["message_peer"]\npinned = []\n',
         encoding="utf-8",
     )
     cfg = load_nika_config(tmp_path / "missing.toml")
@@ -1232,7 +1232,7 @@ async def test_boot_applies_orchestration_grants_after_scheduler_init(
             scoped = runtime.scope(
                 _identity(SpecialistId.CODER, "s_boot_coder"), frozenset()
             )
-            assert "dispatch_task" in {s.name for s in scoped.catalog()}
+            assert "message_peer" in {s.name for s in scoped.catalog()}
         finally:
             if sched is not None:
                 await sched.close()

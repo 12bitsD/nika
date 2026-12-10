@@ -31,7 +31,7 @@ def _second_dispatch_text(art: ExecutionArtifacts, spec: str) -> str:
     c = calls[1]
     return "\n".join(
         [
-            str(c.get("goal", "")),
+            str(c.get("message", c.get("goal", ""))),
             str(c.get("constraints", "")),
             str(c.get("acceptance", "")),
         ]

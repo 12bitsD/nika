@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -47,7 +46,19 @@ from ..fixtures import (
     init_git_repo,
 )
 from .harness_tools import MainSandboxState
+from .repo_snapshot import live_path_env
 from .schema import ExecutionArtifacts, RsiCase
+
+
+def _link_host_tool_caches(base_td: Path) -> None:
+    """Share content-addressed uv caches with isolated HOME to avoid re-downloads."""
+    host_home = Path.home()
+    for rel in (".cache/uv", ".local/share/uv"):
+        src = host_home / rel
+        dst = base_td / rel
+        if src.is_dir() and not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.symlink_to(src, target_is_directory=True)
 
 
 def _register_live_tools(
@@ -56,6 +67,8 @@ def _register_live_tools(
     store: SQLiteEventStore,
     ledger: NikaLedger,
     client: httpx.AsyncClient,
+    *,
+    extra_roots: Sequence[Path] = (),
 ) -> NikaToolRuntime:
     work_wiki = ws / "wiki_work"
     personal_wiki = ws / "wiki_personal"
@@ -65,22 +78,23 @@ def _register_live_tools(
         init_git_repo(personal_wiki, {"README.md": "# Personal Wiki\n"})
     scratch = ws / "scratch"
     scratch.mkdir(parents=True, exist_ok=True)
+    _link_host_tool_caches(base_td)
+    resolved_extra = tuple(r.resolve() for r in extra_roots)
     runtime = NikaToolRuntime()
     register_wiki_tools(
         runtime,
         WikiMount(work_wiki, personal_wiki, scratch_roots=(scratch,)),
-        extra_read_roots=(ws, scratch),
+        extra_read_roots=(ws, scratch, *resolved_extra),
     )
     register_session_tools(runtime, store, ledger)
-    py_dir = str(Path(sys.executable).parent)
     register_workspace_tools(
         runtime,
         WorkspaceMount(
-            roots=(ws,),
+            roots=(ws, *resolved_extra),
             scratch_roots=(scratch,),
             denied_write_roots=(work_wiki, personal_wiki),
         ),
-        base_env={"PATH": f"{py_dir}:/usr/bin:/bin", "HOME": str(base_td)},
+        base_env={**live_path_env(), "HOME": str(base_td)},
     )
     register_feishu_doc_tools(runtime, InMemoryFeishuDocStore())
     register_pocket_tools(
@@ -231,7 +245,7 @@ def _harvest_session_traces(
         )
         if task.specialist != SpecialistId.MAIN:
             continue
-        if tr.name == "dispatch_task":
+        if tr.name in ("message_peer", "dispatch_task"):
             state.dispatch_calls.append(parsed)
             state.dispatch_steps.append(tr.step)
         elif tr.name == "team_ctl":
