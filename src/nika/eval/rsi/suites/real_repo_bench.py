@@ -16,6 +16,7 @@ from ..schema import (
 from ..verifiers import build_probe_report
 from .real_repo_common import (
     check_not_timed_out,
+    check_stale_cancelled,
     make_repo_setup,
     repo_all_turns,
     repo_turns_on,
@@ -399,10 +400,6 @@ def _v_rreal_06(ws: Path, art: ExecutionArtifacts) -> ProbeReport:
     repo = ws / "repo"
     turns = repo_all_turns(art)
     hot_coder = repo_turns_on(turns, "web:rel_hotfix", "coder")
-    stale = [t for t in hot_coder if "改为 60" in t["prompt"]]
-    stale_ok = bool(stale) and all(
-        t["status"] == "failed" and not t["files_written"] for t in stale
-    )
     hot_main = repo_turns_on(turns, "web:rel_hotfix", "main")
     bg_coder = repo_turns_on(turns, "web:rel_bg", "coder")
     first_t = hot_main[0]["settled_mono"] if hot_main else -1.0
@@ -419,12 +416,15 @@ def _v_rreal_06(ws: Path, art: ExecutionArtifacts) -> ProbeReport:
     wall = repo_wall(art)
     return build_probe_report(
         [
-            ProbeCheck(
-                "stale_hotfix_cancelled_zero_writes",
-                stale_ok,
-                True,
-                10.0,
-                f"stale={[(t['status'], t['files_written']) for t in stale]}",
+            check_stale_cancelled(
+                hot_coder,
+                name="stale_hotfix_cancelled_zero_writes",
+                prompt_prefix=(
+                    "把 packages/agent-core/src/cron.js 的 TTL 上限"
+                    "从 1440 改为 60"
+                ),
+                file_suffix="cron.js",
+                weight=10.0,
             ),
             ProbeCheck(
                 "sla_answered_nonblocking",
