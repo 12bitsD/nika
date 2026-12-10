@@ -35,6 +35,7 @@ from .http_client_api import ClientThreadApi
 from .http_errors import CACHE_NO_CACHE
 from .http_im_api import ImSettingsApi
 from .http_model_api import ModelCatalogApi
+from .http_skill_api import SkillSettingsApi
 from .http_sse import _sse_event_stream as _sse_event_stream
 from .http_webhooks import _build_feishu_route, _build_pocket_route
 from .pocket import PocketAdapter
@@ -66,6 +67,7 @@ class HttpDaemonDeps:
     im_bridge_status: Callable[[], dict[str, Any]] | None = None
     im_credential_probe: Callable[[], tuple[str, bool, str]] | None = None
     status_provider: Callable[[], dict[str, Any]] | None = None
+    skill_admin: Any | None = None
     trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 
 
@@ -112,6 +114,7 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
         *ClientThreadApi(deps).routes(),
         *ModelCatalogApi(deps).routes(),
         *ImSettingsApi(deps).routes(),
+        *SkillSettingsApi(deps).routes(),
     ]
     return Starlette(
         routes=routes,

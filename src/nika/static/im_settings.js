@@ -14,11 +14,24 @@ const IM_IDS = {
 };
 
 export function switchSettingsTab(doc, tab) {
-  const isIm = tab === 'im';
-  doc.getElementById('imCfgPanel')?.classList.toggle('hidden', !isIm);
-  doc.getElementById('modelCfgBody')?.classList.toggle('hidden', isIm);
-  doc.getElementById('settingsTabModel')?.classList.toggle('active', !isIm);
-  doc.getElementById('settingsTabIm')?.classList.toggle('active', isIm);
+  const active = ['model', 'im', 'skills'].includes(tab) ? tab : 'model';
+  const panels = {
+    model: 'modelCfgBody',
+    im: 'imCfgPanel',
+    skills: 'skillsCfgPanel',
+  };
+  const tabs = {
+    model: 'settingsTabModel',
+    im: 'settingsTabIm',
+    skills: 'settingsTabSkills',
+  };
+  Object.keys(panels).forEach((key) => {
+    const selected = key === active;
+    doc.getElementById(panels[key])?.classList.toggle('hidden', !selected);
+    const tabEl = doc.getElementById(tabs[key]);
+    tabEl?.classList.toggle('active', selected);
+    tabEl?.setAttribute('aria-selected', selected ? 'true' : 'false');
+  });
 }
 
 export class ImSettingsController {
