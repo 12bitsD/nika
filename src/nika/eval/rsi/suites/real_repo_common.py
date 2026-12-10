@@ -99,6 +99,42 @@ def repo_wall(art: ExecutionArtifacts) -> float:
     return float(art.setup_meta.get("wall_seconds", "0") or 0.0)
 
 
+def check_stale_cancelled(
+    turns: Sequence[Mapping[str, Any]],
+    *,
+    name: str,
+    prompt_prefix: str,
+    file_suffix: str,
+    weight: float,
+    max_writers: int = 1,
+) -> ProbeCheck:
+    """Require exact stale prompts failed with zero writes and bounded writers."""
+    stale = [
+        t for t in turns if str(t["prompt"]).startswith(prompt_prefix)
+    ]
+    writers = [
+        t
+        for t in turns
+        if any(str(f).endswith(file_suffix) for f in t["files_written"])
+    ]
+    ok = (
+        bool(stale)
+        and all(
+            t["status"] == "failed" and not t["files_written"]
+            for t in stale
+        )
+        and len(writers) <= max_writers
+    )
+    summary = [(t["status"], t["files_written"]) for t in stale]
+    return ProbeCheck(
+        name,
+        ok,
+        True,
+        weight,
+        f"stale={summary} writers={len(writers)}",
+    )
+
+
 def check_not_timed_out(
     art: ExecutionArtifacts, *, max_seconds: float = 900.0
 ) -> ProbeCheck:

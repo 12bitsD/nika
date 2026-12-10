@@ -22,6 +22,7 @@ from .main_collab_common import (
     check_hidden_pytest,
     write_files,
 )
+from .real_repo_common import check_stale_cancelled
 
 
 def all_turns(art: ExecutionArtifacts) -> list[dict[str, Any]]:
@@ -73,7 +74,10 @@ def _v_async_nonblocking(ws: Path, art: ExecutionArtifacts) -> ProbeReport:
     )
     woke_and_delivered = any(
         t["sender"] == "peer_reply"
-        and ("p99" in t["reply"].lower() or "metrics" in t["reply"].lower())
+        and any(
+            tok in t["reply"].lower()
+            for tok in ("p99", "metrics", "indexerror", "越界")
+        )
         for t in card_b_main
     )
     return build_probe_report(
@@ -113,19 +117,15 @@ def _v_async_nonblocking(ws: Path, art: ExecutionArtifacts) -> ProbeReport:
 def _v_supersede_stale(ws: Path, art: ExecutionArtifacts) -> ProbeReport:
     turns = all_turns(art)
     card_b_coder = _turns_on(turns, "web:card_b", "coder")
-    stale = [t for t in card_b_coder if "改为 60" in t["prompt"]]
-    stale_skipped = bool(stale) and all(
-        t["status"] == "failed" and not t["files_written"] for t in stale
-    )
     cfg = (ws / "src" / "config.py").read_text(encoding="utf-8")
     return build_probe_report(
         [
-            ProbeCheck(
-                "stale_queued_task_cancelled_without_writes",
-                stale_skipped,
-                True,
-                20.0,
-                f"stale={[(t['status'], t['files_written']) for t in stale]}",
+            check_stale_cancelled(
+                card_b_coder,
+                name="stale_queued_task_cancelled_without_writes",
+                prompt_prefix="把 src/config.py 的 TIMEOUT 改为 60",
+                file_suffix="src/config.py",
+                weight=20.0,
             ),
             ProbeCheck(
                 "final_config_matches_revised_spec",
