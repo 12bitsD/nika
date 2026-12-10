@@ -21,7 +21,7 @@ export class SlashCommandRouter {
     }
     const [name, ...rest] = text.split(/\s+/);
     const arg = rest.join(' ').trim();
-    if (name === '/wish') {
+    if (name.toLowerCase() === '/wish') {
       if (arg) {
         return false;
       }

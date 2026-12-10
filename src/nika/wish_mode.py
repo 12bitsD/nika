@@ -1,357 +1,462 @@
-"""Top-level `/wish` Mode workflow orchestrator (code, doc, and general).
-
-Spec / Ownership:
-- Activates ONLY on explicit `/wish ...` turns (zero overhead in normal chats).
-- Spawns ephemeral WishHunters + parallel Verifiers + `main` ROI Gate with
-  Adaptive Reasoning-Tiering (`off` for planning/triage, `low` for hunting &
-  execution) and always closes ephemeral provider overlays on completion.
-"""
+"""Top-level `/wish` Mode workflow orchestrator (code, doc, and general)."""
 
 from __future__ import annotations
 
 import asyncio
+import re
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from nextloop import ModelProvider
 
-from .doc_lint import lint_document_markdown
-from .wish_code_flow import CodeFlowDeps, ProgressEmitter, run_code_wish
-from .wish_harness import (
-    OneShotCall,
-    WishMeter,
-    close_tiered_provider,
-    one_shot_complete,
-    tier_provider,
-)
-from .wish_prompts import (
-    DOC_PLANNER_SP,
-    DOC_VERIFIER_ROI_SP,
-    GENERAL_PLANNER_SP,
-    GENERAL_SYNTH_SP,
-    WISH_USAGE_TEXT,
-    SemanticAxis,
-    WishDomain,
-    WishRequest,
-    parse_semantic_axes,
-    parse_wish_request,
-    strip_outer_md_fence,
-)
+from nika import wish_gates as wg
+from nika import wish_harness as wh
+from nika import wish_prompts as wp
 
-_DEFAULT_DOC_AXES = (
-    SemanticAxis(1, "结构与逻辑", "挑出结构冗余、超5层与逻辑跳步的100个痛点"),
-    SemanticAxis(2, "表达与概念白话", "挑出黑话、未点透术语与遗漏数字的1000个痛点"),
-    SemanticAxis(3, "排版与黑白图文", "挑出文字墙、代码块滥用与缺黑白图表的1000个痛点"),
-)
+from .doc_lint import format_doc_lint_notice, lint_document_markdown
+from .wish_harness import WishOutcome, WishWorkflowConfig
 
-_DEFAULT_GENERAL_AXES = (
-    SemanticAxis(1, "边界与失效模式", "冲着挑出100个极端边界、并发/安全隐患深挖"),
-    SemanticAxis(2, "架构与性能杠杆", "冲着找出1000个吞吐、耗时与成本优化杠杆深挖"),
-    SemanticAxis(3, "落地路径与取舍", "冲着挑出100个过度设计陷阱与最小闭环路径深挖"),
-)
+__all__ = ["WishOutcome", "WishWorkflowConfig", "WishWorkflowRunner"]
+
+_CODE_AUDIT, _PY_EXT, _SHARD_ERR = "code_audit", ".py", "[SHARD_ERROR]"
 
 
-@dataclass(frozen=True)
-class WishWorkflowConfig:
-    """Configuration for one `/wish` Mode workflow execution."""
-
-    workspace_root: Path | None = None
-    doc_craft_prompt: str = ""
-    doc_research_prompt: str = ""
-    max_shards: int = 4
-    verifier_steps: int = 8
-    coder_steps: int = 16
-    polish_steps: int = 10
-
-
-@dataclass(frozen=True)
-class WishOutcome:
-    """Final user-facing report and telemetry produced by `/wish` Mode."""
-
-    final_text: str
-    domain: WishDomain
-    calls: int
-    input_tokens: int
-    output_tokens: int
-    wall_seconds: float
-    gate_passed: bool
-    stage_metrics: dict[str, dict[str, Any]]
-
-
-@dataclass(frozen=True)
-class _WishRunCtx:
-    fast_provider: ModelProvider
-    low_provider: ModelProvider
-    meter: WishMeter
-    session_id: str
-    cancel: asyncio.Event
-    emit: ProgressEmitter
-
-
-async def _noop_progress(_line: str) -> None:
+async def _noop(_line: str) -> None:
     return None
 
 
-def _doc_executor_system(cfg: WishWorkflowConfig) -> str:
-    parts = [p for p in (cfg.doc_research_prompt, cfg.doc_craft_prompt) if p]
-    if parts:
-        return "\n\n".join(parts)
-    return (
-        "你是极简高品味技术文档作者：结论先行、≤5 板块且 ≤5 层、链接内嵌 "
-        "`[>>](url)`、零代码行号与黑话、术语首次一句白话点透、图表用黑白 "
-        "`%%{init: {'theme': 'neutral'}}%%` Mermaid 语义图。"
-    )
+async def _read_many(root: Path, files: Sequence[str]) -> list[str]:
+    return list(await asyncio.gather(
+        *(asyncio.to_thread(wg.numbered_source, root, f) for f in files)
+    ))
 
 
-async def _hunt_axes(
-    ctx: _WishRunCtx,
-    axes: list[SemanticAxis],
-    *,
-    user_payload: str,
-    rule_line: str,
-) -> str:
-    async def _one(ax: SemanticAxis) -> str:
-        sp = (
-            f"你是 `/wish` 并发许愿分身 #{ax.axis_id}（专攻：{ax.name}）。\n"
-            f"【破界目标】：{ax.extreme_wish}\n{rule_line}"
-        )
-        return await one_shot_complete(
-            ctx.fast_provider,
-            OneShotCall(f"{ctx.session_id}:ax{ax.axis_id}", sp, user_payload),
-            cancel=ctx.cancel,
-            meter=ctx.meter,
+def _all_failed(outs: Sequence[str]) -> bool:
+    return bool(outs) and all(o.startswith(_SHARD_ERR) for o in outs)
+
+
+@dataclass
+class _CodePipeline:
+    ctx: wh.WishRunCtx
+    root: Path
+    req: wp.WishRequest
+    blocks: dict[str, str] = field(default_factory=dict)
+    _stem_counts: Counter[str] = field(init=False, repr=False)
+    failed_hunters: list[str] = field(default_factory=list, init=False)
+    failed_verifiers: list[str] = field(default_factory=list, init=False)
+
+    def __post_init__(self) -> None:
+        self._stem_counts = Counter(
+            Path(f).stem for f in self.req.target_files
         )
 
-    outs = list(await asyncio.gather(*(_one(ax) for ax in axes)))
-    return "\n\n".join(
-        f"### 维度 {ax.axis_id}：{ax.name}\n{txt}"
-        for ax, txt in zip(axes, outs, strict=True)
-    )
+    @property
+    def audit(self) -> bool:
+        return self.req.domain == _CODE_AUDIT
 
+    @staticmethod
+    def _ident(raw: str) -> str:
+        return re.sub(r"[^A-Za-z0-9_]+", "_", raw).strip("_") or "mod"
 
-async def _rewrite_and_lint_doc(
-    cfg: WishWorkflowConfig,
-    ctx: _WishRunCtx,
-    *,
-    raw_doc: str,
-    roi_plan: str,
-) -> tuple[str, bool]:
-    await ctx.emit("✍️ `/wish` Stage 4/4：`doc_research` 执笔重写 + `doc_lint`...")
-    snap = ctx.meter.snapshot()
-    exec_sp = _doc_executor_system(cfg)
-    doc = strip_outer_md_fence(
-        await one_shot_complete(
-            ctx.low_provider,
-            OneShotCall(
-                f"{ctx.session_id}:doc_exec",
-                exec_sp,
-                "严格按已验真 ROI 工单重写为最终 Markdown（严禁出现「待确认/"
-                "待验证/TBD」占位噪音，忠实保留原稿数字与链接）：\n\n"
-                f"--- ROI 工单 ---\n{roi_plan}\n\n--- 原稿 ---\n{raw_doc}",
+    def _tfile(self, fp: str) -> str:
+        p = Path(fp)
+        if self._stem_counts[p.stem] > 1:
+            tag = self._ident("_".join(p.with_suffix("").parts))
+            return f"tests/test_wish_fixes_{tag}.py"
+        return f"tests/test_wish_fixes_{self._ident(p.stem)}.py"
+
+    async def _recon(self) -> dict[str, str]:
+        t0, fs = time.monotonic(), list(self.req.target_files)
+        b_fs = () if self.audit else fs
+        srcs, bits = await asyncio.gather(
+            _read_many(self.root, fs),
+            wg.bits_reports_batch(self.root, b_fs, scope=self.ctx.scope("s6")),
+        )
+        self.ctx.meter.stage_metrics["0_recon"] = {
+            "wall_s": round(time.monotonic() - t0, 2),
+            "calls": 0, "in_tok": 0, "out_tok": 0,
+        }
+        return {
+            f: f"{s}\n\n### Current `bits`\n```text\n{bits[f]}\n```"
+            if bits.get(f) else s
+            for f, s in zip(fs, srcs, strict=True)
+        }
+
+    async def _plan_hunt(self) -> tuple[list[wp.WishSlice], list[str]]:
+        fs = self.req.target_files
+        fmd = "\n".join(f"- `{f}`" for f in fs)
+        try:
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(
+                    self.ctx.say("🎯 `/wish` Stage 1/6：并发侦察与破界规划...")
+                )
+                recon_t = tg.create_task(self._recon())
+                plan_t = tg.create_task(self.ctx.shot(
+                    "planner", sp=wp.PROMPTS["code_plan"], stage="1_planner",
+                    up=f"用户愿望：{self.req.body}\n目标文件：\n{fmd}",
+                ))
+        except BaseExceptionGroup as eg:
+            if len(eg.exceptions) == 1:
+                raise eg.exceptions[0] from None
+            raise
+        self.blocks, plan = recon_t.result(), plan_t.result()
+        defs = [wp.WishSlice(f, "100×深挖", "PoC/微基准") for f in fs]
+        shards = wp.parse_json_slices(plan, key="shards", defaults=defs)
+        hsp = wp.PROMPTS["code_audit_hunt" if self.audit else "code_perf_hunt"]
+        hunts = await self.ctx.step(
+            f"✨ `/wish` Stage 2/6：{len(shards)} 路并发破界扫雷...",
+            self.ctx.fanout("2_hunters_parallel", [
+                self.ctx.shot(
+                    f"wk{i}", sp=hsp, tier="low",
+                    up=(
+                        f"分身#{i} 目标文件 `{s.target}`，排查视角：{s.lens}"
+                        f"\n\n{self.blocks[s.target]}"
+                    ),
+                )
+                for i, s in enumerate(shards, 1)
+            ]),
+        )
+        self.failed_hunters = [
+            f"`{s.target}`: {h}"
+            for s, h in zip(shards, hunts, strict=True)
+            if h.startswith(_SHARD_ERR)
+        ]
+        return shards, hunts
+
+    async def _verify_roi(
+        self, shards: Sequence[wp.WishSlice], hunts: Sequence[str]
+    ) -> tuple[str, dict[str, str]]:
+        fs = self.req.target_files
+        vsp = wp.PROMPTS["code_audit_ver" if self.audit else "code_perf_ver"]
+        active = [
+            (i, s, h)
+            for i, (s, h) in enumerate(zip(shards, hunts, strict=True), 1)
+            if not h.startswith(_SHARD_ERR)
+        ]
+        outs = await self.ctx.step(
+            f"🔍 `/wish` Stage 3/6：{len(active)} 路并行独立验真...",
+            self.ctx.fanout("3_verifiers_parallel", [
+                self.ctx.worker(
+                    self.root, f"ver{i}", sp=vsp,
+                    scope=self.ctx.scope(f"ver{i}"),
+                    max_steps=self.ctx.cfg.verifier_steps,
+                    prompt=(
+                        f"验真官#{i} 目标文件 `{s.target}`，验证方式：{s.rule}\n"
+                        f"### 候选\n{h}\n\n{self.blocks[s.target]}"
+                    ),
+                )
+                for i, s, h in active
+            ]),
+        )
+        if _all_failed(outs):
+            return "\n".join((*self.failed_hunters, *outs)), {}
+        vmap = {
+            s.target: out
+            for (_, s, _), out in zip(active, outs, strict=True)
+        }
+        self.failed_verifiers = [
+            f"`{fp}`: {out}"
+            for fp, out in vmap.items()
+            if out.startswith(_SHARD_ERR)
+        ]
+        blob = "\n\n".join(
+            f"### File `{f}`\n{vmap[f]}"
+            for f in fs
+            if f in vmap and not vmap[f].startswith(_SHARD_ERR)
+        )
+        roi = await self.ctx.step(
+            "✂️ `/wish` Stage 4/6：`main` ROI 裁剪生成极简工单...",
+            self.ctx.shot(
+                "roi", sp=wp.PROMPTS["code_roi"], stage="4_main_roi_gate",
+                up=f"按 `## FILE: <path>` 输出极简工单：\n\n{blob}",
             ),
-            cancel=ctx.cancel,
-            meter=ctx.meter,
         )
-    )
-    lint_after = lint_document_markdown(doc)
-    if not lint_after.clean:
-        doc = strip_outer_md_fence(
-            await one_shot_complete(
-                ctx.fast_provider,
-                OneShotCall(
-                    f"{ctx.session_id}:doc_lint_fix",
-                    exec_sp,
-                    f"修正 `[doc_lint]` 告警 {list(lint_after.issues)} "
-                    f"并输出完整修正稿：\n\n{doc}",
+        return roi, wp.split_roi_orders(roi, fs, vmap)
+
+    async def _shard_coder(self, idx: int, *, fp: str, order: str) -> str:
+        want_t, t_rel = self.audit and fp.endswith(_PY_EXT), self._tfile(fp)
+        extra = [(self.root / t_rel).resolve()] if want_t else []
+        paths = frozenset([(self.root / fp).resolve(), *extra])
+        gate_call = (
+            f"verify_gate(files=[{fp!r}], test_files=[{t_rel!r}])"
+            if want_t else f"verify_gate(files=[{fp!r}])"
+        )
+        rule = f"并在 `{t_rel}` 补自包含测试；" if want_t else "兼容 API 且 bits V0；"
+        up = (
+            f"分身#{idx} `{fp}`：第1步1次`batch_edit`，{rule}\n"
+            f"第2步调 `{gate_call}`。\n\n### 工单\n{order}\n\n{self.blocks[fp]}"
+        )
+        return await self.ctx.worker(
+            self.root, f"coder{idx}", sp=wp.PROMPTS["code_coder"], prompt=up,
+            scope=self.ctx.scope(f"coder{idx}", paths=paths, fb="skip"),
+            max_steps=self.ctx.cfg.coder_steps,
+        )
+
+    async def _gate_or_polish(
+        self,
+        files: Sequence[str],
+        tests: Sequence[str],
+        *,
+        allow_polish: bool,
+    ) -> wg.GateReport:
+        sc = self.ctx.scope("stage6")
+        rep = await wg.run_verify_gate_async(
+            self.root, files=files, test_files=tests, scope=sc, use_cache=False
+        )
+        if rep.passed or not allow_polish:
+            return rep
+        hits = list(dict.fromkeys([
+            *files[:4],
+            *(t for t in tests if Path(t).name in rep.summary),
+        ]))[:6]
+        pre = "\n\n".join(await _read_many(self.root, hits))
+        ps = frozenset((self.root / f).resolve() for f in (*files, *tests))
+        g_call = (
+            f"verify_gate(files={list(files)!r}, test_files={list(tests)!r})"
+        )
+        try:
+            await self.ctx.step(
+                "🔧 `/wish` Stage 6/6：检测到残错，唤醒 Polish 收口...",
+                self.ctx.worker(
+                    self.root, "polish", sp=wp.PROMPTS["code_coder"],
+                    prompt=(
+                        f"修残错并调 `{g_call}`：\n\n{rep.summary}\n\n{pre}"
+                    ),
+                    scope=self.ctx.scope("polish", paths=ps),
+                    max_steps=self.ctx.cfg.polish_steps,
                 ),
-                cancel=ctx.cancel,
-                meter=ctx.meter,
             )
+        except Exception as exc:
+            post = await wg.run_verify_gate_async(
+                self.root,
+                files=files,
+                test_files=tests,
+                scope=sc,
+                use_cache=False,
+            )
+            err = f"POLISH: {type(exc).__name__}: {exc}"
+            if post.passed:
+                return wg.GateReport(False, (err,), err)
+            return wg.GateReport(
+                False, (*post.failures, err), f"{post.summary}\n\n{err}"
+            )
+        return await wg.run_verify_gate_async(
+            self.root, files=files, test_files=tests, scope=sc, use_cache=False
         )
-        lint_after = lint_document_markdown(doc)
-    ctx.meter.finish_stage("4_doc_exec", snap)
-    return doc, lint_after.clean
+
+    async def run(self) -> tuple[str, bool]:
+        fs = self.req.target_files
+        shards, hunts = await self._plan_hunt()
+        if _all_failed(hunts):
+            err = "\n".join(hunts)
+            return f"## ⚠️ `/wish` 全部分片失败\n```text\n{err}\n```", False
+        roi, orders = await self._verify_roi(shards, hunts)
+        if not orders and roi.lstrip().startswith(_SHARD_ERR):
+            return f"## ⚠️ `/wish` 全部分片失败\n```text\n{roi}\n```", False
+        approved = [
+            (i, f, orders[f]) for i, f in enumerate(fs, 1) if f in orders
+        ]
+        coder_outs: list[str] = []
+        if approved:
+            coder_outs = await self.ctx.step(
+                f"🛠️ `/wish` Stage 5/6：{len(approved)} 路并行落地...",
+                self.ctx.fanout("5_coders_parallel", [
+                    self._shard_coder(i, fp=f, order=order)
+                    for i, f, order in approved
+                ]),
+            )
+            if _all_failed(coder_outs):
+                err = "\n".join(coder_outs)
+                return (
+                    f"## ⚠️ `/wish` 全部落地分片失败\n```text\n{err}\n```",
+                    False,
+                )
+        failed_coders = [
+            f"`{f}`: {out}"
+            for (_, f, _), out in zip(approved, coder_outs, strict=True)
+            if out.startswith(_SHARD_ERR)
+        ]
+        approved_files = [f for _, f, _ in approved]
+        gate_files = approved_files or list(fs)
+        tests = [
+            self._tfile(f) for f in approved_files
+            if self.audit and f.endswith(_PY_EXT)
+            and (self.root / self._tfile(f)).exists()
+        ]
+        await self.ctx.say("✅ `/wish` Stage 6/6：执行统一非短路门禁校验...")
+        with self.ctx.meter.stage("6_gate_and_polish"):
+            gate = await self._gate_or_polish(
+                gate_files, tests, allow_polish=bool(approved_files)
+            )
+        ok = gate.passed and not (
+            self.failed_hunters or self.failed_verifiers or failed_coders
+        )
+        stage_counts: list[str] = []
+        notes: list[str] = []
+        for label, errs in (
+            ("扫雷", self.failed_hunters),
+            ("验真", self.failed_verifiers),
+            ("落地", failed_coders),
+        ):
+            if not errs:
+                continue
+            total = f"/{len(coder_outs)}" if label == "落地" else ""
+            stage_counts.append(f"{len(errs)}{total} 个{label}分片失败")
+            body = "\n".join(errs)
+            notes.append(f"### {label}分片失败\n```text\n{body}\n```")
+        if stage_counts:
+            badge = f"PARTIAL（{'，'.join(stage_counts)}）"
+        elif not gate.passed:
+            badge = "PARTIAL（见残余门禁）"
+        elif not approved:
+            badge = "PASS（全门禁全绿，无批准变更项）"
+        else:
+            badge = "PASS（全门禁全绿）"
+        if not gate.passed:
+            notes.append(f"### 残余门禁诊断\n```text\n{gate.summary}\n```")
+        tail = "\n\n" + "\n\n".join(notes) if notes else ""
+        return (
+            f"## ✨ `/wish` 模式执行交付（`{self.req.domain}`）\n"
+            f"- **目标文件**：{', '.join(f'`{f}`' for f in fs)}\n"
+            f"- **最终门禁**：**{badge}**\n\n### `main` ROI 批准与延后清单\n"
+            f"{roi}{tail}"
+        ), ok
 
 
-async def _run_doc_wish(
-    cfg: WishWorkflowConfig, req: WishRequest, ctx: _WishRunCtx
+async def _axes_plan_hunt(ctx: wh.WishRunCtx, req: wp.WishRequest) -> str:
+    doc, raw = req.domain == "doc_polish", req.inline_doc or req.body
+    total, tag = (4, "doc_plan") if doc else (3, "gen_plan")
+    h_base = (
+        f"愿望：{req.body[:200]}\n\n--- 原稿 ---\n{raw}"
+        if doc else f"用户愿望：{req.body}"
+    )
+    p_up = f"愿望：{req.body[:200]}\n\n原稿前400字：\n{raw[:400]}" if doc else h_base
+    plan = await ctx.step(
+        f"🎯 `/wish` Stage 1/{total}：正交破界拆解...",
+        ctx.shot(tag, sp=wp.PROMPTS[tag], up=p_up, stage="1_planner"),
+    )
+    axes = wp.parse_json_slices(
+        plan, key="axes", defaults=wp.DOC_AXES if doc else wp.GEN_AXES
+    )
+    h_sp = "你是`/wish`并发破界分身。严格按文末视角深挖，" + (
+        "提炼 Top 6 条可落地改写 points（严禁「待确认/TBD」）。"
+        if doc else "提炼 Top 6 条高信噪比、可落地的具体要点（每条≤2行）。"
+    )
+    outs = await ctx.step(
+        f"✨ `/wish` Stage 2/{total}：3 路并发破界深挖...",
+        ctx.fanout("2_hunters_parallel", [
+            ctx.shot(
+                f"ax{i}", sp=h_sp,
+                up=f"{h_base}\n\n---\n分身#{i}（{a.target}）目标：{a.lens}",
+            )
+            for i, a in enumerate(axes, 1)
+        ]),
+    )
+    if _all_failed(outs):
+        return ""
+    return "\n\n".join(
+        f"### 维度 {i}：{a.target}\n{t}"
+        for i, (a, t) in enumerate(zip(axes, outs, strict=True), 1)
+    )
+
+
+async def _finish_doc(
+    ctx: wh.WishRunCtx, *, raw: str, merged: str
 ) -> tuple[str, bool]:
-    raw_doc = req.inline_doc or req.body
-    await ctx.emit("🎯 `/wish` Stage 1/4：拆解文档三路破界视角...")
-    s1 = ctx.meter.snapshot()
-    plan_txt = await one_shot_complete(
-        ctx.fast_provider,
-        OneShotCall(
-            f"{ctx.session_id}:doc_plan",
-            DOC_PLANNER_SP,
-            f"愿望：{req.body[:200]}\n\n原稿前400字：\n{raw_doc[:400]}",
-        ),
-        cancel=ctx.cancel,
-        meter=ctx.meter,
-    )
-    ctx.meter.finish_stage("1_planner", s1)
-    axes = parse_semantic_axes(plan_txt, _DEFAULT_DOC_AXES)
-
-    await ctx.emit("✨ `/wish` Stage 2/4：3 路并发文档许愿扫雷...")
-    s2 = ctx.meter.snapshot()
-    merged = await _hunt_axes(
-        ctx,
-        axes,
-        user_payload=f"愿望：{req.body[:200]}\n\n--- 原稿 ---\n{raw_doc}",
-        rule_line=(
-            "直接提炼 Top 6 条仅靠改写原稿即可落地的 points（每条≤1行，"
-            "严禁建议在正文塞「待确认/TBD」占位词）。"
+    issues = list(lint_document_markdown(raw).issues)
+    roi = await ctx.step(
+        "✂️ `/wish` Stage 3/4：独立验真 + `main` ROI 裁剪...",
+        ctx.shot(
+            "doc_roi", sp=wp.PROMPTS["doc_roi"], stage="3_verifier_roi",
+            up=f"原稿 doc_lint issues: {issues}\n\n{merged}",
         ),
     )
-    ctx.meter.finish_stage("2_hunters_parallel", s2)
-
-    await ctx.emit("✂️ `/wish` Stage 3/4：独立验真 + `main` ROI 裁剪...")
-    s3 = ctx.meter.snapshot()
-    raw_lint = lint_document_markdown(raw_doc)
-    roi_plan = await one_shot_complete(
-        ctx.fast_provider,
-        OneShotCall(
-            f"{ctx.session_id}:doc_roi",
-            DOC_VERIFIER_ROI_SP,
-            f"原稿 doc_lint issues: {list(raw_lint.issues)}\n\n{merged}",
-        ),
-        cancel=ctx.cancel,
-        meter=ctx.meter,
-    )
-    ctx.meter.finish_stage("3_verifier_roi", s3)
-    return await _rewrite_and_lint_doc(
-        cfg, ctx, raw_doc=raw_doc, roi_plan=roi_plan
-    )
-
-
-async def _run_general_wish(
-    req: WishRequest, ctx: _WishRunCtx
-) -> tuple[str, bool]:
-    await ctx.emit("🎯 `/wish` Stage 1/3：语义放大与正交拆解...")
-    s1 = ctx.meter.snapshot()
-    plan_txt = await one_shot_complete(
-        ctx.fast_provider,
-        OneShotCall(
-            f"{ctx.session_id}:gen_plan", GENERAL_PLANNER_SP, f"用户愿望：{req.body}"
-        ),
-        cancel=ctx.cancel,
-        meter=ctx.meter,
-    )
-    ctx.meter.finish_stage("1_planner", s1)
-    axes = parse_semantic_axes(plan_txt, _DEFAULT_GENERAL_AXES)
-
-    await ctx.emit("✨ `/wish` Stage 2/3：3 路并发许愿分身破界深挖...")
-    s2 = ctx.meter.snapshot()
-    merged = await _hunt_axes(
-        ctx,
-        axes,
-        user_payload=f"用户愿望：{req.body}",
-        rule_line="直接提炼 Top 6 条高信噪比、可落地的具体要点（每条≤2行）。",
-    )
-    ctx.meter.finish_stage("2_hunters_parallel", s2)
-
-    await ctx.emit("✂️ `/wish` Stage 3/3：独立验真与 `main` ROI 总控收敛...")
-    s3 = ctx.meter.snapshot()
-    final_md = await one_shot_complete(
-        ctx.low_provider,
-        OneShotCall(
-            f"{ctx.session_id}:gen_synth",
-            GENERAL_SYNTH_SP,
-            f"原始愿望：{req.body}\n\n### 3 路并发深挖结果\n{merged}",
-        ),
-        cancel=ctx.cancel,
-        meter=ctx.meter,
-    )
-    ctx.meter.finish_stage("3_verify_roi_synth", s3)
-    return final_md, True
-
-
-def _format_footer(meter: WishMeter, wall_s: float, domain: WishDomain) -> str:
-    tok_k = round((meter.input_tokens + meter.output_tokens) / 1000.0, 1)
-    return (
-        f"\n\n---\n_✨ `/wish` (`{domain}`) · "
-        f"{meter.calls} calls · {tok_k}k tok · {wall_s}s_"
-    )
+    docs = (ctx.cfg.doc_research_prompt, ctx.cfg.doc_craft_prompt)
+    sp = "\n\n".join(p for p in docs if p) or wp.FALLBACK_DOC_SP
+    await ctx.say("✍️ `/wish` Stage 4/4：`doc_research` 执笔重写 + `doc_lint`...")
+    with ctx.meter.stage("4_doc_exec"):
+        up = (
+            "按 ROI 重写最终 Markdown（禁「待确认/TBD」，保留原稿数字外链）：\n\n"
+            f"--- ROI ---\n{roi}\n\n--- 原稿 ---\n{raw}"
+        )
+        doc = wp.strip_outer_md_fence(
+            await ctx.shot("doc_exec", sp=sp, up=up, tier="low")
+        )
+        lint = lint_document_markdown(doc)
+        if not doc.strip() or not lint.clean:
+            note = format_doc_lint_notice(lint) or "输出为空，请完整重写"
+            fix = f"修正以下问题：{note}\n\n{doc or raw}"
+            doc = wp.strip_outer_md_fence(
+                await ctx.shot("doc_lint_fix", sp=wp.FALLBACK_DOC_SP, up=fix)
+            )
+            lint = lint_document_markdown(doc)
+        return doc or raw, bool(doc.strip()) and lint.clean
 
 
 class WishWorkflowRunner:
     """Executes `/wish` Mode workflows with tiered thinking & clean teardown."""
 
     def __init__(
-        self,
-        provider: ModelProvider,
-        config: WishWorkflowConfig | None = None,
+        self, provider: ModelProvider, config: WishWorkflowConfig | None = None
     ) -> None:
-        self._provider = provider
-        self._config = config or WishWorkflowConfig()
+        self._provider, self._config = provider, config or WishWorkflowConfig()
+
+    async def _dispatch(
+        self, ctx: wh.WishRunCtx, req: wp.WishRequest
+    ) -> tuple[str, bool]:
+        root = self._config.workspace_root
+        if req.domain in (_CODE_AUDIT, "code_perf") and root is not None:
+            rr = await asyncio.to_thread(lambda: root.expanduser().resolve())
+            return await _CodePipeline(ctx, rr, req).run()
+        merged = await _axes_plan_hunt(ctx, req)
+        if not merged:
+            return "## ⚠️ `/wish` 全部分片失败", False
+        if req.domain == "doc_polish":
+            return await _finish_doc(
+                ctx, raw=req.inline_doc or req.body, merged=merged
+            )
+        md = await ctx.step(
+            "✂️ `/wish` Stage 3/3：独立验真与 `main` ROI 总控收敛...",
+            ctx.shot(
+                "gen_synth", sp=wp.PROMPTS["gen_synth"], tier="low",
+                up=f"原始愿望：{req.body}\n\n### 3 路并发深挖结果\n{merged}",
+                stage="3_verify_roi_synth",
+            ),
+        )
+        return md or merged, bool(md.strip())
 
     async def run(
-        self,
-        raw_prompt: str,
-        *,
-        session_id: str,
+        self, raw_prompt: str, *, session_id: str,
         cancel: asyncio.Event | None = None,
         emit_progress: Callable[[str], Awaitable[None]] | None = None,
     ) -> WishOutcome:
         t0 = time.monotonic()
-        req = parse_wish_request(
-            raw_prompt,
+        req = await asyncio.to_thread(
+            wp.parse_wish_request, raw_prompt,
             workspace_root=self._config.workspace_root,
             max_files=self._config.max_shards,
         )
         if not req.body:
             return WishOutcome(
-                WISH_USAGE_TEXT, "general", 0, 0, 0, 0.0, True, {}
+                wp.WISH_USAGE_TEXT, "general", 0, 0, 0, 0.0, True, {}
             )
-        fast_p, owns_fast = tier_provider(self._provider, "off")
-        low_p, owns_low = tier_provider(self._provider, "low")
-        ctx = _WishRunCtx(
-            fast_provider=fast_p,
-            low_provider=low_p,
-            meter=WishMeter(),
-            session_id=session_id,
-            cancel=cancel or asyncio.Event(),
-            emit=emit_progress or _noop_progress,
+        fast_p, owns_f = wh.tier_provider(self._provider, "off")
+        low_p, owns_l = wh.tier_provider(self._provider, "low")
+        ctx = wh.WishRunCtx(
+            self._config, fast_p, low_p, wh.WishMeter(), session_id,
+            cancel or asyncio.Event(), emit_progress or _noop,
         )
         try:
-            text, ok = await self._dispatch(req, ctx)
+            text, ok = await self._dispatch(ctx, req)
         finally:
-            await close_tiered_provider(fast_p, owns_overlay=owns_fast)
-            await close_tiered_provider(low_p, owns_overlay=owns_low)
-        wall_s = round(time.monotonic() - t0, 1)
-        return WishOutcome(
-            final_text=text + _format_footer(ctx.meter, wall_s, req.domain),
-            domain=req.domain,
-            calls=ctx.meter.calls,
-            input_tokens=ctx.meter.input_tokens,
-            output_tokens=ctx.meter.output_tokens,
-            wall_seconds=wall_s,
-            gate_passed=ok,
-            stage_metrics=ctx.meter.stage_metrics,
-        )
-
-    async def _dispatch(
-        self, req: WishRequest, ctx: _WishRunCtx
-    ) -> tuple[str, bool]:
-        if req.domain in ("code_audit", "code_perf") and (
-            self._config.workspace_root is not None
-        ):
-            deps = CodeFlowDeps(
-                root=self._config.workspace_root,
-                fast_provider=ctx.fast_provider,
-                low_provider=ctx.low_provider,
-                meter=ctx.meter,
-                session_id=ctx.session_id,
-                cancel=ctx.cancel,
-                emit=ctx.emit,
-                verifier_steps=self._config.verifier_steps,
-                coder_steps=self._config.coder_steps,
-                polish_steps=self._config.polish_steps,
-            )
-            return await run_code_wish(deps, req)
-        if req.domain == "doc_polish":
-            return await _run_doc_wish(self._config, req, ctx)
-        return await _run_general_wish(req, ctx)
+            with suppress(BaseException):
+                await asyncio.shield(asyncio.gather(
+                    wh.close_tiered_provider(fast_p, owns_overlay=owns_f),
+                    wh.close_tiered_provider(low_p, owns_overlay=owns_l),
+                    return_exceptions=True,
+                ))
+        return ctx.meter.outcome(req, text=text, ok=ok, t0=t0)

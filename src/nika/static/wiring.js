@@ -61,6 +61,11 @@ export function createComposerHooks(app) {
 function rootCommands(app) {
   return buildRootCommands(() => app.paletteActions.getContext(), {
     newSession: () => app.nav.newSession(),
+    startWish: () => {
+      app.palette.close();
+      app.composer.setInputValue('/wish ');
+      app.composer.focus();
+    },
     openPalette: (mode) => app.palette.open(mode),
     focusWorkspace: () => app.focusWorkspace(),
     toggleArchived: () => {

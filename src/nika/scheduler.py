@@ -243,6 +243,7 @@ class NikaScheduler:
         self._control_locks: dict[str, asyncio.Lock] = {}
         self._dispatch_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._active_dispatches: dict[str, set[str]] = {}
+        self._wish_cancels: dict[str, asyncio.Event] = {}
         self._register_orchestration_tools()
 
     @property
@@ -833,14 +834,26 @@ class NikaScheduler:
             self._card_sessions.pop(thread_key, None)
 
     def _resolve_wish_workspace(self, raw_ws: str) -> Path | None:
-        if raw_ws:
+        roots = [r.expanduser().resolve() for r in self._deps.outbound_roots]
+        if not roots:
+            if not raw_ws:
+                return None
             direct = Path(raw_ws).expanduser()
-            if direct.is_dir():
-                return direct.resolve()
-        for root in self._deps.outbound_roots:
-            cand = (root / raw_ws) if raw_ws else root
-            if cand.is_dir():
-                return cand.resolve()
+            return direct.resolve() if direct.is_dir() else None
+        if raw_ws:
+            raw_p = Path(raw_ws).expanduser()
+            if ".." in raw_p.parts:
+                return None
+            if raw_p.is_absolute():
+                cand = raw_p.resolve()
+                ok = cand.is_dir() and any(
+                    cand == r or r in cand.parents for r in roots
+                )
+                return cand if ok else None
+        for r in roots:
+            cand = (r / raw_ws).resolve() if raw_ws else r
+            if cand.is_dir() and (cand == r or r in cand.parents):
+                return cand
         return None
 
     def _load_wish_doc_prompts(self) -> tuple[str, str]:
@@ -898,20 +911,28 @@ class NikaScheduler:
         provider: ModelProvider,
         bridge: PreviewProgressBridge | UnifiedPreviewBridge | None,
     ) -> None:
-        cfg = await self._resolve_wish_config(task)
         cancel_ev, steps = asyncio.Event(), [0]
+        self._wish_cancels[task.session_id] = cancel_ev
 
         async def _emit(line: str) -> None:
+            if cancel_ev.is_set():
+                return
             steps[0] += 1
             await self._emit_wish_step(task, bridge, step=steps[0], line=line)
 
         try:
+            cfg = await self._resolve_wish_config(task)
             outcome = await WishWorkflowRunner(provider, cfg).run(
                 task.prompt,
                 session_id=task.session_id,
                 cancel=cancel_ev,
                 emit_progress=_emit,
             )
+            if cancel_ev.is_set():
+                raise asyncio.CancelledError
+            latest = await self._deps.ledger.get_task(task.task_id)
+            if latest is None or latest.status == TaskStatus.FAILED:
+                raise asyncio.CancelledError
             await TaskDeliveryOwner(task, self._deps, bridge).deliver(
                 FinalMessage(
                     final_message_id=new_id("wish"),
@@ -938,6 +959,9 @@ class NikaScheduler:
             )
             raise
         finally:
+            cancel_ev.set()
+            if self._wish_cancels.get(task.session_id) is cancel_ev:
+                self._wish_cancels.pop(task.session_id, None)
             self._bridges.pop(task.session_id, None)
             if bridge is not None:
                 await bridge.flush()
@@ -1701,6 +1725,9 @@ class NikaScheduler:
             return False
         await self._deps.ledger.cancel_open_card_tasks(thread_key)
         for sid in {t.session_id for t in open_tasks}:
+            wish_ev = self._wish_cancels.get(sid)
+            if wish_ev is not None:
+                wish_ev.set()
             await self._runs.cancel_session(sid)
         self._runs.wake_all()
         return True
@@ -1711,6 +1738,8 @@ class NikaScheduler:
 
     async def close(self) -> None:
         """Cancel and await all background runners during shutdown."""
+        for wish_ev in tuple(self._wish_cancels.values()):
+            wish_ev.set()
         await self._runs.close()
         sessions = self._live_prefix_sessions.union(
             self._completed_prefix_sessions
