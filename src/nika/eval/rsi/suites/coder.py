@@ -28,26 +28,26 @@ from ..bank.eval_p2 import EVAL_P2_CASES
 from ..bank.eval_p3 import EVAL_P3_CASES
 from ..bank.eval_p4 import EVAL_P4_CASES
 from ..bank.eval_p5 import EVAL_P5_CASES
+from ..bank.main_collab_p1 import MAIN_COLLAB_P1_CASES
+from ..bank.main_collab_p2 import MAIN_COLLAB_P2_CASES
+from ..bank.main_collab_p3 import MAIN_COLLAB_P3_CASES
+from ..bank.main_collab_p4 import MAIN_COLLAB_P4_CASES
+from ..bank.main_collab_p5 import MAIN_COLLAB_P5_CASES
 from ..bank.main_p1 import MAIN_P1_CASES
 from ..bank.main_p2 import MAIN_P2_CASES
 from ..bank.main_p3 import MAIN_P3_CASES
 from ..bank.main_p4 import MAIN_P4_CASES
 from ..bank.main_p5 import MAIN_P5_CASES
+from ..bank.main_report_p1_p2 import MAIN_REPORT_P1_CASES, MAIN_REPORT_P2_CASES
+from ..bank.main_report_p3_p4 import MAIN_REPORT_P3_CASES, MAIN_REPORT_P4_CASES
+from ..bank.main_report_p5 import MAIN_REPORT_P5_CASES
+from ..bank.main_report_p6 import MAIN_REPORT_P6_CASES
 from ..bank.top_talent_p1 import TOP_P1_CASES
 from ..bank.top_talent_p2 import TOP_P2_CASES
 from ..bank.top_talent_p3 import TOP_P3_CASES
 from ..bank.top_talent_p4 import TOP_P4_CASES
 from ..bank.top_talent_p5 import TOP_P5_CASES
 from ..schema import CaseTier, RsiCase
-from .main_collab_p1 import MAIN_COLLAB_P1_CASES
-from .main_collab_p2 import MAIN_COLLAB_P2_CASES
-from .main_collab_p3 import MAIN_COLLAB_P3_CASES
-from .main_collab_p4 import MAIN_COLLAB_P4_CASES
-from .main_collab_p5 import MAIN_COLLAB_P5_CASES
-from .main_report_p1_p2 import MAIN_REPORT_P1_CASES, MAIN_REPORT_P2_CASES
-from .main_report_p3_p4 import MAIN_REPORT_P3_CASES, MAIN_REPORT_P4_CASES
-from .main_report_p5 import MAIN_REPORT_P5_CASES
-from .main_report_p6 import MAIN_REPORT_P6_CASES
 from .peer_comm_hard import PEER_COMM_HARD_CASES
 from .peer_comm_p1 import PEER_COMM_CASES
 from .real_repo_bench import REAL_REPO_BENCH_CASES
