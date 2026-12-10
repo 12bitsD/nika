@@ -19,6 +19,8 @@
   <string>/Users/REPLACE_WITH_USER/nika</string>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/REPLACE_WITH_USER/.local/bin:/usr/bin:/bin</string>
     <key>NIKA_HOME</key>
     <string>/Users/REPLACE_WITH_USER/.nika</string>
     <key>NIKA_DB_PATH</key>

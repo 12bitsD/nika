@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 620" width="960" height="620" role="img" aria-labelledby="arch-title-dark arch-desc-dark">
+  <title id="arch-title-dark">Nika 架构：四层确定性调度与 1 主 + 4 专职分身</title>
+  <desc id="arch-desc-dark">自上而下四层：渠道薄适配器、确定性调度与 SQLite 单文件账本、nextloop 执行引擎、工具运行时与宿主执行；底部为 main、coder、doc_research、top_talent、eval 五个分身及各自权限边界。</desc>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
+      .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", monospace; }
+    </style>
+    <marker id="arch-arrow-dark" viewBox="0 0 8 8" refX="4" refY="6" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1 L4 6 L7 1" fill="none" stroke="#a39d91" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="620" fill="#171614"/>
+
+  <!-- Header -->
+  <g id="arch-header">
+    <text x="32" y="36" class="mono" font-size="12.5" fill="#a39d91"><tspan fill="#e06a4b">$</tspan> nika/architecture</text>
+    <text x="926" y="36" class="mono" font-size="12" fill="#a39d91" text-anchor="end">4 layers · SQLite WAL · 单文件账本 · 1 main + 4 specialists</text>
+  </g>
+
+  <!-- Layer 01: Ingress -->
+  <g id="layer-ingress">
+    <rect x="32" y="54" width="896" height="70" rx="6" fill="#1f1e1b" stroke="#36332d"/>
+    <text x="48" y="74" class="mono" font-size="12" fill="#a39d91" letter-spacing="0.5">LAYER 01 · INGRESS</text>
+    <text x="48" y="97" class="sans" font-size="14" font-weight="700" fill="#ece7dc">渠道薄适配器</text>
+    <text x="212" y="81" class="sans" font-size="13" fill="#e3ded2">飞书（私聊 / 话题 / 文档评论） · Web / PWA · Pocket Webhook · 本地定时</text>
+    <text x="212" y="104" class="sans" font-size="12" fill="#a39d91">统一归一化为 IngressEvent（event_id 幂等键 + 线程线索 + 回复目标）</text>
+    <rect x="736" y="76" width="176" height="24" rx="3" fill="#2a2823" stroke="#3d3932"/>
+    <text x="824" y="92" class="mono" font-size="12" fill="#cfc9bc" text-anchor="middle">allowlist · fail-closed</text>
+  </g>
+
+  <line x1="480" y1="126" x2="480" y2="141" stroke="#a39d91" stroke-width="1.2" marker-end="url(#arch-arrow-dark)"/>
+
+  <!-- Layer 02: Scheduler -->
+  <g id="layer-scheduler">
+    <rect x="32" y="144" width="896" height="72" rx="6" fill="#1f1e1b" stroke="#36332d"/>
+    <rect x="32" y="144" width="4" height="72" rx="2" fill="#ece7dc"/>
+    <text x="48" y="165" class="mono" font-size="12" fill="#a39d91" letter-spacing="0.5">LAYER 02 · SCHEDULER</text>
+    <text x="48" y="188" class="sans" font-size="14" font-weight="700" fill="#ece7dc">确定性调度与账本</text>
+    <text x="212" y="171" class="sans" font-size="13" fill="#e3ded2">SQLite 单文件账本：event_id 去重 · 焦点路由与常驻 session · 编排队列</text>
+    <text x="212" y="194" class="sans" font-size="12" fill="#a39d91">重启自动 recover · /stop 级联取消 · need_decision 双端拍板 · SSE 断点续传</text>
+    <rect x="752" y="168" width="160" height="24" rx="3" fill="#2d211c" stroke="#4d3228"/>
+    <text x="832" y="184" class="mono" font-size="12" fill="#e06a4b" text-anchor="middle">纯代码 · 零外部 MQ</text>
+  </g>
+
+  <line x1="480" y1="218" x2="480" y2="233" stroke="#a39d91" stroke-width="1.2" marker-end="url(#arch-arrow-dark)"/>
+
+  <!-- Layer 03: Kernel -->
+  <g id="layer-kernel">
+    <rect x="32" y="236" width="896" height="68" rx="6" fill="#1f1e1b" stroke="#36332d"/>
+    <text x="48" y="256" class="mono" font-size="12" fill="#a39d91" letter-spacing="0.5">LAYER 03 · KERNEL</text>
+    <text x="48" y="279" class="sans" font-size="14" font-weight="700" fill="#ece7dc">nextloop 执行引擎</text>
+    <text x="212" y="262" class="sans" font-size="13" fill="#e3ded2">复用 AgentLoop / SQLiteEventStore / 上下文压缩 / 多模型 Fallback</text>
+    <text x="212" y="288" class="sans" font-size="12" fill="#a39d91">核心编排工具：dispatch_task（派单） · report_task（结单/交接） · consult_peer（盲审） · team_ctl（卡内状态）</text>
+    <rect x="768" y="247" width="144" height="24" rx="3" fill="#2a2823" stroke="#3d3932"/>
+    <text x="840" y="263" class="mono" font-size="12" fill="#cfc9bc" text-anchor="middle">nextloop 1.1.0rc1</text>
+  </g>
+
+  <line x1="480" y1="306" x2="480" y2="321" stroke="#a39d91" stroke-width="1.2" marker-end="url(#arch-arrow-dark)"/>
+
+  <!-- Layer 04: Tools -->
+  <g id="layer-tools">
+    <rect x="32" y="324" width="896" height="68" rx="6" fill="#1f1e1b" stroke="#36332d"/>
+    <text x="48" y="344" class="mono" font-size="12" fill="#a39d91" letter-spacing="0.5">LAYER 04 · TOOLS</text>
+    <text x="48" y="367" class="sans" font-size="14" font-weight="700" fill="#ece7dc">工具运行时与宿主执行</text>
+    <text x="212" y="350" class="sans" font-size="13" fill="#e3ded2">Wiki Registry · 飞书文档读写 · Pocket RPC · Memory Git</text>
+    <text x="212" y="373" class="sans" font-size="12" fill="#a39d91">宿主裸 bash · 子进程环境清理 · git_host_push 仅该入口须批准</text>
+    <rect x="712" y="346" width="200" height="24" rx="3" fill="#2a2823" stroke="#3d3932"/>
+    <text x="812" y="362" class="sans" font-size="12" fill="#cfc9bc" text-anchor="middle">host bash · 专用推送须批准</text>
+  </g>
+
+  <!-- Specialist Pool -->
+  <g id="specialist-pool">
+    <text x="32" y="417" class="sans" font-size="12" font-weight="700" fill="#e3ded2">SPECIALIST POOL · 1 主 + 4 专职分身</text>
+    <text x="926" y="417" class="sans" font-size="12" fill="#a39d91" text-anchor="end">SYSTEM.md + AGENTS.md 定义角色与白名单 · 任务卡支持 Switch 切换分身</text>
+
+    <g id="spec-main">
+      <rect x="32" y="428" width="172" height="164" rx="6" fill="#1f1e1b" stroke="#36332d"/>
+      <rect x="32" y="428" width="172" height="3" rx="1.5" fill="#ece7dc"/>
+      <text x="44" y="454" class="mono" font-size="14" font-weight="700" fill="#ece7dc">main</text>
+      <text x="44" y="474" class="sans" font-size="12" font-weight="600" fill="#d6d0c3">默认入口 · 任务分发</text>
+      <line x1="44" y1="484" x2="192" y2="484" stroke="#2e2c27"/>
+      <text x="44" y="502" class="sans" font-size="12" fill="#a39d91">查询直答、日程与 Wiki</text>
+      <text x="44" y="521" class="sans" font-size="12" fill="#a39d91">重任务派单、发起盲审</text>
+      <rect x="36" y="534" width="164" height="50" rx="4" fill="#282622"/>
+      <text x="42" y="552" class="sans" font-size="11.5" fill="#a39d91">wiki · pocket · feishu_doc</text>
+      <text x="42" y="572" class="sans" font-size="12" font-weight="600" fill="#e06a4b">共享宿主 bash</text>
+    </g>
+
+    <g id="spec-coder">
+      <rect x="213" y="428" width="172" height="164" rx="6" fill="#1f1e1b" stroke="#36332d"/>
+      <rect x="213" y="428" width="172" height="3" rx="1.5" fill="#e06a4b"/>
+      <text x="225" y="454" class="mono" font-size="14" font-weight="700" fill="#ece7dc">coder</text>
+      <text x="225" y="474" class="sans" font-size="12" font-weight="600" fill="#d6d0c3">工程研发分身</text>
+      <line x1="225" y1="484" x2="373" y2="484" stroke="#2e2c27"/>
+      <text x="225" y="502" class="sans" font-size="12" fill="#a39d91">定位根因、最小修复</text>
+      <text x="225" y="521" class="sans" font-size="12" fill="#a39d91">实跑测试验证改动</text>
+      <rect x="217" y="534" width="164" height="50" rx="4" fill="#282622"/>
+      <text x="223" y="552" class="sans" font-size="11.5" fill="#a39d91">读写 · 宿主裸 bash</text>
+      <text x="223" y="572" class="sans" font-size="12" font-weight="600" fill="#e06a4b">git_host_push 须批准</text>
+    </g>
+
+    <g id="spec-doc-research">
+      <rect x="394" y="428" width="172" height="164" rx="6" fill="#1f1e1b" stroke="#36332d"/>
+      <rect x="394" y="428" width="172" height="3" rx="1.5" fill="#e06a4b"/>
+      <text x="406" y="454" class="mono" font-size="14" font-weight="700" fill="#ece7dc">doc_research</text>
+      <text x="406" y="474" class="sans" font-size="12" font-weight="600" fill="#d6d0c3">研究与文档主笔</text>
+      <line x1="406" y1="484" x2="554" y2="484" stroke="#2e2c27"/>
+      <text x="406" y="502" class="sans" font-size="12" fill="#a39d91">一手资料与长文研究</text>
+      <text x="406" y="521" class="sans" font-size="12" fill="#a39d91">局部改稿、维护 Wiki</text>
+      <rect x="398" y="534" width="164" height="50" rx="4" fill="#282622"/>
+      <text x="404" y="552" class="sans" font-size="11.5" fill="#a39d91">wiki · feishu_doc · read</text>
+      <text x="404" y="572" class="sans" font-size="12" font-weight="600" fill="#e06a4b">宿主 bash · 写后回读</text>
+    </g>
+
+    <g id="spec-top-talent">
+      <rect x="575" y="428" width="172" height="164" rx="6" fill="#1f1e1b" stroke="#36332d"/>
+      <rect x="575" y="428" width="172" height="3" rx="1.5" fill="#e06a4b"/>
+      <text x="587" y="454" class="mono" font-size="14" font-weight="700" fill="#ece7dc">top_talent</text>
+      <text x="587" y="474" class="sans" font-size="12" font-weight="600" fill="#d6d0c3">探索与独立评审</text>
+      <line x1="587" y1="484" x2="735" y2="484" stroke="#2e2c27"/>
+      <text x="587" y="502" class="sans" font-size="12" fill="#a39d91">最小实验验证假设</text>
+      <text x="587" y="521" class="sans" font-size="12" fill="#a39d91">零背景评审方案设计</text>
+      <rect x="579" y="534" width="164" height="50" rx="4" fill="#282622"/>
+      <text x="585" y="552" class="sans" font-size="11.5" fill="#a39d91">读写 · grep · bash</text>
+      <text x="585" y="572" class="sans" font-size="12" font-weight="600" fill="#e06a4b">文件工具限 scratch</text>
+    </g>
+
+    <g id="spec-eval">
+      <rect x="756" y="428" width="172" height="164" rx="6" fill="#1f1e1b" stroke="#36332d"/>
+      <rect x="756" y="428" width="172" height="3" rx="1.5" fill="#e06a4b"/>
+      <text x="768" y="454" class="mono" font-size="14" font-weight="700" fill="#ece7dc">eval</text>
+      <text x="768" y="474" class="sans" font-size="12" font-weight="600" fill="#d6d0c3">独立评测归因</text>
+      <line x1="768" y1="484" x2="916" y2="484" stroke="#2e2c27"/>
+      <text x="768" y="502" class="sans" font-size="12" fill="#a39d91">设计高区分度判据</text>
+      <text x="768" y="521" class="sans" font-size="12" fill="#a39d91">对照轨迹抓真根因</text>
+      <rect x="760" y="534" width="164" height="50" rx="4" fill="#282622"/>
+      <text x="766" y="552" class="sans" font-size="11.5" fill="#a39d91">read · grep · 宿主裸 bash</text>
+      <text x="766" y="572" class="sans" font-size="12" font-weight="600" fill="#e06a4b">默认无 write/edit 工具</text>
+    </g>
+  </g>
+</svg>

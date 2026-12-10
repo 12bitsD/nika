@@ -1,0 +1,32 @@
+# Nika systemd user service for Linux.
+#
+# Install (expects the repo at ~/nika with a virtualenv at ~/nika/.venv):
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/nika.service ~/.config/systemd/user/nika.service
+#   sudo loginctl enable-linger "$USER"
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now nika.service
+#
+# Manage and inspect:
+#   systemctl --user status nika.service
+#   systemctl --user reload nika.service
+#   journalctl --user -u nika.service -f
+
+[Unit]
+Description=Nika personal agent daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/nika
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=NIKA_HOME=%h/.nika
+Environment=NIKA_DB_PATH=%h/.nika/nika.db
+ExecStart=%h/nika/.venv/bin/nika serve --host 127.0.0.1 --port 8787
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
