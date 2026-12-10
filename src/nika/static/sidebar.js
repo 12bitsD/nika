@@ -774,7 +774,17 @@ function buildThreadRow(doc, model, row, hooks = {}) {
   menuBtn.setAttribute('aria-label', '会话操作');
   menuBtn.setAttribute('aria-haspopup', 'menu');
   menuBtn.setAttribute('aria-expanded', 'false');
-  item.append(editBtn, menuBtn);
+  const forkBtn = doc.createElement('button');
+  forkBtn.type = 'button';
+  forkBtn.className = 'th-fork-btn';
+  forkBtn.textContent = '⑂';
+  forkBtn.title = '分叉会话';
+  forkBtn.setAttribute('aria-label', '分叉会话');
+  forkBtn.onclick = (e) => {
+    e.stopPropagation();
+    void item._hooks.onFork?.(item._row.thread_key);
+  };
+  item.append(forkBtn, editBtn, menuBtn);
   syncThreadRow(doc, model, item, row, hooks);
   return item;
 }

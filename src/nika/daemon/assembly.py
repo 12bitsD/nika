@@ -666,7 +666,9 @@ def _assemble_serve_tool_runtime(
     feishu_doc_transport: FeishuDocTransport | None = None,
 ) -> NikaToolRuntime:
     runtime = NikaToolRuntime()
-    register_session_tools(runtime, store, ledger)
+    register_session_tools(
+        runtime, store, ledger, AttachmentStore(cfg.runtime.attachments_dir)
+    )
     register_trace_tools(runtime, ledger)
     register_schedule_tools(runtime, ledger)
     register_lark_cli_tools(runtime)
