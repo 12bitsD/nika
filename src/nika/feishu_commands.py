@@ -304,13 +304,13 @@ async def _cmd_stop(
 
 
 def _passthrough_slash(name: str, arg: str) -> bool:
-    return is_path_like(name) or (name == "/wish" and bool(arg))
+    return is_path_like(name) or (name.lower() == "/wish" and bool(arg))
 
 
 def _static_slash_reply(name: str) -> str | None:
     if name == "/help":
         return HELP_TEXT
-    if name == "/wish":
+    if name.lower() == "/wish":
         return WISH_USAGE_TEXT
     return None
 
@@ -329,8 +329,8 @@ async def handle_feishu_slash_command(
     """Return a user-facing reply for handled slash commands, else None."""
     if not cleaned_text.startswith("/"):
         return None
-    name, _, raw_arg = cleaned_text.partition(" ")
-    arg = raw_arg.strip()
+    parts = cleaned_text.split(None, 1)
+    name, arg = parts[0], (parts[1].strip() if len(parts) > 1 else "")
     if _passthrough_slash(name, arg):
         return None
     static = _static_slash_reply(name)
