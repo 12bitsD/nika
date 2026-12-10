@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -197,6 +198,14 @@ def _cmd_check(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     return _cmd_check_impl(ns, env)
 
 
+def _cmd_auth_cli(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
+    try:
+        return _cmd_auth(ns, env)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
 def _cmd_status(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     return _cmd_status_impl(
         ns,
@@ -237,7 +246,7 @@ def _build_parser(env: Mapping[str, str]) -> argparse.ArgumentParser:
     p_auth.add_argument("auth_action", choices=["init", "reset"])
     p_auth.add_argument("--home", default=str(home.root))
     p_auth.add_argument("--password", default="")
-    p_auth.set_defaults(handler=_cmd_auth)
+    p_auth.set_defaults(handler=_cmd_auth_cli)
 
     p_rel = sub.add_parser("reload")
     p_rel.add_argument("--pid-file", default=str(home.pid_path))
@@ -265,6 +274,7 @@ def _build_parser(env: Mapping[str, str]) -> argparse.ArgumentParser:
     p_srv = sub.add_parser("serve")
     p_srv.add_argument("--repo-root", default=default_repo)
     p_srv.add_argument("--db", default=cli_env.db_path)
+    p_srv.add_argument("--config", default="")
     p_srv.add_argument("--host", default=None)
     p_srv.add_argument("--port", type=int, default=None)
     p_srv.set_defaults(handler=_cmd_serve)

@@ -36,14 +36,16 @@ from ..eval.runner import (
 )
 from ..events import OutputEventBus
 from ..extensions import FilesystemExtensionEngine
+from ..feishu import FeishuTransport
 from ..feishu_live import (
     FeishuCliEventBridge,
     FeishuStateSyncListener,
     FeishuWsBridge,
 )
-from ..http_app import NikaHttpServer
+from ..http_app import HttpDaemonDeps, NikaHttpServer
 from ..im_runtime import FeishuBridgeSupervisor, stop_bridge_safely
 from ..models import RoutingModelProvider
+from ..pocket import PocketAdapter
 from ..scheduler import NikaScheduler
 from ..schedules import ScheduleRunner
 from ..wiki_registry import WikiRegistry
@@ -75,6 +77,7 @@ class ServeSpec:
     extensions_dir: Path
     host: str
     port: int
+    config_path: Path | None = None
 
 
 async def _wait_stop_signal() -> None:
@@ -302,6 +305,33 @@ def _feishu_ws_connected(
     return bridge is not None and bridge.connected
 
 
+def _refresh_http_channels(
+    http_deps: HttpDaemonDeps,
+    *,
+    env: Mapping[str, str],
+    feishu_transport: FeishuTransport,
+    feishu_allowlist: frozenset[str],
+    pocket_adapter: PocketAdapter | None,
+) -> None:
+    """Refresh shared HTTP webhook state in place after a hot reload."""
+    http_deps.feishu_adapter.configure(
+        allowlist=feishu_allowlist, transport=feishu_transport
+    )
+    object.__setattr__(http_deps, "feishu_transport", feishu_transport)
+    object.__setattr__(http_deps, "feishu_allowlist", feishu_allowlist)
+    object.__setattr__(
+        http_deps,
+        "feishu_verification_token",
+        env.get("NIKA_FEISHU_VERIFY_TOKEN", ""),
+    )
+    object.__setattr__(
+        http_deps,
+        "feishu_encrypt_key",
+        env.get("NIKA_FEISHU_ENCRYPT_KEY", ""),
+    )
+    object.__setattr__(http_deps, "pocket_adapter", pocket_adapter)
+
+
 def _resolve_serve_spec(spec: ServeSpec, cfg: NikaConfig) -> ServeSpec:
     return replace(
         spec,
@@ -319,7 +349,8 @@ async def serve_async(
     """Boot clients, ledger, packs, recovery, and HTTP daemon until stopped."""
     runtime_hooks = hooks or _ServeHooks()
     home = home_layout(base_spec.home_dir)
-    cfg = runtime_hooks.load_config(home.config_path)
+    config_path = base_spec.config_path or home.config_path
+    cfg = runtime_hooks.load_config(config_path)
     spec = _resolve_serve_spec(base_spec, cfg)
     auth, mem_dir, wiki_reg = await asyncio.to_thread(
         _load_serve_assets, spec, cfg
@@ -458,6 +489,8 @@ async def serve_async(
                 bridge=None,
                 mode=cfg.feishu.ws_transport,
                 configure_ws=runtime_hooks.configure_ws,
+                config_path=config_path,
+                allowlist=allowlist,
             )
             ws_bridge = runtime_hooks.configure_ws(
                 cfg=cfg,
@@ -485,6 +518,38 @@ async def serve_async(
             )
             reload_lock = asyncio.Lock()
 
+            def _sync_channels(current_env: Mapping[str, str]) -> None:
+                assert sched is not None and server is not None
+                next_pocket = _build_optional_pocket(
+                    current_env, cb_http, im_supervisor.tx
+                )
+                if next_pocket is not None:
+                    next_pocket.bind_scheduler(sched)
+                sched._deps.pocket_callback_sender = (
+                    next_pocket.deliver_callback
+                    if next_pocket is not None
+                    else None
+                )
+                schedule_runner._owner_dm = current_env.get(
+                    "NIKA_OWNER_DM_CHANNEL", ""
+                )
+                _refresh_http_channels(
+                    server._deps,
+                    env=current_env,
+                    feishu_transport=im_supervisor.tx,
+                    feishu_allowlist=im_supervisor.allowlist,
+                    pocket_adapter=next_pocket,
+                )
+
+            async def _reconnect_im() -> dict[str, Any]:
+                latest_env = {
+                    **load_secrets_env(home.secrets_path),
+                    **dict(env),
+                }
+                status = await im_supervisor.reload(latest_env)
+                _sync_channels(latest_env)
+                return status
+
             async def _poll_schedules() -> None:
                 while True:
                     try:
@@ -508,7 +573,7 @@ async def serve_async(
                     "status": "ok",
                     "db": str(spec.db_path),
                     "db_ready": True,
-                    "feishu_ws": _feishu_ws_connected(ws_bridge),
+                    "feishu_ws": _feishu_ws_connected(im_supervisor._bridge),
                     "schedule_runner_running": bool(
                         poll_task is not None and not poll_task.done()
                     ),
@@ -525,7 +590,7 @@ async def serve_async(
                     next_http: httpx.AsyncClient | None = None
                     next_configured: ConfiguredServeRuntime | None = None
                     try:
-                        next_cfg = runtime_hooks.load_config(home.config_path)
+                        next_cfg = runtime_hooks.load_config(config_path)
                         next_env = {
                             **load_secrets_env(home.secrets_path),
                             **dict(env),
@@ -609,6 +674,14 @@ async def serve_async(
                         previous_http,
                         wait_for=previous_tasks,
                     )
+                    try:
+                        await im_supervisor.reload(next_env)
+                        _sync_channels(next_env)
+                    except Exception:
+                        logger.exception(
+                            "Failed to reload Feishu/Pocket channels; "
+                            "keeping current"
+                        )
                     status_state["config_reloads"] += 1
 
             def _reload_config() -> None:
@@ -635,7 +708,7 @@ async def serve_async(
                 feishu_transport=tx,
                 model_router=lambda: resources.active_provider,
                 im_settings_store=im_supervisor.im_store,
-                im_reconnect=im_supervisor.reconnect,
+                im_reconnect=_reconnect_im,
                 im_bridge_status=im_supervisor.status,
                 im_credential_probe=im_supervisor.credential_probe,
             )
