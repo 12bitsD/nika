@@ -261,7 +261,6 @@ class NikaScheduler:
         self._control_locks: dict[str, asyncio.Lock] = {}
         self._active_dispatches: dict[str, set[str]] = {}
         self._wish_cancels: dict[str, asyncio.Event] = {}
-        self._async_children: set[str] = set()
         self._async_watchers: set[str] = set()
         self._register_orchestration_tools()
 
@@ -508,7 +507,6 @@ class NikaScheduler:
     def _track_async_watcher(
         self, parent: TaskRecord, child: TaskRecord
     ) -> None:
-        self._async_children.add(child.task_id)
         if child.task_id in self._async_watchers:
             return
         self._async_watchers.add(child.task_id)
@@ -1434,8 +1432,6 @@ class NikaScheduler:
             "peer_reply_"
         ):
             return False
-        if task.task_id in self._async_children:
-            return True
         return task.async_wait and (
             parent is not None and parent.specialist == SpecialistId.MAIN
         )
