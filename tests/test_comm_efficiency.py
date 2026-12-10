@@ -709,3 +709,66 @@ def test_file_write_journal_skips_external_edits_and_noop(
     assert res.restored == ()
     assert len(res.conflicts) == 1
     assert target.read_text(encoding="utf-8") == "external\n"
+
+
+async def test_ledger_hot_paths_use_composite_indexes_and_returning(
+    tmp_path: Path,
+) -> None:
+    from nika.db import _LATEST_CARD_AGENT_SQL
+
+    ledger = build_ledger_store(tmp_path / "idx.db").ledger
+    try:
+        for i in range(20):
+            await ledger.create_card_agent_task(
+                _child_spec(
+                    "web:c", f"e{i}", TaskKind.DISPATCH,
+                    "main" if i % 2 else "coder", "seed",
+                )
+            )
+        ledger._conn.execute("ANALYZE")
+        plan_latest = [
+            str(r[3])
+            for r in ledger._conn.execute(
+                "EXPLAIN QUERY PLAN " + _LATEST_CARD_AGENT_SQL,
+                ("web:c", "coder"),
+            )
+        ]
+        assert any(
+            "tasks_card_agent_latest_idx" in p for p in plan_latest
+        ), plan_latest
+
+        plan_prev = [
+            str(r[3])
+            for r in ledger._conn.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM tasks WHERE session_id = ? "
+                "AND task_id != ? AND kind != 'consult' "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                ("s1", "t1"),
+            )
+        ]
+        assert any(
+            "tasks_session_nonconsult_idx" in p for p in plan_prev
+        ), plan_prev
+
+        statements: list[str] = []
+        ledger._conn.set_trace_callback(statements.append)
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev_idx_1",
+                source="web",
+                thread_key="web:idx",
+                prompt="hot path",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        await ledger.settle_delivered(dec.task.task_id, "fm_idx_1", "ok")
+        ledger._conn.set_trace_callback(None)
+        rereads = [
+            s
+            for s in statements
+            if s.startswith("SELECT * FROM tasks WHERE task_id =")
+        ]
+        assert len(rereads) <= 1, statements
+    finally:
+        await ledger.close()
