@@ -61,7 +61,7 @@ def _loop_int(value: Any, name: str, minimum: int) -> int:
         raise HarnessError(f"loop.{name} must be an integer")
     if value < minimum:
         raise HarnessError(f"loop.{name} must be at least {minimum}")
-    return value
+    return int(value)
 
 
 def _build_loop_config(
