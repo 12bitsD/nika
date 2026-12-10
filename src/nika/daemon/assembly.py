@@ -190,6 +190,10 @@ def _select_feishu_transport(
     feishu_env = env or {}
     env_app_id = feishu_env.get("NIKA_FEISHU_APP_ID", "").strip()
     env_app_secret = feishu_env.get("NIKA_FEISHU_APP_SECRET", "").strip()
+    if source != "recorded" and bool(env_app_id) != bool(env_app_secret):
+        raise ValueError(
+            "NIKA_FEISHU_APP_ID and NIKA_FEISHU_APP_SECRET must be set together"
+        )
     has_env_app = bool(env_app_id and env_app_secret)
     env_expects_feishu = any(
         feishu_env.get(key, "").strip()
@@ -763,7 +767,12 @@ def _load_serve_packs(
 
 
 def _tool_backend_hint(tool: str) -> str:
-    if tool in {"read", "write", "edit", "grep", "bash"}:
+    if tool == "read":
+        return (
+            "read works out of the box for scratch and workspace.roots "
+            "(plus configured wiki repos); check path containment"
+        )
+    if tool in {"write", "edit", "grep", "bash"}:
         return "configure workspace.roots"
     if tool == "wiki":
         return "configure both [wiki.work] and [wiki.personal]"

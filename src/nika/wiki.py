@@ -553,11 +553,15 @@ def _make_read_handler(
     def _handle_read(args: Mapping[str, Any], ctx: ToolContext) -> Completed:
         raw_path = str(args["path"])
         ident = runtime.get_identity(ctx.session_id)
-        target = (
-            resolve_read_path(raw_path, scratch_roots)
-            if ident is not None and ident.specialist == SpecialistId.TOP_TALENT
-            else _read_target_path(raw_path, wiki_repos, read_roots)
-        )
+        if ident is not None and ident.specialist == SpecialistId.TOP_TALENT:
+            if ":" in raw_path and not raw_path.startswith("/"):
+                return Completed(
+                    "top_talent read is limited to scratch directories",
+                    is_error=True,
+                )
+            target = resolve_read_path(raw_path, scratch_roots)
+        else:
+            target = _read_target_path(raw_path, wiki_repos, read_roots)
         return Completed(
             format_read_slice(
                 target,
