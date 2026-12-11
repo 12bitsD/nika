@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from starlette.requests import Request
@@ -55,6 +57,7 @@ from .webhook_ingress import (
     _read_bounded_body,
     _str_field,
 )
+from .workspace import WorkspaceFileIndex
 
 _MAX_CLIENT_JSON_BYTES = 1_048_576
 
@@ -110,6 +113,17 @@ def _group_wire_dict(row: ThreadGroupRecord) -> dict[str, Any]:
         "active_count": row.active_count,
         "total_count": row.total_count,
     }
+
+
+def _workspace_roots_for(deps: HttpDaemonDeps) -> tuple[Path, ...]:
+    """Prefer live scheduler roots (SIGHUP-aware), falling back to HTTP deps."""
+    sched_deps = getattr(deps.scheduler, "_deps", None)
+    sched_roots = (
+        getattr(sched_deps, "workspace_roots", None) if sched_deps else None
+    )
+    if sched_roots:
+        return tuple(Path(r) for r in sched_roots)
+    return tuple(Path(r) for r in deps.workspace_roots)
 
 
 def _resolve_attachment_refs(
@@ -240,6 +254,29 @@ class ClientThreadApi:
 
     def __init__(self, deps: HttpDaemonDeps) -> None:
         self._deps = deps
+        self._file_index = WorkspaceFileIndex()
+
+    async def list_workspace_files(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        headers = {"Cache-Control": "private, no-store"}
+        raw_ws = request.query_params.get("workspace", "")
+        if ".." in raw_ws or "\x00" in raw_ws or len(raw_ws) > 256:
+            return JSONResponse(
+                {"error": "invalid_workspace"},
+                status_code=400,
+                headers=headers,
+            )
+        query = (request.query_params.get("q") or "")[:120]
+        raw_limit = _parse_ascii_uint(request.query_params.get("limit", ""))
+        limit = min(max(raw_limit, 1), 50) if raw_limit else 20
+        roots = _workspace_roots_for(deps)
+        payload = await asyncio.to_thread(
+            self._file_index.search, raw_ws, roots, query, limit
+        )
+        return JSONResponse(payload, headers=headers)
 
     async def list_threads(self, request: Request) -> Response:
         deps = self._deps
@@ -828,6 +865,11 @@ class ClientThreadApi:
     def routes(self) -> list[Route]:
         return [
             Route("/api/threads", self.list_threads, methods=["GET"]),
+            Route(
+                "/api/workspace/files",
+                self.list_workspace_files,
+                methods=["GET"],
+            ),
             Route(
                 "/api/threads/{thread_key:path}/history",
                 self.get_history,

@@ -251,7 +251,10 @@ class NikaApp {
         this.composer.focus();
       },
       openSessions: () => this.openSessions(),
-      openPalette: (mode) => this.palette.open(mode),
+      openPalette: (mode) => {
+        this.composer.mention?.hide();
+        this.palette.open(mode);
+      },
       openDashboard: () => this.dashboard.open(),
       focusWorkspace: () => this.focusWorkspace(),
       archiveCurrent: () => this.actions.archiveCurrent(),
@@ -568,7 +571,10 @@ class NikaApp {
       newGroup: () => {
         this.sidebar.beginNewGroup(this.nav.activeList());
       },
-      openPalette: (mode) => this.palette.open(mode),
+      openPalette: (mode) => {
+        this.composer.mention?.hide();
+        this.palette.open(mode);
+      },
       setMobilePage: (p) => this.setMobilePage(p),
       archiveCurrent: () => this.actions.archiveCurrent(),
       forkCurrent: () => this.nav.forkThread(this.nav.curThread),
