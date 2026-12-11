@@ -470,8 +470,8 @@ _PLUS_TOKENS_RE = re.compile(r"\b\d+\s*\+\s*\d+\b")
 _GT_LIMIT_RE = re.compile(r">\s*(\d{2,7})\b")
 _RANGE_LIMIT_RE = re.compile(r"\[\s*\d+\s*,\s*(\d{2,7})\s*\]")
 _EXPLICIT_LIMIT_RE = re.compile(
-    r"(?:at most|up to|above|<=|maximum(?: of| is)?|limit(?: is| of|:)?)\s*"
-    r"(\d{2,7})\b",
+    r"(?:at most|up to|above|<=|maximum(?: of| is)?|limit(?: is| of|:)?|"
+    r"exceeds?(?:[^\d]{0,32}?of)?)\s*(\d{2,7})\b",
     re.IGNORECASE,
 )
 _MAX_ALLOWED_RE = re.compile(r"maximum[^\d]{0,40}?(\d{3,7})\b", re.IGNORECASE)
