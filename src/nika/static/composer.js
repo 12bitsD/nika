@@ -38,8 +38,9 @@ export class ComposerController {
   }
 
   setSpecialist(spec) {
-    this.specSel.value = spec || '';
-    this.mSpecSel.value = spec || '';
+    const role = spec || 'main';
+    this.specSel.value = role;
+    this.mSpecSel.value = role;
   }
 
   setWorkspace(repo) {
@@ -279,7 +280,7 @@ export class ComposerController {
   messageBody(text, atts) {
     return {
       text,
-      specialist: this.specSel.value || null,
+      specialist: this.specialist,
       workspace: this.workspace || null,
       attachment_ids: atts.map((a) => a.attachment_id),
     };

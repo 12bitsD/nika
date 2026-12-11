@@ -26,10 +26,10 @@ function renderPaired(doc, ids, items, build) {
 }
 
 export function renderAgentOptions(doc) {
-  renderPaired(doc, ['specSel', 'mSpecSel'], ['', ...AGENTS], (agent) => {
+  renderPaired(doc, ['specSel', 'mSpecSel'], AGENTS, (agent) => {
     const opt = doc.createElement('option');
     opt.value = agent;
-    opt.textContent = agent || 'auto';
+    opt.textContent = agent;
     return opt;
   });
 }

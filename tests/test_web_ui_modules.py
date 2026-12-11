@@ -218,7 +218,7 @@ def test_navigator_and_shared_option_renderers() -> None:
         "  cur: nav.curThread, modelCur: model.curThread, calls,\n"
         "}));"
     )
-    assert out["specCount"] == 6 and out["mSpecCount"] == 6
+    assert out["specCount"] == 5 and out["mSpecCount"] == 5
     assert out["srcCount"] == 5
     assert out["cur"] == "web:x" and out["modelCur"] == "web:x"
     assert "open:web:x" in out["calls"]
@@ -1494,7 +1494,7 @@ def test_block_containers_keeps_low_level_helpers_private() -> None:
     assert "containerCloserPrefix" not in out
 
 
-def test_agent_select_defaults_to_auto_for_one_hop_binding() -> None:
+def test_agent_select_defaults_to_main_without_auto_option() -> None:
     out = _run_node(
         f"import {{ renderAgentOptions }} from '{_STATIC}sidebar.js';\n"
         f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
@@ -1502,22 +1502,26 @@ def test_agent_select_defaults_to_auto_for_one_hop_binding() -> None:
         "const desktop = fakeDoc.getElementById('specSel');\n"
         "const mobile = fakeDoc.getElementById('mSpecSel');\n"
         "const composer = makeComposer(ComposerController);\n"
-        "desktop.value = desktop.children[0].value;\n"
-        "const autoBody = composer.messageBody('follow up', []);\n"
+        "composer.setSpecialist('');\n"
+        "const defaultBody = composer.messageBody('follow up', []);\n"
         "composer.setSpecialist('coder');\n"
         "const coderBody = composer.messageBody('explicit', []);\n"
         "composer.setSpecialist('');\n"
+        "const values = desktop.children.map((o) => o.value);\n"
+        "const labels = desktop.children.map((o) => o.textContent);\n"
         "process.stdout.write(JSON.stringify({\n"
         "  desktopFirst: desktop.children[0].value,\n"
         "  mobileFirst: mobile.children[0].value,\n"
-        "  autoSpec: autoBody.specialist,\n"
+        "  hasAuto: values.includes('') || labels.includes('auto'),\n"
+        "  defaultSpec: defaultBody.specialist,\n"
         "  coderSpec: coderBody.specialist,\n"
-        "  bothReset: mobile.value === '' && desktop.value === '',\n"
+        "  bothReset: mobile.value === 'main' && desktop.value === 'main',\n"
         "}));"
     )
-    assert out["desktopFirst"] == ""
-    assert out["mobileFirst"] == ""
-    assert out["autoSpec"] is None
+    assert out["desktopFirst"] == "main"
+    assert out["mobileFirst"] == "main"
+    assert out["hasAuto"] is False
+    assert out["defaultSpec"] == "main"
     assert out["coderSpec"] == "coder"
     assert out["bothReset"] is True
 
