@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
 import socket
 import sqlite3
@@ -295,6 +296,100 @@ async def test_dashboard_api_aggregates_redaction_and_index_plans(
         await ledger.close()
 
 
+async def test_dashboard_recent_task_titles_collapsed_truncated_and_redacted(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "titles.db"
+    ledger = NikaLedger(db_path)
+    secret = "sk-" + "AbCdEfGh12345678"
+    prompts = [
+        (
+            "task_multiline",
+            "/wish  深度排查\t看板布局\n第二行详情   继续\r\n"
+            "第三行",
+            "failed",
+        ),
+        (
+            "task_long",
+            "修复 `b094d2d0f8d1b3cc8566f27e0b01abd19fe6dbcc` 在 "
+            "/root/.cache/" + "very_long_segment_" * 6 + " 下的布局溢出",
+            "running",
+        ),
+        (
+            "task_secret",
+            f"部署密钥 {secret} 请立即轮换\n并检查日志",
+            "need_decision",
+        ),
+        (
+            "task_seam_uri",
+            "请检查数据库连接串 postgres://adminuser:SuperSecretPass123"
+            "@db.example.com:5432/app 为什么连不上，顺便看下重试配置",
+            "failed",
+        ),
+        (
+            "task_leading_ws",
+            "\n" * 300 + f"排查令牌 ghp_{'a1b2c3d4' * 5} 失效原因",
+            "done",
+        ),
+    ]
+    now = datetime.now(UTC)
+    for idx, (tid, prompt, status) in enumerate(prompts):
+        ts = (now + timedelta(seconds=idx)).isoformat()
+        await ledger._run_write(
+            lambda conn, t=tid, pr=prompt, st=status, ts=ts: conn.execute(
+                "INSERT INTO tasks(task_id, session_id, thread_key, kind, "
+                "specialist, depth, status, prompt, created_at, updated_at) "
+                "VALUES (?, ?, 'web:t', 'ingress', 'main', 0, ?, ?, ?, ?)",
+                (t, f"s_{t}", st, pr, ts, ts),
+            )
+        )
+    auth = SingleUserAuth.from_plaintext("pw")
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(
+                scheduler=_NoopSched(),  # type: ignore[arg-type]
+                allowlist=frozenset({"ou_owner"}),
+            ),
+            auth=auth,
+            ledger=ledger,
+            memory_dir=tmp_path / "no_mem",
+        )
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+            r = await client.get("/api/dashboard?days=14")
+            assert r.status_code == 200
+            recent = {
+                t["task_id"]: t["title"]
+                for t in r.json()["specialists"][0]["recent_tasks"]
+            }
+            multi = recent["task_multiline"]
+            assert multi == (
+                "/wish 深度排查 看板布局 第二行详情 继续 第三行"
+            )
+            assert "\n" not in multi and "\t" not in multi
+            long_title = recent["task_long"]
+            assert len(long_title) == 80
+            assert long_title.endswith("…")
+            sec_title = recent["task_secret"]
+            assert secret not in sec_title
+            assert "[REDACTED]" in sec_title
+            assert "\n" not in sec_title
+            seam = recent["task_seam_uri"]
+            assert "SuperSecretPass123" not in seam
+            assert "SuperS" not in seam
+            assert "[REDACTED]" in seam
+            lead = recent["task_leading_ws"]
+            assert "ghp_" not in lead
+            assert "[REDACTED]" in lead
+    finally:
+        await ledger.close()
+
+
 class _NoopSched:
     _deps = type("D", (), {"memory_dir": None})()
 
@@ -417,6 +512,88 @@ def test_dashboard_label_helpers_and_exports() -> None:
     assert "事件" in out["empty"]
 
 
+def test_dashboard_overview_rows_paused_watch_links_and_title_cleanup() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "const tasks = [\n"
+        "  {task_id:'t1', thread_key:'web:1', title:'旧任务', status:'done', specialist:'main', created_at:'2026-12-11T01:00:00Z'},\n"
+        "  {task_id:'t2', thread_key:'web:2', title:'第五条', status:'queued', specialist:'eval', created_at:'2026-12-11T02:00:00Z'},\n"
+        "  {task_id:'t3', thread_key:'web:3', title:'对 `/btw` 提交\\n`b094d2d0f8d1b3cc8566f27e0b01abd19fe6dbcc`   做复测', status:'failed', specialist:'eval', created_at:'2026-12-11T03:00:00Z'},\n"
+        "  {task_id:'t4', thread_key:'web:4', title:'看板 `styles.css`\\n修复', status:'running', specialist:'coder', created_at:'2026-12-11T04:00:00Z'},\n"
+        "  {task_id:'t5', thread_key:'web:5', title:'审批计划', status:'need_decision', specialist:'top_talent', created_at:'2026-12-11T05:00:00Z'},\n"
+        "  {task_id:'t6', thread_key:'web:6', title:'完成汇总', status:'done', specialist:'main', created_at:'2026-12-11T06:00:00Z'},\n"
+        "];\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  api: async (url) => {\n"
+        "    if (url === '/api/watches') {\n"
+        "      return { ok: true, status: 200, json: async () => ({ watches: [\n"
+        "        { watch_id: 'watch_p', name: '长盯盘_' + 'a1b2c3d4e5f6'.repeat(4), state: 'paused', kind: 'schedule', next_check_at: '2099-12-12T09:30:00Z' },\n"
+        "        { watch_id: 'watch_a', name: '活动盯盘', state: 'active', kind: 'watch', next_check_at: '2099-12-12T09:30:00Z' },\n"
+        "      ] }) };\n"
+        "    }\n"
+        "    return { ok: true, status: 200, json: async () => ({\n"
+        "      overview: {}, usage_daily: [],\n"
+        "      specialists: [{specialist:'main', recent_tasks: tasks}],\n"
+        "      memory: {},\n"
+        "    }) };\n"
+        "  },\n"
+        "});\n"
+        "dash.open();\n"
+        "await new Promise((r) => setTimeout(r, 20));\n"
+        "const body = fakeDoc.getElementById('dashboardBody');\n"
+        "const taskRows = body.querySelectorAll('.dash-task-row');\n"
+        "const watchRows = body.querySelectorAll('.dash-compact-row');\n"
+        "const pausedSub = watchRows[0].querySelector('.dash-compact-sub').textContent;\n"
+        "const pausedTitle = watchRows[0].querySelector('.dash-compact-title');\n"
+        "const firstTitle = taskRows[3].querySelector('.dash-compact-title');\n"
+        "const failedSub = taskRows[3].querySelector('.dash-compact-sub');\n"
+        "const runningSub = taskRows[2].querySelector('.dash-compact-sub');\n"
+        "const ndSub = taskRows[1].querySelector('.dash-compact-sub');\n"
+        "const linkBtns = body.querySelectorAll('.dash-card-link');\n"
+        "const hints = body.querySelectorAll('.dash-card-hint');\n"
+        "const navSeq = [];\n"
+        "if (linkBtns[0]) { linkBtns[0].onclick(); navSeq.push(dash.tab); }\n"
+        "dash.switchTab('overview');\n"
+        "const linkBtns2 = fakeDoc.getElementById('dashboardBody').querySelectorAll('.dash-card-link');\n"
+        "if (linkBtns2[1]) { linkBtns2[1].onclick(); navSeq.push(dash.tab); }\n"
+        "const tracesCount = fakeDoc.getElementById('dashboardBody').querySelectorAll('.dash-task-row').length;\n"
+        "dash.close();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  taskCount: taskRows.length, watchCount: watchRows.length,\n"
+        "  pausedSub, pausedTitleAttr: pausedTitle.title || '',\n"
+        "  firstTitleText: firstTitle.textContent, firstTitleAttr: firstTitle.title || '',\n"
+        "  rowType: taskRows[0].type,\n"
+        "  failedCls: failedSub.className, runningCls: runningSub.className, ndCls: ndSub.className,\n"
+        "  runningSub: runningSub.textContent,\n"
+        "  linkTags: linkBtns.map((b) => b.tagName), linkTypes: linkBtns.map((b) => b.type),\n"
+        "  hintTags: hints.map((h) => h.tagName), navSeq, tracesCount,\n"
+        "}));"
+    )
+    assert out["watchCount"] == 2
+    assert out["taskCount"] == 4
+    assert "已暂停" in out["pausedSub"]
+    assert "下次" not in out["pausedSub"] and "到点" not in out["pausedSub"]
+    assert out["pausedTitleAttr"].startswith("长盯盘_a1b2c3d4e5f6")
+    title_txt = out["firstTitleText"]
+    assert "\n" not in title_txt and "`" not in title_txt
+    assert "b094d2d0f8d1b3cc8566f27e0b01abd19fe6dbcc" in out["firstTitleText"]
+    assert out["firstTitleAttr"] == out["firstTitleText"]
+    assert out["rowType"] == "button"
+    assert "st-failed" in out["failedCls"]
+    assert "st-running" in out["runningCls"]
+    assert "st-need_decision" in out["ndCls"]
+    assert re.search(
+        r"coder · 运行中 · \d{1,2}/\d{1,2} \d{2}:\d{2}",
+        out["runningSub"],
+    )
+    assert out["linkTags"] == ["BUTTON", "BUTTON"]
+    assert out["linkTypes"] == ["button", "button"]
+    assert "SPAN" in out["hintTags"]
+    assert out["navSeq"] == ["watches", "specialists"]
+    assert out["tracesCount"] == 6
+
+
 class _CdpClient:
     def __init__(self, ws: Any) -> None:
         self.ws = ws
@@ -492,6 +669,56 @@ async def _seed_visual_stack(root: Path) -> tuple[str, str, Any, Any, NikaLedger
                 "VALUES (?, ?, 'qianxun', 'gemini-4-neon', ?, ?, ?, ?, ?)",
                 (day, spec, inp, outp, cached, round((inp + outp) / 1e6 * 1.2, 4), f"{day}T10:00:00Z"),
             )
+    long_hash = "b094d2d0f8d1b3cc8566f27e0b01abd19fe6dbcc"
+    base_hash = "2aef0783b755876b86e72bc146266894961b5f90"
+    now_utc = datetime.now(UTC)
+    visual_tasks = [
+        (
+            "vis_wish",
+            "main",
+            "running",
+            "/wish 这个界面要fixing一下提个PR修一下吧\n\n"
+            "[Attachments]\n"
+            "- image:att_example0000000000000001 "
+            "(path=/workspace/long_unbroken_directory_segment/"
+            "screenshot_overflow.png)\n请给出完整修复方案与浏览器实测数据",
+        ),
+        (
+            "vis_btw",
+            "eval",
+            "failed",
+            f"对刚完成的 Issue #26 `/btw` 只读旁路快问 "
+            f"commit `{long_hash}`（叠在 `{base_hash}`）做独立对抗复测",
+        ),
+        (
+            "vis_css",
+            "coder",
+            "done",
+            "修复 `/workspace/project/src/nika/static/styles.css` 中 "
+            f"`{long_hash}` 长串把 `.dash-task-row` "
+            "撑破到 39881px 的问题",
+        ),
+        (
+            "vis_arch",
+            "top_talent",
+            "need_decision",
+            "架构评审长串 " + "Ab3dEfGh12345678" * 10 + " 拍板",
+        ),
+        (
+            "vis_done",
+            "doc_research",
+            "done",
+            "验证桌面双主题与移动端下看板卡片无横向滚动条",
+        ),
+    ]
+    for idx, (tid, spec, status, prompt) in enumerate(visual_tasks):
+        ts = (now_utc + timedelta(seconds=idx)).isoformat()
+        raw.execute(
+            "INSERT INTO tasks(task_id, session_id, thread_key, kind, "
+            "specialist, depth, status, prompt, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'ingress', ?, 0, ?, ?, ?, ?)",
+            (tid, f"sess_{tid}", f"web:{tid}", spec, status, prompt, ts, ts),
+        )
     raw.commit()
     raw.close()
 
@@ -521,17 +748,32 @@ async def _seed_visual_stack(root: Path) -> tuple[str, str, Any, Any, NikaLedger
             tokens_used=48200,
             last_receipt={"wake": 6, "until_satisfied": st == "done", "exit_code": 0, "count": 4},
         )
-    for expr, prompt in (
-        ("0 21 * * *", "每晚 21:30 汇总今日研发进展与明日三件重点"),
-        ("2026-12-12T09:30:00Z", "明早检查 Chat HBase 加密灰度告警"),
+    stale_wake = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+    for idx, (expr, prompt) in enumerate(
+        (
+            (
+                "0 21 * * *",
+                f"继续清理 LOOP commit {base_hash} 每晚汇总进展",
+            ),
+            (
+                "2026-12-12T09:30:00Z",
+                "明早检查 Chat HBase 加密灰度告警",
+            ),
+        )
     ):
         kind = "cron" if " " in expr and "T" not in expr else "once"
-        await ledger.create_schedule(
+        sched = await ledger.create_schedule(
             kind=kind,
             expr=expr,
             prompt=prompt,
             next_run_at=(datetime.now(UTC) + timedelta(hours=3)).isoformat(),
         )
+        if idx == 0:
+            await ledger.update_watch_state(
+                f"watch_{sched.schedule_id}",
+                "paused",
+                next_check_at=stale_wake,
+            )
 
     mem = root / "memory"
     init_git_repo(
@@ -547,6 +789,9 @@ async def _seed_visual_stack(root: Path) -> tuple[str, str, Any, Any, NikaLedger
             "topics/hbase_kms.md": "# Chat HBase 加密\n\n国内与海外统一 **AES-256-GCM**，旧 Keyset 保留用于解密历史消息。\n",
             "topics/watch_design.md": "# Watch 盯盘设计\n\n单飞租约 + `dirty` 合并唤醒，`until` 基于外部确定性事实判定。\n",
             "topics/kab_baseline.md": "# KAB 评测基线\n\n跑纯 1v1 formal 40 题，注意附件镜像版本一致性。\n",
+            ("topics/" + "long_topic_slug_" * 5 + ".md"): (
+                "# 超长无断行 slug " + "a1b2c3d4e5f6" * 6 + "\n"
+            ),
         },
     )
     def _git(*args: str) -> None:
@@ -558,6 +803,7 @@ async def _seed_visual_stack(root: Path) -> tuple[str, str, Any, Any, NikaLedger
     for msg in (
         "docs(memory): 记录 HBase 加密与 Watch 设计结论",
         "chore(memory): 更新今日研发重点",
+        "fix(memory): 复核提交 2aef0783b755876b86e72bc146266894961b5f90",
     ):
         await asyncio.to_thread(_git, "commit", "--allow-empty", "-m", msg)
 
@@ -609,6 +855,46 @@ def _spawn_chromium(profile: Path, port: int) -> subprocess.Popen[bytes]:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
+    )
+
+
+def _compact_audit_js(body_id: str, *, overview: bool) -> str:
+    return (
+        "(() => {"
+        f"const body = document.getElementById('{body_id}');"
+        "const rows = [...body.querySelectorAll('.dash-compact-row, .dash-task-row')];"
+        "const outOfCard = rows.filter((r) => {"
+        "  const card = r.closest('.dash-card');"
+        "  if (!card) return true;"
+        "  const rb = r.getBoundingClientRect(), cb = card.getBoundingClientRect();"
+        "  return rb.right > cb.right + 1 || rb.left < cb.left - 1 || r.scrollWidth > r.clientWidth + 1;"
+        "}).map((r) => ({cls: r.className, w: r.getBoundingClientRect().width}));"
+        "const badChevron = [...body.querySelectorAll('.dash-task-row')].filter((r) => {"
+        "  const ch = r.querySelector('.dash-task-chevron'), cb = r.closest('.dash-card').getBoundingClientRect();"
+        "  if (!ch) return true;"
+        "  const b = ch.getBoundingClientRect();"
+        "  return b.right > cb.right - 6 || b.left < cb.left;"
+        "}).length;"
+        "const titles = [...body.querySelectorAll('.dash-compact-title')];"
+        "const ellipsized = titles.filter((t) => t.scrollWidth > t.clientWidth + 1);"
+        "const badTooltip = titles.filter((t) => !t.title).length;"
+        "const dirtyTaskTitle = [...body.querySelectorAll('.dash-task-row .dash-compact-title')]"
+        "  .filter((t) => /[\\n`\\t]/.test(t.textContent)).length;"
+        "const badEllipsisCss = ellipsized.filter((t) => getComputedStyle(t).textOverflow !== 'ellipsis').length;"
+        "const pausedSubs = [...body.querySelectorAll('.dash-compact-row')]"
+        "  .filter((r) => r.querySelector('.st-paused'))"
+        "  .map((r) => r.querySelector('.dash-compact-sub').textContent);"
+        "const linkBtns = [...body.querySelectorAll('.dash-card-link')];"
+        "return {"
+        "  scrollWidth: body.scrollWidth, clientWidth: body.clientWidth,"
+        "  bodyOverflow: body.scrollWidth > body.clientWidth + 1,"
+        "  watchRows: body.querySelectorAll('.dash-compact-row').length,"
+        "  taskRows: body.querySelectorAll('.dash-task-row').length,"
+        "  outOfCard, badChevron, ellipsizedCount: ellipsized.length, badEllipsisCss,"
+        "  badTooltip, dirtyTaskTitle, pausedSubs,"
+        f"  linkTags: {'linkBtns.map((b) => b.tagName)' if overview else '[]'},"
+        "};"
+        "})()"
     )
 
 
@@ -693,6 +979,64 @@ async def test_dashboard_real_chromium_visual_and_layout_pass(
                         "}).map((e) => e.className).slice(0, 6))()"
                     )
                     assert clipped == [], (theme, tab, clipped)
+                    audit = await cdp.eval(
+                        _compact_audit_js("dashboardBody", overview=tab == "overview")
+                    )
+                    assert not audit["bodyOverflow"], (theme, tab, audit)
+                    assert audit["outOfCard"] == [], (theme, tab, audit)
+                    assert audit["badChevron"] == 0, (theme, tab, audit)
+                    if tab in ("overview", "specialists"):
+                        assert audit["badEllipsisCss"] == 0, (theme, tab, audit)
+                        assert audit["badTooltip"] == 0, (theme, tab, audit)
+                        assert audit["dirtyTaskTitle"] == 0, (theme, tab, audit)
+                    if tab == "overview":
+                        assert audit["ellipsizedCount"] >= 1, (theme, tab, audit)
+                        assert audit["watchRows"] == 4, audit
+                        assert audit["taskRows"] == 4, audit
+                        assert audit["linkTags"] == ["BUTTON", "BUTTON"], audit
+                        assert len(audit["pausedSubs"]) == 1, audit
+                        assert "已暂停" in audit["pausedSubs"][0], audit
+                        assert "下次" not in audit["pausedSubs"][0], audit
+                        assert "到点" not in audit["pausedSubs"][0], audit
+                        # Header card links switch to the matching tab.
+                        await cdp.eval(
+                            "document.querySelector('#dashboardBody .dash-card-link').click()"
+                        )
+                        assert await cdp.eval(
+                            "Boolean(document.querySelector('#dashboardBody .dash-watch-grid'))"
+                        )
+                        await open_tab(theme, "overview")
+                        await cdp.eval(
+                            "document.querySelectorAll('#dashboardBody .dash-card-link')[1].click()"
+                        )
+                        assert await cdp.eval(
+                            "Boolean(document.querySelector('#dashboardBody .dash-spec-grid'))"
+                        )
+                        await open_tab(theme, "overview")
+                        if theme == "paper":
+                            # Keyboard Enter activates focused card header button.
+                            focused = await cdp.eval(
+                                "(() => {"
+                                "const b = document.querySelector('#dashboardBody .dash-card-link');"
+                                "b.focus();"
+                                "return document.activeElement === b && b.tabIndex === 0;"
+                                "})()"
+                            )
+                            assert focused
+                            for key_type in ("keyDown", "char", "keyUp"):
+                                ev = {
+                                    "type": key_type,
+                                    "key": "Enter",
+                                    "code": "Enter",
+                                    "windowsVirtualKeyCode": 13,
+                                }
+                                if key_type in ("keyDown", "char"):
+                                    ev["text"] = "\r"
+                                await cdp.cmd("Input.dispatchKeyEvent", ev)
+                            assert await cdp.eval(
+                                "Boolean(document.querySelector('#dashboardBody .dash-watch-grid'))"
+                            )
+                            await open_tab(theme, "overview")
                     if tab == "overview":
                         m = await cdp.eval(
                             "(() => {"
@@ -718,6 +1062,26 @@ async def test_dashboard_real_chromium_visual_and_layout_pass(
                         assert m["donutH"] >= 150, m
                         assert not m["kpiOverlap"] and m["kpiCount"] == 4, m
                         assert m["minPathY"] >= 16 and m["maxPathY"] <= 234, m
+
+            # Compact desktop viewport matching user screenshot (1108x403 @2x)
+            await cdp.cmd(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": 1108, "height": 403, "deviceScaleFactor": 2, "mobile": False},
+            )
+            await open_tab("paper", "overview")
+            compact_png = tmp_path / "paper_compact_1108.png"
+            await cdp.shot(compact_png)
+            shots.append(str(compact_png))
+            compact_audit = await cdp.eval(
+                _compact_audit_js("dashboardBody", overview=True)
+            )
+            metrics["paper_compact_1108"] = compact_audit
+            assert not compact_audit["bodyOverflow"], compact_audit
+            assert compact_audit["outOfCard"] == [], compact_audit
+            assert compact_audit["badChevron"] == 0, compact_audit
+            assert compact_audit["ellipsizedCount"] >= 1, compact_audit
+            assert compact_audit["watchRows"] == 4, compact_audit
+            assert compact_audit["taskRows"] == 4, compact_audit
 
             # Mobile 390x844
             await cdp.eval("document.getElementById('dashboardCloseBtn').click()")
@@ -746,6 +1110,15 @@ async def test_dashboard_real_chromium_visual_and_layout_pass(
             )
             metrics["mobile"] = mob_m
             assert not mob_m["docOverflow"] and not mob_m["pageOverflow"], mob_m
+            assert not mob_m["bodyOverflow"], mob_m
+            mob_audit = await cdp.eval(
+                _compact_audit_js("mDashboardBody", overview=True)
+            )
+            assert mob_audit["outOfCard"] == [], mob_audit
+            assert mob_audit["badChevron"] == 0, mob_audit
+            assert mob_audit["ellipsizedCount"] >= 1, mob_audit
+            assert mob_audit["watchRows"] == 4, mob_audit
+            assert mob_audit["taskRows"] == 4, mob_audit
 
             await cdp.eval("document.getElementById('mdashRefreshBtn').click()")
             await open_tab("amber", "watches")
