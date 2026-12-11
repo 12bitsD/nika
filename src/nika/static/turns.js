@@ -27,8 +27,24 @@ const ACTIVE_STATUSES = new Set([
 ]);
 const DECISION_PROMPT_RE = /^\[Decision from [^\]]+\]$/;
 const TERMINAL = new Set(['done', 'failed', 'interrupted', 'stopped']);
+const PHASE_RANK = Object.freeze({
+  queued: 1,
+  running: 2,
+  ttft: 3,
+  tool: 4,
+  streaming: 5,
+  approval: 6,
+  terminal: 7,
+});
+const WAITING_PHASES = new Set(['queued', 'ttft', 'tool']);
+const FEED_TICK_PHASES = new Set(['queued', 'ttft', 'tool']);
+const STOPWATCH_MS = 500;
 
 function syncNoteText(p) {
+  if (p.state === 'queued' && p.mode === 'async') {
+    const pos = Number(p.queue_position) || 1;
+    return `⏳ 分身正忙（全局排位 #${pos}），已转后台异步排队，完成后自动唤醒`;
+  }
   if (p.state === 'queued' && Number(p.queue_position) > 1) {
     return `⏳ 排队 #${Number(p.queue_position)}：等分身忙完手头的事`;
   }
@@ -74,6 +90,13 @@ export class FeedView {
     this.loadMoreBtn = null;
     this.activeTasks = new Set();
     this.waitingTasks = new Set();
+    this.taskProgress = new Map();
+    this.activeSig = '';
+    this.stopwatchTimer = null;
+    this.clock =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? () => performance.now()
+        : () => Date.now();
     this.awaitingResume = new Map();
     this.pendingResumeIds = new Map();
     this.retiredQueueTasks = new Set();
@@ -210,9 +233,12 @@ export class FeedView {
     this.lastTaskId = '';
     this.approvalId = '';
     this.hooks.onApproval(null);
+    this.stopStopwatch();
     this.frames.clear();
     this.activeTasks.clear();
     this.waitingTasks.clear();
+    this.taskProgress.clear();
+    this.activeSig = '';
     this.awaitingResume.clear();
     this.pendingResumeIds.clear();
     this.retiredQueueTasks.clear();
@@ -403,6 +429,7 @@ export class FeedView {
     view.onWaitingTick = (elapsed) => {
       if (!this.replaying && this.isTurnVisible(view)) {
         this.hooks.onWaitingFirstToken?.(view.spec || 'main', elapsed);
+        this.syncRunning();
       }
     };
     if (this.replaying) {
@@ -587,6 +614,11 @@ export class FeedView {
         if (this.activeTasks.delete(oldTaskId) && !existingNew.terminal) {
           this.activeTasks.add(newTaskId);
         }
+        const priorProg = this.taskProgress.get(oldTaskId);
+        if (priorProg && !this.taskProgress.has(newTaskId)) {
+          this.taskProgress.set(newTaskId, priorProg);
+          this.taskProgress.delete(oldTaskId);
+        }
         if (existingNew.terminal) {
           this.markInactive(newTaskId);
         }
@@ -701,6 +733,8 @@ export class FeedView {
     } else if (this.board?.items.size) {
       this.board.scheduleBoardFetch();
     }
+    this.frames.flushNow({ follow: false });
+    this.activeSig = '';
     this.applyFilter();
     this.syncRunning();
     this.hooks.onHistoryRendered?.(Boolean(preserveScroll));
@@ -781,6 +815,9 @@ export class FeedView {
           status: turn.status,
           reportStatus: turn.report_status,
           summary: turn.summary_preview,
+          queuePosition: Number(turn.queue_position) || 0,
+          startedAt: turn.started_at,
+          completedAt: turn.completed_at,
           createdAt: turn.created_at,
           startedAt: turn.started_at || '',
           updatedAt: turn.updated_at,
@@ -839,6 +876,8 @@ export class FeedView {
           sender: p.sender_specialist || 'main',
           status: p.status,
           reportStatus: p.report_status,
+          queuePosition: Number(p.queue_position) || 0,
+          startedAt: p.started_at,
           createdAt: p.created_at || ev.created_at,
           updatedAt: ev.created_at,
           promptTruncated: p.prompt_truncated,
@@ -850,12 +889,23 @@ export class FeedView {
     } else if (p.prompt) {
       view.addUserLine(p.prompt, { origin: this.originForKind(p.kind, p) });
     }
+    if (p.status === 'queued' || p.status === 'running') {
+      this.advancePhase(ev.task_id, p.status, {
+        specialist: ev.specialist,
+        queuePosition: Number(p.queue_position) || 0,
+      });
+    }
   }
 
   loadTurns(turns) {
     for (const turn of turns || []) {
       this.loadHistoryTurn(turn);
       if (ACTIVE_STATUSES.has(turn.status)) {
+        const phase = turn.status === 'queued' ? 'queued' : 'running';
+        this.advancePhase(turn.task_id, phase, {
+          specialist: turn.specialist,
+          queuePosition: Number(turn.queue_position) || 0,
+        });
         this.markActive(turn.task_id, turn.specialist);
       }
     }
@@ -1030,7 +1080,7 @@ export class FeedView {
     }
   }
 
-  syncRunning(specialist) {
+  syncRunning({ force = false } = {}) {
     this.syncRegenGate();
     if (this.replaying) {
       return;
@@ -1042,11 +1092,13 @@ export class FeedView {
     );
     const ids = running.length ? running : waiting;
     if (!ids.length) {
-      if (this.activeSig === 'idle') {
+      this.stopStopwatch();
+      if (!force && this.activeSig === 'idle') {
         return;
       }
       this.activeSig = 'idle';
       this.activeSpec = '';
+      this.activeIdsKey = '';
       this.hooks.onRunning(false, '');
       return;
     }
@@ -1064,14 +1116,49 @@ export class FeedView {
         ? this.activeSpec
         : '';
     const spec = sticky || preferred;
-    const state = running.length ? 'running' : 'waiting approval';
+    const primaryId =
+      ids.find((id) => this.turns.get(id)?.spec === spec) || ids[0];
+    const waitingId = running.find((id) =>
+      WAITING_PHASES.has(this.taskProgress.get(id)?.phase),
+    );
+    const stageId = waitingId || primaryId;
+    const view = this.turns.get(stageId);
+    const prog = this.taskProgress.get(stageId);
+    const phase = running.length ? prog?.phase || 'running' : 'approval';
+    const isQueued = phase === 'queued';
+    const pos = isQueued
+      ? Number(prog?.queuePosition)
+        || Number(view?.dispatchCard?.state?.queuePosition)
+        || 0
+      : 0;
+    const now = this.clock();
+    const elapsed =
+      WAITING_PHASES.has(phase) && prog?.waitSince
+        ? String(Math.floor(Math.max(0, now - prog.waitSince) / 1000))
+        : '';
+    let stateText = 'running';
+    if (!running.length || waiting.includes(primaryId)) {
+      stateText = 'waiting approval';
+    } else if (phase === 'queued') {
+      stateText = pos > 1
+        ? `全局排队 #${pos} ${elapsed}s…`
+        : `queued ${elapsed}s…`;
+    } else if (phase === 'ttft') {
+      const retry = (prog?.attempts || 0) > 1
+        ? `（第 ${prog.attempts} 次重试）`
+        : '';
+      stateText = `等待首字${retry} ${elapsed}s…`;
+    } else if (phase === 'tool') {
+      stateText = `执行工具 ${prog?.tool || 'tool'} ${elapsed}s…`;
+    }
     const extra =
       focused && focused !== spec && ids.length > 1
         ? ` +${ids.length - 1}`
         : '';
-    const label = spec + extra + ' · ' + state;
+    const label = spec + extra + ' · ' + stateText;
     const sig = idsKey + '|' + label;
-    if (sig === this.activeSig) {
+    this.syncStopwatch(running);
+    if (!force && sig === this.activeSig) {
       return;
     }
     this.activeIdsKey = idsKey;
@@ -1080,11 +1167,205 @@ export class FeedView {
     this.hooks.onRunning(true, label);
   }
 
+  progressFor(taskId, specialist) {
+    if (!taskId) {
+      return null;
+    }
+    let entry = this.taskProgress.get(taskId);
+    if (!entry) {
+      const view = this.turns.get(taskId);
+      entry = {
+        specialist: specialist || view?.spec || 'main',
+        phase: 'queued',
+        phaseRank: PHASE_RANK.queued,
+        queuePosition: 0,
+        waitSince: this.clock(),
+        attempts: 0,
+        tool: '',
+        mode: '',
+      };
+      this.taskProgress.set(taskId, entry);
+    } else if (specialist) {
+      entry.specialist = specialist;
+    }
+    return entry;
+  }
+
+  advancePhase(taskId, nextPhase, opts = {}) {
+    const entry = this.progressFor(taskId, opts.specialist);
+    if (!entry) {
+      return null;
+    }
+    if (nextPhase !== 'queued') {
+      entry.queuePosition = 0;
+    }
+    if (entry.phase === 'terminal' && nextPhase !== 'terminal') {
+      return null;
+    }
+    if (
+      entry.phase === 'approval'
+      && !opts.exitApproval
+      && nextPhase !== 'terminal'
+    ) {
+      return null;
+    }
+    if (nextPhase === 'queued') {
+      if (entry.phaseRank <= PHASE_RANK.queued) {
+        entry.phase = 'queued';
+        entry.phaseRank = PHASE_RANK.queued;
+      }
+      if (opts.queuePosition) {
+        entry.queuePosition = opts.queuePosition;
+      }
+      if (opts.mode) {
+        entry.mode = opts.mode;
+      }
+      if (!entry.waitSince) {
+        entry.waitSince = this.clock();
+      }
+      return entry;
+    }
+    if (nextPhase === 'running') {
+      if (entry.phaseRank <= PHASE_RANK.running || opts.resume) {
+        entry.phase = 'running';
+        entry.phaseRank = PHASE_RANK.running;
+      }
+      return entry;
+    }
+    const prevPhase = entry.phase;
+    entry.phase = nextPhase;
+    entry.phaseRank = Math.max(entry.phaseRank, PHASE_RANK[nextPhase] || 0);
+    if (opts.attempts) {
+      entry.attempts = Math.max(entry.attempts, opts.attempts);
+    }
+    if (nextPhase === 'tool') {
+      entry.tool = opts.tool || entry.tool || 'tool';
+    } else if (nextPhase === 'ttft') {
+      entry.tool = '';
+    }
+    if (WAITING_PHASES.has(nextPhase) && !entry.waitSince) {
+      entry.waitSince = this.clock();
+    }
+    const view = this.turns.get(taskId);
+    view?.steps?.notePhase(nextPhase, entry.waitSince);
+    return prevPhase !== nextPhase ? entry : null;
+  }
+
+  syncStopwatch(runningIds) {
+    const needsTick = runningIds.some((id) =>
+      FEED_TICK_PHASES.has(this.taskProgress.get(id)?.phase),
+    );
+    if (!needsTick) {
+      this.stopStopwatch();
+      return;
+    }
+    if (!this.stopwatchTimer && !this.replaying) {
+      this.stopwatchTimer = setInterval(() => this.tickStopwatch(), STOPWATCH_MS);
+      this.stopwatchTimer?.unref?.();
+    }
+  }
+
+  stopStopwatch() {
+    if (this.stopwatchTimer) {
+      clearInterval(this.stopwatchTimer);
+      this.stopwatchTimer = null;
+    }
+  }
+
+  tickStopwatch() {
+    if (this.replaying) {
+      return;
+    }
+    const running = [...this.activeTasks];
+    if (!running.length) {
+      this.stopStopwatch();
+      return;
+    }
+    const now = this.clock();
+    for (const id of running) {
+      const view = this.turns.get(id);
+      view?.waitTick?.();
+      view?.steps?.tickStopwatch(now);
+      view?.dispatchCard?.tickDuration(Date.now());
+    }
+    this.syncRunning();
+  }
+
+  syncRunning({ force = false } = {}) {
+    this.syncRegenGate();
+    const running = [...this.activeTasks];
+    const visibleRunning = this.visibleTaskIds(this.activeTasks);
+    const waiting = [...this.waitingTasks];
+    const visibleWaiting = this.visibleTaskIds(this.waitingTasks);
+    const ids = visibleRunning.length
+      ? visibleRunning
+      : running.length
+        ? running
+        : visibleWaiting.length
+          ? visibleWaiting
+          : waiting;
+    if (!ids.length) {
+      this.stopStopwatch();
+      if (force || this.lastRunningSig !== 'idle') {
+        this.lastRunningSig = 'idle';
+        this.hooks.onRunning(false, '');
+      }
+      return;
+    }
+    let primaryId = ids[0];
+    for (const id of ids) {
+      if (WAITING_PHASES.has(this.taskProgress.get(id)?.phase)) {
+        primaryId = id;
+        break;
+      }
+    }
+    const view = this.turns.get(primaryId);
+    const prog = this.taskProgress.get(primaryId);
+    const spec = prog?.specialist || view?.spec || 'main';
+    const phase = running.length ? prog?.phase || 'running' : 'approval';
+    const pos =
+      prog?.queuePosition ||
+      Number(view?.dispatchCard?.state?.queuePosition) ||
+      0;
+    const now = this.clock();
+    const elapsed = prog?.waitSince
+      ? (Math.max(0, now - prog.waitSince) / 1000).toFixed(1)
+      : '';
+    let stateText = 'running';
+    if (!running.length || waiting.includes(primaryId)) {
+      stateText = 'waiting approval';
+    } else if (phase === 'queued') {
+      stateText = pos > 1
+        ? `全局排队 #${pos} ${elapsed}s…`
+        : `queued ${elapsed}s…`;
+    } else if (phase === 'ttft') {
+      const retry = (prog?.attempts || 0) > 1
+        ? `（第 ${prog.attempts} 次重试）`
+        : '';
+      stateText = `等待首字${retry} ${elapsed}s…`;
+    } else if (phase === 'tool') {
+      stateText = `执行工具 ${prog?.tool || 'tool'} ${elapsed}s…`;
+    }
+    const label = spec + ' · ' + stateText;
+    const sig = JSON.stringify([
+      visibleRunning, running, visibleWaiting, waiting, spec, stateText,
+    ]);
+    this.syncStopwatch(running);
+    if (force || sig !== this.lastRunningSig) {
+      this.lastRunningSig = sig;
+      this.hooks.onRunning(true, label);
+    }
+  }
+
   markActive(taskId, specialist) {
     if (taskId) {
       this.activeTasks.add(taskId);
+      this.progressFor(taskId, specialist);
     }
-    this.syncRunning(specialist);
+    if (this.replaying) {
+      return;
+    }
+    this.frames.schedule(null, { follow: false, ui: true });
   }
 
   markInactive(taskId) {
@@ -1095,6 +1376,7 @@ export class FeedView {
       }
       this.activeTasks.delete(taskId);
       this.waitingTasks.delete(taskId);
+      this.advancePhase(taskId, 'terminal');
     }
     this.activeSig = '';
     this.activeIdsKey = '';
@@ -1127,6 +1409,33 @@ export class FeedView {
       this.board?.setActivity(ev.task_id, act, ev.created_at);
     }
     if (view.recordStep(payload, { live: !this.replaying })) {
+      if (view.dispatchCard && !view.dispatchCard.state.startedAt) {
+        view.updateDispatch({
+          status: 'running',
+          startedAt: ev.created_at || new Date().toISOString(),
+        });
+      }
+      const stepNum = Number(payload.step) || 0;
+      if (stepNum >= view.steps.lastNum) {
+        const phase = view.steps.phase;
+        if (phase === 'ttft') {
+          this.advancePhase(ev.task_id, 'ttft', {
+            specialist: ev.specialist,
+            attempts: view.steps.activeAttempts,
+            resume: true,
+          });
+        } else if (phase === 'tool') {
+          this.advancePhase(ev.task_id, 'tool', {
+            specialist: ev.specialist,
+            tool: view.steps.activeTool,
+            resume: true,
+          });
+        } else {
+          this.advancePhase(ev.task_id, 'running', {
+            specialist: ev.specialist,
+          });
+        }
+      }
       this.markActive(ev.task_id, ev.specialist);
     }
     if (!this.replaying && Array.isArray(payload.tools) && payload.tools.length) {
@@ -1162,6 +1471,24 @@ export class FeedView {
     if (view.ingestDelta(ev.payload?.delta, step) !== 'stream') {
       return;
     }
+    view.steps.clearWaiting();
+    view.stopWaiting?.();
+    const prog = this.taskProgress.get(ev.task_id);
+    if (
+      view.terminal
+      || prog?.phase === 'terminal'
+      || prog?.phase === 'approval'
+      || this.waitingTasks.has(ev.task_id)
+    ) {
+      if (this.isTurnVisible(view)) {
+        this.frames.schedule(view, { follow: false });
+      }
+      return;
+    }
+    this.advancePhase(ev.task_id, 'streaming', {
+      specialist: ev.specialist,
+      resume: true,
+    });
     this.markActive(ev.task_id, ev.specialist);
     if (view.dispatchCard?.state?.status === 'queued') {
       view.dispatchCard.setActivity('正在生成回复…', ev.created_at);
@@ -1197,6 +1524,7 @@ export class FeedView {
       view.updateDispatch({
         status,
         summary: view.dispatchCard.state.summary || ev.payload?.text || '',
+        completedAt: ev.created_at || new Date().toISOString(),
         updatedAt: ev.created_at,
       });
       this.board?.upsertFromCard(view.dispatchCard);
@@ -1265,11 +1593,15 @@ export class FeedView {
     view.dispatchCard?.update({
       status: 'need_decision',
       updatedAt: ev.created_at,
+      queuePosition: 0,
+      aheadCount: 0,
     });
     if (view.dispatchCard) this.board?.upsertFromCard(view.dispatchCard);
     this.settleTurn(view, { text: p.text || '', label: 'waiting' });
     this.activeTasks.delete(ev.task_id);
     this.waitingTasks.add(ev.task_id);
+    this.advancePhase(ev.task_id, 'approval', { specialist: ev.specialist });
+    this.frames.flushNow({ follow: false });
     this.applyFilter();
     this.syncRunning();
   }
@@ -1328,11 +1660,22 @@ export class FeedView {
     }
     if (view?.dispatchCard) {
       if (p.state === 'queued' || p.state === 'running') {
-        view.updateDispatch({ status: p.state });
+        view.updateDispatch({
+          status: p.state,
+          queuePosition: Number(p.queue_position) || 0,
+        });
       } else if (p.state === 'waiting') {
-        view.updateDispatch({ status: 'need_decision' });
+        view.updateDispatch({
+          status: 'need_decision',
+          queuePosition: 0,
+          aheadCount: 0,
+        });
       } else if (p.state === 'blocked') {
-        view.updateDispatch({ status: 'blocked' });
+        view.updateDispatch({
+          status: 'blocked',
+          queuePosition: 0,
+          aheadCount: 0,
+        });
       } else if (TERMINAL_SYNC_STATES.has(p.state)) {
         const cur = view.dispatchCard.state.status;
         const next =
@@ -1341,7 +1684,11 @@ export class FeedView {
             : TERMINAL.has(cur) && cur !== 'running' && cur !== 'queued'
               ? cur
               : p.state;
-        view.updateDispatch({ status: next });
+        view.updateDispatch({
+          status: next,
+          queuePosition: 0,
+          aheadCount: 0,
+        });
       }
       this.board?.upsertFromCard(view.dispatchCard);
     }
@@ -1367,7 +1714,28 @@ export class FeedView {
         this.awaitingResume.set(key, view);
       }
       this.waitingTasks.delete(id);
+      this.advancePhase(id, 'running', {
+        specialist,
+        resume: true,
+        exitApproval: true,
+      });
       this.markActive(id, specialist);
+      return;
+    }
+    if (p.state === 'queued') {
+      this.advancePhase(id, 'queued', {
+        specialist: specialist || p.specialist,
+        queuePosition: Number(p.queue_position) || 0,
+        mode: p.mode || '',
+      });
+      this.markActive(id, specialist || p.specialist);
+      return;
+    }
+    if (p.state === 'running') {
+      this.advancePhase(id, 'running', {
+        specialist: specialist || p.specialist,
+      });
+      this.markActive(id, specialist || p.specialist);
       return;
     }
     if (TERMINAL_SYNC_STATES.has(p.state)) {
@@ -1449,6 +1817,15 @@ export class FeedView {
           this.filterDirty = true;
           this.applyFilter();
         }
+        this.taskProgress.delete(p.task_id);
+        if (
+          this.activeTasks.delete(p.task_id)
+          || this.waitingTasks.delete(p.task_id)
+        ) {
+          this.frames.flushNow({ follow: false });
+          this.syncRunning({ force: true });
+        }
+        this.applyFilter();
       }
       this.hooks.onQueueEvent?.(ev);
       return;
@@ -1474,6 +1851,26 @@ export class FeedView {
       this.hooks.onTurnSettled?.();
     this.hooks.onSettled();
       return;
+    }
+    if (
+      id &&
+      (p.state === 'queued' || p.state === 'running') &&
+      !this.turns.get(id)?.terminal
+    ) {
+      const view = this.ensureTurn(
+        id,
+        ev.specialist || p.specialist,
+        ev.session_id,
+      );
+      if (
+        p.state === 'running' &&
+        view.dispatchCard &&
+        !view.dispatchCard.state.startedAt
+      ) {
+        view.updateDispatch({
+          startedAt: ev.created_at || new Date().toISOString(),
+        });
+      }
     }
     this.applyLifecycleSync(p, id, ev.specialist, ev.created_at);
     if (APPROVAL_CLEAR_STATES.has(p.state)) {

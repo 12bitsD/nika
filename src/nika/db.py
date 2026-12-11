@@ -631,6 +631,14 @@ class EnvelopeSnapshot:
     queue: tuple[QueueRowSnapshot, ...]
 
 
+@dataclass(frozen=True)
+class DispatchDetachGate:
+    """Same-card approval gate and un-consumed detached dispatch siblings."""
+
+    nd_gate: bool = False
+    open_detached_sibling: bool = False
+
+
 _QUEUE_PREVIEW_EXPR = (
     "substr(ltrim(t.prompt, ' ' || char(9) || char(10) "
     "|| char(11) || char(12) || char(13)), 1, 64)"
@@ -1846,6 +1854,55 @@ class NikaLedger:
         )
         return row is not None
 
+    async def get_dispatch_detach_gate(
+        self,
+        thread_key: str,
+        specialist: str,
+        *,
+        exclude_task_id: str = "",
+    ) -> DispatchDetachGate:
+        """Read same-card approval gate + detached sibling stickiness once."""
+        sql = (
+            "SELECT "
+            "EXISTS(SELECT 1 FROM tasks nd "
+            "WHERE nd.thread_key = ? AND nd.specialist = ? "
+            "AND nd.status = 'need_decision' AND nd.kind != 'consult') "
+            "AS nd_gate, "
+            "(EXISTS(SELECT 1 FROM tasks c "
+            "WHERE c.thread_key = ? AND c.specialist = ? "
+            "AND c.kind = 'dispatch' AND c.kind != 'consult' "
+            "AND c.async_wait = 1 AND c.status IN ('queued', 'running') "
+            "AND c.reply_delivered_at IS NULL) "
+            "OR EXISTS(SELECT 1 FROM tasks c "
+            "CROSS JOIN tasks r ON r.parent_task_id = c.task_id "
+            "AND r.origin_call_id = 'peer_reply_' || c.task_id "
+            "WHERE c.thread_key = ? AND c.specialist = ? "
+            "AND c.kind = 'dispatch' AND c.kind != 'consult' "
+            "AND c.async_wait = 1 "
+            "AND r.status IN ('queued', 'running') "
+            "AND r.task_id != ?)) AS open_detached_sibling"
+        )
+        params = (
+            thread_key,
+            specialist,
+            thread_key,
+            specialist,
+            thread_key,
+            specialist,
+            exclude_task_id,
+        )
+
+        def _read(conn: sqlite3.Connection) -> DispatchDetachGate:
+            row = conn.execute(sql, params).fetchone()
+            if row is None:
+                return DispatchDetachGate()
+            return DispatchDetachGate(
+                nd_gate=bool(row["nd_gate"]),
+                open_detached_sibling=bool(row["open_detached_sibling"]),
+            )
+
+        return await self._read_fast(_read)
+
     async def update_queued_prompt(
         self,
         task_id: str,
@@ -2166,6 +2223,25 @@ class NikaLedger:
             "created_at ASC, rowid ASC LIMIT 1",
             (specialist,),
         )
+
+    async def list_specialist_active_prompts(
+        self, specialist: str, *, limit: int = 32
+    ) -> tuple[TaskRecord, ...]:
+        """Return full-prompt active non-consult tasks in queue order."""
+        sql = (
+            "SELECT * FROM tasks WHERE specialist = ? AND kind != 'consult' "
+            "AND status IN ('running', 'queued') "
+            "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, "
+            "CASE WHEN origin_event_id LIKE 'decide:%' THEN 0 ELSE 1 END, "
+            "CASE WHEN kind = 'ingress' THEN 0 ELSE 1 END, "
+            "created_at ASC, rowid ASC LIMIT ?"
+        )
+
+        def _read(conn: sqlite3.Connection) -> tuple[TaskRecord, ...]:
+            rows = conn.execute(sql, (specialist, max(1, limit))).fetchall()
+            return tuple(_row_to_task(r) for r in rows)
+
+        return await self._read_fast(_read)
 
     async def list_specialist_queue(
         self, specialist: str, *, limit: int = 6
@@ -4887,6 +4963,18 @@ class NikaLedger:
             lambda conn: conn.execute(
                 "UPDATE tasks SET reply_delivered_at = ? "
                 "WHERE task_id = ? AND reply_delivered_at IS NULL",
+                (utc_now(), task_id),
+            ).rowcount
+            > 0
+        )
+
+    async def promote_dispatch_async(self, task_id: str) -> bool:
+        """Atomically flip a still-queued sync dispatch to detached async."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET async_wait = 1, updated_at = ? "
+                "WHERE task_id = ? AND status = 'queued' "
+                "AND kind = 'dispatch' AND async_wait = 0",
                 (utc_now(), task_id),
             ).rowcount
             > 0
