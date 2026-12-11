@@ -2645,6 +2645,7 @@ button.health-badge:hover { background: var(--surface-2); border-color: var(--li
   font-size: 12px;
   padding: 6px 8px;
   resize: vertical;
+}
 /* In-session find bar (Cmd/Ctrl+F) & global message search highlights */
 .find-bar {
   display: flex;
