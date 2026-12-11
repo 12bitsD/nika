@@ -162,6 +162,13 @@ def _first_existing_in_roots(raw: Path, roots: Sequence[Path]) -> Path | None:
     return None
 
 
+HAS_NOFOLLOW_DIR_FD = (
+    os.open in os.supports_dir_fd
+    and hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NOFOLLOW")
+)
+
+
 def resolve_read_path(raw_path: str, allowed_roots: Sequence[Path]) -> Path:
     """Resolve a read target and enforce containment within allowed_roots."""
     roots = [r.expanduser().resolve() for r in allowed_roots]
@@ -203,6 +210,46 @@ def resolve_write_path(
     if lexical.is_symlink() or _has_symlink_below_root(matching_root, lexical):
         raise PermissionError(f"Symlink write denied: {raw_path}")
     _check_protected_rel(resolved.relative_to(matching_root).parts, raw_path)
+    return resolved
+
+
+def resolve_dir_nofollow(
+    root: Path, rel_parts: Sequence[str], *, create: bool = False
+) -> Path:
+    """Walk rel_parts below root without dir_fd, denying symlinks/junctions."""
+    base = root.resolve()
+    current = base
+    isjunction = getattr(os.path, "isjunction", None)
+    for seg in rel_parts:
+        if (
+            seg in ("", ".", "..")
+            or any(ch in seg for ch in ("/", "\\", ":"))
+            or seg != seg.rstrip(" .")
+        ):
+            raise PermissionError(f"Invalid path segment: {seg!r}")
+        candidate = current / seg
+        parent_st = os.lstat(current)
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            if not create:
+                raise
+            if os.lstat(current).st_ino != parent_st.st_ino:
+                raise PermissionError(
+                    f"Parent directory changed: {current}"
+                ) from None
+            candidate.mkdir(exist_ok=True)
+            st = os.lstat(candidate)
+        if stat.S_ISLNK(st.st_mode) or (
+            isjunction is not None and isjunction(candidate)
+        ):
+            raise PermissionError(f"Symlink directory denied: {candidate}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise NotADirectoryError(str(candidate))
+        current = candidate
+    resolved = current.resolve()
+    if resolved != base and base not in resolved.parents:
+        raise PermissionError(f"Directory escapes root: {current}")
     return resolved
 
 

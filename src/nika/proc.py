@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import signal
 import subprocess
@@ -15,6 +16,8 @@ from typing import Literal
 _OUTPUT_READ_CHUNK_BYTES = 8192
 _POST_KILL_WAIT_SECONDS = 2.0
 _WaitStatus = Literal["done", "timeout", "cancelled"]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -80,20 +83,30 @@ async def _kill_and_reap(
     proc: asyncio.subprocess.Process,
     comm: asyncio.Task[tuple[bytes, bytes, int]],
 ) -> None:
-    with suppress(OSError):
-        if os.name == "nt":
-            await asyncio.to_thread(
-                subprocess.run,
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
+    if os.name == "nt":
+        completed: subprocess.CompletedProcess[bytes] | None = None
+        with suppress(OSError):
+            try:
+                completed = await asyncio.to_thread(
+                    subprocess.run,
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=5,
+                )
+            except subprocess.TimeoutExpired:
+                completed = None
+        if completed is None or completed.returncode != 0:
+            logger.warning(
+                "taskkill failed for pid %s; falling back to proc.kill()",
+                proc.pid,
             )
-        else:
-            killpg = getattr(os, "killpg", None)
-            sigkill = getattr(signal, "SIGKILL", None)
-            if killpg is not None and sigkill is not None:
-                killpg(proc.pid, sigkill)
+            with suppress(OSError):
+                proc.kill()
+    else:
+        with suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
     with suppress(TimeoutError):
         await asyncio.wait_for(
             asyncio.shield(comm), timeout=_POST_KILL_WAIT_SECONDS
