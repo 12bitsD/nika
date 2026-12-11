@@ -37,12 +37,14 @@ _MAX_LINK_DEPTH = 3
 
 POCKET_SRC = Path(
     os.environ.get(
-        "NIKA_BENCH_POCKET_DIR", "/Users/user/Desktop/Projects/pocket"
+        "NIKA_BENCH_POCKET_DIR",
+        str(Path.home() / "Desktop" / "Projects" / "pocket"),
     )
 )
 A4N_SRC = Path(
     os.environ.get(
-        "NIKA_BENCH_A4N_DIR", "/Users/user/Desktop/Projects/agent4novel"
+        "NIKA_BENCH_A4N_DIR",
+        str(Path.home() / "Desktop" / "Projects" / "agent4novel"),
     )
 )
 NIKA_SRC = Path(

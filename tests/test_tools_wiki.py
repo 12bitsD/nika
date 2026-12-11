@@ -37,6 +37,7 @@ from support import (
     InMemoryFeishuDocStore,
     LocalPocketContractServer,
     ScriptedModelProvider,
+    assert_process_died,
     build_ledger_store,
     init_git_repo,
     load_integration_packs,
@@ -1101,9 +1102,7 @@ async def test_workspace_bash_strips_secrets_and_kills_process_group(
     )
     assert timed_out.is_error is True
     grand_pid = int(pid_file.read_text().strip())
-    await asyncio.sleep(0.05)
-    with pytest.raises(ProcessLookupError):
-        os.kill(grand_pid, 0)
+    await assert_process_died(grand_pid)
 
 
 async def test_workspace_bash_runs_unrestricted_commands_on_host(

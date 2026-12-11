@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import os
 import subprocess
+import time
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -693,6 +695,41 @@ def run_web_module(body: str) -> Any:
     return json.loads(proc.stdout)
 
 
+def process_is_dead(pid: int) -> bool:
+    """True when pid is gone or is a zombie reparented to PID 1.
+
+    Container PID 1 daemons do not always reap adopted orphans after
+    killpg(); a zombie (state 'Z', ppid 1) cannot execute anymore, whereas
+    any live state (R/S/D/T/...) must keep failing the assertion.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    rparen = stat_text.rfind(")")
+    if rparen == -1:
+        return False
+    fields = stat_text[rparen + 2 :].split()
+    if len(fields) < 2:
+        return False
+    return fields[0] == "Z" and fields[1] == "1"
+
+
+async def assert_process_died(pid: int, *, max_seconds: float = 2.0) -> None:
+    deadline = time.monotonic() + max_seconds
+    while time.monotonic() < deadline:
+        if process_is_dead(pid):
+            return
+        await asyncio.sleep(0.01)
+    if process_is_dead(pid):
+        return
+    raise AssertionError(f"Background child process is still alive: {pid}")
+
+
 __all__ = [
     "AckModelProvider",
     "InMemoryFeishuDocStore",
@@ -706,6 +743,7 @@ __all__ = [
     "StaticModelProvider",
     "WEB_DOM_STUB",
     "asgi_http_client",
+    "assert_process_died",
     "build_ledger_store",
     "init_git_repo",
     "integration_stack",
@@ -714,6 +752,7 @@ __all__ = [
     "make_scheduler_deps",
     "minimal_config_toml",
     "pocket_http_client",
+    "process_is_dead",
     "register_integration_tools",
     "run_web_module",
     "scheduler_stack",

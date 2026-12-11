@@ -458,8 +458,8 @@ async def _submit_plan_impl(
 SUBMIT_PLAN_SPEC = ToolSpec(
     name="submit_plan",
     description=(
-        "在计划模式下提交结构化实施计划（背景/目标/涉及文件/步骤/验证/风险），"
-        "等待用户批准后开始执行。可选 watch 字段用于定时盯盘计划。"
+        "在计划模式下提交实施计划（目标/文件/步骤/验证/风险），"
+        "待批准后执行；可选 watch 定时盯盘。"
     ),
     parameters={
         "type": "object",
