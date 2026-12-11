@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from nextloop import (
     AgentLoop,
     AnthropicProvider,
@@ -21,6 +22,7 @@ from nextloop import (
     Message,
     ModelProvider,
     OpenAIProvider,
+    ProviderError,
     ToolRegistry,
     TurnContext,
     TurnOutcome,
@@ -881,3 +883,229 @@ async def test_remaining_context_window_clamps_output_budget() -> None:
     assert sent == max(2048, 970_000 - (945_000 * 3 // 3 + 2048) - 512)
     gc.collect()
     await asyncio.sleep(0)
+
+
+async def test_overlay_supports_nested_dict_params_and_shares_client() -> None:
+    bodies: list[dict[str, Any]] = []
+    async with httpx.AsyncClient(transport=_stream_mock(bodies)) as client:
+        entry = ProviderEntry(
+            name="oai",
+            protocol="openai",
+            base_url="https://oai.example.com/v1",
+            api_key_env="TEST_KEY",
+        )
+        model = ModelEntry(alias="m", provider="oai", model_id="m")
+        backend = _default_provider_factory(entry, model, "k")
+        assert isinstance(backend, OpenAIProvider)
+        backend.http_client = client
+        router = RoutingModelProvider(
+            models={"m": model},
+            backends={"m": backend},
+            providers={"oai": entry},
+            model_alias="m",
+        )
+        try:
+            tuned = router.with_parameters(
+                {"response_format": {"type": "json_object"}}
+            )
+            res = await tuned.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+            assert res.content
+            overlays = list(tuned._param_overlays.values())
+            assert len(overlays) == 1
+            overlay = overlays[0]
+            assert isinstance(overlay, OpenAIProvider)
+            assert overlay.default_parameters["response_format"] == {
+                "type": "json_object"
+            }
+            await tuned.close_overlays()
+        finally:
+            await router.close_overlays()
+            await router.close()
+    assert bodies[0]["response_format"] == {"type": "json_object"}
+    gc.collect()
+    await asyncio.sleep(0)
+
+
+async def test_vision_o_series_retry_drops_max_tokens_on_text_and_image(
+    tmp_path: Path,
+) -> None:
+    img = tmp_path / "shot.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfakepng")
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        bodies.append(body)
+        if "max_tokens" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": (
+                            "Unsupported parameter: 'max_tokens' is not "
+                            "supported with this model. Use "
+                            "'max_completion_tokens' instead."
+                        )
+                    }
+                },
+            )
+        if body.get("stream"):
+            return httpx.Response(
+                200,
+                content=_openai_sse(
+                    [_openai_chunk({"content": "vision ok"}, "stop")]
+                ),
+                headers={"Content-Type": "text/event-stream"},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "m-vis",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "vision ok",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        entry = ProviderEntry(
+            name="oai",
+            protocol="openai",
+            base_url="https://oai.example.com/v1",
+            api_key_env="TEST_KEY",
+            parameters={"temperature": 0.3},
+        )
+        model = ModelEntry(
+            alias="vis",
+            provider="oai",
+            model_id="m-vis",
+            vision=True,
+            context_window=200_000,
+        )
+        backend = _build_backend(
+            entry, model, "k", _default_provider_factory
+        )
+        assert isinstance(backend, VisionModelProvider)
+        assert isinstance(backend._inner, OpenAIProvider)
+        backend._http = client
+        backend._inner.http_client = client
+        router = RoutingModelProvider(
+            models={"vis": model},
+            backends={"vis": backend},
+            providers={"oai": entry},
+            model_alias="vis",
+        )
+        try:
+            r_text = await router.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+            r_img = await router.complete(
+                _image_request(img), attempt=1, cancel=asyncio.Event()
+            )
+            assert r_text.content == "vision ok"
+            assert r_img.content == "vision ok"
+        finally:
+            await router.close()
+    assert len(bodies) == 3
+    assert "max_tokens" in bodies[0]
+    for retry_body in bodies[1:]:
+        assert "max_tokens" not in retry_body
+        assert retry_body["max_completion_tokens"] == 50_000
+        assert retry_body["temperature"] == 0.3
+    gc.collect()
+    await asyncio.sleep(0.05)
+    gc.collect()
+    await asyncio.sleep(0)
+
+
+async def test_prompt_too_long_400_is_not_cached_as_output_limit() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": (
+                        "This model's maximum context length is 128000 "
+                        "tokens. However, your messages resulted in 135000 "
+                        "tokens. Please reduce the length of the messages."
+                    )
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        entry = ProviderEntry(
+            name="oai",
+            protocol="openai",
+            base_url="https://oai.example.com/v1",
+            api_key_env="TEST_KEY",
+        )
+        model = ModelEntry(alias="m", provider="oai", model_id="m")
+        backend = _default_provider_factory(entry, model, "k")
+        assert isinstance(backend, OpenAIProvider)
+        backend.http_client = client
+        router = RoutingModelProvider(
+            models={"m": model},
+            backends={"m": backend},
+            providers={"oai": entry},
+            model_alias="m",
+        )
+        try:
+            with pytest.raises(ProviderError):
+                await router.complete(
+                    _text_request(), attempt=1, cancel=asyncio.Event()
+                )
+            assert router._graph.learned_output_limits == {}
+        finally:
+            await router.close()
+    assert calls == 1
+    gc.collect()
+    await asyncio.sleep(0.05)
+    gc.collect()
+    await asyncio.sleep(0)
+
+
+def test_small_window_pack_defaults_output_reserve_safely(
+    tmp_path: Path,
+) -> None:
+    from nika.packs import load_specialist_packs
+
+    root = tmp_path / "specialists"
+    (root / "_shared").mkdir(parents=True)
+    (root / "SYSTEM.md").write_text("sys", encoding="utf-8")
+    (root / "_shared" / "COMPACTION.md").write_text("cmp", encoding="utf-8")
+    role = root / "main"
+    role.mkdir()
+    (role / "AGENTS.md").write_text("agent", encoding="utf-8")
+    (role / "pack.toml").write_text(
+        'schema = "nika.specialist/v1"\n'
+        'name = "main"\n'
+        'min_nextloop = "1.1.0rc1"\n'
+        'event_schema = "1.1"\n'
+        "tools = []\n"
+        "[loop]\n"
+        "context_window = 8192\n",
+        encoding="utf-8",
+    )
+    packs = load_specialist_packs(root, available_tools=[])
+    assert packs["main"].loop_config.output_reserve == 2048

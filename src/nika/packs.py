@@ -168,11 +168,16 @@ def _build_loop_config(
         "context_window",
         1,
     )
-    output_reserve = _loop_int(
-        loop_raw.get("output_reserve", 16_384), "output_reserve", 0
-    )
-    if output_reserve >= context_window:
-        raise HarnessError("loop.output_reserve must be below context_window")
+    if "output_reserve" in loop_raw:
+        output_reserve = _loop_int(
+            loop_raw.get("output_reserve"), "output_reserve", 0
+        )
+        if output_reserve >= context_window:
+            raise HarnessError(
+                "loop.output_reserve must be below context_window"
+            )
+    else:
+        output_reserve = min(16_384, max(1, context_window // 4))
     defaults = _compaction_profile_defaults()
     compaction_values: dict[str, Any] = {
         "compaction_soft_ratio": _loop_ratio(
