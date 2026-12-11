@@ -220,26 +220,6 @@ def build_wake_prompt(
     return "\n".join(lines)
 
 
-async def _load_session_tokens(store: Any, session_id: str) -> int | None:
-    if store is None or not session_id:
-        return None
-    from nextloop import ModelCallTrace, project_traces
-
-    loader = getattr(store, "load_recovery", None) or store.load_surface
-    try:
-        traces = project_traces(await loader(session_id))
-    except Exception:  # noqa: BLE001
-        return None
-    total = 0
-    for tr in traces:
-        if isinstance(tr, ModelCallTrace) and tr.purpose == "inference":
-            if tr.usage is not None:
-                total += (tr.usage.input_tokens or 0) + (
-                    tr.usage.output_tokens or 0
-                )
-    return total
-
-
 def _self_triggered(watch: WatchRecord, payload: Mapping[str, Any]) -> bool:
     sha = str(payload.get("head_sha") or "")
     head = payload.get("head")
@@ -520,9 +500,6 @@ class WatchRunner:
         )
         facts = await collect_watch_facts(watch, env=self._env)
         until_ok = bool(evaluate(watch.until_expr, facts))
-        tokens = await _load_session_tokens(
-            self._store, task.session_id if task is not None else ""
-        )
         sched_kind = (
             str(watch.wake_spec.get("kind") or "") if watch.schedule_id else ""
         )
@@ -555,15 +532,15 @@ class WatchRunner:
             and _parse_iso(watch.next_check_at) > ref
         ):
             nxt = watch.next_check_at
+        current = await self._ledger.get_watch(watch.watch_id)
+        live_tokens = current.tokens_used if current is not None else watch.tokens_used
         receipt = {
             "wake": watch.wake_count,
             "trigger_reasons": watch.wake_reasons,
             "until_satisfied": until_ok,
             "next_check_at": nxt,
             "wake_count": watch.wake_count,
-            "tokens_used": (
-                tokens if tokens is not None else watch.tokens_used
-            ),
+            "tokens_used": live_tokens,
             "exit_code": facts.get("exit_code", 0),
             "count": facts.get("count", 0),
             "status": status.value if status is not None else "orphaned",
@@ -576,7 +553,6 @@ class WatchRunner:
             dirty=tr.snap.dirty,
             last_receipt=receipt,
             consecutive_failures=tr.snap.fails,
-            tokens_used=receipt["tokens_used"],
         )
         if updated is None:
             return

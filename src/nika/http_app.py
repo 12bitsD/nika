@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import uvicorn
@@ -32,6 +33,7 @@ from .feishu import FeishuAdapter
 from .http_attachments import AttachmentApi
 from .http_auth import _auth_routes
 from .http_client_api import ClientThreadApi
+from .http_dashboard import DashboardApi
 from .http_errors import CACHE_NO_CACHE
 from .http_im_api import ImSettingsApi
 from .http_model_api import ModelCatalogApi
@@ -60,6 +62,7 @@ class HttpDaemonDeps:
     scheduler: NikaScheduler | None = None
     ledger: NikaLedger | None = None
     attachments: AttachmentStore | None = None
+    memory_dir: Path | None = None
     feishu_transport: Any | None = None
     feishu_allowlist: frozenset[str] = frozenset()
     model_router: Any | None = None
@@ -117,6 +120,7 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
         *ImSettingsApi(deps).routes(),
         *SkillSettingsApi(deps).routes(),
         *WatchApi(deps).routes(),
+        *DashboardApi(deps).routes(),
     ]
     return Starlette(
         routes=routes,

@@ -1,0 +1,371 @@
+// Hand-crafted inline SVG charts for Nika Studio Dashboard (zero dependencies).
+
+const TONES = new Set(['accent', 'accent-2', 'ok', 'warn', 'err']);
+const DONUT_COLORS = [
+  'var(--accent)',
+  'var(--accent-2)',
+  'var(--ok)',
+  'var(--warn)',
+  'var(--err)',
+];
+
+export function escHtml(raw) {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function num(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function fmt(n) {
+  return String(Math.round(n * 100) / 100);
+}
+
+export function formatCompactTokens(v) {
+  const n = num(v);
+  if (n >= 1e9) {
+    return (n / 1e9).toFixed(n >= 1e10 ? 0 : 1).replace(/\.0$/, '') + 'B';
+  }
+  if (n >= 1e6) {
+    return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1).replace(/\.0$/, '') + 'M';
+  }
+  if (n >= 1e3) {
+    return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1).replace(/\.0$/, '') + 'k';
+  }
+  return String(Math.round(n));
+}
+
+export function formatUsd(v) {
+  const n = Number(v);
+  const safe = Number.isFinite(n) && n > 0 ? n : 0;
+  return '$' + (safe >= 100 ? safe.toFixed(2) : safe.toFixed(safe >= 1 ? 2 : 4));
+}
+
+function niceCeil(rawMax) {
+  if (rawMax <= 0) {
+    return 4;
+  }
+  const exp = Math.floor(Math.log10(rawMax));
+  const base = Math.pow(10, exp);
+  const frac = rawMax / base;
+  const step = frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 2.5 ? 2.5 : frac <= 5 ? 5 : 10;
+  return step * base;
+}
+
+function smoothPath(pts, minY = -Infinity, maxY = Infinity) {
+  if (!pts.length) {
+    return '';
+  }
+  if (pts.length === 1) {
+    return `M ${fmt(pts[0][0])} ${fmt(pts[0][1])}`;
+  }
+  const clampY = (v) => Math.min(maxY, Math.max(minY, v));
+  let d = `M ${fmt(pts[0][0])} ${fmt(pts[0][1])}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const c1x = p1[0] + (p2[0] - p0[0]) / 6;
+    const c1y = clampY(p1[1] + (p2[1] - p0[1]) / 6);
+    const c2x = p2[0] - (p3[0] - p1[0]) / 6;
+    const c2y = clampY(p2[1] - (p3[1] - p1[1]) / 6);
+    d += ` C ${fmt(c1x)} ${fmt(c1y)}, ${fmt(c2x)} ${fmt(c2y)}, ${fmt(p2[0])} ${fmt(p2[1])}`;
+  }
+  return d;
+}
+
+export function renderUsageTrendChart(daysData) {
+  const rows = Array.isArray(daysData) ? daysData : [];
+  const W = 720;
+  const H = 250;
+  const pad = { top: 16, right: 14, bottom: 30, left: 48 };
+  const pw = W - pad.left - pad.right;
+  const ph = H - pad.top - pad.bottom;
+  const baseY = pad.top + ph;
+  const totals = rows.map((r) => num(r?.input_tokens) + num(r?.output_tokens));
+  const cached = rows.map((r) => num(r?.cached_tokens));
+  const maxVal = niceCeil(Math.max(0, ...totals, ...cached) * 1.08);
+  const n = rows.length;
+  const xAt = (i) => (n <= 1 ? pad.left + pw / 2 : pad.left + (i / (n - 1)) * pw);
+  const yAt = (v) => baseY - (Math.min(maxVal, Math.max(0, v)) / maxVal) * ph;
+
+  const grid = [];
+  for (let t = 0; t <= 4; t++) {
+    const val = (maxVal / 4) * t;
+    const y = yAt(val);
+    grid.push(
+      `<line x1="${pad.left}" y1="${fmt(y)}" x2="${W - pad.right}" y2="${fmt(y)}" ` +
+        'stroke="var(--line)" stroke-width="1" stroke-dasharray="3 4"/>',
+      `<text x="${pad.left - 8}" y="${fmt(y + 3.5)}" text-anchor="end" ` +
+        'fill="var(--muted)" font-size="10.5" style="font-variant-numeric:tabular-nums">' +
+        `${formatCompactTokens(val)}</text>`,
+    );
+  }
+
+  const bars = [];
+  const barW = n > 1 ? Math.max(2, Math.min(18, (pw / n) * 0.42)) : 18;
+  rows.forEach((_, i) => {
+    const h = (cached[i] / maxVal) * ph;
+    if (h > 0.4) {
+      const x = xAt(i) - barW / 2;
+      bars.push(
+        `<rect x="${fmt(x)}" y="${fmt(baseY - h)}" width="${fmt(barW)}" height="${fmt(h)}" ` +
+          'rx="2" fill="var(--accent-2)" opacity="0.45"/>',
+      );
+    }
+  });
+
+  const pts = totals.map((v, i) => [xAt(i), yAt(v)]);
+  const lineD = smoothPath(pts, pad.top, baseY);
+  let area = '';
+  let line = '';
+  if (n > 1) {
+    const areaD =
+      `${lineD} L ${fmt(pts[n - 1][0])} ${fmt(baseY)} L ${fmt(pts[0][0])} ${fmt(baseY)} Z`;
+    area = `<path d="${areaD}" fill="url(#dashTrendGrad)"/>`;
+    line =
+      `<path d="${lineD}" fill="none" stroke="var(--accent)" stroke-width="2" ` +
+      'stroke-linecap="round" stroke-linejoin="round"/>';
+  } else if (n === 1) {
+    line = `<circle cx="${fmt(pts[0][0])}" cy="${fmt(pts[0][1])}" r="4" fill="var(--accent)"/>`;
+  }
+
+  const labels = [];
+  const tickCount = Math.min(n, 7);
+  if (n === 1) {
+    const d = String(rows[0]?.day || '').slice(5).replace('-', '/');
+    labels.push(
+      `<text x="${fmt(xAt(0))}" y="${H - 8}" text-anchor="middle" fill="var(--muted)" font-size="10.5">${escHtml(d)}</text>`,
+    );
+  } else if (tickCount > 1) {
+    for (let k = 0; k < tickCount; k++) {
+      const idx = Math.round((k / (tickCount - 1)) * (n - 1));
+      const d = String(rows[idx]?.day || '').slice(5).replace('-', '/');
+      const anchor = k === 0 ? 'start' : k === tickCount - 1 ? 'end' : 'middle';
+      labels.push(
+        `<text x="${fmt(xAt(idx))}" y="${H - 8}" text-anchor="${anchor}" fill="var(--muted)" font-size="10.5">${escHtml(d)}</text>`,
+      );
+    }
+  }
+
+  const hits = rows.map((r, i) => {
+    const cx = xAt(i);
+    const w = n > 1 ? pw / (n - 1) : pw;
+    const hx = n > 1 ? Math.max(pad.left, cx - w / 2) : pad.left;
+    const hw = n > 1 ? Math.min(w, W - pad.right - hx) : pw;
+    return (
+      `<rect class="dash-hit" data-idx="${i}" data-day="${escHtml(r?.day || '')}" ` +
+      `data-in="${num(r?.input_tokens)}" data-out="${num(r?.output_tokens)}" ` +
+      `data-cached="${num(r?.cached_tokens)}" data-cost="${num(r?.est_cost_usd)}" ` +
+      `data-x="${fmt(cx)}" data-y="${fmt(pts[i][1])}" ` +
+      `x="${fmt(hx)}" y="${pad.top}" width="${fmt(hw)}" height="${ph}" ` +
+      'fill="transparent" tabindex="0" role="img" aria-label="' +
+      `${escHtml(r?.day || '')}: ${formatCompactTokens(totals[i])} tokens"/>`
+    );
+  });
+
+  const empty =
+    n === 0
+      ? `<text x="${W / 2}" y="${H / 2}" text-anchor="middle" fill="var(--muted)" font-size="12">暂无用量数据</text>`
+      : '';
+
+  return (
+    `<svg class="dash-trend-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" ` +
+    'role="img" aria-label="每日 Token 用量趋势">' +
+    '<defs><linearGradient id="dashTrendGrad" x1="0" y1="0" x2="0" y2="1">' +
+    '<stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28"/>' +
+    '<stop offset="100%" stop-color="var(--accent)" stop-opacity="0"/>' +
+    '</linearGradient></defs>' +
+    grid.join('') +
+    bars.join('') +
+    area +
+    line +
+    labels.join('') +
+    '<g class="dash-crosshair" visibility="hidden" pointer-events="none">' +
+    `<line class="dash-crosshair-line" x1="0" y1="${pad.top}" x2="0" y2="${baseY}" stroke="var(--line-strong)" stroke-width="1"/>` +
+    '<circle class="dash-crosshair-dot" cx="0" cy="0" r="4" fill="var(--accent)" stroke="var(--surface)" stroke-width="2"/>' +
+    '</g>' +
+    hits.join('') +
+    empty +
+    '</svg>'
+  );
+}
+
+function polar(cx, cy, r, deg) {
+  const rad = ((deg - 90) * Math.PI) / 180;
+  return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
+}
+
+function donutArc(cx, cy, rOuter, rInner, startDeg, endDeg) {
+  const span = Math.max(0, endDeg - startDeg);
+  const large = span > 180 ? 1 : 0;
+  const [x0, y0] = polar(cx, cy, rOuter, startDeg);
+  const [x1, y1] = polar(cx, cy, rOuter, endDeg);
+  const [x2, y2] = polar(cx, cy, rInner, endDeg);
+  const [x3, y3] = polar(cx, cy, rInner, startDeg);
+  return (
+    `M ${fmt(x0)} ${fmt(y0)} A ${rOuter} ${rOuter} 0 ${large} 1 ${fmt(x1)} ${fmt(y1)} ` +
+    `L ${fmt(x2)} ${fmt(y2)} A ${rInner} ${rInner} 0 ${large} 0 ${fmt(x3)} ${fmt(y3)} Z`
+  );
+}
+
+export function renderSpecialistDonut(specialists) {
+  const list = Array.isArray(specialists) ? specialists.slice(0, 5) : [];
+  const values = list.map((s) => num(s?.input_tokens) + num(s?.output_tokens));
+  const total = values.reduce((a, b) => a + b, 0);
+  const cx = 100;
+  const cy = 100;
+  const rOuter = 84;
+  const rInner = 58;
+  let arcs = '';
+  if (total > 0) {
+    let angle = 0;
+    values.forEach((v, i) => {
+      if (v <= 0) {
+        return;
+      }
+      const sweep = (v / total) * 360;
+      const gap = values.filter((x) => x > 0).length > 1 ? Math.min(2.4, sweep * 0.2) : 0;
+      if (sweep >= 359.9) {
+        arcs +=
+          `<circle cx="${cx}" cy="${cy}" r="${(rOuter + rInner) / 2}" fill="none" ` +
+          `stroke="${DONUT_COLORS[i % 5]}" stroke-width="${rOuter - rInner}"/>`;
+        return;
+      }
+      const d = donutArc(cx, cy, rOuter, rInner, angle + gap / 2, angle + sweep - gap / 2);
+      arcs += `<path d="${d}" fill="${DONUT_COLORS[i % 5]}" data-spec="${escHtml(list[i]?.specialist || '')}"/>`;
+      angle += sweep;
+    });
+  } else {
+    arcs = `<circle cx="${cx}" cy="${cy}" r="${(rOuter + rInner) / 2}" fill="none" stroke="var(--surface-3)" stroke-width="${rOuter - rInner}"/>`;
+  }
+  return (
+    '<svg class="dash-donut-svg" viewBox="0 0 200 200" width="200" height="200" role="img" aria-label="分身 Token 占比">' +
+    arcs +
+    `<text x="${cx}" y="${cy - 2}" text-anchor="middle" fill="var(--fg)" font-size="22" font-weight="600" style="font-variant-numeric:tabular-nums">${formatCompactTokens(total)}</text>` +
+    `<text x="${cx}" y="${cy + 18}" text-anchor="middle" fill="var(--muted)" font-size="11">总 Tokens</text>` +
+    '</svg>'
+  );
+}
+
+export function renderSparkline(points, tone = 'accent') {
+  const color = TONES.has(tone) ? `var(--${tone})` : 'var(--accent)';
+  const vals = (Array.isArray(points) ? points : []).map(num);
+  const W = 96;
+  const H = 28;
+  const padY = 4;
+  const n = vals.length;
+  const maxV = Math.max(1, ...vals);
+  const pts = vals.map((v, i) => [
+    n <= 1 ? W / 2 : (i / (n - 1)) * (W - 4) + 2,
+    H - padY - (v / maxV) * (H - padY * 2),
+  ]);
+  let body = `<line x1="2" y1="${H - padY}" x2="${W - 2}" y2="${H - padY}" stroke="var(--line)" stroke-width="1"/>`;
+  if (n > 1) {
+    const d = smoothPath(pts, padY, H - padY);
+    body =
+      `<path d="${d} L ${fmt(pts[n - 1][0])} ${H - padY} L ${fmt(pts[0][0])} ${H - padY} Z" fill="${color}" opacity="0.12"/>` +
+      `<path d="${d}" fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="round"/>`;
+  } else if (n === 1) {
+    body += `<circle cx="${fmt(pts[0][0])}" cy="${fmt(pts[0][1])}" r="2.5" fill="${color}"/>`;
+  }
+  return `<svg class="dash-spark" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" aria-hidden="true">${body}</svg>`;
+}
+
+export function renderCompletionRing(done, total) {
+  const d = num(done);
+  const t = Math.max(d, num(total));
+  const pct = t > 0 ? Math.min(1, d / t) : 0;
+  const r = 15;
+  const c = 2 * Math.PI * r;
+  const offset = c * (1 - pct);
+  return (
+    '<svg class="dash-ring" viewBox="0 0 40 40" width="40" height="40" role="img" ' +
+    `aria-label="任务完成率 ${Math.round(pct * 100)}%">` +
+    `<circle cx="20" cy="20" r="${r}" fill="none" stroke="var(--surface-3)" stroke-width="4"/>` +
+    `<circle cx="20" cy="20" r="${r}" fill="none" stroke="var(--ok)" stroke-width="4" ` +
+    `stroke-linecap="round" stroke-dasharray="${fmt(c)}" stroke-dashoffset="${fmt(offset)}" transform="rotate(-90 20 20)"/>` +
+    `<text x="20" y="23.5" text-anchor="middle" fill="var(--fg-dim)" font-size="9.5" font-weight="600">${Math.round(pct * 100)}%</text>` +
+    '</svg>'
+  );
+}
+
+const WATCH_STATE_PATHS = {
+  active:
+    '<circle cx="8" cy="8" r="3" fill="currentColor"/>' +
+    '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-opacity="0.35" class="dash-pulse-ring"/>',
+  sleeping:
+    '<path d="M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>',
+  waiting_event:
+    '<circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.4"/>' +
+    '<path d="M8 5v3l2 1.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>',
+  need_decision:
+    '<path d="M8 2 3 3.8v3.7c0 3.1 2.1 5.3 5 6.1 2.9-.8 5-3 5-6.1V3.8L8 2Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>' +
+    '<path d="M8 5.4v3m0 2.2h.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
+  done:
+    '<circle cx="8" cy="8" r="5.8" fill="none" stroke="currentColor" stroke-width="1.4"/>' +
+    '<path d="m5.4 8.2 1.8 1.8 3.6-3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>',
+  paused:
+    '<rect x="4.5" y="4" width="2.4" height="8" rx="0.8" fill="currentColor"/>' +
+    '<rect x="9.1" y="4" width="2.4" height="8" rx="0.8" fill="currentColor"/>',
+  failed:
+    '<path d="M8 2.4 14.2 13H1.8L8 2.4Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>' +
+    '<path d="M8 6.4v3m0 1.8h.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
+  planning:
+    '<circle cx="8" cy="8" r="5.8" fill="none" stroke="currentColor" stroke-width="1.4"/>' +
+    '<path d="m10.6 5.4-1.4 3.8-3.8 1.4 1.4-3.8 3.8-1.4Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>',
+};
+
+export function renderWatchStateIcon(state) {
+  const key = Object.prototype.hasOwnProperty.call(WATCH_STATE_PATHS, state)
+    ? state
+    : 'waiting_event';
+  return (
+    `<svg class="dash-state-icon st-${key}" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">` +
+    WATCH_STATE_PATHS[key] +
+    '</svg>'
+  );
+}
+
+export function renderSpecialistAvatar(specialist) {
+  const glyphs = {
+    main: '<path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8L12 3Z"/>',
+    coder: '<path d="m8.5 7-3.5 5 3.5 5m7-10 3.5 5-3.5 5M13.5 5.5l-3 13"/>',
+    top_talent: '<path d="M12 3.5 14.6 9l5.9.8-4.3 4.1 1.1 5.8L12 16.9l-5.3 2.8 1.1-5.8-4.3-4.1L9.4 9 12 3.5Z"/>',
+    doc_research: '<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5M8 10.5h5M10.5 8v5"/>',
+    eval: '<path d="M4 19V9m8 10V5m8 14v-7"/>',
+  };
+  const body = glyphs[specialist] || glyphs.main;
+  return (
+    '<svg class="dash-avatar-svg" viewBox="0 0 24 24" width="18" height="18" fill="none" ' +
+    'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    body +
+    '</svg>'
+  );
+}
+
+export function renderCommitGraph(count) {
+  const n = Math.max(0, Math.min(15, Math.trunc(num(count))));
+  if (!n) {
+    return '';
+  }
+  const rowH = 44;
+  const h = Math.max(16, (n - 1) * rowH + 12);
+  const parts = [];
+  for (let i = 0; i < n; i++) {
+    const y = 6 + i * rowH;
+    if (i < n - 1) {
+      parts.push(`<line x1="6" y1="${y + 4}" x2="6" y2="${y + rowH - 4}" stroke="var(--line-strong)" stroke-width="1.5"/>`);
+    }
+    const fill = i === 0 ? 'var(--accent)' : 'var(--surface)';
+    parts.push(`<circle cx="6" cy="${y}" r="3.5" fill="${fill}" stroke="var(--accent)" stroke-width="1.5"/>`);
+  }
+  return `<svg class="dash-commit-graph" viewBox="0 0 12 ${h}" width="12" height="${h}" aria-hidden="true">${parts.join('')}</svg>`;
+}
