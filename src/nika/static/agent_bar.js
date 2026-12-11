@@ -1,5 +1,7 @@
 import { postControl } from './controls.js';
 
+const HIDDEN_AGENTS = new Set(['wish']);
+
 const CLOSED_STATES = new Set(['stopped', 'interrupted', 'archived']);
 const SETTLED_KINDS = new Set(['final', 'agent_report', 'error']);
 
@@ -32,10 +34,14 @@ export class AgentBar {
   }
 
   load(data) {
-    this.focus = data.focus_specialist || 'main';
+    const rawFocus = data.focus_specialist || 'main';
+    this.focus = HIDDEN_AGENTS.has(rawFocus) ? 'main' : rawFocus;
     this.agents = new Map();
     this.sessions = new Map();
     for (const a of data.agents || []) {
+      if (HIDDEN_AGENTS.has(a.specialist)) {
+        continue;
+      }
       this.agents.set(a.specialist, a.status || 'idle');
       if (a.session_id) {
         this.sessions.set(a.specialist, a.session_id);
@@ -68,6 +74,9 @@ export class AgentBar {
   }
 
   applyEvent(ev) {
+    if (HIDDEN_AGENTS.has(ev?.specialist)) {
+      return;
+    }
     this.trackSession(ev);
     if (ev.kind === 'state_sync') {
       this.applySync(ev.payload || {});
@@ -81,7 +90,11 @@ export class AgentBar {
   }
 
   applySwitchSync(payload) {
-    if (payload.state !== 'switched' || !payload.specialist) {
+    if (
+      payload.state !== 'switched' ||
+      !payload.specialist ||
+      HIDDEN_AGENTS.has(payload.specialist)
+    ) {
       return;
     }
     const known = this.agents.get(payload.specialist);
@@ -111,7 +124,7 @@ export class AgentBar {
   }
 
   async switchTo(spec) {
-    const target = spec || 'main';
+    const target = !spec || HIDDEN_AGENTS.has(spec) ? 'main' : spec;
     if (!this.threadKey) {
       return;
     }

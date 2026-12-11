@@ -260,3 +260,31 @@ def test_legacy_and_improved_profiles_use_distinct_compaction_prompts(
     assert "[Constraint ledger]" not in legacy
     assert "[Task summary]" not in legacy
     assert "供下一轮模型直接接续的「任务状态快照」" in legacy
+
+
+def test_pyproject_pins_nextloop_compatible_minor_range() -> None:
+    pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert '"nextloop>=1.3.1,<1.4"' in pyproject
+
+
+def test_unknown_loop_key_fails_closed_on_typo() -> None:
+    with pytest.raises(HarnessError, match="Unknown \\[loop\\] config keys"):
+        _build_loop_config(
+            {"loop": {"compaction_soft_rato": 0.5}}, "sys", "compact"
+        )
+
+
+def test_compaction_prompt_omits_ledger_heading_when_ledger_disabled() -> None:
+    shared = (
+        REPO_ROOT / "specialists" / "_shared" / "COMPACTION.md"
+    ).read_text(encoding="utf-8")
+    on = _build_loop_config({}, "sys", shared)
+    assert "[Constraint ledger]" in on.compaction_prompt
+    assert "[Task summary]" in on.compaction_prompt
+    off = _build_loop_config(
+        {"loop": {"compaction_ledger_enabled": False}}, "sys", shared
+    )
+    assert off.compaction_ledger_enabled is False
+    assert "[Constraint ledger]" not in off.compaction_prompt
+    assert "[Task summary]" in off.compaction_prompt
+    assert "持久约束台账" not in off.compaction_prompt
