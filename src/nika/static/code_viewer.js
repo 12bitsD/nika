@@ -1,0 +1,444 @@
+import { highlightCode, loadLanguage } from './highlight.js';
+import { icon } from './icons.js';
+
+const MAX_DOM_LINES = 1000;
+const HIGHLIGHT_CHUNK = 150;
+const QUOTE_MAX_LINES = 120;
+const QUOTE_MAX_BYTES = 8192;
+
+const EXT_LANG = Object.freeze({
+  '.py': 'python', '.go': 'go', '.js': 'javascript', '.mjs': 'javascript',
+  '.cjs': 'javascript', '.jsx': 'javascript', '.ts': 'typescript',
+  '.tsx': 'typescript', '.json': 'json', '.md': 'markdown', '.sh': 'bash',
+  '.bash': 'bash', '.zsh': 'bash', '.rs': 'rust', '.sql': 'sql',
+  '.yaml': 'yaml', '.yml': 'yaml', '.toml': 'ini', '.ini': 'ini',
+  '.css': 'css', '.html': 'xml', '.htm': 'xml', '.xml': 'xml',
+  '.diff': 'diff', '.patch': 'diff', '.vue': 'xml',
+});
+
+export function extToLang(path) {
+  const name = String(path || '');
+  const dot = name.lastIndexOf('.');
+  return dot >= 0 ? EXT_LANG[name.slice(dot).toLowerCase()] || 'plaintext' : 'plaintext';
+}
+
+export function formatPathRef(path, start, end = 0) {
+  const a = Math.max(1, Number(start) || 1);
+  const b = Math.max(1, Number(end) || a);
+  const lo = Math.min(a, b);
+  const hi = Math.max(a, b);
+  return '`' + path + (hi > lo ? '#L' + lo + '-L' + hi : '#L' + lo) + '`';
+}
+
+function clampInt(val, lo, hi) {
+  return Math.max(lo, Math.min(hi, val));
+}
+
+export class CodeViewerController {
+  constructor(doc, root, { api, onQuote, onSendToAgent } = {}) {
+    this.doc = doc;
+    this.root = root;
+    this.api = api;
+    this.onQuote = onQuote;
+    this.onSendToAgent = onSendToAgent;
+    this.state = null;
+    this._gen = 0;
+    this._winStart = 0;
+    this._dragging = false;
+    this._loadingMore = false;
+    this._bindEvents();
+  }
+
+  clear() {
+    this._gen += 1;
+    this.state = null;
+    if (this.root) {
+      this.root.replaceChildren();
+    }
+  }
+
+  async openPath(path, { line = 1, endLine = 0 } = {}) {
+    const gen = ++this._gen;
+    this._winStart = 0;
+    this._renderStatus('正在打开 ' + path + '…');
+    const wanted = Math.max(1, Math.trunc(Number(line) || 1));
+    const fetchOffset = wanted > 500 ? Math.max(1, wanted - 100) : 1;
+    const data = await this.api?.file(path, { offset: fetchOffset, limit: 500 });
+    if (gen !== this._gen) {
+      return;
+    }
+    if (!data || data.available === false || data.error) {
+      const msg = !data?.available && data?.reason && !data?.error
+        ? '当前会话未绑定可浏览的工作区。'
+        : '无法读取该文件（可能不存在、为二进制文件、超过 2 MiB 或属于受保护路径）。';
+      this._renderStatus(msg);
+      return;
+    }
+    const target = clampInt(Number(line) || 1, 1, Math.max(1, data.total_lines));
+    const targetEnd = endLine
+      ? clampInt(Number(endLine), target, Math.max(target, data.total_lines))
+      : target;
+    this.state = {
+      kind: 'file',
+      path,
+      firstLine: Number(data.offset) || fetchOffset,
+      lang: data.lang || extToLang(path),
+      lines: data.lines || [],
+      totalLines: Number(data.total_lines) || 0,
+      nextOffset: data.next_offset || null,
+      truncated: Boolean(data.truncated),
+      selStart: Math.min(target, targetEnd),
+      selEnd: Math.max(target, targetEnd),
+      isSnippet: false,
+    };
+    const relTarget = Math.max(1, target - (Number(data.offset) || fetchOffset) + 1);
+    if (relTarget > MAX_DOM_LINES) {
+      this._winStart = Math.floor((relTarget - 1) / MAX_DOM_LINES) * MAX_DOM_LINES;
+    }
+    this._render(gen, target);
+  }
+
+  openSnippet({ name = 'snippet.txt', lang = '', text = '' } = {}) {
+    const gen = ++this._gen;
+    this._winStart = 0;
+    const lines = String(text || '').split('\n');
+    this.state = {
+      kind: 'snippet',
+      path: name,
+      firstLine: 1,
+      lang: lang || extToLang(name),
+      lines,
+      totalLines: lines.length,
+      nextOffset: null,
+      truncated: false,
+      selStart: 1,
+      selEnd: 1,
+      isSnippet: true,
+    };
+    this._render(gen, 1);
+  }
+
+  _renderStatus(text) {
+    if (!this.root) {
+      return;
+    }
+    const box = this.doc.createElement('div');
+    box.className = 'ws-empty cv-status';
+    box.textContent = text;
+    this.root.replaceChildren(box);
+  }
+
+  _makeButton(cls, label, attr, iconName = '') {
+    const btn = this.doc.createElement('button');
+    btn.type = 'button';
+    btn.className = cls;
+    btn.setAttribute(attr, '');
+    if (iconName) {
+      const ic = this.doc.createElement('span');
+      ic.innerHTML = icon(iconName);
+      const span = this.doc.createElement('span');
+      span.textContent = label;
+      btn.append(ic, span);
+    } else {
+      btn.textContent = label;
+    }
+    return btn;
+  }
+
+  _render(gen, scrollToLine = 0) {
+    const st = this.state;
+    if (!st || !this.root || gen !== this._gen) {
+      return;
+    }
+    const frag = this.doc.createDocumentFragment
+      ? this.doc.createDocumentFragment()
+      : this.doc.createElement('div');
+
+    const head = this.doc.createElement('div');
+    head.className = 'cv-head';
+    const pathEl = this.doc.createElement('div');
+    pathEl.className = 'cv-path';
+    pathEl.title = st.path;
+    pathEl.textContent = st.path;
+    const meta = this.doc.createElement('span');
+    meta.className = 'cv-meta';
+    meta.textContent = st.totalLines + ' 行';
+    const quoteTop = this._makeButton('btn subtle sm', '引用', 'data-cv-quote');
+    head.append(pathEl, meta, quoteTop);
+    frag.appendChild(head);
+
+    const bar = this.doc.createElement('div');
+    bar.className = 'cv-sel-bar';
+    const lo = Math.min(st.selStart, st.selEnd);
+    const hi = Math.max(st.selStart, st.selEnd);
+    const range = this.doc.createElement('span');
+    range.className = 'cv-sel-range';
+    range.textContent = hi > lo ? 'L' + lo + '–L' + hi : 'L' + lo;
+    const quoteBtn = this._makeButton(
+      'btn subtle sm', '引用到输入框', 'data-cv-quote',
+    );
+    const sendBtn = this._makeButton(
+      'btn subtle sm', '发代码给 Agent', 'data-cv-send',
+    );
+    bar.append(range, quoteBtn, sendBtn);
+    frag.appendChild(bar);
+
+    const firstLine = st.firstLine || 1;
+    if (this._winStart > 0) {
+      const prev = this._makeButton(
+        'cv-page-btn', '上一段（' + (firstLine + this._winStart) + ' 行起）', 'data-cv-prev',
+      );
+      frag.appendChild(prev);
+    }
+
+    const body = this.doc.createElement('div');
+    body.className = 'cv-body';
+    body.setAttribute('role', 'listbox');
+    body.setAttribute('aria-label', st.path + ' 代码行');
+    const endIdx = Math.min(st.lines.length, this._winStart + MAX_DOM_LINES);
+    for (let i = this._winStart; i < endIdx; i++) {
+      const lineNo = firstLine + i;
+      const row = this.doc.createElement('div');
+      row.className = 'cv-line';
+      if (lineNo >= lo && lineNo <= hi) {
+        row.classList.add('is-selected');
+      }
+      row.setAttribute('data-line', String(lineNo));
+      row.setAttribute('role', 'option');
+      row.setAttribute(
+        'aria-selected', lineNo >= lo && lineNo <= hi ? 'true' : 'false',
+      );
+      const ln = this.doc.createElement('span');
+      ln.className = 'cv-ln';
+      ln.textContent = String(lineNo);
+      const code = this.doc.createElement('code');
+      code.className = 'cv-code';
+      code.textContent = st.lines[i];
+      row.append(ln, code);
+      body.appendChild(row);
+    }
+    if (!st.lines.length) {
+      const empty = this.doc.createElement('div');
+      empty.className = 'ws-empty';
+      empty.textContent = '（空文件）';
+      body.appendChild(empty);
+    }
+    frag.appendChild(body);
+
+    if (endIdx < st.lines.length) {
+      const next = this._makeButton(
+        'cv-page-btn', '下一段（' + (firstLine + endIdx) + ' 行起）', 'data-cv-next',
+      );
+      frag.appendChild(next);
+    }
+    const foot = this.doc.createElement('div');
+    foot.className = 'cv-foot';
+    if (st.truncated && st.nextOffset) {
+      const more = this._makeButton(
+        'btn subtle sm cv-more',
+        this._loadingMore
+          ? '加载中…'
+          : '加载更多（已加载 ' + st.lines.length + '/' + st.totalLines + ' 行）',
+        'data-cv-more',
+      );
+      foot.appendChild(more);
+    } else if (st.totalLines > 0) {
+      const done = this.doc.createElement('span');
+      done.className = 'cv-done muted';
+      done.textContent = '已显示全部 ' + st.totalLines + ' 行';
+      foot.appendChild(done);
+    }
+    frag.appendChild(foot);
+    this.root.replaceChildren(frag);
+
+    if (scrollToLine > 0) {
+      const row = this._rowAt(scrollToLine);
+      row?.scrollIntoView?.({ block: 'center' });
+    }
+    void this._highlightAsync(gen);
+  }
+
+  _rowAt(lineNo) {
+    const rows = this.root?.querySelectorAll?.('.cv-line') || [];
+    for (const row of rows) {
+      if (Number(row.getAttribute('data-line')) === lineNo) {
+        return row;
+      }
+    }
+    return null;
+  }
+
+  async _highlightAsync(gen) {
+    const st = this.state;
+    if (!st || st.lang === 'plaintext') {
+      return;
+    }
+    const lang = await loadLanguage(st.lang);
+    if (gen !== this._gen || !this.state) {
+      return;
+    }
+    const startIdx = this._winStart;
+    const endIdx = Math.min(st.lines.length, startIdx + MAX_DOM_LINES);
+    const raf = globalThis.requestAnimationFrame || ((fn) => fn());
+    for (let base = startIdx; base < endIdx; base += HIGHLIGHT_CHUNK) {
+      await new Promise((resolve) => raf(resolve));
+      if (gen !== this._gen || !this.state) {
+        return;
+      }
+      const stop = Math.min(endIdx, base + HIGHLIGHT_CHUNK);
+      for (let i = base; i < stop; i++) {
+        const row = this._rowAt(i + 1);
+        const code = row?.querySelector?.('.cv-code');
+        if (code) {
+          code.innerHTML = highlightCode(st.lines[i], lang);
+        }
+      }
+    }
+  }
+
+  _setSelection(a, b) {
+    const st = this.state;
+    if (!st) {
+      return;
+    }
+    st.selStart = Math.min(a, b);
+    st.selEnd = Math.max(a, b);
+    const rows = this.root?.querySelectorAll?.('.cv-line') || [];
+    for (const row of rows) {
+      const ln = Number(row.getAttribute('data-line'));
+      const on = ln >= st.selStart && ln <= st.selEnd;
+      row.classList.toggle('is-selected', on);
+      row.setAttribute('aria-selected', on ? 'true' : 'false');
+    }
+    const label = this.root?.querySelector?.('.cv-sel-range');
+    if (label) {
+      label.textContent =
+        st.selEnd > st.selStart
+          ? 'L' + st.selStart + '–L' + st.selEnd
+          : 'L' + st.selStart;
+    }
+  }
+
+  _selectedSnippet() {
+    const st = this.state;
+    if (!st) {
+      return '';
+    }
+    const first = st.firstLine || 1;
+    const lo = Math.max(first, Math.min(st.selStart, st.selEnd));
+    const hi = Math.min(
+      first + st.lines.length - 1, Math.max(st.selStart, st.selEnd),
+    );
+    const picked = st.lines.slice(lo - first, hi - first + 1).slice(0, QUOTE_MAX_LINES);
+    let out = '';
+    for (const line of picked) {
+      if (out.length + line.length + 1 > QUOTE_MAX_BYTES) {
+        break;
+      }
+      out += (out ? '\n' : '') + line;
+    }
+    return out;
+  }
+
+  async _loadMore() {
+    const st = this.state;
+    if (!st || !st.nextOffset || this._loadingMore) {
+      return;
+    }
+    const gen = this._gen;
+    this._loadingMore = true;
+    const data = await this.api?.file(st.path, {
+      offset: st.nextOffset,
+      limit: 500,
+    });
+    this._loadingMore = false;
+    if (gen !== this._gen || !this.state || !data?.lines) {
+      return;
+    }
+    st.lines = st.lines.concat(data.lines);
+    st.nextOffset = data.next_offset || null;
+    st.truncated = Boolean(data.truncated);
+    this._render(gen);
+  }
+
+  _bindEvents() {
+    if (!this.root?.addEventListener) {
+      return;
+    }
+    this.root.addEventListener('click', (ev) => {
+      const target = ev.target;
+      if (target?.closest?.('[data-cv-quote]')) {
+        const st = this.state;
+        if (st) {
+          this.onQuote?.(formatPathRef(st.path, st.selStart, st.selEnd));
+        }
+        return;
+      }
+      if (target?.closest?.('[data-cv-send]')) {
+        const st = this.state;
+        if (st) {
+          const ref = formatPathRef(st.path, st.selStart, st.selEnd);
+          const code = this._selectedSnippet();
+          const msg =
+            '请看下 ' + ref + '：\n```' + st.lang + '\n' + code + '\n```';
+          this.onSendToAgent?.(msg);
+        }
+        return;
+      }
+      if (target?.closest?.('[data-cv-more]')) {
+        void this._loadMore();
+        return;
+      }
+      if (target?.closest?.('[data-cv-prev]')) {
+        this._winStart = Math.max(0, this._winStart - MAX_DOM_LINES);
+        this._render(this._gen);
+        return;
+      }
+      if (target?.closest?.('[data-cv-next]')) {
+        this._winStart += MAX_DOM_LINES;
+        this._render(this._gen);
+        return;
+      }
+      const row = target?.closest?.('.cv-line');
+      const ln = Number(row?.getAttribute?.('data-line') || 0);
+      if (ln && this.state) {
+        if (ev.shiftKey) {
+          this._setSelection(this.state.selStart, ln);
+        } else {
+          this._setSelection(ln, ln);
+        }
+      }
+    });
+    this.root.addEventListener('pointerdown', (ev) => {
+      const gutter = ev.target?.closest?.('.cv-ln');
+      const row = gutter?.parentNode;
+      const ln = Number(row?.getAttribute?.('data-line') || 0);
+      if (!ln || !this.state) {
+        return;
+      }
+      this._dragging = true;
+      this._dragAnchor = ln;
+      this._setSelection(ln, ln);
+      try {
+        gutter.setPointerCapture?.(ev.pointerId);
+      } catch {
+        // Synthetic pointer events in tests may not have an active pointer.
+      }
+    });
+    this.root.addEventListener('pointermove', (ev) => {
+      if (!this._dragging) {
+        return;
+      }
+      const row = ev.target?.closest?.('.cv-line');
+      const ln = Number(row?.getAttribute?.('data-line') || 0);
+      if (ln) {
+        this._setSelection(this._dragAnchor, ln);
+      }
+    });
+    const endDrag = () => {
+      this._dragging = false;
+    };
+    this.root.addEventListener('pointerup', endDrag);
+    this.root.addEventListener('pointercancel', endDrag);
+  }
+}

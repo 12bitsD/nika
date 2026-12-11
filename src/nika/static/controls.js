@@ -201,6 +201,15 @@ function bindLoginForm(doc, onSuccess) {
   };
 }
 
+function isFilePaletteShortcut(event) {
+  return (
+    (event.metaKey || event.ctrlKey) &&
+    !event.altKey &&
+    !event.shiftKey &&
+    String(event.key || '').toLowerCase() === 'p'
+  );
+}
+
 function isPaletteShortcut(event) {
   return (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k';
 }
@@ -251,7 +260,13 @@ export function bindGlobalUi(doc, win, handlers) {
     if (!appVisible) {
       return;
     }
-    if (isPaletteShortcut(e)) {
+    if (isFilePaletteShortcut(e)) {
+      if (handlers.canOpenFiles && !handlers.canOpenFiles()) {
+        return;
+      }
+      e.preventDefault();
+      handlers.onOpenFiles?.();
+    } else if (isPaletteShortcut(e)) {
       e.preventDefault();
       handlers.onTogglePalette();
     } else if (e.key === 'Escape') {

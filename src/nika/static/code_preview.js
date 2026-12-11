@@ -1,4 +1,45 @@
 import { setIconText } from './icons.js';
+import { parseInlineCodePath } from './path_links.js';
+
+const LANG_EXT = Object.freeze({
+  python: 'py', javascript: 'js', typescript: 'ts', go: 'go', rust: 'rs',
+  json: 'json', bash: 'sh', shell: 'sh', sql: 'sql', html: 'html',
+  css: 'css', markdown: 'md', yaml: 'yml', xml: 'xml',
+});
+
+export function mountCodeBlockActions(wrap, doc) {
+  const blocks = wrap?.querySelectorAll?.('.code-block') || [];
+  for (const block of blocks) {
+    const actions = block.querySelector?.('.code-actions');
+    if (!actions || actions.querySelector?.('.code-open')) {
+      continue;
+    }
+    const specs = [
+      ['code-open', 'data-code-open', 'sidebar', '侧栏', '在侧栏打开'],
+      ['code-download', 'data-code-download', 'arrowDown', '下载', '下载为文件'],
+      ['code-send', 'data-code-send', 'send', '发给 Agent', '发给 Agent'],
+    ];
+    for (const [cls, attr, ic, label, title] of specs) {
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = cls;
+      btn.setAttribute(attr, '');
+      btn.title = title;
+      setIconText(btn, ic, label, doc);
+      actions.appendChild(btn);
+    }
+  }
+}
+
+function firstLinePath(text) {
+  const first = String(text || '').split('\n', 1)[0].trim();
+  const m = first.match(/^(?:#|\/\/|--|<!--|;)\s*(?:file:\s*)?([^\s*>]+)/);
+  if (!m) {
+    return '';
+  }
+  const parsed = parseInlineCodePath(m[1]);
+  return parsed && parsed.path.includes('/') ? parsed.path : '';
+}
 
 const FRAME_CLASS = 'code-preview-frame';
 const PREVIEW_SHELL =
@@ -13,7 +54,10 @@ function findCodeBlock(target) {
   }
   const btn =
     target.closest('[data-code-preview]') ||
-    target.closest('[data-code-copy]');
+    target.closest('[data-code-copy]') ||
+    target.closest('[data-code-open]') ||
+    target.closest('[data-code-download]') ||
+    target.closest('[data-code-send]');
   if (!btn) {
     return null;
   }
@@ -45,9 +89,11 @@ function findFrame(block) {
 }
 
 export class CodePreviewController {
-  constructor(doc, root, { clipboard } = {}) {
+  constructor(doc, root, { clipboard, onOpenInDrawer, onSendToAgent } = {}) {
     this.doc = doc;
     this.root = root;
+    this.onOpenInDrawer = onOpenInDrawer;
+    this.onSendToAgent = onSendToAgent;
     this.clipboard = clipboard || globalThis.navigator?.clipboard || null;
     this.copyTimers = new WeakMap();
     this.root.addEventListener('click', (ev) => this.onClick(ev));
@@ -62,11 +108,34 @@ export class CodePreviewController {
     if (!found) {
       return;
     }
-    if (found.btn.getAttribute('data-code-copy') !== null) {
-      void this.copy(found.btn, codeTextOf(found.block));
-      return;
+    const { btn, block } = found;
+    const text = codeTextOf(block);
+    if (btn.getAttribute('data-code-copy') !== null) {
+      void this.copy(btn, text);
+    } else if (btn.getAttribute('data-code-open') !== null) {
+      const lang = block.getAttribute('data-lang') || '';
+      const path = firstLinePath(text);
+      if (path) {
+        this.onOpenInDrawer?.({ path });
+      } else {
+        const name = 'snippet.' + (LANG_EXT[lang] || 'txt');
+        this.onOpenInDrawer?.({ snippet: { name, lang, text } });
+      }
+    } else if (btn.getAttribute('data-code-download') !== null) {
+      this.download(block, text);
+    } else if (btn.getAttribute('data-code-send') !== null) {
+      const lang = block.getAttribute('data-lang') || '';
+      const path = firstLinePath(text);
+      const capped = text.slice(0, 16384);
+      const ref = path ? ' `' + path + '`' : '';
+      this.onSendToAgent?.({
+        text: '请看下这段代码' + ref + '：\n```' + lang + '\n' + capped + '\n```',
+        path,
+        lang,
+      });
+    } else {
+      this.togglePreview(btn, block);
     }
-    this.togglePreview(found.btn, found.block);
   }
 
   fallbackCopy(text) {
@@ -116,6 +185,26 @@ export class CodePreviewController {
       this.copyTimers.delete(btn);
     }, 1400);
     this.copyTimers.set(btn, timer);
+  }
+
+  download(block, text) {
+    if (typeof Blob !== 'function' || !globalThis.URL?.createObjectURL) {
+      return;
+    }
+    const lang = block.getAttribute('data-lang') || '';
+    const path = firstLinePath(text);
+    const name = path
+      ? path.split('/').pop()
+      : 'snippet.' + (LANG_EXT[lang] || 'txt');
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = this.doc.createElement('a');
+    link.href = url;
+    link.download = name;
+    this.doc.body?.appendChild?.(link);
+    link.click?.();
+    link.remove?.();
+    setTimeout(() => URL.revokeObjectURL?.(url), 1000);
   }
 
   togglePreview(btn, block) {

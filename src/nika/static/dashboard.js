@@ -197,7 +197,7 @@ export class DashboardController {
   syncInert(open) {
     const appEl = this.doc.getElementById('appView');
     if (appEl) {
-      appEl.inert = Boolean(open);
+      appEl.inert = Boolean(open) || Boolean(this.hooks.isPaletteOpen?.());
     }
   }
 

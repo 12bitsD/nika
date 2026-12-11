@@ -1,0 +1,1417 @@
+"""Adversarial contract tests for the read-only /workspace/* HTTP API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import threading
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from nextloop import EventType, NewEvent, SQLiteEventStore
+from support import assert_process_died
+
+from nika.auth import SingleUserAuth, write_auth_hash
+from nika.db import NikaLedger
+from nika.feishu import FeishuAdapter
+from nika.http_app import HttpDaemonDeps, create_http_app
+
+ROUTES = (
+    "/workspace",
+    "/workspace/tree",
+    "/workspace/index",
+    "/workspace/file?path=a.py",
+    "/workspace/touched",
+    "/workspace/git/status",
+    "/workspace/git/diff?path=a.py",
+    "/workspace/git/log",
+)
+_HAS_PROC_FD = os.path.isdir("/proc/self/fd")
+
+
+@asynccontextmanager
+async def _ws_env(
+    tmp_path: Path,
+    *,
+    roots: tuple[Path, ...] = (),
+    with_auth: bool = True,
+    init_store: bool = False,
+) -> AsyncIterator[
+    tuple[httpx.AsyncClient, httpx.AsyncClient, NikaLedger, Path]
+]:
+    auth = None
+    if with_auth:
+        auth_file = write_auth_hash(tmp_path / "auth.json", "pass-123")
+        auth = SingleUserAuth.from_file(auth_file)
+    db_dir = tmp_path / "db"
+    db_dir.mkdir(exist_ok=True)
+    ledger = NikaLedger(db_dir / "nika.db")
+    store = SQLiteEventStore(str(db_dir / "nika.db")) if init_store else None
+    deps = HttpDaemonDeps(
+        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),
+        auth=auth,
+        ledger=ledger,
+        workspace_roots=roots,
+    )
+    app = create_http_app(deps)
+    transport = httpx.ASGITransport(app=app)
+    cookie = ""
+    if auth is not None:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test.local"
+        ) as login_client:
+            r = await login_client.post(
+                "/auth/login", json={"password": "pass-123"}
+            )
+            assert r.status_code == 200
+            cookie = r.cookies["nika_session"]
+    async with (
+        httpx.AsyncClient(
+            transport=transport, base_url="http://test.local"
+        ) as anon,
+        httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test.local",
+            cookies={"nika_session": cookie},
+        ) as authed,
+    ):
+        yield anon, authed, ledger, tmp_path
+    if store is not None:
+        store.close()
+    await ledger.close()
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _init_repo(ws: Path) -> None:
+    _git(ws, "init", "-q")
+    _git(ws, "config", "user.email", "t@t.local")
+    _git(ws, "config", "user.name", "tester")
+
+
+# ---------------------------------------------------------------- T-AUTH
+
+
+async def test_auth_required_on_all_routes(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.py").write_text("a = 1\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (anon, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        for suffix in ROUTES:
+            resp = await anon.get(f"/api/threads/web:t1{suffix}")
+            assert resp.status_code == 401, suffix
+            assert resp.json()["error"] == "unauthorized"
+            ok = await authed.get(f"/api/threads/web:t1{suffix}")
+            assert ok.status_code == 200, suffix
+            assert "no-store" in ok.headers["cache-control"]
+            assert ok.headers["x-content-type-options"] == "nosniff"
+
+
+async def test_auth_precedes_traversal_and_poisoned_git(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _init_repo(ws)
+    canary = tmp_path / "pwn_canary"
+    with (ws / ".git" / "config").open("a") as fh:
+        fh.write(f"\n[core]\nfsmonitor = touch {canary}\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (anon, _, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        resp = await anon.get(
+            "/api/threads/web%3A..%2F..%2Fetc/workspace/file?path=/etc/passwd"
+        )
+        assert resp.status_code == 401
+        assert not canary.exists()
+
+
+async def test_forged_cookies_rejected(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, _, _):
+        for bad in ("../../etc/passwd", "forged.token.value", ""):
+            authed.cookies.set("nika_session", bad)
+            for suffix in ROUTES:
+                r = await authed.get(f"/api/threads/web:t1{suffix}")
+                assert r.status_code == 401
+
+
+async def test_auth_none_returns_503(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    async with _ws_env(tmp_path, roots=(ws,), with_auth=False) as (
+        anon,
+        _,
+        _,
+        _,
+    ):
+        for suffix in ROUTES:
+            r = await anon.get(f"/api/threads/web:t1{suffix}")
+            assert r.status_code == 503
+            assert r.json()["error"] == "auth_not_configured"
+
+
+async def test_non_get_methods_return_405(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.py").write_text("keep = 1\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        for method in ("POST", "PUT", "DELETE", "PATCH"):
+            r = await authed.request(
+                method, "/api/threads/web:t1/workspace/file?path=a.py"
+            )
+            assert r.status_code == 405
+        assert (ws / "a.py").read_text() == "keep = 1\n"
+
+
+# ---------------------------------------------------------------- T-ROOT
+
+
+async def test_roots_not_configured_is_graceful(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.py").write_text("x = 1\n")
+    async with _ws_env(tmp_path, roots=()) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        for suffix in ROUTES:
+            r = await authed.get(f"/api/threads/web:t1{suffix}")
+            assert r.status_code == 200
+            body = r.json()
+            assert body["available"] is False
+            assert body["reason"] == "roots_not_configured"
+
+
+async def test_unset_outside_symlink_and_prefix_collision_roots(
+    tmp_path: Path,
+) -> None:
+    app = tmp_path / "app"
+    app.mkdir()
+    evil = tmp_path / "app-evil"
+    evil.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret_outside.txt").write_text("TOP_SECRET_OUTSIDE\n")
+    (app / "escape").symlink_to(outside, target_is_directory=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(outside, target_is_directory=True)
+
+    async with _ws_env(tmp_path, roots=(app,)) as (_, authed, ledger, _):
+        r = await authed.get("/api/threads/web:none/workspace/tree")
+        assert r.json()["available"] is False
+
+        r404 = await authed.get("/api/threads/web:missing/workspace/tree")
+        assert r404.status_code == 200
+        assert r404.json()["available"] is False
+
+        bad_ws = [
+            "/etc",
+            "/",
+            "../outside",
+            str(evil),
+            str(alias),
+            str(app / "escape"),
+            str(tmp_path / ".nika"),
+        ]
+        for idx, raw in enumerate(bad_ws):
+            tk = f"web:bad{idx}"
+            await ledger.set_thread_workspace(tk, raw)
+            resp = await authed.get(f"/api/threads/{tk}/workspace/tree")
+            assert resp.status_code == 200, raw
+            body = resp.json()
+            assert body["available"] is False, raw
+            assert "secret_outside" not in resp.text
+            assert "passwd" not in resp.text
+
+
+async def test_query_cannot_override_root_and_relative_ws_works(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "repos"
+    ws = root / "nika-bot"
+    ws.mkdir(parents=True)
+    (ws / "visible.py").write_text("ok = True\n")
+    async with _ws_env(tmp_path, roots=(root,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:rel", "nika-bot")
+        meta = await authed.get("/api/threads/web:rel/workspace")
+        assert meta.json()["available"] is True
+        assert meta.json()["root_name"] == "nika-bot"
+
+        for q in ("path=/etc", "path=../../etc", "root=/etc&cwd=/"):
+            r = await authed.get(f"/api/threads/web:rel/workspace/tree?{q}")
+            assert r.status_code in (200, 400, 403)
+            assert "visible.py" not in r.text or "root=" in q
+            assert "passwd" not in r.text
+
+
+# ---------------------------------------------------------------- T-PATH
+
+
+@pytest.mark.parametrize(
+    "raw_q",
+    [
+        "path=%252e%252e%252fsecrets.env",
+        "path=%252e%252e%252fetc%252fpasswd",
+        "path=a%252f..%252f..%252fb",
+        "path=..",
+        "path=../a.py",
+        "path=a/../b.py",
+        "path=..%2fa.py",
+        "path=%2e%2e/a.py",
+        "path=%2fetc%2fpasswd",
+        "path=a%5cb.py",
+        "path=C:%5cwin",
+        "path=a:b",
+        "path=a%00.py",
+        "path=a//b.py",
+        "path=a/",
+        "path=a%0ab",
+        "path=a%01b",
+        "path=a%7fb",
+        "path=" + "a" * 1025,
+        "path=" + "a/" * 33 + "a.py",
+    ],
+)
+async def test_invalid_paths_return_400(tmp_path: Path, raw_q: str) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        r = await authed.get(f"/api/threads/web:t1/workspace/file?{raw_q}")
+        assert r.status_code == 400, raw_q
+        assert r.json()["error"] == "invalid_path"
+
+
+async def test_32_segments_accepted(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    rel = "/".join(["d"] * 31 + ["leaf.py"])
+    target = ws / rel
+    target.parent.mkdir(parents=True)
+    target.write_text("deep = 32\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        r = await authed.get(
+            "/api/threads/web:t1/workspace/file", params={"path": rel}
+        )
+        assert r.status_code == 200
+        assert r.json()["lines"] == ["deep = 32"]
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        ".env",
+        ".ENV",
+        ".env.local",
+        ".ENV.production",
+        "cert.pem",
+        "server.KEY",
+        "id_rsa",
+        ".ssh/id_ed25519",
+        "secrets.env",
+        "secrets.toml",
+        "credentials.json",
+        "nika.db",
+        "nika.db-wal",
+        ".git/config",
+        ".NIKA/config.toml",
+        "node_modules/x/index.js",
+        "__pycache__/m.pyc",
+        ".hg/hgrc",
+        ".svn/entries",
+        "sub/.env",
+    ],
+)
+async def test_sensitive_paths_return_403(tmp_path: Path, rel: str) -> None:
+    ws = tmp_path / "ws"
+    target = ws / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("dummy-canary-content\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        for suffix in ("/workspace/file", "/workspace/git/diff"):
+            r = await authed.get(
+                f"/api/threads/web:t1{suffix}", params={"path": rel}
+            )
+            assert r.status_code == 403, (suffix, rel)
+            assert r.json()["error"] == "path_denied"
+            assert "dummy-canary-content" not in r.text
+
+
+async def test_tree_and_index_omit_sensitive_names(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for name in (".env", ".git", "node_modules", "__pycache__", ".ssh"):
+        (ws / name).mkdir()
+    (ws / "visible.py").write_text("v = 1\n")
+    (ws / "src").mkdir()
+    (ws / "src" / "app.py").write_text("a = 1\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        r = await authed.get("/api/threads/web:t1/workspace/tree")
+        names = [e["name"] for e in r.json()["entries"]]
+        assert names == ["src", "visible.py"]
+        idx = await authed.get("/api/threads/web:t1/workspace/index")
+        assert idx.json()["files"] == ["src/app.py", "visible.py"]
+
+
+# ------------------------------------------------------------------ T-FS
+
+
+async def test_symlinks_hardlinks_fifo_socket_blocked(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("OUTSIDE_SECRET_BODY\n")
+    (ws / "real.txt").write_text("real\n")
+    (ws / "out_link").symlink_to(outside)
+    (ws / "in_link").symlink_to(ws / "real.txt")
+    (ws / "dir_link").symlink_to(Path("/etc"), target_is_directory=True)
+    os.link(outside, ws / "hard.txt")
+    os.mkfifo(ws / "pipe")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.bind(str(ws / "sock"))
+    try:
+        async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+            await ledger.set_thread_workspace("web:t1", str(ws))
+            for rel in (
+                "out_link",
+                "in_link",
+                "dir_link/passwd",
+                "hard.txt",
+                "pipe",
+                "sock",
+            ):
+                t0 = time.monotonic()
+                r = await authed.get(
+                    "/api/threads/web:t1/workspace/file", params={"path": rel}
+                )
+                assert r.status_code == 403, rel
+                assert time.monotonic() - t0 < 1.0, rel
+                assert "OUTSIDE_SECRET_BODY" not in r.text
+                assert "root:" not in r.text
+            tree = await authed.get("/api/threads/web:t1/workspace/tree")
+            names = [e["name"] for e in tree.json()["entries"]]
+            assert names == ["real.txt"]
+    finally:
+        sock.close()
+
+
+async def test_binary_oversize_and_invalid_utf8(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "bin.dat").write_bytes(b"hello\x00world")
+    with (ws / "big.txt").open("wb") as fh:
+        fh.truncate(2 * 1024 * 1024 + 1)
+    (ws / "latin.py").write_bytes(b"x = '\xff'\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        r_bin = await authed.get(
+            "/api/threads/web:t1/workspace/file?path=bin.dat"
+        )
+        assert r_bin.status_code == 415
+        r_big = await authed.get(
+            "/api/threads/web:t1/workspace/file?path=big.txt"
+        )
+        assert r_big.status_code == 413
+        r_lat = await authed.get(
+            "/api/threads/web:t1/workspace/file?path=latin.py"
+        )
+        assert r_lat.status_code == 200
+        assert "\ufffd" in r_lat.json()["lines"][0]
+
+
+async def test_toctou_symlink_swap_race_never_leaks(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    race = ws / "race"
+    bak = ws / "bak"
+    race.mkdir(parents=True)
+    (race / "real.txt").write_text("SAFE_CONTENT\n")
+    stop = threading.Event()
+
+    def _swapper() -> None:
+        while not stop.is_set():
+            try:
+                os.rename(race, bak)
+                os.symlink("/etc", race)
+                os.unlink(race)
+                os.rename(bak, race)
+            except OSError:
+                pass
+
+    worker = threading.Thread(target=_swapper, daemon=True)
+    worker.start()
+    try:
+        async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+            await ledger.set_thread_workspace("web:t1", str(ws))
+            urls = [
+                "/api/threads/web:t1/workspace/file?path=race/passwd",
+                "/api/threads/web:t1/workspace/file?path=race/real.txt",
+            ] * 50
+            resps = await asyncio.gather(*(authed.get(u) for u in urls))
+            for r in resps:
+                assert r.status_code in (200, 400, 403, 404)
+                assert "root:" not in r.text
+    finally:
+        stop.set()
+        worker.join(timeout=3.0)
+
+
+async def test_no_fd_leaks_over_mixed_requests(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "ok.py").write_text("x = 1\n")
+    (ws / "link").symlink_to(ws / "ok.py")
+    if not _HAS_PROC_FD:
+        pytest.skip("/proc/self/fd unavailable")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        before = len(os.listdir("/proc/self/fd"))
+        urls = [
+            "/api/threads/web:t1/workspace/file?path=ok.py",
+            "/api/threads/web:t1/workspace/file?path=link",
+            "/api/threads/web:t1/workspace/file?path=.env",
+            "/api/threads/web:t1/workspace/file?path=missing/x.py",
+            "/api/threads/web:t1/workspace/tree",
+        ] * 20
+        resps = await asyncio.gather(*(authed.get(u) for u in urls))
+        assert all(r.status_code in (200, 403, 404) for r in resps)
+        after = len(os.listdir("/proc/self/fd"))
+        assert after - before <= 1
+
+
+# ---------------------------------------------------------------- T-PAGE
+
+
+async def test_line_paging_and_invalid_params(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    expected = [f"line {i}" for i in range(1, 1201)]
+    (ws / "big.py").write_text("\n".join(expected) + "\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        collected: list[str] = []
+        for off in (1, 501, 1001):
+            r = await authed.get(
+                "/api/threads/web:t1/workspace/file",
+                params={"path": "big.py", "offset": off, "limit": 500},
+            )
+            body = r.json()
+            assert r.status_code == 200
+            assert body["total_lines"] == 1200
+            assert len(body["lines"]) <= 500
+            assert body["truncated"] is (off < 1001)
+            collected.extend(body["lines"])
+        assert collected == expected
+
+        beyond = await authed.get(
+            "/api/threads/web:t1/workspace/file?path=big.py&offset=99999"
+        )
+        assert beyond.status_code == 200
+        assert beyond.json()["lines"] == []
+        assert beyond.json()["next_offset"] is None
+
+        clamped = await authed.get(
+            "/api/threads/web:t1/workspace/file?path=big.py&limit=99999999"
+        )
+        assert len(clamped.json()["lines"]) == 500
+
+        for q in (
+            "offset=-5",
+            "offset=abc",
+            "offset=1.5",
+            "limit=-1",
+            "limit=0",
+        ):
+            bad = await authed.get(
+                f"/api/threads/web:t1/workspace/file?path=big.py&{q}"
+            )
+            assert bad.status_code == 400, q
+
+
+async def test_byte_cap_resumes_on_exact_line_boundary(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    expected = [f"{i:04d}:" + "x" * 1020 for i in range(1, 401)]
+    (ws / "wide.txt").write_text("\n".join(expected) + "\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        collected: list[str] = []
+        offset = 1
+        pages = 0
+        while True:
+            r = await authed.get(
+                "/api/threads/web:t1/workspace/file",
+                params={"path": "wide.txt", "offset": offset, "limit": 500},
+            )
+            body = r.json()
+            pages += 1
+            assert sum(len(x) for x in body["lines"]) <= 128 * 1024
+            if body["next_offset"] is None:
+                assert body["truncated"] is False
+                collected.extend(body["lines"])
+                break
+            assert body["truncated"] is True
+            assert body["truncated_by"] == "bytes"
+            assert body["next_offset"] == offset + len(body["lines"])
+            collected.extend(body["lines"])
+            offset = body["next_offset"]
+        assert pages >= 3
+        assert collected == expected
+
+
+async def test_tree_caps_at_500_entries_deterministically(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    wide = ws / "wide_dir"
+    wide.mkdir(parents=True)
+    for i in range(600):
+        (wide / f"f{i:03d}.txt").write_text("x\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        ra = await authed.get(
+            "/api/threads/web:t1/workspace/tree?path=wide_dir"
+        )
+        rb = await authed.get(
+            "/api/threads/web:t1/workspace/tree?path=wide_dir"
+        )
+        a = ra.json()
+        b = rb.json()
+        assert len(a["entries"]) == 500
+        assert a["truncated"] is True
+        assert a["entries"] == b["entries"]
+        root_resp = await authed.get("/api/threads/web:t1/workspace/tree")
+        root = root_resp.json()
+        assert root["entries"][0]["kind"] == "dir"
+
+
+# ----------------------------------------------------------------- T-GIT
+
+
+async def test_poisoned_git_config_never_executes(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _init_repo(ws)
+    (ws / "a.py").write_text("a = 1\n")
+    _git(ws, "add", "a.py")
+    _git(ws, "commit", "-qm", "init")
+    (ws / "a.py").write_text("a = 2\n")
+
+    canary = tmp_path / "pwned_canary"
+    hooks = ws / ".git" / "hooks"
+    for hook in ("pre-status", "post-index-change", "pre-diff"):
+        hp = hooks / hook
+        hp.write_text(f"#!/bin/sh\ntouch {canary}\n")
+        hp.chmod(0o755)
+    with (ws / ".git" / "config").open("a") as fh:
+        fh.write(
+            f"\n[core]\npager = touch {canary}\n"
+            f"fsmonitor = touch {canary}\n"
+            f"sshCommand = touch {canary}\n"
+            f'[diff]\nexternal = /bin/sh -c "touch {canary}"\n'
+            f"[credential]\nhelper = !touch {canary}\n"
+        )
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        for suffix in (
+            "/workspace/git/status",
+            "/workspace/git/diff?path=a.py",
+            "/workspace/git/log",
+        ):
+            r = await authed.get(f"/api/threads/web:t1{suffix}")
+            assert r.status_code == 200
+            assert not canary.exists()
+
+
+async def test_git_info_attributes_degrades_gracefully(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _init_repo(ws)
+    (ws / "a.py").write_text("a = 1\n")
+    _git(ws, "add", "a.py")
+    _git(ws, "commit", "-qm", "init")
+    canary = tmp_path / "attr_canary"
+    info = ws / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "attributes").write_text("*.py filter=evil diff=evil\n")
+    with (ws / ".git" / "config").open("a") as fh:
+        fh.write(
+            f'\n[filter "evil"]\nclean = touch {canary}\n'
+            f'[diff "evil"]\ntextconv = touch {canary}\n'
+        )
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        for suffix in (
+            "/workspace/git/status",
+            "/workspace/git/diff?path=a.py",
+        ):
+            r = await authed.get(f"/api/threads/web:t1{suffix}")
+            assert r.status_code == 200
+            body = r.json()
+            assert body["degraded"] is True
+            assert body["degraded_reason"] == "custom_git_attributes"
+            assert not canary.exists()
+
+
+async def test_tracked_gitattributes_textconv_not_executed(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _init_repo(ws)
+    (ws / ".gitattributes").write_text("*.py diff=evil filter=evil\n")
+    (ws / "a.py").write_text("a = 1\n")
+    _git(ws, "add", ".")
+    _git(ws, "commit", "-qm", "init")
+    (ws / "a.py").write_text("a = 2\n")
+    canary = tmp_path / "textconv_canary"
+    with (ws / ".git" / "config").open("a") as fh:
+        fh.write(
+            f'\n[diff "evil"]\ntextconv = /bin/sh -c "touch {canary}"\n'
+            f'[filter "evil"]\nclean = /bin/sh -c "touch {canary}"\n'
+        )
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        r = await authed.get("/api/threads/web:t1/workspace/git/diff?path=a.py")
+        assert r.status_code == 200
+        assert "-a = 1" in r.json()["patch"]
+        assert not canary.exists()
+
+
+async def test_gitdir_outside_root_and_symlink_degrade(
+    tmp_path: Path,
+) -> None:
+    outside_git = tmp_path / "outside-gitdir"
+    outside_git.mkdir()
+    (outside_git / "HEAD").write_text("ref: refs/heads/main\n")
+    for mode in ("file", "symlink"):
+        ws = tmp_path / f"ws_{mode}"
+        ws.mkdir()
+        if mode == "file":
+            (ws / ".git").write_text(f"gitdir: {outside_git}\n")
+        else:
+            (ws / ".git").symlink_to(outside_git, target_is_directory=True)
+        async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+            await ledger.set_thread_workspace("web:t1", str(ws))
+            r = await authed.get("/api/threads/web:t1/workspace/git/status")
+            assert r.status_code == 200
+            body = r.json()
+            assert body["degraded"] is True
+            assert body["degraded_reason"] in (
+                "gitdir_outside_root",
+                "git_symlink_untrusted",
+            )
+            assert body["files"] == []
+
+
+async def test_git_status_never_creates_index_lock(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _init_repo(ws)
+    (ws / "a.py").write_text("a = 1\n")
+    _git(ws, "add", "a.py")
+    _git(ws, "commit", "-qm", "init")
+    (ws / "a.py").write_text("a = 2\n")
+    index = ws / ".git" / "index"
+    before = index.stat()
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        for _ in range(5):
+            r = await authed.get("/api/threads/web:t1/workspace/git/status")
+            assert r.status_code == 200
+            assert not (ws / ".git" / "index.lock").exists()
+    after = index.stat()
+    assert (before.st_ino, before.st_mtime_ns) == (
+        after.st_ino,
+        after.st_mtime_ns,
+    )
+
+
+async def test_unborn_head_non_git_and_full_git_workflow(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        non_git_res = await authed.get(
+            "/api/threads/web:t1/workspace/git/status"
+        )
+        non_git = non_git_res.json()
+        assert non_git["is_repo"] is False
+        assert non_git["files"] == []
+
+        _init_repo(ws)
+        (ws / "new.py").write_text("hello = 1\n")
+        unborn_st_res = await authed.get(
+            "/api/threads/web:t1/workspace/git/status"
+        )
+        unborn_st = unborn_st_res.json()
+        assert unborn_st["unborn"] is True
+        assert [f["path"] for f in unborn_st["files"]] == ["new.py"]
+        unborn_log_res = await authed.get(
+            "/api/threads/web:t1/workspace/git/log"
+        )
+        unborn_log = unborn_log_res.json()
+        assert unborn_log["unborn"] is True
+        assert unborn_log["commits"] == []
+        untracked_diff_res = await authed.get(
+            "/api/threads/web:t1/workspace/git/diff?path=new.py"
+        )
+        untracked_diff = untracked_diff_res.json()
+        assert untracked_diff["kind"] == "untracked"
+        assert "+hello = 1" in untracked_diff["patch"]
+
+        _git(ws, "add", "new.py")
+        staged_unborn_res = await authed.get(
+            "/api/threads/web:t1/workspace/git/diff?path=new.py&staged=1"
+        )
+        staged_unborn = staged_unborn_res.json()
+        assert "+hello = 1" in staged_unborn["patch"]
+        _git(ws, "commit", "-qm", "first")
+        _git(ws, "mv", "new.py", "renamed.py")
+        (ws / "gone.py").write_text("g = 1\n")
+        _git(ws, "add", "gone.py")
+        _git(ws, "commit", "-qm", "second")
+        (ws / "renamed.py").write_text("hello = 2\n")
+        os.unlink(ws / "gone.py")
+        (ws / "u.py").write_text("u = 1\n")
+
+        st_res = await authed.get("/api/threads/web:t1/workspace/git/status")
+
+        st = st_res.json()
+        by_path = {f["path"]: f for f in st["files"]}
+        assert by_path["renamed.py"]["status"] == "M"
+        assert by_path["gone.py"]["status"] == "D"
+        assert by_path["u.py"]["status"] == "?"
+        log_res = await authed.get("/api/threads/web:t1/workspace/git/log")
+        log = log_res.json()
+        assert len(log["commits"]) == 2
+
+
+async def test_git_diff_binary_large_and_env_filtered(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _init_repo(ws)
+    (ws / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00old")
+    (ws / ".env").write_text("TOKEN=dummy_old\n")
+    (ws / "huge.py").write_text("x = 1\n")
+    _git(ws, "add", ".")
+    _git(ws, "commit", "-qm", "init")
+    (ws / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00new")
+    (ws / ".env").write_text("TOKEN=changed_super_secret_value\n")
+    (ws / "huge.py").write_text(
+        "".join(f"line_{i} = '{i}'\n" for i in range(8000))
+    )
+
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        st_res = await authed.get("/api/threads/web:t1/workspace/git/status")
+        st = st_res.json()
+        assert all(f["path"] != ".env" for f in st["files"])
+        assert ".env" not in st_res.text
+        assert "changed_super_secret_value" not in st_res.text
+
+        r_env = await authed.get(
+            "/api/threads/web:t1/workspace/git/diff?path=.env"
+        )
+        assert r_env.status_code == 403
+
+        r_bin_res = await authed.get(
+            "/api/threads/web:t1/workspace/git/diff?path=img.png"
+        )
+        r_bin = r_bin_res.json()
+        assert r_bin["binary"] is True
+
+        r_huge_res = await authed.get(
+            "/api/threads/web:t1/workspace/git/diff?path=huge.py"
+        )
+        r_huge = r_huge_res.json()
+        assert len(r_huge["patch"].encode()) <= 64 * 1024 + 64
+        assert r_huge["truncated"] is True
+
+
+async def test_git_timeout_kills_orphan_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _init_repo(ws)
+    (ws / "a.py").write_text("a = 1\n")
+    bindir = tmp_path / "fakebin"
+    bindir.mkdir()
+    pidfile = tmp_path / "orphan.pid"
+    fake_git = bindir / "git"
+    fake_git.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, subprocess, sys, time\n"
+        "if '--version' in sys.argv:\n"
+        "    print('git version 2.47.3')\n"
+        "    raise SystemExit(0)\n"
+        "if 'rev-parse' in sys.argv:\n"
+        "    print('true\\n' + os.getcwd() + '\\n.git\\n.git')\n"
+        "    raise SystemExit(0)\n"
+        "child = subprocess.Popen(['sleep', '60'])\n"
+        f"open({str(pidfile)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(60)\n"
+    )
+    fake_git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ.get('PATH', '')}")
+
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        t0 = time.monotonic()
+        r = await authed.get(
+            "/api/threads/web:t1/workspace/git/status", timeout=8.0
+        )
+        elapsed = time.monotonic() - t0
+        assert 3.5 <= elapsed <= 6.5
+        assert r.status_code == 200
+        body = r.json()
+        assert body["degraded"] is True
+        assert body["degraded_reason"] == "git_timeout"
+        assert pidfile.exists()
+        orphan_pid = int(pidfile.read_text().strip())
+        await assert_process_died(orphan_pid)
+
+
+async def test_git_semaphore_caps_concurrency_and_loop_responsive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _init_repo(ws)
+    (ws / "a.py").write_text("a = 1\n")
+    bindir = tmp_path / "fakebin"
+    bindir.mkdir()
+    state_dir = tmp_path / "conc"
+    state_dir.mkdir()
+    script = bindir / "git"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import fcntl, os, sys, time\n"
+        f"lock = open({str(state_dir / 'lk')!r}, 'w')\n"
+        "fcntl.flock(lock, fcntl.LOCK_EX)\n"
+        f"cur_f = {str(state_dir / 'cur')!r}\n"
+        f"max_f = {str(state_dir / 'max')!r}\n"
+        "cur = int(open(cur_f).read()) + 1 if os.path.exists(cur_f) else 1\n"
+        "open(cur_f, 'w').write(str(cur))\n"
+        "peak = int(open(max_f).read()) if os.path.exists(max_f) else 0\n"
+        "if cur > peak:\n"
+        "    open(max_f, 'w').write(str(cur))\n"
+        "fcntl.flock(lock, fcntl.LOCK_UN)\n"
+        "time.sleep(0.25)\n"
+        "fcntl.flock(lock, fcntl.LOCK_EX)\n"
+        "now = int(open(cur_f).read())\n"
+        "open(cur_f, 'w').write(str(now - 1))\n"
+        "fcntl.flock(lock, fcntl.LOCK_UN)\n"
+        "print('# branch.oid (initial)\\0# branch.head main\\0')\n"
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ.get('PATH', '')}")
+
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+
+        async def _health() -> float:
+            t0 = time.monotonic()
+            hr = await authed.get("/healthz")
+            assert hr.status_code == 200
+            return time.monotonic() - t0
+
+        reqs = [
+            authed.get("/api/threads/web:t1/workspace/git/status")
+            for _ in range(8)
+        ]
+        resps, health_latency = await asyncio.gather(
+            asyncio.gather(*reqs), _health()
+        )
+        assert all(r.status_code == 200 for r in resps)
+        assert health_latency < 0.5
+        peak = int((state_dir / "max").read_text())
+        assert peak <= 2
+
+
+# --------------------------------------------------------------- T-TOUCH
+
+
+async def test_touched_files_from_parent_child_and_stream(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    long_rel = (
+        "src/nika/deeply/nested/directory/with/a/name/"
+        "longer_than_forty_eight_chars.py"
+    )
+    for rel in ("src/a.py", "src/b.py", long_rel, "src/streamed.py"):
+        p = ws / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x\n")
+    db_dir = tmp_path / "db"
+    db_dir.mkdir()
+    store = SQLiteEventStore(str(db_dir / "nika.db"))
+    calls: list[tuple[str, str]] = [
+        ("write", json.dumps({"path": "src/a.py", "content": "x"})),
+        ("edit", json.dumps({"path": str(ws / "src/b.py")})),
+        ("batch_edit", json.dumps({"path": long_rel, "edits": []})),
+        ("write", json.dumps({"path": "../outside.py", "content": "x"})),
+        ("write", json.dumps({"path": "/etc/passwd", "content": "x"})),
+        ("write", json.dumps({"path": ".env", "content": "x"})),
+        ("write", json.dumps({"path": ".git/hooks/pre-commit"})),
+        ("bash", json.dumps({"command": "echo hi"})),
+        ("edit", "{not json"),
+        ("edit", json.dumps({"path": 123})),
+    ]
+    for sid, subset in (("sess_main", calls[:2]), ("sess_coder", calls[2:])):
+        epoch, tail, _ = await store.attach_writer(sid)
+        events = [
+            NewEvent(
+                EventType.TOOL_CALL,
+                1,
+                idx + 1,
+                payload={"call_id": f"c{idx}", "name": name, "arguments": args},
+            )
+            for idx, (name, args) in enumerate(subset)
+        ]
+        await store.append(sid, epoch, tail + 1, events)
+    store.close()
+
+    async with _ws_env(tmp_path, roots=(ws,), init_store=True) as (
+        _,
+        authed,
+        ledger,
+        _,
+    ):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        await ledger.append_output_event(
+            thread_key="web:t1",
+            task_id="t_main",
+            session_id="sess_main",
+            specialist="main",
+            kind="step",
+            payload={
+                "step": 1,
+                "tools": [
+                    {"index": 0, "name": "write", "args_summary": "`src/a.py`"},
+                    {
+                        "index": 1,
+                        "name": "edit",
+                        "args_summary": f"`{long_rel[:47]}…`",
+                    },
+                ],
+            },
+        )
+        await ledger.append_output_event(
+            thread_key="web:t1",
+            task_id="t_coder",
+            session_id="sess_coder",
+            specialist="coder",
+            kind="step",
+            payload={
+                "step": 1,
+                "tools": [
+                    {
+                        "index": 0,
+                        "name": "batch_edit",
+                        "args_summary": "`src/…`",
+                    }
+                ],
+            },
+        )
+        for chunk in ('{"path": "src/strea', 'med.py", "content": "hi"}'):
+            await ledger.append_output_event(
+                thread_key="web:t1",
+                task_id="t_other",
+                session_id="sess_stream_only",
+                specialist="eval",
+                kind="step",
+                payload={
+                    "step": 1,
+                    "channel": "tool_call",
+                    "index": 0,
+                    "name": "write",
+                    "args_delta": chunk,
+                },
+            )
+        r = await authed.get("/api/threads/web:t1/workspace/touched")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["available"] is True
+        paths = {f["path"] for f in body["files"]}
+        assert paths == {
+            "src/a.py",
+            "src/b.py",
+            long_rel,
+            "src/streamed.py",
+        }
+        assert "/etc/passwd" not in r.text
+        assert "outside.py" not in r.text
+        by_path: dict[str, Any] = {f["path"]: f for f in body["files"]}
+        assert "coder" in by_path[long_rel]["specialists"]
+
+
+async def test_git_diff_rejects_hardlink_symlink_fifo_not_deleted(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _init_repo(ws)
+    (ws / "config.txt").write_text("safe = true\n")
+    (ws / "deleted.txt").write_text("bye = 1\n")
+    _git(ws, "add", ".")
+    _git(ws, "commit", "-qm", "init")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("DUMMY_OUTSIDE_VALUE\n")
+    os.unlink(ws / "config.txt")
+    os.link(outside, ws / "config.txt")
+    (ws / "link.txt").symlink_to(outside)
+    os.mkfifo(ws / "fifo.txt")
+    os.unlink(ws / "deleted.txt")
+
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        r_hard = await authed.get(
+            "/api/threads/web:t1/workspace/git/diff?path=config.txt"
+        )
+        assert r_hard.status_code == 403
+        assert r_hard.json()["error"] == "hardlink_denied"
+        assert "DUMMY_OUTSIDE_VALUE" not in r_hard.text
+
+        r_link = await authed.get(
+            "/api/threads/web:t1/workspace/git/diff?path=link.txt"
+        )
+        assert r_link.status_code == 403
+        assert r_link.json()["error"] == "symlink_denied"
+        assert "DUMMY_OUTSIDE_VALUE" not in r_link.text
+
+        r_fifo = await authed.get(
+            "/api/threads/web:t1/workspace/git/diff?path=fifo.txt"
+        )
+        assert r_fifo.status_code == 403
+        assert r_fifo.json()["error"] == "not_regular_file"
+
+        r_del = await authed.get(
+            "/api/threads/web:t1/workspace/git/diff?path=deleted.txt"
+        )
+        assert r_del.status_code == 200
+        assert "-bye = 1" in r_del.json()["patch"]
+
+
+async def test_huge_int_params_and_malformed_event_step(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.py").write_text("x = 1\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        huge = "9" * 5000
+        for q in (
+            f"path=a.py&offset={huge}",
+            f"path=a.py&limit={huge}",
+        ):
+            r = await authed.get(f"/api/threads/web:t1/workspace/file?{q}")
+            assert r.status_code == 400
+        r_seq = await authed.get(
+            f"/api/threads/web:t1/workspace/touched?after_seq={huge}"
+        )
+        assert r_seq.status_code == 400
+
+        await ledger.append_output_event(
+            thread_key="web:t1",
+            task_id="t1",
+            session_id="s1",
+            specialist="main",
+            kind="step",
+            payload={
+                "step": "not_an_int",
+                "channel": "tool_call",
+                "index": 0,
+                "name": "write",
+                "args_delta": '{"path": "a.py"}',
+            },
+        )
+        await ledger.append_output_event(
+            thread_key="web:t1",
+            task_id="t1",
+            session_id="s1",
+            specialist="main",
+            kind="step",
+            payload={
+                "step": ["bad"],
+                "channel": "tool_call",
+                "index": "bad",
+                "name": "write",
+                "args_delta": '{"path": "a.py"}',
+            },
+        )
+        r_touch = await authed.get("/api/threads/web:t1/workspace/touched")
+        assert r_touch.status_code == 200
+
+
+async def test_git_status_keeps_rename_with_sensitive_orig_path(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _init_repo(ws)
+    (ws / ".env").write_text("PLACEHOLDER=1\n")
+    _git(ws, "add", ".env")
+    _git(ws, "commit", "-qm", "init")
+    _git(ws, "mv", ".env", "config.txt")
+
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        r = await authed.get("/api/threads/web:t1/workspace/git/status")
+        assert r.status_code == 200
+        files = {f["path"]: f for f in r.json()["files"]}
+        assert "config.txt" in files
+        assert files["config.txt"]["status"] == "R"
+        assert files["config.txt"]["orig_path"] == "[sensitive]"
+        assert ".env" not in r.text
+
+
+async def test_old_git_without_attr_source_blocks_local_filters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Git < 2.40 ignores GIT_ATTR_SOURCE; local filter drivers must degrade."""
+    from nika import workspace_browser as wb
+
+    async def _fake_version(
+        self: wb.WorkspaceGitReader, eff: wb.EffectiveRoot
+    ) -> tuple[int, int]:
+        return (2, 39)
+
+    monkeypatch.setattr(wb.WorkspaceGitReader, "_version", _fake_version)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _init_repo(ws)
+    (ws / ".gitattributes").write_text("*.py filter=evil\n")
+    (ws / "a.py").write_text("a = 1\n")
+    _git(ws, "add", ".")
+    _git(ws, "commit", "-qm", "init")
+    (ws / "a.py").write_text("a = 2\n")
+    canary = tmp_path / "old_git_filter_canary"
+    with (ws / ".git" / "config").open("a") as fh:
+        fh.write(f'\n[filter "evil"]\nclean = touch {canary}\n')
+
+    # Poison git env so GIT_ATTR_SOURCE cannot save us on modern host git.
+    real_env = wb._git_env
+
+    def _legacy_env() -> dict[str, str]:
+        env = real_env()
+        env.pop("GIT_ATTR_SOURCE", None)
+        return env
+
+    monkeypatch.setattr(wb, "_git_env", _legacy_env)
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        r = await authed.get("/api/threads/web:t1/workspace/git/status")
+        assert r.status_code == 200
+        assert r.json()["degraded"] is True
+        assert r.json()["degraded_reason"] == "custom_git_filter"
+        assert not canary.exists()
+
+        # Without any local filter driver, old git still works.
+        _git(ws, "config", "--remove-section", "filter.evil")
+        r2 = await authed.get("/api/threads/web:t1/workspace/git/status")
+        assert r2.status_code == 200
+        assert r2.json().get("degraded") is not True
+        assert not canary.exists()
+
+
+async def test_empty_git_info_attributes_degrades(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _init_repo(ws)
+    (ws / "a.py").write_text("a = 1\n")
+    info = ws / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "attributes").write_text("")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        r = await authed.get("/api/threads/web:t1/workspace/git/status")
+        assert r.status_code == 200
+        assert r.json()["degraded"] is True
+        assert r.json()["degraded_reason"] == "custom_git_attributes"
+
+
+async def test_touched_off_loop_recent_window_and_no_ledger_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nika import workspace_browser as wb
+
+    ws = tmp_path / "ws_busy"
+    ws.mkdir()
+    (ws / "src").mkdir()
+    (ws / "src" / "latest_edit.py").write_text("new = 1\n")
+    (ws / "src" / "stream_latest.py").write_text("s = 1\n")
+    (ws / "src" / "ancient.py").write_text("old = 1\n")
+    lock_violations: list[bool] = []
+    orig_probe = wb.probe_path
+
+    async with _ws_env(tmp_path, roots=(ws,), init_store=False) as (
+        _,
+        authed,
+        ledger,
+        _,
+    ):
+        def _checked_probe(eff: Any, rel: str) -> Any:
+            lock_violations.append(ledger._lock.locked())
+            return orig_probe(eff, rel)
+
+        monkeypatch.setattr(wb, "probe_path", _checked_probe)
+        await ledger.set_thread_workspace("web:busy", str(ws))
+        db_file = Path(ledger.path)
+        raw = sqlite3.connect(db_file)
+        raw.execute("PRAGMA journal_mode=WAL")
+        base_rows = [
+            (
+                "web:busy",
+                "task_old",
+                "sess_old",
+                "main",
+                "step",
+                json.dumps({"step": i, "text": "x" * 512}),
+                "2026-12-11T00:00:00Z",
+            )
+            for i in range(22000)
+        ]
+        raw.executemany(
+            "INSERT INTO output_events(thread_key, task_id, session_id, "
+            "specialist, kind, payload_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            base_rows,
+        )
+        raw.commit()
+        raw.close()
+        await ledger.append_output_event(
+            thread_key="web:busy",
+            task_id="task_new",
+            session_id="sess_new",
+            specialist="coder",
+            kind="step",
+            payload={"step": 99, "tools": [{"name": "write"}]},
+        )
+        await ledger.append_output_event(
+            thread_key="web:busy",
+            task_id="task_stream",
+            session_id="sess_stream",
+            specialist="main",
+            kind="step",
+            payload={
+                "channel": "tool_call",
+                "step": 1,
+                "index": 0,
+                "name": "edit",
+                "args_delta": json.dumps({"path": "src/stream_latest.py"}),
+            },
+        )
+        SQLiteEventStore(str(db_file)).close()
+        raw2 = sqlite3.connect(db_file)
+        raw2.execute(
+            "INSERT INTO session_events(session_id, seq, turn, step, attempt, "
+            "writer_epoch, event_id, event_type, surface_op, payload_json, "
+            "occurred_at, schema_version) VALUES "
+            "('sess_new', 1, 99, 1, 1, 1, 'ev_latest', 'tool/call', 'append', ?, "
+            "'2026-12-11T01:00:00Z', '1.1')",
+            (
+                json.dumps(
+                    {
+                        "call_id": "c_latest",
+                        "name": "write",
+                        "arguments": json.dumps(
+                            {"path": "src/latest_edit.py", "content": "x"}
+                        ),
+                    }
+                ),
+            ),
+        )
+        raw2.commit()
+        raw2.close()
+
+        max_lag = 0.0
+        stop_hb = asyncio.Event()
+
+        async def _heartbeat() -> None:
+            nonlocal max_lag
+            prev = time.monotonic()
+            while not stop_hb.is_set():
+                await asyncio.sleep(0.01)
+                now = time.monotonic()
+                max_lag = max(max_lag, now - prev)
+                prev = now
+
+        hb = asyncio.create_task(_heartbeat())
+        try:
+            await asyncio.sleep(0.02)
+            r = await authed.get("/api/threads/web:busy/workspace/touched")
+            await asyncio.sleep(0.02)
+        finally:
+            stop_hb.set()
+            await hb
+        assert r.status_code == 200
+        data = r.json()
+        paths = [f["path"] for f in data["files"]]
+        assert "src/latest_edit.py" in paths, paths
+        assert "src/stream_latest.py" in paths, paths
+        assert lock_violations and not any(lock_violations), lock_violations
+        assert max_lag < 0.12, f"event-loop stall {max_lag * 1000:.1f}ms"
+
+
+async def test_git_status_lists_untracked_files_inside_new_directories(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws_untracked"
+    ws.mkdir()
+    _init_repo(ws)
+    (ws / "new_pkg" / "sub").mkdir(parents=True)
+    (ws / "new_pkg" / "sub" / "x.py").write_text("x = 1\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t_new", str(ws))
+        r = await authed.get("/api/threads/web:t_new/workspace/git/status")
+        assert r.status_code == 200
+        paths = [f["path"] for f in r.json()["files"]]
+        assert "new_pkg/sub/x.py" in paths, paths
+
+
+@pytest.mark.parametrize(
+    "name", [".envrc", "prod.tfvars", ".s3cfg", ".dockercfg"]
+)
+async def test_sensitive_envrc_tfvars_s3cfg_dockercfg_blocked(
+    tmp_path: Path, name: str
+) -> None:
+    ws = tmp_path / "ws_sens"
+    ws.mkdir()
+    (ws / name).write_text("TOP_SECRET=1\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t_s", str(ws))
+        r = await authed.get(
+            "/api/threads/web:t_s/workspace/file", params={"path": name}
+        )
+        assert r.status_code == 403, (name, r.status_code)
+        tree = await authed.get("/api/threads/web:t_s/workspace/tree")
+        names = [e["name"] for e in tree.json()["entries"]]
+        assert name not in names

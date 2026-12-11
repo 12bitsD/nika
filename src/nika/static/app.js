@@ -17,6 +17,7 @@ import { ImSettingsController, switchSettingsTab } from './im_settings.js';
 import { ModelSettingsController } from './model_settings.js';
 import { SkillSettingsController } from './skill_settings.js';
 import { CommandPalette } from './palette.js';
+import { bindWorkspacePathLinks } from './path_links.js';
 import { PromptNavigator } from './prompt_nav.js';
 import {
   buildModelPaletteItems,
@@ -47,6 +48,8 @@ import { ThreadNavigator } from './thread_nav.js';
 import { GroupMenuController } from './group_menu.js';
 import { DashboardController } from './dashboard.js';
 import { FeedView } from './turns.js';
+import { WorkspaceApiClient } from './workspace_api.js';
+import { WorkspaceDrawerController } from './workspace_drawer.js';
 import { createComposerHooks, createPaletteActions } from './wiring.js';
 
 const MOBILE_MAX_WIDTH = 760;
@@ -58,6 +61,7 @@ class NikaApp {
     this.curTheme = 'amber';
     this.executionMode = 'normal';
     this.api = this.api.bind(this);
+    this.wsApi = new WorkspaceApiClient(this.api);
     this.initModules();
   }
 
@@ -80,7 +84,17 @@ class NikaApp {
       onRetry: () => this.actions.runControl({ action: 'retry' }, '重试'),
       onFork: (taskId) => this.nav.forkThread(this.nav.curThread, taskId),
       onResume: () => this.actions.runControl({ action: 'resume' }, '续跑'),
-      onSettled: () => this.nav.refresh(),
+      onSettled: () => {
+        this.nav.refresh();
+        this.wsDrawer?.onTurnActivity();
+      },
+      codeActions: {
+        onOpenInDrawer: (target) => this.openCodeInDrawer(target),
+        onSendToAgent: ({ text }) => {
+          this.composer.insertTextAtCursor(text);
+          this.composer.focus();
+        },
+      },
       activeAgent: () => this.agentBar.focus,
       activeSession: () => this.agentBar.activeSessionId(),
     });
@@ -88,9 +102,23 @@ class NikaApp {
       doc,
       byId(doc, 'feed'),
       byId(doc, 'promptNav'),
+      {
+        onToggle: () => this.wsDrawer?.toggle('prompts'),
+        onCloseOverlay: () => this.wsDrawer?.closeOverlay(),
+      },
     );
     this.feed.hooks.onPromptIndex = () => this.promptNav.sync(this.feed);
     this.composer = new ComposerController(doc, createComposerHooks(this));
+    this.wsDrawer = new WorkspaceDrawerController(doc, this.win, {
+      api: this.wsApi,
+      composer: this.composer,
+      onNotify: (msg) => this.feed.appendSystem(msg),
+      onOpenSearch: () => this.openFiles(),
+    });
+    this.wsApi.setThread(threadFromHash());
+    bindWorkspacePathLinks(byId(doc, 'feed'), {
+      onOpenPath: (path, opt) => this.wsDrawer.openFile(path, opt),
+    });
     this.sessionScroll = new Map();
     let prevSession = '';
     this.agentBar = new AgentBar(doc, byId(doc, 'agentBar'), {
@@ -157,6 +185,7 @@ class NikaApp {
     this.dashboard = new DashboardController(doc, {
       api: this.api,
       isMobile: () => this.isMobile(),
+      isPaletteOpen: () => this.palette.isOpen(),
       setMobilePage: (page) => this.setMobilePage(page),
       onNavigateThread: (tk) => {
         this.nav.select(tk);
@@ -187,6 +216,7 @@ class NikaApp {
         this.executionMode = mode;
         this.syncModeChip();
       },
+      onThreadChanged: (tk) => this.wsDrawer?.setThread(tk),
     });
     this.actions = new ThreadActions(this.doc, {
       api: this.api,
@@ -251,13 +281,22 @@ class NikaApp {
   }
 
   setMobilePage(page) {
+    if (page !== 'chat') {
+      this.wsDrawer?.closeOverlay({ restoreFocus: false });
+      const feedEl = byId(this.doc, 'feed');
+      if (feedEl) {
+        feedEl.inert = false;
+      }
+    }
     byId(this.doc, IDS.appView).dataset.mobilePage = page;
     this.syncInert();
   }
 
   syncInert() {
     const overlayOpen =
-      this.palette.isOpen() || (this.dashboard.isOpen() && !this.isMobile());
+      this.palette.isOpen() ||
+      Boolean(this.wsDrawer?.isRollbackOpen()) ||
+      (this.dashboard.isOpen() && !this.isMobile());
     const appEl = byId(this.doc, IDS.appView);
     appEl.inert = overlayOpen;
     const mobileOpen =
@@ -314,6 +353,7 @@ class NikaApp {
 
   showLogin() {
     this.session.close();
+    this.wsDrawer?.closeOverlay({ restoreFocus: false });
     this.palette.close();
     this.dashboard.close();
     this.feed.clearApproval();
@@ -527,6 +567,8 @@ class NikaApp {
         this.composer.uploadFiles(files, this.nav.curThread);
       },
       onTogglePalette: () => this.togglePalette(),
+      onOpenFiles: () => this.openFiles(),
+      canOpenFiles: () => this.canInterceptFileSearch(),
       onEscape: () => this.handleEscape(),
       onDecide: (d) => this.actions.decide(d),
       onHashThread: (tk) => {
@@ -536,7 +578,7 @@ class NikaApp {
       },
     });
     byId(this.doc, 'promptNavBtn')?.addEventListener('click', () => {
-      this.promptNav.toggle();
+      this.wsDrawer.toggle('prompts');
     });
     byId(this.doc, 'dashboardBtn')?.addEventListener('click', () => {
       this.dashboard.open();
@@ -561,7 +603,15 @@ class NikaApp {
         this.dashboard.close(true);
       });
     this.doc.addEventListener('keydown', (ev) => {
-      if (!ev.altKey || ev.metaKey || ev.ctrlKey || this.palette.isOpen()) {
+      if (
+        !ev.altKey ||
+        ev.metaKey ||
+        ev.ctrlKey ||
+        this.palette.isOpen() ||
+        this.dashboard.isOpen() ||
+        this.wsDrawer?.isRollbackOpen() ||
+        ev.target?.closest?.('#wsDrawer, #dashboardSheet, #wsRollbackOverlay, input, textarea, select')
+      ) {
         return;
       }
       if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
@@ -611,6 +661,49 @@ class NikaApp {
     this.syncModeChip();
   }
 
+  canInterceptFileSearch() {
+    const appEl = byId(this.doc, IDS.appView);
+    if (!appEl || appEl.classList.contains('hidden')) {
+      return false;
+    }
+    if (this.dashboard?.isOpen() || this.groupMenu?.isOpen()) {
+      return false;
+    }
+    const cfg = byId(this.doc, 'modelCfgOverlay');
+    if (cfg && !cfg.classList.contains('hidden')) {
+      return false;
+    }
+    if (this.wsDrawer?.isRollbackOpen() || this.palette?.isOpen()) {
+      return false;
+    }
+    if (this.isMobile() && appEl.dataset.mobilePage !== 'chat') {
+      return false;
+    }
+    if (!this.wsDrawer?.isOpen()) {
+      return false;
+    }
+    return Boolean(this.wsDrawer.prepareFileSearch());
+  }
+
+  openFiles() {
+    this.palette.open('files');
+    this.syncInert();
+  }
+
+  async wsFilePaletteItems() {
+    this.wsApi.setThread(this.nav.curThread);
+    const data = await this.wsApi.fileIndex();
+    return data?.files || [];
+  }
+
+  openCodeInDrawer(target) {
+    if (target?.path) {
+      this.wsDrawer.openFile(target.path);
+    } else if (target?.snippet) {
+      this.wsDrawer.openSnippet(target.snippet);
+    }
+  }
+
   togglePalette() {
     if (this.palette.isOpen()) {
       this.palette.close();
@@ -621,13 +714,17 @@ class NikaApp {
   }
 
   handleEscape() {
-    if (this.dashboard.isOpen()) {
-      this.dashboard.close();
-    } else if (this.groupMenu.isOpen()) {
-      this.groupMenu.close();
+    if (this.wsDrawer?.isRollbackOpen()) {
+      this.wsDrawer.closeOverlay();
     } else if (this.palette.isOpen()) {
       this.palette.backOrClose();
       this.syncInert();
+    } else if (this.dashboard.isOpen()) {
+      this.dashboard.close();
+    } else if (this.groupMenu.isOpen()) {
+      this.groupMenu.close();
+    } else if (this.wsDrawer?.isOverlayOpen()) {
+      this.wsDrawer.closeOverlay();
     } else if (this.promptNav.root.classList.contains('is-open')) {
       this.promptNav.closeOverlay();
     } else if (byId(this.doc, IDS.appView).dataset.mobilePage !== 'chat') {

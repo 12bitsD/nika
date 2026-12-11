@@ -121,8 +121,16 @@ export function createPaletteActions(app) {
     },
     selectSource: (src) => app.nav.selectSource(src),
     modelItems: () => app.modelPaletteItems(),
+    fileItems: () =>
+      app.wsFilePaletteItems ? app.wsFilePaletteItems() : Promise.resolve([]),
+    openFile: (path) => app.wsDrawer?.openFile(path),
+    quoteFile: (path) => {
+      app.composer?.insertTextAtCursor('`' + path + '`');
+      app.composer?.focus();
+    },
     refreshThreads: (q) => app.nav.refreshPalette(q),
     focusComposer: () => app.composer.focus(),
+    onVisibilityChange: () => app.syncInert?.(),
     clearComposer: () => app.composer.clear(),
   };
 }

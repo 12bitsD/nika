@@ -13,8 +13,9 @@ function orderedVisibleTurns(feed) {
 }
 
 export class PromptNavigator {
-  constructor(doc, feedEl, navEl = null) {
+  constructor(doc, feedEl, navEl = null, hooks = {}) {
     this.doc = doc;
+    this.hooks = hooks || {};
     this.feedEl = feedEl;
     this.feed = null;
     this.items = [];
@@ -23,7 +24,9 @@ export class PromptNavigator {
     this.flashTimer = null;
     this.spyQueued = false;
     this.root = navEl || doc.createElement('aside');
-    this.root.className = 'prompt-nav';
+    if (!navEl) {
+      this.root.className = 'prompt-nav';
+    }
     this.root.setAttribute('aria-label', '我的输入索引');
 
     const head = doc.createElement('div');
@@ -51,7 +54,9 @@ export class PromptNavigator {
 
     this.list = doc.createElement('div');
     this.list.className = 'prompt-nav-list';
-    this.root.append(head, this.list);
+    if (!navEl || !this.root.querySelector?.('.prompt-nav-head')) {
+      this.root.append(head, this.list);
+    }
     if (this.isWide()) {
       this.syncToggleBtn(true);
     }
@@ -61,8 +66,8 @@ export class PromptNavigator {
   isWide() {
     const win = this.doc.defaultView || globalThis.window;
     return Boolean(
-      win?.matchMedia?.('(min-width: 1600px)')?.matches ??
-        (win?.innerWidth || 0) >= 1600,
+      win?.matchMedia?.('(min-width: 1680px)')?.matches ??
+        (win?.innerWidth || 0) >= 1680,
     );
   }
 
@@ -73,6 +78,10 @@ export class PromptNavigator {
   }
 
   toggle() {
+    if (this.hooks.onToggle) {
+      this.hooks.onToggle();
+      return;
+    }
     const body = this.root.parentNode;
     if (!body) {
       return;
@@ -88,6 +97,10 @@ export class PromptNavigator {
   }
 
   closeOverlay() {
+    if (this.hooks.onCloseOverlay) {
+      this.hooks.onCloseOverlay();
+      return;
+    }
     this.root.parentNode?.classList.remove('prompt-nav-open');
     this.root.classList.remove('is-open');
     this.syncToggleBtn(false);
