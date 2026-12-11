@@ -25,7 +25,7 @@ from nextloop import (
 )
 
 from .contracts import IngressEnvelope, IngressSource, ReplyKind, ReplyTarget
-from .db import NikaLedger, ScheduleRecord
+from .db import NikaLedger, ScheduleRecord, TaskRecord, WatchRecord
 from .tool_actions import ActionSchema, ActionSpec
 from .tools import NikaToolRuntime
 
@@ -133,7 +133,7 @@ def compute_next_cron_run(expr: str, after: datetime) -> datetime:
 
 
 class ScheduleRunner:
-    """Polls due local schedules and dispatches idempotent cron envelopes."""
+    """Compatibility facade delegating schedule polling to the Watch engine."""
 
     def __init__(
         self,
@@ -148,10 +148,10 @@ class ScheduleRunner:
         self._owner_dm = owner_dm_channel
         self._home_resolver = home_channel_resolver
 
-    def _reply_target_for(self, sched: ScheduleRecord) -> ReplyTarget:
+    def _target_for_source(self, target_source: str) -> ReplyTarget:
         home = self._home_resolver().strip() if self._home_resolver else ""
         dm = home or self._owner_dm
-        if sched.target_source.startswith("feishu") and dm:
+        if target_source.startswith("feishu") and dm:
             return ReplyTarget(
                 kind=ReplyKind.FEISHU_CARD,
                 channel_id=dm,
@@ -159,46 +159,53 @@ class ScheduleRunner:
             )
         return ReplyTarget(kind=ReplyKind.CRON_NOTIFY)
 
+    def _reply_target_for(self, sched: ScheduleRecord) -> ReplyTarget:
+        return self._target_for_source(sched.target_source)
+
+    def reply_target_for_watch(self, watch: WatchRecord) -> ReplyTarget:
+        """Resolve the reply target for a schedule-backed Watch row."""
+        return self._target_for_source(watch.target_source)
+
+    async def _deliver(
+        self, task: TaskRecord, watch: WatchRecord, target: ReplyTarget
+    ) -> None:
+        owner = getattr(self._ingest, "__self__", None)
+        launch = getattr(owner, "launch_watch_task", None)
+        if callable(launch):
+            await launch(task)
+            return
+        envelope = IngressEnvelope(
+            event_id=(
+                task.origin_event_id
+                or f"cron:{watch.schedule_id}:{watch.next_check_at}"
+            ),
+            source="cron",
+            thread_key=task.thread_key,
+            prompt=task.prompt,
+            reply_target=target,
+            actor_id="cron",
+        )
+        await self._ingest(envelope)
+
     async def poll_due(self, *, now: datetime | None = None) -> list[str]:
-        """Fire every due schedule once (sleep Catch-up safe) and advance it."""
+        """Fire due schedules through the single-flight Watch wake gate."""
+        from .watches import poll_due_schedules
+
         ref = (now or datetime.now(UTC)).astimezone(UTC)
-        now_iso = ref.isoformat().replace("+00:00", "Z")
-        due = await self._ledger.list_due_schedules(now_iso)
-        fired_ids: list[str] = []
-        for sched in due:
-            try:
-                envelope = IngressEnvelope(
-                    event_id=f"cron:{sched.schedule_id}:{sched.next_run_at}",
-                    source="cron",
-                    thread_key=f"cron:{sched.schedule_id}",
-                    prompt=sched.prompt,
-                    reply_target=self._reply_target_for(sched),
-                    actor_id="cron",
-                )
-                await self._ingest(envelope)
-                if sched.kind == "once":
-                    await self._ledger.advance_schedule(
-                        sched.schedule_id,
-                        last_run_at=now_iso,
-                        next_run_at=sched.next_run_at,
-                        enabled=False,
-                    )
-                else:
-                    nxt = compute_next_cron_run(sched.expr, ref)
-                    await self._ledger.advance_schedule(
-                        sched.schedule_id,
-                        last_run_at=now_iso,
-                        next_run_at=nxt.isoformat().replace("+00:00", "Z"),
-                        enabled=True,
-                    )
-                fired_ids.append(sched.schedule_id)
-            except Exception:
-                logger.warning(
-                    "Schedule %s failed during poll",
-                    sched.schedule_id,
-                    exc_info=True,
-                )
-        return fired_ids
+        ref_iso = ref.isoformat().replace("+00:00", "Z")
+        due = [
+            w
+            for w in await self._ledger.list_due_watches(ref_iso)
+            if w.schedule_id is not None
+        ]
+        return await poll_due_schedules(
+            self._ledger,
+            due,
+            deliver=self._deliver,
+            reply_target_for=self.reply_target_for_watch,
+            now=ref,
+            log=logger,
+        )
 
 
 SCHEDULE_CTL_ACTION_SCHEMA = ActionSchema(
@@ -233,6 +240,24 @@ SCHEDULE_CTL_ACTION_SCHEMA = ActionSchema(
                 "schedule_id": {"type": "string", "description": "定时任务 ID"}
             },
         ),
+        "pause": ActionSpec(
+            required=("schedule_id",),
+            properties={
+                "schedule_id": {"type": "string", "description": "定时任务 ID"}
+            },
+        ),
+        "resume": ActionSpec(
+            required=("schedule_id",),
+            properties={
+                "schedule_id": {"type": "string", "description": "定时任务 ID"}
+            },
+        ),
+        "run_now": ActionSpec(
+            required=("schedule_id",),
+            properties={
+                "schedule_id": {"type": "string", "description": "定时任务 ID"}
+            },
+        ),
     },
 )
 
@@ -244,8 +269,15 @@ SCHEDULE_CTL_SPEC = ToolSpec(
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["create", "list", "delete"],
-                "description": "创建、列出或删除定时任务",
+                "enum": [
+                    "create",
+                    "list",
+                    "delete",
+                    "pause",
+                    "resume",
+                    "run_now",
+                ],
+                "description": "创建、列出、删除或暂停/恢复/立即触发定时任务",
             },
             "kind": {
                 "type": "string",
@@ -282,6 +314,39 @@ def _normalize_next_run(*, kind: str, expr: str) -> str:
     return nxt.isoformat().replace("+00:00", "Z")
 
 
+async def _control_schedule(
+    runtime: NikaToolRuntime, ledger: NikaLedger, sid: str, action: str
+) -> Completed:
+    from .watches import next_watch_check
+
+    if not sid:
+        return Completed("schedule_id is required", is_error=True)
+    watch = await ledger.get_watch_by_schedule(sid)
+    if watch is None:
+        return Completed(f"Not found: {sid}", is_error=True)
+    runner = runtime.watch_runner
+    if action == "pause":
+        await ledger.update_watch_state(
+            watch.watch_id, "paused", release_lease=True
+        )
+        return Completed(f"Paused schedule {sid}")
+    ref = datetime.now(UTC)
+    if action == "run_now":
+        if runner is not None:
+            updated = await runner.control_watch(watch.watch_id, "run_now")
+            state_txt = updated.state if updated else "unknown"
+            return Completed(f"Triggered schedule {sid} ({state_txt})")
+        await ledger.update_watch_state(
+            watch.watch_id, "sleeping", next_check_at=ref.isoformat()
+        )
+        return Completed(f"Scheduled {sid} for immediate run")
+    nxt = next_watch_check(watch.wake_spec, ref) or ref.isoformat()
+    await ledger.update_watch_state(
+        watch.watch_id, "sleeping", next_check_at=nxt, consecutive_failures=0
+    )
+    return Completed(f"Resumed schedule {sid}")
+
+
 def register_schedule_tools(
     runtime: NikaToolRuntime, ledger: NikaLedger
 ) -> None:
@@ -306,6 +371,9 @@ def register_schedule_tools(
                 f"Deleted schedule {sid}" if ok else f"Not found: {sid}",
                 is_error=not ok,
             )
+        if action in ("pause", "resume", "run_now"):
+            sid = str(args.get("schedule_id") or "").strip()
+            return await _control_schedule(runtime, ledger, sid, action)
         kind = str(args.get("kind", "once"))
         expr = str(args.get("expr", "")).strip()
         prompt = str(args.get("prompt", "")).strip()

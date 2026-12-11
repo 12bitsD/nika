@@ -37,6 +37,7 @@ from .http_im_api import ImSettingsApi
 from .http_model_api import ModelCatalogApi
 from .http_skill_api import SkillSettingsApi
 from .http_sse import _sse_event_stream as _sse_event_stream
+from .http_watches import WatchApi
 from .http_webhooks import _build_feishu_route, _build_pocket_route
 from .pocket import PocketAdapter
 from .scheduler import NikaScheduler
@@ -115,6 +116,7 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
         *ModelCatalogApi(deps).routes(),
         *ImSettingsApi(deps).routes(),
         *SkillSettingsApi(deps).routes(),
+        *WatchApi(deps).routes(),
     ]
     return Starlette(
         routes=routes,

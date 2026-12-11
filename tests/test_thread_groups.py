@@ -52,7 +52,7 @@ async def _seed_thread(
 async def test_schema_v10_migrates_from_v6_preserving_threads(
     tmp_path: Path,
 ) -> None:
-    assert SCHEMA_VERSION == 10
+    assert SCHEMA_VERSION == 11
     db_path = tmp_path / "v6.db"
     ledger = NikaLedger(db_path)
     await _seed_thread(ledger, "web:keep", "keep me")

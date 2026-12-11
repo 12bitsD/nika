@@ -85,6 +85,7 @@ from ..tool_admin import (
 )
 from ..tools import NikaToolRuntime
 from ..trace_tools import SEARCH_TRACE_SPEC, register_trace_tools
+from ..watches import WATCH_CTL_SPEC, register_watch_tools
 from ..wiki import (
     READ_TOOL_SPEC,
     WIKI_TOOL_SPEC,
@@ -126,6 +127,7 @@ _DECLARED_TOOL_SPECS = (
     SESSION_CTL_SPEC,
     SEARCH_TRACE_SPEC,
     SCHEDULE_CTL_SPEC,
+    WATCH_CTL_SPEC,
     MESSAGE_PEER_SPEC,
     REPORT_TASK_SPEC,
     CONSULT_PEER_SPEC,
@@ -684,6 +686,7 @@ def _assemble_serve_tool_runtime(
     from ..plan_mode import register_plan_tools
 
     register_plan_tools(runtime, ledger)
+    register_watch_tools(runtime, ledger)
     register_lark_cli_tools(runtime)
     register_host_git_tools(
         runtime,

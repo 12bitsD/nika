@@ -253,6 +253,8 @@ class NikaToolRuntime:
         self._pre_tool_hook: PreToolHook | None = None
         self._guard_hooks: list[PreToolHook] = []
         self.plan_taint_for_task: Callable[[str], bool] | None = None
+        self.watch_runner: Any | None = None
+        self.watch_ledger: Any | None = None
         self._session_successors: dict[str, NikaToolRuntime] = {}
         self.write_journal = FileWriteJournal()
 
