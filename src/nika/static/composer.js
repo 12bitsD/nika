@@ -1,5 +1,6 @@
 import { ComposerDrafts } from './drafts.js';
 import { icon, setIconText } from './icons.js';
+import { MentionController } from './mentions.js';
 import { SlashCommandRouter } from './slash_commands.js';
 import {
   STORAGE_KEYS,
@@ -29,6 +30,10 @@ export class ComposerController {
     this.submitting = new Set();
     this.uploads = new Map();
     this.slash = new SlashCommandRouter(this, this.hooks);
+    this._mentionPrevSpec = null;
+    this._mentionAgent = null;
+    this._mentionSending = 0;
+    this.mention = new MentionController(doc, this, this.hooks);
     this.workspace = readText(STORAGE_KEYS.workspace, '');
     this.updateWsUi();
   }
@@ -47,6 +52,7 @@ export class ComposerController {
     this.workspace = repo || '';
     writeText(STORAGE_KEYS.workspace, this.workspace);
     this.updateWsUi();
+    this.mention?.onWorkspaceChange();
   }
 
   updateWsUi() {
@@ -130,10 +136,14 @@ export class ComposerController {
       this.doc.activeElement === input || input.value.length > 0;
     this.cursor.classList.toggle('hidden', hideCursor);
     input.parentNode?.classList.toggle('is-idle-empty', !hideCursor);
-    this.hooks.onSlashInput(input.value);
+    const mentionOwns = Boolean(this.mention?.syncTrigger());
+    if (!mentionOwns) {
+      this.hooks.onSlashInput(input.value);
+    }
   }
 
   applyStarter(starter) {
+    this.mention?.resetForThread();
     this.hooks.closePalette();
     const hasDraft = Boolean(this.input.value.trim());
     if (this.hooks.hasTurns() || hasDraft) {
@@ -307,7 +317,9 @@ export class ComposerController {
   }
 
   activateThread(threadKey) {
-    this.setInputValue(this.drafts.switchTo(threadKey, this.input.value));
+    const next = this.drafts.switchTo(threadKey, this.input.value);
+    this.mention?.resetForThread();
+    this.setInputValue(next);
     this.renderAtts(threadKey);
   }
 
@@ -352,6 +364,7 @@ export class ComposerController {
   }
 
   async submit(threadKey, isCurrent) {
+    this.mention?.hide();
     if (this.submitting.has(threadKey)) {
       return;
     }
@@ -378,19 +391,30 @@ export class ComposerController {
       }
     }
     this.submitting.add(threadKey);
+    const sentAgent = this._mentionAgent;
+    const sentPrevSpec = this._mentionPrevSpec;
     try {
       await this.uploads.get(threadKey);
       const atts = this.attachmentsFor(threadKey);
       if (!text && !atts.length) {
         return;
       }
-      this.clearDraftIfUnchanged(text, isCurrent);
-      const res = await this.postMessage(
-        threadKey,
-        this.messageBody(text, atts),
-      );
+      const body = this.messageBody(text, atts);
+      this._mentionSending += 1;
+      let res;
+      try {
+        this.clearDraftIfUnchanged(text, isCurrent);
+        if (sentAgent && !this.mention?.hasAgentToken()) {
+          this._mentionPrevSpec = null;
+          this._mentionAgent = null;
+        }
+        res = await this.postMessage(threadKey, body);
+      } finally {
+        this._mentionSending -= 1;
+      }
       if (!res.accepted) {
         this.handleRejectedSend(res, threadKey, text, isCurrent);
+        this.mention?.restoreFailedRouting(sentAgent, sentPrevSpec);
         return;
       }
       this.afterSend({ threadKey, isCurrent, text, atts, data: res.data });
@@ -398,6 +422,7 @@ export class ComposerController {
     } catch (err) {
       const msg = '发送失败: 网络错误；草稿和附件已保留';
       this.failDraft({ threadKey, text, message: msg });
+      this.mention?.restoreFailedRouting(sentAgent, sentPrevSpec);
     } finally {
       this.submitting.delete(threadKey);
     }

@@ -82,6 +82,7 @@ class SchedulerDeps:
     tool_disclosure: str | bool = "auto"
     skill_roots: Sequence[Path] = ()
     skill_admin: Any | None = None
+    workspace_roots: Sequence[Path] = ()
 
 
 @dataclass(frozen=True)

@@ -73,6 +73,7 @@ class HttpDaemonDeps:
     im_credential_probe: Callable[[], tuple[str, bool, str]] | None = None
     status_provider: Callable[[], dict[str, Any]] | None = None
     skill_admin: Any | None = None
+    workspace_roots: tuple[Path, ...] = ()
     trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1"})
     workspace_roots: tuple[Path, ...] = ()
 

@@ -490,6 +490,9 @@ async def serve_async(
                         cfg.runtime.home_dir / "skills",
                     ),
                     skill_admin=configured.skill_admin,
+                    workspace_roots=tuple(
+                        r.expanduser() for r in cfg.workspace.roots
+                    ),
                 )
             )
             from ..watches import WatchRunner
@@ -697,6 +700,9 @@ async def serve_async(
                     deps.skill_roots = (
                         spec.repo / "skills",
                         next_cfg.runtime.home_dir / "skills",
+                    )
+                    deps.workspace_roots = tuple(
+                        r.expanduser() for r in next_cfg.workspace.roots
                     )
                     live_admin = configured.skill_admin
                     staged_admin = next_configured.skill_admin
