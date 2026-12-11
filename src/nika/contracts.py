@@ -229,6 +229,7 @@ class ControlActionKind(StrEnum):
     QUEUE_EDIT = "queue_edit"
     QUEUE_DELETE = "queue_delete"
     QUEUE_STEER = "queue_steer"
+    COMPACT = "compact"
 
 
 def normalize_source(raw: IngressSource | str) -> str:

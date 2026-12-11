@@ -45,6 +45,7 @@ from .config import (
 from .config import (
     canonical_protocol as _canonical_protocol,
 )
+from .context_meter import CONTEXT_METERS
 from .model_catalog import (
     DEFAULT_CONTEXT_WINDOW,
     CatalogEntry,
@@ -1162,6 +1163,54 @@ class RoutingModelProvider:
     ) -> ModelProvider:
         return _clone_provider_with_params(backend, merged, drop=drop)
 
+    @staticmethod
+    def _wrap_ttft_emit(
+        request: CandidateRequest,
+        emit: Callable[[Mapping[str, Any]], None],
+    ) -> Callable[[Mapping[str, Any]], None]:
+        sid = request.session_id
+        turn = request.turn
+        step = request.step
+        if not sid:
+            return emit
+        req_bytes = sum(
+            96
+            + len(m.content.encode("utf-8"))
+            + sum(
+                72
+                + len(c.name.encode("utf-8"))
+                + len(c.arguments.encode("utf-8"))
+                + len(c.call_id.encode("utf-8"))
+                for c in m.tool_calls
+            )
+            for m in request.messages
+            if m.role != "system"
+        )
+        CONTEXT_METERS.record_invoke_start(
+            sid, turn, step, surface_bytes=req_bytes
+        )
+        seen = False
+
+        def _timed_emit(chunk: Mapping[str, Any]) -> None:
+            nonlocal seen
+            if not seen:
+                channel = chunk.get("channel", "content")
+                visible = (
+                    bool(chunk.get("delta"))
+                    if channel in ("content", "refusal")
+                    else channel == "tool_call"
+                    and bool(
+                        chunk.get("name_delta")
+                        or chunk.get("arguments_delta")
+                    )
+                )
+                if visible:
+                    seen = True
+                    CONTEXT_METERS.record_first_chunk(sid, turn, step)
+            emit(chunk)
+
+        return _timed_emit
+
     async def _call_target(
         self,
         target: ModelProvider,
@@ -1173,8 +1222,9 @@ class RoutingModelProvider:
     ) -> ModelResponse:
         if emit is not None and hasattr(target, "complete_with_preview"):
             preview_fn = target.complete_with_preview
+            timed_emit = self._wrap_ttft_emit(request, emit)
             res: ModelResponse = await preview_fn(
-                request, attempt=attempt, cancel=cancel, emit=emit
+                request, attempt=attempt, cancel=cancel, emit=timed_emit
             )
             return res
         return await target.complete(request, attempt=attempt, cancel=cancel)
