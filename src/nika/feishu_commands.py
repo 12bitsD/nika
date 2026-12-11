@@ -7,6 +7,7 @@ import re
 from collections.abc import Mapping
 from typing import Any, Protocol
 
+from .btw_mode import BTW_USAGE_TEXT
 from .contracts import ControlAction, ControlActionKind
 from .error_view import queue_error_message
 from .ledger_records import display_thread_title
@@ -21,6 +22,7 @@ HELP_TEXT = (
     "- `/stop`：停止当前任务卡上的所有执行\n"
     "- `/queue`：查看待发队列（`/queue del N` 删除，`/queue steer N` 转插话）\n"
     "- `/wish <愿望>`：启动破界许愿模式（并发多视角深挖 + 独立验真 + ROI 裁剪）\n"
+    "- `/btw <问题>`：只读旁路快问，不打断当前主任务\n"
     "- `/agent [角色]`：查看或切换对话分身（如 `/agent coder`）\n"
     "- `/model [别名]`：查看或切换当前分身的模型（如 `/model k28`）\n"
     "- `/model add <别名> <模型ID> [vision]`：新增模型并切换（免重启）\n"
@@ -439,6 +441,8 @@ def _static_slash_reply(name: str) -> str | None:
         return HELP_TEXT
     if name.lower() == "/wish":
         return WISH_USAGE_TEXT
+    if name.lower() == "/btw":
+        return BTW_USAGE_TEXT
     return None
 
 

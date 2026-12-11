@@ -41,6 +41,8 @@ from nextloop import (
 )
 from nextloop.execute.result_read import with_result_reads
 
+from .btw_mode import BtwHandle as BtwHandle
+from .btw_mode import BtwRunner
 from .context_meter import CONTEXT_METERS
 from .contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from .contracts import (
@@ -208,6 +210,7 @@ _RESERVED_SLASH_NAMES = frozenset({
     "new",
     "stop",
     "wish",
+    "btw",
     "agent",
     "model",
     "ws",
@@ -373,6 +376,12 @@ class NikaScheduler:
         verify_nextloop_version()
         self._deps = deps
         self._loop = AgentLoop()
+        self._btw_runner = BtwRunner(
+            store=deps.store,
+            ledger=deps.ledger,
+            runtime=deps.runtime,
+            provider_resolver=self._resolve_btw_provider,
+        )
         self.watch_runner: Any | None = None
         self._runs = RunQueue(
             deps.ledger,
@@ -1261,6 +1270,27 @@ class NikaScheduler:
                 task.task_id, "Specialist pack is unavailable"
             )
         return pack
+
+    def _resolve_btw_provider(self, specialist: str) -> ModelProvider:
+        if self._deps.provider_resolver is not None:
+            return self._deps.provider_resolver(specialist)
+        return self._deps.provider
+
+    async def start_btw(self, *, thread_key: str, question: str) -> BtwHandle:
+        """Start an ephemeral read-only `/btw` run (zero ledger task writes)."""
+        return await self._btw_runner.start(
+            thread_key=thread_key, question=question
+        )
+
+    async def run_btw_once(self, *, thread_key: str, question: str) -> str:
+        """Run `/btw` to completion and return its answer (Feishu)."""
+        return await self._btw_runner.run_once(
+            thread_key=thread_key, question=question
+        )
+
+    def stop_btw(self, thread_key: str) -> None:
+        """Cancel active `/btw` runs for one card without touching main tasks."""
+        self._btw_runner.stop_thread(thread_key)
 
     def _provider_for(self, task: TaskRecord) -> ModelProvider:
         base = (
@@ -2937,6 +2967,7 @@ class NikaScheduler:
             self._search_index_task.cancel()
             await asyncio.gather(self._search_index_task, return_exceptions=True)
             self._search_index_task = None
+        await self._btw_runner.close()
         await self._runs.close()
         old_wish = self._wish_provider
         self._retire_wish_provider()
