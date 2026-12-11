@@ -703,11 +703,12 @@ class ClientThreadApi:
             return JSONResponse({"error": "task_not_found"}, status_code=404)
         raw_summary = str(task.summary or "")
         if len(task.prompt) > 8 * 1024:
-            prompt, prompt_clipped, _ = await asyncio.to_thread(
-                _clip, task.prompt, 64 * 1024
+            prompt = await asyncio.to_thread(
+                redact_display_text, task.prompt
             )
         else:
-            prompt, prompt_clipped, _ = _clip(task.prompt, 64 * 1024)
+            prompt = redact_display_text(task.prompt)
+        prompt_clipped = False
         if len(raw_summary) > 8 * 1024:
             summary, _, _ = await asyncio.to_thread(
                 _clip, raw_summary, 32 * 1024
@@ -1195,7 +1196,6 @@ class ClientThreadApi:
             att_ids = list(dict.fromkeys(_ATT_ID_RE.findall(raw_att_block)))
             if att_ids:
                 refs = []
-                expired_ids: list[str] = []
                 for aid in att_ids:
                     ref = (
                         await asyncio.to_thread(attachments.get_ref, aid)
@@ -1204,8 +1204,6 @@ class ClientThreadApi:
                     )
                     if ref is not None:
                         refs.append(ref)
-                    else:
-                        expired_ids.append(aid)
                 path_map: dict[str, str] = {}
                 if refs and attachments is not None:
                     try:
@@ -1223,22 +1221,13 @@ class ClientThreadApi:
                     for ref in refs
                     if ref.local_path in path_map
                 ]
-                cloned_by_id = {
-                    ref.attachment_id: ref for ref in cloned_refs
-                }
-                att_lines: list[str] = []
+                cloned_ids = {ref.attachment_id for ref in cloned_refs}
+                att_block = format_attachments_block(cloned_refs)
                 for aid in att_ids:
-                    cloned = cloned_by_id.get(aid)
-                    if cloned is not None:
-                        att_lines.append(
-                            format_attachments_block([cloned]).split("\n", 1)[1]
-                        )
-                    else:
-                        att_lines.append(
-                            f"- expired:{aid} (原附件已过期)"
-                        )
-                if att_lines or expired_ids:
-                    att_block = "[Attachments]\n" + "\n".join(att_lines)
+                    if aid not in cloned_ids:
+                        att_block = att_block or "[Attachments]"
+                        att_block += f"\n- expired:{aid} (原附件已过期)"
+                if att_block:
                     replay_prompt = (
                         "\n\n".join(
                             p for p in (base_text, att_block) if p

@@ -429,6 +429,7 @@ export class FeedView {
     this.approvalId = nextId;
     if (changed) {
       this.hooks.onApproval(pending);
+      this.syncRegenGate();
     }
     this.hooks.onPromptIndex?.();
   }
@@ -846,7 +847,22 @@ export class FeedView {
     });
   }
 
+  syncRegenGate() {
+    let reason = '';
+    if (this.replaying) {
+      reason = '正在加载历史记录，请稍候';
+    } else if (this.activeTasks.size > 0) {
+      reason = '当前会话有任务正在运行，结束后可重新生成';
+    } else if (this.waitingTasks.size > 0 || this.approvalId) {
+      reason = '有待拍板的审批，处理后可重新生成';
+    }
+    for (const view of new Set(this.turns.values())) {
+      view.setRegenBlocked(reason);
+    }
+  }
+
   syncRunning(specialist) {
+    this.syncRegenGate();
     const running = this.visibleTaskIds(this.activeTasks);
     const waiting = this.visibleTaskIds(this.waitingTasks);
     const ids = running.length ? running : waiting;

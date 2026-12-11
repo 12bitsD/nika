@@ -55,6 +55,7 @@ from nika.events import OutputEventBus
 from nika.feishu import RecordedFeishuTransport
 from nika.fork_ops import _is_clean_prefix
 from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.http_client_api import _web_envelope
 from nika.model_routes import ModelRouteStore
 from nika.models import RoutingModelProvider
 from nika.scheduler import NikaScheduler
@@ -1469,5 +1470,186 @@ async def test_regenerate_multiline_transcript_and_body_att_id_isolation(
             for p in stack.attachments.root.rglob("*")
             if stack.attachments.root / rel in p.parents
         )
+    finally:
+        await stack.close()
+
+
+def test_ui_regen_buttons_follow_thread_busy_and_approval_gate() -> None:
+    out = run_web_module(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "let focusedAgent = '';\n"
+        "const regenCalls = [];\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  activeAgent: () => focusedAgent,\n"
+        "  onRegenerate: async (tid, model) => {\n"
+        "    regenCalls.push([tid, model]);\n"
+        "  },\n"
+        "});\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 't1', session_id: 's1', kind: 'ingress',\n"
+        "    specialist: 'main', prompt: 'Q1', status: 'done' },\n"
+        "], [\n"
+        "  { seq: 1, task_id: 't1', session_id: 's1', specialist: 'main',\n"
+        "    kind: 'final', payload: { text: 'A1' } },\n"
+        "]);\n"
+        "const view = feed.turns.get('t1');\n"
+        "const regenBtn = view.root.querySelector('.turn-regen-btn');\n"
+        "const modelBtn = view.root.querySelector('.turn-model-btn');\n"
+        "const copyBtn = view.root.querySelector('.turn-copy-btn');\n"
+        "const snap = () => ({\n"
+        "  regenDisabled: regenBtn.disabled,\n"
+        "  modelDisabled: modelBtn.disabled,\n"
+        "  copyDisabled: Boolean(copyBtn.disabled),\n"
+        "  regenTitle: regenBtn.title,\n"
+        "  modelTitle: modelBtn.title,\n"
+        "});\n"
+        "const emit = (kind, task_id, payload, specialist = 'main') => {\n"
+        "  const session_id = task_id === 'tc' ? 's2' : 's1';\n"
+        "  feed.applyEvent({ kind, task_id, session_id, specialist, payload });\n"
+        "};\n"
+        "const idle = snap();\n"
+        "// Start a new running turn in the same thread.\n"
+        "feed.appendUserMessage('Q2', 't2', { specialist: 'main' });\n"
+        "const running = snap();\n"
+        "regenBtn.onclick({ stopPropagation() {} });\n"
+        "modelBtn.onclick({ stopPropagation() {} });\n"
+        "// Settle t2 -> buttons recover.\n"
+        "emit('final', 't2', { text: 'A2' });\n"
+        "const afterSettle = snap();\n"
+        "// Enter need_decision on t2.\n"
+        "emit('need_decision', 't2', { approval_id: 'ap1', text: 'ok?' });\n"
+        "const waiting = snap();\n"
+        "// Approve -> resumes running (still gated), then final -> recover.\n"
+        "emit('state_sync', 't2', { state: 'decided', decision: 'approve' });\n"
+        "const resumed = snap();\n"
+        "emit('final', 't2', { text: 'A2b' });\n"
+        "const afterDecision = snap();\n"
+        "// Cross-specialist busy still gates regen when filtered to main.\n"
+        "focusedAgent = 'main';\n"
+        "feed.applyFilter();\n"
+        "emit('step', 'tc', { step: 1, status: 'running' }, 'coder');\n"
+        "const coderRunningFiltered = snap();\n"
+        "emit('final', 'tc', { text: 'done' }, 'coder');\n"
+        "const afterCoderDone = snap();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  idle, running, afterSettle, waiting, resumed, afterDecision,\n"
+        "  coderRunningFiltered, afterCoderDone, regenCalls,\n"
+        "}));"
+    )
+    assert out["idle"]["regenDisabled"] is False
+    assert out["idle"]["modelDisabled"] is False
+    for phase in ("running", "waiting", "resumed", "coderRunningFiltered"):
+        state = out[phase]
+        assert state["regenDisabled"] is True, phase
+        assert state["modelDisabled"] is True, phase
+        assert state["copyDisabled"] is False, phase
+        assert state["regenTitle"] != out["idle"]["regenTitle"], phase
+        assert state["modelTitle"] != out["idle"]["modelTitle"], phase
+    for phase in ("afterSettle", "afterDecision", "afterCoderDone"):
+        state = out[phase]
+        assert state["regenDisabled"] is False, phase
+        assert state["modelDisabled"] is False, phase
+        assert state["regenTitle"] == out["idle"]["regenTitle"], phase
+        assert state["modelTitle"] == out["idle"]["modelTitle"], phase
+    assert out["regenCalls"] == []
+
+
+async def test_task_detail_returns_full_redacted_prompt_beyond_64kb(
+    tmp_path: Path,
+) -> None:
+    stack = await _make_stack(tmp_path)
+    tk = "web:detail_full"
+    secret_head = "ghp_" + "a1B2" * 6
+    secret_tail = "ghp_" + "z9Y8" * 6
+    long_prompt = (
+        f"HEAD_MARKER token={secret_head}\n"
+        + ("中段长文本" * 20_000)
+        + f"\nTAIL_MARKER token={secret_tail} END_SENTINEL"
+    )
+    assert len(long_prompt.encode("utf-8")) > 200_000
+    try:
+        t1, _sid = await _seed_manual_turn(
+            stack, tk, long_prompt, event_id="ev_detail_full"
+        )
+        async with _authed_client(stack) as client:
+            r = await client.get(f"/api/threads/{tk}/tasks/{t1}")
+            assert r.status_code == 200
+            body = r.json()
+            assert body["ok"] is True
+            assert body["prompt_truncated"] is False
+            assert "HEAD_MARKER" in body["prompt"]
+            assert "TAIL_MARKER" in body["prompt"]
+            assert body["prompt"].endswith("END_SENTINEL")
+            assert secret_head not in body["prompt"]
+            assert secret_tail not in body["prompt"]
+            assert body["prompt"].count("[REDACTED]") == 2
+            assert len(body["prompt"].encode("utf-8")) > 200_000
+
+            # History list preview remains bounded for performance.
+            hist = await client.get(f"/api/threads/{tk}/history?compact=0")
+            turn = next(
+                t for t in hist.json()["turns"] if t["task_id"] == t1
+            )
+            assert turn["prompt_truncated"] is True
+            assert len(turn["prompt"]) < 3000
+    finally:
+        await stack.close()
+
+
+async def test_regenerate_attachment_block_matches_web_envelope_byte_for_byte(
+    tmp_path: Path,
+) -> None:
+    stack = await _make_stack(tmp_path)
+    tk = "web:regen_att_parity"
+    try:
+        img = stack.attachments.save_bytes(
+            tk, "shot.png", "image/png", b"\x89PNG\r\n\x1a\nparity"
+        )
+        aud = stack.attachments.save_bytes(
+            tk, "voice.opus", "audio/opus", b"OggS-parity"
+        )
+        aud = stack.attachments.update_transcript(
+            aud.attachment_id, "[语音转写] 检查 style.css | 第 2 行"
+        )
+        base_text = "带图和语音重跑"
+        prompt = f"{base_text}\n\n" + format_attachments_block([img, aud])
+        dec = await stack.ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev_att_parity",
+                source=IngressSource.WEB,
+                thread_key=tk,
+                prompt=prompt,
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                attachments=(img, aud),
+            )
+        )
+        assert dec.task is not None
+        t1 = dec.task
+        await stack.ledger.set_task_status(t1.task_id, TaskStatus.DONE)
+        async with _authed_client(stack) as client:
+            resp = await client.post(
+                f"/api/threads/{tk}/regenerate",
+                json={"task_id": t1.task_id, "idempotency_key": "att-parity"},
+            )
+            assert resp.status_code == 200, resp.text
+            child_tk = resp.json()["thread_key"]
+            await stack.sched.drain()
+
+        child_tasks = await stack.ledger.list_tasks_for_thread(child_tk)
+        assert len(child_tasks) == 1
+        replayed = child_tasks[0]
+        cloned_refs = tuple(
+            ref
+            for aid in (img.attachment_id, aud.attachment_id)
+            if (ref := stack.attachments.get_ref(aid)) is not None
+        )
+        expected_env = _web_envelope(
+            tk=child_tk,
+            text=base_text,
+            refs=cloned_refs,
+            payload={},
+        )
+        assert replayed.prompt == expected_env.prompt
+        assert "[语音转写] 检查 style.css | 第 2 行" in replayed.prompt
     finally:
         await stack.close()

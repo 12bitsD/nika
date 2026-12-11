@@ -52,6 +52,7 @@ export class TurnView {
     this.regenBtn = null;
     this.modelBtn = null;
     this.regenPending = false;
+    this.regenBlockedReason = '';
     this.promptTruncated = false;
     this._finalText = '';
     this._menuSeq = 0;
@@ -371,19 +372,44 @@ export class TurnView {
 
     this.root.appendChild(bar);
     this.actionsEl = bar;
+    this.syncRegenBusy();
+  }
+
+  setRegenBlocked(reason = '') {
+    const next = String(reason || '');
+    if (this.regenBlockedReason === next) {
+      return;
+    }
+    this.regenBlockedReason = next;
+    if (next) {
+      this.closeModelMenu();
+    }
+    this.syncRegenBusy();
   }
 
   syncRegenBusy() {
-    for (const btn of [this.regenBtn, this.modelBtn]) {
+    const disabled = Boolean(this.regenPending || this.regenBlockedReason);
+    const buttons = [
+      [this.regenBtn, '排除该轮后分叉并重新生成'],
+      [this.modelBtn, '选择模型重新生成该轮'],
+    ];
+    for (const [btn, defaultTitle] of buttons) {
       if (btn) {
-        btn.disabled = this.regenPending;
+        btn.disabled = disabled;
         btn.setAttribute('aria-busy', String(this.regenPending));
+        btn.title = this.regenPending
+          ? '正在重新生成…'
+          : this.regenBlockedReason || defaultTitle;
       }
     }
   }
 
   triggerRegenerate(model = '') {
-    if (this.regenPending || !this.onRegenerate) {
+    if (
+      this.regenPending ||
+      this.regenBlockedReason ||
+      !this.onRegenerate
+    ) {
       return;
     }
     this.regenPending = true;
