@@ -1400,3 +1400,77 @@ async def test_recovery_sweep_excludes_25h_old_wish(tmp_path: Path) -> None:
         assert await ledger.list_unfollowed_done_wish_tasks() == ()
     finally:
         await ledger.close()
+
+
+async def test_wish_provider_invalidated_on_hot_swap(tmp_path: Path) -> None:
+    storage = build_ledger_store(tmp_path / "hotswap.db")
+    runtime = NikaToolRuntime()
+    register_integration_tools(tmp_path, runtime, storage.store, storage.ledger)
+    packs = load_integration_packs(runtime)
+    p1 = _WishFlowProvider()
+    p2 = _WishFlowProvider()
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=storage.ledger,
+            store=storage.store,
+            provider=p1,
+            runtime=runtime,
+            packs=packs,  # type: ignore[arg-type]
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    try:
+        ing = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev_hs",
+                source="web",
+                thread_key="web:hs",
+                prompt="/wish a",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert ing.task is not None
+        t1 = ing.task
+        prov1 = sched._provider_for(t1)
+        assert sched._provider_for(t1) is prov1
+        sched.set_provider(p2)
+        prov2 = sched._provider_for(t1)
+        assert prov2 is not prov1
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_readonly_catalog_and_execute_block_wiki_writes(
+    tmp_path: Path,
+) -> None:
+    from nika.wish_mode import ReadOnlyToolView
+
+    storage = build_ledger_store(tmp_path / "wikiro.db")
+    runtime = NikaToolRuntime()
+    register_integration_tools(tmp_path, runtime, storage.store, storage.ledger)
+    try:
+        view = ReadOnlyToolView(runtime)
+        specs = {s.name: s for s in view.catalog()}
+        assert "wiki" in specs
+        assert specs["wiki"].parameters["properties"]["action"]["enum"] == [
+            "search"
+        ]
+        out = await view.execute(
+            ToolCall("wu", "wiki", "{}"),
+            {
+                "action": "upsert",
+                "repo": "work",
+                "path": "sneaky.md",
+                "content": "x",
+                "message": "sneak",
+            },
+            session_id="s",
+            turn=1,
+            step=1,
+            cancel=asyncio.Event(),
+        )
+        assert out.is_error is True
+        assert "Read-only /wish" in out.content
+    finally:
+        await storage.close()
