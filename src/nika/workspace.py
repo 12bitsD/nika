@@ -221,15 +221,24 @@ def resolve_dir_nofollow(
     current = base
     isjunction = getattr(os.path, "isjunction", None)
     for seg in rel_parts:
-        if seg in ("", ".", ".."):
+        if (
+            seg in ("", ".", "..")
+            or any(ch in seg for ch in ("/", "\\", ":"))
+            or seg.rstrip(" .") in ("", ".", "..")
+        ):
             raise PermissionError(f"Invalid path segment: {seg!r}")
         candidate = current / seg
+        parent_st = os.lstat(current)
         try:
             st = os.lstat(candidate)
         except FileNotFoundError:
             if not create:
                 raise
-            candidate.mkdir()
+            if os.lstat(current).st_ino != parent_st.st_ino:
+                raise PermissionError(
+                    f"Parent directory changed: {current}"
+                ) from None
+            candidate.mkdir(exist_ok=True)
             st = os.lstat(candidate)
         if stat.S_ISLNK(st.st_mode) or (
             isjunction is not None and isjunction(candidate)
