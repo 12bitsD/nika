@@ -70,7 +70,11 @@ _TERMINAL_STATUSES = frozenset(
 )
 _MAX_IDEMPOTENCY_KEY_CHARS = 200
 _PAGE_EVENT_ID_RE = re.compile(
-    r"(\[Tool result (?:page|preview): event_id=)([A-Za-z0-9_]+)"
+    r"(\[(?:Tool result (?:page|preview)|Folded tool result): event_id=)"
+    r"([A-Za-z0-9_]+)"
+)
+_STUB_READ_EVENT_ID_RE = re.compile(
+    r'(read_tool_result\(event_id=\\")([A-Za-z0-9_]+)(\\")'
 )
 _ATT_ID_RE = re.compile(r"(?<![A-Za-z0-9_])(att_[0-9a-f]{32})(?![A-Za-z0-9_])")
 _ATT_PATH_RE = re.compile(r"(path=)([^\s)\]]+)")
@@ -338,12 +342,20 @@ def _select_session_prefix(
 def _rewrite_pagination_ids(
     payload_json: str, event_id_map: Mapping[str, str]
 ) -> str:
-    """Remap event_id inside pagination headers; safe on raw JSON (no escapes)."""
-    if "[Tool result " not in payload_json:
+    """Remap event_id inside pagination/fold headers; safe on raw JSON."""
+    if "event_id=" not in payload_json:
         return payload_json
-    return _PAGE_EVENT_ID_RE.sub(
+    remapped = _PAGE_EVENT_ID_RE.sub(
         lambda m: m.group(1) + event_id_map.get(m.group(2), m.group(2)),
         payload_json,
+    )
+    return _STUB_READ_EVENT_ID_RE.sub(
+        lambda m: (
+            m.group(1)
+            + event_id_map.get(m.group(2), m.group(2))
+            + m.group(3)
+        ),
+        remapped,
     )
 
 

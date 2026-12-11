@@ -676,6 +676,91 @@ async def test_compaction_epoch_and_working_context_preserved(
         await env.close()
 
 
+async def test_partial_compaction_fork_preserves_tail_and_remaps_fold_stubs(
+    tmp_path: Path,
+) -> None:
+    from nextloop import LoopConfig
+    from nextloop.events.project import project_events, select_compaction_cut
+
+    env = _make_env(tmp_path)
+    tk = "web:partial-compact"
+    try:
+        sid = ""
+        for turn in range(1, 5):
+            body = f"turn-{turn}-" + "log-line-payload\n" * 800
+            _, sid, _ = await _seed_ingress_turn(
+                env, tk, turn, prompt=f"第 {turn} 轮", tool_output=body
+            )
+        surface = list(await env.store.load_surface(sid))
+        cut = select_compaction_cut(
+            surface, current_turn=5, keep_recent_turns=2, keep_recent_steps=8
+        )
+        assert cut is not None
+        retained_from = next(e.seq for e in surface if e.seq > cut)
+        epoch, last_seq, _ = await env.store.attach_writer(sid)
+        comp = compaction_events(
+            "前两轮摘要",
+            surface,
+            turn=5,
+            step=0,
+            retained_from_seq=retained_from,
+            ledger="- 保持约束",
+            fold_before_seq=last_seq + 1,
+        )
+        await env.store.append(sid, epoch, last_seq + 1, comp)
+        await _seed_ingress_turn(env, tk, 5, prompt="第五轮")
+
+        res = await fork_thread(env.ledger, env.store, None, thread_key=tk)
+        child_sid = res.session_map[sid]
+        child_surface = await env.store.load_surface(child_sid)
+        parent_surface = await env.store.load_surface(sid)
+        assert [e.event_type for e in child_surface] == [
+            e.event_type for e in parent_surface
+        ]
+        assert child_surface[0].payload["retained_from_seq"] == retained_from
+        assert child_surface[0].payload["ledger"] == "- 保持约束"
+
+        cfg = LoopConfig(
+            system_prompt="sys",
+            tool_result_fold_bytes=1500,
+            compaction_keep_recent_turns=2,
+        )
+        projected = project_events(
+            child_surface,
+            session_id=child_sid,
+            turn=6,
+            step=1,
+            config=cfg,
+            tools=(),
+        ).request.messages
+        stubs = [
+            m.content
+            for m in projected
+            if m.content.startswith("[Folded tool result:")
+        ]
+        assert len(stubs) == 2
+        child_results = {
+            e.turn: e.event_id
+            for e in child_surface
+            if e.event_type == EventType.TOOL_RESULT
+        }
+        reader = _read_handler(env.store)
+        ctx = ToolContext(
+            session_id=child_sid, turn=6, step=1, cancel=asyncio.Event()
+        )
+        for turn, stub in zip((3, 4), stubs, strict=True):
+            new_eid = child_results[turn]
+            assert f"event_id={new_eid} " in stub
+            assert f'read_tool_result(event_id="{new_eid}"' in stub
+            page = await reader(
+                {"event_id": new_eid, "offset": 0, "limit": 2048}, ctx
+            )
+            assert not page.is_error
+            assert f"turn-{turn}-log-line-payload" in page.content
+    finally:
+        await env.close()
+
+
 async def test_feishu_dm_fork_isolates_routing_cards_and_side_effects(
     tmp_path: Path,
 ) -> None:
