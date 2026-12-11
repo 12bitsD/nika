@@ -175,7 +175,10 @@ class _m1_RecordingHttpScheduler:
     async def ingest_with_outcome(
         self, envelope: IngressEnvelope
     ) -> IngestOutcome:
-        return IngestOutcome(await self.ingest(envelope))
+        return IngestOutcome(
+            await self.ingest(envelope),
+            steered=envelope.send_mode == "steer",
+        )
 
 
 def _m1_http_test_deps(
@@ -1213,6 +1216,20 @@ async def test_attachment_missing_file_and_message_ids_fail_cleanly(
         assert "[Attachments]" in delivered.prompt
         assert valid.filename in delivered.prompt
         assert delivered.attachments == (valid,)
+        steered = await client.post(
+            "/api/threads/web:http/messages",
+            json={
+                "text": "fix this",
+                "attachment_ids": [valid.attachment_id],
+                "send_mode": "steer",
+            },
+        )
+        assert steered.status_code == 200
+        steered_env = scheduler.envelopes[-1]
+        assert steered_env.send_mode == "steer"
+        assert "[Attachments]" in steered_env.prompt
+        assert steered.json()["steered"] is True
+        assert steered.json()["text"] == steered_env.prompt
 
 
 async def test_sse_replay_paginates_beyond_two_hundred_events(
