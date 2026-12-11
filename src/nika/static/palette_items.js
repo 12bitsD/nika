@@ -39,6 +39,7 @@ export function buildSlashDefinitions(actions) {
       run: actions.archiveCurrent,
     },
     { cmd: '/stop', desc: '停止当前运行任务', run: actions.stopCurrent },
+    { cmd: '/dashboard', desc: '打开看板 (盯盘 · 分身 · 记忆)', run: actions.openDashboard },
     { cmd: '/help', desc: '查看可用命令', run: actions.showHelp },
   ];
 }
@@ -49,6 +50,7 @@ export function buildRootCommands(getContext, actions) {
   return [
     { section: '命令', label: '新建会话', hint: '/new', run: actions.newSession },
     { label: '切换计划模式', hint: '/plan', run: actions.togglePlanMode },
+    { label: '打开看板', hint: '/dashboard', run: actions.openDashboard },
     { label: '许愿模式', hint: '/wish', run: actions.startWish },
     {
       label: '浏览全部会话', hint: '/sessions',

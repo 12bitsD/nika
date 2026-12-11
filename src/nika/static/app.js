@@ -45,6 +45,7 @@ import {
 import { ThreadActions } from './thread_actions.js';
 import { ThreadNavigator } from './thread_nav.js';
 import { GroupMenuController } from './group_menu.js';
+import { DashboardController } from './dashboard.js';
 import { FeedView } from './turns.js';
 import { createComposerHooks, createPaletteActions } from './wiring.js';
 
@@ -153,6 +154,18 @@ class NikaApp {
       onDissolveGroup: (gid) => this.nav.dissolveGroup(gid),
       onSortGroup: (gid) => this.nav.sortGroupByActivity(gid),
     });
+    this.dashboard = new DashboardController(doc, {
+      api: this.api,
+      isMobile: () => this.isMobile(),
+      setMobilePage: (page) => this.setMobilePage(page),
+      onNavigateThread: (tk) => {
+        this.nav.select(tk);
+      },
+      onNewWatch: () => {
+        this.composer.setInputValue('/plan ');
+        this.composer.focus();
+      },
+    });
     this.initActions();
   }
 
@@ -199,6 +212,7 @@ class NikaApp {
       },
       openSessions: () => this.openSessions(),
       openPalette: (mode) => this.palette.open(mode),
+      openDashboard: () => this.dashboard.open(),
       focusWorkspace: () => this.focusWorkspace(),
       archiveCurrent: () => this.actions.archiveCurrent(),
       stopCurrent: () => byId(this.doc, IDS.stopBtn).click(),
@@ -242,7 +256,8 @@ class NikaApp {
   }
 
   syncInert() {
-    const overlayOpen = this.palette.isOpen();
+    const overlayOpen =
+      this.palette.isOpen() || (this.dashboard.isOpen() && !this.isMobile());
     const appEl = byId(this.doc, IDS.appView);
     appEl.inert = overlayOpen;
     const mobileOpen =
@@ -300,6 +315,7 @@ class NikaApp {
   showLogin() {
     this.session.close();
     this.palette.close();
+    this.dashboard.close();
     this.feed.clearApproval();
     byId(this.doc, IDS.loginView).classList.remove('hidden');
     byId(this.doc, IDS.appView).classList.add('hidden');
@@ -522,6 +538,28 @@ class NikaApp {
     byId(this.doc, 'promptNavBtn')?.addEventListener('click', () => {
       this.promptNav.toggle();
     });
+    byId(this.doc, 'dashboardBtn')?.addEventListener('click', () => {
+      this.dashboard.open();
+    });
+    byId(this.doc, 'mOpenDashboard')?.addEventListener('click', () => {
+      this.dashboard.open();
+    });
+    byId(this.doc, 'dashboardCloseBtn')?.addEventListener('click', () => {
+      this.dashboard.close();
+    });
+    this.dashboard.overlay()?.addEventListener('mousedown', (ev) => {
+      if (ev.target === this.dashboard.overlay()) {
+        this.dashboard.close();
+      }
+    });
+    this.dashboard.overlay()?.addEventListener('keydown', (ev) => {
+      this.dashboard.handleKey(ev);
+    });
+    this.doc
+      .querySelector('#mobileDashboard [data-m-back]')
+      ?.addEventListener('click', () => {
+        this.dashboard.close(true);
+      });
     this.doc.addEventListener('keydown', (ev) => {
       if (!ev.altKey || ev.metaKey || ev.ctrlKey || this.palette.isOpen()) {
         return;
@@ -583,7 +621,9 @@ class NikaApp {
   }
 
   handleEscape() {
-    if (this.groupMenu.isOpen()) {
+    if (this.dashboard.isOpen()) {
+      this.dashboard.close();
+    } else if (this.groupMenu.isOpen()) {
       this.groupMenu.close();
     } else if (this.palette.isOpen()) {
       this.palette.backOrClose();

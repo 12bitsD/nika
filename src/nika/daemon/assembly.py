@@ -454,6 +454,7 @@ def _build_serve_http(
     im_bridge_status: Callable[[], dict[str, Any]] | None = None,
     im_credential_probe: Callable[[], tuple[str, bool, str]] | None = None,
     skill_admin: SkillAdmin | None = None,
+    memory_dir: Path | None = None,
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
@@ -477,6 +478,7 @@ def _build_serve_http(
             scheduler=sched,
             ledger=ledger,
             attachments=attachments,
+            memory_dir=memory_dir,
             feishu_transport=feishu_transport,
             feishu_allowlist=allow,
             model_router=model_router,

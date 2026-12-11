@@ -2294,12 +2294,13 @@ class NikaLedger:
             now = utc_now()
             day = now[:10]
             with self._write_tx() as conn:
+                wid = event.watch_id.strip() or None
                 conn.execute(
                     "INSERT INTO usage_stats("
                     "day_utc, specialist, provider_name, model_id, "
                     "input_tokens, output_tokens, cached_tokens, "
-                    "est_cost_usd, created_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "est_cost_usd, created_at, watch_id"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         day,
                         event.specialist,
@@ -2310,8 +2311,15 @@ class NikaLedger:
                         event.cached_tokens,
                         event.est_cost_usd,
                         now,
+                        wid,
                     ),
                 )
+                if wid:
+                    conn.execute(
+                        "UPDATE watches SET tokens_used = tokens_used + ? "
+                        "WHERE watch_id = ?",
+                        (event.input_tokens + event.output_tokens, wid),
+                    )
                 row = conn.execute(
                     "SELECT COALESCE(SUM(est_cost_usd), 0.0) AS total "
                     "FROM usage_stats WHERE day_utc = ?",
