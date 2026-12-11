@@ -68,6 +68,7 @@ export class FeedView {
     this.waitingTasks = new Set();
     this.awaitingResume = new Map();
     this.pendingResumeIds = new Map();
+    this.retiredQueueTasks = new Set();
     this.approvalId = '';
     this.approvalSeq = 0;
     this.replaying = false;
@@ -179,6 +180,7 @@ export class FeedView {
     this.waitingTasks.clear();
     this.awaitingResume.clear();
     this.pendingResumeIds.clear();
+    this.retiredQueueTasks.clear();
     this.scroller.reset();
     this.emptyHint = null;
     this.loadMoreBtn = null;
@@ -664,6 +666,9 @@ export class FeedView {
   }
 
   onTaskStarted(ev) {
+    if (this.retiredQueueTasks.has(ev.task_id)) {
+      return;
+    }
     const p = ev.payload || {};
     const view = this.ensureEventTurn(ev);
     if (p.kind) {
@@ -1004,7 +1009,12 @@ export class FeedView {
   onSteerEcho(id, specialist, sessionId, text) {
     const view = this.ensureTurn(id, specialist, sessionId);
     this.consumeTaskResumeActivity(id);
-    if (view.addUserLine(text, { isSteer: true, isEcho: true })) {
+    const added = view.addUserLine(text, {
+      isSteer: true,
+      isEcho: true,
+      skipBalance: this.replaying,
+    });
+    if (added) {
       this.hooks.onUserPrompt(text);
       this.hooks.onPromptIndex?.();
     }
@@ -1101,6 +1111,7 @@ export class FeedView {
     const p = ev.payload || {};
     if (p.state === 'queue_updated') {
       if ((p.op === 'deleted' || p.op === 'steered') && p.task_id) {
+        this.retiredQueueTasks.add(p.task_id);
         const view = this.turns.get(p.task_id);
         if (view && !view.body && !view.steps.byNum.size) {
           this.turns.delete(p.task_id);
@@ -1109,6 +1120,12 @@ export class FeedView {
         }
       }
       this.hooks.onQueueEvent?.(ev);
+      return;
+    }
+    if (
+      this.retiredQueueTasks.has(ev.task_id)
+      && !TERMINAL_SYNC_STATES.has(p.state)
+    ) {
       return;
     }
     const id = ev.task_id || '';

@@ -609,7 +609,7 @@ export class ComposerController {
       return;
     }
     const fallback = text || atts.map((a) => a.filename).join(', ');
-    const label = data.steered && data.text ? data.text : fallback;
+    const label = data.text || fallback;
     this.hooks.onSent(label, Boolean(data.steered), data.task_id, {
       queued: Boolean(data.queued),
       sendMode,
