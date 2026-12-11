@@ -358,6 +358,7 @@ class ClientThreadApi:
             before_turn=before_turn,
         )
         evs, turns, total_turns, has_more = loaded
+        execution_mode = await deps.ledger.get_thread_execution_mode(tk)
         return JSONResponse(
             {
                 "events": evs,
@@ -367,6 +368,7 @@ class ClientThreadApi:
                 "latest_seq": latest_seq,
                 "total_turns": total_turns,
                 "has_more_turns": has_more,
+                "execution_mode": execution_mode,
             },
             headers=headers,
         )

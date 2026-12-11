@@ -31,6 +31,7 @@ export class SlashCommandRouter {
       return 'handled';
     }
     const handlers = {
+      '/plan': () => this.hooks.togglePlanMode?.(),
       '/theme': () => this.theme(arg),
       '/agent': () => this.agent(arg),
       '/ws': () => this.workspace(arg),

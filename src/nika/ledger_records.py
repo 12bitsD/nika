@@ -22,7 +22,7 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 THREAD_TITLE_MAX = 20
 THREAD_GROUP_NAME_MAX = 20
 APPROVAL_SCOPES = frozenset(ApprovalScope)
@@ -105,6 +105,9 @@ class TaskRecord:
     handoff_target: str = ""
     async_wait: bool = False
     reply_delivered_at: str | None = None
+    watch_id: str | None = None
+    plan_taint: bool = False
+    plan_json: str = ""
 
 
 _CONSULT_Q_PREFIX = "[Peer Review Question]\n"
@@ -145,6 +148,7 @@ class ThreadRecord:
     sort_order: int = 0
     forked_from_thread_key: str | None = None
     forked_from_task_id: str | None = None
+    execution_mode: str = "normal"
 
 
 @dataclass(frozen=True)
@@ -339,6 +343,9 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
         handoff_target=str(row["handoff_target"] or ""),
         async_wait=bool(row["async_wait"]),
         reply_delivered_at=row["reply_delivered_at"],
+        watch_id=str(row["watch_id"]) if row["watch_id"] else None,
+        plan_taint=bool(row["plan_taint"] or 0),
+        plan_json=str(row["plan_json"] or ""),
     )
 
 
@@ -360,6 +367,7 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
         updated_at=str(row["updated_at"]),
         focus_specialist=str(row["focus_specialist"]),
         custom_title=str(row["custom_title"] or ""),
+        execution_mode=str(row["execution_mode"] or "normal"),
         group_id=(
             str(row["group_id"])
             if "group_id" in keys and row["group_id"]

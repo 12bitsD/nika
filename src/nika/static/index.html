@@ -121,7 +121,8 @@ try {
             <input id="decisionNote" class="decision-note" type="text" placeholder="可选：补充要求或拒绝原因" autocomplete="off" />
           </div>
           <div class="decision-actions">
-            <button id="rejectBtn" class="btn danger sm">拒绝</button>
+            <button id="reviseBtn" class="btn subtle sm hidden" type="button">补充修改意见</button>
+          <button id="rejectBtn" class="btn danger sm">拒绝</button>
             <button id="approveBtn" class="btn primary sm">批准继续 <kbd>⌘↵</kbd></button>
           </div>
         </div>
@@ -142,6 +143,7 @@ try {
           <div class="studio-statusbar tty-statusbar desktop-only">
             <div class="status-left">
               <label class="status-chip status-item" title="指定分身 (/agent)"><span data-icon="bot"></span><select id="specSel" aria-label="选择分身"></select></label>
+              <button type="button" id="modeBtn" class="status-chip status-item" title="切换计划模式 (Shift+Tab / /plan)" aria-pressed="false">执行模式</button>
               <button type="button" id="modelBtn" class="status-chip status-item" title="切换或配置模型 (/model)"><span data-icon="sparkle"></span><span id="modelBtnLabel">模型</span></button>
               <button type="button" id="wsBtn" class="status-chip status-item" data-icon="folder" title="目标代码仓 (/ws)">本地</button>
               <input id="wsInput" class="ws-input hidden" placeholder="仓库名称 ↵ 确认 · Esc 取消" aria-label="目标代码仓" />

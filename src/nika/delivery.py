@@ -13,6 +13,7 @@ from nextloop import EventStore, FinalMessage, ModelProvider, ToolConfig
 
 from .attachments import MAX_ATTACHMENT_BYTES, AttachmentStore
 from .contracts import (
+    ApprovalScope,
     ControlAction,
     OutputEventKind,
     ReplyKind,
@@ -114,7 +115,16 @@ def _append_missing_receipts(text: str, receipts: Sequence[str]) -> str:
 def _decision_validation_error(
     action: ControlAction, active: TaskRecord | None
 ) -> dict[str, Any] | None:
-    if action.decision.lower() not in ("approve", "reject"):
+    decision = action.decision.lower()
+    is_plan_scope = (
+        active is not None
+        and active.pending_approval_scope == ApprovalScope.PLAN_APPROVAL.value
+    )
+    allowed_decisions = ("approve", "reject", "revise") if is_plan_scope else (
+        "approve",
+        "reject",
+    )
+    if decision not in allowed_decisions:
         return {
             "ok": False,
             "action": "decide",
