@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 from nextloop import API_VERSION, EVENT_SCHEMA_VERSION, HarnessError
 
-EXPECTED_NEXTLOOP_API = "1.1.0rc1"
+EXPECTED_NEXTLOOP_API = "1.3.1"
 EXPECTED_EVENT_SCHEMA = "1.1"
 
 CONSULT_FORBIDDEN_TOOLS = frozenset(

@@ -313,7 +313,7 @@ async def test_ce_2_1_recovery_resumes_queued_handoff_child(
         (specs_dir / name).mkdir()
         (specs_dir / name / "pack.toml").write_text(
             f'schema = "nika.specialist/v1"\nname = "{name}"\n'
-            'min_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = []\n'
+            'min_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = []\n'
         )
         (specs_dir / name / "AGENTS.md").write_text(f"{name}\n")
 
