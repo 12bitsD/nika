@@ -16,4 +16,4 @@ tools = [
 skills = []
 
 [loop]
-output_reserve = 4096
+output_reserve = 16384

@@ -16,4 +16,4 @@ tools = [
 skills = ["wiki", "feishu_doc", "doc_craft"]
 
 [loop]
-output_reserve = 4096
+output_reserve = 16384
