@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import re
+import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -28,6 +30,7 @@ from nextloop import (
     ModelResponse,
     ModelUsage,
     OpenAIProvider,
+    OpenAIResponsesProvider,
     ProviderError,
 )
 
@@ -39,6 +42,9 @@ from .config import (
     ProviderEntry,
     default_max_output_tokens,
 )
+from .config import (
+    canonical_protocol as _canonical_protocol,
+)
 from .model_catalog import (
     DEFAULT_CONTEXT_WINDOW,
     CatalogEntry,
@@ -46,6 +52,8 @@ from .model_catalog import (
     validate_catalog_entry,
 )
 from .model_routes import ModelRouteStore
+
+logger = logging.getLogger(__name__)
 
 USAGE_LINEAGE: ContextVar[tuple[str, str, str]] = ContextVar(
     "nika_usage_lineage", default=("", "", "")
@@ -75,8 +83,9 @@ RemoteModelFetcher = Callable[[ProviderEntry, str], Awaitable[list[str]]]
 
 
 _RESERVED_TRANSPORT_KEYS = frozenset(
-    {"model", "messages", "stream", "tools", "system"}
+    {"model", "messages", "stream", "tools", "system", "input"}
 )
+_RESPONSES_LEGACY_TOKEN_KEYS = ("max_completion_tokens", "max_tokens")
 
 
 def _strip_reserved_transport_keys(
@@ -87,25 +96,64 @@ def _strip_reserved_transport_keys(
     }
 
 
+def _normalize_responses_params(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Map chat-style budget/effort keys onto Responses wire parameters."""
+    params = _strip_reserved_transport_keys(raw)
+    params.pop("stream_options", None)
+    if params.get("max_output_tokens") is None:
+        params.pop("max_output_tokens", None)
+        for legacy in _RESPONSES_LEGACY_TOKEN_KEYS:
+            if params.get(legacy) is not None:
+                params["max_output_tokens"] = params[legacy]
+                break
+    for legacy in _RESPONSES_LEGACY_TOKEN_KEYS:
+        params.pop(legacy, None)
+    if "reasoning_effort" in params:
+        effort = params.pop("reasoning_effort")
+        if effort is not None:
+            existing = params.get("reasoning")
+            reasoning = dict(existing) if isinstance(existing, Mapping) else {}
+            if reasoning.get("effort") is None:
+                reasoning["effort"] = effort
+            params["reasoning"] = reasoning
+    return params
+
+
 def _default_provider_factory(
     entry: ProviderEntry, model: ModelEntry, api_key: str
 ) -> ModelProvider:
+    proto = _canonical_protocol(entry.protocol)
+    if proto not in ("openai", "anthropic", "openai-responses"):
+        raise ValueError(f"unsupported provider protocol: {entry.protocol!r}")
     cap = model.max_output_tokens or default_max_output_tokens(
         model.context_window
     )
-    if (
-        entry.protocol != "anthropic"
-        and "max_completion_tokens" in entry.parameters
-    ):
+    if "input" in entry.parameters:
+        logger.warning(
+            "provider %r parameter 'input' is reserved and will be stripped",
+            entry.name,
+        )
+    if proto == "openai-responses":
+        params = {
+            "max_output_tokens": cap,
+            **_normalize_responses_params(entry.parameters),
+        }
+        return OpenAIResponsesProvider(
+            model_id=model.model_id,
+            base_url=entry.base_url,
+            api_key=api_key,
+            default_parameters=params,
+            timeout_seconds=entry.timeout_seconds,
+        )
+    if proto != "anthropic" and "max_completion_tokens" in entry.parameters:
         params = _strip_reserved_transport_keys(entry.parameters)
     else:
         params = {
             "max_tokens": cap,
             **_strip_reserved_transport_keys(entry.parameters),
         }
-    if entry.protocol == "anthropic":
+    if proto == "anthropic":
         params.pop("max_completion_tokens", None)
-    if entry.protocol == "anthropic":
         return AnthropicProvider(
             model_id=model.model_id,
             base_url=entry.base_url,
@@ -129,7 +177,7 @@ async def _default_remote_fetcher(
     client_factory: Callable[..., httpx.AsyncClient] = httpx.AsyncClient,
 ) -> list[str]:
     """List live model IDs from an OpenAI-compatible `{base_url}/models`."""
-    url = entry.base_url.rstrip("/") + "/models"
+    url = entry.base_url.rstrip("/").removesuffix("/responses") + "/models"
     async with client_factory(timeout=10.0) as client:
         resp = await client.get(
             url, headers={"Authorization": f"Bearer {api_key}"}
@@ -198,6 +246,9 @@ class _GraphState:
     base_default: str = DEFAULT_MODEL_ALIAS
     learned_output_limits: dict[tuple[str, str, str], tuple[str, int]] = (
         field(default_factory=dict)
+    )
+    learned_output_limit_expiry: dict[tuple[str, str, str], float] = field(
+        default_factory=dict
     )
 
 
@@ -279,17 +330,51 @@ def _params_already_applied(
     return True
 
 
-def overlay_backend_params(
+def _backend_protocol(backend: ModelProvider) -> str:
+    if isinstance(backend, AnthropicProvider):
+        return "anthropic"
+    if isinstance(backend, OpenAIResponsesProvider):
+        return "openai-responses"
+    if isinstance(backend, VisionModelProvider):
+        return backend._protocol or "openai"
+    return "openai"
+
+
+def _merge_provider_params(
+    protocol: str,
+    base: Mapping[str, Any],
+    extra: Mapping[str, Any],
+) -> dict[str, Any]:
+    if protocol != "openai-responses":
+        return {**base, **extra}
+    norm_extra = _normalize_responses_params(extra)
+    merged = _normalize_responses_params({**base, **norm_extra})
+    base_reasoning = base.get("reasoning")
+    extra_reasoning = norm_extra.get("reasoning")
+    if isinstance(base_reasoning, Mapping) and isinstance(
+        extra_reasoning, Mapping
+    ):
+        merged["reasoning"] = {**base_reasoning, **extra_reasoning}
+    return merged
+
+
+def _clone_provider_with_params(
     backend: ModelProvider,
     extra: Mapping[str, Any],
+    *,
+    drop: tuple[str, ...] = (),
 ) -> ModelProvider:
-    """Clone an OpenAI/Anthropic backend (or vision wrapper) with params."""
+    """Clone a supported backend (or vision wrapper) with merged params."""
     extra = _strip_reserved_transport_keys(extra)
-    if not extra:
+    if not extra and not drop:
         return backend
+    protocol = _backend_protocol(backend)
     if isinstance(backend, VisionModelProvider):
-        inner = overlay_backend_params(backend._inner, extra)
-        merged_vis = {**backend.default_parameters, **extra}
+        base_vis = {
+            k: v for k, v in backend.default_parameters.items() if k not in drop
+        }
+        inner = _clone_provider_with_params(backend._inner, extra, drop=drop)
+        merged_vis = _merge_provider_params(protocol, base_vis, extra)
         if inner is backend._inner and merged_vis == backend.default_parameters:
             return backend
         return VisionModelProvider(
@@ -302,26 +387,17 @@ def overlay_backend_params(
             http=backend._http,
             default_parameters=merged_vis,
         )
-    if isinstance(backend, AnthropicProvider):
-        merged_ant = {**backend.default_parameters, **extra}
-        if merged_ant == backend.default_parameters:
-            return backend
-        cloned_ant = AnthropicProvider(
-            model_id=backend.model_id,
-            base_url=backend.base_url,
-            api_key=backend.api_key,
-            default_parameters=merged_ant,
-            timeout_seconds=backend.timeout_seconds,
-            http_client=backend.http_client,
-        )
-        _share_overlay_client(backend, cloned_ant)
-        return cloned_ant
-    if not isinstance(backend, OpenAIProvider):
+    if not isinstance(
+        backend, (AnthropicProvider, OpenAIProvider, OpenAIResponsesProvider)
+    ):
         return backend
-    merged = {**backend.default_parameters, **extra}
+    base = {
+        k: v for k, v in backend.default_parameters.items() if k not in drop
+    }
+    merged = _merge_provider_params(protocol, base, extra)
     if merged == backend.default_parameters:
         return backend
-    cloned_oai = OpenAIProvider(
+    cloned = type(backend)(
         model_id=backend.model_id,
         base_url=backend.base_url,
         api_key=backend.api_key,
@@ -329,14 +405,23 @@ def overlay_backend_params(
         timeout_seconds=backend.timeout_seconds,
         http_client=backend.http_client,
     )
-    _share_overlay_client(backend, cloned_oai)
-    return cloned_oai
+    _share_overlay_client(backend, cloned)
+    return cloned
+
+
+def overlay_backend_params(
+    backend: ModelProvider,
+    extra: Mapping[str, Any],
+) -> ModelProvider:
+    """Clone an OpenAI/Anthropic/Responses backend (or vision wrapper)."""
+    return _clone_provider_with_params(backend, extra)
 
 
 _OVERLAY_CACHE_MAX = 32
+_GUESSED_LIMIT_TTL_SECONDS = 30 * 60
 _REMAINING_TOKEN_BUCKET = 2048
 _MIN_OUTPUT_CAP = 2048
-_TOKEN_PARAM_KEYS = ("max_completion_tokens", "max_tokens")
+_TOKEN_PARAM_KEYS = ("max_output_tokens", "max_completion_tokens", "max_tokens")
 _BAD_REQUEST_HINTS = (
     "400",
     "invalid_request_error",
@@ -374,7 +459,12 @@ _TEMPORARY_CAP_HINTS = (
     "quota",
     "rate limit",
     "overloaded",
+    "out of memory",
+    "oom",
+    "busy",
+    "try again",
 )
+_TEMPORARY_WORD_RE = re.compile(r"\b(?:oom|busy)\b")
 _PROMPT_NUM_RE = re.compile(r"\bprompt\s+\d+")
 _PLUS_TOKENS_RE = re.compile(r"\b\d+\s*\+\s*\d+\b")
 _GT_LIMIT_RE = re.compile(r">\s*(\d{2,7})\b")
@@ -455,7 +545,9 @@ def _parse_400_output_adjustment(
         if scoped is None:
             return None
         return _OutputAdjustment(key, scoped, True, False, context_scoped=True)
-    temporary = any(hint in lowered for hint in _TEMPORARY_CAP_HINTS)
+    temporary = any(
+        hint in lowered for hint in _TEMPORARY_CAP_HINTS
+    ) or bool(_TEMPORARY_WORD_RE.search(lowered))
     if (
         protocol != "anthropic"
         and key == "max_tokens"
@@ -471,11 +563,39 @@ def _parse_400_output_adjustment(
         cap,
     )
     if limit is not None:
-        return _OutputAdjustment(key, limit, True, not temporary, temporary)
+        # "capacity" with an explicit numeric ceiling is a hard model limit.
+        explicit_tmp = (
+            temporary and "capacity" not in lowered
+        ) or any(
+            hint in lowered
+            for hint in _TEMPORARY_CAP_HINTS
+            if hint != "capacity"
+        ) or bool(_TEMPORARY_WORD_RE.search(lowered))
+        return _OutputAdjustment(
+            key, limit, True, not explicit_tmp, explicit_tmp
+        )
     if cap > _MIN_OUTPUT_CAP:
         guessed = max(_MIN_OUTPUT_CAP, cap // 2)
         return _OutputAdjustment(key, guessed, False, False, temporary)
     return None
+
+
+def _output_drop_keys(
+    protocol: str,
+    extra: Mapping[str, Any],
+    *,
+    switched_to_completion: bool,
+) -> tuple[str, ...]:
+    if protocol == "openai-responses":
+        return tuple(k for k in _RESPONSES_LEGACY_TOKEN_KEYS if k not in extra)
+    if (
+        protocol == "openai"
+        and switched_to_completion
+        and "max_tokens" not in extra
+    ):
+        return ("max_tokens",)
+    return ()
+
 
 class RoutingModelProvider:
     """Role-aware ModelProvider with cycle-safe fallback and usage accounting."""
@@ -520,6 +640,7 @@ class RoutingModelProvider:
         self._budget_alert = budget_alert
         self._extra_parameters = dict(extra_parameters or {})
         self._param_overlays: OrderedDict[Any, ModelProvider] = OrderedDict()
+        self._param_overlay_sources: dict[Any, ModelProvider] = {}
         self._alerted_day: list[str] = [""]
 
     @classmethod
@@ -622,6 +743,7 @@ class RoutingModelProvider:
             if overlay not in self._backends.values():
                 await _close_one_backend(overlay)
         self._param_overlays.clear()
+        self._param_overlay_sources.clear()
 
     def current_alias(self) -> str:
         """Resolve the effective alias, honoring live /model overrides."""
@@ -886,13 +1008,7 @@ class RoutingModelProvider:
             self._alerted_day[0] = today_utc
             await self._budget_alert(daily_total, self._daily_warn_usd)
 
-    @staticmethod
-    def _backend_protocol(backend: ModelProvider) -> str:
-        if isinstance(backend, AnthropicProvider):
-            return "anthropic"
-        if isinstance(backend, VisionModelProvider):
-            return backend._protocol or "openai"
-        return "openai"
+    _backend_protocol = staticmethod(_backend_protocol)
 
     def _backend_base_url(self, backend: ModelProvider) -> str:
         if isinstance(backend, VisionModelProvider):
@@ -907,6 +1023,20 @@ class RoutingModelProvider:
             self._backend_base_url(backend),
             model.model_id,
         )
+
+    def _learned_output_limit(
+        self, backend: ModelProvider, model: ModelEntry
+    ) -> tuple[str, int] | None:
+        cache_key = self._limit_cache_key(backend, model)
+        learned = self._graph.learned_output_limits.get(cache_key)
+        if learned is None:
+            return None
+        expiry = self._graph.learned_output_limit_expiry.get(cache_key)
+        if expiry is not None and time.monotonic() >= expiry:
+            self._graph.learned_output_limits.pop(cache_key, None)
+            self._graph.learned_output_limit_expiry.pop(cache_key, None)
+            return None
+        return learned
 
     def _configured_token_cap(
         self,
@@ -926,22 +1056,34 @@ class RoutingModelProvider:
             inner_params = getattr(backend._inner, "default_parameters", None)
             if isinstance(inner_params, Mapping):
                 sources.append(inner_params)
+        default_key = (
+            "max_output_tokens"
+            if protocol == "openai-responses"
+            else "max_tokens"
+        )
         for idx, source in enumerate(sources):
             for key in _TOKEN_PARAM_KEYS:
                 if protocol == "anthropic" and key != "max_tokens":
                     continue
+                if protocol == "openai" and key == "max_output_tokens":
+                    continue
                 raw = source.get(key)
                 if not isinstance(raw, int) or isinstance(raw, bool) or raw < 1:
                     continue
-                # Factory-injected default max_tokens is not a user override.
+                # Factory-injected default budget is not a user override.
                 is_backend_default = (
                     idx >= 2
-                    and key == "max_tokens"
-                    and (entry is None or "max_tokens" not in entry.parameters)
+                    and key == default_key
+                    and (entry is None or default_key not in entry.parameters)
                     and raw == default_cap
                 )
                 if not is_backend_default:
-                    return key, raw
+                    return (
+                        "max_output_tokens"
+                        if protocol == "openai-responses"
+                        else key,
+                        raw,
+                    )
         return None
 
     def _output_budget_params(
@@ -954,22 +1096,25 @@ class RoutingModelProvider:
         default_cap = model.max_output_tokens or default_max_output_tokens(
             model.context_window
         )
-        learned = self._graph.learned_output_limits.get(
-            self._limit_cache_key(backend, model)
-        )
+        learned = self._learned_output_limit(backend, model)
         configured = self._configured_token_cap(
             model, backend, protocol, default_cap
         )
-        if learned is not None:
-            key, cap = learned
-            if configured is not None:
-                cap = min(cap, configured[1])
-        elif configured is not None:
+        if configured is not None:
             key, cap = configured
+        elif learned is not None:
+            key, cap = learned
         else:
-            key, cap = "max_tokens", default_cap
+            key, cap = (
+                "max_output_tokens"
+                if protocol == "openai-responses"
+                else "max_tokens",
+                default_cap,
+            )
         if protocol == "anthropic":
             key = "max_tokens"
+        elif protocol == "openai-responses":
+            key = "max_output_tokens"
         est_in = _estimate_input_tokens(request)
         raw_remaining = model.context_window - est_in - 512
         bucketed = (raw_remaining // _REMAINING_TOKEN_BUCKET) * (
@@ -985,7 +1130,11 @@ class RoutingModelProvider:
         *,
         drop: tuple[str, ...] = (),
     ) -> ModelProvider:
-        merged = {**params, **self._extra_parameters}
+        merged = _strip_reserved_transport_keys(
+            {**params, **self._extra_parameters}
+        )
+        if self._backend_protocol(backend) == "openai-responses":
+            merged = _normalize_responses_params(merged)
         if not drop and _params_already_applied(backend, merged):
             return backend
         if not merged and not drop:
@@ -999,9 +1148,10 @@ class RoutingModelProvider:
         created = self._overlay_backend(backend, merged, drop)
         if created is not backend:
             self._param_overlays[cache_id] = created
-            self._param_overlays.move_to_end(cache_id)
+            self._param_overlay_sources[cache_id] = backend
             while len(self._param_overlays) > _OVERLAY_CACHE_MAX:
-                self._param_overlays.popitem(last=False)
+                old_id, _ = self._param_overlays.popitem(last=False)
+                self._param_overlay_sources.pop(old_id, None)
         return created
 
     @staticmethod
@@ -1010,54 +1160,7 @@ class RoutingModelProvider:
         merged: Mapping[str, Any],
         drop: tuple[str, ...],
     ) -> ModelProvider:
-        if not drop:
-            return overlay_backend_params(backend, merged)
-        if isinstance(backend, VisionModelProvider):
-            base_params = {
-                k: v
-                for k, v in backend.default_parameters.items()
-                if k not in drop
-            }
-            inner = RoutingModelProvider._overlay_backend(
-                backend._inner, merged, drop
-            )
-            return VisionModelProvider(
-                inner,
-                vision=backend._vision,
-                protocol=backend._protocol,
-                base_url=backend._base_url,
-                api_key=backend._api_key,
-                model_id=backend._model_id,
-                http=backend._http,
-                default_parameters={**base_params, **merged},
-            )
-        raw_params = getattr(backend, "default_parameters", None)
-        if not isinstance(raw_params, Mapping):
-            return overlay_backend_params(backend, merged)
-        base = {k: v for k, v in raw_params.items() if k not in drop}
-        if isinstance(backend, AnthropicProvider):
-            cloned_ant = AnthropicProvider(
-                model_id=backend.model_id,
-                base_url=backend.base_url,
-                api_key=backend.api_key,
-                default_parameters={**base, **merged},
-                timeout_seconds=backend.timeout_seconds,
-                http_client=backend.http_client,
-            )
-            _share_overlay_client(backend, cloned_ant)
-            return cloned_ant
-        if isinstance(backend, OpenAIProvider):
-            cloned_oai = OpenAIProvider(
-                model_id=backend.model_id,
-                base_url=backend.base_url,
-                api_key=backend.api_key,
-                default_parameters={**base, **merged},
-                timeout_seconds=backend.timeout_seconds,
-                http_client=backend.http_client,
-            )
-            _share_overlay_client(backend, cloned_oai)
-            return cloned_oai
-        return overlay_backend_params(backend, merged)
+        return _clone_provider_with_params(backend, merged, drop=drop)
 
     async def _call_target(
         self,
@@ -1102,13 +1205,19 @@ class RoutingModelProvider:
             return
         learned_cap = min(first.cap, second.cap)
         cache_key = self._limit_cache_key(backend, model)
-        existing = self._graph.learned_output_limits.get(cache_key)
+        existing = self._learned_output_limit(backend, model)
         if existing is not None and existing[0] == second.key:
             learned_cap = min(learned_cap, existing[1])
         self._graph.learned_output_limits[cache_key] = (
             second.key,
             max(_MIN_OUTPUT_CAP, learned_cap),
         )
+        if second.explicit:
+            self._graph.learned_output_limit_expiry.pop(cache_key, None)
+        else:
+            self._graph.learned_output_limit_expiry[cache_key] = (
+                time.monotonic() + _GUESSED_LIMIT_TTL_SECONDS
+            )
 
     async def _invoke(
         self,
@@ -1123,13 +1232,11 @@ class RoutingModelProvider:
         _sync_injected_client(backend)
         protocol = self._backend_protocol(backend)
         budget = self._output_budget_params(model, backend, request)
-        drop: tuple[str, ...] = ()
-        if (
-            protocol != "anthropic"
-            and "max_completion_tokens" in budget
-            and "max_tokens" not in self._extra_parameters
-        ):
-            drop = ("max_tokens",)
+        drop = _output_drop_keys(
+            protocol,
+            self._extra_parameters,
+            switched_to_completion="max_completion_tokens" in budget,
+        )
         target = self._target_with_params(backend, budget, drop=drop)
         try:
             return await self._call_target(
@@ -1148,13 +1255,11 @@ class RoutingModelProvider:
             )
             if adjusted is None:
                 raise
-            drop = ()
-            if (
-                protocol != "anthropic"
-                and adjusted.key != key
-                and "max_tokens" not in self._extra_parameters
-            ):
-                drop = ("max_tokens",)
+            drop = _output_drop_keys(
+                protocol,
+                self._extra_parameters,
+                switched_to_completion=adjusted.key != key,
+            )
             retry_target = self._target_with_params(
                 backend, {adjusted.key: adjusted.cap}, drop=drop
             )
@@ -1177,6 +1282,7 @@ class RoutingModelProvider:
                     adjusted.key,
                     adjusted.cap,
                 )
+                self._graph.learned_output_limit_expiry.pop(cache_key, None)
             return res
 
     async def _run_with_fallback(
@@ -1288,6 +1394,38 @@ def _openai_vision_messages(
     return out
 
 
+def _responses_vision_input(
+    request: CandidateRequest, target_idx: int, images: list[tuple[str, str]]
+) -> list[dict[str, Any]]:
+    items = OpenAIResponsesProvider._input_items(request.messages[:target_idx])
+    msg = request.messages[target_idx]
+    parts: list[dict[str, Any]] = [{"type": "input_text", "text": msg.content}]
+    for media, b64 in images:
+        parts.append(
+            {
+                "type": "input_image",
+                "image_url": f"data:{media};base64,{b64}",
+            }
+        )
+    items.append({"role": msg.role, "content": parts})
+    items.extend(
+        OpenAIResponsesProvider._input_items(request.messages[target_idx + 1 :])
+    )
+    return items
+
+
+def _responses_tools(request: CandidateRequest) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "name": t.name,
+            "description": t.description,
+            "parameters": dict(t.parameters),
+        }
+        for t in request.tools
+    ]
+
+
 def _anthropic_vision_messages(
     request: CandidateRequest, target_idx: int, images: list[tuple[str, str]]
 ) -> tuple[str, list[dict[str, Any]]]:
@@ -1316,10 +1454,15 @@ def _anthropic_vision_messages(
 def _vision_usage(raw: Any) -> ModelUsage | None:
     if not isinstance(raw, Mapping):
         return None
-    details = raw.get("prompt_tokens_details") or {}
+    prompt_details = raw.get("prompt_tokens_details") or {}
+    input_details = raw.get("input_tokens_details") or {}
     cached = (
-        details.get("cached_tokens") if isinstance(details, Mapping) else None
+        prompt_details.get("cached_tokens")
+        if isinstance(prompt_details, Mapping)
+        else None
     )
+    if cached is None and isinstance(input_details, Mapping):
+        cached = input_details.get("cached_tokens")
     return ModelUsage(
         input_tokens=raw.get("prompt_tokens") or raw.get("input_tokens"),
         output_tokens=raw.get("completion_tokens") or raw.get("output_tokens"),
@@ -1400,12 +1543,105 @@ def _parse_anthropic_vision(data: Mapping[str, Any]) -> ModelResponse:
     )
 
 
+def _parse_responses_vision(data: Mapping[str, Any]) -> ModelResponse:
+    from nextloop import FinishReason, ToolCall
+
+    if "output" not in data and "status" not in data:
+        raise ProviderError(
+            "OpenAI Responses vision payload missing output",
+            retryable=False,
+        )
+    status = str(data.get("status") or "")
+    if status in ("failed", "cancelled"):
+        err = data.get("error")
+        detail = (
+            str(err.get("message") or err.get("code") or err)
+            if isinstance(err, Mapping)
+            else str(err or "")
+        )
+        err_code = (
+            str(err.get("code") or "").lower()
+            if isinstance(err, Mapping)
+            else ""
+        )
+        non_retryable = {
+            "invalid_request_error",
+            "invalid_api_key",
+            "content_policy_violation",
+            "context_length_exceeded",
+            "model_not_found",
+        }
+        retryable = status == "failed" and err_code not in non_retryable
+        raise ProviderError(
+            f"OpenAI Responses vision {status}: {detail[:512]}",
+            retryable=retryable,
+        )
+    texts: list[str] = []
+    refusals: list[str] = []
+    reasoning: list[str] = []
+    calls: list[ToolCall] = []
+    for item in data.get("output") or []:
+        if not isinstance(item, Mapping):
+            continue
+        item_type = item.get("type")
+        if item_type == "message":
+            for part in item.get("content") or []:
+                if not isinstance(part, Mapping):
+                    continue
+                if part.get("type") == "output_text":
+                    texts.append(str(part.get("text") or ""))
+                elif part.get("type") == "refusal":
+                    refusals.append(str(part.get("refusal") or ""))
+        elif item_type == "function_call":
+            if item.get("status") == "incomplete":
+                continue
+            calls.append(
+                ToolCall(
+                    call_id=str(item.get("call_id") or item.get("id") or ""),
+                    name=str(item.get("name") or ""),
+                    arguments=str(item.get("arguments") or ""),
+                )
+            )
+        elif item_type == "reasoning":
+            for part in item.get("summary") or []:
+                if isinstance(part, Mapping) and part.get("text"):
+                    reasoning.append(str(part["text"]))
+    if status == "incomplete":
+        details = data.get("incomplete_details") or {}
+        reason = (
+            FinishReason.CONTENT_FILTER
+            if isinstance(details, Mapping)
+            and details.get("reason") == "content_filter"
+            else FinishReason.LENGTH
+        )
+    elif calls:
+        reason = FinishReason.TOOL_CALLS
+    else:
+        reason = FinishReason.STOP
+    provider_data: dict[str, Any] = {}
+    if reasoning:
+        provider_data["reasoning_summary"] = "".join(reasoning)
+    return ModelResponse(
+        content="".join(texts),
+        refusal="".join(refusals) or None,
+        tool_calls=tuple(calls),
+        finish_reason=reason,
+        usage=_vision_usage(data.get("usage")),
+        provider_data=provider_data,
+    )
+
+
 def _parse_vision_response(
     protocol: str, data: Mapping[str, Any]
 ) -> ModelResponse:
-    if protocol == "anthropic":
+    proto = _canonical_protocol(protocol)
+    if proto == "anthropic":
         return _parse_anthropic_vision(data)
-    return _parse_openai_vision(data)
+    if proto == "openai-responses":
+        return _parse_responses_vision(data)
+    if proto == "openai":
+        return _parse_openai_vision(data)
+    raise ValueError(f"unsupported provider protocol: {protocol!r}")
 
 
 class VisionModelProvider:
@@ -1425,13 +1661,17 @@ class VisionModelProvider:
     ) -> None:
         self._inner = inner
         self._vision = vision
-        self._protocol = protocol.strip().lower()
+        self._protocol = _canonical_protocol(protocol)
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._model_id = model_id
         self._http = http
         params = dict(default_parameters or {})
-        if self._protocol == "anthropic":
+        if self._protocol == "openai-responses":
+            params = _normalize_responses_params(params)
+            if "max_output_tokens" not in params:
+                params = {"max_output_tokens": DEFAULT_MAX_TOKENS, **params}
+        elif self._protocol == "anthropic":
             params = {"max_tokens": DEFAULT_MAX_TOKENS, **params}
         elif not any(k in params for k in _TOKEN_PARAM_KEYS):
             params = {"max_tokens": DEFAULT_MAX_TOKENS, **params}
@@ -1485,6 +1725,23 @@ class VisionModelProvider:
                     for t in request.tools
                 ]
             return f"{self._base_url}/v1/messages", body, headers
+        if self._protocol == "openai-responses":
+            headers["Authorization"] = f"Bearer {self._api_key}"
+            params = _normalize_responses_params(self.default_parameters)
+            body = {
+                **params,
+                "model": self._model_id,
+                "input": _responses_vision_input(request, idx, images),
+                "stream": False,
+            }
+            if request.tools:
+                body["tools"] = _responses_tools(request)
+            endpoint = (
+                self._base_url
+                if self._base_url.endswith("/responses")
+                else f"{self._base_url}/responses"
+            )
+            return endpoint, body, headers
         headers["Authorization"] = f"Bearer {self._api_key}"
         params = {
             k: v for k, v in self.default_parameters.items()
