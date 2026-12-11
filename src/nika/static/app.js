@@ -10,15 +10,21 @@ import {
   byId,
   postControl,
   showApprovalUi,
-  threadFromHash,
+  threadFromHash, copyText,
 } from './controls.js';
+import { FindBar } from './find_bar.js';
 import { hydrateIcons, setIconText } from './icons.js';
 import { ImSettingsController, switchSettingsTab } from './im_settings.js';
 import { ModelSettingsController } from './model_settings.js';
+import { SkillSettingsController } from './skill_settings.js';
+import { SlashSkillCatalog, isSlashQuery } from './slash_skills.js';
 import { CommandPalette } from './palette.js';
+import { bindWorkspacePathLinks } from './path_links.js';
 import { PromptNavigator } from './prompt_nav.js';
+import { QueueBar } from './queue_bar.js';
 import {
   buildModelPaletteItems,
+  buildSearchPaletteItems,
   buildSlashDefinitions,
 } from './palette_items.js';
 import { ThreadSession } from './session.js';
@@ -43,7 +49,11 @@ import {
 } from './store.js';
 import { ThreadActions } from './thread_actions.js';
 import { ThreadNavigator } from './thread_nav.js';
+import { GroupMenuController } from './group_menu.js';
+import { DashboardController } from './dashboard.js';
 import { FeedView } from './turns.js';
+import { WorkspaceApiClient } from './workspace_api.js';
+import { WorkspaceDrawerController } from './workspace_drawer.js';
 import { createComposerHooks, createPaletteActions } from './wiring.js';
 
 const MOBILE_MAX_WIDTH = 760;
@@ -53,7 +63,9 @@ class NikaApp {
     this.doc = doc;
     this.win = win;
     this.curTheme = 'amber';
+    this.executionMode = 'normal';
     this.api = this.api.bind(this);
+    this.wsApi = new WorkspaceApiClient(this.api);
     this.initModules();
   }
 
@@ -74,18 +86,62 @@ class NikaApp {
       onRunning: (running, label) => this.nav.syncRunningUi(running, label),
       onApproval: (approval) => showApprovalUi(doc, approval),
       onRetry: () => this.actions.runControl({ action: 'retry' }, '重试'),
+      onFork: (taskId) => this.nav.forkThread(this.nav.curThread, taskId),
       onResume: () => this.actions.runControl({ action: 'resume' }, '续跑'),
-      onSettled: () => this.nav.refresh(),
+      onSettled: () => {
+        this.slashSkills?.invalidate();
+        this.nav.refresh();
+        this.wsDrawer?.onTurnActivity();
+      },
+      onToolActivity: () => this.wsDrawer?.onTurnActivity(),
+      codeActions: {
+        onOpenInDrawer: (target) => this.openCodeInDrawer(target),
+        onOpenAttachment: (att) => this.wsDrawer?.openAttachment(att),
+        onSendToAgent: ({ text }) => {
+          this.composer.insertTextAtCursor(text);
+          this.composer.focus();
+        },
+      },
       activeAgent: () => this.agentBar.focus,
       activeSession: () => this.agentBar.activeSessionId(),
+      onQueueEvent: (ev) => this.queueBar?.onEvent(ev),
+      api: (url, opt) => this.api(url, opt),
+      currentThread: () => this.nav.curThread,
+      onSwitchSpecialist: (spec) => this.agentBar?.switchTo(spec),
+      onFileChip: (file) => {
+        void copyText(this.doc, file);
+      },
     });
     this.promptNav = new PromptNavigator(
       doc,
       byId(doc, 'feed'),
       byId(doc, 'promptNav'),
+      {
+        onToggle: () => this.wsDrawer?.toggle('prompts'),
+        onCloseOverlay: () => this.wsDrawer?.closeOverlay(),
+      },
     );
     this.feed.hooks.onPromptIndex = () => this.promptNav.sync(this.feed);
     this.composer = new ComposerController(doc, createComposerHooks(this));
+    this.wsDrawer = new WorkspaceDrawerController(doc, this.win, {
+      api: this.wsApi,
+      composer: this.composer,
+      onNotify: (msg) => this.feed.appendSystem(msg),
+      onOpenSearch: () => this.openFiles(),
+    });
+    this.wsApi.setThread(threadFromHash());
+    bindWorkspacePathLinks(byId(doc, 'feed'), {
+      onOpenPath: (path, opt) => this.wsDrawer.openFile(path, opt),
+    });
+    this.queueBar = new QueueBar(doc, {
+      api: (url, opt) => this.api(url, opt),
+      currentThread: () => this.nav.curThread,
+      currentSpecialist: () => this.agentBar?.focus || this.composer.specialist || 'main',
+      notify: (msg) => this.feed.appendSystem(
+        msg,
+        this.agentBar?.activeSessionId() || '',
+      ),
+    });
     this.sessionScroll = new Map();
     let prevSession = '';
     this.agentBar = new AgentBar(doc, byId(doc, 'agentBar'), {
@@ -98,12 +154,19 @@ class NikaApp {
           });
         }
         this.composer.setSpecialist(spec);
+        this.slashSkills?.list();
         const input = byId(doc, 'msgInput');
         if (input) {
           input.placeholder = '向 ' + spec + ' 发送消息… 输入 / 查看命令';
+          if (isSlashQuery(input.value)) {
+            this.palette?.updateSlash(input.value);
+          } else {
+            this.palette?.hideSlash();
+          }
         }
         this.feed.applyFilter();
         this.feed.syncRunning();
+        this.queueBar?.setContext();
         const nextSession = this.agentBar.activeSessionId();
         const saved = this.sessionScroll.get(nextSession);
         if (saved) {
@@ -128,6 +191,40 @@ class NikaApp {
       },
       this.paletteActions,
     );
+    this.groupMenu = new GroupMenuController(doc, {
+      isMobile: () => this.isMobile(),
+      getGroups: () => this.model.groups,
+      getThreadGroup: (tk) => this.model.groupOf(tk),
+      onMoveThread: (tk, gid) => this.nav.moveThreadToGroup(tk, gid),
+      onCreateGroupForThread: (tk) => {
+        this.sidebar.beginNewGroup(this.nav.activeList(), (gid) =>
+          this.nav.moveThreadToGroup(tk, gid),
+        );
+      },
+      onRenameThread: (tk) => {
+        this.sidebar.beginRename(this.nav.activeList(), tk);
+      },
+      onForkThread: (tk) => this.nav.forkThread(tk),
+      onNewInGroup: (gid) => this.nav.newSessionInGroup(gid),
+      onRenameGroup: (gid) => {
+        this.sidebar.beginGroupRename(this.nav.activeList(), gid);
+      },
+      onDissolveGroup: (gid) => this.nav.dissolveGroup(gid),
+      onSortGroup: (gid) => this.nav.sortGroupByActivity(gid),
+    });
+    this.dashboard = new DashboardController(doc, {
+      api: this.api,
+      isMobile: () => this.isMobile(),
+      isPaletteOpen: () => this.palette.isOpen(),
+      setMobilePage: (page) => this.setMobilePage(page),
+      onNavigateThread: (tk) => {
+        this.nav.select(tk);
+      },
+      onNewWatch: () => {
+        this.composer.setInputValue('/plan ');
+        this.composer.focus();
+      },
+    });
     this.initActions();
   }
 
@@ -140,11 +237,40 @@ class NikaApp {
       session: this.session,
       composer: this.composer,
       palette: this.palette,
+      groupMenu: this.groupMenu,
       agentBar: this.agentBar,
       api: this.api,
       isMobile: () => this.isMobile(),
       setMobilePage: (page) => this.setMobilePage(page),
+      onExecutionMode: (mode) => {
+        this.executionMode = mode;
+        this.syncModeChip();
+      },
+      onThreadChanged: (tk) => this.wsDrawer?.setThread(tk),
+      onHistory: (data) => this.queueBar?.applyHistory(data),
+      onEvent: (ev) => this.queueBar?.onEvent(ev),
+      onThreadWillOpen: (tk) => this.findBar?.onThreadChange(tk),
     });
+    this.findBar = new FindBar(
+      this.doc,
+      {
+        root: byId(this.doc, 'findBar'),
+        input: byId(this.doc, 'findInput'),
+        count: byId(this.doc, 'findCount'),
+        status: byId(this.doc, 'findStatus'),
+        prev: byId(this.doc, 'findPrevBtn'),
+        next: byId(this.doc, 'findNextBtn'),
+        caseBtn: byId(this.doc, 'findCaseBtn'),
+        closeBtn: byId(this.doc, 'findCloseBtn'),
+      },
+      {
+        api: this.api,
+        currentThread: () => this.nav.curThread,
+        getFeed: () => this.feed,
+        getNav: () => this.nav,
+        getAgentBar: () => this.agentBar,
+      },
+    );
     this.actions = new ThreadActions(this.doc, {
       api: this.api,
       feed: this.feed,
@@ -168,7 +294,11 @@ class NikaApp {
         this.composer.focus();
       },
       openSessions: () => this.openSessions(),
-      openPalette: (mode) => this.palette.open(mode),
+      openPalette: (mode) => {
+        this.composer.mention?.hide();
+        this.palette.open(mode);
+      },
+      openDashboard: () => this.dashboard.open(),
       focusWorkspace: () => this.focusWorkspace(),
       archiveCurrent: () => this.actions.archiveCurrent(),
       stopCurrent: () => byId(this.doc, IDS.stopBtn).click(),
@@ -180,6 +310,23 @@ class NikaApp {
         msg,
         this.agentBar?.activeSessionId() || '',
       ),
+    });
+    this.slashSkills = new SlashSkillCatalog({
+      api: this.api,
+      getRole: () => this.composer.specialist || 'main',
+      onUpdated: (role) => {
+        if (role !== (this.composer?.specialist || 'main')) {
+          return;
+        }
+        const v = this.composer?.input?.value || '';
+        if (isSlashQuery(v)) {
+          this.palette?.updateSlash(v);
+        }
+      },
+    });
+    this.skillSettings = new SkillSettingsController(this.doc, {}, {
+      api: this.api,
+      onChanged: () => this.slashSkills?.invalidate(),
     });
     this.modelSettings = new ModelSettingsController(this.doc, {}, {
       api: this.api,
@@ -204,12 +351,22 @@ class NikaApp {
   }
 
   setMobilePage(page) {
+    if (page !== 'chat') {
+      this.wsDrawer?.closeOverlay({ restoreFocus: false });
+      const feedEl = byId(this.doc, 'feed');
+      if (feedEl) {
+        feedEl.inert = false;
+      }
+    }
     byId(this.doc, IDS.appView).dataset.mobilePage = page;
     this.syncInert();
   }
 
   syncInert() {
-    const overlayOpen = this.palette.isOpen();
+    const overlayOpen =
+      this.palette.isOpen() ||
+      Boolean(this.wsDrawer?.isRollbackOpen()) ||
+      (this.dashboard.isOpen() && !this.isMobile());
     const appEl = byId(this.doc, IDS.appView);
     appEl.inert = overlayOpen;
     const mobileOpen =
@@ -266,7 +423,13 @@ class NikaApp {
 
   showLogin() {
     this.session.close();
+    if (this.wsDrawer?.resetForLogout) {
+      this.wsDrawer.resetForLogout();
+    } else {
+      this.wsDrawer?.closeOverlay({ restoreFocus: false });
+    }
     this.palette.close();
+    this.dashboard.close();
     this.feed.clearApproval();
     byId(this.doc, IDS.loginView).classList.remove('hidden');
     byId(this.doc, IDS.appView).classList.add('hidden');
@@ -279,6 +442,7 @@ class NikaApp {
     void this.nav.refresh();
     void this.loadStatus();
     void this.syncModelChip();
+    this.slashSkills?.list();
     this.nav.open(this.nav.curThread);
     this.composer.focus();
   }
@@ -363,6 +527,12 @@ class NikaApp {
       void this.imSettings.load();
       return;
     }
+    if (tab === 'skills') {
+      switchSettingsTab(this.doc, 'skills');
+      this.modelSettings.els.overlay.classList.remove('hidden');
+      void this.skillSettings.load();
+      return;
+    }
     void this.modelSettings.open('model');
   }
 
@@ -431,6 +601,7 @@ class NikaApp {
     bindComposerEvents(this.doc, this.composer, this.palette, {
       currentThread: () => this.nav.curThread,
       generation: () => this.session.generation,
+      togglePlanMode: () => this.togglePlanMode(),
       stopCurrent: () => postControl(
         this.nav.curThread,
         { action: 'stop' },
@@ -440,9 +611,16 @@ class NikaApp {
     });
     bindNavEvents(this.doc, {
       newSession: () => this.nav.newSession(),
-      openPalette: (mode) => this.palette.open(mode),
+      newGroup: () => {
+        this.sidebar.beginNewGroup(this.nav.activeList());
+      },
+      openPalette: (mode) => {
+        this.composer.mention?.hide();
+        this.palette.open(mode);
+      },
       setMobilePage: (p) => this.setMobilePage(p),
       archiveCurrent: () => this.actions.archiveCurrent(),
+      forkCurrent: () => this.nav.forkThread(this.nav.curThread),
       doLogout: () => this.actions.doLogout(),
       toggleArchived: () => this.actions.toggleArchived(),
       selectSource: (src) => this.nav.selectSource(src),
@@ -450,6 +628,7 @@ class NikaApp {
     bindConfigEvents(this.composer, this.palette, {
       renderThreadLists: () => this.nav.renderLists(),
       searchThreads: (q) => this.nav.refresh(q),
+      togglePlanMode: () => this.togglePlanMode(),
       searchPalette: (q) => this.nav.refreshPalette(q),
       firstMatch: (q) => this.model.filtered(q)[0],
       selectThread: (tk) => this.nav.select(tk),
@@ -466,6 +645,9 @@ class NikaApp {
         this.composer.uploadFiles(files, this.nav.curThread);
       },
       onTogglePalette: () => this.togglePalette(),
+      onOpenFiles: () => this.openFiles(),
+      canOpenFiles: () => this.canInterceptFileSearch(),
+      onOpenFind: () => this.openFindFromShortcut(),
       onEscape: () => this.handleEscape(),
       onDecide: (d) => this.actions.decide(d),
       onHashThread: (tk) => {
@@ -475,10 +657,40 @@ class NikaApp {
       },
     });
     byId(this.doc, 'promptNavBtn')?.addEventListener('click', () => {
-      this.promptNav.toggle();
+      this.wsDrawer.toggle('prompts');
     });
+    byId(this.doc, 'dashboardBtn')?.addEventListener('click', () => {
+      this.dashboard.open();
+    });
+    byId(this.doc, 'mOpenDashboard')?.addEventListener('click', () => {
+      this.dashboard.open();
+    });
+    byId(this.doc, 'dashboardCloseBtn')?.addEventListener('click', () => {
+      this.dashboard.close();
+    });
+    this.dashboard.overlay()?.addEventListener('mousedown', (ev) => {
+      if (ev.target === this.dashboard.overlay()) {
+        this.dashboard.close();
+      }
+    });
+    this.dashboard.overlay()?.addEventListener('keydown', (ev) => {
+      this.dashboard.handleKey(ev);
+    });
+    this.doc
+      .querySelector('#mobileDashboard [data-m-back]')
+      ?.addEventListener('click', () => {
+        this.dashboard.close(true);
+      });
     this.doc.addEventListener('keydown', (ev) => {
-      if (!ev.altKey || ev.metaKey || ev.ctrlKey || this.palette.isOpen()) {
+      if (
+        !ev.altKey ||
+        ev.metaKey ||
+        ev.ctrlKey ||
+        this.palette.isOpen() ||
+        this.dashboard.isOpen() ||
+        this.wsDrawer?.isRollbackOpen() ||
+        ev.target?.closest?.('#wsDrawer, #dashboardSheet, #wsRollbackOverlay, input, textarea, select')
+      ) {
         return;
       }
       if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
@@ -496,6 +708,165 @@ class NikaApp {
     });
   }
 
+  syncModeChip() {
+    const btn = byId(this.doc, 'modeBtn');
+    if (!btn) {
+      return;
+    }
+    const isPlan = this.executionMode === 'plan';
+    btn.textContent = isPlan ? '计划模式' : '执行模式';
+    btn.classList.toggle('plan-on', isPlan);
+    btn.setAttribute('aria-pressed', String(isPlan));
+    btn.title = isPlan
+      ? '计划模式（只读规划，批准后开始执行）· Shift+Tab 切换'
+      : '执行模式 · Shift+Tab 切换到计划模式';
+  }
+
+  async togglePlanMode() {
+    const next = this.executionMode === 'plan' ? 'normal' : 'plan';
+    const r = await postControl(
+      this.nav.curThread,
+      { action: 'plan', target: next },
+      this.api,
+    );
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || data.ok === false) {
+      this.feed.appendSystem(
+        '切换模式失败: ' + (data.error || String(r.status)),
+      );
+      return;
+    }
+    this.executionMode = data.execution_mode || next;
+    this.syncModeChip();
+  }
+
+  canInterceptFileSearch() {
+    const appEl = byId(this.doc, IDS.appView);
+    if (!appEl || appEl.classList.contains('hidden')) {
+      return false;
+    }
+    if (this.dashboard?.isOpen() || this.groupMenu?.isOpen()) {
+      return false;
+    }
+    const cfg = byId(this.doc, 'modelCfgOverlay');
+    if (cfg && !cfg.classList.contains('hidden')) {
+      return false;
+    }
+    if (this.wsDrawer?.isRollbackOpen() || this.palette?.isOpen()) {
+      return false;
+    }
+    if (this.isMobile() && appEl.dataset.mobilePage !== 'chat') {
+      return false;
+    }
+    if (!this.wsDrawer?.isOpen()) {
+      return false;
+    }
+    return Boolean(this.wsDrawer.prepareFileSearch());
+  }
+
+  openFiles() {
+    this.palette.open('files');
+    this.syncInert();
+  }
+
+  async wsFilePaletteItems() {
+    this.wsApi.setThread(this.nav.curThread);
+    const data = await this.wsApi.fileIndex();
+    return data?.files || [];
+  }
+
+  openCodeInDrawer(target) {
+    if (target?.path && target.preferPreview) {
+      this.wsDrawer.openPreviewPath(target.path);
+    } else if (target?.path) {
+      this.wsDrawer.openFile(target.path);
+    } else if (target?.snippet) {
+      this.wsDrawer.openSnippet(target.snippet);
+    }
+  }
+
+  canOpenFind() {
+    const doc = this.doc;
+    if (this.palette.isOpen() || this.dashboard.isOpen()) {
+      return false;
+    }
+    if (this.groupMenu?.isOpen?.() || this.modelSettings?.isOpen?.()) {
+      return false;
+    }
+    const cfgOverlay = byId(doc, 'modelCfgOverlay');
+    if (cfgOverlay && !cfgOverlay.classList.contains('hidden')) {
+      return false;
+    }
+    if (!this.nav.curThread) {
+      return false;
+    }
+    if (
+      this.isMobile() &&
+      byId(doc, IDS.appView).dataset.mobilePage !== 'chat'
+    ) {
+      return false;
+    }
+    const active = doc.activeElement;
+    if (active) {
+      if (this.findBar?.isOpen() && active === this.findBar.els.input) {
+        return true;
+      }
+      const tag = (active.tagName || '').toLowerCase();
+      if (
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        tag === 'iframe' ||
+        active.isContentEditable
+      ) {
+        return false;
+      }
+      if (active.closest?.('.code-preview-frame, iframe')) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  openFindFromShortcut() {
+    if (!this.canOpenFind()) {
+      return false;
+    }
+    const selection = String(this.win.getSelection?.()?.toString() || '').trim();
+    const singleLine =
+      selection && !selection.includes('\n') ? selection.slice(0, 200) : undefined;
+    this.findBar.open({ query: singleLine, select: true });
+    return true;
+  }
+
+  async searchMessagesGlobal(query, opt = {}) {
+    const params = new URLSearchParams({ q: query, limit: '50' });
+    const r = await this.api('/api/search?' + params.toString(), opt);
+    if (!r.ok) {
+      return { hits: [], partial: false };
+    }
+    return r.json();
+  }
+
+  buildGlobalSearchItems(hits, query) {
+    return buildSearchPaletteItems(hits, query, (hit, q) => {
+      void this.openGlobalSearchHit(hit, q);
+    });
+  }
+
+  async openGlobalSearchHit(hit, query) {
+    this.palette.close();
+    this.syncInert();
+    if (hit.thread_key && hit.thread_key !== this.nav.curThread) {
+      await this.nav.open(hit.thread_key);
+    }
+    const spec = hit.specialist || 'main';
+    if (this.agentBar.focus && this.agentBar.focus !== spec) {
+      await this.agentBar.switchTo(spec);
+    }
+    await this.findBar.reveal(hit, query);
+  }
+
   togglePalette() {
     if (this.palette.isOpen()) {
       this.palette.close();
@@ -506,11 +877,23 @@ class NikaApp {
   }
 
   handleEscape() {
-    if (this.palette.isOpen()) {
+    if (this.wsDrawer?.isRollbackOpen()) {
+      this.wsDrawer.closeOverlay();
+    } else if (this.palette.isOpen()) {
       this.palette.backOrClose();
       this.syncInert();
+    } else if (this.dashboard.isOpen()) {
+      this.dashboard.close();
+    } else if (this.groupMenu.isOpen()) {
+      this.groupMenu.close();
+    } else if (this.wsDrawer?.isPreviewMaximized()) {
+      this.wsDrawer.setPreviewMax(false);
+    } else if (this.wsDrawer?.isOverlayOpen()) {
+      this.wsDrawer.closeOverlay();
     } else if (this.promptNav.root.classList.contains('is-open')) {
       this.promptNav.closeOverlay();
+    } else if (this.findBar?.isOpen()) {
+      this.findBar.close();
     } else if (byId(this.doc, IDS.appView).dataset.mobilePage !== 'chat') {
       this.setMobilePage('chat');
     }

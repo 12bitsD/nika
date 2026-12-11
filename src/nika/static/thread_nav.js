@@ -11,6 +11,8 @@ export class ThreadNavigator {
     this.paletteSeq = 0;
     this.paletteRows = [];
     this.paletteQuery = '';
+    this.needsGroupRefresh = false;
+    this.creatingGroups = new Map();
     this.deps.model.select(initialThread);
   }
 
@@ -39,6 +41,8 @@ export class ThreadNavigator {
   async refresh(query) {
     const { model, api, palette } = this.deps;
     const seq = ++this.refreshSeq;
+    const gRev = model.groupRevision || 0;
+    this.needsGroupRefresh = false;
     const term = String(query ?? this.currentSearchQuery()).trim();
     try {
       const r = await api(this.threadsUrl(term));
@@ -49,13 +53,34 @@ export class ThreadNavigator {
       if (seq !== this.refreshSeq) {
         return;
       }
-      model.setThreads(d.threads || [], term);
+      const groupChanged = (model.groupRevision || 0) !== gRev;
+      if (groupChanged) {
+        this.needsGroupRefresh = true;
+      }
+      model.setThreads(
+        d.threads || [],
+        term,
+        groupChanged ? null : d.groups || [],
+      );
       this.syncTitlebar();
-      if (palette.isOpen()) {
+      if (palette?.isOpen?.()) {
         palette.render();
+      }
+      if (groupChanged) {
+        this.maybeRefreshGroups();
       }
     } catch {
       return;
+    }
+  }
+
+  maybeRefreshGroups() {
+    if (
+      this.needsGroupRefresh &&
+      !this.deps.model.pendingGroupOps?.size
+    ) {
+      this.needsGroupRefresh = false;
+      void this.refresh();
     }
   }
 
@@ -97,7 +122,18 @@ export class ThreadNavigator {
     const { doc, model, feed } = this.deps;
     const title = model.titleFor(this.curThread);
     byId(doc, IDS.threadTitleBtn).textContent = title;
-    const archived = Boolean(model.byKey.get(this.curThread)?.archived_at);
+    const row = model.byKey.get(this.curThread);
+    const archived = Boolean(row?.archived_at);
+    const forkEl = byId(doc, 'forkOrigin');
+    if (forkEl) {
+      const parentKey = row?.forked_from_thread_key || '';
+      forkEl.classList.toggle('hidden', !parentKey);
+      if (parentKey) {
+        forkEl.textContent = '分支自 ' + model.titleFor(parentKey);
+        forkEl.title = '分叉自 ' + parentKey + '（点击跳转）';
+        forkEl.onclick = () => this.navigate(parentKey);
+      }
+    }
     const archBtn = byId(doc, 'archBtn');
     if (archBtn) {
       const label = archived ? '取消归档' : '归档';
@@ -106,6 +142,58 @@ export class ThreadNavigator {
     }
     this.syncRunningUi(feed.activeTasks.size > 0, '');
     this.renderLists();
+  }
+
+  async forkThread(tk, anchorTaskId = '') {
+    const { api, feed, model } = this.deps;
+    const notify = (msg) => feed?.appendSystem?.(msg);
+    const idempotencyKey =
+      globalThis.crypto?.randomUUID?.() ||
+      'fork-' + String(Date.now()) + '-' + Math.random().toString(16).slice(2);
+    let r;
+    try {
+      r = await api(threadApiUrl(tk, '/fork'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          anchor_task_id: anchorTaskId,
+          idempotency_key: idempotencyKey,
+        }),
+      });
+    } catch {
+      notify('分叉失败：网络错误，请重试');
+      return null;
+    }
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data.ok) {
+      if (r.status === 409) {
+        notify('当前会话正在输出，可先停止或从历史轮次分叉');
+      } else if (r.status === 422) {
+        notify('该轮次没有完整可配对的边界，无法从此处分叉');
+      } else {
+        notify('分叉失败: ' + (data.error || String(r.status)));
+      }
+      return null;
+    }
+    if (data.thread_key && !model.byKey.has(data.thread_key)) {
+      const row = {
+        thread_key: data.thread_key,
+        title: data.title || data.thread_key,
+        custom_title: data.custom_title || data.title || '',
+        source: 'web',
+        forked_from_thread_key: tk,
+        group_id: data.group_id ?? model.byKey.get(tk)?.group_id ?? null,
+        sort_order: 0,
+        updated_at: new Date().toISOString(),
+      };
+      model.threads.unshift(row);
+      model.byKey.set(data.thread_key, row);
+    }
+    if (data.thread_key) {
+      this.navigate(data.thread_key);
+      void this.refresh();
+    }
+    return data;
   }
 
   async renameThread(tk, title) {
@@ -132,6 +220,11 @@ export class ThreadNavigator {
     this.syncTitlebar();
   }
 
+  activeList() {
+    const { doc, isMobile } = this.deps;
+    return byId(doc, isMobile?.() ? IDS.mThreadList : IDS.threadList);
+  }
+
   renderLists() {
     const { doc, sidebar, isMobile } = this.deps;
     const mobile = Boolean(isMobile?.());
@@ -141,8 +234,358 @@ export class ThreadNavigator {
       byId(doc, listId),
       byId(doc, searchId)?.value || '',
       (tk) => this.select(tk),
-      { onRename: (tk, title) => this.renameThread(tk, title) },
+      {
+        onRename: (tk, title) => this.renameThread(tk, title),
+        onFork: (tk) => this.forkThread(tk),
+        onToggleGroup: (gid) => this.toggleGroup(gid),
+        onLoadGroup: (gid) => this.loadAllGroupThreads(gid),
+        onNewInGroup: (gid) => this.newSessionInGroup(gid),
+        onMoveThread: (tk, gid, slot) =>
+          this.moveThreadToGroup(tk, gid, slot),
+        onDropNewGroup: (tk) => this.dropThreadToNewGroup(tk),
+        onSortGroup: (gid) => this.sortGroupByActivity(gid),
+        onCreateGroup: (name) => this.createGroup(name),
+        onRenameGroup: (gid, name) => this.renameGroup(gid, name),
+        onOpenThreadMenu: (tk, anchor, coords) =>
+          this.deps.groupMenu?.openForThread(tk, anchor, coords),
+        onOpenGroupMenu: (gid, anchor, coords) =>
+          this.deps.groupMenu?.openForGroup(gid, anchor, coords),
+      },
     );
+  }
+
+  async groupRequest(url, method, body) {
+    const r = await this.deps.api(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || data.ok === false) {
+      throw new Error(data.error || String(r.status));
+    }
+    return data;
+  }
+
+  revertGroupOp(opId, isSuperseded) {
+    const { model } = this.deps;
+    if (isSuperseded()) {
+      model.dropGroupOp(opId);
+      void this.refresh();
+    } else {
+      model.rollbackGroupOp(opId);
+      this.renderLists();
+    }
+  }
+
+  async loadAllGroupThreads(gid) {
+    const { api, model, sidebar } = this.deps;
+    try {
+      const r = await api(
+        '/api/threads?group_id=' + encodeURIComponent(gid) + '&limit=200',
+      );
+      if (!r.ok) {
+        return;
+      }
+      const d = await r.json();
+      model.mergeGroupThreads(gid, d.threads || []);
+      if (sidebar?.dragTk) {
+        sidebar.rerenderNow?.(this.activeList());
+      } else {
+        this.renderLists();
+      }
+    } catch {
+      return;
+    }
+  }
+
+  async resolveGroupId(gid) {
+    const { model } = this.deps;
+    const alias = model.groupAliases?.get(gid);
+    if (alias) {
+      return alias;
+    }
+    if (!gid.startsWith('tmp_')) {
+      return gid;
+    }
+    const pending = this.creatingGroups.get(gid);
+    return pending ? await pending : '';
+  }
+
+  async createGroup(name) {
+    const { model, feed } = this.deps;
+    const tempId = 'tmp_grp_' + String(Date.now());
+    const opId = model.beginGroupOp({ kind: 'create', tempId, name }, () => {
+      model.groups = model.groups.filter((g) => g.group_id !== tempId);
+      model.groupById.delete(tempId);
+    });
+    this.renderLists();
+    const task = (async () => {
+      try {
+        const data = await this.groupRequest('/api/groups', 'POST', { name });
+        if (!data.group?.group_id) {
+          throw new Error('invalid_response');
+        }
+        model.remapGroupId(tempId, data.group);
+        model.commitGroupOp(opId);
+        this.renderLists();
+        this.maybeRefreshGroups();
+        return data.group.group_id;
+      } catch (err) {
+        this.revertGroupOp(opId, () =>
+          model.hasNewerGroupOp(opId, (op) => op.tempId === tempId),
+        );
+        feed?.appendSystem('新建分组失败: ' + (err?.message || '网络错误'));
+        return '';
+      } finally {
+        this.creatingGroups.delete(tempId);
+      }
+    })();
+    this.creatingGroups.set(tempId, task);
+    return task;
+  }
+
+  async renameGroup(gid, name) {
+    const { model, feed } = this.deps;
+    const prev = model.groupById.get(gid)?.name || '';
+    gid = await this.resolveGroupId(gid);
+    if (!gid) {
+      return;
+    }
+    const opId = model.beginGroupOp({ kind: 'rename', gid, name }, () => {
+      const g = model.groupById.get(gid);
+      if (g) {
+        g.name = prev;
+      }
+    });
+    this.renderLists();
+    try {
+      await this.groupRequest(
+        '/api/groups/' + encodeURIComponent(gid),
+        'PATCH',
+        { name },
+      );
+      model.commitGroupOp(opId);
+      this.maybeRefreshGroups();
+    } catch (err) {
+      this.revertGroupOp(opId, () =>
+        model.hasNewerGroupOp(opId, (op) => op.gid === gid),
+      );
+      feed?.appendSystem('重命名分组失败: ' + (err?.message || '网络错误'));
+    }
+  }
+
+  async persistCollapsed(gid, collapsed) {
+    const { model } = this.deps;
+    gid = await this.resolveGroupId(gid);
+    if (!gid) {
+      return;
+    }
+    try {
+      await this.groupRequest(
+        '/api/groups/' + encodeURIComponent(gid),
+        'PATCH',
+        { collapsed },
+      );
+      model.clearCollapsedOverride(gid);
+      if (!collapsed) {
+        void this.refresh();
+      }
+    } catch {
+      model.clearCollapsedOverride(gid);
+      void this.refresh();
+    }
+  }
+
+  toggleGroup(gid) {
+    const { model } = this.deps;
+    const next = !model.isGroupCollapsed(gid);
+    model.previewExpanded?.delete(gid);
+    if (next) {
+      model.extraGroupThreads?.delete(gid);
+    }
+    model.setGroupCollapsedLocal(gid, next);
+    this.renderLists();
+    if (gid.startsWith('tmp_')) {
+      if (!next) {
+        void this.refresh();
+      }
+      return;
+    }
+    void this.persistCollapsed(gid, next);
+  }
+
+  async dissolveGroup(gid) {
+    const { model, feed } = this.deps;
+    const prevGroups = [...model.groups];
+    const prevById = new Map(model.groupById);
+    const prevTG = new Map(model.threadGroup);
+    const opId = model.beginGroupOp({ kind: 'dissolve', gid }, () => {
+      model.groups = prevGroups;
+      model.groupById = prevById;
+      model.threadGroup = prevTG;
+      for (const [tk, g] of prevTG) {
+        const row = model.byKey.get(tk);
+        if (row) {
+          row.group_id = g || null;
+        }
+      }
+    });
+    this.renderLists();
+    try {
+      await this.groupRequest(
+        '/api/groups/' + encodeURIComponent(gid),
+        'DELETE',
+      );
+      model.commitGroupOp(opId);
+      this.needsGroupRefresh = true;
+      this.maybeRefreshGroups();
+    } catch (err) {
+      this.revertGroupOp(opId, () =>
+        model.hasNewerGroupOp(
+          opId,
+          (op) =>
+            op.gid === gid ||
+            (op.kind === 'assign' && model.groupOf(op.tk) === gid),
+        ),
+      );
+      feed?.appendSystem('解散分组失败: ' + (err?.message || '网络错误'));
+    }
+  }
+
+  async dropThreadToNewGroup(tk) {
+    const gid = await this.createGroup('新分组');
+    if (!gid) {
+      return;
+    }
+    await this.moveThreadToGroup(tk, gid);
+    this.deps.sidebar?.beginGroupRename?.(this.activeList(), gid);
+  }
+
+  snapshotSortOrders() {
+    return new Map(
+      this.deps.model.threads.map((t) => [t.thread_key, t.sort_order || 0]),
+    );
+  }
+
+  async sortGroupByActivity(gid) {
+    const { model, feed } = this.deps;
+    const prevOrders = this.snapshotSortOrders();
+    const opId = model.beginGroupOp({ kind: 'sort_group', gid }, () => {
+      for (const [tk, so] of prevOrders) {
+        const row = model.byKey.get(tk);
+        if (row) {
+          row.sort_order = so;
+        }
+      }
+    });
+    this.renderLists();
+    try {
+      await this.groupRequest(
+        '/api/groups/' + encodeURIComponent(gid) + '/sort',
+        'POST',
+        { by: 'activity' },
+      );
+      model.commitGroupOp(opId);
+      this.needsGroupRefresh = true;
+      this.maybeRefreshGroups();
+    } catch (err) {
+      this.revertGroupOp(opId, () => false);
+      feed?.appendSystem('排序失败: ' + (err?.message || '网络错误'));
+    }
+  }
+
+  async moveThreadToGroup(tk, gid, slot = null) {
+    const { model, feed } = this.deps;
+    model.pendingNewGroup?.delete(tk);
+    if (
+      gid &&
+      (model.isGroupCollapsed(gid) || model.previewExpanded?.has(gid))
+    ) {
+      model.setGroupCollapsedLocal(gid, false);
+      if (!gid.startsWith('tmp_')) {
+        void this.persistCollapsed(gid, false);
+      }
+    }
+    const prevTG = new Map(model.threadGroup);
+    const prevCounts = new Map(
+      model.groups.map((g) => [
+        g.group_id,
+        { thread_count: g.thread_count, total_count: g.total_count },
+      ]),
+    );
+    const prevRowGid = model.byKey.get(tk)?.group_id ?? null;
+    const prevOrders = this.snapshotSortOrders();
+    const op = {
+      kind: 'assign',
+      tk,
+      gid,
+      targetKey: slot?.targetKey || null,
+      position: slot?.position || 'before',
+    };
+    const opId = model.beginGroupOp(op, () => {
+      model.threadGroup = prevTG;
+      const row = model.byKey.get(tk);
+      if (row) {
+        row.group_id = prevRowGid;
+      }
+      for (const [key, so] of prevOrders) {
+        const item = model.byKey.get(key);
+        if (item) {
+          item.sort_order = so;
+        }
+      }
+      for (const [id, counts] of prevCounts) {
+        const g = model.groupById.get(id);
+        if (g) {
+          Object.assign(g, counts);
+        }
+      }
+    });
+    this.renderLists();
+    try {
+      await this.groupRequest(threadApiUrl(tk, '/group'), 'PUT', {
+        group_id: gid || null,
+        ...(slot?.targetKey
+          ? {
+              target_thread_key: slot.targetKey,
+              position: slot.position || 'before',
+            }
+          : {}),
+      });
+      model.commitGroupOp(opId);
+      this.needsGroupRefresh = true;
+      this.maybeRefreshGroups();
+      return true;
+    } catch (err) {
+      this.revertGroupOp(opId, () =>
+        model.hasNewerGroupOp(opId, (op) => op.tk === tk),
+      );
+      feed?.appendSystem('移动到分组失败: ' + (err?.message || '网络错误'));
+      return false;
+    }
+  }
+
+  newSessionInGroup(gid) {
+    const { model } = this.deps;
+    const tk = 'web:' + String(Date.now());
+    model.noteNewThreadInGroup(tk, gid);
+    this.deps.groupMenu?.close({ restoreFocus: false });
+    this.renderLists();
+    if (!gid.startsWith('tmp_')) {
+      void this.persistCollapsed(gid, false);
+    }
+    this.select(tk);
+  }
+
+  async flushPendingGroup(tk) {
+    const { model } = this.deps;
+    const gid = model.pendingNewGroup?.get(tk);
+    if (!gid) {
+      return;
+    }
+    model.clearPendingNewThread(tk);
+    await this.moveThreadToGroup(tk, gid);
   }
 
   select(tk) {
@@ -194,8 +637,10 @@ export class ThreadNavigator {
     const { doc, feed, session, agentBar } = this.deps;
     return {
       onHistory: (data) => {
+        this.deps.onHistory?.(data);
         feed.setConnectionNotice?.('');
         feed.reset();
+        this.deps.onExecutionMode?.(data.execution_mode || 'normal');
         if (agentBar) {
           agentBar.load(data);
         }
@@ -209,6 +654,9 @@ export class ThreadNavigator {
         });
       },
       onEvent: (ev) => {
+        if (ev.kind === 'state_sync' && ev.payload?.execution_mode) {
+          this.deps.onExecutionMode?.(ev.payload.execution_mode);
+        }
         if (ev.kind === 'title_updated') {
           const tk = ev.thread_key || this.curThread;
           const row = this.deps.model.byKey.get(tk);
@@ -226,6 +674,7 @@ export class ThreadNavigator {
           agentBar.applyEvent(ev);
         }
         feed.applyEvent(ev);
+        this.deps.onEvent?.(ev);
       },
       onConnState: (text) => {
         byId(doc, IDS.connState).textContent = text;
@@ -238,22 +687,54 @@ export class ThreadNavigator {
     };
   }
 
+  pruneAbandonedGroupThread(prevTk, nextTk) {
+    const { model, composer } = this.deps;
+    if (!model.pendingNewGroup?.size) {
+      return;
+    }
+    let pruned = false;
+    for (const tk of [...model.pendingNewGroup.keys()]) {
+      if (tk === nextTk) {
+        continue;
+      }
+      const drafts = composer?.drafts;
+      const hasDraft = Boolean(
+        drafts?.saved?.get(tk)?.trim() || drafts?.failed?.get(tk)?.trim(),
+      );
+      const hasAtts = Boolean(
+        composer?.attachmentsFor?.(tk)?.length ||
+          composer?.pendingUploadCount?.(tk),
+      );
+      if (!hasDraft && !hasAtts) {
+        model.discardPendingNewThread(tk);
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      this.renderLists();
+    }
+  }
+
   open(tk) {
     const { feed, session, composer, model, agentBar } = this.deps;
+    const prevTk = this.curThread;
     this.curThread = tk;
+    this.deps.onThreadChanged?.(tk);
     writeText(STORAGE_KEYS.lastThread, tk);
     model.select(tk);
     const targetHash = '#' + encodeURIComponent(tk);
     if (location.hash !== targetHash) {
       history.replaceState(null, '', targetHash);
     }
+    this.deps.onThreadWillOpen?.(tk);
     feed.reset();
     if (agentBar) {
       agentBar.reset(tk);
     }
     this.syncTitlebar();
     composer.activateThread(tk);
-    void session.open(tk, this.sessionHandlers());
+    this.pruneAbandonedGroupThread(prevTk, tk);
+    return session.open(tk, this.sessionHandlers());
   }
 
   newSession() {

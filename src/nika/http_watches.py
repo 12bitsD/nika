@@ -1,0 +1,164 @@
+"""Owner-authenticated Watch list and control endpoints."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from .http_auth import _require_web_auth
+from .http_errors import CACHE_NO_CACHE, ERR_INVALID_JSON
+from .watches import WatchRunner, watch_wire_dict
+from .webhook_ingress import _parse_json_object, _read_bounded_body
+
+if TYPE_CHECKING:
+    from .http_app import HttpDaemonDeps
+
+_CONTROL_ACTIONS = frozenset({"pause", "resume", "cancel", "run_now"})
+_MAX_CONTROL_BYTES = 4096
+
+
+class WatchApi:
+    """HTTP handlers for /api/watches behind single-user cookie auth."""
+
+    def __init__(self, deps: HttpDaemonDeps) -> None:
+        self._deps = deps
+
+    async def list_watches(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        if self._deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        rows = await self._deps.ledger.list_watches()
+        active_id = ""
+        items: list[dict[str, object]] = []
+        for w in rows:
+            live = w.state
+            if w.lease_task_id:
+                task = await self._deps.ledger.get_task(w.lease_task_id)
+                if task is not None and task.status.value in (
+                    "queued",
+                    "running",
+                    "need_decision",
+                    "blocked",
+                ):
+                    live = task.status.value
+                    active_id = task.task_id
+            items.append(
+                {
+                    **watch_wire_dict(w),
+                    "live_status": live,
+                    "active_task_id": active_id if live != w.state else "",
+                }
+            )
+            active_id = ""
+        return JSONResponse(
+            {"watches": items}, headers={"Cache-Control": CACHE_NO_CACHE}
+        )
+
+    async def create_watch(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        if self._deps.ledger is None or self._deps.scheduler is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        body, within = await _read_bounded_body(request, 16 * 1024)
+        payload, ok = _parse_json_object(body) if within else ({}, False)
+        if not ok:
+            return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
+        name = str(payload.get("name") or "").strip()
+        goal = str(payload.get("goal") or "").strip()
+        if not name or not goal:
+            return JSONResponse(
+                {"error": "name_and_goal_required"}, status_code=400
+            )
+        wake_spec: dict[str, object] = {}
+        if payload.get("interval_sec"):
+            wake_spec["interval_sec"] = max(
+                5, int(payload["interval_sec"])
+            )
+        if payload.get("cron"):
+            wake_spec["cron"] = str(payload["cron"]).strip()
+        argv = [str(a) for a in (payload.get("check_argv") or [])]
+        check_spec = (
+            {"argv": argv[:64], "approved": True} if argv else {}
+        )
+        try:
+            watch = await self._deps.ledger.create_watch(
+                owner_thread_key="web:owner",
+                name=name,
+                goal=goal,
+                step_prompt=str(payload.get("step_prompt") or ""),
+                wake_spec=wake_spec,
+                match_expr=str(payload.get("match") or "true"),
+                until_expr=str(payload.get("until") or "false"),
+                check_spec=check_spec,
+                autonomy=str(payload.get("autonomy") or "read_only"),
+                state="sleeping",
+                next_check_at=None,
+                max_wakes=int(payload.get("max_wakes") or 0),
+                token_budget=int(payload.get("token_budget") or 0),
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        runner = self._deps.scheduler.watch_runner or WatchRunner(
+            self._deps.ledger, self._deps.scheduler
+        )
+        await runner.wake_now(watch.watch_id, "owner:create")
+        return JSONResponse({"watch": watch_wire_dict(watch)}, status_code=201)
+
+    async def control_watch(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        if self._deps.ledger is None or self._deps.scheduler is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        body, within = await _read_bounded_body(request, _MAX_CONTROL_BYTES)
+        payload, ok = _parse_json_object(body) if within else ({}, False)
+        if not ok:
+            return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
+        action = str(payload.get("action") or "").strip()
+        if action not in _CONTROL_ACTIONS:
+            return JSONResponse({"error": "invalid_action"}, status_code=400)
+        wid = request.path_params["watch_id"]
+        runner = self._deps.scheduler.watch_runner or WatchRunner(
+            self._deps.ledger, self._deps.scheduler
+        )
+        updated = await runner.control_watch(wid, action)
+        if updated is None:
+            by_sched = await self._deps.ledger.get_watch_by_schedule(wid)
+            if by_sched is not None:
+                updated = await runner.control_watch(
+                    by_sched.watch_id, action
+                )
+        if updated is None:
+            return JSONResponse({"error": "watch_not_found"}, status_code=404)
+        return JSONResponse({"watch": watch_wire_dict(updated)})
+
+    def routes(self) -> list[Route]:
+        return [
+            Route(
+                "/api/watches",
+                self.list_watches,
+                methods=["GET"],
+            ),
+            Route(
+                "/api/watches",
+                self.create_watch,
+                methods=["POST"],
+            ),
+            Route(
+                "/api/watches/{watch_id}/control",
+                self.control_watch,
+                methods=["POST"],
+            ),
+        ]

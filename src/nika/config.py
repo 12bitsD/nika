@@ -15,7 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .model_catalog import DEFAULT_CONTEXT_WINDOW
+from .model_catalog import DEFAULT_CONTEXT_WINDOW, normalize_max_output_tokens
 from .tool_compact import normalize_disclosure_mode
 
 
@@ -69,6 +69,29 @@ DEFAULT_ATTACHMENT_TTL_DAYS = 14
 DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS = 30
 DEFAULT_ASR_MODEL_ID = "whisper-1"
 DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS = 24
+# Fixed output budget for standalone eval runners; daemon providers scale
+# per model via default_max_output_tokens() up to DEFAULT_MAX_OUTPUT_TOKENS.
+DEFAULT_EVAL_MAX_TOKENS = 16_384
+DEFAULT_MAX_TOKENS = DEFAULT_EVAL_MAX_TOKENS
+DEFAULT_MIN_OUTPUT_TOKENS = 4_096
+DEFAULT_MAX_OUTPUT_TOKENS = 65_536
+DEFAULT_LOOP_OUTPUT_RESERVE = 8_192
+
+
+def default_max_output_tokens(context_window: int) -> int:
+    """Scale default output budget with context window, up to 64K."""
+    window = max(1, int(context_window))
+    return min(
+        DEFAULT_MAX_OUTPUT_TOKENS,
+        max(DEFAULT_MIN_OUTPUT_TOKENS, window // 4),
+    )
+
+
+def default_loop_output_reserve(context_window: int) -> int:
+    """Keep compaction reserve modest (<=8K, ~1/8 window) on small models."""
+    window = max(1, int(context_window))
+    floor = min(2_048, window // 2)
+    return min(DEFAULT_LOOP_OUTPUT_RESERVE, max(floor, window // 8))
 DEFAULT_MODEL_ALIAS = "fast"
 DEFAULT_LARK_CLI_CONFIG = Path("~/.lark-cli/config.json")
 DEFAULT_DEVICE_LINK_BINARY = "dl"
@@ -116,6 +139,7 @@ class ProviderEntry:
     base_url: str
     api_key_env: str
     timeout_seconds: float = 90.0
+    parameters: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -128,6 +152,7 @@ class ModelEntry:
     input_cost_per_1m: float = 0.0
     output_cost_per_1m: float = 0.0
     context_window: int = DEFAULT_CONTEXT_WINDOW
+    max_output_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -311,6 +336,11 @@ def _parse_runtime(raw: Mapping[str, Any]) -> RuntimePathsConfig:
     )
 
 
+def _provider_parameters(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    raw = cfg.get("parameters", cfg.get("default_parameters", {}))
+    return dict(raw) if isinstance(raw, Mapping) else {}
+
+
 def _parse_providers(raw: Mapping[str, Any]) -> dict[str, ProviderEntry]:
     d = ProviderEntry(name="", protocol="openai", base_url="", api_key_env="")
     return {
@@ -322,6 +352,7 @@ def _parse_providers(raw: Mapping[str, Any]) -> dict[str, ProviderEntry]:
             timeout_seconds=float(
                 cfg.get("timeout_seconds", d.timeout_seconds)
             ),
+            parameters=_provider_parameters(cfg),
         )
         for name, cfg in raw.items()
         if isinstance(cfg, Mapping)
@@ -348,6 +379,9 @@ def _parse_models(raw: Mapping[str, Any]) -> dict[str, ModelEntry]:
                     "context_window",
                     cfg.get("context_size", d.context_window),
                 )
+            ),
+            max_output_tokens=normalize_max_output_tokens(
+                cfg.get("max_output_tokens")
             ),
         )
         for alias, cfg in raw.items()

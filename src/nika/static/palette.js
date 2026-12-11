@@ -1,12 +1,17 @@
 import { isImeComposing } from './controls.js';
+import { buildFilePaletteItems } from './palette_items.js';
+import { isSlashQuery, matchSlashEntries } from './slash_skills.js';
+import { appendHighlightedText } from './find_bar.js';
 import { AGENTS, SOURCES, THEMES } from './store.js';
 
 const PLACEHOLDERS = {
+  files: '搜索当前工作区文件… (Enter 侧栏打开 · Tab 引用路径)',
   sessions: '搜索会话…',
   theme: '选择界面主题…',
   agent: '选择执行分身…',
   model: '切换当前分身模型…',
   source: '按来源筛选会话…',
+  search: '搜索全部会话与工具输出… (Esc 返回)',
   root: '搜索会话、快捷指令或命令…',
 };
 
@@ -27,10 +32,18 @@ export class CommandPalette {
       model: () => this.modelItems(),
       source: () => this.sourceItems(),
       sessions: () => this.actions.sessionItems(),
+      search: () => this.searchItems(),
       root: () => this.rootItems(),
     };
     this._modelCache = [];
     this._modelSeq = 0;
+    this._fileCache = [];
+    this._fileSeq = 0;
+    this._filesLoaded = false;
+    this._searchSeq = 0;
+    this._searchAbort = null;
+    this._searchItems = [];
+    this._searchQuery = '';
   }
 
   isOpen() {
@@ -41,6 +54,9 @@ export class CommandPalette {
     if (!this.isOpen() || !this.previousFocus) {
       this.previousFocus = this.doc.activeElement || null;
     }
+    if (mode === 'search') {
+      this.resetSearch();
+    }
     this.mode = mode;
     this.index = 0;
     this.els.overlay.classList.remove('hidden');
@@ -48,8 +64,19 @@ export class CommandPalette {
     this.els.input.placeholder = PLACEHOLDERS[mode] || PLACEHOLDERS.root;
     this.render();
     this.els.input.focus();
+    this.actions.onVisibilityChange?.();
     if (mode === 'root' || mode === 'sessions') {
       this.actions.refreshThreads();
+    }
+    if (mode === 'files') {
+      const seq = ++this._fileSeq;
+      Promise.resolve(this.actions.fileItems?.() || []).then((data) => {
+        if (this.mode === 'files' && seq === this._fileSeq) {
+          this._fileCache = Array.isArray(data) ? data : data?.files || [];
+          this._filesLoaded = true;
+          this.render();
+        }
+      });
     }
     if (mode === 'model') {
       const seq = ++this._modelSeq;
@@ -62,6 +89,87 @@ export class CommandPalette {
     }
   }
 
+  resetSearch() {
+    this._searchSeq += 1;
+    this._searchAbort?.abort();
+    this._searchAbort = null;
+    this._searchItems = [];
+    this._searchQuery = '';
+  }
+
+  searchItems() {
+    if (!this._searchQuery) {
+      return [
+        {
+          label: '输入关键词、代码符号或报错信息…',
+          hint: '全文检索',
+          run: () => {},
+        },
+      ];
+    }
+    return this._searchItems;
+  }
+
+  async searchGlobal(value) {
+    const q = String(value || '').trim();
+    if (!q) {
+      this.resetSearch();
+      this.render();
+      return;
+    }
+    const seq = ++this._searchSeq;
+    this._searchAbort?.abort();
+    const controller = new AbortController();
+    this._searchAbort = controller;
+    this._searchQuery = q;
+    let data = null;
+    try {
+      data = await this.actions.searchMessages(q, { signal: controller.signal });
+    } catch (err) {
+      if (err?.name !== 'AbortError' && seq === this._searchSeq) {
+        this._searchItems = [
+          { label: '搜索失败，请稍后重试', hint: '', run: () => {} },
+        ];
+        this.render();
+      }
+      return;
+    }
+    if (
+      seq !== this._searchSeq ||
+      this.mode !== 'search' ||
+      !this.isOpen() ||
+      this.els.input.value.trim() !== q
+    ) {
+      return;
+    }
+    const hits = Array.isArray(data?.hits) ? data.hits : [];
+    this._searchItems = this.actions.searchItems(hits, q);
+    if (!this._searchItems.length) {
+      const timedOut = data?.reason === 'timeout';
+      this._searchItems = [
+        {
+          label: timedOut
+            ? '搜索超时，请输入 ≥3 个字或缩小时间/来源范围'
+            : '没有匹配的消息或工具输出',
+          hint: timedOut ? 'timeout' : q,
+          run: () => {},
+        },
+      ];
+    } else if (data?.partial) {
+      this._searchItems.push({
+        label:
+          data?.reason === 'timeout'
+            ? '搜索超时，仅显示近期部分结果，请细化关键词'
+            : '仅显示前 ' + String(hits.length || 50) + ' 条，请细化关键词',
+        hint: 'partial',
+        isNotice: true,
+        run: () => {},
+      });
+    }
+    this.index = 0;
+    this.render();
+  }
+
   modelItems() {
     return this._modelCache.length
       ? this._modelCache
@@ -72,7 +180,10 @@ export class CommandPalette {
     if (!this.isOpen()) {
       return;
     }
+    this._searchSeq += 1;
+    this._searchAbort?.abort();
     this.els.overlay.classList.add('hidden');
+    this.actions.onVisibilityChange?.();
     const prev = this.previousFocus;
     this.previousFocus = null;
     const canRestore =
@@ -128,10 +239,29 @@ export class CommandPalette {
   }
 
   collectItems() {
+    const rawQuery = this.els.input.value.trim();
+    if (this.mode === 'files') {
+      if (!this._fileCache.length) {
+        const label = this._filesLoaded
+          ? '当前工作区暂无可搜索文件'
+          : '正在加载工作区文件…';
+        return [{ label, hint: '', run: () => {} }];
+      }
+      return buildFilePaletteItems(this._fileCache, rawQuery, {
+        onOpen: (path) => {
+          this.close();
+          this.actions.openFile?.(path);
+        },
+        onQuote: (path) => {
+          this.close();
+          this.actions.quoteFile?.(path);
+        },
+      });
+    }
     const builder = this.builders[this.mode] || this.builders.root;
-    const query = this.els.input.value.trim().toLowerCase();
+    const query = rawQuery.toLowerCase();
     const all = builder();
-    if (!query) {
+    if (!query || this.mode === 'search') {
       return all;
     }
     return all.filter((it) => {
@@ -185,7 +315,23 @@ export class CommandPalette {
     row.setAttribute('aria-selected', active ? 'true' : 'false');
     const main = this.doc.createElement('span');
     main.className = 'item-main';
-    main.textContent = item.label;
+    if (item.snippet != null) {
+      const title = this.doc.createElement('span');
+      title.className = 'item-search-title';
+      title.textContent = item.label;
+      const snip = this.doc.createElement('span');
+      snip.className = 'item-search-snippet';
+      appendHighlightedText(
+        this.doc,
+        snip,
+        item.snippet,
+        item.hl_start,
+        item.hl_end,
+      );
+      main.append(title, snip);
+    } else {
+      main.textContent = item.label;
+    }
     const hint = this.doc.createElement('span');
     hint.className = 'item-hint';
     hint.textContent = item.hint || '';
@@ -211,7 +357,14 @@ export class CommandPalette {
     }
     const key = event.key;
     if (key === 'Tab') {
+      if (event.shiftKey) {
+        return;
+      }
       event.preventDefault();
+      if (this.mode === 'files' && this.items[this.index]?.quote) {
+        this.items[this.index].quote();
+        return;
+      }
       this.els.input.focus();
     } else if (key === 'ArrowDown') {
       event.preventDefault();
@@ -240,16 +393,15 @@ export class CommandPalette {
   }
 
   updateSlash(value) {
-    const isCommand =
-      value.startsWith('/') && !value.includes('\n') && !value.includes(' ');
-    if (!isCommand) {
+    if (!isSlashQuery(value)) {
       this.hideSlash();
       return;
     }
-    const prefix = value.trim();
-    this.slashMatches = this.actions
-      .slashCommands()
-      .filter((c) => c.cmd.startsWith(prefix));
+    this.slashMatches = matchSlashEntries(
+      value,
+      this.actions.slashCommands(),
+      this.actions.slashSkills?.() || [],
+    );
     this.slashIndex = 0;
     this.renderSlash();
   }
@@ -262,7 +414,16 @@ export class CommandPalette {
       return;
     }
     menu.innerHTML = '';
+    let lastSection = '';
+    let activeRow = null;
     this.slashMatches.forEach((c, i) => {
+      if (c.section && c.section !== lastSection) {
+        const head = this.doc.createElement('div');
+        head.className = 'palette-section';
+        head.textContent = c.section;
+        menu.appendChild(head);
+        lastSection = c.section;
+      }
       const active = i === this.slashIndex;
       const row = this.doc.createElement('div');
       row.id = 'slash-opt-' + String(i);
@@ -274,18 +435,23 @@ export class CommandPalette {
       cmd.textContent = c.cmd;
       const desc = this.doc.createElement('span');
       desc.className = 'muted';
-      desc.textContent = c.desc;
+      desc.textContent = c.desc || '';
+      desc.title = c.desc || '';
       row.append(cmd, desc);
       row.onmousedown = (e) => {
         e.preventDefault();
         this.pickSlash(i);
       };
       menu.appendChild(row);
+      if (active) {
+        activeRow = row;
+      }
     });
     menu.classList.remove('hidden');
     input?.setAttribute('aria-expanded', 'true');
     const activeId = 'slash-opt-' + String(this.slashIndex);
     input?.setAttribute('aria-activedescendant', activeId);
+    activeRow?.scrollIntoView?.({ block: 'nearest' });
   }
 
   hideSlash() {
@@ -301,6 +467,11 @@ export class CommandPalette {
     if (!command) {
       return;
     }
+    if (command.kind === 'skill' && this.actions.fillComposer) {
+      this.hideSlash();
+      this.actions.fillComposer(command.cmd + ' ');
+      return;
+    }
     this.actions.clearComposer();
     command.run();
   }
@@ -312,11 +483,28 @@ export class CommandPalette {
   }
 
   handleSlashKey(event) {
+    if (isImeComposing(event)) {
+      return false;
+    }
     if (!this.slashMatches.length) {
       return false;
     }
     const key = event.key;
-    const enter = key === 'Enter' && !event.shiftKey && !isImeComposing(event);
+    if (key === 'Tab' && event.shiftKey) {
+      this.hideSlash();
+      return false;
+    }
+    if (key === 'Enter' && !event.shiftKey) {
+      const current = this.slashMatches[this.slashIndex];
+      const value = this.doc.getElementById('msgInput')?.value?.trim();
+      if (current?.kind === 'skill' && value === current.cmd) {
+        this.hideSlash();
+        return false;
+      }
+      event.preventDefault();
+      this.pickSlash(this.slashIndex);
+      return true;
+    }
     const actions = {
       ArrowDown: () => this.moveSlash(1),
       ArrowUp: () => this.moveSlash(-1),
@@ -326,11 +514,6 @@ export class CommandPalette {
         this.hideSlash();
       },
     };
-    if (enter) {
-      event.preventDefault();
-      this.pickSlash(this.slashIndex);
-      return true;
-    }
     const fn = actions[key];
     if (!fn) {
       return false;

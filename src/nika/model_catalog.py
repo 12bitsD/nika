@@ -30,6 +30,7 @@ class CatalogEntry:
     input_cost_per_1m: float = 0.0
     output_cost_per_1m: float = 0.0
     context_window: int = DEFAULT_CONTEXT_WINDOW
+    max_output_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,25 @@ def normalize_context_window(value: Any) -> int:
     return window
 
 
+def normalize_max_output_tokens(value: Any) -> int | None:
+    """Validate an optional positive integer output-token cap."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("max_output_tokens must be a positive integer")
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError("max_output_tokens must be a positive integer")
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "max_output_tokens must be a positive integer"
+        ) from exc
+    if number < 1:
+        raise ValueError("max_output_tokens must be a positive integer")
+    return number
+
+
 def validate_catalog_entry(entry: CatalogEntry) -> CatalogEntry:
     """Normalize and validate a user-supplied model definition."""
     alias = entry.alias.strip()
@@ -83,6 +103,9 @@ def validate_catalog_entry(entry: CatalogEntry) -> CatalogEntry:
         input_cost_per_1m=max(0.0, float(entry.input_cost_per_1m)),
         output_cost_per_1m=max(0.0, float(entry.output_cost_per_1m)),
         context_window=normalize_context_window(entry.context_window),
+        max_output_tokens=normalize_max_output_tokens(
+            entry.max_output_tokens
+        ),
     )
 
 
@@ -100,6 +123,7 @@ def _parse_catalog_entry(alias: str, raw: Mapping[str, Any]) -> CatalogEntry:
                 "context_window",
                 raw.get("context_size", DEFAULT_CONTEXT_WINDOW),
             ),
+            max_output_tokens=raw.get("max_output_tokens"),
         )
     )
 
@@ -118,6 +142,8 @@ def _serialize_entry(entry: CatalogEntry) -> list[str]:
         lines.append(f"input_cost_per_1m = {entry.input_cost_per_1m}")
     if entry.output_cost_per_1m:
         lines.append(f"output_cost_per_1m = {entry.output_cost_per_1m}")
+    if entry.max_output_tokens is not None:
+        lines.append(f"max_output_tokens = {entry.max_output_tokens}")
     lines.append("")
     return lines
 
@@ -259,6 +285,10 @@ class ModelCatalogStore:
                 "output_cost_per_1m": entry.output_cost_per_1m,
                 "context_window": entry.context_window,
             }
+            if entry.max_output_tokens is not None:
+                models[alias]["max_output_tokens"] = (
+                    entry.max_output_tokens
+                )
         raw["models"] = models
         if cat.default and cat.default in models:
             self._apply_default(raw, cat, base_default)

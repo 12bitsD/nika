@@ -57,6 +57,8 @@ from .feishu_text import (
     parse_post_text,
     post_nodes,
 )
+from .progress import specialist_label
+from .wish_mode import WISH_SPECIALIST
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +91,6 @@ def _state_banner(
     decision: str,
     from_specialist: str = "",
 ) -> str:
-    from .progress import specialist_label
 
     if state == StateSyncState.DECIDED:
         return _decision_banner(prefix, decision)
@@ -459,9 +460,11 @@ class FeishuStateSyncListener:
         bus: OutputEventBus,
         transport: FeishuTransport,
         ledger: NikaLedger | None = None,
+        hidden_roles: frozenset[str] = frozenset({WISH_SPECIALIST}),
     ) -> None:
         self._bus = bus
         self._transport = transport
+        self._hidden_roles = hidden_roles | {WISH_SPECIALIST}
         bus_ledger = getattr(bus, "_ledger", None)
         self._ledger = ledger or (
             bus_ledger if isinstance(bus_ledger, NikaLedger) else None
@@ -536,6 +539,7 @@ class FeishuStateSyncListener:
         return [
             (str(t.specialist), t.status.value, str(t.specialist) == focus)
             for t in await self._ledger.get_card_agents(tk)
+            if str(t.specialist) not in self._hidden_roles
         ]
 
     async def _roster_for(

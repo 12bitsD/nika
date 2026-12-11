@@ -1,10 +1,13 @@
 import { ComposerDrafts } from './drafts.js';
 import { icon, setIconText } from './icons.js';
+import { MentionController } from './mentions.js';
 import { SlashCommandRouter } from './slash_commands.js';
 import {
   STORAGE_KEYS,
+  readSendMode,
   readText,
   threadApiUrl,
+  writeSendMode,
   writeText,
 } from './store.js';
 
@@ -23,14 +26,50 @@ export class ComposerController {
     this.wsInput = doc.getElementById('wsInput');
     this.mWsInput = doc.getElementById('mWsInput');
     this.fileInput = doc.getElementById('fileInput');
+    this.modeToggle = doc.getElementById('sendModeToggle');
+    this.sendMode = readSendMode();
+    this.syncSendModeUi();
     this.pendingByThread = new Map();
     this.uploadingByThread = new Map();
     this.drafts = new ComposerDrafts();
     this.submitting = new Set();
     this.uploads = new Map();
     this.slash = new SlashCommandRouter(this, this.hooks);
+    this._mentionPrevSpec = null;
+    this._mentionAgent = null;
+    this._mentionSending = 0;
+    this.mention = new MentionController(doc, this, this.hooks);
     this.workspace = readText(STORAGE_KEYS.workspace, '');
     this.updateWsUi();
+  }
+
+  setSendMode(mode, persist = true) {
+    this.sendMode = persist ? writeSendMode(mode) : (mode === 'queue' ? 'queue' : 'steer');
+    this.syncSendModeUi();
+    return this.sendMode;
+  }
+
+  toggleSendMode() {
+    return this.setSendMode(this.sendMode === 'queue' ? 'steer' : 'queue');
+  }
+
+  oppositeSendMode() {
+    return this.sendMode === 'queue' ? 'steer' : 'queue';
+  }
+
+  syncSendModeUi() {
+    const btn = this.modeToggle;
+    if (!btn) {
+      return;
+    }
+    const isQueue = this.sendMode === 'queue';
+    btn.textContent = isQueue ? '排队' : '插话';
+    btn.dataset.mode = this.sendMode;
+    btn.setAttribute('aria-pressed', isQueue ? 'true' : 'false');
+    btn.classList.toggle('is-queue', isQueue);
+    const other = isQueue ? '插话' : '排队';
+    btn.title = '当前：' + (isQueue ? '排队（等当前任务收尾执行）' : '插话（立即注入）')
+      + ' · Enter 发送，Cmd/Ctrl+Enter 切换为' + other + '发送';
   }
 
   get specialist() {
@@ -38,14 +77,16 @@ export class ComposerController {
   }
 
   setSpecialist(spec) {
-    this.specSel.value = spec || '';
-    this.mSpecSel.value = spec || '';
+    const role = spec || 'main';
+    this.specSel.value = role;
+    this.mSpecSel.value = role;
   }
 
   setWorkspace(repo) {
     this.workspace = repo || '';
     writeText(STORAGE_KEYS.workspace, this.workspace);
     this.updateWsUi();
+    this.mention?.onWorkspaceChange();
   }
 
   updateWsUi() {
@@ -93,6 +134,31 @@ export class ComposerController {
     this.setInputValue('');
   }
 
+  insertTextAtCursor(snippet) {
+    const el = this.input;
+    if (!el) {
+      return;
+    }
+    const cur = String(el.value || '');
+    const start = typeof el.selectionStart === 'number' ? el.selectionStart : cur.length;
+    const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : cur.length;
+    const before = cur.slice(0, start);
+    const after = cur.slice(end);
+    const padBefore = before && !before.endsWith('\n') && !before.endsWith(' ') ? ' ' : '';
+    const padAfter = after && !after.startsWith('\n') && !after.startsWith(' ') ? ' ' : '';
+    const text = padBefore + snippet + padAfter;
+    if (typeof el.setRangeText === 'function') {
+      el.setRangeText(text, start, end, 'end');
+    } else {
+      el.value = before + text + after;
+      const caret = start + text.length;
+      el.selectionStart = caret;
+      el.selectionEnd = caret;
+    }
+    this.updateChrome();
+    this.focus();
+  }
+
   updateChrome() {
     const input = this.input;
     input.style.height = 'auto';
@@ -104,10 +170,14 @@ export class ComposerController {
       this.doc.activeElement === input || input.value.length > 0;
     this.cursor.classList.toggle('hidden', hideCursor);
     input.parentNode?.classList.toggle('is-idle-empty', !hideCursor);
-    this.hooks.onSlashInput(input.value);
+    const mentionOwns = Boolean(this.mention?.syncTrigger());
+    if (!mentionOwns) {
+      this.hooks.onSlashInput(input.value);
+    }
   }
 
   applyStarter(starter) {
+    this.mention?.resetForThread();
     this.hooks.closePalette();
     const hasDraft = Boolean(this.input.value.trim());
     if (this.hooks.hasTurns() || hasDraft) {
@@ -251,12 +321,16 @@ export class ComposerController {
     }
   }
 
-  messageBody(text, atts) {
+  messageBody(text, atts, sendMode = '') {
+    const mode = sendMode === 'queue' || sendMode === 'steer'
+      ? sendMode
+      : this.sendMode;
     return {
       text,
-      specialist: this.specSel.value || null,
+      specialist: this.specialist,
       workspace: this.workspace || null,
       attachment_ids: atts.map((a) => a.attachment_id),
+      send_mode: mode,
     };
   }
 
@@ -281,7 +355,9 @@ export class ComposerController {
   }
 
   activateThread(threadKey) {
-    this.setInputValue(this.drafts.switchTo(threadKey, this.input.value));
+    const next = this.drafts.switchTo(threadKey, this.input.value);
+    this.mention?.resetForThread();
+    this.setInputValue(next);
     this.renderAtts(threadKey);
   }
 
@@ -325,12 +401,25 @@ export class ComposerController {
     this.failDraft({ threadKey, text, message: msg });
   }
 
-  async submit(threadKey, isCurrent) {
+  async submit(threadKey, isCurrent, sendModeOverride = '') {
+    this.mention?.hide();
     if (this.submitting.has(threadKey)) {
       return;
     }
     const text = this.input.value.trim();
     if (text.startsWith('/')) {
+      if (this.hooks.slashSkillsReady) {
+        this.submitting.add(threadKey);
+        try {
+          await this.hooks.slashSkillsReady();
+          const m = /^\/([a-z0-9][a-z0-9_-]*)(?:\s|$)/i.exec(text);
+          if (m && this.hooks.slashSkillsEnsure) {
+            await this.hooks.slashSkillsEnsure(m[1]);
+          }
+        } finally {
+          this.submitting.delete(threadKey);
+        }
+      }
       const slash = this.slash.execute(text);
       if (slash) {
         if (slash === 'handled') {
@@ -340,32 +429,49 @@ export class ComposerController {
       }
     }
     this.submitting.add(threadKey);
+    const sentAgent = this._mentionAgent;
+    const sentPrevSpec = this._mentionPrevSpec;
     try {
       await this.uploads.get(threadKey);
       const atts = this.attachmentsFor(threadKey);
       if (!text && !atts.length) {
         return;
       }
-      this.clearDraftIfUnchanged(text, isCurrent);
-      const res = await this.postMessage(
-        threadKey,
-        this.messageBody(text, atts),
-      );
+      const resolvedMode = sendModeOverride === 'queue' || sendModeOverride === 'steer'
+        ? sendModeOverride
+        : this.sendMode;
+      const body = this.messageBody(text, atts, resolvedMode);
+      this._mentionSending += 1;
+      let res;
+      try {
+        this.clearDraftIfUnchanged(text, isCurrent);
+        if (sentAgent && !this.mention?.hasAgentToken()) {
+          this._mentionPrevSpec = null;
+          this._mentionAgent = null;
+        }
+        res = await this.postMessage(threadKey, body);
+      } finally {
+        this._mentionSending -= 1;
+      }
       if (!res.accepted) {
         this.handleRejectedSend(res, threadKey, text, isCurrent);
+        this.mention?.restoreFailedRouting(sentAgent, sentPrevSpec);
         return;
       }
-      this.afterSend({ threadKey, isCurrent, text, atts, data: res.data });
-      this.hooks.onSettled();
+      this.afterSend({
+        threadKey, isCurrent, text, atts, data: res.data, sendMode: resolvedMode,
+      });
+      this.hooks.onSettled(threadKey);
     } catch (err) {
       const msg = '发送失败: 网络错误；草稿和附件已保留';
       this.failDraft({ threadKey, text, message: msg });
+      this.mention?.restoreFailedRouting(sentAgent, sentPrevSpec);
     } finally {
       this.submitting.delete(threadKey);
     }
   }
 
-  afterSend({ threadKey, isCurrent, text, atts, data }) {
+  afterSend({ threadKey, isCurrent, text, atts, data, sendMode = '' }) {
     const sentIds = new Set(atts.map((a) => a.attachment_id));
     const rest = this.attachmentsFor(threadKey).filter((a) => {
       return !sentIds.has(a.attachment_id);
@@ -376,7 +482,10 @@ export class ComposerController {
     }
     const fallback = text || atts.map((a) => a.filename).join(', ');
     const label = data.steered && data.text ? data.text : fallback;
-    this.hooks.onSent(label, Boolean(data.steered), data.task_id);
+    this.hooks.onSent(label, Boolean(data.steered), data.task_id, {
+      queued: Boolean(data.queued),
+      sendMode,
+    });
     this.renderAtts(threadKey);
   }
 }

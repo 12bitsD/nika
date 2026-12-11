@@ -12,9 +12,11 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import difflib
 import math
 import os
 import re
+import shlex
 import shutil
 import stat
 import tempfile
@@ -226,6 +228,105 @@ def write_text_atomic(target: Path, content: str) -> None:
         raise
 
 
+_DIFF_MAX_BYTES = 128 * 1024
+_DIFF_PREVIEW_LINES = 200
+_DIFF_OFFLOAD_BYTES = 8 * 1024
+
+
+def _truncated_edit_metadata(target: Path) -> dict[str, Any]:
+    return {
+        "path": str(target),
+        "diff": "",
+        "diff_truncated": True,
+        "added_lines": 0,
+        "removed_lines": 0,
+        "stats_truncated": True,
+    }
+
+
+def _over_diff_byte_cap(text: str) -> bool:
+    if len(text) > _DIFF_MAX_BYTES:
+        return True
+    if text.isascii():
+        return False
+    return len(text.encode("utf-8", errors="surrogatepass")) > _DIFF_MAX_BYTES
+
+
+def _count_line_changes(
+    before: list[str], after: list[str]
+) -> tuple[int, int]:
+    matcher = difflib.SequenceMatcher(None, before, after, autojunk=True)
+    added = 0
+    removed = 0
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag in ("replace", "delete"):
+            removed += i2 - i1
+        if tag in ("replace", "insert"):
+            added += j2 - j1
+    return added, removed
+
+
+def _edit_metadata(
+    target: Path, before_text: str | None, after_text: str | None
+) -> dict[str, Any]:
+    """Build a bounded unified diff plus exact +/- line counts for Studio."""
+    if (
+        before_text is None
+        or after_text is None
+        or _over_diff_byte_cap(before_text)
+        or _over_diff_byte_cap(after_text)
+    ):
+        return _truncated_edit_metadata(target)
+    before_lines = before_text.splitlines(keepends=True)
+    after_lines = after_text.splitlines(keepends=True)
+    added, removed = _count_line_changes(before_lines, after_lines)
+    kept: list[str] = []
+    truncated = False
+    stream = difflib.unified_diff(
+        before_lines,
+        after_lines,
+        fromfile=f"a/{target.name}",
+        tofile=f"b/{target.name}",
+        n=3,
+    )
+    for line in stream:
+        if len(kept) < _DIFF_PREVIEW_LINES:
+            kept.append(line)
+        else:
+            truncated = True
+            break
+    if truncated:
+        kept.append("\n… [diff truncated]\n")
+    return {
+        "path": str(target),
+        "diff": "".join(kept),
+        "diff_truncated": truncated,
+        "added_lines": added,
+        "removed_lines": removed,
+        "stats_truncated": False,
+    }
+
+
+def _read_before_write(target: Path) -> str | None:
+    if not target.is_file():
+        return ""
+    try:
+        if target.stat().st_size > _DIFF_MAX_BYTES:
+            return None
+        return target.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+async def _edit_metadata_async(
+    target: Path, before: str | None, after: str | None
+) -> dict[str, Any]:
+    size = (len(before or "")) + (len(after or ""))
+    if size > _DIFF_OFFLOAD_BYTES:
+        return await asyncio.to_thread(_edit_metadata, target, before, after)
+    return _edit_metadata(target, before, after)
+
+
 def _apply_edit(target: Path, old_text: str, new_text: str) -> Completed:
     """Replace an exact unique block in target; fail if missing or ambiguous."""
     if not target.is_file():
@@ -238,33 +339,9 @@ def _apply_edit(target: Path, old_text: str, new_text: str) -> Completed:
         return Completed(
             f"old_text matched {occurrences} times; add context", is_error=True
         )
-    write_text_atomic(target, content.replace(old_text, new_text, 1))
+    updated = content.replace(old_text, new_text, 1)
+    write_text_atomic(target, updated)
     return Completed(f"Edited {target}")
-
-
-def apply_batch_edit(
-    target: Path, edits: Sequence[Mapping[str, Any]]
-) -> Completed:
-    """Atomically apply multiple sequential replacements to one file."""
-    if not target.is_file():
-        return Completed(f"File not found: {target}", is_error=True)
-    if not edits:
-        return Completed("edits must be a non-empty list", is_error=True)
-    body = target.read_text(encoding="utf-8")
-    for idx, item in enumerate(edits):
-        old = str(item.get("old_text", ""))
-        new = str(item.get("new_text", ""))
-        count = body.count(old) if old else 0
-        if count == 0:
-            return Completed(f"edit[{idx}] old_text not found", is_error=True)
-        if count > 1:
-            return Completed(
-                f"edit[{idx}] old_text matched {count} times; add context",
-                is_error=True,
-            )
-        body = body.replace(old, new, 1)
-    write_text_atomic(target, body)
-    return Completed(f"Applied {len(edits)} edits to {target}")
 
 
 _PRUNED_WALK_DIRS = frozenset(
@@ -440,6 +517,81 @@ def _bash_executable() -> str:
     )
 
 
+_GIT_PLAN_OVERRIDES = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "diff.external=",
+    "-c",
+    "color.ui=false",
+)
+
+
+def _minimal_plan_env(clean_env: Mapping[str, str]) -> dict[str, str]:
+    """Minimal non-inheriting environment that blocks repo/env config RCE."""
+    raw_path = str(clean_env.get("PATH") or "/usr/local/bin:/usr/bin:/bin")
+    safe_parts = [
+        p
+        for p in raw_path.split(os.pathsep)
+        if Path(p).is_absolute() and ".." not in Path(p).parts
+    ]
+    return {
+        "PATH": os.pathsep.join(safe_parts) or "/usr/bin:/bin",
+        "HOME": str(clean_env.get("HOME") or Path.home()),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TERM": "dumb",
+        "NO_COLOR": "1",
+        "RG_NO_CONFIG": "1",
+        "GREP_OPTIONS": "",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_COUNT": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_PAGER": "cat",
+        "PAGER": "cat",
+    }
+
+
+async def run_plan_readonly_command(
+    command: str,
+    cwd: Path,
+    clean_env: Mapping[str, str],
+    limit: _BashLimit,
+) -> ToolOutcome:
+    """Execute a Plan-Mode read-only command WITHOUT invoking any shell."""
+    from .plan_mode import classify_plan_bash
+
+    allowed, reason = classify_plan_bash(command)
+    if not allowed:
+        return Completed(reason, is_error=True)
+    argv = shlex.split(command, posix=True)
+    if argv and argv[0].rsplit("/", 1)[-1] == "git":
+        argv = [argv[0], *_GIT_PLAN_OVERRIDES, *argv[1:]]
+    env = _minimal_plan_env(clean_env)
+    result = await run_bounded_process(
+        argv,
+        cwd=cwd,
+        env=env,
+        max_seconds=min(limit.timeout, 30.0),
+        cancel=limit.cancel,
+    )
+    if result.cancelled:
+        return Cancelled(
+            settled=True, partial_content="Command cancelled; pgid killed"
+        )
+    if result.timed_out:
+        return Completed(
+            f"Command timed out after {limit.timeout}s (process group killed)",
+            is_error=True,
+        )
+    return _decode_bash_result(result)
+
+
 async def _run_bash_command(
     command: str,
     cwd: Path,
@@ -493,34 +645,6 @@ EDIT_SPEC = ToolSpec(
             "new_text": {"type": "string"},
         },
         "required": ["path", "old_text", "new_text"],
-        "additionalProperties": False,
-    },
-    mode=ToolExecutionMode.EXCLUSIVE,
-    effect=ToolEffect.NON_IDEMPOTENT,
-)
-
-BATCH_EDIT_SPEC = ToolSpec(
-    name="batch_edit",
-    description="单次原子应用多段 old_text/new_text 替换到同一工作区文件",
-    parameters={
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "minLength": 1},
-            "edits": {
-                "type": "array",
-                "minItems": 1,
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "old_text": {"type": "string", "minLength": 1},
-                        "new_text": {"type": "string"},
-                    },
-                    "required": ["old_text", "new_text"],
-                    "additionalProperties": False,
-                },
-            },
-        },
-        "required": ["path", "edits"],
         "additionalProperties": False,
     },
     mode=ToolExecutionMode.EXCLUSIVE,
@@ -605,7 +729,9 @@ class _WorkspaceToolSet:
         ident = self._runtime.get_identity(session_id)
         return ident.task_id if ident is not None else ""
 
-    def write(self, args: Mapping[str, Any], ctx: ToolContext) -> Completed:
+    async def write(
+        self, args: Mapping[str, Any], ctx: ToolContext
+    ) -> Completed:
         roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
         target = resolve_write_path(
             str(args["path"]), roots, self._mount.denied_write_roots
@@ -613,13 +739,18 @@ class _WorkspaceToolSet:
         journal = self._runtime.write_journal
         task_id = self._journal_task_id(ctx.session_id)
         journal.capture_before(task_id, target)
+        before = _read_before_write(target)
+        after = str(args["content"])
         target.parent.mkdir(parents=True, exist_ok=True)
-        raw = str(args["content"]).encode("utf-8")
+        raw = after.encode("utf-8")
         target.write_bytes(raw)
         journal.record_after(task_id, target, data=raw)
-        return Completed(f"Wrote {target}")
+        meta = await _edit_metadata_async(target, before, after)
+        return Completed(f"Wrote {target}", structured={"edit": meta})
 
-    def edit(self, args: Mapping[str, Any], ctx: ToolContext) -> Completed:
+    async def edit(
+        self, args: Mapping[str, Any], ctx: ToolContext
+    ) -> Completed:
         roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
         target = resolve_write_path(
             str(args["path"]), roots, self._mount.denied_write_roots
@@ -627,11 +758,17 @@ class _WorkspaceToolSet:
         journal = self._runtime.write_journal
         task_id = self._journal_task_id(ctx.session_id)
         journal.capture_before(task_id, target)
+        if not target.is_file():
+            return Completed(f"File not found: {target}", is_error=True)
+        before = target.read_text(encoding="utf-8")
         result = _apply_edit(
             target, str(args["old_text"]), str(args["new_text"])
         )
         if not result.is_error:
             journal.record_after(task_id, target)
+            after = target.read_text(encoding="utf-8")
+            meta = await _edit_metadata_async(target, before, after)
+            return Completed(result.content, structured={"edit": meta})
         return result
 
     async def grep(
@@ -688,6 +825,37 @@ class _WorkspaceToolSet:
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
         limit = _BashLimit(cancel=ctx.cancel, timeout=timeout)
+        ledger = getattr(self._runtime, "watch_ledger", None) or getattr(
+            self._runtime, "plan_ledger", None
+        )
+        if ledger is not None:
+            import tempfile
+
+            from .plan_mode import is_session_in_plan
+            from .watch_guard import isolated_watch_env, resolve_session_watch
+
+            _, watch_autonomy = await resolve_session_watch(
+                ledger, self._runtime, ctx.session_id
+            )
+            readonly = watch_autonomy == "read_only" or await is_session_in_plan(
+                ledger, self._runtime, ctx.session_id
+            )
+            if watch_autonomy in ("read_only", "pr_only"):
+                with tempfile.TemporaryDirectory(
+                    prefix="nika-watch-gh-"
+                ) as gh_dir:
+                    env = isolated_watch_env(self._env, gh_dir)
+                    if readonly:
+                        return await run_plan_readonly_command(
+                            str(args["command"]), cwd, env, limit
+                        )
+                    return await _run_bash_command(
+                        str(args["command"]), cwd, env, limit
+                    )
+            if readonly:
+                return await run_plan_readonly_command(
+                    str(args["command"]), cwd, self._env, limit
+                )
         return await _run_bash_command(
             str(args["command"]), cwd, self._env, limit
         )

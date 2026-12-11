@@ -1,0 +1,449 @@
+import { isPreviewablePath } from './artifact_preview.js';
+import { STORAGE_KEYS, readText, writeText } from './store.js';
+
+const MAX_DIFF_ROWS = 1500;
+
+export function parseUnifiedDiff(patch) {
+  const hunks = [];
+  let cur = null;
+  let oldLn = 0;
+  let newLn = 0;
+  const lines = String(patch || '').split('\n');
+  for (const line of lines) {
+    const m = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (m) {
+      oldLn = Number(m[1]);
+      newLn = Number(m[2]);
+      cur = { header: line, oldStart: oldLn, newStart: newLn, rows: [] };
+      hunks.push(cur);
+      continue;
+    }
+    if (!cur) {
+      continue;
+    }
+    if (line.startsWith('+')) {
+      cur.rows.push({ type: 'add', oldLn: null, newLn: newLn++, text: line.slice(1) });
+    } else if (line.startsWith('-')) {
+      cur.rows.push({ type: 'del', oldLn: oldLn++, newLn: null, text: line.slice(1) });
+    } else if (line.startsWith(' ')) {
+      cur.rows.push({
+        type: 'ctx', oldLn: oldLn++, newLn: newLn++, text: line.slice(1),
+      });
+    } else if (line.startsWith('\\')) {
+      cur.rows.push({ type: 'meta', oldLn: null, newLn: null, text: line });
+    }
+  }
+  return hunks;
+}
+
+export function pairSideBySide(hunks) {
+  const out = [];
+  for (const hunk of hunks || []) {
+    out.push({ type: 'hunk', left: null, right: null, header: hunk.header });
+    const rows = hunk.rows || [];
+    let i = 0;
+    while (i < rows.length) {
+      const row = rows[i];
+      if (row.type === 'del') {
+        const dels = [];
+        const adds = [];
+        while (i < rows.length && rows[i].type === 'del') {
+          dels.push(rows[i++]);
+        }
+        while (i < rows.length && rows[i].type === 'add') {
+          adds.push(rows[i++]);
+        }
+        const n = Math.max(dels.length, adds.length);
+        for (let k = 0; k < n; k++) {
+          const d = dels[k];
+          const a = adds[k];
+          out.push({
+            type: d && a ? 'mod' : d ? 'del' : 'add',
+            left: d ? { ln: d.oldLn, text: d.text } : null,
+            right: a ? { ln: a.newLn, text: a.text } : null,
+          });
+        }
+        continue;
+      }
+      if (row.type === 'add') {
+        out.push({
+          type: 'add', left: null, right: { ln: row.newLn, text: row.text },
+        });
+      } else if (row.type === 'ctx') {
+        out.push({
+          type: 'ctx',
+          left: { ln: row.oldLn, text: row.text },
+          right: { ln: row.newLn, text: row.text },
+        });
+      }
+      i += 1;
+    }
+  }
+  return out;
+}
+
+function el(doc, tag, cls, text) {
+  const node = doc.createElement(tag);
+  if (cls) {
+    node.className = cls;
+  }
+  if (text !== undefined) {
+    node.textContent = text;
+  }
+  return node;
+}
+
+function actionBtn(doc, label, attr, value = '') {
+  const btn = el(doc, 'button', 'btn subtle sm', label);
+  btn.type = 'button';
+  btn.setAttribute(attr, value);
+  return btn;
+}
+
+function branchLabel(status) {
+  if (!status?.is_repo) {
+    return '';
+  }
+  const name = status.detached
+    ? 'detached @' + String(status.head || '').slice(0, 7)
+    : status.branch || 'HEAD';
+  const unborn = status.unborn ? 'unborn · ' : '';
+  const ab =
+    (status.ahead ? ' ↑' + status.ahead : '') +
+    (status.behind ? ' ↓' + status.behind : '');
+  return unborn + name + ab;
+}
+
+export class ChangesPanelController {
+  constructor(
+    doc,
+    root,
+    { api, onOpenFile, onPreviewFile, onPromptAgent, onConfirmRollback } = {},
+  ) {
+    this.onPreviewFile = onPreviewFile;
+    this.doc = doc;
+    this.root = root;
+    this.api = api;
+    this.onOpenFile = onOpenFile;
+    this.onPromptAgent = onPromptAgent;
+    this.onConfirmRollback = onConfirmRollback;
+    this.mode = readText(STORAGE_KEYS.diffMode, 'unified') === 'side'
+      ? 'side'
+      : 'unified';
+    this.status = null;
+    this.touched = [];
+    this.commits = [];
+    this.diffPath = '';
+    this.diffData = null;
+    this._listGen = 0;
+    this._diffGen = 0;
+    this._touchedSeq = 0;
+    this._bind();
+  }
+
+  clear() {
+    this._listGen += 1;
+    this._diffGen += 1;
+    this._touchedSeq = 0;
+    this.status = null;
+    this.touched = [];
+    this.commits = [];
+    this.diffPath = '';
+    this.diffData = null;
+  }
+
+  async refresh({ force = false } = {}) {
+    const gen = ++this._listGen;
+    if (force) {
+      this.api?.invalidate();
+      this._touchedSeq = 0;
+    }
+    const afterSeq = this._touchedSeq;
+    const [status, touched, log] = await Promise.all([
+      this.api?.gitStatus({ refresh: force }),
+      this.api?.touched(afterSeq),
+      this.api?.gitLog({ limit: 15 }),
+    ]);
+    if (gen !== this._listGen) {
+      return;
+    }
+    this.status = status || { available: false, is_repo: false };
+    const incoming = touched?.files || [];
+    if (!afterSeq) {
+      this.touched = incoming;
+    } else if (incoming.length) {
+      const byPath = new Map(this.touched.map((f) => [f.path, f]));
+      for (const f of incoming) {
+        byPath.set(f.path, { ...byPath.get(f.path), ...f });
+      }
+      this.touched = [...byPath.values()].sort(
+        (a, b) => (b.last_seq || 0) - (a.last_seq || 0),
+      );
+    }
+    if (touched?.latest_seq) {
+      this._touchedSeq = Math.max(this._touchedSeq, touched.latest_seq);
+    }
+    this.commits = log?.commits || [];
+    this.render();
+  }
+
+  async openDiff(path, { staged = false } = {}) {
+    const gen = ++this._diffGen;
+    this.diffPath = path;
+    this.diffData = null;
+    this.render();
+    let data = await this.api?.gitDiff(path, { staged });
+    if (!staged && data && !data.patch && this._stagedOnly(path)) {
+      data = await this.api?.gitDiff(path, { staged: true });
+    }
+    if (gen !== this._diffGen) {
+      return;
+    }
+    this.diffData = data;
+    this.render();
+  }
+
+  _stagedOnly(path) {
+    const hit = (this.status?.files || []).find((f) => f.path === path);
+    return Boolean(hit?.staged && !hit?.unstaged);
+  }
+
+  _renderDiff(box) {
+    if (!this.diffPath) {
+      return;
+    }
+    const wrap = el(this.doc, 'div', 'diff-box');
+    const head = el(this.doc, 'div', 'diff-head');
+    head.append(
+      el(this.doc, 'span', 'diff-path', this.diffPath),
+      actionBtn(this.doc, '打开文件', 'data-diff-open', this.diffPath),
+      actionBtn(this.doc, '关闭', 'data-diff-close'),
+    );
+    wrap.appendChild(head);
+    if (!this.diffData) {
+      wrap.appendChild(el(this.doc, 'div', 'ws-empty', '正在加载 diff…'));
+      box.appendChild(wrap);
+      return;
+    }
+    if (this.diffData.error) {
+      wrap.appendChild(
+        el(this.doc, 'div', 'ws-empty', '无法读取该文件的 diff（受保护或二进制文件）。'),
+      );
+      box.appendChild(wrap);
+      return;
+    }
+    if (this.diffData.binary) {
+      wrap.appendChild(el(this.doc, 'div', 'ws-empty', '二进制文件改动，暂不支持文本预览。'));
+      box.appendChild(wrap);
+      return;
+    }
+    const hunks = parseUnifiedDiff(this.diffData.patch || '');
+    if (!hunks.length) {
+      wrap.appendChild(el(this.doc, 'div', 'ws-empty', '该文件暂无文本 diff。'));
+      box.appendChild(wrap);
+      return;
+    }
+    const body = el(this.doc, 'div', 'diff-body');
+    let count = 0;
+    if (this.mode === 'side') {
+      for (const row of pairSideBySide(hunks)) {
+        if (count++ >= MAX_DIFF_ROWS) {
+          break;
+        }
+        if (row.type === 'hunk') {
+          body.appendChild(el(this.doc, 'div', 'diff-hunk', row.header));
+          continue;
+        }
+        const line = el(this.doc, 'div', 'diff-pair ' + row.type);
+        const left = el(this.doc, 'div', 'diff-cell ' + (row.left ? row.type : 'empty'));
+        left.append(
+          el(this.doc, 'span', 'diff-ln', row.left ? String(row.left.ln) : ''),
+          el(this.doc, 'code', 'diff-text', row.left ? row.left.text : ''),
+        );
+        const right = el(this.doc, 'div', 'diff-cell ' + (row.right ? row.type : 'empty'));
+        right.append(
+          el(this.doc, 'span', 'diff-ln', row.right ? String(row.right.ln) : ''),
+          el(this.doc, 'code', 'diff-text', row.right ? row.right.text : ''),
+        );
+        line.append(left, right);
+        body.appendChild(line);
+      }
+    } else {
+      for (const hunk of hunks) {
+        body.appendChild(el(this.doc, 'div', 'diff-hunk', hunk.header));
+        for (const row of hunk.rows) {
+          if (count++ >= MAX_DIFF_ROWS) {
+            break;
+          }
+          const sign = row.type === 'add' ? '+' : row.type === 'del' ? '-' : ' ';
+          const line = el(this.doc, 'div', 'diff-row ' + row.type);
+          line.append(
+            el(this.doc, 'span', 'diff-ln', row.oldLn ? String(row.oldLn) : ''),
+            el(this.doc, 'span', 'diff-ln', row.newLn ? String(row.newLn) : ''),
+            el(this.doc, 'code', 'diff-text', sign + row.text),
+          );
+          body.appendChild(line);
+        }
+      }
+    }
+    if (count >= MAX_DIFF_ROWS || this.diffData.truncated) {
+      body.appendChild(
+        el(this.doc, 'div', 'diff-trunc muted', 'diff 较长，已截断预览（可在文件中查看完整内容）。'),
+      );
+    }
+    wrap.appendChild(body);
+    box.appendChild(wrap);
+  }
+
+  render() {
+    if (!this.root) {
+      return;
+    }
+    const st = this.status || {};
+    const frag = this.doc.createDocumentFragment
+      ? this.doc.createDocumentFragment()
+      : el(this.doc, 'div');
+
+    const head = el(this.doc, 'div', 'chg-head');
+    const pill = el(this.doc, 'span', 'chg-branch', branchLabel(st) || '工作区');
+    const modeBtn = actionBtn(
+      this.doc, this.mode === 'side' ? '并排' : '统一', 'data-chg-mode',
+    );
+    const refreshBtn = actionBtn(this.doc, '刷新', 'data-chg-refresh');
+    head.append(pill, modeBtn, refreshBtn);
+    frag.appendChild(head);
+
+    if (st.available === false) {
+      frag.appendChild(
+        el(this.doc, 'div', 'ws-empty', '当前会话未绑定工作区，可在输入框用 /ws <仓库名> 指定。'),
+      );
+      this.root.replaceChildren(frag);
+      return;
+    }
+    if (st.degraded) {
+      frag.appendChild(
+        el(this.doc, 'div', 'ws-notice', '仓库 Git 元数据含自定义配置或指向外部目录，已停用只读 Git 预览。'),
+      );
+    } else if (!st.is_repo) {
+      frag.appendChild(
+        el(this.doc, 'div', 'ws-notice', '当前工作区不是 Git 仓库（仍可使用文件树与代码查看）。'),
+      );
+    }
+
+    const touchedSec = el(this.doc, 'details', 'chg-sec');
+    touchedSec.open = true;
+    touchedSec.appendChild(
+      el(this.doc, 'summary', 'chg-summary', '本会话触碰 (' + this.touched.length + ')'),
+    );
+    if (!this.touched.length) {
+      touchedSec.appendChild(el(this.doc, 'div', 'ws-empty sm', '本会话暂未修改文件。'));
+    }
+    for (const item of this.touched.slice(0, 50)) {
+      const row = el(this.doc, 'div', 'chg-row' + (item.exists ? '' : ' is-deleted'));
+      const open = el(this.doc, 'button', 'chg-file', item.path);
+      open.type = 'button';
+      open.setAttribute('data-chg-open-file', item.path);
+      row.appendChild(open);
+      for (const spec of item.specialists || []) {
+        row.appendChild(el(this.doc, 'span', 'chg-chip', spec));
+      }
+      if (item.exists && isPreviewablePath(item.path) && this.onPreviewFile) {
+        row.appendChild(actionBtn(this.doc, '预览', 'data-chg-preview', item.path));
+      }
+      touchedSec.appendChild(row);
+    }
+    frag.appendChild(touchedSec);
+
+    const files = st.files || [];
+    const gitSec = el(this.doc, 'details', 'chg-sec');
+    gitSec.open = true;
+    gitSec.appendChild(
+      el(this.doc, 'summary', 'chg-summary', '工作区改动 (' + files.length + ')'),
+    );
+    if (st.is_repo && !files.length) {
+      gitSec.appendChild(el(this.doc, 'div', 'ws-empty sm', '工作区干净，没有未提交改动。'));
+    }
+    for (const f of files.slice(0, 200)) {
+      const row = el(this.doc, 'div', 'chg-row');
+      row.appendChild(el(this.doc, 'span', 'chg-status s-' + f.status, f.status));
+      const open = el(this.doc, 'button', 'chg-file', f.path);
+      open.type = 'button';
+      open.title = f.path;
+      open.setAttribute('data-chg-diff', f.path);
+      const acts = el(this.doc, 'div', 'chg-actions');
+      if (isPreviewablePath(f.path) && this.onPreviewFile) {
+        acts.appendChild(actionBtn(this.doc, '预览', 'data-chg-preview', f.path));
+      }
+      acts.append(
+        actionBtn(this.doc, '审查', 'data-chg-review', f.path),
+        actionBtn(this.doc, '继续改', 'data-chg-edit', f.path),
+        actionBtn(this.doc, '回滚', 'data-chg-rollback', f.path),
+      );
+      row.append(open, acts);
+      gitSec.appendChild(row);
+    }
+    this._renderDiff(gitSec);
+    frag.appendChild(gitSec);
+
+    if (st.is_repo) {
+      const logSec = el(this.doc, 'details', 'chg-sec');
+      logSec.open = false;
+      logSec.appendChild(
+        el(this.doc, 'summary', 'chg-summary', '最近提交 (' + this.commits.length + ')'),
+      );
+      for (const c of this.commits) {
+        const btn = el(this.doc, 'button', 'chg-commit');
+        btn.type = 'button';
+        btn.setAttribute('data-chg-commit', c.short_sha + '||' + c.subject);
+        btn.append(
+          el(this.doc, 'code', 'chg-sha', c.short_sha),
+          el(this.doc, 'span', 'chg-subject', c.subject),
+        );
+        logSec.appendChild(btn);
+      }
+      frag.appendChild(logSec);
+    }
+    this.root.replaceChildren(frag);
+  }
+
+  _bind() {
+    if (!this.root?.addEventListener) {
+      return;
+    }
+    this.root.addEventListener('click', (ev) => {
+      const t = ev.target;
+      const hit = (attr) => t?.closest?.('[' + attr + ']');
+      let btn;
+      if ((btn = hit('data-chg-refresh'))) {
+        void this.refresh({ force: true });
+      } else if ((btn = hit('data-chg-mode'))) {
+        this.mode = this.mode === 'side' ? 'unified' : 'side';
+        writeText(STORAGE_KEYS.diffMode, this.mode);
+        this.render();
+      } else if ((btn = hit('data-chg-diff'))) {
+        void this.openDiff(btn.getAttribute('data-chg-diff'));
+      } else if ((btn = hit('data-diff-open')) || (btn = hit('data-chg-open-file'))) {
+        const path =
+          btn.getAttribute('data-diff-open') || btn.getAttribute('data-chg-open-file');
+        this.onOpenFile?.(path);
+      } else if ((btn = hit('data-diff-close'))) {
+        this.diffPath = '';
+        this.diffData = null;
+        this.render();
+      } else if ((btn = hit('data-chg-review'))) {
+        const p = btn.getAttribute('data-chg-review');
+        this.onPromptAgent?.('请审查 `' + p + '` 的未提交改动，指出潜在 bug 与回归风险。');
+      } else if ((btn = hit('data-chg-edit'))) {
+        const p = btn.getAttribute('data-chg-edit');
+        this.onPromptAgent?.('继续修改 `' + p + '`：');
+      } else if ((btn = hit('data-chg-rollback'))) {
+        this.onConfirmRollback?.(btn.getAttribute('data-chg-rollback'));
+      } else if ((btn = hit('data-chg-preview'))) {
+        this.onPreviewFile?.(btn.getAttribute('data-chg-preview'));
+      } else if ((btn = hit('data-chg-commit'))) {
+        const [sha, subject] = String(btn.getAttribute('data-chg-commit')).split('||');
+        this.onPromptAgent?.('请帮我审查提交 ' + sha + '（' + (subject || '') + '）。');
+      }
+    });
+  }
+}

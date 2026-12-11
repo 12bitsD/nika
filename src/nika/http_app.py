@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import uvicorn
@@ -32,11 +33,15 @@ from .feishu import FeishuAdapter
 from .http_attachments import AttachmentApi
 from .http_auth import _auth_routes
 from .http_client_api import ClientThreadApi
+from .http_dashboard import DashboardApi
 from .http_errors import CACHE_NO_CACHE
 from .http_im_api import ImSettingsApi
 from .http_model_api import ModelCatalogApi
+from .http_skill_api import SkillSettingsApi
 from .http_sse import _sse_event_stream as _sse_event_stream
+from .http_watches import WatchApi
 from .http_webhooks import _build_feishu_route, _build_pocket_route
+from .http_workspace_api import WorkspaceApi
 from .pocket import PocketAdapter
 from .scheduler import NikaScheduler
 from .web_ui import create_static_app, load_web_asset
@@ -58,6 +63,7 @@ class HttpDaemonDeps:
     scheduler: NikaScheduler | None = None
     ledger: NikaLedger | None = None
     attachments: AttachmentStore | None = None
+    memory_dir: Path | None = None
     feishu_transport: Any | None = None
     feishu_allowlist: frozenset[str] = frozenset()
     model_router: Any | None = None
@@ -66,7 +72,10 @@ class HttpDaemonDeps:
     im_bridge_status: Callable[[], dict[str, Any]] | None = None
     im_credential_probe: Callable[[], tuple[str, bool, str]] | None = None
     status_provider: Callable[[], dict[str, Any]] | None = None
+    skill_admin: Any | None = None
+    workspace_roots: tuple[Path, ...] = ()
     trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1"})
+    workspace_roots: tuple[Path, ...] = ()
 
 
 def create_http_app(deps: HttpDaemonDeps) -> Starlette:
@@ -109,9 +118,13 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
         Route("/webhooks/pocket", _build_pocket_route(deps), methods=["POST"]),
         *_auth_routes(deps),
         *AttachmentApi(deps).routes(),
+        *WorkspaceApi(deps).routes(),
         *ClientThreadApi(deps).routes(),
         *ModelCatalogApi(deps).routes(),
         *ImSettingsApi(deps).routes(),
+        *SkillSettingsApi(deps).routes(),
+        *WatchApi(deps).routes(),
+        *DashboardApi(deps).routes(),
     ]
     return Starlette(
         routes=routes,

@@ -13,6 +13,7 @@ from nextloop import EventStore, FinalMessage, ModelProvider, ToolConfig
 
 from .attachments import MAX_ATTACHMENT_BYTES, AttachmentStore
 from .contracts import (
+    ApprovalScope,
     ControlAction,
     OutputEventKind,
     ReplyKind,
@@ -79,6 +80,9 @@ class SchedulerDeps:
     specialist_tools: Mapping[str, frozenset[str]] | None = None
     specialist_mcp_configs: Mapping[str, Sequence[ToolConfig]] | None = None
     tool_disclosure: str | bool = "auto"
+    skill_roots: Sequence[Path] = ()
+    skill_admin: Any | None = None
+    workspace_roots: Sequence[Path] = ()
 
 
 @dataclass(frozen=True)
@@ -114,7 +118,16 @@ def _append_missing_receipts(text: str, receipts: Sequence[str]) -> str:
 def _decision_validation_error(
     action: ControlAction, active: TaskRecord | None
 ) -> dict[str, Any] | None:
-    if action.decision.lower() not in ("approve", "reject"):
+    decision = action.decision.lower()
+    is_plan_scope = (
+        active is not None
+        and active.pending_approval_scope == ApprovalScope.PLAN_APPROVAL.value
+    )
+    allowed_decisions = ("approve", "reject", "revise") if is_plan_scope else (
+        "approve",
+        "reject",
+    )
+    if decision not in allowed_decisions:
         return {
             "ok": False,
             "action": "decide",
@@ -392,15 +405,6 @@ class TaskDeliveryOwner:
             message.final_message_id,
             text,
             policy=self._settle_policy(latest, orchestrated_child=child),
-        )
-        source = getattr(thread, "source", latest.thread_key.split(":", 1)[0])
-        await self._deps.ledger.upsert_trace_fts(
-            task_id=latest.task_id,
-            session_id=latest.session_id,
-            thread_key=latest.thread_key,
-            source=source,
-            specialist=str(latest.specialist),
-            content=f"USER: {latest.prompt}\nAGENT: {text}",
         )
         self._deps.runtime.pop_wiki_receipts(latest.session_id)
         self._deps.runtime.pop_cloud_locked(latest.session_id)

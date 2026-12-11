@@ -53,7 +53,7 @@ export class ThreadActions {
     }
   }
 
-  async decide(decision) {
+  async decide(decision, note = '') {
     if (this.deciding) {
       return;
     }
@@ -64,12 +64,13 @@ export class ThreadActions {
       const seq = feed.approvalSeq;
       const oldTaskId = feed.taskIdForApproval(feed.approvalId);
       const noteEl = this.doc.getElementById('decisionNote');
-      const note = noteEl && noteEl.value ? noteEl.value.trim() : '';
+      const noteText =
+        note || (noteEl && noteEl.value ? noteEl.value.trim() : '');
       const body = {
         action: 'decide',
         decision,
         approval_id: feed.approvalId,
-        ...(note ? { text: note } : {}),
+        ...(noteText ? { text: noteText } : {}),
       };
       const res = await this.runControl(body, '拍板');
       if (!res?.isCurrent()) {

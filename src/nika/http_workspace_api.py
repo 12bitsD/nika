@@ -1,0 +1,478 @@
+"""Read-only workspace HTTP API: tree, file windows, touched files, and Git."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import sqlite3
+import time
+from collections import OrderedDict
+from dataclasses import asdict
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from .http_auth import _require_web_auth
+from .workspace_browser import (
+    EffectiveRoot,
+    FileIndex,
+    PathValidationError,
+    WorkspaceFsError,
+    WorkspaceGitReader,
+    WorkspaceUnavailable,
+    build_file_index,
+    collect_touched_files,
+    list_directory,
+    normalize_rel_path,
+    read_file_window,
+    read_raw_file,
+    resolve_effective_root,
+)
+
+if TYPE_CHECKING:
+    from .http_app import HttpDaemonDeps
+
+_HEADERS = {
+    "Cache-Control": "private, no-store",
+    "X-Content-Type-Options": "nosniff",
+}
+_RAW_HEADERS = {
+    **_HEADERS,
+    "Content-Security-Policy": "sandbox; default-src 'none'",
+    "Referrer-Policy": "no-referrer",
+}
+_INLINE_RAW_MIME = frozenset(
+    {"image/png", "image/jpeg", "image/gif", "image/webp"}
+)
+_INT_RE = re.compile(r"[+-]?\d+")
+_INDEX_TTL_SECONDS = 15.0
+_INDEX_CACHE_MAX = 8
+
+_EXT_LANG = {
+    ".py": "python",
+    ".go": "go",
+    ".js": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".jsx": "javascript",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".json": "json",
+    ".md": "markdown",
+    ".sh": "bash",
+    ".bash": "bash",
+    ".zsh": "bash",
+    ".rs": "rust",
+    ".sql": "sql",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".toml": "ini",
+    ".ini": "ini",
+    ".cfg": "ini",
+    ".css": "css",
+    ".html": "xml",
+    ".htm": "xml",
+    ".xml": "xml",
+    ".vue": "xml",
+    ".diff": "diff",
+    ".patch": "diff",
+}
+
+
+class _ParamError(ValueError):
+    pass
+
+
+def _json(payload: dict[str, Any], status_code: int = 200) -> JSONResponse:
+    return JSONResponse(payload, status_code=status_code, headers=_HEADERS)
+
+
+def _unavailable(reason: str, **extra: Any) -> dict[str, Any]:
+    return {"available": False, "reason": reason, **extra}
+
+
+def _int_param(
+    request: Request,
+    name: str,
+    default: int,
+    *,
+    minimum: int = 1,
+    maximum: int | None = None,
+) -> int:
+    raw = request.query_params.get(name)
+    if raw is None:
+        val = default
+    else:
+        if len(raw) > 10 or not _INT_RE.fullmatch(raw):
+            raise _ParamError(name)
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise _ParamError(name) from exc
+    if val < minimum:
+        raise _ParamError(name)
+    if maximum is not None and val > maximum:
+        val = maximum
+    return val
+
+
+def _bool_param(request: Request, name: str) -> bool:
+    raw = request.query_params.get(name, "")
+    if raw in ("", "0", "false"):
+        return False
+    if raw in ("1", "true"):
+        return True
+    raise _ParamError(name)
+
+
+def _lang_for_path(path: str) -> str:
+    return _EXT_LANG.get(Path(path).suffix.lower(), "plaintext")
+
+
+def _safe_ascii_filename(rel: str) -> str:
+    base = rel.rsplit("/", 1)[-1]
+    cleaned = "".join(
+        ch
+        if 32 <= ord(ch) < 127 and ch not in ('"', "\\", "/", ";", "<", ">")
+        else "_"
+        for ch in base
+    ).lstrip(". ")
+    return cleaned[:120] or "artifact"
+
+
+def _etag_matches(header: str, etag: str) -> bool:
+    return any(
+        tag.strip() in (etag, "*") for tag in header.split(",") if tag.strip()
+    )
+
+
+class WorkspaceApi:
+    """GET-only workspace inspection routes behind single-user cookie auth."""
+
+    def __init__(self, deps: HttpDaemonDeps) -> None:
+        self._deps = deps
+        self._git = WorkspaceGitReader(asyncio.Semaphore(2))
+        self._index_cache: OrderedDict[
+            str, tuple[float, FileIndex]
+        ] = OrderedDict()
+
+    def routes(self) -> list[Route]:
+        base = "/api/threads/{thread_key:path}/workspace"
+        return [
+            Route(f"{base}/tree", self.tree, methods=["GET"]),
+            Route(f"{base}/index", self.index, methods=["GET"]),
+            Route(f"{base}/file", self.file, methods=["GET"]),
+            Route(f"{base}/raw", self.raw, methods=["GET"]),
+            Route(f"{base}/touched", self.touched, methods=["GET"]),
+            Route(f"{base}/git/status", self.git_status, methods=["GET"]),
+            Route(f"{base}/git/diff", self.git_diff, methods=["GET"]),
+            Route(f"{base}/git/log", self.git_log, methods=["GET"]),
+            Route(base, self.meta, methods=["GET"]),
+        ]
+
+    async def _root(
+        self, request: Request
+    ) -> EffectiveRoot | WorkspaceUnavailable:
+        tk = str(request.path_params.get("thread_key", ""))
+        if self._deps.ledger is None:
+            return WorkspaceUnavailable("thread_not_found")
+        thread = await self._deps.ledger.get_thread(tk)
+        if thread is None:
+            return WorkspaceUnavailable("thread_not_found")
+        sched_deps = getattr(self._deps.scheduler, "_deps", None)
+        live_roots = (
+            getattr(sched_deps, "workspace_roots", None) if sched_deps else None
+        )
+        roots = tuple(live_roots) if live_roots else self._deps.workspace_roots
+        return await asyncio.to_thread(
+            resolve_effective_root,
+            roots,
+            thread.workspace,
+        )
+
+    def _cached_index(self, eff: EffectiveRoot, refresh: bool) -> FileIndex:
+        key = str(eff.root_path)
+        now = time.monotonic()
+        if not refresh and key in self._index_cache:
+            ts, cached = self._index_cache[key]
+            if now - ts < _INDEX_TTL_SECONDS:
+                self._index_cache.move_to_end(key)
+                return cached
+        built = build_file_index(eff)
+        self._index_cache[key] = (now, built)
+        while len(self._index_cache) > _INDEX_CACHE_MAX:
+            self._index_cache.popitem(last=False)
+        return built
+
+    async def meta(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        eff = await self._root(request)
+        if isinstance(eff, WorkspaceUnavailable):
+            return _json(
+                _unavailable(
+                    eff.reason,
+                    workspace="",
+                    root_name="",
+                    git={"is_repo": False},
+                )
+            )
+        status = await self._git.status(eff, include_untracked=False)
+        git_info = {
+            k: v for k, v in status.items() if k not in ("files", "available")
+        }
+        return _json(
+            {
+                "available": True,
+                "workspace": eff.display_name,
+                "root_name": eff.root_path.name or eff.display_name,
+                "git": git_info,
+            }
+        )
+
+    async def tree(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        try:
+            rel = normalize_rel_path(
+                request.query_params.get("path", ""), allow_empty=True
+            )
+        except PathValidationError as exc:
+            return _path_error(exc)
+        eff = await self._root(request)
+        if isinstance(eff, WorkspaceUnavailable):
+            return _json(
+                _unavailable(eff.reason, path=rel, entries=[], truncated=False)
+            )
+        try:
+            listing = await asyncio.to_thread(list_directory, eff, rel)
+        except WorkspaceFsError as exc:
+            return _json({"error": exc.code}, status_code=exc.status)
+        return _json({"available": True, **asdict(listing)})
+
+    async def index(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        try:
+            refresh = _bool_param(request, "refresh")
+        except _ParamError:
+            return _json({"error": "invalid_param"}, status_code=400)
+        eff = await self._root(request)
+        if isinstance(eff, WorkspaceUnavailable):
+            return _json(
+                _unavailable(
+                    eff.reason,
+                    files=[],
+                    total=0,
+                    truncated=False,
+                    generated_at=0,
+                )
+            )
+        idx = await asyncio.to_thread(self._cached_index, eff, refresh)
+        return _json(
+            {
+                "available": True,
+                "files": idx.files,
+                "total": idx.total,
+                "truncated": idx.truncated,
+                "generated_at": int(time.time()),
+            }
+        )
+
+    async def file(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        try:
+            rel = normalize_rel_path(request.query_params.get("path", ""))
+            offset = _int_param(request, "offset", 1, minimum=1)
+            limit = _int_param(request, "limit", 500, minimum=1, maximum=500)
+        except PathValidationError as exc:
+            return _path_error(exc)
+        except _ParamError:
+            return _json({"error": "invalid_param"}, status_code=400)
+        eff = await self._root(request)
+        if isinstance(eff, WorkspaceUnavailable):
+            return _json(
+                _unavailable(eff.reason, path=rel, lines=[], total_lines=0)
+            )
+        try:
+            win = await asyncio.to_thread(
+                read_file_window, eff, rel, offset=offset, limit=limit
+            )
+        except WorkspaceFsError as exc:
+            return _json({"error": exc.code}, status_code=exc.status)
+        return _json(
+            {"available": True, **asdict(win), "lang": _lang_for_path(rel)}
+        )
+
+    async def raw(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        try:
+            rel = normalize_rel_path(request.query_params.get("path", ""))
+        except PathValidationError as exc:
+            return _path_error(exc)
+        eff = await self._root(request)
+        if isinstance(eff, WorkspaceUnavailable):
+            return _json(
+                {"error": "file_not_found", "reason": eff.reason},
+                status_code=404,
+            )
+        try:
+            data, mime, st = await asyncio.to_thread(read_raw_file, eff, rel)
+        except WorkspaceFsError as exc:
+            return _json({"error": exc.code}, status_code=exc.status)
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        disposition = "inline" if mime in _INLINE_RAW_MIME else "attachment"
+        headers = {
+            **_RAW_HEADERS,
+            "Content-Disposition": (
+                f'{disposition}; filename="{_safe_ascii_filename(rel)}"'
+            ),
+            "ETag": etag,
+        }
+        if _etag_matches(request.headers.get("if-none-match", ""), etag):
+            return Response(status_code=304, headers=headers)
+        return Response(content=data, media_type=mime, headers=headers)
+
+    async def touched(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        try:
+            after_seq = _int_param(request, "after_seq", 0, minimum=0)
+        except _ParamError:
+            return _json({"error": "invalid_param"}, status_code=400)
+        eff = await self._root(request)
+        if isinstance(eff, WorkspaceUnavailable):
+            return _json(
+                _unavailable(
+                    eff.reason, files=[], latest_seq=after_seq, truncated=False
+                )
+            )
+        tk = str(request.path_params.get("thread_key", ""))
+        if self._deps.ledger is None:
+            return _json(
+                _unavailable(
+                    "thread_not_found",
+                    files=[],
+                    latest_seq=after_seq,
+                    truncated=False,
+                )
+            )
+        ledger = self._deps.ledger
+        if str(ledger.path) == ":memory:":
+            data = await ledger._locked(
+                lambda: collect_touched_files(
+                    ledger._conn, thread_key=tk, eff=eff, after_seq=after_seq
+                )
+            )
+        else:
+            data = await asyncio.to_thread(
+                _read_touched_off_loop,
+                Path(ledger.path),
+                tk,
+                eff,
+                after_seq,
+            )
+        return _json({"available": True, **data})
+
+    async def git_status(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        eff = await self._root(request)
+        if isinstance(eff, WorkspaceUnavailable):
+            return _json(
+                _unavailable(
+                    eff.reason, is_repo=False, files=[], truncated=False
+                )
+            )
+        data = await self._git.status(eff)
+        return _json({"available": True, "truncated": False, **data})
+
+    async def git_diff(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        try:
+            rel = normalize_rel_path(request.query_params.get("path", ""))
+            if "cached" in request.query_params:
+                staged = _bool_param(request, "cached")
+            else:
+                staged = _bool_param(request, "staged")
+        except PathValidationError as exc:
+            return _path_error(exc)
+        except _ParamError:
+            return _json({"error": "invalid_param"}, status_code=400)
+        eff = await self._root(request)
+        if isinstance(eff, WorkspaceUnavailable):
+            return _json(
+                _unavailable(
+                    eff.reason,
+                    is_repo=False,
+                    path=rel,
+                    staged=staged,
+                    patch="",
+                    diff="",
+                    truncated=False,
+                    binary=False,
+                )
+            )
+        try:
+            data = await self._git.diff(eff, rel, staged=staged)
+        except WorkspaceFsError as exc:
+            return _json({"error": exc.code}, status_code=exc.status)
+        return _json({"available": True, **data})
+
+    async def git_log(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        try:
+            rel = normalize_rel_path(
+                request.query_params.get("path", ""), allow_empty=True
+            )
+            limit = _int_param(request, "limit", 15, minimum=1, maximum=50)
+        except PathValidationError as exc:
+            return _path_error(exc)
+        except _ParamError:
+            return _json({"error": "invalid_param"}, status_code=400)
+        eff = await self._root(request)
+        if isinstance(eff, WorkspaceUnavailable):
+            return _json(
+                _unavailable(
+                    eff.reason, is_repo=False, commits=[], unborn=False
+                )
+            )
+        data = await self._git.log(eff, limit=limit, rel=rel)
+        return _json({"available": True, **data})
+
+
+def _read_touched_off_loop(
+    db_path: Path, thread_key: str, eff: EffectiveRoot, after_seq: int
+) -> dict[str, Any]:
+    uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA busy_timeout=2000")
+        return collect_touched_files(
+            conn, thread_key=thread_key, eff=eff, after_seq=after_seq
+        )
+    finally:
+        conn.close()
+
+
+def _path_error(exc: PathValidationError) -> JSONResponse:
+    status = 403 if exc.code == "path_denied" else 400
+    return _json({"error": exc.code}, status_code=status)

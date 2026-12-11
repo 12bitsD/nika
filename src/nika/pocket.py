@@ -266,7 +266,7 @@ POCKET_TOOL_SPEC = ToolSpec(
         "additionalProperties": False,
     },
     mode=ToolExecutionMode.EXCLUSIVE,
-    effect=ToolEffect.IDEMPOTENT,
+    effect=ToolEffect.NON_IDEMPOTENT,
 )
 
 

@@ -12,6 +12,7 @@ from nextloop import AgentLoop
 from .contracts import SpecialistId, TaskKind, TaskStatus
 from .db import NikaLedger
 from .ledger_records import TaskRecord
+from .wish_mode import WISH_SPECIALIST
 from .write_journal import FileWriteJournal
 
 logger = logging.getLogger(__name__)
@@ -20,12 +21,13 @@ TurnRunner = Callable[[TaskRecord, str | None], Awaitable[None]]
 NextTask = Callable[[], Awaitable[TaskRecord | None]]
 USER_STOP_REASON = "user_stop"
 _OPEN_STATUSES = (TaskStatus.QUEUED, TaskStatus.RUNNING)
+_SESSION_ROLES = (SpecialistId.MAIN.value, WISH_SPECIALIST)
 
 
 def _queue_key(task: TaskRecord) -> str:
     if (
         task.kind == TaskKind.CONSULT
-        or str(task.specialist) == SpecialistId.MAIN.value
+        or str(task.specialist) in _SESSION_ROLES
     ):
         return f"sess:{task.session_id}"
     return f"spec:{task.specialist}"
@@ -77,7 +79,7 @@ class RunQueue:
 
     def _make_fetcher(self, task: TaskRecord) -> NextTask:
         if (
-            str(task.specialist) == SpecialistId.MAIN.value
+            str(task.specialist) in _SESSION_ROLES
             or task.kind == TaskKind.CONSULT
         ):
             sid = task.session_id
@@ -187,7 +189,10 @@ class RunQueue:
         """Buffer only before initial prompt drain; False if already drained."""
         if task_id in self._prompt_drained:
             return False
-        self._pending_steers.setdefault(task_id, []).append((input_id, text))
+        bucket = self._pending_steers.setdefault(task_id, [])
+        if any(existing_id == input_id for existing_id, _ in bucket):
+            return True
+        bucket.append((input_id, text))
         return True
 
     def pop_steers(self, task_id: str) -> list[tuple[str, str]]:
@@ -241,6 +246,10 @@ class RunQueue:
             pending = tuple(self._bg_tasks)
             await asyncio.gather(*pending, return_exceptions=True)
             self._bg_tasks.difference_update(pending)
+        # Runner done-callbacks are scheduled via call_soon and may still be
+        # queued even after gather() resumes; yield once so every callback
+        # has recorded its exception into _failures before we drain them.
+        await asyncio.sleep(0)
         failures, self._failures = self._failures, []
         if len(failures) == 1:
             raise failures[0]

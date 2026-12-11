@@ -40,7 +40,7 @@ from nextloop import (
     UncertainSettled,
     with_result_reads,
 )
-from support import REPO_ROOT, InMemoryFeishuDocStore
+from support import REPO_ROOT, InMemoryFeishuDocStore, assert_process_died
 
 from nika import extensions as extensions_module
 from nika import host_git as host_git_module
@@ -102,13 +102,7 @@ async def _read_background_pid(pid_file: Path) -> int:
 
 
 async def _assert_process_died(pid: int) -> None:
-    for _ in range(200):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError(f"Background child process is still alive: {pid}")
+    await assert_process_died(pid)
 
 
 class _PrefixCapturingProvider:
@@ -1271,7 +1265,7 @@ def test_custom_specialist_pack_and_default_compaction_prompt(
         pack_dir = root / name
         pack_dir.mkdir()
         (pack_dir / "pack.toml").write_text(
-            f'schema = "nika.specialist/v1"\nname = "{name}"\nmin_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = []\n'
+            f'schema = "nika.specialist/v1"\nname = "{name}"\nmin_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = []\n'
         )
         (pack_dir / "AGENTS.md").write_text(f"{name} agents\n")
     packs = load_specialist_packs(root, available_tools=())
@@ -1292,7 +1286,7 @@ def test_load_specialist_packs_requires_system_and_agents_md(
     (root / "main").mkdir(parents=True)
     (root / "SYSTEM.md").write_text("shared sp\n")
     (root / "main" / "pack.toml").write_text(
-        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = []\n'
+        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = []\n'
     )
     (root / "main" / "AGENTS.md").write_text("main agents\n")
     target = root if missing == "SYSTEM.md" else root / "main"
@@ -3190,3 +3184,17 @@ async def test_lark_reads_and_non_doc_writes_skip_verification() -> None:
     assert not read_result.is_error
     assert not calendar_result.is_error
     assert len(calls) == 2
+
+
+async def test_assert_process_died_never_passes_live_process() -> None:
+    from support import process_is_dead
+
+    proc = await asyncio.create_subprocess_exec("/bin/sleep", "30")
+    try:
+        assert process_is_dead(proc.pid) is False
+        with pytest.raises(AssertionError, match="still alive"):
+            await assert_process_died(proc.pid, max_seconds=0.05)
+    finally:
+        proc.kill()
+        await proc.wait()
+    assert process_is_dead(proc.pid) is True

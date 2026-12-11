@@ -22,8 +22,9 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 13
 THREAD_TITLE_MAX = 20
+THREAD_GROUP_NAME_MAX = 20
 APPROVAL_SCOPES = frozenset(ApprovalScope)
 
 _APPROVAL_DENIAL_PATTERNS = (
@@ -104,6 +105,9 @@ class TaskRecord:
     handoff_target: str = ""
     async_wait: bool = False
     reply_delivered_at: str | None = None
+    watch_id: str | None = None
+    plan_taint: bool = False
+    plan_json: str = ""
 
 
 _CONSULT_Q_PREFIX = "[Peer Review Question]\n"
@@ -140,6 +144,25 @@ class ThreadRecord:
     updated_at: str
     focus_specialist: str = "main"
     custom_title: str = ""
+    group_id: str | None = None
+    sort_order: int = 0
+    forked_from_thread_key: str | None = None
+    forked_from_task_id: str | None = None
+    execution_mode: str = "normal"
+
+
+@dataclass(frozen=True)
+class ThreadGroupRecord:
+    """Immutable snapshot of one sidebar session group."""
+
+    group_id: str
+    name: str
+    sort_order: int
+    collapsed: bool
+    created_at: str
+    thread_count: int = 0
+    active_count: int = 0
+    total_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -163,6 +186,13 @@ def normalize_custom_title(raw: str) -> str:
     if len(cleaned) > THREAD_TITLE_MAX:
         raise ValueError(f"会话标题最长 {THREAD_TITLE_MAX} 个字符")
     return cleaned
+
+
+def normalize_group_name(raw: str) -> str:
+    stripped = raw.strip()
+    if not stripped or len(stripped) > THREAD_GROUP_NAME_MAX:
+        raise ValueError("invalid_group_name")
+    return " ".join(stripped.split())
 
 
 def auto_title_from_prompt(prompt: str) -> str:
@@ -197,16 +227,91 @@ class ScheduleRecord:
     created_at: str
 
 
-@dataclass(frozen=True)
-class TraceHit:
-    """One search hit from Nika's independent FTS5 trace index."""
+WATCH_AUTONOMIES = frozenset({"read_only", "pr_only", "full"})
+WATCH_STATES = frozenset(
+    {
+        "planning",
+        "sleeping",
+        "waiting_event",
+        "active",
+        "need_decision",
+        "paused",
+        "done",
+        "failed",
+    }
+)
 
-    session_id: str
-    thread_key: str
+
+@dataclass(frozen=True)
+class WatchRecord:
+    """Immutable snapshot of one row in the watches table."""
+
+    watch_id: str
+    owner_thread_key: str
+    name: str
+    goal: str
+    step_prompt: str
+    wake_spec: dict[str, Any]
+    match_expr: str
+    until_expr: str
+    check_spec: dict[str, Any]
+    autonomy: str
+    cursor: dict[str, Any]
+    work_keys: dict[str, Any]
+    standing_notes: list[str]
+    state: str
+    next_check_at: str | None
+    lease_task_id: str | None
+    lease_until: str | None
+    dirty: bool
+    wake_reasons: list[str]
+    last_receipt: dict[str, Any]
+    wake_count: int
+    max_wakes: int
+    tokens_used: int
+    token_budget: int
+    consecutive_failures: int
+    created_at: str
+    updated_at: str
+    schedule_id: str | None = None
+    target_source: str = ""
+    last_run_at: str | None = None
+
+
+@dataclass(frozen=True)
+class WatchEventRecord:
+    """Immutable snapshot of one deduplicated row in watch_events."""
+
+    event_id: str
+    dedup_key: str
     source: str
+    kind: str
+    watch_id: str
+    payload: dict[str, Any]
+    created_at: str
+    row_id: int = 0
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    """One redacted message/tool search hit with plain-text highlight bounds."""
+
+    doc_id: int
+    thread_key: str
+    task_id: str
+    session_id: str
     specialist: str
+    kind: str
+    turn: int
+    step: int
+    event_seq: int
     occurred_at: str
+    truncated: bool
     snippet: str
+    hl_start: int
+    hl_end: int
+    source: str = ""
+    thread_title: str = ""
 
 
 @dataclass(frozen=True)
@@ -313,10 +418,14 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
         handoff_target=str(row["handoff_target"] or ""),
         async_wait=bool(row["async_wait"]),
         reply_delivered_at=row["reply_delivered_at"],
+        watch_id=str(row["watch_id"]) if row["watch_id"] else None,
+        plan_taint=bool(row["plan_taint"] or 0),
+        plan_json=str(row["plan_json"] or ""),
     )
 
 
 def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
+    keys = set(row.keys())
     return ThreadRecord(
         thread_key=str(row["thread_key"]),
         source=str(row["source"]),
@@ -333,6 +442,45 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
         updated_at=str(row["updated_at"]),
         focus_specialist=str(row["focus_specialist"]),
         custom_title=str(row["custom_title"] or ""),
+        execution_mode=str(row["execution_mode"] or "normal"),
+        group_id=(
+            str(row["group_id"])
+            if "group_id" in keys and row["group_id"]
+            else None
+        ),
+        sort_order=(
+            int(row["sort_order"] or 0) if "sort_order" in keys else 0
+        ),
+        forked_from_thread_key=(
+            row["forked_from_thread_key"]
+            if "forked_from_thread_key" in keys
+            else None
+        ),
+        forked_from_task_id=(
+            row["forked_from_task_id"]
+            if "forked_from_task_id" in keys
+            else None
+        ),
+    )
+
+
+def _row_to_thread_group(row: sqlite3.Row) -> ThreadGroupRecord:
+    keys = set(row.keys())
+    return ThreadGroupRecord(
+        group_id=str(row["group_id"]),
+        name=str(row["name"]),
+        sort_order=int(row["sort_order"]),
+        collapsed=bool(row["collapsed"]),
+        created_at=str(row["created_at"]),
+        thread_count=int(row["thread_count"] or 0)
+        if "thread_count" in keys
+        else 0,
+        active_count=int(row["active_count"] or 0)
+        if "active_count" in keys
+        else 0,
+        total_count=int(row["total_count"] or 0)
+        if "total_count" in keys
+        else 0,
     )
 
 
@@ -361,4 +509,70 @@ def _row_to_schedule(row: sqlite3.Row) -> ScheduleRecord:
         last_run_at=row["last_run_at"],
         next_run_at=str(row["next_run_at"]),
         created_at=str(row["created_at"]),
+    )
+
+
+def _row_to_watch(row: sqlite3.Row) -> WatchRecord:
+    return WatchRecord(
+        watch_id=str(row["watch_id"]),
+        owner_thread_key=str(row["owner_thread_key"]),
+        name=str(row["name"]),
+        goal=str(row["goal"]),
+        step_prompt=str(row["step_prompt"]),
+        wake_spec=json.loads(str(row["wake_spec_json"] or "{}")),
+        match_expr=str(row["match_expr"]),
+        until_expr=str(row["until_expr"]),
+        check_spec=json.loads(str(row["check_spec_json"] or "{}")),
+        autonomy=str(row["autonomy"]),
+        cursor=json.loads(str(row["cursor_json"] or "{}")),
+        work_keys=json.loads(str(row["work_keys_json"] or "{}")),
+        standing_notes=json.loads(str(row["standing_notes_json"] or "[]")),
+        state=str(row["state"]),
+        next_check_at=row["next_check_at"],
+        lease_task_id=row["lease_task_id"],
+        lease_until=row["lease_until"],
+        dirty=bool(row["dirty"]),
+        wake_reasons=json.loads(str(row["wake_reason_json"] or "[]")),
+        last_receipt=json.loads(str(row["last_receipt_json"] or "{}")),
+        wake_count=int(row["wake_count"]),
+        max_wakes=int(row["max_wakes"]),
+        tokens_used=int(row["tokens_used"]),
+        token_budget=int(row["token_budget"]),
+        consecutive_failures=int(row["consecutive_failures"]),
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+        schedule_id=(
+            str(row["schedule_id"]) if row["schedule_id"] else None
+        ),
+        target_source=str(row["target_source"] or ""),
+        last_run_at=row["last_run_at"],
+    )
+
+
+def _watch_to_schedule(watch: WatchRecord) -> ScheduleRecord:
+    """Project a schedule-backed Watch row to the legacy ScheduleRecord."""
+    spec = watch.wake_spec
+    return ScheduleRecord(
+        schedule_id=str(watch.schedule_id or ""),
+        kind=str(spec.get("kind") or "cron"),
+        expr=str(spec.get("expr") or ""),
+        prompt=watch.step_prompt,
+        target_source=watch.target_source or "feishu_dm",
+        enabled=watch.state not in ("paused", "done", "failed"),
+        last_run_at=watch.last_run_at,
+        next_run_at=watch.next_check_at or "",
+        created_at=watch.created_at,
+    )
+
+
+def _row_to_watch_event(row: sqlite3.Row) -> WatchEventRecord:
+    return WatchEventRecord(
+        event_id=str(row["event_id"]),
+        dedup_key=str(row["dedup_key"]),
+        source=str(row["source"]),
+        kind=str(row["kind"]),
+        watch_id=str(row["watch_id"]),
+        payload=json.loads(str(row["payload_json"] or "{}")),
+        created_at=str(row["created_at"]),
+        row_id=int(row["row_id"] or 0),
     )

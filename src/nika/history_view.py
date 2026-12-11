@@ -174,7 +174,17 @@ class _EventCompactor:
             idx = int(p.get("index") or 0)
             self.tool_steps[(ev.task_id, snum, idx)] = ev
         else:
-            self.state_steps[(ev.task_id, snum)] = ev
+            key = (ev.task_id, snum)
+            prev = self.state_steps.get(key)
+            if (
+                prev is not None
+                and prev.payload.get("tools")
+                and not p.get("tools")
+            ):
+                ev = replace(
+                    ev, payload={**p, "tools": prev.payload["tools"]}
+                )
+            self.state_steps[key] = ev
 
     def add_delta(self, ev: OutputEvent) -> None:
         snum = int(ev.payload.get("step") or 0)
@@ -264,3 +274,29 @@ async def load_windowed_events(
     merged = [*cached, *live_wire]
     merged.sort(key=lambda e: int(e["seq"]))
     return merged
+
+
+class TaskReplayCompactor:
+    """Streaming lossless replay compactor for a single terminal task.
+
+    Produces the exact same events as `compact_history_events` restricted to
+    one task, while buffering only per-step deltas and latest step frames.
+    """
+
+    def __init__(self) -> None:
+        self._compactor = _EventCompactor()
+        self._has_final_body = False
+
+    def add(self, ev: OutputEvent) -> None:
+        if ev.kind in ("final", "agent_report") and str(
+            ev.payload.get("text") or ""
+        ).strip():
+            self._has_final_body = True
+        if ev.kind in ("task_started", "title_updated"):
+            return
+        self._compactor.add(ev)
+
+    def finish(self) -> list[OutputEvent]:
+        if self._has_final_body:
+            self._compactor.deltas.clear()
+        return self._compactor.finish()

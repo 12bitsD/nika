@@ -325,6 +325,7 @@ async def test_all_five_specialist_packs_load_and_enforce_scopes(
             SpecialistId.CODER,
             SpecialistId.DOC_RESEARCH,
             SpecialistId.EVAL,
+            "wish",
         }
         for specialist in (
             SpecialistId.MAIN,

@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import logging
+import re
 import time
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from .attachments import AttachmentStore
 from .contracts import (
+    QUEUE_TOMBSTONE_MARKERS,
     ControlAction,
     ControlActionKind,
     IngressEnvelope,
@@ -20,6 +26,17 @@ from .contracts import (
     ReplyTarget,
     SpeakerContext,
     TaskKind,
+    TaskStatus,
+)
+from .dispatch_view import dispatch_preview, recover_dispatch_brief
+from .error_view import redact_display_text
+from .events import _clip
+from .fork_ops import (
+    ForkBoundaryError,
+    ForkBusyError,
+    ForkNotFoundError,
+    ForkValidationError,
+    fork_thread,
 )
 from .history_view import (
     HISTORY_TURN_WINDOW,
@@ -41,14 +58,19 @@ from .http_sse import (
 )
 from .ledger_records import display_thread_title, task_prompt_preview
 from .message_context import sender_kind
+from .packs import is_hidden_specialist
+from .search_index import MAX_QUERY_CHARS, SEARCH_KINDS, clean_query
 from .webhook_ingress import (
     _parse_ascii_uint,
     _parse_json_object,
     _read_bounded_body,
     _str_field,
 )
+from .wish_mode import WISH_SPECIALIST
 
 _MAX_CLIENT_JSON_BYTES = 1_048_576
+_SPECIALIST_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -56,21 +78,89 @@ if TYPE_CHECKING:
     from .contracts import OutputEvent
     from .db import NikaLedger
     from .http_app import HttpDaemonDeps
-    from .ledger_records import TaskRecord
+    from .ledger_records import TaskRecord, ThreadGroupRecord
 
 
-def _turn_wire_dict(task: Any) -> dict[str, Any]:
+def _prompt_is_truncated(task: Any, limit: int) -> bool:
+    if task.kind == TaskKind.CONSULT:
+        return len(task_prompt_preview(task, limit=limit + 2)) > limit + 1
+    return len(str(task.prompt).strip()) > limit
+
+
+def _turn_wire_dict(
+    task: Any,
+    *,
+    started: Mapping[str, Any] | None = None,
+    parent_specialist: str = "",
+) -> dict[str, Any]:
     limit = 2000 if task.kind == TaskKind.INGRESS else 800
-    return {
+    prompt_truncated = _prompt_is_truncated(task, limit)
+    summary = redact_display_text(str(task.summary or "").strip()[:512])[:400]
+    sender_spec = parent_specialist
+    persisted_dispatch: Mapping[str, Any] | None = None
+    if started is not None:
+        sender_spec = str(started.get("sender_specialist") or "") or sender_spec
+        raw_d = started.get("dispatch")
+        if isinstance(raw_d, Mapping):
+            persisted_dispatch = raw_d
+    out: dict[str, Any] = {
         "task_id": task.task_id,
         "session_id": task.session_id,
         "kind": task.kind.value,
         "sender": sender_kind(task).value,
-        "prompt": task_prompt_preview(task, limit=limit),
+        "sender_specialist": sender_spec,
+        "prompt": redact_display_text(task_prompt_preview(task, limit=limit)),
+        "prompt_truncated": prompt_truncated,
         "specialist": str(task.specialist),
         "created_at": task.created_at,
+        "updated_at": task.updated_at,
         "status": task.status.value,
+        "parent_task_id": task.parent_task_id or "",
+        "origin_call_id": task.origin_call_id or "",
+        "report_status": (
+            task.report_status.value if task.report_status else ""
+        ),
+        "summary_preview": summary,
     }
+    if (
+        task.status == TaskStatus.FAILED
+        and task.summary in QUEUE_TOMBSTONE_MARKERS
+    ):
+        out["queue_state"] = task.summary
+    if task.kind == TaskKind.DISPATCH:
+        out["dispatch"] = (
+            dict(persisted_dispatch)
+            if persisted_dispatch is not None
+            else dispatch_preview(
+                task.prompt,
+                mode="async" if task.async_wait else "sync",
+                truncated=prompt_truncated,
+            )
+        )
+    return out
+
+
+def _queue_counts(tasks: Sequence[TaskRecord]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for t in tasks:
+        if t.status == TaskStatus.QUEUED and t.kind == TaskKind.INGRESS:
+            key = str(t.specialist)
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+
+def _parse_iso_bound(raw: str) -> str | None:
+    text = raw.strip()
+    if not text:
+        return ""
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat()
 
 
 def _thread_wire_dict(row: Any, auto_title: str) -> dict[str, Any]:
@@ -85,6 +175,22 @@ def _thread_wire_dict(row: Any, auto_title: str) -> dict[str, Any]:
         "focus_specialist": row.focus_specialist,
         "archived_at": row.archived_at,
         "updated_at": row.updated_at,
+        "group_id": row.group_id,
+        "sort_order": row.sort_order,
+        "forked_from_thread_key": getattr(row, "forked_from_thread_key", None),
+    }
+
+
+def _group_wire_dict(row: ThreadGroupRecord) -> dict[str, Any]:
+    return {
+        "group_id": row.group_id,
+        "name": row.name,
+        "sort_order": row.sort_order,
+        "collapsed": row.collapsed,
+        "created_at": row.created_at,
+        "thread_count": row.thread_count,
+        "active_count": row.active_count,
+        "total_count": row.total_count,
     }
 
 
@@ -133,6 +239,9 @@ def _web_envelope(
 
     att_block = format_attachments_block(refs)
     prompt = "\n\n".join(p for p in (text.strip(), att_block) if p) or "[附件]"
+    mode = _str_field(payload, "send_mode").lower() or "auto"
+    if mode not in ("auto", "steer", "queue"):
+        mode = "auto"
     return IngressEnvelope(
         event_id=f"web:{tk}:{time.time_ns()}",
         source=IngressSource.WEB,
@@ -144,6 +253,7 @@ def _web_envelope(
         attachments=refs,
         requested_specialist=_str_field(payload, "specialist") or None,
         requested_workspace=_str_field(payload, "workspace") or None,
+        send_mode=mode,
     )
 
 
@@ -164,6 +274,7 @@ async def _dispatch_web_message(
             "ok": True,
             "task_id": outcome.task_id,
             "steered": outcome.steered,
+            "queued": outcome.queued,
         }
     )
 
@@ -179,10 +290,18 @@ def _agent_wire_dict(task: TaskRecord, focus: str) -> dict[str, Any]:
 
 
 async def _card_agents_payload(
-    ledger: NikaLedger, *, tk: str, focus: str
+    ledger: NikaLedger,
+    *,
+    tk: str,
+    focus: str,
+    packs: Mapping[Any, Any] | None = None,
 ) -> list[dict[str, Any]]:
     card_agents = await ledger.get_card_agents(tk)
-    agents = [_agent_wire_dict(t, focus) for t in card_agents]
+    agents = [
+        _agent_wire_dict(t, focus)
+        for t in card_agents
+        if not is_hidden_specialist(packs, str(t.specialist))
+    ]
     if focus not in {a["specialist"] for a in agents}:
         agents.append(
             {
@@ -227,19 +346,130 @@ class ClientThreadApi:
         src = request.query_params.get("source") or None
         inc = request.query_params.get("include_archived") in ("1", "true")
         query = request.query_params.get("q") or None
-        rows = await deps.ledger.list_threads(
-            source=src, include_archived=inc, query=query
+        gid = request.query_params.get("group_id") or None
+        raw_limit = _parse_ascii_uint(request.query_params.get("limit", ""))
+        limit = min(raw_limit, 200) if raw_limit else 50
+        rows, groups = await deps.ledger.list_sidebar_payload(
+            source=src,
+            include_archived=inc,
+            query=query,
+            group_id=gid,
+            limit=limit,
         )
         titles = await deps.ledger.first_prompts_for_threads(
-            [r.thread_key for r in rows]
+            [r.thread_key for r in rows if not r.custom_title]
         )
         return JSONResponse(
             {
                 "threads": [
                     _thread_wire_dict(r, titles.get(r.thread_key, ""))
                     for r in rows
-                ]
+                ],
+                "groups": [_group_wire_dict(g) for g in groups],
             }
+        )
+
+    async def get_search(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse({"hits": [], "partial": False})
+        ledger = deps.ledger
+        qp = request.query_params
+        q = clean_query(qp.get("q") or "")
+        if not q:
+            return JSONResponse({"hits": [], "partial": False})
+        tk = (qp.get("thread_key") or "").strip()
+        if len(tk) > 256:
+            return JSONResponse({"error": "invalid_thread_key"}, status_code=400)
+        if tk:
+            thread = await ledger.get_thread(tk)
+            if thread is None or thread.purged_at is not None:
+                return JSONResponse({"hits": [], "partial": False})
+        specialist = (qp.get("specialist") or "").strip().lower()
+        if specialist and not _SPECIALIST_RE.match(specialist):
+            return JSONResponse({"error": "invalid_specialist"}, status_code=400)
+        kind = (qp.get("kind") or "").strip().lower()
+        if kind and kind not in SEARCH_KINDS:
+            return JSONResponse({"error": "invalid_kind"}, status_code=400)
+        since = _parse_iso_bound(qp.get("from") or "")
+        until = _parse_iso_bound(qp.get("to") or "")
+        if since is None or until is None:
+            return JSONResponse(
+                {"error": "invalid_time_range"}, status_code=400
+            )
+        source = (qp.get("source") or "").strip()[:64] or None
+        match_case = (qp.get("match_case") or "").lower() in ("1", "true")
+        raw_before = (qp.get("before_doc_id") or "").strip()
+        before_doc_id = _parse_ascii_uint(raw_before) if raw_before else None
+        if raw_before and not before_doc_id:
+            return JSONResponse(
+                {"error": "invalid_before_doc_id"}, status_code=400
+            )
+        raw_limit = _parse_ascii_uint(qp.get("limit") or "")
+        cap = 500 if tk else 50
+        limit = min(raw_limit, cap) if raw_limit else min(50, cap)
+        try:
+            if await ledger.search_backlog_size() < 2000:
+                await ledger.index_search_backlog(max_rows=150)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Pre-search catch-up skipped: %s", exc)
+        hits, partial, reason = await ledger.search_messages(
+            q[:MAX_QUERY_CHARS],
+            thread_key=tk or None,
+            specialist=specialist or None,
+            source=source,
+            kind=kind or None,
+            since=since or None,
+            until=until or None,
+            match_case=match_case,
+            before_doc_id=before_doc_id,
+            limit=limit,
+            with_reason=True,
+        )
+        keys = list(dict.fromkeys(h.thread_key for h in hits))
+        threads = await ledger.get_threads_by_keys(keys)
+        prompts = await ledger.first_prompts_for_threads(
+            [
+                k
+                for k in keys
+                if k in threads and not threads[k].custom_title
+            ]
+        )
+        payload = []
+        for h in hits:
+            th = threads.get(h.thread_key)
+            if th is None or th.purged_at is not None:
+                continue
+            title = (
+                display_thread_title(th, prompts.get(h.thread_key, ""))
+                if th is not None
+                else ""
+            ) or h.thread_key
+            payload.append(
+                {
+                    "doc_id": h.doc_id,
+                    "thread_key": h.thread_key,
+                    "thread_title": title,
+                    "task_id": h.task_id,
+                    "session_id": h.session_id,
+                    "specialist": h.specialist,
+                    "kind": h.kind,
+                    "turn": h.turn,
+                    "step": h.step,
+                    "event_seq": h.event_seq,
+                    "occurred_at": h.occurred_at,
+                    "truncated": h.truncated,
+                    "snippet": h.snippet,
+                    "hl_start": h.hl_start,
+                    "hl_end": h.hl_end,
+                }
+            )
+        return JSONResponse(
+            {"hits": payload, "partial": partial, "reason": reason},
+            headers={"Cache-Control": CACHE_NO_CACHE},
         )
 
     def _history_cache_headers(
@@ -261,6 +491,42 @@ class ClientThreadApi:
         headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
         return headers, latest_seq, turn_limit, compact, before_turn
 
+    async def _turns_with_started(
+        self,
+        tk: str,
+        selected: Sequence[TaskRecord],
+        all_tasks: Sequence[TaskRecord],
+        evs: Sequence[Any],
+    ) -> list[dict[str, Any]]:
+        assert self._deps.ledger is not None
+        by_id = {t.task_id: t for t in all_tasks}
+        started_map = {
+            str(e.task_id): e.payload
+            for e in evs
+            if getattr(e, "kind", "") == "task_started"
+        }
+        missing = [
+            t.task_id
+            for t in selected
+            if t.kind == TaskKind.DISPATCH and t.task_id not in started_map
+        ]
+        if missing:
+            started_map.update(
+                await self._deps.ledger.get_task_started_map(tk, missing)
+            )
+        return [
+            _turn_wire_dict(
+                t,
+                started=started_map.get(t.task_id),
+                parent_specialist=(
+                    str(by_id[t.parent_task_id].specialist)
+                    if t.parent_task_id and t.parent_task_id in by_id
+                    else ""
+                ),
+            )
+            for t in selected
+        ]
+
     async def _history_events_and_turns(
         self,
         tk: str,
@@ -275,7 +541,19 @@ class ClientThreadApi:
         ledger = self._deps.ledger
         if after or not compact:
             raw_evs = await _read_history_events(ledger, tk, after_seq=after)
-            turns = _visible_turn_dicts(tasks, raw_evs, after=after)
+            visible = {
+                e.task_id for e in raw_evs if after
+            } if after else None
+            kinds = {TaskKind.INGRESS, TaskKind.DISPATCH, TaskKind.CONSULT}
+            selected = [
+                t
+                for t in tasks
+                if t.kind in kinds
+                and (visible is None or t.task_id in visible)
+            ]
+            turns = await self._turns_with_started(
+                tk, selected, tasks, raw_evs
+            )
             return (
                 [_event_wire_dict(e) for e in raw_evs],
                 turns,
@@ -288,7 +566,8 @@ class ClientThreadApi:
         evs = await load_windowed_events(
             ledger, tk, kept, include_thread_events=not before_turn
         )
-        return evs, [_turn_wire_dict(t) for t in kept], total_turns, has_more
+        turns = await self._turns_with_started(tk, kept, tasks, evs)
+        return evs, turns, total_turns, has_more
 
     async def get_history(self, request: Request) -> Response:
         deps = self._deps
@@ -316,7 +595,11 @@ class ClientThreadApi:
             return Response(status_code=304, headers=headers)
         tasks = await deps.ledger.list_tasks_for_thread(tk)
         focus = thread.focus_specialist if thread is not None else "main"
-        agents = await _card_agents_payload(deps.ledger, tk=tk, focus=focus)
+        sched_deps = getattr(deps.scheduler, "_deps", None)
+        packs = getattr(sched_deps, "packs", None)
+        agents = await _card_agents_payload(
+            deps.ledger, tk=tk, focus=focus, packs=packs
+        )
         loaded = await self._history_events_and_turns(
             tk,
             tasks,
@@ -326,6 +609,7 @@ class ClientThreadApi:
             before_turn=before_turn,
         )
         evs, turns, total_turns, has_more = loaded
+        execution_mode = await deps.ledger.get_thread_execution_mode(tk)
         return JSONResponse(
             {
                 "events": evs,
@@ -335,9 +619,79 @@ class ClientThreadApi:
                 "latest_seq": latest_seq,
                 "total_turns": total_turns,
                 "has_more_turns": has_more,
+                "execution_mode": execution_mode,
+                "queue_counts": _queue_counts(tasks),
             },
             headers=headers,
         )
+
+    async def _dispatch_detail(self, task: TaskRecord) -> dict[str, Any]:
+        mode = "async" if task.async_wait else "sync"
+        if self._deps.ledger is not None:
+            started = await self._deps.ledger.get_task_started_map(
+                task.thread_key, [task.task_id]
+            )
+            payload = started.get(task.task_id)
+            if payload is not None:
+                full = payload.get("dispatch_full")
+                if isinstance(full, Mapping):
+                    return dict(full)
+        return recover_dispatch_brief(
+            (),
+            origin_call_id=task.origin_call_id or "",
+            fallback_prompt=task.prompt,
+            mode=mode,
+        )
+
+    async def get_task_detail(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        tk = str(request.path_params["thread_key"])
+        task_id = str(request.path_params["task_id"])
+        task = await deps.ledger.get_task(task_id)
+        if task is None or task.thread_key != tk:
+            return JSONResponse({"error": "task_not_found"}, status_code=404)
+        raw_summary = str(task.summary or "")
+        if len(task.prompt) > 8 * 1024:
+            prompt, prompt_clipped, _ = await asyncio.to_thread(
+                _clip, task.prompt, 64 * 1024
+            )
+        else:
+            prompt, prompt_clipped, _ = _clip(task.prompt, 64 * 1024)
+        if len(raw_summary) > 8 * 1024:
+            summary, _, _ = await asyncio.to_thread(
+                _clip, raw_summary, 32 * 1024
+            )
+        else:
+            summary, _, _ = _clip(raw_summary, 32 * 1024)
+        payload: dict[str, Any] = {
+            "ok": True,
+            "task_id": task.task_id,
+            "thread_key": tk,
+            "session_id": task.session_id,
+            "kind": task.kind.value,
+            "specialist": str(task.specialist),
+            "status": task.status.value,
+            "report_status": (
+                task.report_status.value if task.report_status else ""
+            ),
+            "parent_task_id": task.parent_task_id or "",
+            "origin_call_id": task.origin_call_id or "",
+            "created_at": task.created_at,
+            "updated_at": task.updated_at,
+            "prompt": prompt,
+            "prompt_truncated": prompt_clipped,
+            "summary": summary,
+        }
+        if task.kind == TaskKind.DISPATCH:
+            payload["dispatch"] = await self._dispatch_detail(task)
+        return JSONResponse(payload)
 
     async def post_message(self, request: Request) -> Response:
         deps = self._deps
@@ -413,6 +767,270 @@ class ClientThreadApi:
             }
         )
 
+    async def _read_json_payload(
+        self, request: Request
+    ) -> tuple[dict[str, Any] | None, Response | None]:
+        raw_body, within_limit = await _read_bounded_body(
+            request, _MAX_CLIENT_JSON_BYTES
+        )
+        if not within_limit:
+            return None, JSONResponse(
+                {"error": "payload_too_large"}, status_code=413
+            )
+        payload, ok = _parse_json_object(raw_body)
+        if not ok:
+            return None, JSONResponse(
+                {"error": ERR_INVALID_JSON}, status_code=400
+            )
+        return payload, None
+
+    async def create_group(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        payload, err = await self._read_json_payload(request)
+        if err is not None:
+            return err
+        assert payload is not None
+        raw_name = payload.get("name")
+        if not isinstance(raw_name, str):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_group_name"}, status_code=400
+            )
+        try:
+            group = await deps.ledger.create_thread_group(raw_name)
+        except ValueError:
+            return JSONResponse(
+                {"ok": False, "error": "invalid_group_name"}, status_code=400
+            )
+        return JSONResponse({"ok": True, "group": _group_wire_dict(group)})
+
+    async def update_group(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        payload, err = await self._read_json_payload(request)
+        if err is not None:
+            return err
+        assert payload is not None
+        gid = str(request.path_params["group_id"])
+        raw_name = payload.get("name")
+        raw_collapsed = payload.get("collapsed")
+        if raw_name is not None and not isinstance(raw_name, str):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_group_name"}, status_code=400
+            )
+        if raw_collapsed is not None and not isinstance(raw_collapsed, bool):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_collapsed"}, status_code=400
+            )
+        try:
+            group = await deps.ledger.update_thread_group(
+                gid, name=raw_name, collapsed=raw_collapsed
+            )
+        except ValueError:
+            return JSONResponse(
+                {"ok": False, "error": "invalid_group_name"}, status_code=400
+            )
+        if group is None:
+            return JSONResponse(
+                {"ok": False, "error": "group_not_found"}, status_code=404
+            )
+        return JSONResponse({"ok": True, "group": _group_wire_dict(group)})
+
+    async def sort_group(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        payload, err = await self._read_json_payload(request)
+        if err is not None:
+            return err
+        assert payload is not None
+        by = payload.get("by", "activity")
+        if by != "activity":
+            return JSONResponse(
+                {"ok": False, "error": "invalid_sort_by"}, status_code=400
+            )
+        gid = str(request.path_params["group_id"])
+        found = await deps.ledger.sort_thread_group_by_activity(gid)
+        if not found:
+            return JSONResponse(
+                {"ok": False, "error": "group_not_found"}, status_code=404
+            )
+        return JSONResponse({"ok": True})
+
+    async def delete_group(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        gid = str(request.path_params["group_id"])
+        deleted = await deps.ledger.delete_thread_group(gid)
+        if not deleted:
+            return JSONResponse(
+                {"ok": False, "error": "group_not_found"}, status_code=404
+            )
+        return JSONResponse({"ok": True})
+
+    async def put_thread_group(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        payload, err = await self._read_json_payload(request)
+        if err is not None:
+            return err
+        assert payload is not None
+        tk = str(request.path_params["thread_key"])
+        raw_gid = payload.get("group_id")
+        if raw_gid is not None and not isinstance(raw_gid, str):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_group_id"}, status_code=400
+            )
+        gid = raw_gid or None
+        raw_target = payload.get("target_thread_key")
+        if raw_target is not None and not isinstance(raw_target, str):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_target_thread"},
+                status_code=400,
+            )
+        raw_pos = payload.get("position", "before")
+        if not isinstance(raw_pos, str):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_position"}, status_code=400
+            )
+        try:
+            updated = await deps.ledger.set_thread_group(
+                tk,
+                gid,
+                target_thread_key=raw_target or None,
+                position=raw_pos,
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400
+            )
+        if not updated:
+            return JSONResponse(
+                {"ok": False, "error": "thread_not_found"}, status_code=404
+            )
+        return JSONResponse({"ok": True, "thread_key": tk, "group_id": gid})
+
+    async def post_fork(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"ok": False, "error": "ledger_unavailable"}, status_code=503
+            )
+        raw_body, within_limit = await _read_bounded_body(
+            request, _MAX_CLIENT_JSON_BYTES
+        )
+        if not within_limit:
+            return JSONResponse(
+                {"ok": False, "error": "payload_too_large"}, status_code=413
+            )
+        if raw_body.strip():
+            payload, ok = _parse_json_object(raw_body)
+            if not ok:
+                return JSONResponse(
+                    {"ok": False, "error": ERR_INVALID_JSON}, status_code=400
+                )
+        else:
+            payload = {}
+        fields = ("anchor_task_id", "title", "idempotency_key")
+        if any(
+            key in payload and not isinstance(payload[key], str)
+            for key in fields
+        ):
+            return JSONResponse(
+                {"ok": False, "error": "invalid_fork_request"}, status_code=400
+            )
+        store = (
+            deps.scheduler._deps.store if deps.scheduler is not None else None
+        )
+        attachments = (
+            deps.attachments
+            if isinstance(deps.attachments, AttachmentStore)
+            else None
+        )
+        tk = str(request.path_params["thread_key"])
+        try:
+            result = await fork_thread(
+                deps.ledger,
+                store,
+                attachments,
+                thread_key=tk,
+                anchor_task_id=str(payload.get("anchor_task_id", "")),
+                title=str(payload.get("title", "")),
+                idempotency_key=str(payload.get("idempotency_key", "")),
+            )
+        except ForkNotFoundError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=404
+            )
+        except ForkBusyError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=409
+            )
+        except ForkBoundaryError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=422
+            )
+        except ForkValidationError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400
+            )
+        if deps.event_bus is not None and not result.reused:
+            await deps.event_bus.emit(
+                thread_key=result.thread_key,
+                task_id="",
+                session_id="",
+                specialist="",
+                kind="title_updated",
+                payload={
+                    "title": result.title,
+                    "custom_title": result.custom_title,
+                },
+            )
+        return JSONResponse(
+            {
+                "ok": True,
+                "thread_key": result.thread_key,
+                "title": result.title,
+                "custom_title": result.custom_title,
+                "anchor_task_id": result.anchor_task_id,
+                "forked_from_thread_key": tk,
+                "group_id": result.group_id,
+                "reused": result.reused,
+            }
+        )
+
     async def post_control(self, request: Request) -> Response:
         deps = self._deps
         deny = _require_web_auth(deps, request)
@@ -444,9 +1062,53 @@ class ClientThreadApi:
                 approval_id=_str_field(payload, "approval_id"),
                 decision=_str_field(payload, "decision"),
                 target=_str_field(payload, "target"),
+                specialist=_str_field(payload, "specialist"),
             )
         )
         return JSONResponse(res)
+
+    async def get_thread_queue(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        tk = str(request.path_params["thread_key"])
+        spec = request.query_params.get("specialist", "").strip()
+        if not spec:
+            spec = (await deps.ledger.get_focus_specialist(tk)) or "main"
+        rows = await deps.ledger.list_thread_queue(tk, spec)
+        running = await deps.ledger.get_running_specialist_task(tk, spec)
+        busy_elsewhere = False
+        if spec not in ("main", WISH_SPECIALIST):
+            head = await deps.ledger.list_specialist_queue(spec, limit=1)
+            busy_elsewhere = bool(
+                head
+                and head[0].status == TaskStatus.RUNNING
+                and (running is None or head[0].task_id != running.task_id)
+            )
+        return JSONResponse(
+            {
+                "ok": True,
+                "specialist": spec,
+                "running_task_id": running.task_id if running else "",
+                "specialist_busy": busy_elsewhere,
+                # Authenticated single-user owner view: return the exact raw
+                # prompt so queue_edit never overwrites secrets with "***".
+                "items": [
+                    {
+                        "task_id": t.task_id,
+                        "prompt": t.prompt,
+                        "created_at": t.created_at,
+                        "position": idx,
+                    }
+                    for idx, t in enumerate(rows, start=1)
+                ],
+            }
+        )
 
     async def _focused_role(self, tk: str, explicit: str = "") -> str:
         if explicit.strip():
@@ -529,6 +1191,7 @@ class ClientThreadApi:
 
     def routes(self) -> list[Route]:
         return [
+            Route("/api/search", self.get_search, methods=["GET"]),
             Route("/api/threads", self.list_threads, methods=["GET"]),
             Route(
                 "/api/threads/{thread_key:path}/history",
@@ -536,9 +1199,24 @@ class ClientThreadApi:
                 methods=["GET"],
             ),
             Route(
+                "/api/threads/{thread_key:path}/queue",
+                self.get_thread_queue,
+                methods=["GET"],
+            ),
+            Route(
                 "/api/threads/{thread_key:path}/messages",
                 self.post_message,
                 methods=["POST"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/fork",
+                self.post_fork,
+                methods=["POST"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/tasks/{task_id}",
+                self.get_task_detail,
+                methods=["GET"],
             ),
             Route(
                 "/api/threads/{thread_key:path}/control",
@@ -549,6 +1227,27 @@ class ClientThreadApi:
                 "/api/threads/{thread_key:path}/title",
                 self.put_thread_title,
                 methods=["PUT"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/group",
+                self.put_thread_group,
+                methods=["PUT"],
+            ),
+            Route("/api/groups", self.create_group, methods=["POST"]),
+            Route(
+                "/api/groups/{group_id}",
+                self.update_group,
+                methods=["PATCH"],
+            ),
+            Route(
+                "/api/groups/{group_id}",
+                self.delete_group,
+                methods=["DELETE"],
+            ),
+            Route(
+                "/api/groups/{group_id}/sort",
+                self.sort_group,
+                methods=["POST"],
             ),
             Route(
                 "/api/threads/{thread_key:path}/events",

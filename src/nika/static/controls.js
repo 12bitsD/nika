@@ -112,6 +112,33 @@ function renderApprovalBrief(briefEl, brief) {
   briefEl.classList.toggle('hidden', parts.length === 0);
 }
 
+function syncPlanDecisionChrome(doc, approval) {
+  const isPlan = approval.brief?.kind === 'plan';
+  const approveBtn = doc.getElementById('approveBtn');
+  if (approveBtn) {
+    approveBtn.innerHTML = '';
+    const text = doc.createElement('span');
+    text.textContent = isPlan ? '批准并开始执行 ' : '批准继续 ';
+    const kbd = doc.createElement('kbd');
+    kbd.textContent = '⌘↵';
+    approveBtn.append(text, kbd);
+  }
+  const reviseBtn = doc.getElementById('reviseBtn');
+  if (reviseBtn) {
+    reviseBtn.classList.toggle('hidden', !isPlan);
+  }
+  const noteEl = doc.getElementById(IDS.decisionNote);
+  if (noteEl) {
+    noteEl.placeholder = isPlan
+      ? '填写修改意见后点击「补充修改意见」'
+      : '可选：补充要求或拒绝原因';
+  }
+  const briefEl = doc.getElementById(IDS.decisionBrief);
+  if (briefEl) {
+    briefEl.classList.toggle('plan-brief', isPlan);
+  }
+}
+
 export function showApprovalUi(doc, approval) {
   const bar = doc.getElementById(IDS.decisionBar);
   const briefEl = doc.getElementById(IDS.decisionBrief);
@@ -129,6 +156,7 @@ export function showApprovalUi(doc, approval) {
   bar.dataset.approvalId = String(approval.id || '');
   doc.getElementById(IDS.decisionPrompt).textContent = approval.text;
   renderApprovalBrief(briefEl, approval.brief);
+  syncPlanDecisionChrome(doc, approval);
   bar.classList.remove('hidden');
   announceStatus(doc, '需要人工拍板：' + approval.text);
 }
@@ -173,8 +201,25 @@ function bindLoginForm(doc, onSuccess) {
   };
 }
 
+function isFilePaletteShortcut(event) {
+  return (
+    (event.metaKey || event.ctrlKey) &&
+    !event.altKey &&
+    !event.shiftKey &&
+    String(event.key || '').toLowerCase() === 'p'
+  );
+}
+
 function isPaletteShortcut(event) {
   return (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k';
+}
+
+export function isFindShortcut(event) {
+  return (
+    (event.metaKey || event.ctrlKey) &&
+    !event.altKey &&
+    event.key.toLowerCase() === 'f'
+  );
 }
 
 function isApproveShortcut(event) {
@@ -220,10 +265,20 @@ export function bindGlobalUi(doc, win, handlers) {
   bindDropZone(doc, appView, handlers.onDropFiles);
   doc.addEventListener('keydown', (e) => {
     const appVisible = !appView().classList.contains('hidden');
-    if (!appVisible) {
+    if (!appVisible || isImeComposing(e)) {
       return;
     }
-    if (isPaletteShortcut(e)) {
+    if (isFindShortcut(e) && handlers.onOpenFind?.()) {
+      e.preventDefault();
+      return;
+    }
+    if (isFilePaletteShortcut(e)) {
+      if (handlers.canOpenFiles && !handlers.canOpenFiles()) {
+        return;
+      }
+      e.preventDefault();
+      handlers.onOpenFiles?.();
+    } else if (isPaletteShortcut(e)) {
       e.preventDefault();
       handlers.onTogglePalette();
     } else if (e.key === 'Escape') {
@@ -242,4 +297,66 @@ export function bindGlobalUi(doc, win, handlers) {
       handlers.onHashThread(tk);
     }
   });
+}
+
+const _copyTimers = new WeakMap();
+
+function _fallbackCopy(doc, text) {
+  if (typeof doc?.execCommand !== 'function' || !doc?.body) {
+    return false;
+  }
+  const prevFocus = doc.activeElement;
+  const area = doc.createElement('textarea');
+  area.value = String(text ?? '');
+  area.setAttribute('readonly', '');
+  if (area.style) {
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+  }
+  doc.body.appendChild(area);
+  area.select();
+  let ok = false;
+  try {
+    ok = Boolean(doc.execCommand('copy'));
+  } catch {
+    ok = false;
+  }
+  area.remove();
+  prevFocus?.focus?.();
+  return ok;
+}
+
+export async function copyText(doc, text, btn = null) {
+  const value = String(text ?? '');
+  const clip = globalThis.navigator?.clipboard;
+  let ok = false;
+  if (clip && typeof clip.writeText === 'function') {
+    try {
+      await clip.writeText(value);
+      ok = true;
+    } catch {
+      ok = false;
+    }
+  }
+  if (!ok) {
+    ok = _fallbackCopy(doc, value);
+  }
+  if (btn) {
+    const prev = btn.dataset.copyLabel ?? btn.textContent;
+    btn.dataset.copyLabel = prev;
+    btn.textContent = ok ? '已复制' : '复制失败';
+    btn.classList.toggle('copied', ok);
+    clearTimeout(_copyTimers.get(btn));
+    _copyTimers.set(
+      btn,
+      setTimeout(() => {
+        btn.textContent = prev;
+        btn.classList.remove('copied');
+      }, 1200),
+    );
+  }
+  if (!ok) {
+    announceStatus(doc, '复制失败，请手动选择文本复制');
+  }
+  return ok;
 }
