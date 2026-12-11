@@ -264,6 +264,8 @@ def _read_file_direct(target: Path, max_bytes: int | None) -> bytes:
         opened = os.fstat(stream.fileno())
         if not stat.S_ISREG(opened.st_mode):
             raise ValueError(f"Not a regular file: {target}")
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise OSError(f"File swapped before read: {target}")
         if max_bytes is not None and opened.st_size > max_bytes:
             raise ValueError(f"File exceeds 4 MiB read limit: {target}")
         data = stream.read()
@@ -308,6 +310,8 @@ def _read_file_nofollow(
 def _atomic_write_direct(target: Path, content: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     dir_before = os.lstat(target.parent)
+    if _is_link_or_junction(target.parent, dir_before):
+        raise PermissionError(f"Symlink directory denied: {target.parent}")
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
     )
@@ -328,8 +332,13 @@ def _atomic_write_direct(target: Path, content: bytes) -> None:
         temp_name = ""
     finally:
         if temp_name:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(temp_name)
+            with contextlib.suppress(OSError):
+                cur_dir = os.lstat(target.parent)
+                if (cur_dir.st_dev, cur_dir.st_ino) == (
+                    dir_before.st_dev,
+                    dir_before.st_ino,
+                ):
+                    os.unlink(temp_name)
 
 
 def _atomic_write_nofollow(

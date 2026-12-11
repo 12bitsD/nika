@@ -487,3 +487,15 @@ def test_runtime_spec_and_package_data_cover_static_assets() -> None:
         assert asset.is_file()
         # PyInstaller collect_data_files("nika") bundles all non-Python files.
         assert asset.suffix not in {".py", ".pyc", ".pyo", ".pyd", ".so"}
+
+
+def test_resolve_dir_nofollow_rejects_ads_and_trailing_dot_segments(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from nika.workspace import resolve_dir_nofollow
+
+    for bad in ("a:b", "a/b", "a\\b", "dir.", "dir ", ".. "):
+        with pytest.raises(PermissionError):
+            resolve_dir_nofollow(tmp_path, (bad,), create=True)
