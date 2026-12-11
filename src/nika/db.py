@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -135,7 +135,10 @@ _TASKS_TABLE_BODY = """(
     live_card_id      TEXT,
     handoff_target    TEXT NOT NULL DEFAULT '',
     async_wait        INTEGER NOT NULL DEFAULT 0,
-    reply_delivered_at TEXT
+    reply_delivered_at TEXT,
+    watch_id        TEXT,
+    plan_taint      INTEGER NOT NULL DEFAULT 0,
+    plan_json       TEXT NOT NULL DEFAULT ''
 )"""
 
 _THREAD_GROUPS_TABLE_SQL = """
@@ -204,6 +207,7 @@ CREATE TABLE IF NOT EXISTS threads (
     updated_at      TEXT NOT NULL,
     focus_specialist TEXT NOT NULL DEFAULT 'main',
     custom_title    TEXT NOT NULL DEFAULT '',
+    execution_mode  TEXT NOT NULL DEFAULT 'normal' CHECK (execution_mode IN ('normal','plan')),
     group_id        TEXT REFERENCES thread_groups(group_id) ON DELETE SET NULL,
     sort_order      INTEGER NOT NULL DEFAULT 0,
     forked_from_thread_key TEXT,
@@ -274,7 +278,8 @@ CREATE TABLE IF NOT EXISTS usage_stats (
     output_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens INTEGER NOT NULL DEFAULT 0,
     est_cost_usd  REAL NOT NULL DEFAULT 0.0,
-    created_at    TEXT NOT NULL
+    created_at    TEXT NOT NULL,
+    watch_id      TEXT
 );
 CREATE INDEX IF NOT EXISTS usage_stats_day_idx
     ON usage_stats(day_utc, specialist);
@@ -282,6 +287,53 @@ CREATE INDEX IF NOT EXISTS threads_group_idx
     ON threads(group_id, sort_order DESC, updated_at DESC) WHERE purged_at IS NULL;
 CREATE INDEX IF NOT EXISTS threads_active_updated_idx
     ON threads(updated_at DESC) WHERE purged_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS watches (
+    watch_id       TEXT PRIMARY KEY,
+    owner_thread_key TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    goal           TEXT NOT NULL,
+    step_prompt    TEXT NOT NULL,
+    wake_spec_json TEXT NOT NULL,
+    match_expr     TEXT NOT NULL DEFAULT 'true',
+    until_expr     TEXT NOT NULL DEFAULT 'false',
+    check_spec_json TEXT NOT NULL DEFAULT '{{}}',
+    autonomy       TEXT NOT NULL DEFAULT 'read_only' CHECK (autonomy IN ('read_only','pr_only','full')),
+    cursor_json    TEXT NOT NULL DEFAULT '{{}}',
+    work_keys_json TEXT NOT NULL DEFAULT '{{}}',
+    standing_notes_json TEXT NOT NULL DEFAULT '[]',
+    state          TEXT NOT NULL CHECK (state IN ('planning','sleeping','waiting_event','active','need_decision','paused','done','failed')),
+    next_check_at  TEXT,
+    lease_task_id  TEXT,
+    lease_until    TEXT,
+    dirty          INTEGER NOT NULL DEFAULT 0,
+    wake_reason_json TEXT NOT NULL DEFAULT '[]',
+    last_receipt_json TEXT NOT NULL DEFAULT '{{}}',
+    wake_count     INTEGER NOT NULL DEFAULT 0,
+    max_wakes      INTEGER NOT NULL DEFAULT 0,
+    tokens_used    INTEGER NOT NULL DEFAULT 0,
+    token_budget   INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS watch_events (
+    event_id    TEXT PRIMARY KEY,
+    dedup_key   TEXT NOT NULL UNIQUE,
+    source      TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    watch_id    TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tasks_watch_idx
+    ON tasks(watch_id) WHERE watch_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS usage_stats_watch_idx
+    ON usage_stats(watch_id, day_utc) WHERE watch_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS watches_next_check_idx
+    ON watches(next_check_at) WHERE state IN ('sleeping','waiting_event');
+CREATE INDEX IF NOT EXISTS watch_events_kind_created_idx
+    ON watch_events(kind, created_at);
 """
 
 def _thread_filter_clauses(
@@ -438,8 +490,8 @@ _INSERT_TASK_SQL = (
     "INSERT INTO tasks(task_id, session_id, parent_task_id, origin_event_id, "
     "origin_call_id, thread_key, kind, specialist, depth, status, report_status, "
     "prompt, reply_target_json, summary, final_message_id, created_at, "
-    "updated_at, async_wait) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, ?, ?, ?) "
+    "updated_at, async_wait, watch_id, plan_taint) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, ?, ?) "
     "RETURNING *"
 )
 
@@ -872,6 +924,69 @@ class NikaLedger:
         )
         self._run_migration_statements(statements)
 
+    def _migrate_v10_locked(self) -> None:
+        def has_table(table: str) -> bool:
+            return (
+                self._conn.execute(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type='table' AND name=?",
+                    (table,),
+                ).fetchone()
+                is not None
+            )
+
+        def cols(table: str) -> set[str]:
+            if not has_table(table):
+                return set()
+            return {
+                str(row["name"])
+                for row in self._conn.execute(
+                    f"PRAGMA table_info({table})"
+                )
+            }
+
+        statements: list[str] = []
+        if has_table("threads") and "execution_mode" not in cols("threads"):
+            statements.append(
+                "ALTER TABLE threads ADD COLUMN execution_mode "
+                "TEXT NOT NULL DEFAULT 'normal' "
+                "CHECK (execution_mode IN ('normal','plan'))"
+            )
+        task_cols = cols("tasks")
+        if task_cols:
+            if "watch_id" not in task_cols:
+                statements.append(
+                    "ALTER TABLE tasks ADD COLUMN watch_id TEXT"
+                )
+            if "plan_taint" not in task_cols:
+                statements.append(
+                    "ALTER TABLE tasks ADD COLUMN "
+                    "plan_taint INTEGER NOT NULL DEFAULT 0"
+                )
+            if "plan_json" not in task_cols:
+                statements.append(
+                    "ALTER TABLE tasks ADD COLUMN "
+                    "plan_json TEXT NOT NULL DEFAULT ''"
+                )
+            statements.append(
+                "CREATE INDEX IF NOT EXISTS tasks_watch_idx "
+                "ON tasks(watch_id) WHERE watch_id IS NOT NULL"
+            )
+        if cols("usage_stats"):
+            if "watch_id" not in cols("usage_stats"):
+                statements.append(
+                    "ALTER TABLE usage_stats ADD COLUMN watch_id TEXT"
+                )
+            statements.append(
+                "CREATE INDEX IF NOT EXISTS usage_stats_watch_idx "
+                "ON usage_stats(watch_id, day_utc) WHERE watch_id IS NOT NULL"
+            )
+        statements.insert(
+            0, "DROP INDEX IF EXISTS output_events_kind_seq_idx"
+        )
+        if statements:
+            self._run_migration_statements(statements)
+
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
@@ -904,6 +1019,8 @@ class NikaLedger:
             self._migrate_v8_locked()
         if version < 9:
             self._migrate_v9_locked()
+        if version < 10:
+            self._migrate_v10_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -913,6 +1030,8 @@ class NikaLedger:
         self._conn.executescript(SCHEMA_SQL)
         if version < 9:
             self._migrate_v9_locked()
+        if version < 10:
+            self._migrate_v10_locked()
         if version < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -996,6 +1115,18 @@ class NikaLedger:
         session_id: str | None = None,
     ) -> TaskRecord:
         task_id = new_id("task")
+        plan_taint = 0
+        watch_id: str | None = None
+        if spec.parent_task_id:
+            parent = self._conn.execute(
+                "SELECT plan_taint, watch_id FROM tasks WHERE task_id = ?",
+                (spec.parent_task_id,),
+            ).fetchone()
+            if parent is not None:
+                plan_taint = int(parent["plan_taint"] or 0)
+                watch_id = (
+                    str(parent["watch_id"]) if parent["watch_id"] else None
+                )
         row = self._conn.execute(
             _INSERT_TASK_SQL,
             (
@@ -1014,6 +1145,8 @@ class NikaLedger:
                 now,
                 now,
                 int(spec.async_wait),
+                watch_id,
+                plan_taint,
             ),
         ).fetchone()
         if row is None:
@@ -1164,6 +1297,20 @@ class NikaLedger:
             now,
             session_id=session_id,
         )
+        if not created.plan_taint:
+            mode_row = self._conn.execute(
+                "SELECT execution_mode FROM threads WHERE thread_key = ?",
+                (envelope.thread_key,),
+            ).fetchone()
+            if (
+                mode_row is not None
+                and str(mode_row["execution_mode"]) == "plan"
+            ):
+                self._conn.execute(
+                    "UPDATE tasks SET plan_taint = 1 WHERE task_id = ?",
+                    (created.task_id,),
+                )
+                created = replace(created, plan_taint=True)
         self._record_ingress_event_locked(envelope, created.task_id, now)
         self._bind_active_thread_locked(
             envelope.thread_key,
@@ -2135,6 +2282,63 @@ class NikaLedger:
                 "thread_key, source, updated_at) VALUES (?, ?, ?)",
                 (thread_key, normalize_source(source), utc_now()),
             )
+        )
+
+    async def set_thread_execution_mode(
+        self, thread_key: str, mode: str
+    ) -> None:
+        """Set per-thread execution mode without bumping sidebar ordering."""
+        if mode not in ("normal", "plan"):
+            raise ValueError(f"invalid execution_mode: {mode}")
+
+        def _set(conn: sqlite3.Connection) -> None:
+            now = utc_now()
+            conn.execute(
+                "INSERT INTO threads(thread_key, source, execution_mode, "
+                "updated_at) VALUES (?, 'web', ?, ?) "
+                "ON CONFLICT(thread_key) DO UPDATE SET "
+                "execution_mode = excluded.execution_mode",
+                (thread_key, mode, now),
+            )
+
+        await self._run_write(_set)
+
+    async def get_thread_execution_mode(self, thread_key: str) -> str:
+        """Return the thread's execution mode (default 'normal')."""
+        row = await self._read_fast(
+            lambda conn: conn.execute(
+                "SELECT execution_mode FROM threads WHERE thread_key = ?",
+                (thread_key,),
+            ).fetchone()
+        )
+        if row is None or not row["execution_mode"]:
+            return "normal"
+        return str(row["execution_mode"])
+
+    async def clear_session_plan_taint(self, session_id: str) -> None:
+        """Clear plan taint for one session once its plan is approved."""
+
+        def _clear(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE tasks SET plan_taint = 0 WHERE session_id = ?",
+                (session_id,),
+            )
+
+        await self._run_write(_clear)
+
+    async def mark_task_plan_pending(
+        self, task_id: str, plan_json: str
+    ) -> bool:
+        """Move a task to need_decision with a structured plan payload."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET status = 'need_decision', "
+                "report_status = 'need_decision', "
+                "pending_approval_scope = 'plan_approval', plan_json = ?, "
+                "updated_at = ? WHERE task_id = ?",
+                (plan_json, utc_now(), task_id),
+            ).rowcount
+            > 0
         )
 
     async def set_thread_workspace(

@@ -48,6 +48,7 @@ export function buildRootCommands(getContext, actions) {
   const archLabel = ctx.showArchived ? '隐藏已归档会话' : '显示已归档会话';
   return [
     { section: '命令', label: '新建会话', hint: '/new', run: actions.newSession },
+    { label: '切换计划模式', hint: '/plan', run: actions.togglePlanMode },
     { label: '许愿模式', hint: '/wish', run: actions.startWish },
     {
       label: '浏览全部会话', hint: '/sessions',

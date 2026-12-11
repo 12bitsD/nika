@@ -44,6 +44,7 @@ from nextloop.execute.result_read import with_result_reads
 
 from .contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from .contracts import (
+    ApprovalScope,
     ControlAction,
     ControlActionKind,
     IngestOutcome,
@@ -91,6 +92,11 @@ from .orchestration import (
     register_specialist_orchestration,
 )
 from .packs import SpecialistPack
+from .plan_mode import (
+    PLAN_BLOCKED_TOOLS,
+    invalidate_plan_cache,
+    record_task_plan_taint,
+)
 from .run_queue import RunQueue
 from .team_ops import (
     TEAM_CTL_SPEC as TEAM_CTL_SPEC,
@@ -828,6 +834,11 @@ class NikaScheduler:
             allowed = frozenset(t for t in configured if t in registered)
         else:
             allowed = pack.tools
+        record_task_plan_taint(task.task_id, task.plan_taint)
+        if task.plan_taint:
+            allowed = frozenset(
+                t for t in allowed if t not in PLAN_BLOCKED_TOOLS
+            ) | {"submit_plan"}
         if task.kind == TaskKind.CONSULT:
             allowed = frozenset(
                 t for t in allowed if t not in CONSULT_FORBIDDEN_TOOLS
@@ -1868,9 +1879,105 @@ class NikaScheduler:
         )
         note = action.text or default_note
         ctx = DecisionContext(task=active, action=action, note=note)
+        if active.pending_approval_scope == ApprovalScope.PLAN_APPROVAL.value:
+            if action.decision.lower() == "reject":
+                return await self._reject_decision(ctx)
+            if action.decision.lower() == "revise":
+                return await self._revise_plan(ctx)
+            return await self._approve_plan(ctx)
         if action.decision.lower() == "reject":
             return await self._reject_decision(ctx)
         return await self._approve_decision(ctx)
+
+    async def _approve_plan(self, ctx: DecisionContext) -> dict[str, Any]:
+        """Approve a submitted plan: flip thread to normal and resume execution."""
+        await self._deps.ledger.set_thread_execution_mode(
+            ctx.action.thread_key, "normal"
+        )
+        invalidate_plan_cache()
+        target_task = await self._deps.ledger.get_latest_card_agent(
+            ctx.action.thread_key, str(ctx.task.specialist)
+        )
+        if target_task is None:
+            target_task = ctx.task
+        self._deps.runtime.release_session_state(target_task.session_id)
+        await self._deps.ledger.clear_session_plan_taint(
+            target_task.session_id
+        )
+        record_task_plan_taint(target_task.task_id, False)
+        return await self._approve_decision(ctx)
+
+    async def _revise_plan(self, ctx: DecisionContext) -> dict[str, Any]:
+        """Keep plan mode and feed the user's revision note back to the planner."""
+        note = ctx.note.strip()
+        if not note:
+            return {
+                "ok": False,
+                "action": "decide",
+                "error": "revision_note_required",
+            }
+        target = (
+            ctx.task.reply_target
+            or await self._deps.ledger.get_thread_reply_target(
+                ctx.action.thread_key
+            )
+            or ReplyTarget(ReplyKind.WEB_ONLY)
+        )
+        await self._ingest(
+            IngressEnvelope(
+                event_id=(
+                    "plan-revise:"
+                    + f"{ctx.action.source}:{ctx.task.task_id}:{time.time_ns()}"
+                ),
+                source=ctx.action.source,
+                thread_key=ctx.action.thread_key,
+                prompt=f"[Plan revision requested: {note}]",
+                reply_target=target,
+                actor_id=ctx.action.actor_id,
+                requested_specialist=str(ctx.task.specialist),
+            ),
+            grant_scope=None,
+        )
+        await self._emit_decided(ctx, decision="revise")
+        return {"ok": True, "action": "decide", "decision": "revise"}
+
+    async def _control_plan(self, action: ControlAction) -> dict[str, Any]:
+        """Toggle per-thread execution mode (plan <-> normal) deterministically."""
+        raw = action.target.strip().lower()
+        mode = "plan" if raw in ("plan", "on", "1", "true") else "normal"
+        await self._deps.ledger.set_thread_execution_mode(
+            action.thread_key, mode
+        )
+        invalidate_plan_cache()
+        active = await self._deps.ledger.get_latest_card_agent(
+            action.thread_key, "main"
+        )
+        if active is None:
+            active = await self._deps.ledger.get_active_task(
+                action.thread_key
+            )
+        if active is not None:
+            self._deps.runtime.release_session_state(active.session_id)
+            record_task_plan_taint(active.task_id, mode == "plan")
+            if mode == "normal":
+                await self._deps.ledger.clear_session_plan_taint(
+                    active.session_id
+                )
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=None,
+            state=StateSyncState.NOTICE,
+            source=action.source,
+            detail={
+                "execution_mode": mode,
+                "text": (
+                    "已切换到计划模式（只读规划，批准后开始执行）"
+                    if mode == "plan"
+                    else "已切换到执行模式"
+                ),
+            },
+        )
+        return {"ok": True, "action": "plan", "execution_mode": mode}
 
     async def _control_send(self, action: ControlAction) -> dict[str, Any]:
         if not action.text:
@@ -2011,6 +2118,7 @@ class NikaScheduler:
             ControlActionKind.SWITCH_MODEL: self._control_switch_model,
             ControlActionKind.RESUME: self._control_resume,
             ControlActionKind.RETRY: self._control_retry,
+            ControlActionKind.PLAN: self._control_plan,
         }
         lock = self._control_locks.setdefault(
             action.thread_key, asyncio.Lock()

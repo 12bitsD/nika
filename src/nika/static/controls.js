@@ -112,6 +112,33 @@ function renderApprovalBrief(briefEl, brief) {
   briefEl.classList.toggle('hidden', parts.length === 0);
 }
 
+function syncPlanDecisionChrome(doc, approval) {
+  const isPlan = approval.brief?.kind === 'plan';
+  const approveBtn = doc.getElementById('approveBtn');
+  if (approveBtn) {
+    approveBtn.innerHTML = '';
+    const text = doc.createElement('span');
+    text.textContent = isPlan ? '批准并开始执行 ' : '批准继续 ';
+    const kbd = doc.createElement('kbd');
+    kbd.textContent = '⌘↵';
+    approveBtn.append(text, kbd);
+  }
+  const reviseBtn = doc.getElementById('reviseBtn');
+  if (reviseBtn) {
+    reviseBtn.classList.toggle('hidden', !isPlan);
+  }
+  const noteEl = doc.getElementById(IDS.decisionNote);
+  if (noteEl) {
+    noteEl.placeholder = isPlan
+      ? '填写修改意见后点击「补充修改意见」'
+      : '可选：补充要求或拒绝原因';
+  }
+  const briefEl = doc.getElementById(IDS.decisionBrief);
+  if (briefEl) {
+    briefEl.classList.toggle('plan-brief', isPlan);
+  }
+}
+
 export function showApprovalUi(doc, approval) {
   const bar = doc.getElementById(IDS.decisionBar);
   const briefEl = doc.getElementById(IDS.decisionBrief);
@@ -129,6 +156,7 @@ export function showApprovalUi(doc, approval) {
   bar.dataset.approvalId = String(approval.id || '');
   doc.getElementById(IDS.decisionPrompt).textContent = approval.text;
   renderApprovalBrief(briefEl, approval.brief);
+  syncPlanDecisionChrome(doc, approval);
   bar.classList.remove('hidden');
   announceStatus(doc, '需要人工拍板：' + approval.text);
 }

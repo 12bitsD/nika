@@ -671,6 +671,9 @@ def _assemble_serve_tool_runtime(
     )
     register_trace_tools(runtime, ledger)
     register_schedule_tools(runtime, ledger)
+    from ..plan_mode import register_plan_tools
+
+    register_plan_tools(runtime, ledger)
     register_lark_cli_tools(runtime)
     register_host_git_tools(
         runtime,

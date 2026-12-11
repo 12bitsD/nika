@@ -27,6 +27,11 @@ export function bindComposerEvents(doc, composer, palette, handlers) {
     if (palette.handleSlashKey(e)) {
       return;
     }
+    if (e.key === 'Tab' && e.shiftKey && !isImeComposing(e)) {
+      e.preventDefault();
+      handlers.togglePlanMode?.();
+      return;
+    }
     const isIme = isImeComposing(e);
     if (e.key === 'Enter' && !e.shiftKey && !isIme) {
       e.preventDefault();
@@ -167,6 +172,17 @@ export function bindConfigEvents(composer, palette, actions) {
   const modelBtn = doc.getElementById('modelBtn');
   if (modelBtn) {
     modelBtn.onclick = () => palette.open('model');
+  }
+  const modeBtn = doc.getElementById('modeBtn');
+  if (modeBtn && actions.togglePlanMode) {
+    modeBtn.onclick = () => actions.togglePlanMode();
+  }
+  const reviseBtn = doc.getElementById('reviseBtn');
+  if (reviseBtn) {
+    reviseBtn.onclick = () => {
+      const note = doc.getElementById(IDS.decisionNote)?.value || '';
+      actions.decide('revise', note);
+    };
   }
   if (actions.openSettingsTab) {
     doc.getElementById('imBtn').onclick = () => actions.openSettingsTab('im');

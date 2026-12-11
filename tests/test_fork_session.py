@@ -1083,7 +1083,7 @@ async def test_session_ctl_fork_mid_turn_uses_latest_settled_anchor(
 def test_v8_schema_migrates_fork_columns_and_unique_index(tmp_path: Path) -> None:
     from nika.ledger_records import SCHEMA_VERSION
 
-    assert SCHEMA_VERSION == 9
+    assert SCHEMA_VERSION == 10
     db_path = tmp_path / "legacy_v8.db"
     conn = sqlite3.connect(db_path)
     conn.executescript(
@@ -1152,7 +1152,10 @@ def test_v8_schema_migrates_fork_columns_and_unique_index(tmp_path: Path) -> Non
             for r in ledger._conn.execute("PRAGMA table_info(tasks)")
         }
         assert {"async_wait", "reply_delivered_at"} <= task_cols
-        assert ledger._conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert (
+        ledger._conn.execute("PRAGMA user_version").fetchone()[0]
+        == SCHEMA_VERSION
+    )
         ledger._conn.execute(
             "INSERT INTO threads(thread_key, updated_at, fork_request_id) "
             "VALUES ('web:f1', '2026-01-01', 'req-1')"

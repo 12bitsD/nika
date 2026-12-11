@@ -311,6 +311,8 @@ class ApprovalBrief:
     items: tuple[str, ...] = ()
     expires_at: str | None = None
     detail: str = ""
+    kind: str = "approval"
+    data: dict[str, Any] = field(default_factory=dict)
 
     def render_markdown(self) -> str:
         scope = f"（范围：`{self.scope}`）" if self.scope else ""
@@ -323,12 +325,17 @@ class ApprovalBrief:
         return "\n".join(lines)
 
     def as_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "scope": self.scope,
             "items": list(self.items),
             "expires_at": self.expires_at,
             "detail": self.detail,
         }
+        if self.kind != "approval":
+            payload["kind"] = self.kind
+        if self.data:
+            payload["data"] = self.data
+        return payload
 
 
 def _format_approval_call(name: str, raw_args: str) -> str:
@@ -461,6 +468,56 @@ async def build_approval_brief(task: Any, store: Any) -> ApprovalBrief:
     sid = str(task.session_id)
     items, detail = await _safe_surface(store, sid)
     native_items, expires_at = await _native_approval_items(store, sid)
+    plan_json = str(getattr(task, "plan_json", "") or "")
+    if plan_json:
+        try:
+            plan = json.loads(plan_json)
+        except ValueError:
+            plan = None
+        if isinstance(plan, dict):
+            goal = str(plan.get("goal") or "")
+            sections: list[str] = []
+            if plan.get("background"):
+                sections.append(f"背景: {plan['background']}")
+            if goal:
+                sections.append(f"目标: {goal}")
+            files = plan.get("files") or []
+            if files:
+                sections.append("涉及文件: " + ", ".join(map(str, files)))
+            steps = plan.get("steps") or []
+            if steps:
+                sections.append(
+                    "实施步骤:\n"
+                    + "\n".join(
+                        f"{i + 1}. {s}" for i, s in enumerate(steps)
+                    )
+                )
+            verification = plan.get("verification") or []
+            if verification:
+                sections.append(
+                    "验证方式:\n"
+                    + "\n".join(f"- {s}" for s in verification)
+                )
+            risks = plan.get("risks") or []
+            if risks:
+                sections.append(
+                    "风险:\n" + "\n".join(f"- {s}" for s in risks)
+                )
+            watch = plan.get("watch")
+            if isinstance(watch, dict):
+                sections.append(
+                    "盯盘规则: 每 "
+                    f"{watch.get('wake_interval_sec', 0)}s 或事件触发，"
+                    f"停止条件 {watch.get('until', 'false')}"
+                )
+            return ApprovalBrief(
+                scope=goal or str(task.pending_approval_scope or ""),
+                items=tuple(sections),
+                expires_at=expires_at,
+                detail=detail,
+                kind="plan",
+                data=plan,
+            )
     summary = str(getattr(task, "summary", "") or "")
     if not detail and "[NEED_DECISION]" in summary:
         idx = summary.find("[NEED_DECISION]")
