@@ -76,7 +76,8 @@ export class SkillSettingsController {
     const input = this.doc.createElement('input');
     input.type = 'checkbox';
     input.checked = checked;
-    input.disabled = !checked && (invalid || missing.length > 0);
+    input.disabled =
+      Boolean(this._locked) || (!checked && (invalid || missing.length > 0));
     input.dataset.skill = skill.name;
     input.dataset.role = role;
     let tip = invalid
@@ -137,6 +138,7 @@ export class SkillSettingsController {
   render(data) {
     const box = this.els.list;
     box.textContent = '';
+    this._locked = Boolean(data.registry_error);
     this.roles = data.roles || [];
     const skills = data.skills || [];
     if (data.registry_error) {

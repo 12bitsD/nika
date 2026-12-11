@@ -382,6 +382,10 @@ class SkillAdmin:
     def user_skills_root(self) -> Path | None:
         return self._home_dir / "skills" if self._home_dir is not None else None
 
+    @property
+    def default_roles(self) -> dict[str, frozenset[str]]:
+        return dict(self._default_roles)
+
     def bind(
         self,
         packs: dict[Any, SpecialistPack],
@@ -416,11 +420,14 @@ class SkillAdmin:
         workspace_roots: Sequence[Path] | None = None,
         scratch_root: Path | None = None,
         attachments_dir: Path | None = None,
+        default_roles: Mapping[str, frozenset[str]] | None = None,
     ) -> None:
-        """Rebind to post-reload packs/runtime/paths, keeping role defaults."""
+        """Rebind to post-reload packs/runtime/paths atomically at commit."""
         with self._lock:
             self._packs = packs
             self._runtime = runtime
+            if default_roles is not None:
+                self._default_roles = dict(default_roles)
             if repo_root is not None and home_dir is not None:
                 self._configure_paths(
                     repo_root=repo_root,

@@ -674,9 +674,10 @@ async def serve_async(
                         spec.repo / "skills",
                         next_cfg.runtime.home_dir / "skills",
                     )
-                    admin = next_configured.skill_admin
-                    if admin is not None:
-                        admin.rebind(
+                    live_admin = configured.skill_admin
+                    staged_admin = next_configured.skill_admin
+                    if live_admin is not None and staged_admin is not None:
+                        live_admin.rebind(
                             packs=deps.packs,
                             runtime=deps.runtime,
                             repo_root=spec.repo,
@@ -684,8 +685,9 @@ async def serve_async(
                             workspace_roots=next_cfg.workspace.roots,
                             scratch_root=next_cfg.workspace.scratch_root,
                             attachments_dir=next_cfg.runtime.attachments_dir,
+                            default_roles=staged_admin.default_roles,
                         )
-                        admin.refresh()
+                        live_admin.refresh()
                     sched.set_tool_disclosure(next_cfg.runtime.tool_disclosure)
                     resources.active_provider = next_provider
                     resources.provider_http = next_http

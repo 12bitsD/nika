@@ -2530,3 +2530,349 @@ async def test_check_config_pack_load_keeps_team_ops_without_false_warning(
     finally:
         store.close()
         await ledger.close()
+
+
+async def test_session_ctl_recent_and_inspect_strip_skills_block(
+    tmp_path: Path,
+) -> None:
+    """session_ctl previews show user text, not the Available Skills block."""
+    from nika.sessions import register_session_tools
+
+    cfg = _make_cfg(tmp_path)
+    repo = _copy_repo(tmp_path / "repo")
+    db_path = tmp_path / "sess_preview.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    runtime = NikaToolRuntime()
+    _register_stub_tools(
+        runtime, [t for t in _ALL_TEST_TOOLS if t != "session_ctl"]
+    )
+    register_session_tools(runtime, store, ledger)
+    admin = SkillAdmin(
+        repo_root=repo,
+        home_dir=cfg.runtime.home_dir,
+        workspace_roots=cfg.workspace.roots,
+        scratch_root=cfg.workspace.scratch_root,
+    )
+    packs = _load_serve_packs(repo, runtime, cfg, skill_admin=admin)
+    register_skill_admin(runtime, admin=admin)
+    provider = _LiveCoderProvider()
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=provider,
+            runtime=runtime,
+            packs=packs,
+            feishu_transport=RecordedFeishuTransport(),
+            event_bus=OutputEventBus(ledger),
+            skill_roots=(repo / "skills", cfg.runtime.home_dir / "skills"),
+        )
+    )
+    try:
+        tid = await sched.ingest(
+            IngressEnvelope(
+                event_id="ev_preview_1",
+                source=IngressSource.WEB,
+                thread_key="web:preview_skills",
+                prompt="请帮我检查这个仓库的代码质量",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                requested_specialist="main",
+            )
+        )
+        await sched.drain()
+        task = await ledger.get_task(tid)
+        assert task is not None and task.status == TaskStatus.DONE
+        sid = task.session_id
+        assert "Available Skills:" in provider.user_prompts[sid][0]
+
+        _bind(runtime, "s_observer", SpecialistId.MAIN)
+        recent = await runtime.invoke_direct(
+            "session_ctl", {"action": "recent"}, session_id="s_observer"
+        )
+        assert recent.is_error is False, recent.content
+        assert sid in recent.content
+        assert "first_user: Available Skills:" not in recent.content
+        assert "Available Skills:" not in recent.content
+        assert "请帮我检查这个仓库的代码质量" in recent.content
+
+        inspect = await runtime.invoke_direct(
+            "session_ctl",
+            {"action": "inspect", "session_id": sid},
+            session_id="s_observer",
+        )
+        assert inspect.is_error is False, inspect.content
+        assert "User: Available Skills:" not in inspect.content
+        assert "请帮我检查这个仓库的代码质量" in inspect.content
+    finally:
+        await sched.close()
+        store.close()
+        await ledger.close()
+
+
+def test_frontend_registry_error_locks_checkboxes() -> None:
+    base_skill = {
+        "name": "demo",
+        "origin": "user",
+        "status": "ok",
+        "description": "d",
+        "error": "",
+        "warning": "",
+        "enabled_roles": ["coder"],
+        "default_roles": [],
+        "requires_tools": [],
+        "missing_tools_by_role": {},
+        "has_scripts": False,
+    }
+    locked = {
+        "ok": True,
+        "roles": ["main", "coder"],
+        "registry_error": "Malformed skills.toml",
+        "scan_error": "",
+        "skills": [base_skill],
+    }
+    scan_only = {
+        "ok": True,
+        "roles": ["main", "coder"],
+        "registry_error": "",
+        "scan_error": "User skills root is not a directory",
+        "skills": [base_skill],
+    }
+    out = run_web_module(
+        "import { SkillSettingsController } from "
+        f"'{STATIC_URI}skill_settings.js';\n"
+        f"const locked = {json.dumps(locked)};\n"
+        f"const scanOnly = {json.dumps(scan_only)};\n"
+        "const ctl = new SkillSettingsController(fakeDoc, {}, { api: null });\n"
+        "const disabledStates = () => {\n"
+        "  const boxes = [];\n"
+        "  const walk = (el) => {\n"
+        "    if (el.tagName === 'INPUT') boxes.push(el.disabled);\n"
+        "    el.children.forEach(walk);\n"
+        "  };\n"
+        "  walk(fakeDoc.getElementById('skillsCfgList'));\n"
+        "  return boxes;\n"
+        "};\n"
+        "ctl.render(locked);\n"
+        "const lockedBoxes = disabledStates();\n"
+        "ctl.render(scanOnly);\n"
+        "const scanBoxes = disabledStates();\n"
+        "process.stdout.write(JSON.stringify({ lockedBoxes, scanBoxes }));"
+    )
+    assert out["lockedBoxes"] == [True, True]
+    assert out["scanBoxes"] == [False, False]
+
+
+@pytest.mark.parametrize(
+    ("member", "mode"),
+    [
+        (".git", 0o100644),
+        ("sub/.git", 0o100644),
+        (".git/", 0o040755),
+        ("sub/.git", 0o120777),
+    ],
+)
+async def test_dot_git_entries_rejected_in_zip_and_local(
+    tmp_path: Path, member: str, mode: int
+) -> None:
+    cfg, _, runtime, _ = _make_stack(tmp_path)
+    _bind(runtime, "s_main")
+    ws = cfg.workspace.roots[0]
+    archive = ws / "dotgit.zip"
+    payload = (
+        b"gitdir: ./g"
+        if stat.S_ISREG(mode)
+        else (b"/tmp" if stat.S_ISLNK(mode) else b"")
+    )
+    archive.write_bytes(
+        _zip_bytes(
+            [
+                ("SKILL.md", _skill_md_bytes("dotgit_zip"), 0o100644),
+                (member, payload, mode),
+            ]
+        )
+    )
+    rz = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "install", "source": str(archive)},
+        session_id="s_main",
+    )
+    assert rz.is_error is True
+    assert ".git" in rz.content
+
+    local = _write_skill(ws, "dotgit_local")
+    target = local / ".git"
+    if stat.S_ISDIR(mode):
+        target.mkdir()
+    elif stat.S_ISLNK(mode):
+        target.symlink_to(Path("/tmp"))
+    else:
+        target.write_text("gitdir: ./g\n", encoding="utf-8")
+    rl = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "install", "source": str(local)},
+        session_id="s_main",
+    )
+    assert rl.is_error is True
+    assert ".git" in rl.content
+    assert not (cfg.runtime.home_dir / "skills" / "dotgit_local").exists()
+
+
+async def test_stage_payload_directory_count_and_depth_caps(
+    tmp_path: Path,
+) -> None:
+    cfg, _, runtime, _ = _make_stack(tmp_path)
+    _bind(runtime, "s_main")
+    ws = cfg.workspace.roots[0]
+
+    many_dirs = _write_skill(ws, "many_dirs")
+    for idx in range(205):
+        (many_dirs / f"d{idx}").mkdir()
+    r_many = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "install", "source": str(many_dirs)},
+        session_id="s_main",
+    )
+    assert r_many.is_error is True and "200" in r_many.content
+
+    deep = _write_skill(ws, "too_deep")
+    cur = deep
+    for _ in range(18):
+        cur = cur / "nested"
+    cur.mkdir(parents=True)
+    (cur / "note.txt").write_text("deep", encoding="utf-8")
+    r_deep = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "install", "source": str(deep)},
+        session_id="s_main",
+    )
+    assert r_deep.is_error is True and "16" in r_deep.content
+    assert not list(cfg.runtime.home_dir.glob(".skill-stage-*"))
+
+
+async def test_pinned_proxy_enforces_total_transfer_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import nika.skill_install as si
+
+    async def _flood_upstream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            writer.write(b"x" * (256 * 1024))
+            await writer.drain()
+            await asyncio.sleep(0.2)
+        except OSError:
+            pass
+        finally:
+            writer.close()
+
+    srv = await asyncio.start_server(_flood_upstream, "127.0.0.1", 0)
+    port = int(srv.sockets[0].getsockname()[1])
+    monkeypatch.setattr(si, "MAX_GIT_PROXY_BYTES", 64 * 1024)
+    try:
+        async with si._PinnedConnectProxy(
+            "example.com", "127.0.0.1", dial_port=port
+        ) as proxy:
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", proxy.port
+            )
+            writer.write(
+                b"CONNECT example.com:443 HTTP/1.1\r\n"
+                b"Host: example.com:443\r\n\r\n"
+            )
+            await writer.drain()
+            received = 0
+            while True:
+                chunk = await asyncio.wait_for(reader.read(65_536), timeout=2.0)
+                if not chunk:
+                    break
+                received += len(chunk)
+            writer.close()
+            assert received < 128 * 1024
+        assert proxy.limit_exceeded is True
+    finally:
+        srv.close()
+        await srv.wait_closed()
+
+
+async def test_zip_prefix_conflict_and_encrypted_or_unsupported_normalized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, _, runtime, _ = _make_stack(tmp_path)
+    _bind(runtime, "s_main")
+    ws = cfg.workspace.roots[0]
+
+    # File 'a' alongside 'a/b' is a path-prefix conflict, not FileExistsError.
+    conflict = ws / "conflict.zip"
+    conflict.write_bytes(
+        _zip_bytes(
+            [
+                ("SKILL.md", _skill_md_bytes("conflict_zip"), 0o100644),
+                ("a", b"file", 0o100644),
+                ("a/b", b"child", 0o100644),
+            ]
+        )
+    )
+    r_conflict = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "install", "source": str(conflict)},
+        session_id="s_main",
+    )
+    assert r_conflict.is_error is True
+    assert "Conflicting zip member" in r_conflict.content
+
+    # Encrypted flag bit 0 makes zipfile raise RuntimeError on open().
+    encrypted = ws / "encrypted.zip"
+    raw = bytearray(
+        _zip_bytes([("SKILL.md", _skill_md_bytes("enc_zip"), 0o100644)])
+    )
+    raw[6] |= 1  # local header general-purpose flag: encrypted
+    cd = raw.index(b"PK\x01\x02")
+    raw[cd + 8] |= 1  # central directory flag: encrypted
+    encrypted.write_bytes(bytes(raw))
+    r_enc = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "install", "source": str(encrypted)},
+        session_id="s_main",
+    )
+    assert r_enc.is_error is True
+    assert "Cannot extract zip archive" in r_enc.content
+
+    # Unsupported compression / corrupt deflate stream -> ValueError.
+    plain = ws / "plain.zip"
+    plain.write_bytes(
+        _zip_bytes([("SKILL.md", _skill_md_bytes("plain_zip"), 0o100644)])
+    )
+    real_open = zipfile.ZipFile.open
+
+    def _unsupported(*a: object, **kw: object) -> object:
+        raise NotImplementedError("compression type 99")
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", _unsupported)
+    r_unsup = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "install", "source": str(plain)},
+        session_id="s_main",
+    )
+    assert r_unsup.is_error is True
+    assert "Cannot extract zip archive" in r_unsup.content
+    monkeypatch.setattr(zipfile.ZipFile, "open", real_open)
+    assert not list(cfg.runtime.home_dir.glob(".skill-stage-*"))
+
+
+def test_validate_git_url_sync_dns_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import nika.skill_install as si
+
+    def _slow_dns(*_a: object, **_k: object) -> list[object]:
+        time.sleep(5.0)
+        return []
+
+    monkeypatch.setattr(si.socket, "getaddrinfo", _slow_dns)
+    monkeypatch.setattr(si, "DNS_TIMEOUT_SECONDS", 0.1)
+    t0 = time.perf_counter()
+    with pytest.raises(ValueError, match="Timed out resolving"):
+        si._validate_git_url("https://example.com/repo.git")
+    assert time.perf_counter() - t0 < 1.5
