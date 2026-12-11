@@ -1,5 +1,63 @@
 import { STARTERS, sourceLabel } from './store.js';
 
+export function fuzzyPathScore(query, path) {
+  const q = String(query || '').trim().toLowerCase();
+  const p = String(path || '');
+  if (!q) {
+    return 0;
+  }
+  const lower = p.toLowerCase();
+  const baseIdx = Math.max(lower.lastIndexOf('/'), 0);
+  let qi = 0;
+  let score = 0;
+  let prevHit = -2;
+  for (let i = 0; i < lower.length && qi < q.length; i++) {
+    if (lower[i] !== q[qi]) {
+      continue;
+    }
+    score += 10;
+    if (i === 0 || lower[i - 1] === '/') {
+      score += i >= baseIdx ? 90 : 45;
+    } else if (i > 0 && /[a-z]/.test(p[i - 1]) && /[A-Z]/.test(p[i])) {
+      score += 25;
+    }
+    if (prevHit === i - 1) {
+      score += 15;
+    }
+    score -= Math.min(i, 80) * 0.25;
+    prevHit = i;
+    qi += 1;
+  }
+  if (qi < q.length) {
+    return -1;
+  }
+  if (lower.startsWith(q, baseIdx ? baseIdx + 1 : 0)) {
+    score += 50;
+  }
+  return score - p.length * 0.1;
+}
+
+export function buildFilePaletteItems(files, query, { onOpen, onQuote } = {}) {
+  const scored = [];
+  for (const path of files || []) {
+    const score = fuzzyPathScore(query, path);
+    if (score >= 0) {
+      scored.push({ path, score });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || a.path.length - b.path.length || a.path.localeCompare(b.path));
+  return scored.slice(0, 50).map(({ path }) => {
+    const slash = path.lastIndexOf('/');
+    return {
+      label: slash >= 0 ? path.slice(slash + 1) : path,
+      hint: slash >= 0 ? path.slice(0, slash) : path,
+      path,
+      run: () => onOpen?.(path),
+      quote: () => onQuote?.(path),
+    };
+  });
+}
+
 export function buildSlashDefinitions(actions) {
   return [
     { cmd: '/new', desc: '新建 Web 会话', run: actions.newSession },
@@ -12,6 +70,11 @@ export function buildSlashDefinitions(actions) {
       cmd: '/sessions',
       desc: '浏览并切换会话',
       run: actions.openSessions,
+    },
+    {
+      cmd: '/files',
+      desc: '搜索工作区文件 (⌘P)',
+      run: () => actions.openPalette('files'),
     },
     {
       cmd: '/theme',
@@ -55,6 +118,10 @@ export function buildRootCommands(getContext, actions) {
     {
       label: '浏览全部会话', hint: '/sessions',
       run: () => actions.openPalette('sessions'),
+    },
+    {
+      label: '查找工作区文件', hint: '⌘P',
+      run: () => actions.openPalette('files'),
     },
     {
       label: '切换界面主题', hint: ctx.theme,

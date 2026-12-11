@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
@@ -455,6 +455,7 @@ def _build_serve_http(
     im_credential_probe: Callable[[], tuple[str, bool, str]] | None = None,
     skill_admin: SkillAdmin | None = None,
     memory_dir: Path | None = None,
+    workspace_roots: Sequence[Path] = (),
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
@@ -488,6 +489,7 @@ def _build_serve_http(
             im_credential_probe=im_credential_probe,
             status_provider=status_provider,
             skill_admin=skill_admin,
+            workspace_roots=tuple(workspace_roots),
         )
     )
 

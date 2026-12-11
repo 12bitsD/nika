@@ -711,7 +711,15 @@ async def serve_async(
                             default_roles=staged_admin.default_roles,
                         )
                         live_admin.refresh()
-                    sched.set_tool_disclosure(next_cfg.runtime.tool_disclosure)
+                    sched.set_tool_disclosure(
+                        next_cfg.runtime.tool_disclosure
+                    )
+                    if "server" in locals() and server is not None:
+                        object.__setattr__(
+                            server._deps,
+                            "workspace_roots",
+                            tuple(next_cfg.workspace.roots),
+                        )
                     resources.active_provider = next_provider
                     resources.provider_http = next_http
                     sched.set_provider(next_provider)
@@ -761,6 +769,7 @@ async def serve_async(
                 im_bridge_status=im_supervisor.status,
                 im_credential_probe=im_supervisor.credential_probe,
                 skill_admin=configured.skill_admin,
+                workspace_roots=cfg.workspace.roots,
             )
             listener.start()
             loop.add_signal_handler(signal.SIGHUP, _reload_config)

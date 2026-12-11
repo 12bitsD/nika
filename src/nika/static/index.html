@@ -23,6 +23,7 @@
 <link rel="modulepreload" href="/static/group_menu.js" />
 <link rel="modulepreload" href="/static/dashboard.js" />
 <link rel="modulepreload" href="/static/dashboard_charts.js" />
+<link rel="modulepreload" href="/static/workspace_drawer.js" />
 <script>
 try {
   const savedTheme = localStorage.getItem('nika-theme');
@@ -101,7 +102,7 @@ try {
           <button id="forkBtn" class="btn subtle sm" data-icon="fork" title="分叉当前会话">分叉</button>
           <button id="archBtn" class="btn subtle sm" data-icon="archive" title="归档当前会话">归档</button>
           <button id="imBtn" class="btn subtle sm" title="飞书 IM 连接与自检设置">飞书 IM</button>
-          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="我的输入索引（点击提问快速定位，Alt+↑/↓ 逐条跳转）" aria-label="我的输入索引" aria-expanded="false"></button>
+          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="工作区侧栏（输入 · 改动 · 文件，⌘P 搜索文件）" aria-label="工作区侧栏" aria-controls="wsDrawer" aria-expanded="false"></button>
           <button id="paletteBtn" class="btn subtle sm desktop-only" title="命令面板 (Cmd/Ctrl+K)"><span data-icon="command"></span><kbd>⌘K</kbd></button>
           <button id="dashboardBtn" class="health-badge desktop-only" type="button" title="看板 (盯盘 · 分身 · 记忆)" aria-label="打开看板"><span data-icon="dashboard"></span><span class="dash-live-dot dot-ok" aria-hidden="true">●</span><span id="healthDot">就绪</span><span id="dashboardBadge" class="dash-count-pill hidden"></span></button>
         </div>
@@ -110,7 +111,30 @@ try {
 
       <div class="studio-body">
         <main id="feed" class="studio-feed tty-feed"></main>
-        <aside id="promptNav" class="prompt-nav" aria-label="我的输入索引"></aside>
+        <div id="wsDrawerBackdrop" class="ws-drawer-backdrop hidden" aria-hidden="true"></div>
+        <aside id="wsDrawer" class="ws-drawer" aria-label="工作区侧栏">
+          <div class="ws-drawer-tabs" role="tablist" aria-label="工作区面板">
+            <button type="button" id="wsTabPrompts" class="ws-drawer-tab active" role="tab" aria-selected="true" aria-controls="wsPanePrompts" data-ws-tab="prompts">输入</button>
+            <button type="button" id="wsTabChanges" class="ws-drawer-tab" role="tab" aria-selected="false" aria-controls="wsPaneChanges" data-ws-tab="changes">改动 <span id="wsChangesBadge" class="ws-tab-badge hidden"></span></button>
+            <button type="button" id="wsTabFiles" class="ws-drawer-tab" role="tab" aria-selected="false" aria-controls="wsPaneFiles" data-ws-tab="files">文件</button>
+            <button type="button" id="wsTabPreview" class="ws-drawer-tab" role="tab" aria-selected="false" aria-controls="wsPanePreview" data-ws-tab="preview">预览</button>
+            <button type="button" id="wsDrawerCloseBtn" class="icon-btn ws-drawer-close" data-icon="close" aria-label="收起侧栏" title="收起侧栏 (Esc)"></button>
+          </div>
+          <div id="wsPanePrompts" class="ws-drawer-pane" role="tabpanel" aria-labelledby="wsTabPrompts">
+            <div id="promptNav" class="prompt-nav"></div>
+          </div>
+          <div id="wsPaneChanges" class="ws-drawer-pane hidden" role="tabpanel" aria-labelledby="wsTabChanges"></div>
+          <div id="wsPaneFiles" class="ws-drawer-pane hidden" role="tabpanel" aria-labelledby="wsTabFiles">
+            <div class="ws-files-split">
+              <div id="wsFileTree" class="ws-file-tree"></div>
+              <div id="wsCodeViewer" class="ws-code-viewer"></div>
+            </div>
+          </div>
+          <div id="wsPanePreview" class="ws-drawer-pane hidden" role="tabpanel" aria-labelledby="wsTabPreview">
+            <div id="wsPreviewPlaceholder" class="ws-empty ws-preview-empty">在代码块上点击「侧栏」可在此预览片段；HTML 与附件预览将在后续版本接入。</div>
+            <div id="wsSnippetViewer" class="ws-code-viewer hidden"></div>
+          </div>
+        </aside>
       </div>
 
       <div class="studio-bottom tty-bottom">
@@ -255,6 +279,18 @@ try {
 
 <div id="groupMenuOverlay" class="th-menu-overlay hidden">
   <div id="groupMenuCard" class="th-menu-card" role="menu" aria-label="分组与会话操作"></div>
+</div>
+
+<div id="wsRollbackOverlay" class="palette-overlay hidden">
+  <div class="model-cfg-card ws-confirm-card" role="dialog" aria-modal="true" aria-labelledby="wsRollbackTitle">
+    <div class="model-cfg-head"><strong id="wsRollbackTitle">回滚文件改动</strong></div>
+    <p class="ws-confirm-text">不会直接改动磁盘文件。确认后会把回滚指令填入输入框，由你确认发送给 Agent 执行。</p>
+    <code id="wsRollbackPath" class="ws-confirm-path"></code>
+    <div class="ws-confirm-actions">
+      <button type="button" id="wsRollbackCancelBtn" class="btn subtle sm">取消</button>
+      <button type="button" id="wsRollbackConfirmBtn" class="btn primary sm">填入回滚指令</button>
+    </div>
+  </div>
 </div>
 
 <div id="paletteOverlay" class="palette-overlay hidden">

@@ -36,6 +36,8 @@ export const STORAGE_KEYS = {
   titles: 'nika-titles',
   sidebar: 'nika-sidebar-collapsed',
   lastThread: 'nika-last-thread',
+  drawerClosed: 'nika-ws-drawer-closed',
+  diffMode: 'nika-diff-mode',
 };
 
 export const THEMES = [
