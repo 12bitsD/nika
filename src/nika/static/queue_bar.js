@@ -242,11 +242,13 @@ export class QueueBar {
         }
         if (e.key === 'Escape') {
           e.preventDefault();
+          e.stopPropagation?.();
           this.cancelEdit(id);
           return;
         }
         if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.shiftKey) {
           e.preventDefault();
+          e.stopPropagation?.();
           void this.saveEdit(item, input.value);
         }
       };

@@ -226,9 +226,13 @@ function isApproveShortcut(event) {
   return (event.metaKey || event.ctrlKey) && event.key === 'Enter';
 }
 
-function bindDropZone(doc, appView, onDropFiles) {
+function bindDropZone(doc, appView, onDropFiles, win) {
   const overlay = doc.getElementById('dropOverlay');
   let depth = 0;
+  const reset = () => {
+    depth = 0;
+    overlay?.classList.add('hidden');
+  };
   const hasFiles = (e) => Boolean(e.dataTransfer?.types?.includes('Files'));
   doc.addEventListener('dragenter', (e) => {
     if (hasFiles(e) && !appView().classList.contains('hidden')) {
@@ -236,7 +240,11 @@ function bindDropZone(doc, appView, onDropFiles) {
       overlay?.classList.remove('hidden');
     }
   });
-  doc.addEventListener('dragleave', () => {
+  doc.addEventListener('dragleave', (e) => {
+    if (!e.relatedTarget) {
+      reset();
+      return;
+    }
     depth = Math.max(0, depth - 1);
     if (depth === 0) {
       overlay?.classList.add('hidden');
@@ -247,9 +255,9 @@ function bindDropZone(doc, appView, onDropFiles) {
       e.preventDefault();
     }
   });
+  win?.addEventListener?.('blur', reset);
   doc.addEventListener('drop', (e) => {
-    depth = 0;
-    overlay?.classList.add('hidden');
+    reset();
     const files = e.dataTransfer?.files;
     if (!files?.length || appView().classList.contains('hidden')) {
       return;
@@ -257,12 +265,13 @@ function bindDropZone(doc, appView, onDropFiles) {
     e.preventDefault();
     onDropFiles(files);
   });
+  return reset;
 }
 
 export function bindGlobalUi(doc, win, handlers) {
   bindLoginForm(doc, handlers.onLogin);
   const appView = () => doc.getElementById(IDS.appView);
-  bindDropZone(doc, appView, handlers.onDropFiles);
+  const resetDropOverlay = bindDropZone(doc, appView, handlers.onDropFiles, win);
   doc.addEventListener('keydown', (e) => {
     const appVisible = !appView().classList.contains('hidden');
     if (!appVisible || isImeComposing(e)) {
@@ -282,8 +291,10 @@ export function bindGlobalUi(doc, win, handlers) {
       e.preventDefault();
       handlers.onTogglePalette();
     } else if (e.key === 'Escape') {
+      resetDropOverlay?.();
       handlers.onEscape();
     } else if (isApproveShortcut(e)) {
+      if (e.defaultPrevented || e.target?.closest?.('.queue-edit-wrap')) return;
       const bar = doc.getElementById(IDS.decisionBar);
       if (bar && !bar.classList.contains('hidden')) {
         e.preventDefault();

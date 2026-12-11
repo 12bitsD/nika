@@ -1,3 +1,4 @@
+import { shouldAcceptSseSeq } from './session_state.js';
 import { threadApiUrl } from './store.js';
 
 const RECONNECT_MS = 1500;
@@ -72,9 +73,15 @@ export class ThreadSession {
     const delay = Math.min(15000, RECONNECT_MS * 2 ** backoff);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.isCurrent(ctx)) {
-        void this.open(ctx.threadKey, ctx.handlers, true);
+      if (!this.isCurrent(ctx)) {
+        return;
       }
+      if (this.lastSeq > 0) {
+        ctx.handlers.onConnState('connecting…');
+        this.connect(ctx);
+        return;
+      }
+      void this.open(ctx.threadKey, ctx.handlers, true);
     }, delay);
   }
 
@@ -125,6 +132,7 @@ export class ThreadSession {
     this.source = source;
     source.onopen = () => {
       if (this.isCurrent(ctx) && source === this.source) {
+        this.retryFailures = 0;
         ctx.handlers.onConnState('live');
       }
     };
@@ -134,7 +142,10 @@ export class ThreadSession {
         return;
       }
       const ev = JSON.parse(event.data);
-      this.noteSeq(ev.seq);
+      if (!shouldAcceptSseSeq(this.lastSeq, ev.seq)) {
+        return;
+      }
+      this.lastSeq = Number(ev.seq);
       ctx.handlers.onEvent(ev);
     };
     source.onerror = () => {

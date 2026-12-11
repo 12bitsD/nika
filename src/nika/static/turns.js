@@ -3,10 +3,20 @@ import { announceStatus, bindInternalAnchors } from './controls.js';
 import { buildBootBanner } from './sidebar.js';
 import { SmartScrollController } from './smart_scroll.js';
 import {
+  READING,
+  resolveRestoredScroll,
+  saveViewScroll,
+} from './scroll_state.js';
+import {
   APPROVAL_CLEAR_STATES,
   SYS_TURN,
   TERMINAL_SYNC_STATES,
 } from './store.js';
+import {
+  canAdoptResumeParent,
+  shouldApplyTaskSync,
+  shouldRepositionTurn,
+} from './session_state.js';
 import { StreamingFrameScheduler } from './stream_frames.js';
 import { TurnView } from './turn_view.js';
 
@@ -61,7 +71,20 @@ export class FeedView {
     this.approvalId = '';
     this.approvalSeq = 0;
     this.replaying = false;
+    this.scrollCache = new Map();
+    this.viewKey = '';
+    this.domReady = false;
     this.scroller = new SmartScrollController(doc, feedEl);
+    feedEl.addEventListener?.(
+      'load',
+      (ev) => {
+        const img = ev.target;
+        if (img?.tagName === 'IMG' && !img.dataset?.scrollHandled) {
+          this.handleImageLoad(img, 0);
+        }
+      },
+      true,
+    );
     this.frames = new StreamingFrameScheduler((views) => {
       for (const view of views) {
         view.flushStreaming();
@@ -91,12 +114,57 @@ export class FeedView {
     this.scroller.scrollToBottom();
   }
 
+  setViewKey(key) {
+    if (!key || key === this.viewKey) {
+      return;
+    }
+    if (this.viewKey && this.domReady) {
+      saveViewScroll(this.scrollCache, this.viewKey, {
+        top: this.feedEl.scrollTop,
+        mode: this.scroller.mode,
+      });
+    }
+    this.viewKey = key;
+  }
+
+  restoreViewScroll() {
+    const saved = resolveRestoredScroll(this.scrollCache.get(this.viewKey));
+    if (saved.mode === READING) {
+      this.scroller.restore(saved.top);
+    } else {
+      this.scroller.scrollToBottom();
+    }
+  }
+
+  handleImageLoad(img, prevH = 0) {
+    if (!this.domReady) {
+      return;
+    }
+    if (this.scroller.pinned) {
+      this.scroller.scrollToBottom();
+      return;
+    }
+    if (typeof img.getBoundingClientRect !== 'function' || !img.isConnected) {
+      return;
+    }
+    const feedRect = this.feedEl.getBoundingClientRect?.();
+    if (!feedRect) {
+      return;
+    }
+    const rect = img.getBoundingClientRect();
+    if (rect.bottom <= feedRect.top + 2) {
+      const dh = rect.height - (Number(prevH) || 0);
+      this.scroller.compensateDelta(dh);
+    }
+  }
+
   hideBoot() {
     this.bootBanner?.remove();
     this.bootBanner = null;
   }
 
   reset() {
+    this.domReady = false;
     const disposed = new Set(this.turns.values());
     for (const view of disposed) {
       view.dispose();
@@ -123,18 +191,49 @@ export class FeedView {
     this.feedEl.appendChild(this.inner);
   }
 
-  findResumeParent(key, sessionId) {
+  consumeResumeLatch(view) {
+    if (!view) {
+      return;
+    }
+    view.decidedAt = 0;
+    for (const [sid, candidate] of this.awaitingResume) {
+      if (candidate === view) {
+        this.awaitingResume.delete(sid);
+      }
+    }
+  }
+
+  consumeTaskResumeActivity(taskId) {
+    if (!taskId) {
+      return;
+    }
+    const view = this.turns.get(taskId);
+    if (view?.decidedAt) {
+      this.consumeResumeLatch(view);
+    }
+  }
+
+  findResumeParent(key, sessionId, meta = null, specialist = '') {
     const mapped = this.pendingResumeIds.get(key);
-    if (mapped && this.turns.has(mapped)) {
-      return this.turns.get(mapped);
+    const mappedView = mapped && this.turns.has(mapped)
+      ? this.turns.get(mapped)
+      : null;
+    const candidate = mappedView || (
+      sessionId && this.awaitingResume.has(sessionId)
+        ? this.awaitingResume.get(sessionId)
+        : null
+    );
+    if (!canAdoptResumeParent({
+      awaiting: candidate,
+      payloadKind: meta?.kind || '',
+      parentTaskId: meta?.parent_task_id || '',
+      originEventId: meta?.origin_event_id || '',
+      explicitMapped: Boolean(mappedView),
+      specialist,
+    })) {
+      return null;
     }
-    if (sessionId && this.awaitingResume.has(sessionId)) {
-      return this.awaitingResume.get(sessionId);
-    }
-    if (!sessionId && this.awaitingResume.size === 1) {
-      return this.awaitingResume.values().next().value;
-    }
-    return null;
+    return candidate;
   }
 
   linkResumedTurn(key, parent, specialist, sessionId) {
@@ -145,9 +244,7 @@ export class FeedView {
     }
     this.waitingTasks.delete(oldKey);
     this.pendingResumeIds.delete(key);
-    if (parent.sessionId) {
-      this.awaitingResume.delete(parent.sessionId);
-    }
+    this.consumeResumeLatch(parent);
     parent.setSpecialist(specialist);
     if (sessionId && parent.sessionId !== sessionId) {
       parent.sessionId = sessionId;
@@ -166,18 +263,18 @@ export class FeedView {
     view.root.classList.toggle('hidden', !this.isTurnVisible(view));
   }
 
-  tryResumeParent(key, specialist, sessionId) {
+  tryResumeParent(key, specialist, sessionId, meta = null) {
     if (key === SYS_TURN) {
       return null;
     }
-    const parent = this.findResumeParent(key, sessionId);
+    const parent = this.findResumeParent(key, sessionId, meta, specialist);
     if (!parent || parent.key === key) {
       return null;
     }
     return this.linkResumedTurn(key, parent, specialist, sessionId);
   }
 
-  ensureTurn(taskId, specialist, sessionId) {
+  ensureTurn(taskId, specialist, sessionId, meta = null) {
     const key = taskId || SYS_TURN;
     if (this.turns.has(key)) {
       const existing = this.turns.get(key);
@@ -185,12 +282,16 @@ export class FeedView {
       this.syncTurnSession(existing, sessionId);
       return existing;
     }
-    const resumed = this.tryResumeParent(key, specialist, sessionId);
+    const resumed = this.tryResumeParent(key, specialist, sessionId, meta);
     if (resumed) {
       return resumed;
     }
     this.hideBoot();
     const view = new TurnView(this.doc, key, specialist);
+    view.feedEl = this.feedEl;
+    view.onPreserveAnchor = (fn) => this.scroller.preserveAnchor(fn);
+    view.steps.onPreserveAnchor = view.onPreserveAnchor;
+    view.onMediaLoad = (img, prevH) => this.handleImageLoad(img, prevH);
     view.onFork = (taskId) => this.hooks.onFork?.(taskId);
     view.onOpenAttachment = (att) =>
       this.hooks.codeActions?.onOpenAttachment?.(att);
@@ -277,6 +378,11 @@ export class FeedView {
   }
 
   applyFilter() {
+    const notices = this.inner?.querySelectorAll?.('.conn-notice') || [];
+    for (const el of notices) {
+      const owner = el.dataset?.viewKey || '';
+      el.classList?.toggle('hidden', Boolean(owner && owner !== this.viewKey));
+    }
     let pending = null;
     let visibleCount = 0;
     for (const view of new Set(this.turns.values())) {
@@ -319,23 +425,65 @@ export class FeedView {
     if (!oldTaskId || !newTaskId || oldTaskId === newTaskId) {
       return;
     }
-    if (this.turns.has(newTaskId)) {
+    const existingNew = this.turns.get(newTaskId);
+    if (existingNew) {
+      const oldView = this.turns.get(oldTaskId);
+      if (
+        oldView &&
+        existingNew !== oldView &&
+        oldView.decidedAt &&
+        Date.now() - oldView.decidedAt <= 15000 &&
+        oldView.spec === existingNew.spec &&
+        !existingNew.promptRendered &&
+        !existingNew.steps.byNum.size
+      ) {
+        // Early output frames for the resumed task arrived before /control
+        // returned its task_id: fold the provisional output into the decided turn.
+        const extra = existingNew.composeText();
+        if (extra) {
+          oldView._rawText = oldView._rawText
+            ? oldView._rawText + '\n\n' + extra
+            : extra;
+          oldView.terminal = oldView.terminal || existingNew.terminal;
+          oldView.renderBody({ streaming: !existingNew.terminal });
+        }
+        for (const [tid, v] of this.turns) {
+          if (v === existingNew) {
+            this.turns.delete(tid);
+          }
+        }
+        existingNew.dispose();
+        existingNew.root.remove();
+        this.turns.set(newTaskId, oldView);
+        if (this.activeTasks.delete(oldTaskId) && !existingNew.terminal) {
+          this.activeTasks.add(newTaskId);
+        }
+        if (existingNew.terminal) {
+          this.markInactive(newTaskId);
+        }
+        this.consumeResumeLatch(oldView);
+      }
       return;
     }
     this.pendingResumeIds.set(newTaskId, oldTaskId);
   }
 
   placeTurn(view, seq) {
+    const prevSeq = view.firstSeq;
     if (Number.isFinite(Number(seq))) {
       view.firstSeq = Math.min(view.firstSeq, Number(seq));
     }
-    if (view.placed) {
+    if (view.placed && !shouldRepositionTurn(prevSeq, view.firstSeq)) {
       return;
     }
     const comesAfter = (other) =>
       other !== view && other.placed && other.firstSeq > view.firstSeq;
     const next = [...this.turns.values()].find(comesAfter);
-    this.inner.insertBefore(view.root, next ? next.root : null);
+    const refNode = next ? next.root : null;
+    const currentNext = view.root.nextElementSibling || null;
+    if (view.root.parentNode !== this.inner || currentNext !== refNode) {
+      this.inner.insertBefore(view.root, refNode);
+    }
     view.placed = true;
   }
 
@@ -415,7 +563,8 @@ export class FeedView {
     this.applyFilter();
     this.syncRunning();
     if (!preserveScroll) {
-      this.scroller.follow();
+      this.domReady = true;
+      this.restoreViewScroll();
     }
     this.hooks.onPromptIndex?.();
   }
@@ -438,6 +587,7 @@ export class FeedView {
         this.hooks.currentThread ? this.hooks.currentThread() : '',
       onSwitch: (spec) => this.hooks.onSwitchSpecialist?.(spec),
       onFileChip: (file, taskId) => this.hooks.onFileChip?.(file, taskId),
+      onPreserveAnchor: (fn) => this.scroller.preserveAnchor(fn),
     };
   }
 
@@ -466,6 +616,7 @@ export class FeedView {
       turn.task_id,
       turn.specialist,
       turn.session_id,
+      turn,
     );
     view.createdAt = turn.created_at || '';
     if (this.isStructuredDispatch(turn)) {
@@ -514,7 +665,7 @@ export class FeedView {
 
   onTaskStarted(ev) {
     const p = ev.payload || {};
-    const view = this.ensureTurn(ev.task_id, ev.specialist, ev.session_id);
+    const view = this.ensureEventTurn(ev);
     if (p.kind) {
       view.isTopLevel = p.kind === 'ingress';
     }
@@ -556,7 +707,11 @@ export class FeedView {
       this.connNoticeEl = null;
       return;
     }
-    if (this.connNoticeEl && this.connNoticeEl.parentNode) {
+    const offTab = Boolean(
+      this.viewKey && this.connNoticeEl?.dataset.viewKey
+      && this.connNoticeEl.dataset.viewKey !== this.viewKey,
+    );
+    if (this.connNoticeEl && this.connNoticeEl.parentNode && !offTab) {
       this.connNoticeEl.textContent = text;
       return;
     }
@@ -565,6 +720,7 @@ export class FeedView {
     }
     const el = this.doc.createElement('div');
     el.className = 'sys-line conn-notice';
+    el.dataset.viewKey = this.viewKey || '';
     el.textContent = text;
     this.inner.appendChild(el);
     this.connNoticeEl = el;
@@ -673,6 +829,10 @@ export class FeedView {
 
   markInactive(taskId) {
     if (taskId) {
+      const view = this.turns.get(taskId);
+      if (view?.decidedAt) {
+        this.consumeResumeLatch(view);
+      }
       this.activeTasks.delete(taskId);
       this.waitingTasks.delete(taskId);
     }
@@ -680,13 +840,19 @@ export class FeedView {
   }
 
   ensureEventTurn(ev) {
-    const view = this.ensureTurn(ev.task_id, ev.specialist, ev.session_id);
+    const view = this.ensureTurn(
+      ev.task_id,
+      ev.specialist,
+      ev.session_id,
+      ev.payload || null,
+    );
     view.setCreatedAt(ev.created_at);
     return view;
   }
 
   onStep(ev) {
     const view = this.ensureEventTurn(ev);
+    this.consumeTaskResumeActivity(ev.task_id);
     const payload = ev.payload || {};
     if (view.recordStep(payload)) {
       this.markActive(ev.task_id, ev.specialist);
@@ -708,6 +874,7 @@ export class FeedView {
 
   onDelta(ev) {
     const view = this.ensureEventTurn(ev);
+    this.consumeTaskResumeActivity(ev.task_id);
     const step = Number(ev.payload?.step) || 0;
     if (view.ingestDelta(ev.payload?.delta, step) !== 'stream') {
       return;
@@ -728,6 +895,7 @@ export class FeedView {
 
   onFinal(ev) {
     const view = this.ensureEventTurn(ev);
+    this.consumeTaskResumeActivity(ev.task_id);
     if (view.dispatchCard) {
       const reason = ev.payload?.alert_reason || '';
       const status = reason === 'blocked'
@@ -759,6 +927,7 @@ export class FeedView {
 
   onAgentReport(ev) {
     const view = this.ensureEventTurn(ev);
+    this.consumeTaskResumeActivity(ev.task_id);
     const text = ev.payload?.text || '';
     if (view.dispatchCard) {
       const rep = ev.payload?.report_status || 'done';
@@ -808,6 +977,7 @@ export class FeedView {
   onError(ev) {
     const p = ev.payload || {};
     const view = this.ensureEventTurn(ev);
+    this.consumeTaskResumeActivity(ev.task_id);
     view.dispatchCard?.update({ status: 'failed', updatedAt: ev.created_at });
     this.settleTurn(view, { label: 'failed', terminal: true });
     view.appendError(p.text || p.error || 'unknown error', {
@@ -833,6 +1003,7 @@ export class FeedView {
 
   onSteerEcho(id, specialist, sessionId, text) {
     const view = this.ensureTurn(id, specialist, sessionId);
+    this.consumeTaskResumeActivity(id);
     if (view.addUserLine(text, { isSteer: true, isEcho: true })) {
       this.hooks.onUserPrompt(text);
       this.hooks.onPromptIndex?.();
@@ -841,6 +1012,13 @@ export class FeedView {
 
   applyLifecycleSync(p, id, specialist) {
     const view = this.turns.get(id);
+    if (
+      view?.terminal
+      && !shouldApplyTaskSync({ terminal: true, state: p.state })
+      && (p.state === 'running' || p.state === 'queued')
+    ) {
+      return;
+    }
     if (view?.dispatchCard) {
       if (p.state === 'queued' || p.state === 'running') {
         view.updateDispatch({ status: p.state });
@@ -862,6 +1040,7 @@ export class FeedView {
     if (isResumedDecision(p)) {
       if (view) {
         view.approval = null;
+        view.decidedAt = Date.now();
         const key = view.sessionId || specialist || 'main';
         this.awaitingResume.set(key, view);
       }
@@ -900,6 +1079,7 @@ export class FeedView {
     }
     if (p.state === 'resumed') {
       view.resumeRendered = false;
+      this.consumeTaskResumeActivity(id);
       return;
     }
     if (p.state !== 'interrupted' || view.resumeRendered) {

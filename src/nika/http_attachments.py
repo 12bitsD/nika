@@ -15,6 +15,7 @@ from .attachments import (
     DEFAULT_ATTACHMENT_MIME_TYPE,
     DEFAULT_UPLOAD_FILENAME,
     MAX_ATTACHMENT_BYTES,
+    probe_image_dimensions,
 )
 from .http_auth import _require_web_auth
 from .http_errors import ERR_ATTACHMENTS_UNAVAILABLE, ERR_PAYLOAD_TOO_LARGE
@@ -58,6 +59,11 @@ async def _store_attachment_form(
         )
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=413)
+    dims = (
+        await asyncio.to_thread(probe_image_dimensions, content)
+        if ref.kind == "image"
+        else None
+    )
     return JSONResponse(
         {
             "attachment_id": ref.attachment_id,
@@ -66,6 +72,11 @@ async def _store_attachment_form(
             "mime_type": ref.mime_type,
             "size_bytes": ref.size_bytes,
             "url": f"/api/attachments/{ref.attachment_id}",
+            **(
+                {"width": dims[0], "height": dims[1]}
+                if dims is not None
+                else {}
+            ),
         }
     )
 

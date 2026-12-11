@@ -29,6 +29,7 @@ export class TurnSteps {
     this.settled = false;
     this.awaitingResume = false;
     this.deferDom = false;
+    this.onPreserveAnchor = null;
     this.rowsRendered = false;
     this.lastNum = 0;
     this.prevLastNum = 0;
@@ -52,19 +53,25 @@ export class TurnSteps {
     this.toolbar.append(this.expandAllBtn, this.collapseAllBtn);
     this.list = doc.createElement('div');
     this.list.className = 'steps-list hidden';
-    this.toggle.onclick = () => {
-      this.setListOpen(this.isCollapsed());
-    };
-    this.expandAllBtn.onclick = () => {
-      if (this.isCollapsed()) {
-        this.setListOpen(true);
-      }
-      this.setAllCards(true);
-    };
-    this.collapseAllBtn.onclick = () => {
-      this.setAllCards(false);
-    };
+    const userToggle = (fn) => this.preserveAnchor(fn);
+    this.toggle.onclick = () => userToggle(() => this.setListOpen(this.isCollapsed()));
+    this.expandAllBtn.onclick = () =>
+      userToggle(() => {
+        if (this.isCollapsed()) {
+          this.setListOpen(true);
+        }
+        this.setAllCards(true);
+      });
+    this.collapseAllBtn.onclick = () => userToggle(() => this.setAllCards(false));
     this.box.append(this.toggle, this.toolbar, this.list);
+  }
+
+  preserveAnchor(fn) {
+    if (this.onPreserveAnchor) {
+      this.onPreserveAnchor(fn);
+    } else {
+      fn();
+    }
   }
 
   isCollapsed() {
@@ -352,19 +359,27 @@ export class TurnSteps {
     if (Array.isArray(payload.tools) && payload.tools.length) {
       this.settledToolsByStep.set(stepNum, payload.tools);
     }
-    this.settled = false;
-    this.box.classList.remove('hidden');
-    const info = this.ensureRow(stepNum);
-    info.label = this.labelFor(stepNum, payload);
-    this.lastLabel = info.label;
-    this.toggle.textContent = stepSummary(this.byNum.size, info.label);
+    const wasHidden = this.box.classList.contains('hidden');
     const hasError =
       Array.isArray(payload.tools) &&
       payload.tools.some((t) => Boolean(t?.is_error));
-    if (hasError && this.isCollapsed() && !this.deferDom) {
-      this.setListOpen(true);
+    const apply = () => {
+      this.settled = false;
+      this.box.classList.remove('hidden');
+      const info = this.ensureRow(stepNum);
+      info.label = this.labelFor(stepNum, payload);
+      this.lastLabel = info.label;
+      this.toggle.textContent = stepSummary(this.byNum.size, info.label);
+      if (hasError && this.isCollapsed() && !this.deferDom) {
+        this.setListOpen(true);
+      }
+      this.renderIncremental(stepNum);
+    };
+    if (!this.deferDom && (wasHidden || (hasError && this.isCollapsed()))) {
+      this.preserveAnchor(apply);
+    } else {
+      apply();
     }
-    this.renderIncremental(stepNum);
     return true;
   }
 
@@ -383,10 +398,17 @@ export class TurnSteps {
     if (!this.byNum.size) {
       return;
     }
-    this.settled = true;
-    this.toggle.textContent = stepSummary(this.byNum.size, stateLabel);
-    if (!this.deferDom) {
-      this.render();
+    const apply = () => {
+      this.settled = true;
+      this.toggle.textContent = stepSummary(this.byNum.size, stateLabel);
+      if (!this.deferDom) {
+        this.render();
+      }
+    };
+    if (!this.deferDom && !this.isCollapsed()) {
+      this.preserveAnchor(apply);
+    } else {
+      apply();
     }
   }
 }

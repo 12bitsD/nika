@@ -295,6 +295,9 @@ export class WorkspaceDrawerController {
       : Boolean(this.body?.classList.contains('ws-drawer-open'));
     this.toggleBtn?.classList.toggle('active', expanded);
     this.toggleBtn?.setAttribute('aria-expanded', String(expanded));
+    const navBtn = this.doc.getElementById?.('promptNavBtn');
+    navBtn?.classList.toggle('active', expanded && this.activeTab === 'prompts');
+    navBtn?.setAttribute('aria-expanded', String(expanded));
     this.drawer?.classList.toggle('is-open', !wide && expanded);
     if (this.backdrop) {
       this.backdrop.classList.toggle('hidden', !(!wide && expanded));

@@ -1,6 +1,7 @@
 import { DispatchCard } from './dispatch_card.js';
 import { TurnSteps } from './steps.js';
 import { MarkdownStreamView } from './stream_markdown.js';
+import { shouldAutoCollapse } from './scroll_state.js';
 
 const LONG_REPLY_CHARS = 1500;
 const LONG_REPLY_BLOCKS = 16;
@@ -90,7 +91,15 @@ export class TurnView {
     this.head.append(badge, time);
     this.body = this.doc.createElement('div');
     this.body.className = 'agent-body';
-    this.md = new MarkdownStreamView(this.doc, this.body);
+    this.md = new MarkdownStreamView(this.doc, this.body, {
+      onPreserveAnchor: (fn) => {
+        if (this.onPreserveAnchor) {
+          this.onPreserveAnchor(fn);
+        } else {
+          fn();
+        }
+      },
+    });
     this.slot.insertBefore(this.head, this.slot.children[0] ?? null);
     this.slot.insertBefore(this.body, this.slot.children[1] ?? null);
     return this.body;
@@ -104,8 +113,18 @@ export class TurnView {
     btn.type = 'button';
     btn.className = 'long-reply-toggle';
     btn.onclick = () => {
-      this.longExpanded = !this.longExpanded;
-      this.syncLongReply(this.composeText(), false);
+      const apply = () => {
+        const wasCollapsed = Boolean(
+          this.body?.classList.contains('is-collapsed'),
+        );
+        this.longExpanded = wasCollapsed;
+        this.syncLongReply(this.composeText(), false, { manual: true });
+      };
+      if (this.onPreserveAnchor) {
+        this.onPreserveAnchor(apply);
+      } else {
+        apply();
+      }
     };
     const children = Array.from(this.slot.children);
     const idx = children.indexOf(this.body);
@@ -114,24 +133,56 @@ export class TurnView {
     return btn;
   }
 
-  syncLongReply(text, streaming) {
+  syncLongReply(text, streaming, { manual = false } = {}) {
     if (!this.body) {
       return;
     }
     const blocks = this.md?.slots?.length || 0;
     const isLong =
       text.length >= LONG_REPLY_CHARS || blocks >= LONG_REPLY_BLOCKS;
-    const collapsed = isLong && !streaming && !this.longExpanded;
-    this.body.classList.toggle('is-collapsed', collapsed);
-    if (!isLong && !this.longToggle) {
-      return;
+    const sel = this.doc.getSelection?.();
+    const hasSelection = Boolean(
+      sel && !sel.isCollapsed && this.body.contains?.(sel.anchorNode),
+    );
+    let intersecting = Boolean(this.root?.isConnected);
+    if (
+      !manual &&
+      this.root?.isConnected &&
+      !this.root.classList.contains('hidden') &&
+      typeof this.root.getBoundingClientRect === 'function' &&
+      typeof this.feedEl?.getBoundingClientRect === 'function'
+    ) {
+      const r = this.root.getBoundingClientRect();
+      const fr = this.feedEl.getBoundingClientRect();
+      intersecting = r.bottom > fr.top && r.top < fr.bottom;
     }
-    const btn = this.ensureLongToggle();
-    btn.classList.toggle('hidden', !isLong);
-    btn.textContent = collapsed
-      ? '展开全文（约 ' + String(text.length) + ' 字）⌄'
-      : '收起长回复 ⌃';
-    btn.setAttribute('aria-expanded', String(!collapsed));
+    const collapsed = manual
+      ? Boolean(isLong && !this.longExpanded)
+      : shouldAutoCollapse({
+          isLong,
+          streaming,
+          expanded: this.longExpanded,
+          intersecting,
+          hasSelection,
+        });
+    const wasCollapsed = this.body.classList.contains('is-collapsed');
+    const apply = () => {
+      this.body.classList.toggle('is-collapsed', collapsed);
+      if (!isLong && !this.longToggle) {
+        return;
+      }
+      const btn = this.ensureLongToggle();
+      btn.classList.toggle('hidden', !isLong);
+      btn.textContent = collapsed
+        ? '展开全文（约 ' + String(text.length) + ' 字）⌄'
+        : '收起长回复 ⌃';
+      btn.setAttribute('aria-expanded', String(!collapsed));
+    };
+    if (collapsed !== wasCollapsed && this.onPreserveAnchor && this.root?.isConnected) {
+      this.onPreserveAnchor(apply);
+    } else {
+      apply();
+    }
   }
 
   composeText() {
@@ -298,9 +349,17 @@ export class TurnView {
     const el = this.doc.createElement('div');
     el.className = 'user-line';
     const sign = this.doc.createElement('span');
-    sign.className = 'prompt-sign';
-    sign.textContent = isSteer ? '↳' : origin || '你';
+    const cleanOrigin = String(origin || '').trim();
+    const hasOrigin = !isSteer && Boolean(cleanOrigin);
+    sign.className = hasOrigin
+      ? 'prompt-sign prompt-sign-origin'
+      : 'prompt-sign';
+    sign.textContent = isSteer ? '↳' : cleanOrigin || '你';
+    if (hasOrigin) {
+      sign.title = cleanOrigin;
+    }
     const content = this.doc.createElement('span');
+    content.className = 'user-line-text';
     content.textContent = text;
     el.append(sign, content);
     this.root.insertBefore(el, this.steps.box);
@@ -327,8 +386,25 @@ export class TurnView {
     wrap.className = 'att-out';
     if ((payload.mime_type || '').startsWith('image/')) {
       const img = this.doc.createElement('img');
+      const w = Number(payload.width) || 0;
+      const h = Number(payload.height) || 0;
+      let prevH = 0;
+      if (w > 0 && h > 0) {
+        img.width = w;
+        img.height = h;
+      } else {
+        img.style.aspectRatio = '16 / 10';
+      }
+      img.decoding = 'async';
+      img.dataset.scrollHandled = '1';
       img.src = payload.url;
       img.alt = payload.filename || 'attachment';
+      img.addEventListener('load', () => {
+        if (!w || !h) {
+          img.style.aspectRatio = '';
+        }
+        this.onMediaLoad?.(img, prevH);
+      });
       img.setAttribute('referrerpolicy', 'no-referrer');
       img.setAttribute('tabindex', '0');
       img.setAttribute('role', 'button');
@@ -346,6 +422,9 @@ export class TurnView {
         }
       });
       wrap.appendChild(img);
+      if (img.isConnected && typeof img.getBoundingClientRect === 'function') {
+        prevH = img.getBoundingClientRect().height;
+      }
     } else {
       const a = this.doc.createElement('a');
       a.href = payload.url;

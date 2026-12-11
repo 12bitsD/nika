@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -11,7 +12,11 @@ from typing import Any
 
 from nextloop import EventStore, FinalMessage, ModelProvider, ToolConfig
 
-from .attachments import MAX_ATTACHMENT_BYTES, AttachmentStore
+from .attachments import (
+    MAX_ATTACHMENT_BYTES,
+    AttachmentStore,
+    probe_image_dimensions,
+)
 from .contracts import (
     ApprovalScope,
     ControlAction,
@@ -222,6 +227,11 @@ class TaskDeliveryOwner:
             url_by_path[str(path)] = url
             self._attachment_labels.append(f"📎 {path.name}")
             if self._deps.event_bus is not None:
+                dims = (
+                    await asyncio.to_thread(probe_image_dimensions, data)
+                    if ref.kind == "image"
+                    else None
+                )
                 await self._deps.event_bus.emit(
                     thread_key=task.thread_key,
                     task_id=task.task_id,
@@ -234,6 +244,11 @@ class TaskDeliveryOwner:
                         "filename": ref.filename,
                         "mime_type": mime,
                         "size_bytes": ref.size_bytes,
+                        **(
+                            {"width": dims[0], "height": dims[1]}
+                            if dims is not None
+                            else {}
+                        ),
                     },
                 )
             target = task.reply_target

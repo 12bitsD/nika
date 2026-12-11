@@ -279,12 +279,14 @@ export class ModelSettingsController {
     this.els.overlay.classList.remove('hidden');
     this.setStatus('正在加载模型配置…');
     await this.refresh();
+    if (this.els.overlay.classList.contains('hidden')) return;
     this.els.modelId.focus();
   }
 
   close() {
     this.closeSuggest();
     this.els.overlay.classList.add('hidden');
+    this.hooks.onClose?.();
     this.hooks.focusComposer?.();
   }
 

@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import threading
 import time
 from collections.abc import Sequence
@@ -68,6 +69,71 @@ def _ref_from_metadata(raw: str) -> AttachmentRef | None:
         )
     except (KeyError, TypeError, ValueError):
         return None
+
+
+_IMAGE_HEADER_PROBE_LIMIT = 65536
+_JPEG_SOF_MARKERS = frozenset(
+    (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF)
+)
+
+
+def probe_image_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Read intrinsic (width, height) from bounded PNG/GIF/JPEG/WebP headers."""
+    head = data[:_IMAGE_HEADER_PROBE_LIMIT]
+    limit = len(head)
+    w = h = 0
+    try:
+        if head.startswith(b"\x89PNG\r\n\x1a\n") and limit >= 24:
+            w, h = struct.unpack(">II", head[16:24])
+        elif head[:6] in (b"GIF87a", b"GIF89a") and limit >= 10:
+            w, h = struct.unpack("<HH", head[6:10])
+        elif head.startswith(b"\xff\xd8"):
+            w = h = 0
+            i = 2
+            while i + 4 <= limit:
+                if head[i] != 0xFF:
+                    break
+                while i < limit and head[i] == 0xFF:
+                    i += 1
+                if i >= limit:
+                    break
+                marker = head[i]
+                if marker in (0x00, 0xD9, 0xDA):
+                    break
+                if marker == 0xD8 or 0xD0 <= marker <= 0xD7:
+                    i += 1
+                    continue
+                if i + 3 > limit:
+                    break
+                seg_len = struct.unpack(">H", head[i + 1 : i + 3])[0]
+                if seg_len < 2:
+                    break
+                if marker in _JPEG_SOF_MARKERS:
+                    if i + 8 <= limit:
+                        h, w = struct.unpack(">HH", head[i + 4 : i + 8])
+                    break
+                i += 1 + seg_len
+        elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            w = h = 0
+            chunk = data[12:16]
+            if chunk == b"VP8 " and len(data) >= 30:
+                w, h = struct.unpack("<HH", data[26:30])
+                w &= 0x3FFF
+                h &= 0x3FFF
+            elif chunk == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+                bits = struct.unpack("<I", data[21:25])[0]
+                w = (bits & 0x3FFF) + 1
+                h = ((bits >> 14) & 0x3FFF) + 1
+            elif chunk == b"VP8X" and len(data) >= 30:
+                w = int.from_bytes(data[24:27], "little") + 1
+                h = int.from_bytes(data[27:30], "little") + 1
+        else:
+            return None
+        if 0 < w <= 16384 and 0 < h <= 16384:
+            return int(w), int(h)
+    except (IndexError, struct.error):
+        return None
+    return None
 
 
 def infer_attachment_kind(mime_type: str, filename: str) -> AttachmentKind:

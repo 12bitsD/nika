@@ -116,6 +116,7 @@ def _turn_wire_dict(
         "updated_at": task.updated_at,
         "status": task.status.value,
         "parent_task_id": task.parent_task_id or "",
+        "origin_event_id": task.origin_event_id or "",
         "origin_call_id": task.origin_call_id or "",
         "report_status": (
             task.report_status.value if task.report_status else ""
@@ -349,12 +350,14 @@ class ClientThreadApi:
         gid = request.query_params.get("group_id") or None
         raw_limit = _parse_ascii_uint(request.query_params.get("limit", ""))
         limit = min(raw_limit, 200) if raw_limit else 50
+        ungrouped_after = request.query_params.get("ungrouped_after") or None
         rows, groups = await deps.ledger.list_sidebar_payload(
             source=src,
             include_archived=inc,
             query=query,
             group_id=gid,
             limit=limit,
+            ungrouped_after=ungrouped_after,
         )
         titles = await deps.ledger.first_prompts_for_threads(
             [r.thread_key for r in rows if not r.custom_title]
@@ -682,6 +685,7 @@ class ClientThreadApi:
                 task.report_status.value if task.report_status else ""
             ),
             "parent_task_id": task.parent_task_id or "",
+            "origin_event_id": task.origin_event_id or "",
             "origin_call_id": task.origin_call_id or "",
             "created_at": task.created_at,
             "updated_at": task.updated_at,
