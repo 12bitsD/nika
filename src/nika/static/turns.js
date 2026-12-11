@@ -67,7 +67,7 @@ export class FeedView {
       }
       this.scroller.follow();
     });
-    this.codePreview = new CodePreviewController(doc, feedEl);
+    this.codePreview = new CodePreviewController(doc, feedEl, hooks.codeActions);
     bindInternalAnchors(feedEl, doc);
     this.handlers = {
       task_started: (ev) => this.onTaskStarted(ev),
