@@ -24,6 +24,7 @@
 <link rel="modulepreload" href="/static/dashboard.js" />
 <link rel="modulepreload" href="/static/dashboard_charts.js" />
 <link rel="modulepreload" href="/static/workspace_drawer.js" />
+<link rel="modulepreload" href="/static/artifact_preview.js" />
 <script>
 try {
   const savedTheme = localStorage.getItem('nika-theme');
@@ -102,7 +103,7 @@ try {
           <button id="forkBtn" class="btn subtle sm" data-icon="fork" title="分叉当前会话">分叉</button>
           <button id="archBtn" class="btn subtle sm" data-icon="archive" title="归档当前会话">归档</button>
           <button id="imBtn" class="btn subtle sm" title="飞书 IM 连接与自检设置">飞书 IM</button>
-          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="工作区侧栏（输入 · 改动 · 文件，⌘P 搜索文件）" aria-label="工作区侧栏" aria-controls="wsDrawer" aria-expanded="false"></button>
+          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="工作区侧栏（输入 · 改动 · 文件 · 预览，⌘P 搜索文件）" aria-label="工作区侧栏" aria-controls="wsDrawer" aria-expanded="false"></button>
           <button id="paletteBtn" class="btn subtle sm desktop-only" title="命令面板 (Cmd/Ctrl+K)"><span data-icon="command"></span><kbd>⌘K</kbd></button>
           <button id="dashboardBtn" class="health-badge desktop-only" type="button" title="看板 (盯盘 · 分身 · 记忆)" aria-label="打开看板"><span data-icon="dashboard"></span><span class="dash-live-dot dot-ok" aria-hidden="true">●</span><span id="healthDot">就绪</span><span id="dashboardBadge" class="dash-count-pill hidden"></span></button>
         </div>
@@ -113,6 +114,7 @@ try {
         <main id="feed" class="studio-feed tty-feed"></main>
         <div id="wsDrawerBackdrop" class="ws-drawer-backdrop hidden" aria-hidden="true"></div>
         <aside id="wsDrawer" class="ws-drawer" aria-label="工作区侧栏">
+          <div id="wsDrawerResizer" class="ws-drawer-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整侧栏宽度" aria-valuemin="320" aria-valuemax="960" aria-valuenow="320"></div>
           <div class="ws-drawer-tabs" role="tablist" aria-label="工作区面板">
             <button type="button" id="wsTabPrompts" class="ws-drawer-tab active" role="tab" aria-selected="true" aria-controls="wsPanePrompts" data-ws-tab="prompts">输入</button>
             <button type="button" id="wsTabChanges" class="ws-drawer-tab" role="tab" aria-selected="false" aria-controls="wsPaneChanges" data-ws-tab="changes">改动 <span id="wsChangesBadge" class="ws-tab-badge hidden"></span></button>
@@ -131,8 +133,8 @@ try {
             </div>
           </div>
           <div id="wsPanePreview" class="ws-drawer-pane hidden" role="tabpanel" aria-labelledby="wsTabPreview">
-            <div id="wsPreviewPlaceholder" class="ws-empty ws-preview-empty">在代码块上点击「侧栏」可在此预览片段；HTML 与附件预览将在后续版本接入。</div>
-            <div id="wsSnippetViewer" class="ws-code-viewer hidden"></div>
+            <div id="wsPreviewPlaceholder" class="ws-empty ws-preview-empty">在代码块点击「侧栏」、在文件树或路径链接点击图片，或在代码阅读器点击「预览」，即可在此分屏查看 HTML、Markdown、SVG 与图片。</div>
+            <div id="wsArtifactPreview" class="ws-artifact-preview hidden"></div>
           </div>
         </aside>
       </div>

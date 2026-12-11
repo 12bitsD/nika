@@ -128,7 +128,13 @@ class AttachmentApi:
         except FileNotFoundError:
             return JSONResponse({"error": "not_found"}, status_code=404)
         return FileResponse(
-            path, media_type=ref.mime_type, filename=ref.filename
+            path,
+            media_type=ref.mime_type,
+            filename=ref.filename,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox; default-src 'none'",
+            },
         )
 
     def routes(self) -> list[Route]:
