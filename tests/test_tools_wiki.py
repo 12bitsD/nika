@@ -172,12 +172,12 @@ def _write_dispatch_packs(specs_dir: Path) -> None:
     (specs_dir / "SYSTEM.md").write_text("shared sp\n")
     (specs_dir / "main").mkdir()
     (specs_dir / "main" / "pack.toml").write_text(
-        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = ["message_peer"]\n'
+        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = ["message_peer"]\n'
     )
     (specs_dir / "main" / "AGENTS.md").write_text("main\n")
     (specs_dir / "coder").mkdir()
     (specs_dir / "coder" / "pack.toml").write_text(
-        'schema = "nika.specialist/v1"\nname = "coder"\nmin_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = []\n'
+        'schema = "nika.specialist/v1"\nname = "coder"\nmin_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = []\n'
     )
     (specs_dir / "coder" / "AGENTS.md").write_text("coder\n")
 
