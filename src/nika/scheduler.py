@@ -1212,32 +1212,42 @@ class NikaScheduler:
             return
         bridge = await self._start_task_bridge(task)
         provider = self._provider_for(task)
-        if task.kind == TaskKind.INGRESS and is_wish_prompt(task.prompt):
-            await self._run_wish_turn(task, provider, bridge)
-            return
-        tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
-        skills_block = self._skills_prompt_block(pack)
-        initial_input = await self._drain_initial_prompt(task)
-        ctx = TurnContext(
-            session_id=task.session_id,
-            initial_input=f"{skills_block}{initial_input}",
-            config=loop_cfg,
-            store=self._deps.store,
-            provider=provider,
-            tools=tools,
-            delivery=TaskDeliveryOwner(task, self._deps, bridge),
-            input_id=input_id or task.origin_event_id or task.task_id,
-            preview=bridge,
+        from .models import USAGE_LINEAGE
+
+        lineage_token = USAGE_LINEAGE.set(
+            (task.thread_key, task.task_id, task.watch_id or "")
         )
-        outcome = await self._execute_turn_safely(task.task_id, ctx, bridge)
-        latest = await self._finalize_non_delivered_outcome(
-            task.task_id,
-            outcome.status,
-            bridge=bridge,
-            error=outcome.error or "",
-        )
-        if latest is not None:
-            await self._spawn_handoff_target(latest)
+        try:
+            if task.kind == TaskKind.INGRESS and is_wish_prompt(task.prompt):
+                await self._run_wish_turn(task, provider, bridge)
+                return
+            tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
+            skills_block = self._skills_prompt_block(pack)
+            initial_input = await self._drain_initial_prompt(task)
+            ctx = TurnContext(
+                session_id=task.session_id,
+                initial_input=f"{skills_block}{initial_input}",
+                config=loop_cfg,
+                store=self._deps.store,
+                provider=provider,
+                tools=tools,
+                delivery=TaskDeliveryOwner(task, self._deps, bridge),
+                input_id=input_id or task.origin_event_id or task.task_id,
+                preview=bridge,
+            )
+            outcome = await self._execute_turn_safely(
+                task.task_id, ctx, bridge
+            )
+            latest = await self._finalize_non_delivered_outcome(
+                task.task_id,
+                outcome.status,
+                bridge=bridge,
+                error=outcome.error or "",
+            )
+            if latest is not None:
+                await self._spawn_handoff_target(latest)
+        finally:
+            USAGE_LINEAGE.reset(lineage_token)
 
     async def _execute_turn_safely(
         self,

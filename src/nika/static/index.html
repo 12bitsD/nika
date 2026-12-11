@@ -21,6 +21,8 @@
 <link rel="modulepreload" href="/static/thread_nav.js" />
 <link rel="modulepreload" href="/static/prompt_nav.js" />
 <link rel="modulepreload" href="/static/group_menu.js" />
+<link rel="modulepreload" href="/static/dashboard.js" />
+<link rel="modulepreload" href="/static/dashboard_charts.js" />
 <script>
 try {
   const savedTheme = localStorage.getItem('nika-theme');
@@ -101,7 +103,7 @@ try {
           <button id="imBtn" class="btn subtle sm" title="飞书 IM 连接与自检设置">飞书 IM</button>
           <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="我的输入索引（点击提问快速定位，Alt+↑/↓ 逐条跳转）" aria-label="我的输入索引" aria-expanded="false"></button>
           <button id="paletteBtn" class="btn subtle sm desktop-only" title="命令面板 (Cmd/Ctrl+K)"><span data-icon="command"></span><kbd>⌘K</kbd></button>
-          <span id="healthDot" class="health-badge desktop-only" title="系统状态"><span class="dot-ok">●</span> 就绪</span>
+          <button id="dashboardBtn" class="health-badge desktop-only" type="button" title="看板 (盯盘 · 分身 · 记忆)" aria-label="打开看板"><span data-icon="dashboard"></span><span class="dash-live-dot dot-ok" aria-hidden="true">●</span><span id="healthDot">就绪</span><span id="dashboardBadge" class="dash-count-pill hidden"></span></button>
         </div>
       </header>
       <div id="agentBar" class="agent-bar hidden" role="tablist" aria-label="任务分身"></div>
@@ -173,6 +175,7 @@ try {
           <span class="search-icon" data-icon="search"></span>
           <input id="mSearch" type="search" placeholder="搜索会话…" autocomplete="off" aria-label="搜索会话" />
         </div>
+        <button id="mOpenDashboard" class="m-guide-link" type="button"><span data-icon="dashboard"></span> 盯盘与分身看板 <span data-icon="chevron"></span></button>
         <button id="mOpenGuide" class="m-guide-link"><span data-icon="sparkle"></span> 快捷指令与执行设置 <span data-icon="chevron"></span></button>
         <div id="mSourceTabs" class="source-tabs m-tabs" role="tablist" aria-label="会话来源"></div>
         <div id="mThreadList" class="thread-list m-threads"></div>
@@ -203,6 +206,46 @@ try {
         <div id="mThemeList" class="m-theme-list"></div>
       </div>
     </section>
+
+    <section id="mobileDashboard" class="m-page" aria-label="看板">
+      <header class="m-head">
+        <button class="btn subtle sm" type="button" data-icon="back" data-m-back>返回</button>
+        <span class="m-title">看板</span>
+        <button id="mdashRefreshBtn" class="btn subtle sm" type="button">刷新</button>
+      </header>
+      <div class="dash-mobile-bar">
+        <div id="mdashTabs" class="settings-tabs" role="tablist" aria-label="看板分区"></div>
+        <select id="mdashRange" class="dash-select" aria-label="统计时间范围">
+          <option value="14">14天</option>
+          <option value="30">30天</option>
+        </select>
+      </div>
+      <div id="mDashboardBody" class="m-body dash-body"></div>
+    </section>
+  </div>
+</div>
+
+<div id="dashboardOverlay" class="palette-overlay dash-overlay hidden">
+  <div id="dashboardSheet" class="dash-sheet" role="dialog" aria-modal="true" aria-label="看板">
+    <div class="dash-head">
+      <div>
+        <h2 class="dash-title">看板</h2>
+        <div class="dash-subtitle">盯盘与定时提醒 · 分身与用量 · 共享记忆</div>
+      </div>
+      <div class="dash-head-controls">
+        <select id="dashRange" class="dash-select" aria-label="统计时间范围">
+          <option value="14">近 14 天</option>
+          <option value="30">近 30 天</option>
+        </select>
+        <button id="dashRefreshBtn" class="btn subtle sm" type="button">刷新</button>
+        <button id="dashboardCloseBtn" class="icon-btn" type="button" aria-label="关闭看板">✕</button>
+      </div>
+    </div>
+    <div class="dash-toolbar">
+      <div id="dashTabs" class="settings-tabs dash-tabs" role="tablist" aria-label="看板分区"></div>
+      <kbd>esc 关闭</kbd>
+    </div>
+    <div id="dashboardBody" class="dash-body"></div>
   </div>
 </div>
 

@@ -33,6 +33,7 @@ export function createComposerHooks(app) {
     api: (url, opt) => app.api(url, opt),
     currentThread: () => app.nav.curThread,
     togglePlanMode: () => app.togglePlanMode(),
+    openDashboard: () => app.dashboard?.open(),
     notify: (msg) => app.feed.appendSystem(
       msg,
       app.agentBar?.activeSessionId() || '',
@@ -68,6 +69,10 @@ function rootCommands(app) {
   return buildRootCommands(() => app.paletteActions.getContext(), {
     newSession: () => app.nav.newSession(),
     togglePlanMode: () => app.togglePlanMode(),
+    openDashboard: () => {
+      app.palette.close();
+      app.dashboard?.open();
+    },
     startWish: () => {
       app.palette.close();
       app.composer.setInputValue('/wish ');
