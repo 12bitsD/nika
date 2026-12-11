@@ -78,7 +78,7 @@ export function bindNavEvents(doc, actions) {
   };
   doc.querySelectorAll('[data-m-back]').forEach((btn) => {
     btn.onclick = () => {
-      const target = btn.closest('#mobileGuide') ? 'sessions' : 'chat';
+      const target = btn.closest('#mobileGuide, #mobileDashboard') ? 'sessions' : 'chat';
       actions.setMobilePage(target);
     };
   });

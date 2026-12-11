@@ -13,6 +13,7 @@ import asyncio
 import inspect
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -42,6 +43,10 @@ from .model_catalog import (
 )
 from .model_routes import ModelRouteStore
 
+USAGE_LINEAGE: ContextVar[tuple[str, str, str]] = ContextVar(
+    "nika_usage_lineage", default=("", "", "")
+)
+
 
 @dataclass(frozen=True)
 class UsageEvent:
@@ -54,6 +59,9 @@ class UsageEvent:
     output_tokens: int
     cached_tokens: int
     est_cost_usd: float
+    thread_key: str = ""
+    task_id: str = ""
+    watch_id: str = ""
 
 
 UsageRecorder = Callable[[UsageEvent], Awaitable[float]]
@@ -580,6 +588,7 @@ class RoutingModelProvider:
         if self._usage_recorder is None or response.usage is None:
             return
         usage = response.usage
+        thread_key, task_id, watch_id = USAGE_LINEAGE.get()
         ev = UsageEvent(
             specialist=self._specialist,
             provider_name=model.provider,
@@ -588,6 +597,9 @@ class RoutingModelProvider:
             output_tokens=usage.output_tokens or 0,
             cached_tokens=usage.cached_input_tokens or 0,
             est_cost_usd=estimate_cost_usd(model, usage),
+            thread_key=thread_key,
+            task_id=task_id,
+            watch_id=watch_id,
         )
         daily_total = await self._usage_recorder(ev)
         today_utc = datetime.now(UTC).strftime("%Y-%m-%d")
