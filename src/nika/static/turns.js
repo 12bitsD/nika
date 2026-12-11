@@ -14,6 +14,7 @@ const ACTIVE_STATUSES = new Set([
   'queued', 'running', 'need_decision', 'blocked',
 ]);
 const DECISION_PROMPT_RE = /^\[Decision from [^\]]+\]$/;
+const TERMINAL = new Set(['done', 'failed', 'interrupted', 'stopped']);
 
 function syncNoteText(p) {
   if (p.state === 'queued' && Number(p.queue_position) > 1) {
@@ -430,6 +431,24 @@ export class FeedView {
     return last;
   }
 
+  dispatchHooks() {
+    return {
+      api: this.hooks.api,
+      threadKey: () =>
+        this.hooks.currentThread ? this.hooks.currentThread() : '',
+      onSwitch: (spec) => this.hooks.onSwitchSpecialist?.(spec),
+      onFileChip: (file, taskId) => this.hooks.onFileChip?.(file, taskId),
+    };
+  }
+
+  isStructuredDispatch(meta) {
+    return (
+      meta?.kind === 'dispatch' &&
+      meta.sender !== 'peer_reply' &&
+      Boolean(meta.dispatch)
+    );
+  }
+
   loadHistoryTurn(turn) {
     if (turn.queue_state === 'queue_deleted' || turn.queue_state === 'queue_steered') {
       return null;
@@ -449,7 +468,22 @@ export class FeedView {
       turn.session_id,
     );
     view.createdAt = turn.created_at || '';
-    if (prompt) {
+    if (this.isStructuredDispatch(turn)) {
+      view.updateDispatch(
+        {
+          taskId: turn.task_id,
+          sender: turn.sender_specialist || 'main',
+          status: turn.status,
+          reportStatus: turn.report_status,
+          summary: turn.summary_preview,
+          createdAt: turn.created_at,
+          updatedAt: turn.updated_at,
+          promptTruncated: turn.prompt_truncated,
+          dispatch: turn.dispatch,
+        },
+        this.dispatchHooks(),
+      );
+    } else if (prompt) {
       view.addUserLine(prompt, {
         origin: this.originForKind(turn.kind, turn),
       });
@@ -485,7 +519,21 @@ export class FeedView {
       view.isTopLevel = p.kind === 'ingress';
     }
     view.setCreatedAt(p.created_at || ev.created_at);
-    if (p.prompt) {
+    if (this.isStructuredDispatch(p)) {
+      view.updateDispatch(
+        {
+          taskId: ev.task_id,
+          sender: p.sender_specialist || 'main',
+          status: p.status,
+          reportStatus: p.report_status,
+          createdAt: p.created_at || ev.created_at,
+          updatedAt: ev.created_at,
+          promptTruncated: p.prompt_truncated,
+          dispatch: p.dispatch,
+        },
+        this.dispatchHooks(),
+      );
+    } else if (p.prompt) {
       view.addUserLine(p.prompt, { origin: this.originForKind(p.kind, p) });
     }
   }
@@ -680,6 +728,19 @@ export class FeedView {
 
   onFinal(ev) {
     const view = this.ensureEventTurn(ev);
+    if (view.dispatchCard) {
+      const reason = ev.payload?.alert_reason || '';
+      const status = reason === 'blocked'
+        ? 'blocked'
+        : reason === 'need_decision'
+          ? 'need_decision'
+          : 'done';
+      view.updateDispatch({
+        status,
+        summary: view.dispatchCard.state.summary || ev.payload?.text || '',
+        updatedAt: ev.created_at,
+      });
+    }
     this.settleTurn(view, {
       text: ev.payload?.text || '', terminal: true, finalized: true,
       telemetry: ev.payload?.telemetry || '',
@@ -699,6 +760,22 @@ export class FeedView {
   onAgentReport(ev) {
     const view = this.ensureEventTurn(ev);
     const text = ev.payload?.text || '';
+    if (view.dispatchCard) {
+      const rep = ev.payload?.report_status || 'done';
+      const status = rep === 'need_decision'
+        ? 'need_decision'
+        : rep === 'blocked'
+          ? 'blocked'
+          : rep === 'handoff'
+            ? 'handoff'
+            : 'done';
+      view.updateDispatch({
+        status,
+        reportStatus: rep,
+        summary: text || view.dispatchCard.state.summary,
+        updatedAt: ev.created_at,
+      });
+    }
     this.settleTurn(view, { text, label: 'done' });
     view.isTopLevel = false;
     if (!this.activeTasks.has(ev.task_id)) {
@@ -717,6 +794,10 @@ export class FeedView {
       text: p.text || '需要拍板',
       brief: p.approval_brief || null,
     };
+    view.dispatchCard?.update({
+      status: 'need_decision',
+      updatedAt: ev.created_at,
+    });
     this.settleTurn(view, { text: p.text || '', label: 'waiting' });
     this.activeTasks.delete(ev.task_id);
     this.waitingTasks.add(ev.task_id);
@@ -727,6 +808,7 @@ export class FeedView {
   onError(ev) {
     const p = ev.payload || {};
     const view = this.ensureEventTurn(ev);
+    view.dispatchCard?.update({ status: 'failed', updatedAt: ev.created_at });
     this.settleTurn(view, { label: 'failed', terminal: true });
     view.appendError(p.text || p.error || 'unknown error', {
       retryable: Boolean(p.retryable),
@@ -759,6 +841,24 @@ export class FeedView {
 
   applyLifecycleSync(p, id, specialist) {
     const view = this.turns.get(id);
+    if (view?.dispatchCard) {
+      if (p.state === 'queued' || p.state === 'running') {
+        view.updateDispatch({ status: p.state });
+      } else if (p.state === 'waiting') {
+        view.updateDispatch({ status: 'need_decision' });
+      } else if (p.state === 'blocked') {
+        view.updateDispatch({ status: 'blocked' });
+      } else if (TERMINAL_SYNC_STATES.has(p.state)) {
+        const cur = view.dispatchCard.state.status;
+        const next =
+          p.state === 'stopped' || p.state === 'interrupted'
+            ? p.state
+            : TERMINAL.has(cur) && cur !== 'running' && cur !== 'queued'
+              ? cur
+              : p.state;
+        view.updateDispatch({ status: next });
+      }
+    }
     if (isResumedDecision(p)) {
       if (view) {
         view.approval = null;

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
@@ -27,6 +28,9 @@ from .contracts import (
     TaskKind,
     TaskStatus,
 )
+from .dispatch_view import dispatch_preview, recover_dispatch_brief
+from .error_view import redact_display_text
+from .events import _clip
 from .fork_ops import (
     ForkBoundaryError,
     ForkBusyError,
@@ -70,29 +74,67 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from .contracts import OutputEvent
     from .db import NikaLedger
     from .http_app import HttpDaemonDeps
     from .ledger_records import TaskRecord, ThreadGroupRecord
 
 
-def _turn_wire_dict(task: Any) -> dict[str, Any]:
+def _prompt_is_truncated(task: Any, limit: int) -> bool:
+    if task.kind == TaskKind.CONSULT:
+        return len(task_prompt_preview(task, limit=limit + 2)) > limit + 1
+    return len(str(task.prompt).strip()) > limit
+
+
+def _turn_wire_dict(
+    task: Any,
+    *,
+    started: Mapping[str, Any] | None = None,
+    parent_specialist: str = "",
+) -> dict[str, Any]:
     limit = 2000 if task.kind == TaskKind.INGRESS else 800
+    prompt_truncated = _prompt_is_truncated(task, limit)
+    summary = redact_display_text(str(task.summary or "").strip()[:512])[:400]
+    sender_spec = parent_specialist
+    persisted_dispatch: Mapping[str, Any] | None = None
+    if started is not None:
+        sender_spec = str(started.get("sender_specialist") or "") or sender_spec
+        raw_d = started.get("dispatch")
+        if isinstance(raw_d, Mapping):
+            persisted_dispatch = raw_d
     out: dict[str, Any] = {
         "task_id": task.task_id,
         "session_id": task.session_id,
         "kind": task.kind.value,
         "sender": sender_kind(task).value,
-        "prompt": task_prompt_preview(task, limit=limit),
+        "sender_specialist": sender_spec,
+        "prompt": redact_display_text(task_prompt_preview(task, limit=limit)),
+        "prompt_truncated": prompt_truncated,
         "specialist": str(task.specialist),
         "created_at": task.created_at,
+        "updated_at": task.updated_at,
         "status": task.status.value,
+        "parent_task_id": task.parent_task_id or "",
+        "origin_call_id": task.origin_call_id or "",
+        "report_status": (
+            task.report_status.value if task.report_status else ""
+        ),
+        "summary_preview": summary,
     }
     if (
         task.status == TaskStatus.FAILED
         and task.summary in QUEUE_TOMBSTONE_MARKERS
     ):
         out["queue_state"] = task.summary
+    if task.kind == TaskKind.DISPATCH:
+        out["dispatch"] = (
+            dict(persisted_dispatch)
+            if persisted_dispatch is not None
+            else dispatch_preview(
+                task.prompt,
+                mode="async" if task.async_wait else "sync",
+                truncated=prompt_truncated,
+            )
+        )
     return out
 
 
@@ -263,21 +305,6 @@ async def _card_agents_payload(
     return agents
 
 
-def _visible_turn_dicts(
-    tasks: Sequence[TaskRecord],
-    evs: Sequence[OutputEvent],
-    *,
-    after: int,
-) -> list[dict[str, Any]]:
-    visible = {e.task_id for e in evs} if after else None
-    kinds = {TaskKind.INGRESS, TaskKind.DISPATCH, TaskKind.CONSULT}
-    return [
-        _turn_wire_dict(t)
-        for t in tasks
-        if t.kind in kinds and (visible is None or t.task_id in visible)
-    ]
-
-
 class ClientThreadApi:
     """Authenticated thread listing, history, message, control, and SSE routes."""
 
@@ -439,6 +466,42 @@ class ClientThreadApi:
         headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
         return headers, latest_seq, turn_limit, compact, before_turn
 
+    async def _turns_with_started(
+        self,
+        tk: str,
+        selected: Sequence[TaskRecord],
+        all_tasks: Sequence[TaskRecord],
+        evs: Sequence[Any],
+    ) -> list[dict[str, Any]]:
+        assert self._deps.ledger is not None
+        by_id = {t.task_id: t for t in all_tasks}
+        started_map = {
+            str(e.task_id): e.payload
+            for e in evs
+            if getattr(e, "kind", "") == "task_started"
+        }
+        missing = [
+            t.task_id
+            for t in selected
+            if t.kind == TaskKind.DISPATCH and t.task_id not in started_map
+        ]
+        if missing:
+            started_map.update(
+                await self._deps.ledger.get_task_started_map(tk, missing)
+            )
+        return [
+            _turn_wire_dict(
+                t,
+                started=started_map.get(t.task_id),
+                parent_specialist=(
+                    str(by_id[t.parent_task_id].specialist)
+                    if t.parent_task_id and t.parent_task_id in by_id
+                    else ""
+                ),
+            )
+            for t in selected
+        ]
+
     async def _history_events_and_turns(
         self,
         tk: str,
@@ -453,7 +516,19 @@ class ClientThreadApi:
         ledger = self._deps.ledger
         if after or not compact:
             raw_evs = await _read_history_events(ledger, tk, after_seq=after)
-            turns = _visible_turn_dicts(tasks, raw_evs, after=after)
+            visible = {
+                e.task_id for e in raw_evs if after
+            } if after else None
+            kinds = {TaskKind.INGRESS, TaskKind.DISPATCH, TaskKind.CONSULT}
+            selected = [
+                t
+                for t in tasks
+                if t.kind in kinds
+                and (visible is None or t.task_id in visible)
+            ]
+            turns = await self._turns_with_started(
+                tk, selected, tasks, raw_evs
+            )
             return (
                 [_event_wire_dict(e) for e in raw_evs],
                 turns,
@@ -466,7 +541,8 @@ class ClientThreadApi:
         evs = await load_windowed_events(
             ledger, tk, kept, include_thread_events=not before_turn
         )
-        return evs, [_turn_wire_dict(t) for t in kept], total_turns, has_more
+        turns = await self._turns_with_started(tk, kept, tasks, evs)
+        return evs, turns, total_turns, has_more
 
     async def get_history(self, request: Request) -> Response:
         deps = self._deps
@@ -514,10 +590,79 @@ class ClientThreadApi:
                 "latest_seq": latest_seq,
                 "total_turns": total_turns,
                 "has_more_turns": has_more,
-                "execution_mode": execution_mode,                "queue_counts": _queue_counts(tasks),
+                "execution_mode": execution_mode,
+                "queue_counts": _queue_counts(tasks),
             },
             headers=headers,
         )
+
+    async def _dispatch_detail(self, task: TaskRecord) -> dict[str, Any]:
+        mode = "async" if task.async_wait else "sync"
+        if self._deps.ledger is not None:
+            started = await self._deps.ledger.get_task_started_map(
+                task.thread_key, [task.task_id]
+            )
+            payload = started.get(task.task_id)
+            if payload is not None:
+                full = payload.get("dispatch_full")
+                if isinstance(full, Mapping):
+                    return dict(full)
+        return recover_dispatch_brief(
+            (),
+            origin_call_id=task.origin_call_id or "",
+            fallback_prompt=task.prompt,
+            mode=mode,
+        )
+
+    async def get_task_detail(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        tk = str(request.path_params["thread_key"])
+        task_id = str(request.path_params["task_id"])
+        task = await deps.ledger.get_task(task_id)
+        if task is None or task.thread_key != tk:
+            return JSONResponse({"error": "task_not_found"}, status_code=404)
+        raw_summary = str(task.summary or "")
+        if len(task.prompt) > 8 * 1024:
+            prompt, prompt_clipped, _ = await asyncio.to_thread(
+                _clip, task.prompt, 64 * 1024
+            )
+        else:
+            prompt, prompt_clipped, _ = _clip(task.prompt, 64 * 1024)
+        if len(raw_summary) > 8 * 1024:
+            summary, _, _ = await asyncio.to_thread(
+                _clip, raw_summary, 32 * 1024
+            )
+        else:
+            summary, _, _ = _clip(raw_summary, 32 * 1024)
+        payload: dict[str, Any] = {
+            "ok": True,
+            "task_id": task.task_id,
+            "thread_key": tk,
+            "session_id": task.session_id,
+            "kind": task.kind.value,
+            "specialist": str(task.specialist),
+            "status": task.status.value,
+            "report_status": (
+                task.report_status.value if task.report_status else ""
+            ),
+            "parent_task_id": task.parent_task_id or "",
+            "origin_call_id": task.origin_call_id or "",
+            "created_at": task.created_at,
+            "updated_at": task.updated_at,
+            "prompt": prompt,
+            "prompt_truncated": prompt_clipped,
+            "summary": summary,
+        }
+        if task.kind == TaskKind.DISPATCH:
+            payload["dispatch"] = await self._dispatch_detail(task)
+        return JSONResponse(payload)
 
     async def post_message(self, request: Request) -> Response:
         deps = self._deps
@@ -1038,6 +1183,11 @@ class ClientThreadApi:
                 "/api/threads/{thread_key:path}/fork",
                 self.post_fork,
                 methods=["POST"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/tasks/{task_id}",
+                self.get_task_detail,
+                methods=["GET"],
             ),
             Route(
                 "/api/threads/{thread_key:path}/control",
