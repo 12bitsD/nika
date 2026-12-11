@@ -98,6 +98,7 @@ try {
           <button id="threadTitleBtn" class="thread-crumb crumb" title="切换会话 (Cmd/Ctrl+K)">新会话</button>
           <button id="forkOrigin" class="fork-origin hidden" type="button" title=""></button>
           <span id="runState" class="run-state" role="status"></span>
+          <button type="button" id="mCtxHudBtn" class="status-chip ctx-hud mobile-only" data-level="normal" title="上下文用量 (/compact)" aria-label="上下文用量"><span id="mCtxHudLabel">0%</span></button>
         </div>
         <div class="title-right">
           <button id="mobileNewBtn" class="icon-btn mobile-only" data-icon="plus" title="新对话" aria-label="新对话"></button>
@@ -171,6 +172,26 @@ try {
         <form id="composeForm" class="studio-compose tty-compose">
           <div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="斜杠命令"></div>
           <div id="mentionMenu" class="slash-menu mention-menu hidden" role="listbox" aria-label="引用上下文"></div>
+          <div id="ctxHudPopover" class="ctx-hud-popover hidden" data-level="normal" role="dialog" aria-label="上下文用量详情">
+            <div class="ctx-pop-head">
+              <span id="ctxPopTitle" class="ctx-pop-title">上下文</span>
+              <span id="ctxPopModel" class="muted ctx-pop-model"></span>
+            </div>
+            <div class="ctx-pop-meter">
+              <span id="ctxPopBar" class="ctx-pop-track" role="progressbar" aria-label="上下文水位详情" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="ctxPopFill" class="ctx-hud-fill"></span></span>
+              <span id="ctxPopUsage" class="ctx-pop-usage">0 / 128k</span>
+            </div>
+            <div id="ctxPopThreshold" class="ctx-pop-sub muted"></div>
+            <div class="ctx-pop-grid">
+              <span class="muted">最近调用缓存</span><span id="ctxPopCacheLast">—</span>
+              <span class="muted">会话累计缓存</span><span id="ctxPopCacheTotal">—</span>
+              <span class="muted">会话累计 tokens</span><span id="ctxPopTokens">0</span>
+              <span class="muted">累计活动</span><span id="ctxPopCounts">0 轮 · 0 步 · 已整理 ×0</span>
+            </div>
+            <div class="ctx-pop-actions">
+              <button type="button" id="ctxCompactBtn" class="btn subtle sm">整理上下文 (/compact)</button>
+            </div>
+          </div>
           <div id="attBar" class="att-bar" aria-label="待发送附件"></div>
           <div id="refBar" class="att-bar ref-bar" aria-label="已引用上下文"></div>
           <div class="composer-box prompt-box">
@@ -194,6 +215,11 @@ try {
               <button type="button" id="guideFocusBtn" class="status-chip status-item" data-icon="sparkle" title="查看快捷指令">快捷指令</button>
             </div>
             <div class="status-right">
+              <button type="button" id="ctxHudBtn" class="status-chip status-item ctx-hud" data-level="normal" title="上下文用量 (/compact)" aria-haspopup="dialog" aria-expanded="false">
+                <span id="ctxHudBar" class="ctx-hud-bar" role="progressbar" aria-label="上下文水位" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="ctxHudFill" class="ctx-hud-fill"></span></span>
+                <span id="ctxHudLabel">0%</span>
+                <span id="ctxHudCache" class="muted"></span>
+              </button>
               <button type="button" id="themeBtn" class="status-chip status-item" data-icon="palette" title="切换主题 (/theme)">amber</button>
               <span id="connState" class="status-chip muted" role="status">connecting…</span>
             </div>

@@ -1028,6 +1028,43 @@ button.status-chip:hover, label.status-chip:hover { background: var(--surface); 
 .status-chip select { appearance: none; background: transparent; border: 0; color: var(--accent); font-size: 11.5px; cursor: pointer; padding: 0 2px; }
 .status-chip select option { background: var(--surface); color: var(--fg); }
 .ws-input { width: 220px; background: var(--surface); border: 1px solid var(--accent); border-radius: 6px; color: var(--fg); font-size: 12px; padding: 4px 8px; }
+.ctx-hud { max-width: 210px; min-width: 0; overflow: hidden; white-space: nowrap; flex-shrink: 1; }
+.ctx-hud-bar { display: inline-block; width: 28px; height: 6px; border-radius: 3px; background: var(--surface-2); border: 1px solid var(--line); overflow: hidden; flex-shrink: 0; }
+.ctx-hud-fill { display: block; height: 100%; width: 0%; background: var(--accent); transition: width var(--dur-2) var(--ease-out), background-color var(--dur-2) var(--ease-out); }
+[data-level="warn"] .ctx-hud-fill { background: var(--warn); }
+[data-level="critical"] .ctx-hud-fill { background: var(--err); }
+.ctx-hud[data-level="warn"] #ctxHudLabel, .ctx-hud-popover[data-level="warn"] .ctx-pop-usage { color: var(--warn); }
+.ctx-hud[data-level="critical"] #ctxHudLabel, .ctx-hud-popover[data-level="critical"] .ctx-pop-usage { color: var(--err); }
+#ctxHudLabel { font-variant-numeric: tabular-nums; flex-shrink: 0; }
+#ctxHudCache { max-width: 74px; overflow: hidden; text-overflow: ellipsis; }
+.ctx-hud-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% - 2px);
+  width: min(320px, calc(100vw - 24px));
+  max-width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-pop);
+  padding: 12px 14px;
+  z-index: 35;
+  color: var(--fg);
+  font-size: 12px;
+  display: grid;
+  gap: 8px;
+  animation: rise-in var(--dur-1) var(--ease-out);
+}
+.ctx-pop-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
+.ctx-pop-title { font-weight: 600; flex-shrink: 0; }
+.ctx-pop-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 170px; }
+.ctx-pop-meter { display: flex; align-items: center; gap: 10px; }
+.ctx-pop-track { flex: 1; height: 7px; border-radius: 4px; background: var(--surface-2); border: 1px solid var(--line); overflow: hidden; }
+.ctx-pop-usage { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+.ctx-pop-sub { font-size: 11px; }
+.ctx-pop-grid { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 11.5px; }
+.ctx-pop-grid > span:nth-child(even) { text-align: right; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ctx-pop-actions { display: flex; justify-content: flex-end; border-top: 1px solid var(--line); padding-top: 8px; }
 .att-bar { margin: 0 auto 8px; display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; }
 .att-bar:empty { display: none; }
 .att-chip {
@@ -1335,6 +1372,7 @@ button.status-chip:hover, label.status-chip:hover { background: var(--surface); 
   .studio-body { overflow: hidden; overflow: clip; }
   .studio-topbar { padding: 8px 8px; gap: 4px; min-height: 50px; padding-top: calc(8px + env(safe-area-inset-top)); }
   .title-left { flex: 1; min-width: 0; gap: 2px; }
+  #mCtxHudBtn { padding: 2px 6px; min-height: 28px; font-variant-numeric: tabular-nums; flex-shrink: 0; }
   .title-right { flex-shrink: 0; gap: 2px; }
   .icon-btn { width: 36px; height: 36px; flex-shrink: 0; }
   .thread-crumb { flex: 1; min-width: 0; max-width: none; font-size: 13px; padding: 4px 6px; }

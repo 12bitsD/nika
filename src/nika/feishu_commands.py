@@ -32,6 +32,7 @@ HELP_TEXT = (
     "- `/plan [on|off]`：切换计划模式（只读规划，批准后开始执行）\n"
     "- `/<技能名> [参数]`：调用技能（如 `/wiki 部署手册`、`/feishu_doc 总结这篇`）\n"
     "- `/archive`：归档当前话题\n"
+    "- `/compact`：整理当前分身上下文（空闲时生效）\n"
     "- `/help`：查看本帮助"
 )
 _FILE_PATH_RE = re.compile(r"^/[^/\s]+\.[A-Za-z0-9]+$")
@@ -413,6 +414,21 @@ async def _cmd_queue(
         return f"🚀 已立即启动队列第 {pos} 条：{_queue_preview(row.prompt, 40)}"
     return f"↳ 已将队列第 {pos} 条转为插话注入当前任务。"
 
+async def _cmd_compact(tk: str, actor: str, target: SlashControlTarget) -> str:
+    res = await target.apply_control(
+        ControlAction(
+            action=ControlActionKind.COMPACT,
+            thread_key=tk,
+            source="feishu_text",
+            actor_id=actor,
+        )
+    )
+    if not res.get("ok"):
+        return str(res.get("error") or "整理上下文失败")
+    before = int(res.get("before_tokens") or 0) / 1000
+    after = int(res.get("after_tokens") or 0) / 1000
+    return f"🗜️ 已整理上下文（{before:.1f}k → {after:.1f}k tokens）"
+
 
 def _passthrough_slash(name: str, arg: str) -> bool:
     return is_path_like(name) or (name.lower() == "/wish" and bool(arg))
@@ -456,6 +472,8 @@ async def handle_feishu_slash_command(
         return await _cmd_archive(name, thread_key, actor_id, scheduler)
     if name == "/plan":
         return await _cmd_plan(arg, thread_key, actor_id, scheduler)
+    if name == "/compact":
+        return await _cmd_compact(thread_key, actor_id, scheduler)
     if name == "/agent":
         return await _cmd_agent(
             arg, thread_key, actor_id, scheduler, packs, ledger

@@ -20,6 +20,15 @@ function stepSummary(count, label) {
   return '▸ ' + String(count) + unit + ' · ' + label;
 }
 
+function formatTtft(ms) {
+  const sec = Math.max(0, Number(ms) || 0) / 1000;
+  return 'TTFT ' + sec.toFixed(1) + 's';
+}
+
+function nowMs() {
+  return globalThis.performance?.now?.() ?? Date.now();
+}
+
 export class TurnSteps {
   constructor(doc) {
     this.doc = doc;
@@ -275,6 +284,9 @@ export class TurnSteps {
       stepNum,
       isLast: true,
       label: 'step ' + String(stepNum) + ' · running',
+      baseLabel: 'step ' + String(stepNum) + ' · running',
+      ttftMs: null,
+      waitingSince: 0,
     };
     this.byNum.set(stepNum, info);
     return info;
@@ -344,7 +356,7 @@ export class TurnSteps {
     this.list.innerHTML = '';
   }
 
-  record(payload) {
+  record(payload, { live = true } = {}) {
     if (this.awaitingResume) {
       this.resetForResume();
     }
@@ -367,7 +379,25 @@ export class TurnSteps {
       this.settled = false;
       this.box.classList.remove('hidden');
       const info = this.ensureRow(stepNum);
-      info.label = this.labelFor(stepNum, payload);
+      info.baseLabel = this.labelFor(stepNum, payload);
+      if (
+        payload.status === 'running' &&
+        live &&
+        info.ttftMs == null &&
+        !info.waitingSince
+      ) {
+        info.waitingSince = nowMs();
+      } else if (
+        payload.channel === 'tool_call' &&
+        (payload.name || payload.args_delta)
+      ) {
+        info.waitingSince = 0;
+      }
+      if (info.ttftMs == null && Number.isFinite(payload.ttft_ms)) {
+        info.ttftMs = Math.max(0, Number(payload.ttft_ms));
+        info.waitingSince = 0;
+      }
+      info.label = this.withTtft(info.baseLabel, info.ttftMs);
       this.lastLabel = info.label;
       this.toggle.textContent = stepSummary(this.byNum.size, info.label);
       if (hasError && this.isCollapsed() && !this.deferDom) {
@@ -383,6 +413,61 @@ export class TurnSteps {
     return true;
   }
 
+  withTtft(base, ttftMs) {
+    return ttftMs == null ? base : base + ' · ' + formatTtft(ttftMs);
+  }
+
+  waitingStep() {
+    if (this.settled) {
+      return 0;
+    }
+    const info = this.byNum.get(this.lastNum);
+    if (info && info.waitingSince > 0 && info.ttftMs == null) {
+      return this.lastNum;
+    }
+    return 0;
+  }
+
+  recordTtft(stepNum, ms) {
+    const num = Number(ms);
+    if (!Number.isFinite(num) || num < 0) {
+      return;
+    }
+    const info = this.byNum.get(stepNum);
+    if (!info) {
+      return;
+    }
+    if (info.ttftMs == null) {
+      info.ttftMs = num;
+    }
+    info.waitingSince = 0;
+    info.label = this.withTtft(info.baseLabel || info.label, info.ttftMs);
+    if (stepNum === this.lastNum || !this.waitingStep()) {
+      this.toggle.textContent = stepSummary(this.byNum.size, info.label);
+    }
+    this.renderIncremental(stepNum);
+  }
+
+  firstTtft() {
+    for (const info of this.byNum.values()) {
+      if (info.ttftMs != null) {
+        return info.ttftMs;
+      }
+    }
+    return null;
+  }
+
+  renderWaiting(elapsedSec) {
+    const label = '等待首字 ' + Math.max(0, elapsedSec).toFixed(1) + 's…';
+    this.toggle.textContent = stepSummary(this.byNum.size, label);
+  }
+
+  clearWaiting() {
+    for (const info of this.byNum.values()) {
+      info.waitingSince = 0;
+    }
+  }
+
   flush() {
     this.deferDom = false;
     if (!this.isCollapsed() && this.byNum.size) {
@@ -395,12 +480,16 @@ export class TurnSteps {
   }
 
   settle(stateLabel) {
+    this.clearWaiting();
     if (!this.byNum.size) {
       return;
     }
     const apply = () => {
       this.settled = true;
-      this.toggle.textContent = stepSummary(this.byNum.size, stateLabel);
+      const ttft = this.firstTtft();
+      const label =
+        ttft == null ? stateLabel : formatTtft(ttft) + ' · ' + stateLabel;
+      this.toggle.textContent = stepSummary(this.byNum.size, label);
       if (!this.deferDom) {
         this.render();
       }

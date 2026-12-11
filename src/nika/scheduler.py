@@ -12,6 +12,7 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -40,6 +41,7 @@ from nextloop import (
 )
 from nextloop.execute.result_read import with_result_reads
 
+from .context_meter import CONTEXT_METERS
 from .contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from .contracts import (
     QUEUE_DELETED_MARKER,
@@ -311,6 +313,21 @@ def _with_provider_context_window(
     )
 
 
+def _runtime_overhead_bytes(loop_cfg: LoopConfig, tools: ToolRuntime) -> int:
+    size = len(loop_cfg.system_prompt.encode("utf-8"))
+    size += sum(
+        96 + len(m.content.encode("utf-8"))
+        for m in loop_cfg.bootstrap_messages
+    )
+    for spec in tools.catalog():
+        desc = spec.description or ""
+        size += 96 + len(spec.name.encode("utf-8")) + len(desc.encode("utf-8"))
+        size += len(
+            json.dumps(spec.parameters, ensure_ascii=False).encode("utf-8")
+        )
+    return size
+
+
 def _parse_peer_message_request(args: Mapping[str, Any]) -> PeerMessageRequest:
     raw_files = args.get("files") or ()
     files = (
@@ -398,6 +415,7 @@ class NikaScheduler:
         return self._runs.active_tasks
 
     def _release_prefix(self, session_id: str) -> None:
+        CONTEXT_METERS.evict(session_id)
         self._prefixes.release(session_id)
         self._deps.runtime.release_session_state(session_id)
         self._live_prefix_sessions.discard(session_id)
@@ -1278,6 +1296,15 @@ class NikaScheduler:
             wish_session_id=task.session_id,
         )
 
+    @staticmethod
+    async def _await_compact_idle(session_id: str) -> None:
+        from .compact_ops import compact_lock_for
+
+        lock = compact_lock_for(session_id)
+        if lock is not None and lock.locked():
+            async with lock:
+                pass
+
     async def _deliver_wish_usage(
         self,
         task: TaskRecord,
@@ -1402,6 +1429,14 @@ class NikaScheduler:
                             )
                     return
             tools, loop_cfg = await self._runtime_for_task(task, pack)
+            if isinstance(bridge, UnifiedPreviewBridge):
+                bridge.set_context_config(
+                    context_window=loop_cfg.context_window,
+                    output_reserve=loop_cfg.output_reserve,
+                    base_overhead_bytes=_runtime_overhead_bytes(
+                        loop_cfg, tools
+                    ),
+                )
             skills_block = self._skills_prompt_block(pack)
             initial_input = await self._drain_initial_prompt(task)
             ctx = TurnContext(
@@ -1430,6 +1465,23 @@ class NikaScheduler:
         finally:
             USAGE_LINEAGE.reset(lineage_token)
 
+    async def _stopped_before_loop(self, task_id: str) -> bool:
+        latest = await self._deps.ledger.get_task(task_id)
+        return latest is None or latest.status in (
+            TaskStatus.FAILED,
+            TaskStatus.INTERRUPTED,
+        )
+
+    @staticmethod
+    def _pre_loop_cancelled(session_id: str) -> TurnOutcome:
+        return TurnOutcome(
+            status=TurnStatus.CANCELLED,
+            session_id=session_id,
+            turn=0,
+            step=0,
+            error="Cancelled before turn start",
+        )
+
     async def _execute_turn_safely(
         self,
         task_id: str,
@@ -1439,9 +1491,14 @@ class NikaScheduler:
         """Run nextloop turn, mark FAILED on unhandled crash, and always clean up."""
         self._live_prefix_sessions.add(ctx.session_id)
         try:
+            await self._await_compact_idle(ctx.session_id)
+            if await self._stopped_before_loop(task_id):
+                return self._pre_loop_cancelled(ctx.session_id)
             start_fn = getattr(ctx.tools, "start", None)
             if callable(start_fn):
                 await start_fn()
+            if await self._stopped_before_loop(task_id):
+                return self._pre_loop_cancelled(ctx.session_id)
             return await self._loop.run(ctx)
         except asyncio.CancelledError:
             latest = await self._deps.ledger.get_task(task_id)
@@ -1580,6 +1637,7 @@ class NikaScheduler:
         bridge: PreviewProgressBridge | UnifiedPreviewBridge | None,
     ) -> str:
         try:
+            await self._await_compact_idle(task.session_id)
             outcome = await self._loop.recover(
                 task.session_id,
                 self._deps.store,
@@ -2320,6 +2378,35 @@ class NikaScheduler:
         )
         return {"ok": True, "action": "switch_model", **info}
 
+    async def _control_compact(self, action: ControlAction) -> dict[str, Any]:
+        from .compact_ops import compact_for_action
+        from .progress import specialist_label
+
+        res = await compact_for_action(self, action)
+        role = str(res.get("specialist") or "main")
+        detail: dict[str, Any] = {"specialist": role, "transient": True}
+        if res.get("ok"):
+            before = int(res.get("before_tokens") or 0) / 1000
+            after = int(res.get("after_tokens") or 0) / 1000
+            count = int(res.get("compactions") or 1)
+            detail["text"] = (
+                f"🗜️ 已整理 {specialist_label(role)} 上下文 ×{count}"
+                f"（{before:.1f}k → {after:.1f}k tokens）"
+            )
+            ctx = res.get("context")
+            if isinstance(ctx, dict):
+                detail["context"] = ctx
+        else:
+            detail["text"] = str(res.get("error") or "整理上下文失败")
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=None,
+            state=StateSyncState.NOTICE,
+            source=action.source,
+            detail=detail,
+        )
+        return res
+
     async def _control_resume(self, action: ControlAction) -> dict[str, Any]:
         tid = await self.resume_interrupted(
             action.thread_key, note=action.text
@@ -2635,6 +2722,8 @@ class NikaScheduler:
 
     async def apply_control(self, action: ControlAction) -> dict[str, Any]:
         """Execute a unified ControlAction and broadcast state_sync."""
+        if action.action == ControlActionKind.COMPACT:
+            return await self._control_compact(action)
         handlers = {
             ControlActionKind.STOP: self._control_stop,
             ControlActionKind.ARCHIVE: self._control_archive,
@@ -2659,10 +2748,19 @@ class NikaScheduler:
 
     async def stop(self, thread_key: str) -> bool:
         """Cancel all open specialist tasks on the task card."""
+        from .compact_ops import cancel_compact_for_session
+
         open_tasks = await self._deps.ledger.list_open_card_tasks(thread_key)
+        if open_tasks:
+            await self._deps.ledger.cancel_open_card_tasks(thread_key)
+        cancelled_compact = False
+        for agent in await self._deps.ledger.get_card_agents(thread_key):
+            if agent.session_id and cancel_compact_for_session(
+                agent.session_id
+            ):
+                cancelled_compact = True
         if not open_tasks:
-            return False
-        await self._deps.ledger.cancel_open_card_tasks(thread_key)
+            return cancelled_compact
         for sid in {t.session_id for t in open_tasks}:
             await self._runs.cancel_session(sid)
         self._runs.wake_all()

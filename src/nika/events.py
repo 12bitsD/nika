@@ -15,12 +15,14 @@ import json
 import logging
 import re
 import threading
+import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
 from nextloop import EventType, PreviewEvent, PreviewKind, ToolCallTrace
 
+from .context_meter import CONTEXT_METERS
 from .contracts import OutputEvent, OutputEventKind
 from .db import NikaLedger
 from .error_view import redact_display_text
@@ -337,6 +339,11 @@ class UnifiedPreviewBridge:
         self._last_emitted_tool_step = 0
         self._requested_tool_step = 0
         self._trace_task: asyncio.Task[None] | None = None
+        self._surface_task: asyncio.Task[None] | None = None
+        self._meter = CONTEXT_METERS.meter_for(session_id)
+        self._ttft_sent_steps: set[int] = set()
+        self._last_ctx_mono = 0.0
+        self._last_ctx_sig: tuple[int, int] = (-1, -1)
         self._loop = asyncio.get_running_loop()
         self._lock = threading.Lock()
         self._flush_lock = asyncio.Lock()
@@ -346,6 +353,77 @@ class UnifiedPreviewBridge:
             tuple[OutputEventKind, dict[str, Any]] | None
         ] = asyncio.Queue()
         self._drainer: asyncio.Task[None] | None = None
+
+    def set_context_config(
+        self,
+        *,
+        context_window: int,
+        output_reserve: int,
+        base_overhead_bytes: int,
+    ) -> None:
+        self._meter.set_config(
+            context_window=context_window,
+            output_reserve=output_reserve,
+            base_overhead_bytes=base_overhead_bytes,
+        )
+
+    def _context_snapshot(self) -> dict[str, Any]:
+        return self._meter.snapshot(
+            session_id=self._session_id,
+            specialist=self._specialist,
+            can_compact=False,
+        )
+
+    def _throttled_context(
+        self, *, force: bool = False
+    ) -> dict[str, Any] | None:
+        snap = self._context_snapshot()
+        totals = snap["totals"]
+        sig = (int(totals["steps"]), int(totals["compactions"]))
+        now = time.monotonic()
+        if (
+            not force
+            and sig == self._last_ctx_sig
+            and now - self._last_ctx_mono < 1.0
+        ):
+            return None
+        self._last_ctx_mono = now
+        self._last_ctx_sig = sig
+        return snap
+
+    def _attach_ttft(
+        self, event: PreviewEvent, payload: dict[str, Any], *, always: bool
+    ) -> None:
+        if not always and event.step in self._ttft_sent_steps:
+            return
+        step_ms, turn_ms = CONTEXT_METERS.ttft_for(
+            self._session_id, event.turn, event.step
+        )
+        if step_ms is None:
+            return
+        self._ttft_sent_steps.add(event.step)
+        payload["ttft_ms"] = step_ms
+        if turn_ms is not None:
+            payload["turn_ttft_ms"] = turn_ms
+
+    def _enrich_preview(
+        self,
+        event: PreviewEvent,
+        kind: OutputEventKind,
+        payload: dict[str, Any],
+    ) -> None:
+        if event.kind == PreviewKind.DELTA:
+            self._attach_ttft(event, payload, always=False)
+            return
+        if event.kind == PreviewKind.ATTEMPT_STARTED:
+            payload["attempt"] = event.attempt
+            ctx = self._throttled_context(force=event.step == 1)
+            if ctx is not None:
+                payload["context"] = ctx
+            return
+        if event.kind == PreviewKind.ATTEMPT_ENDED and payload.get("tools"):
+            self._attach_ttft(event, payload, always=True)
+            payload["context"] = self._context_snapshot()
 
     def _enqueue(self, kind: OutputEventKind, payload: dict[str, Any]) -> None:
         if self._drainer is None:
@@ -424,9 +502,9 @@ class UnifiedPreviewBridge:
         from .progress import latest_turn_events
 
         try:
-            events = latest_turn_events(
-                await self._store.load_surface(self._session_id)
-            )
+            surface = await self._store.load_surface(self._session_id)
+            self._meter.feed_surface(surface)
+            events = latest_turn_events(surface)
             traces = project_traces(events)
         except Exception:  # noqa: BLE001
             logger.debug("Tool trace projection unavailable", exc_info=True)
@@ -469,7 +547,11 @@ class UnifiedPreviewBridge:
                 session_id=self._session_id,
                 specialist=self._specialist,
                 kind="step",
-                payload={"step": step, "tools": tools},
+                payload={
+                    "step": step,
+                    "tools": tools,
+                    "context": self._context_snapshot(),
+                },
             )
         self._last_emitted_tool_step = max(
             self._last_emitted_tool_step, upto_step
@@ -479,19 +561,54 @@ class UnifiedPreviewBridge:
         """Translate nextloop token deltas and step starts into OutputEvents."""
         if self.card_bridge is not None:
             self.card_bridge.publish(event)
-        if event.kind == PreviewKind.ATTEMPT_STARTED and event.step > 1:
-            prev_step = event.step - 1
-            self._loop.call_soon_threadsafe(
-                self._spawn_settled_tools, prev_step
+        if event.kind == PreviewKind.ATTEMPT_STARTED:
+            self._meter.record_live_step_start(event.turn, event.step)
+            if event.step == 1:
+                self._loop.call_soon_threadsafe(self._spawn_turn_surface)
+            else:
+                prev_step = event.step - 1
+                self._loop.call_soon_threadsafe(
+                    self._spawn_settled_tools, prev_step
+                )
+        elif (
+            event.kind == PreviewKind.ATTEMPT_ENDED
+            and event.snapshot is not None
+            and event.snapshot.usage is not None
+        ):
+            self._meter.record_live_usage(
+                event.snapshot.usage,
+                turn=event.turn,
+                step=event.step,
+                attempt=event.attempt,
             )
         mapped = self._map_preview(event)
         if mapped is None:
             return
         kind, payload = mapped
+        self._enrich_preview(event, kind, payload)
         with self._lock:
             if self._closed:
                 return
             self._loop.call_soon_threadsafe(self._enqueue, kind, payload)
+
+    def _spawn_turn_surface(self) -> None:
+        with self._lock:
+            if self._closed or self._loop.is_closed() or self._store is None:
+                return
+            if self._surface_task is not None and not self._surface_task.done():
+                return
+            self._surface_task = self._loop.create_task(
+                self._load_turn_surface()
+            )
+
+    async def _load_turn_surface(self) -> None:
+        if self._store is None:
+            return
+        try:
+            surface = await self._store.load_surface(self._session_id)
+            self._meter.feed_surface(surface)
+        except Exception:  # noqa: BLE001
+            logger.debug("Turn surface meter refresh skipped", exc_info=True)
 
     def _spawn_settled_tools(self, upto_step: int) -> None:
         with self._lock:
@@ -589,5 +706,7 @@ class UnifiedPreviewBridge:
             if self.card_bridge is not None:
                 await self.card_bridge.flush()
             self._request_settled_tools(10_000)
+            if self._surface_task is not None:
+                await self._surface_task
             if self._trace_task is not None:
                 await self._trace_task

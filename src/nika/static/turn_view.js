@@ -33,6 +33,8 @@ export class TurnView {
     this.onFork = null;
     this.forkBtn = null;
     this.isTopLevel = true;
+    this.waitTimer = null;
+    this.onWaitingTick = null;
 
     this.root = doc.createElement('section');
     this.root.className = 'turn';
@@ -232,6 +234,7 @@ export class TurnView {
     text = '', label = 'done', terminal = false, finalized = false,
     telemetry = '',
   } = {}) {
+    this.stopWaiting();
     this.terminal = this.terminal || terminal;
     this.finalized = this.finalized || finalized;
     if (label === 'waiting') {
@@ -373,14 +376,80 @@ export class TurnView {
     return true;
   }
 
-  recordStep(payload) {
+  recordStep(payload, { live = true } = {}) {
     if (this.terminal) {
       return false;
     }
-    return this.steps.record(payload);
+    const changed = this.steps.record(payload, { live });
+    if (live) {
+      if (this.steps.waitingStep()) {
+        this.startWaiting();
+      } else {
+        this.stopWaiting();
+      }
+    }
+    return changed;
+  }
+
+  recordTtft(stepNum, ms) {
+    const sn = stepNum || this.steps.lastNum;
+    if (!sn) {
+      return;
+    }
+    this.steps.recordTtft(sn, ms);
+    if (!this.steps.waitingStep()) {
+      this.stopWaiting();
+    }
+  }
+
+  recordTurnTtft(ms) {
+    if (!Number.isFinite(ms) || ms < 0 || this.steps.firstTtft() != null) {
+      return;
+    }
+    if (!this.steps.byNum.size) {
+      this.steps.record({ step: 1, status: 'done' }, { live: false });
+      this.steps.box.classList.remove('hidden');
+    }
+    const first = this.steps.byNum.keys().next().value;
+    if (first) {
+      this.steps.recordTtft(first, ms);
+    }
+  }
+
+  startWaiting() {
+    if (
+      this.waitTimer !== null ||
+      this.terminal ||
+      !this.steps.waitingStep() ||
+      this.doc.visibilityState === 'hidden'
+    ) {
+      return;
+    }
+    const tick = () => {
+      const sn = this.steps.waitingStep();
+      if (!sn || this.terminal) {
+        this.stopWaiting();
+        return;
+      }
+      const info = this.steps.byNum.get(sn);
+      const now = globalThis.performance?.now?.() ?? Date.now();
+      const elapsed = Math.max(0, (now - info.waitingSince) / 1000);
+      this.steps.renderWaiting(elapsed);
+      this.onWaitingTick?.(elapsed);
+    };
+    this.waitTimer = setInterval(tick, 100);
+    this.waitTimer?.unref?.();
+  }
+
+  stopWaiting() {
+    if (this.waitTimer !== null) {
+      clearInterval(this.waitTimer);
+      this.waitTimer = null;
+    }
   }
 
   dispose() {
+    this.stopWaiting();
     this.md?.dispose();
   }
 
