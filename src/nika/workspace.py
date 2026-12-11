@@ -15,6 +15,7 @@ import asyncio
 import math
 import os
 import re
+import shlex
 import stat
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -407,6 +408,79 @@ def _local_bash_timeout(raw_timeout: Any) -> float:
     return timeout
 
 
+_GIT_PLAN_OVERRIDES = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "diff.external=",
+    "-c",
+    "color.ui=false",
+)
+
+
+def _minimal_plan_env(clean_env: Mapping[str, str]) -> dict[str, str]:
+    """Minimal non-inheriting environment that blocks repo/env config RCE."""
+    raw_path = str(clean_env.get("PATH") or "/usr/local/bin:/usr/bin:/bin")
+    safe_parts = [
+        p for p in raw_path.split(":") if p.startswith("/") and ".." not in p
+    ]
+    return {
+        "PATH": ":".join(safe_parts) or "/usr/bin:/bin",
+        "HOME": str(clean_env.get("HOME") or Path.home()),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TERM": "dumb",
+        "NO_COLOR": "1",
+        "RG_NO_CONFIG": "1",
+        "GREP_OPTIONS": "",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_COUNT": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_PAGER": "cat",
+        "PAGER": "cat",
+    }
+
+
+async def run_plan_readonly_command(
+    command: str,
+    cwd: Path,
+    clean_env: Mapping[str, str],
+    limit: _BashLimit,
+) -> ToolOutcome:
+    """Execute a Plan-Mode read-only command WITHOUT invoking any shell."""
+    from .plan_mode import classify_plan_bash
+
+    allowed, reason = classify_plan_bash(command)
+    if not allowed:
+        return Completed(reason, is_error=True)
+    argv = shlex.split(command, posix=True)
+    if argv and argv[0].rsplit("/", 1)[-1] == "git":
+        argv = [argv[0], *_GIT_PLAN_OVERRIDES, *argv[1:]]
+    env = _minimal_plan_env(clean_env)
+    result = await run_bounded_process(
+        argv,
+        cwd=cwd,
+        env=env,
+        max_seconds=min(limit.timeout, 30.0),
+        cancel=limit.cancel,
+    )
+    if result.cancelled:
+        return Cancelled(
+            settled=True, partial_content="Command cancelled; pgid killed"
+        )
+    if result.timed_out:
+        return Completed(
+            f"Command timed out after {limit.timeout}s (process group killed)",
+            is_error=True,
+        )
+    return _decode_bash_result(result)
+
+
 async def _run_bash_command(
     command: str,
     cwd: Path,
@@ -655,6 +729,14 @@ class _WorkspaceToolSet:
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
         limit = _BashLimit(cancel=ctx.cancel, timeout=timeout)
+        ledger = getattr(self._runtime, "plan_ledger", None)
+        if ledger is not None:
+            from .plan_mode import is_session_in_plan
+
+            if await is_session_in_plan(ledger, self._runtime, ctx.session_id):
+                return await run_plan_readonly_command(
+                    str(args["command"]), cwd, self._env, limit
+                )
         return await _run_bash_command(
             str(args["command"]), cwd, self._env, limit
         )

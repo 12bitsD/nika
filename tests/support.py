@@ -263,6 +263,9 @@ def register_integration_tools(
         extra_read_roots=(workspace, scratch) if isolated_mounts else (),
     )
     register_session_tools(runtime, store, ledger)
+    from nika.plan_mode import register_plan_tools
+
+    register_plan_tools(runtime, ledger)
     register_workspace_tools(
         runtime,
         WorkspaceMount(

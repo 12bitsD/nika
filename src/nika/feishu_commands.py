@@ -8,6 +8,7 @@ from typing import Any, Protocol
 
 from .contracts import ControlAction, ControlActionKind
 from .ledger_records import display_thread_title
+from .plan_mode import invalidate_plan_cache
 from .progress import SPECIALIST_LABELS, specialist_label
 from .wish_prompts import WISH_USAGE_TEXT
 
@@ -24,6 +25,7 @@ HELP_TEXT = (
     "- `/ws [目录]`：查看或切换当前工作区\n"
     "- `/rename [名称]`：查看或重命名当前会话（20 字以内）\n"
     "- `/set-home [off]`：把当前会话设为定时任务与提醒的默认投递口\n"
+    "- `/plan [on|off]`：切换计划模式（只读规划，批准后开始执行）\n"
     "- `/archive`：归档当前话题\n"
     "- `/help`：查看本帮助"
 )
@@ -303,6 +305,31 @@ async def _cmd_stop(
     return None if res.get("ok") else "⏹ 当前没有正在执行的任务"
 
 
+async def _cmd_plan(arg: str, tk: str, actor: str, target: Any) -> str:
+    """Toggle Plan Mode on the current Feishu thread and confirm the mode."""
+    arg_l = arg.strip().lower()
+    mode = "plan" if arg_l in ("", "on", "plan", "1", "true") else "normal"
+    if arg_l in ("off", "normal", "0", "false"):
+        mode = "normal"
+    elif arg_l in ("toggle", "switch"):
+        mode = "plan"
+    res = await target.apply_control(
+        ControlAction(
+            action=ControlActionKind.PLAN,
+            thread_key=tk,
+            source="feishu_text",
+            actor_id=actor,
+            target=mode,
+        )
+    )
+    if not res.get("ok"):
+        return f"切换失败：{res.get('error', '未知错误')}"
+    invalidate_plan_cache()
+    if mode == "plan":
+        return "📋 已进入计划模式：只读规划，批准计划后开始执行。"
+    return "⚡ 已回到执行模式。"
+
+
 def _passthrough_slash(name: str, arg: str) -> bool:
     return is_path_like(name) or (name.lower() == "/wish" and bool(arg))
 
@@ -340,6 +367,8 @@ async def handle_feishu_slash_command(
         return await _cmd_stop(thread_key, actor_id, scheduler)
     if name in ("/new", "/archive"):
         return await _cmd_archive(name, thread_key, actor_id, scheduler)
+    if name == "/plan":
+        return await _cmd_plan(arg, thread_key, actor_id, scheduler)
     if name == "/agent":
         return await _cmd_agent(
             arg, thread_key, actor_id, scheduler, packs, ledger
