@@ -34,6 +34,7 @@ CONSULT_FORBIDDEN_TOOLS = frozenset(
         "lark_full",
         "wiki_propose_or_write",
         "schedule_ctl",
+        "watch_ctl",
         "session_ctl",
         "message_peer",
         "team_ctl",

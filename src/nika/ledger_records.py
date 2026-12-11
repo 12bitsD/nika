@@ -22,7 +22,7 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 THREAD_TITLE_MAX = 20
 THREAD_GROUP_NAME_MAX = 20
 APPROVAL_SCOPES = frozenset(ApprovalScope)
@@ -225,6 +225,71 @@ class ScheduleRecord:
     last_run_at: str | None
     next_run_at: str
     created_at: str
+
+
+WATCH_AUTONOMIES = frozenset({"read_only", "pr_only", "full"})
+WATCH_STATES = frozenset(
+    {
+        "planning",
+        "sleeping",
+        "waiting_event",
+        "active",
+        "need_decision",
+        "paused",
+        "done",
+        "failed",
+    }
+)
+
+
+@dataclass(frozen=True)
+class WatchRecord:
+    """Immutable snapshot of one row in the watches table."""
+
+    watch_id: str
+    owner_thread_key: str
+    name: str
+    goal: str
+    step_prompt: str
+    wake_spec: dict[str, Any]
+    match_expr: str
+    until_expr: str
+    check_spec: dict[str, Any]
+    autonomy: str
+    cursor: dict[str, Any]
+    work_keys: dict[str, Any]
+    standing_notes: list[str]
+    state: str
+    next_check_at: str | None
+    lease_task_id: str | None
+    lease_until: str | None
+    dirty: bool
+    wake_reasons: list[str]
+    last_receipt: dict[str, Any]
+    wake_count: int
+    max_wakes: int
+    tokens_used: int
+    token_budget: int
+    consecutive_failures: int
+    created_at: str
+    updated_at: str
+    schedule_id: str | None = None
+    target_source: str = ""
+    last_run_at: str | None = None
+
+
+@dataclass(frozen=True)
+class WatchEventRecord:
+    """Immutable snapshot of one deduplicated row in watch_events."""
+
+    event_id: str
+    dedup_key: str
+    source: str
+    kind: str
+    watch_id: str
+    payload: dict[str, Any]
+    created_at: str
+    row_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -434,4 +499,70 @@ def _row_to_schedule(row: sqlite3.Row) -> ScheduleRecord:
         last_run_at=row["last_run_at"],
         next_run_at=str(row["next_run_at"]),
         created_at=str(row["created_at"]),
+    )
+
+
+def _row_to_watch(row: sqlite3.Row) -> WatchRecord:
+    return WatchRecord(
+        watch_id=str(row["watch_id"]),
+        owner_thread_key=str(row["owner_thread_key"]),
+        name=str(row["name"]),
+        goal=str(row["goal"]),
+        step_prompt=str(row["step_prompt"]),
+        wake_spec=json.loads(str(row["wake_spec_json"] or "{}")),
+        match_expr=str(row["match_expr"]),
+        until_expr=str(row["until_expr"]),
+        check_spec=json.loads(str(row["check_spec_json"] or "{}")),
+        autonomy=str(row["autonomy"]),
+        cursor=json.loads(str(row["cursor_json"] or "{}")),
+        work_keys=json.loads(str(row["work_keys_json"] or "{}")),
+        standing_notes=json.loads(str(row["standing_notes_json"] or "[]")),
+        state=str(row["state"]),
+        next_check_at=row["next_check_at"],
+        lease_task_id=row["lease_task_id"],
+        lease_until=row["lease_until"],
+        dirty=bool(row["dirty"]),
+        wake_reasons=json.loads(str(row["wake_reason_json"] or "[]")),
+        last_receipt=json.loads(str(row["last_receipt_json"] or "{}")),
+        wake_count=int(row["wake_count"]),
+        max_wakes=int(row["max_wakes"]),
+        tokens_used=int(row["tokens_used"]),
+        token_budget=int(row["token_budget"]),
+        consecutive_failures=int(row["consecutive_failures"]),
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+        schedule_id=(
+            str(row["schedule_id"]) if row["schedule_id"] else None
+        ),
+        target_source=str(row["target_source"] or ""),
+        last_run_at=row["last_run_at"],
+    )
+
+
+def _watch_to_schedule(watch: WatchRecord) -> ScheduleRecord:
+    """Project a schedule-backed Watch row to the legacy ScheduleRecord."""
+    spec = watch.wake_spec
+    return ScheduleRecord(
+        schedule_id=str(watch.schedule_id or ""),
+        kind=str(spec.get("kind") or "cron"),
+        expr=str(spec.get("expr") or ""),
+        prompt=watch.step_prompt,
+        target_source=watch.target_source or "feishu_dm",
+        enabled=watch.state not in ("paused", "done", "failed"),
+        last_run_at=watch.last_run_at,
+        next_run_at=watch.next_check_at or "",
+        created_at=watch.created_at,
+    )
+
+
+def _row_to_watch_event(row: sqlite3.Row) -> WatchEventRecord:
+    return WatchEventRecord(
+        event_id=str(row["event_id"]),
+        dedup_key=str(row["dedup_key"]),
+        source=str(row["source"]),
+        kind=str(row["kind"]),
+        watch_id=str(row["watch_id"]),
+        payload=json.loads(str(row["payload_json"] or "{}")),
+        created_at=str(row["created_at"]),
+        row_id=int(row["row_id"] or 0),
     )
