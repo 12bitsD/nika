@@ -238,6 +238,7 @@ try {
     <div class="settings-tabs" role="tablist" aria-label="设置分类">
       <button type="button" id="settingsTabModel" class="settings-tab active" role="tab" aria-selected="true">模型配置</button>
       <button type="button" id="settingsTabIm" class="settings-tab" role="tab" aria-selected="false">飞书 IM</button>
+      <button type="button" id="settingsTabSkills" class="settings-tab" role="tab" aria-selected="false">技能</button>
     </div>
     <div id="modelCfgBody" class="model-cfg-body">
     <div class="model-cfg-form">
@@ -314,6 +315,16 @@ try {
           <span class="muted">身份授权在终端执行 lark-cli auth login</span>
           <button type="button" id="imSaveBtn" class="btn primary sm">保存并重连</button>
         </div>
+      </div>
+    </div>
+    <div id="skillsCfgPanel" class="model-cfg-body hidden">
+      <div class="model-cfg-form">
+        <div class="model-cfg-row-head">
+          <span class="field-label">技能与角色启用</span>
+          <button type="button" id="skillsCfgRefreshBtn" class="ghost-btn sm">刷新</button>
+        </div>
+        <div id="skillsCfgStatus" class="muted model-cfg-status" role="status"></div>
+        <div id="skillsCfgList" class="im-checks" aria-label="技能列表"></div>
       </div>
     </div>
   </div>

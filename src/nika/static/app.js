@@ -15,6 +15,7 @@ import {
 import { hydrateIcons, setIconText } from './icons.js';
 import { ImSettingsController, switchSettingsTab } from './im_settings.js';
 import { ModelSettingsController } from './model_settings.js';
+import { SkillSettingsController } from './skill_settings.js';
 import { CommandPalette } from './palette.js';
 import { PromptNavigator } from './prompt_nav.js';
 import {
@@ -210,6 +211,9 @@ class NikaApp {
         this.agentBar?.activeSessionId() || '',
       ),
     });
+    this.skillSettings = new SkillSettingsController(this.doc, {}, {
+      api: this.api,
+    });
     this.modelSettings = new ModelSettingsController(this.doc, {}, {
       api: this.api,
       onTabChange: (tab) => switchSettingsTab(this.doc, tab),
@@ -390,6 +394,12 @@ class NikaApp {
       switchSettingsTab(this.doc, 'im');
       this.modelSettings.els.overlay.classList.remove('hidden');
       void this.imSettings.load();
+      return;
+    }
+    if (tab === 'skills') {
+      switchSettingsTab(this.doc, 'skills');
+      this.modelSettings.els.overlay.classList.remove('hidden');
+      void this.skillSettings.load();
       return;
     }
     void this.modelSettings.open('model');
