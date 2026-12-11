@@ -3,6 +3,7 @@ const PATH_TOKEN_RE =
 const EXT_RE = /^[\w.@+-]+\.[A-Za-z][A-Za-z0-9]{0,9}$/;
 const DENIED_SEGMENTS = new Set([
   '.git', '.ssh', '.nika', 'node_modules', '__pycache__', '.hg', '.svn',
+  '.aws', '.kube', '.gnupg', '.netrc', '.npmrc', '.envrc', '.s3cfg', '.dockercfg',
 ]);
 
 function isSensitiveName(seg) {
@@ -17,7 +18,7 @@ function isSensitiveName(seg) {
     s === 'secrets' ||
     s.startsWith('secrets.') ||
     s.endsWith('.pem') ||
-    s.endsWith('.key')
+    s.endsWith('.key') || s.endsWith('.tfvars')
   );
 }
 

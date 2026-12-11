@@ -281,13 +281,22 @@ class NikaApp {
   }
 
   setMobilePage(page) {
+    if (page !== 'chat') {
+      this.wsDrawer?.closeOverlay({ restoreFocus: false });
+      const feedEl = byId(this.doc, 'feed');
+      if (feedEl) {
+        feedEl.inert = false;
+      }
+    }
     byId(this.doc, IDS.appView).dataset.mobilePage = page;
     this.syncInert();
   }
 
   syncInert() {
     const overlayOpen =
-      this.palette.isOpen() || (this.dashboard.isOpen() && !this.isMobile());
+      this.palette.isOpen() ||
+      Boolean(this.wsDrawer?.isRollbackOpen()) ||
+      (this.dashboard.isOpen() && !this.isMobile());
     const appEl = byId(this.doc, IDS.appView);
     appEl.inert = overlayOpen;
     const mobileOpen =
@@ -594,7 +603,15 @@ class NikaApp {
         this.dashboard.close(true);
       });
     this.doc.addEventListener('keydown', (ev) => {
-      if (!ev.altKey || ev.metaKey || ev.ctrlKey || this.palette.isOpen()) {
+      if (
+        !ev.altKey ||
+        ev.metaKey ||
+        ev.ctrlKey ||
+        this.palette.isOpen() ||
+        this.dashboard.isOpen() ||
+        this.wsDrawer?.isRollbackOpen() ||
+        ev.target?.closest?.('#wsDrawer, #dashboardSheet, #wsRollbackOverlay, input, textarea, select')
+      ) {
         return;
       }
       if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
@@ -656,7 +673,10 @@ class NikaApp {
     if (cfg && !cfg.classList.contains('hidden')) {
       return false;
     }
-    if (this.wsDrawer?.isRollbackOpen()) {
+    if (this.wsDrawer?.isRollbackOpen() || this.palette?.isOpen()) {
+      return false;
+    }
+    if (this.isMobile() && appEl.dataset.mobilePage !== 'chat') {
       return false;
     }
     if (!this.wsDrawer?.isOpen()) {
@@ -696,13 +716,13 @@ class NikaApp {
   handleEscape() {
     if (this.wsDrawer?.isRollbackOpen()) {
       this.wsDrawer.closeOverlay();
+    } else if (this.palette.isOpen()) {
+      this.palette.backOrClose();
+      this.syncInert();
     } else if (this.dashboard.isOpen()) {
       this.dashboard.close();
     } else if (this.groupMenu.isOpen()) {
       this.groupMenu.close();
-    } else if (this.palette.isOpen()) {
-      this.palette.backOrClose();
-      this.syncInert();
     } else if (this.wsDrawer?.isOverlayOpen()) {
       this.wsDrawer.closeOverlay();
     } else if (this.promptNav.root.classList.contains('is-open')) {

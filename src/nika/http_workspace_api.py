@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 import time
 from collections import OrderedDict
 from dataclasses import asdict
@@ -129,7 +130,7 @@ class WorkspaceApi:
         self._deps = deps
         self._git = WorkspaceGitReader(asyncio.Semaphore(2))
         self._index_cache: OrderedDict[
-            tuple[str, int], tuple[float, FileIndex]
+            str, tuple[float, FileIndex]
         ] = OrderedDict()
 
     def routes(self) -> list[Route]:
@@ -161,11 +162,7 @@ class WorkspaceApi:
         )
 
     def _cached_index(self, eff: EffectiveRoot, refresh: bool) -> FileIndex:
-        try:
-            mtime_ns = eff.root_path.stat().st_mtime_ns
-        except OSError:
-            mtime_ns = 0
-        key = (str(eff.root_path), mtime_ns)
+        key = str(eff.root_path)
         now = time.monotonic()
         if not refresh and key in self._index_cache:
             ts, cached = self._index_cache[key]
@@ -192,7 +189,7 @@ class WorkspaceApi:
                     git={"is_repo": False},
                 )
             )
-        status = await self._git.status(eff)
+        status = await self._git.status(eff, include_untracked=False)
         git_info = {
             k: v for k, v in status.items() if k not in ("files", "available")
         }
@@ -308,11 +305,21 @@ class WorkspaceApi:
                     truncated=False,
                 )
             )
-        data = await self._deps.ledger._read_fast(
-            lambda conn: collect_touched_files(
-                conn, thread_key=tk, eff=eff, after_seq=after_seq
+        ledger = self._deps.ledger
+        if str(ledger.path) == ":memory:":
+            data = await ledger._locked(
+                lambda: collect_touched_files(
+                    ledger._conn, thread_key=tk, eff=eff, after_seq=after_seq
+                )
             )
-        )
+        else:
+            data = await asyncio.to_thread(
+                _read_touched_off_loop,
+                Path(ledger.path),
+                tk,
+                eff,
+                after_seq,
+            )
         return _json({"available": True, **data})
 
     async def git_status(self, request: Request) -> Response:
@@ -385,6 +392,22 @@ class WorkspaceApi:
             )
         data = await self._git.log(eff, limit=limit, rel=rel)
         return _json({"available": True, **data})
+
+
+def _read_touched_off_loop(
+    db_path: Path, thread_key: str, eff: EffectiveRoot, after_seq: int
+) -> dict[str, Any]:
+    uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA busy_timeout=2000")
+        return collect_touched_files(
+            conn, thread_key=thread_key, eff=eff, after_seq=after_seq
+        )
+    finally:
+        conn.close()
 
 
 def _path_error(exc: PathValidationError) -> JSONResponse:

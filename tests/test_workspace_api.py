@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
@@ -1255,3 +1256,162 @@ async def test_empty_git_info_attributes_degrades(tmp_path: Path) -> None:
         assert r.status_code == 200
         assert r.json()["degraded"] is True
         assert r.json()["degraded_reason"] == "custom_git_attributes"
+
+
+async def test_touched_off_loop_recent_window_and_no_ledger_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nika import workspace_browser as wb
+
+    ws = tmp_path / "ws_busy"
+    ws.mkdir()
+    (ws / "src").mkdir()
+    (ws / "src" / "latest_edit.py").write_text("new = 1\n")
+    (ws / "src" / "stream_latest.py").write_text("s = 1\n")
+    (ws / "src" / "ancient.py").write_text("old = 1\n")
+    lock_violations: list[bool] = []
+    orig_probe = wb.probe_path
+
+    async with _ws_env(tmp_path, roots=(ws,), init_store=False) as (
+        _,
+        authed,
+        ledger,
+        _,
+    ):
+        def _checked_probe(eff: Any, rel: str) -> Any:
+            lock_violations.append(ledger._lock.locked())
+            return orig_probe(eff, rel)
+
+        monkeypatch.setattr(wb, "probe_path", _checked_probe)
+        await ledger.set_thread_workspace("web:busy", str(ws))
+        db_file = Path(ledger.path)
+        raw = sqlite3.connect(db_file)
+        raw.execute("PRAGMA journal_mode=WAL")
+        base_rows = [
+            (
+                "web:busy",
+                "task_old",
+                "sess_old",
+                "main",
+                "step",
+                json.dumps({"step": i, "text": "x" * 512}),
+                "2026-12-11T00:00:00Z",
+            )
+            for i in range(22000)
+        ]
+        raw.executemany(
+            "INSERT INTO output_events(thread_key, task_id, session_id, "
+            "specialist, kind, payload_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            base_rows,
+        )
+        raw.commit()
+        raw.close()
+        await ledger.append_output_event(
+            thread_key="web:busy",
+            task_id="task_new",
+            session_id="sess_new",
+            specialist="coder",
+            kind="step",
+            payload={"step": 99, "tools": [{"name": "write"}]},
+        )
+        await ledger.append_output_event(
+            thread_key="web:busy",
+            task_id="task_stream",
+            session_id="sess_stream",
+            specialist="main",
+            kind="step",
+            payload={
+                "channel": "tool_call",
+                "step": 1,
+                "index": 0,
+                "name": "edit",
+                "args_delta": json.dumps({"path": "src/stream_latest.py"}),
+            },
+        )
+        SQLiteEventStore(str(db_file)).close()
+        raw2 = sqlite3.connect(db_file)
+        raw2.execute(
+            "INSERT INTO session_events(session_id, seq, turn, step, attempt, "
+            "writer_epoch, event_id, event_type, surface_op, payload_json, "
+            "occurred_at, schema_version) VALUES "
+            "('sess_new', 1, 99, 1, 1, 1, 'ev_latest', 'tool/call', 'append', ?, "
+            "'2026-12-11T01:00:00Z', '1.1')",
+            (
+                json.dumps(
+                    {
+                        "call_id": "c_latest",
+                        "name": "write",
+                        "arguments": json.dumps(
+                            {"path": "src/latest_edit.py", "content": "x"}
+                        ),
+                    }
+                ),
+            ),
+        )
+        raw2.commit()
+        raw2.close()
+
+        max_lag = 0.0
+        stop_hb = asyncio.Event()
+
+        async def _heartbeat() -> None:
+            nonlocal max_lag
+            prev = time.monotonic()
+            while not stop_hb.is_set():
+                await asyncio.sleep(0.01)
+                now = time.monotonic()
+                max_lag = max(max_lag, now - prev)
+                prev = now
+
+        hb = asyncio.create_task(_heartbeat())
+        try:
+            await asyncio.sleep(0.02)
+            r = await authed.get("/api/threads/web:busy/workspace/touched")
+            await asyncio.sleep(0.02)
+        finally:
+            stop_hb.set()
+            await hb
+        assert r.status_code == 200
+        data = r.json()
+        paths = [f["path"] for f in data["files"]]
+        assert "src/latest_edit.py" in paths, paths
+        assert "src/stream_latest.py" in paths, paths
+        assert lock_violations and not any(lock_violations), lock_violations
+        assert max_lag < 0.12, f"event-loop stall {max_lag * 1000:.1f}ms"
+
+
+async def test_git_status_lists_untracked_files_inside_new_directories(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws_untracked"
+    ws.mkdir()
+    _init_repo(ws)
+    (ws / "new_pkg" / "sub").mkdir(parents=True)
+    (ws / "new_pkg" / "sub" / "x.py").write_text("x = 1\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t_new", str(ws))
+        r = await authed.get("/api/threads/web:t_new/workspace/git/status")
+        assert r.status_code == 200
+        paths = [f["path"] for f in r.json()["files"]]
+        assert "new_pkg/sub/x.py" in paths, paths
+
+
+@pytest.mark.parametrize(
+    "name", [".envrc", "prod.tfvars", ".s3cfg", ".dockercfg"]
+)
+async def test_sensitive_envrc_tfvars_s3cfg_dockercfg_blocked(
+    tmp_path: Path, name: str
+) -> None:
+    ws = tmp_path / "ws_sens"
+    ws.mkdir()
+    (ws / name).write_text("TOP_SECRET=1\n")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t_s", str(ws))
+        r = await authed.get(
+            "/api/threads/web:t_s/workspace/file", params={"path": name}
+        )
+        assert r.status_code == 403, (name, r.status_code)
+        tree = await authed.get("/api/threads/web:t_s/workspace/tree")
+        names = [e["name"] for e in tree.json()["entries"]]
+        assert name not in names

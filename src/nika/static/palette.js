@@ -247,6 +247,9 @@ export class CommandPalette {
     }
     const key = event.key;
     if (key === 'Tab') {
+      if (event.shiftKey) {
+        return;
+      }
       event.preventDefault();
       if (this.mode === 'files' && this.items[this.index]?.quote) {
         this.items[this.index].quote();

@@ -40,17 +40,23 @@ export class FileTreeController {
   }
 
   async _expandAncestors() {
+    const gen = this._gen;
     const parts = this.activePath.split('/');
     for (let i = 1; i < parts.length; i++) {
       const dir = parts.slice(0, i).join('/');
       if (!this.cache.has(dir)) {
         const data = await this.api?.tree(dir);
+        if (gen !== this._gen) {
+          return;
+        }
         if (data?.entries) {
           this.cache.set(dir, data.entries);
         }
       }
     }
-    this._renderTree();
+    if (gen === this._gen) {
+      this._renderTree();
+    }
   }
 
   async loadRoot({ refresh = false } = {}) {

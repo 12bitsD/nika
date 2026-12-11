@@ -585,3 +585,171 @@ def test_path_links_long_dotless_token_no_redos() -> None:
     assert out["b2"] == 0
     assert out["intact"] is True
     assert out["ms"] < 500
+
+
+def test_code_viewer_jumps_to_line_1200_beyond_first_page() -> None:
+    out = _run_node(
+        f"import {{ CodeViewerController }} from '{_STATIC}code_viewer.js';\n"
+        "const fetched = [];\n"
+        "const api = {\n"
+        "  file: async (path, opt) => {\n"
+        "    fetched.push(opt.offset);\n"
+        "    const total = 2000;\n"
+        "    const start = opt.offset;\n"
+        "    const lines = Array.from({length: Math.min(500, total - start + 1)}, (_, i) => `line ${start + i}`);\n"
+        "    return { available: true, path, lang: 'python', lines, total_lines: total, next_offset: start + lines.length <= total ? start + lines.length : null, truncated: start + lines.length <= total };\n"
+        "  },\n"
+        "};\n"
+        "const root = fakeDoc.createElement('div');\n"
+        "const cv = new CodeViewerController(fakeDoc, root, { api });\n"
+        "await cv.openPath('big.py', { line: 1200 });\n"
+        "const targetRow = root.querySelectorAll('.cv-line').find((r) => r.getAttribute('data-line') === '1200');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  fetched, renderedCount: root.querySelectorAll('.cv-line').length,\n"
+        "  has1200: Boolean(targetRow), selected: targetRow?.classList.contains('is-selected') || false,\n"
+        "}));"
+    )
+    assert out["fetched"][0] > 1, out
+    assert out["has1200"] is True and out["selected"] is True, out
+
+
+def test_changes_refresh_does_not_cancel_inflight_diff() -> None:
+    out = _run_node(
+        f"import {{ ChangesPanelController }} from '{_STATIC}changes_panel.js';\n"
+        "let resolveDiff;\n"
+        "const api = {\n"
+        "  gitStatus: async () => ({ available: true, is_repo: true, files: [] }),\n"
+        "  touched: async () => ({ files: [] }),\n"
+        "  gitLog: async () => ({ commits: [] }),\n"
+        "  gitDiff: () => new Promise((r) => { resolveDiff = r; }),\n"
+        "};\n"
+        "const root = fakeDoc.createElement('div');\n"
+        "const panel = new ChangesPanelController(fakeDoc, root, { api });\n"
+        "const pDiff = panel.openDiff('src/a.py');\n"
+        "const pRefresh = panel.refresh();\n"
+        "await pRefresh;\n"
+        "resolveDiff({ available: true, patch: '@@ -1 +1 @@\\n-old\\n+new\\n', binary: false });\n"
+        "await pDiff;\n"
+        "process.stdout.write(JSON.stringify({ diffLoaded: Boolean(panel.diffData?.patch) }));"
+    )
+    assert out["diffLoaded"] is True, out
+
+
+def test_palette_shift_tab_does_not_insert_file_ref() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        "let quoted = 0;\n"
+        "const p = new CommandPalette(fakeDoc, makePaletteEls(), {\n"
+        "  getContext: () => ({}),\n"
+        "  fileItems: async () => ['src/a.py'],\n"
+        "  quoteFile: () => { quoted += 1; },\n"
+        "});\n"
+        "p.open('files');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "p.handleKey({ key: 'Tab', shiftKey: true, preventDefault() {} });\n"
+        "process.stdout.write(JSON.stringify({ quoted }));"
+    )
+    assert out["quoted"] == 0, out
+
+
+def test_file_tree_expand_ancestors_ignores_stale_response_after_reset() -> None:
+    out = _run_node(
+        f"import {{ FileTreeController }} from '{_STATIC}file_tree.js';\n"
+        "let resolveTree;\n"
+        "const api = { tree: () => new Promise((r) => { resolveTree = r; }) };\n"
+        "const root = fakeDoc.createElement('div');\n"
+        "const ft = new FileTreeController(fakeDoc, root, { api });\n"
+        "ft.meta = { available: true };\n"
+        "ft._renderAll();\n"
+        "ft.setActivePath('src/deep/a.py');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "ft.reset();\n"
+        "resolveTree({ entries: [{ name: 'stale.py', path: 'src/stale.py', kind: 'file' }] });\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "process.stdout.write(JSON.stringify({ cacheSize: ft.cache.size }));"
+    )
+    assert out["cacheSize"] == 0, out
+
+
+def test_workspace_file_cache_invalidated_on_turn_settle() -> None:
+    out = _run_node(
+        f"import {{ WorkspaceApiClient }} from '{_STATIC}workspace_api.js';\n"
+        "let version = 1;\n"
+        "const c = new WorkspaceApiClient(async () => ({\n"
+        "  ok: true, json: async () => ({ available: true, lines: ['v' + version] }),\n"
+        "}));\n"
+        "c.setThread('web:1');\n"
+        "const a = await c.file('src/a.py');\n"
+        "version = 2;\n"
+        "c.invalidate();\n"
+        "const b = await c.file('src/a.py');\n"
+        "process.stdout.write(JSON.stringify({ a: a.lines[0], b: b.lines[0] }));"
+    )
+    assert out["b"] == "v2", out
+
+
+def test_rollback_modal_sets_app_inert_and_traps_tab() -> None:
+    out = _run_node(
+        f"import {{ WorkspaceDrawerController }} from '{_STATIC}workspace_drawer.js';\n"
+        "const appEl = fakeDoc.getElementById('appView');\n"
+        "appEl.inert = false;\n"
+        "const overlay = fakeDoc.getElementById('wsRollbackOverlay');\n"
+        "overlay.classList.add('hidden');\n"
+        "const cancel = fakeDoc.getElementById('wsRollbackCancelBtn');\n"
+        "const confirm = fakeDoc.getElementById('wsRollbackConfirmBtn');\n"
+        "overlay.append(cancel, confirm);\n"
+        "const drawer = new WorkspaceDrawerController(fakeDoc, { innerWidth: 1280 }, { api: {} });\n"
+        "drawer.openRollbackConfirm('src/a.py');\n"
+        "const inertOpen = appEl.inert;\n"
+        "confirm.focus();\n"
+        "let prevented = false;\n"
+        "overlay.listeners.keydown({ key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });\n"
+        "const wrappedToCancel = fakeDoc.activeElement === cancel;\n"
+        "drawer._closeRollback();\n"
+        "process.stdout.write(JSON.stringify({ inertOpen, prevented, wrappedToCancel, inertAfter: appEl.inert }));"
+    )
+    assert out["inertOpen"] is True and out["inertAfter"] is False, out
+    assert out["prevented"] is True and out["wrappedToCancel"] is True, out
+
+
+def test_app_escape_layering_cmd_p_gate_and_mobile_drawer_cleanup() -> None:
+    out = _run_node(
+        "import fs from 'node:fs';\n"
+        "const src = fs.readFileSync('/root/.cache/nika-pr-review/src/nika/static/app.js', 'utf8');\n"
+        "const grab = (sig) => { const s = src.indexOf(sig); let d = 0, i = src.indexOf('{', s); for (; i < src.length; i++) { if (src[i] === '{') d++; else if (src[i] === '}' && --d === 0) return src.slice(s, i + 1); } throw new Error(sig); };\n"
+        "const IDS = { appView: 'appView' };\n"
+        "const byId = (doc, id) => doc.getElementById(id);\n"
+        "const cls = new Function('byId', 'IDS', 'return class T {' +\n"
+        "  grab('setMobilePage(page) {') + grab('syncInert() {') +\n"
+        "  grab('canInterceptFileSearch() {') + grab('handleEscape() {') + '}');\n"
+        "const Ctor = cls(byId, IDS);\n"
+        "const order = [];\n"
+        "const appEl = fakeDoc.getElementById('appView');\n"
+        "appEl.dataset.mobilePage = 'chat';\n"
+        "const app = new Ctor();\n"
+        "app.doc = fakeDoc;\n"
+        "app.isMobile = () => false;\n"
+        "app.palette = { isOpen: () => true, backOrClose: () => order.push('palette'), close: () => order.push('palette') };\n"
+        "app.dashboard = { isOpen: () => true, close: () => order.push('dashboard') };\n"
+        "app.groupMenu = { isOpen: () => false };\n"
+        "app.wsDrawer = { isRollbackOpen: () => false, isOpen: () => true, prepareFileSearch: () => true, isOverlayOpen: () => true, closeOverlay: () => order.push('drawer') };\n"
+        "app.promptNav = { root: new FakeEl() };\n"
+        "app.syncInert = () => {};\n"
+        "app.handleEscape();\n"
+        "const escOrder = [...order]; order.length = 0;\n"
+        "app.dashboard.isOpen = () => false;\n"
+        "const cmdPWhilePaletteOpen = app.canInterceptFileSearch();\n"
+        "app.palette.isOpen = () => false;\n"
+        "app.isMobile = () => true;\n"
+        "appEl.dataset.mobilePage = 'sessions';\n"
+        "const cmdPOnMobilePage = app.canInterceptFileSearch();\n"
+        "appEl.dataset.mobilePage = 'chat';\n"
+        "fakeDoc.getElementById('feed').inert = true;\n"
+        "app.setMobilePage('dashboard');\n"
+        "process.stdout.write(JSON.stringify({ order: escOrder, mobileClosedDrawer: order.includes('drawer'), cmdPWhilePaletteOpen, cmdPOnMobilePage, feedInertAfterMobileSwitch: fakeDoc.getElementById('feed').inert }));"
+    )
+    assert out["order"] == ["palette"], out
+    assert out["cmdPWhilePaletteOpen"] is False, out
+    assert out["cmdPOnMobilePage"] is False, out
+    assert out["feedInertAfterMobileSwitch"] is False, out
+    assert out["mobileClosedDrawer"] is True, out

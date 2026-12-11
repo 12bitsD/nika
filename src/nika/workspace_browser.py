@@ -67,6 +67,9 @@ _DENIED_EXACT = frozenset(
         ".gitconfig",
         ".bash_history",
         ".zsh_history",
+        ".envrc",
+        ".s3cfg",
+        ".dockercfg",
     }
 )
 _DENIED_SUFFIXES = (
@@ -84,6 +87,7 @@ _DENIED_SUFFIXES = (
     ".db-wal",
     ".db-shm",
     ".db-journal",
+    ".tfvars",
 )
 _INDEX_SKIP_DIRS = frozenset({"dist", "build", "target", "coverage", "out"})
 
@@ -676,13 +680,14 @@ def collect_touched_files(
     thread_key: str,
     eff: EffectiveRoot,
     after_seq: int = 0,
-    max_rows: int = 20000,
+    max_rows: int = 2000,
 ) -> dict[str, Any]:
-    """Aggregate write/edit/batch_edit paths from session & output events."""
+    """Aggregate write/edit/batch_edit paths from recent session/output events."""
     rows = conn.execute(
         "SELECT seq, session_id, specialist, kind, payload_json, created_at "
+        "FROM (SELECT seq, session_id, specialist, kind, payload_json, created_at "
         "FROM output_events WHERE thread_key = ? AND seq > ? "
-        "ORDER BY seq ASC LIMIT ?",
+        "ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
         (thread_key, after_seq, max_rows),
     ).fetchall()
     latest_seq = int(rows[-1]["seq"]) if rows else after_seq
@@ -762,11 +767,11 @@ def collect_touched_files(
         is not None
     )
     if has_sessions:
-        for sid in sorted(session_ids):
+        for sid in sorted(session_ids)[-32:]:
             srows = conn.execute(
                 "SELECT payload_json FROM session_events "
                 "WHERE session_id = ? AND event_type IN ('tool/call', "
-                "'TOOL_CALL', 'assistant/message') ORDER BY seq DESC LIMIT 500",
+                "'TOOL_CALL', 'assistant/message') ORDER BY seq DESC LIMIT 200",
                 (sid,),
             ).fetchall()
             meta = session_meta.get(sid, {})
@@ -1086,7 +1091,9 @@ class WorkspaceGitReader:
     async def _recheck_attrs(ctx: GitContext) -> bool:
         return await asyncio.to_thread(_attrs_present, ctx)
 
-    async def status(self, eff: EffectiveRoot) -> dict[str, Any]:
+    async def status(
+        self, eff: EffectiveRoot, *, include_untracked: bool = True
+    ) -> dict[str, Any]:
         ctx = await self.discover(eff)
         base = _git_envelope(ctx)
         if not ctx.is_repo or ctx.degraded or ctx.work_tree is None:
@@ -1104,7 +1111,7 @@ class WorkspaceGitReader:
                 "status",
                 "--porcelain=v2",
                 "--branch",
-                "--untracked-files=normal",
+                "--untracked-files=all" if include_untracked else "--untracked-files=no",
                 "-z",
                 "--",
                 ".",

@@ -13,7 +13,7 @@ const EXT_LANG = Object.freeze({
   '.bash': 'bash', '.zsh': 'bash', '.rs': 'rust', '.sql': 'sql',
   '.yaml': 'yaml', '.yml': 'yaml', '.toml': 'ini', '.ini': 'ini',
   '.css': 'css', '.html': 'xml', '.htm': 'xml', '.xml': 'xml',
-  '.diff': 'diff', '.patch': 'diff',
+  '.diff': 'diff', '.patch': 'diff', '.vue': 'xml',
 });
 
 export function extToLang(path) {
@@ -61,7 +61,9 @@ export class CodeViewerController {
     const gen = ++this._gen;
     this._winStart = 0;
     this._renderStatus('正在打开 ' + path + '…');
-    const data = await this.api?.file(path, { offset: 1, limit: 500 });
+    const wanted = Math.max(1, Math.trunc(Number(line) || 1));
+    const fetchOffset = wanted > 500 ? Math.max(1, wanted - 100) : 1;
+    const data = await this.api?.file(path, { offset: fetchOffset, limit: 500 });
     if (gen !== this._gen) {
       return;
     }
@@ -79,6 +81,7 @@ export class CodeViewerController {
     this.state = {
       kind: 'file',
       path,
+      firstLine: Number(data.offset) || fetchOffset,
       lang: data.lang || extToLang(path),
       lines: data.lines || [],
       totalLines: Number(data.total_lines) || 0,
@@ -88,8 +91,9 @@ export class CodeViewerController {
       selEnd: Math.max(target, targetEnd),
       isSnippet: false,
     };
-    if (target > MAX_DOM_LINES) {
-      this._winStart = Math.floor((target - 1) / MAX_DOM_LINES) * MAX_DOM_LINES;
+    const relTarget = Math.max(1, target - (Number(data.offset) || fetchOffset) + 1);
+    if (relTarget > MAX_DOM_LINES) {
+      this._winStart = Math.floor((relTarget - 1) / MAX_DOM_LINES) * MAX_DOM_LINES;
     }
     this._render(gen, target);
   }
@@ -101,6 +105,7 @@ export class CodeViewerController {
     this.state = {
       kind: 'snippet',
       path: name,
+      firstLine: 1,
       lang: lang || extToLang(name),
       lines,
       totalLines: lines.length,
@@ -178,9 +183,10 @@ export class CodeViewerController {
     bar.append(range, quoteBtn, sendBtn);
     frag.appendChild(bar);
 
+    const firstLine = st.firstLine || 1;
     if (this._winStart > 0) {
       const prev = this._makeButton(
-        'cv-page-btn', '上一段（' + (this._winStart + 1) + ' 行起）', 'data-cv-prev',
+        'cv-page-btn', '上一段（' + (firstLine + this._winStart) + ' 行起）', 'data-cv-prev',
       );
       frag.appendChild(prev);
     }
@@ -191,7 +197,7 @@ export class CodeViewerController {
     body.setAttribute('aria-label', st.path + ' 代码行');
     const endIdx = Math.min(st.lines.length, this._winStart + MAX_DOM_LINES);
     for (let i = this._winStart; i < endIdx; i++) {
-      const lineNo = i + 1;
+      const lineNo = firstLine + i;
       const row = this.doc.createElement('div');
       row.className = 'cv-line';
       if (lineNo >= lo && lineNo <= hi) {
@@ -221,7 +227,7 @@ export class CodeViewerController {
 
     if (endIdx < st.lines.length) {
       const next = this._makeButton(
-        'cv-page-btn', '下一段（' + (endIdx + 1) + ' 行起）', 'data-cv-next',
+        'cv-page-btn', '下一段（' + (firstLine + endIdx) + ' 行起）', 'data-cv-next',
       );
       frag.appendChild(next);
     }
@@ -290,7 +296,7 @@ export class CodeViewerController {
     }
   }
 
-  _setSelection(a, b, anchorLine = 0) {
+  _setSelection(a, b) {
     const st = this.state;
     if (!st) {
       return;
@@ -311,9 +317,6 @@ export class CodeViewerController {
           ? 'L' + st.selStart + '–L' + st.selEnd
           : 'L' + st.selStart;
     }
-    if (anchorLine && this._winStart + MAX_DOM_LINES <= st.lines.length) {
-      // Keep selection within the rendered window.
-    }
   }
 
   _selectedSnippet() {
@@ -321,9 +324,12 @@ export class CodeViewerController {
     if (!st) {
       return '';
     }
-    const lo = Math.max(1, Math.min(st.selStart, st.selEnd));
-    const hi = Math.min(st.lines.length, Math.max(st.selStart, st.selEnd));
-    const picked = st.lines.slice(lo - 1, hi).slice(0, QUOTE_MAX_LINES);
+    const first = st.firstLine || 1;
+    const lo = Math.max(first, Math.min(st.selStart, st.selEnd));
+    const hi = Math.min(
+      first + st.lines.length - 1, Math.max(st.selStart, st.selEnd),
+    );
+    const picked = st.lines.slice(lo - first, hi - first + 1).slice(0, QUOTE_MAX_LINES);
     let out = '';
     for (const line of picked) {
       if (out.length + line.length + 1 > QUOTE_MAX_BYTES) {
