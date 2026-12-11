@@ -17,12 +17,13 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import Any, assert_never
+from typing import Any, assert_never, cast
 
 from nextloop import (
     AgentLoop,
     Completed,
     CompositeToolRuntime,
+    FinalMessage,
     LoopConfig,
     ModelProvider,
     ToolContext,
@@ -34,6 +35,7 @@ from nextloop import (
     TurnContext,
     TurnOutcome,
     TurnStatus,
+    new_id,
 )
 from nextloop.execute.result_read import with_result_reads
 
@@ -104,9 +106,12 @@ from .team_ops import (
 from .tool_compact import normalize_disclosure_mode
 from .wish_mode import (
     WISH_SPECIALIST,
+    WISH_USAGE_TEXT,
     ReadOnlyToolView,
     extract_wish_body,
+    is_wish_mission_call,
     seed_wish_session,
+    wish_mission_call_id,
 )
 
 _COMPLETED_PREFIX_LIMIT = 256
@@ -806,7 +811,7 @@ class NikaScheduler:
         else:
             allowed = pack.tools
         record_task_plan_taint(task.task_id, task.plan_taint)
-        if task.plan_taint:
+        if task.plan_taint and str(task.specialist) != WISH_SPECIALIST:
             allowed = frozenset(
                 t for t in allowed if t not in PLAN_BLOCKED_TOOLS
             ) | {"submit_plan"}
@@ -1033,9 +1038,18 @@ class NikaScheduler:
         return pack
 
     def _provider_for(self, task: TaskRecord) -> ModelProvider:
-        if self._deps.provider_resolver is not None:
-            return self._deps.provider_resolver(str(task.specialist))
-        return self._deps.provider
+        base = (
+            self._deps.provider_resolver(str(task.specialist))
+            if self._deps.provider_resolver is not None
+            else self._deps.provider
+        )
+        if str(task.specialist) == WISH_SPECIALIST:
+            with_params = getattr(base, "with_parameters", None)
+            if callable(with_params):
+                return cast(
+                    ModelProvider, with_params({"reasoning_effort": "low"})
+                )
+        return base
 
     async def _run_task(
         self, task: TaskRecord, input_id: str | None
@@ -1079,6 +1093,25 @@ class NikaScheduler:
             wish_session_id=task.session_id,
         )
 
+    async def _deliver_wish_usage(
+        self,
+        task: TaskRecord,
+        bridge: PreviewProgressBridge | UnifiedPreviewBridge | None,
+    ) -> None:
+        try:
+            await TaskDeliveryOwner(task, self._deps, bridge).deliver(
+                FinalMessage(
+                    final_message_id=new_id("wish"),
+                    session_id=task.session_id,
+                    turn=1,
+                    step=1,
+                    content=WISH_USAGE_TEXT,
+                )
+            )
+        finally:
+            self._bridges.pop(task.session_id, None)
+            await self._release_turn_resources(task.session_id, task.task_id)
+
     async def _spawn_wish_main_followup(
         self, settled: TaskRecord, *, start: bool = True
     ) -> None:
@@ -1101,7 +1134,7 @@ class NikaScheduler:
             ChildTaskSpec(
                 parent_task_id=settled.task_id,
                 origin_event_id=settled.origin_event_id or settled.task_id,
-                origin_call_id=f"wish_mission_{settled.task_id}",
+                origin_call_id=wish_mission_call_id(settled.task_id),
                 thread_key=settled.thread_key,
                 kind=TaskKind.DISPATCH,
                 specialist=SpecialistId.MAIN,
@@ -1143,6 +1176,9 @@ class NikaScheduler:
         )
         try:
             if str(task.specialist) == WISH_SPECIALIST:
+                if not extract_wish_body(task.prompt):
+                    await self._deliver_wish_usage(task, bridge)
+                    return
                 await self._seed_wish_context(task)
             tools, loop_cfg = await self._runtime_for_task(task, pack)
             skills_block = self._skills_prompt_block(pack)
@@ -1430,7 +1466,7 @@ class NikaScheduler:
             and parent.report_status == ReportStatus.HANDOFF
         ):
             return False
-        if str(task.origin_call_id or "").startswith("wish_mission_"):
+        if is_wish_mission_call(task.origin_call_id):
             return parent.status != TaskStatus.DONE
         if str(task.origin_call_id or "").startswith("peer_reply_"):
             return parent.status not in (

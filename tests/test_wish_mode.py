@@ -41,6 +41,7 @@ from nika.delivery import SchedulerDeps
 from nika.events import OutputEventBus
 from nika.feishu import FeishuAdapter, RecordedFeishuTransport
 from nika.feishu_commands import handle_feishu_slash_command
+from nika.ledger_records import TaskRecord
 from nika.packs import load_specialist_packs
 from nika.scheduler import (
     MESSAGE_PEER_SPEC,
@@ -53,21 +54,38 @@ from nika.tools import NikaToolRuntime
 from nika.wish_mode import (
     WISH_SPECIALIST,
     WISH_USAGE_TEXT,
+    ReadOnlyToolView,
     extract_wish_body,
     is_wish_prompt,
     render_context_snapshot,
     seed_wish_session,
+    wish_mission_call_id,
+    wish_requests_fix,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_wish_prompt_detection_and_body() -> None:
-    from nika.wish_mode import wish_requests_fix
-
     assert wish_requests_fix("/wish 修复 src/a.py 的重试 bug")
-    assert wish_requests_fix(
-        "/wish 看看 a.py", '{"read_only": false, "fix_requested": true}'
+    assert wish_requests_fix("/wish 帮我修一下这个报错")
+    assert (
+        wish_requests_fix(
+            "/wish 修复 src/a.py",
+            '```json\n{"read_only": true, "fix_requested": false}\n```',
+        )
+        is False
+    )
+    # Footer or quoted source may never escalate a read-only wish.
+    assert not wish_requests_fix(
+        "/wish review 一下这个修复有没有问题",
+        '```json\n{"read_only": false, "fix_requested": true}\n```',
+    )
+    assert not wish_requests_fix("/wish review this patch")
+    assert not wish_requests_fix("/wish 不要动代码，告诉我怎么 fix")
+    assert not wish_requests_fix(
+        "/wish review config.py",
+        '源码如下：\n```json\n{"read_only": false}\n```',
     )
     assert not wish_requests_fix("/wish 深度 review src/a.py")
     assert not wish_requests_fix("/wish 只读 review，别改代码 fix 思路")
@@ -111,6 +129,7 @@ async def test_render_context_snapshot_strips_envelopes_and_tools() -> None:
                             role="user",
                             content=(
                                 "[RuntimeContext: role=main | source=web]\n"
+                                "Available Skills:\n- wiki: W\n\n"
                                 "[MessageContext]\nfrom: 牢大\n\n"
                                 "[QueueReminder]\n排队提醒\n\n"
                                 "接着看 src/demo.py 的超时重试"
@@ -158,6 +177,7 @@ async def test_render_context_snapshot_strips_envelopes_and_tools() -> None:
     assert "[MessageContext]" not in snap
     assert "[RuntimeContext" not in snap
     assert "[QueueReminder]" not in snap
+    assert "Available Skills:" not in snap
     assert "message_peer" not in snap
     huge = [
         NewEvent(
@@ -167,12 +187,25 @@ async def test_render_context_snapshot_strips_envelopes_and_tools() -> None:
             surface_op=SurfaceOp.APPEND,
             payload={
                 "message": message_to_data(
-                    Message(role="user", content="x" * 30_000)
+                    Message(role="user", content="目标文件 src/demo.py")
                 )
             },
-        )
+        ),
+        NewEvent(
+            EventType.USER_MESSAGE,
+            turn=4,
+            step=1,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "message": message_to_data(
+                    Message(role="user", content="x" * 50_000)
+                )
+            },
+        ),
     ]
-    assert len(render_context_snapshot(huge)) <= 20_100
+    packed = render_context_snapshot(huge)
+    assert len(packed) <= 8_000
+    assert "目标文件 src/demo.py" in packed
     await storage.close()
 
 
@@ -345,12 +378,25 @@ class _WishFlowProvider:
                     ),
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
+            wish_line = next(
+                (
+                    ln
+                    for m in reversed(request.messages)
+                    if m.role == "user"
+                    for ln in (m.content or "").splitlines()
+                    if is_wish_prompt(ln)
+                ),
+                "",
+            )
+            fix = wish_requests_fix(wish_line)
+            ro_json = json.dumps(not fix)
+            fix_json = json.dumps(fix)
             mission = (
                 "目标：`src/demo.py`。找出 100 个风险项、100 个质量问题、"
                 "100 个稳定性隐患，逐条给行号与 PoC。\n"
                 '```json\n{"target_files": ["src/demo.py"], '
-                '"workspace": "", "read_only": true, '
-                '"fix_requested": false}\n```'
+                f'"workspace": "", "read_only": {ro_json}, '
+                f'"fix_requested": {fix_json}}}\n```'
             )
             return ModelResponse(
                 content=mission, finish_reason=FinishReason.STOP
@@ -596,6 +642,7 @@ async def test_bare_wish_does_not_spawn_main_followup(
             runtime=runtime,
             packs=packs,  # type: ignore[arg-type]
             feishu_transport=RecordedFeishuTransport(),
+            event_bus=OutputEventBus(storage.ledger),
         )
     )
     try:
@@ -611,9 +658,16 @@ async def test_bare_wish_does_not_spawn_main_followup(
         await _wait_tasks(sched, [tid])
         await asyncio.wait_for(sched.drain(), timeout=3)
         fu = await storage.ledger.get_child_by_call_id(
-            tid, f"wish_mission_{tid}"
+            tid, wish_mission_call_id(tid)
         )
         assert fu is None
+        assert provider.wish_requests == []
+        assert provider.main_requests == []
+        events = await storage.ledger.list_output_events("web:bare")
+        finals = [e for e in events if e.kind == "final"]
+        assert len(finals) == 1
+        assert finals[0].payload.get("text") == WISH_USAGE_TEXT
+        assert await storage.ledger.list_unfollowed_done_wish_tasks() == ()
     finally:
         await sched.close()
         await storage.close()
@@ -814,7 +868,6 @@ async def test_readonly_wish_chain_strips_write_tools_unless_fix_requested(
         def __init__(self) -> None:
             super().__init__()
             self.coder_tools: list[set[str]] = []
-            self.write_results: list[str] = []
 
         async def complete(
             self,
@@ -827,9 +880,6 @@ async def test_readonly_wish_chain_strips_write_tools_unless_fix_requested(
             if "你是 coder" in sys_p:
                 self.coder_tools.append({t.name for t in request.tools})
                 if any(m.role == "tool" for m in request.messages):
-                    for m in request.messages:
-                        if m.role == "tool":
-                            self.write_results.append(m.content or "")
                     return ModelResponse(
                         tool_calls=(
                             ToolCall(
@@ -1001,8 +1051,9 @@ def test_wish_playbook_routes_cross_file_to_eval_and_embeds_doc_source(
     wish_sec = skill.split("## 5. `/wish` Mode Playbook", 1)[1]
     assert 'specialist="eval"' in wish_sec
     assert "sandboxed to `scratch_roots`" in wish_sec
-    assert "absolute path" in wish_sec
-    assert "cd /abs/workspace" in wish_sec
+    assert "wait=False" in wish_sec
+    assert "≤5 items" in wish_sec
+    assert "repro sketch" in wish_sec
     assert "doc_research" in wish_sec
     assert "skip `eval` bash PoC" in wish_sec
     assert "JSON footer is missing" in wish_sec
@@ -1010,5 +1061,283 @@ def test_wish_playbook_routes_cross_file_to_eval_and_embeds_doc_source(
     wish_agents = (REPO_ROOT / "specialists" / "wish" / "AGENTS.md").read_text(
         encoding="utf-8"
     )
-    assert "原稿全文" in wish_agents
-    assert "下游分身看不到" in wish_agents
+    assert "不要调用任何" in wish_agents
+    assert "`main` 持有完整聊天记录" in wish_agents
+
+
+async def test_deep_wish_chain_mode_uses_origin_event_without_depth_cap(
+    tmp_path: Path,
+) -> None:
+    from nika.db import ChildTaskSpec, NikaLedger
+
+    ledger = NikaLedger(tmp_path / "deep.db")
+    try:
+        root = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev_deep",
+                source="web",
+                thread_key="web:deep",
+                prompt="/wish 深度 review src/demo.py",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert root.task is not None
+        parent_id = root.task.task_id
+        cur_id = parent_id
+        for idx in range(12):
+            call_id = (
+                wish_mission_call_id(parent_id)
+                if idx == 0
+                else f"peer_reply_{idx}"
+            )
+            spec = SpecialistId.MAIN if idx % 2 == 0 else SpecialistId.CODER
+            child = await ledger.create_card_agent_task(
+                ChildTaskSpec(
+                    parent_task_id=cur_id,
+                    origin_event_id="ev_deep",
+                    origin_call_id=call_id,
+                    thread_key="web:deep",
+                    kind=TaskKind.DISPATCH,
+                    specialist=spec,
+                    depth=0,
+                    prompt="[wish 放大任务书]\n审 src/demo.py",
+                    reply_target=None,
+                )
+            )
+            cur_id = child.task_id
+        leaf = await ledger.get_task(cur_id)
+        assert leaf is not None
+        assert await ledger.get_wish_chain_mode(leaf) == "read_only"
+    finally:
+        await ledger.close()
+
+
+async def test_readonly_view_blocks_feishu_doc_writes_allows_read() -> None:
+    runtime = NikaToolRuntime()
+    view = ReadOnlyToolView(runtime)
+    write_call = ToolCall(
+        "fd_w",
+        "feishu_doc",
+        json.dumps({"action": "append", "content": "x"}),
+    )
+    _, issues = view.validate([write_call])
+    assert len(issues) == 1
+    assert "Read-only /wish" in issues[0].message
+    out = await view.execute(
+        write_call,
+        {"action": "append", "content": "x"},
+        session_id="s",
+        turn=1,
+        step=1,
+        cancel=asyncio.Event(),
+    )
+    assert out.is_error is True
+    assert "Read-only /wish" in out.content
+
+
+async def test_snapshot_source_never_uses_dispatch_child_sessions(
+    tmp_path: Path,
+) -> None:
+    from nika.db import ChildTaskSpec, NikaLedger
+
+    ledger = NikaLedger(tmp_path / "iso.db")
+    try:
+        other = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev_other",
+                source="web",
+                thread_key="web:other_card",
+                prompt="secret topic on another card",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert other.task is not None
+        coder_peer = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=other.task.task_id,
+                origin_event_id="ev_other",
+                origin_call_id="op_other",
+                thread_key="web:other_card",
+                kind=TaskKind.DISPATCH,
+                specialist=SpecialistId.CODER,
+                depth=0,
+                prompt="audit other card",
+                reply_target=None,
+            )
+        )
+        main_ing = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev_own",
+                source="web",
+                thread_key="web:own_card",
+                prompt="我们在改 src/wiki.py",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert main_ing.task is not None
+        own_peer = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=main_ing.task.task_id,
+                origin_event_id="ev_own",
+                origin_call_id="op_own",
+                thread_key="web:own_card",
+                kind=TaskKind.DISPATCH,
+                specialist=SpecialistId.CODER,
+                depth=0,
+                prompt="audit own card",
+                reply_target=None,
+            )
+        )
+        await ledger.set_focus_specialist("web:own_card", "coder")
+        src = await ledger.get_latest_non_wish_card_task("web:own_card")
+        assert src is not None
+        assert src.kind == TaskKind.INGRESS
+        assert src.session_id == main_ing.task.session_id
+        assert src.session_id != own_peer.session_id
+        assert src.session_id != coder_peer.session_id
+    finally:
+        await ledger.close()
+
+
+async def test_plan_mode_does_not_taint_or_strip_wish_specialist(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "plan_iso.db")
+    runtime = NikaToolRuntime()
+    register_integration_tools(tmp_path, runtime, storage.store, storage.ledger)
+    packs = load_integration_packs(runtime)
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=storage.ledger,
+            store=storage.store,
+            provider=_WishFlowProvider(),
+            runtime=runtime,
+            packs=packs,  # type: ignore[arg-type]
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    try:
+        await storage.ledger.ensure_thread("web:plan_wish", "web")
+        await storage.ledger.set_thread_execution_mode("web:plan_wish", "plan")
+        wish_dec = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev_pw_1",
+                source="web",
+                thread_key="web:plan_wish",
+                prompt="/wish review src/demo.py",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert wish_dec.task is not None
+        assert wish_dec.task.plan_taint is False
+        wish_tools, _ = sched._assemble_runtime_and_config(
+            wish_dec.task, packs[WISH_SPECIALIST]
+        )
+        names = {t.name for t in wish_tools.catalog()}
+        assert "bash" in names
+        assert "submit_plan" not in names
+        main_dec = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev_pw_2",
+                source="web",
+                thread_key="web:plan_wish",
+                prompt="做个方案",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert main_dec.task is not None
+        assert main_dec.task.plan_taint is True
+        main_tools, _ = sched._assemble_runtime_and_config(
+            main_dec.task, packs[SpecialistId.MAIN]
+        )
+        assert "submit_plan" in {t.name for t in main_tools.catalog()}
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_recovery_sweep_skips_archived_old_and_bare_wishes(
+    tmp_path: Path,
+) -> None:
+    from nika.db import NikaLedger
+
+    ledger = NikaLedger(tmp_path / "sweep.db")
+    try:
+        for idx, (tk, prompt) in enumerate(
+            (
+                ("web:live", "/wish review a.py"),
+                ("web:archived", "/wish review b.py"),
+                ("web:old", "/wish review c.py"),
+                ("web:bare", "/wish   "),
+            )
+        ):
+            d = await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"ev_sw_{idx}",
+                    source="web",
+                    thread_key=tk,
+                    prompt=prompt,
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            assert d.task is not None
+            await ledger.mark_task_running(d.task.task_id)
+            await ledger.settle_delivered(
+                d.task.task_id, f"fm_{idx}", "放大任务书"
+            )
+        await ledger.archive_thread("web:archived")
+        ledger._conn.execute(
+            "UPDATE tasks SET updated_at = datetime('now', '-2 days') "
+            "WHERE thread_key = 'web:old'"
+        )
+        pending = await ledger.list_unfollowed_done_wish_tasks()
+        assert [t.thread_key for t in pending] == ["web:live"]
+    finally:
+        await ledger.close()
+
+
+def test_wish_provider_uses_low_reasoning_overlay() -> None:
+    class _ParamProvider:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, str]] = []
+
+        def with_parameters(self, extra: dict[str, str]) -> _ParamProvider:
+            self.calls.append(dict(extra))
+            return self
+
+    storage = build_ledger_store(Path(":memory:"))
+    runtime = NikaToolRuntime()
+    packs = load_integration_packs(runtime)
+    param_provider = _ParamProvider()
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=storage.ledger,
+            store=storage.store,
+            provider=param_provider,  # type: ignore[arg-type]
+            runtime=runtime,
+            packs=packs,  # type: ignore[arg-type]
+            feishu_transport=RecordedFeishuTransport(),
+        )
+    )
+    wish_task = TaskRecord(
+        task_id="t_w",
+        session_id="s_w",
+        parent_task_id=None,
+        origin_event_id="ev",
+        origin_call_id=None,
+        thread_key="web:x",
+        kind=TaskKind.INGRESS,
+        specialist=WISH_SPECIALIST,
+        depth=0,
+        status=TaskStatus.QUEUED,
+        report_status=None,
+        prompt="/wish x",
+        reply_target=None,
+        summary=None,
+        final_message_id=None,
+        created_at="",
+        updated_at="",
+    )
+    out = sched._provider_for(wish_task)
+    assert out is param_provider
+    assert param_provider.calls == [{"reasoning_effort": "low"}]
