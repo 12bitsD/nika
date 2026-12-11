@@ -1271,7 +1271,7 @@ def test_custom_specialist_pack_and_default_compaction_prompt(
         pack_dir = root / name
         pack_dir.mkdir()
         (pack_dir / "pack.toml").write_text(
-            f'schema = "nika.specialist/v1"\nname = "{name}"\nmin_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = []\n'
+            f'schema = "nika.specialist/v1"\nname = "{name}"\nmin_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = []\n'
         )
         (pack_dir / "AGENTS.md").write_text(f"{name} agents\n")
     packs = load_specialist_packs(root, available_tools=())
@@ -1292,7 +1292,7 @@ def test_load_specialist_packs_requires_system_and_agents_md(
     (root / "main").mkdir(parents=True)
     (root / "SYSTEM.md").write_text("shared sp\n")
     (root / "main" / "pack.toml").write_text(
-        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = []\n'
+        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = []\n'
     )
     (root / "main" / "AGENTS.md").write_text("main agents\n")
     target = root if missing == "SYSTEM.md" else root / "main"

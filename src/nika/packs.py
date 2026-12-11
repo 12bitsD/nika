@@ -10,6 +10,7 @@ Spec / Ownership:
 
 from __future__ import annotations
 
+import os
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -32,6 +33,56 @@ DEFAULT_COMPACTION_PROMPT = (
     "decisions, constraints, pending work, and exact identifiers "
     "needed to continue safely."
 )
+_LEGACY_COMPACTION_PROMPT = (
+    "你负责将当前会话压缩为供下一轮模型直接接续的「任务状态快照」。\n"
+    "只依据当前对话，不编造未发生的事实，不复制明文密钥。\n"
+    "按中文短句输出：1. 目标与硬约束；2. 已验证进展与关键坐标；"
+    "3. 待决事项与下一步；4. 按需恢复入口（空节省略）。"
+)
+_COMPACTION_PROFILE_ENV = "NIKA_COMPACTION_PROFILE"
+_IMPROVED_COMPACTION_DEFAULTS: dict[str, Any] = {
+    "compaction_soft_ratio": 0.60,
+    "compaction_soft_min_tokens": 96_000,
+    "compaction_keep_recent_turns": 2,
+    "compaction_keep_recent_steps": 8,
+    "compaction_ledger_enabled": True,
+    "compaction_graceful_fallback": True,
+    "compaction_max_retained_bytes": 131_072,
+    "tool_result_fold_bytes": 4000,
+    "tool_result_fold_keep_turns": 2,
+    "tool_result_fold_interval_turns": 6,
+    "tool_result_fold_keep_steps": 24,
+    "tool_result_fold_min_savings_bytes": 24_576,
+}
+_LEGACY_COMPACTION_DEFAULTS: dict[str, Any] = {
+    "compaction_soft_ratio": 0.0,
+    "compaction_soft_min_tokens": 0,
+    "compaction_keep_recent_turns": 0,
+    "compaction_keep_recent_steps": 8,
+    "compaction_ledger_enabled": False,
+    "compaction_graceful_fallback": False,
+    "compaction_max_retained_bytes": 0,
+    "tool_result_fold_bytes": 0,
+    "tool_result_fold_keep_turns": 2,
+    "tool_result_fold_interval_turns": 4,
+    "tool_result_fold_keep_steps": 16,
+    "tool_result_fold_min_savings_bytes": 0,
+}
+_COMPACTION_INT_RANGES = (
+    ("compaction_soft_min_tokens", 0),
+    ("compaction_keep_recent_turns", 0),
+    ("compaction_keep_recent_steps", 1),
+    ("compaction_max_retained_bytes", 0),
+    ("tool_result_fold_bytes", 0),
+    ("tool_result_fold_keep_turns", 0),
+    ("tool_result_fold_interval_turns", 1),
+    ("tool_result_fold_keep_steps", 1),
+    ("tool_result_fold_min_savings_bytes", 0),
+)
+_COMPACTION_BOOL_KEYS = (
+    "compaction_ledger_enabled",
+    "compaction_graceful_fallback",
+)
 
 
 @dataclass(frozen=True)
@@ -47,12 +98,15 @@ def _load_shared_texts(root: Path) -> tuple[str, str]:
     system_path = root / "SYSTEM.md"
     if not system_path.is_file():
         raise HarnessError(f"Missing shared system prompt: {system_path}")
-    compaction_path = root / "_shared" / "COMPACTION.md"
-    compaction = (
-        compaction_path.read_text(encoding="utf-8").strip()
-        if compaction_path.is_file()
-        else ""
-    ) or DEFAULT_COMPACTION_PROMPT
+    if _compaction_profile() == "legacy":
+        compaction = _LEGACY_COMPACTION_PROMPT
+    else:
+        compaction_path = root / "_shared" / "COMPACTION.md"
+        compaction = (
+            compaction_path.read_text(encoding="utf-8").strip()
+            if compaction_path.is_file()
+            else ""
+        ) or DEFAULT_COMPACTION_PROMPT
     return system_path.read_text(encoding="utf-8").strip(), compaction
 
 
@@ -62,6 +116,41 @@ def _loop_int(value: Any, name: str, minimum: int) -> int:
     if value < minimum:
         raise HarnessError(f"loop.{name} must be at least {minimum}")
     return int(value)
+
+
+def _loop_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise HarnessError(f"loop.{name} must be a boolean")
+    return value
+
+
+def _loop_ratio(value: Any, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not 0.0 <= value <= 1.0
+    ):
+        raise HarnessError(f"loop.{name} must be a number between 0 and 1")
+    return float(value)
+
+
+def _compaction_profile() -> str:
+    profile = (
+        os.environ.get(_COMPACTION_PROFILE_ENV, "improved").strip().lower()
+    )
+    if profile in ("", "improved"):
+        return "improved"
+    if profile == "legacy":
+        return "legacy"
+    raise HarnessError(
+        f"{_COMPACTION_PROFILE_ENV} must be 'improved' or 'legacy'"
+    )
+
+
+def _compaction_profile_defaults() -> dict[str, Any]:
+    if _compaction_profile() == "legacy":
+        return dict(_LEGACY_COMPACTION_DEFAULTS)
+    return dict(_IMPROVED_COMPACTION_DEFAULTS)
 
 
 def _build_loop_config(
@@ -83,12 +172,30 @@ def _build_loop_config(
     )
     if output_reserve >= context_window:
         raise HarnessError("loop.output_reserve must be below context_window")
+    defaults = _compaction_profile_defaults()
+    compaction_values: dict[str, Any] = {
+        "compaction_soft_ratio": _loop_ratio(
+            loop_raw.get(
+                "compaction_soft_ratio", defaults["compaction_soft_ratio"]
+            ),
+            "compaction_soft_ratio",
+        ),
+    }
+    for name, minimum in _COMPACTION_INT_RANGES:
+        compaction_values[name] = _loop_int(
+            loop_raw.get(name, defaults[name]), name, minimum
+        )
+    for name in _COMPACTION_BOOL_KEYS:
+        compaction_values[name] = _loop_bool(
+            loop_raw.get(name, defaults[name]), name
+        )
     return LoopConfig(
         system_prompt=full_prompt,
         compaction_prompt=compaction_prompt,
         context_window=context_window,
         output_reserve=output_reserve,
         max_steps=None,
+        **compaction_values,
     )
 
 
