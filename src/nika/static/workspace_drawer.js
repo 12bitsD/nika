@@ -42,6 +42,7 @@ export class WorkspaceDrawerController {
     this.activeTab = 'prompts';
     this.mainEl = doc.querySelector?.('.studio-main') || null;
     this.bottomEl = doc.querySelector?.('.studio-bottom') || null;
+    this.topbarEl = doc.querySelector?.('.studio-topbar') || null;
     this.sidebarEl = doc.getElementById?.('sidebar') || null;
     this.body = doc.querySelector?.('.studio-body') || null;
     this.drawer = doc.getElementById?.('wsDrawer') || null;
@@ -308,6 +309,9 @@ export class WorkspaceDrawerController {
     if (this.sidebarEl) {
       this.sidebarEl.inert = this._previewMax;
     }
+    if (this.topbarEl) {
+      this.topbarEl.inert = this._previewMax;
+    }
   }
 
   _activateTab(tab) {
@@ -541,7 +545,7 @@ export class WorkspaceDrawerController {
         this.api?.invalidate();
         void this.changes.refresh();
       } else if (this.activeTab === 'preview') {
-        void this.preview.refreshActive();
+        void this.preview.refreshActive({ fromWrite: true });
       }
     }, 3000);
   }
@@ -645,10 +649,10 @@ export class WorkspaceDrawerController {
       return;
     }
     this._resizePending = true;
-    const raf =
-      this.win?.requestAnimationFrame ||
-      globalThis.requestAnimationFrame ||
-      ((fn) => setTimeout(fn, 16));
+    const host = this.win || globalThis;
+    const raf = host.requestAnimationFrame
+      ? (fn) => host.requestAnimationFrame(fn)
+      : (fn) => setTimeout(fn, 16);
     const rafId = raf(() => {
       this._resizePending = false;
       this._resizeRaf = 0;
@@ -668,9 +672,13 @@ export class WorkspaceDrawerController {
     }
     this._resizeState = null;
     if (this._resizePending) {
-      const caf = this.win?.cancelAnimationFrame || globalThis.cancelAnimationFrame;
+      const host = this.win || globalThis;
       if (this._resizeRaf) {
-        caf?.(this._resizeRaf);
+        if (host.cancelAnimationFrame) {
+          host.cancelAnimationFrame(this._resizeRaf);
+        } else {
+          clearTimeout(this._resizeRaf);
+        }
       }
       this._resizeRaf = 0;
       this._resizePending = false;
@@ -736,24 +744,58 @@ export class WorkspaceDrawerController {
   }
 
   _trapMaxFocus(ev) {
-    if (!this._previewMax || ev.key !== 'Tab' || !this.drawer?.querySelectorAll) {
+    if (!this._previewMax || ev.key !== 'Tab' || !this.drawer) {
       return;
     }
-    const focusables = Array.from(
-      this.drawer.querySelectorAll(
-        'button:not([disabled]), select, input, [tabindex="0"]',
-      ),
-    ).filter((el) => !el.closest?.('.hidden'));
+    const isHidden = (el) => {
+      let cur = el;
+      while (cur && cur !== this.drawer.parentNode) {
+        if (
+          cur.hidden ||
+          cur.classList?.contains('hidden') ||
+          cur.style?.display === 'none'
+        ) {
+          return true;
+        }
+        cur = cur.parentNode;
+      }
+      return false;
+    };
+    const seen = new Set();
+    const focusables = [];
+    const collect = (el) => {
+      for (const child of el.children || []) {
+        const tag = String(child.tagName || '').toUpperCase();
+        const tabAttr = child.getAttribute?.('tabindex');
+        const focusable =
+          ((tag === 'BUTTON' || tag === 'SELECT' || tag === 'INPUT' || tag === 'A') &&
+            !child.disabled &&
+            tabAttr !== '-1') ||
+          tabAttr === '0';
+        if (
+          focusable &&
+          child.id !== 'wsDrawerResizer' &&
+          !isHidden(child) &&
+          !seen.has(child)
+        ) {
+          seen.add(child);
+          focusables.push(child);
+        }
+        collect(child);
+      }
+    };
+    collect(this.drawer);
     if (!focusables.length) {
       return;
     }
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
     const active = this.doc.activeElement;
-    if (ev.shiftKey && (active === first || !this.drawer.contains?.(active))) {
+    const inList = focusables.includes(active);
+    if (ev.shiftKey && (!inList || active === first)) {
       ev.preventDefault?.();
       last.focus?.();
-    } else if (!ev.shiftKey && active === last) {
+    } else if (!ev.shiftKey && (!inList || active === last)) {
       ev.preventDefault?.();
       first.focus?.();
     }
