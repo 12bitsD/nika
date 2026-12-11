@@ -2547,6 +2547,7 @@ def test_peer_origin_sign_uses_pill_class_not_fixed_avatar() -> None:
         "const userLines = feed.turns.get('u1').root.querySelectorAll('.user-line');\n"
         "process.stdout.write(JSON.stringify({\n"
         "  consultText: consultSign.textContent,\n"
+        "  consultTitle: consultSign.title || '',\n"
         "  consultIsOrigin: consultSign.classList.contains('prompt-sign-origin'),\n"
         "  userIsOrigin: userLines[0].querySelector('.prompt-sign')\n"
         "    .classList.contains('prompt-sign-origin'),\n"
@@ -2555,9 +2556,24 @@ def test_peer_origin_sign_uses_pill_class_not_fixed_avatar() -> None:
         "}));"
     )
     assert out["consultText"] == "来自 main · 盲审"
+    assert out["consultTitle"] == "来自 main · 盲审"
     assert out["consultIsOrigin"] is True
     assert out["userIsOrigin"] is False
     assert out["steerIsOrigin"] is False
+    blank = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.appendUserMessage('peer', 'b1', { specialist: 'main' });\n"
+        "const view = feed.turns.get('b1');\n"
+        "view.promptRendered = false;\n"
+        "view.addUserLine('peer', { origin: '   ' });\n"
+        "const sign = view.root.querySelector('.prompt-sign');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  text: sign.textContent,\n"
+        "  isOrigin: sign.classList.contains('prompt-sign-origin'),\n"
+        "}));"
+    )
+    assert blank == {"text": "你", "isOrigin": False}
     css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
     assert re.search(
         r"\.user-line \.prompt-sign\.prompt-sign-origin\s*\{[^}]*width:\s*auto",

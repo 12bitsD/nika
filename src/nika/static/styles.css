@@ -685,7 +685,6 @@ a:hover { border-bottom-color: var(--accent); }
   max-width: min(60%, 240px);
   padding: 0 8px;
   line-height: 22px;
-  text-align: center;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
