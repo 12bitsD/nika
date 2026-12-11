@@ -240,6 +240,11 @@ export class ContextHudController {
       return;
     }
     const prev = this.bySession.get(sid);
+    const prevSeq = finiteNonNeg(prev?.updated_seq);
+    const nextSeq = finiteNonNeg(context.updated_seq);
+    if (prev && nextSeq > 0 && nextSeq < prevSeq) {
+      return;
+    }
     const prevComp = finiteNonNeg(prev?.totals?.compactions);
     const nextComp = finiteNonNeg(context.totals?.compactions);
     this.bySession.set(sid, context);

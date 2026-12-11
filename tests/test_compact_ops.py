@@ -1097,7 +1097,7 @@ async def test_stop_while_waiting_compact_lock_skips_specialist_turn(
         stopped = await sched.stop("web:stopwait")
         assert stopped is True
         res = await asyncio.wait_for(compact_task, timeout=5)
-        assert res["ok"] is False and res["code"] == "session_busy"
+        assert res["ok"] is False and res["code"] == "cancelled"
         provider.release.set()
         provider.release_turn2.set()
         await sched.drain()
@@ -1145,5 +1145,87 @@ async def test_resident_tool_specs_do_not_pollute_session_cache_in_plan_mode(
         assert "sess_uncached" not in rt._session_scopes
         assert rt.get_identity("sess_uncached") is None
     finally:
+        await sched.close()
+        await ls.close()
+
+
+async def test_compact_user_stop_returns_cancelled_code_and_neutral_notice(
+    tmp_path: Path,
+) -> None:
+    class _SlowCompactProvider:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.armed = False
+
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt, cancel
+            if self.armed:
+                self.started.set()
+                await self.release.wait()
+                return ModelResponse(
+                    content="short summary",
+                    finish_reason=FinishReason.STOP,
+                )
+            return ModelResponse(
+                content="ok",
+                finish_reason=FinishReason.STOP,
+            )
+
+    ls = build_ledger_store(tmp_path / "stop_compact.db")
+    provider = _SlowCompactProvider()
+    deps = make_scheduler_deps(ls, provider, NikaToolRuntime())
+    sched = NikaScheduler(deps)
+    try:
+        await sched.ingest(
+            IngressEnvelope(
+                event_id="ev_sc1",
+                source="web",
+                thread_key="web:stopcompact",
+                prompt="seed " * 2_000,
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await sched.drain()
+        provider.armed = True
+        notices: list[str] = []
+        async with deps.event_bus.subscribe("web:stopcompact") as bus_q:
+            compact_task = asyncio.create_task(
+                sched.apply_control(
+                    ControlAction(
+                        action=ControlActionKind.COMPACT,
+                        thread_key="web:stopcompact",
+                        source="web",
+                        actor_id="u1",
+                    )
+                )
+            )
+            await asyncio.wait_for(provider.started.wait(), timeout=5)
+            assert await sched.stop("web:stopcompact") is True
+            provider.release.set()
+            res = await asyncio.wait_for(compact_task, timeout=5)
+            while not bus_q.empty():
+                ev = bus_q.get_nowait()
+                if ev.kind == "state_sync":
+                    notices.append(str(ev.payload.get("text") or ""))
+        assert res["ok"] is False
+        assert res["code"] == "cancelled"
+        assert "正在运行" not in res["error"]
+        assert "已取消" in res["error"]
+        assert any(
+            "已取消" in note and "正在运行" not in note for note in notices
+        )
+        agent = await ls.ledger.get_latest_card_agent("web:stopcompact", "main")
+        assert agent is not None
+        history = await ls.store.load_recovery(agent.session_id)
+        assert not any(e.event_type == EventType.COMPACTION for e in history)
+    finally:
+        provider.release.set()
         await sched.close()
         await ls.close()
