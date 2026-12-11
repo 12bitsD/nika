@@ -16,7 +16,7 @@ import json
 import logging
 import re
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, assert_never, cast
@@ -384,6 +384,7 @@ class NikaScheduler:
         self._live_prefix_sessions: set[str] = set()
         self._wish_provider: ModelProvider | None = None
         self._wish_provider_base: ModelProvider | None = None
+        self._turn_model_overrides: OrderedDict[str, str] = OrderedDict()
         self._wish_close_tasks: set[asyncio.Task[None]] = set()
         self._completed_prefix_sessions: deque[str] = deque()
         self._control_locks: dict[str, asyncio.Lock] = {}
@@ -919,6 +920,15 @@ class NikaScheduler:
                 f"Ledger returned {decision.action.value} without task record"
             )
         task = decision.task
+        if (
+            envelope.requested_model
+            and decision.action != IngressAction.STEER_ACTIVE
+        ):
+            tid_key = str(task.task_id)
+            self._turn_model_overrides[tid_key] = envelope.requested_model
+            self._turn_model_overrides.move_to_end(tid_key)
+            while len(self._turn_model_overrides) > 256:
+                self._turn_model_overrides.popitem(last=False)
         match decision.action:
             case IngressAction.STEER_ACTIVE:
                 return await self._steer_active_ingress(envelope, task)
@@ -1251,8 +1261,15 @@ class NikaScheduler:
                     else base
                 )
                 self._wish_provider_base = base
-            return self._wish_provider
-        return base
+            resolved = self._wish_provider
+        else:
+            resolved = base
+        override = self._turn_model_overrides.get(str(task.task_id))
+        if override:
+            with_model = getattr(resolved, "with_model", None)
+            if callable(with_model):
+                return cast(ModelProvider, with_model(override))
+        return resolved
 
     async def _run_task(
         self, task: TaskRecord, input_id: str | None
@@ -1261,6 +1278,7 @@ class NikaScheduler:
         try:
             await self._run_turn(task, input_id)
         finally:
+            self._turn_model_overrides.pop(str(task.task_id), None)
             self._evict_owned_card(task.thread_key, task.task_id)
 
     def _evict_owned_card(self, thread_key: str, task_id: str) -> None:
