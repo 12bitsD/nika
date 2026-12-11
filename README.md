@@ -82,8 +82,8 @@ cd nika
 python3 -m venv .venv
 source .venv/bin/activate
 
-# 内核 1.1.0rc1 是预发布版，未上传 PyPI，需先从 Git 标签安装
-python -m pip install "git+https://github.com/12bitsD/nextloop.git@v1.1.0rc1"
+# 若 PyPI 尚未收录所需内核版本，先从 Git 标签安装
+python -m pip install "git+https://github.com/12bitsD/nextloop.git@v1.3.1"
 python -m pip install -e .
 ```
 
@@ -300,8 +300,8 @@ systemctl --user enable --now nika.service
 **支持哪些模型？怎么控制 Token 开销？**
 支持兼容 OpenAI 接口和 Anthropic 接口的模型，主助理和各分身可以分别配不同模型，也可以配失败自动降级。要统计花费，需要在模型配置里填入每百万 Token 的输入和输出单价，不填单价时花费会显示为 0 美元。每日花费提醒阈值默认 10 美元，超出后只会在服务端日志里记一条警告，不会推送通知，也不会中断正在跑的任务。
 
-**安装依赖时提示找不到 nextloop 1.1.0rc1 怎么办？**
-这个内核版本是预发布版，没有上传到 PyPI。按快速开始第一步，先用 pip 从 GitHub 的对应版本标签安装，再安装本项目即可。
+**安装依赖时提示找不到 nextloop 1.3.1 怎么办？**
+若该内核版本尚未上传到 PyPI，按快速开始第一步，先用 pip 从 GitHub 的对应版本标签安装，再安装本项目即可。
 
 **启动时提示缺少某个工具的后端配置怎么办？**
 没配后端（例如没接飞书或跨设备服务）时，对应工具会自动隐藏，不影响其他功能。快速开始里的配置检查命令会列出每个工具被禁用的原因。如果你在配置里手动写死了某个分身的工具列表，缺后端时启动会直接报错并指出缺哪项配置。
