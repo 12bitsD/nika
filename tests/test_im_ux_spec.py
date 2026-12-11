@@ -3542,8 +3542,9 @@ def test_builtin_packs_have_no_max_steps_and_default_970k_context() -> None:
     from support import load_integration_packs
 
     packs = load_integration_packs(NikaToolRuntime())
-    assert len(packs) == 5
-    for pack in packs.values():
+    assert len(packs) == 6
+    for key, pack in packs.items():
+        assert pack.hidden == (str(key) == "wish")
         assert pack.loop_config.max_steps is None
         assert pack.loop_config.context_window == 970_000
 
