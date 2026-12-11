@@ -1341,3 +1341,62 @@ def test_wish_provider_uses_low_reasoning_overlay() -> None:
     out = sched._provider_for(wish_task)
     assert out is param_provider
     assert param_provider.calls == [{"reasoning_effort": "low"}]
+
+
+def test_clean_user_text_single_newline_skills_keeps_body() -> None:
+    from nika.wish_mode import _clean_user_text
+
+    raw = "Available Skills:\n- wiki: Wiki tools\n用户正文第一段\n\n第二段"
+    assert _clean_user_text(raw) == "用户正文第一段\n\n第二段"
+
+
+async def test_readonly_catalog_narrows_feishu_doc_actions(
+    tmp_path: Path,
+) -> None:
+    from nika.wish_mode import ReadOnlyToolView
+
+    storage = build_ledger_store(tmp_path / "cat.db")
+    runtime = NikaToolRuntime()
+    register_integration_tools(tmp_path, runtime, storage.store, storage.ledger)
+    try:
+        view = ReadOnlyToolView(runtime)
+        specs = {s.name: s for s in view.catalog()}
+        assert "feishu_doc" in specs
+        action = specs["feishu_doc"].parameters["properties"]["action"]
+        assert action["enum"] == ["read"]
+    finally:
+        await storage.close()
+
+
+async def test_recovery_sweep_excludes_25h_old_wish(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from nika.db import NikaLedger
+
+    ledger = NikaLedger(tmp_path / "old25.db")
+    try:
+        await ledger.ensure_thread(thread_key="web:old25", source="web")
+        task = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev_old25",
+                source="web",
+                thread_key="web:old25",
+                prompt="/wish review src/a.py",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert task.task is not None
+        await ledger.set_task_status(task.task.task_id, TaskStatus.DONE)
+        old_ts = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
+
+        def _backdate(conn: object) -> None:
+            conn.execute(  # type: ignore[attr-defined]
+                "UPDATE tasks SET updated_at = ?, summary = 'mission' "
+                "WHERE task_id = ?",
+                (old_ts, task.task.task_id),
+            )
+
+        await ledger._run_write(_backdate)
+        assert await ledger.list_unfollowed_done_wish_tasks() == ()
+    finally:
+        await ledger.close()

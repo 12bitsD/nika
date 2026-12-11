@@ -137,8 +137,9 @@ def _reply_instruction(kind: SenderKind) -> str:
     if kind == SenderKind.WISH:
         return (
             "这是 wish 分身放大后的许愿任务书。请按 /wish 编排手册调度分身"
-            "并行深挖与验真，把完整结果直接交付给牢大；"
-            '不要调用 report_task(status="done") 结束本轮。'
+            "并行深挖与验真，把完整结果直接交付给牢大；若用 wait=False "
+            "异步验真，本轮可先简报进度并正常结束，待异步回包唤醒后再交付"
+            '完整清单。不要调用 report_task(status="done") 结束本轮。'
         )
     return (
         '直接输出正文回复牢大，不要调用 report_task(status="done")；'
