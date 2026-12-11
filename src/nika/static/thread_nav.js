@@ -717,6 +717,7 @@ export class ThreadNavigator {
     const { feed, session, composer, model, agentBar } = this.deps;
     const prevTk = this.curThread;
     this.curThread = tk;
+    this.deps.onThreadChanged?.(tk);
     writeText(STORAGE_KEYS.lastThread, tk);
     model.select(tk);
     const targetHash = '#' + encodeURIComponent(tk);

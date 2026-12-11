@@ -41,6 +41,7 @@ from .http_skill_api import SkillSettingsApi
 from .http_sse import _sse_event_stream as _sse_event_stream
 from .http_watches import WatchApi
 from .http_webhooks import _build_feishu_route, _build_pocket_route
+from .http_workspace_api import WorkspaceApi
 from .pocket import PocketAdapter
 from .scheduler import NikaScheduler
 from .web_ui import create_static_app, load_web_asset
@@ -73,6 +74,7 @@ class HttpDaemonDeps:
     status_provider: Callable[[], dict[str, Any]] | None = None
     skill_admin: Any | None = None
     trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1"})
+    workspace_roots: tuple[Path, ...] = ()
 
 
 def create_http_app(deps: HttpDaemonDeps) -> Starlette:
@@ -115,6 +117,7 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
         Route("/webhooks/pocket", _build_pocket_route(deps), methods=["POST"]),
         *_auth_routes(deps),
         *AttachmentApi(deps).routes(),
+        *WorkspaceApi(deps).routes(),
         *ClientThreadApi(deps).routes(),
         *ModelCatalogApi(deps).routes(),
         *ImSettingsApi(deps).routes(),

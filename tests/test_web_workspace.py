@@ -1,0 +1,587 @@
+"""Node module tests for workspace drawer, code viewer, path links, palette."""
+
+from __future__ import annotations
+
+from support import STATIC_URI as _STATIC
+from support import run_web_module as _run_node
+
+_TREE_SHIM = r"""
+const SHOW_TEXT = 4;
+globalThis.NodeFilter = { SHOW_TEXT };
+fakeDoc.createTextNode = (text) => {
+  const el = new FakeEl('#text');
+  return Object.assign(el, { nodeType: 3, textContent: text, data: text });
+};
+fakeDoc.createTreeWalker = (root, whatToShow) => {
+  const nodes = [];
+  const visit = (el) => {
+    for (const c of el.children || []) {
+      if (c.nodeType === 3) nodes.push(c);
+      else visit(c);
+    }
+  };
+  visit(root);
+  let i = -1;
+  return { nextNode: () => (++i < nodes.length ? nodes[i] : null) };
+};
+function makeCode(doc, text, parents = []) {
+  const code = doc.createElement('code');
+  const tn = doc.createTextNode(text);
+  code.appendChild(tn);
+  let cur = code;
+  for (const tag of [...parents].reverse()) {
+    const p = doc.createElement(tag);
+    p.appendChild(cur);
+    cur = p;
+  }
+  return { root: cur, code };
+}
+function countTag(el, tag) {
+  let n = el.tagName === tag.toUpperCase() ? 1 : 0;
+  for (const c of el.children || []) n += countTag(c, tag);
+  return n;
+}
+function collectByAttr(el, attr, out = []) {
+  if (el.getAttribute && el.getAttribute(attr) !== null) out.push(el);
+  for (const c of el.children || []) collectByAttr(c, attr, out);
+  return out;
+}
+"""
+
+
+def test_parse_inline_code_path_strict_rules() -> None:
+    out = _run_node(
+        f"import {{ parseInlineCodePath }} from '{_STATIC}path_links.js';\n"
+        "const accepted = [\n"
+        "  'src/nika/db.py:42',\n"
+        "  'apps/foo/bar.go#L10-L20',\n"
+        "  './a/b.ts:5',\n"
+        "  './README.md',\n"
+        "  'pkg/foo.go:42:50',\n"
+        "].map(parseInlineCodePath);\n"
+        "const rejected = [\n"
+        "  'https://example.com/a/b',\n"
+        "  'http://foo.io/src/a.py',\n"
+        "  'Node.js',\n"
+        "  'os.open',\n"
+        "  'a/b',\n"
+        "  '1/2.3',\n"
+        "  '10/20',\n"
+        "  '../../etc/passwd',\n"
+        "  '.env',\n"
+        "  'a\\\\b.py',\n"
+        "  '/etc/passwd',\n"
+        "  'README.md',\n"
+        "  'see src/a.py now',\n"
+        "].map(parseInlineCodePath);\n"
+        "process.stdout.write(JSON.stringify({ accepted, rejected }));"
+    )
+    assert out["accepted"][0] == {
+        "path": "src/nika/db.py",
+        "line": 42,
+        "endLine": 0,
+    }
+    assert out["accepted"][1] == {
+        "path": "apps/foo/bar.go",
+        "line": 10,
+        "endLine": 20,
+    }
+    assert out["accepted"][2] == {
+        "path": "a/b.ts",
+        "line": 5,
+        "endLine": 0,
+    }
+    assert out["accepted"][3]["path"] == "README.md"
+    assert out["accepted"][4] == {
+        "path": "pkg/foo.go",
+        "line": 42,
+        "endLine": 50,
+    }
+    assert all(x is None for x in out["rejected"])
+
+
+def test_linkify_inline_code_paths_idempotent_and_xss_safe() -> None:
+    out = _run_node(
+        _TREE_SHIM
+        + "import {\n"
+        + "  linkifyInlineCodePaths, bindWorkspacePathLinks,\n"
+        + f"}} from '{_STATIC}path_links.js';\n"
+        "const host = fakeDoc.createElement('div');\n"
+        "const c1 = makeCode(fakeDoc, 'src/nika/db.py:42');\n"
+        "host.appendChild(c1.root);\n"
+        "linkifyInlineCodePaths(host, fakeDoc);\n"
+        "const firstCount = collectByAttr(host, 'data-ws-path').length;\n"
+        "linkifyInlineCodePaths(host, fakeDoc);\n"
+        "const secondCount = collectByAttr(host, 'data-ws-path').length;\n"
+        "const nestedButtons = host.querySelectorAll('button').some(\n"
+        "  (b) => collectByAttr(b, 'data-ws-path').length > 1 ||\n"
+        "       b.querySelectorAll('button').length > 0,\n"
+        ");\n"
+        "const mixed = makeCode(\n"
+        "  fakeDoc, 'See (src/a.py:12), then src/b.py.');\n"
+        "linkifyInlineCodePaths(mixed.root, fakeDoc);\n"
+        "const mixedLinks = collectByAttr(mixed.root, 'data-ws-path').map(\n"
+        "  (b) => [b.getAttribute('data-ws-path'),\n"
+        "          b.getAttribute('data-ws-line')],\n"
+        ");\n"
+        "const bad = makeCode(\n"
+        "  fakeDoc,\n"
+        "  'https://example.com/a/b http://foo.io/src/a.py ' +\n"
+        "  'Node.js os.open a/b 1/2.3 ../../etc/passwd .env',\n"
+        ");\n"
+        "linkifyInlineCodePaths(bad.root, fakeDoc);\n"
+        "const badCount = collectByAttr(bad.root, 'data-ws-path').length;\n"
+        "const blocked = ['pre', 'a', 'button'].map((tag) => {\n"
+        "  const item = makeCode(\n"
+        "    fakeDoc, 'src/a.py', [tag]);\n"
+        "  linkifyInlineCodePaths(item.root, fakeDoc);\n"
+        "  return collectByAttr(item.root, 'data-ws-path').length;\n"
+        "});\n"
+        "const xss = makeCode(\n"
+        "  fakeDoc, '<img src=x onerror=window.__xss=1> src/a.py');\n"
+        "linkifyInlineCodePaths(xss.root, fakeDoc);\n"
+        "const xssImgs = countTag(xss.root, 'img');\n"
+        "const xssText = xss.root.textContent;\n"
+        "const opened = [];\n"
+        "bindWorkspacePathLinks(host, {\n"
+        "  onOpenPath: (p, opt) => opened.push([p, opt]),\n"
+        "});\n"
+        "const btn = collectByAttr(host, 'data-ws-path')[0];\n"
+        "let prevented = false;\n"
+        "host.listeners.click({\n"
+        "  target: btn, preventDefault: () => { prevented = true; },\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  firstCount, secondCount, nestedButtons, text: c1.root.textContent,\n"
+        "  mixedLinks, mixedText: mixed.root.textContent, badCount, blocked,\n"
+        "  xssImgs, xssText, opened, prevented,\n"
+        "  xssFlag: globalThis.window?.__xss ?? null,\n"
+        "}));"
+    )
+    assert out["firstCount"] == 1
+    assert out["secondCount"] == 1
+    assert out["nestedButtons"] is False
+    assert out["text"] == "src/nika/db.py:42"
+    assert out["mixedLinks"] == [["src/a.py", "12"], ["src/b.py", "1"]]
+    assert out["mixedText"] == "See (src/a.py:12), then src/b.py."
+    assert out["badCount"] == 0
+    assert out["blocked"] == [0, 0, 0]
+    assert out["xssImgs"] == 0
+    assert "<img src=x onerror=window.__xss=1>" in out["xssText"]
+    assert out["xssFlag"] is None
+    assert out["opened"] == [["src/nika/db.py", {"line": 42, "endLine": 0}]]
+    assert out["prevented"] is True
+
+
+def test_fuzzy_path_score_and_palette_items() -> None:
+    out = _run_node(
+        f"import {{\n"
+        f"  fuzzyPathScore, buildFilePaletteItems,\n"
+        f"}} from '{_STATIC}palette_items.js';\n"
+        "const files = [\n"
+        "  'src/nika/db.py', 'README.md',\n"
+        "  'docs/deep/nested/about_db_python.md',\n"
+        "];\n"
+        "const sBase = fuzzyPathScore('dbpy', 'src/nika/db.py');\n"
+        "const sDeep = fuzzyPathScore(\n"
+        "  'dbpy', 'docs/deep/nested/about_db_python.md');\n"
+        "const sMiss = fuzzyPathScore('zzz', 'src/nika/db.py');\n"
+        "const opened = [];\n"
+        "const quoted = [];\n"
+        "const items = buildFilePaletteItems(files, 'db', {\n"
+        "  onOpen: (p) => opened.push(p), onQuote: (p) => quoted.push(p),\n"
+        "});\n"
+        "items[0].run();\n"
+        "items[0].quote();\n"
+        "const many = buildFilePaletteItems(\n"
+        "  Array.from({ length: 80 }, (_, i) => 'src/f' + i + '.py'), '', {},\n"
+        ");\n"
+        "const out = { sBase, sDeep, sMiss, top: items[0], opened, quoted,\n"
+        "  capped: many.length };\n"
+        "process.stdout.write(JSON.stringify(out));"
+    )
+    assert out["sBase"] > out["sDeep"] > 0
+    assert out["sMiss"] == -1
+    assert out["top"]["label"] == "db.py"
+    assert out["top"]["hint"] == "src/nika"
+    assert out["opened"] == ["src/nika/db.py"]
+    assert out["quoted"] == ["src/nika/db.py"]
+    assert out["capped"] == 50
+
+
+def test_palette_files_mode_lazy_fetch_enter_and_tab() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        "const pEls = makePaletteEls();\n"
+        "pEls.overlay.classList.add('hidden');\n"
+        "let fetches = 0;\n"
+        "const opened = [];\n"
+        "const quoted = [];\n"
+        "const cp = new CommandPalette(fakeDoc, pEls, {\n"
+        "  commands: () => [],\n"
+        "  starterItems: () => [], sessionItems: () => [],\n"
+        "  fileItems: async () => {\n"
+        "    fetches += 1;\n"
+        "    return { files: ['src/nika/db.py', 'src/nika/http_app.py'] };\n"
+        "  },\n"
+        "  openFile: (p) => opened.push(p),\n"
+        "  quoteFile: (p) => quoted.push(p),\n"
+        "  focusComposer: () => {},\n"
+        "});\n"
+        "const beforeOpen = fetches;\n"
+        "cp.open('files');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "cp.els.input.value = 'dbpy';\n"
+        "cp.render();\n"
+        "cp.handleKey({ key: 'Tab', preventDefault: () => {} });\n"
+        "cp.open('files');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "cp.handleKey({ key: 'Enter', preventDefault: () => {} });\n"
+        "const out = { beforeOpen, fetches, opened, quoted };\n"
+        "process.stdout.write(JSON.stringify(out));"
+    )
+    assert out["beforeOpen"] == 0
+    assert out["fetches"] == 2
+    assert out["quoted"] == ["src/nika/db.py"]
+    assert out["opened"] == ["src/nika/db.py"]
+
+
+def test_parse_unified_diff_and_pair_side_by_side() -> None:
+    out = _run_node(
+        f"import {{\n"
+        f"  parseUnifiedDiff, pairSideBySide,\n"
+        f"}} from '{_STATIC}changes_panel.js';\n"
+        "const patch = [\n"
+        "  'diff --git a/a.py b/a.py',\n"
+        "  '--- a/a.py',\n"
+        "  '+++ b/a.py',\n"
+        "  '@@ -1,4 +1,4 @@ def f():',\n"
+        "  ' keep = 1',\n"
+        "  '-old = 2',\n"
+        "  '-older = 3',\n"
+        "  '+new = 20',\n"
+        "  '+added = 30',\n"
+        "  '+extra = 40',\n"
+        "  ' tail = 4',\n"
+        "].join('\\n');\n"
+        "const hunks = parseUnifiedDiff(patch);\n"
+        "const pairs = pairSideBySide(hunks);\n"
+        "process.stdout.write(JSON.stringify({ hunks, pairs }));"
+    )
+    assert len(out["hunks"]) == 1
+    assert out["hunks"][0]["oldStart"] == 1
+    assert out["hunks"][0]["newStart"] == 1
+    assert len(out["hunks"][0]["rows"]) == 7
+    pairs = out["pairs"]
+    assert pairs[0]["type"] == "hunk"
+    assert pairs[1]["type"] == "ctx"
+    assert pairs[2]["type"] == "mod"
+    assert pairs[2]["left"]["ln"] == 2
+    assert pairs[2]["right"]["ln"] == 2
+    assert pairs[4]["type"] == "add"
+    assert pairs[4]["left"] is None
+    assert pairs[4]["right"]["text"] == "extra = 40"
+
+
+def test_composer_insert_at_cursor_preserves_draft() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const c = makeComposer(ComposerController);\n"
+        "c.setInputValue('看下这里');\n"
+        "c.input.selectionStart = 4;\n"
+        "c.input.selectionEnd = 4;\n"
+        "c.insertTextAtCursor('`src/a.py#L10-L12`');\n"
+        "process.stdout.write(JSON.stringify({ value: c.input.value }));"
+    )
+    assert out["value"] == "看下这里 `src/a.py#L10-L12`"
+
+
+def test_drawer_esc_and_rollback_preserve_draft_without_network() -> None:
+    out = _run_node(
+        f"import {{ WorkspaceDrawerController }}\n"
+        f"  from '{_STATIC}workspace_drawer.js';\n"
+        + f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const body = fakeDoc.createElement('div');\n"
+        "body.className = 'studio-body';\n"
+        "fakeDoc.querySelector = (sel) =>\n"
+        "  sel === '.studio-body' ? body : null;\n"
+        "const feed = fakeDoc.getElementById('feed');\n"
+        "const overlay = fakeDoc.getElementById('wsRollbackOverlay');\n"
+        "overlay.classList.add('hidden');\n"
+        "let apiCalls = 0;\n"
+        "const api = {\n"
+        "  threadKey: 'web:t1',\n"
+        "  setThread() {}, invalidate() {},\n"
+        "  gitStatus: async () => {\n"
+        "    apiCalls += 1; return { available: false };\n"
+        "  },\n"
+        "  touched: async () => ({ files: [] }),\n"
+        "  gitLog: async () => ({ commits: [] }),\n"
+        "  meta: async () => ({ available: false }),\n"
+        "};\n"
+        "const composer = makeComposer(ComposerController);\n"
+        "composer.setInputValue('draft 123');\n"
+        "composer.focus();\n"
+        "const win = { innerWidth: 390 };\n"
+        "const drawer = new WorkspaceDrawerController(\n"
+        "  fakeDoc, win, { api, composer });\n"
+        "drawer.openTab('files');\n"
+        "const feedInertOpen = feed.inert;\n"
+        "const overlayOpen = drawer.isOverlayOpen();\n"
+        "drawer.closeOverlay();\n"
+        "const afterEsc = {\n"
+        "  open: drawer.isOverlayOpen(),\n"
+        "  inert: feed.inert,\n"
+        "  value: composer.input.value,\n"
+        "  focused: fakeDoc.activeElement === composer.input,\n"
+        "};\n"
+        "drawer.openRollbackConfirm('src/a.py');\n"
+        "const modalShown = drawer.isRollbackOpen();\n"
+        "const modalPath =\n"
+        "  fakeDoc.getElementById('wsRollbackPath').textContent;\n"
+        "drawer.confirmRollback();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  feedInertOpen, overlayOpen, afterEsc, modalShown, modalPath,\n"
+        "  modalAfter: drawer.isRollbackOpen(),\n"
+        "  finalValue: composer.input.value, apiCalls,\n"
+        "}));"
+    )
+    assert out["feedInertOpen"] is True
+    assert out["overlayOpen"] is True
+    assert out["afterEsc"] == {
+        "open": False,
+        "inert": False,
+        "value": "draft 123",
+        "focused": True,
+    }
+    assert out["modalShown"] is True
+    assert out["modalPath"] == "src/a.py"
+    assert out["modalAfter"] is False
+    assert "draft 123" in out["finalValue"]
+    assert "回滚到 HEAD" in out["finalValue"]
+    assert out["apiCalls"] == 0
+
+
+def test_cmd_p_shortcut_respects_modal_and_visibility_gate() -> None:
+    out = _run_node(
+        f"import {{ bindGlobalUi }} from '{_STATIC}controls.js';\n"
+        "const doc = Object.assign(new FakeEl(), {\n"
+        "  getElementById: fakeDoc.getElementById,\n"
+        "});\n"
+        "const appEl = fakeDoc.getElementById('appView');\n"
+        "let allow = true;\n"
+        "let opened = 0;\n"
+        "bindGlobalUi(doc, new FakeEl(), {\n"
+        "  onLogin: () => {}, onDropFiles: () => {},\n"
+        "  onTogglePalette: () => {}, onEscape: () => {},\n"
+        "  onHashThread: () => {},\n"
+        "  canOpenFiles: () => allow,\n"
+        "  onOpenFiles: () => { opened += 1; },\n"
+        "});\n"
+        "const fire = (key, mod) => {\n"
+        "  const ev = {\n"
+        "    key, metaKey: mod === 'meta', ctrlKey: mod === 'ctrl',\n"
+        "    altKey: false, shiftKey: false, defaultPrevented: false,\n"
+        "    preventDefault() { this.defaultPrevented = true; },\n"
+        "  };\n"
+        "  doc.listeners.keydown(ev);\n"
+        "  return ev.defaultPrevented;\n"
+        "};\n"
+        "const chatMeta = fire('p', 'meta');\n"
+        "const chatCtrl = fire('p', 'ctrl');\n"
+        "allow = false;\n"
+        "const modalOpen = fire('p', 'meta');\n"
+        "allow = true;\n"
+        "appEl.classList.add('hidden');\n"
+        "const loginVisible = fire('p', 'meta');\n"
+        "const res = { chatMeta, chatCtrl, modalOpen, loginVisible, opened };\n"
+        "process.stdout.write(JSON.stringify(res));"
+    )
+    assert out["chatMeta"] is True
+    assert out["chatCtrl"] is True
+    assert out["modalOpen"] is False
+    assert out["loginVisible"] is False
+    assert out["opened"] == 2
+
+
+def test_mount_code_block_actions_is_idempotent() -> None:
+    out = _run_node(
+        f"import {{ mountCodeBlockActions }} from '{_STATIC}code_preview.js';\n"
+        "const wrap = fakeDoc.createElement('div');\n"
+        "const block = fakeDoc.createElement('div');\n"
+        "block.className = 'code-block';\n"
+        "const actions = fakeDoc.createElement('div');\n"
+        "actions.className = 'code-actions';\n"
+        "block.appendChild(actions);\n"
+        "wrap.appendChild(block);\n"
+        "mountCodeBlockActions(wrap, fakeDoc);\n"
+        "mountCodeBlockActions(wrap, fakeDoc);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  count: actions.children.length,\n"
+        "  classes: actions.children.map((b) => b.className),\n"
+        "}));"
+    )
+    assert out["count"] == 3
+    assert out["classes"] == ["code-open", "code-download", "code-send"]
+
+
+def test_code_viewer_lang_mapping_and_path_ref() -> None:
+    out = _run_node(
+        f"import {{ extToLang, formatPathRef }}\n"
+        f"  from '{_STATIC}code_viewer.js';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  py: extToLang('src/nika/db.py'),\n"
+        "  ts: extToLang('web/app.tsx'),\n"
+        "  unknown: extToLang('Makefile'),\n"
+        "  single: formatPathRef('src/a.py', 7, 7),\n"
+        "  range: formatPathRef('src/a.py', 25, 10),\n"
+        "}));"
+    )
+    assert out["py"] == "python"
+    assert out["ts"] == "typescript"
+    assert out["unknown"] == "plaintext"
+    assert out["single"] == "`src/a.py#L7`"
+    assert out["range"] == "`src/a.py#L10-L25`"
+
+
+def test_palette_close_notifies_visibility_to_clear_inert() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        "const pEls = makePaletteEls();\n"
+        "pEls.overlay.classList.add('hidden');\n"
+        "const events = [];\n"
+        "const cp = new CommandPalette(fakeDoc, pEls, {\n"
+        "  commands: () => [], starterItems: () => [],\n"
+        "  sessionItems: () => [],\n"
+        "  onVisibilityChange: () => events.push(cp.isOpen()),\n"
+        "});\n"
+        "cp.open('files');\n"
+        "cp.close();\n"
+        "process.stdout.write(JSON.stringify({ events }));"
+    )
+    assert out["events"] == [True, False]
+
+
+def test_drawer_open_and_workspace_gate_controls_cmd_p() -> None:
+    out = _run_node(
+        f"import {{ WorkspaceDrawerController }}\n"
+        f"  from '{_STATIC}workspace_drawer.js';\n"
+        f"import {{ bindGlobalUi }} from '{_STATIC}controls.js';\n"
+        "const body = fakeDoc.createElement('div');\n"
+        "body.className = 'studio-body';\n"
+        "const doc = Object.assign(new FakeEl(), {\n"
+        "  getElementById: fakeDoc.getElementById,\n"
+        "  createElement: fakeDoc.createElement,\n"
+        "  querySelector: (sel) => (sel === '.studio-body' ? body : null),\n"
+        "});\n"
+        "const appEl = doc.getElementById('appView');\n"
+        "doc.getElementById('wsRollbackOverlay').classList.add('hidden');\n"
+        "let wsAvailable = true;\n"
+        "const api = {\n"
+        "  threadKey: 'web:t1', setThread() {}, invalidate() {},\n"
+        "  meta: async () => ({ available: wsAvailable }),\n"
+        "  tree: async () => ({ entries: [] }),\n"
+        "};\n"
+        "const drawer = new WorkspaceDrawerController(\n"
+        "  doc, { innerWidth: 1280 }, { api });\n"
+        "let opened = 0;\n"
+        "bindGlobalUi(doc, new FakeEl(), {\n"
+        "  onLogin: () => {}, onDropFiles: () => {},\n"
+        "  onTogglePalette: () => {}, onEscape: () => {},\n"
+        "  onHashThread: () => {},\n"
+        "  canOpenFiles: () => !appEl.classList.contains('hidden') &&\n"
+        "    drawer.isOpen() && drawer.hasWorkspace(),\n"
+        "  onOpenFiles: () => { opened += 1; },\n"
+        "});\n"
+        "const press = () => {\n"
+        "  const ev = {\n"
+        "    key: 'p', ctrlKey: true, metaKey: false, altKey: false,\n"
+        "    shiftKey: false, defaultPrevented: false,\n"
+        "    preventDefault() { this.defaultPrevented = true; },\n"
+        "  };\n"
+        "  doc.listeners.keydown(ev);\n"
+        "  return ev.defaultPrevented;\n"
+        "};\n"
+        "const closedIntercepted = press();\n"
+        "drawer.openTab('prompts');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const openWithWs = press();\n"
+        "drawer.closeOverlay();\n"
+        "const closedAgain = press();\n"
+        "wsAvailable = false;\n"
+        "drawer.setThread('web:no_ws');\n"
+        "drawer.openTab('prompts');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const openNoWs = press();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  closedIntercepted, openWithWs, closedAgain, openNoWs, opened,\n"
+        "}));"
+    )
+    assert out == {
+        "closedIntercepted": False,
+        "openWithWs": True,
+        "closedAgain": False,
+        "openNoWs": False,
+        "opened": 1,
+    }
+
+
+def test_switching_threads_clears_stale_file_tree() -> None:
+    out = _run_node(
+        f"import {{ WorkspaceDrawerController }}\n"
+        f"  from '{_STATIC}workspace_drawer.js';\n"
+        "const body = fakeDoc.createElement('div');\n"
+        "body.className = 'studio-body';\n"
+        "fakeDoc.querySelector = (sel) =>\n"
+        "  sel === '.studio-body' ? body : null;\n"
+        "const api = {\n"
+        "  threadKey: 'web:t1',\n"
+        "  setThread(tk) { this.threadKey = tk; },\n"
+        "  invalidate() {},\n"
+        "  meta: async () => ({ available: true, root_name: api.threadKey }),\n"
+        "  tree: async () => ({\n"
+        "    entries: [{\n"
+        "      name: api.threadKey === 'web:t1'\n"
+        "        ? 'alpha_only.py' : 'beta_only.py',\n"
+        "      path: api.threadKey === 'web:t1'\n"
+        "        ? 'alpha_only.py' : 'beta_only.py',\n"
+        "      kind: 'file',\n"
+        "    }],\n"
+        "  }),\n"
+        "};\n"
+        "const drawer = new WorkspaceDrawerController(\n"
+        "  fakeDoc, { innerWidth: 1920 }, { api });\n"
+        "drawer.openTab('files');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const t1Names = drawer.fileTree.cache.get('').map((e) => e.name);\n"
+        "drawer.setThread('web:t2');\n"
+        "const cacheAfterSwitch = drawer.fileTree.cache.size;\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const t2Names = drawer.fileTree.cache.get('').map((e) => e.name);\n"
+        "const out = { t1Names, cacheAfterSwitch, t2Names };\n"
+        "process.stdout.write(JSON.stringify(out));"
+    )
+    assert out["t1Names"] == ["alpha_only.py"]
+    assert out["cacheAfterSwitch"] == 0
+    assert out["t2Names"] == ["beta_only.py"]
+
+
+def test_path_links_long_dotless_token_no_redos() -> None:
+    out = _run_node(
+        _TREE_SHIM + f"import {{ linkifyInlineCodePaths }}\n"
+        f"  from '{_STATIC}path_links.js';\n"
+        "const t0 = Date.now();\n"
+        "const { root: r1 } = makeCode(fakeDoc, './' + 'A'.repeat(3000));\n"
+        "const { root: r2 } = makeCode(fakeDoc, './' + 'B'.repeat(60000));\n"
+        "linkifyInlineCodePaths(r1, fakeDoc);\n"
+        "linkifyInlineCodePaths(r2, fakeDoc);\n"
+        "const ms = Date.now() - t0;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  ms, b1: countTag(r1, 'button'), b2: countTag(r2, 'button'),\n"
+        "  intact: r1.textContent.length === 3002 && r2.textContent.length === 60002,\n"
+        "}));"
+    )
+    assert out["b1"] == 0
+    assert out["b2"] == 0
+    assert out["intact"] is True
+    assert out["ms"] < 500

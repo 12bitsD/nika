@@ -1,7 +1,9 @@
 import { isImeComposing } from './controls.js';
+import { buildFilePaletteItems } from './palette_items.js';
 import { AGENTS, SOURCES, THEMES } from './store.js';
 
 const PLACEHOLDERS = {
+  files: '搜索当前工作区文件… (Enter 侧栏打开 · Tab 引用路径)',
   sessions: '搜索会话…',
   theme: '选择界面主题…',
   agent: '选择执行分身…',
@@ -31,6 +33,9 @@ export class CommandPalette {
     };
     this._modelCache = [];
     this._modelSeq = 0;
+    this._fileCache = [];
+    this._fileSeq = 0;
+    this._filesLoaded = false;
   }
 
   isOpen() {
@@ -48,8 +53,19 @@ export class CommandPalette {
     this.els.input.placeholder = PLACEHOLDERS[mode] || PLACEHOLDERS.root;
     this.render();
     this.els.input.focus();
+    this.actions.onVisibilityChange?.();
     if (mode === 'root' || mode === 'sessions') {
       this.actions.refreshThreads();
+    }
+    if (mode === 'files') {
+      const seq = ++this._fileSeq;
+      Promise.resolve(this.actions.fileItems?.() || []).then((data) => {
+        if (this.mode === 'files' && seq === this._fileSeq) {
+          this._fileCache = Array.isArray(data) ? data : data?.files || [];
+          this._filesLoaded = true;
+          this.render();
+        }
+      });
     }
     if (mode === 'model') {
       const seq = ++this._modelSeq;
@@ -73,6 +89,7 @@ export class CommandPalette {
       return;
     }
     this.els.overlay.classList.add('hidden');
+    this.actions.onVisibilityChange?.();
     const prev = this.previousFocus;
     this.previousFocus = null;
     const canRestore =
@@ -128,8 +145,27 @@ export class CommandPalette {
   }
 
   collectItems() {
+    const rawQuery = this.els.input.value.trim();
+    if (this.mode === 'files') {
+      if (!this._fileCache.length) {
+        const label = this._filesLoaded
+          ? '当前工作区暂无可搜索文件'
+          : '正在加载工作区文件…';
+        return [{ label, hint: '', run: () => {} }];
+      }
+      return buildFilePaletteItems(this._fileCache, rawQuery, {
+        onOpen: (path) => {
+          this.close();
+          this.actions.openFile?.(path);
+        },
+        onQuote: (path) => {
+          this.close();
+          this.actions.quoteFile?.(path);
+        },
+      });
+    }
     const builder = this.builders[this.mode] || this.builders.root;
-    const query = this.els.input.value.trim().toLowerCase();
+    const query = rawQuery.toLowerCase();
     const all = builder();
     if (!query) {
       return all;
@@ -212,6 +248,10 @@ export class CommandPalette {
     const key = event.key;
     if (key === 'Tab') {
       event.preventDefault();
+      if (this.mode === 'files' && this.items[this.index]?.quote) {
+        this.items[this.index].quote();
+        return;
+      }
       this.els.input.focus();
     } else if (key === 'ArrowDown') {
       event.preventDefault();

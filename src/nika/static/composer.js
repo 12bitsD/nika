@@ -93,6 +93,31 @@ export class ComposerController {
     this.setInputValue('');
   }
 
+  insertTextAtCursor(snippet) {
+    const el = this.input;
+    if (!el) {
+      return;
+    }
+    const cur = String(el.value || '');
+    const start = typeof el.selectionStart === 'number' ? el.selectionStart : cur.length;
+    const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : cur.length;
+    const before = cur.slice(0, start);
+    const after = cur.slice(end);
+    const padBefore = before && !before.endsWith('\n') && !before.endsWith(' ') ? ' ' : '';
+    const padAfter = after && !after.startsWith('\n') && !after.startsWith(' ') ? ' ' : '';
+    const text = padBefore + snippet + padAfter;
+    if (typeof el.setRangeText === 'function') {
+      el.setRangeText(text, start, end, 'end');
+    } else {
+      el.value = before + text + after;
+      const caret = start + text.length;
+      el.selectionStart = caret;
+      el.selectionEnd = caret;
+    }
+    this.updateChrome();
+    this.focus();
+  }
+
   updateChrome() {
     const input = this.input;
     input.style.height = 'auto';

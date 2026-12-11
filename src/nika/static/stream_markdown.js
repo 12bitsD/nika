@@ -1,7 +1,9 @@
+import { mountCodeBlockActions } from './code_preview.js';
 import { smoothStreamingText } from './fence_tracker.js';
 import { onLanguageLoaded } from './highlight.js';
 import { setIconText } from './icons.js';
 import { renderMarkdown } from './markdown.js';
+import { linkifyInlineCodePaths } from './path_links.js';
 
 function buildBlockElement(doc, html) {
   const wrap = doc.createElement('div');
@@ -14,6 +16,12 @@ function buildBlockElement(doc, html) {
     const open = btn.getAttribute('aria-expanded') === 'true';
     setIconText(btn, open ? 'close' : 'play', open ? '源码' : '预览', doc);
   });
+  if (html.includes('code-block')) {
+    mountCodeBlockActions(wrap, doc);
+  }
+  if (html.includes('/')) {
+    linkifyInlineCodePaths(wrap, doc);
+  }
   return wrap;
 }
 
