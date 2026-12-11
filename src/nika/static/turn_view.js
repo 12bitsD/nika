@@ -94,6 +94,14 @@ export class TurnView {
     this.dispatchCard.update({ specialist: this.spec, ...meta });
   }
 
+  syncDispatchProjection(agent = '') {
+    const projected = Boolean(
+      this.dispatchCard && agent && (this.spec || 'main') !== agent,
+    );
+    this.root.classList.toggle('is-dispatch-projection', projected);
+    return projected;
+  }
+
   setCreatedAt(ts) {
     if (!this.createdAt && ts) {
       this.createdAt = ts;
