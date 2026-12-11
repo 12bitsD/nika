@@ -116,6 +116,12 @@ from .watch_fsm import (
     WatchSnapshot,
     step_watch,
 )
+from .wish_mode import (
+    WISH_MISSION_PREFIX,
+    WISH_SPECIALIST,
+    is_wish_prompt,
+    wish_requests_fix,
+)
 
 _T = TypeVar("_T")
 
@@ -217,7 +223,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS tasks_running_session_idx
     ON tasks(session_id) WHERE status = 'running';
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_running_specialist_idx
     ON tasks(specialist) WHERE status = 'running'
-    AND kind != 'consult' AND specialist != 'main';
+    AND kind != 'consult' AND specialist NOT IN ('main', 'wish');
 CREATE INDEX IF NOT EXISTS tasks_status_created_idx
     ON tasks(status, created_at);
 CREATE INDEX IF NOT EXISTS tasks_thread_created_idx
@@ -584,14 +590,20 @@ def _resolve_card_focus(
         if t_row is not None and t_row["focus_specialist"]
         else "main"
     )
-    specialist = parse_specialist(envelope.requested_specialist or prior)
-    if t_row is not None and str(specialist) != prior:
+    requested = parse_specialist(envelope.requested_specialist or prior)
+    if (
+        t_row is not None
+        and str(requested) != prior
+        and str(requested) != WISH_SPECIALIST
+    ):
         conn.execute(
             "UPDATE threads SET focus_specialist = ?, updated_at = ? "
             "WHERE thread_key = ?",
-            (str(specialist), now, envelope.thread_key),
+            (str(requested), now, envelope.thread_key),
         )
-    return specialist
+    if is_wish_prompt(envelope.prompt):
+        return WISH_SPECIALIST
+    return requested
 
 
 @dataclass(frozen=True)
@@ -1099,6 +1111,18 @@ class NikaLedger:
         if statements:
             self._run_migration_statements(statements)
 
+    def _migrate_v12_locked(self) -> None:
+        self._run_migration_statements(
+            [
+                "DROP INDEX IF EXISTS tasks_running_specialist_idx",
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "tasks_running_specialist_idx "
+                "ON tasks(specialist) WHERE status = 'running' "
+                "AND kind != 'consult' "
+                "AND specialist NOT IN ('main', 'wish')",
+            ]
+        )
+
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
@@ -1135,6 +1159,8 @@ class NikaLedger:
             self._migrate_v10_locked()
         if version < 11:
             self._migrate_v11_locked()
+        if version < 12:
+            self._migrate_v12_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -1148,6 +1174,8 @@ class NikaLedger:
             self._migrate_v10_locked()
         if version < 11:
             self._migrate_v11_locked()
+        if version < 12:
+            self._migrate_v12_locked()
         if version < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -1413,7 +1441,7 @@ class NikaLedger:
             now,
             session_id=session_id,
         )
-        if not created.plan_taint:
+        if not created.plan_taint and str(specialist) != WISH_SPECIALIST:
             mode_row = self._conn.execute(
                 "SELECT execution_mode FROM threads WHERE thread_key = ?",
                 (envelope.thread_key,),
@@ -1428,13 +1456,18 @@ class NikaLedger:
                 )
                 created = replace(created, plan_taint=True)
         self._record_ingress_event_locked(envelope, created.task_id, now)
+        focus = (
+            None
+            if str(specialist) == WISH_SPECIALIST
+            else str(specialist)
+        )
         self._bind_active_thread_locked(
             envelope.thread_key,
             created.task_id,
             now,
             source=src,
             workspace=envelope.requested_workspace,
-            focus_specialist=str(specialist),
+            focus_specialist=focus,
         )
         return created
 
@@ -1454,6 +1487,11 @@ class NikaLedger:
                     self._get_task_locked(str(existing["task_id"])),
                 )
             specialist = _resolve_card_focus(conn, envelope, now)
+            if str(specialist) == WISH_SPECIALIST:
+                created = self._insert_ingress_locked(
+                    envelope, specialist, now=now, src=src
+                )
+                return IngressDecision(IngressAction.START_NEW, created)
             agent_row = conn.execute(
                 _LATEST_CARD_AGENT_SQL,
                 (envelope.thread_key, str(specialist)),
@@ -1660,6 +1698,98 @@ class NikaLedger:
         return await self._query_one_task(
             _LATEST_CARD_AGENT_SQL, (thread_key, specialist)
         )
+
+    async def get_latest_non_wish_card_task(
+        self, thread_key: str, *, exclude_task_id: str = ""
+    ) -> TaskRecord | None:
+        """Return the latest non-`wish` card task to seed `/wish` context."""
+
+        def _read(conn: sqlite3.Connection) -> TaskRecord | None:
+            t_row = conn.execute(
+                "SELECT focus_specialist FROM threads WHERE thread_key = ?",
+                (thread_key,),
+            ).fetchone()
+            focus = (
+                str(t_row["focus_specialist"])
+                if t_row is not None and t_row["focus_specialist"]
+                else ""
+            )
+            if focus and focus != WISH_SPECIALIST:
+                row = conn.execute(
+                    "SELECT * FROM tasks WHERE thread_key = ? "
+                    "AND specialist = ? AND kind = 'ingress' "
+                    "AND task_id != ? "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    (thread_key, focus, exclude_task_id),
+                ).fetchone()
+                if row is not None:
+                    return _row_to_task(row)
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE thread_key = ? "
+                "AND kind = 'ingress' AND specialist != ? AND task_id != ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (thread_key, WISH_SPECIALIST, exclude_task_id),
+            ).fetchone()
+            return _row_to_task(row) if row is not None else None
+
+        return await self._read_fast(_read)
+
+    async def list_unfollowed_done_wish_tasks(self) -> tuple[TaskRecord, ...]:
+        """List recent settled `wish` tasks whose main follow-up is missing."""
+        return await self._query_tasks(
+            "SELECT w.* FROM tasks w "
+            "JOIN threads th ON th.thread_key = w.thread_key "
+            "WHERE w.specialist = ? AND w.kind = 'ingress' "
+            "AND w.status = 'done' AND th.archived_at IS NULL "
+            "AND datetime(w.updated_at) >= datetime('now', '-1 day') "
+            "AND length(trim(substr(ltrim(w.prompt, "
+            "char(9) || char(10) || char(13) || ' '), 6))) > 0 "
+            "AND COALESCE(w.report_status, '') "
+            "NOT IN ('handoff', 'dispatched') "
+            "AND COALESCE(w.summary, '') != '' AND NOT EXISTS ("
+            "  SELECT 1 FROM tasks c WHERE c.parent_task_id = w.task_id "
+            "  AND c.origin_call_id = ? || w.task_id"
+            ") ORDER BY w.created_at ASC, w.rowid ASC",
+            (WISH_SPECIALIST, WISH_MISSION_PREFIX),
+        )
+
+    async def get_wish_chain_mode(self, task: TaskRecord) -> str | None:
+        """Classify a task's `/wish` ancestry as 'read_only', 'fix', or None."""
+
+        def _read(conn: sqlite3.Connection) -> str | None:
+            event_id = (task.origin_event_id or "").strip()
+            if not event_id:
+                return None
+            root = conn.execute(
+                "SELECT t.specialist, t.prompt FROM ingress_events ie "
+                "JOIN tasks t ON t.task_id = ie.task_id "
+                "WHERE ie.event_id = ?",
+                (event_id,),
+            ).fetchone()
+            if root is None:
+                root = conn.execute(
+                    "SELECT specialist, prompt FROM tasks WHERE task_id = ?",
+                    (event_id,),
+                ).fetchone()
+            if (
+                root is None
+                or str(root["specialist"]) != WISH_SPECIALIST
+                or not is_wish_prompt(str(root["prompt"]))
+            ):
+                return None
+            mission_row = conn.execute(
+                "SELECT prompt FROM tasks WHERE origin_event_id = ? "
+                "AND origin_call_id LIKE ? ORDER BY rowid ASC LIMIT 1",
+                (event_id, f"{WISH_MISSION_PREFIX}%"),
+            ).fetchone()
+            if mission_row is None:
+                return "read_only"
+            mission_prompt = str(mission_row["prompt"])
+            if wish_requests_fix(str(root["prompt"]), mission_prompt):
+                return "fix"
+            return "read_only"
+
+        return await self._read_fast(_read)
 
     async def get_active_session_task(
         self, session_id: str

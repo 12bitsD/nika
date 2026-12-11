@@ -15,10 +15,9 @@ import asyncio
 import logging
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from pathlib import Path
-from typing import Any, assert_never
+from typing import Any, assert_never, cast
 
 from nextloop import (
     AgentLoop,
@@ -27,7 +26,6 @@ from nextloop import (
     FinalMessage,
     LoopConfig,
     ModelProvider,
-    SkillError,
     ToolContext,
     ToolEffect,
     ToolExecutionMode,
@@ -106,8 +104,15 @@ from .team_ops import (
     register_team_ops,
 )
 from .tool_compact import normalize_disclosure_mode
-from .wish_mode import WishWorkflowConfig, WishWorkflowRunner
-from .wish_prompts import is_wish_prompt
+from .wish_mode import (
+    WISH_SPECIALIST,
+    WISH_USAGE_TEXT,
+    ReadOnlyToolView,
+    extract_wish_body,
+    is_wish_mission_call,
+    seed_wish_session,
+    wish_mission_call_id,
+)
 
 _COMPLETED_PREFIX_LIMIT = 256
 
@@ -174,38 +179,6 @@ MESSAGE_PEER_SPEC = ToolSpec(
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _is_within_roots(cand: Path, roots: Sequence[Path]) -> bool:
-    return cand.is_dir() and any(
-        cand == r or r in cand.parents for r in roots
-    )
-
-
-def _resolve_unrooted_workspace(raw_ws: str) -> Path | None:
-    if not raw_ws:
-        return None
-    direct = Path(raw_ws).expanduser()
-    return direct.resolve() if direct.is_dir() else None
-
-
-def _resolve_wish_workspace_path(
-    raw_ws: str, roots: Sequence[Path]
-) -> Path | None:
-    if not roots:
-        return _resolve_unrooted_workspace(raw_ws)
-    if raw_ws:
-        raw_p = Path(raw_ws).expanduser()
-        if ".." in raw_p.parts:
-            return None
-        if raw_p.is_absolute():
-            cand = raw_p.resolve()
-            return cand if _is_within_roots(cand, roots) else None
-    for r in roots:
-        cand = (r / raw_ws).resolve() if raw_ws else r
-        if _is_within_roots(cand, roots):
-            return cand
-    return None
 
 
 def _lookup_pack(
@@ -296,10 +269,12 @@ class NikaScheduler:
         self._card_sessions: dict[str, tuple[str, LiveStatusCardSession]] = {}
         self._prefixes = FrozenPrefixAssembler(deps.memory_dir)
         self._live_prefix_sessions: set[str] = set()
+        self._wish_provider: ModelProvider | None = None
+        self._wish_provider_base: ModelProvider | None = None
+        self._wish_close_tasks: set[asyncio.Task[None]] = set()
         self._completed_prefix_sessions: deque[str] = deque()
         self._control_locks: dict[str, asyncio.Lock] = {}
         self._active_dispatches: dict[str, set[str]] = {}
-        self._wish_cancels: dict[str, asyncio.Event] = {}
         self._async_watchers: set[str] = set()
         self._register_orchestration_tools()
 
@@ -328,14 +303,34 @@ class NikaScheduler:
             if oldest not in self._live_prefix_sessions:
                 self._prefixes.release(oldest)
 
+    def _retire_wish_provider(self) -> None:
+        old = self._wish_provider
+        base = self._wish_provider_base
+        self._wish_provider = None
+        self._wish_provider_base = None
+        if old is None or old is base:
+            return
+        close_fn = getattr(old, "close_overlays", None)
+        if not callable(close_fn):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(close_fn())
+        self._wish_close_tasks.add(task)
+        task.add_done_callback(self._wish_close_tasks.discard)
+
     def set_provider(self, provider: ModelProvider) -> None:
         """Swap the ModelProvider used by subsequent turns (tests/hot-swap)."""
+        self._retire_wish_provider()
         self._deps.provider = provider
 
     def set_provider_resolver(
         self, resolver: Callable[[str], ModelProvider] | None
     ) -> None:
         """Swap specialist-aware routing used by subsequent turns."""
+        self._retire_wish_provider()
         self._deps.provider_resolver = resolver
 
     def set_tool_disclosure(self, mode: str | bool) -> None:
@@ -435,7 +430,8 @@ class NikaScheduler:
 
     async def _queue_position(self, task: TaskRecord) -> int:
         if (
-            str(task.specialist) == SpecialistId.MAIN.value
+            str(task.specialist)
+            in (SpecialistId.MAIN.value, WISH_SPECIALIST)
             or task.kind == TaskKind.CONSULT
         ):
             return 1
@@ -746,10 +742,7 @@ class NikaScheduler:
         steered = await self._loop.steer(
             task.session_id, tagged, input_id=envelope.event_id
         )
-        can_activate = task.status == TaskStatus.RUNNING and (
-            not is_wish_prompt(task.prompt)
-        )
-        if not steered and can_activate:
+        if not steered and task.status == TaskStatus.RUNNING:
             steered = await self._await_loop_activation_steer(
                 task, tagged, envelope.event_id
             )
@@ -841,7 +834,7 @@ class NikaScheduler:
         else:
             allowed = pack.tools
         record_task_plan_taint(task.task_id, task.plan_taint)
-        if task.plan_taint:
+        if task.plan_taint and str(task.specialist) != WISH_SPECIALIST:
             allowed = frozenset(
                 t for t in allowed if t not in PLAN_BLOCKED_TOOLS
             ) | {"submit_plan"}
@@ -1068,9 +1061,29 @@ class NikaScheduler:
         return pack
 
     def _provider_for(self, task: TaskRecord) -> ModelProvider:
-        if self._deps.provider_resolver is not None:
-            return self._deps.provider_resolver(str(task.specialist))
-        return self._deps.provider
+        base = (
+            self._deps.provider_resolver(str(task.specialist))
+            if self._deps.provider_resolver is not None
+            else self._deps.provider
+        )
+        if str(task.specialist) == WISH_SPECIALIST:
+            if (
+                self._wish_provider is None
+                or self._wish_provider_base is not base
+            ):
+                self._retire_wish_provider()
+                with_params = getattr(base, "with_parameters", None)
+                self._wish_provider = (
+                    cast(
+                        ModelProvider,
+                        with_params({"reasoning_effort": "low"}),
+                    )
+                    if callable(with_params)
+                    else base
+                )
+                self._wish_provider_base = base
+            return self._wish_provider
+        return base
 
     async def _run_task(
         self, task: TaskRecord, input_id: str | None
@@ -1086,121 +1099,99 @@ class NikaScheduler:
         if entry is not None and entry[0] == task_id:
             self._card_sessions.pop(thread_key, None)
 
-    def _resolve_wish_workspace(self, raw_ws: str) -> Path | None:
-        roots = [r.expanduser().resolve() for r in self._deps.outbound_roots]
-        return _resolve_wish_workspace_path(raw_ws, roots)
+    async def _runtime_for_task(
+        self, task: TaskRecord, pack: SpecialistPack
+    ) -> tuple[ToolRuntime, LoopConfig]:
+        tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
+        if task.kind == TaskKind.CONSULT or str(task.specialist) in (
+            SpecialistId.MAIN.value,
+            WISH_SPECIALIST,
+        ):
+            return tools, loop_cfg
+        mode = await self._deps.ledger.get_wish_chain_mode(task)
+        if mode == "read_only":
+            return ReadOnlyToolView(tools), loop_cfg
+        return tools, loop_cfg
 
-    def _load_wish_doc_prompts(self) -> tuple[str, str]:
-        doc_pack = _lookup_pack(self._deps.packs, SpecialistId.DOC_RESEARCH)
-        if doc_pack is None:
-            return "", ""
-        doc_sp = doc_pack.loop_config.system_prompt
-        if doc_pack.skill_registry is None:
-            return doc_sp, ""
-        try:
-            return doc_sp, doc_pack.skill_registry.load("doc_craft").body
-        except SkillError:
-            return doc_sp, ""
-
-    async def _resolve_wish_config(
-        self, task: TaskRecord
-    ) -> WishWorkflowConfig:
-        thread = await self._deps.ledger.get_thread(task.thread_key)
-        raw_ws = (thread.workspace or "").strip() if thread is not None else ""
-        doc_sp, doc_craft = self._load_wish_doc_prompts()
-        return WishWorkflowConfig(
-            workspace_root=self._resolve_wish_workspace(raw_ws),
-            doc_craft_prompt=doc_craft,
-            doc_research_prompt=doc_sp,
+    async def _seed_wish_context(self, task: TaskRecord) -> None:
+        if await self._deps.store.load_surface(task.session_id):
+            return
+        source = await self._deps.ledger.get_latest_non_wish_card_task(
+            task.thread_key, exclude_task_id=task.task_id
+        )
+        if source is None:
+            return
+        await seed_wish_session(
+            self._deps.store,
+            source_session_id=source.session_id,
+            wish_session_id=task.session_id,
         )
 
-    async def _emit_wish_step(
+    async def _deliver_wish_usage(
         self,
         task: TaskRecord,
         bridge: PreviewProgressBridge | UnifiedPreviewBridge | None,
-        *,
-        step: int,
-        line: str,
     ) -> None:
-        card_b = (
-            bridge.card_bridge
-            if isinstance(bridge, UnifiedPreviewBridge)
-            else bridge
-        )
-        if card_b is not None:
-            await card_b.card.emit_progress(line)
-        if self._deps.event_bus is not None:
-            await self._deps.event_bus.emit(
-                thread_key=task.thread_key,
-                task_id=task.task_id,
-                session_id=task.session_id,
-                specialist=str(task.specialist),
-                kind="step",
-                payload={"step": step, "text": line},
-            )
-
-    async def _run_wish_turn(
-        self,
-        task: TaskRecord,
-        provider: ModelProvider,
-        bridge: PreviewProgressBridge | UnifiedPreviewBridge | None,
-    ) -> None:
-        self._runs.pop_steers(task.task_id)
-        cancel_ev, steps = asyncio.Event(), [0]
-        self._wish_cancels[task.session_id] = cancel_ev
-
-        async def _emit(line: str) -> None:
-            if cancel_ev.is_set():
-                return
-            steps[0] += 1
-            await self._emit_wish_step(task, bridge, step=steps[0], line=line)
-
         try:
-            cfg = await self._resolve_wish_config(task)
-            outcome = await WishWorkflowRunner(provider, cfg).run(
-                task.prompt,
-                session_id=task.session_id,
-                cancel=cancel_ev,
-                emit_progress=_emit,
-            )
-            if cancel_ev.is_set():
-                raise asyncio.CancelledError
-            latest = await self._deps.ledger.get_task(task.task_id)
-            if latest is None or latest.status == TaskStatus.FAILED:
-                raise asyncio.CancelledError
             await TaskDeliveryOwner(task, self._deps, bridge).deliver(
                 FinalMessage(
                     final_message_id=new_id("wish"),
                     session_id=task.session_id,
                     turn=1,
-                    step=max(1, steps[0]),
-                    content=outcome.final_text,
+                    step=1,
+                    content=WISH_USAGE_TEXT,
                 )
             )
-        except asyncio.CancelledError:
-            cancel_ev.set()
-            await self._deps.ledger.set_task_status(
-                task.task_id, TaskStatus.FAILED
-            )
-            await self._settle_cancelled_card(bridge)
-            raise
-        except Exception as exc:
-            logger.exception("Wish turn for task %s crashed", task.task_id)
-            await self._deps.ledger.set_task_status(
-                task.task_id, TaskStatus.FAILED
-            )
-            await self._notify_task_failure(
-                task.task_id, f"{type(exc).__name__}: {exc}", bridge
-            )
-            raise
         finally:
-            cancel_ev.set()
-            if self._wish_cancels.get(task.session_id) is cancel_ev:
-                self._wish_cancels.pop(task.session_id, None)
             self._bridges.pop(task.session_id, None)
-            if bridge is not None:
-                await bridge.flush()
             await self._release_turn_resources(task.session_id, task.task_id)
+
+    async def _spawn_wish_main_followup(
+        self, settled: TaskRecord, *, start: bool = True
+    ) -> None:
+        if (
+            str(settled.specialist) != WISH_SPECIALIST
+            or settled.status != TaskStatus.DONE
+            or settled.report_status == ReportStatus.HANDOFF
+            or not extract_wish_body(settled.prompt)
+        ):
+            return
+        mission = (settled.summary or "").strip()
+        if not mission:
+            return
+        reply_target = settled.reply_target or (
+            await self._deps.ledger.get_thread_reply_target(
+                settled.thread_key
+            )
+        )
+        followup = await self._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=settled.task_id,
+                origin_event_id=settled.origin_event_id or settled.task_id,
+                origin_call_id=wish_mission_call_id(settled.task_id),
+                thread_key=settled.thread_key,
+                kind=TaskKind.DISPATCH,
+                specialist=SpecialistId.MAIN,
+                depth=0,
+                prompt=(
+                    f"[wish 放大任务书]\n{mission}\n\n"
+                    f"[原始愿望]\n{settled.prompt}"
+                ),
+                reply_target=reply_target,
+            )
+        )
+        if not start or followup.status != TaskStatus.QUEUED:
+            return
+        self._transfer_live_card(settled.thread_key, followup.task_id)
+        await self._emit_focus_switch(
+            settled.thread_key,
+            followup,
+            specialist=SpecialistId.MAIN.value,
+            source="wish_mission",
+            from_specialist=WISH_SPECIALIST,
+        )
+        await self._emit_task_started(followup)
+        self._runs.ensure_task(followup)
 
     async def _run_turn(
         self, task: TaskRecord, input_id: str | None
@@ -1218,10 +1209,36 @@ class NikaScheduler:
             (task.thread_key, task.task_id, task.watch_id or "")
         )
         try:
-            if task.kind == TaskKind.INGRESS and is_wish_prompt(task.prompt):
-                await self._run_wish_turn(task, provider, bridge)
-                return
-            tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
+            if str(task.specialist) == WISH_SPECIALIST:
+                try:
+                    if not extract_wish_body(task.prompt):
+                        await self._deliver_wish_usage(task, bridge)
+                        return
+                    await self._seed_wish_context(task)
+                except Exception as exc:
+                    logger.exception(
+                        "Wish setup for task %s crashed", task.task_id
+                    )
+                    try:
+                        await self._deps.ledger.set_task_status(
+                            task.task_id, TaskStatus.FAILED
+                        )
+                        await self._notify_task_failure(
+                            task.task_id,
+                            f"{type(exc).__name__}: {exc}",
+                            bridge,
+                        )
+                    finally:
+                        self._bridges.pop(task.session_id, None)
+                        try:
+                            if bridge is not None:
+                                await bridge.flush()
+                        finally:
+                            await self._release_turn_resources(
+                                task.session_id, task.task_id
+                            )
+                    return
+            tools, loop_cfg = await self._runtime_for_task(task, pack)
             skills_block = self._skills_prompt_block(pack)
             initial_input = await self._drain_initial_prompt(task)
             ctx = TurnContext(
@@ -1246,6 +1263,7 @@ class NikaScheduler:
             )
             if latest is not None:
                 await self._spawn_handoff_target(latest)
+                await self._spawn_wish_main_followup(latest)
         finally:
             USAGE_LINEAGE.reset(lineage_token)
 
@@ -1506,6 +1524,8 @@ class NikaScheduler:
             and parent.report_status == ReportStatus.HANDOFF
         ):
             return False
+        if is_wish_mission_call(task.origin_call_id):
+            return parent.status != TaskStatus.DONE
         if str(task.origin_call_id or "").startswith("peer_reply_"):
             return parent.status not in (
                 TaskStatus.DONE,
@@ -1563,6 +1583,11 @@ class NikaScheduler:
         for child, parent in pending:
             self._track_async_watcher(parent, child)
 
+    async def _recover_wish_followups(self) -> None:
+        pending = await self._deps.ledger.list_unfollowed_done_wish_tasks()
+        for settled in pending:
+            await self._spawn_wish_main_followup(settled, start=False)
+
     async def _recover(self, *, resume_queued: bool) -> RecoverySummary:
         """Two-phase recovery: settle RUNNING tasks, then handle QUEUED."""
         initial = await self._deps.ledger.list_unfinished_tasks()
@@ -1578,6 +1603,7 @@ class NikaScheduler:
         ]
         if resume_queued:
             await self._recover_unwoken_async_replies()
+        await self._recover_wish_followups()
         redelivered = outcomes.count("redelivered")
         failed = outcomes.count("failed")
         resumed, orphans = await self._recover_queued(
@@ -2031,7 +2057,8 @@ class NikaScheduler:
 
     async def _control_switch(self, action: ControlAction) -> dict[str, Any]:
         target = action.target.strip()
-        if not target or _lookup_pack(self._deps.packs, target) is None:
+        pack = _lookup_pack(self._deps.packs, target) if target else None
+        if pack is None or pack.hidden:
             return {
                 "ok": False,
                 "action": "switch",
@@ -2166,9 +2193,6 @@ class NikaScheduler:
             return False
         await self._deps.ledger.cancel_open_card_tasks(thread_key)
         for sid in {t.session_id for t in open_tasks}:
-            wish_ev = self._wish_cancels.get(sid)
-            if wish_ev is not None:
-                wish_ev.set()
             await self._runs.cancel_session(sid)
         self._runs.wake_all()
         return True
@@ -2179,9 +2203,17 @@ class NikaScheduler:
 
     async def close(self) -> None:
         """Cancel and await all background runners during shutdown."""
-        for wish_ev in tuple(self._wish_cancels.values()):
-            wish_ev.set()
         await self._runs.close()
+        old_wish = self._wish_provider
+        self._retire_wish_provider()
+        if self._wish_close_tasks:
+            await asyncio.gather(
+                *tuple(self._wish_close_tasks), return_exceptions=True
+            )
+        elif old_wish is not None:
+            close_fn = getattr(old_wish, "close_overlays", None)
+            if callable(close_fn):
+                await close_fn()
         sessions = self._live_prefix_sessions.union(
             self._completed_prefix_sessions
         )

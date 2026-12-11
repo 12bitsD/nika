@@ -1432,7 +1432,15 @@ class FeishuAdapter:
         from .progress import specialist_label
 
         packs = getattr(deps, "packs", None) if deps is not None else None
-        roles = list(packs) if packs else ["main", "coder"]
+        roles = (
+            [
+                k
+                for k, pack in packs.items()
+                if not getattr(pack, "hidden", False)
+            ]
+            if packs
+            else ["main", "coder"]
+        )
         agents = [
             (str(r), specialist_label(str(r)), str(r) == role) for r in roles
         ]
