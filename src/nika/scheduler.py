@@ -216,6 +216,42 @@ _SKILL_EMPTY_ARGS = (
 )
 
 
+_MENTION_FILE_RE = re.compile(r"@\[file:([^\]\r\n]{1,240})\]")
+_MENTION_THREAD_RE = re.compile(
+    r"@\[thread:([^\]|\r\n]{1,160})\|([^\]\r\n]{1,120})\]"
+)
+
+
+def _clean_mention_text(raw: str, limit: int) -> str:
+    cleaned = "".join(ch for ch in raw if ch >= " " and ch != "\x7f")
+    return cleaned.replace("<", "&lt;").replace(">", "&gt;")[:limit]
+
+
+def _expand_mention_prompt(text: str) -> str:
+    """Explain @[file:...] / @[thread:...] tokens at the model boundary only."""
+    files = list(dict.fromkeys(_MENTION_FILE_RE.findall(text)))[:20]
+    threads = list(dict.fromkeys(_MENTION_THREAD_RE.findall(text)))[:10]
+    if not files and not threads:
+        return text
+    lines = [
+        "[Context mentions]",
+        "用户通过 @ 引用了以下上下文（正文中的 @[...] 为引用标记，不是文件内容）：",
+    ]
+    if files:
+        lines.append(
+            "- 工作区文件（路径相对于当前线程工作区，请按需用 read / grep 查看）："
+        )
+        lines.extend(f"  - {_clean_mention_text(f, 200)}" for f in files)
+    if threads:
+        lines.append(
+            "- 历史会话（可用 session_ctl(action='find'|'inspect') 或 search_trace 检索）："
+        )
+        lines.extend(
+            "  - " + _clean_mention_text(title.strip(), 80) for _, title in threads
+        )
+    return "\n".join(lines) + "\n\n" + text
+
+
 def _expand_skill_slash_prompt(
     text: str, pack: SpecialistPack | None
 ) -> str:
@@ -794,7 +830,9 @@ class NikaScheduler:
         self, envelope: IngressEnvelope, task: TaskRecord
     ) -> IngestOutcome:
         pack = _lookup_pack(self._deps.packs, task.specialist)
-        prompt = _expand_skill_slash_prompt(envelope.prompt, pack)
+        prompt = _expand_mention_prompt(
+            _expand_skill_slash_prompt(envelope.prompt, pack)
+        )
         tagged = f"{USER_STEER_PREFIX}\n{prompt}"
         steered = await self._loop.steer(
             task.session_id, tagged, input_id=envelope.event_id
@@ -958,7 +996,7 @@ class NikaScheduler:
 
     async def _drain_initial_prompt(self, task: TaskRecord) -> str:
         pack = _lookup_pack(self._deps.packs, task.specialist)
-        base = _expand_skill_slash_prompt(task.prompt, pack)
+        base = _expand_mention_prompt(_expand_skill_slash_prompt(task.prompt, pack))
         queued = self._runs.pop_steers(task.task_id)
         body = (
             "\n\n".join([base, *(text for _, text in queued)])

@@ -28,6 +28,13 @@ function setup(hookOverrides = {{}}) {{
     }},
   ];
   const composer = makeComposer(ComposerController, {{
+    workspaceApi: () => ({{
+      setThread() {{}},
+      fileIndex: async () => {{
+        const r = await composer.hooks.api('/api/threads/web:t1/workspace/index', {{}});
+        return r?.ok ? r.json() : null;
+      }},
+    }}),
     threads: () => threads,
     hideSlash: () => palette.hideSlash(),
     onSlashInput: (val) => palette.updateSlash(val),
@@ -37,23 +44,12 @@ function setup(hookOverrides = {{}}) {{
     }},
     api: async (url, opt) => {{
       calls.api.push({{ url, aborted: Boolean(opt?.signal?.aborted) }});
-      if (url.startsWith('/api/workspace/files')) {{
+      if (url.includes('/workspace/index')) {{
         return {{
           ok: true,
           json: async () => ({{
-            workspace_found: true,
-            files: [
-              {{
-                path: 'src/nika/composer.js',
-                ref: 'repo/src/nika/composer.js',
-                name: 'composer.js', dir: 'src/nika',
-              }},
-              {{
-                path: 'docs/设计 [v1].md',
-                ref: 'repo/docs/设计 [v1].md',
-                name: '设计 [v1].md', dir: 'docs',
-              }},
-            ],
+            available: true,
+            files: ['src/nika/composer.js', 'docs/设计 [v1].md'],
           }}),
         }};
       }}
@@ -266,7 +262,7 @@ process.stdout.write(JSON.stringify({
         "spec": "main",
         "chips": 0,
     }, out
-    assert out["once"] == "看 @[file:repo/src/nika/composer.js] ", out
+    assert out["once"] == "看 @[file:src/nika/composer.js] ", out
     want_dedup = {"value": out["once"] + "再引 ", "chips": 1}
     assert out["afterDedup"] == want_dedup, out
     assert out["afterRm"] == {"value": "看 再引 ", "chips": 0}, out
@@ -282,6 +278,13 @@ def test_debounce_abort_stale_seq_and_mutex() -> None:
 const pending = [];
 const aborted = [];
 const { composer, palette, input, calls, type } = setup({
+  workspaceApi: () => ({
+    setThread() {},
+    fileIndex: () => new Promise((resolve) => pending.push({
+      url: '/workspace/index?q=' + (composer.mention.trigger?.query || ''),
+      resolve: async (r) => { const d = r.__raw ? r.__raw : (typeof r.json === "function" ? await r.json() : r); resolve({ files: (d.files || []).map((f) => (typeof f === "string" ? f : f.ref || f.path)) }); },
+    })),
+  }),
   api: (url, opt) => {
     opt?.signal?.addEventListener('abort', () => aborted.push(url));
     return new Promise((resolve) => pending.push({ url, resolve }));
@@ -292,13 +295,14 @@ type('@co');
 type('@com');
 await tick(180);
 const fileReqs = pending.filter(
-  (p) => p.url.startsWith('/api/workspace/files')
+  (p) => p.url.includes('/workspace/index')
 );
 const afterDebounce = fileReqs.map((p) => p.url);
+void afterDebounce;
 const stalePromise = Promise.resolve({
   ok: true,
   json: async () => ({
-    files: [{ ref: 'stale.js', name: 'stale.js', dir: '' }],
+    files: [{ ref: 'stale_ne.js', name: 'stale_ne.js', dir: '' }],
   }),
 });
 for (const p of pending) { p.resolve(stalePromise); }
@@ -316,8 +320,8 @@ const fastPending = pending.filter((p) => !p.resolved);
 for (const p of fastPending) {
   p.resolve({
     ok: true,
-    json: async () => (p.url.startsWith('/api/workspace/files')
-      ? { files: [{ ref: 'fresh_com.js', name: 'fresh_com.js', dir: '' }] }
+    json: async () => (p.url.includes('/workspace/index')
+      ? { files: [{ ref: 'fresh_new.js', name: 'fresh_new.js', dir: '' }] }
       : { threads: [] }),
   });
 }
@@ -325,14 +329,14 @@ await tick(20);
 for (const p of slowPending) {
   p.resolve({
     ok: true,
-    json: async () => (p.url.startsWith('/api/workspace/files')
-      ? { files: [{ ref: 'stale.js', name: 'stale.js', dir: '' }] }
+    json: async () => (p.url.includes('/workspace/index')
+      ? { files: [{ ref: 'stale_ne.js', name: 'stale_ne.js', dir: '' }] }
       : { threads: [] }),
   });
 }
 await tick(20);
-const hasStale = composer.mention.menu.textContent.includes('stale.js');
-const hasFresh = composer.mention.menu.textContent.includes('fresh_com.js');
+const hasStale = composer.mention.menu.textContent.includes('stale_ne.js');
+const hasFresh = composer.mention.menu.textContent.includes('fresh_new.js');
 const mentionVisible = !composer.mention.menu.classList.contains('hidden');
 const slashHiddenWhenMention =
   palette.els.slashMenu.classList.contains('hidden');
