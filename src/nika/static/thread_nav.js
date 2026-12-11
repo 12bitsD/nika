@@ -411,7 +411,12 @@ export class ThreadNavigator {
       setIconText(archBtn, 'archive', label, doc);
       archBtn.title = archived ? '取消归档当前会话' : '归档当前会话';
     }
-    this.syncRunningUi(feed.activeTasks.size > 0, '');
+    if (typeof feed.syncRunning === 'function') {
+      feed.syncRunning();
+    }
+    if (!feed.activeTasks.size && !(feed.waitingTasks?.size)) {
+      this.syncRunningUi(false, '');
+    }
     this.renderLists();
   }
 

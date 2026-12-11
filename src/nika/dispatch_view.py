@@ -5,12 +5,11 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nextloop import EventType
 
 from .contracts import (
-    PeerMessageRequest,
     SpecialistId,
     TaskKind,
     TaskStatus,

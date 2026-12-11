@@ -128,6 +128,7 @@ from .wish_mode import (
 )
 
 _COMPLETED_PREFIX_LIMIT = 256
+_SYNC_DISPATCH_QUEUE_GRACE_S = 8.0
 
 SKILL_VIEW_SPEC = ToolSpec(
     name="skill_view",
@@ -636,6 +637,42 @@ class NikaScheduler:
                 detail={"specialist": next_focus},
             )
 
+    async def _detach_queued_dispatch(
+        self,
+        parent: TaskRecord,
+        child: TaskRecord,
+        *,
+        position: int,
+        reason: str,
+        overlap_notice: str = "",
+    ) -> Completed:
+        """Register async watcher, emit queued(mode=async), return ticket."""
+        self._track_async_watcher(parent, child)
+        spec = str(child.specialist)
+        await self._emit_state_sync(
+            thread_key=parent.thread_key,
+            task=child,
+            state=StateSyncState.QUEUED,
+            source="dispatch_async",
+            detail={
+                "specialist": spec,
+                "queue_position": position,
+                "mode": "async",
+                "reason": reason,
+            },
+        )
+        return Completed(
+            f"[execution_receipt: task_id={child.task_id} | specialist={spec} "
+            f"| status=queued_async | queue_position={position} "
+            f"| async_wait=true | async_fallback=true]\n"
+            f"分身 {spec} 当前在忙或受同卡审批/异步回包门禁约束（{reason}），"
+            f"本派单已自动转为后台异步排队（全局排位 #{position}），"
+            f"完成后会通过 peer_reply_{child.task_id} 自动唤醒你（同 wait=False）。\n"
+            "请勿空转轮询或重复派单；可先继续本卡其他工作，若本棒仅等此结果，"
+            "先向牢大简报排队进度后正常结束本轮（/wish 下勿调 report_task done）。"
+            f"{overlap_notice}"
+        )
+
     async def _execute_peer_message_child(
         self,
         parent: TaskRecord,
@@ -644,6 +681,27 @@ class NikaScheduler:
         call_key: str,
     ) -> Completed:
         spec_id = req.specialist
+        active_queue = await self._deps.ledger.list_specialist_active_prompts(
+            spec_id.value
+        )
+        overlap_notice = format_cross_card_overlap(
+            req, active_queue, thread_key=parent.thread_key
+        )
+        foreign_ahead = any(
+            t.thread_key != parent.thread_key for t in active_queue
+        )
+        detach_reason = ""
+        if req.wait:
+            gate = await self._deps.ledger.get_dispatch_detach_gate(
+                parent.thread_key,
+                spec_id.value,
+                exclude_task_id=parent.task_id,
+            )
+            if gate.nd_gate:
+                detach_reason = "approval_gate"
+            elif gate.open_detached_sibling:
+                detach_reason = "detached_sibling"
+        detached_upfront = bool(detach_reason)
         child = await self._deps.ledger.create_card_agent_task(
             ChildTaskSpec(
                 parent_task_id=parent.task_id,
@@ -655,11 +713,11 @@ class NikaScheduler:
                 depth=0,
                 prompt=req.render_prompt(),
                 reply_target=None,
-                async_wait=not req.wait,
+                async_wait=not req.wait or detached_upfront,
             )
         )
         rendered = req.render_prompt()
-        mode = "sync" if req.wait else "async"
+        mode = "async" if (not req.wait or detached_upfront) else "sync"
         await self._emit_task_started(
             child,
             dispatch=dispatch_preview(
@@ -687,17 +745,61 @@ class NikaScheduler:
                 f"| queue_position={position}]\n"
                 f"已加入 {spec_id.value} 的消息队列（第 {position} 位）；"
                 "完成后会自动把结果送回给你，请先继续处理其他事或直接回复牢大进展。"
+                f"{overlap_notice}"
+            )
+        if detached_upfront:
+            return await self._detach_queued_dispatch(
+                parent,
+                child,
+                position=position,
+                reason=detach_reason,
+                overlap_notice=overlap_notice,
             )
         settled: TaskRecord | None = None
+        detached = False
+        waiter = asyncio.create_task(self._runs.wait_settled(child.task_id))
         try:
-            settled = await self._runs.wait_settled(child.task_id)
-        finally:
-            await self._restore_focus_after_dispatch(
-                parent, spec_id, settled=settled
+            done, _ = await asyncio.wait(
+                {waiter}, timeout=_SYNC_DISPATCH_QUEUE_GRACE_S
             )
-        return await format_child_report_with_receipt(
+            if waiter in done:
+                settled = waiter.result()
+            else:
+                promoted = await self._deps.ledger.promote_dispatch_async(
+                    child.task_id
+                )
+                if promoted:
+                    detached = True
+                    reason = (
+                        "foreign_ahead"
+                        if foreign_ahead or position > 1
+                        else "grace_timeout"
+                    )
+                    current_pos = await self._queue_position(child)
+                    if current_pos > 0:
+                        position = current_pos
+                    return await self._detach_queued_dispatch(
+                        parent,
+                        replace(child, async_wait=True),
+                        position=position,
+                        reason=reason,
+                        overlap_notice=overlap_notice,
+                    )
+                settled = await waiter
+        finally:
+            if not waiter.done():
+                waiter.cancel()
+                await asyncio.gather(waiter, return_exceptions=True)
+            if not detached:
+                await self._restore_focus_after_dispatch(
+                    parent, spec_id, settled=settled
+                )
+        report = await format_child_report_with_receipt(
             self._deps.store, spec_id, settled
         )
+        if overlap_notice:
+            return Completed(f"{report.content}{overlap_notice}")
+        return report
 
     def _track_async_watcher(
         self, parent: TaskRecord, child: TaskRecord
@@ -731,8 +833,9 @@ class NikaScheduler:
             )
             prompt = (
                 f"[异步回包 | peer_reply_{child.task_id}]\n"
-                f"你之前通过 message_peer(wait=False) 发给 {spec_id.value} "
-                f"的排队任务（task_id={child.task_id}）已完成：\n"
+                f"你之前通过 message_peer 发给 {spec_id.value} 的异步排队任务"
+                f"（task_id={child.task_id}，含 wait=False 或忙时自动降级）"
+                f"已完成：\n"
                 f"{report.content}\n"
                 "请验收后直接向牢大交付/汇总，或推进下一棒。"
             )
