@@ -1782,9 +1782,9 @@ class NikaLedger:
                 "AND origin_call_id LIKE ? ORDER BY rowid ASC LIMIT 1",
                 (event_id, f"{WISH_MISSION_PREFIX}%"),
             ).fetchone()
-            mission_prompt = (
-                str(mission_row["prompt"]) if mission_row is not None else ""
-            )
+            if mission_row is None:
+                return "read_only"
+            mission_prompt = str(mission_row["prompt"])
             if wish_requests_fix(str(root["prompt"]), mission_prompt):
                 return "fix"
             return "read_only"

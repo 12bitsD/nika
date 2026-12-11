@@ -270,6 +270,8 @@ class NikaScheduler:
         self._prefixes = FrozenPrefixAssembler(deps.memory_dir)
         self._live_prefix_sessions: set[str] = set()
         self._wish_provider: ModelProvider | None = None
+        self._wish_provider_base: ModelProvider | None = None
+        self._wish_close_tasks: set[asyncio.Task[None]] = set()
         self._completed_prefix_sessions: deque[str] = deque()
         self._control_locks: dict[str, asyncio.Lock] = {}
         self._active_dispatches: dict[str, set[str]] = {}
@@ -301,14 +303,34 @@ class NikaScheduler:
             if oldest not in self._live_prefix_sessions:
                 self._prefixes.release(oldest)
 
+    def _retire_wish_provider(self) -> None:
+        old = self._wish_provider
+        base = self._wish_provider_base
+        self._wish_provider = None
+        self._wish_provider_base = None
+        if old is None or old is base:
+            return
+        close_fn = getattr(old, "close_overlays", None)
+        if not callable(close_fn):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(close_fn())
+        self._wish_close_tasks.add(task)
+        task.add_done_callback(self._wish_close_tasks.discard)
+
     def set_provider(self, provider: ModelProvider) -> None:
         """Swap the ModelProvider used by subsequent turns (tests/hot-swap)."""
+        self._retire_wish_provider()
         self._deps.provider = provider
 
     def set_provider_resolver(
         self, resolver: Callable[[str], ModelProvider] | None
     ) -> None:
         """Swap specialist-aware routing used by subsequent turns."""
+        self._retire_wish_provider()
         self._deps.provider_resolver = resolver
 
     def set_tool_disclosure(self, mode: str | bool) -> None:
@@ -1045,7 +1067,11 @@ class NikaScheduler:
             else self._deps.provider
         )
         if str(task.specialist) == WISH_SPECIALIST:
-            if self._wish_provider is None:
+            if (
+                self._wish_provider is None
+                or self._wish_provider_base is not base
+            ):
+                self._retire_wish_provider()
                 with_params = getattr(base, "with_parameters", None)
                 self._wish_provider = (
                     cast(
@@ -1055,6 +1081,7 @@ class NikaScheduler:
                     if callable(with_params)
                     else base
                 )
+                self._wish_provider_base = base
             return self._wish_provider
         return base
 
@@ -1192,18 +1219,24 @@ class NikaScheduler:
                     logger.exception(
                         "Wish setup for task %s crashed", task.task_id
                     )
-                    await self._deps.ledger.set_task_status(
-                        task.task_id, TaskStatus.FAILED
-                    )
-                    await self._notify_task_failure(
-                        task.task_id, f"{type(exc).__name__}: {exc}", bridge
-                    )
-                    self._bridges.pop(task.session_id, None)
-                    if bridge is not None:
-                        await bridge.flush()
-                    await self._release_turn_resources(
-                        task.session_id, task.task_id
-                    )
+                    try:
+                        await self._deps.ledger.set_task_status(
+                            task.task_id, TaskStatus.FAILED
+                        )
+                        await self._notify_task_failure(
+                            task.task_id,
+                            f"{type(exc).__name__}: {exc}",
+                            bridge,
+                        )
+                    finally:
+                        self._bridges.pop(task.session_id, None)
+                        try:
+                            if bridge is not None:
+                                await bridge.flush()
+                        finally:
+                            await self._release_turn_resources(
+                                task.session_id, task.task_id
+                            )
                     return
             tools, loop_cfg = await self._runtime_for_task(task, pack)
             skills_block = self._skills_prompt_block(pack)
@@ -2171,10 +2204,16 @@ class NikaScheduler:
     async def close(self) -> None:
         """Cancel and await all background runners during shutdown."""
         await self._runs.close()
-        close_overlays = getattr(self._wish_provider, "close_overlays", None)
-        if callable(close_overlays):
-            await close_overlays()
-        self._wish_provider = None
+        old_wish = self._wish_provider
+        self._retire_wish_provider()
+        if self._wish_close_tasks:
+            await asyncio.gather(
+                *tuple(self._wish_close_tasks), return_exceptions=True
+            )
+        elif old_wish is not None:
+            close_fn = getattr(old_wish, "close_overlays", None)
+            if callable(close_fn):
+                await close_fn()
         sessions = self._live_prefix_sessions.union(
             self._completed_prefix_sessions
         )

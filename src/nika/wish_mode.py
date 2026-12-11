@@ -42,6 +42,7 @@ _SNAPSHOT_HEADER = "[对话上下文快照 | 来自当前会话先前进展，�
 _WISH_WRITE_TOOLS = frozenset(
     {"write", "edit", "wiki_propose_or_write", "lark_full", "git_host_push"}
 )
+_READONLY_ACTIONS = {"feishu_doc": "read", "wiki": "search"}
 
 WISH_USAGE_TEXT = (
     "✨ **许愿模式（`/wish`）用法**\n"
@@ -67,7 +68,11 @@ _FIX_INTENT_RE = re.compile(
 )
 _MSG_CTX_RE = re.compile(r"\[MessageContext\]\n[\s\S]*?\n\n")
 _QUEUE_REMINDER_RE = re.compile(r"\[QueueReminder\]\n[\s\S]*?\n\n")
-_SKILLS_BLOCK_RE = re.compile(r"^Available Skills:\n(?:- [^\n]*(?:\n|$))+")
+_SKILLS_BLOCK_RE = re.compile(
+    r"^Available Skills:\n"
+    r"(?:- [^\n]*(?:\n|$)(?:[ \t]+[^\n]*(?:\n|$))*)+",
+    re.MULTILINE,
+)
 _RUNTIME_CTX_RE = re.compile(r"^\[RuntimeContext:[^\n]*\]\n?", re.MULTILINE)
 _WORKING_CTX_RE = re.compile(r"^\[WorkingContext[^\n]*\]", re.MULTILINE)
 
@@ -118,8 +123,9 @@ def wish_requests_fix(wish_prompt: str, mission_text: str = "") -> bool:
 def _is_write_call(name: str, arguments: Mapping[str, Any]) -> bool:
     if name in _WISH_WRITE_TOOLS:
         return True
-    if name == "feishu_doc":
-        return str(arguments.get("action") or "read") != "read"
+    ro_action = _READONLY_ACTIONS.get(name)
+    if ro_action is not None:
+        return str(arguments.get("action") or ro_action) != ro_action
     return False
 
 
@@ -145,12 +151,15 @@ class ReadOnlyToolView:
         for spec in self._inner.catalog():
             if spec.name in _WISH_WRITE_TOOLS:
                 continue
-            if spec.name == "feishu_doc":
+            ro_action = _READONLY_ACTIONS.get(spec.name)
+            if ro_action is not None:
                 params = dict(spec.parameters)
                 props = dict(params.get("properties") or {})
                 action = dict(props.get("action") or {})
                 if "enum" in action:
-                    action["enum"] = [a for a in action["enum"] if a == "read"]
+                    action["enum"] = [
+                        a for a in action["enum"] if a == ro_action
+                    ]
                     props["action"] = action
                     params["properties"] = props
                     spec = replace(spec, parameters=params)
