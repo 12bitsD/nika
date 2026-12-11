@@ -191,6 +191,8 @@ export class FeedView {
     this.hideBoot();
     const view = new TurnView(this.doc, key, specialist);
     view.onFork = (taskId) => this.hooks.onFork?.(taskId);
+    view.onOpenAttachment = (att) =>
+      this.hooks.codeActions?.onOpenAttachment?.(att);
     if (this.replaying) {
       view.steps.deferDom = true;
     }
@@ -634,8 +636,20 @@ export class FeedView {
 
   onStep(ev) {
     const view = this.ensureEventTurn(ev);
-    if (view.recordStep(ev.payload || {})) {
+    const payload = ev.payload || {};
+    if (view.recordStep(payload)) {
       this.markActive(ev.task_id, ev.specialist);
+    }
+    if (
+      Array.isArray(payload.tools) &&
+      payload.tools.some(
+        (t) =>
+          t &&
+          t.done === true &&
+          (t.name === 'write' || t.name === 'edit' || t.name === 'batch_edit'),
+      )
+    ) {
+      this.hooks.onToolActivity?.();
     }
   }
 
