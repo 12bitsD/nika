@@ -1159,3 +1159,153 @@ async def test_watch_three_consecutive_failures_parks_failed(
     finally:
         await sched.close()
         await storage.close()
+
+
+async def test_watch_http_target_source_patch_and_feishu_wake(
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from support import (
+        AckModelProvider,
+        build_ledger_store,
+        make_scheduler_deps,
+    )
+
+    from nika.auth import SingleUserAuth
+    from nika.contracts import ReplyKind
+    from nika.feishu import FeishuAdapter
+    from nika.http_app import HttpDaemonDeps, create_http_app
+    from nika.im_settings import ImSettings, ImSettingsStore
+    from nika.scheduler import NikaScheduler
+    from nika.schedules import ScheduleRunner
+    from nika.tools import NikaToolRuntime
+    from nika.watches import WatchRunner, register_watch_tools
+
+    storage = build_ledger_store(tmp_path / "target.db")
+    im_store = ImSettingsStore(tmp_path / "im_settings.toml")
+    im_store.save(ImSettings(home_channel_id="oc_home_1"))
+    rt = NikaToolRuntime()
+    sched = NikaScheduler(make_scheduler_deps(storage, AckModelProvider(), rt))
+    try:
+        runner = WatchRunner(storage.ledger, sched)
+        sched.watch_runner = runner
+        rt.watch_runner = runner
+        register_watch_tools(rt, storage.ledger, runner)
+        schedule_runner = ScheduleRunner(
+            storage.ledger,
+            sched.ingest,
+            owner_dm_channel="",
+            home_channel_resolver=lambda: im_store.load().home_channel_id,
+        )
+        runner.reply_target_resolver = schedule_runner.reply_target_for_watch
+        auth = SingleUserAuth.from_plaintext("pw")
+        app = create_http_app(
+            HttpDaemonDeps(
+                feishu_adapter=FeishuAdapter(
+                    scheduler=sched, allowlist=frozenset({"ou_owner"})
+                ),
+                auth=auth,
+                ledger=storage.ledger,
+                scheduler=sched,
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            unauth = await client.patch(
+                "/api/watches/watch_missing", json={"target_source": "web"}
+            )
+            assert unauth.status_code == 401
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+
+            created = await client.post(
+                "/api/watches",
+                json={"name": "web default", "goal": "stay in web"},
+            )
+            assert created.status_code == 201
+            w_web = created.json()["watch"]
+            assert w_web["target_source"] == "web"
+
+            bad_create = await client.post(
+                "/api/watches",
+                json={"name": "bad", "goal": "bad", "target_source": "slack"},
+            )
+            assert bad_create.status_code == 400
+
+            missing = await client.patch(
+                "/api/watches/watch_missing", json={"target_source": "feishu_dm"}
+            )
+            assert missing.status_code == 404
+            for invalid_target in ("slack", "cron_notify", ""):
+                bad_patch = await client.patch(
+                    f"/api/watches/{w_web['watch_id']}",
+                    json={"target_source": invalid_target},
+                )
+                assert bad_patch.status_code == 400
+
+            patched = await client.patch(
+                f"/api/watches/{w_web['watch_id']}",
+                json={"target_source": "feishu_dm"},
+            )
+            assert patched.status_code == 200
+            assert patched.json()["watch"]["target_source"] == "feishu_dm"
+
+            sched_row = await storage.ledger.create_schedule(
+                kind="cron",
+                expr="0 * * * *",
+                prompt="hourly check",
+                next_run_at=utc_now(),
+            )
+            sched_watch = await storage.ledger.get_watch_by_schedule(
+                sched_row.schedule_id
+            )
+            assert sched_watch is not None
+            sp = await client.patch(
+                f"/api/watches/{sched_watch.watch_id}",
+                json={"target_source": "web"},
+            )
+            assert sp.status_code == 200
+            assert sp.json()["watch"]["target_source"] == "web"
+            fresh_sw = await storage.ledger.get_watch(sched_watch.watch_id)
+            assert fresh_sw is not None
+            assert fresh_sw.target_source == "web"
+
+        async def _wake_and_drain(watch, reason: str):
+            task = await runner.wake_now(watch.watch_id, reason)
+            assert task is not None
+            await asyncio.wait_for(
+                sched._runs.wait_settled(task.task_id), timeout=5
+            )
+            return task
+
+        w_feishu = await storage.ledger.create_watch(
+            owner_thread_key="web:owner",
+            name="feishu watch",
+            goal="notify feishu",
+            target_source="feishu_dm",
+        )
+        t_feishu = await _wake_and_drain(w_feishu, "manual:test")
+        assert t_feishu.reply_target.kind == ReplyKind.FEISHU_CARD
+        assert t_feishu.reply_target.channel_id == "oc_home_1"
+
+        im_store.save(ImSettings(home_channel_id=""))
+        w_unbound = await storage.ledger.create_watch(
+            owner_thread_key="web:owner",
+            name="unbound feishu watch",
+            goal="degrade safely",
+            target_source="feishu_dm",
+        )
+        t_unbound = await _wake_and_drain(w_unbound, "manual:test")
+        assert t_unbound.reply_target.kind == ReplyKind.WEB_ONLY
+
+        w_plain = await storage.ledger.create_watch(
+            owner_thread_key="web:owner",
+            name="plain watch",
+            goal="web only",
+        )
+        t_plain = await _wake_and_drain(w_plain, "manual:test")
+        assert t_plain.reply_target.kind == ReplyKind.WEB_ONLY
+    finally:
+        await sched.close()
+        await storage.close()

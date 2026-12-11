@@ -1552,14 +1552,14 @@ def test_web_settings_skills_tab_switches_panels() -> None:
     assert "innerHTML" not in js
 
     out = run_web_module(
-        f"import {{ switchSettingsTab }} from '{STATIC_URI}im_settings.js';\n"
+        f"import {{ switchSettingsTab }} from '{STATIC_URI}model_settings.js';\n"
         "const hidden = (id) =>\n"
         "  fakeDoc.getElementById(id).classList.contains('hidden');\n"
         "const active = (id) =>\n"
         "  fakeDoc.getElementById(id).classList.contains('active');\n"
         "switchSettingsTab(fakeDoc, 'skills');\n"
         "const skillsShown = !hidden('skillsCfgPanel')\n"
-        "  && hidden('modelCfgBody') && hidden('imCfgPanel')\n"
+        "  && hidden('modelCfgBody')\n"
         "  && active('settingsTabSkills');\n"
         "switchSettingsTab(fakeDoc, 'model');\n"
         "const backToModel = !hidden('modelCfgBody')\n"

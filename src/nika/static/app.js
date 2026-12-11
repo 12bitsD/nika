@@ -15,8 +15,7 @@ import {
 } from './controls.js';
 import { FindBar } from './find_bar.js';
 import { hydrateIcons, setIconText } from './icons.js';
-import { ImSettingsController, switchSettingsTab } from './im_settings.js';
-import { ModelSettingsController } from './model_settings.js';
+import { ModelSettingsController, switchSettingsTab } from './model_settings.js';
 import { SkillSettingsController } from './skill_settings.js';
 import { SlashSkillCatalog, isSlashQuery } from './slash_skills.js';
 import { CommandPalette } from './palette.js';
@@ -225,6 +224,10 @@ class NikaApp {
     });
     this.dashboard = new DashboardController(doc, {
       api: this.api,
+      notify: (msg) => this.feed.appendSystem(
+        msg,
+        this.agentBar?.activeSessionId() || '',
+      ),
       isMobile: () => this.isMobile(),
       isPaletteOpen: () => this.palette.isOpen(),
       setMobilePage: (page) => this.setMobilePage(page),
@@ -318,13 +321,6 @@ class NikaApp {
       stopCurrent: () => byId(this.doc, IDS.stopBtn).click(),
       compactContext: () => this.compactContext(),
       showHelp: () => this.showHelp(),
-    });
-    this.imSettings = new ImSettingsController(this.doc, {}, {
-      api: this.api,
-      notify: (msg) => this.feed.appendSystem(
-        msg,
-        this.agentBar?.activeSessionId() || '',
-      ),
     });
     this.slashSkills = new SlashSkillCatalog({
       api: this.api,
@@ -558,13 +554,6 @@ class NikaApp {
   }
 
   openSettingsTab(tab) {
-    if (tab === 'im') {
-      switchSettingsTab(this.doc, 'im');
-      this.modelSettings.els.overlay.classList.remove('hidden');
-      this.syncInert();
-      void this.imSettings.load();
-      return;
-    }
     if (tab === 'skills') {
       switchSettingsTab(this.doc, 'skills');
       this.modelSettings.els.overlay.classList.remove('hidden');
