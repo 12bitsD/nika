@@ -66,6 +66,7 @@ export function planSlashOutcome(outcome, canApply) {
   if (outcome === 'unknown') return 'keep';
   if (outcome === 'prefill') return canApply ? 'prefill' : 'notify';
   if (outcome === 'handled') return canApply ? 'clear' : 'keep';
+  if (outcome && typeof outcome.then === 'function') return 'async';
   return 'send';
 }
 

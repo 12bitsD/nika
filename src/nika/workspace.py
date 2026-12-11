@@ -563,8 +563,15 @@ def _bash_executable() -> str:
         "Git Bash was not found; install Git for Windows or set NIKA_BASH_PATH"
     )
 
+# Git's built-in empty tree disables working-tree .gitattributes without
+# failing (unlike GIT_ATTR_SOURCE=/dev/null, which Git 2.47 rejects with
+# `fatal: bad --attr-source` on status/diff). Also blocks filter.clean RCE.
+_GIT_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 _GIT_PLAN_OVERRIDES = (
+    "--no-optional-locks",
+    "-c",
+    "core.checkStat=minimal",
     "-c",
     "core.fsmonitor=false",
     "-c",
@@ -574,8 +581,15 @@ _GIT_PLAN_OVERRIDES = (
     "-c",
     "diff.external=",
     "-c",
+    "core.sshCommand=",
+    "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
+    "log.showSignature=false",
+    "-c",
     "color.ui=false",
 )
+_GIT_TEXTCONV_SUBCOMMANDS = frozenset({"diff", "log", "show"})
 
 
 def _minimal_plan_env(clean_env: Mapping[str, str]) -> dict[str, str]:
@@ -594,14 +608,213 @@ def _minimal_plan_env(clean_env: Mapping[str, str]) -> dict[str, str]:
         "TERM": "dumb",
         "NO_COLOR": "1",
         "RG_NO_CONFIG": "1",
+        "RIPGREP_CONFIG_PATH": "",
         "GREP_OPTIONS": "",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_COUNT": "0",
         "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ATTR_SOURCE": _GIT_EMPTY_TREE,
+        "GIT_SSH_COMMAND": "",
         "GIT_PAGER": "cat",
         "PAGER": "cat",
     }
+
+
+def _has_symlink_component(anchor: Path, target: Path) -> bool:
+    if target.is_symlink():
+        return True
+    return any(p.is_symlink() for p in target.parents if p != anchor.parent)
+
+
+def _resolve_gitdir_file(cur: Path, dot_git: Path) -> Path | None:
+    try:
+        text = dot_git.read_text(encoding="utf-8", errors="replace")[:4096]
+    except OSError:
+        return None
+    first = text.splitlines()[0].strip() if text.splitlines() else ""
+    if not first.startswith("gitdir:"):
+        return None
+    raw = Path(first[len("gitdir:") :].strip())
+    resolved = (cur / raw).resolve() if not raw.is_absolute() else raw.resolve()
+    if _has_symlink_component(cur, resolved):
+        return None
+    return resolved
+
+
+def _within_git_roots(path: Path, roots: Sequence[Path]) -> bool:
+    return not roots or any(path == r or r in path.parents for r in roots)
+
+
+def _looks_like_bare_gitdir(cur: Path) -> bool:
+    return (
+        (cur / "HEAD").is_file()
+        and (cur / "objects").is_dir()
+        and (cur / "refs").exists()
+    )
+
+
+def _discover_git_dirs(
+    cwd: Path, roots: Sequence[Path]
+) -> tuple[Path | None, Path | None, str | None]:
+    """Locate (worktree_root, git_dir) without escaping allowed roots."""
+    crossed = False
+    for cur in (cwd, *cwd.parents):
+        inside = _within_git_roots(cur, roots)
+        if crossed and os.path.lexists(cur / ".git"):
+            return (
+                None,
+                None,
+                "Read-only git denied: parent repo outside allowed roots",
+            )
+        dot_git = cur / ".git"
+        if dot_git.is_symlink():
+            return None, None, "Read-only git denied: symlinked .git"
+        if dot_git.is_dir():
+            if not inside:
+                return (
+                    None,
+                    None,
+                    "Read-only git denied: parent repo outside allowed roots",
+                )
+            return cur.resolve(), dot_git.resolve(), None
+        if dot_git.is_file():
+            if not inside:
+                return (
+                    None,
+                    None,
+                    "Read-only git denied: parent repo outside allowed roots",
+                )
+            git_dir = _resolve_gitdir_file(cur, dot_git)
+            if git_dir is None:
+                return None, None, "Read-only git denied: unsafe .git file"
+            if not _within_git_roots(git_dir, roots):
+                return (
+                    None,
+                    None,
+                    "Read-only git denied: gitdir outside allowed roots",
+                )
+            return cur.resolve(), git_dir, None
+        if inside and _looks_like_bare_gitdir(cur):
+            return None, cur.resolve(), None
+        if not inside:
+            crossed = True
+    return None, None, None
+
+
+def _git_attributes_error(
+    cwd: Path,
+    git_dir: Path | None,
+    allowed_roots: Sequence[Path] = (),
+) -> str | None:
+    """Fail-closed if gitdir escapes roots or info/attributes exists."""
+    if git_dir is None:
+        return None
+    if _has_symlink_component(cwd, git_dir):
+        return "Read-only git denied: symlinked gitdir"
+    common_dir = git_dir
+    commondir = git_dir / "commondir"
+    if commondir.is_symlink():
+        return "Read-only git denied: symlinked commondir"
+    if commondir.is_file():
+        try:
+            raw = Path(commondir.read_text(encoding="utf-8").strip())
+        except OSError:
+            return "Read-only git denied: unreadable commondir"
+        common_dir = (
+            (git_dir / raw).resolve()
+            if not raw.is_absolute()
+            else raw.resolve()
+        )
+        if _has_symlink_component(git_dir, common_dir):
+            return "Read-only git denied: symlinked common dir"
+        if not _within_git_roots(common_dir, allowed_roots):
+            return "Read-only git denied: commondir outside allowed roots"
+    for base in (git_dir, common_dir):
+        info = base / "info"
+        attrs = info / "attributes"
+        if info.is_symlink() or attrs.is_symlink() or os.path.lexists(attrs):
+            return "Read-only git denied: .git/info/attributes present"
+    return None
+
+
+_GIT_TOP_PATHSPEC_RE = re.compile(r":\([^)]*\btop\b[^)]*\)")
+_GIT_SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]")
+
+
+def _bare_config_has_worktree(git_dir: Path) -> bool:
+    for cfg_name in ("config", "config.worktree"):
+        try:
+            lines = (git_dir / cfg_name).read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines()
+        except OSError:
+            continue
+        in_core = False
+        for line in lines:
+            sec = _GIT_SECTION_RE.match(line)
+            if sec:
+                in_core = sec.group(1).strip().lower() == "core"
+                continue
+            if in_core and re.match(r"^\s*worktree\s*=", line, re.IGNORECASE):
+                return True
+    return False
+
+
+def _git_subdir_pathspec_escape(sub_args: Sequence[str]) -> bool:
+    for arg in sub_args:
+        if arg.startswith(":/") or _GIT_TOP_PATHSPEC_RE.match(arg):
+            return True
+        if not arg.startswith("-") and ":" in arg and not arg.startswith(":"):
+            _, _, rel = arg.partition(":")
+            if ".." in rel.split("/"):
+                return True
+    return False
+
+
+def _git_readonly_argv(
+    argv: list[str],
+    cwd: Path,
+    allowed_roots: Sequence[Path] = (),
+) -> list[str]:
+    from .plan_mode import _split_git_subcommand
+
+    roots = tuple(r.expanduser().resolve() for r in allowed_roots)
+    resolved_cwd = cwd.expanduser().resolve()
+    worktree, git_dir, err = _discover_git_dirs(resolved_cwd, roots)
+    if err is None:
+        err = _git_attributes_error(resolved_cwd, git_dir, roots)
+    if err is not None:
+        raise PermissionError(err)
+    sub, sub_args = _split_git_subcommand(argv[1:])
+    if (
+        worktree is not None
+        and resolved_cwd != worktree
+        and _git_subdir_pathspec_escape(sub_args)
+    ):
+        raise PermissionError(
+            "Read-only git denied: top-level pathspec from subdirectory"
+        )
+    extra = (
+        ("--no-textconv", "--no-ext-diff")
+        if sub in _GIT_TEXTCONV_SUBCOMMANDS
+        else ()
+    )
+    # `-c core.worktree=...` is overridden by .git/config; --work-tree wins.
+    # Bare repos must stay bare: --work-tree=/dev/null flips is_bare to false,
+    # while a poisoned core.worktree in config overrides -c core.bare=true.
+    pin: tuple[str, ...]
+    if worktree is not None:
+        pin = ("-c", "core.bare=false", f"--work-tree={worktree}")
+    else:
+        if git_dir is not None and _bare_config_has_worktree(git_dir):
+            raise PermissionError(
+                "Read-only git denied: bare repo configures core.worktree"
+            )
+        pin = ("-c", "core.bare=true")
+    return [argv[0], *_GIT_PLAN_OVERRIDES, *pin, sub, *extra, *sub_args]
 
 
 async def run_plan_readonly_command(
@@ -609,16 +822,29 @@ async def run_plan_readonly_command(
     cwd: Path,
     clean_env: Mapping[str, str],
     limit: _BashLimit,
+    *,
+    allowed_roots: Sequence[Path] = (),
+    scratch_roots: Sequence[Path] = (),
 ) -> ToolOutcome:
     """Execute a Plan-Mode read-only command WITHOUT invoking any shell."""
-    from .plan_mode import classify_plan_bash
+    from .plan_mode import classify_plan_bash, validate_readonly_operands
 
     allowed, reason = classify_plan_bash(command)
     if not allowed:
         return Completed(reason, is_error=True)
     argv = shlex.split(command, posix=True)
+    if allowed_roots and not validate_readonly_operands(
+        argv, cwd, allowed_roots, scratch_roots
+    ):
+        return Completed(
+            "Read-only bash path escapes allowed workspace roots",
+            is_error=True,
+        )
     if argv and argv[0].rsplit("/", 1)[-1] == "git":
-        argv = [argv[0], *_GIT_PLAN_OVERRIDES, *argv[1:]]
+        try:
+            argv = _git_readonly_argv(argv, cwd, allowed_roots)
+        except PermissionError as exc:
+            return Completed(str(exc), is_error=True)
     env = _minimal_plan_env(clean_env)
     result = await run_bounded_process(
         argv,
@@ -854,9 +1080,89 @@ class _WorkspaceToolSet:
         )
         return await self._device_link.exec_remote(req, ctx.cancel)
 
+    async def _readonly_bash(
+        self, args: Mapping[str, Any], ctx: ToolContext, raw_cwd: str
+    ) -> ToolOutcome:
+        from .plan_mode import (
+            check_readonly_bash,
+            readonly_bash_roots,
+            resolve_readonly_bash_cwd,
+        )
+
+        ok, reason = await check_readonly_bash(
+            self._runtime, args, ctx.session_id
+        )
+        if not ok:
+            return Completed(reason, is_error=True)
+        roots = readonly_bash_roots(self._runtime, ctx.session_id)
+        cwd = resolve_readonly_bash_cwd(raw_cwd, roots)
+        if not cwd.is_dir():
+            return Completed(f"cwd is not a directory: {cwd}", is_error=True)
+        timeout = _local_bash_timeout(args.get("timeout_seconds"))
+        limit = _BashLimit(cancel=ctx.cancel, timeout=timeout)
+        scratch = tuple(
+            r.expanduser().resolve() for r in self._mount.scratch_roots
+        )
+        env = self._env
+        ledger = self._runtime.watch_ledger or self._runtime.plan_ledger
+        watch_autonomy = ""
+        if ledger is not None:
+            from .watch_guard import resolve_session_watch
+
+            _, watch_autonomy = await resolve_session_watch(
+                ledger, self._runtime, ctx.session_id
+            )
+        if watch_autonomy in ("read_only", "pr_only"):
+            import tempfile
+
+            from .watch_guard import isolated_watch_env
+
+            with tempfile.TemporaryDirectory(
+                prefix="nika-watch-gh-"
+            ) as gh_dir:
+                env = isolated_watch_env(self._env, gh_dir)
+                return await run_plan_readonly_command(
+                    str(args["command"]),
+                    cwd,
+                    env,
+                    limit,
+                    allowed_roots=roots,
+                    scratch_roots=scratch,
+                )
+        return await run_plan_readonly_command(
+            str(args["command"]),
+            cwd,
+            env,
+            limit,
+            allowed_roots=roots,
+            scratch_roots=scratch,
+        )
+
     async def bash(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> ToolOutcome:
+        from .btw_mode import is_btw_session
+        from .plan_mode import is_session_in_plan
+        from .watch_guard import resolve_session_watch
+
+        ledger = self._runtime.watch_ledger or self._runtime.plan_ledger
+        watch_autonomy = ""
+        in_plan = False
+        if ledger is not None:
+            _, watch_autonomy = await resolve_session_watch(
+                ledger, self._runtime, ctx.session_id
+            )
+            in_plan = await is_session_in_plan(
+                ledger, self._runtime, ctx.session_id
+            )
+        readonly = (
+            watch_autonomy == "read_only"
+            or in_plan
+            or is_btw_session(ctx.session_id)
+        )
+        raw_cwd = str(args.get("cwd") or "").strip()
+        if readonly:
+            return await self._readonly_bash(args, ctx, raw_cwd)
         device = str(args.get("device") or "").strip()
         if device and device != "local":
             return await self._bash_remote(device, args, ctx)
@@ -867,41 +1173,21 @@ class _WorkspaceToolSet:
                 is_error=True,
             )
         timeout = _local_bash_timeout(args.get("timeout_seconds"))
-        raw_cwd = str(args.get("cwd") or "").strip()
         cwd = await asyncio.to_thread(_resolve_bash_cwd, raw_cwd)
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
         limit = _BashLimit(cancel=ctx.cancel, timeout=timeout)
-        ledger = getattr(self._runtime, "watch_ledger", None) or getattr(
-            self._runtime, "plan_ledger", None
-        )
-        if ledger is not None:
+        if watch_autonomy == "pr_only":
             import tempfile
 
-            from .plan_mode import is_session_in_plan
-            from .watch_guard import isolated_watch_env, resolve_session_watch
+            from .watch_guard import isolated_watch_env
 
-            _, watch_autonomy = await resolve_session_watch(
-                ledger, self._runtime, ctx.session_id
-            )
-            readonly = watch_autonomy == "read_only" or await is_session_in_plan(
-                ledger, self._runtime, ctx.session_id
-            )
-            if watch_autonomy in ("read_only", "pr_only"):
-                with tempfile.TemporaryDirectory(
-                    prefix="nika-watch-gh-"
-                ) as gh_dir:
-                    env = isolated_watch_env(self._env, gh_dir)
-                    if readonly:
-                        return await run_plan_readonly_command(
-                            str(args["command"]), cwd, env, limit
-                        )
-                    return await _run_bash_command(
-                        str(args["command"]), cwd, env, limit
-                    )
-            if readonly:
-                return await run_plan_readonly_command(
-                    str(args["command"]), cwd, self._env, limit
+            with tempfile.TemporaryDirectory(
+                prefix="nika-watch-gh-"
+            ) as gh_dir:
+                env = isolated_watch_env(self._env, gh_dir)
+                return await _run_bash_command(
+                    str(args["command"]), cwd, env, limit
                 )
         return await _run_bash_command(
             str(args["command"]), cwd, self._env, limit
@@ -919,6 +1205,7 @@ def register_workspace_tools(
     clean_env = _sanitize_env(
         base_env if base_env is not None else {"PATH": "/usr/bin:/bin"}
     )
+    runtime.workspace_mount = mount
     toolset = _WorkspaceToolSet(runtime, mount, clean_env, device_link)
     fs_roles = ["coder", "top_talent"]
     read_roles = ["main", "coder", "doc_research", "eval", "top_talent"]

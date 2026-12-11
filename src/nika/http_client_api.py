@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -18,6 +19,12 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from .attachments import AttachmentStore
+from .btw_mode import (
+    BtwBusyError,
+    BtwClosedError,
+    BtwHandle,
+    is_btw_prompt,
+)
 from .context_meter import (
     CONTEXT_METERS,
     DEFAULT_METER_RESERVE,
@@ -319,11 +326,32 @@ def _web_envelope(
     )
 
 
+async def _btw_sse_stream(
+    request: Request, handle: BtwHandle
+) -> AsyncIterator[bytes]:
+    try:
+        while not await request.is_disconnected():
+            try:
+                item = await asyncio.wait_for(handle.events.get(), timeout=1.0)
+            except TimeoutError:
+                yield b": ping\n\n"
+                continue
+            if item is None:
+                break
+            event = str(item.get("event") or "message")
+            payload = json.dumps(item, ensure_ascii=False)
+            yield f"event: {event}\ndata: {payload}\n\n".encode()
+    finally:
+        handle.cancel()
+
+
 async def _dispatch_web_message(
     deps: HttpDaemonDeps, tk: str, payload: Mapping[str, Any]
 ) -> Response:
     assert deps.scheduler is not None
     text = _str_field(payload, "text")
+    if is_btw_prompt(text):
+        return JSONResponse({"error": "use_btw_endpoint"}, status_code=400)
     refs, attachment_error = _resolve_message_attachments(
         deps, text, payload.get("attachment_ids")
     )
@@ -888,6 +916,52 @@ class ClientThreadApi:
             return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
         return await _dispatch_web_message(
             deps, str(request.path_params["thread_key"]), payload
+        )
+
+    async def post_btw(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.scheduler is None:
+            return JSONResponse(
+                {"error": "scheduler_unavailable"}, status_code=503
+            )
+        raw_body, within_limit = await _read_bounded_body(
+            request, _MAX_CLIENT_JSON_BYTES
+        )
+        if not within_limit:
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
+        payload, ok = _parse_json_object(raw_body)
+        if not ok:
+            return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
+        tk = str(request.path_params["thread_key"])
+        text = _str_field(payload, "text")
+        if not text:
+            return JSONResponse(
+                {"error": "empty_btw_question"}, status_code=400
+            )
+        try:
+            handle = await deps.scheduler.start_btw(
+                thread_key=tk, question=text
+            )
+        except BtwBusyError:
+            return JSONResponse(
+                {"error": "btw_concurrency_limit"}, status_code=429
+            )
+        except BtwClosedError:
+            return JSONResponse(
+                {"error": "scheduler_closed"}, status_code=503
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return StreamingResponse(
+            _btw_sse_stream(request, handle),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": CACHE_NO_CACHE,
+                "X-Accel-Buffering": "no",
+            },
         )
 
     async def put_thread_title(self, request: Request) -> Response:
@@ -1719,6 +1793,11 @@ class ClientThreadApi:
             Route(
                 "/api/threads/{thread_key:path}/messages",
                 self.post_message,
+                methods=["POST"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/btw",
+                self.post_btw,
                 methods=["POST"],
             ),
             Route(
