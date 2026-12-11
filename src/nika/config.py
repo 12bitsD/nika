@@ -15,7 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .model_catalog import DEFAULT_CONTEXT_WINDOW
+from .model_catalog import DEFAULT_CONTEXT_WINDOW, normalize_max_output_tokens
 from .tool_compact import normalize_disclosure_mode
 
 
@@ -69,9 +69,13 @@ DEFAULT_ATTACHMENT_TTL_DAYS = 14
 DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS = 30
 DEFAULT_ASR_MODEL_ID = "whisper-1"
 DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS = 24
-DEFAULT_MAX_TOKENS = 16_384
+# Fixed output budget for standalone eval runners; daemon providers scale
+# per model via default_max_output_tokens() up to DEFAULT_MAX_OUTPUT_TOKENS.
+DEFAULT_EVAL_MAX_TOKENS = 16_384
+DEFAULT_MAX_TOKENS = DEFAULT_EVAL_MAX_TOKENS
 DEFAULT_MIN_OUTPUT_TOKENS = 4_096
 DEFAULT_MAX_OUTPUT_TOKENS = 65_536
+DEFAULT_LOOP_OUTPUT_RESERVE = 8_192
 
 
 def default_max_output_tokens(context_window: int) -> int:
@@ -81,6 +85,13 @@ def default_max_output_tokens(context_window: int) -> int:
         DEFAULT_MAX_OUTPUT_TOKENS,
         max(DEFAULT_MIN_OUTPUT_TOKENS, window // 4),
     )
+
+
+def default_loop_output_reserve(context_window: int) -> int:
+    """Keep compaction reserve modest (<=8K, ~1/8 window) on small models."""
+    window = max(1, int(context_window))
+    floor = min(2_048, window // 2)
+    return min(DEFAULT_LOOP_OUTPUT_RESERVE, max(floor, window // 8))
 DEFAULT_MODEL_ALIAS = "fast"
 DEFAULT_LARK_CLI_CONFIG = Path("~/.lark-cli/config.json")
 DEFAULT_DEVICE_LINK_BINARY = "dl"
@@ -348,18 +359,6 @@ def _parse_providers(raw: Mapping[str, Any]) -> dict[str, ProviderEntry]:
     }
 
 
-def _optional_max_output_tokens(raw: Mapping[str, Any]) -> int | None:
-    value = raw.get("max_output_tokens")
-    if value is None or value == "":
-        return None
-    if isinstance(value, bool):
-        raise ValueError("max_output_tokens must be a positive integer")
-    number = int(value)
-    if number < 1:
-        raise ValueError("max_output_tokens must be a positive integer")
-    return number
-
-
 def _parse_models(raw: Mapping[str, Any]) -> dict[str, ModelEntry]:
     d = ModelEntry(alias="", provider="", model_id="")
     return {
@@ -381,7 +380,9 @@ def _parse_models(raw: Mapping[str, Any]) -> dict[str, ModelEntry]:
                     cfg.get("context_size", d.context_window),
                 )
             ),
-            max_output_tokens=_optional_max_output_tokens(cfg),
+            max_output_tokens=normalize_max_output_tokens(
+                cfg.get("max_output_tokens")
+            ),
         )
         for alias, cfg in raw.items()
         if isinstance(cfg, Mapping)

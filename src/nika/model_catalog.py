@@ -59,12 +59,20 @@ def normalize_context_window(value: Any) -> int:
     return window
 
 
-def _normalize_max_output_tokens(value: Any) -> int | None:
+def normalize_max_output_tokens(value: Any) -> int | None:
+    """Validate an optional positive integer output-token cap."""
     if value is None or value == "":
         return None
     if isinstance(value, bool):
         raise ValueError("max_output_tokens must be a positive integer")
-    number = int(value)
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError("max_output_tokens must be a positive integer")
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "max_output_tokens must be a positive integer"
+        ) from exc
     if number < 1:
         raise ValueError("max_output_tokens must be a positive integer")
     return number
@@ -95,7 +103,7 @@ def validate_catalog_entry(entry: CatalogEntry) -> CatalogEntry:
         input_cost_per_1m=max(0.0, float(entry.input_cost_per_1m)),
         output_cost_per_1m=max(0.0, float(entry.output_cost_per_1m)),
         context_window=normalize_context_window(entry.context_window),
-        max_output_tokens=_normalize_max_output_tokens(
+        max_output_tokens=normalize_max_output_tokens(
             entry.max_output_tokens
         ),
     )
