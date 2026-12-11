@@ -750,6 +750,21 @@ class SkillAdmin:
                 "skills": skills,
             }
 
+    def available_for_role(self, role: str) -> dict[str, Any]:
+        """Return the active skill summaries visible to ``role``."""
+        with self._lock:
+            pack = self._require_role(role)
+            registry = pack.skill_registry
+            specs = registry.list() if registry is not None else ()
+            return {
+                "ok": True,
+                "role": role,
+                "skills": [
+                    {"name": s.name, "description": s.description}
+                    for s in specs
+                ],
+            }
+
     def _require_store(self) -> SkillConfigStore:
         if self._store is None:
             raise ValueError("User skill home_dir is not configured")

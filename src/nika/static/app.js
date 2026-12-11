@@ -16,6 +16,7 @@ import { hydrateIcons, setIconText } from './icons.js';
 import { ImSettingsController, switchSettingsTab } from './im_settings.js';
 import { ModelSettingsController } from './model_settings.js';
 import { SkillSettingsController } from './skill_settings.js';
+import { SlashSkillCatalog, isSlashQuery } from './slash_skills.js';
 import { CommandPalette } from './palette.js';
 import { bindWorkspacePathLinks } from './path_links.js';
 import { PromptNavigator } from './prompt_nav.js';
@@ -85,6 +86,7 @@ class NikaApp {
       onFork: (taskId) => this.nav.forkThread(this.nav.curThread, taskId),
       onResume: () => this.actions.runControl({ action: 'resume' }, '续跑'),
       onSettled: () => {
+        this.slashSkills?.invalidate();
         this.nav.refresh();
         this.wsDrawer?.onTurnActivity();
       },
@@ -133,9 +135,15 @@ class NikaApp {
           });
         }
         this.composer.setSpecialist(spec);
+        this.slashSkills?.list();
         const input = byId(doc, 'msgInput');
         if (input) {
           input.placeholder = '向 ' + spec + ' 发送消息… 输入 / 查看命令';
+          if (isSlashQuery(input.value)) {
+            this.palette?.updateSlash(input.value);
+          } else {
+            this.palette?.hideSlash();
+          }
         }
         this.feed.applyFilter();
         this.feed.syncRunning();
@@ -257,8 +265,22 @@ class NikaApp {
         this.agentBar?.activeSessionId() || '',
       ),
     });
+    this.slashSkills = new SlashSkillCatalog({
+      api: this.api,
+      getRole: () => this.composer.specialist || 'main',
+      onUpdated: (role) => {
+        if (role !== (this.composer?.specialist || 'main')) {
+          return;
+        }
+        const v = this.composer?.input?.value || '';
+        if (isSlashQuery(v)) {
+          this.palette?.updateSlash(v);
+        }
+      },
+    });
     this.skillSettings = new SkillSettingsController(this.doc, {}, {
       api: this.api,
+      onChanged: () => this.slashSkills?.invalidate(),
     });
     this.modelSettings = new ModelSettingsController(this.doc, {}, {
       api: this.api,
@@ -374,6 +396,7 @@ class NikaApp {
     void this.nav.refresh();
     void this.loadStatus();
     void this.syncModelChip();
+    this.slashSkills?.list();
     this.nav.open(this.nav.curThread);
     this.composer.focus();
   }

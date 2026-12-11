@@ -489,6 +489,7 @@ async def serve_async(
                         spec.repo / "skills",
                         cfg.runtime.home_dir / "skills",
                     ),
+                    skill_admin=configured.skill_admin,
                 )
             )
             from ..watches import WatchRunner

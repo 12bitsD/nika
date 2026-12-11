@@ -1,3 +1,4 @@
+import { RESERVED_SLASH_NAMES, SKILL_NAME_RE } from './slash_skills.js';
 import { AGENTS, THEMES } from './store.js';
 
 function isPathLike(name) {
@@ -48,6 +49,14 @@ export class SlashCommandRouter {
     if (found) {
       found.run();
       return 'handled';
+    }
+    const skillName = name.slice(1);
+    if (
+      SKILL_NAME_RE.test(skillName) &&
+      !RESERVED_SLASH_NAMES.has(skillName) &&
+      this.hooks.slashSkills?.()?.some((s) => s.name === skillName)
+    ) {
+      return false;
     }
     if (isPathLike(name)) {
       return false;

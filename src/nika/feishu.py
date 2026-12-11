@@ -1408,6 +1408,7 @@ class FeishuAdapter:
             ledger=deps.ledger if deps is not None else None,
             im_settings_store=self._im_settings_store,
             chat_id=chat_id,
+            skill_admin=getattr(deps, "skill_admin", None),
         )
         if reply is None:
             return text == "/stop"

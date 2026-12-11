@@ -51,6 +51,18 @@ class SkillSettingsApi:
         payload = await asyncio.to_thread(admin.snapshot)
         return JSONResponse(payload)
 
+    async def get_available_skills(self, request: Request) -> Response:
+        admin, err = self._guard(request)
+        if err is not None or admin is None:
+            return err or JSONResponse({"ok": False}, status_code=503)
+        role = request.query_params.get("role", "").strip() or "main"
+        try:
+            payload = await asyncio.to_thread(admin.available_for_role, role)
+        except ValueError as exc:
+            msg = _redact_text(str(exc), admin.home_dir)
+            return JSONResponse({"ok": False, "error": msg}, status_code=400)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
     async def post_toggle(self, request: Request) -> Response:
         admin, err = self._guard(request)
         if err is not None or admin is None:
@@ -120,5 +132,10 @@ class SkillSettingsApi:
     def routes(self) -> list[Route]:
         return [
             Route("/api/skills", self.get_skills, methods=["GET"]),
+            Route(
+                "/api/skills/available",
+                self.get_available_skills,
+                methods=["GET"],
+            ),
             Route("/api/skills/toggle", self.post_toggle, methods=["POST"]),
         ]
