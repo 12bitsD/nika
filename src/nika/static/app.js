@@ -783,6 +783,8 @@ class NikaApp {
     } else if (target?.snippet) {
       this.wsDrawer.openSnippet(target.snippet);
     }
+  }
+
   canOpenFind() {
     const doc = this.doc;
     if (this.palette.isOpen() || this.dashboard.isOpen()) {
