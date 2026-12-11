@@ -1,4 +1,4 @@
-import { STARTERS, sourceLabel } from './store.js';
+import { STARTERS, formatTime, sourceLabel } from './store.js';
 
 export function fuzzyPathScore(query, path) {
   const q = String(query || '').trim().toLowerCase();
@@ -75,6 +75,9 @@ export function buildSlashDefinitions(actions) {
       cmd: '/files',
       desc: '搜索工作区文件 (⌘P)',
       run: () => actions.openPalette('files'),
+      cmd: '/search',
+      desc: '全局搜索消息与工具输出',
+      run: () => actions.openPalette('search'),
     },
     {
       cmd: '/theme',
@@ -112,6 +115,12 @@ export function buildRootCommands(getContext, actions) {
   const archLabel = ctx.showArchived ? '隐藏已归档会话' : '显示已归档会话';
   return [
     { section: '命令', label: '新建会话', hint: '/new', run: actions.newSession },
+    {
+      section: '命令',
+      label: '全局搜索消息内容…',
+      hint: '全文 / 工具输出',
+      run: () => actions.openPalette('search'),
+    },
     { label: '切换计划模式', hint: '/plan', run: actions.togglePlanMode },
     { label: '打开看板', hint: '/dashboard', run: actions.openDashboard },
     { label: '许愿模式', hint: '/wish', run: actions.startWish },
@@ -201,6 +210,30 @@ export function buildSessionPaletteItems(
       run: () => {
         onSelect(t.thread_key);
       },
+    };
+  });
+}
+
+const SEARCH_KIND_LABELS = {
+  user: '提问',
+  assistant: '回复',
+  final: '回复',
+  tool_call: '工具调用',
+  tool_result: '工具输出',
+};
+
+export function buildSearchPaletteItems(hits, query, onPick) {
+  return (hits || []).map((hit) => {
+    const kindLabel = SEARCH_KIND_LABELS[hit.kind] || hit.kind || '消息';
+    const spec = hit.specialist || 'main';
+    const title = hit.thread_title || hit.thread_key || '';
+    return {
+      label: `[${spec} · ${kindLabel}] ${title}`,
+      snippet: hit.snippet || '',
+      hl_start: hit.hl_start,
+      hl_end: hit.hl_end,
+      hint: formatTime(hit.occurred_at),
+      run: () => onPick(hit, query),
     };
   });
 }

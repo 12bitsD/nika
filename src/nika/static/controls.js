@@ -214,6 +214,14 @@ function isPaletteShortcut(event) {
   return (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k';
 }
 
+export function isFindShortcut(event) {
+  return (
+    (event.metaKey || event.ctrlKey) &&
+    !event.altKey &&
+    event.key.toLowerCase() === 'f'
+  );
+}
+
 function isApproveShortcut(event) {
   return (event.metaKey || event.ctrlKey) && event.key === 'Enter';
 }
@@ -257,7 +265,11 @@ export function bindGlobalUi(doc, win, handlers) {
   bindDropZone(doc, appView, handlers.onDropFiles);
   doc.addEventListener('keydown', (e) => {
     const appVisible = !appView().classList.contains('hidden');
-    if (!appVisible) {
+    if (!appVisible || isImeComposing(e)) {
+      return;
+    }
+    if (isFindShortcut(e) && handlers.onOpenFind?.()) {
+      e.preventDefault();
       return;
     }
     if (isFilePaletteShortcut(e)) {

@@ -207,6 +207,7 @@ _RESERVED_SLASH_NAMES = frozenset({
     "set-home",
     "plan",
     "files",
+    "search",
     "archive",
     "help",
     "theme",
@@ -369,7 +370,26 @@ class NikaScheduler:
         self._control_locks: dict[str, asyncio.Lock] = {}
         self._active_dispatches: dict[str, set[str]] = {}
         self._async_watchers: set[str] = set()
+        self._search_index_task: asyncio.Task[None] | None = None
         self._register_orchestration_tools()
+
+    def _kick_search_index(self) -> None:
+        existing = self._search_index_task
+        if existing is not None and not existing.done():
+            return
+        self._search_index_task = asyncio.create_task(
+            self._index_recent_turn()
+        )
+
+    async def _index_recent_turn(self) -> None:
+        try:
+            for _ in range(4):
+                n = await self._deps.ledger.index_search_backlog(max_rows=150)
+                if n < 150:
+                    break
+                await asyncio.sleep(0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Turn-end search indexing failed: %s", exc)
 
     @property
     def active_tasks(self) -> tuple[asyncio.Task[None], ...]:
@@ -1457,6 +1477,7 @@ class NikaScheduler:
             self._deps.runtime.cleanup_session(session_id)
         else:
             self._deps.runtime.cleanup_execution(session_id)
+        self._kick_search_index()
 
     async def _settle_cancelled_card(
         self, bridge: PreviewProgressBridge | UnifiedPreviewBridge | None
@@ -2596,6 +2617,10 @@ class NikaScheduler:
 
     async def close(self) -> None:
         """Cancel and await all background runners during shutdown."""
+        if self._search_index_task is not None:
+            self._search_index_task.cancel()
+            await asyncio.gather(self._search_index_task, return_exceptions=True)
+            self._search_index_task = None
         await self._runs.close()
         old_wish = self._wish_provider
         self._retire_wish_provider()

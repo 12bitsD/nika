@@ -34,7 +34,9 @@ from nextloop import (
 from nextloop.events.codec import message_to_data
 from support import (
     REPO_ROOT,
+    chat_message_payload,
     init_git_repo,
+    record_session_turn,
     seed_dreamed_db,
     wait_for_condition,
     write_minimal_config,
@@ -533,13 +535,22 @@ async def test_two_stage_safe_purge_and_search_trace(tmp_path: Path) -> None:
             ],
         )
         await ledger.settle_delivered(dec.task.task_id, "fm_p1", "Deployed.")
-        await ledger.upsert_trace_fts(
-            session_id=sid,
-            thread_key="web:purge_me",
-            source="web",
-            specialist="main",
-            content="Deploy quantum router finished successfully",
+        await record_session_turn(
+            store,
+            sid,
+            1,
+            [
+                (
+                    EventType.ASSISTANT_MESSAGE,
+                    1,
+                    chat_message_payload(
+                        "assistant",
+                        "Deploy quantum router finished successfully",
+                    ),
+                )
+            ],
         )
+        await ledger.index_search_backlog()
         await ledger.append_output_event(
             thread_key="web:purge_me",
             task_id=dec.task.task_id,
@@ -570,7 +581,7 @@ async def test_two_stage_safe_purge_and_search_trace(tmp_path: Path) -> None:
         assert purged == ["web:purge_me"]
         assert sid not in await store.session_ids()
         assert await ledger.list_output_events("web:purge_me") == ()
-        assert await ledger.search_trace_fts("quantum") == ()
+        assert await ledger.search_messages("quantum") == ([], False)
         assert not (attachments.root / sid).exists()
         thread_upload_dir = (
             attachments.root / Path(thread_upload.local_path).parent
@@ -1106,11 +1117,12 @@ async def test_runtime_awareness_and_delivery_use_thread_metadata(
         assert thread is not None
         assert thread.source == "feishu_comment"
         assert thread.workspace == "workspace-alpha"
-        hits = await ledger.search_trace_fts(
+        await ledger.index_search_backlog()
+        hits, _ = await ledger.search_messages(
             "metadata", source="feishu_comment"
         )
-        assert len(hits) == 1
-        assert hits[0].session_id == task.session_id
+        assert {h.kind for h in hits} == {"user", "assistant"}
+        assert all(h.session_id == task.session_id for h in hits)
     finally:
         await sched.close()
         store.close()

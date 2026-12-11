@@ -3,7 +3,7 @@
 Spec / Ownership:
 - Owns atomic ingress dedupe, per-thread active_task_id exclusivity, child
   task idempotency (consult_peer unique index), atomic handoff creation,
-  schema migrations (user_version=7), output_events, trace_search_fts,
+  schema migrations (user_version=13), output_events, search_docs/FTS5,
   schedules, and usage_stats.
 - Never mutates nextloop-owned internal tables (session_events/session_writers).
 """
@@ -67,6 +67,9 @@ from .ledger_records import (
     ScheduleRecord as ScheduleRecord,
 )
 from .ledger_records import (
+    SearchHit as SearchHit,
+)
+from .ledger_records import (
     SettlePolicy as SettlePolicy,
 )
 from .ledger_records import (
@@ -80,9 +83,6 @@ from .ledger_records import (
 )
 from .ledger_records import (
     ThreadTitleMatch as ThreadTitleMatch,
-)
-from .ledger_records import (
-    TraceHit as TraceHit,
 )
 from .ledger_records import (
     WatchEventRecord as WatchEventRecord,
@@ -109,6 +109,13 @@ from .ledger_records import (
     truncate_thread_title,
 )
 from .models import UsageEvent
+from .search_index import (
+    SEARCH_SCHEMA_SQL,
+    clean_query,
+    index_search_backlog_locked_conn,
+    query_search_docs,
+    search_backlog_size,
+)
 from .watch_expr import validate_expr
 from .watch_fsm import (
     TERMINAL_WATCH_STATES as _WATCH_TERMINAL_STATES,
@@ -272,15 +279,7 @@ CREATE INDEX IF NOT EXISTS tasks_async_unwoken_idx
     WHERE async_wait = 1 AND kind = 'dispatch'
     AND reply_delivered_at IS NULL;
 
-CREATE VIRTUAL TABLE IF NOT EXISTS trace_search_fts USING fts5(
-    task_id UNINDEXED,
-    session_id UNINDEXED,
-    thread_key UNINDEXED,
-    source UNINDEXED,
-    specialist UNINDEXED,
-    occurred_at UNINDEXED,
-    content
-);
+{SEARCH_SCHEMA_SQL}
 
 CREATE TABLE IF NOT EXISTS output_events (
     seq          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1124,6 +1123,14 @@ class NikaLedger:
             ]
         )
 
+    def _migrate_v13_locked(self) -> None:
+        self._conn.executescript(SEARCH_SCHEMA_SQL)
+        self._conn.execute("DROP TABLE IF EXISTS trace_search_fts")
+        self._conn.execute(
+            "INSERT OR IGNORE INTO search_index_state(k, v) "
+            "VALUES ('session_events_rowid', 0)"
+        )
+
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
@@ -1162,6 +1169,8 @@ class NikaLedger:
             self._migrate_v11_locked()
         if version < 12:
             self._migrate_v12_locked()
+        if version < 13:
+            self._migrate_v13_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -1177,6 +1186,8 @@ class NikaLedger:
             self._migrate_v11_locked()
         if version < 12:
             self._migrate_v12_locked()
+        if version < 13:
+            self._migrate_v13_locked()
         if version < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -2921,12 +2932,12 @@ class NikaLedger:
                     (thread_key,),
                 )
                 conn.execute(
-                    "DELETE FROM trace_search_fts WHERE thread_key = ?",
+                    "DELETE FROM search_docs WHERE thread_key = ?",
                     (thread_key,),
                 )
                 for sid in session_ids:
                     conn.execute(
-                        "DELETE FROM trace_search_fts WHERE session_id = ?",
+                        "DELETE FROM search_docs WHERE session_id = ?",
                         (sid,),
                     )
 
@@ -3406,91 +3417,64 @@ class NikaLedger:
 
         return await self._locked(_search)
 
-    async def upsert_trace_fts(
+    async def index_search_backlog(
+        self, *, max_rows: int = 150, max_bytes: int = 750_000
+    ) -> int:
+        """Index one bounded batch of session_events into search_docs/FTS."""
+        return await self._submit(
+            lambda: index_search_backlog_locked_conn(
+                self._conn,
+                self._write_tx,
+                max_rows=max_rows,
+                max_bytes=max_bytes,
+            )
+        )
+
+    async def search_backlog_size(self) -> int:
+        """Return pending session_events rowid span for lazy catch-up."""
+        return await self._read_fast(search_backlog_size)
+
+    async def search_messages(
         self,
+        query: str,
         *,
-        session_id: str,
-        thread_key: str,
-        source: str,
-        specialist: str,
-        content: str,
-        task_id: str = "",
-    ) -> None:
-        """Index searchable trace text into Nika's independent FTS5 table."""
-
-        def _write() -> None:
-            with self._write_tx() as conn:
-                if task_id:
-                    conn.execute(
-                        "DELETE FROM trace_search_fts WHERE task_id = ?",
-                        (task_id,),
-                    )
-                else:
-                    conn.execute(
-                        "DELETE FROM trace_search_fts "
-                        "WHERE session_id = ? AND task_id = ''",
-                        (session_id,),
-                    )
-                conn.execute(
-                    "INSERT INTO trace_search_fts("
-                    "task_id, session_id, thread_key, source, specialist, "
-                    "occurred_at, content"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        task_id,
-                        session_id,
-                        thread_key,
-                        source,
-                        specialist,
-                        utc_now(),
-                        content,
-                    ),
-                )
-
-        await self._submit(_write)
-
-    async def search_trace_fts(
-        self, query: str, *, source: str | None = None, limit: int = 10
-    ) -> tuple[TraceHit, ...]:
-        """Full-text search across Nika's independent trace_search_fts index."""
-        escaped = (token.replace('"', '""') for token in query.split())
-        safe_query = " ".join(f'"{token}"' for token in escaped)
-        if not safe_query:
-            return ()
-
-        def _search() -> tuple[TraceHit, ...]:
-            sql = (
-                "SELECT session_id, thread_key, source, specialist, "
-                "occurred_at, snippet(trace_search_fts, -1, '[', ']', '...', 18) "
-                "AS snip FROM trace_search_fts WHERE trace_search_fts MATCH ?"
+        thread_key: str | None = None,
+        specialist: str | None = None,
+        source: str | None = None,
+        kind: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        match_case: bool = False,
+        before_doc_id: int | None = None,
+        limit: int = 50,
+    ) -> tuple[list[SearchHit], bool]:
+        """Search redacted messages/tool traces without holding the write lock."""
+        hits, truncated = await self._read_fast(
+            partial(
+                query_search_docs,
+                query=clean_query(query),
+                thread_key=thread_key,
+                specialist=specialist,
+                source=source,
+                kind=kind,
+                since=since,
+                until=until,
+                match_case=match_case,
+                before_doc_id=before_doc_id,
+                limit=limit,
             )
-            params: list[Any] = [safe_query]
-            if source:
-                normalized = normalize_source(source)
-                if normalized == "feishu":
-                    sql += (
-                        " AND (source = 'feishu' OR "
-                        "source LIKE 'feishu\\_%' ESCAPE '\\')"
-                    )
-                else:
-                    sql += " AND source = ?"
-                    params.append(normalized)
-            sql += " ORDER BY rank LIMIT ?"
-            params.append(limit)
-            rows = self._conn.execute(sql, params).fetchall()
-            return tuple(
-                TraceHit(
-                    session_id=str(r["session_id"]),
-                    thread_key=str(r["thread_key"]),
-                    source=str(r["source"]),
-                    specialist=str(r["specialist"]),
-                    occurred_at=str(r["occurred_at"]),
-                    snippet=str(r["snip"]),
-                )
-                for r in rows
-            )
-
-        return await self._locked(_search)
+        )
+        if not hits:
+            return hits, truncated
+        keys = list(dict.fromkeys(h.thread_key for h in hits))
+        threads = await self.get_threads_by_keys(keys)
+        visible = [
+            h
+            for h in hits
+            if (th := threads.get(h.thread_key)) is not None
+            and th.purged_at is None
+        ]
+        return visible, truncated
 
     async def create_schedule(
         self,

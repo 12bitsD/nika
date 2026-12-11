@@ -12,6 +12,7 @@ import {
   showApprovalUi,
   threadFromHash,
 } from './controls.js';
+import { FindBar } from './find_bar.js';
 import { hydrateIcons, setIconText } from './icons.js';
 import { ImSettingsController, switchSettingsTab } from './im_settings.js';
 import { ModelSettingsController } from './model_settings.js';
@@ -23,6 +24,7 @@ import { PromptNavigator } from './prompt_nav.js';
 import { QueueBar } from './queue_bar.js';
 import {
   buildModelPaletteItems,
+  buildSearchPaletteItems,
   buildSlashDefinitions,
 } from './palette_items.js';
 import { ThreadSession } from './session.js';
@@ -241,7 +243,28 @@ class NikaApp {
       onThreadChanged: (tk) => this.wsDrawer?.setThread(tk),
       onHistory: (data) => this.queueBar?.applyHistory(data),
       onEvent: (ev) => this.queueBar?.onEvent(ev),
+      onThreadWillOpen: (tk) => this.findBar?.onThreadChange(tk),
     });
+    this.findBar = new FindBar(
+      this.doc,
+      {
+        root: byId(this.doc, 'findBar'),
+        input: byId(this.doc, 'findInput'),
+        count: byId(this.doc, 'findCount'),
+        status: byId(this.doc, 'findStatus'),
+        prev: byId(this.doc, 'findPrevBtn'),
+        next: byId(this.doc, 'findNextBtn'),
+        caseBtn: byId(this.doc, 'findCaseBtn'),
+        closeBtn: byId(this.doc, 'findCloseBtn'),
+      },
+      {
+        api: this.api,
+        currentThread: () => this.nav.curThread,
+        getFeed: () => this.feed,
+        getNav: () => this.nav,
+        getAgentBar: () => this.agentBar,
+      },
+    );
     this.actions = new ThreadActions(this.doc, {
       api: this.api,
       feed: this.feed,
@@ -618,6 +641,7 @@ class NikaApp {
       onTogglePalette: () => this.togglePalette(),
       onOpenFiles: () => this.openFiles(),
       canOpenFiles: () => this.canInterceptFileSearch(),
+      onOpenFind: () => this.openFindFromShortcut(),
       onEscape: () => this.handleEscape(),
       onDecide: (d) => this.actions.decide(d),
       onHashThread: (tk) => {
@@ -753,6 +777,86 @@ class NikaApp {
     } else if (target?.snippet) {
       this.wsDrawer.openSnippet(target.snippet);
     }
+  canOpenFind() {
+    const doc = this.doc;
+    if (this.palette.isOpen() || this.dashboard.isOpen()) {
+      return false;
+    }
+    if (this.groupMenu?.isOpen?.() || this.modelSettings?.isOpen?.()) {
+      return false;
+    }
+    const cfgOverlay = byId(doc, 'modelCfgOverlay');
+    if (cfgOverlay && !cfgOverlay.classList.contains('hidden')) {
+      return false;
+    }
+    if (!this.nav.curThread) {
+      return false;
+    }
+    if (
+      this.isMobile() &&
+      byId(doc, IDS.appView).dataset.mobilePage !== 'chat'
+    ) {
+      return false;
+    }
+    const active = doc.activeElement;
+    if (active) {
+      if (this.findBar?.isOpen() && active === this.findBar.els.input) {
+        return true;
+      }
+      const tag = (active.tagName || '').toLowerCase();
+      if (
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        tag === 'iframe' ||
+        active.isContentEditable
+      ) {
+        return false;
+      }
+      if (active.closest?.('.code-preview-frame, iframe')) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  openFindFromShortcut() {
+    if (!this.canOpenFind()) {
+      return false;
+    }
+    const selection = String(this.win.getSelection?.()?.toString() || '').trim();
+    const singleLine =
+      selection && !selection.includes('\n') ? selection.slice(0, 200) : undefined;
+    this.findBar.open({ query: singleLine, select: true });
+    return true;
+  }
+
+  async searchMessagesGlobal(query, opt = {}) {
+    const params = new URLSearchParams({ q: query, limit: '50' });
+    const r = await this.api('/api/search?' + params.toString(), opt);
+    if (!r.ok) {
+      return { hits: [], partial: false };
+    }
+    return r.json();
+  }
+
+  buildGlobalSearchItems(hits, query) {
+    return buildSearchPaletteItems(hits, query, (hit, q) => {
+      void this.openGlobalSearchHit(hit, q);
+    });
+  }
+
+  async openGlobalSearchHit(hit, query) {
+    this.palette.close();
+    this.syncInert();
+    if (hit.thread_key && hit.thread_key !== this.nav.curThread) {
+      await this.nav.open(hit.thread_key);
+    }
+    const spec = hit.specialist || 'main';
+    if (this.agentBar.focus && this.agentBar.focus !== spec) {
+      await this.agentBar.switchTo(spec);
+    }
+    await this.findBar.reveal(hit, query);
   }
 
   togglePalette() {
@@ -780,6 +884,8 @@ class NikaApp {
       this.wsDrawer.closeOverlay();
     } else if (this.promptNav.root.classList.contains('is-open')) {
       this.promptNav.closeOverlay();
+    } else if (this.findBar?.isOpen()) {
+      this.findBar.close();
     } else if (byId(this.doc, IDS.appView).dataset.mobilePage !== 'chat') {
       this.setMobilePage('chat');
     }
