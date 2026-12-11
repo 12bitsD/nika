@@ -218,6 +218,7 @@ def _build_loop_config(
     if not isinstance(raw_loop, Mapping):
         raise HarnessError("pack loop config must be a table")
     loop_raw = dict(raw_loop)
+    loop_raw.pop("max_steps", None)  # Legacy unbounded-loop key: ignored.
     unknown = sorted(set(loop_raw) - _ALLOWED_LOOP_KEYS)
     if unknown:
         raise HarnessError(
