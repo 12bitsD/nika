@@ -71,6 +71,8 @@ export class CodeViewerController {
       return;
     }
     if (data?.error === 'binary_file' && isPreviewablePath(path)) {
+      this.state = null;
+      this._renderStatus('已切换到预览面板查看 ' + path);
       this.onPreviewPath?.(path);
       return;
     }

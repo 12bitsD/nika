@@ -18,8 +18,7 @@ const POPOUT_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; connect-src 'none'; " +
   "img-src data: blob:; style-src 'unsafe-inline'; " +
   "frame-src 'self' blob:; base-uri 'none'; form-action 'none'";
-const CSP_META_RE =
-  /<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"\s*content-security-policy\s*"|'\s*content-security-policy\s*'|content-security-policy)[^>]*>/gi;
+const HTTP_EQUIV_META_RE = /<meta\b[^>]*\bhttp-equiv\s*=[^>]*>/gi;
 const DOCTYPE_RE = /^\s*<!doctype\s+html[^>]*>/i;
 const DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|gif|webp|svg\+xml);/i;
 const SCHEME_RE = /^([a-z][a-z0-9+.-]*):/i;
@@ -125,10 +124,7 @@ export function buildSandboxedHtml(raw, { allowScripts = false } = {}) {
     const parsed = new DOMParser().parseFromString(source, 'text/html');
     const metas = Array.from(parsed.querySelectorAll('meta'));
     for (const meta of metas) {
-      const equiv = (meta.getAttribute('http-equiv') || '')
-        .trim()
-        .toLowerCase();
-      if (equiv === 'content-security-policy') {
+      if (meta.hasAttribute('http-equiv') || meta.getAttribute('http-equiv') !== null) {
         meta.remove();
       }
     }
@@ -138,7 +134,7 @@ export function buildSandboxedHtml(raw, { allowScripts = false } = {}) {
     head.insertBefore(tpl.content, head.firstChild);
     return '<!doctype html>' + parsed.documentElement.outerHTML;
   }
-  const stripped = source.replace(CSP_META_RE, '').replace(DOCTYPE_RE, '');
+  const stripped = source.replace(HTTP_EQUIV_META_RE, '').replace(DOCTYPE_RE, '');
   return '<!doctype html>' + cspMetaTags(csp) + stripped;
 }
 
@@ -396,6 +392,9 @@ export class ArtifactPreviewController {
     this._imgBlobUrl = '';
     this._blobUrls = new Set();
     this._blobTimers = new Map();
+    this._popouts = new Map();
+    this._assetRev = 0;
+    this._versionSig = '';
     this.sourceViewer = new CodeViewerController(doc, null, {
       api: null,
       onQuote,
@@ -544,12 +543,50 @@ export class ArtifactPreviewController {
     }
   }
 
+  _closeAllPopouts() {
+    for (const [url, handle] of this._popouts) {
+      try {
+        handle?.close?.();
+      } catch {
+        // Ignore cross-origin window close errors.
+      }
+      this._revokeBlob(url);
+    }
+    this._popouts.clear();
+  }
+
+  _prunePopouts() {
+    for (const [url, handle] of this._popouts) {
+      if (handle?.closed) {
+        this._popouts.delete(url);
+        this._revokeBlob(url);
+      }
+    }
+    while (this._popouts.size >= 3) {
+      const oldest = this._popouts.entries().next().value;
+      if (!oldest) {
+        break;
+      }
+      const [url, handle] = oldest;
+      this._popouts.delete(url);
+      try {
+        handle?.close?.();
+      } catch {
+        // Ignore close errors on replaced windows.
+      }
+      this._revokeBlob(url);
+    }
+  }
+
   clear() {
     this._gen += 1;
     this.state = null;
     this.snapshots.clear();
+    this._versionSig = '';
+    this._closeAllPopouts();
     this._unmountFrame();
     this._releaseImgBlob();
+    this._imgEl = null;
     this._revokeAllBlobs();
     this.sourceViewer.clear();
     if (this._shellBuilt) {
@@ -590,14 +627,14 @@ export class ArtifactPreviewController {
     this._syncVisibility();
     if (kind === 'image') {
       this._renderAll();
-      return Promise.resolve();
+      return this._refreshImage(gen, tk);
     }
     this._renderToolbar();
     this._showStatus('正在加载 ' + clean + '…');
     return this._loadText(gen, tk, { initial: true });
   }
 
-  async _loadText(gen, tk, { initial = false, force = false } = {}) {
+  async _loadText(gen, tk, { initial = false, force = false, fromWrite = false } = {}) {
     const st = this.state;
     if (!st || typeof this.api?.fetchRaw !== 'function') {
       return;
@@ -618,6 +655,9 @@ export class ArtifactPreviewController {
     }
     if (res?.notModified) {
       this._renderToolbar();
+      if (fromWrite && st.kind === 'markdown' && st.view !== 'source') {
+        this._renderStage();
+      }
       return;
     }
     if (!res?.ok) {
@@ -628,6 +668,10 @@ export class ArtifactPreviewController {
     const nextText = String(res.text ?? '');
     const changed = nextText !== st.text || Boolean(st.error);
     this.snapshots.push(st.path, nextText, { etag: res.etag || '' });
+    if (st.snapshotId !== 'latest' && !this.snapshots.get(st.path, st.snapshotId)) {
+      st.snapshotId = 'latest';
+      st.text = nextText;
+    }
     st.text = nextText;
     st.etag = res.etag || st.etag;
     st.error = '';
@@ -638,7 +682,7 @@ export class ArtifactPreviewController {
     }
   }
 
-  refreshActive({ force = false } = {}) {
+  refreshActive({ force = false, fromWrite = false } = {}) {
     const st = this.state;
     if (!st || !st.isFile || this._suspended) {
       return Promise.resolve();
@@ -649,12 +693,15 @@ export class ArtifactPreviewController {
     if (st.snapshotId !== 'latest') {
       st.snapshotId = 'latest';
     }
+    if (fromWrite && st.kind === 'markdown') {
+      this._assetRev += 1;
+    }
     const gen = ++this._gen;
     const tk = this.api?.threadKey || '';
     if (st.kind === 'image') {
       return this._refreshImage(gen, tk);
     }
-    return this._loadText(gen, tk, { force });
+    return this._loadText(gen, tk, { force, fromWrite });
   }
 
   async _refreshImage(gen, tk) {
@@ -813,24 +860,33 @@ export class ArtifactPreviewController {
       st.isFile && st.kind !== 'image' && versions.length > 0;
     this.versionSel.classList.toggle('hidden', !showVersions);
     if (showVersions) {
-      this.versionSel.replaceChildren();
-      const latest = versions[versions.length - 1];
-      const latestOpt = el(
-        this.doc, 'option', '',
-        '最新 · ' + formatClock(latest.at),
-      );
-      latestOpt.value = 'latest';
-      this.versionSel.appendChild(latestOpt);
-      for (let i = versions.length - 2; i >= 0; i--) {
-        const snap = versions[i];
-        const opt = el(
+      const sig = versions.map((v) => v.id).join('|');
+      if (sig !== this._versionSig) {
+        this._versionSig = sig;
+        this.versionSel.replaceChildren();
+        const latest = versions[versions.length - 1];
+        const latestOpt = el(
           this.doc, 'option', '',
-          '快照 ' + String(i + 1) + ' · ' + formatClock(snap.at),
+          '最新 · ' + formatClock(latest.at),
         );
-        opt.value = snap.id;
-        this.versionSel.appendChild(opt);
+        latestOpt.value = 'latest';
+        this.versionSel.appendChild(latestOpt);
+        for (let i = versions.length - 2; i >= 0; i--) {
+          const snap = versions[i];
+          const opt = el(
+            this.doc, 'option', '',
+            '快照 ' + String(i + 1) + ' · ' + formatClock(snap.at),
+          );
+          opt.value = snap.id;
+          this.versionSel.appendChild(opt);
+        }
       }
-      this.versionSel.value = st.snapshotId || 'latest';
+      const wanted = st.snapshotId || 'latest';
+      if (this.versionSel.value !== wanted) {
+        this.versionSel.value = wanted;
+      }
+    } else {
+      this._versionSig = '';
     }
 
     const canToggleView =
@@ -1089,7 +1145,9 @@ export class ArtifactPreviewController {
       } else {
         const resolved = this._resolveRelative(src);
         if (resolved && isImagePath(resolved) && this.api?.rawUrl) {
-          img.setAttribute('src', this.api.rawUrl(resolved));
+          const raw = this.api.rawUrl(resolved);
+          const bust = this._assetRev > 0 ? '&_v=' + String(this._assetRev) : '';
+          img.setAttribute('src', raw + bust);
         } else {
           img.removeAttribute('src');
         }
@@ -1122,14 +1180,6 @@ export class ArtifactPreviewController {
     }
     const url = URL.createObjectURL(blob);
     this._blobUrls.add(url);
-    if (ttlMs >= 60000) {
-      const popouts = [...this._blobTimers.keys()].filter(
-        (u) => u !== url,
-      );
-      while (popouts.length >= 2) {
-        this._revokeBlob(popouts.shift());
-      }
-    }
     if (ttlMs > 0) {
       const timer = setTimeout(() => this._revokeBlob(url), ttlMs);
       if (typeof timer?.unref === 'function') {
@@ -1312,9 +1362,10 @@ export class ArtifactPreviewController {
       allowScripts,
       title: st.name || 'Nika Preview',
     });
+    this._prunePopouts();
     const url = this._createBlob(
       new Blob([shell], { type: 'text/html' }),
-      60000,
+      0,
     );
     if (!url) {
       return;
@@ -1325,8 +1376,11 @@ export class ArtifactPreviewController {
       'noopener,noreferrer',
     );
     if (!win) {
+      this._revokeBlob(url);
       this.onNotify?.('浏览器拦截了新窗口，请允许弹出窗口后重试。');
+      return;
     }
+    this._popouts.set(url, win);
   }
 
   _bind() {

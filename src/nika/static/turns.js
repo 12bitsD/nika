@@ -641,11 +641,13 @@ export class FeedView {
       this.markActive(ev.task_id, ev.specialist);
     }
     if (
+      !this.replaying &&
       Array.isArray(payload.tools) &&
       payload.tools.some(
         (t) =>
           t &&
           t.done === true &&
+          !t.is_error &&
           (t.name === 'write' || t.name === 'edit' || t.name === 'batch_edit'),
       )
     ) {

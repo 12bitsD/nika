@@ -383,7 +383,7 @@ process.stdout.write(JSON.stringify({
 }));
 """
     )
-    assert out["maxActive"] <= 2
+    assert out["maxActive"] <= 3
     assert out["afterSwitch"] == 0
     assert out["afterLogout"] == 0
     assert out["frames"] <= 1
@@ -598,3 +598,233 @@ def test_inline_code_preview_srcdoc_has_csp_and_routes_artifacts() -> None:
     assert out["targets"] == [
         {"path": "assets/icon.svg", "lang": "svg", "preferPreview": True}
     ]
+
+
+def test_popout_not_expired_at_60s_and_closed_on_logout_and_capped_at_3() -> None:
+    out = _run_node(
+        _DRAWER_SHIM
+        + f"import {{ WorkspaceDrawerController }} from '{_STATIC}workspace_drawer.js';\n"
+        + """
+const active = new Set();
+const revoked = [];
+const opened = [];
+const timers = [];
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+globalThis.setTimeout = (fn, ms) => { const t = { fn, ms }; timers.push(t); return t; };
+globalThis.clearTimeout = (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); };
+URL.createObjectURL = () => { const u = 'blob:pop-' + (opened.length + active.size + revoked.length + 1); active.add(u); return u; };
+URL.revokeObjectURL = (u) => { active.delete(u); revoked.push(u); };
+globalThis.window = {
+  open: (url) => {
+    const h = { url, closed: false, close() { this.closed = true; } };
+    opened.push(h);
+    return h;
+  },
+};
+try {
+  const env = setupDrawer({
+    fetchRaw: async (p) => ({ ok: true, status: 200, etag: p, text: '<h1>' + p + '</h1>' }),
+  });
+  const drawer = new WorkspaceDrawerController(fakeDoc, env.win, { api: env.api });
+  await drawer.openPreviewPath('a.html');
+  await drawer.preview.openPopout();
+  const firstUrl = opened[0].url;
+  // Fire all 60s timers while window is still open
+  for (const t of [...timers]) { if (t.ms >= 60000) t.fn(); }
+  const aliveAfter60s = active.has(firstUrl) && !opened[0].closed;
+  await drawer.openPreviewPath('b.html');
+  await drawer.preview.openPopout();
+  await drawer.openPreviewPath('c.html');
+  await drawer.preview.openPopout();
+  await drawer.openPreviewPath('d.html');
+  await drawer.preview.openPopout();
+  const afterFour = opened.map((h) => h.closed);
+  const activeAfterFour = active.size;
+  drawer.resetForLogout();
+  const closedOnLogout = opened.every((h) => h.closed);
+  process.stdout.write(JSON.stringify({ aliveAfter60s, afterFour, activeAfterFour, closedOnLogout, activeAfterLogout: active.size }));
+} finally {
+  globalThis.setTimeout = realSetTimeout;
+  globalThis.clearTimeout = realClearTimeout;
+}
+"""
+    )
+    assert out["aliveAfter60s"] is True, out
+    assert out["afterFour"] == [True, False, False, False], out
+    assert out["activeAfterFour"] == 3, out
+    assert out["closedOnLogout"] is True and out["activeAfterLogout"] == 0, out
+
+
+def test_markdown_relative_image_refreshes_on_write_and_image_initial_etag() -> None:
+    out = _run_node(
+        _DRAWER_SHIM
+        + f"import {{ WorkspaceDrawerController }} from '{_STATIC}workspace_drawer.js';\n"
+        + """
+let mdMode = true;
+const seenIfNoneMatch = [];
+const env = setupDrawer({
+  fetchRaw: async (p, opt = {}) => {
+    seenIfNoneMatch.push({ path: p, inm: opt.ifNoneMatch ?? '' });
+    if (p.endsWith('.md')) {
+      if (seenIfNoneMatch.filter((x) => x.path.endsWith('.md')).length > 1) {
+        return { ok: true, status: 304, notModified: true, etag: 'md1' };
+      }
+      return { ok: true, status: 200, text: '![d](diagram.png)', etag: 'md1' };
+    }
+    const blob = new Blob(['x']);
+    return { ok: true, status: opt.ifNoneMatch ? 304 : 200, notModified: Boolean(opt.ifNoneMatch), etag: 'png-v1', blob };
+  },
+});
+const hardened = [];
+const origQSA = FakeEl.prototype.querySelectorAll;
+FakeEl.prototype.querySelectorAll = function(sel) {
+  const found = origQSA.call(this, sel);
+  if (this._innerHTML && sel === 'img') {
+    for (const m of this._innerHTML.matchAll(/<img[^>]*\\bsrc="([^"]*)"[^>]*>/g)) {
+      const im = fakeDoc.createElement('img');
+      im.setAttribute('src', m[1]);
+      hardened.push(im);
+      found.push(im);
+    }
+  }
+  return found;
+};
+const drawer = new WorkspaceDrawerController(fakeDoc, env.win, { api: env.api });
+await drawer.openPreviewPath('docs/README.md');
+const root = fakeDoc.getElementById('wsArtifactPreview');
+const img1 = hardened.at(-1)?.getAttribute('src') || '';
+await drawer.preview.refreshActive({ fromWrite: true });
+const img2 = hardened.at(-1)?.getAttribute('src') || '';
+await drawer.openPreviewPath('chart.png');
+await drawer.preview.refreshActive();
+const pngCalls = seenIfNoneMatch.filter((x) => x.path === 'chart.png');
+process.stdout.write(JSON.stringify({ img1, img2, pngCalls }));
+"""
+    )
+    assert out["img1"] != out["img2"], out
+    assert len(out["pngCalls"]) >= 2 and out["pngCalls"][-1]["inm"] == "png-v1", out
+
+
+def test_sandbox_strips_meta_refresh_and_all_http_equiv() -> None:
+    out = _run_node(
+        f"import {{ buildSandboxedHtml }} from '{_STATIC}artifact_preview.js';\n"
+        "const raw = '<html><head><meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">' +\n"
+        "  '<meta http-equiv=refresh content=\"0;url=//evil.example\">' +\n"
+        "  '<meta HTTP-EQUIV=\"Refresh\" content=\"1;url=https://evil.example\">' +\n"
+        "  '<meta name=\"description\" content=\"keep\"></head><body>hi</body></html>';\n"
+        "process.stdout.write(JSON.stringify({ html: buildSandboxedHtml(raw) }));"
+    )
+    html = out["html"].lower()
+    assert "refresh" not in html, html
+    assert "evil.example" not in html, html
+    assert 'name="description"' in html, html
+
+
+def test_max_focus_skips_hidden_resizer_topbar_inert_and_webkit_raf() -> None:
+    out = _run_node(
+        _DRAWER_SHIM
+        + f"import {{ WorkspaceDrawerController }} from '{_STATIC}workspace_drawer.js';\n"
+        + """
+const env = setupDrawer({ width: 1920 });
+const topbar = fakeDoc.createElement('div');
+topbar.className = 'studio-topbar';
+const prevQ = fakeDoc.querySelector;
+fakeDoc.querySelector = (sel) => sel === '.studio-topbar' ? topbar : prevQ(sel);
+let rafError = '';
+const rafQueue = [];
+env.win.requestAnimationFrame = function(fn) {
+  if (this !== env.win) throw new TypeError('Illegal invocation');
+  rafQueue.push(fn); return rafQueue.length;
+};
+env.win.cancelAnimationFrame = function(id) {
+  if (this !== env.win) throw new TypeError('Illegal invocation');
+};
+const drawer = new WorkspaceDrawerController(fakeDoc, env.win, { api: env.api });
+const drawerEl = fakeDoc.getElementById('wsDrawer');
+const resizer = fakeDoc.getElementById('wsDrawerResizer');
+resizer.setAttribute('tabindex', '0');
+resizer.style.display = 'none';
+drawerEl.appendChild(resizer);
+const firstBtn = fakeDoc.createElement('button');
+const lastBtn = fakeDoc.createElement('button');
+drawerEl.append(firstBtn, lastBtn);
+await drawer.openPreviewPath('a.html');
+drawer.setPreviewMax(true);
+const topbarInertMax = Boolean(topbar.inert);
+firstBtn.focus();
+drawer._trapMaxFocus({ key: 'Tab', shiftKey: true, preventDefault() {} });
+const focusedAfterShiftTab = fakeDoc.activeElement === resizer ? 'resizer' : (fakeDoc.activeElement === lastBtn ? 'lastBtn' : 'other');
+drawer.setPreviewMax(false);
+const topbarInertAfter = Boolean(topbar.inert);
+drawer._onResizeStart({ button: 0, pointerId: 1, clientX: 800 });
+try {
+  drawer._onResizeMove({ pointerId: 1, clientX: 700 });
+  while (rafQueue.length) rafQueue.shift()();
+  drawer._endResize();
+} catch (err) { rafError = String(err); }
+process.stdout.write(JSON.stringify({ topbarInertMax, focusedAfterShiftTab, topbarInertAfter, rafError, width: drawer._appliedWidth }));
+"""
+    )
+    assert out["topbarInertMax"] is True and out["topbarInertAfter"] is False, out
+    assert out["focusedAfterShiftTab"] == "lastBtn", out
+    assert out["rafError"] == "" and out["width"] == 420, out
+
+
+def test_version_select_not_rebuilt_when_unchanged_and_eviction_falls_back() -> None:
+    out = _run_node(
+        _DRAWER_SHIM
+        + f"import {{ WorkspaceDrawerController }} from '{_STATIC}workspace_drawer.js';\n"
+        + """
+let counter = 0;
+let currentText = 'v0';
+const env = setupDrawer({
+  fetchRaw: async () => ({ ok: true, status: 200, text: currentText, etag: 'e' + (++counter) }),
+});
+const drawer = new WorkspaceDrawerController(fakeDoc, env.win, { api: env.api });
+await drawer.openPreviewPath('doc.md');
+currentText = 'v1';
+await drawer.preview.refreshActive({ force: true });
+const sel = drawer.preview.versionSel;
+const firstOptBefore = sel.children[0];
+sel.focus();
+// Unchanged refresh (force) with identical content -> options must NOT be rebuilt
+await drawer.preview.refreshActive({ force: true });
+const sameOptNode = sel.children[0] === firstOptBefore;
+// Select oldest snapshot, then push 11 more versions so oldest is evicted
+const oldestId = drawer.preview.snapshots.list('doc.md')[0].id;
+drawer.preview.selectVersion(oldestId);
+for (let i = 2; i <= 12; i++) {
+  currentText = 'v' + i;
+  await drawer.preview.refreshActive({ force: true });
+}
+process.stdout.write(JSON.stringify({ sameOptNode, snapshotId: drawer.preview.state.snapshotId, selValue: sel.value }));
+"""
+    )
+    assert out["sameOptNode"] is True, out
+    assert out["snapshotId"] == "latest" and out["selValue"] == "latest", out
+
+
+def test_binary_redirect_clears_loading_and_replay_error_steps_ignored() -> None:
+    out = _run_node(
+        f"import {{ CodeViewerController }} from '{_STATIC}code_viewer.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "let redirected = '';\n"
+        "const root = fakeDoc.createElement('div');\n"
+        "const cv = new CodeViewerController(fakeDoc, root, {\n"
+        "  api: { file: async () => ({ error: 'binary_file' }) },\n"
+        "  onPreviewPath: (p) => { redirected = p; },\n"
+        "});\n"
+        "await cv.openPath('chart.png');\n"
+        "const statusText = root.textContent;\n"
+        "let hooks = 0;\n"
+        "const feed = makeFeedView(FeedView, { onToolActivity: () => { hooks += 1; } });\n"
+        "feed.replaying = true;\n"
+        "feed.onStep({ kind: 'step', task_id: 't1', specialist: 'main', session_id: 's1', seq: 1, payload: { step: 1, tools: [{ name: 'write', done: true }] } });\n"
+        "feed.replaying = false;\n"
+        "feed.onStep({ kind: 'step', task_id: 't1', specialist: 'main', session_id: 's1', seq: 2, payload: { step: 2, tools: [{ name: 'edit', done: true, is_error: true }] } });\n"
+        "process.stdout.write(JSON.stringify({ redirected, statusText, hasLoading: statusText.includes('正在打开'), hooks }));"
+    )
+    assert out["redirected"] == "chart.png", out
+    assert out["hasLoading"] is False, out
+    assert out["hooks"] == 0, out
