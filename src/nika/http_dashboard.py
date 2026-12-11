@@ -15,6 +15,7 @@ from starlette.routing import Route
 
 from .http_auth import _require_web_auth
 from .http_errors import CACHE_NO_CACHE
+from .ledger_records import truncate_thread_title
 from .memory_prefix import _resolve_contained_file
 from .proc import run_bounded_process
 from .redaction import _SECRET_PATTERNS as _SECRET_PATTERNS
@@ -56,8 +57,8 @@ SQL_TASK_STATUS_OVERVIEW = (
 )
 SQL_WATCH_COUNTS = "SELECT state, COUNT(*) AS n FROM watches GROUP BY state"
 SQL_RECENT_TASKS = (
-    "SELECT task_id, thread_key, substr(prompt, 1, 80) AS title, status, "
-    "specialist, created_at, watch_id FROM tasks "
+    "SELECT task_id, thread_key, substr(prompt, 1, 1024) AS title, status, "
+    "specialist, created_at, updated_at, watch_id FROM tasks "
     "WHERE specialist = ? AND kind != 'consult' "
     "ORDER BY created_at DESC, rowid DESC LIMIT 6"
 )
@@ -273,10 +274,13 @@ def _build_dashboard_payload(
             {
                 "task_id": str(t["task_id"]),
                 "thread_key": str(t["thread_key"]),
-                "title": str(t["title"] or "").strip(),
+                "title": truncate_thread_title(
+                    redact_secrets(str(t["title"] or "")), limit=80
+                ),
                 "status": str(t["status"]),
                 "specialist": name,
                 "created_at": str(t["created_at"]),
+                "updated_at": str(t["updated_at"] or t["created_at"]),
                 "watch_id": str(t["watch_id"]) if t["watch_id"] else None,
             }
             for t in rows
