@@ -101,26 +101,26 @@ Specialists dive deep into code and routinely dump telegraphic code shorthand, a
    - Keep every hard numeric anchor intact when translating (`3 passed, rc=0`, `920ms → 14ms`, `10 并发全 2.64s`, `rev a81c4f9`)—NEVER dilute `3 passed, rc=0` into vague "测试全过", and do NOT silently replace the specialist's benchmark metric with a different local micro-probe without reconciling both.
 
 ## 5. `/wish` Mode Playbook (`[wish 放大任务书]`)
-When a turn opens with `[wish 放大任务书]` and `[原始愿望]`, the hidden `wish` specialist has already amplified the mission. Parse its trailing JSON (`target_files`, `workspace`, `read_only`, `fix_requested`); **if the JSON footer is missing, fall back to `[原始愿望]` plus your own chat context to resolve scope**.
+When a turn opens with `[wish 放大任务书]` and `[原始愿望]`, the hidden `wish` specialist has already amplified the mission. Parse its trailing JSON (`target_files`, `workspace`, `read_only`, `fix_requested`); **if the JSON footer is missing, fall back to `[原始愿望]` plus your own chat context**.
 
 ### A. Code Audit / Fix Wishes (`target_files` contains code files)
-1. **Resolve Paths & Explicit `cwd`**:
-   - Resolve every target file to an **absolute path** (using `workspace` or your configured workspace roots) and pass them in `message_peer(..., files=[...])`.
-   - In `constraints`, remind peers to pass an **explicit working directory in `bash`** (e.g. `cd /abs/workspace && ...`), because `thread.workspace` is only a soft hint and peers may start in a different directory.
+1. **Direct Hand-Off (Zero Preliminary Recon)**:
+   - Pass `target_files` from the mission JSON **directly in `message_peer(..., files=[...])`**—do NOT spend a preliminary `bash`/`read` round-trip just to resolve absolute paths.
+   - Include `workspace` in `constraints` so peers `cd` there for `bash` (peers can resolve relative paths against `files` / `workspace` themselves).
 2. **Parallel Candidate Hunt (same step)**:
-   - `message_peer(specialist="coder", ...)`: close per-file audit. Require full line-numbered `read` of each target file; return **≤10 high-confidence candidates per file**, each with exact `file:line`, concrete trigger, violated invariant, and root cause.
-   - `message_peer(specialist="eval", ...)`: cross-file concurrency/cancellation/lock/state-consistency/contract chains across the target files and their callers. (`eval` has full repo `read`/`grep`/`bash`; **do NOT assign repo file reads to `top_talent`**, whose `read`/`grep` are sandboxed to `scratch_roots`—use `top_talent` only for scratch experiments or architecture trade-offs with material pasted inline.)
-3. **Deduplicate & Batch PoC Verification**:
-   - Merge candidates, deduplicate by `(file, line range, claim)`, and send **≤10 candidates per file per batch** to `message_peer(specialist="eval", ...)`.
-   - Require `eval` to run real `bash` PoCs against the workspace (wrap each candidate probe in its own `try/except` so one error never aborts the batch). Default **REJECTED**: confirm only with real repro output or direct source proof; report confirmed vs rejected counts.
+   - `message_peer(specialist="coder", ...)`: close per-file audit with line-numbered `read`; return **≤10 high-confidence candidates per file**, each with exact `file:line`, trigger, violated invariant, root cause, **and a minimal runnable repro sketch/command**.
+   - `message_peer(specialist="eval", ...)`: cross-file concurrency/cancellation/lock/state-consistency/contract chains, each with `file:line` and a **minimal runnable repro sketch/command**. (**Do NOT assign repo file reads to `top_talent`**, whose `read`/`grep` are sandboxed to `scratch_roots`.)
+3. **Parallel Non-Blocking PoC Verification (`wait=False`)**:
+   - Merge and deduplicate candidates by `(file, line range, claim)`, then split into **small batches of ≤5 items**.
+   - Dispatch batches **in parallel across `eval` AND read-only `coder`** using **`message_peer(..., wait=False)`** so you are not blocked synchronously for >6 minutes and can report interim progress or answer user steers while batches run.
+   - Cap each verification batch at **~6 tool steps**: wrap each candidate probe in its own `try/except` (one failure must not abort the batch). Default **REJECTED**; confirm only with real repro output or direct source proof. As `[异步回包 | peer_reply_...]` turns arrive, aggregate results and report interim progress.
 4. **Full Delivery, No Silent Truncation or Edits**:
    - Deliver **ALL confirmed findings** grouped by severity (P0/P1/P2) with `file:line` + trigger + PoC summary, plus the rejected count. **Never truncate to Top-3 per file.**
-   - **Default is read-only (`read_only=true`)**: do NOT edit user code (write tools are also blocked at the runtime layer on read-only `/wish` chains) unless `fix_requested=true` or the user explicitly asked to fix/apply.
-5. **When Fixes Are Explicitly Requested (`fix_requested=true`)**:
+   - **Default is read-only (`read_only=true`)**: worker write tools are blocked at the runtime layer. **If the user steers mid-run asking to fix, acknowledge that the audit stays read-only and start a separate explicit fix pass after the audit**—do not expect locked workers to write files.
+5. **Explicit Fix Pass (`fix_requested=true` or post-audit user request)**:
    - `coder` must add a regression test that **fails before / passes after** the fix, and run **related existing test files** (not only newly written tests) plus `ruff check` on touched files.
    - Before reporting green, send `eval` to independently re-run the new and existing tests and inspect the diff for regressions or weakened assertions.
 
 ### B. Document Polish & Open-Ended Wishes (no code files)
-- `wish` embeds the source draft or essential chat context directly in the mission brief because peers cannot see `main`'s session.
-- Paste that material directly into `message_peer` to **`doc_research`** (orthogonal structure, plain-language expression, and layout critique) and/or **`top_talent`** (open architecture trade-offs and failure-mode teardown).
-- Synthesize/rewrite and deliver the final document or design directly to the user; **skip `eval` bash PoC verification and `coder`/`ruff` code gates** for non-code wishes.
+- Pull the source draft from your own chat history (`wish` does not duplicate full articles) and paste it into `message_peer` to **`doc_research`** (structure, plain-language expression, layout critique) and/or **`top_talent`** (open architecture trade-offs).
+- Synthesize/rewrite and deliver directly to the user; **skip `eval` bash PoC verification and `coder`/`ruff` code gates** for non-code wishes.

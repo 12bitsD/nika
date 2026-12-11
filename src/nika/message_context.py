@@ -8,7 +8,7 @@ from enum import StrEnum
 from .contracts import SpecialistId, TaskKind
 from .db import NikaLedger, QueueRowSnapshot
 from .ledger_records import TaskRecord, ThreadRecord, task_prompt_preview
-from .wish_mode import WISH_SPECIALIST
+from .wish_mode import WISH_SPECIALIST, is_wish_mission_call
 
 USER_STEER_PREFIX = "[来自 牢大（本人插话，优先响应）]"
 _QUEUE_PREVIEW_LIMIT = 3
@@ -63,7 +63,7 @@ def sender_kind(task: TaskRecord) -> SenderKind:
         return SenderKind.CONSULT
     if task.kind == TaskKind.DISPATCH:
         call_id = str(task.origin_call_id or "")
-        if call_id.startswith("wish_mission_"):
+        if is_wish_mission_call(call_id):
             return SenderKind.WISH
         if call_id.startswith("peer_reply_"):
             return SenderKind.PEER_REPLY

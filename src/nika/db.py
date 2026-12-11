@@ -116,7 +116,12 @@ from .watch_fsm import (
     WatchSnapshot,
     step_watch,
 )
-from .wish_mode import WISH_SPECIALIST, is_wish_prompt, wish_requests_fix
+from .wish_mode import (
+    WISH_MISSION_PREFIX,
+    WISH_SPECIALIST,
+    is_wish_prompt,
+    wish_requests_fix,
+)
 
 _T = TypeVar("_T")
 
@@ -1436,7 +1441,7 @@ class NikaLedger:
             now,
             session_id=session_id,
         )
-        if not created.plan_taint:
+        if not created.plan_taint and str(specialist) != WISH_SPECIALIST:
             mode_row = self._conn.execute(
                 "SELECT execution_mode FROM threads WHERE thread_key = ?",
                 (envelope.thread_key,),
@@ -1712,7 +1717,7 @@ class NikaLedger:
             if focus and focus != WISH_SPECIALIST:
                 row = conn.execute(
                     "SELECT * FROM tasks WHERE thread_key = ? "
-                    "AND specialist = ? AND kind != 'consult' "
+                    "AND specialist = ? AND kind = 'ingress' "
                     "AND task_id != ? "
                     "ORDER BY created_at DESC, rowid DESC LIMIT 1",
                     (thread_key, focus, exclude_task_id),
@@ -1721,7 +1726,7 @@ class NikaLedger:
                     return _row_to_task(row)
             row = conn.execute(
                 "SELECT * FROM tasks WHERE thread_key = ? "
-                "AND kind != 'consult' AND specialist != ? AND task_id != ? "
+                "AND kind = 'ingress' AND specialist != ? AND task_id != ? "
                 "ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 (thread_key, WISH_SPECIALIST, exclude_task_id),
             ).fetchone()
@@ -1730,45 +1735,56 @@ class NikaLedger:
         return await self._read_fast(_read)
 
     async def list_unfollowed_done_wish_tasks(self) -> tuple[TaskRecord, ...]:
-        """List settled `wish` ingress tasks whose main follow-up is missing."""
+        """List recent settled `wish` tasks whose main follow-up is missing."""
         return await self._query_tasks(
-            "SELECT * FROM tasks w WHERE w.specialist = ? "
-            "AND w.kind = 'ingress' AND w.status = 'done' "
+            "SELECT w.* FROM tasks w "
+            "JOIN threads th ON th.thread_key = w.thread_key "
+            "WHERE w.specialist = ? AND w.kind = 'ingress' "
+            "AND w.status = 'done' AND th.archived_at IS NULL "
+            "AND w.updated_at >= datetime('now', '-1 day') "
+            "AND length(trim(substr(ltrim(w.prompt), 6))) > 0 "
             "AND COALESCE(w.report_status, '') "
             "NOT IN ('handoff', 'dispatched') "
             "AND COALESCE(w.summary, '') != '' AND NOT EXISTS ("
             "  SELECT 1 FROM tasks c WHERE c.parent_task_id = w.task_id "
-            "  AND c.origin_call_id = 'wish_mission_' || w.task_id"
+            "  AND c.origin_call_id = ? || w.task_id"
             ") ORDER BY w.created_at ASC, w.rowid ASC",
-            (WISH_SPECIALIST,),
+            (WISH_SPECIALIST, WISH_MISSION_PREFIX),
         )
 
     async def get_wish_chain_mode(self, task: TaskRecord) -> str | None:
         """Classify a task's `/wish` ancestry as 'read_only', 'fix', or None."""
 
         def _read(conn: sqlite3.Connection) -> str | None:
-            cur: TaskRecord | None = task
-            missions: list[str] = []
-            for _ in range(8):
-                if cur is None:
-                    return None
-                if str(cur.origin_call_id or "").startswith("wish_mission_"):
-                    missions.append(cur.prompt)
-                if not cur.parent_task_id:
-                    break
-                row = conn.execute(
-                    "SELECT * FROM tasks WHERE task_id = ?",
-                    (cur.parent_task_id,),
+            event_id = (task.origin_event_id or "").strip()
+            if not event_id:
+                return None
+            root = conn.execute(
+                "SELECT t.specialist, t.prompt FROM ingress_events ie "
+                "JOIN tasks t ON t.task_id = ie.task_id "
+                "WHERE ie.event_id = ?",
+                (event_id,),
+            ).fetchone()
+            if root is None:
+                root = conn.execute(
+                    "SELECT specialist, prompt FROM tasks WHERE task_id = ?",
+                    (event_id,),
                 ).fetchone()
-                cur = _row_to_task(row) if row is not None else None
             if (
-                cur is None
-                or str(cur.specialist) != WISH_SPECIALIST
-                or not is_wish_prompt(cur.prompt)
+                root is None
+                or str(root["specialist"]) != WISH_SPECIALIST
+                or not is_wish_prompt(str(root["prompt"]))
             ):
                 return None
-            mission_blob = "\n".join(missions)
-            if wish_requests_fix(cur.prompt, mission_blob):
+            mission_row = conn.execute(
+                "SELECT prompt FROM tasks WHERE origin_event_id = ? "
+                "AND origin_call_id LIKE ? ORDER BY rowid ASC LIMIT 1",
+                (event_id, f"{WISH_MISSION_PREFIX}%"),
+            ).fetchone()
+            mission_prompt = (
+                str(mission_row["prompt"]) if mission_row is not None else ""
+            )
+            if wish_requests_fix(str(root["prompt"]), mission_prompt):
                 return "fix"
             return "read_only"
 

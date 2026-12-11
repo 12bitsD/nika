@@ -11,6 +11,7 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -33,8 +34,10 @@ from nextloop import (
 from nextloop.events.codec import message_from_data, message_to_data
 
 WISH_SPECIALIST = "wish"
-_CONTEXT_BUDGET_CHARS = 20_000
-_SUMMARY_BUDGET_CHARS = 4_000
+WISH_MISSION_PREFIX = "wish_mission_"
+_CONTEXT_BUDGET_CHARS = 8_000
+_SUMMARY_BUDGET_CHARS = 2_000
+_SNAPSHOT_HEADER = "[对话上下文快照 | 来自当前会话先前进展，仅供理解背景]\n"
 _WISH_WRITE_TOOLS = frozenset(
     {"write", "edit", "wiki_propose_or_write", "lark_full", "git_host_push"}
 )
@@ -48,22 +51,34 @@ WISH_USAGE_TEXT = (
 )
 
 _WISH_RE = re.compile(r"^\s*/wish(?:\s+([\s\S]*))?$", re.IGNORECASE)
-_MISSION_FIX_RE = re.compile(
-    r'"fix_requested"\s*:\s*true|"read_only"\s*:\s*false', re.IGNORECASE
-)
-_READONLY_HINT_RE = re.compile(
-    r"只读|不要改|别改|不改代码|严禁修改|read[-_ ]?only|don'?t (?:fix|edit|modify)",
+_JSON_FENCE_RE = re.compile(r"```json\s*([\s\S]*?)```", re.IGNORECASE)
+_NEGATION_RE = re.compile(
+    r"别|不要|先不|只读|无需修改|不用改"
+    r"|review|check|audit|看看|检查|评估|审视|复盘|排查",
     re.IGNORECASE,
 )
 _FIX_INTENT_RE = re.compile(
-    r"修复|修一下|改掉|改代码|直接改|落地修|重构|打个补丁"
-    r"|\bfix(?:ing|es)?\b|\bpatch\b|\brefactor\b|\bimplement\b|\bapply\b",
+    r"修一下|修复一下|帮我修|帮我改|改掉|直接改|落地修"
+    r"|修复(?!\s*(?:有没有|会不会|是否|方案|建议|记录|说明))"
+    r"|重构(?!\s*(?:方案|建议|设计))"
+    r"|fix (?:this|the|these|it)|apply (?:the )?fix",
     re.IGNORECASE,
 )
 _MSG_CTX_RE = re.compile(r"\[MessageContext\]\n[\s\S]*?(?:\n\n|\Z)")
 _QUEUE_REMINDER_RE = re.compile(r"\[QueueReminder\]\n[\s\S]*?(?:\n\n|\Z)")
+_SKILLS_BLOCK_RE = re.compile(r"^Available Skills:\n[\s\S]*?(?:\n\n|\Z)")
 _RUNTIME_CTX_RE = re.compile(r"^\[RuntimeContext:[^\n]*\]\n?", re.MULTILINE)
 _WORKING_CTX_RE = re.compile(r"^\[WorkingContext[^\n]*\]", re.MULTILINE)
+
+
+def wish_mission_call_id(task_id: str) -> str:
+    """Return the idempotent origin_call_id for a `wish` -> `main` handoff."""
+    return f"{WISH_MISSION_PREFIX}{task_id}"
+
+
+def is_wish_mission_call(call_id: str | None) -> bool:
+    """Return True if call_id identifies a `wish` -> `main` handoff task."""
+    return call_id is not None and call_id.startswith(WISH_MISSION_PREFIX)
 
 
 def is_wish_prompt(raw: str) -> bool:
@@ -77,14 +92,42 @@ def extract_wish_body(raw: str) -> str:
     return (match.group(1) or "").strip() if match else raw.strip()
 
 
+def _last_mission_json(mission_text: str) -> Mapping[str, Any]:
+    blocks = _JSON_FENCE_RE.findall(mission_text)
+    if not blocks:
+        return {}
+    try:
+        parsed = json.loads(blocks[-1])
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def wish_requests_fix(wish_prompt: str, mission_text: str = "") -> bool:
-    """Return True only when `/wish` or its mission requests code fixes."""
-    if _MISSION_FIX_RE.search(mission_text):
-        return True
+    """Only the user's `/wish` body grants write intent; footer may tighten."""
     body = extract_wish_body(wish_prompt)
-    if not body or _READONLY_HINT_RE.search(body):
+    if not body or _NEGATION_RE.search(body) or not _FIX_INTENT_RE.search(body):
         return False
-    return bool(_FIX_INTENT_RE.search(body))
+    footer = _last_mission_json(mission_text)
+    ro = footer.get("read_only") is True
+    no_fix = footer.get("fix_requested") is False
+    return not (ro or no_fix)
+
+
+def _is_write_call(name: str, arguments: Mapping[str, Any]) -> bool:
+    if name in _WISH_WRITE_TOOLS:
+        return True
+    if name == "feishu_doc":
+        return str(arguments.get("action") or "read") != "read"
+    return False
+
+
+def _call_arguments(call: ToolCall) -> Mapping[str, Any]:
+    try:
+        parsed = json.loads(call.arguments or "{}")
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 class ReadOnlyToolView:
@@ -106,7 +149,9 @@ class ReadOnlyToolView:
     def validate(
         self, calls: Sequence[ToolCall]
     ) -> tuple[tuple[ValidatedCall, ...], tuple[ValidationIssue, ...]]:
-        allowed_calls = [c for c in calls if c.name not in _WISH_WRITE_TOOLS]
+        allowed_calls = [
+            c for c in calls if not _is_write_call(c.name, _call_arguments(c))
+        ]
         valid, issues = self._inner.validate(allowed_calls)
         denied = tuple(
             ValidationIssue(
@@ -115,7 +160,7 @@ class ReadOnlyToolView:
                 message="Read-only /wish mode: write tools are disabled",
             )
             for c in calls
-            if c.name in _WISH_WRITE_TOOLS
+            if _is_write_call(c.name, _call_arguments(c))
         )
         return valid, (*issues, *denied)
 
@@ -129,7 +174,7 @@ class ReadOnlyToolView:
         step: int,
         cancel: asyncio.Event,
     ) -> ToolOutcome:
-        if call.name in _WISH_WRITE_TOOLS:
+        if _is_write_call(call.name, arguments):
             return Completed(
                 "Read-only /wish mode: write tools are disabled",
                 is_error=True,
@@ -149,6 +194,7 @@ def _clean_user_text(text: str) -> str:
     cleaned = _QUEUE_REMINDER_RE.sub("", cleaned)
     cleaned = _RUNTIME_CTX_RE.sub("", cleaned)
     cleaned = _WORKING_CTX_RE.sub("", cleaned)
+    cleaned = _SKILLS_BLOCK_RE.sub("", cleaned.strip())
     return cleaned.strip()
 
 
@@ -195,15 +241,18 @@ def render_context_snapshot(
     turns = _surface_turns(events, start)
     if not summary and not turns:
         return ""
+    budget = max(0, max_chars - len(_SNAPSHOT_HEADER))
     head = ""
-    budget = max_chars
     if summary:
         head = f"[早前对话摘要]\n{summary[:_SUMMARY_BUDGET_CHARS]}"
-        budget = max(0, max_chars - len(head) - 2)
+        budget = max(0, budget - len(head) - 2)
+    per_turn_cap = max(200, max_chars // 3)
     kept: list[str] = []
     used = 0
     for who, text in reversed(turns):
         line = f"{who}: {text}"
+        if len(line) > per_turn_cap:
+            line = line[:per_turn_cap]
         remaining = budget - used
         if remaining <= 0:
             break
@@ -216,10 +265,7 @@ def render_context_snapshot(
     parts = [p for p in (head, "\n\n".join(kept)) if p]
     if not parts:
         return ""
-    return (
-        "[对话上下文快照 | 来自当前会话先前进展，仅供理解背景]\n"
-        + "\n\n".join(parts)
-    )
+    return _SNAPSHOT_HEADER + "\n\n".join(parts)
 
 
 async def seed_wish_session(
