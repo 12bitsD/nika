@@ -1,4 +1,62 @@
-import { STARTERS, sourceLabel } from './store.js';
+import { STARTERS, formatTime, sourceLabel } from './store.js';
+
+export function fuzzyPathScore(query, path) {
+  const q = String(query || '').trim().toLowerCase();
+  const p = String(path || '');
+  if (!q) {
+    return 0;
+  }
+  const lower = p.toLowerCase();
+  const baseIdx = Math.max(lower.lastIndexOf('/'), 0);
+  let qi = 0;
+  let score = 0;
+  let prevHit = -2;
+  for (let i = 0; i < lower.length && qi < q.length; i++) {
+    if (lower[i] !== q[qi]) {
+      continue;
+    }
+    score += 10;
+    if (i === 0 || lower[i - 1] === '/') {
+      score += i >= baseIdx ? 90 : 45;
+    } else if (i > 0 && /[a-z]/.test(p[i - 1]) && /[A-Z]/.test(p[i])) {
+      score += 25;
+    }
+    if (prevHit === i - 1) {
+      score += 15;
+    }
+    score -= Math.min(i, 80) * 0.25;
+    prevHit = i;
+    qi += 1;
+  }
+  if (qi < q.length) {
+    return -1;
+  }
+  if (lower.startsWith(q, baseIdx ? baseIdx + 1 : 0)) {
+    score += 50;
+  }
+  return score - p.length * 0.1;
+}
+
+export function buildFilePaletteItems(files, query, { onOpen, onQuote } = {}) {
+  const scored = [];
+  for (const path of files || []) {
+    const score = fuzzyPathScore(query, path);
+    if (score >= 0) {
+      scored.push({ path, score });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || a.path.length - b.path.length || a.path.localeCompare(b.path));
+  return scored.slice(0, 50).map(({ path }) => {
+    const slash = path.lastIndexOf('/');
+    return {
+      label: slash >= 0 ? path.slice(slash + 1) : path,
+      hint: slash >= 0 ? path.slice(0, slash) : path,
+      path,
+      run: () => onOpen?.(path),
+      quote: () => onQuote?.(path),
+    };
+  });
+}
 
 export function buildSlashDefinitions(actions) {
   return [
@@ -12,6 +70,14 @@ export function buildSlashDefinitions(actions) {
       cmd: '/sessions',
       desc: '浏览并切换会话',
       run: actions.openSessions,
+    },
+    {
+      cmd: '/files',
+      desc: '搜索工作区文件 (⌘P)',
+      run: () => actions.openPalette('files'),
+      cmd: '/search',
+      desc: '全局搜索消息与工具输出',
+      run: () => actions.openPalette('search'),
     },
     {
       cmd: '/theme',
@@ -39,6 +105,7 @@ export function buildSlashDefinitions(actions) {
       run: actions.archiveCurrent,
     },
     { cmd: '/stop', desc: '停止当前运行任务', run: actions.stopCurrent },
+    { cmd: '/dashboard', desc: '打开看板 (盯盘 · 分身 · 记忆)', run: actions.openDashboard },
     { cmd: '/help', desc: '查看可用命令', run: actions.showHelp },
   ];
 }
@@ -48,10 +115,22 @@ export function buildRootCommands(getContext, actions) {
   const archLabel = ctx.showArchived ? '隐藏已归档会话' : '显示已归档会话';
   return [
     { section: '命令', label: '新建会话', hint: '/new', run: actions.newSession },
+    {
+      section: '命令',
+      label: '全局搜索消息内容…',
+      hint: '全文 / 工具输出',
+      run: () => actions.openPalette('search'),
+    },
+    { label: '切换计划模式', hint: '/plan', run: actions.togglePlanMode },
+    { label: '打开看板', hint: '/dashboard', run: actions.openDashboard },
     { label: '许愿模式', hint: '/wish', run: actions.startWish },
     {
       label: '浏览全部会话', hint: '/sessions',
       run: () => actions.openPalette('sessions'),
+    },
+    {
+      label: '查找工作区文件', hint: '⌘P',
+      run: () => actions.openPalette('files'),
     },
     {
       label: '切换界面主题', hint: ctx.theme,
@@ -131,6 +210,30 @@ export function buildSessionPaletteItems(
       run: () => {
         onSelect(t.thread_key);
       },
+    };
+  });
+}
+
+const SEARCH_KIND_LABELS = {
+  user: '提问',
+  assistant: '回复',
+  final: '回复',
+  tool_call: '工具调用',
+  tool_result: '工具输出',
+};
+
+export function buildSearchPaletteItems(hits, query, onPick) {
+  return (hits || []).map((hit) => {
+    const kindLabel = SEARCH_KIND_LABELS[hit.kind] || hit.kind || '消息';
+    const spec = hit.specialist || 'main';
+    const title = hit.thread_title || hit.thread_key || '';
+    return {
+      label: `[${spec} · ${kindLabel}] ${title}`,
+      snippet: hit.snippet || '',
+      hl_start: hit.hl_start,
+      hl_end: hit.hl_end,
+      hint: formatTime(hit.occurred_at),
+      run: () => onPick(hit, query),
     };
   });
 }

@@ -16,10 +16,16 @@
 <link rel="modulepreload" href="/static/steps.js" />
 <link rel="modulepreload" href="/static/sidebar.js" />
 <link rel="modulepreload" href="/static/composer.js" />
+<link rel="modulepreload" href="/static/mentions.js" />
 <link rel="modulepreload" href="/static/markdown.js" />
 <link rel="modulepreload" href="/static/session.js" />
 <link rel="modulepreload" href="/static/thread_nav.js" />
 <link rel="modulepreload" href="/static/prompt_nav.js" />
+<link rel="modulepreload" href="/static/group_menu.js" />
+<link rel="modulepreload" href="/static/dashboard.js" />
+<link rel="modulepreload" href="/static/dashboard_charts.js" />
+<link rel="modulepreload" href="/static/workspace_drawer.js" />
+<link rel="modulepreload" href="/static/artifact_preview.js" />
 <script>
 try {
   const savedTheme = localStorage.getItem('nika-theme');
@@ -68,7 +74,10 @@ try {
         <section class="side-section sessions-section">
           <div class="side-sec-title">
             <span>会话</span>
-            <button id="archToggleBtn" class="ghost-btn sm" title="显示/隐藏已归档">显示归档</button>
+            <div class="side-sec-actions">
+              <button id="archToggleBtn" class="ghost-btn sm" title="显示/隐藏已归档">显示归档</button>
+              <button id="newGroupBtn" class="ghost-btn sm" title="新建分组" aria-label="新建分组">＋</button>
+            </div>
           </div>
           <div id="sourceTabs" class="source-tabs" role="tablist" aria-label="会话来源"></div>
           <div id="threadList" class="thread-list"></div>
@@ -87,22 +96,59 @@ try {
           <button id="mobileNavBtn" class="icon-btn mobile-only" data-icon="menu" title="会话与设置" aria-label="会话与设置"></button>
           <button id="collapseSideBtn" class="icon-btn desktop-only" data-icon="sidebar" title="收起/展开侧栏" aria-label="收起或展开侧栏"></button>
           <button id="threadTitleBtn" class="thread-crumb crumb" title="切换会话 (Cmd/Ctrl+K)">新会话</button>
+          <button id="forkOrigin" class="fork-origin hidden" type="button" title=""></button>
           <span id="runState" class="run-state" role="status"></span>
         </div>
         <div class="title-right">
           <button id="mobileNewBtn" class="icon-btn mobile-only" data-icon="plus" title="新对话" aria-label="新对话"></button>
+          <button id="forkBtn" class="btn subtle sm" data-icon="fork" title="分叉当前会话">分叉</button>
           <button id="archBtn" class="btn subtle sm" data-icon="archive" title="归档当前会话">归档</button>
           <button id="imBtn" class="btn subtle sm" title="飞书 IM 连接与自检设置">飞书 IM</button>
-          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="我的输入索引（点击提问快速定位，Alt+↑/↓ 逐条跳转）" aria-label="我的输入索引" aria-expanded="false"></button>
+          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="工作区侧栏（输入 · 改动 · 文件 · 预览，⌘P 搜索文件）" aria-label="工作区侧栏" aria-controls="wsDrawer" aria-expanded="false"></button>
           <button id="paletteBtn" class="btn subtle sm desktop-only" title="命令面板 (Cmd/Ctrl+K)"><span data-icon="command"></span><kbd>⌘K</kbd></button>
-          <span id="healthDot" class="health-badge desktop-only" title="系统状态"><span class="dot-ok">●</span> 就绪</span>
+          <button id="dashboardBtn" class="health-badge desktop-only" type="button" title="看板 (盯盘 · 分身 · 记忆)" aria-label="打开看板"><span data-icon="dashboard"></span><span class="dash-live-dot dot-ok" aria-hidden="true">●</span><span id="healthDot">就绪</span><span id="dashboardBadge" class="dash-count-pill hidden"></span></button>
         </div>
       </header>
       <div id="agentBar" class="agent-bar hidden" role="tablist" aria-label="任务分身"></div>
 
+      <div id="findBar" class="find-bar hidden" role="search" aria-label="会话内搜索">
+        <span class="find-icon" data-icon="search" aria-hidden="true"></span>
+        <input id="findInput" class="find-input" type="text" placeholder="在当前会话中搜索（含工具输出）…" autocomplete="off" spellcheck="false" aria-label="搜索当前会话" />
+        <span id="findCount" class="find-count" aria-live="polite"></span>
+        <span id="findStatus" class="find-status muted"></span>
+        <button id="findPrevBtn" class="icon-btn find-btn" type="button" title="上一条 (Shift+Enter)" aria-label="上一条">↑</button>
+        <button id="findNextBtn" class="icon-btn find-btn" type="button" title="下一条 (Enter)" aria-label="下一条">↓</button>
+        <button id="findCaseBtn" class="btn subtle sm find-case" type="button" title="区分大小写" aria-label="区分大小写" aria-pressed="false">Aa</button>
+        <button id="findCloseBtn" class="icon-btn find-btn" type="button" title="关闭 (Esc)" aria-label="关闭搜索">×</button>
+      </div>
+
       <div class="studio-body">
         <main id="feed" class="studio-feed tty-feed"></main>
-        <aside id="promptNav" class="prompt-nav" aria-label="我的输入索引"></aside>
+        <div id="wsDrawerBackdrop" class="ws-drawer-backdrop hidden" aria-hidden="true"></div>
+        <aside id="wsDrawer" class="ws-drawer" aria-label="工作区侧栏">
+          <div id="wsDrawerResizer" class="ws-drawer-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整侧栏宽度" aria-valuemin="320" aria-valuemax="960" aria-valuenow="320"></div>
+          <div class="ws-drawer-tabs" role="tablist" aria-label="工作区面板">
+            <button type="button" id="wsTabPrompts" class="ws-drawer-tab active" role="tab" aria-selected="true" aria-controls="wsPanePrompts" data-ws-tab="prompts">输入</button>
+            <button type="button" id="wsTabChanges" class="ws-drawer-tab" role="tab" aria-selected="false" aria-controls="wsPaneChanges" data-ws-tab="changes">改动 <span id="wsChangesBadge" class="ws-tab-badge hidden"></span></button>
+            <button type="button" id="wsTabFiles" class="ws-drawer-tab" role="tab" aria-selected="false" aria-controls="wsPaneFiles" data-ws-tab="files">文件</button>
+            <button type="button" id="wsTabPreview" class="ws-drawer-tab" role="tab" aria-selected="false" aria-controls="wsPanePreview" data-ws-tab="preview">预览</button>
+            <button type="button" id="wsDrawerCloseBtn" class="icon-btn ws-drawer-close" data-icon="close" aria-label="收起侧栏" title="收起侧栏 (Esc)"></button>
+          </div>
+          <div id="wsPanePrompts" class="ws-drawer-pane" role="tabpanel" aria-labelledby="wsTabPrompts">
+            <div id="promptNav" class="prompt-nav"></div>
+          </div>
+          <div id="wsPaneChanges" class="ws-drawer-pane hidden" role="tabpanel" aria-labelledby="wsTabChanges"></div>
+          <div id="wsPaneFiles" class="ws-drawer-pane hidden" role="tabpanel" aria-labelledby="wsTabFiles">
+            <div class="ws-files-split">
+              <div id="wsFileTree" class="ws-file-tree"></div>
+              <div id="wsCodeViewer" class="ws-code-viewer"></div>
+            </div>
+          </div>
+          <div id="wsPanePreview" class="ws-drawer-pane hidden" role="tabpanel" aria-labelledby="wsTabPreview">
+            <div id="wsPreviewPlaceholder" class="ws-empty ws-preview-empty">在代码块点击「侧栏」、在文件树或路径链接点击图片，或在代码阅读器点击「预览」，即可在此分屏查看 HTML、Markdown、SVG 与图片。</div>
+            <div id="wsArtifactPreview" class="ws-artifact-preview hidden"></div>
+          </div>
+        </aside>
       </div>
 
       <div class="studio-bottom tty-bottom">
@@ -115,14 +161,18 @@ try {
             <input id="decisionNote" class="decision-note" type="text" placeholder="可选：补充要求或拒绝原因" autocomplete="off" />
           </div>
           <div class="decision-actions">
-            <button id="rejectBtn" class="btn danger sm">拒绝</button>
+            <button id="reviseBtn" class="btn subtle sm hidden" type="button">补充修改意见</button>
+          <button id="rejectBtn" class="btn danger sm">拒绝</button>
             <button id="approveBtn" class="btn primary sm">批准继续 <kbd>⌘↵</kbd></button>
           </div>
         </div>
 
+        <div id="queueBar" class="queue-bar hidden" aria-label="待发消息队列"></div>
         <form id="composeForm" class="studio-compose tty-compose">
           <div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="斜杠命令"></div>
+          <div id="mentionMenu" class="slash-menu mention-menu hidden" role="listbox" aria-label="引用上下文"></div>
           <div id="attBar" class="att-bar" aria-label="待发送附件"></div>
+          <div id="refBar" class="att-bar ref-bar" aria-label="已引用上下文"></div>
           <div class="composer-box prompt-box">
             <button type="button" id="pickFileBtn" class="icon-btn compose-icon" data-icon="clip" title="上传附件（支持粘贴/拖拽）" aria-label="上传附件"></button>
             <div class="composer-input-wrap is-idle-empty">
@@ -130,12 +180,14 @@ try {
               <textarea id="msgInput" rows="1" placeholder="向 Nika 发送消息… 输入 / 查看命令" aria-label="消息输入" aria-autocomplete="list" aria-controls="slashMenu" aria-expanded="false"></textarea>
             </div>
             <input id="fileInput" type="file" multiple class="hidden" />
+            <button type="button" id="sendModeToggle" class="send-mode-toggle" aria-pressed="false" title="发送模式">插话</button>
             <button type="button" id="stopBtn" class="icon-btn danger hidden" data-icon="stop" title="停止运行" aria-label="停止运行"></button>
             <button type="submit" id="sendBtn" class="icon-btn primary send-btn" data-icon="send" title="发送 (Enter)" aria-label="发送消息"></button>
           </div>
           <div class="studio-statusbar tty-statusbar desktop-only">
             <div class="status-left">
               <label class="status-chip status-item" title="指定分身 (/agent)"><span data-icon="bot"></span><select id="specSel" aria-label="选择分身"></select></label>
+              <button type="button" id="modeBtn" class="status-chip status-item" title="切换计划模式 (Shift+Tab / /plan)" aria-pressed="false">执行模式</button>
               <button type="button" id="modelBtn" class="status-chip status-item" title="切换或配置模型 (/model)"><span data-icon="sparkle"></span><span id="modelBtnLabel">模型</span></button>
               <button type="button" id="wsBtn" class="status-chip status-item" data-icon="folder" title="目标代码仓 (/ws)">本地</button>
               <input id="wsInput" class="ws-input hidden" placeholder="仓库名称 ↵ 确认 · Esc 取消" aria-label="目标代码仓" />
@@ -155,6 +207,7 @@ try {
         <button class="btn subtle sm" data-icon="back" data-m-back>返回</button>
         <span class="m-title">会话</span>
         <div class="m-head-actions">
+          <button id="mNewGroupBtn" class="btn subtle sm" title="新建分组" aria-label="新建分组">＋</button>
           <button id="mArchToggleBtn" class="btn subtle sm" title="显示/隐藏已归档">显示归档</button>
           <button id="mNewBtn" class="btn primary sm" data-icon="plus">新对话</button>
         </div>
@@ -164,6 +217,7 @@ try {
           <span class="search-icon" data-icon="search"></span>
           <input id="mSearch" type="search" placeholder="搜索会话…" autocomplete="off" aria-label="搜索会话" />
         </div>
+        <button id="mOpenDashboard" class="m-guide-link" type="button"><span data-icon="dashboard"></span> 盯盘与分身看板 <span data-icon="chevron"></span></button>
         <button id="mOpenGuide" class="m-guide-link"><span data-icon="sparkle"></span> 快捷指令与执行设置 <span data-icon="chevron"></span></button>
         <div id="mSourceTabs" class="source-tabs m-tabs" role="tablist" aria-label="会话来源"></div>
         <div id="mThreadList" class="thread-list m-threads"></div>
@@ -194,11 +248,67 @@ try {
         <div id="mThemeList" class="m-theme-list"></div>
       </div>
     </section>
+
+    <section id="mobileDashboard" class="m-page" aria-label="看板">
+      <header class="m-head">
+        <button class="btn subtle sm" type="button" data-icon="back" data-m-back>返回</button>
+        <span class="m-title">看板</span>
+        <button id="mdashRefreshBtn" class="btn subtle sm" type="button">刷新</button>
+      </header>
+      <div class="dash-mobile-bar">
+        <div id="mdashTabs" class="settings-tabs" role="tablist" aria-label="看板分区"></div>
+        <select id="mdashRange" class="dash-select" aria-label="统计时间范围">
+          <option value="14">14天</option>
+          <option value="30">30天</option>
+        </select>
+      </div>
+      <div id="mDashboardBody" class="m-body dash-body"></div>
+    </section>
+  </div>
+</div>
+
+<div id="dashboardOverlay" class="palette-overlay dash-overlay hidden">
+  <div id="dashboardSheet" class="dash-sheet" role="dialog" aria-modal="true" aria-label="看板">
+    <div class="dash-head">
+      <div>
+        <h2 class="dash-title">看板</h2>
+        <div class="dash-subtitle">盯盘与定时提醒 · 分身与用量 · 共享记忆</div>
+      </div>
+      <div class="dash-head-controls">
+        <select id="dashRange" class="dash-select" aria-label="统计时间范围">
+          <option value="14">近 14 天</option>
+          <option value="30">近 30 天</option>
+        </select>
+        <button id="dashRefreshBtn" class="btn subtle sm" type="button">刷新</button>
+        <button id="dashboardCloseBtn" class="icon-btn" type="button" aria-label="关闭看板">✕</button>
+      </div>
+    </div>
+    <div class="dash-toolbar">
+      <div id="dashTabs" class="settings-tabs dash-tabs" role="tablist" aria-label="看板分区"></div>
+      <kbd>esc 关闭</kbd>
+    </div>
+    <div id="dashboardBody" class="dash-body"></div>
   </div>
 </div>
 
 <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
   <div class="drop-card"><span data-icon="clip"></span><strong>松开以上传附件</strong><span>支持多文件同时上传</span></div>
+</div>
+
+<div id="groupMenuOverlay" class="th-menu-overlay hidden">
+  <div id="groupMenuCard" class="th-menu-card" role="menu" aria-label="分组与会话操作"></div>
+</div>
+
+<div id="wsRollbackOverlay" class="palette-overlay hidden">
+  <div class="model-cfg-card ws-confirm-card" role="dialog" aria-modal="true" aria-labelledby="wsRollbackTitle">
+    <div class="model-cfg-head"><strong id="wsRollbackTitle">回滚文件改动</strong></div>
+    <p class="ws-confirm-text">不会直接改动磁盘文件。确认后会把回滚指令填入输入框，由你确认发送给 Agent 执行。</p>
+    <code id="wsRollbackPath" class="ws-confirm-path"></code>
+    <div class="ws-confirm-actions">
+      <button type="button" id="wsRollbackCancelBtn" class="btn subtle sm">取消</button>
+      <button type="button" id="wsRollbackConfirmBtn" class="btn primary sm">填入回滚指令</button>
+    </div>
+  </div>
 </div>
 
 <div id="paletteOverlay" class="palette-overlay hidden">
@@ -225,6 +335,7 @@ try {
     <div class="settings-tabs" role="tablist" aria-label="设置分类">
       <button type="button" id="settingsTabModel" class="settings-tab active" role="tab" aria-selected="true">模型配置</button>
       <button type="button" id="settingsTabIm" class="settings-tab" role="tab" aria-selected="false">飞书 IM</button>
+      <button type="button" id="settingsTabSkills" class="settings-tab" role="tab" aria-selected="false">技能</button>
     </div>
     <div id="modelCfgBody" class="model-cfg-body">
     <div class="model-cfg-form">
@@ -301,6 +412,16 @@ try {
           <span class="muted">身份授权在终端执行 lark-cli auth login</span>
           <button type="button" id="imSaveBtn" class="btn primary sm">保存并重连</button>
         </div>
+      </div>
+    </div>
+    <div id="skillsCfgPanel" class="model-cfg-body hidden">
+      <div class="model-cfg-form">
+        <div class="model-cfg-row-head">
+          <span class="field-label">技能与角色启用</span>
+          <button type="button" id="skillsCfgRefreshBtn" class="ghost-btn sm">刷新</button>
+        </div>
+        <div id="skillsCfgStatus" class="muted model-cfg-status" role="status"></div>
+        <div id="skillsCfgList" class="im-checks" aria-label="技能列表"></div>
       </div>
     </div>
   </div>

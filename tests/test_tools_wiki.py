@@ -37,6 +37,7 @@ from support import (
     InMemoryFeishuDocStore,
     LocalPocketContractServer,
     ScriptedModelProvider,
+    assert_process_died,
     build_ledger_store,
     init_git_repo,
     load_integration_packs,
@@ -172,12 +173,12 @@ def _write_dispatch_packs(specs_dir: Path) -> None:
     (specs_dir / "SYSTEM.md").write_text("shared sp\n")
     (specs_dir / "main").mkdir()
     (specs_dir / "main" / "pack.toml").write_text(
-        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = ["message_peer"]\n'
+        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = ["message_peer"]\n'
     )
     (specs_dir / "main" / "AGENTS.md").write_text("main\n")
     (specs_dir / "coder").mkdir()
     (specs_dir / "coder" / "pack.toml").write_text(
-        'schema = "nika.specialist/v1"\nname = "coder"\nmin_nextloop = "1.1.0rc1"\nevent_schema = "1.1"\ntools = []\n'
+        'schema = "nika.specialist/v1"\nname = "coder"\nmin_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = []\n'
     )
     (specs_dir / "coder" / "AGENTS.md").write_text("coder\n")
 
@@ -1101,9 +1102,7 @@ async def test_workspace_bash_strips_secrets_and_kills_process_group(
     )
     assert timed_out.is_error is True
     grand_pid = int(pid_file.read_text().strip())
-    await asyncio.sleep(0.05)
-    with pytest.raises(ProcessLookupError):
-        os.kill(grand_pid, 0)
+    await assert_process_died(grand_pid)
 
 
 async def test_workspace_bash_runs_unrestricted_commands_on_host(

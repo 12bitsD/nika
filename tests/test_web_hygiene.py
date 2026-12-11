@@ -92,3 +92,22 @@ def test_sidebar_delegates_row_activation_for_click_enter_and_space() -> None:
     assert out["picked"] == ["web:1", "web:1", "web:1"]
     assert out["enterPrevented"] is True
     assert out["spacePrevented"] is True
+
+
+def test_all_static_es_modules_parse_as_esm() -> None:
+    """Catch missing-brace rebase regressions in static/*.js before merge."""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        return
+    for js in sorted((REPO_ROOT / "src/nika/static").glob("*.js")):
+        proc = subprocess.run(
+            [node, "--input-type=module", "--check"],
+            input=js.read_text(encoding="utf-8"),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"{js.name}: {proc.stderr}"

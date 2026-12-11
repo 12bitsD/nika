@@ -16,11 +16,14 @@ from typing import Any
 import pytest
 from nextloop import (
     Completed,
+    EventType,
+    SQLiteEventStore,
     ToolCall,
     ToolEffect,
     ToolExecutionMode,
     ToolSpec,
 )
+from support import chat_message_payload, record_session_turn
 
 from nika.attachments import AttachmentStore
 from nika.auth import SingleUserAuth, hash_password, verify_password_hash
@@ -90,41 +93,68 @@ def _rand_str(rng: random.Random, alphabet: str, lo: int, hi: int) -> str:
 async def test_prop_fts_query_never_crashes_and_snippets_match_content(
     tmp_path: Path,
 ) -> None:
-    """Commits aec64fc + d13fbd4: arbitrary FTS queries never raise; snippets hit content."""
+    """Arbitrary FTS queries (incl. CJK/control chars) never raise; snippets hit."""
     rng = random.Random(101)
-    ledger = NikaLedger(tmp_path / "fts.db")
+    db_path = tmp_path / "fts.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
     try:
-        tokens = [f"tok{i}" for i in range(12)]
+        tokens = [f"tok{i}zz" for i in range(12)]
         src_cycle = ("feishu_dm", "feishu", "web")
         for idx, tok in enumerate(tokens):
             src = src_cycle[idx % 3]
-            await ledger.upsert_trace_fts(
-                task_id=f"t_{idx}",
-                session_id=f"s_{idx}",
-                thread_key=f"{src}:k_{idx}",
-                source=src,
-                specialist="main",
-                content=f"payload alpha {tok} omega",
+            tk = f"{src}:k_{idx}"
+            prompt = f"payload alpha {tok} omega 中文分词样本{idx}"
+            dec = await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"ev_{idx}",
+                    source=src,
+                    thread_key=tk,
+                    prompt=prompt,
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
             )
+            assert dec.task is not None
+            await record_session_turn(
+                store,
+                dec.task.session_id,
+                1,
+                [(EventType.USER_MESSAGE, 0, chat_message_payload("user", prompt))],
+                input_id=f"ev_{idx}",
+                input_content=prompt,
+            )
+        await ledger.index_search_backlog()
         punct_alphabet = (
-            string.ascii_letters + string.digits + '":*-()[]{}^/\\ '
+            string.ascii_letters
+            + string.digits
+            + '":*-()[]{}^/\\ %_\x00\x1b\t\n'
+            + "数据库分词炸库🔥"
         )
-        for _ in range(80):
+        for _ in range(120):
             q = _rand_str(rng, punct_alphabet, 0, 24)
-            hits = await ledger.search_trace_fts(q)
-            assert isinstance(hits, tuple)
+            hits, _partial = await ledger.search_messages(q)
+            assert isinstance(hits, list)
         for tok in tokens:
-            hits = await ledger.search_trace_fts(tok)
+            hits, _ = await ledger.search_messages(tok)
             assert len(hits) == 1
-            assert f"[{tok}]" in hits[0].snippet
-            assert "2026-" not in hits[0].snippet
-        feishu_hits = await ledger.search_trace_fts("payload", source="feishu")
+            hit = hits[0]
+            assert hit.snippet[hit.hl_start : hit.hl_end] == tok
+            assert "2026-" not in hit.snippet
+        for cjk in ("词", "分词", "数据库"):
+            cjk_hits, _ = await ledger.search_messages(cjk)
+            assert isinstance(cjk_hits, list)
+        scoped, _ = await ledger.search_messages(
+            "分词", thread_key="web:k_2"
+        )
+        assert len(scoped) == 1 and scoped[0].thread_key == "web:k_2"
+        feishu_hits, _ = await ledger.search_messages("payload", source="feishu")
         assert all(
             h.source == "feishu" or h.source.startswith("feishu_")
             for h in feishu_hits
         )
         assert len(feishu_hits) == 8
     finally:
+        store.close()
         await ledger.close()
 
 
@@ -619,3 +649,409 @@ def test_prop_config_secrets_and_export_redaction(tmp_path: Path) -> None:
             assert "[REDACTED]" in redacted
     with pytest.raises(ValueError, match="Unsafe specialist"):
         _write_grouped_jsonl(tmp_path / "out", [{"specialist": "../evil"}])
+
+
+# ---------------------------------------------------------------------------
+# 8. Subsystem: Skill lifecycle & install containment properties (Issue #18)
+# ---------------------------------------------------------------------------
+
+
+async def test_prop_skill_random_lifecycle_matches_reference_model(
+    tmp_path: Path,
+) -> None:
+    """Random lifecycle sequences keep SkillAdmin equivalent to a set model."""
+    import hashlib
+    import shutil
+
+    from nika.config import RuntimePathsConfig, WorkspaceConfig
+    from nika.contracts import SessionIdentity, SpecialistId, TaskKind
+    from nika.daemon.assembly import _load_serve_packs
+    from nika.skill_admin import SkillAdmin, register_skill_admin
+
+    rng = random.Random(18)
+    home = tmp_path / "home"
+    ws = tmp_path / "ws"
+    repo = tmp_path / "repo"
+    home.mkdir()
+    ws.mkdir()
+    support_root = Path(__file__).parent.parent
+    shutil.copytree(support_root / "specialists", repo / "specialists")
+    shutil.copytree(support_root / "skills", repo / "skills")
+    repo_hash_before = {
+        str(p.relative_to(repo)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted((repo / "skills").rglob("SKILL.md"))
+    }
+    runtime = NikaToolRuntime()
+    for tool_name in ("wiki", "read", "bash"):
+        runtime.register(
+            ToolSpec(
+                name=tool_name,
+                description=tool_name,
+                parameters={"type": "object", "properties": {}},
+                mode=ToolExecutionMode.PARALLEL,
+                effect=ToolEffect.READ_ONLY,
+            ),
+            lambda _a, _c: Completed("ok"),
+        )
+    cfg = NikaConfig(
+        runtime=RuntimePathsConfig(
+            home_dir=home,
+            db_path=tmp_path / "p.db",
+            memory_dir=tmp_path / "mem",
+            extensions_dir=tmp_path / "ext",
+            attachments_dir=tmp_path / "att",
+            logs_dir=tmp_path / "logs",
+        ),
+        workspace=WorkspaceConfig(roots=(ws,), scratch_root=tmp_path / "scr"),
+    )
+    admin = SkillAdmin(
+        repo_root=repo,
+        home_dir=home,
+        workspace_roots=cfg.workspace.roots,
+        scratch_root=cfg.workspace.scratch_root,
+    )
+    packs = _load_serve_packs(repo, runtime, cfg, skill_admin=admin)
+    register_skill_admin(runtime, admin=admin, roles=("main", "coder", "eval"))
+    for spec in (SpecialistId.MAIN, SpecialistId.CODER, SpecialistId.EVAL):
+        runtime.bind_session(
+            SessionIdentity(
+                session_id=f"sess_{spec}",
+                task_id=f"task_{spec}",
+                specialist=spec,
+                kind=TaskKind.INGRESS,
+            )
+        )
+
+    skill_names = ("alpha", "beta", "wiki")
+    src_root = ws / "sources"
+    for sname in skill_names:
+        sdir = src_root / sname
+        sdir.mkdir(parents=True)
+        req = "[wiki, read]" if sname == "wiki" else ""
+        (sdir / "SKILL.md").write_text(
+            f"---\nname: {sname}\ndescription: prop {sname}\n"
+            f"{('requires_tools: ' + req + chr(10)) if req else ''}---\n\n"
+            f"BODY_{sname}\n",
+            encoding="utf-8",
+        )
+
+    roles = ("main", "coder", "eval")
+    ref_user: set[str] = set()
+    ref_corrupt: set[str] = set()
+    ref_enabled: dict[str, set[str]] = {n: set() for n in skill_names}
+    ref_disabled: dict[str, set[str]] = {n: set() for n in skill_names}
+    builtin_defaults = {"wiki": {"main", "doc_research"}}
+
+    for _ in range(50):
+        op = rng.choice(
+            ["install", "enable", "disable", "remove", "tamper", "repair"]
+        )
+        sname = rng.choice(skill_names)
+        role = rng.choice(roles)
+        caller = rng.choice(roles)
+        allow_override = rng.choice([False, True])
+        if op == "install":
+            res = await runtime.invoke_direct(
+                "skill_manage",
+                {
+                    "action": "install",
+                    "source": str(src_root / sname),
+                    "allow_override": allow_override,
+                },
+                session_id=f"sess_{caller}",
+            )
+            exists = sname in ref_user or sname in builtin_defaults
+            expect_ok = caller == "main" and (not exists or allow_override)
+            assert res.is_error is not expect_ok, (op, res.content)
+            if expect_ok:
+                ref_user.add(sname)
+                ref_corrupt.discard(sname)
+        elif op == "remove":
+            res = await runtime.invoke_direct(
+                "skill_manage",
+                {"action": "remove", "name": sname},
+                session_id=f"sess_{caller}",
+            )
+            expect_ok = caller == "main" and sname in ref_user
+            assert res.is_error is not expect_ok
+            if expect_ok:
+                ref_user.discard(sname)
+                ref_corrupt.discard(sname)
+                ref_enabled[sname].clear()
+                if sname not in builtin_defaults:
+                    ref_disabled[sname].clear()
+        elif op in ("enable", "disable"):
+            res = await runtime.invoke_direct(
+                "skill_manage",
+                {"action": op, "name": sname, "role": role},
+                session_id=f"sess_{caller}",
+            )
+            exists = sname in ref_user or sname in builtin_defaults
+            valid = exists and sname not in ref_corrupt
+            tools_ok = role in ("main", "doc_research") or sname != "wiki"
+            auth_ok = caller == "main" or caller == role
+            expect_ok = auth_ok and (
+                op == "disable" and exists or (valid and tools_ok)
+            )
+            assert res.is_error is not expect_ok, (op, sname, role, res.content)
+            if expect_ok:
+                if op == "enable":
+                    ref_enabled[sname].add(role)
+                    ref_disabled[sname].discard(role)
+                else:
+                    ref_disabled[sname].add(role)
+                    ref_enabled[sname].discard(role)
+        elif op == "tamper" and sname in ref_user:
+            (home / "skills" / sname / "SKILL.md").write_text(
+                "corrupted", encoding="utf-8"
+            )
+            ref_corrupt.add(sname)
+            admin.refresh()
+        elif op == "repair" and sname in ref_user:
+            shutil.copyfile(
+                src_root / sname / "SKILL.md",
+                home / "skills" / sname / "SKILL.md",
+            )
+            ref_corrupt.discard(sname)
+            admin.refresh()
+
+        snap = admin.snapshot()
+        assert packs
+        by_name = {item["name"]: item for item in snap["skills"]}
+        for name in skill_names:
+            if name not in ref_user and name not in builtin_defaults:
+                assert name not in by_name
+                continue
+            item = by_name[name]
+            defaults = builtin_defaults.get(name, set())
+            if name in ref_user:
+                expected_origin = (
+                    "user(overrides builtin)"
+                    if name in builtin_defaults
+                    else "user"
+                )
+            else:
+                expected_origin = "builtin"
+                if name in ref_corrupt:
+                    assert item["shadow_error"]
+                    expected_valid = True
+            assert item["origin"] == expected_origin
+            expected_valid = name not in ref_corrupt
+            assert (item["status"] == "ok") is expected_valid
+            eff = (defaults | ref_enabled[name]) - ref_disabled[name]
+            assert set(item["enabled_roles"]) == eff
+            if expected_valid:
+                active = {
+                    r
+                    for r in eff
+                    if r in ("main", "doc_research") or name != "wiki"
+                }
+                assert set(item["active_roles"]) == active
+            else:
+                assert item["active_roles"] == []
+
+    repo_hash_after = {
+        str(p.relative_to(repo)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted((repo / "skills").rglob("SKILL.md"))
+    }
+    assert repo_hash_after == repo_hash_before
+
+
+def test_prop_skill_malicious_archives_and_paths_never_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *_a, **_k: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    """Random malicious archive member names never escape user skills root."""
+    import io
+    import zipfile
+
+    from nika.skill_admin import (
+        SKILL_NAME_RE,
+        _extract_zip_safely,
+        _valid_skill_name,
+        _validate_git_url,
+    )
+
+    rng = random.Random(18018)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside_sentinel"
+    outside.mkdir()
+    sentinel = outside / "AGENTS.md"
+    sentinel.write_text("UNTOUCHED", encoding="utf-8")
+    bad_fragments = [
+        "../",
+        "..\\",
+        "/",
+        "\\\\",
+        "\x00",
+        "C:",
+        "..",
+        ".git",
+        "~",
+        " ",
+        "\n",
+    ]
+    for idx in range(60):
+        frag = rng.choice(bad_fragments)
+        member = (
+            f"{frag}{_rand_str(rng, string.ascii_letters, 1, 8)}/SKILL.md"
+            if idx % 2 == 0
+            else f"../../outside_sentinel/{frag}AGENTS.md"
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("SKILL.md", "---\nname: ok\ndescription: d\n---\nx\n")
+            zf.writestr(member, b"evil")
+        archive = ws / f"arch_{idx}.zip"
+        archive.write_bytes(buf.getvalue())
+        dest = tmp_path / "stage" / f"d_{idx}"
+        escaped = False
+        try:
+            _extract_zip_safely(archive, dest)
+        except ValueError:
+            escaped = True
+        has_bad = any(
+            x in member for x in ("..", "\\", "\x00", "\n", "C:")
+        )
+        assert escaped is (has_bad or member.startswith("/"))
+        assert sentinel.read_text(encoding="utf-8") == "UNTOUCHED"
+        assert list(outside.iterdir()) == [sentinel]
+
+    for _ in range(80):
+        candidate = _rand_str(
+            rng, string.ascii_letters + string.digits + "_-./\\", 0, 20
+        )
+        valid = _valid_skill_name(candidate)
+        if valid:
+            assert SKILL_NAME_RE.fullmatch(candidate)
+            assert ".." not in candidate and "/" not in candidate
+        else:
+            assert (
+                not SKILL_NAME_RE.fullmatch(candidate)
+                or ".." in candidate
+                or "/" in candidate
+                or "\\" in candidate
+            )
+        url = f"https://{candidate}/repo.git"
+        try:
+            _validate_git_url(url)
+            accepted = True
+        except ValueError:
+            accepted = False
+        if any(ch in candidate for ch in ("/", "\\", " ", "\n", "\x00", "..")):
+            assert not accepted
+
+
+# ---------------------------------------------------------------------------
+
+
+def test_prop_clip_utf8_bounded_and_redaction_idempotent() -> None:
+    """Random Unicode/secret mixes clip in byte cap and redact idempotently."""
+    from nika.error_view import redact_display_text
+    from nika.events import _clip
+
+    rng = random.Random(141516)
+    alphabet = string.ascii_letters + string.digits + " \n\t=:\"'&?#你好🦆"
+    for _ in range(60):
+        token_tail = _rand_str(
+            rng, string.ascii_letters + "0123456789", 20, 32
+        )
+        secret = "sk-" + token_tail
+        text = (
+            _rand_str(rng, alphabet, 0, 3000)
+            + f' OPENAI_API_KEY="{secret}" '
+            + _rand_str(rng, alphabet, 0, 6000)
+        )
+        cap = rng.choice([256, 1024, 2048, 8192])
+        clipped, _, total = _clip(text, cap)
+        assert total == len(text)
+        assert len(clipped.encode("utf-8")) <= cap
+        assert "\ufffd" not in clipped
+        assert secret not in clipped
+        once = redact_display_text(text)
+        assert redact_display_text(once) == once
+        assert secret not in once
+
+
+def test_prop_edit_metadata_matches_unified_diff_exactly() -> None:
+    """Random (old, new) files produce exact +/- line counts vs difflib."""
+    import difflib
+
+    from nika.workspace import _edit_metadata
+
+    rng = random.Random(1516)
+    vocab = ["alpha", "beta", "你好", "", "x = 1", "  indented", "🦆"]
+    for idx in range(60):
+        n_old = rng.randint(0, 40)
+        old_lines = [rng.choice(vocab) for _ in range(n_old)]
+        new_lines = list(old_lines)
+        for _ in range(rng.randint(1, 12)):
+            op = rng.choice(["insert", "delete", "replace"])
+            pos = rng.randint(0, len(new_lines))
+            if op == "insert":
+                new_lines.insert(pos, rng.choice(vocab))
+            elif op == "delete" and new_lines:
+                new_lines.pop(min(pos, len(new_lines) - 1))
+            elif new_lines:
+                new_lines[min(pos, len(new_lines) - 1)] = rng.choice(vocab)
+        eol = "\r\n" if idx % 3 == 0 else "\n"
+        old_end = eol if idx % 2 == 0 and old_lines else ""
+        before = eol.join(old_lines) + old_end
+        new_end = eol if idx % 4 != 0 and new_lines else ""
+        after = eol.join(new_lines) + new_end
+        meta = _edit_metadata(Path(f"f{idx}.txt"), before, after)
+        added = removed = 0
+        for line in difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile="a/x",
+            tofile="b/x",
+            n=3,
+        ):
+            if line.startswith("+++") or line.startswith("---"):
+                continue
+            if line.startswith("+"):
+                added += 1
+            elif line.startswith("-"):
+                removed += 1
+        assert meta["added_lines"] == added
+        assert meta["removed_lines"] == removed
+        assert meta["stats_truncated"] is False
+
+
+def test_prop_dispatch_tail_parse_roundtrip() -> None:
+    """PeerMessageRequest.render_prompt() tail parsing roundtrips cleanly."""
+    from nika.contracts import PeerMessageRequest, SpecialistId
+    from nika.dispatch_view import dispatch_preview, parse_dispatch_prompt
+
+    rng = random.Random(1414)
+    safe_alpha = string.ascii_letters + string.digits + " _-./:,\n你好"
+    for _ in range(60):
+        goal = _rand_str(rng, safe_alpha, 1, 400).strip() or "goal"
+        files = tuple(
+            f"src/{_rand_str(rng, string.ascii_lowercase, 3, 10)}.py"
+            for _ in range(rng.randint(0, 5))
+        )
+        cons = _rand_str(rng, safe_alpha, 0, 200).strip()
+        acc = _rand_str(rng, safe_alpha, 0, 200).strip()
+        wait = rng.choice([True, False])
+        req = PeerMessageRequest(
+            specialist=SpecialistId.CODER,
+            message=goal,
+            files=files,
+            constraints=cons,
+            acceptance=acc,
+            wait=wait,
+        )
+        parsed = parse_dispatch_prompt(req.render_prompt())
+        assert parsed["goal"] == req.message
+        assert parsed["files"] == list(req.files)
+        assert parsed["constraints"] == req.constraints
+        assert parsed["acceptance"] == req.acceptance
+        prev = dispatch_preview(req)
+        assert prev["mode"] == ("sync" if wait else "async")
+        assert prev["goal"] == req.message

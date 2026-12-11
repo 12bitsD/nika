@@ -11,23 +11,173 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import re
 import threading
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
-from nextloop import PreviewEvent, PreviewKind
+from nextloop import EventType, PreviewEvent, PreviewKind, ToolCallTrace
 
 from .contracts import OutputEvent, OutputEventKind
 from .db import NikaLedger
+from .error_view import redact_display_text
 from .feishu import PreviewProgressBridge
 
 _SUBSCRIBER_QUEUE_MAX = 256
 _SSE_REPLAY_PAGE_SIZE = 200
 _BRIDGE_BATCH_MAX = 128
 
+_PRE_SLICE_THRESHOLD = 32 * 1024
+_PRE_SLICE_CHARS = 12 * 1024
+_OFFLOAD_RAW_THRESHOLD = 8 * 1024
+_TOOL_FIELD_CAP = 8 * 1024
+_TOOL_FIELD_CAP_MANY = 2 * 1024
+_EDIT_DIFF_CAP = 16 * 1024
+_SEAM_TAIL_RE = re.compile(r"[A-Za-z0-9_+/=:.-]{3,1024}$")
+_SEAM_HEAD_RE = re.compile(r"^[A-Za-z0-9_+/=:.-]{3,1024}")
+_DANGLING_KV_RE = re.compile(
+    r"(?i)(?:^|(?<=[\s;]))(?:export\s+)?"
+    r"[A-Za-z_][A-Za-z0-9_]{0,127}[:=]\s*[\"']?[A-Za-z0-9_+/=-]{0,512}$"
+)
+
 logger = logging.getLogger(__name__)
+
+
+def _utf8_head(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max(0, max_bytes)].decode("utf-8", errors="ignore")
+
+
+def _utf8_tail(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes or max_bytes <= 0:
+        return text if max_bytes > 0 and len(raw) <= max_bytes else ""
+    return raw[-max_bytes:].decode("utf-8", errors="ignore")
+
+
+def _clip(
+    text: str, cap_bytes: int = _TOOL_FIELD_CAP
+) -> tuple[str, bool, int]:
+    """Redact before clipping; bound regex work on huge outputs to head+tail."""
+    total = len(text)
+    omitted: int | None = None
+    if total > _PRE_SLICE_THRESHOLD:
+        raw_head = text[:_PRE_SLICE_CHARS]
+        cut_tail = _SEAM_TAIL_RE.sub("", raw_head[-1024:])
+        head_src = (
+            raw_head[:-1024] + cut_tail
+            if len(raw_head) > 1024
+            else cut_tail
+        )
+        seam = _DANGLING_KV_RE.sub("", head_src[-640:])
+        head_src = head_src[:-640] + seam if len(head_src) > 640 else seam
+        tail_src = _SEAM_HEAD_RE.sub("", text[-_PRE_SLICE_CHARS:])
+        omitted = max(0, total - len(head_src) - len(tail_src))
+        head_red = redact_display_text(head_src)
+        tail_red = redact_display_text(tail_src)
+    else:
+        red = redact_display_text(text)
+        if len(red.encode("utf-8", errors="replace")) <= cap_bytes:
+            return red, False, total
+        head_red = red
+        tail_red = red
+    head_out = ""
+    tail_out = ""
+    for _ in range(2):
+        note_n = (
+            omitted
+            if omitted is not None
+            else max(0, total - len(head_out) - len(tail_out))
+        )
+        marker = f"\n… [truncated {note_n} chars] …\n"
+        avail = max(0, cap_bytes - len(marker.encode("utf-8")))
+        head_out = _utf8_head(head_red, (avail * 3) // 4)
+        tail_budget = avail - len(head_out.encode("utf-8"))
+        tail_out = _utf8_tail(tail_red, tail_budget)
+        if omitted is None:
+            omitted = max(0, total - len(head_out) - len(tail_out))
+    marker = f"\n… [truncated {omitted} chars] …\n"
+    avail = max(0, cap_bytes - len(marker.encode("utf-8")))
+    head_out = _utf8_head(head_out, (avail * 3) // 4)
+    tail_out = _utf8_tail(
+        tail_out, max(0, avail - len(head_out.encode("utf-8")))
+    )
+    return head_out + marker + tail_out, True, total
+
+
+def _format_tool_args(raw_args: str, cap_bytes: int) -> tuple[str, bool]:
+    pretty = raw_args
+    if len(raw_args) <= _PRE_SLICE_THRESHOLD and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            pretty = json.dumps(parsed, ensure_ascii=False, indent=2)
+    clipped, truncated, _ = _clip(pretty, cap_bytes)
+    return clipped, truncated
+
+
+def _redact_edit_meta(raw: Mapping[str, Any]) -> dict[str, Any]:
+    diff, clipped, _ = _clip(str(raw.get("diff") or ""), _EDIT_DIFF_CAP)
+    return {
+        "path": redact_display_text(str(raw.get("path") or ""))[:500],
+        "diff": diff,
+        "diff_truncated": bool(raw.get("diff_truncated")) or clipped,
+        "added_lines": int(raw.get("added_lines") or 0),
+        "removed_lines": int(raw.get("removed_lines") or 0),
+        "stats_truncated": bool(raw.get("stats_truncated")),
+    }
+
+
+def _format_step_tools(
+    items: Sequence[tuple[ToolCallTrace, Mapping[str, Any] | None]],
+) -> list[dict[str, Any]]:
+    from .progress import summarize_tool_args
+
+    cap = _TOOL_FIELD_CAP_MANY if len(items) > 4 else _TOOL_FIELD_CAP
+    out: list[dict[str, Any]] = []
+    for idx, (tr, outcome) in enumerate(items):
+        if isinstance(tr.result, str):
+            raw_output = tr.result
+        elif tr.result is None:
+            raw_output = ""
+        else:
+            raw_output = json.dumps(tr.result, ensure_ascii=False, default=str)
+        args_text, args_trunc = _format_tool_args(tr.arguments or "", cap)
+        out_text, out_trunc, total_chars = _clip(raw_output, cap)
+        summary = redact_display_text(
+            summarize_tool_args(tr.name, tr.arguments or "")
+        )
+        entry: dict[str, Any] = {
+            "index": idx,
+            "call_id": tr.call_id,
+            "name": tr.name,
+            "args_summary": summary,
+            "args": args_text,
+            "args_truncated": args_trunc,
+            "output": out_text,
+            "output_truncated": out_trunc,
+            "total_output_chars": total_chars,
+            "done": True,
+            "is_error": tr.is_error,
+            "duration_ms": tr.duration_ms,
+        }
+        structured = (
+            outcome.get("structured") if isinstance(outcome, Mapping) else None
+        )
+        edit = (
+            structured.get("edit") if isinstance(structured, Mapping) else None
+        )
+        if isinstance(edit, Mapping):
+            entry["edit"] = _redact_edit_meta(edit)
+        out.append(entry)
+    return out
 
 
 class OutputEventBus:
@@ -269,9 +419,9 @@ class UnifiedPreviewBridge:
     async def _emit_settled_tools(self, upto_step: int) -> None:
         if self._store is None or upto_step <= self._last_emitted_tool_step:
             return
-        from nextloop import ToolCallTrace, project_traces
+        from nextloop import project_traces
 
-        from .progress import latest_turn_events, summarize_tool_args
+        from .progress import latest_turn_events
 
         try:
             events = latest_turn_events(
@@ -281,31 +431,45 @@ class UnifiedPreviewBridge:
         except Exception:  # noqa: BLE001
             logger.debug("Tool trace projection unavailable", exc_info=True)
             return
-        by_step: dict[int, list[dict[str, Any]]] = {}
+        prev_step = self._last_emitted_tool_step
+        outcomes: dict[str, Mapping[str, Any]] = {}
+        for ev in events:
+            if (
+                ev.event_type == EventType.TOOL_RESULT
+                and prev_step < ev.step <= upto_step
+            ):
+                cid = str(ev.payload.get("call_id") or "")
+                outcome = ev.payload.get("outcome")
+                if cid and isinstance(outcome, Mapping):
+                    outcomes[cid] = outcome
+        StepItem = tuple[ToolCallTrace, Mapping[str, Any] | None]
+        by_step: dict[int, list[StepItem]] = {}
         for tr in traces:
             if not isinstance(tr, ToolCallTrace):
                 continue
-            if tr.step > upto_step or tr.step <= self._last_emitted_tool_step:
+            if tr.step > upto_step or tr.step <= prev_step:
                 continue
-            bucket = by_step.setdefault(tr.step, [])
-            bucket.append(
-                {
-                    "index": len(bucket),
-                    "name": tr.name,
-                    "args_summary": summarize_tool_args(tr.name, tr.arguments),
-                    "done": True,
-                    "is_error": tr.is_error,
-                    "duration_ms": tr.duration_ms,
-                }
+            by_step.setdefault(tr.step, []).append(
+                (tr, outcomes.get(tr.call_id))
             )
         for step in sorted(by_step):
+            items = by_step[step]
+            raw_size = sum(
+                len(tr.arguments or "")
+                + (len(tr.result) if isinstance(tr.result, str) else 0)
+                for tr, _ in items
+            )
+            if raw_size > _OFFLOAD_RAW_THRESHOLD:
+                tools = await asyncio.to_thread(_format_step_tools, items)
+            else:
+                tools = _format_step_tools(items)
             await self._bus.emit(
                 thread_key=self._thread_key,
                 task_id=self._task_id,
                 session_id=self._session_id,
                 specialist=self._specialist,
                 kind="step",
-                payload={"step": step, "tools": by_step[step]},
+                payload={"step": step, "tools": tools},
             )
         self._last_emitted_tool_step = max(
             self._last_emitted_tool_step, upto_step
@@ -359,6 +523,9 @@ class UnifiedPreviewBridge:
     ) -> tuple[OutputEventKind, dict[str, Any]] | None:
         from .progress import summarize_tool_args
 
+        def _safe_summary(name: str, raw: str) -> str:
+            return redact_display_text(summarize_tool_args(name, raw))
+
         if event.kind == PreviewKind.DELTA:
             channel = str(event.delta.get("channel", "content"))
             delta = str(event.delta.get("delta", ""))
@@ -376,7 +543,7 @@ class UnifiedPreviewBridge:
                     "index": int(event.delta.get("index", 0)),
                     "name": name,
                     "args_delta": args_delta,
-                    "args_summary": summarize_tool_args(name, args_delta),
+                    "args_summary": _safe_summary(name, args_delta),
                 }
             return None
         if event.kind == PreviewKind.ATTEMPT_STARTED:
@@ -398,7 +565,7 @@ class UnifiedPreviewBridge:
                     {
                         "index": idx,
                         "name": call.name,
-                        "args_summary": summarize_tool_args(
+                        "args_summary": _safe_summary(
                             call.name, call.arguments
                         ),
                     }

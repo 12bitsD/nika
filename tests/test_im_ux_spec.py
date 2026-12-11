@@ -1653,7 +1653,7 @@ def test_r81_r82_error_humanization_and_secret_redaction() -> None:
     from nika.error_view import humanize_error, redact_error_text
 
     fake_key = "sk-" + "FAKEKEY123456789"
-    raw = f"ProviderError: HTTP 401 invalid api_key={fake_key} Bearer tok_xyz"
+    raw = f"ProviderError: HTTP 401 invalid api_key={fake_key} Bearer tok_xyz123"
     msg, detail = humanize_error(raw)
     assert "凭证" in msg
     assert fake_key not in detail and "tok_xyz" not in detail
@@ -3542,8 +3542,9 @@ def test_builtin_packs_have_no_max_steps_and_default_970k_context() -> None:
     from support import load_integration_packs
 
     packs = load_integration_packs(NikaToolRuntime())
-    assert len(packs) == 5
-    for pack in packs.values():
+    assert len(packs) == 6
+    for key, pack in packs.items():
+        assert pack.hidden == (str(key) == "wish")
         assert pack.loop_config.max_steps is None
         assert pack.loop_config.context_window == 970_000
 

@@ -251,12 +251,20 @@ class NikaToolRuntime:
         ] = {}
         self._session_strategies: dict[str, str] = {}
         self._pre_tool_hook: PreToolHook | None = None
+        self._guard_hooks: list[PreToolHook] = []
+        self.plan_taint_for_task: Callable[[str], bool] | None = None
+        self.watch_runner: Any | None = None
+        self.watch_ledger: Any | None = None
         self._session_successors: dict[str, NikaToolRuntime] = {}
         self.write_journal = FileWriteJournal()
 
     def set_pre_tool_hook(self, hook: PreToolHook | None) -> None:
         """Attach an async pre_tool_use hook (returns (allowed, reason))."""
         self._pre_tool_hook = hook
+
+    def add_guard_hook(self, hook: PreToolHook) -> None:
+        """Register a built-in guard evaluated before the extension hook."""
+        self._guard_hooks.append(hook)
 
     def register(
         self,
@@ -461,11 +469,20 @@ class NikaToolRuntime:
         arguments: Mapping[str, Any],
         session_id: str,
     ) -> Completed | None:
-        """Run the configured hook and return its veto, if any."""
-        if self._pre_tool_hook is None:
-            return None
+        """Run built-in guard hooks first, then the configured extension hook."""
         ident = self.get_identity(session_id)
         spec_name = str(ident.specialist) if ident is not None else ""
+        for guard in self._guard_hooks:
+            allowed, reason = await guard(
+                call.name, arguments, session_id, spec_name
+            )
+            if not allowed:
+                return Completed(
+                    f"[HOOK_VETO] {reason or 'Blocked by guard hook'}",
+                    is_error=True,
+                )
+        if self._pre_tool_hook is None:
+            return None
         allowed, reason = await self._pre_tool_hook(
             call.name, arguments, session_id, spec_name
         )
@@ -747,8 +764,26 @@ class OutermostToolRuntime:
         specs: dict[str, ToolSpec] = {}
         routes: dict[str, ToolRuntime] = {}
         seen: set[str] = set()
-        for runtime in (self._inner, *self._managed):
+        plan_tainted = bool(
+            self._parent.plan_taint_for_task
+            and self._parent.plan_taint_for_task(self._identity.task_id)
+        )
+        plan_orchestration = (
+            "submit_plan",
+            "report_task",
+            "consult_peer",
+            "dispatch_task",
+            "message_peer",
+        )
+        managed = () if plan_tainted else self._managed
+        for runtime in (self._inner, *managed):
             for spec in runtime.catalog():
+                if (
+                    plan_tainted
+                    and spec.effect != ToolEffect.READ_ONLY
+                    and spec.name not in plan_orchestration
+                ):
+                    continue
                 if runtime is self._inner and spec.name == "read_tool_result":
                     spec = replace(spec, effect=ToolEffect.READ_ONLY)
                 if spec.name in seen:

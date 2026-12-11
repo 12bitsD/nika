@@ -49,6 +49,7 @@ from ..pocket import PocketAdapter
 from ..scheduler import NikaScheduler
 from ..schedules import ScheduleRunner
 from ..wiki_registry import WikiRegistry
+from ..wish_mode import WISH_SPECIALIST
 from .assembly import (
     ConfiguredServeRuntime,
     _apply_boot_grants,
@@ -138,6 +139,8 @@ class _ServeResources:
     ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
     extension_engine: FilesystemExtensionEngine | None = None
     poll_task: asyncio.Task[None] | None = None
+    search_index_task: asyncio.Task[None] | None = None
+    watch_settle_task: asyncio.Task[None] | None = None
     hup_registered: bool = False
     active_provider: ModelProvider | None = None
     provider_http: httpx.AsyncClient | None = None
@@ -225,9 +228,17 @@ async def _stop_serve_background(
     sighup = getattr(signal, "SIGHUP", None)
     if resources.hup_registered and sighup is not None:
         loop.remove_signal_handler(sighup)
-    if resources.poll_task is not None:
-        resources.poll_task.cancel()
-        await asyncio.gather(resources.poll_task, return_exceptions=True)
+    bg_all = (
+        resources.poll_task,
+        resources.watch_settle_task,
+        resources.search_index_task,
+    )
+    for bg in bg_all:
+        if bg is not None:
+            bg.cancel()
+    bg_tasks = [t for t in bg_all if t is not None]
+    if bg_tasks:
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
     if resources.ws_bridge is not None:
         await stop_bridge_safely(resources.ws_bridge)
     if resources.listener is not None:
@@ -391,6 +402,7 @@ async def serve_async(
         ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
         extension_engine: FilesystemExtensionEngine | None = None
         poll_task: asyncio.Task[None] | None = None
+        search_index_task: asyncio.Task[None] | None = None
         hup_registered = False
         try:
             store = SQLiteEventStore(str(spec.db_path))
@@ -428,6 +440,9 @@ async def serve_async(
             wiki_reg = configured.wiki_registry
             runtime = configured.runtime
             packs = configured.packs
+            listener._hidden_roles = frozenset(
+                str(k) for k, p in packs.items() if p.hidden
+            ) | {WISH_SPECIALIST}
             specialist_tools = configured.specialist_tools
             specialist_mcp_configs = configured.specialist_mcp_configs
             await extension_engine.run_lifecycle_hook(
@@ -483,9 +498,32 @@ async def serve_async(
                     specialist_tools=specialist_tools,
                     specialist_mcp_configs=specialist_mcp_configs,
                     tool_disclosure=cfg.runtime.tool_disclosure,
+                    skill_roots=(
+                        spec.repo / "skills",
+                        cfg.runtime.home_dir / "skills",
+                    ),
+                    skill_admin=configured.skill_admin,
+                    workspace_roots=tuple(
+                        r.expanduser() for r in cfg.workspace.roots
+                    ),
                 )
             )
+            from ..watches import WatchRunner
+
+            watch_runner = WatchRunner(
+                ledger,
+                sched,
+                store=store,
+                event_bus=bus,
+                http_client=cb_http,
+                env=merged_env,
+            )
+            sched.watch_runner = watch_runner
+            runtime.watch_runner = watch_runner
             _apply_boot_grants(runtime, cfg)
+            if configured.skill_admin is not None:
+                configured.skill_admin.rebind(packs=packs, runtime=runtime)
+                configured.skill_admin.refresh()
             im_supervisor = FeishuBridgeSupervisor(
                 home_dir=home.root,
                 env=merged_env,
@@ -514,6 +552,9 @@ async def serve_async(
                 sched.ingest,
                 owner_dm_channel=merged_env.get("NIKA_OWNER_DM_CHANNEL", ""),
                 home_channel_resolver=im_supervisor.home_channel,
+            )
+            watch_runner.reply_target_resolver = (
+                schedule_runner.reply_target_for_watch
             )
             maintenance = runtime_hooks.maintenance_type(
                 cfg=cfg,
@@ -559,7 +600,7 @@ async def serve_async(
             async def _poll_schedules() -> None:
                 while True:
                     try:
-                        await schedule_runner.poll_due()
+                        await watch_runner.poll_due()
                         await _refresh_status_health(
                             status_state,
                             mem_dir,
@@ -612,6 +653,7 @@ async def serve_async(
                             lark_cli_available=(
                                 runtime_hooks.lark_cli_available()
                             ),
+                            skill_admin=configured.skill_admin,
                         )
                         next_resolver: Callable[[str], ModelProvider] | None = (
                             None
@@ -668,7 +710,36 @@ async def serve_async(
                     )
                     sched._register_orchestration_tools()
                     _apply_boot_grants(deps.runtime, next_cfg)
-                    sched.set_tool_disclosure(next_cfg.runtime.tool_disclosure)
+                    deps.skill_roots = (
+                        spec.repo / "skills",
+                        next_cfg.runtime.home_dir / "skills",
+                    )
+                    deps.workspace_roots = tuple(
+                        r.expanduser() for r in next_cfg.workspace.roots
+                    )
+                    live_admin = configured.skill_admin
+                    staged_admin = next_configured.skill_admin
+                    if live_admin is not None and staged_admin is not None:
+                        live_admin.rebind(
+                            packs=deps.packs,
+                            runtime=deps.runtime,
+                            repo_root=spec.repo,
+                            home_dir=next_cfg.runtime.home_dir,
+                            workspace_roots=next_cfg.workspace.roots,
+                            scratch_root=next_cfg.workspace.scratch_root,
+                            attachments_dir=next_cfg.runtime.attachments_dir,
+                            default_roles=staged_admin.default_roles,
+                        )
+                        live_admin.refresh()
+                    sched.set_tool_disclosure(
+                        next_cfg.runtime.tool_disclosure
+                    )
+                    if "server" in locals() and server is not None:
+                        object.__setattr__(
+                            server._deps,
+                            "workspace_roots",
+                            tuple(next_cfg.workspace.roots),
+                        )
                     resources.active_provider = next_provider
                     resources.provider_http = next_http
                     sched.set_provider(next_provider)
@@ -717,6 +788,8 @@ async def serve_async(
                 im_reconnect=_reconnect_im,
                 im_bridge_status=im_supervisor.status,
                 im_credential_probe=im_supervisor.credential_probe,
+                skill_admin=configured.skill_admin,
+                workspace_roots=cfg.workspace.roots,
             )
             listener.start()
             if hasattr(signal, "SIGHUP"):
@@ -726,10 +799,32 @@ async def serve_async(
                 except NotImplementedError:
                     logger.warning("SIGHUP reload is unavailable on this platform")
             await sched.recover()
+            await watch_runner.recover_watches()
             bound = await server.start(spec.host, spec.port)
             if ws_bridge is not None:
                 ws_bridge.start(loop)
+            watch_settle_task = asyncio.create_task(
+                watch_runner.run_fast_settle()
+            )
             poll_task = asyncio.create_task(_poll_schedules())
+
+            async def _index_search_loop() -> None:
+                while True:
+                    try:
+                        n = await ledger.index_search_backlog(max_rows=150)
+                    except asyncio.CancelledError:
+                        return
+                    except RuntimeError as exc:
+                        if "closed" in str(exc).lower():
+                            return
+                        logger.warning("Background search indexing failed: %s", exc)
+                        n = 0
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Background search indexing failed: %s", exc)
+                        n = 0
+                    await asyncio.sleep(0.05 if n >= 150 else 2.0)
+
+            search_index_task = asyncio.create_task(_index_search_loop())
             print(json.dumps({"status": "serving", "port": bound}), flush=True)
             await runtime_hooks.wait_stop()
         finally:
@@ -741,6 +836,8 @@ async def serve_async(
             resources.ws_bridge = ws_bridge
             resources.extension_engine = extension_engine
             resources.poll_task = poll_task
+            resources.search_index_task = search_index_task
+            resources.watch_settle_task = watch_settle_task
             resources.hup_registered = hup_registered
     finally:
         await _shutdown_serve(resources, loop, spec)

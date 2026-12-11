@@ -1,3 +1,4 @@
+import { DispatchCard } from './dispatch_card.js';
 import { TurnSteps } from './steps.js';
 import { MarkdownStreamView } from './stream_markdown.js';
 
@@ -28,6 +29,9 @@ export class TurnView {
     this.promptRendered = false;
     this.terminal = false;
     this.finalized = false;
+    this.onFork = null;
+    this.forkBtn = null;
+    this.isTopLevel = true;
 
     this.root = doc.createElement('section');
     this.root.className = 'turn';
@@ -50,6 +54,15 @@ export class TurnView {
     if (badge) {
       badge.textContent = specialist;
     }
+    this.dispatchCard?.update({ specialist });
+  }
+
+  updateDispatch(meta, hooks) {
+    if (!this.dispatchCard) {
+      this.dispatchCard = new DispatchCard(this.doc, hooks || {});
+      this.root.insertBefore(this.dispatchCard.root, this.steps.box);
+    }
+    this.dispatchCard.update({ specialist: this.spec, ...meta });
   }
 
   setCreatedAt(ts) {
@@ -178,6 +191,9 @@ export class TurnView {
       this.finalizeStreaming();
     }
     this.steps.settle(label);
+    if (terminal) {
+      this.markSettled();
+    }
     if (telemetry) {
       if (!this.telemetryEl) {
         this.telemetryEl = this.doc.createElement('div');
@@ -186,6 +202,29 @@ export class TurnView {
       }
       this.telemetryEl.textContent = telemetry;
     }
+  }
+
+  markSettled() {
+    const sysTurn = this.key === '__sys__';
+    if (this.forkBtn || !this.onFork || !this.isTopLevel || sysTurn) {
+      return;
+    }
+    const host = this.userInputs[0]?.el || this.head;
+    if (!host) {
+      return;
+    }
+    const btn = this.doc.createElement('button');
+    btn.type = 'button';
+    btn.className = 'turn-fork-btn';
+    btn.textContent = '分叉';
+    btn.title = '从此轮分叉为新会话';
+    btn.setAttribute('aria-label', '从此轮分叉');
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      void this.onFork(this.key);
+    };
+    host.appendChild(btn);
+    this.forkBtn = btn;
   }
 
   sealSegment(text) {
@@ -266,6 +305,9 @@ export class TurnView {
     el.append(sign, content);
     this.root.insertBefore(el, this.steps.box);
     this.userInputs.push({ el, text: String(text || ''), isSteer });
+    if (this.terminal) {
+      this.markSettled();
+    }
     return true;
   }
 
@@ -287,6 +329,22 @@ export class TurnView {
       const img = this.doc.createElement('img');
       img.src = payload.url;
       img.alt = payload.filename || 'attachment';
+      img.setAttribute('referrerpolicy', 'no-referrer');
+      img.setAttribute('tabindex', '0');
+      img.setAttribute('role', 'button');
+      img.title = '点击放大预览';
+      const open = () => this.onOpenAttachment?.({
+        url: payload.url,
+        name: payload.filename || 'image.png',
+        mime: payload.mime_type || 'image/png',
+      });
+      img.addEventListener('click', open);
+      img.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          open();
+        }
+      });
       wrap.appendChild(img);
     } else {
       const a = this.doc.createElement('a');

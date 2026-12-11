@@ -20,6 +20,7 @@ import pytest
 from nextloop import (
     CandidateRequest,
     Completed,
+    EventType,
     FinishReason,
     HarnessError,
     LoopConfig,
@@ -33,7 +34,12 @@ from nextloop import (
     ToolExecutionMode,
     ToolSpec,
 )
-from support import REPO_ROOT, seed_dreamed_db
+from support import (
+    REPO_ROOT,
+    chat_message_payload,
+    record_session_turn,
+    seed_dreamed_db,
+)
 
 from nika.auth import SingleUserAuth
 from nika.cli import run_cli
@@ -560,15 +566,25 @@ async def test_control_action_state_sync_sse_resume_and_two_stage_cleanup(
         await ledger.mark_thread_exported("feishu:dm:oc_sync")
         purgeable = await ledger.list_purgeable_threads(retention_days=30)
         assert [t.thread_key for t in purgeable] == ["feishu:dm:oc_sync"]
-        await ledger.upsert_trace_fts(
-            session_id="sess_fts_1",
-            thread_key="feishu:dm:oc_sync",
-            source="feishu_dm",
-            specialist="main",
-            content="colima virtiofs mount verification passed",
+        assert dec.task is not None
+        await record_session_turn(
+            store,
+            dec.task.session_id,
+            2,
+            [
+                (
+                    EventType.ASSISTANT_MESSAGE,
+                    1,
+                    chat_message_payload(
+                        "assistant",
+                        "colima virtiofs mount verification passed",
+                    ),
+                )
+            ],
         )
-        hits = await ledger.search_trace_fts("virtiofs", source="feishu_dm")
-        assert len(hits) == 1 and hits[0].session_id == "sess_fts_1"
+        await ledger.index_search_backlog()
+        hits, _ = await ledger.search_messages("virtiofs", source="feishu_dm")
+        assert len(hits) == 1 and hits[0].session_id == dec.task.session_id
         await ledger.create_schedule(
             kind="once",
             expr="2026-11-26T00:00:00Z",
@@ -767,20 +783,42 @@ async def test_provider_graph_shares_alert_dedupe_and_closes_backends_once(
 async def test_search_trace_fts_escapes_user_tokens_and_usage_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ledger = NikaLedger(tmp_path / "fts-literals.db")
-    await ledger.upsert_trace_fts(
-        session_id="sess_literals",
-        thread_key="web:literals",
-        source="web",
-        specialist="main",
-        content='alpha OR beta "quoted" colon: dash - star * (paren)',
+    db_path = tmp_path / "fts-literals.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    dec = await ledger.accept_ingress(
+        IngressEnvelope(
+            event_id="web:lit_1",
+            source="web",
+            thread_key="web:literals",
+            prompt='alpha OR beta "quoted" colon: dash - star * (paren)',
+            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+        )
     )
+    assert dec.task is not None
+    await record_session_turn(
+        store,
+        dec.task.session_id,
+        1,
+        [
+            (
+                EventType.USER_MESSAGE,
+                0,
+                chat_message_payload(
+                    "user", 'alpha OR beta "quoted" colon: dash - star * (paren)'
+                ),
+            )
+        ],
+        input_id="web:lit_1",
+        input_content="literal",
+    )
+    await ledger.index_search_backlog()
     for query in ("OR", '"', ":", "-", "*", "(", ")"):
-        await ledger.search_trace_fts(query)
-    hits = await ledger.search_trace_fts('alpha OR "quoted"')
+        await ledger.search_messages(query)
+    hits, _ = await ledger.search_messages('alpha OR beta "quoted"')
     assert len(hits) == 1
-    assert hits[0].session_id == "sess_literals"
-    assert await ledger.search_trace_fts("  \t\n ") == ()
+    assert hits[0].session_id == dec.task.session_id
+    assert await ledger.search_messages("  \t\n ") == ([], False)
     try:
         monkeypatch.setattr(ledger, "_conn", _NoRowConnection())
         assert await ledger.daily_usage_summary("2026-11-28") == {
@@ -792,6 +830,7 @@ async def test_search_trace_fts_escapes_user_tokens_and_usage_fallback(
             "est_cost_usd": 0.0,
         }
     finally:
+        store.close()
         await ledger.close()
 
 
@@ -1142,8 +1181,12 @@ def test_eval_and_verify_paths_are_portable() -> None:
     verify_source = (REPO_ROOT / "scripts/verify.sh").read_text(
         encoding="utf-8"
     )
+    snapshot_source = (
+        REPO_ROOT / "src/nika/eval/rsi/repo_snapshot.py"
+    ).read_text(encoding="utf-8")
     assert "/Users/user/" not in eval_source
     assert "/Users/user/" not in verify_source
+    assert "/Users/user/" not in snapshot_source
     assert "Path(sys.executable).parent" in eval_source
     assert '[sys.executable, "-m", "pytest", "-q"]' in eval_source
     assert "command -v bits" in verify_source

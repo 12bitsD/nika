@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import logging
 import shutil
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
 import httpx
-from nextloop import ModelProvider, SkillRegistry, SQLiteEventStore, ToolConfig
+from nextloop import ModelProvider, SQLiteEventStore, ToolConfig
 
 from ..attachments import (
     AsrTranscriber,
@@ -72,6 +72,11 @@ from ..scheduler import (
 )
 from ..schedules import SCHEDULE_CTL_SPEC, register_schedule_tools
 from ..sessions import SESSION_CTL_SPEC, register_session_tools
+from ..skill_admin import (
+    SKILL_MANAGE_SPEC,
+    SkillAdmin,
+    register_skill_admin,
+)
 from ..tool_admin import (
     TOOL_MANAGE_SPEC,
     ToolGrantStore,
@@ -80,6 +85,7 @@ from ..tool_admin import (
 )
 from ..tools import NikaToolRuntime
 from ..trace_tools import SEARCH_TRACE_SPEC, register_trace_tools
+from ..watches import WATCH_CTL_SPEC, register_watch_tools
 from ..wiki import (
     READ_TOOL_SPEC,
     WIKI_TOOL_SPEC,
@@ -121,11 +127,13 @@ _DECLARED_TOOL_SPECS = (
     SESSION_CTL_SPEC,
     SEARCH_TRACE_SPEC,
     SCHEDULE_CTL_SPEC,
+    WATCH_CTL_SPEC,
     MESSAGE_PEER_SPEC,
     REPORT_TASK_SPEC,
     CONSULT_PEER_SPEC,
     TEAM_CTL_SPEC,
     TOOL_MANAGE_SPEC,
+    SKILL_MANAGE_SPEC,
     DEVICE_LINK_SPEC,
     DEVICE_TRANSFER_SPEC,
 )
@@ -141,6 +149,7 @@ class ConfiguredServeRuntime:
     packs: dict[Any, SpecialistPack]
     specialist_tools: dict[str, frozenset[str]]
     specialist_mcp_configs: dict[str, tuple[ToolConfig, ...]]
+    skill_admin: SkillAdmin | None = None
 
 
 class _FailClosedTransport:
@@ -444,6 +453,9 @@ def _build_serve_http(
     im_reconnect: Callable[[], Any] | None = None,
     im_bridge_status: Callable[[], dict[str, Any]] | None = None,
     im_credential_probe: Callable[[], tuple[str, bool, str]] | None = None,
+    skill_admin: SkillAdmin | None = None,
+    memory_dir: Path | None = None,
+    workspace_roots: Sequence[Path] = (),
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
@@ -467,6 +479,7 @@ def _build_serve_http(
             scheduler=sched,
             ledger=ledger,
             attachments=attachments,
+            memory_dir=memory_dir,
             feishu_transport=feishu_transport,
             feishu_allowlist=allow,
             model_router=model_router,
@@ -475,6 +488,8 @@ def _build_serve_http(
             im_bridge_status=im_bridge_status,
             im_credential_probe=im_credential_probe,
             status_provider=status_provider,
+            skill_admin=skill_admin,
+            workspace_roots=tuple(workspace_roots),
         )
     )
 
@@ -664,11 +679,18 @@ def _assemble_serve_tool_runtime(
     callback_http: httpx.AsyncClient,
     lark_cli_available: bool | None = None,
     feishu_doc_transport: FeishuDocTransport | None = None,
+    skill_admin: SkillAdmin | None = None,
 ) -> NikaToolRuntime:
     runtime = NikaToolRuntime()
-    register_session_tools(runtime, store, ledger)
+    register_session_tools(
+        runtime, store, ledger, AttachmentStore(cfg.runtime.attachments_dir)
+    )
     register_trace_tools(runtime, ledger)
     register_schedule_tools(runtime, ledger)
+    from ..plan_mode import register_plan_tools
+
+    register_plan_tools(runtime, ledger)
+    register_watch_tools(runtime, ledger)
     register_lark_cli_tools(runtime)
     register_host_git_tools(
         runtime,
@@ -699,7 +721,11 @@ def _assemble_serve_tool_runtime(
     )
     _register_configured_pocket_tools(runtime, env, callback_http)
     grant_store = ToolGrantStore(cfg.runtime.home_dir / "tool_grants.toml")
-    register_tool_admin(runtime, store=grant_store)
+    register_tool_admin(
+        runtime,
+        store=grant_store,
+        on_change=skill_admin.refresh if skill_admin is not None else None,
+    )
     if dl_runner is not None:
         register_device_link_tools(runtime, dl_runner)
         register_device_transfer_tools(runtime, dl_runner)
@@ -709,7 +735,7 @@ def _assemble_serve_tool_runtime(
 
 
 def _apply_boot_grants(runtime: NikaToolRuntime, cfg: NikaConfig) -> None:
-    """Apply persisted grants after all tools (including orchestration) register."""
+    """Apply persisted grants once all tools (and orchestration) register."""
     store = ToolGrantStore(cfg.runtime.home_dir / "tool_grants.toml")
     apply_tool_grants(runtime, store)
 
@@ -729,6 +755,8 @@ def _load_serve_packs(
     repo_root: Path,
     runtime: NikaToolRuntime,
     cfg: NikaConfig | None = None,
+    *,
+    skill_admin: SkillAdmin | None = None,
 ) -> dict[Any, SpecialistPack]:
     available = _serve_available_tool_names(runtime)
     shared_skills_dir = repo_root / "skills"
@@ -737,8 +765,11 @@ def _load_serve_packs(
         available_tools=ALL_DECLARED_TOOLS,
         shared_skills_dir=shared_skills_dir,
     )
+    default_roles: dict[str, set[str]] = {}
     narrowed: dict[Any, SpecialistPack] = {}
     for key, pack in packs.items():
+        for declared in pack.skills:
+            default_roles.setdefault(declared, set()).add(str(pack.specialist))
         route = (
             cfg.specialists.get(str(pack.specialist))
             if cfg is not None
@@ -749,31 +780,24 @@ def _load_serve_packs(
             if route is not None and route.tools
             else pack.tools & available
         )
-        enabled_skills: list[str] = []
-        skill_dirs: list[Path] = []
-        for declared in pack.skills:
-            skill_dir = shared_skills_dir / declared
-            specs = SkillRegistry([skill_dir]).list()
-            required = {tool for spec in specs for tool in spec.requires_tools}
-            if required <= effective and required <= available:
-                enabled_skills.append(declared)
-                skill_dirs.append(skill_dir)
-        registry = (
-            SkillRegistry(
-                skill_dirs,
-                available_tools=tuple(
-                    sorted(effective | {"skill_view", "read_tool_result"})
-                ),
-            )
-            if skill_dirs
-            else None
-        )
-        narrowed[key] = replace(
-            pack,
-            tools=effective,
-            skills=tuple(enabled_skills),
-            skill_registry=registry,
-        )
+        narrowed[key] = replace(pack, tools=effective)
+    admin = skill_admin or SkillAdmin(
+        repo_root=repo_root,
+        home_dir=cfg.runtime.home_dir if cfg is not None else None,
+        workspace_roots=cfg.workspace.roots if cfg is not None else (),
+        scratch_root=cfg.workspace.scratch_root if cfg is not None else None,
+        attachments_dir=(
+            cfg.runtime.attachments_dir if cfg is not None else None
+        ),
+    )
+    admin.bind(
+        narrowed,
+        runtime=runtime,
+        default_roles={
+            name: frozenset(roles) for name, roles in default_roles.items()
+        },
+    )
+    admin.refresh()
     return narrowed
 
 
@@ -835,8 +859,20 @@ def build_configured_serve_runtime(
     callback_http: httpx.AsyncClient,
     lark_cli_available: bool | None = None,
     feishu_doc_transport: FeishuDocTransport | None = None,
+    skill_admin: SkillAdmin | None = None,
 ) -> ConfiguredServeRuntime:
     wiki_registry = WikiRegistry(cfg.wikis) if cfg.wikis else None
+    # Stage pack/skill scanning in an isolated SkillAdmin so a failed reload
+    # never mutates the live singleton before commit; tool handlers still
+    # point at the live admin when one is supplied.
+    staging_admin = SkillAdmin(
+        repo_root=repo_root,
+        home_dir=cfg.runtime.home_dir,
+        workspace_roots=cfg.workspace.roots,
+        scratch_root=cfg.workspace.scratch_root,
+        attachments_dir=cfg.runtime.attachments_dir,
+    )
+    admin = skill_admin or staging_admin
     runtime = _assemble_serve_tool_runtime(
         cfg=cfg,
         store=store,
@@ -847,8 +883,12 @@ def build_configured_serve_runtime(
         callback_http=callback_http,
         lark_cli_available=lark_cli_available,
         feishu_doc_transport=feishu_doc_transport,
+        skill_admin=admin,
     )
-    packs = _load_serve_packs(repo_root, runtime, cfg)
+    packs = _load_serve_packs(
+        repo_root, runtime, cfg, skill_admin=staging_admin
+    )
+    register_skill_admin(runtime, admin=admin)
     specialist_tools = _serve_specialist_tools(cfg, runtime)
     specialist_mcp_configs = {
         name: build_nextloop_mcp_configs(
@@ -863,4 +903,5 @@ def build_configured_serve_runtime(
         packs=packs,
         specialist_tools=specialist_tools,
         specialist_mcp_configs=specialist_mcp_configs,
+        skill_admin=staging_admin,
     )

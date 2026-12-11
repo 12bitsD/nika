@@ -18,6 +18,7 @@ export const IDS = {
   decisionPrompt: 'decisionPrompt',
   decisionBrief: 'decisionBrief',
   decisionNote: 'decisionNote',
+  queueBar: 'queueBar',
   sideSearch: 'sideSearch',
   mSearch: 'mSearch',
   threadList: 'threadList',
@@ -36,6 +37,10 @@ export const STORAGE_KEYS = {
   titles: 'nika-titles',
   sidebar: 'nika-sidebar-collapsed',
   lastThread: 'nika-last-thread',
+  drawerClosed: 'nika-ws-drawer-closed',
+  drawerWidth: 'nika-ws-drawer-width',
+  diffMode: 'nika-diff-mode',
+  sendMode: 'nika-send-mode',
 };
 
 export const THEMES = [
@@ -139,6 +144,17 @@ export function writeText(key, value) {
   } catch (err) {
     return false;
   }
+}
+
+export function readSendMode() {
+  const raw = readText(STORAGE_KEYS.sendMode, 'steer');
+  return raw === 'queue' ? 'queue' : 'steer';
+}
+
+export function writeSendMode(mode) {
+  const next = mode === 'queue' ? 'queue' : 'steer';
+  writeText(STORAGE_KEYS.sendMode, next);
+  return next;
 }
 
 export function threadApiUrl(threadKey, suffix) {

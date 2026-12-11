@@ -11,6 +11,10 @@ const PATHS = Object.freeze({
     '<circle cx="4.5" cy="18" r="1"/>',
   back: '<path d="m15 18-6-6 6-6"/>',
   chevron: '<path d="m9 6 6 6-6 6"/>',
+  fork:
+    '<circle cx="6" cy="5" r="2"/><circle cx="18" cy="5" r="2"/>' +
+    '<circle cx="6" cy="19" r="2"/>' +
+    '<path d="M6 7v10M18 7v2a4 4 0 0 1-4 4H6"/>',
   archive:
     '<rect x="3" y="4" width="18" height="4" rx="1"/>' +
     '<path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/>',
@@ -31,6 +35,11 @@ const PATHS = Object.freeze({
     '<path d="M12 3 4 6v6c0 5 3.4 8.4 8 9 4.6-.6 8-4 8-9V6l-8-3Z"/><path d="M12 8v4m0 4h.01"/>',
   folder:
     '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>',
+  dashboard:
+    '<rect x="3" y="3" width="7" height="9" rx="1.5"/>' +
+    '<rect x="14" y="3" width="7" height="5" rx="1.5"/>' +
+    '<rect x="14" y="12" width="7" height="9" rx="1.5"/>' +
+    '<rect x="3" y="16" width="7" height="5" rx="1.5"/>',
   palette:
     '<circle cx="12" cy="12" r="9"/><circle cx="8.5" cy="10" r="1"/><circle cx="12" cy="7.5" r="1"/><circle cx="15.5" cy="10" r="1"/><path d="M12 21a2.5 2.5 0 0 0 0-5c-1 0-1.5 1-3 1"/>',
   logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4m7 14 5-5-5-5m5 5H9"/>',

@@ -5,10 +5,10 @@ import {
   buildStarterPaletteItems,
 } from './palette_items.js';
 
-function handleSent(app, label, steered, taskId) {
+function handleSent(app, label, steered, taskId, meta = {}) {
   const id = taskId || app.feed.lastTaskId;
   const resumed = steered && Boolean(app.feed.approvalId);
-  const agent = app.agentBar?.focus || app.composer.specialist || 'main';
+  const agent = app.composer.specialist || app.agentBar?.focus || 'main';
   const sessionId = app.agentBar?.activeSessionId() || '';
   app.feed.appendUserMessage(label, id, {
     isSteer: steered,
@@ -18,6 +18,11 @@ function handleSent(app, label, steered, taskId) {
   if (steered) {
     const note = resumed ? '已恢复等待中的任务' : '已注入当前运行中的任务';
     app.feed.appendSystem(note, sessionId, agent);
+    return;
+  }
+  if (meta.queued) {
+    app.feed.appendSystem('已加入待发队列，等当前任务收尾后按序执行', sessionId, agent);
+    void app.queueBar?.refresh();
     return;
   }
   if (app.feed.turns.get(id)?.terminal) {
@@ -32,28 +37,46 @@ export function createComposerHooks(app) {
   return {
     api: (url, opt) => app.api(url, opt),
     currentThread: () => app.nav.curThread,
+    togglePlanMode: () => app.togglePlanMode(),
+    openDashboard: () => app.dashboard?.open(),
     notify: (msg) => app.feed.appendSystem(
       msg,
       app.agentBar?.activeSessionId() || '',
     ),
     closePalette: () => app.palette.close(),
-    openPalette: (mode) => app.palette.open(mode),
+    openPalette: (mode) => {
+      app.composer.mention?.hide();
+      app.palette.open(mode);
+    },
     setMobilePage: (page) => app.setMobilePage(page),
     isMobile: () => app.isMobile(),
     hasTurns: () => app.feed.turns.size > 0,
     newSession: () => app.nav.newSession(),
     applyTheme: (id) => app.applyTheme(id),
     slashCommands: () => app.slashDefs,
+    slashSkills: () => app.slashSkills?.list() || [],
+    workspaceApi: () => app.wsDrawer?.api,
+    slashSkillsReady: () => app.slashSkills?.ready(),
+    slashSkillsEnsure: (name) => app.slashSkills?.ensureSkill(name),
+    slashSkillsUnavailable: () => app.slashSkills?.isUnavailable() || false,
     switchModel: (alias) => app.switchModel(alias),
     switchAgent: (spec) => {
+      app.composer.setSpecialist(spec);
       if (app.agentBar) {
         void app.agentBar.switchTo(spec);
       }
     },
+    hideSlash: () => app.palette.hideSlash(),
+    threads: () => app.model?.threads || [],
     onSlashInput: (val) => app.palette.updateSlash(val),
-    onSettled: () => app.nav.refresh(),
-    onSent: (label, steered, taskId) => {
-      handleSent(app, label, steered, taskId);
+    onSettled: (tk) => {
+      if (tk) {
+        void app.nav.flushPendingGroup(tk);
+      }
+      void app.nav.refresh();
+    },
+    onSent: (label, steered, taskId, meta) => {
+      handleSent(app, label, steered, taskId, meta);
     },
   };
 }
@@ -61,12 +84,20 @@ export function createComposerHooks(app) {
 function rootCommands(app) {
   return buildRootCommands(() => app.paletteActions.getContext(), {
     newSession: () => app.nav.newSession(),
+    togglePlanMode: () => app.togglePlanMode(),
+    openDashboard: () => {
+      app.palette.close();
+      app.dashboard?.open();
+    },
     startWish: () => {
       app.palette.close();
       app.composer.setInputValue('/wish ');
       app.composer.focus();
     },
-    openPalette: (mode) => app.palette.open(mode),
+    openPalette: (mode) => {
+      app.composer.mention?.hide();
+      app.palette.open(mode);
+    },
     focusWorkspace: () => app.focusWorkspace(),
     toggleArchived: () => {
       app.actions.toggleArchived();
@@ -109,8 +140,25 @@ export function createPaletteActions(app) {
     },
     selectSource: (src) => app.nav.selectSource(src),
     modelItems: () => app.modelPaletteItems(),
+    fileItems: () =>
+      app.wsFilePaletteItems ? app.wsFilePaletteItems() : Promise.resolve([]),
+    openFile: (path) => app.wsDrawer?.openFile(path),
+    quoteFile: (path) => {
+      app.composer?.insertTextAtCursor('`' + path + '`');
+      app.composer?.focus();
+    },
     refreshThreads: (q) => app.nav.refreshPalette(q),
+    searchMessages: (q, opt) => app.searchMessagesGlobal(q, opt),
+    searchItems: (hits, q) => app.buildGlobalSearchItems(hits, q),
     focusComposer: () => app.composer.focus(),
+    onVisibilityChange: () => app.syncInert?.(),
     clearComposer: () => app.composer.clear(),
+    slashSkills: () => app.slashSkills?.list() || [],
+    fillComposer: (text) => {
+      app.composer.setInputValue(text);
+      app.composer.focus();
+      const end = text.length;
+      app.composer.input.setSelectionRange?.(end, end);
+    },
   };
 }

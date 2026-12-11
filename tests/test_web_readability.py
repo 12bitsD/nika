@@ -243,5 +243,5 @@ def test_composer_bottom_aligns_with_feed_column_when_rail_open() -> None:
         encoding="utf-8"
     )
     assert ".studio-body.prompt-nav-closed ~ .studio-bottom" in css
-    assert "padding-right: calc(224px + 28px)" in css
+    assert "padding-right: calc(var(--ws-drawer-w) + 28px)" in css
     assert "padding: 0 28px 14px;" in css

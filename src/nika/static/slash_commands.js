@@ -1,3 +1,4 @@
+import { RESERVED_SLASH_NAMES, SKILL_NAME_RE } from './slash_skills.js';
 import { AGENTS, THEMES } from './store.js';
 
 function isPathLike(name) {
@@ -31,6 +32,8 @@ export class SlashCommandRouter {
       return 'handled';
     }
     const handlers = {
+      '/plan': () => this.hooks.togglePlanMode?.(),
+      '/dashboard': () => this.hooks.openDashboard?.(),
       '/theme': () => this.theme(arg),
       '/agent': () => this.agent(arg),
       '/ws': () => this.workspace(arg),
@@ -46,6 +49,15 @@ export class SlashCommandRouter {
     if (found) {
       found.run();
       return 'handled';
+    }
+    const skillName = name.slice(1);
+    if (
+      SKILL_NAME_RE.test(skillName) &&
+      !RESERVED_SLASH_NAMES.has(skillName) &&
+      (this.hooks.slashSkillsUnavailable?.() ||
+        this.hooks.slashSkills?.()?.some((s) => s.name === skillName))
+    ) {
+      return false;
     }
     if (isPathLike(name)) {
       return false;

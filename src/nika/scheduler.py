@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from pathlib import Path
-from typing import Any, assert_never
+from typing import Any, assert_never, cast
 
 from nextloop import (
     AgentLoop,
@@ -27,7 +27,6 @@ from nextloop import (
     FinalMessage,
     LoopConfig,
     ModelProvider,
-    SkillError,
     ToolContext,
     ToolEffect,
     ToolExecutionMode,
@@ -38,12 +37,14 @@ from nextloop import (
     TurnOutcome,
     TurnStatus,
     new_id,
-    skill_view,
 )
 from nextloop.execute.result_read import with_result_reads
 
 from .contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from .contracts import (
+    QUEUE_DELETED_MARKER,
+    QUEUE_STEERED_MARKER,
+    ApprovalScope,
     ControlAction,
     ControlActionKind,
     IngestOutcome,
@@ -67,6 +68,8 @@ from .delivery import (
 from .delivery import (
     SchedulerDeps as SchedulerDeps,
 )
+from .dispatch_view import dispatch_brief_from_request, dispatch_preview
+from .error_view import redact_display_text
 from .events import UnifiedPreviewBridge
 from .feishu import LiveStatusCardSession, PreviewProgressBridge
 from .ledger_records import (
@@ -90,8 +93,14 @@ from .orchestration import (
     CONSULT_FORBIDDEN_TOOLS,
     register_specialist_orchestration,
 )
-from .packs import SpecialistPack
+from .packs import SpecialistPack, is_hidden_specialist
+from .plan_mode import (
+    PLAN_BLOCKED_TOOLS,
+    invalidate_plan_cache,
+    record_task_plan_taint,
+)
 from .run_queue import RunQueue
+from .skill_admin import safe_skill_view
 from .team_ops import (
     TEAM_CTL_SPEC as TEAM_CTL_SPEC,
 )
@@ -100,8 +109,15 @@ from .team_ops import (
     register_team_ops,
 )
 from .tool_compact import normalize_disclosure_mode
-from .wish_mode import WishWorkflowConfig, WishWorkflowRunner
-from .wish_prompts import is_wish_prompt
+from .wish_mode import (
+    WISH_SPECIALIST,
+    WISH_USAGE_TEXT,
+    ReadOnlyToolView,
+    extract_wish_body,
+    is_wish_mission_call,
+    seed_wish_session,
+    wish_mission_call_id,
+)
 
 _COMPLETED_PREFIX_LIMIT = 256
 
@@ -170,38 +186,6 @@ MESSAGE_PEER_SPEC = ToolSpec(
 logger = logging.getLogger(__name__)
 
 
-def _is_within_roots(cand: Path, roots: Sequence[Path]) -> bool:
-    return cand.is_dir() and any(
-        cand == r or r in cand.parents for r in roots
-    )
-
-
-def _resolve_unrooted_workspace(raw_ws: str) -> Path | None:
-    if not raw_ws:
-        return None
-    direct = Path(raw_ws).expanduser()
-    return direct.resolve() if direct.is_dir() else None
-
-
-def _resolve_wish_workspace_path(
-    raw_ws: str, roots: Sequence[Path]
-) -> Path | None:
-    if not roots:
-        return _resolve_unrooted_workspace(raw_ws)
-    if raw_ws:
-        raw_p = Path(raw_ws).expanduser()
-        if ".." in raw_p.parts:
-            return None
-        if raw_p.is_absolute():
-            cand = raw_p.resolve()
-            return cand if _is_within_roots(cand, roots) else None
-    for r in roots:
-        cand = (r / raw_ws).resolve() if raw_ws else r
-        if _is_within_roots(cand, roots):
-            return cand
-    return None
-
-
 def _lookup_pack(
     packs: Mapping[Any, SpecialistPack],
     specialist: SpecialistId | str,
@@ -209,6 +193,97 @@ def _lookup_pack(
     by_str: Mapping[Any, SpecialistPack] = packs
     found = by_str.get(specialist)
     return found if found is not None else by_str.get(str(specialist))
+
+
+_SKILL_SLASH_RE = re.compile(
+    r"^/([a-z0-9][a-z0-9_-]{0,62})(?:\s([\s\S]*))?$"
+)
+_RESERVED_SLASH_NAMES = frozenset({
+    "new",
+    "stop",
+    "wish",
+    "agent",
+    "model",
+    "ws",
+    "rename",
+    "set-home",
+    "plan",
+    "files",
+    "search",
+    "archive",
+    "help",
+    "theme",
+    "sessions",
+    "dashboard",
+})
+_SKILL_EMPTY_ARGS = (
+    "（未提供额外参数，请按技能默认流程处理，缺少必要信息时先向用户确认。）"
+)
+
+
+_MENTION_FILE_RE = re.compile(r"@\[file:([^\]\r\n]{1,240})\]")
+_MENTION_THREAD_RE = re.compile(
+    r"@\[thread:([^\]|\r\n]{1,160})\|([^\]\r\n]{1,120})\]"
+)
+
+
+def _clean_mention_text(raw: str, limit: int) -> str:
+    cleaned = "".join(ch for ch in raw if ch >= " " and ch != "\x7f")
+    return cleaned.replace("<", "&lt;").replace(">", "&gt;")[:limit]
+
+
+def _expand_mention_prompt(text: str) -> str:
+    """Explain @[file:...] / @[thread:...] tokens at the model boundary only."""
+    files = list(dict.fromkeys(_MENTION_FILE_RE.findall(text)))[:20]
+    threads = list(dict.fromkeys(_MENTION_THREAD_RE.findall(text)))[:10]
+    if not files and not threads:
+        return text
+    lines = [
+        "[Context mentions]",
+        "用户通过 @ 引用了以下上下文（正文中的 @[...] 为引用标记，不是文件内容）：",
+    ]
+    if files:
+        lines.append(
+            "- 工作区文件（路径相对于当前线程工作区，请按需用 read / grep 查看）："
+        )
+        lines.extend(f"  - {_clean_mention_text(f, 200)}" for f in files)
+    if threads:
+        lines.append(
+            "- 历史会话（可用 session_ctl(action='find'|'inspect') 或 search_trace 检索）："
+        )
+        lines.extend(
+            "  - " + _clean_mention_text(title.strip(), 80) for _, title in threads
+        )
+    return "\n".join(lines) + "\n\n" + text
+
+
+def _expand_skill_slash_prompt(
+    text: str, pack: SpecialistPack | None
+) -> str:
+    """Expand ``/<active_skill> <args>`` at the model input boundary only."""
+    if pack is None or pack.skill_registry is None:
+        return text
+    match = _SKILL_SLASH_RE.match(text.strip())
+    if match is None:
+        return text
+    name = match.group(1)
+    if name in _RESERVED_SLASH_NAMES:
+        return text
+    if not any(s.name == name for s in pack.skill_registry.list()):
+        return text
+    arg = match.group(2) or ""
+    if not arg.strip():
+        arg = _SKILL_EMPTY_ARGS
+    else:
+        arg = re.sub(r"</user_request", "&lt;/user_request", arg, flags=re.I)
+    return (
+        f"[Skill: {name}]\n"
+        f"用户通过 `/{name}` 显式调用技能。请先调用 "
+        f'`skill_view(name="{name}")` 读取技能说明，并遵循该技能的流程处理下方 '
+        "`<user_request>` 中的用户请求"
+        "（若当前处于只读/计划模式，仍只读规划，不执行写操作）。\n\n"
+        f"<user_request>\n{arg}\n</user_request>"
+    )
 
 
 def _with_provider_context_window(
@@ -277,6 +352,7 @@ class NikaScheduler:
         verify_nextloop_version()
         self._deps = deps
         self._loop = AgentLoop()
+        self.watch_runner: Any | None = None
         self._runs = RunQueue(
             deps.ledger,
             self._loop,
@@ -289,12 +365,33 @@ class NikaScheduler:
         self._card_sessions: dict[str, tuple[str, LiveStatusCardSession]] = {}
         self._prefixes = FrozenPrefixAssembler(deps.memory_dir)
         self._live_prefix_sessions: set[str] = set()
+        self._wish_provider: ModelProvider | None = None
+        self._wish_provider_base: ModelProvider | None = None
+        self._wish_close_tasks: set[asyncio.Task[None]] = set()
         self._completed_prefix_sessions: deque[str] = deque()
         self._control_locks: dict[str, asyncio.Lock] = {}
         self._active_dispatches: dict[str, set[str]] = {}
-        self._wish_cancels: dict[str, asyncio.Event] = {}
         self._async_watchers: set[str] = set()
+        self._search_index_task: asyncio.Task[None] | None = None
         self._register_orchestration_tools()
+
+    def _kick_search_index(self) -> None:
+        existing = self._search_index_task
+        if existing is not None and not existing.done():
+            return
+        self._search_index_task = asyncio.create_task(
+            self._index_recent_turn()
+        )
+
+    async def _index_recent_turn(self) -> None:
+        try:
+            for _ in range(4):
+                n = await self._deps.ledger.index_search_backlog(max_rows=150)
+                if n < 150:
+                    break
+                await asyncio.sleep(0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Turn-end search indexing failed: %s", exc)
 
     @property
     def active_tasks(self) -> tuple[asyncio.Task[None], ...]:
@@ -321,14 +418,34 @@ class NikaScheduler:
             if oldest not in self._live_prefix_sessions:
                 self._prefixes.release(oldest)
 
+    def _retire_wish_provider(self) -> None:
+        old = self._wish_provider
+        base = self._wish_provider_base
+        self._wish_provider = None
+        self._wish_provider_base = None
+        if old is None or old is base:
+            return
+        close_fn = getattr(old, "close_overlays", None)
+        if not callable(close_fn):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(close_fn())
+        self._wish_close_tasks.add(task)
+        task.add_done_callback(self._wish_close_tasks.discard)
+
     def set_provider(self, provider: ModelProvider) -> None:
         """Swap the ModelProvider used by subsequent turns (tests/hot-swap)."""
+        self._retire_wish_provider()
         self._deps.provider = provider
 
     def set_provider_resolver(
         self, resolver: Callable[[str], ModelProvider] | None
     ) -> None:
         """Swap specialist-aware routing used by subsequent turns."""
+        self._retire_wish_provider()
         self._deps.provider_resolver = resolver
 
     def set_tool_disclosure(self, mode: str | bool) -> None:
@@ -428,7 +545,8 @@ class NikaScheduler:
 
     async def _queue_position(self, task: TaskRecord) -> int:
         if (
-            str(task.specialist) == SpecialistId.MAIN.value
+            str(task.specialist)
+            in (SpecialistId.MAIN.value, WISH_SPECIALIST)
             or task.kind == TaskKind.CONSULT
         ):
             return 1
@@ -508,7 +626,17 @@ class NikaScheduler:
                 async_wait=not req.wait,
             )
         )
-        await self._emit_task_started(child)
+        rendered = req.render_prompt()
+        mode = "sync" if req.wait else "async"
+        await self._emit_task_started(
+            child,
+            dispatch=dispatch_preview(
+                req,
+                mode=mode,
+                truncated=len(rendered) > 800,
+            ),
+            dispatch_full=dispatch_brief_from_request(req, mode=mode),
+        )
         position = await self._emit_queued_if_waiting(child, source="dispatch")
         self._active_dispatches.setdefault(parent.thread_key, set()).add(
             spec_id.value
@@ -735,14 +863,15 @@ class NikaScheduler:
     async def _steer_active_ingress(
         self, envelope: IngressEnvelope, task: TaskRecord
     ) -> IngestOutcome:
-        tagged = f"{USER_STEER_PREFIX}\n{envelope.prompt}"
+        pack = _lookup_pack(self._deps.packs, task.specialist)
+        prompt = _expand_mention_prompt(
+            _expand_skill_slash_prompt(envelope.prompt, pack)
+        )
+        tagged = f"{USER_STEER_PREFIX}\n{prompt}"
         steered = await self._loop.steer(
             task.session_id, tagged, input_id=envelope.event_id
         )
-        can_activate = task.status == TaskStatus.RUNNING and (
-            not is_wish_prompt(task.prompt)
-        )
-        if not steered and can_activate:
+        if not steered and task.status == TaskStatus.RUNNING:
             steered = await self._await_loop_activation_steer(
                 task, tagged, envelope.event_id
             )
@@ -791,7 +920,15 @@ class NikaScheduler:
                     t.task_id != task.task_id and t.status == TaskStatus.RUNNING
                     for t in open_tasks
                 )
+                spec_busy = any(
+                    t.task_id != task.task_id
+                    and str(t.specialist) == str(task.specialist)
+                    and t.status in (TaskStatus.RUNNING, TaskStatus.QUEUED)
+                    and t.created_at <= task.created_at
+                    for t in open_tasks
+                )
                 position = await self._queue_position(task)
+                queued_behind = card_busy or spec_busy or position > 1
                 if card_busy or position > 1:
                     shown_position = (
                         max(position, 2) if card_busy else position
@@ -807,12 +944,17 @@ class NikaScheduler:
                         },
                     )
                 self._spawn_runner(task)
-                return IngestOutcome(task.task_id)
+                return IngestOutcome(task.task_id, queued=queued_behind)
             case _:
                 assert_never(decision.action)
 
     def _spawn_runner(self, task: TaskRecord) -> None:
         self._runs.ensure_task(task)
+
+    async def launch_watch_task(self, task: TaskRecord) -> None:
+        """Start a ledger-claimed watch turn without re-running ingress."""
+        await self._emit_task_started(task)
+        self._spawn_runner(task)
 
     def _assemble_runtime_and_config(
         self,
@@ -828,6 +970,11 @@ class NikaScheduler:
             allowed = frozenset(t for t in configured if t in registered)
         else:
             allowed = pack.tools
+        record_task_plan_taint(task.task_id, task.plan_taint)
+        if task.plan_taint and str(task.specialist) != WISH_SPECIALIST:
+            allowed = frozenset(
+                t for t in allowed if t not in PLAN_BLOCKED_TOOLS
+            ) | {"submit_plan"}
         if task.kind == TaskKind.CONSULT:
             allowed = frozenset(
                 t for t in allowed if t not in CONSULT_FORBIDDEN_TOOLS
@@ -850,18 +997,13 @@ class NikaScheduler:
         )
         if pack.skill_registry is not None:
             skill_reg = ToolRegistry()
-            skill_reg.register(SKILL_VIEW_SPEC, skill_view(pack.skill_registry))
-            scoped = CompositeToolRuntime([scoped, skill_reg])
-            meta = "\n".join(
-                f"- {s.name}: {s.description}"
-                for s in pack.skill_registry.list()
-            )
-            loop_cfg = replace(
-                loop_cfg,
-                system_prompt=(
-                    f"{loop_cfg.system_prompt}\n\nAvailable Skills:\n{meta}"
+            skill_reg.register(
+                SKILL_VIEW_SPEC,
+                safe_skill_view(
+                    pack.skill_registry, allowed_roots=self._deps.skill_roots
                 ),
             )
+            scoped = CompositeToolRuntime([scoped, skill_reg])
         wrapped = with_result_reads(
             scoped, self._deps.store, loop_cfg.tool_result_bytes
         )
@@ -885,8 +1027,23 @@ class NikaScheduler:
         )
         return presented, loop_cfg
 
+    @staticmethod
+    def _skills_prompt_block(pack: SpecialistPack) -> str:
+        if pack.skill_registry is None:
+            return ""
+        meta = "\n".join(
+            f"- {s.name}: {s.description}" for s in pack.skill_registry.list()
+        )
+        return f"Available Skills:\n{meta}\n\n" if meta else ""
+
     async def _drain_initial_prompt(self, task: TaskRecord) -> str:
-        base = task.prompt
+        pack = _lookup_pack(self._deps.packs, task.specialist)
+        raw_prompt = task.prompt
+        if task.kind == TaskKind.INGRESS:
+            latest = await self._deps.ledger.get_task(task.task_id)
+            if latest is not None:
+                raw_prompt = latest.prompt
+        base = _expand_mention_prompt(_expand_skill_slash_prompt(raw_prompt, pack))
         queued = self._runs.pop_steers(task.task_id)
         body = (
             "\n\n".join([base, *(text for _, text in queued)])
@@ -939,6 +1096,9 @@ class NikaScheduler:
             return [
                 (str(t.specialist), t.status.value, str(t.specialist) == focus)
                 for t in agents
+                if not is_hidden_specialist(
+                    self._deps.packs, str(t.specialist)
+                )
             ]
 
         reply_to = (
@@ -1004,6 +1164,11 @@ class NikaScheduler:
     async def _start_task_bridge(
         self, task: TaskRecord
     ) -> PreviewProgressBridge | UnifiedPreviewBridge | None:
+        entry = self._card_sessions.get(task.thread_key)
+        if entry is not None and entry[0] != task.task_id:
+            owner = await self._deps.ledger.get_task(entry[0])
+            if owner is None or owner.status != TaskStatus.RUNNING:
+                self._transfer_live_card(task.thread_key, task.task_id)
         card_bridge = self._new_card_bridge(task)
         if card_bridge is not None:
             await card_bridge.card.emit_progress(
@@ -1047,9 +1212,29 @@ class NikaScheduler:
         return pack
 
     def _provider_for(self, task: TaskRecord) -> ModelProvider:
-        if self._deps.provider_resolver is not None:
-            return self._deps.provider_resolver(str(task.specialist))
-        return self._deps.provider
+        base = (
+            self._deps.provider_resolver(str(task.specialist))
+            if self._deps.provider_resolver is not None
+            else self._deps.provider
+        )
+        if str(task.specialist) == WISH_SPECIALIST:
+            if (
+                self._wish_provider is None
+                or self._wish_provider_base is not base
+            ):
+                self._retire_wish_provider()
+                with_params = getattr(base, "with_parameters", None)
+                self._wish_provider = (
+                    cast(
+                        ModelProvider,
+                        with_params({"reasoning_effort": "low"}),
+                    )
+                    if callable(with_params)
+                    else base
+                )
+                self._wish_provider_base = base
+            return self._wish_provider
+        return base
 
     async def _run_task(
         self, task: TaskRecord, input_id: str | None
@@ -1065,121 +1250,103 @@ class NikaScheduler:
         if entry is not None and entry[0] == task_id:
             self._card_sessions.pop(thread_key, None)
 
-    def _resolve_wish_workspace(self, raw_ws: str) -> Path | None:
-        roots = [r.expanduser().resolve() for r in self._deps.outbound_roots]
-        return _resolve_wish_workspace_path(raw_ws, roots)
+    async def _runtime_for_task(
+        self, task: TaskRecord, pack: SpecialistPack
+    ) -> tuple[ToolRuntime, LoopConfig]:
+        tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
+        if task.kind == TaskKind.CONSULT or str(task.specialist) in (
+            SpecialistId.MAIN.value,
+            WISH_SPECIALIST,
+        ):
+            return tools, loop_cfg
+        mode = await self._deps.ledger.get_wish_chain_mode(task)
+        if mode == "read_only":
+            return ReadOnlyToolView(tools), loop_cfg
+        return tools, loop_cfg
 
-    def _load_wish_doc_prompts(self) -> tuple[str, str]:
-        doc_pack = _lookup_pack(self._deps.packs, SpecialistId.DOC_RESEARCH)
-        if doc_pack is None:
-            return "", ""
-        doc_sp = doc_pack.loop_config.system_prompt
-        if doc_pack.skill_registry is None:
-            return doc_sp, ""
-        try:
-            return doc_sp, doc_pack.skill_registry.load("doc_craft").body
-        except SkillError:
-            return doc_sp, ""
-
-    async def _resolve_wish_config(
-        self, task: TaskRecord
-    ) -> WishWorkflowConfig:
-        thread = await self._deps.ledger.get_thread(task.thread_key)
-        raw_ws = (thread.workspace or "").strip() if thread is not None else ""
-        doc_sp, doc_craft = self._load_wish_doc_prompts()
-        return WishWorkflowConfig(
-            workspace_root=self._resolve_wish_workspace(raw_ws),
-            doc_craft_prompt=doc_craft,
-            doc_research_prompt=doc_sp,
+    async def _seed_wish_context(self, task: TaskRecord) -> None:
+        if await self._deps.store.load_surface(task.session_id):
+            return
+        source = await self._deps.ledger.get_latest_non_wish_card_task(
+            task.thread_key, exclude_task_id=task.task_id
+        )
+        if source is None:
+            return
+        await seed_wish_session(
+            self._deps.store,
+            source_session_id=source.session_id,
+            wish_session_id=task.session_id,
         )
 
-    async def _emit_wish_step(
+    async def _deliver_wish_usage(
         self,
         task: TaskRecord,
         bridge: PreviewProgressBridge | UnifiedPreviewBridge | None,
-        *,
-        step: int,
-        line: str,
     ) -> None:
-        card_b = (
-            bridge.card_bridge
-            if isinstance(bridge, UnifiedPreviewBridge)
-            else bridge
-        )
-        if card_b is not None:
-            await card_b.card.emit_progress(line)
-        if self._deps.event_bus is not None:
-            await self._deps.event_bus.emit(
-                thread_key=task.thread_key,
-                task_id=task.task_id,
-                session_id=task.session_id,
-                specialist=str(task.specialist),
-                kind="step",
-                payload={"step": step, "text": line},
-            )
-
-    async def _run_wish_turn(
-        self,
-        task: TaskRecord,
-        provider: ModelProvider,
-        bridge: PreviewProgressBridge | UnifiedPreviewBridge | None,
-    ) -> None:
-        self._runs.pop_steers(task.task_id)
-        cancel_ev, steps = asyncio.Event(), [0]
-        self._wish_cancels[task.session_id] = cancel_ev
-
-        async def _emit(line: str) -> None:
-            if cancel_ev.is_set():
-                return
-            steps[0] += 1
-            await self._emit_wish_step(task, bridge, step=steps[0], line=line)
-
         try:
-            cfg = await self._resolve_wish_config(task)
-            outcome = await WishWorkflowRunner(provider, cfg).run(
-                task.prompt,
-                session_id=task.session_id,
-                cancel=cancel_ev,
-                emit_progress=_emit,
-            )
-            if cancel_ev.is_set():
-                raise asyncio.CancelledError
-            latest = await self._deps.ledger.get_task(task.task_id)
-            if latest is None or latest.status == TaskStatus.FAILED:
-                raise asyncio.CancelledError
             await TaskDeliveryOwner(task, self._deps, bridge).deliver(
                 FinalMessage(
                     final_message_id=new_id("wish"),
                     session_id=task.session_id,
                     turn=1,
-                    step=max(1, steps[0]),
-                    content=outcome.final_text,
+                    step=1,
+                    content=WISH_USAGE_TEXT,
                 )
             )
-        except asyncio.CancelledError:
-            cancel_ev.set()
-            await self._deps.ledger.set_task_status(
-                task.task_id, TaskStatus.FAILED
-            )
-            await self._settle_cancelled_card(bridge)
-            raise
-        except Exception as exc:
-            logger.exception("Wish turn for task %s crashed", task.task_id)
-            await self._deps.ledger.set_task_status(
-                task.task_id, TaskStatus.FAILED
-            )
-            await self._notify_task_failure(
-                task.task_id, f"{type(exc).__name__}: {exc}", bridge
-            )
-            raise
         finally:
-            cancel_ev.set()
-            if self._wish_cancels.get(task.session_id) is cancel_ev:
-                self._wish_cancels.pop(task.session_id, None)
             self._bridges.pop(task.session_id, None)
-            if bridge is not None:
-                await bridge.flush()
             await self._release_turn_resources(task.session_id, task.task_id)
+
+    async def _spawn_wish_main_followup(
+        self, settled: TaskRecord, *, start: bool = True
+    ) -> None:
+        if (
+            str(settled.specialist) != WISH_SPECIALIST
+            or settled.status != TaskStatus.DONE
+            or settled.report_status == ReportStatus.HANDOFF
+            or not extract_wish_body(settled.prompt)
+        ):
+            return
+        mission = (settled.summary or "").strip()
+        if not mission:
+            return
+        reply_target = settled.reply_target or (
+            await self._deps.ledger.get_thread_reply_target(
+                settled.thread_key
+            )
+        )
+        followup = await self._deps.ledger.enqueue_wish_main_followup(
+            ChildTaskSpec(
+                parent_task_id=settled.task_id,
+                origin_event_id=settled.origin_event_id or settled.task_id,
+                origin_call_id=wish_mission_call_id(settled.task_id),
+                thread_key=settled.thread_key,
+                kind=TaskKind.DISPATCH,
+                specialist=SpecialistId.MAIN,
+                depth=0,
+                prompt=(
+                    f"[wish 放大任务书]\n{mission}\n\n"
+                    f"[原始愿望]\n{settled.prompt}"
+                ),
+                reply_target=reply_target,
+            )
+        )
+        if not start or followup.status != TaskStatus.QUEUED:
+            return
+        running_main = await self._deps.ledger.get_running_specialist_task(
+            settled.thread_key, SpecialistId.MAIN.value
+        )
+        if running_main is None:
+            self._transfer_live_card(settled.thread_key, followup.task_id)
+        await self._emit_focus_switch(
+            settled.thread_key,
+            followup,
+            specialist=SpecialistId.MAIN.value,
+            source="wish_mission",
+            from_specialist=WISH_SPECIALIST,
+        )
+        await self._emit_task_started(followup)
+        self._runs.ensure_task(followup)
 
     async def _run_turn(
         self, task: TaskRecord, input_id: str | None
@@ -1187,34 +1354,81 @@ class NikaScheduler:
         pack = await self._require_task_pack(task)
         if pack is None:
             return
+        if task.kind != TaskKind.CONSULT and (
+            await self._deps.ledger.has_pending_decision(
+                task.thread_key,
+                str(task.specialist),
+                exclude_task_id=task.task_id,
+            )
+        ):
+            return
         if not await self._deps.ledger.mark_task_running(task.task_id):
             return
         bridge = await self._start_task_bridge(task)
         provider = self._provider_for(task)
-        if task.kind == TaskKind.INGRESS and is_wish_prompt(task.prompt):
-            await self._run_wish_turn(task, provider, bridge)
-            return
-        tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
-        ctx = TurnContext(
-            session_id=task.session_id,
-            initial_input=await self._drain_initial_prompt(task),
-            config=loop_cfg,
-            store=self._deps.store,
-            provider=provider,
-            tools=tools,
-            delivery=TaskDeliveryOwner(task, self._deps, bridge),
-            input_id=input_id or task.origin_event_id or task.task_id,
-            preview=bridge,
+        from .models import USAGE_LINEAGE
+
+        lineage_token = USAGE_LINEAGE.set(
+            (task.thread_key, task.task_id, task.watch_id or "")
         )
-        outcome = await self._execute_turn_safely(task.task_id, ctx, bridge)
-        latest = await self._finalize_non_delivered_outcome(
-            task.task_id,
-            outcome.status,
-            bridge=bridge,
-            error=outcome.error or "",
-        )
-        if latest is not None:
-            await self._spawn_handoff_target(latest)
+        try:
+            if str(task.specialist) == WISH_SPECIALIST:
+                try:
+                    if not extract_wish_body(task.prompt):
+                        await self._deliver_wish_usage(task, bridge)
+                        return
+                    await self._seed_wish_context(task)
+                except Exception as exc:
+                    logger.exception(
+                        "Wish setup for task %s crashed", task.task_id
+                    )
+                    try:
+                        await self._deps.ledger.set_task_status(
+                            task.task_id, TaskStatus.FAILED
+                        )
+                        await self._notify_task_failure(
+                            task.task_id,
+                            f"{type(exc).__name__}: {exc}",
+                            bridge,
+                        )
+                    finally:
+                        self._bridges.pop(task.session_id, None)
+                        try:
+                            if bridge is not None:
+                                await bridge.flush()
+                        finally:
+                            await self._release_turn_resources(
+                                task.session_id, task.task_id
+                            )
+                    return
+            tools, loop_cfg = await self._runtime_for_task(task, pack)
+            skills_block = self._skills_prompt_block(pack)
+            initial_input = await self._drain_initial_prompt(task)
+            ctx = TurnContext(
+                session_id=task.session_id,
+                initial_input=f"{skills_block}{initial_input}",
+                config=loop_cfg,
+                store=self._deps.store,
+                provider=provider,
+                tools=tools,
+                delivery=TaskDeliveryOwner(task, self._deps, bridge),
+                input_id=input_id or task.origin_event_id or task.task_id,
+                preview=bridge,
+            )
+            outcome = await self._execute_turn_safely(
+                task.task_id, ctx, bridge
+            )
+            latest = await self._finalize_non_delivered_outcome(
+                task.task_id,
+                outcome.status,
+                bridge=bridge,
+                error=outcome.error or "",
+            )
+            if latest is not None:
+                await self._spawn_handoff_target(latest)
+                await self._spawn_wish_main_followup(latest)
+        finally:
+            USAGE_LINEAGE.reset(lineage_token)
 
     async def _execute_turn_safely(
         self,
@@ -1287,6 +1501,7 @@ class NikaScheduler:
             self._deps.runtime.cleanup_session(session_id)
         else:
             self._deps.runtime.cleanup_execution(session_id)
+        self._kick_search_index()
 
     async def _settle_cancelled_card(
         self, bridge: PreviewProgressBridge | UnifiedPreviewBridge | None
@@ -1473,6 +1688,8 @@ class NikaScheduler:
             and parent.report_status == ReportStatus.HANDOFF
         ):
             return False
+        if is_wish_mission_call(task.origin_call_id):
+            return parent.status != TaskStatus.DONE
         if str(task.origin_call_id or "").startswith("peer_reply_"):
             return parent.status not in (
                 TaskStatus.DONE,
@@ -1530,6 +1747,11 @@ class NikaScheduler:
         for child, parent in pending:
             self._track_async_watcher(parent, child)
 
+    async def _recover_wish_followups(self) -> None:
+        pending = await self._deps.ledger.list_unfollowed_done_wish_tasks()
+        for settled in pending:
+            await self._spawn_wish_main_followup(settled, start=False)
+
     async def _recover(self, *, resume_queued: bool) -> RecoverySummary:
         """Two-phase recovery: settle RUNNING tasks, then handle QUEUED."""
         initial = await self._deps.ledger.list_unfinished_tasks()
@@ -1545,6 +1767,7 @@ class NikaScheduler:
         ]
         if resume_queued:
             await self._recover_unwoken_async_replies()
+        await self._recover_wish_followups()
         redelivered = outcomes.count("redelivered")
         failed = outcomes.count("failed")
         resumed, orphans = await self._recover_queued(
@@ -1597,31 +1820,63 @@ class NikaScheduler:
             )
         )
 
-    async def _emit_task_started(self, task: TaskRecord) -> None:
+    async def _emit_task_started(
+        self,
+        task: TaskRecord,
+        *,
+        dispatch: Mapping[str, Any] | None = None,
+        dispatch_full: Mapping[str, Any] | None = None,
+    ) -> None:
         if self._deps.event_bus is None:
             return
         limit = 2000 if task.kind == TaskKind.INGRESS else 800
+        if task.kind == TaskKind.CONSULT:
+            prompt_truncated = (
+                len(task_prompt_preview(task, limit=limit + 2)) > limit + 1
+            )
+        else:
+            prompt_truncated = len(task.prompt.strip()) > limit
         by = ""
         if task.parent_task_id:
             parent = await self._deps.ledger.get_task(task.parent_task_id)
             if parent is not None:
                 by = str(parent.specialist)
+        payload: dict[str, Any] = {
+            "prompt": redact_display_text(
+                task_prompt_preview(task, limit=limit)
+            ),
+            "prompt_truncated": prompt_truncated,
+            "kind": task.kind.value,
+            "sender": sender_kind(task).value,
+            "sender_specialist": by,
+            "queue_position": await self._queue_position(task),
+            "parent_task_id": task.parent_task_id or "",
+            "origin_call_id": task.origin_call_id or "",
+            "report_status": (
+                task.report_status.value if task.report_status else ""
+            ),
+            "status": task.status.value,
+            "created_at": task.created_at,
+        }
+        if task.kind == TaskKind.DISPATCH:
+            payload["dispatch"] = (
+                dict(dispatch)
+                if dispatch is not None
+                else dispatch_preview(
+                    task.prompt,
+                    mode="async" if task.async_wait else "sync",
+                    truncated=prompt_truncated,
+                )
+            )
+        if dispatch_full is not None:
+            payload["dispatch_full"] = dict(dispatch_full)
         await self._deps.event_bus.emit(
             thread_key=task.thread_key,
             task_id=task.task_id,
             session_id=task.session_id,
             specialist=str(task.specialist),
             kind="task_started",
-            payload={
-                "prompt": task_prompt_preview(task, limit=limit),
-                "kind": task.kind.value,
-                "sender": sender_kind(task).value,
-                "sender_specialist": by,
-                "queue_position": await self._queue_position(task),
-                "parent_task_id": task.parent_task_id or "",
-                "status": task.status.value,
-                "created_at": task.created_at,
-            },
+            payload=payload,
         )
 
     async def _emit_state_sync(
@@ -1714,6 +1969,16 @@ class NikaScheduler:
 
     async def _control_steer(self, action: ControlAction) -> dict[str, Any]:
         active = await self._deps.ledger.get_active_task(action.thread_key)
+        if active is None or active.status != TaskStatus.RUNNING:
+            open_tasks = await self._deps.ledger.list_open_card_tasks(
+                action.thread_key
+            )
+            running = next(
+                (t for t in open_tasks if t.status == TaskStatus.RUNNING),
+                None,
+            )
+            if running is not None:
+                active = running
         if (
             active is None
             or not action.text
@@ -1803,6 +2068,10 @@ class NikaScheduler:
             ),
             grant_scope=task.pending_approval_scope or None,
         )
+        if self.watch_runner is not None:
+            await self.watch_runner.notify_human_decision(
+                action.thread_key, outcome.task_id
+            )
         await self._emit_decided(ctx, decision=action.decision)
         return {"ok": True, "action": "decide", "task_id": outcome.task_id}
 
@@ -1868,9 +2137,112 @@ class NikaScheduler:
         )
         note = action.text or default_note
         ctx = DecisionContext(task=active, action=action, note=note)
+        if active.pending_approval_scope == ApprovalScope.PLAN_APPROVAL.value:
+            if action.decision.lower() == "reject":
+                return await self._reject_decision(ctx)
+            if action.decision.lower() == "revise":
+                return await self._revise_plan(ctx)
+            return await self._approve_plan(ctx)
         if action.decision.lower() == "reject":
             return await self._reject_decision(ctx)
         return await self._approve_decision(ctx)
+
+    async def _approve_plan(self, ctx: DecisionContext) -> dict[str, Any]:
+        """Approve a submitted plan: flip thread to normal and resume execution."""
+        from .watch_guard import invalidate_watch_cache
+
+        wid = await self._deps.ledger.approve_watch_plan(
+            ctx.action.thread_key, ctx.task.plan_json
+        )
+        await self._deps.ledger.set_thread_execution_mode(
+            ctx.action.thread_key, "normal"
+        )
+        invalidate_plan_cache()
+        if wid:
+            invalidate_watch_cache()
+        target_task = await self._deps.ledger.get_latest_card_agent(
+            ctx.action.thread_key, str(ctx.task.specialist)
+        )
+        if target_task is None:
+            target_task = ctx.task
+        self._deps.runtime.release_session_state(target_task.session_id)
+        await self._deps.ledger.clear_session_plan_taint(
+            target_task.session_id
+        )
+        record_task_plan_taint(target_task.task_id, False)
+        return await self._approve_decision(ctx)
+
+    async def _revise_plan(self, ctx: DecisionContext) -> dict[str, Any]:
+        """Keep plan mode and feed the user's revision note back to the planner."""
+        note = ctx.note.strip()
+        if not note:
+            return {
+                "ok": False,
+                "action": "decide",
+                "error": "revision_note_required",
+            }
+        target = (
+            ctx.task.reply_target
+            or await self._deps.ledger.get_thread_reply_target(
+                ctx.action.thread_key
+            )
+            or ReplyTarget(ReplyKind.WEB_ONLY)
+        )
+        await self._ingest(
+            IngressEnvelope(
+                event_id=(
+                    "plan-revise:"
+                    + f"{ctx.action.source}:{ctx.task.task_id}:{time.time_ns()}"
+                ),
+                source=ctx.action.source,
+                thread_key=ctx.action.thread_key,
+                prompt=f"[Plan revision requested: {note}]",
+                reply_target=target,
+                actor_id=ctx.action.actor_id,
+                requested_specialist=str(ctx.task.specialist),
+            ),
+            grant_scope=None,
+        )
+        await self._emit_decided(ctx, decision="revise")
+        return {"ok": True, "action": "decide", "decision": "revise"}
+
+    async def _control_plan(self, action: ControlAction) -> dict[str, Any]:
+        """Toggle per-thread execution mode (plan <-> normal) deterministically."""
+        raw = action.target.strip().lower()
+        mode = "plan" if raw in ("plan", "on", "1", "true") else "normal"
+        await self._deps.ledger.set_thread_execution_mode(
+            action.thread_key, mode
+        )
+        invalidate_plan_cache()
+        active = await self._deps.ledger.get_latest_card_agent(
+            action.thread_key, "main"
+        )
+        if active is None:
+            active = await self._deps.ledger.get_active_task(
+                action.thread_key
+            )
+        if active is not None:
+            self._deps.runtime.release_session_state(active.session_id)
+            record_task_plan_taint(active.task_id, mode == "plan")
+            if mode == "normal":
+                await self._deps.ledger.clear_session_plan_taint(
+                    active.session_id
+                )
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=None,
+            state=StateSyncState.NOTICE,
+            source=action.source,
+            detail={
+                "execution_mode": mode,
+                "text": (
+                    "已切换到计划模式（只读规划，批准后开始执行）"
+                    if mode == "plan"
+                    else "已切换到执行模式"
+                ),
+            },
+        )
+        return {"ok": True, "action": "plan", "execution_mode": mode}
 
     async def _control_send(self, action: ControlAction) -> dict[str, Any]:
         if not action.text:
@@ -1891,7 +2263,8 @@ class NikaScheduler:
 
     async def _control_switch(self, action: ControlAction) -> dict[str, Any]:
         target = action.target.strip()
-        if not target or _lookup_pack(self._deps.packs, target) is None:
+        pack = _lookup_pack(self._deps.packs, target) if target else None
+        if pack is None or pack.hidden:
             return {
                 "ok": False,
                 "action": "switch",
@@ -1998,6 +2371,267 @@ class NikaScheduler:
         )
         return {"ok": True, "action": "retry", "task_id": tid}
 
+    async def _resolve_queued_scope(
+        self, action: ControlAction
+    ) -> tuple[str, str]:
+        """Resolve (specialist, error) for a thread-scoped queue mutation."""
+        specialist = action.specialist.strip()
+        if specialist:
+            return specialist, ""
+        if not action.target:
+            return "", "not_queued"
+        task = await self._deps.ledger.get_task(action.target)
+        if task is None or task.thread_key != action.thread_key:
+            return "", "not_queued"
+        return str(task.specialist), ""
+
+    async def _emit_queue_updated(
+        self, action: ControlAction, specialist: str, **detail: Any
+    ) -> None:
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=None,
+            state=StateSyncState.QUEUE_UPDATED,
+            source=action.source,
+            detail={"specialist": specialist, **detail},
+        )
+
+    async def _control_queue_edit(
+        self, action: ControlAction
+    ) -> dict[str, Any]:
+        text = action.text.strip()
+        if not text or len(text.encode("utf-8")) > 32 * 1024:
+            return {
+                "ok": False,
+                "action": "queue_edit",
+                "error": "invalid_prompt",
+            }
+        spec, err = await self._resolve_queued_scope(action)
+        if err or not action.target:
+            return {
+                "ok": False,
+                "action": "queue_edit",
+                "error": err or "not_queued",
+            }
+        updated = await self._deps.ledger.update_queued_prompt(
+            action.target,
+            thread_key=action.thread_key,
+            specialist=spec,
+            prompt=text,
+        )
+        if not updated:
+            return {
+                "ok": False,
+                "action": "queue_edit",
+                "error": "already_started",
+            }
+        await self._emit_queue_updated(
+            action, spec, op="edited", task_id=action.target
+        )
+        return {"ok": True, "action": "queue_edit", "task_id": action.target}
+
+    async def _control_queue_delete(
+        self, action: ControlAction
+    ) -> dict[str, Any]:
+        spec, err = await self._resolve_queued_scope(action)
+        if err or not action.target:
+            return {
+                "ok": False,
+                "action": "queue_delete",
+                "error": err or "not_queued",
+            }
+        retired = await self._deps.ledger.supersede_queued_ingress(
+            action.target,
+            thread_key=action.thread_key,
+            specialist=spec,
+            marker=QUEUE_DELETED_MARKER,
+        )
+        if retired is None:
+            return {
+                "ok": False,
+                "action": "queue_delete",
+                "error": "already_started",
+            }
+        self._runs.notify_settled(retired.task_id)
+        await self._emit_queue_updated(
+            action, spec, op="deleted", task_id=retired.task_id
+        )
+        return {
+            "ok": True,
+            "action": "queue_delete",
+            "task_id": retired.task_id,
+        }
+
+    async def _try_deliver_queue_steer(
+        self, active: TaskRecord, queued: TaskRecord
+    ) -> bool:
+        tagged = f"{USER_STEER_PREFIX}\n{queued.prompt}"
+        input_id = f"queue_steer:{queued.task_id}"
+        if await self._loop.steer(
+            active.session_id, tagged, input_id=input_id
+        ):
+            return True
+        if await self._await_loop_activation_steer(active, tagged, input_id):
+            return True
+        return self._runs.buffer_steer(
+            active.task_id, input_id=input_id, text=tagged
+        )
+
+    async def _specialist_busy_elsewhere(
+        self, thread_key: str, spec: str
+    ) -> bool:
+        if spec in (SpecialistId.MAIN.value, WISH_SPECIALIST):
+            return False
+        rows = await self._deps.ledger.list_specialist_queue(spec, limit=1)
+        return bool(
+            rows
+            and rows[0].status == TaskStatus.RUNNING
+            and rows[0].thread_key != thread_key
+        )
+
+    async def _promote_queued_now(
+        self, action: ControlAction, queued: TaskRecord
+    ) -> dict[str, Any]:
+        spec = str(queued.specialist)
+        busy_elsewhere = await self._specialist_busy_elsewhere(
+            action.thread_key, spec
+        )
+        position = await self._queue_position(queued)
+        self._runs.ensure_task(queued)
+        self._runs.wake_all()
+        waiting = busy_elsewhere or position > 1
+        await self._emit_queue_updated(
+            action,
+            spec,
+            op="queued" if waiting else "promoted",
+            task_id=queued.task_id,
+        )
+        if waiting:
+            res: dict[str, Any] = {
+                "ok": True,
+                "action": "queue_steer",
+                "task_id": queued.task_id,
+                "promoted": False,
+                "reason": "specialist_busy" if busy_elsewhere else "queued",
+            }
+            if position > 1:
+                res["position"] = position
+            return res
+        return {
+            "ok": True,
+            "action": "queue_steer",
+            "task_id": queued.task_id,
+            "promoted": True,
+        }
+
+    async def _rollback_claimed_steer(
+        self, action: ControlAction, claimed: TaskRecord
+    ) -> TaskRecord | None:
+        restored = await self._deps.ledger.restore_queued_ingress(
+            claimed.task_id,
+            thread_key=action.thread_key,
+            specialist=str(claimed.specialist),
+            marker=QUEUE_STEERED_MARKER,
+        )
+        if restored is not None:
+            await self._emit_queue_updated(
+                action,
+                str(claimed.specialist),
+                op="restored",
+                task_id=restored.task_id,
+            )
+        return restored
+
+    async def _control_queue_steer(
+        self, action: ControlAction
+    ) -> dict[str, Any]:
+        spec, err = await self._resolve_queued_scope(action)
+        if err or not action.target:
+            return {
+                "ok": False,
+                "action": "queue_steer",
+                "error": err or "not_queued",
+            }
+        queued = await self._deps.ledger.get_task(action.target)
+        if (
+            queued is None
+            or queued.thread_key != action.thread_key
+            or str(queued.specialist) != spec
+            or queued.kind != TaskKind.INGRESS
+            or queued.status != TaskStatus.QUEUED
+        ):
+            return {
+                "ok": False,
+                "action": "queue_steer",
+                "error": "already_started",
+            }
+        if await self._deps.ledger.has_pending_decision(
+            action.thread_key, spec, exclude_task_id=queued.task_id
+        ):
+            return {
+                "ok": False,
+                "action": "queue_steer",
+                "error": "awaiting_decision",
+            }
+        active = await self._deps.ledger.get_running_specialist_task(
+            action.thread_key, spec
+        )
+        if active is None or active.task_id == queued.task_id:
+            return await self._promote_queued_now(action, queued)
+        # Claim via atomic CAS BEFORE injecting steer so RunQueue can never
+        # start the queued row concurrently if the active turn settles now.
+        claimed = await self._deps.ledger.supersede_queued_ingress(
+            queued.task_id,
+            thread_key=action.thread_key,
+            specialist=spec,
+            marker=QUEUE_STEERED_MARKER,
+        )
+        if claimed is None:
+            return {
+                "ok": False,
+                "action": "queue_steer",
+                "error": "already_started",
+            }
+        delivered = await self._try_deliver_queue_steer(active, claimed)
+        if not delivered:
+            still = await self._deps.ledger.get_task(active.task_id)
+            restored = await self._rollback_claimed_steer(action, claimed)
+            if restored is None:
+                return {
+                    "ok": False,
+                    "action": "queue_steer",
+                    "error": "already_started",
+                }
+            if still is None or still.status != TaskStatus.RUNNING:
+                return await self._promote_queued_now(action, restored)
+            self._runs.ensure_task(restored)
+            return {
+                "ok": False,
+                "action": "queue_steer",
+                "error": "turn_busy",
+            }
+        self._runs.notify_settled(claimed.task_id)
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=active,
+            state=StateSyncState.STEERED,
+            source=action.source,
+            detail={"text": claimed.prompt},
+        )
+        await self._emit_queue_updated(
+            action,
+            spec,
+            op="steered",
+            task_id=claimed.task_id,
+            into_task_id=active.task_id,
+        )
+        return {
+            "ok": True,
+            "action": "queue_steer",
+            "task_id": active.task_id,
+            "steered_task_id": claimed.task_id,
+        }
+
     async def apply_control(self, action: ControlAction) -> dict[str, Any]:
         """Execute a unified ControlAction and broadcast state_sync."""
         handlers = {
@@ -2011,6 +2645,10 @@ class NikaScheduler:
             ControlActionKind.SWITCH_MODEL: self._control_switch_model,
             ControlActionKind.RESUME: self._control_resume,
             ControlActionKind.RETRY: self._control_retry,
+            ControlActionKind.PLAN: self._control_plan,
+            ControlActionKind.QUEUE_EDIT: self._control_queue_edit,
+            ControlActionKind.QUEUE_DELETE: self._control_queue_delete,
+            ControlActionKind.QUEUE_STEER: self._control_queue_steer,
         }
         lock = self._control_locks.setdefault(
             action.thread_key, asyncio.Lock()
@@ -2025,9 +2663,6 @@ class NikaScheduler:
             return False
         await self._deps.ledger.cancel_open_card_tasks(thread_key)
         for sid in {t.session_id for t in open_tasks}:
-            wish_ev = self._wish_cancels.get(sid)
-            if wish_ev is not None:
-                wish_ev.set()
             await self._runs.cancel_session(sid)
         self._runs.wake_all()
         return True
@@ -2038,9 +2673,21 @@ class NikaScheduler:
 
     async def close(self) -> None:
         """Cancel and await all background runners during shutdown."""
-        for wish_ev in tuple(self._wish_cancels.values()):
-            wish_ev.set()
+        if self._search_index_task is not None:
+            self._search_index_task.cancel()
+            await asyncio.gather(self._search_index_task, return_exceptions=True)
+            self._search_index_task = None
         await self._runs.close()
+        old_wish = self._wish_provider
+        self._retire_wish_provider()
+        if self._wish_close_tasks:
+            await asyncio.gather(
+                *tuple(self._wish_close_tasks), return_exceptions=True
+            )
+        elif old_wish is not None:
+            close_fn = getattr(old_wish, "close_overlays", None)
+            if callable(close_fn):
+                await close_fn()
         sessions = self._live_prefix_sessions.union(
             self._completed_prefix_sessions
         )

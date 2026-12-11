@@ -36,7 +36,7 @@ from .contracts import (
     TaskStatus,
 )
 from .db import ChildTaskSpec, NikaLedger, TaskRecord
-from .packs import SpecialistPack
+from .packs import SpecialistPack, is_hidden_specialist
 from .tools import NikaToolRuntime
 
 REPORT_STATUSES = (
@@ -214,6 +214,10 @@ class _OrchestrationHandlers:
                 if handoff_target not in {str(k) for k in self.packs}:
                     raise ValueError(
                         f"Handoff target '{handoff_target}' unavailable"
+                    )
+                if is_hidden_specialist(self.packs, handoff_target):
+                    raise ValueError(
+                        f"Handoff target '{handoff_target}' is hidden"
                     )
         await self.ledger.record_report(
             task.task_id, rep, summary, handoff_target=handoff_target

@@ -10,6 +10,7 @@ Spec / Ownership:
 
 from __future__ import annotations
 
+import os
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -18,6 +19,7 @@ from typing import Any
 
 from nextloop import HarnessError, LoopConfig, SkillRegistry
 
+from .config import default_loop_output_reserve
 from .contracts import (
     EXPECTED_EVENT_SCHEMA,
     EXPECTED_NEXTLOOP_API,
@@ -25,6 +27,7 @@ from .contracts import (
     parse_specialist,
 )
 from .model_catalog import DEFAULT_CONTEXT_WINDOW
+from .wish_mode import WISH_SPECIALIST
 
 PACK_SCHEMA = "nika.specialist/v1"
 DEFAULT_COMPACTION_PROMPT = (
@@ -32,6 +35,95 @@ DEFAULT_COMPACTION_PROMPT = (
     "decisions, constraints, pending work, and exact identifiers "
     "needed to continue safely."
 )
+_LEGACY_COMPACTION_PROMPT = (
+    "你负责将当前会话压缩为供下一轮模型直接接续的「任务状态快照」。\n"
+    "只依据当前对话，不编造未发生的事实，不复制明文密钥。\n"
+    "按中文短句输出：1. 目标与硬约束；2. 已验证进展与关键坐标；"
+    "3. 待决事项与下一步；4. 按需恢复入口（空节省略）。"
+)
+_COMPACTION_PROFILE_ENV = "NIKA_COMPACTION_PROFILE"
+_IMPROVED_COMPACTION_DEFAULTS: dict[str, Any] = {
+    "compaction_soft_ratio": 0.60,
+    "compaction_soft_min_tokens": 96_000,
+    "compaction_keep_recent_turns": 2,
+    "compaction_keep_recent_steps": 8,
+    "compaction_ledger_enabled": True,
+    "compaction_graceful_fallback": True,
+    "compaction_max_retained_bytes": 131_072,
+    "tool_result_fold_bytes": 4000,
+    "tool_result_fold_keep_turns": 2,
+    "tool_result_fold_interval_turns": 6,
+    "tool_result_fold_keep_steps": 24,
+    "tool_result_fold_min_savings_bytes": 24_576,
+}
+_LEGACY_COMPACTION_DEFAULTS: dict[str, Any] = {
+    "compaction_soft_ratio": 0.0,
+    "compaction_soft_min_tokens": 0,
+    "compaction_keep_recent_turns": 0,
+    "compaction_keep_recent_steps": 8,
+    "compaction_ledger_enabled": False,
+    "compaction_graceful_fallback": False,
+    "compaction_max_retained_bytes": 0,
+    "tool_result_fold_bytes": 0,
+    "tool_result_fold_keep_turns": 2,
+    "tool_result_fold_interval_turns": 4,
+    "tool_result_fold_keep_steps": 16,
+    "tool_result_fold_min_savings_bytes": 0,
+}
+_COMPACTION_INT_RANGES = (
+    ("compaction_soft_min_tokens", 0),
+    ("compaction_keep_recent_turns", 0),
+    ("compaction_keep_recent_steps", 1),
+    ("compaction_max_retained_bytes", 0),
+    ("tool_result_fold_bytes", 0),
+    ("tool_result_fold_keep_turns", 0),
+    ("tool_result_fold_interval_turns", 1),
+    ("tool_result_fold_keep_steps", 1),
+    ("tool_result_fold_min_savings_bytes", 0),
+)
+_COMPACTION_BOOL_KEYS = (
+    "compaction_ledger_enabled",
+    "compaction_graceful_fallback",
+)
+_ALLOWED_LOOP_KEYS = frozenset(
+    {
+        "context_window",
+        "output_reserve",
+        "compaction_soft_ratio",
+        *(name for name, _ in _COMPACTION_INT_RANGES),
+        *_COMPACTION_BOOL_KEYS,
+    }
+)
+_LEDGER_HEADING_MARK = "[Constraint ledger]"
+_TASK_SUMMARY_MARK = "[Task summary]"
+_LEDGER_PROMPT_BLOCK = (
+    "严格按以下两个标题顺序输出（保留英文方括号标题，正文用简洁中文短句）：\n\n"
+    "[Constraint ledger]\n"
+    "「持久约束台账」：逐条列出用户硬约束、明确纠偏、安全红线与尚未失效的"
+    "前置条件。仍生效的旧条目必须原样保留，不得改写、弱化或丢弃；"
+    "仅在用户明确解除时移除。\n\n"
+)
+_SUMMARY_ONLY_HEADER = (
+    "请只输出一个英文方括号标题 [Task summary]，不要输出其他标题，"
+    "正文用简洁中文短句：\n\n"
+)
+
+
+def is_hidden_specialist(
+    packs: Mapping[Any, SpecialistPack] | None, specialist: str
+) -> bool:
+    """Return True for built-in wish or any pack marked hidden = true."""
+    if specialist == WISH_SPECIALIST:
+        return True
+    if packs:
+        pack = packs.get(specialist)
+        if pack is None:
+            for key, val in packs.items():
+                if str(key) == specialist:
+                    pack = val
+                    break
+        return bool(pack is not None and pack.hidden)
+    return False
 
 
 @dataclass(frozen=True)
@@ -41,18 +133,22 @@ class SpecialistPack:
     skills: tuple[str, ...]
     loop_config: LoopConfig
     skill_registry: SkillRegistry | None = None
+    hidden: bool = False
 
 
 def _load_shared_texts(root: Path) -> tuple[str, str]:
     system_path = root / "SYSTEM.md"
     if not system_path.is_file():
         raise HarnessError(f"Missing shared system prompt: {system_path}")
-    compaction_path = root / "_shared" / "COMPACTION.md"
-    compaction = (
-        compaction_path.read_text(encoding="utf-8").strip()
-        if compaction_path.is_file()
-        else ""
-    ) or DEFAULT_COMPACTION_PROMPT
+    if _compaction_profile() == "legacy":
+        compaction = _LEGACY_COMPACTION_PROMPT
+    else:
+        compaction_path = root / "_shared" / "COMPACTION.md"
+        compaction = (
+            compaction_path.read_text(encoding="utf-8").strip()
+            if compaction_path.is_file()
+            else ""
+        ) or DEFAULT_COMPACTION_PROMPT
     return system_path.read_text(encoding="utf-8").strip(), compaction
 
 
@@ -64,6 +160,55 @@ def _loop_int(value: Any, name: str, minimum: int) -> int:
     return int(value)
 
 
+def _loop_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise HarnessError(f"loop.{name} must be a boolean")
+    return value
+
+
+def _loop_ratio(value: Any, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not 0.0 <= value <= 1.0
+    ):
+        raise HarnessError(f"loop.{name} must be a number between 0 and 1")
+    return float(value)
+
+
+def _compaction_profile() -> str:
+    profile = (
+        os.environ.get(_COMPACTION_PROFILE_ENV, "improved").strip().lower()
+    )
+    if profile in ("", "improved"):
+        return "improved"
+    if profile == "legacy":
+        return "legacy"
+    raise HarnessError(
+        f"{_COMPACTION_PROFILE_ENV} must be 'improved' or 'legacy'"
+    )
+
+
+def _compaction_profile_defaults() -> dict[str, Any]:
+    if _compaction_profile() == "legacy":
+        return dict(_LEGACY_COMPACTION_DEFAULTS)
+    return dict(_IMPROVED_COMPACTION_DEFAULTS)
+
+
+def _align_compaction_prompt(prompt: str, *, ledger_enabled: bool) -> str:
+    """Match [Constraint ledger] instructions to the effective ledger flag."""
+    if _LEDGER_HEADING_MARK not in prompt:
+        return prompt
+    head, _, rest = prompt.partition(_LEDGER_HEADING_MARK)
+    _, _, summary_body = rest.partition(_TASK_SUMMARY_MARK)
+    summary_body = summary_body.strip()
+    if ledger_enabled:
+        return head.rstrip() + "\n\n" + _LEDGER_PROMPT_BLOCK + (
+            f"{_TASK_SUMMARY_MARK}\n{summary_body}"
+        )
+    return head.rstrip() + "\n\n" + _SUMMARY_ONLY_HEADER + summary_body
+
+
 def _build_loop_config(
     raw: Mapping[str, Any], full_prompt: str, compaction_prompt: str
 ) -> LoopConfig:
@@ -73,22 +218,54 @@ def _build_loop_config(
     if not isinstance(raw_loop, Mapping):
         raise HarnessError("pack loop config must be a table")
     loop_raw = dict(raw_loop)
+    unknown = sorted(set(loop_raw) - _ALLOWED_LOOP_KEYS)
+    if unknown:
+        raise HarnessError(
+            f"Unknown [loop] config keys: {', '.join(unknown)}"
+        )
     context_window = _loop_int(
         loop_raw.get("context_window", DEFAULT_CONTEXT_WINDOW),
         "context_window",
         1,
     )
-    output_reserve = _loop_int(
-        loop_raw.get("output_reserve", 4_096), "output_reserve", 0
+    if "output_reserve" in loop_raw:
+        output_reserve = _loop_int(
+            loop_raw.get("output_reserve"), "output_reserve", 0
+        )
+        if output_reserve >= context_window:
+            raise HarnessError(
+                "loop.output_reserve must be below context_window"
+            )
+    else:
+        output_reserve = default_loop_output_reserve(context_window)
+    defaults = _compaction_profile_defaults()
+    compaction_values: dict[str, Any] = {
+        "compaction_soft_ratio": _loop_ratio(
+            loop_raw.get(
+                "compaction_soft_ratio", defaults["compaction_soft_ratio"]
+            ),
+            "compaction_soft_ratio",
+        ),
+    }
+    for name, minimum in _COMPACTION_INT_RANGES:
+        compaction_values[name] = _loop_int(
+            loop_raw.get(name, defaults[name]), name, minimum
+        )
+    for name in _COMPACTION_BOOL_KEYS:
+        compaction_values[name] = _loop_bool(
+            loop_raw.get(name, defaults[name]), name
+        )
+    effective_prompt = _align_compaction_prompt(
+        compaction_prompt,
+        ledger_enabled=compaction_values["compaction_ledger_enabled"],
     )
-    if output_reserve >= context_window:
-        raise HarnessError("loop.output_reserve must be below context_window")
     return LoopConfig(
         system_prompt=full_prompt,
-        compaction_prompt=compaction_prompt,
+        compaction_prompt=effective_prompt,
         context_window=context_window,
         output_reserve=output_reserve,
         max_steps=None,
+        **compaction_values,
     )
 
 
@@ -119,6 +296,9 @@ def _parse_single_pack(
         raise HarnessError(
             f"{toml_path}: unknown tools in allowlist: {', '.join(missing)}"
         )
+    raw_hidden = raw.get("hidden", False)
+    if not isinstance(raw_hidden, bool):
+        raise HarnessError(f"{toml_path}: hidden must be a boolean")
     agents_prompt = agents_path.read_text(encoding="utf-8").strip()
     return SpecialistPack(
         specialist=specialist,
@@ -127,6 +307,7 @@ def _parse_single_pack(
         loop_config=_build_loop_config(
             raw, f"{system_prompt}\n\n{agents_prompt}", compaction_prompt
         ),
+        hidden=raw_hidden,
     )
 
 

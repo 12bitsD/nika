@@ -2,6 +2,7 @@ import { isImeComposing } from './controls.js';
 import { IDS, STORAGE_KEYS, writeText } from './store.js';
 
 const SEARCH_DEBOUNCE_MS = 150;
+const GLOBAL_SEARCH_DEBOUNCE_MS = 200;
 
 function collectPastedFiles(clipboardData) {
   const files = [];
@@ -16,22 +17,72 @@ function collectPastedFiles(clipboardData) {
   return files;
 }
 
+function submitComposer(composer, handlers, modeOverride = '') {
+  const tk = handlers.currentThread();
+  const gen = handlers.generation();
+  const isCurrent = () => {
+    return handlers.currentThread() === tk && handlers.generation() === gen;
+  };
+  void composer.submit(tk, isCurrent, modeOverride);
+}
+
 export function bindComposerEvents(doc, composer, palette, handlers) {
   const input = composer.input;
-  input.addEventListener('input', () => composer.updateChrome());
+  const modeBtn = doc.getElementById('sendModeToggle');
+  if (modeBtn) {
+    modeBtn.onclick = () => composer.toggleSendMode();
+  }
+  input.addEventListener('input', () => {
+    composer.mention?.noteInput();
+    composer.updateChrome();
+  });
   input.addEventListener('focus', () => composer.updateChrome());
   input.addEventListener('blur', () => {
     setTimeout(() => composer.updateChrome(), 120);
   });
   input.addEventListener('keydown', (e) => {
+    if (composer.mention?.handleKey(e)) {
+      return;
+    }
     if (palette.handleSlashKey(e)) {
       return;
     }
-    const isIme = isImeComposing(e);
-    if (e.key === 'Enter' && !e.shiftKey && !isIme) {
+    if (e.key === 'Tab' && e.shiftKey && !isImeComposing(e)) {
       e.preventDefault();
-      doc.getElementById('composeForm').requestSubmit();
+      handlers.togglePlanMode?.();
+      return;
     }
+    const isIme = isImeComposing(e);
+    if (e.key !== 'Enter' || e.shiftKey || isIme) {
+      return;
+    }
+    if (e.metaKey || e.ctrlKey) {
+      const bar = doc.getElementById(IDS.decisionBar);
+      if (bar && !bar.classList.contains('hidden')) {
+        return;
+      }
+      e.preventDefault();
+      submitComposer(composer, handlers, composer.oppositeSendMode());
+      return;
+    }
+    e.preventDefault();
+    submitComposer(composer, handlers, '');
+  });
+  input.addEventListener('keyup', (e) => {
+    const navKeys = [
+      'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
+      'Home', 'End', 'PageUp', 'PageDown',
+    ];
+    if (navKeys.includes(e.key)) {
+      composer.mention?.onCaretMove();
+    }
+  });
+  input.addEventListener('click', () => composer.mention?.onCaretMove());
+  input.addEventListener('compositionstart', () => {
+    composer.mention?.setComposing(true);
+  });
+  input.addEventListener('compositionend', () => {
+    composer.mention?.setComposing(false);
   });
   input.addEventListener('paste', (e) => {
     const files = collectPastedFiles(e.clipboardData);
@@ -39,12 +90,7 @@ export function bindComposerEvents(doc, composer, palette, handlers) {
   });
   doc.getElementById('composeForm').onsubmit = (e) => {
     e.preventDefault();
-    const tk = handlers.currentThread();
-    const gen = handlers.generation();
-    const isCurrent = () => {
-      return handlers.currentThread() === tk && handlers.generation() === gen;
-    };
-    void composer.submit(tk, isCurrent);
+    submitComposer(composer, handlers, '');
   };
   doc.getElementById('pickFileBtn').onclick = () => composer.fileInput.click();
   composer.fileInput.onchange = async (e) => {
@@ -60,12 +106,20 @@ export function bindNavEvents(doc, actions) {
   for (const id of ['newBtn', 'mobileNewBtn', 'mNewBtn']) {
     doc.getElementById(id).onclick = actions.newSession;
   }
+  if (actions.newGroup) {
+    for (const id of ['newGroupBtn', 'mNewGroupBtn']) {
+      const btn = doc.getElementById(id);
+      if (btn) {
+        btn.onclick = actions.newGroup;
+      }
+    }
+  }
   doc.getElementById('mobileNavBtn').onclick = () => {
     actions.setMobilePage('sessions');
   };
   doc.querySelectorAll('[data-m-back]').forEach((btn) => {
     btn.onclick = () => {
-      const target = btn.closest('#mobileGuide') ? 'sessions' : 'chat';
+      const target = btn.closest('#mobileGuide, #mobileDashboard') ? 'sessions' : 'chat';
       actions.setMobilePage(target);
     };
   });
@@ -79,6 +133,10 @@ export function bindNavEvents(doc, actions) {
     writeText(STORAGE_KEYS.sidebar, collapsed ? '1' : '0');
   };
   doc.getElementById('archBtn').onclick = actions.archiveCurrent;
+  const forkBtn = doc.getElementById('forkBtn');
+  if (forkBtn && actions.forkCurrent) {
+    forkBtn.onclick = actions.forkCurrent;
+  }
   doc.getElementById('logoutBtn').onclick = actions.doLogout;
   const mLogout = doc.getElementById('mLogoutBtn');
   if (mLogout) {
@@ -124,6 +182,22 @@ function bindPaletteInput(palette, actions) {
   let timer = null;
   palette.els.input.addEventListener('input', () => {
     palette.index = 0;
+    if (palette.mode === 'search') {
+      if (!palette.els.input.value.trim()) {
+        palette.resetSearch();
+      }
+      palette.render();
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      timer = setTimeout(() => {
+        timer = null;
+        if (palette.isOpen() && palette.mode === 'search') {
+          void palette.searchGlobal(palette.els.input.value);
+        }
+      }, GLOBAL_SEARCH_DEBOUNCE_MS);
+      return;
+    }
     palette.render();
     if (timer !== null) {
       clearTimeout(timer);
@@ -156,6 +230,17 @@ export function bindConfigEvents(composer, palette, actions) {
   if (modelBtn) {
     modelBtn.onclick = () => palette.open('model');
   }
+  const modeBtn = doc.getElementById('modeBtn');
+  if (modeBtn && actions.togglePlanMode) {
+    modeBtn.onclick = () => actions.togglePlanMode();
+  }
+  const reviseBtn = doc.getElementById('reviseBtn');
+  if (reviseBtn) {
+    reviseBtn.onclick = () => {
+      const note = doc.getElementById(IDS.decisionNote)?.value || '';
+      actions.decide('revise', note);
+    };
+  }
   if (actions.openSettingsTab) {
     doc.getElementById('imBtn').onclick = () => actions.openSettingsTab('im');
     doc.getElementById('settingsTabModel').onclick = () => {
@@ -163,6 +248,9 @@ export function bindConfigEvents(composer, palette, actions) {
     };
     doc.getElementById('settingsTabIm').onclick = () => {
       actions.openSettingsTab('im');
+    };
+    doc.getElementById('settingsTabSkills').onclick = () => {
+      actions.openSettingsTab('skills');
     };
   }
   doc.getElementById(IDS.threadTitleBtn).onclick = actions.openSessions;

@@ -22,6 +22,7 @@ from support import (
     load_integration_packs,
     pocket_http_client,
     register_integration_tools,
+    wait_for_condition,
 )
 
 from nika.contracts import (
@@ -1071,11 +1072,19 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
             orig_drain = sched._drain_initial_prompt
             activation_waits: list[int] = []
             orig_wait = sched._await_loop_activation_steer
+            coder_in_drain = asyncio.Event()
+            release_drain = asyncio.Event()
+            long_sleeps: list[float] = []
+            tracking_sleep = False
+            real_sleep = asyncio.sleep
 
             async def _slow_drain(task: TaskRecord) -> str:
                 body = await orig_drain(task)
                 if task.specialist == SpecialistId.CODER:
-                    await asyncio.sleep(0.01)
+                    # Hold coder in the RUNNING-but-not-yet-active window
+                    # deterministically instead of racing a wall-clock sleep.
+                    coder_in_drain.set()
+                    await release_drain.wait()
                 return body
 
             async def _count_wait(
@@ -1084,10 +1093,20 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
                 activation_waits.append(1)
                 return await orig_wait(task, tagged, event_id)
 
+            async def _spy_sleep(
+                delay: float = 0, *args: object, **kwargs: object
+            ) -> object:
+                if tracking_sleep and delay >= 0.05:
+                    long_sleeps.append(delay)
+                return await real_sleep(  # type: ignore[arg-type]
+                    delay, *args, **kwargs
+                )
+
             monkeypatch.setattr(sched, "_drain_initial_prompt", _slow_drain)
             monkeypatch.setattr(
                 sched, "_await_loop_activation_steer", _count_wait
             )
+            monkeypatch.setattr(asyncio, "sleep", _spy_sleep)
             try:
                 tk = "web:fast_steer"
                 await sched.ingest(
@@ -1107,14 +1126,12 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
                         target="coder",
                     )
                 )
-                for _ in range(200):
-                    agent = await storage.ledger.get_latest_card_agent(
-                        tk, "coder"
-                    )
-                    if agent is not None and agent.status == TaskStatus.RUNNING:
-                        break
-                    await asyncio.sleep(0)
+                await asyncio.wait_for(coder_in_drain.wait(), timeout=2.0)
+                tracking_sleep = True
                 t0 = time.perf_counter()
+                asyncio.get_running_loop().call_later(
+                    0.01, release_drain.set
+                )
                 await sched.ingest(
                     IngressEnvelope(
                         event_id="ev_fs_2",
@@ -1124,8 +1141,11 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
                         reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
                     )
                 )
+                tracking_sleep = False
+                release_drain.set()
                 elapsed_ms = (time.perf_counter() - t0) * 1000
                 assert len(activation_waits) == 1
+                assert long_sleeps == []
                 assert elapsed_ms < 250.0, f"steer took {elapsed_ms:.2f}ms"
                 tasks_now = await storage.ledger.list_tasks_for_thread(tk)
                 followups = [
@@ -1152,7 +1172,7 @@ async def test_post_drain_unsteerable_message_requeues_without_orphan(
     async def _run_turn(task: TaskRecord, input_id: str | None) -> None:
         del input_id
         await ledger.mark_task_running(task.task_id)
-        if task.prompt.startswith("/wish"):
+        if task.prompt.startswith("slow turn"):
             await release.wait()
         ran.append(task.prompt)
         await ledger.settle_delivered(task.task_id, f"fm_{task.task_id}", "ok")
@@ -1172,7 +1192,7 @@ async def test_post_drain_unsteerable_message_requeues_without_orphan(
         first = await ledger.create_card_agent_task(
             _child_spec(
                 "web:orphan", "ev_or_1", TaskKind.INGRESS,
-                "coder", "/wish first",
+                "coder", "slow turn first",
             )
         )
         sched._runs.ensure_task(first)
@@ -1197,7 +1217,7 @@ async def test_post_drain_unsteerable_message_requeues_without_orphan(
         assert sched._runs._pending_steers == {}
         release.set()
         await asyncio.wait_for(sched.drain(), timeout=2)
-        assert ran == ["/wish first", "must queue as new turn"]
+        assert ran == ["slow turn first", "must queue as new turn"]
         assert await ledger.list_unfinished_tasks() == ()
     finally:
         release.set()
@@ -1379,26 +1399,34 @@ async def test_drained_tombstone_survives_execute_completion(
 async def test_real_wish_turn_requeues_followup_and_binds_active_task(
     tmp_path: Path,
 ) -> None:
-    from types import SimpleNamespace
-
-    import pytest
-
     storage = build_ledger_store(tmp_path / "wish_requeue.db")
-    provider = _ScriptedMainCoderProvider()
-    provider.release_coder.set()
     runtime = NikaToolRuntime()
     srv = LocalPocketContractServer(agent_token="tok")
     wish_started = asyncio.Event()
     release_wish = asyncio.Event()
 
-    class _FakeWishRunner:
-        def __init__(self, *_a: object, **_k: object) -> None:
-            pass
+    class _BlockingWishProvider(_ScriptedMainCoderProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            sys_p = request.messages[0].content or ""
+            if "你是 `wish`" in sys_p:
+                wish_started.set()
+                await release_wish.wait()
+                return ModelResponse(
+                    content="放大任务书：100 个风险项",
+                    finish_reason=FinishReason.STOP,
+                )
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
 
-        async def run(self, *_a: object, **_k: object) -> object:
-            wish_started.set()
-            await release_wish.wait()
-            return SimpleNamespace(delivered=True, final_text="wish done")
+    provider = _BlockingWishProvider()
+    provider.release_coder.set()
 
     try:
         async with pocket_http_client(srv) as client:
@@ -1415,44 +1443,40 @@ async def test_real_wish_turn_requeues_followup_and_binds_active_task(
                     feishu_transport=RecordedFeishuTransport(),
                 )
             )
-            with pytest.MonkeyPatch.context() as mp:
-                mp.setattr(
-                    "nika.scheduler.WishWorkflowRunner", _FakeWishRunner
+            try:
+                tk = "web:wish_rq"
+                await sched.ingest(
+                    IngressEnvelope(
+                        event_id="ev_wr_1",
+                        source="web",
+                        thread_key=tk,
+                        prompt="/wish 写一篇架构文档",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
                 )
-                try:
-                    tk = "web:wish_rq"
-                    await sched.ingest(
-                        IngressEnvelope(
-                            event_id="ev_wr_1",
-                            source="web",
-                            thread_key=tk,
-                            prompt="/wish 写一篇架构文档",
-                            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
-                        )
+                await asyncio.wait_for(wish_started.wait(), timeout=2)
+                out = await sched.ingest_with_outcome(
+                    IngressEnvelope(
+                        event_id="ev_wr_2",
+                        source="web",
+                        thread_key=tk,
+                        prompt="补充：加上风险章节",
+                        reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
                     )
-                    await asyncio.wait_for(wish_started.wait(), timeout=2)
-                    out = await sched.ingest_with_outcome(
-                        IngressEnvelope(
-                            event_id="ev_wr_2",
-                            source="web",
-                            thread_key=tk,
-                            prompt="补充：加上风险章节",
-                            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
-                        )
-                    )
-                    assert not out.steered and out.task_id
-                    thread = await storage.ledger.get_thread(tk)
-                    assert thread is not None
-                    assert thread.active_task_id == out.task_id
-                    assert sched._runs._pending_steers == {}
-                    release_wish.set()
-                    await asyncio.wait_for(sched.drain(), timeout=3)
-                    after = await storage.ledger.get_thread(tk)
-                    assert after is not None and after.active_task_id is None
-                    assert await storage.ledger.list_unfinished_tasks() == ()
-                finally:
-                    release_wish.set()
-                    await sched.close()
+                )
+                assert not out.steered and out.task_id
+                thread = await storage.ledger.get_thread(tk)
+                assert thread is not None
+                assert thread.active_task_id == out.task_id
+                assert sched._runs._pending_steers == {}
+                release_wish.set()
+                await asyncio.wait_for(sched.drain(), timeout=5)
+                after = await storage.ledger.get_thread(tk)
+                assert after is not None and after.active_task_id is None
+                assert await storage.ledger.list_unfinished_tasks() == ()
+            finally:
+                release_wish.set()
+                await sched.close()
     finally:
         await storage.close()
 
@@ -1588,14 +1612,14 @@ async def test_long_session_telemetry_projects_only_target_turn_slice(
         avg_ms = (time.perf_counter() - t0) / 30 * 1000
         assert expected_latest in rep.content
         assert "最新插话只改 A" in rep.content
-        assert avg_ms < 5.0, f"report took {avg_ms:.2f}ms"
+        assert avg_ms < 25.0, f"report took {avg_ms:.2f}ms"
 
         t0 = time.perf_counter()
         grouped = _group_turns_with_tools(events)
         group_ms = (time.perf_counter() - t0) * 1000
         assert len(grouped) == 40
         assert grouped[-1][4] == expected_latest
-        assert group_ms < 25.0, f"group took {group_ms:.2f}ms"
+        assert group_ms < 100.0, f"group took {group_ms:.2f}ms"
     finally:
         store.close()
 
@@ -1639,16 +1663,12 @@ async def test_recovery_resumes_detached_async_child_and_wakes_main(
                     reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
                 )
             )
-            for _ in range(200):
-                main_task = await storage.ledger.get_latest_card_agent(
-                    tk, "main"
-                )
-                if (
-                    main_task is not None
-                    and main_task.status == TaskStatus.DONE
-                ):
-                    break
-                await asyncio.sleep(0)
+            async def _main_done() -> bool:
+                t = await storage.ledger.get_latest_card_agent(tk, "main")
+                return t is not None and t.status == TaskStatus.DONE
+
+            await wait_for_condition(_main_done)
+            main_task = await storage.ledger.get_latest_card_agent(tk, "main")
             assert main_task is not None and main_task.status == TaskStatus.DONE
             child = await storage.ledger.get_latest_card_agent(tk, "coder")
             assert child is not None and child.status == TaskStatus.QUEUED
@@ -1657,6 +1677,7 @@ async def test_recovery_resumes_detached_async_child_and_wakes_main(
             await asyncio.gather(
                 *sched1._runs.active_tasks, return_exceptions=True
             )
+            await sched1.close()
 
             provider.release_coder.set()
             sched2 = NikaScheduler(

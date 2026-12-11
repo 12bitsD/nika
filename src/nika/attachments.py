@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import shutil
 import threading
@@ -263,20 +264,58 @@ class AttachmentStore:
             self._index[attachment_id] = updated
         return updated
 
+    def _find_surviving_ref(self, attachment_id: str) -> AttachmentRef | None:
+        """Locate any live hardlinked copy of attachment_id under root."""
+        for metadata in sorted(self.root.rglob(f"{attachment_id}_*.meta.json")):
+            if metadata.is_symlink():
+                continue
+            resolved_metadata = metadata.resolve()
+            if self.root not in resolved_metadata.parents:
+                continue
+            try:
+                ref = _ref_from_metadata(metadata.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError):
+                continue
+            if ref is None or ref.attachment_id != attachment_id:
+                continue
+            try:
+                backing = self.resolve_path(ref)
+            except (FileNotFoundError, PermissionError):
+                continue
+            if _metadata_path(backing) == resolved_metadata:
+                return ref
+        return None
+
+    def _rehome_index(self, dead_refs: Sequence[AttachmentRef]) -> None:
+        """Re-point index entries whose path died to surviving hardlinks."""
+        for dead in dead_refs:
+            surviving = self._find_surviving_ref(dead.attachment_id)
+            with self._index_lock:
+                if self._index.get(dead.attachment_id) != dead:
+                    continue
+                if surviving is not None:
+                    self._index[dead.attachment_id] = surviving
+                else:
+                    self._index.pop(dead.attachment_id, None)
+
     def get_ref(self, attachment_id: str) -> AttachmentRef | None:
         """Look up metadata for a stored attachment by ID."""
         with self._index_lock:
             ref = self._index.get(attachment_id)
         if ref is None:
-            return None
+            surviving = self._find_surviving_ref(attachment_id)
+            if surviving is not None:
+                with self._index_lock:
+                    self._index.setdefault(attachment_id, surviving)
+            return surviving
         try:
             self.resolve_path(ref)
+            return ref
         except (FileNotFoundError, PermissionError):
-            with self._index_lock:
-                if self._index.get(attachment_id) is ref:
-                    self._index.pop(attachment_id, None)
-            return None
-        return ref
+            pass
+        self._rehome_index([ref])
+        with self._index_lock:
+            return self._index.get(attachment_id)
 
     def resolve_path(self, ref: AttachmentRef) -> Path:
         """Resolve an AttachmentRef to a verified absolute file under root."""
@@ -309,15 +348,15 @@ class AttachmentStore:
         removed = target.exists()
         if removed:
             shutil.rmtree(target)
-        with self._index_lock:
-            doomed = [
-                att_id
-                for att_id, ref in self._index.items()
-                if Path(ref.local_path).parts
-                and Path(ref.local_path).parts[0] == dir_name
-            ]
-            for att_id in doomed:
-                self._index.pop(att_id, None)
+        if removed:
+            with self._index_lock:
+                doomed = [
+                    ref
+                    for ref in self._index.values()
+                    if Path(ref.local_path).parts
+                    and Path(ref.local_path).parts[0] == dir_name
+                ]
+            self._rehome_index(doomed)
         return removed
 
     def prune_expired(self, *, now_epoch: float | None = None) -> int:
@@ -338,11 +377,67 @@ class AttachmentStore:
                 relative = item.relative_to(self.root)
                 with self._index_lock:
                     doomed = [
-                        att_id
-                        for att_id, ref in self._index.items()
+                        ref
+                        for ref in self._index.values()
                         if Path(ref.local_path) == relative
                     ]
-                    for att_id in doomed:
-                        self._index.pop(att_id, None)
+                self._rehome_index(doomed)
                 removed += 1
         return removed
+
+    def planned_clone_path(
+        self, ref: AttachmentRef, target_session_key: str
+    ) -> str:
+        """Deterministic root-relative path for a cloned attachment."""
+        return (
+            f"{_session_dir_name(target_session_key)}/"
+            f"{Path(ref.local_path).name}"
+        )
+
+    def clone_refs_for_session(
+        self, refs: Sequence[AttachmentRef], target_session_key: str
+    ) -> dict[str, str]:
+        """Hardlink (or copy across filesystems) refs into target session dir.
+
+        Returns a mapping of old root-relative path -> new root-relative path.
+        Missing source attachments are skipped so purges never break forks.
+        """
+        if not refs:
+            return {}
+        safe_sess = _session_dir_name(target_session_key)
+        raw_dir = self.root / safe_sess
+        if raw_dir.is_symlink():
+            raise PermissionError("Attachment session directory symlink denied")
+        dest_dir = raw_dir.resolve()
+        if self.root not in dest_dir.parents and dest_dir != self.root:
+            raise PermissionError("Attachment session directory escape")
+        cloned: dict[str, str] = {}
+        for ref in refs:
+            try:
+                src = self.resolve_path(ref)
+            except (FileNotFoundError, PermissionError):
+                continue
+            rel = self.planned_clone_path(ref, target_session_key)
+            dest = self.root / rel
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            if dest.is_symlink():
+                raise PermissionError("Attachment symlink write denied")
+            new_ref = replace(ref, local_path=rel)
+            try:
+                if dest.exists() and dest.samefile(src):
+                    if not _metadata_path(dest).is_file():
+                        self._write_metadata(new_ref)
+                else:
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    dest.unlink(missing_ok=True)
+                    try:
+                        os.link(src, dest)
+                    except OSError:
+                        shutil.copy2(src, dest)
+                    self._write_metadata(new_ref)
+            except OSError:
+                continue
+            with self._index_lock:
+                self._index[ref.attachment_id] = new_ref
+            cloned[ref.local_path] = rel
+        return cloned

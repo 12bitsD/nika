@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Mapping
 from typing import Any, Protocol
 
 from .contracts import ControlAction, ControlActionKind
+from .error_view import queue_error_message
 from .ledger_records import display_thread_title
+from .plan_mode import invalidate_plan_cache
 from .progress import SPECIALIST_LABELS, specialist_label
-from .wish_prompts import WISH_USAGE_TEXT
+from .scheduler import _RESERVED_SLASH_NAMES
+from .wish_mode import WISH_SPECIALIST, WISH_USAGE_TEXT
 
 HELP_TEXT = (
     "**Nika 快捷命令**\n"
     "- `/new`：归档当前话题，下一条消息开启全新会话\n"
     "- `/stop`：停止当前任务卡上的所有执行\n"
+    "- `/queue`：查看待发队列（`/queue del N` 删除，`/queue steer N` 转插话）\n"
     "- `/wish <愿望>`：启动破界许愿模式（并发多视角深挖 + 独立验真 + ROI 裁剪）\n"
     "- `/agent [角色]`：查看或切换对话分身（如 `/agent coder`）\n"
     "- `/model [别名]`：查看或切换当前分身的模型（如 `/model k28`）\n"
@@ -24,10 +29,13 @@ HELP_TEXT = (
     "- `/ws [目录]`：查看或切换当前工作区\n"
     "- `/rename [名称]`：查看或重命名当前会话（20 字以内）\n"
     "- `/set-home [off]`：把当前会话设为定时任务与提醒的默认投递口\n"
+    "- `/plan [on|off]`：切换计划模式（只读规划，批准后开始执行）\n"
+    "- `/<技能名> [参数]`：调用技能（如 `/wiki 部署手册`、`/feishu_doc 总结这篇`）\n"
     "- `/archive`：归档当前话题\n"
     "- `/help`：查看本帮助"
 )
 _FILE_PATH_RE = re.compile(r"^/[^/\s]+\.[A-Za-z0-9]+$")
+_SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
 
 class SlashControlTarget(Protocol):
@@ -42,8 +50,18 @@ def is_path_like(name: str) -> bool:
     )
 
 
+def _visible_pack_roles(packs: Mapping[Any, Any] | None) -> list[str]:
+    if packs:
+        return [
+            str(k)
+            for k, pack in packs.items()
+            if not getattr(pack, "hidden", False)
+        ]
+    return [r for r in SPECIALIST_LABELS if r != WISH_SPECIALIST]
+
+
 def _agent_list(focus: str, packs: Mapping[Any, Any] | None) -> str:
-    roles = [str(k) for k in packs] if packs else list(SPECIALIST_LABELS)
+    roles = _visible_pack_roles(packs)
     options = " / ".join(f"`{r}`" for r in roles)
     return (
         f"当前对话分身：{specialist_label(focus)} (`{focus}`)\n"
@@ -62,7 +80,7 @@ async def _cmd_agent(
     if not arg:
         focus = await ledger.get_focus_specialist(tk) if ledger else "main"
         return _agent_list(focus or "main", packs)
-    known = {str(k) for k in packs} if packs else set(SPECIALIST_LABELS)
+    known = set(_visible_pack_roles(packs))
     if arg not in known:
         options = " / ".join(f"`{r}`" for r in sorted(known))
         return f"未知分身 `{arg}`，可选：{options}"
@@ -303,6 +321,99 @@ async def _cmd_stop(
     return None if res.get("ok") else "⏹ 当前没有正在执行的任务"
 
 
+async def _cmd_plan(arg: str, tk: str, actor: str, target: Any) -> str:
+    """Toggle Plan Mode on the current Feishu thread and confirm the mode."""
+    arg_l = arg.strip().lower()
+    mode = "plan" if arg_l in ("", "on", "plan", "1", "true") else "normal"
+    if arg_l in ("off", "normal", "0", "false"):
+        mode = "normal"
+    elif arg_l in ("toggle", "switch"):
+        mode = "plan"
+    res = await target.apply_control(
+        ControlAction(
+            action=ControlActionKind.PLAN,
+            thread_key=tk,
+            source="feishu_text",
+            actor_id=actor,
+            target=mode,
+        )
+    )
+    if not res.get("ok"):
+        return f"切换失败：{res.get('error', '未知错误')}"
+    invalidate_plan_cache()
+    if mode == "plan":
+        return "📋 已进入计划模式：只读规划，批准计划后开始执行。"
+    return "⚡ 已回到执行模式。"
+
+
+def _queue_preview(text: str, limit: int = 60) -> str:
+    flat = " ".join(text.strip().split())
+    return flat[:limit] + ("…" if len(flat) > limit else "")
+
+
+async def _cmd_queue(
+    arg: str,
+    tk: str,
+    actor: str,
+    scheduler: SlashControlTarget,
+    ledger: Any,
+) -> str:
+    if ledger is None:
+        return "当前未连接账本，无法查看队列。"
+    focus = (await ledger.get_focus_specialist(tk)) or "main"
+    rows = await ledger.list_thread_queue(tk, focus)
+    parts = arg.split()
+    if not parts:
+        if not rows:
+            return f"📭 `{focus}` 当前没有排队待发的消息。"
+        lines = [f"📬 `{focus}` 待发队列（共 {len(rows)} 条）："]
+        for idx, row in enumerate(rows, start=1):
+            lines.append(f"{idx}. {_queue_preview(row.prompt)}")
+        lines.append("用法：`/queue del 序号` 删除 · `/queue steer 序号` 立即插话")
+        return "\n".join(lines)
+    sub = parts[0].lower()
+    if sub not in ("del", "delete", "rm", "steer") or len(parts) != 2:
+        return "用法：`/queue`、`/queue del <序号>`、`/queue steer <序号>`"
+    try:
+        pos = int(parts[1])
+    except ValueError:
+        return "序号必须是数字，例如 `/queue del 1`"
+    if pos < 1 or pos > len(rows):
+        return f"序号超出范围（当前队列共 {len(rows)} 条）。"
+    row = rows[pos - 1]
+    kind = (
+        ControlActionKind.QUEUE_STEER
+        if sub == "steer"
+        else ControlActionKind.QUEUE_DELETE
+    )
+    res = await scheduler.apply_control(
+        ControlAction(
+            action=kind,
+            thread_key=tk,
+            source="feishu_text",
+            actor_id=actor,
+            target=row.task_id,
+            specialist=focus,
+        )
+    )
+    if not res.get("ok"):
+        return queue_error_message(str(res.get("error", "")))
+    if kind == ControlActionKind.QUEUE_DELETE:
+        return f"🗑 已删除队列第 {pos} 条：{_queue_preview(row.prompt, 40)}"
+    reason = str(res.get("reason", ""))
+    if reason in ("specialist_busy", "queued"):
+        qpos = int(res.get("position", pos))
+        if reason == "specialist_busy":
+            return (
+                f"⏳ `{focus}` 正忙其他会话，原队列第 {pos} 条仍在队列中"
+                f"（第 {qpos} 位），空闲后按序执行。"
+            )
+        return f"⏳ 原队列第 {pos} 条按原顺序等待执行（第 {qpos} 位）。"
+    if res.get("promoted"):
+        return f"🚀 已立即启动队列第 {pos} 条：{_queue_preview(row.prompt, 40)}"
+    return f"↳ 已将队列第 {pos} 条转为插话注入当前任务。"
+
+
 def _passthrough_slash(name: str, arg: str) -> bool:
     return is_path_like(name) or (name.lower() == "/wish" and bool(arg))
 
@@ -325,6 +436,7 @@ async def handle_feishu_slash_command(
     ledger: Any = None,
     im_settings_store: Any = None,
     chat_id: str = "",
+    skill_admin: Any = None,
 ) -> str | None:
     """Return a user-facing reply for handled slash commands, else None."""
     if not cleaned_text.startswith("/"):
@@ -338,8 +450,12 @@ async def handle_feishu_slash_command(
         return static
     if name == "/stop":
         return await _cmd_stop(thread_key, actor_id, scheduler)
+    if name == "/queue":
+        return await _cmd_queue(arg, thread_key, actor_id, scheduler, ledger)
     if name in ("/new", "/archive"):
         return await _cmd_archive(name, thread_key, actor_id, scheduler)
+    if name == "/plan":
+        return await _cmd_plan(arg, thread_key, actor_id, scheduler)
     if name == "/agent":
         return await _cmd_agent(
             arg, thread_key, actor_id, scheduler, packs, ledger
@@ -351,4 +467,33 @@ async def handle_feishu_slash_command(
         return local
     if name == "/model":
         return await _cmd_model(arg, thread_key, scheduler, ledger)
+    skill_name = name[1:]
+    if (
+        skill_admin is not None
+        and skill_name not in _RESERVED_SLASH_NAMES
+        and _SKILL_NAME_RE.fullmatch(skill_name)
+    ):
+        role = (
+            await ledger.get_focus_specialist(thread_key)
+            if ledger is not None
+            else ""
+        ) or "main"
+        try:
+            avail = await asyncio.to_thread(
+                skill_admin.available_for_role, role
+            )
+        except ValueError:
+            avail = {"skills": []}
+        if any(s["name"] == skill_name for s in avail.get("skills", [])):
+            return None
+        try:
+            known = await asyncio.to_thread(skill_admin.snapshot, skill_name)
+        except KeyError:
+            known = None
+        if known:
+            return (
+                f"技能 `/{skill_name}` 未对当前分身 `{role}` 启用"
+                "（或缺少所需工具），请在 Studio 设置中开启，"
+                "或用 `/agent` 切换分身。"
+            )
     return f"未知命令 `{name}`，发 `/help` 查看可用命令。"
