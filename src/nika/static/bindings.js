@@ -16,8 +16,21 @@ function collectPastedFiles(clipboardData) {
   return files;
 }
 
+function submitComposer(composer, handlers, modeOverride = '') {
+  const tk = handlers.currentThread();
+  const gen = handlers.generation();
+  const isCurrent = () => {
+    return handlers.currentThread() === tk && handlers.generation() === gen;
+  };
+  void composer.submit(tk, isCurrent, modeOverride);
+}
+
 export function bindComposerEvents(doc, composer, palette, handlers) {
   const input = composer.input;
+  const modeBtn = doc.getElementById('sendModeToggle');
+  if (modeBtn) {
+    modeBtn.onclick = () => composer.toggleSendMode();
+  }
   input.addEventListener('input', () => {
     composer.mention?.noteInput();
     composer.updateChrome();
@@ -39,10 +52,20 @@ export function bindComposerEvents(doc, composer, palette, handlers) {
       return;
     }
     const isIme = isImeComposing(e);
-    if (e.key === 'Enter' && !e.shiftKey && !isIme) {
-      e.preventDefault();
-      doc.getElementById('composeForm').requestSubmit();
+    if (e.key !== 'Enter' || e.shiftKey || isIme) {
+      return;
     }
+    if (e.metaKey || e.ctrlKey) {
+      const bar = doc.getElementById(IDS.decisionBar);
+      if (bar && !bar.classList.contains('hidden')) {
+        return;
+      }
+      e.preventDefault();
+      submitComposer(composer, handlers, composer.oppositeSendMode());
+      return;
+    }
+    e.preventDefault();
+    submitComposer(composer, handlers, '');
   });
   input.addEventListener('keyup', (e) => {
     const navKeys = [
@@ -66,12 +89,7 @@ export function bindComposerEvents(doc, composer, palette, handlers) {
   });
   doc.getElementById('composeForm').onsubmit = (e) => {
     e.preventDefault();
-    const tk = handlers.currentThread();
-    const gen = handlers.generation();
-    const isCurrent = () => {
-      return handlers.currentThread() === tk && handlers.generation() === gen;
-    };
-    void composer.submit(tk, isCurrent);
+    submitComposer(composer, handlers, '');
   };
   doc.getElementById('pickFileBtn').onclick = () => composer.fileInput.click();
   composer.fileInput.onchange = async (e) => {

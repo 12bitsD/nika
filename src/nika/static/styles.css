@@ -2506,3 +2506,96 @@ button.health-badge:hover { background: var(--surface-2); border-color: var(--li
   .dash-chart-wrap { min-height: 200px; }
   .dash-trend-svg { height: 200px; }
 }
+
+/* Issue #24: explicit steer/queue mode & pending message queue bar */
+.send-mode-toggle {
+  flex-shrink: 0;
+  align-self: flex-end;
+  margin: 0 4px 7px 0;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.send-mode-toggle:hover { color: var(--fg); border-color: var(--accent); }
+.send-mode-toggle.is-queue {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--accent-soft);
+}
+.queue-bar {
+  margin: 0 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-1, var(--bg));
+  overflow: hidden;
+}
+.queue-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 12px;
+}
+.queue-bar-title { font-weight: 600; }
+.queue-bar-hint { font-size: 11px; }
+.queue-list { display: grid; }
+.queue-item { padding: 6px 12px; border-bottom: 1px solid var(--line); }
+.queue-item:last-child { border-bottom: 0; }
+.queue-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.queue-preview-btn {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 12px;
+  text-align: left;
+  padding: 2px 0;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.queue-preview-btn:hover { color: var(--accent); }
+.queue-item-actions { display: flex; gap: 4px; flex-shrink: 0; }
+.queue-item-actions button:disabled { opacity: 0.45; cursor: not-allowed; }
+.queue-full-text {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.queue-edit-wrap {
+  margin-top: 6px;
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+.queue-edit-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  padding: 6px 8px;
+  resize: vertical;
+}

@@ -431,6 +431,9 @@ export class FeedView {
   }
 
   loadHistoryTurn(turn) {
+    if (turn.queue_state === 'queue_deleted' || turn.queue_state === 'queue_steered') {
+      return null;
+    }
     const prompt = String(turn.prompt || '');
     if (DECISION_PROMPT_RE.test(prompt)) {
       const prior = this.findPriorSessionTurn(turn.session_id);
@@ -816,6 +819,18 @@ export class FeedView {
 
   onStateSync(ev) {
     const p = ev.payload || {};
+    if (p.state === 'queue_updated') {
+      if ((p.op === 'deleted' || p.op === 'steered') && p.task_id) {
+        const view = this.turns.get(p.task_id);
+        if (view && !view.body && !view.steps.byNum.size) {
+          this.turns.delete(p.task_id);
+          view.root.remove();
+          this.applyFilter();
+        }
+      }
+      this.hooks.onQueueEvent?.(ev);
+      return;
+    }
     const id = ev.task_id || '';
     const sessionId = ev.session_id || this.turns.get(id)?.sessionId || '';
     if (this.handleSteerSync(ev, p, id, sessionId)) {

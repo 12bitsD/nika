@@ -1201,11 +1201,12 @@ async def test_attachment_missing_file_and_message_ids_fail_cleanly(
             json={"text": "", "attachment_ids": [valid.attachment_id]},
         )
         assert accepted.status_code == 200
-        assert accepted.json() == {
+        expected_msg = {
             "ok": True,
             "task_id": "task-recorded",
             "steered": False,
         }
+        assert expected_msg.items() <= accepted.json().items()
         assert len(scheduler.envelopes) == 1
         delivered = scheduler.envelopes[0]
         assert delivered.thread_key == "web:http"

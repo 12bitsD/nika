@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import Any, Protocol
 
 from .contracts import ControlAction, ControlActionKind
+from .error_view import queue_error_message
 from .ledger_records import display_thread_title
 from .plan_mode import invalidate_plan_cache
 from .progress import SPECIALIST_LABELS, specialist_label
@@ -18,6 +19,7 @@ HELP_TEXT = (
     "**Nika 快捷命令**\n"
     "- `/new`：归档当前话题，下一条消息开启全新会话\n"
     "- `/stop`：停止当前任务卡上的所有执行\n"
+    "- `/queue`：查看待发队列（`/queue del N` 删除，`/queue steer N` 转插话）\n"
     "- `/wish <愿望>`：启动破界许愿模式（并发多视角深挖 + 独立验真 + ROI 裁剪）\n"
     "- `/agent [角色]`：查看或切换对话分身（如 `/agent coder`）\n"
     "- `/model [别名]`：查看或切换当前分身的模型（如 `/model k28`）\n"
@@ -344,6 +346,74 @@ async def _cmd_plan(arg: str, tk: str, actor: str, target: Any) -> str:
     return "⚡ 已回到执行模式。"
 
 
+def _queue_preview(text: str, limit: int = 60) -> str:
+    flat = " ".join(text.strip().split())
+    return flat[:limit] + ("…" if len(flat) > limit else "")
+
+
+async def _cmd_queue(
+    arg: str,
+    tk: str,
+    actor: str,
+    scheduler: SlashControlTarget,
+    ledger: Any,
+) -> str:
+    if ledger is None:
+        return "当前未连接账本，无法查看队列。"
+    focus = (await ledger.get_focus_specialist(tk)) or "main"
+    rows = await ledger.list_thread_queue(tk, focus)
+    parts = arg.split()
+    if not parts:
+        if not rows:
+            return f"📭 `{focus}` 当前没有排队待发的消息。"
+        lines = [f"📬 `{focus}` 待发队列（共 {len(rows)} 条）："]
+        for idx, row in enumerate(rows, start=1):
+            lines.append(f"{idx}. {_queue_preview(row.prompt)}")
+        lines.append("用法：`/queue del 序号` 删除 · `/queue steer 序号` 立即插话")
+        return "\n".join(lines)
+    sub = parts[0].lower()
+    if sub not in ("del", "delete", "rm", "steer") or len(parts) != 2:
+        return "用法：`/queue`、`/queue del <序号>`、`/queue steer <序号>`"
+    try:
+        pos = int(parts[1])
+    except ValueError:
+        return "序号必须是数字，例如 `/queue del 1`"
+    if pos < 1 or pos > len(rows):
+        return f"序号超出范围（当前队列共 {len(rows)} 条）。"
+    row = rows[pos - 1]
+    kind = (
+        ControlActionKind.QUEUE_STEER
+        if sub == "steer"
+        else ControlActionKind.QUEUE_DELETE
+    )
+    res = await scheduler.apply_control(
+        ControlAction(
+            action=kind,
+            thread_key=tk,
+            source="feishu_text",
+            actor_id=actor,
+            target=row.task_id,
+            specialist=focus,
+        )
+    )
+    if not res.get("ok"):
+        return queue_error_message(str(res.get("error", "")))
+    if kind == ControlActionKind.QUEUE_DELETE:
+        return f"🗑 已删除队列第 {pos} 条：{_queue_preview(row.prompt, 40)}"
+    reason = str(res.get("reason", ""))
+    if reason in ("specialist_busy", "queued"):
+        qpos = int(res.get("position", pos))
+        if reason == "specialist_busy":
+            return (
+                f"⏳ `{focus}` 正忙其他会话，原队列第 {pos} 条仍在队列中"
+                f"（第 {qpos} 位），空闲后按序执行。"
+            )
+        return f"⏳ 原队列第 {pos} 条按原顺序等待执行（第 {qpos} 位）。"
+    if res.get("promoted"):
+        return f"🚀 已立即启动队列第 {pos} 条：{_queue_preview(row.prompt, 40)}"
+    return f"↳ 已将队列第 {pos} 条转为插话注入当前任务。"
+
+
 def _passthrough_slash(name: str, arg: str) -> bool:
     return is_path_like(name) or (name.lower() == "/wish" and bool(arg))
 
@@ -380,6 +450,8 @@ async def handle_feishu_slash_command(
         return static
     if name == "/stop":
         return await _cmd_stop(thread_key, actor_id, scheduler)
+    if name == "/queue":
+        return await _cmd_queue(arg, thread_key, actor_id, scheduler, ledger)
     if name in ("/new", "/archive"):
         return await _cmd_archive(name, thread_key, actor_id, scheduler)
     if name == "/plan":

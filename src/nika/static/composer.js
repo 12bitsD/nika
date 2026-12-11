@@ -4,8 +4,10 @@ import { MentionController } from './mentions.js';
 import { SlashCommandRouter } from './slash_commands.js';
 import {
   STORAGE_KEYS,
+  readSendMode,
   readText,
   threadApiUrl,
+  writeSendMode,
   writeText,
 } from './store.js';
 
@@ -24,6 +26,9 @@ export class ComposerController {
     this.wsInput = doc.getElementById('wsInput');
     this.mWsInput = doc.getElementById('mWsInput');
     this.fileInput = doc.getElementById('fileInput');
+    this.modeToggle = doc.getElementById('sendModeToggle');
+    this.sendMode = readSendMode();
+    this.syncSendModeUi();
     this.pendingByThread = new Map();
     this.uploadingByThread = new Map();
     this.drafts = new ComposerDrafts();
@@ -36,6 +41,35 @@ export class ComposerController {
     this.mention = new MentionController(doc, this, this.hooks);
     this.workspace = readText(STORAGE_KEYS.workspace, '');
     this.updateWsUi();
+  }
+
+  setSendMode(mode, persist = true) {
+    this.sendMode = persist ? writeSendMode(mode) : (mode === 'queue' ? 'queue' : 'steer');
+    this.syncSendModeUi();
+    return this.sendMode;
+  }
+
+  toggleSendMode() {
+    return this.setSendMode(this.sendMode === 'queue' ? 'steer' : 'queue');
+  }
+
+  oppositeSendMode() {
+    return this.sendMode === 'queue' ? 'steer' : 'queue';
+  }
+
+  syncSendModeUi() {
+    const btn = this.modeToggle;
+    if (!btn) {
+      return;
+    }
+    const isQueue = this.sendMode === 'queue';
+    btn.textContent = isQueue ? '排队' : '插话';
+    btn.dataset.mode = this.sendMode;
+    btn.setAttribute('aria-pressed', isQueue ? 'true' : 'false');
+    btn.classList.toggle('is-queue', isQueue);
+    const other = isQueue ? '插话' : '排队';
+    btn.title = '当前：' + (isQueue ? '排队（等当前任务收尾执行）' : '插话（立即注入）')
+      + ' · Enter 发送，Cmd/Ctrl+Enter 切换为' + other + '发送';
   }
 
   get specialist() {
@@ -287,12 +321,16 @@ export class ComposerController {
     }
   }
 
-  messageBody(text, atts) {
+  messageBody(text, atts, sendMode = '') {
+    const mode = sendMode === 'queue' || sendMode === 'steer'
+      ? sendMode
+      : this.sendMode;
     return {
       text,
       specialist: this.specialist,
       workspace: this.workspace || null,
       attachment_ids: atts.map((a) => a.attachment_id),
+      send_mode: mode,
     };
   }
 
@@ -363,7 +401,7 @@ export class ComposerController {
     this.failDraft({ threadKey, text, message: msg });
   }
 
-  async submit(threadKey, isCurrent) {
+  async submit(threadKey, isCurrent, sendModeOverride = '') {
     this.mention?.hide();
     if (this.submitting.has(threadKey)) {
       return;
@@ -399,7 +437,10 @@ export class ComposerController {
       if (!text && !atts.length) {
         return;
       }
-      const body = this.messageBody(text, atts);
+      const resolvedMode = sendModeOverride === 'queue' || sendModeOverride === 'steer'
+        ? sendModeOverride
+        : this.sendMode;
+      const body = this.messageBody(text, atts, resolvedMode);
       this._mentionSending += 1;
       let res;
       try {
@@ -417,7 +458,9 @@ export class ComposerController {
         this.mention?.restoreFailedRouting(sentAgent, sentPrevSpec);
         return;
       }
-      this.afterSend({ threadKey, isCurrent, text, atts, data: res.data });
+      this.afterSend({
+        threadKey, isCurrent, text, atts, data: res.data, sendMode: resolvedMode,
+      });
       this.hooks.onSettled(threadKey);
     } catch (err) {
       const msg = '发送失败: 网络错误；草稿和附件已保留';
@@ -428,7 +471,7 @@ export class ComposerController {
     }
   }
 
-  afterSend({ threadKey, isCurrent, text, atts, data }) {
+  afterSend({ threadKey, isCurrent, text, atts, data, sendMode = '' }) {
     const sentIds = new Set(atts.map((a) => a.attachment_id));
     const rest = this.attachmentsFor(threadKey).filter((a) => {
       return !sentIds.has(a.attachment_id);
@@ -439,7 +482,10 @@ export class ComposerController {
     }
     const fallback = text || atts.map((a) => a.filename).join(', ');
     const label = data.steered && data.text ? data.text : fallback;
-    this.hooks.onSent(label, Boolean(data.steered), data.task_id);
+    this.hooks.onSent(label, Boolean(data.steered), data.task_id, {
+      queued: Boolean(data.queued),
+      sendMode,
+    });
     this.renderAtts(threadKey);
   }
 }
