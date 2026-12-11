@@ -15,6 +15,7 @@ export const RESERVED_SLASH_NAMES = new Set([
   'theme',
   'sessions',
   'dashboard',
+  'files',
 ]);
 
 export class SlashSkillCatalog {
@@ -32,6 +33,7 @@ export class SlashSkillCatalog {
     this.now = now;
     this.cache = new Map();
     this.inflight = new Map();
+    this.failed = new Set();
     this.seq = 0;
   }
 
@@ -69,6 +71,27 @@ export class SlashSkillCatalog {
     }
   }
 
+  async ensureSkill(name) {
+    const role = this.getRole() || 'main';
+    const hit = this.cache.get(role);
+    if (hit && hit.items.some((s) => s.name === name)) {
+      return true;
+    }
+    this.cache.delete(role);
+    this.failed.delete(role);
+    await this.refresh(role);
+    const fresh = this.cache.get(role);
+    if (!fresh) {
+      return true;
+    }
+    return fresh.items.some((s) => s.name === name);
+  }
+
+  isUnavailable() {
+    const role = this.getRole() || 'main';
+    return !this.cache.has(role) && this.failed.has(role);
+  }
+
   refresh(role) {
     if (this.inflight.has(role)) {
       return this.inflight.get(role);
@@ -84,6 +107,7 @@ export class SlashSkillCatalog {
           return;
         }
         if (!r?.ok || !data?.ok || !Array.isArray(data.skills)) {
+          this.failed.add(role);
           return;
         }
         const items = data.skills
@@ -93,10 +117,11 @@ export class SlashSkillCatalog {
             description:
               typeof s.description === 'string' ? s.description : '',
           }));
+        this.failed.delete(role);
         this.cache.set(role, { items, ts: this.now() });
         this.onUpdated?.(role);
       } catch {
-        // Keep the last known cache on transient errors.
+        this.failed.add(role);
       } finally {
         if (this.inflight.get(role) === p) {
           this.inflight.delete(role);

@@ -54,7 +54,8 @@ export class SlashCommandRouter {
     if (
       SKILL_NAME_RE.test(skillName) &&
       !RESERVED_SLASH_NAMES.has(skillName) &&
-      this.hooks.slashSkills?.()?.some((s) => s.name === skillName)
+      (this.hooks.slashSkillsUnavailable?.() ||
+        this.hooks.slashSkills?.()?.some((s) => s.name === skillName))
     ) {
       return false;
     }

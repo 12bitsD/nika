@@ -204,6 +204,7 @@ _RESERVED_SLASH_NAMES = frozenset({
     "rename",
     "set-home",
     "plan",
+    "files",
     "archive",
     "help",
     "theme",
@@ -232,6 +233,8 @@ def _expand_skill_slash_prompt(
     arg = match.group(2) or ""
     if not arg.strip():
         arg = _SKILL_EMPTY_ARGS
+    else:
+        arg = re.sub(r"</user_request", "&lt;/user_request", arg, flags=re.I)
     return (
         f"[Skill: {name}]\n"
         f"用户通过 `/{name}` 显式调用技能。请先调用 "
