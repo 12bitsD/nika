@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import subprocess
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -79,8 +80,20 @@ async def _kill_and_reap(
     proc: asyncio.subprocess.Process,
     comm: asyncio.Task[tuple[bytes, bytes, int]],
 ) -> None:
-    with suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(OSError):
+        if os.name == "nt":
+            await asyncio.to_thread(
+                subprocess.run,
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        else:
+            killpg = getattr(os, "killpg", None)
+            sigkill = getattr(signal, "SIGKILL", None)
+            if killpg is not None and sigkill is not None:
+                killpg(proc.pid, sigkill)
     with suppress(TimeoutError):
         await asyncio.wait_for(
             asyncio.shield(comm), timeout=_POST_KILL_WAIT_SECONDS
@@ -125,7 +138,7 @@ async def run_bounded_process(
     cancel: asyncio.Event | None = None,
     max_output_bytes: int = 65_536,
 ) -> BoundedProcessResult:
-    """Run a process with capped pipes and SIGKILL its group on early exit."""
+    """Run a process with capped pipes and kill its process tree on early exit."""
     proc = await asyncio.create_subprocess_exec(
         *argv,
         cwd=str(cwd) if cwd is not None else None,

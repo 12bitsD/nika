@@ -1,10 +1,11 @@
 """Read-only workspace filesystem, touched-file, and hardened Git helpers.
 
-All filesystem walks pin to ``dir_fd`` with ``O_NOFOLLOW`` so symlinks,
-hardlinks, FIFOs, and TOCTOU swaps inside a workspace cannot escape the
-configured root or block the daemon. Git commands run with a whitelist
-environment, disabled hooks/pagers/filters, optional locks off, and a
-bounded 4s / 64 KiB subprocess budget.
+Where supported, filesystem walks pin to ``dir_fd`` with ``O_NOFOLLOW`` so
+symlinks, hardlinks, FIFOs, and TOCTOU swaps inside a workspace cannot escape
+the configured root or block the daemon. Other platforms use path-based
+nofollow checks. Git commands run with a whitelist environment, disabled
+hooks/pagers/filters, optional locks off, and a bounded 4s / 64 KiB
+subprocess budget.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .proc import run_bounded_process
 
@@ -35,8 +36,17 @@ GIT_TIMEOUT_SECONDS = 4.0
 
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _DOUBLE_ENCODED_RE = re.compile(r"%(?:25|2e|2f|5c|00)", re.IGNORECASE)
-_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+_DIR_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+)
+_FILE_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+)
+_HAS_NOFOLLOW_DIR_FD = (
+    os.open in os.supports_dir_fd
+    and hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NOFOLLOW")
+)
 _MUTATING_TOOLS = frozenset({"write", "edit", "batch_edit"})
 
 _RASTER_MIME = {
@@ -138,6 +148,8 @@ _GIT_PREFIX = (
     "core.attributesFile=/dev/null",
     "-c",
     "core.untrackedCache=false",
+    "-c",
+    "status.renames=true",
     "-c",
     "diff.external=",
     "-c",
@@ -280,8 +292,24 @@ def normalize_rel_path(raw: str, *, allow_empty: bool = False) -> str:
     return "/".join(segs)
 
 
+def _direct_dir(anchor_root: Path, parts: Sequence[str]) -> Path:
+    current = anchor_root
+    for seg in parts:
+        candidate = current / seg
+        st = os.lstat(candidate)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, "Symlink component denied", str(candidate))
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(errno.ENOTDIR, "Not a directory", str(candidate))
+        current = candidate
+    return current
+
+
 @contextmanager
-def _open_dir(anchor_root: Path, parts: Sequence[str]) -> Iterator[int]:
+def _open_dir(anchor_root: Path, parts: Sequence[str]) -> Iterator[int | Path]:
+    if not _HAS_NOFOLLOW_DIR_FD:
+        yield _direct_dir(anchor_root, parts)
+        return
     fd = os.open(anchor_root, _DIR_FLAGS)
     try:
         for seg in parts:
@@ -291,6 +319,30 @@ def _open_dir(anchor_root: Path, parts: Sequence[str]) -> Iterator[int]:
         yield fd
     finally:
         os.close(fd)
+
+
+def _open_file(
+    target: str | Path, flags: int, *, dir_fd: int | Path | None = None
+) -> int:
+    if _HAS_NOFOLLOW_DIR_FD:
+        return os.open(target, flags, dir_fd=cast(int | None, dir_fd))
+    path = target if dir_fd is None else cast(Path, dir_fd) / target
+    st = os.stat(path, follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "Not a regular file", str(path))
+    return os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+
+
+def _stat_no_follow(name: str, dir_fd: int | Path) -> os.stat_result:
+    if _HAS_NOFOLLOW_DIR_FD:
+        return os.stat(name, dir_fd=cast(int, dir_fd), follow_symlinks=False)
+    return os.stat(cast(Path, dir_fd) / name, follow_symlinks=False)
+
+
+def _list_dir(dir_fd: int | Path) -> list[str]:
+    if _HAS_NOFOLLOW_DIR_FD:
+        return os.listdir(cast(int, dir_fd))
+    return os.listdir(cast(Path, dir_fd))
 
 
 def _fs_error(exc: OSError, *, missing: str) -> WorkspaceFsError:
@@ -331,12 +383,15 @@ def resolve_effective_root(
     raw = (thread_workspace or "").strip()
     if not raw:
         return WorkspaceUnavailable("workspace_not_set")
-    if len(raw) > 1024 or ":" in raw or _has_control_or_bad_sep(raw):
+    native_absolute = Path(raw).is_absolute()
+    if len(raw) > 1024 or (
+        not native_absolute and (":" in raw or _has_control_or_bad_sep(raw))
+    ):
         return WorkspaceUnavailable("workspace_outside_roots")
     if ".." in raw.split("/"):
         return WorkspaceUnavailable("workspace_outside_roots")
 
-    if raw.startswith("/"):
+    if native_absolute:
         try:
             cand = Path(raw).resolve(strict=False)
         except OSError:
@@ -386,7 +441,7 @@ def _read_regular_file(
             eff.anchor_root, (*eff.root_rel_parts, *parts[:-1])
         ) as pfd:
             try:
-                fd = os.open(parts[-1], _FILE_FLAGS, dir_fd=pfd)
+                fd = _open_file(parts[-1], _FILE_FLAGS, dir_fd=pfd)
             except OSError as exc:
                 raise _fs_error(exc, missing="file_not_found") from exc
     except WorkspaceFsError:
@@ -511,7 +566,7 @@ def _check_worktree_file(eff: EffectiveRoot, rel: str) -> bool:
             eff.anchor_root, (*eff.root_rel_parts, *parts[:-1])
         ) as pfd:
             try:
-                st = os.stat(parts[-1], dir_fd=pfd, follow_symlinks=False)
+                st = _stat_no_follow(parts[-1], pfd)
             except FileNotFoundError:
                 return False
     except OSError as exc:
@@ -538,7 +593,7 @@ def probe_path(eff: EffectiveRoot, rel: str) -> PathProbe:
         with _open_dir(
             eff.anchor_root, (*eff.root_rel_parts, *parts[:-1])
         ) as pfd:
-            st = os.stat(parts[-1], dir_fd=pfd, follow_symlinks=False)
+            st = _stat_no_follow(parts[-1], pfd)
     except OSError:
         return PathProbe(False)
     if stat.S_ISLNK(st.st_mode):
@@ -556,7 +611,7 @@ def list_directory(eff: EffectiveRoot, rel: str) -> DirListing:
     parts = tuple(clean.split("/")) if clean else ()
     try:
         with _open_dir(eff.anchor_root, (*eff.root_rel_parts, *parts)) as dfd:
-            raw_names = os.listdir(dfd)
+            raw_names = _list_dir(dfd)
             raw_capped = len(raw_names) > 20000
             if raw_capped:
                 raw_names = sorted(raw_names)[:20000]
@@ -566,7 +621,7 @@ def list_directory(eff: EffectiveRoot, rel: str) -> DirListing:
                 if is_denied_segment(name):
                     continue
                 try:
-                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    st = _stat_no_follow(name, dfd)
                 except OSError:
                     continue
                 mode = st.st_mode
@@ -612,14 +667,12 @@ def build_file_index(eff: EffectiveRoot) -> FileIndex:
                 with _open_dir(
                     eff.anchor_root, (*eff.root_rel_parts, *parts)
                 ) as dfd:
-                    names = sorted(os.listdir(dfd))[:4000]
+                    names = sorted(_list_dir(dfd))[:4000]
                     for name in names:
                         if is_denied_segment(name):
                             continue
                         try:
-                            st = os.stat(
-                                name, dir_fd=dfd, follow_symlinks=False
-                            )
+                            st = _stat_no_follow(name, dfd)
                         except OSError:
                             continue
                         child = f"{prefix}/{name}" if prefix else name
@@ -647,9 +700,10 @@ def build_file_index(eff: EffectiveRoot) -> FileIndex:
 def _clamp_touched_path(raw_path: str, eff: EffectiveRoot) -> str | None:
     if not raw_path or len(raw_path) > 4096:
         return None
-    if _has_control_or_bad_sep(raw_path):
+    native_absolute = Path(raw_path).is_absolute()
+    if not native_absolute and _has_control_or_bad_sep(raw_path):
         return None
-    if raw_path.startswith("/"):
+    if native_absolute:
         try:
             norm = Path(os.path.normpath(raw_path))
             if not _contained(eff.root_path, norm):
@@ -669,7 +723,7 @@ def _clamp_touched_path(raw_path: str, eff: EffectiveRoot) -> str | None:
             eff.anchor_root, (*eff.root_rel_parts, *parts[:-1])
         ) as pfd:
             try:
-                st = os.stat(parts[-1], dir_fd=pfd, follow_symlinks=False)
+                st = _stat_no_follow(parts[-1], pfd)
             except FileNotFoundError:
                 return clean
     except OSError:
@@ -896,10 +950,12 @@ def collect_touched_files(
 def _git_env() -> dict[str, str]:
     raw_path = os.environ.get("PATH", "")
     parts = [
-        p for p in raw_path.split(":") if p.startswith("/") and ".." not in p
+        p
+        for p in raw_path.split(os.pathsep)
+        if Path(p).is_absolute() and ".." not in Path(p).parts
     ]
     return {
-        "PATH": ":".join(parts) or "/usr/local/bin:/usr/bin:/bin",
+        "PATH": os.pathsep.join(parts) or "/usr/local/bin:/usr/bin:/bin",
         "HOME": os.devnull,
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
@@ -921,7 +977,7 @@ def _git_env() -> dict[str, str]:
 
 def _read_small_regular(path: Path, cap: int = 65536) -> bytes | None:
     try:
-        fd = os.open(path, _FILE_FLAGS)
+        fd = _open_file(path, _FILE_FLAGS)
     except OSError:
         return None
     try:
@@ -969,7 +1025,7 @@ def _preflight_dot_git(eff: EffectiveRoot) -> str:
     try:
         with _open_dir(eff.anchor_root, eff.root_rel_parts) as rfd:
             try:
-                st = os.stat(".git", dir_fd=rfd, follow_symlinks=False)
+                st = _stat_no_follow(".git", rfd)
             except FileNotFoundError:
                 return ""
     except OSError:
