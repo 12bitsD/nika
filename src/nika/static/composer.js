@@ -1,3 +1,10 @@
+import {
+  canApplySlashOutcome,
+  captureSubmitSnapshot,
+  planSlashOutcome,
+  shouldClearDraft,
+  shouldDedupSubmit,
+} from './composer_state.js';
 import { ComposerDrafts } from './drafts.js';
 import { icon, setIconText } from './icons.js';
 import { MentionController } from './mentions.js';
@@ -33,7 +40,13 @@ export class ComposerController {
     this.uploadingByThread = new Map();
     this.drafts = new ComposerDrafts();
     this.submitting = new Set();
+    this.submitChains = new Map();
+    this.queuedSnaps = new Map();
+    this.chainEpochs = new Map();
+    this.activeSnaps = new Map();
+    this.tailSnaps = new Map();
     this.uploads = new Map();
+    this.uploadErrors = new Map();
     this.slash = new SlashCommandRouter(this, this.hooks);
     this._mentionPrevSpec = null;
     this._mentionAgent = null;
@@ -253,6 +266,10 @@ export class ComposerController {
     fd.append('file', file);
     fd.append('session_key', threadKey);
     const report = (msg) => {
+      this.uploadErrors ??= new Map();
+      const errs = this.uploadErrors.get(threadKey) || [];
+      errs.push({ name: file?.name || '附件', message: msg });
+      this.uploadErrors.set(threadKey, errs);
       if (this.hooks.currentThread() === threadKey) {
         this.hooks.notify(msg);
       }
@@ -321,14 +338,14 @@ export class ComposerController {
     }
   }
 
-  messageBody(text, atts, sendMode = '') {
+  messageBody(text, atts, sendMode = '', route = null) {
     const mode = sendMode === 'queue' || sendMode === 'steer'
       ? sendMode
       : this.sendMode;
     return {
       text,
-      specialist: this.specialist,
-      workspace: this.workspace || null,
+      specialist: route ? route.specialist : this.specialist,
+      workspace: route ? (route.workspace || null) : (this.workspace || null),
       attachment_ids: atts.map((a) => a.attachment_id),
       send_mode: mode,
     };
@@ -401,51 +418,160 @@ export class ComposerController {
     this.failDraft({ threadKey, text, message: msg });
   }
 
-  async submit(threadKey, isCurrent, sendModeOverride = '') {
+  submit(threadKey, isCurrent, sendModeOverride = '') {
     this.mention?.hide();
-    if (this.submitting.has(threadKey)) {
-      return;
+    this.submitChains ??= new Map();
+    this.queuedSnaps ??= new Map();
+    this.chainEpochs ??= new Map();
+    this.activeSnaps ??= new Map();
+    this.tailSnaps ??= new Map();
+    const mode = sendModeOverride === 'queue' || sendModeOverride === 'steer'
+      ? sendModeOverride
+      : this.sendMode;
+    let snap = captureSubmitSnapshot({
+      threadKey,
+      rawInput: this.input.value,
+      specialist: this.specialist,
+      workspace: this.workspace,
+      sendMode: mode,
+      mentionAgent: this._mentionAgent,
+      mentionPrevSpec: this._mentionPrevSpec,
+      isCurrent,
+    });
+    const busy = this.submitting.has(threadKey);
+    if (busy) {
+      if (
+        shouldDedupSubmit(
+          this.activeSnaps.get(threadKey),
+          this.tailSnaps.get(threadKey),
+          snap,
+          this.input.value,
+        )
+      ) {
+        return undefined;
+      }
+      const atts = this.attachmentsFor(threadKey);
+      const uploading = (this.uploadingByThread?.get(threadKey) || []).length;
+      if (!snap.text && !atts.length && !uploading) {
+        return undefined;
+      }
+      snap = captureSubmitSnapshot({
+        threadKey,
+        rawInput: this.input.value,
+        specialist: this.specialist,
+        workspace: this.workspace,
+        sendMode: mode,
+        mentionAgent: this._mentionAgent,
+        mentionPrevSpec: this._mentionPrevSpec,
+        fromQueue: true,
+        needsUpload:
+          uploading > 0 ||
+          Boolean(this.uploads?.get(threadKey)) ||
+          Boolean(this.uploadErrors?.get(threadKey)?.length),
+        isCurrent,
+      });
+      if (shouldClearDraft(this.input.value, snap.text, isCurrent)) {
+        this.clear();
+      }
+    } else {
+      this.submitting.add(threadKey);
+      this.activeSnaps.set(threadKey, snap);
     }
-    const text = this.input.value.trim();
-    if (text.startsWith('/')) {
-      if (this.hooks.slashSkillsReady) {
-        this.submitting.add(threadKey);
-        try {
+    const epoch = this.chainEpochs.get(threadKey) || 0;
+    const queue = this.queuedSnaps.get(threadKey) || [];
+    queue.push(snap);
+    this.queuedSnaps.set(threadKey, queue);
+    const prev = this.submitChains.get(threadKey) || Promise.resolve();
+    const job = prev.catch(() => {}).then(() => {
+      const q = this.queuedSnaps.get(threadKey) || [];
+      const idx = q.indexOf(snap);
+      if (idx >= 0) {
+        q.splice(idx, 1);
+      }
+      if ((this.chainEpochs.get(threadKey) || 0) !== epoch) {
+        return undefined;
+      }
+      return this._doSubmit(snap);
+    });
+    const tracked = job.finally(() => {
+      if (this.submitChains.get(threadKey) === tracked) {
+        this.submitChains.delete(threadKey);
+        this.queuedSnaps.delete(threadKey);
+        this.activeSnaps.delete(threadKey);
+        this.tailSnaps.delete(threadKey);
+        this.submitting.delete(threadKey);
+      }
+    });
+    this.tailSnaps.set(threadKey, snap);
+    this.submitChains.set(threadKey, tracked);
+    return tracked;
+  }
+
+  async _doSubmit(snap) {
+    const { threadKey, text, isCurrent } = snap;
+    this.submitting.add(threadKey);
+    this.activeSnaps.set(threadKey, snap);
+    try {
+      if (text.startsWith('/')) {
+        if (this.hooks.slashSkillsReady) {
           await this.hooks.slashSkillsReady();
           const m = /^\/([a-z0-9][a-z0-9_-]*)(?:\s|$)/i.exec(text);
           if (m && this.hooks.slashSkillsEnsure) {
             await this.hooks.slashSkillsEnsure(m[1]);
           }
-        } finally {
-          this.submitting.delete(threadKey);
+        }
+        const canApply = canApplySlashOutcome(snap, this.input.value, isCurrent);
+        const slash = this.slash.execute(text, { canPrefill: canApply });
+        const action = planSlashOutcome(slash, canApply);
+        if (slash) {
+          if (action === 'clear' && !snap.fromQueue) {
+            this.clearDraftIfUnchanged(text, isCurrent);
+          }
+          return;
         }
       }
-      const slash = this.slash.execute(text);
-      if (slash) {
-        if (slash === 'handled') {
-          this.clear();
-        }
+      if (!snap.fromQueue || snap.needsUpload) {
+        await this.uploads.get(threadKey);
+      }
+      const uploadErrs = !snap.fromQueue || snap.needsUpload
+        ? (this.uploadErrors?.get(threadKey) || [])
+        : [];
+      if (!snap.fromQueue || snap.needsUpload) {
+        this.uploadErrors?.delete(threadKey);
+      }
+      if (uploadErrs.length) {
+        const names = uploadErrs.map((e) => e.name).join(', ');
+        const followers = this.queuedSnaps.get(threadKey) || [];
+        const combined = [text, ...followers.map((f) => f.text)]
+          .filter(Boolean)
+          .join('\n');
+        this.failDraft({
+          threadKey,
+          text: combined,
+          message: '附件上传失败（' + names + '），已阻止发送，请重新添加后再发',
+        });
+        this.mention?.restoreFailedRouting(snap.mentionAgent, snap.mentionPrevSpec);
+        this.queuedSnaps.delete(threadKey);
+        this.chainEpochs.set(threadKey, (this.chainEpochs.get(threadKey) || 0) + 1);
+        this.submitChains.delete(threadKey);
+        this.activeSnaps.delete(threadKey);
+        this.tailSnaps.delete(threadKey);
+        this.submitting.delete(threadKey);
         return;
       }
-    }
-    this.submitting.add(threadKey);
-    const sentAgent = this._mentionAgent;
-    const sentPrevSpec = this._mentionPrevSpec;
-    try {
-      await this.uploads.get(threadKey);
       const atts = this.attachmentsFor(threadKey);
       if (!text && !atts.length) {
         return;
       }
-      const resolvedMode = sendModeOverride === 'queue' || sendModeOverride === 'steer'
-        ? sendModeOverride
-        : this.sendMode;
-      const body = this.messageBody(text, atts, resolvedMode);
+      const body = this.messageBody(text, atts, snap.sendMode, {
+        specialist: snap.specialist,
+        workspace: snap.workspace,
+      });
       this._mentionSending += 1;
       let res;
       try {
         this.clearDraftIfUnchanged(text, isCurrent);
-        if (sentAgent && !this.mention?.hasAgentToken()) {
+        if (snap.mentionAgent && !this.mention?.hasAgentToken()) {
           this._mentionPrevSpec = null;
           this._mentionAgent = null;
         }
@@ -455,19 +581,21 @@ export class ComposerController {
       }
       if (!res.accepted) {
         this.handleRejectedSend(res, threadKey, text, isCurrent);
-        this.mention?.restoreFailedRouting(sentAgent, sentPrevSpec);
+        this.mention?.restoreFailedRouting(snap.mentionAgent, snap.mentionPrevSpec);
         return;
       }
       this.afterSend({
-        threadKey, isCurrent, text, atts, data: res.data, sendMode: resolvedMode,
+        threadKey, isCurrent, text, atts, data: res.data, sendMode: snap.sendMode,
       });
       this.hooks.onSettled(threadKey);
     } catch (err) {
       const msg = '发送失败: 网络错误；草稿和附件已保留';
       this.failDraft({ threadKey, text, message: msg });
-      this.mention?.restoreFailedRouting(sentAgent, sentPrevSpec);
+      this.mention?.restoreFailedRouting(snap.mentionAgent, snap.mentionPrevSpec);
     } finally {
-      this.submitting.delete(threadKey);
+      if (!this.submitChains.has(threadKey)) {
+        this.submitting.delete(threadKey);
+      }
     }
   }
 

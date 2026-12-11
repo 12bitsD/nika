@@ -316,7 +316,11 @@ class NikaApp {
     });
     this.modelSettings = new ModelSettingsController(this.doc, {}, {
       api: this.api,
-      onTabChange: (tab) => switchSettingsTab(this.doc, tab),
+      onTabChange: (tab) => {
+        switchSettingsTab(this.doc, tab);
+        this.syncInert();
+      },
+      onClose: () => this.syncInert(),
       getSpecialist: () => this.composer.specialist || 'main',
       notify: (msg) => this.feed.appendSystem(
         msg,
@@ -349,10 +353,12 @@ class NikaApp {
   }
 
   syncInert() {
+    const cfg = byId(this.doc, 'modelCfgOverlay');
     const overlayOpen =
       this.palette.isOpen() ||
       Boolean(this.wsDrawer?.isRollbackOpen()) ||
-      (this.dashboard.isOpen() && !this.isMobile());
+      (this.dashboard.isOpen() && !this.isMobile()) ||
+      Boolean(cfg && !cfg.classList.contains('hidden'));
     const appEl = byId(this.doc, IDS.appView);
     appEl.inert = overlayOpen;
     const mobileOpen =
@@ -510,12 +516,14 @@ class NikaApp {
     if (tab === 'im') {
       switchSettingsTab(this.doc, 'im');
       this.modelSettings.els.overlay.classList.remove('hidden');
+      this.syncInert();
       void this.imSettings.load();
       return;
     }
     if (tab === 'skills') {
       switchSettingsTab(this.doc, 'skills');
       this.modelSettings.els.overlay.classList.remove('hidden');
+      this.syncInert();
       void this.skillSettings.load();
       return;
     }
@@ -708,22 +716,35 @@ class NikaApp {
       : '执行模式 · Shift+Tab 切换到计划模式';
   }
 
-  async togglePlanMode() {
-    const next = this.executionMode === 'plan' ? 'normal' : 'plan';
-    const r = await postControl(
-      this.nav.curThread,
-      { action: 'plan', target: next },
-      this.api,
-    );
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok || data.ok === false) {
-      this.feed.appendSystem(
-        '切换模式失败: ' + (data.error || String(r.status)),
+  togglePlanMode() {
+    const base = this._planPendingTarget ?? this.executionMode;
+    const next = base === 'plan' ? 'normal' : 'plan';
+    this._planPendingTarget = next;
+    const prev = this._planChain || Promise.resolve();
+    const job = prev.catch(() => {}).then(async () => {
+      const r = await postControl(
+        this.nav.curThread,
+        { action: 'plan', target: next },
+        this.api,
       );
-      return;
-    }
-    this.executionMode = data.execution_mode || next;
-    this.syncModeChip();
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || data.ok === false) {
+        this.feed.appendSystem(
+          '切换模式失败: ' + (data.error || String(r.status)),
+        );
+        return;
+      }
+      this.executionMode = data.execution_mode || next;
+      this.syncModeChip();
+    });
+    const tracked = job.finally(() => {
+      if (this._planChain === tracked) {
+        this._planChain = null;
+        this._planPendingTarget = null;
+      }
+    });
+    this._planChain = tracked;
+    return tracked;
   }
 
   canInterceptFileSearch() {

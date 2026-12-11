@@ -15,7 +15,7 @@ export class SlashCommandRouter {
     this.hooks = hooks;
   }
 
-  execute(raw) {
+  execute(raw, { canPrefill = true } = {}) {
     const text = raw.trim();
     if (!text.startsWith('/')) {
       return false;
@@ -26,10 +26,12 @@ export class SlashCommandRouter {
       if (arg) {
         return false;
       }
-      this.composer?.setInputValue?.('/wish ');
-      this.composer?.focus?.();
+      if (canPrefill) {
+        this.composer?.setInputValue?.('/wish ');
+        this.composer?.focus?.();
+      }
       this.hooks.notify('用法: /wish <愿望或目标文件>');
-      return 'handled';
+      return 'prefill';
     }
     const handlers = {
       '/plan': () => this.hooks.togglePlanMode?.(),
