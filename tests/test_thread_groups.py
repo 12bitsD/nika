@@ -1,4 +1,4 @@
-"""Sidebar session groups (schema v8, ledger CRUD, and /api/groups)."""
+"""Sidebar session groups (schema v10, ledger CRUD, and /api/groups)."""
 
 from __future__ import annotations
 
@@ -49,10 +49,10 @@ async def _seed_thread(
     )
 
 
-async def test_schema_v8_migrates_from_v6_preserving_threads(
+async def test_schema_v10_migrates_from_v6_preserving_threads(
     tmp_path: Path,
 ) -> None:
-    assert SCHEMA_VERSION == 9
+    assert SCHEMA_VERSION == 10
     db_path = tmp_path / "v6.db"
     ledger = NikaLedger(db_path)
     await _seed_thread(ledger, "web:keep", "keep me")
@@ -65,6 +65,9 @@ async def test_schema_v8_migrates_from_v6_preserving_threads(
             """
             DROP INDEX IF EXISTS threads_group_idx;
             DROP INDEX IF EXISTS threads_active_updated_idx;
+            DROP INDEX IF EXISTS threads_fork_request_idx;
+            DROP INDEX IF EXISTS tasks_watch_idx;
+            DROP INDEX IF EXISTS usage_stats_watch_idx;
             DROP TABLE IF EXISTS thread_groups;
             CREATE TABLE threads_v6 (
                 thread_key TEXT PRIMARY KEY,
@@ -108,18 +111,40 @@ async def test_schema_v8_migrates_from_v6_preserving_threads(
                 "PRAGMA table_info(threads)"
             ).fetchall()
         }
-        assert "group_id" in cols
+        assert {
+            "group_id",
+            "sort_order",
+            "forked_from_thread_key",
+            "forked_from_task_id",
+            "fork_request_id",
+            "execution_mode",
+        } <= cols
         idx = {
             str(r[1])
             for r in migrated._conn.execute(
                 "PRAGMA index_list(threads)"
             ).fetchall()
         }
-        assert {"threads_group_idx", "threads_active_updated_idx"} <= idx
+        assert {
+            "threads_group_idx",
+            "threads_active_updated_idx",
+            "threads_fork_request_idx",
+        } <= idx
+        task_cols = {
+            str(r[1])
+            for r in migrated._conn.execute("PRAGMA table_info(tasks)")
+        }
+        assert {"watch_id", "plan_taint", "plan_json"} <= task_cols
+        usage_cols = {
+            str(r[1])
+            for r in migrated._conn.execute("PRAGMA table_info(usage_stats)")
+        }
+        assert "watch_id" in usage_cols
         row = await migrated.get_thread("web:keep")
         assert row is not None
         assert row.custom_title == "保留标题"
         assert row.group_id is None
+        assert row.execution_mode == "normal"
     finally:
         await migrated.close()
 
