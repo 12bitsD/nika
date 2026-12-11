@@ -39,6 +39,37 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _MUTATING_TOOLS = frozenset({"write", "edit", "batch_edit"})
 
+_RASTER_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+_RAW_MIME = {
+    **_RASTER_MIME,
+    ".svg": "image/svg+xml",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".markdown": "text/markdown; charset=utf-8",
+    ".mmd": "text/plain; charset=utf-8",
+    ".mermaid": "text/plain; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+}
+
+
+def _matches_raster_magic(ext: str, data: bytes) -> bool:
+    if ext == ".png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in (".jpg", ".jpeg"):
+        return data.startswith(b"\xff\xd8\xff")
+    if ext == ".gif":
+        return data.startswith((b"GIF87a", b"GIF89a"))
+    if ext == ".webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
 _DENIED_EXACT = frozenset(
     {
         ".git",
@@ -381,6 +412,21 @@ def _read_regular_file(
         return b"".join(chunks), st
     finally:
         os.close(fd)
+
+
+def read_raw_file(
+    eff: EffectiveRoot, rel: str
+) -> tuple[bytes, str, os.stat_result]:
+    """Read an allowlisted preview artifact with pinned nofollow semantics."""
+    clean = normalize_rel_path(rel)
+    ext = Path(clean).suffix.lower()
+    mime = _RAW_MIME.get(ext)
+    if mime is None:
+        raise WorkspaceFsError(415, "unsupported_media_type")
+    data, st = _read_regular_file(eff, clean)
+    if ext in _RASTER_MIME and not _matches_raster_magic(ext, data):
+        raise WorkspaceFsError(415, "unsupported_media_type")
+    return data, mime, st
 
 
 def read_file_window(

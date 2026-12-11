@@ -1,11 +1,23 @@
+import { buildSandboxedHtml, isPreviewablePath } from './artifact_preview.js';
 import { setIconText } from './icons.js';
 import { parseInlineCodePath } from './path_links.js';
 
 const LANG_EXT = Object.freeze({
   python: 'py', javascript: 'js', typescript: 'ts', go: 'go', rust: 'rs',
   json: 'json', bash: 'sh', shell: 'sh', sql: 'sql', html: 'html',
-  css: 'css', markdown: 'md', yaml: 'yml', xml: 'xml',
+  css: 'css', markdown: 'md', md: 'md', yaml: 'yml', xml: 'xml',
+  svg: 'svg', mermaid: 'mmd', mmd: 'mmd', htm: 'html',
 });
+
+const PREVIEW_LANGS = new Set([
+  'html', 'htm', 'xhtml', 'xml', 'svg', 'md', 'markdown', 'mermaid', 'mmd',
+]);
+
+function blockLang(block) {
+  const raw = block.querySelector?.('.code-lang')?.textContent
+    ?.trim().split(/\s+/, 1)[0].toLowerCase();
+  return raw || (block.getAttribute('data-lang') || '').toLowerCase();
+}
 
 export function mountCodeBlockActions(wrap, doc) {
   const blocks = wrap?.querySelectorAll?.('.code-block') || [];
@@ -42,11 +54,7 @@ function firstLinePath(text) {
 }
 
 const FRAME_CLASS = 'code-preview-frame';
-const PREVIEW_SHELL =
-  '<!doctype html><html><head><meta charset="utf-8">' +
-  '<meta name="color-scheme" content="light dark">' +
-  '<style>body{font:14px/1.6 system-ui,sans-serif;margin:16px;' +
-  'color:CanvasText;background:Canvas}</style></head><body>';
+
 
 function findCodeBlock(target) {
   if (!target || typeof target.closest !== 'function') {
@@ -74,10 +82,7 @@ function codeTextOf(block) {
 }
 
 function buildSrcdoc(raw) {
-  if (/^\s*<!doctype\s+html/i.test(raw)) {
-    return raw;
-  }
-  return PREVIEW_SHELL + raw + '</body></html>';
+  return buildSandboxedHtml(raw, { allowScripts: false });
 }
 
 function findFrame(block) {
@@ -113,9 +118,11 @@ export class CodePreviewController {
     if (btn.getAttribute('data-code-copy') !== null) {
       void this.copy(btn, text);
     } else if (btn.getAttribute('data-code-open') !== null) {
-      const lang = block.getAttribute('data-lang') || '';
+      const lang = blockLang(block);
       const path = firstLinePath(text);
-      if (path) {
+      if (path && PREVIEW_LANGS.has(lang) && isPreviewablePath(path)) {
+        this.onOpenInDrawer?.({ path, lang, preferPreview: true });
+      } else if (path) {
         this.onOpenInDrawer?.({ path });
       } else {
         const name = 'snippet.' + (LANG_EXT[lang] || 'txt');
@@ -124,7 +131,7 @@ export class CodePreviewController {
     } else if (btn.getAttribute('data-code-download') !== null) {
       this.download(block, text);
     } else if (btn.getAttribute('data-code-send') !== null) {
-      const lang = block.getAttribute('data-lang') || '';
+      const lang = blockLang(block);
       const path = firstLinePath(text);
       const capped = text.slice(0, 16384);
       const ref = path ? ' `' + path + '`' : '';
@@ -191,7 +198,7 @@ export class CodePreviewController {
     if (typeof Blob !== 'function' || !globalThis.URL?.createObjectURL) {
       return;
     }
-    const lang = block.getAttribute('data-lang') || '';
+    const lang = blockLang(block);
     const path = firstLinePath(text);
     const name = path
       ? path.split('/').pop()

@@ -88,8 +88,10 @@ class NikaApp {
         this.nav.refresh();
         this.wsDrawer?.onTurnActivity();
       },
+      onToolActivity: () => this.wsDrawer?.onTurnActivity(),
       codeActions: {
         onOpenInDrawer: (target) => this.openCodeInDrawer(target),
+        onOpenAttachment: (att) => this.wsDrawer?.openAttachment(att),
         onSendToAgent: ({ text }) => {
           this.composer.insertTextAtCursor(text);
           this.composer.focus();
@@ -353,7 +355,11 @@ class NikaApp {
 
   showLogin() {
     this.session.close();
-    this.wsDrawer?.closeOverlay({ restoreFocus: false });
+    if (this.wsDrawer?.resetForLogout) {
+      this.wsDrawer.resetForLogout();
+    } else {
+      this.wsDrawer?.closeOverlay({ restoreFocus: false });
+    }
     this.palette.close();
     this.dashboard.close();
     this.feed.clearApproval();
@@ -697,7 +703,9 @@ class NikaApp {
   }
 
   openCodeInDrawer(target) {
-    if (target?.path) {
+    if (target?.path && target.preferPreview) {
+      this.wsDrawer.openPreviewPath(target.path);
+    } else if (target?.path) {
       this.wsDrawer.openFile(target.path);
     } else if (target?.snippet) {
       this.wsDrawer.openSnippet(target.snippet);
@@ -723,6 +731,8 @@ class NikaApp {
       this.dashboard.close();
     } else if (this.groupMenu.isOpen()) {
       this.groupMenu.close();
+    } else if (this.wsDrawer?.isPreviewMaximized()) {
+      this.wsDrawer.setPreviewMax(false);
     } else if (this.wsDrawer?.isOverlayOpen()) {
       this.wsDrawer.closeOverlay();
     } else if (this.promptNav.root.classList.contains('is-open')) {

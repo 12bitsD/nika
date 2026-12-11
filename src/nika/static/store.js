@@ -37,6 +37,7 @@ export const STORAGE_KEYS = {
   sidebar: 'nika-sidebar-collapsed',
   lastThread: 'nika-last-thread',
   drawerClosed: 'nika-ws-drawer-closed',
+  drawerWidth: 'nika-ws-drawer-width',
   diffMode: 'nika-diff-mode',
 };
 

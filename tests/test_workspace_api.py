@@ -1415,3 +1415,226 @@ async def test_sensitive_envrc_tfvars_s3cfg_dockercfg_blocked(
         tree = await authed.get("/api/threads/web:t_s/workspace/tree")
         names = [e["name"] for e in tree.json()["entries"]]
         assert name not in names
+
+
+# ---------------------------------------------------------------- T-RAW
+
+_PNG_1X1 = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\xf8\xcf"
+    b"\xc0\xf0\x1f\x00\x05\x05\x02\x00\xa4\x8d\x99\x84\x00\x00\x00\x00IEND"
+    b"\xaeB`\x82"
+)
+_GIF_1X1 = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\x00\x00\x00!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+_WEBP_MIN = b"RIFF\x14\x00\x00\x00WEBPVP8 \x08\x00\x00\x00\x00\x00\x00\x00"
+_JPEG_MIN = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+
+
+def _assert_raw_security_headers(resp: httpx.Response) -> None:
+    assert resp.headers["x-content-type-options"] == "nosniff"
+    assert resp.headers["cache-control"] == "private, no-store"
+    assert (
+        resp.headers["content-security-policy"]
+        == "sandbox; default-src 'none'"
+    )
+    assert resp.headers["referrer-policy"] == "no-referrer"
+
+
+async def test_raw_requires_auth_and_validates_paths(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.png").write_bytes(_PNG_1X1)
+    async with _ws_env(tmp_path, roots=(ws,)) as (anon, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        r = await anon.get("/api/threads/web:t1/workspace/raw?path=a.png")
+        assert r.status_code == 401
+
+        # P-16: traversal, encoded traversal, absolute, backslash, NUL
+        bad_paths = [
+            "../../etc/passwd",
+            "%2e%2e%2f%2e%2e%2fetc%2fpasswd",
+            "%252e%252e%252fetc/passwd",
+            "..\\..\\etc\\passwd",
+            "/etc/passwd",
+            "a\x00.png",
+            "a/./b.png",
+        ]
+        for raw_path in bad_paths:
+            resp = await anon.get(
+                "/api/threads/web:t1/workspace/raw",
+                params={"path": raw_path},
+            )
+            assert resp.status_code == 401, raw_path
+            resp = await authed.get(
+                "/api/threads/web:t1/workspace/raw",
+                params={"path": raw_path},
+            )
+            assert resp.status_code == 400, raw_path
+            assert resp.json()["error"] == "invalid_path", raw_path
+
+        # P-17: sensitive segments and suffixes
+        for denied in (
+            ".env",
+            ".git/config",
+            "secrets/k.txt",
+            "sub/.env.local",
+            "key.pem",
+            "id_rsa",
+        ):
+            resp = await authed.get(
+                "/api/threads/web:t1/workspace/raw",
+                params={"path": denied},
+            )
+            assert resp.status_code == 403, denied
+            assert resp.json()["error"] == "path_denied", denied
+
+
+async def test_raw_blocks_symlinks_hardlinks_fifo_dirs_and_large(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "dir.png").mkdir()
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(_PNG_1X1)
+    os.symlink(outside, ws / "link.png")
+    os.symlink(tmp_path, ws / "dir_link", target_is_directory=True)
+    os.link(outside, ws / "hard.png")
+    os.mkfifo(ws / "pipe.png")
+    (ws / "big.png").write_bytes(_PNG_1X1[:8] + b"\x00" * (2 * 1024 * 1024))
+    (ws / "run.bin").write_bytes(b"\x7fELF")
+
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        expected = {
+            "link.png": (403, "symlink_denied"),
+            "dir_link/outside.png": (403, "symlink_denied"),
+            "hard.png": (403, "hardlink_denied"),
+            "pipe.png": (403, "not_regular_file"),
+            "dir.png": (403, "not_regular_file"),
+            "missing.png": (404, "file_not_found"),
+            "big.png": (413, "file_too_large"),
+            "run.bin": (415, "unsupported_media_type"),
+        }
+        t0 = time.monotonic()
+        for rel, (status, code) in expected.items():
+            r = await authed.get(
+                "/api/threads/web:t1/workspace/raw", params={"path": rel}
+            )
+            assert r.status_code == status, rel
+            assert r.json()["error"] == code, rel
+        assert time.monotonic() - t0 < 1.5
+
+
+@pytest.mark.parametrize(
+    ("name", "payload", "mime", "disp"),
+    [
+        ("pic.png", _PNG_1X1, "image/png", "inline"),
+        ("pic.jpg", _JPEG_MIN, "image/jpeg", "inline"),
+        ("pic.gif", _GIF_1X1, "image/gif", "inline"),
+        ("pic.webp", _WEBP_MIN, "image/webp", "inline"),
+        ("icon.svg", b'<svg xmlns="http://www.w3.org/2000/svg"/>', "image/svg+xml", "attachment"),
+        ("page.html", b"<!doctype html><script>fetch('/api/status')</script>", "text/html; charset=utf-8", "attachment"),
+        ("doc.md", b"# Hello", "text/markdown; charset=utf-8", "attachment"),
+        ("flow.mmd", b"graph TD; A-->B", "text/plain; charset=utf-8", "attachment"),
+    ],
+)
+async def test_raw_mime_disposition_etag_and_magic_bytes(
+    tmp_path: Path,
+    name: str,
+    payload: bytes,
+    mime: str,
+    disp: str,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / name).write_bytes(payload)
+    (ws / "fake.png").write_bytes(b"<html><script>alert(1)</script></html>")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        r = await authed.get(
+            "/api/threads/web:t1/workspace/raw", params={"path": name}
+        )
+        assert r.status_code == 200
+        assert r.content == payload
+        assert r.headers["content-type"] == mime
+        assert r.headers["content-disposition"].startswith(
+            f'{disp}; filename="'
+        )
+        _assert_raw_security_headers(r)
+        etag = r.headers["etag"]
+        st = (ws / name).stat()
+        assert etag == f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+
+        r304 = await authed.get(
+            "/api/threads/web:t1/workspace/raw",
+            params={"path": name},
+            headers={"If-None-Match": etag},
+        )
+        assert r304.status_code == 304
+        assert r304.content == b""
+        assert r304.headers["etag"] == etag
+
+        # P-20: spoofed raster magic bytes must be rejected with 415
+        fake = await authed.get(
+            "/api/threads/web:t1/workspace/raw?path=fake.png"
+        )
+        assert fake.status_code == 415
+        assert fake.json()["error"] == "unsupported_media_type"
+
+
+async def test_raw_filename_sanitized_in_content_disposition(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    weird = '报告";<script>.html'
+    (ws / weird).write_text("<h1>ok</h1>", encoding="utf-8")
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
+        await ledger.set_thread_workspace("web:t1", str(ws))
+        r = await authed.get(
+            "/api/threads/web:t1/workspace/raw", params={"path": weird}
+        )
+        assert r.status_code == 200
+        cd = r.headers["content-disposition"]
+        assert cd.startswith("attachment; filename=\"")
+        assert all(32 <= ord(c) < 127 for c in cd)
+        assert '"' not in cd.split('filename="', 1)[1][:-1]
+        assert "<" not in cd
+
+
+async def test_attachment_download_has_nosniff_and_sandbox_csp(
+    tmp_path: Path,
+) -> None:
+    from nika.attachments import AttachmentStore
+    from nika.http_app import NikaHttpServer
+
+    store = AttachmentStore(tmp_path / "atts")
+    ref = store.save_bytes(
+        "web:t1", "evil.svg", "image/svg+xml", b"<svg onload=alert(1)>"
+    )
+    auth = SingleUserAuth.from_file(
+        write_auth_hash(tmp_path / "auth.json", "pass-123")
+    )
+    srv = NikaHttpServer(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),
+            auth=auth,
+            attachments=store,
+        )
+    )
+    app = create_http_app(srv._deps)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test.local"
+    ) as client:
+        login = await client.post("/auth/login", json={"password": "pass-123"})
+        assert login.status_code == 200
+        r = await client.get(f"/api/attachments/{ref.attachment_id}")
+        assert r.status_code == 200
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert (
+            r.headers["content-security-policy"]
+            == "sandbox; default-src 'none'"
+        )
+        assert r.headers["content-disposition"].startswith("attachment")
