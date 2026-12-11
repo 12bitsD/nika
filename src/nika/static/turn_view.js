@@ -349,9 +349,13 @@ export class TurnView {
     const el = this.doc.createElement('div');
     el.className = 'user-line';
     const sign = this.doc.createElement('span');
-    sign.className = 'prompt-sign';
+    const hasOrigin = !isSteer && Boolean(origin);
+    sign.className = hasOrigin
+      ? 'prompt-sign prompt-sign-origin'
+      : 'prompt-sign';
     sign.textContent = isSteer ? '↳' : origin || '你';
     const content = this.doc.createElement('span');
+    content.className = 'user-line-text';
     content.textContent = text;
     el.append(sign, content);
     this.root.insertBefore(el, this.steps.box);
