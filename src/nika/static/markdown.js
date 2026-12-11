@@ -307,6 +307,8 @@ function sliceMeta(slice, linkSig, deferCode) {
   };
 }
 
+const NO_LINKS = Object.freeze(Object.create(null));
+
 function mergeLinksFirstWins(...maps) {
   const out = Object.create(null);
   for (let i = maps.length - 1; i >= 0; i--) {
@@ -376,7 +378,15 @@ class IncrementalBlockStream {
   }
 
   resolveLinks(tailTokens) {
-    const links = mergeLinksFirstWins(this.settledLinks, tailTokens.links);
+    const tailLinks = tailTokens.links || NO_LINKS;
+    if (
+      Object.keys(this.settledLinks).length === 0 &&
+      Object.keys(tailLinks).length === 0
+    ) {
+      this.renderedLinksSig = '';
+      return { links: NO_LINKS, sig: '' };
+    }
+    const links = mergeLinksFirstWins(this.settledLinks, tailLinks);
     const sig = JSON.stringify(links);
     if (sig === this.renderedLinksSig) {
       return { links, sig };
