@@ -58,6 +58,7 @@ from .http_sse import (
 )
 from .ledger_records import display_thread_title, task_prompt_preview
 from .message_context import sender_kind
+from .packs import is_hidden_specialist
 from .search_index import MAX_QUERY_CHARS, SEARCH_KINDS, clean_query
 from .webhook_ingress import (
     _parse_ascii_uint,
@@ -74,6 +75,7 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from .contracts import OutputEvent
     from .db import NikaLedger
     from .http_app import HttpDaemonDeps
     from .ledger_records import TaskRecord, ThreadGroupRecord
@@ -288,10 +290,18 @@ def _agent_wire_dict(task: TaskRecord, focus: str) -> dict[str, Any]:
 
 
 async def _card_agents_payload(
-    ledger: NikaLedger, *, tk: str, focus: str
+    ledger: NikaLedger,
+    *,
+    tk: str,
+    focus: str,
+    packs: Mapping[Any, Any] | None = None,
 ) -> list[dict[str, Any]]:
     card_agents = await ledger.get_card_agents(tk)
-    agents = [_agent_wire_dict(t, focus) for t in card_agents]
+    agents = [
+        _agent_wire_dict(t, focus)
+        for t in card_agents
+        if not is_hidden_specialist(packs, str(t.specialist))
+    ]
     if focus not in {a["specialist"] for a in agents}:
         agents.append(
             {
@@ -303,6 +313,21 @@ async def _card_agents_payload(
             }
         )
     return agents
+
+
+def _visible_turn_dicts(
+    tasks: Sequence[TaskRecord],
+    evs: Sequence[OutputEvent],
+    *,
+    after: int,
+) -> list[dict[str, Any]]:
+    visible = {e.task_id for e in evs} if after else None
+    kinds = {TaskKind.INGRESS, TaskKind.DISPATCH, TaskKind.CONSULT}
+    return [
+        _turn_wire_dict(t)
+        for t in tasks
+        if t.kind in kinds and (visible is None or t.task_id in visible)
+    ]
 
 
 class ClientThreadApi:
@@ -570,7 +595,11 @@ class ClientThreadApi:
             return Response(status_code=304, headers=headers)
         tasks = await deps.ledger.list_tasks_for_thread(tk)
         focus = thread.focus_specialist if thread is not None else "main"
-        agents = await _card_agents_payload(deps.ledger, tk=tk, focus=focus)
+        sched_deps = getattr(deps.scheduler, "_deps", None)
+        packs = getattr(sched_deps, "packs", None)
+        agents = await _card_agents_payload(
+            deps.ledger, tk=tk, focus=focus, packs=packs
+        )
         loaded = await self._history_events_and_turns(
             tk,
             tasks,

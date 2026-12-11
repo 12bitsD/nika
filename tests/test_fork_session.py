@@ -9,6 +9,7 @@ import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace as SimpleEvent
 from typing import Any
 
 import httpx
@@ -2422,3 +2423,185 @@ def test_group_context_menu_includes_fork_action() -> None:
     assert "分叉会话" in out["labels"]
     assert "移出分组" in out["labels"]
     assert out["forked"] == ["web:g"]
+
+
+async def test_fork_remaps_structured_read_tool_calls_and_summary_variants(
+    tmp_path: Path,
+) -> None:
+    env = _make_env(tmp_path)
+    tk = "web:fork-read-remap"
+    try:
+        big = "SECRET_LINE_PAYLOAD\n" * 600
+        tid, sid, paged_eid = await _seed_ingress_turn(
+            env, tk, 1, prompt="第一轮", tool_output=big
+        )
+        assert paged_eid is not None
+        args_json = json.dumps(
+            {"event_id": paged_eid, "offset": 0, "limit": 2048}
+        )
+        summary_txt = (
+            f"单引号 read_tool_result(event_id='{paged_eid}') "
+            f'带空格 read_tool_result(event_id = "{paged_eid}") '
+            '无关变量 const x = { event_id: "ev_unrelated_123" };'
+        )
+        epoch, seq, _ = await env.store.attach_writer(sid)
+        call = ToolCall(
+            "c_read_1",
+            "read_tool_result",
+            args_json,
+            operation_id="op_read_1",
+        )
+        await env.store.append(
+            sid,
+            epoch,
+            seq + 1,
+            [
+                NewEvent(
+                    EventType.INPUT_ACCEPTED,
+                    2,
+                    0,
+                    payload={
+                        "input_id": "ev_in_turn2_read",
+                        "content": "第二轮读取结果",
+                    },
+                ),
+                NewEvent(EventType.TURN_START, 2, 0),
+                NewEvent(EventType.STEP_START, 2, 1),
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    2,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "input_id": "ev_in_turn2_read",
+                        "message": _msg("user", "第二轮读取结果"),
+                    },
+                ),
+                NewEvent(
+                    EventType.ASSISTANT_MESSAGE,
+                    2,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={"message": _msg("assistant", calls=(call,))},
+                ),
+                NewEvent(
+                    EventType.TOOL_CALL,
+                    2,
+                    1,
+                    payload={
+                        "call_id": "c_read_1",
+                        "operation_id": "op_read_1",
+                        "name": "read_tool_result",
+                        "arguments": args_json,
+                        "resources": [],
+                    },
+                ),
+                NewEvent(
+                    EventType.STEP_END, 2, 1, payload={"status": "next_step"}
+                ),
+                NewEvent(EventType.STEP_START, 2, 2),
+                outcome_event(
+                    call, Completed("page body"), turn=2, step=2
+                ),
+                NewEvent(
+                    EventType.ASSISTANT_MESSAGE,
+                    2,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={"message": _msg("assistant", summary_txt)},
+                ),
+                NewEvent(
+                    EventType.FINAL_MESSAGE,
+                    2,
+                    2,
+                    payload={
+                        "final_message_id": "fm_2",
+                        "content": summary_txt,
+                    },
+                ),
+                NewEvent(
+                    EventType.STEP_END, 2, 2, payload={"status": "finalize"}
+                ),
+                NewEvent(
+                    EventType.TURN_END,
+                    2,
+                    2,
+                    payload={"status": "succeeded", "final_message_id": "fm_2"},
+                ),
+            ],
+        )
+        dec2 = await env.ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev_in_turn2_read",
+                source=IngressSource.WEB,
+                thread_key=tk,
+                prompt="第二轮读取结果",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec2.task is not None
+        await env.ledger.mark_task_running(dec2.task.task_id)
+        await env.ledger.settle_delivered(
+            dec2.task.task_id, "fm_turn2", summary_txt
+        )
+        res = await fork_thread(env.ledger, env.store, None, thread_key=tk)
+        child_sid = res.session_map[sid]
+        with sqlite3.connect(env.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT seq, turn, event_type, payload_json FROM session_events "
+                "WHERE session_id = ? ORDER BY seq ASC",
+                (child_sid,),
+            ).fetchall()
+        events = [
+            SimpleEvent(event_type=str(r["event_type"]), payload=json.loads(r["payload_json"]))
+            for r in rows
+        ]
+        tool_call_ev = next(
+            (
+                e
+                for e in events
+                if e.event_type == EventType.TOOL_CALL.value
+                and e.payload.get("name") == "read_tool_result"
+            ),
+            None,
+        )
+        assert tool_call_ev is not None, (len(events), [(r["turn"], r["event_type"]) for r in rows[-12:]])
+        remapped_args = json.loads(tool_call_ev.payload["arguments"])
+        new_eid = remapped_args["event_id"]
+        assert new_eid != paged_eid
+        reader = _read_handler(env.store)
+        ctx = ToolContext(
+            session_id=child_sid, turn=3, step=1, cancel=asyncio.Event()
+        )
+        page = await reader(remapped_args, ctx)
+        assert page.is_error is False
+        assert "SECRET_LINE_PAYLOAD" in page.content
+
+        asst_texts = [
+            str(e.payload["message"]["content"])
+            for e in events
+            if e.event_type == EventType.ASSISTANT_MESSAGE.value
+            and e.payload.get("message", {}).get("content")
+        ]
+        joined = "\n".join(asst_texts)
+        assert f"read_tool_result(event_id='{new_eid}')" in joined
+        assert f'read_tool_result(event_id = "{new_eid}")' in joined
+        assert 'const x = { event_id: "ev_unrelated_123" };' in joined
+        assert paged_eid not in joined
+
+        # Assistant message tool_calls arguments are remapped too.
+        asst_call_ev = next(
+            e
+            for e in events
+            if e.event_type == EventType.ASSISTANT_MESSAGE.value
+            and e.payload.get("message", {}).get("tool_calls")
+            and e.payload["message"]["tool_calls"][0].get("name")
+            == "read_tool_result"
+        )
+        ac_args = json.loads(
+            asst_call_ev.payload["message"]["tool_calls"][0]["arguments"]
+        )
+        assert ac_args["event_id"] == new_eid
+    finally:
+        await env.close()

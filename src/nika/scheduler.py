@@ -93,7 +93,7 @@ from .orchestration import (
     CONSULT_FORBIDDEN_TOOLS,
     register_specialist_orchestration,
 )
-from .packs import SpecialistPack
+from .packs import SpecialistPack, is_hidden_specialist
 from .plan_mode import (
     PLAN_BLOCKED_TOOLS,
     invalidate_plan_cache,
@@ -1096,6 +1096,9 @@ class NikaScheduler:
             return [
                 (str(t.specialist), t.status.value, str(t.specialist) == focus)
                 for t in agents
+                if not is_hidden_specialist(
+                    self._deps.packs, str(t.specialist)
+                )
             ]
 
         reply_to = (
@@ -1161,6 +1164,11 @@ class NikaScheduler:
     async def _start_task_bridge(
         self, task: TaskRecord
     ) -> PreviewProgressBridge | UnifiedPreviewBridge | None:
+        entry = self._card_sessions.get(task.thread_key)
+        if entry is not None and entry[0] != task.task_id:
+            owner = await self._deps.ledger.get_task(entry[0])
+            if owner is None or owner.status != TaskStatus.RUNNING:
+                self._transfer_live_card(task.thread_key, task.task_id)
         card_bridge = self._new_card_bridge(task)
         if card_bridge is not None:
             await card_bridge.card.emit_progress(
@@ -1307,7 +1315,7 @@ class NikaScheduler:
                 settled.thread_key
             )
         )
-        followup = await self._deps.ledger.create_card_agent_task(
+        followup = await self._deps.ledger.enqueue_wish_main_followup(
             ChildTaskSpec(
                 parent_task_id=settled.task_id,
                 origin_event_id=settled.origin_event_id or settled.task_id,
@@ -1325,7 +1333,11 @@ class NikaScheduler:
         )
         if not start or followup.status != TaskStatus.QUEUED:
             return
-        self._transfer_live_card(settled.thread_key, followup.task_id)
+        running_main = await self._deps.ledger.get_running_specialist_task(
+            settled.thread_key, SpecialistId.MAIN.value
+        )
+        if running_main is None:
+            self._transfer_live_card(settled.thread_key, followup.task_id)
         await self._emit_focus_switch(
             settled.thread_key,
             followup,

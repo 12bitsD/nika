@@ -603,6 +603,8 @@ def _resolve_card_focus(
         )
     if is_wish_prompt(envelope.prompt):
         return WISH_SPECIALIST
+    if str(requested) == WISH_SPECIALIST:
+        return prior if str(prior) != WISH_SPECIALIST else "main"
     return requested
 
 
@@ -1721,6 +1723,46 @@ class NikaLedger:
             created = self._insert_task_locked(spec, now, session_id=sid)
             self._bind_active_thread_locked(
                 spec.thread_key, created.task_id, now
+            )
+            return created
+
+        return await self._run_write(_create)
+
+    async def enqueue_wish_main_followup(
+        self, spec: ChildTaskSpec
+    ) -> TaskRecord:
+        """Idempotently queue main's wish followup and bind active_task_id.
+
+        Never clobbers a genuinely running non-wish task; mark_task_running
+        binds active_task_id when the queued followup actually starts.
+        """
+
+        def _create(conn: sqlite3.Connection) -> TaskRecord:
+            if spec.parent_task_id and spec.origin_call_id:
+                found = conn.execute(
+                    "SELECT * FROM tasks WHERE parent_task_id = ? "
+                    "AND origin_call_id = ?",
+                    (spec.parent_task_id, spec.origin_call_id),
+                ).fetchone()
+                if found is not None:
+                    return _row_to_task(found)
+            now = utc_now()
+            sid = self._resident_session_id_locked(
+                conn,
+                thread_key=spec.thread_key,
+                specialist=str(spec.specialist),
+            )
+            created = self._insert_task_locked(spec, now, session_id=sid)
+            conn.execute(
+                "UPDATE threads SET active_task_id = ?, "
+                "last_specialist = NULL, updated_at = ? "
+                "WHERE thread_key = ? AND (active_task_id IS NULL OR "
+                "NOT EXISTS ("
+                "  SELECT 1 FROM tasks r "
+                "  WHERE r.task_id = threads.active_task_id "
+                "  AND r.status = 'running' AND r.specialist != ?"
+                "))",
+                (created.task_id, now, spec.thread_key, WISH_SPECIALIST),
             )
             return created
 
