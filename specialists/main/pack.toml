@@ -18,6 +18,3 @@ tools = [
   "consult_peer",
 ]
 skills = ["wiki", "feishu_doc", "team_ops"]
-
-[loop]
-output_reserve = 4096

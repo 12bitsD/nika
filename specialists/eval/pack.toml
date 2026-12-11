@@ -11,6 +11,3 @@ tools = [
   "report_task",
 ]
 skills = []
-
-[loop]
-output_reserve = 4096

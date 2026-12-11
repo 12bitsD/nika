@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import re
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -30,10 +32,12 @@ from nextloop import (
 )
 
 from .config import (
+    DEFAULT_MAX_TOKENS,
     DEFAULT_MODEL_ALIAS,
     ModelEntry,
     NikaConfig,
     ProviderEntry,
+    default_max_output_tokens,
 )
 from .model_catalog import (
     DEFAULT_CONTEXT_WINDOW,
@@ -70,20 +74,50 @@ ProviderFactory = Callable[[ProviderEntry, ModelEntry, str], ModelProvider]
 RemoteModelFetcher = Callable[[ProviderEntry, str], Awaitable[list[str]]]
 
 
+_RESERVED_TRANSPORT_KEYS = frozenset(
+    {"model", "messages", "stream", "tools", "system"}
+)
+
+
+def _strip_reserved_transport_keys(
+    raw: Mapping[str, Any],
+) -> dict[str, Any]:
+    return {
+        k: v for k, v in raw.items() if k not in _RESERVED_TRANSPORT_KEYS
+    }
+
+
 def _default_provider_factory(
     entry: ProviderEntry, model: ModelEntry, api_key: str
 ) -> ModelProvider:
+    cap = model.max_output_tokens or default_max_output_tokens(
+        model.context_window
+    )
+    if (
+        entry.protocol != "anthropic"
+        and "max_completion_tokens" in entry.parameters
+    ):
+        params = _strip_reserved_transport_keys(entry.parameters)
+    else:
+        params = {
+            "max_tokens": cap,
+            **_strip_reserved_transport_keys(entry.parameters),
+        }
+    if entry.protocol == "anthropic":
+        params.pop("max_completion_tokens", None)
     if entry.protocol == "anthropic":
         return AnthropicProvider(
             model_id=model.model_id,
             base_url=entry.base_url,
             api_key=api_key,
+            default_parameters=params,
             timeout_seconds=entry.timeout_seconds,
         )
     return OpenAIProvider(
         model_id=model.model_id,
         base_url=entry.base_url,
         api_key=api_key,
+        default_parameters=params,
         timeout_seconds=entry.timeout_seconds,
     )
 
@@ -125,6 +159,8 @@ def _build_backend(
     backend = factory(entry, model, api_key)
     if not model.vision:
         return backend
+    raw_params = getattr(backend, "default_parameters", None)
+    params = dict(raw_params) if isinstance(raw_params, Mapping) else None
     return VisionModelProvider(
         backend,
         vision=True,
@@ -132,6 +168,7 @@ def _build_backend(
         base_url=entry.base_url,
         api_key=api_key,
         model_id=model.model_id,
+        default_parameters=params,
     )
 
 
@@ -159,6 +196,9 @@ class _GraphState:
     remote_fetcher: RemoteModelFetcher = _default_remote_fetcher
     default_alias: str = DEFAULT_MODEL_ALIAS
     base_default: str = DEFAULT_MODEL_ALIAS
+    learned_output_limits: dict[tuple[str, str, str], tuple[str, int]] = (
+        field(default_factory=dict)
+    )
 
 
 def estimate_cost_usd(model: ModelEntry, usage: ModelUsage | None) -> float:
@@ -186,15 +226,102 @@ def configured_model_alias(config: NikaConfig, specialist: str) -> str:
     return next(iter(config.models), DEFAULT_MODEL_ALIAS)
 
 
+class _SharedClientOwner:
+    """Borrow the base backend's HTTP pool; only the base backend closes it."""
+
+    def __init__(self, owner: Any) -> None:
+        self._owner = owner
+
+    async def client(self) -> httpx.AsyncClient:
+        client: httpx.AsyncClient = await self._owner.client()
+        return client
+
+    async def close(self) -> None:
+        return None
+
+
+def _share_overlay_client(base: Any, clone: Any) -> None:
+    if base.http_client is None and hasattr(base, "_clients"):
+        clone._clients = _SharedClientOwner(base._clients)
+
+
+def _sync_injected_client(backend: ModelProvider) -> None:
+    """Honor http_client assigned onto a backend after construction."""
+    target = (
+        backend._inner
+        if isinstance(backend, VisionModelProvider)
+        else backend
+    )
+    client = getattr(target, "http_client", None)
+    owner = getattr(target, "_clients", None)
+    if client is None or owner is None:
+        return
+    if (
+        getattr(owner, "_external", None) is None
+        and getattr(owner, "_owned", None) is None
+    ):
+        owner._external = client
+
+
+def _params_already_applied(
+    backend: ModelProvider, merged: Mapping[str, Any]
+) -> bool:
+    params = getattr(backend, "default_parameters", None)
+    if not isinstance(params, Mapping):
+        return False
+    if any(params.get(k) != v for k, v in merged.items()):
+        return False
+    if isinstance(backend, VisionModelProvider):
+        inner_params = getattr(backend._inner, "default_parameters", None)
+        if not isinstance(inner_params, Mapping):
+            return False
+        return all(inner_params.get(k) == v for k, v in merged.items())
+    return True
+
+
 def overlay_backend_params(
     backend: ModelProvider,
     extra: Mapping[str, Any],
 ) -> ModelProvider:
-    """Clone an OpenAIProvider with merged default_parameters."""
-    if not extra or not isinstance(backend, OpenAIProvider):
+    """Clone an OpenAI/Anthropic backend (or vision wrapper) with params."""
+    extra = _strip_reserved_transport_keys(extra)
+    if not extra:
+        return backend
+    if isinstance(backend, VisionModelProvider):
+        inner = overlay_backend_params(backend._inner, extra)
+        merged_vis = {**backend.default_parameters, **extra}
+        if inner is backend._inner and merged_vis == backend.default_parameters:
+            return backend
+        return VisionModelProvider(
+            inner,
+            vision=backend._vision,
+            protocol=backend._protocol,
+            base_url=backend._base_url,
+            api_key=backend._api_key,
+            model_id=backend._model_id,
+            http=backend._http,
+            default_parameters=merged_vis,
+        )
+    if isinstance(backend, AnthropicProvider):
+        merged_ant = {**backend.default_parameters, **extra}
+        if merged_ant == backend.default_parameters:
+            return backend
+        cloned_ant = AnthropicProvider(
+            model_id=backend.model_id,
+            base_url=backend.base_url,
+            api_key=backend.api_key,
+            default_parameters=merged_ant,
+            timeout_seconds=backend.timeout_seconds,
+            http_client=backend.http_client,
+        )
+        _share_overlay_client(backend, cloned_ant)
+        return cloned_ant
+    if not isinstance(backend, OpenAIProvider):
         return backend
     merged = {**backend.default_parameters, **extra}
-    return OpenAIProvider(
+    if merged == backend.default_parameters:
+        return backend
+    cloned_oai = OpenAIProvider(
         model_id=backend.model_id,
         base_url=backend.base_url,
         api_key=backend.api_key,
@@ -202,7 +329,153 @@ def overlay_backend_params(
         timeout_seconds=backend.timeout_seconds,
         http_client=backend.http_client,
     )
+    _share_overlay_client(backend, cloned_oai)
+    return cloned_oai
 
+
+_OVERLAY_CACHE_MAX = 32
+_REMAINING_TOKEN_BUCKET = 2048
+_MIN_OUTPUT_CAP = 2048
+_TOKEN_PARAM_KEYS = ("max_completion_tokens", "max_tokens")
+_BAD_REQUEST_HINTS = (
+    "400",
+    "invalid_request_error",
+    "unsupported_parameter",
+    "invalid_parameter",
+    "bad_request",
+    "context_length_exceeded",
+)
+_TOKEN_400_HINTS = (
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "completion tokens",
+    "completion token",
+    "output tokens",
+    "output token",
+)
+_CONTEXT_OR_INPUT_HINTS = (
+    "context length",
+    "context window",
+    "context limit",
+    "context_length",
+    "maximum context",
+    "prompt is too long",
+    "input is too long",
+    "messages resulted in",
+    "too many tokens in the messages",
+    "reduce the length of the messages",
+    "input tokens",
+    "prompt tokens",
+)
+_TEMPORARY_CAP_HINTS = (
+    "temporary",
+    "capacity",
+    "quota",
+    "rate limit",
+    "overloaded",
+)
+_PROMPT_NUM_RE = re.compile(r"\bprompt\s+\d+")
+_PLUS_TOKENS_RE = re.compile(r"\b\d+\s*\+\s*\d+\b")
+_GT_LIMIT_RE = re.compile(r">\s*(\d{2,7})\b")
+_RANGE_LIMIT_RE = re.compile(r"\[\s*\d+\s*,\s*(\d{2,7})\s*\]")
+_EXPLICIT_LIMIT_RE = re.compile(
+    r"(?:at most|up to|above|<=|maximum(?: of| is)?|limit(?: is| of|:)?)\s*"
+    r"(\d{2,7})\b",
+    re.IGNORECASE,
+)
+_MAX_ALLOWED_RE = re.compile(r"maximum[^\d]{0,40}?(\d{3,7})\b", re.IGNORECASE)
+_TOKEN_SCOPED_LIMIT_RE = re.compile(
+    r"(?:max_tokens|max_output_tokens|max_completion_tokens)"
+    r"[^\n\d]{0,40}?(?:at most|up to|<=|>|maximum(?: of| is)?|limit:?)"
+    r"\s*(\d{2,7})\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class _OutputAdjustment:
+    key: str
+    cap: int
+    explicit: bool
+    cacheable: bool
+    temporary: bool = False
+    context_scoped: bool = False
+
+
+def _estimate_input_tokens(request: CandidateRequest) -> int:
+    canonical = getattr(request, "canonical_bytes", None)
+    if callable(canonical):
+        return max(2048, len(canonical()) // 3)
+    chars = sum(len(m.content or "") for m in request.messages)
+    chars += sum(
+        len(tc.arguments or "")
+        for m in request.messages
+        for tc in (m.tool_calls or ())
+    )
+    chars += sum(
+        len(t.name)
+        + len(t.description or "")
+        + len(json.dumps(t.parameters, ensure_ascii=False))
+        for t in request.tools
+    )
+    return max(2048, chars // 3)
+
+
+def _first_valid_limit(
+    patterns: Sequence[re.Pattern[str]], message: str, cap: int
+) -> int | None:
+    for pattern in patterns:
+        match = pattern.search(message)
+        if match is None:
+            continue
+        limit = int(match.group(1))
+        if 512 <= limit < cap:
+            return limit
+    return None
+
+
+def _parse_400_output_adjustment(
+    message: str, key: str, cap: int, *, protocol: str = "openai"
+) -> _OutputAdjustment | None:
+    lowered = message.lower()
+    if not any(hint in lowered for hint in _BAD_REQUEST_HINTS):
+        return None
+    if not any(hint in lowered for hint in _TOKEN_400_HINTS):
+        return None
+    is_context = (
+        any(hint in lowered for hint in _CONTEXT_OR_INPUT_HINTS)
+        or bool(_PROMPT_NUM_RE.search(lowered))
+        or bool(_PLUS_TOKENS_RE.search(lowered))
+    )
+    if is_context:
+        # Per-request context+prompt overflow: may clamp once if the server
+        # names a max_tokens ceiling, but never cache as a model output cap.
+        scoped = _first_valid_limit((_TOKEN_SCOPED_LIMIT_RE,), message, cap)
+        if scoped is None:
+            return None
+        return _OutputAdjustment(key, scoped, True, False, context_scoped=True)
+    temporary = any(hint in lowered for hint in _TEMPORARY_CAP_HINTS)
+    if (
+        protocol != "anthropic"
+        and key == "max_tokens"
+        and "max_completion_tokens" in lowered
+        and ("unsupported" in lowered or "not supported" in lowered)
+    ):
+        return _OutputAdjustment(
+            "max_completion_tokens", cap, True, not temporary, temporary
+        )
+    limit = _first_valid_limit(
+        (_GT_LIMIT_RE, _RANGE_LIMIT_RE, _EXPLICIT_LIMIT_RE, _MAX_ALLOWED_RE),
+        message,
+        cap,
+    )
+    if limit is not None:
+        return _OutputAdjustment(key, limit, True, not temporary, temporary)
+    if cap > _MIN_OUTPUT_CAP:
+        guessed = max(_MIN_OUTPUT_CAP, cap // 2)
+        return _OutputAdjustment(key, guessed, False, False, temporary)
+    return None
 
 class RoutingModelProvider:
     """Role-aware ModelProvider with cycle-safe fallback and usage accounting."""
@@ -246,7 +519,7 @@ class RoutingModelProvider:
         self._daily_warn_usd = daily_warn_usd
         self._budget_alert = budget_alert
         self._extra_parameters = dict(extra_parameters or {})
-        self._param_overlays: dict[int, ModelProvider] = {}
+        self._param_overlays: OrderedDict[Any, ModelProvider] = OrderedDict()
         self._alerted_day: list[str] = [""]
 
     @classmethod
@@ -552,7 +825,8 @@ class RoutingModelProvider:
         return bool(self._fallback_chain())
 
     async def close(self) -> None:
-        """Close each distinct backend client owned by this provider graph."""
+        """Close each distinct backend and overlay client in this graph."""
+        await self.close_overlays()
         seen: set[int] = set()
         for backend in self._backends.values():
             if id(backend) in seen:
@@ -612,25 +886,188 @@ class RoutingModelProvider:
             self._alerted_day[0] = today_utc
             await self._budget_alert(daily_total, self._daily_warn_usd)
 
-    async def _invoke(
+    @staticmethod
+    def _backend_protocol(backend: ModelProvider) -> str:
+        if isinstance(backend, AnthropicProvider):
+            return "anthropic"
+        if isinstance(backend, VisionModelProvider):
+            return backend._protocol or "openai"
+        return "openai"
+
+    def _backend_base_url(self, backend: ModelProvider) -> str:
+        if isinstance(backend, VisionModelProvider):
+            return backend._base_url
+        return str(getattr(backend, "base_url", ""))
+
+    def _limit_cache_key(
+        self, backend: ModelProvider, model: ModelEntry
+    ) -> tuple[str, str, str]:
+        return (
+            self._backend_protocol(backend),
+            self._backend_base_url(backend),
+            model.model_id,
+        )
+
+    def _configured_token_cap(
+        self,
+        model: ModelEntry,
+        backend: ModelProvider,
+        protocol: str,
+        default_cap: int,
+    ) -> tuple[str, int] | None:
+        sources: list[Mapping[str, Any]] = [self._extra_parameters]
+        entry = self._graph.providers.get(model.provider)
+        if entry is not None:
+            sources.append(entry.parameters)
+        raw_params = getattr(backend, "default_parameters", None)
+        if isinstance(raw_params, Mapping):
+            sources.append(raw_params)
+        if isinstance(backend, VisionModelProvider):
+            inner_params = getattr(backend._inner, "default_parameters", None)
+            if isinstance(inner_params, Mapping):
+                sources.append(inner_params)
+        for idx, source in enumerate(sources):
+            for key in _TOKEN_PARAM_KEYS:
+                if protocol == "anthropic" and key != "max_tokens":
+                    continue
+                raw = source.get(key)
+                if not isinstance(raw, int) or isinstance(raw, bool) or raw < 1:
+                    continue
+                # Factory-injected default max_tokens is not a user override.
+                is_backend_default = (
+                    idx >= 2
+                    and key == "max_tokens"
+                    and (entry is None or "max_tokens" not in entry.parameters)
+                    and raw == default_cap
+                )
+                if not is_backend_default:
+                    return key, raw
+        return None
+
+    def _output_budget_params(
+        self,
+        model: ModelEntry,
+        backend: ModelProvider,
+        request: CandidateRequest,
+    ) -> dict[str, Any]:
+        protocol = self._backend_protocol(backend)
+        default_cap = model.max_output_tokens or default_max_output_tokens(
+            model.context_window
+        )
+        learned = self._graph.learned_output_limits.get(
+            self._limit_cache_key(backend, model)
+        )
+        configured = self._configured_token_cap(
+            model, backend, protocol, default_cap
+        )
+        if learned is not None:
+            key, cap = learned
+            if configured is not None:
+                cap = min(cap, configured[1])
+        elif configured is not None:
+            key, cap = configured
+        else:
+            key, cap = "max_tokens", default_cap
+        if protocol == "anthropic":
+            key = "max_tokens"
+        est_in = _estimate_input_tokens(request)
+        raw_remaining = model.context_window - est_in - 512
+        bucketed = (raw_remaining // _REMAINING_TOKEN_BUCKET) * (
+            _REMAINING_TOKEN_BUCKET
+        )
+        remaining = max(_MIN_OUTPUT_CAP, bucketed)
+        return {key: min(cap, remaining)}
+
+    def _target_with_params(
         self,
         backend: ModelProvider,
+        params: Mapping[str, Any],
+        *,
+        drop: tuple[str, ...] = (),
+    ) -> ModelProvider:
+        merged = {**params, **self._extra_parameters}
+        if not drop and _params_already_applied(backend, merged):
+            return backend
+        if not merged and not drop:
+            return backend
+        fingerprint = json.dumps(merged, sort_keys=True, default=str)
+        cache_id = (id(backend), fingerprint, drop)
+        cached = self._param_overlays.get(cache_id)
+        if cached is not None:
+            self._param_overlays.move_to_end(cache_id)
+            return cached
+        created = self._overlay_backend(backend, merged, drop)
+        if created is not backend:
+            self._param_overlays[cache_id] = created
+            self._param_overlays.move_to_end(cache_id)
+            while len(self._param_overlays) > _OVERLAY_CACHE_MAX:
+                self._param_overlays.popitem(last=False)
+        return created
+
+    @staticmethod
+    def _overlay_backend(
+        backend: ModelProvider,
+        merged: Mapping[str, Any],
+        drop: tuple[str, ...],
+    ) -> ModelProvider:
+        if not drop:
+            return overlay_backend_params(backend, merged)
+        if isinstance(backend, VisionModelProvider):
+            base_params = {
+                k: v
+                for k, v in backend.default_parameters.items()
+                if k not in drop
+            }
+            inner = RoutingModelProvider._overlay_backend(
+                backend._inner, merged, drop
+            )
+            return VisionModelProvider(
+                inner,
+                vision=backend._vision,
+                protocol=backend._protocol,
+                base_url=backend._base_url,
+                api_key=backend._api_key,
+                model_id=backend._model_id,
+                http=backend._http,
+                default_parameters={**base_params, **merged},
+            )
+        raw_params = getattr(backend, "default_parameters", None)
+        if not isinstance(raw_params, Mapping):
+            return overlay_backend_params(backend, merged)
+        base = {k: v for k, v in raw_params.items() if k not in drop}
+        if isinstance(backend, AnthropicProvider):
+            cloned_ant = AnthropicProvider(
+                model_id=backend.model_id,
+                base_url=backend.base_url,
+                api_key=backend.api_key,
+                default_parameters={**base, **merged},
+                timeout_seconds=backend.timeout_seconds,
+                http_client=backend.http_client,
+            )
+            _share_overlay_client(backend, cloned_ant)
+            return cloned_ant
+        if isinstance(backend, OpenAIProvider):
+            cloned_oai = OpenAIProvider(
+                model_id=backend.model_id,
+                base_url=backend.base_url,
+                api_key=backend.api_key,
+                default_parameters={**base, **merged},
+                timeout_seconds=backend.timeout_seconds,
+                http_client=backend.http_client,
+            )
+            _share_overlay_client(backend, cloned_oai)
+            return cloned_oai
+        return overlay_backend_params(backend, merged)
+
+    async def _call_target(
+        self,
+        target: ModelProvider,
         request: CandidateRequest,
         *,
         attempt: int,
         cancel: asyncio.Event,
         emit: Callable[[Mapping[str, Any]], None] | None,
     ) -> ModelResponse:
-        target = backend
-        if self._extra_parameters:
-            key = id(backend)
-            cached = self._param_overlays.get(key)
-            if cached is None:
-                cached = overlay_backend_params(
-                    backend, self._extra_parameters
-                )
-                self._param_overlays[key] = cached
-            target = cached
         if emit is not None and hasattr(target, "complete_with_preview"):
             preview_fn = target.complete_with_preview
             res: ModelResponse = await preview_fn(
@@ -638,6 +1075,109 @@ class RoutingModelProvider:
             )
             return res
         return await target.complete(request, attempt=attempt, cancel=cancel)
+
+    def _record_retry_output_limit(
+        self,
+        backend: ModelProvider,
+        model: ModelEntry,
+        retry_exc: ProviderError,
+        first: _OutputAdjustment,
+        protocol: str,
+    ) -> None:
+        if retry_exc.partial_output:
+            return
+        second = _parse_400_output_adjustment(
+            str(retry_exc), first.key, first.cap, protocol=protocol
+        )
+        if (
+            second is None
+            or second.context_scoped
+            or second.temporary
+            or second.key != first.key
+        ):
+            return
+        # Retry still hit a pure output-token 400 (not context/temporary):
+        # persist the tighter cap so later turns skip the double-400 retry.
+        if first.explicit and not second.explicit:
+            return
+        learned_cap = min(first.cap, second.cap)
+        cache_key = self._limit_cache_key(backend, model)
+        existing = self._graph.learned_output_limits.get(cache_key)
+        if existing is not None and existing[0] == second.key:
+            learned_cap = min(learned_cap, existing[1])
+        self._graph.learned_output_limits[cache_key] = (
+            second.key,
+            max(_MIN_OUTPUT_CAP, learned_cap),
+        )
+
+    async def _invoke(
+        self,
+        model: ModelEntry,
+        backend: ModelProvider,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+        emit: Callable[[Mapping[str, Any]], None] | None,
+    ) -> ModelResponse:
+        _sync_injected_client(backend)
+        protocol = self._backend_protocol(backend)
+        budget = self._output_budget_params(model, backend, request)
+        drop: tuple[str, ...] = ()
+        if (
+            protocol != "anthropic"
+            and "max_completion_tokens" in budget
+            and "max_tokens" not in self._extra_parameters
+        ):
+            drop = ("max_tokens",)
+        target = self._target_with_params(backend, budget, drop=drop)
+        try:
+            return await self._call_target(
+                target,
+                request,
+                attempt=attempt,
+                cancel=cancel,
+                emit=emit,
+            )
+        except ProviderError as exc:
+            if exc.partial_output or len(budget) != 1:
+                raise
+            key, cap = next(iter(budget.items()))
+            adjusted = _parse_400_output_adjustment(
+                str(exc), key, cap, protocol=protocol
+            )
+            if adjusted is None:
+                raise
+            drop = ()
+            if (
+                protocol != "anthropic"
+                and adjusted.key != key
+                and "max_tokens" not in self._extra_parameters
+            ):
+                drop = ("max_tokens",)
+            retry_target = self._target_with_params(
+                backend, {adjusted.key: adjusted.cap}, drop=drop
+            )
+            try:
+                res = await self._call_target(
+                    retry_target,
+                    request,
+                    attempt=attempt,
+                    cancel=cancel,
+                    emit=emit,
+                )
+            except ProviderError as retry_exc:
+                self._record_retry_output_limit(
+                    backend, model, retry_exc, adjusted, protocol
+                )
+                raise
+            if adjusted.cacheable:
+                cache_key = self._limit_cache_key(backend, model)
+                self._graph.learned_output_limits[cache_key] = (
+                    adjusted.key,
+                    adjusted.cap,
+                )
+            return res
 
     async def _run_with_fallback(
         self,
@@ -656,6 +1196,7 @@ class RoutingModelProvider:
         for idx, (_, model, backend) in enumerate(chain):
             try:
                 resp = await self._invoke(
+                    model,
                     backend,
                     request,
                     attempt=attempt,
@@ -880,6 +1421,7 @@ class VisionModelProvider:
         api_key: str = "",
         model_id: str = "",
         http: Any | None = None,
+        default_parameters: Mapping[str, Any] | None = None,
     ) -> None:
         self._inner = inner
         self._vision = vision
@@ -888,6 +1430,12 @@ class VisionModelProvider:
         self._api_key = api_key
         self._model_id = model_id
         self._http = http
+        params = dict(default_parameters or {})
+        if self._protocol == "anthropic":
+            params = {"max_tokens": DEFAULT_MAX_TOKENS, **params}
+        elif not any(k in params for k in _TOKEN_PARAM_KEYS):
+            params = {"max_tokens": DEFAULT_MAX_TOKENS, **params}
+        self.default_parameters: dict[str, Any] = params
 
     @staticmethod
     def _extract_images(
@@ -915,10 +1463,15 @@ class VisionModelProvider:
             system, msgs = _anthropic_vision_messages(request, idx, images)
             headers["x-api-key"] = self._api_key
             headers["anthropic-version"] = "2023-06-01"
+            params = {
+                k: v for k, v in self.default_parameters.items()
+                if k != "stream_options"
+            }
             body: dict[str, Any] = {
+                **params,
                 "model": self._model_id,
-                "max_tokens": 4096,
                 "messages": msgs,
+                "stream": False,
             }
             if system:
                 body["system"] = system
@@ -933,9 +1486,15 @@ class VisionModelProvider:
                 ]
             return f"{self._base_url}/v1/messages", body, headers
         headers["Authorization"] = f"Bearer {self._api_key}"
+        params = {
+            k: v for k, v in self.default_parameters.items()
+            if k != "stream_options"
+        }
         body = {
+            **params,
             "model": self._model_id,
             "messages": _openai_vision_messages(request, idx, images),
+            "stream": False,
         }
         if request.tools:
             body["tools"] = _openai_tools(request)
@@ -963,10 +1522,12 @@ class VisionModelProvider:
     async def _post_vision(
         self, url: str, body: dict[str, Any], headers: dict[str, str]
     ) -> Any:
-        import httpx
-
         if self._http is not None:
             return await self._http.post(url, json=body, headers=headers)
+        owner = getattr(self._inner, "_clients", None)
+        if owner is not None:
+            client = await owner.client()
+            return await client.post(url, json=body, headers=headers)
         async with httpx.AsyncClient(timeout=120.0) as client:
             return await client.post(url, json=body, headers=headers)
 
@@ -989,9 +1550,11 @@ class VisionModelProvider:
         resp = await self._post_vision(url, body, headers)
         if resp.status_code >= 400:
             code = resp.status_code
+            detail = str(getattr(resp, "text", "") or "")[:2048]
             raise ProviderError(
-                f"Vision request failed: HTTP {code}",
+                f"Vision HTTP {code}: {detail}",
                 retryable=code in (408, 409, 429) or code >= 500,
+                code=str(code),
             )
         parsed = _parse_vision_response(self._protocol, resp.json())
         if emit is not None and parsed.content:
@@ -1015,3 +1578,6 @@ class VisionModelProvider:
         return await self._inner.complete(
             request, attempt=attempt, cancel=cancel
         )
+
+    async def close(self) -> None:
+        await _close_one_backend(self._inner)

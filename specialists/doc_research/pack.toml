@@ -14,6 +14,3 @@ tools = [
   "report_task",
 ]
 skills = ["wiki", "feishu_doc", "doc_craft"]
-
-[loop]
-output_reserve = 4096
