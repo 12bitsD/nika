@@ -824,6 +824,7 @@ async def test_regenerate_invalid_model_and_anchor_guards(
                 reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
             )
         )
+        await stack.ledger.set_task_status(child.task_id, TaskStatus.DONE)
         before = _count_threads(stack.db_path)
         async with _authed_client(stack) as client:
             url = f"/api/threads/{tk}/regenerate"
@@ -1653,3 +1654,161 @@ async def test_regenerate_attachment_block_matches_web_envelope_byte_for_byte(
         assert "[语音转写] 检查 style.css | 第 2 行" in replayed.prompt
     finally:
         await stack.close()
+
+
+async def test_regenerate_earlier_turn_rejected_while_later_turn_running(
+    tmp_path: Path,
+) -> None:
+    stack = await _make_stack(tmp_path)
+    tk = "web:regen_thread_busy_guard"
+    try:
+        async with _authed_client(stack) as client:
+            r1 = await client.post(
+                f"/api/threads/{tk}/messages", json={"text": "第一轮"}
+            )
+            assert r1.status_code == 200
+            await stack.sched.drain()
+            r2 = await client.post(
+                f"/api/threads/{tk}/messages", json={"text": "第二轮"}
+            )
+            assert r2.status_code == 200
+            await stack.sched.drain()
+            top = [
+                t
+                for t in await stack.ledger.list_tasks_for_thread(tk)
+                if t.parent_task_id is None
+            ]
+            assert len(top) == 2
+            await stack.ledger.set_task_status(
+                top[1].task_id, TaskStatus.NEED_DECISION
+            )
+            resp = await client.post(
+                f"/api/threads/{tk}/regenerate",
+                json={"task_id": top[0].task_id, "idempotency_key": "busy-g1"},
+            )
+            assert resp.status_code == 409
+            assert resp.json()["error"] == "thread_busy"
+    finally:
+        await stack.close()
+
+
+async def test_commit_regenerate_rejects_source_events_appended_after_snapshot(
+    tmp_path: Path,
+) -> None:
+    from nika.fork_ops import ForkBusyError, commit_fork, prepare_fork
+
+    stack = await _make_stack(tmp_path)
+    tk = "web:regen_fence_max_seq"
+    try:
+        async with _authed_client(stack) as client:
+            r1 = await client.post(
+                f"/api/threads/{tk}/messages", json={"text": "第一轮"}
+            )
+            assert r1.status_code == 200
+            await stack.sched.drain()
+        top = [
+            t
+            for t in await stack.ledger.list_tasks_for_thread(tk)
+            if t.parent_task_id is None
+        ]
+        plan = prepare_fork(
+            stack.db_path,
+            tk,
+            anchor_task_id=top[0].task_id,
+            exclude_anchor=True,
+        )
+        sid = top[0].session_id
+        epoch, last_seq, last_turn = await stack.store.attach_writer(sid)
+        await stack.store.append(
+            sid,
+            epoch,
+            last_seq + 1,
+            [
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    last_turn + 1,
+                    0,
+                    payload={
+                        "input_id": "web:late_append",
+                        "message": message_to_data(
+                            Message(role="user", content="迟到写入")
+                        ),
+                    },
+                )
+            ],
+        )
+        try:
+            commit_fork(stack.db_path, plan)
+        except ForkBusyError as exc:
+            assert str(exc) == "session_changed"
+        else:
+            raise AssertionError("expected session_changed fence rejection")
+    finally:
+        await stack.close()
+
+
+
+async def test_regenerate_idempotent_replay_allowed_when_source_later_busy(
+    tmp_path: Path,
+) -> None:
+    stack = await _make_stack(tmp_path)
+    tk = "web:regen_replay_after_busy"
+    try:
+        async with _authed_client(stack) as client:
+            r1 = await client.post(
+                f"/api/threads/{tk}/messages", json={"text": "第一轮"}
+            )
+            assert r1.status_code == 200
+            await stack.sched.drain()
+            top = [
+                t
+                for t in await stack.ledger.list_tasks_for_thread(tk)
+                if t.parent_task_id is None
+            ]
+            first = await client.post(
+                f"/api/threads/{tk}/regenerate",
+                json={"task_id": top[0].task_id, "idempotency_key": "replay-b1"},
+            )
+            assert first.status_code == 200
+            await stack.sched.drain()
+            r2 = await client.post(
+                f"/api/threads/{tk}/messages", json={"text": "后续轮"}
+            )
+            assert r2.status_code == 200
+            await stack.sched.drain()
+            later = [
+                t
+                for t in await stack.ledger.list_tasks_for_thread(tk)
+                if t.parent_task_id is None and t.task_id != top[0].task_id
+            ]
+            await stack.ledger.set_task_status(
+                later[0].task_id, TaskStatus.NEED_DECISION
+            )
+            replay = await client.post(
+                f"/api/threads/{tk}/regenerate",
+                json={"task_id": top[0].task_id, "idempotency_key": "replay-b1"},
+            )
+            assert replay.status_code == 200
+            assert (
+                replay.json()["thread_key"] == first.json()["thread_key"]
+            )
+    finally:
+        await stack.close()
+
+
+def test_ui_blocked_final_does_not_lock_regenerate_button() -> None:
+    out = run_web_module(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 't1', session_id: 's1', kind: 'dispatch', specialist: 'coder', prompt: 'hi', status: 'blocked' },\n"
+        "  { task_id: 'u1', session_id: 's0', kind: 'ingress', specialist: 'main', prompt: 'q', status: 'done' },\n"
+        "], [\n"
+        "  { seq: 1, task_id: 't1', session_id: 's1', specialist: 'coder', kind: 'agent_report', payload: { text: 'blocked', alert_reason: 'blocked', report_status: 'blocked' } },\n"
+        "  { seq: 2, task_id: 'u1', session_id: 's0', specialist: 'main', kind: 'final', payload: { text: 'done' } },\n"
+        "]);\n"
+        "feed.syncRunning();\n"
+        "const btn = feed.turns.get('u1').root.querySelector('.turn-regen-btn');\n"
+        "process.stdout.write(JSON.stringify({ disabled: Boolean(btn.disabled), title: btn.title || '' }));"
+    )
+    assert out["disabled"] is False

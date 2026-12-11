@@ -75,7 +75,6 @@ class HttpDaemonDeps:
     skill_admin: Any | None = None
     workspace_roots: tuple[Path, ...] = ()
     trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1"})
-    workspace_roots: tuple[Path, ...] = ()
 
 
 def create_http_app(deps: HttpDaemonDeps) -> Starlette:
