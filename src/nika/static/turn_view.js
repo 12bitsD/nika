@@ -319,6 +319,22 @@ export class TurnView {
       const img = this.doc.createElement('img');
       img.src = payload.url;
       img.alt = payload.filename || 'attachment';
+      img.setAttribute('referrerpolicy', 'no-referrer');
+      img.setAttribute('tabindex', '0');
+      img.setAttribute('role', 'button');
+      img.title = '点击放大预览';
+      const open = () => this.onOpenAttachment?.({
+        url: payload.url,
+        name: payload.filename || 'image.png',
+        mime: payload.mime_type || 'image/png',
+      });
+      img.addEventListener('click', open);
+      img.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          open();
+        }
+      });
       wrap.appendChild(img);
     } else {
       const a = this.doc.createElement('a');
