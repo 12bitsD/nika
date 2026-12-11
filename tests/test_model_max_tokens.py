@@ -31,9 +31,11 @@ from nika.config import (
     DEFAULT_MAX_TOKENS,
     ModelEntry,
     ProviderEntry,
+    default_max_output_tokens,
     load_nika_config,
 )
 from nika.eval.runner import LiveProviderSettings, build_openai_provider
+from nika.model_catalog import CatalogEntry, ModelCatalogStore
 from nika.models import (
     RoutingModelProvider,
     VisionModelProvider,
@@ -187,8 +189,8 @@ def test_default_factory_sets_max_tokens_and_provider_overrides() -> None:
     ant = _default_provider_factory(ant_entry, model, "test-key")
     assert isinstance(oai, OpenAIProvider)
     assert isinstance(ant, AnthropicProvider)
-    assert oai.default_parameters == {"max_tokens": 16384}
-    assert ant.default_parameters == {"max_tokens": 4096}
+    assert oai.default_parameters == {"max_tokens": 65536}
+    assert ant.default_parameters == {"max_tokens": 65536}
 
     custom = ProviderEntry(
         name="custom",
@@ -284,7 +286,7 @@ async def test_openai_and_anthropic_wire_max_tokens_and_overrides() -> None:
         )
     assert oai_bodies[0]["max_tokens"] == 4096
     assert isinstance(base, OpenAIProvider)
-    assert base.default_parameters == {"max_tokens": 16384}
+    assert base.default_parameters == {"max_tokens": 65536}
     gc.collect()
     await asyncio.sleep(0)
 
@@ -315,7 +317,7 @@ async def test_vision_payloads_send_max_tokens_without_hardcoded_cap(
                 entry, model, "test-key", _default_provider_factory
             )
             assert isinstance(backend, VisionModelProvider)
-            expected_default = 16384 if protocol == "openai" else 4096
+            expected_default = 65536
             assert backend.default_parameters == {
                 "max_tokens": expected_default
             }
@@ -370,7 +372,9 @@ async def test_vision_payloads_send_max_tokens_without_hardcoded_cap(
                 )
 
         expected = (
-            [16384, 8192, 4096] if protocol == "openai" else [4096, 8192]
+            [65536, 8192, 4096]
+            if protocol == "openai"
+            else [65536, 8192]
         )
         assert [b["max_tokens"] for b in bodies] == expected
 
@@ -573,7 +577,7 @@ async def test_routing_and_upserted_models_send_default_max_tokens(
         await asyncio.sleep(0)
 
     sent = [b["max_tokens"] for b in gw.bodies]
-    assert sent == [16384, 8192, 16384, 16384, 4096, 4096]
+    assert sent == [65536, 8192, 65536, 65536, 4096, 4096]
 
 
 async def test_compaction_succeeds_with_default_max_tokens_and_failed_without(
@@ -598,7 +602,7 @@ async def test_compaction_succeeds_with_default_max_tokens_and_failed_without(
             assert gw.bodies[0]["messages"][0]["content"] == (
                 COMPACTION_PROMPT
             )
-            assert gw.bodies[0]["max_tokens"] == 16384
+            assert gw.bodies[0]["max_tokens"] == 65536
 
             gw.bodies.clear()
             legacy = OpenAIProvider(
@@ -658,4 +662,222 @@ async def test_vision_payload_pins_non_streaming(
         )
     assert bodies[0]["stream"] is False
     assert "stream_options" not in bodies[0]
-    assert bodies[0]["max_tokens"] == 16384
+    assert bodies[0]["max_tokens"] == 65536
+
+
+def test_default_max_output_tokens_scales_with_context_window() -> None:
+    assert default_max_output_tokens(8_192) == 4_096
+    assert default_max_output_tokens(16_384) == 4_096
+    assert default_max_output_tokens(32_768) == 8_192
+    assert default_max_output_tokens(65_536) == 16_384
+    assert default_max_output_tokens(128_000) == 32_000
+    assert default_max_output_tokens(200_000) == 50_000
+    assert default_max_output_tokens(970_000) == 65_536
+    assert default_max_output_tokens(2_000_000) == 65_536
+
+
+def test_model_and_catalog_max_output_tokens_override(tmp_path: Path) -> None:
+    entry = ProviderEntry(
+        name="oai",
+        protocol="openai",
+        base_url="https://oai.example.com/v1",
+        api_key_env="TEST_KEY",
+    )
+    small = ModelEntry(
+        alias="c128",
+        provider="oai",
+        model_id="m128",
+        context_window=128_000,
+    )
+    capped = ModelEntry(
+        alias="c970",
+        provider="oai",
+        model_id="m970",
+        context_window=970_000,
+        max_output_tokens=32_768,
+    )
+    b_small = _default_provider_factory(entry, small, "k")
+    b_capped = _default_provider_factory(entry, capped, "k")
+    assert isinstance(b_small, OpenAIProvider)
+    assert isinstance(b_capped, OpenAIProvider)
+    assert b_small.default_parameters == {"max_tokens": 32_000}
+    assert b_capped.default_parameters == {"max_tokens": 32_768}
+
+    store = ModelCatalogStore(tmp_path / "model_catalog.toml")
+    cat = store.load()
+    store._write(
+        type(cat)(
+            entries={
+                "custom": CatalogEntry(
+                    alias="custom",
+                    provider="oai",
+                    model_id="m-custom",
+                    context_window=200_000,
+                    max_output_tokens=16_384,
+                )
+            }
+        )
+    )
+    raw: dict[str, Any] = {"models": {}}
+    store.apply_to_raw(raw)
+    assert raw["models"]["custom"]["max_output_tokens"] == 16_384
+    cfg = load_nika_config(
+        _write_gateway_config(tmp_path, "https://oai.example.com/v1")
+    )
+    assert cfg.models["fast"].max_output_tokens is None
+
+
+def _strict_gateway(
+    bodies: list[dict[str, Any]], mode: str
+) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json as _json
+
+        body = _json.loads(request.content.decode("utf-8"))
+        bodies.append(body)
+        cap = int(body.get("max_tokens", 0))
+        if mode == "cap16k" and cap > 16_384 and "capped" not in body:
+            body["capped"] = True
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": (
+                            f"max_tokens is too large: {cap}. This model "
+                            "supports at most 16384 completion tokens."
+                        )
+                    }
+                },
+            )
+        if mode == "o_series" and "max_tokens" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": (
+                            "Unsupported parameter: 'max_tokens' is not "
+                            "supported with this model. Use "
+                            "'max_completion_tokens' instead."
+                        )
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            content=_openai_sse(
+                [_openai_chunk({"content": "ok"}, "stop")]
+            ),
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    return httpx.MockTransport(handler)
+
+
+async def test_strict_provider_400_clamps_and_caches_output_limit(
+    tmp_path: Path,
+) -> None:
+    for mode in ("cap16k", "o_series"):
+        bodies: list[dict[str, Any]] = []
+        async with httpx.AsyncClient(
+            transport=_strict_gateway(bodies, mode)
+        ) as client:
+            entry = ProviderEntry(
+                name="strict",
+                protocol="openai",
+                base_url="https://strict.example.com/v1",
+                api_key_env="TEST_KEY",
+            )
+            model = ModelEntry(
+                alias="s",
+                provider="strict",
+                model_id="m-strict",
+                context_window=200_000,
+            )
+            backend = _default_provider_factory(entry, model, "test-key")
+            assert isinstance(backend, OpenAIProvider)
+            backend.http_client = client
+            router = RoutingModelProvider(
+                models={"s": model},
+                backends={"s": backend},
+                providers={"strict": entry},
+                model_alias="s",
+            )
+            try:
+                r1 = await router.complete(
+                    _text_request(), attempt=1, cancel=asyncio.Event()
+                )
+                r2 = await router.complete(
+                    _text_request(), attempt=1, cancel=asyncio.Event()
+                )
+                assert r1.content == "ok"
+                assert r2.content == "ok"
+                gc.collect()
+                await asyncio.sleep(0)
+            finally:
+                await router.close_overlays()
+                await router.close()
+        if mode == "cap16k":
+            assert [b.get("max_tokens") for b in bodies] == [
+                50_000,
+                16_384,
+                16_384,
+            ]
+        else:
+            assert len(bodies) == 3
+            assert "max_tokens" in bodies[0]
+            assert "max_tokens" not in bodies[1]
+            assert bodies[1]["max_completion_tokens"] == 50_000
+            assert bodies[2]["max_completion_tokens"] == 50_000
+    gc.collect()
+    await asyncio.sleep(0.05)
+    gc.collect()
+    await asyncio.sleep(0)
+
+
+async def test_remaining_context_window_clamps_output_budget() -> None:
+    bodies: list[dict[str, Any]] = []
+    async with httpx.AsyncClient(
+        transport=_stream_mock(bodies)
+    ) as client:
+        entry = ProviderEntry(
+            name="oai",
+            protocol="openai",
+            base_url="https://oai.example.com/v1",
+            api_key_env="TEST_KEY",
+        )
+        model = ModelEntry(
+            alias="big",
+            provider="oai",
+            model_id="m-big",
+            context_window=970_000,
+        )
+        backend = _default_provider_factory(entry, model, "test-key")
+        assert isinstance(backend, OpenAIProvider)
+        backend.http_client = client
+        router = RoutingModelProvider(
+            models={"big": model},
+            backends={"big": backend},
+            providers={"oai": entry},
+            model_alias="big",
+        )
+        try:
+            big_request = CandidateRequest(
+                session_id="s",
+                turn=1,
+                step=1,
+                messages=(
+                    Message(role="user", content="x" * (945_000 * 3)),
+                ),
+                tools=(),
+            )
+            await router.complete(
+                big_request, attempt=1, cancel=asyncio.Event()
+            )
+        finally:
+            await router.close_overlays()
+            await router.close()
+    sent = bodies[0]["max_tokens"]
+    assert 2048 <= sent < 65_536
+    assert sent == max(2048, 970_000 - (945_000 * 3 // 3 + 2048) - 512)
+    gc.collect()
+    await asyncio.sleep(0)

@@ -70,6 +70,17 @@ DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS = 30
 DEFAULT_ASR_MODEL_ID = "whisper-1"
 DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS = 24
 DEFAULT_MAX_TOKENS = 16_384
+DEFAULT_MIN_OUTPUT_TOKENS = 4_096
+DEFAULT_MAX_OUTPUT_TOKENS = 65_536
+
+
+def default_max_output_tokens(context_window: int) -> int:
+    """Scale default output budget with context window, up to 64K."""
+    window = max(1, int(context_window))
+    return min(
+        DEFAULT_MAX_OUTPUT_TOKENS,
+        max(DEFAULT_MIN_OUTPUT_TOKENS, window // 4),
+    )
 DEFAULT_MODEL_ALIAS = "fast"
 DEFAULT_LARK_CLI_CONFIG = Path("~/.lark-cli/config.json")
 DEFAULT_DEVICE_LINK_BINARY = "dl"
@@ -130,6 +141,7 @@ class ModelEntry:
     input_cost_per_1m: float = 0.0
     output_cost_per_1m: float = 0.0
     context_window: int = DEFAULT_CONTEXT_WINDOW
+    max_output_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -336,6 +348,18 @@ def _parse_providers(raw: Mapping[str, Any]) -> dict[str, ProviderEntry]:
     }
 
 
+def _optional_max_output_tokens(raw: Mapping[str, Any]) -> int | None:
+    value = raw.get("max_output_tokens")
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("max_output_tokens must be a positive integer")
+    number = int(value)
+    if number < 1:
+        raise ValueError("max_output_tokens must be a positive integer")
+    return number
+
+
 def _parse_models(raw: Mapping[str, Any]) -> dict[str, ModelEntry]:
     d = ModelEntry(alias="", provider="", model_id="")
     return {
@@ -357,6 +381,7 @@ def _parse_models(raw: Mapping[str, Any]) -> dict[str, ModelEntry]:
                     cfg.get("context_size", d.context_window),
                 )
             ),
+            max_output_tokens=_optional_max_output_tokens(cfg),
         )
         for alias, cfg in raw.items()
         if isinstance(cfg, Mapping)

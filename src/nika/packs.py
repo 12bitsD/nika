@@ -169,7 +169,7 @@ def _build_loop_config(
         1,
     )
     output_reserve = _loop_int(
-        loop_raw.get("output_reserve", 4_096), "output_reserve", 0
+        loop_raw.get("output_reserve", 16_384), "output_reserve", 0
     )
     if output_reserve >= context_window:
         raise HarnessError("loop.output_reserve must be below context_window")
