@@ -69,6 +69,7 @@ DEFAULT_ATTACHMENT_TTL_DAYS = 14
 DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS = 30
 DEFAULT_ASR_MODEL_ID = "whisper-1"
 DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS = 24
+DEFAULT_MAX_TOKENS = 16_384
 DEFAULT_MODEL_ALIAS = "fast"
 DEFAULT_LARK_CLI_CONFIG = Path("~/.lark-cli/config.json")
 DEFAULT_DEVICE_LINK_BINARY = "dl"
@@ -116,6 +117,7 @@ class ProviderEntry:
     base_url: str
     api_key_env: str
     timeout_seconds: float = 90.0
+    parameters: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -311,6 +313,11 @@ def _parse_runtime(raw: Mapping[str, Any]) -> RuntimePathsConfig:
     )
 
 
+def _provider_parameters(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    raw = cfg.get("parameters", cfg.get("default_parameters", {}))
+    return dict(raw) if isinstance(raw, Mapping) else {}
+
+
 def _parse_providers(raw: Mapping[str, Any]) -> dict[str, ProviderEntry]:
     d = ProviderEntry(name="", protocol="openai", base_url="", api_key_env="")
     return {
@@ -322,6 +329,7 @@ def _parse_providers(raw: Mapping[str, Any]) -> dict[str, ProviderEntry]:
             timeout_seconds=float(
                 cfg.get("timeout_seconds", d.timeout_seconds)
             ),
+            parameters=_provider_parameters(cfg),
         )
         for name, cfg in raw.items()
         if isinstance(cfg, Mapping)

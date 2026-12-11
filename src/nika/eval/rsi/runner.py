@@ -14,6 +14,7 @@ from typing import Any, cast
 import httpx
 from nextloop import ModelProvider, OpenAIProvider
 
+from ...config import DEFAULT_MAX_TOKENS
 from ...daemon.assembly import ALL_DECLARED_TOOLS
 from ...packs import load_specialist_packs
 from ..runner import LiveProviderSettings, load_provider_settings
@@ -433,7 +434,7 @@ def _build_rsi_provider(
         model_id=settings.model_id,
         base_url=settings.base_url,
         api_key=settings.api_key,
-        default_parameters={"temperature": 1},
+        default_parameters={"max_tokens": DEFAULT_MAX_TOKENS, "temperature": 1},
         timeout_seconds=300.0,
         http_client=client,
     )
