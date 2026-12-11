@@ -1211,3 +1211,52 @@ async def test_vision_responses_explicit_cap_overrides_learned_and_retries_400(
             "type": "input_image",
             "image_url": f"data:image/png;base64,{expected_b64}",
         }
+
+
+def test_400_explicit_limit_with_capacity_word_is_cached() -> None:
+    import nika.models as models_module
+
+    adj = models_module._parse_400_output_adjustment(
+        "HTTP 400: max_tokens exceeds model capacity of 8192",
+        "max_tokens",
+        16384,
+    )
+    assert adj is not None
+    assert adj.cap == 8192
+    assert adj.cacheable is True
+    assert adj.temporary is False
+
+
+def test_400_oom_substring_in_normal_word_is_not_temporary() -> None:
+    import nika.models as models_module
+
+    adj = models_module._parse_400_output_adjustment(
+        "HTTP 400: unsupported parameter zoom_level for model",
+        "max_tokens",
+        16384,
+    )
+    assert adj is None or adj.temporary is False
+
+
+def test_responses_vision_failed_server_error_is_retryable() -> None:
+    import nika.models as models_module
+
+    with pytest.raises(ProviderError) as exc:
+        models_module._parse_responses_vision(
+            {
+                "status": "failed",
+                "error": {"code": "server_error", "message": "upstream"},
+            }
+        )
+    assert exc.value.retryable is True
+    with pytest.raises(ProviderError) as exc2:
+        models_module._parse_responses_vision(
+            {
+                "status": "failed",
+                "error": {
+                    "code": "invalid_request_error",
+                    "message": "bad",
+                },
+            }
+        )
+    assert exc2.value.retryable is False

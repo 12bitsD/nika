@@ -464,6 +464,7 @@ _TEMPORARY_CAP_HINTS = (
     "busy",
     "try again",
 )
+_TEMPORARY_WORD_RE = re.compile(r"\b(?:oom|busy)\b")
 _PROMPT_NUM_RE = re.compile(r"\bprompt\s+\d+")
 _PLUS_TOKENS_RE = re.compile(r"\b\d+\s*\+\s*\d+\b")
 _GT_LIMIT_RE = re.compile(r">\s*(\d{2,7})\b")
@@ -544,7 +545,9 @@ def _parse_400_output_adjustment(
         if scoped is None:
             return None
         return _OutputAdjustment(key, scoped, True, False, context_scoped=True)
-    temporary = any(hint in lowered for hint in _TEMPORARY_CAP_HINTS)
+    temporary = any(
+        hint in lowered for hint in _TEMPORARY_CAP_HINTS
+    ) or bool(_TEMPORARY_WORD_RE.search(lowered))
     if (
         protocol != "anthropic"
         and key == "max_tokens"
@@ -560,7 +563,17 @@ def _parse_400_output_adjustment(
         cap,
     )
     if limit is not None:
-        return _OutputAdjustment(key, limit, True, not temporary, temporary)
+        # "capacity" with an explicit numeric ceiling is a hard model limit.
+        explicit_tmp = (
+            temporary and "capacity" not in lowered
+        ) or any(
+            hint in lowered
+            for hint in _TEMPORARY_CAP_HINTS
+            if hint != "capacity"
+        ) or bool(_TEMPORARY_WORD_RE.search(lowered))
+        return _OutputAdjustment(
+            key, limit, True, not explicit_tmp, explicit_tmp
+        )
     if cap > _MIN_OUTPUT_CAP:
         guessed = max(_MIN_OUTPUT_CAP, cap // 2)
         return _OutputAdjustment(key, guessed, False, False, temporary)
@@ -1546,9 +1559,22 @@ def _parse_responses_vision(data: Mapping[str, Any]) -> ModelResponse:
             if isinstance(err, Mapping)
             else str(err or "")
         )
+        err_code = (
+            str(err.get("code") or "").lower()
+            if isinstance(err, Mapping)
+            else ""
+        )
+        non_retryable = {
+            "invalid_request_error",
+            "invalid_api_key",
+            "content_policy_violation",
+            "context_length_exceeded",
+            "model_not_found",
+        }
+        retryable = status == "failed" and err_code not in non_retryable
         raise ProviderError(
             f"OpenAI Responses vision {status}: {detail[:512]}",
-            retryable=False,
+            retryable=retryable,
         )
     texts: list[str] = []
     refusals: list[str] = []
