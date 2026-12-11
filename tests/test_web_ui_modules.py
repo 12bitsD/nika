@@ -2631,3 +2631,21 @@ def test_thread_list_css_prevents_horizontal_overflow() -> None:
     item_rule = css.split(".thread-item {", 1)[1].split("}", 1)[0]
     assert "minmax(0, 1fr)" in list_rule
     assert "min-width: 0" in item_rule
+
+
+def test_styles_css_braces_are_balanced_outside_comments_and_strings() -> None:
+    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    stripped = re.sub(
+        r'/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+        "",
+        css,
+        flags=re.S,
+    )
+    depth = 0
+    for ch in stripped:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            assert depth >= 0, "styles.css has an unmatched closing brace"
+    assert depth == 0, f"styles.css has {depth} unclosed '{{' block(s)"
