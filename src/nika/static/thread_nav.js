@@ -1,6 +1,7 @@
 import { byId, setRunningUi } from './controls.js';
 import { setIconText } from './icons.js';
 import { syncSourceTabs } from './sidebar.js';
+import { viewScrollKey } from './scroll_state.js';
 import { IDS, STORAGE_KEYS, threadApiUrl, writeText } from './store.js';
 
 export class ThreadNavigator {
@@ -23,7 +24,7 @@ export class ThreadNavigator {
     return desktop || mobile;
   }
 
-  threadsUrl(term) {
+  threadsUrl(term, { ungroupedAfter = '' } = {}) {
     const { model } = this.deps;
     const qs = new URLSearchParams();
     if (model.sourceFilter) {
@@ -35,10 +36,13 @@ export class ThreadNavigator {
     if (term) {
       qs.set('q', term);
     }
+    if (ungroupedAfter) {
+      qs.set('ungrouped_after', ungroupedAfter);
+    }
     return '/api/threads?' + qs;
   }
 
-  async refresh(query) {
+  async refresh(query, { resetOrder = false } = {}) {
     const { model, api, palette } = this.deps;
     const seq = ++this.refreshSeq;
     const gRev = model.groupRevision || 0;
@@ -57,10 +61,35 @@ export class ThreadNavigator {
       if (groupChanged) {
         this.needsGroupRefresh = true;
       }
+      const incoming = d.threads || [];
+      if (
+        !term &&
+        !model.sourceFilter &&
+        !(model.extraUngroupedThreads?.size)
+      ) {
+        this._ungroupedPageTail = this._rawUngroupedTail(incoming, model);
+      }
+      const ungroupedCount = incoming.filter(
+        (t) => !(t.group_id || model.threadGroup?.get(t.thread_key)),
+      ).length;
+      if (model) {
+        const hadTailPages = Boolean(model.extraUngroupedThreads?.size);
+        if (term || model.sourceFilter || resetOrder) {
+          model.hasMoreUngrouped = Boolean(d.has_more_ungrouped ?? false);
+        } else if (d.has_more_ungrouped !== undefined) {
+          model.hasMoreUngrouped = Boolean(d.has_more_ungrouped);
+        } else if (!(hadTailPages && !model.hasMoreUngrouped)) {
+          model.hasMoreUngrouped = ungroupedCount >= 50;
+        }
+      }
+      const listEl = this.activeList?.();
+      const scroller = this.deps.sidebar?.findScrollable?.(listEl) || listEl;
+      const scrolled = Boolean((scroller?.scrollTop || 0) > 0);
       model.setThreads(
-        d.threads || [],
+        incoming,
         term,
         groupChanged ? null : d.groups || [],
+        { resetOrder, prependFresh: !scrolled },
       );
       this.syncTitlebar();
       if (palette?.isOpen?.()) {
@@ -239,6 +268,7 @@ export class ThreadNavigator {
         onFork: (tk) => this.forkThread(tk),
         onToggleGroup: (gid) => this.toggleGroup(gid),
         onLoadGroup: (gid) => this.loadAllGroupThreads(gid),
+        onLoadMoreUngrouped: () => this.loadMoreUngrouped(),
         onNewInGroup: (gid) => this.newSessionInGroup(gid),
         onMoveThread: (tk, gid, slot) =>
           this.moveThreadToGroup(tk, gid, slot),
@@ -296,6 +326,79 @@ export class ThreadNavigator {
       }
     } catch {
       return;
+    }
+  }
+
+  _rawUngroupedTail(rows, model) {
+    for (let i = (rows || []).length - 1; i >= 0; i -= 1) {
+      const t = rows[i];
+      if (
+        t &&
+        t.updated_at &&
+        !(t.group_id || model.threadGroup?.get(t.thread_key))
+      ) {
+        return t;
+      }
+    }
+    return null;
+  }
+
+  async loadMoreUngrouped() {
+    const { api, model } = this.deps;
+    if (this._loadingMoreUngrouped || !model.hasMoreUngrouped) {
+      return;
+    }
+    const ungrouped = model.threads.filter(
+      (t) => !model.groupOf(t.thread_key) && t.updated_at,
+    );
+    const boundary = this._ungroupedPageTail || ungrouped.reduce((min, t) => {
+      if (!min || t.updated_at < min.updated_at) {
+        return t;
+      }
+      if (
+        t.updated_at === min.updated_at &&
+        String(t.thread_key) < String(min.thread_key)
+      ) {
+        return t;
+      }
+      return min;
+    }, null);
+    if (!boundary) {
+      model.hasMoreUngrouped = false;
+      this.renderLists();
+      return;
+    }
+    const oldest = boundary.thread_key
+      ? boundary.updated_at + '|' + boundary.thread_key
+      : boundary.updated_at;
+    this._loadingMoreUngrouped = true;
+    try {
+      const r = await api(
+        this.threadsUrl('', { ungroupedAfter: oldest }),
+      );
+      if (!r.ok) {
+        return;
+      }
+      const d = await r.json();
+      const rawTail = this._rawUngroupedTail(d.threads || [], model);
+      if (rawTail) {
+        this._ungroupedPageTail = rawTail;
+      }
+      const rows = (d.threads || []).filter(
+        (t) => !model.groupOf(t.thread_key) && !model.byKey.has(t.thread_key),
+      );
+      model.hasMoreUngrouped = Boolean(
+        d.has_more_ungrouped ?? (d.threads || []).length >= 50,
+      );
+      if (!rawTail) {
+        model.hasMoreUngrouped = false;
+      }
+      model.appendUngroupedThreads?.(rows);
+      this.renderLists();
+    } catch {
+      return;
+    } finally {
+      this._loadingMoreUngrouped = false;
     }
   }
 
@@ -398,7 +501,9 @@ export class ThreadNavigator {
   }
 
   toggleGroup(gid) {
-    const { model } = this.deps;
+    const { model, sidebar } = this.deps;
+    const listEl = this.activeList();
+    const snap = sidebar?.captureListAnchor?.(listEl);
     const next = !model.isGroupCollapsed(gid);
     model.previewExpanded?.delete(gid);
     if (next) {
@@ -406,6 +511,12 @@ export class ThreadNavigator {
     }
     model.setGroupCollapsedLocal(gid, next);
     this.renderLists();
+    if (!next) {
+      const head = sidebar?.cacheFor?.(listEl)?.get('g:' + gid);
+      sidebar?.restoreListAnchor?.(listEl, snap, head);
+    } else {
+      sidebar?.restoreListAnchor?.(listEl, snap);
+    }
     if (gid.startsWith('tmp_')) {
       if (!next) {
         void this.refresh();
@@ -621,6 +732,8 @@ export class ThreadNavigator {
     }
     const data = await r.json();
     const feedEl = byId(this.deps.doc, 'feed');
+    const scroller = feed.scroller;
+    const snap = scroller?.captureAnchor?.();
     const prevHeight = feedEl ? feedEl.scrollHeight : 0;
     const prevTop = feedEl ? feedEl.scrollTop : 0;
     feed.applyHistory(data.turns || [], data.events || [], {
@@ -628,8 +741,17 @@ export class ThreadNavigator {
       onLoadEarlier: (tid) => this.loadEarlier(tid),
       preserveScroll: true,
     });
-    if (feedEl) {
-      feedEl.scrollTop = prevTop + (feedEl.scrollHeight - prevHeight);
+    if (snap) {
+      scroller.restoreAnchor(snap);
+    } else if (feedEl) {
+      const nextTop = prevTop + (feedEl.scrollHeight - prevHeight);
+      if (scroller?.runProgrammatic) {
+        scroller.runProgrammatic(() => {
+          feedEl.scrollTop = nextTop;
+        });
+      } else {
+        feedEl.scrollTop = nextTop;
+      }
     }
   }
 
@@ -667,6 +789,7 @@ export class ThreadNavigator {
           if (row && ev.payload?.title) {
             row.title = ev.payload.title;
           }
+          this.deps.sidebar?.updateThreadTitle?.(tk);
           this.syncTitlebar();
           return;
         }
@@ -677,6 +800,9 @@ export class ThreadNavigator {
         this.deps.onEvent?.(ev);
       },
       onConnState: (text) => {
+        if (text === 'live') {
+          feed.setConnectionNotice?.('');
+        }
         byId(doc, IDS.connState).textContent = text;
         const mobile = byId(doc, 'mConnState');
         if (mobile) {
@@ -718,6 +844,15 @@ export class ThreadNavigator {
   open(tk) {
     const { feed, session, composer, model, agentBar } = this.deps;
     const prevTk = this.curThread;
+    if (
+      tk === prevTk &&
+      this._openedTk === tk &&
+      session?.threadKey === tk
+    ) {
+      return Promise.resolve();
+    }
+    feed.setViewKey?.(viewScrollKey(tk, agentBar?.focus || 'main'));
+    this._openedTk = tk;
     this.curThread = tk;
     this.deps.onThreadChanged?.(tk);
     writeText(STORAGE_KEYS.lastThread, tk);

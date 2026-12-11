@@ -57,9 +57,11 @@ export class PromptNavigator {
     if (!navEl || !this.root.querySelector?.('.prompt-nav-head')) {
       this.root.append(head, this.list);
     }
-    if (this.isWide()) {
-      this.syncToggleBtn(true);
-    }
+    const parent = this.root.parentNode;
+    const closed = parent
+      ? parent.classList.contains('prompt-nav-closed')
+      : Boolean(this.hooks.onToggle);
+    this.syncToggleBtn(this.isWide() ? !closed : this.root.classList.contains('is-open'));
     this.feedEl.addEventListener?.('scroll', () => this.scheduleSpy());
   }
 
@@ -188,7 +190,14 @@ export class PromptNavigator {
       input.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } else {
       const top = input.el.offsetTop ?? input.el.parentNode?.offsetTop ?? 0;
-      this.feedEl.scrollTop = Math.max(0, top - 12);
+      const apply = () => {
+        this.feedEl.scrollTop = Math.max(0, top - 12);
+      };
+      if (this.feed?.scroller?.runProgrammatic) {
+        this.feed.scroller.runProgrammatic(apply);
+      } else {
+        apply();
+      }
     }
     this.flash(input.el);
     this.setActive(clamped);

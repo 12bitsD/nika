@@ -17,6 +17,7 @@ import {
   splitContainerLine,
   stripQuotes,
 } from './block_containers.js';
+import { holdTrailingTableCandidate } from './stream_state.js';
 
 const PARTIAL_FENCE_RE = /(^|\n)[ \t]*`{1,2}$/;
 const PENDING_TABLE_RE = /(^|\n\n)(?:[ \t]*\|[^\n]*|[^\n]*\|[ \t]*)$/;
@@ -339,7 +340,9 @@ export function smoothStreamingText(text) {
     const sep = raw.endsWith('\n') ? '' : '\n';
     return raw + sep + indent + fence;
   }
-  return raw
-    .replace(PARTIAL_FENCE_RE, '$1')
-    .replace(PENDING_TABLE_RE, '$1');
+  const noPartialFence = raw.replace(PARTIAL_FENCE_RE, '$1');
+  const heldTable = holdTrailingTableCandidate(noPartialFence);
+  return heldTable === noPartialFence
+    ? heldTable.replace(PENDING_TABLE_RE, '$1')
+    : heldTable;
 }

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+
+from support import REPO_ROOT
 from support import STATIC_URI as _STATIC
 from support import run_web_module as _run_node
 
@@ -2525,6 +2528,59 @@ def test_feed_live_task_started_renders_prompt_and_origin_badge() -> None:
     assert out["running"] is False
 
 
+def test_peer_origin_sign_uses_pill_class_not_fixed_avatar() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'c1', specialist: 'top_talent',\n"
+        "  session_id: 'sess_t', seq: 1,\n"
+        "  payload: {\n"
+        "    kind: 'consult', sender: 'consult', sender_specialist: 'main',\n"
+        "    prompt: 'Blind review',\n"
+        "  },\n"
+        "});\n"
+        "feed.appendUserMessage('normal user text', 'u1', { specialist: 'main' });\n"
+        "feed.appendUserMessage('steer text', 'u1', { isSteer: true });\n"
+        "const consultSign = feed.turns.get('c1')\n"
+        "  .root.querySelector('.prompt-sign');\n"
+        "const userLines = feed.turns.get('u1').root.querySelectorAll('.user-line');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  consultText: consultSign.textContent,\n"
+        "  consultTitle: consultSign.title || '',\n"
+        "  consultIsOrigin: consultSign.classList.contains('prompt-sign-origin'),\n"
+        "  userIsOrigin: userLines[0].querySelector('.prompt-sign')\n"
+        "    .classList.contains('prompt-sign-origin'),\n"
+        "  steerIsOrigin: userLines[1].querySelector('.prompt-sign')\n"
+        "    .classList.contains('prompt-sign-origin'),\n"
+        "}));"
+    )
+    assert out["consultText"] == "来自 main · 盲审"
+    assert out["consultTitle"] == "来自 main · 盲审"
+    assert out["consultIsOrigin"] is True
+    assert out["userIsOrigin"] is False
+    assert out["steerIsOrigin"] is False
+    blank = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.appendUserMessage('peer', 'b1', { specialist: 'main' });\n"
+        "const view = feed.turns.get('b1');\n"
+        "view.promptRendered = false;\n"
+        "view.addUserLine('peer', { origin: '   ' });\n"
+        "const sign = view.root.querySelector('.prompt-sign');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  text: sign.textContent,\n"
+        "  isOrigin: sign.classList.contains('prompt-sign-origin'),\n"
+        "}));"
+    )
+    assert blank == {"text": "你", "isOrigin": False}
+    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    assert re.search(
+        r"\.user-line \.prompt-sign\.prompt-sign-origin\s*\{[^}]*width:\s*auto",
+        css,
+    )
+
+
 def test_sidebar_truncates_titles_to_20_chars_and_renames_inline() -> None:
     out = _run_node(
         f"import {{ SidebarView, ThreadListModel }} from '{_STATIC}sidebar.js';\n"
@@ -2575,3 +2631,21 @@ def test_thread_list_css_prevents_horizontal_overflow() -> None:
     item_rule = css.split(".thread-item {", 1)[1].split("}", 1)[0]
     assert "minmax(0, 1fr)" in list_rule
     assert "min-width: 0" in item_rule
+
+
+def test_styles_css_braces_are_balanced_outside_comments_and_strings() -> None:
+    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    stripped = re.sub(
+        r'/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+        "",
+        css,
+        flags=re.S,
+    )
+    depth = 0
+    for ch in stripped:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            assert depth >= 0, "styles.css has an unmatched closing brace"
+    assert depth == 0, f"styles.css has {depth} unclosed '{{' block(s)"

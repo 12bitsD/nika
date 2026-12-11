@@ -1,4 +1,15 @@
+import { isImeComposing } from './controls.js';
 import { setIconText } from './icons.js';
+import {
+  CLICK_SUPPRESS_MS,
+  filterExtraGroupRows,
+  isClickSuppressed,
+  canApplySearchRestore,
+  mergeLoadedUngrouped,
+  isRowVisibleInSidebar,
+  mergeStableOrder,
+  reduceSearchScroll,
+} from './sidebar_state.js';
 import {
   AGENTS,
   SOURCES,
@@ -169,14 +180,34 @@ export class ThreadListModel {
     this.pendingNewGroup = new Map();
     this.optimisticThreads = new Map();
     this.extraGroupThreads = new Map();
+    this.extraUngroupedThreads = new Map();
     this.groupAliases = new Map();
     this.opSeq = 0;
+    this.stableOrder = [];
+    this.hasMoreUngrouped = false;
   }
 
-  setThreads(threads, query = '', groups = []) {
-    this.threads = [...threads];
-    this.byKey = new Map(threads.map((t) => [t.thread_key, t]));
-    this.serverQuery = String(query || '').trim().toLowerCase();
+  setThreads(
+    threads,
+    query = '',
+    groups = [],
+    { resetOrder = false, prependFresh = true } = {},
+  ) {
+    const nextQuery = String(query || '').trim().toLowerCase();
+    if (nextQuery || nextQuery !== this.serverQuery) {
+      this.extraUngroupedThreads.clear();
+    }
+    const mergedThreads = mergeLoadedUngrouped(
+      threads,
+      this.extraUngroupedThreads.values(),
+      {
+        showArchived: this.showArchived,
+        isGrouped: (tk) => Boolean(this.pendingNewGroup.get(tk)),
+      },
+    );
+    this.threads = mergedThreads;
+    this.byKey = new Map(mergedThreads.map((t) => [t.thread_key, t]));
+    this.serverQuery = nextQuery;
     if (Array.isArray(groups)) {
       this.groups = groups
         .map((g) => ({
@@ -198,29 +229,26 @@ export class ThreadListModel {
         }
       }
       this.threadGroup = new Map(
-        threads.map((t) => [
+        mergedThreads.map((t) => [
           t.thread_key,
           t.group_id || this.pendingNewGroup.get(t.thread_key) || '',
         ]),
       );
     }
-    let mergedExtra = false;
+    // Extra group pages stay scoped to their group so archived rows never
+    // leak into the ungrouped view and manual sort_order is never clobbered.
     for (const [gid, map] of this.extraGroupThreads) {
-      for (const [tk, row] of map) {
+      for (const row of filterExtraGroupRows(map.values?.() ?? map, {
+        showArchived: this.showArchived,
+      })) {
+        const tk = row.thread_key;
         if (!this.byKey.has(tk)) {
           this.byKey.set(tk, row);
-          this.threads.push(row);
-          mergedExtra = true;
         }
         if (!this.threadGroup.has(tk)) {
           this.threadGroup.set(tk, row.group_id || gid);
         }
       }
-    }
-    if (mergedExtra) {
-      this.threads.sort((a, b) =>
-        String(b.updated_at || '').localeCompare(String(a.updated_at || '')),
-      );
     }
     for (const [tk, row] of this.optimisticThreads) {
       if (!this.byKey.has(tk)) {
@@ -238,6 +266,43 @@ export class ThreadListModel {
     }
     for (const op of this.pendingGroupOps.values()) {
       this.projectGroupOp(op);
+    }
+    if (resetOrder || query) {
+      this.stableOrder = [];
+    } else {
+      const freeKeys = this.threads
+        .filter((t) => !this.groupOf(t.thread_key))
+        .map((t) => t.thread_key);
+      this.stableOrder = mergeStableOrder(this.stableOrder, freeKeys, {
+        reset: resetOrder,
+        prependFresh,
+      });
+      if (this.stableOrder.length && freeKeys.length > 1) {
+        const rank = new Map(this.stableOrder.map((k, i) => [k, i]));
+        const free = this.threads
+          .filter((t) => !this.groupOf(t.thread_key))
+          .sort(
+            (a, b) =>
+              (rank.get(a.thread_key) ?? 1e9) -
+              (rank.get(b.thread_key) ?? 1e9),
+          );
+        const grouped = this.threads.filter((t) => this.groupOf(t.thread_key));
+        this.threads = [...free, ...grouped];
+      }
+    }
+  }
+
+  appendUngroupedThreads(rows) {
+    for (const row of rows || []) {
+      if (!row || this.byKey.has(row.thread_key)) {
+        continue;
+      }
+      this.byKey.set(row.thread_key, row);
+      this.threads.push(row);
+      if (!row.group_id) {
+        this.extraUngroupedThreads.set(row.thread_key, row);
+        this.stableOrder.push(row.thread_key);
+      }
     }
   }
 
@@ -409,13 +474,13 @@ export class ThreadListModel {
 
   filtered(query) {
     const q = String(query || '').trim().toLowerCase();
-    if (q && q === this.serverQuery) {
-      return this.threads;
+    const visible = this.threads.filter((t) =>
+      isRowVisibleInSidebar(t, { showArchived: this.showArchived }),
+    );
+    if (!q || q === this.serverQuery) {
+      return visible;
     }
-    return this.threads.filter((t) => {
-      if (!q) {
-        return true;
-      }
+    return visible.filter((t) => {
       const title = this.titleFor(t.thread_key);
       const haystack = title + ' ' + t.thread_key + ' ' + t.source;
       return haystack.toLowerCase().includes(q);
@@ -427,11 +492,19 @@ export class ThreadListModel {
   }
 
   setSource(src) {
+    if (this.sourceFilter !== src) {
+      this.extraUngroupedThreads.clear();
+      this.hasMoreUngrouped = false;
+    }
     this.sourceFilter = src;
+    this.stableOrder = [];
   }
 
   toggleArchived() {
     this.showArchived = !this.showArchived;
+    this.extraUngroupedThreads.clear();
+    this.hasMoreUngrouped = false;
+    this.stableOrder = [];
     return this.showArchived;
   }
 
@@ -505,20 +578,19 @@ export class ThreadListModel {
   }
 
   mergeGroupThreads(gid, rows) {
+    const visible = filterExtraGroupRows(rows, {
+      showArchived: this.showArchived,
+    });
     this.extraGroupThreads.set(
       gid,
-      new Map(rows.map((r) => [r.thread_key, r])),
+      new Map(visible.map((r) => [r.thread_key, r])),
     );
-    for (const row of rows) {
+    for (const row of visible) {
       if (!this.byKey.has(row.thread_key)) {
         this.byKey.set(row.thread_key, row);
-        this.threads.push(row);
       }
       this.threadGroup.set(row.thread_key, row.group_id || gid);
     }
-    this.threads.sort((a, b) =>
-      String(b.updated_at || '').localeCompare(String(a.updated_at || '')),
-    );
   }
 
   assignThreadLocal(threadKey, gid) {
@@ -716,6 +788,7 @@ function startInlineRename(doc, model, item, titleEl, row, onRename) {
   input.ondblclick = (e) => e.stopPropagation();
   input.onkeydown = (e) => {
     e.stopPropagation();
+    if (isImeComposing(e)) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       return commit();
@@ -989,6 +1062,7 @@ function startGroupInput(doc, head, initial, placeholder, onSubmit, onCancel) {
   input.ondblclick = (e) => e.stopPropagation();
   input.onkeydown = (e) => {
     e.stopPropagation();
+    if (isImeComposing(e)) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       return commit();
@@ -1102,18 +1176,40 @@ export class SidebarView {
     this.newGroupBound = false;
     this.suppressClickUntil = 0;
     this.mouseDownRow = null;
+    this.searchScroll = new WeakMap();
+    this.swallowHandler = null;
+    this.swallowTimer = null;
+  }
+
+  clearClickSuppressor() {
+    if (this.swallowHandler) {
+      this.doc.removeEventListener?.('click', this.swallowHandler, true);
+      this.swallowHandler = null;
+    }
+    if (this.swallowTimer !== null) {
+      clearTimeout(this.swallowTimer);
+      this.swallowTimer = null;
+    }
+    this.suppressClickUntil = 0;
   }
 
   suppressNextClick() {
-    this.suppressClickUntil = Date.now() + 400;
+    this.clearClickSuppressor();
+    this.suppressClickUntil = Date.now() + CLICK_SUPPRESS_MS;
     const swallow = (e) => {
+      if (!isClickSuppressed(this.suppressClickUntil, Date.now())) {
+        this.clearClickSuppressor();
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
+      this.clearClickSuppressor();
     };
-    this.doc.addEventListener?.('click', swallow, {
-      capture: true,
-      once: true,
-    });
+    this.swallowHandler = swallow;
+    this.doc.addEventListener?.('click', swallow, { capture: true });
+    this.swallowTimer = setTimeout(() => {
+      this.clearClickSuppressor();
+    }, CLICK_SUPPRESS_MS + 20);
   }
 
   rerenderNow(container) {
@@ -1159,7 +1255,7 @@ export class SidebarView {
     this.mouseDownRow = null;
     this.deferredRender = null;
     if (!completed) {
-      this.suppressClickUntil = 0;
+      this.clearClickSuppressor();
     }
     if (container) {
       this.rerenderNow(container);
@@ -1642,7 +1738,9 @@ export class SidebarView {
         }
         const moreBtn = closestClass(container, e.target, 'th-group-more');
         if (moreBtn) {
-          if (moreBtn.dataset.loadGroup) {
+          if (moreBtn.dataset.loadMoreUngrouped) {
+            current().hooks.onLoadMoreUngrouped?.();
+          } else if (moreBtn.dataset.loadGroup) {
             current().hooks.onLoadGroup?.(moreBtn.dataset.loadGroup);
           }
           return;
@@ -1913,6 +2011,37 @@ export class SidebarView {
     const q = String(query || '').trim();
     const cache = this.cacheFor(container);
     const activeEl = this.doc.activeElement || null;
+    const wasInside = Boolean(activeEl && isInside(container, activeEl));
+    const activeRow = wasInside
+      ? rowFromEvent(container, activeEl) || groupHeadFromEvent(container, activeEl)
+      : null;
+    const prevSearch = this.searchScroll.get(container) || {
+      query: '',
+      preSearchTop: 0,
+      preSearchHeight: 0,
+      pendingRestore: false,
+    };
+    let restoreSearchTop = null;
+    let nextSearch = prevSearch;
+    if (!prevSearch.query && q) {
+      nextSearch = reduceSearchScroll(prevSearch, {
+        type: 'search-start',
+        query: q,
+        scrollTop: container.scrollTop || 0,
+        scrollHeight: container.scrollHeight || 0,
+      });
+    } else if (q) {
+      nextSearch = reduceSearchScroll(prevSearch, {
+        type: 'search-input',
+        query: q,
+      });
+    } else if (prevSearch.query) {
+      nextSearch = reduceSearchScroll(prevSearch, { type: 'search-clear' });
+    }
+    if (nextSearch.pendingRestore) {
+      restoreSearchTop = nextSearch.preSearchTop;
+    }
+    this.searchScroll.set(container, nextSearch);
     const protectedEls = new Set();
     for (const el of cache.values()) {
       if (el.dataset?.renaming === '1') {
@@ -1920,6 +2049,28 @@ export class SidebarView {
       }
     }
     const usedKeys = new Set();
+    const moreUngroupedEl = () => {
+      const key = 'gm:__ungrouped__';
+      usedKeys.add(key);
+      let btn = cache.get(key);
+      if (!btn) {
+        btn = this.doc.createElement('button');
+        btn.type = 'button';
+        btn.className = 'th-group-more';
+        btn.dataset.loadMoreUngrouped = '1';
+        btn.textContent = '加载更早会话';
+        cache.set(key, btn);
+      }
+      return btn;
+    };
+    const showMoreUngrouped = Boolean(
+      !q &&
+        !this.model.sourceFilter &&
+        this.model.hasMoreUngrouped &&
+        rows.length &&
+        hooks.onLoadMoreUngrouped,
+    );
+    const renderBody = () => {
     const threadEl = (row) => {
       const key = 't:' + row.thread_key;
       usedKeys.add(key);
@@ -1960,7 +2111,11 @@ export class SidebarView {
 
     const groups = q ? [] : this.model.groups;
     if (!groups.length) {
-      reconcileChildren(container, rows.map(threadEl), protectedEls);
+      const flat = rows.map(threadEl);
+      if (showMoreUngrouped) {
+        flat.push(moreUngroupedEl());
+      }
+      reconcileChildren(container, flat, protectedEls);
       this.pruneCache(cache, usedKeys);
       return;
     }
@@ -1986,7 +2141,19 @@ export class SidebarView {
     const curGid = this.model.groupOf(this.model.curThread);
     for (const group of groups) {
       const gid = group.group_id;
-      const members = byGroup.get(gid) || [];
+      const members = [...(byGroup.get(gid) || [])];
+      const extra = this.model.extraGroupThreads?.get(gid);
+      if (extra && !filtering && !this.model.isGroupCollapsed(gid)) {
+        const seen = new Set(members.map((m) => m.thread_key));
+        for (const row of filterExtraGroupRows(extra.values?.() ?? extra, {
+          showArchived: this.model.showArchived,
+        })) {
+          if (!seen.has(row.thread_key)) {
+            seen.add(row.thread_key);
+            members.push(row);
+          }
+        }
+      }
       const visibleCount = group.thread_count || members.length;
       if (filtering && !members.length) {
         continue;
@@ -2091,6 +2258,9 @@ export class SidebarView {
     for (const row of ungrouped) {
       desired.push(threadEl(row));
     }
+    if (showMoreUngrouped && ungrouped.length) {
+      desired.push(moreUngroupedEl());
+    }
     if (!rows.length && !desired.length) {
       usedKeys.add('empty');
       let empty = cache.get('empty');
@@ -2105,14 +2275,105 @@ export class SidebarView {
       desired.push(empty);
     }
     reconcileChildren(container, desired, protectedEls);
-    if (
-      activeEl &&
-      this.doc.activeElement !== activeEl &&
-      isInside(container, activeEl)
-    ) {
-      activeEl.focus?.();
-    }
     this.pruneCache(cache, usedKeys);
+    };
+    try {
+      renderBody();
+    } finally {
+      if (restoreSearchTop !== null) {
+        const sc = container;
+        if (sc) {
+          sc.scrollTop = restoreSearchTop;
+          const maxTop = Math.max(0, (sc.scrollHeight || 0) - (sc.clientHeight || 0));
+          if (
+            canApplySearchRestore({
+              pendingRestore: true,
+              query: q,
+              scrollTop: sc.scrollTop,
+              targetTop: restoreSearchTop,
+              maxTop,
+              targetHeight: nextSearch.preSearchHeight || 0,
+              scrollHeight: sc.scrollHeight || 0,
+              loading: Boolean(this.model.loading),
+            })
+          ) {
+            this.searchScroll.set(
+              container,
+              reduceSearchScroll(nextSearch, { type: 'restored' }),
+            );
+          }
+        }
+      }
+      if (activeEl && this.doc.activeElement !== activeEl) {
+        if (
+          activeEl.isConnected !== false &&
+          isInside(container, activeEl)
+        ) {
+          activeEl.focus?.({ preventScroll: true });
+        } else if (wasInside && activeRow?.dataset?.threadKey) {
+          const rep = cache.get('t:' + activeRow.dataset.threadKey);
+          if (rep && isInside(container, rep)) {
+            rep.focus?.({ preventScroll: true });
+          }
+        }
+      }
+    }
+  }
+
+  updateThreadTitle(threadKey) {
+    const row = this.model.byKey.get(threadKey);
+    if (!row) {
+      return;
+    }
+    const dot = row.active_task_id ? '● ' : '○ ';
+    const text = dot + this.model.titleFor(threadKey);
+    for (const id of ['threadList', 'mThreadList']) {
+      const container = this.doc.getElementById(id);
+      if (!container) {
+        continue;
+      }
+      const item = this.cacheFor(container).get('t:' + threadKey);
+      if (item && item.dataset?.renaming !== '1' && item.children[0]) {
+        item.children[0].textContent = text;
+      }
+    }
+  }
+
+  captureListAnchor(container) {
+    const scroller = this.findScrollable(container);
+    if (!scroller?.getBoundingClientRect || !container?.children) {
+      return null;
+    }
+    const top = scroller.getBoundingClientRect().top;
+    const rows = container.querySelectorAll?.('.th-group-head, .thread-item') || [];
+    for (const el of rows) {
+      if (el.classList?.contains('hidden') || el.parentNode?.classList?.contains('hidden')) {
+        continue;
+      }
+      const r = el.getBoundingClientRect?.();
+      if (r && r.bottom > top + 4) {
+        return { el, top: r.top };
+      }
+    }
+    return null;
+  }
+
+  restoreListAnchor(container, snap, fallbackEl = null) {
+    const target =
+      snap?.el?.isConnected &&
+      !snap.el.parentNode?.classList?.contains('hidden')
+        ? snap.el
+        : fallbackEl?.isConnected
+          ? fallbackEl
+          : null;
+    const scroller = this.findScrollable(container);
+    if (!target?.getBoundingClientRect || !scroller || !snap) {
+      return;
+    }
+    const dh = target.getBoundingClientRect().top - snap.top;
+    if (Math.abs(dh) > 0.5) {
+      scroller.scrollTop += dh;
+    }
   }
 
   pruneCache(cache, usedKeys) {

@@ -3099,6 +3099,7 @@ class NikaLedger:
         query: str | None = None,
         group_id: str | None = None,
         limit: int = 50,
+        ungrouped_after: str | None = None,
     ) -> tuple[tuple[ThreadRecord, ...], tuple[ThreadGroupRecord, ...]]:
         """Load sidebar threads and group metadata under a single lock."""
         bounded = max(1, min(int(limit), 200))
@@ -3161,10 +3162,32 @@ class NikaLedger:
                     "ORDER BY sort_order DESC, updated_at DESC LIMIT ?",
                     [*base_params, group_id, bounded],
                 ).fetchall()
+            elif ungrouped_after:
+                if "|" in ungrouped_after:
+                    after_ts, _, after_key = ungrouped_after.partition("|")
+                    rows = conn.execute(
+                        f"SELECT * FROM threads WHERE {where_sql} "
+                        "AND group_id IS NULL "
+                        "AND (updated_at < ? "
+                        "OR (updated_at = ? AND thread_key < ?)) "
+                        "ORDER BY updated_at DESC, thread_key DESC LIMIT ?",
+                        [*base_params, after_ts, after_ts, after_key, bounded],
+                    ).fetchall()
+                else:
+                    # Legacy bare-timestamp cursor: include boundary ties in a
+                    # deterministic thread_key DESC order so equal-timestamp
+                    # sessions at the page edge are never skipped; callers
+                    # deduplicate by thread_key.
+                    rows = conn.execute(
+                        f"SELECT * FROM threads WHERE {where_sql} "
+                        "AND group_id IS NULL AND updated_at <= ? "
+                        "ORDER BY updated_at DESC, thread_key DESC LIMIT ?",
+                        [*base_params, ungrouped_after, bounded],
+                    ).fetchall()
             elif not groups:
                 rows = conn.execute(
                     f"SELECT * FROM threads WHERE {where_sql} "
-                    "ORDER BY updated_at DESC LIMIT ?",
+                    "ORDER BY updated_at DESC, thread_key DESC LIMIT ?",
                     [*base_params, bounded],
                 ).fetchall()
             else:
@@ -3172,10 +3195,11 @@ class NikaLedger:
                     :25
                 ]
                 branch_sql = (
-                    "SELECT rowid AS _rid, updated_at, sort_order FROM threads "
-                    f"WHERE {where_sql} "
+                    "SELECT rowid AS _rid, thread_key, updated_at, sort_order "
+                    f"FROM threads WHERE {where_sql} "
                     "AND {gid_cond} "
-                    "ORDER BY sort_order DESC, updated_at DESC LIMIT ?"
+                    "ORDER BY sort_order DESC, updated_at DESC, "
+                    "thread_key DESC LIMIT ?"
                 )
                 parts = [
                     "SELECT * FROM ("
@@ -3194,8 +3218,9 @@ class NikaLedger:
                 rows = conn.execute(
                     "SELECT th.* FROM threads th JOIN (SELECT * FROM ("
                     + " UNION ALL ".join(parts)
-                    + ") ORDER BY updated_at DESC LIMIT ?) u "
-                    "ON th.rowid = u._rid ORDER BY u.updated_at DESC",
+                    + ") ORDER BY updated_at DESC, thread_key DESC LIMIT ?) u "
+                    "ON th.rowid = u._rid "
+                    "ORDER BY u.updated_at DESC, u.thread_key DESC",
                     params,
                 ).fetchall()
             threads = tuple(_row_to_thread(r) for r in rows)
