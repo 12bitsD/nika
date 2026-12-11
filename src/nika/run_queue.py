@@ -241,6 +241,10 @@ class RunQueue:
             pending = tuple(self._bg_tasks)
             await asyncio.gather(*pending, return_exceptions=True)
             self._bg_tasks.difference_update(pending)
+        # Runner done-callbacks are scheduled via call_soon and may still be
+        # queued even after gather() resumes; yield once so every callback
+        # has recorded its exception into _failures before we drain them.
+        await asyncio.sleep(0)
         failures, self._failures = self._failures, []
         if len(failures) == 1:
             raise failures[0]

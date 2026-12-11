@@ -1142,8 +1142,12 @@ def test_eval_and_verify_paths_are_portable() -> None:
     verify_source = (REPO_ROOT / "scripts/verify.sh").read_text(
         encoding="utf-8"
     )
+    snapshot_source = (
+        REPO_ROOT / "src/nika/eval/rsi/repo_snapshot.py"
+    ).read_text(encoding="utf-8")
     assert "/Users/user/" not in eval_source
     assert "/Users/user/" not in verify_source
+    assert "/Users/user/" not in snapshot_source
     assert "Path(sys.executable).parent" in eval_source
     assert '[sys.executable, "-m", "pytest", "-q"]' in eval_source
     assert "command -v bits" in verify_source
