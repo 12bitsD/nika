@@ -523,6 +523,55 @@ def test_steer_uses_server_task_label_and_keeps_turn_specialist() -> None:
     assert out["aSpec"] == "main"
 
 
+def test_steer_with_attachments_renders_once_in_both_race_orders() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ createComposerHooks }} from '{_STATIC}wiring.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.appendUserMessage('parent', 't1', { specialist: 'main' });\n"
+        "const app = {\n"
+        "  feed, nav: { curThread: 'web:t' },\n"
+        "  composer: { specialist: 'main', workspace: '' },\n"
+        "  setMobilePage: () => {}, applyTheme: () => {}, slashDefs: [],\n"
+        "  palette: { close: () => {}, updateSlash: () => {} },\n"
+        "};\n"
+        "const composer = new ComposerController(fakeDoc, createComposerHooks(app));\n"
+        "app.composer = composer;\n"
+        "composer.input.value = '';\n"
+        "const rawText = '碰到了个前端的bug顺手提多个PR修了吧';\n"
+        "const serverPrompt = rawText + '\\n\\n[Attachments]\\n- image:att_1 (image.png, image/png, path=web_t/att_1_image.png)';\n"
+        "const atts = [{ attachment_id: 'att_1', filename: 'image.png' }];\n"
+        "const data = { steered: true, task_id: 't1', text: serverPrompt };\n"
+        "const syncEv = {\n"
+        "  kind: 'state_sync', task_id: 't1', specialist: 'main',\n"
+        "  payload: { state: 'steered', text: serverPrompt },\n"
+        "};\n"
+        "const send = () => composer.afterSend({\n"
+        "  threadKey: 'web:t', isCurrent: () => true, text: rawText, atts, data,\n"
+        "});\n"
+        "// Order 1: SSE steer sync arrives before HTTP POST resolves\n"
+        "feed.applyEvent(syncEv);\n"
+        "send();\n"
+        "const afterSseFirst = feed.turns.get('t1')\n"
+        "  .root.querySelectorAll('.user-line').length;\n"
+        "// Order 2: fresh turn where HTTP POST resolves before SSE steer sync\n"
+        "feed.appendUserMessage('parent2', 't2', { specialist: 'main' });\n"
+        "data.task_id = 't2'; syncEv.task_id = 't2';\n"
+        "send();\n"
+        "feed.applyEvent(syncEv);\n"
+        "const afterHttpFirst = feed.turns.get('t2')\n"
+        "  .root.querySelectorAll('.user-line').length;\n"
+        "const rendered = feed.turns.get('t2').root.querySelectorAll('.user-line')\n"
+        "  .map((el) => el.children[1].textContent);\n"
+        "process.stdout.write(JSON.stringify({ afterSseFirst, afterHttpFirst, rendered }));"
+    )
+    assert out["afterSseFirst"] == 2  # parent + single deduped steer line
+    assert out["afterHttpFirst"] == 2
+    assert out["rendered"][1].startswith("碰到了个前端的bug顺手提多个PR修了吧")
+    assert "[Attachments]" in out["rendered"][1]
+
+
 def test_step_rows_skip_unchanged_innerhtml_writes() -> None:
     out = _run_node(
         f"import {{ TurnView }} from '{_STATIC}turn_view.js';\n"
