@@ -320,3 +320,42 @@ def test_hud_drops_stale_http_snapshot_and_bounds_session_cache() -> None:
     )
     assert out["keptUsed"] == 200
     assert out["size"] <= 64
+
+
+def test_hud_apply_live_drops_stale_updated_seq() -> None:
+    out = _run_node(
+        f"import {{ ContextHudController }} from '{_STATIC}context_hud.js';\n"
+        "const win = { setTimeout: () => 1, clearTimeout: () => {} };\n"
+        "const notices = [];\n"
+        "const snap = (used, seq, compactions = 0) => ({\n"
+        "  session_id: 's1', specialist: 'main', has_session: true,\n"
+        "  used_tokens: used, context_window: 100000, level: 'normal',\n"
+        "  updated_seq: seq, totals: { compactions },\n"
+        "});\n"
+        "const hud = new ContextHudController(fakeDoc, win, {\n"
+        "  api: async () => ({ ok: true, json: async () => ({}) }),\n"
+        "  notify: (msg) => notices.push(msg),\n"
+        "});\n"
+        "hud.target = { threadKey: 'web:t', specialist: 'main', sessionId: 's1' };\n"
+        "hud.storeSnapshot(snap(20000, 500));\n"
+        "hud.applyLive('s1', snap(85000, 480));\n"
+        "const afterHttpThenSse = {\n"
+        "  used: hud.bySession.get('s1').used_tokens,\n"
+        "  aria: fakeDoc.getElementById('ctxHudBar').getAttribute('aria-valuenow'),\n"
+        "};\n"
+        "const hud2 = new ContextHudController(fakeDoc, win, {\n"
+        "  api: async () => ({ ok: true, json: async () => ({}) }),\n"
+        "  notify: (msg) => notices.push(msg),\n"
+        "});\n"
+        "hud2.target = { threadKey: 'web:t', specialist: 'main', sessionId: 's1' };\n"
+        "hud2.applyLive('s1', snap(20000, 500));\n"
+        "hud2.applyLive('s1', snap(85000, 480, 1));\n"
+        "hud2.applyLive('s1', snap(21000, 500));\n"
+        "const afterSseThenSse = hud2.bySession.get('s1').used_tokens;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterHttpThenSse, afterSseThenSse, notices,\n"
+        "}));"
+    )
+    assert out["afterHttpThenSse"] == {"used": 20000, "aria": "20"}
+    assert out["afterSseThenSse"] == 21000
+    assert out["notices"] == []

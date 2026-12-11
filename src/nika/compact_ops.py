@@ -62,6 +62,7 @@ COMPACT_ERROR_TEXT: dict[str, str] = {
     "unknown_specialist": "未知分身，无法整理上下文",
     "empty_session": "当前分身还没有可整理的上下文",
     "session_busy": "分身正在运行，请等本轮结束或先停止再 /compact",
+    "cancelled": "已取消整理上下文，已保留原文",
     "approval_pending": "有待拍板的工具调用，请先批准或拒绝",
     "pending_inputs": "有尚未处理的消息，请等本轮开始后再整理",
     "interrupted_turn": "上次执行意外中断，请先续跑或发一条消息恢复后再整理",
@@ -381,10 +382,7 @@ async def _execute_compact(
     finally:
         USAGE_LINEAGE.reset(lineage)
     if result is None or result.cancelled or cancel_ev.is_set():
-        return _fail("session_busy", specialist=specialist)
-
-    if result.cancelled or cancel_ev.is_set():
-        return _fail("session_busy", specialist=specialist)
+        return _fail("cancelled", specialist=specialist)
     if result.error is not None or result.response is None:
         return _fail("provider_error", specialist=specialist)
     summary = result.response.content or ""
@@ -401,6 +399,8 @@ async def _execute_compact(
     ):
         return _fail("not_shrinking", specialist=specialist)
 
+    if cancel_ev.is_set():
+        return _fail("cancelled", specialist=specialist)
     busy = await _busy_code(scheduler, thread_key, sid)
     if busy is not None:
         return _fail(busy, specialist=specialist)
