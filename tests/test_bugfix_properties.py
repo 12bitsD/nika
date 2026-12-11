@@ -16,11 +16,14 @@ from typing import Any
 import pytest
 from nextloop import (
     Completed,
+    EventType,
+    SQLiteEventStore,
     ToolCall,
     ToolEffect,
     ToolExecutionMode,
     ToolSpec,
 )
+from support import chat_message_payload, record_session_turn
 
 from nika.attachments import AttachmentStore
 from nika.auth import SingleUserAuth, hash_password, verify_password_hash
@@ -90,41 +93,68 @@ def _rand_str(rng: random.Random, alphabet: str, lo: int, hi: int) -> str:
 async def test_prop_fts_query_never_crashes_and_snippets_match_content(
     tmp_path: Path,
 ) -> None:
-    """Commits aec64fc + d13fbd4: arbitrary FTS queries never raise; snippets hit content."""
+    """Arbitrary FTS queries (incl. CJK/control chars) never raise; snippets hit."""
     rng = random.Random(101)
-    ledger = NikaLedger(tmp_path / "fts.db")
+    db_path = tmp_path / "fts.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
     try:
-        tokens = [f"tok{i}" for i in range(12)]
+        tokens = [f"tok{i}zz" for i in range(12)]
         src_cycle = ("feishu_dm", "feishu", "web")
         for idx, tok in enumerate(tokens):
             src = src_cycle[idx % 3]
-            await ledger.upsert_trace_fts(
-                task_id=f"t_{idx}",
-                session_id=f"s_{idx}",
-                thread_key=f"{src}:k_{idx}",
-                source=src,
-                specialist="main",
-                content=f"payload alpha {tok} omega",
+            tk = f"{src}:k_{idx}"
+            prompt = f"payload alpha {tok} omega 中文分词样本{idx}"
+            dec = await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"ev_{idx}",
+                    source=src,
+                    thread_key=tk,
+                    prompt=prompt,
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
             )
+            assert dec.task is not None
+            await record_session_turn(
+                store,
+                dec.task.session_id,
+                1,
+                [(EventType.USER_MESSAGE, 0, chat_message_payload("user", prompt))],
+                input_id=f"ev_{idx}",
+                input_content=prompt,
+            )
+        await ledger.index_search_backlog()
         punct_alphabet = (
-            string.ascii_letters + string.digits + '":*-()[]{}^/\\ '
+            string.ascii_letters
+            + string.digits
+            + '":*-()[]{}^/\\ %_\x00\x1b\t\n'
+            + "数据库分词炸库🔥"
         )
-        for _ in range(80):
+        for _ in range(120):
             q = _rand_str(rng, punct_alphabet, 0, 24)
-            hits = await ledger.search_trace_fts(q)
-            assert isinstance(hits, tuple)
+            hits, _partial = await ledger.search_messages(q)
+            assert isinstance(hits, list)
         for tok in tokens:
-            hits = await ledger.search_trace_fts(tok)
+            hits, _ = await ledger.search_messages(tok)
             assert len(hits) == 1
-            assert f"[{tok}]" in hits[0].snippet
-            assert "2026-" not in hits[0].snippet
-        feishu_hits = await ledger.search_trace_fts("payload", source="feishu")
+            hit = hits[0]
+            assert hit.snippet[hit.hl_start : hit.hl_end] == tok
+            assert "2026-" not in hit.snippet
+        for cjk in ("词", "分词", "数据库"):
+            cjk_hits, _ = await ledger.search_messages(cjk)
+            assert isinstance(cjk_hits, list)
+        scoped, _ = await ledger.search_messages(
+            "分词", thread_key="web:k_2"
+        )
+        assert len(scoped) == 1 and scoped[0].thread_key == "web:k_2"
+        feishu_hits, _ = await ledger.search_messages("payload", source="feishu")
         assert all(
             h.source == "feishu" or h.source.startswith("feishu_")
             for h in feishu_hits
         )
         assert len(feishu_hits) == 8
     finally:
+        store.close()
         await ledger.close()
 
 

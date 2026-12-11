@@ -1,6 +1,7 @@
 import { isImeComposing } from './controls.js';
 import { buildFilePaletteItems } from './palette_items.js';
 import { isSlashQuery, matchSlashEntries } from './slash_skills.js';
+import { appendHighlightedText } from './find_bar.js';
 import { AGENTS, SOURCES, THEMES } from './store.js';
 
 const PLACEHOLDERS = {
@@ -10,6 +11,7 @@ const PLACEHOLDERS = {
   agent: '选择执行分身…',
   model: '切换当前分身模型…',
   source: '按来源筛选会话…',
+  search: '搜索全部会话与工具输出… (Esc 返回)',
   root: '搜索会话、快捷指令或命令…',
 };
 
@@ -30,6 +32,7 @@ export class CommandPalette {
       model: () => this.modelItems(),
       source: () => this.sourceItems(),
       sessions: () => this.actions.sessionItems(),
+      search: () => this.searchItems(),
       root: () => this.rootItems(),
     };
     this._modelCache = [];
@@ -37,6 +40,10 @@ export class CommandPalette {
     this._fileCache = [];
     this._fileSeq = 0;
     this._filesLoaded = false;
+    this._searchSeq = 0;
+    this._searchAbort = null;
+    this._searchItems = [];
+    this._searchQuery = '';
   }
 
   isOpen() {
@@ -46,6 +53,9 @@ export class CommandPalette {
   open(mode = 'root') {
     if (!this.isOpen() || !this.previousFocus) {
       this.previousFocus = this.doc.activeElement || null;
+    }
+    if (mode === 'search') {
+      this.resetSearch();
     }
     this.mode = mode;
     this.index = 0;
@@ -79,6 +89,87 @@ export class CommandPalette {
     }
   }
 
+  resetSearch() {
+    this._searchSeq += 1;
+    this._searchAbort?.abort();
+    this._searchAbort = null;
+    this._searchItems = [];
+    this._searchQuery = '';
+  }
+
+  searchItems() {
+    if (!this._searchQuery) {
+      return [
+        {
+          label: '输入关键词、代码符号或报错信息…',
+          hint: '全文检索',
+          run: () => {},
+        },
+      ];
+    }
+    return this._searchItems;
+  }
+
+  async searchGlobal(value) {
+    const q = String(value || '').trim();
+    if (!q) {
+      this.resetSearch();
+      this.render();
+      return;
+    }
+    const seq = ++this._searchSeq;
+    this._searchAbort?.abort();
+    const controller = new AbortController();
+    this._searchAbort = controller;
+    this._searchQuery = q;
+    let data = null;
+    try {
+      data = await this.actions.searchMessages(q, { signal: controller.signal });
+    } catch (err) {
+      if (err?.name !== 'AbortError' && seq === this._searchSeq) {
+        this._searchItems = [
+          { label: '搜索失败，请稍后重试', hint: '', run: () => {} },
+        ];
+        this.render();
+      }
+      return;
+    }
+    if (
+      seq !== this._searchSeq ||
+      this.mode !== 'search' ||
+      !this.isOpen() ||
+      this.els.input.value.trim() !== q
+    ) {
+      return;
+    }
+    const hits = Array.isArray(data?.hits) ? data.hits : [];
+    this._searchItems = this.actions.searchItems(hits, q);
+    if (!this._searchItems.length) {
+      const timedOut = data?.reason === 'timeout';
+      this._searchItems = [
+        {
+          label: timedOut
+            ? '搜索超时，请输入 ≥3 个字或缩小时间/来源范围'
+            : '没有匹配的消息或工具输出',
+          hint: timedOut ? 'timeout' : q,
+          run: () => {},
+        },
+      ];
+    } else if (data?.partial) {
+      this._searchItems.push({
+        label:
+          data?.reason === 'timeout'
+            ? '搜索超时，仅显示近期部分结果，请细化关键词'
+            : '仅显示前 ' + String(hits.length || 50) + ' 条，请细化关键词',
+        hint: 'partial',
+        isNotice: true,
+        run: () => {},
+      });
+    }
+    this.index = 0;
+    this.render();
+  }
+
   modelItems() {
     return this._modelCache.length
       ? this._modelCache
@@ -89,6 +180,8 @@ export class CommandPalette {
     if (!this.isOpen()) {
       return;
     }
+    this._searchSeq += 1;
+    this._searchAbort?.abort();
     this.els.overlay.classList.add('hidden');
     this.actions.onVisibilityChange?.();
     const prev = this.previousFocus;
@@ -168,7 +261,7 @@ export class CommandPalette {
     const builder = this.builders[this.mode] || this.builders.root;
     const query = rawQuery.toLowerCase();
     const all = builder();
-    if (!query) {
+    if (!query || this.mode === 'search') {
       return all;
     }
     return all.filter((it) => {
@@ -222,7 +315,23 @@ export class CommandPalette {
     row.setAttribute('aria-selected', active ? 'true' : 'false');
     const main = this.doc.createElement('span');
     main.className = 'item-main';
-    main.textContent = item.label;
+    if (item.snippet != null) {
+      const title = this.doc.createElement('span');
+      title.className = 'item-search-title';
+      title.textContent = item.label;
+      const snip = this.doc.createElement('span');
+      snip.className = 'item-search-snippet';
+      appendHighlightedText(
+        this.doc,
+        snip,
+        item.snippet,
+        item.hl_start,
+        item.hl_end,
+      );
+      main.append(title, snip);
+    } else {
+      main.textContent = item.label;
+    }
     const hint = this.doc.createElement('span');
     hint.className = 'item-hint';
     hint.textContent = item.hint || '';

@@ -22,7 +22,7 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 THREAD_TITLE_MAX = 20
 THREAD_GROUP_NAME_MAX = 20
 APPROVAL_SCOPES = frozenset(ApprovalScope)
@@ -293,15 +293,25 @@ class WatchEventRecord:
 
 
 @dataclass(frozen=True)
-class TraceHit:
-    """One search hit from Nika's independent FTS5 trace index."""
+class SearchHit:
+    """One redacted message/tool search hit with plain-text highlight bounds."""
 
-    session_id: str
+    doc_id: int
     thread_key: str
-    source: str
+    task_id: str
+    session_id: str
     specialist: str
+    kind: str
+    turn: int
+    step: int
+    event_seq: int
     occurred_at: str
+    truncated: bool
     snippet: str
+    hl_start: int
+    hl_end: int
+    source: str = ""
+    thread_title: str = ""
 
 
 @dataclass(frozen=True)

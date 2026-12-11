@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import re
 import time
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from starlette.requests import Request
@@ -51,6 +54,7 @@ from .http_sse import (
 )
 from .ledger_records import display_thread_title, task_prompt_preview
 from .message_context import sender_kind
+from .search_index import MAX_QUERY_CHARS, SEARCH_KINDS, clean_query
 from .webhook_ingress import (
     _parse_ascii_uint,
     _parse_json_object,
@@ -60,6 +64,8 @@ from .webhook_ingress import (
 from .wish_mode import WISH_SPECIALIST
 
 _MAX_CLIENT_JSON_BYTES = 1_048_576
+_SPECIALIST_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -97,6 +103,20 @@ def _queue_counts(tasks: Sequence[TaskRecord]) -> dict[str, int]:
             key = str(t.specialist)
             counts[key] = counts.get(key, 0) + 1
     return counts
+
+
+
+def _parse_iso_bound(raw: str) -> str | None:
+    text = raw.strip()
+    if not text:
+        return ""
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat()
 
 
 def _thread_wire_dict(row: Any, auto_title: str) -> dict[str, Any]:
@@ -295,6 +315,109 @@ class ClientThreadApi:
                 ],
                 "groups": [_group_wire_dict(g) for g in groups],
             }
+        )
+
+    async def get_search(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse({"hits": [], "partial": False})
+        ledger = deps.ledger
+        qp = request.query_params
+        q = clean_query(qp.get("q") or "")
+        if not q:
+            return JSONResponse({"hits": [], "partial": False})
+        tk = (qp.get("thread_key") or "").strip()
+        if len(tk) > 256:
+            return JSONResponse({"error": "invalid_thread_key"}, status_code=400)
+        if tk:
+            thread = await ledger.get_thread(tk)
+            if thread is None or thread.purged_at is not None:
+                return JSONResponse({"hits": [], "partial": False})
+        specialist = (qp.get("specialist") or "").strip().lower()
+        if specialist and not _SPECIALIST_RE.match(specialist):
+            return JSONResponse({"error": "invalid_specialist"}, status_code=400)
+        kind = (qp.get("kind") or "").strip().lower()
+        if kind and kind not in SEARCH_KINDS:
+            return JSONResponse({"error": "invalid_kind"}, status_code=400)
+        since = _parse_iso_bound(qp.get("from") or "")
+        until = _parse_iso_bound(qp.get("to") or "")
+        if since is None or until is None:
+            return JSONResponse(
+                {"error": "invalid_time_range"}, status_code=400
+            )
+        source = (qp.get("source") or "").strip()[:64] or None
+        match_case = (qp.get("match_case") or "").lower() in ("1", "true")
+        raw_before = (qp.get("before_doc_id") or "").strip()
+        before_doc_id = _parse_ascii_uint(raw_before) if raw_before else None
+        if raw_before and not before_doc_id:
+            return JSONResponse(
+                {"error": "invalid_before_doc_id"}, status_code=400
+            )
+        raw_limit = _parse_ascii_uint(qp.get("limit") or "")
+        cap = 500 if tk else 50
+        limit = min(raw_limit, cap) if raw_limit else min(50, cap)
+        try:
+            if await ledger.search_backlog_size() < 2000:
+                await ledger.index_search_backlog(max_rows=150)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Pre-search catch-up skipped: %s", exc)
+        hits, partial, reason = await ledger.search_messages(
+            q[:MAX_QUERY_CHARS],
+            thread_key=tk or None,
+            specialist=specialist or None,
+            source=source,
+            kind=kind or None,
+            since=since or None,
+            until=until or None,
+            match_case=match_case,
+            before_doc_id=before_doc_id,
+            limit=limit,
+            with_reason=True,
+        )
+        keys = list(dict.fromkeys(h.thread_key for h in hits))
+        threads = await ledger.get_threads_by_keys(keys)
+        prompts = await ledger.first_prompts_for_threads(
+            [
+                k
+                for k in keys
+                if k in threads and not threads[k].custom_title
+            ]
+        )
+        payload = []
+        for h in hits:
+            th = threads.get(h.thread_key)
+            if th is None or th.purged_at is not None:
+                continue
+            title = (
+                display_thread_title(th, prompts.get(h.thread_key, ""))
+                if th is not None
+                else ""
+            ) or h.thread_key
+            payload.append(
+                {
+                    "doc_id": h.doc_id,
+                    "thread_key": h.thread_key,
+                    "thread_title": title,
+                    "task_id": h.task_id,
+                    "session_id": h.session_id,
+                    "specialist": h.specialist,
+                    "kind": h.kind,
+                    "turn": h.turn,
+                    "step": h.step,
+                    "event_seq": h.event_seq,
+                    "occurred_at": h.occurred_at,
+                    "truncated": h.truncated,
+                    "snippet": h.snippet,
+                    "hl_start": h.hl_start,
+                    "hl_end": h.hl_end,
+                }
+            )
+        return JSONResponse(
+            {"hits": payload, "partial": partial, "reason": reason},
+            headers={"Cache-Control": CACHE_NO_CACHE},
         )
 
     def _history_cache_headers(
@@ -894,6 +1017,7 @@ class ClientThreadApi:
 
     def routes(self) -> list[Route]:
         return [
+            Route("/api/search", self.get_search, methods=["GET"]),
             Route("/api/threads", self.list_threads, methods=["GET"]),
             Route(
                 "/api/threads/{thread_key:path}/history",

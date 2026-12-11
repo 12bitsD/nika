@@ -21,7 +21,9 @@ from nextloop import (
 from support import (
     REPO_ROOT,
     IntegrationStack,
+    chat_message_payload,
     integration_stack,
+    record_session_turn,
     write_minimal_config,
 )
 
@@ -215,30 +217,53 @@ async def test_card_ingress_initializes_focus_and_appends_turn_task(
 async def test_trace_fts_retains_previous_turns_on_shared_session(
     tmp_path: Path,
 ) -> None:
-    ledger = NikaLedger(tmp_path / "fts.db")
+    db_path = tmp_path / "fts.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
     try:
-        for tid, token in (("t1", "alpha_token"), ("t2", "beta_token")):
-            await ledger.upsert_trace_fts(
-                task_id=tid,
-                session_id="sess_shared",
-                thread_key="web:fts_card",
-                source="web",
-                specialist="coder",
-                content=f"USER: {token}\nAGENT: reply",
+        sid = ""
+        for turn, token in ((1, "alpha_token"), (2, "beta_token")):
+            dec = await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"web:fts_{turn}",
+                    source="web",
+                    thread_key="web:fts_card",
+                    prompt=f"USER: {token}",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
             )
-        await ledger.upsert_trace_fts(
-            task_id="t2",
-            session_id="sess_shared",
-            thread_key="web:fts_card",
-            source="web",
-            specialist="coder",
-            content="USER: beta_token\nAGENT: reply",
-        )
-        hits_a = await ledger.search_trace_fts("alpha_token")
-        hits_b = await ledger.search_trace_fts("beta_token")
-        assert len(hits_a) == 1 and "[alpha_token]" in hits_a[0].snippet
-        assert len(hits_b) == 1 and "[beta_token]" in hits_b[0].snippet
+            assert dec.task is not None
+            sid = dec.task.session_id
+            await ledger.settle_delivered(dec.task.task_id, f"fm_{turn}", "reply")
+            await record_session_turn(
+                store,
+                sid,
+                turn,
+                [
+                    (
+                        EventType.USER_MESSAGE,
+                        0,
+                        chat_message_payload("user", f"USER: {token}"),
+                    ),
+                    (
+                        EventType.ASSISTANT_MESSAGE,
+                        1,
+                        chat_message_payload("assistant", "AGENT: reply"),
+                    ),
+                ],
+                input_id=f"web:fts_{turn}",
+                input_content=f"USER: {token}",
+            )
+        for _ in range(3):
+            await ledger.index_search_backlog()
+        hits_a, _ = await ledger.search_messages("alpha_token")
+        hits_b, _ = await ledger.search_messages("beta_token")
+        assert len(hits_a) == 1 and "alpha_token" in hits_a[0].snippet
+        assert len(hits_b) == 1 and "beta_token" in hits_b[0].snippet
+        assert hits_a[0].session_id == sid == hits_b[0].session_id
+        assert hits_a[0].task_id != hits_b[0].task_id
     finally:
+        store.close()
         await ledger.close()
 
 

@@ -2,6 +2,7 @@ import { isImeComposing } from './controls.js';
 import { IDS, STORAGE_KEYS, writeText } from './store.js';
 
 const SEARCH_DEBOUNCE_MS = 150;
+const GLOBAL_SEARCH_DEBOUNCE_MS = 200;
 
 function collectPastedFiles(clipboardData) {
   const files = [];
@@ -181,6 +182,22 @@ function bindPaletteInput(palette, actions) {
   let timer = null;
   palette.els.input.addEventListener('input', () => {
     palette.index = 0;
+    if (palette.mode === 'search') {
+      if (!palette.els.input.value.trim()) {
+        palette.resetSearch();
+      }
+      palette.render();
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      timer = setTimeout(() => {
+        timer = null;
+        if (palette.isOpen() && palette.mode === 'search') {
+          void palette.searchGlobal(palette.els.input.value);
+        }
+      }, GLOBAL_SEARCH_DEBOUNCE_MS);
+      return;
+    }
     palette.render();
     if (timer !== null) {
       clearTimeout(timer);

@@ -502,6 +502,49 @@ async def seed_crash_states(
     return (pend_id, mid_id, d_q.task.task_id)
 
 
+
+def chat_message_payload(role: str, content: str) -> dict[str, Any]:
+    return {
+        "message": {
+            "role": role,
+            "content": content,
+            "name": None,
+            "tool_call_id": None,
+            "tool_calls": [],
+            "provider_data": {},
+        }
+    }
+
+
+async def record_session_turn(
+    store: SQLiteEventStore,
+    session_id: str,
+    turn: int,
+    events: Sequence[tuple[EventType, int, Mapping[str, Any]]],
+    *,
+    input_id: str = "",
+    input_content: str = "",
+) -> None:
+    """Append real nextloop session_events for one turn."""
+    epoch, seq, _ = await store.attach_writer(session_id, force=True)
+    batch: list[NewEvent] = []
+    if input_id or input_content:
+        batch.append(
+            NewEvent(
+                EventType.INPUT_ACCEPTED,
+                turn,
+                0,
+                payload={"input_id": input_id, "content": input_content},
+            )
+        )
+    for event_type, step, payload in events:
+        batch.append(
+            NewEvent(event_type, turn, step, payload=dict(payload))
+        )
+    if batch:
+        await store.append(session_id, epoch, seq + 1, batch)
+
+
 async def seed_dreamed_db(db_path: Path, event_id: str) -> str:
     ledger = NikaLedger(db_path)
     try:
@@ -572,8 +615,13 @@ class FakeEl {
   setAttribute(k, v) { this.attrs[k] = String(v); this[k] = String(v); }
   getAttribute(k) { return this.attrs[k] ?? this[k] ?? null; }
   append(...nodes) {
-    for (const n of nodes) { n.parentNode = this; this.children.push(n); }
+    for (const n of nodes) {
+      if (n && n.nodeType === 11) { this.append(...n.children); continue; }
+      if (n && typeof n === 'object') { n.parentNode = this; this.children.push(n); }
+      else { this.children.push(new FakeText(n)); }
+    }
   }
+
   appendChild(n) { this.append(n); return n; }
   insertBefore(n, ref) {
     const i = this.children.indexOf(ref);
@@ -594,6 +642,16 @@ class FakeEl {
   }
   replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
   remove() { if (this.parentNode) { this.parentNode.removeChild(this); } }
+  normalize() {
+    const merged = [];
+    for (const c of this.children) {
+      const prev = merged[merged.length - 1];
+      if (c.nodeType === 3 && prev && prev.nodeType === 3) {
+        prev.nodeValue += c.nodeValue;
+      } else { merged.push(c); }
+    }
+    this.children = merged;
+  }
   addEventListener(t, fn) { this.listeners[t] = fn; }
   focus() { fakeDoc.activeElement = this; }
   select() {}
@@ -618,8 +676,8 @@ class FakeEl {
     const isCls = sel.startsWith('.');
     const key = isCls ? sel.slice(1) : sel.toUpperCase();
     const walk = (el) => {
-      for (const c of el.children) {
-        const hit = isCls ? c.classList.contains(key) : c.tagName === key;
+      for (const c of el.children || []) {
+        const hit = isCls && c.classList ? c.classList.contains(key) : c.tagName === key;
         if (hit) { out.push(c); }
         walk(c);
       }
@@ -629,10 +687,43 @@ class FakeEl {
   }
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
 }
+class FakeText {
+  constructor(v) { this.nodeType = 3; this.nodeValue = String(v); this.parentNode = null; }
+  get textContent() { return this.nodeValue; }
+  get innerHTML() { return this.nodeValue.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+}
+class FakeFragment {
+  constructor() { this.nodeType = 11; this.children = []; }
+  appendChild(n) { n.parentNode = this; this.children.push(n); return n; }
+}
+const origReplaceChild = FakeEl.prototype.replaceChild;
+FakeEl.prototype.replaceChild = function (n, old) {
+  if (n && n.nodeType === 11) {
+    const i = this.children.indexOf(old);
+    for (const c of n.children) { c.parentNode = this; }
+    this.children.splice(i < 0 ? this.children.length : i, 1, ...n.children);
+    old.parentNode = null;
+    return old;
+  }
+  return origReplaceChild.call(this, n, old);
+};
 const els = {};
 const fakeDoc = {
   activeElement: null,
   createElement: (t) => new FakeEl(t),
+  createTextNode: (v) => new FakeText(v),
+  createDocumentFragment: () => new FakeFragment(),
+  createTreeWalker: (root) => {
+    const nodes = [];
+    const walk = (el) => {
+      for (const c of el.children || []) {
+        if (c.nodeType === 3) { nodes.push(c); } else { walk(c); }
+      }
+    };
+    walk(root);
+    let idx = -1;
+    return { nextNode: () => { idx += 1; return nodes[idx] || null; } };
+  },
   getElementById: (id) => els[id] || (els[id] = Object.assign(new FakeEl('div'), { id })),
   querySelectorAll: () => [],
 };

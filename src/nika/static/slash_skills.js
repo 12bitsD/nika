@@ -16,6 +16,7 @@ export const RESERVED_SLASH_NAMES = new Set([
   'sessions',
   'dashboard',
   'files',
+  'search',
 ]);
 
 export class SlashSkillCatalog {
