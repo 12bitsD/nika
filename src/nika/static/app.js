@@ -98,6 +98,12 @@ class NikaApp {
       onApproval: (approval) => showApprovalUi(doc, approval),
       onRetry: () => this.actions.runControl({ action: 'retry' }, '重试'),
       onFork: (taskId) => this.nav.forkThread(this.nav.curThread, taskId),
+      onRegenerate: (taskId, model) =>
+        this.nav.regenerateTurn(this.nav.curThread, taskId, model),
+      onFetchTaskPrompt: (taskId) =>
+        this.nav.fetchTaskPrompt(this.nav.curThread, taskId),
+      onFetchModels: (spec) =>
+        this.nav.fetchAvailableModels(this.nav.curThread, spec),
       onResume: () => this.actions.runControl({ action: 'resume' }, '续跑'),
       onSettled: () => {
         this.slashSkills?.invalidate();

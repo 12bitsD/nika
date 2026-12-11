@@ -305,6 +305,10 @@ export class FeedView {
     view.steps.onPreserveAnchor = view.onPreserveAnchor;
     view.onMediaLoad = (img, prevH) => this.handleImageLoad(img, prevH);
     view.onFork = (taskId) => this.hooks.onFork?.(taskId);
+    view.onRegenerate = (taskId, model) =>
+      this.hooks.onRegenerate?.(taskId, model);
+    view.onFetchPrompt = (taskId) => this.hooks.onFetchTaskPrompt?.(taskId);
+    view.onFetchModels = (spec) => this.hooks.onFetchModels?.(spec);
     view.onOpenAttachment = (att) =>
       this.hooks.codeActions?.onOpenAttachment?.(att);
     view.onWaitingTick = (elapsed) => {
@@ -636,6 +640,8 @@ export class FeedView {
       turn,
     );
     view.createdAt = turn.created_at || '';
+    view.isTopLevel = turn.kind === 'ingress' && !turn.parent_task_id;
+    view.promptTruncated = Boolean(turn.prompt_truncated);
     if (this.isStructuredDispatch(turn)) {
       view.updateDispatch(
         {
@@ -656,7 +662,6 @@ export class FeedView {
         origin: this.originForKind(turn.kind, turn),
       });
     }
-    view.isTopLevel = turn.kind === 'ingress';
     if (view.isTopLevel && turn.status && !ACTIVE_STATUSES.has(turn.status)) {
       view.markSettled();
     }
@@ -687,8 +692,9 @@ export class FeedView {
     const p = ev.payload || {};
     const view = this.ensureEventTurn(ev);
     if (p.kind) {
-      view.isTopLevel = p.kind === 'ingress';
+      view.isTopLevel = p.kind === 'ingress' && !p.parent_task_id;
     }
+    view.promptTruncated = Boolean(p.prompt_truncated);
     view.setCreatedAt(p.created_at || ev.created_at);
     if (this.isStructuredDispatch(p)) {
       view.updateDispatch(

@@ -640,6 +640,7 @@ class RoutingModelProvider:
         self._daily_warn_usd = daily_warn_usd
         self._budget_alert = budget_alert
         self._extra_parameters = dict(extra_parameters or {})
+        self._model_pinned = False
         self._param_overlays: OrderedDict[Any, ModelProvider] = OrderedDict()
         self._param_overlay_sources: dict[Any, ModelProvider] = {}
         self._alerted_day: list[str] = [""]
@@ -716,6 +717,28 @@ class RoutingModelProvider:
             _graph=self._graph,
         )
         cloned._alerted_day = self._alerted_day
+        cloned._model_pinned = self._model_pinned
+        return cloned
+
+    def with_model(self, alias: str) -> RoutingModelProvider:
+        """Pin one turn to alias without touching persisted route overrides."""
+        cleaned = alias.strip()
+        if cleaned not in self._backends:
+            raise ValueError(f"unknown or unconfigured model alias '{alias}'")
+        cloned = RoutingModelProvider(
+            models=self._models,
+            backends=self._backends,
+            specialist=self._specialist,
+            model_alias=cleaned,
+            usage_recorder=self._usage_recorder,
+            daily_warn_usd=self._daily_warn_usd,
+            budget_alert=self._budget_alert,
+            route_store=None,
+            extra_parameters=self._extra_parameters,
+            _graph=self._graph,
+        )
+        cloned._alerted_day = self._alerted_day
+        cloned._model_pinned = True
         return cloned
 
     def with_parameters(
@@ -736,6 +759,7 @@ class RoutingModelProvider:
             _graph=self._graph,
         )
         cloned._alerted_day = self._alerted_day
+        cloned._model_pinned = self._model_pinned
         return cloned
 
     async def close_overlays(self) -> None:
@@ -748,6 +772,8 @@ class RoutingModelProvider:
 
     def current_alias(self) -> str:
         """Resolve the effective alias, honoring live /model overrides."""
+        if self._model_pinned:
+            return self._model_alias
         if self._route_store is not None:
             override = self._route_store.get(self._specialist)
             if override in self._backends:
