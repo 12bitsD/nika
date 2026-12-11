@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any, cast
 
 from .proc import run_bounded_process
+from .workspace import HAS_NOFOLLOW_DIR_FD as _HAS_NOFOLLOW_DIR_FD
+from .workspace import resolve_dir_nofollow
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_WINDOW_BYTES = 128 * 1024
@@ -41,11 +43,6 @@ _DIR_FLAGS = (
 )
 _FILE_FLAGS = (
     os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-)
-_HAS_NOFOLLOW_DIR_FD = (
-    os.open in os.supports_dir_fd
-    and hasattr(os, "O_DIRECTORY")
-    and hasattr(os, "O_NOFOLLOW")
 )
 _MUTATING_TOOLS = frozenset({"write", "edit", "batch_edit"})
 
@@ -293,16 +290,10 @@ def normalize_rel_path(raw: str, *, allow_empty: bool = False) -> str:
 
 
 def _direct_dir(anchor_root: Path, parts: Sequence[str]) -> Path:
-    current = anchor_root
-    for seg in parts:
-        candidate = current / seg
-        st = os.lstat(candidate)
-        if stat.S_ISLNK(st.st_mode):
-            raise OSError(errno.ELOOP, "Symlink component denied", str(candidate))
-        if not stat.S_ISDIR(st.st_mode):
-            raise OSError(errno.ENOTDIR, "Not a directory", str(candidate))
-        current = candidate
-    return current
+    try:
+        return resolve_dir_nofollow(anchor_root, parts)
+    except PermissionError:
+        raise OSError(errno.ELOOP, "Symlink component denied") from None
 
 
 @contextmanager
