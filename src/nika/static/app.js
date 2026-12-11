@@ -16,6 +16,7 @@ import { FindBar } from './find_bar.js';
 import { hydrateIcons, setIconText } from './icons.js';
 import { ImSettingsController, switchSettingsTab } from './im_settings.js';
 import { ModelSettingsController } from './model_settings.js';
+import { PluginSettingsController } from './plugin_settings.js';
 import { SkillSettingsController } from './skill_settings.js';
 import { SlashSkillCatalog, isSlashQuery } from './slash_skills.js';
 import { CommandPalette } from './palette.js';
@@ -314,6 +315,9 @@ class NikaApp {
       api: this.api,
       onChanged: () => this.slashSkills?.invalidate(),
     });
+    this.pluginSettings = new PluginSettingsController(this.doc, {}, {
+      api: this.api,
+    });
     this.modelSettings = new ModelSettingsController(this.doc, {}, {
       api: this.api,
       onTabChange: (tab) => {
@@ -525,6 +529,12 @@ class NikaApp {
       this.modelSettings.els.overlay.classList.remove('hidden');
       this.syncInert();
       void this.skillSettings.load();
+      return;
+    }
+    if (tab === 'plugins') {
+      switchSettingsTab(this.doc, 'plugins');
+      this.modelSettings.els.overlay.classList.remove('hidden');
+      void this.pluginSettings.load();
       return;
     }
     void this.modelSettings.open('model');
