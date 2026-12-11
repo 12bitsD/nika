@@ -1,5 +1,6 @@
 import { isImeComposing } from './controls.js';
 import { buildFilePaletteItems } from './palette_items.js';
+import { isSlashQuery, matchSlashEntries } from './slash_skills.js';
 import { AGENTS, SOURCES, THEMES } from './store.js';
 
 const PLACEHOLDERS = {
@@ -283,16 +284,15 @@ export class CommandPalette {
   }
 
   updateSlash(value) {
-    const isCommand =
-      value.startsWith('/') && !value.includes('\n') && !value.includes(' ');
-    if (!isCommand) {
+    if (!isSlashQuery(value)) {
       this.hideSlash();
       return;
     }
-    const prefix = value.trim();
-    this.slashMatches = this.actions
-      .slashCommands()
-      .filter((c) => c.cmd.startsWith(prefix));
+    this.slashMatches = matchSlashEntries(
+      value,
+      this.actions.slashCommands(),
+      this.actions.slashSkills?.() || [],
+    );
     this.slashIndex = 0;
     this.renderSlash();
   }
@@ -305,7 +305,16 @@ export class CommandPalette {
       return;
     }
     menu.innerHTML = '';
+    let lastSection = '';
+    let activeRow = null;
     this.slashMatches.forEach((c, i) => {
+      if (c.section && c.section !== lastSection) {
+        const head = this.doc.createElement('div');
+        head.className = 'palette-section';
+        head.textContent = c.section;
+        menu.appendChild(head);
+        lastSection = c.section;
+      }
       const active = i === this.slashIndex;
       const row = this.doc.createElement('div');
       row.id = 'slash-opt-' + String(i);
@@ -317,18 +326,23 @@ export class CommandPalette {
       cmd.textContent = c.cmd;
       const desc = this.doc.createElement('span');
       desc.className = 'muted';
-      desc.textContent = c.desc;
+      desc.textContent = c.desc || '';
+      desc.title = c.desc || '';
       row.append(cmd, desc);
       row.onmousedown = (e) => {
         e.preventDefault();
         this.pickSlash(i);
       };
       menu.appendChild(row);
+      if (active) {
+        activeRow = row;
+      }
     });
     menu.classList.remove('hidden');
     input?.setAttribute('aria-expanded', 'true');
     const activeId = 'slash-opt-' + String(this.slashIndex);
     input?.setAttribute('aria-activedescendant', activeId);
+    activeRow?.scrollIntoView?.({ block: 'nearest' });
   }
 
   hideSlash() {
@@ -344,6 +358,11 @@ export class CommandPalette {
     if (!command) {
       return;
     }
+    if (command.kind === 'skill' && this.actions.fillComposer) {
+      this.hideSlash();
+      this.actions.fillComposer(command.cmd + ' ');
+      return;
+    }
     this.actions.clearComposer();
     command.run();
   }
@@ -355,11 +374,25 @@ export class CommandPalette {
   }
 
   handleSlashKey(event) {
-    if (!this.slashMatches.length) {
+    if (isImeComposing(event) || !this.slashMatches.length) {
       return false;
     }
     const key = event.key;
-    const enter = key === 'Enter' && !event.shiftKey && !isImeComposing(event);
+    if (key === 'Tab' && event.shiftKey) {
+      this.hideSlash();
+      return false;
+    }
+    if (key === 'Enter' && !event.shiftKey) {
+      const current = this.slashMatches[this.slashIndex];
+      const value = this.doc.getElementById('msgInput')?.value?.trim();
+      if (current?.kind === 'skill' && value === current.cmd) {
+        this.hideSlash();
+        return false;
+      }
+      event.preventDefault();
+      this.pickSlash(this.slashIndex);
+      return true;
+    }
     const actions = {
       ArrowDown: () => this.moveSlash(1),
       ArrowUp: () => this.moveSlash(-1),
@@ -369,11 +402,6 @@ export class CommandPalette {
         this.hideSlash();
       },
     };
-    if (enter) {
-      event.preventDefault();
-      this.pickSlash(this.slashIndex);
-      return true;
-    }
     const fn = actions[key];
     if (!fn) {
       return false;

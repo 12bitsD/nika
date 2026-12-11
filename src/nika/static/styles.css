@@ -1055,7 +1055,8 @@ button.status-chip:hover, label.status-chip:hover { background: var(--surface); 
 }
 .slash-item { padding: 8px 12px; display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 12.5px; border-radius: var(--radius-sm); cursor: pointer; color: var(--fg-dim); }
 .slash-item.active { background: var(--surface-2); color: var(--fg); }
-.slash-item .cmd { color: var(--accent); font-family: var(--font-mono); font-weight: 600; }
+.slash-item .cmd { color: var(--accent); font-family: var(--font-mono); font-weight: 600; flex-shrink: 0; }
+.slash-item .muted { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .palette-overlay {
   position: fixed;
   inset: 0;
