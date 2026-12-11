@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import weakref
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -46,6 +48,7 @@ from nika.models import (
     VisionModelProvider,
     _build_backend,
     _default_provider_factory,
+    _default_remote_fetcher,
     overlay_backend_params,
 )
 
@@ -1712,3 +1715,321 @@ def test_loop_output_reserve_scales_modestly_and_shared_validator() -> None:
     for bad in (True, False, 0, -4, 1.5, "abc"):
         with pytest.raises(ValueError, match="max_output_tokens"):
             normalize_max_output_tokens(bad)
+
+
+async def test_explicit_cap_not_suppressed_by_guessed_learned_limit() -> None:
+    sent: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cap = int(json.loads(request.content)["max_tokens"])
+        sent.append(cap)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_openai_sse([_openai_chunk({"content": "ok"}, "stop")]),
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        entry = ProviderEntry(
+            name="oai",
+            protocol="openai",
+            base_url="https://oai.example.com/v1",
+            api_key_env="TEST_KEY",
+            parameters={"max_tokens": 16_000},
+        )
+        model = ModelEntry(
+            alias="m", provider="oai", model_id="m", context_window=200_000
+        )
+        backend = _default_provider_factory(entry, model, "k")
+        assert isinstance(backend, OpenAIProvider)
+        backend._clients._external = client
+        router = RoutingModelProvider(
+            models={"m": model},
+            backends={"m": backend},
+            providers={"oai": entry},
+            model_alias="m",
+        )
+        key = ("openai", entry.base_url, "m")
+        router._graph.learned_output_limits[key] = ("max_tokens", 2048)
+        try:
+            res = await router.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+            assert res.content == "ok"
+            assert sent == [16_000]
+        finally:
+            await router.close()
+    gc.collect()
+    await asyncio.sleep(0.05)
+    gc.collect()
+    await asyncio.sleep(0)
+
+
+async def test_guessed_learned_limit_expires_but_explicit_persists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [1_000.0]
+    monkeypatch.setattr(
+        "nika.models.time", SimpleNamespace(monotonic=lambda: now[0])
+    )
+    sent: list[int] = []
+    mode = "guessed"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cap = int(json.loads(request.content)["max_tokens"])
+        sent.append(cap)
+        if mode == "guessed":
+            return httpx.Response(
+                400,
+                json={"error": {"message": "max_tokens is too large"}},
+            )
+        if mode == "explicit" and cap > 8192:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "max_tokens > 8192"}},
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_openai_sse([_openai_chunk({"content": "ok"}, "stop")]),
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        entry = ProviderEntry(
+            name="oai",
+            protocol="openai",
+            base_url="https://oai.example.com/v1",
+            api_key_env="TEST_KEY",
+        )
+        model = ModelEntry(
+            alias="m", provider="oai", model_id="m", context_window=200_000
+        )
+        backend = _default_provider_factory(entry, model, "k")
+        assert isinstance(backend, OpenAIProvider)
+        backend._clients._external = client
+        router = RoutingModelProvider(
+            models={"m": model},
+            backends={"m": backend},
+            providers={"oai": entry},
+            model_alias="m",
+        )
+        key = ("openai", entry.base_url, "m")
+        try:
+            with pytest.raises(ProviderError):
+                await router.complete(
+                    _text_request(), attempt=1, cancel=asyncio.Event()
+                )
+            assert sent == [50_000, 25_000]
+            assert router._graph.learned_output_limits[key] == (
+                "max_tokens",
+                12_500,
+            )
+            # Within 30 min the guessed cap is reused.
+            now[0] += 600
+            with pytest.raises(ProviderError):
+                await router.complete(
+                    _text_request(), attempt=1, cancel=asyncio.Event()
+                )
+            assert sent[2] == 12_500
+            # After 30 min since the last guessed learning, relearn default.
+            now[0] += 1_801
+            mode = "ok"
+            res = await router.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+            assert res.content == "ok"
+            assert sent[-1] == 50_000
+            assert key not in router._graph.learned_output_limits
+
+            # Explicitly parsed numeric caps stay valid beyond 30 min.
+            mode = "explicit"
+            await router.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+            assert router._graph.learned_output_limits[key] == (
+                "max_tokens",
+                8192,
+            )
+            now[0] += 86_400
+            await router.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+            assert sent[-1] == 8192
+        finally:
+            await router.close()
+    gc.collect()
+    await asyncio.sleep(0.05)
+    gc.collect()
+    await asyncio.sleep(0)
+
+
+class _SlotOpenAIProvider(OpenAIProvider):
+    pass
+
+
+async def test_param_overlay_cache_pins_backend_against_id_reuse() -> None:
+    entry = ProviderEntry(
+        name="oai",
+        protocol="openai",
+        base_url="https://one.example/v1",
+        api_key_env="TEST_KEY",
+    )
+    model = ModelEntry(alias="m", provider="oai", model_id="m")
+    base = _default_provider_factory(entry, model, "k")
+    router = RoutingModelProvider(
+        models={"m": model},
+        backends={"m": base},
+        providers={"oai": entry},
+        model_alias="m",
+    )
+    try:
+        b1 = _SlotOpenAIProvider(
+            model_id="m",
+            base_url="https://one.example/v1",
+            api_key="k1",
+            default_parameters={"temperature": 0.1},
+        )
+        ref = weakref.ref(b1)
+        old_id = id(b1)
+        overlay1 = router._target_with_params(b1, {"max_tokens": 4096})
+        assert overlay1 is not b1
+        del b1
+        gc.collect()
+
+        candidates: list[_SlotOpenAIProvider] = []
+        b2: _SlotOpenAIProvider | None = None
+        if ref() is None:
+            for _ in range(64):
+                cand = _SlotOpenAIProvider(
+                    model_id="m",
+                    base_url="https://two.example/v2",
+                    api_key="k2",
+                    default_parameters={"temperature": 0.9},
+                )
+                candidates.append(cand)
+                if id(cand) == old_id:
+                    b2 = cand
+                    break
+            assert b2 is not None, "expected CPython slot reuse when unpinned"
+        else:
+            b2 = _SlotOpenAIProvider(
+                model_id="m",
+                base_url="https://two.example/v2",
+                api_key="k2",
+                default_parameters={"temperature": 0.9},
+            )
+            candidates.append(b2)
+            assert id(b2) != old_id
+
+        out = router._target_with_params(b2, {"max_tokens": 4096})
+        assert isinstance(out, OpenAIProvider)
+        assert out.base_url == "https://two.example/v2"
+        assert out.default_parameters["temperature"] == 0.9
+        assert ref() is not None
+        await router.close_overlays()
+        gc.collect()
+        assert ref() is None
+    finally:
+        await router.close()
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://gw.example.com/v1/responses",
+        "https://gw.example.com/v1/responses/",
+        "https://gw.example.com/v1/",
+    ],
+)
+async def test_remote_fetcher_strips_responses_suffix(base_url: str) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"data": [{"id": "m1"}]})
+
+    transport = httpx.MockTransport(handler)
+
+    def factory(**kwargs: Any) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport, **kwargs)
+
+    entry = ProviderEntry(
+        name="resp",
+        protocol="openai-responses",
+        base_url=base_url,
+        api_key_env="TEST_KEY",
+    )
+    models = await _default_remote_fetcher(entry, "k", client_factory=factory)
+    assert models == ["m1"]
+    assert seen == ["https://gw.example.com/v1/models"]
+
+
+@pytest.mark.parametrize(
+    "hint",
+    ["out of memory", "oom", "busy", "try again"],
+)
+@pytest.mark.parametrize("explicit_msg", [False, True])
+async def test_temporary_engine_400_hints_never_poison_learned_cap(
+    hint: str, explicit_msg: bool
+) -> None:
+    sent: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cap = int(json.loads(request.content)["max_tokens"])
+        sent.append(cap)
+        msg = (
+            f"max_tokens must be at most 4096 ({hint})"
+            if explicit_msg
+            else f"Engine error ({hint}): max_tokens rejected"
+        )
+        if cap > 4096:
+            return httpx.Response(400, json={"error": {"message": msg}})
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_openai_sse([_openai_chunk({"content": "ok"}, "stop")]),
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        entry = ProviderEntry(
+            name="oai",
+            protocol="openai",
+            base_url="https://oai.example.com/v1",
+            api_key_env="TEST_KEY",
+        )
+        model = ModelEntry(
+            alias="m", provider="oai", model_id="m", context_window=128_000
+        )
+        backend = _default_provider_factory(entry, model, "k")
+        assert isinstance(backend, OpenAIProvider)
+        backend._clients._external = client
+        router = RoutingModelProvider(
+            models={"m": model},
+            backends={"m": backend},
+            providers={"oai": entry},
+            model_alias="m",
+        )
+        try:
+            if explicit_msg:
+                res = await router.complete(
+                    _text_request(), attempt=1, cancel=asyncio.Event()
+                )
+                assert res.content == "ok"
+            else:
+                with pytest.raises(ProviderError):
+                    await router.complete(
+                        _text_request(), attempt=1, cancel=asyncio.Event()
+                    )
+            assert router._graph.learned_output_limits == {}
+        finally:
+            await router.close()
+    gc.collect()
+    await asyncio.sleep(0.05)
+    gc.collect()
+    await asyncio.sleep(0)

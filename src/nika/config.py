@@ -336,6 +336,14 @@ def _parse_runtime(raw: Mapping[str, Any]) -> RuntimePathsConfig:
     )
 
 
+def canonical_protocol(raw: str) -> str:
+    """Normalize provider protocol aliases to their canonical wire name."""
+    proto = raw.strip().lower()
+    if proto in ("openai-responses", "responses"):
+        return "openai-responses"
+    return proto
+
+
 def _provider_parameters(cfg: Mapping[str, Any]) -> dict[str, Any]:
     raw = cfg.get("parameters", cfg.get("default_parameters", {}))
     return dict(raw) if isinstance(raw, Mapping) else {}
@@ -346,7 +354,7 @@ def _parse_providers(raw: Mapping[str, Any]) -> dict[str, ProviderEntry]:
     return {
         str(name): ProviderEntry(
             name=str(name),
-            protocol=_s(cfg, "protocol", d.protocol).lower(),
+            protocol=canonical_protocol(_s(cfg, "protocol", d.protocol)),
             base_url=_s(cfg, "base_url", d.base_url),
             api_key_env=_s(cfg, "api_key_env", d.api_key_env),
             timeout_seconds=float(
