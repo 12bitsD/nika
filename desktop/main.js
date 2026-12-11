@@ -11,6 +11,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 
 const smokeTest = process.argv.includes('--smoke-test');
 app.disableHardwareAcceleration();
@@ -248,8 +249,9 @@ function createWindow() {
     }
     return { action: 'deny' };
   });
+  const loadingUrl = pathToFileURL(path.join(__dirname, 'loading.html')).href;
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (isNikaUrl(url) || url.startsWith('file://')) return;
+    if (isNikaUrl(url) || url === loadingUrl) return;
     event.preventDefault();
     if (url.startsWith('https://') || url.startsWith('http://')) {
       void shell.openExternal(url);

@@ -85,17 +85,25 @@ async def _wait_stop_signal() -> None:
     stop_ev = asyncio.Event()
     loop = asyncio.get_running_loop()
     registered: list[signal.Signals] = []
+    prior_sigint: Any = None
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop_ev.set)
         except NotImplementedError:
             continue
         registered.append(sig)
+    if signal.SIGINT not in registered:
+        prior_sigint = signal.getsignal(signal.SIGINT)
+        signal.signal(
+            signal.SIGINT, lambda *_: loop.call_soon_threadsafe(stop_ev.set)
+        )
     try:
         await stop_ev.wait()
     finally:
         for sig in registered:
             loop.remove_signal_handler(sig)
+        if prior_sigint is not None:
+            signal.signal(signal.SIGINT, prior_sigint)
 
 
 def _memory_git_head(mem_dir: Path | None) -> str:
@@ -236,7 +244,11 @@ async def _stop_serve_background(
     for bg in bg_all:
         if bg is not None:
             bg.cancel()
-    bg_tasks = [t for t in bg_all if t is not None]
+    bg_tasks = [
+        t
+        for t in bg_all
+        if t is not None
+    ]
     if bg_tasks:
         await asyncio.gather(*bg_tasks, return_exceptions=True)
     if resources.ws_bridge is not None:
