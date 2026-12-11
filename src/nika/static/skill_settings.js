@@ -66,6 +66,7 @@ export class SkillSettingsController {
     }
     this.render(data);
     this.setStatus('已更新，下一轮对话生效。');
+    this.hooks.onChanged?.();
   }
 
   renderRoleCheckbox(skill, role) {

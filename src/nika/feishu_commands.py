@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Mapping
 from typing import Any, Protocol
@@ -10,6 +11,7 @@ from .contracts import ControlAction, ControlActionKind
 from .ledger_records import display_thread_title
 from .plan_mode import invalidate_plan_cache
 from .progress import SPECIALIST_LABELS, specialist_label
+from .scheduler import _RESERVED_SLASH_NAMES
 from .wish_mode import WISH_SPECIALIST, WISH_USAGE_TEXT
 
 HELP_TEXT = (
@@ -26,10 +28,12 @@ HELP_TEXT = (
     "- `/rename [名称]`：查看或重命名当前会话（20 字以内）\n"
     "- `/set-home [off]`：把当前会话设为定时任务与提醒的默认投递口\n"
     "- `/plan [on|off]`：切换计划模式（只读规划，批准后开始执行）\n"
+    "- `/<技能名> [参数]`：调用技能（如 `/wiki 部署手册`、`/feishu_doc 总结这篇`）\n"
     "- `/archive`：归档当前话题\n"
     "- `/help`：查看本帮助"
 )
 _FILE_PATH_RE = re.compile(r"^/[^/\s]+\.[A-Za-z0-9]+$")
+_SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
 
 class SlashControlTarget(Protocol):
@@ -362,6 +366,7 @@ async def handle_feishu_slash_command(
     ledger: Any = None,
     im_settings_store: Any = None,
     chat_id: str = "",
+    skill_admin: Any = None,
 ) -> str | None:
     """Return a user-facing reply for handled slash commands, else None."""
     if not cleaned_text.startswith("/"):
@@ -390,4 +395,33 @@ async def handle_feishu_slash_command(
         return local
     if name == "/model":
         return await _cmd_model(arg, thread_key, scheduler, ledger)
+    skill_name = name[1:]
+    if (
+        skill_admin is not None
+        and skill_name not in _RESERVED_SLASH_NAMES
+        and _SKILL_NAME_RE.fullmatch(skill_name)
+    ):
+        role = (
+            await ledger.get_focus_specialist(thread_key)
+            if ledger is not None
+            else ""
+        ) or "main"
+        try:
+            avail = await asyncio.to_thread(
+                skill_admin.available_for_role, role
+            )
+        except ValueError:
+            avail = {"skills": []}
+        if any(s["name"] == skill_name for s in avail.get("skills", [])):
+            return None
+        try:
+            known = await asyncio.to_thread(skill_admin.snapshot, skill_name)
+        except KeyError:
+            known = None
+        if known:
+            return (
+                f"技能 `/{skill_name}` 未对当前分身 `{role}` 启用"
+                "（或缺少所需工具），请在 Studio 设置中开启，"
+                "或用 `/agent` 切换分身。"
+            )
     return f"未知命令 `{name}`，发 `/help` 查看可用命令。"

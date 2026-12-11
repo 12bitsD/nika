@@ -46,6 +46,10 @@ export function createComposerHooks(app) {
     newSession: () => app.nav.newSession(),
     applyTheme: (id) => app.applyTheme(id),
     slashCommands: () => app.slashDefs,
+    slashSkills: () => app.slashSkills?.list() || [],
+    slashSkillsReady: () => app.slashSkills?.ready(),
+    slashSkillsEnsure: (name) => app.slashSkills?.ensureSkill(name),
+    slashSkillsUnavailable: () => app.slashSkills?.isUnavailable() || false,
     switchModel: (alias) => app.switchModel(alias),
     switchAgent: (spec) => {
       if (app.agentBar) {
@@ -132,5 +136,12 @@ export function createPaletteActions(app) {
     focusComposer: () => app.composer.focus(),
     onVisibilityChange: () => app.syncInert?.(),
     clearComposer: () => app.composer.clear(),
+    slashSkills: () => app.slashSkills?.list() || [],
+    fillComposer: (text) => {
+      app.composer.setInputValue(text);
+      app.composer.focus();
+      const end = text.length;
+      app.composer.input.setSelectionRange?.(end, end);
+    },
   };
 }

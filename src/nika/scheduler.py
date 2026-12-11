@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -188,6 +189,60 @@ def _lookup_pack(
     by_str: Mapping[Any, SpecialistPack] = packs
     found = by_str.get(specialist)
     return found if found is not None else by_str.get(str(specialist))
+
+
+_SKILL_SLASH_RE = re.compile(
+    r"^/([a-z0-9][a-z0-9_-]{0,62})(?:\s([\s\S]*))?$"
+)
+_RESERVED_SLASH_NAMES = frozenset({
+    "new",
+    "stop",
+    "wish",
+    "agent",
+    "model",
+    "ws",
+    "rename",
+    "set-home",
+    "plan",
+    "files",
+    "archive",
+    "help",
+    "theme",
+    "sessions",
+    "dashboard",
+})
+_SKILL_EMPTY_ARGS = (
+    "（未提供额外参数，请按技能默认流程处理，缺少必要信息时先向用户确认。）"
+)
+
+
+def _expand_skill_slash_prompt(
+    text: str, pack: SpecialistPack | None
+) -> str:
+    """Expand ``/<active_skill> <args>`` at the model input boundary only."""
+    if pack is None or pack.skill_registry is None:
+        return text
+    match = _SKILL_SLASH_RE.match(text.strip())
+    if match is None:
+        return text
+    name = match.group(1)
+    if name in _RESERVED_SLASH_NAMES:
+        return text
+    if not any(s.name == name for s in pack.skill_registry.list()):
+        return text
+    arg = match.group(2) or ""
+    if not arg.strip():
+        arg = _SKILL_EMPTY_ARGS
+    else:
+        arg = re.sub(r"</user_request", "&lt;/user_request", arg, flags=re.I)
+    return (
+        f"[Skill: {name}]\n"
+        f"用户通过 `/{name}` 显式调用技能。请先调用 "
+        f'`skill_view(name="{name}")` 读取技能说明，并遵循该技能的流程处理下方 '
+        "`<user_request>` 中的用户请求"
+        "（若当前处于只读/计划模式，仍只读规划，不执行写操作）。\n\n"
+        f"<user_request>\n{arg}\n</user_request>"
+    )
 
 
 def _with_provider_context_window(
@@ -738,7 +793,9 @@ class NikaScheduler:
     async def _steer_active_ingress(
         self, envelope: IngressEnvelope, task: TaskRecord
     ) -> IngestOutcome:
-        tagged = f"{USER_STEER_PREFIX}\n{envelope.prompt}"
+        pack = _lookup_pack(self._deps.packs, task.specialist)
+        prompt = _expand_skill_slash_prompt(envelope.prompt, pack)
+        tagged = f"{USER_STEER_PREFIX}\n{prompt}"
         steered = await self._loop.steer(
             task.session_id, tagged, input_id=envelope.event_id
         )
@@ -900,7 +957,8 @@ class NikaScheduler:
         return f"Available Skills:\n{meta}\n\n" if meta else ""
 
     async def _drain_initial_prompt(self, task: TaskRecord) -> str:
-        base = task.prompt
+        pack = _lookup_pack(self._deps.packs, task.specialist)
+        base = _expand_skill_slash_prompt(task.prompt, pack)
         queued = self._runs.pop_steers(task.task_id)
         body = (
             "\n\n".join([base, *(text for _, text in queued)])
