@@ -27,6 +27,7 @@ from .contracts import (
     parse_specialist,
 )
 from .model_catalog import DEFAULT_CONTEXT_WINDOW
+from .wish_mode import WISH_SPECIALIST
 
 PACK_SCHEMA = "nika.specialist/v1"
 DEFAULT_COMPACTION_PROMPT = (
@@ -84,6 +85,45 @@ _COMPACTION_BOOL_KEYS = (
     "compaction_ledger_enabled",
     "compaction_graceful_fallback",
 )
+_ALLOWED_LOOP_KEYS = frozenset(
+    {
+        "context_window",
+        "output_reserve",
+        "compaction_soft_ratio",
+        *(name for name, _ in _COMPACTION_INT_RANGES),
+        *_COMPACTION_BOOL_KEYS,
+    }
+)
+_LEDGER_HEADING_MARK = "[Constraint ledger]"
+_TASK_SUMMARY_MARK = "[Task summary]"
+_LEDGER_PROMPT_BLOCK = (
+    "严格按以下两个标题顺序输出（保留英文方括号标题，正文用简洁中文短句）：\n\n"
+    "[Constraint ledger]\n"
+    "「持久约束台账」：逐条列出用户硬约束、明确纠偏、安全红线与尚未失效的"
+    "前置条件。仍生效的旧条目必须原样保留，不得改写、弱化或丢弃；"
+    "仅在用户明确解除时移除。\n\n"
+)
+_SUMMARY_ONLY_HEADER = (
+    "请只输出一个英文方括号标题 [Task summary]，不要输出其他标题，"
+    "正文用简洁中文短句：\n\n"
+)
+
+
+def is_hidden_specialist(
+    packs: Mapping[Any, SpecialistPack] | None, specialist: str
+) -> bool:
+    """Return True for built-in wish or any pack marked hidden = true."""
+    if specialist == WISH_SPECIALIST:
+        return True
+    if packs:
+        pack = packs.get(specialist)
+        if pack is None:
+            for key, val in packs.items():
+                if str(key) == specialist:
+                    pack = val
+                    break
+        return bool(pack is not None and pack.hidden)
+    return False
 
 
 @dataclass(frozen=True)
@@ -155,6 +195,20 @@ def _compaction_profile_defaults() -> dict[str, Any]:
     return dict(_IMPROVED_COMPACTION_DEFAULTS)
 
 
+def _align_compaction_prompt(prompt: str, *, ledger_enabled: bool) -> str:
+    """Match [Constraint ledger] instructions to the effective ledger flag."""
+    if _LEDGER_HEADING_MARK not in prompt:
+        return prompt
+    head, _, rest = prompt.partition(_LEDGER_HEADING_MARK)
+    _, _, summary_body = rest.partition(_TASK_SUMMARY_MARK)
+    summary_body = summary_body.strip()
+    if ledger_enabled:
+        return head.rstrip() + "\n\n" + _LEDGER_PROMPT_BLOCK + (
+            f"{_TASK_SUMMARY_MARK}\n{summary_body}"
+        )
+    return head.rstrip() + "\n\n" + _SUMMARY_ONLY_HEADER + summary_body
+
+
 def _build_loop_config(
     raw: Mapping[str, Any], full_prompt: str, compaction_prompt: str
 ) -> LoopConfig:
@@ -164,6 +218,11 @@ def _build_loop_config(
     if not isinstance(raw_loop, Mapping):
         raise HarnessError("pack loop config must be a table")
     loop_raw = dict(raw_loop)
+    unknown = sorted(set(loop_raw) - _ALLOWED_LOOP_KEYS)
+    if unknown:
+        raise HarnessError(
+            f"Unknown [loop] config keys: {', '.join(unknown)}"
+        )
     context_window = _loop_int(
         loop_raw.get("context_window", DEFAULT_CONTEXT_WINDOW),
         "context_window",
@@ -196,9 +255,13 @@ def _build_loop_config(
         compaction_values[name] = _loop_bool(
             loop_raw.get(name, defaults[name]), name
         )
+    effective_prompt = _align_compaction_prompt(
+        compaction_prompt,
+        ledger_enabled=compaction_values["compaction_ledger_enabled"],
+    )
     return LoopConfig(
         system_prompt=full_prompt,
-        compaction_prompt=compaction_prompt,
+        compaction_prompt=effective_prompt,
         context_window=context_window,
         output_reserve=output_reserve,
         max_steps=None,

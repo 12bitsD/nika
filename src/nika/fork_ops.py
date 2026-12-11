@@ -27,7 +27,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from nextloop import (
     EVENT_SCHEMA_VERSION,
@@ -74,7 +74,8 @@ _PAGE_EVENT_ID_RE = re.compile(
     r"([A-Za-z0-9_]+)"
 )
 _STUB_READ_EVENT_ID_RE = re.compile(
-    r'(read_tool_result\(event_id=\\")([A-Za-z0-9_]+)(\\")'
+    r"(read_tool_result\(\s*event_id\s*=\s*\\?[\"']?)"
+    r"([A-Za-z0-9_]+)(\\?[\"']?)"
 )
 _ATT_ID_RE = re.compile(r"(?<![A-Za-z0-9_])(att_[0-9a-f]{32})(?![A-Za-z0-9_])")
 _ATT_PATH_RE = re.compile(r"(path=)([^\s)\]]+)")
@@ -339,11 +340,77 @@ def _select_session_prefix(
     return [], None
 
 
+def _remap_read_arguments(
+    raw_args: Any, event_id_map: Mapping[str, str]
+) -> tuple[Any, bool]:
+    if not isinstance(raw_args, str) or "event_id" not in raw_args:
+        return raw_args, False
+    try:
+        args = json.loads(raw_args)
+    except ValueError:
+        return raw_args, False
+    if not isinstance(args, dict):
+        return raw_args, False
+    old = args.get("event_id")
+    if not isinstance(old, str) or old not in event_id_map:
+        return raw_args, False
+    args["event_id"] = event_id_map[old]
+    return json.dumps(args, ensure_ascii=False), True
+
+
+def _remap_structured_read_ids(
+    event_type: str, payload_json: str, event_id_map: Mapping[str, str]
+) -> str:
+    """Remap read_tool_result arguments in TOOL_CALL / ASSISTANT_MESSAGE."""
+    if not event_id_map or "read_tool_result" not in payload_json:
+        return payload_json
+    if event_type == EventType.TOOL_CALL.value:
+        payload = json.loads(payload_json)
+        if (
+            not isinstance(payload, dict)
+            or payload.get("name") != "read_tool_result"
+        ):
+            return payload_json
+        new_args, changed = _remap_read_arguments(
+            payload.get("arguments"), event_id_map
+        )
+        if not changed:
+            return payload_json
+        payload["arguments"] = new_args
+        return json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+    if event_type == EventType.ASSISTANT_MESSAGE.value:
+        payload = json.loads(payload_json)
+        msg = payload.get("message") if isinstance(payload, dict) else None
+        calls = msg.get("tool_calls") if isinstance(msg, dict) else None
+        if not isinstance(calls, list):
+            return payload_json
+        changed_any = False
+        for call in calls:
+            if (
+                isinstance(call, dict)
+                and call.get("name") == "read_tool_result"
+            ):
+                new_args, changed = _remap_read_arguments(
+                    call.get("arguments"), event_id_map
+                )
+                if changed:
+                    call["arguments"] = new_args
+                    changed_any = True
+        if not changed_any:
+            return payload_json
+        return json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+    return payload_json
+
+
 def _rewrite_pagination_ids(
     payload_json: str, event_id_map: Mapping[str, str]
 ) -> str:
     """Remap event_id inside pagination/fold headers; safe on raw JSON."""
-    if "event_id=" not in payload_json:
+    if "event_id" not in payload_json:
         return payload_json
     remapped = _PAGE_EVENT_ID_RE.sub(
         lambda m: m.group(1) + event_id_map.get(m.group(2), m.group(2)),
@@ -638,8 +705,13 @@ def prepare_fork(
             for sid, prefix in raw_session_prefixes:
                 new_sid = session_map[sid]
                 for row in prefix:
+                    payload_json = _remap_structured_read_ids(
+                        str(row["event_type"]),
+                        str(row["payload_json"]),
+                        event_id_map,
+                    )
                     payload_json = _rewrite_pagination_ids(
-                        str(row["payload_json"]), event_id_map
+                        payload_json, event_id_map
                     )
                     attachment_ids.update(_ATT_ID_RE.findall(payload_json))
                     session_rows.append(

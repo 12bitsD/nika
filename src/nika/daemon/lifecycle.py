@@ -49,6 +49,7 @@ from ..pocket import PocketAdapter
 from ..scheduler import NikaScheduler
 from ..schedules import ScheduleRunner
 from ..wiki_registry import WikiRegistry
+from ..wish_mode import WISH_SPECIALIST
 from .assembly import (
     ConfiguredServeRuntime,
     _apply_boot_grants,
@@ -437,6 +438,9 @@ async def serve_async(
             wiki_reg = configured.wiki_registry
             runtime = configured.runtime
             packs = configured.packs
+            listener._hidden_roles = frozenset(
+                str(k) for k, p in packs.items() if p.hidden
+            ) | {WISH_SPECIALIST}
             specialist_tools = configured.specialist_tools
             specialist_mcp_configs = configured.specialist_mcp_configs
             await extension_engine.run_lifecycle_hook(

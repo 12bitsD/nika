@@ -41,7 +41,7 @@ from nika.delivery import SchedulerDeps
 from nika.events import OutputEventBus
 from nika.feishu import FeishuAdapter, RecordedFeishuTransport
 from nika.feishu_commands import handle_feishu_slash_command
-from nika.ledger_records import TaskRecord
+from nika.ledger_records import SCHEMA_VERSION, TaskRecord
 from nika.packs import load_specialist_packs
 from nika.scheduler import (
     MESSAGE_PEER_SPEC,
@@ -692,7 +692,7 @@ async def test_v11_index_migrates_to_v12_allowing_concurrent_wish(
     ledger = NikaLedger(db_path)
     try:
         ver = ledger._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == 12
+        assert ver == SCHEMA_VERSION
         groups_row = ledger._conn.execute(
             "SELECT name FROM sqlite_master WHERE name = 'thread_groups'"
         ).fetchone()
@@ -1478,3 +1478,234 @@ async def test_readonly_catalog_and_execute_block_wiki_writes(
         assert "Read-only /wish" in out.content
     finally:
         await storage.close()
+
+
+async def test_wish_followup_preserves_running_main_card_and_binds_thread(
+    tmp_path: Path,
+) -> None:
+    """Wish finishing while main is busy must not drop main's card or thread."""
+    storage = build_ledger_store(tmp_path / "wish_card_race.db")
+    runtime = NikaToolRuntime()
+    register_integration_tools(tmp_path, runtime, storage.store, storage.ledger)
+    packs = load_integration_packs(runtime)
+    a_started = asyncio.Event()
+    release_a = asyncio.Event()
+    mission_started = asyncio.Event()
+    release_mission = asyncio.Event()
+
+    class _RaceProvider(_WishFlowProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            sys_p = request.messages[0].content or ""
+            last_u = next(
+                (m.content or ""
+                 for m in reversed(request.messages) if m.role == "user"),
+                "",
+            )
+            if "你是 `wish`" in sys_p:
+                return ModelResponse(
+                    content="放大任务书：找出 100 个风险项",
+                    finish_reason=FinishReason.STOP,
+                )
+            if "TURN_A_PROMPT" in last_u and "[wish 放大任务书]" not in last_u:
+                a_started.set()
+                await release_a.wait()
+                return ModelResponse(
+                    content="TASK_A_FINAL_ANSWER", finish_reason=FinishReason.STOP
+                )
+            if "[wish 放大任务书]" in last_u and not mission_started.is_set():
+                mission_started.set()
+                await release_mission.wait()
+            return await super().complete(
+                request, attempt=attempt, cancel=cancel
+            )
+
+    tx = RecordedFeishuTransport()
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=storage.ledger,
+            store=storage.store,
+            provider=_RaceProvider(),
+            runtime=runtime,
+            packs=packs,  # type: ignore[arg-type]
+            feishu_transport=tx,
+        )
+    )
+    tk = "feishu:dm:wish_race"
+    target = ReplyTarget(ReplyKind.FEISHU_CARD, channel_id="oc_race")
+    try:
+        ta = await sched.ingest(
+            IngressEnvelope(
+                event_id="ev_race_a",
+                source="feishu_dm",
+                thread_key=tk,
+                prompt="TURN_A_PROMPT",
+                reply_target=target,
+            )
+        )
+        await asyncio.wait_for(a_started.wait(), timeout=2)
+        tw = await sched.ingest(
+            IngressEnvelope(
+                event_id="ev_race_w",
+                source="feishu_dm",
+                thread_key=tk,
+                prompt="/wish review demo.py",
+                reply_target=target,
+            )
+        )
+        await asyncio.wait_for(sched._runs.wait_settled(tw), timeout=2)
+        fu = await storage.ledger.get_child_by_call_id(
+            tw, wish_mission_call_id(tw)
+        )
+        assert fu is not None and fu.status == TaskStatus.QUEUED
+        # Turn A still owns the card while followup waits; its answer is NOT dropped.
+        assert sched._card_sessions[tk][0] == ta
+        release_a.set()
+        await asyncio.wait_for(sched._runs.wait_settled(ta), timeout=2)
+        assert "TASK_A_FINAL_ANSWER" in list(tx.final_card_texts)
+        await asyncio.wait_for(mission_started.wait(), timeout=2)
+        # While main runs the wish mission, active_task_id tracks main's followup.
+        th_mid = await storage.ledger.get_thread(tk)
+        assert th_mid is not None and th_mid.active_task_id == fu.task_id
+        active = await storage.ledger.get_active_task(tk)
+        assert active is not None and active.task_id == fu.task_id
+        release_mission.set()
+        await asyncio.wait_for(sched.drain(), timeout=5)
+        th_done = await storage.ledger.get_thread(tk)
+        m_main = await storage.ledger.get_task(fu.task_id)
+        w_wish = await storage.ledger.get_task(tw)
+        assert th_done is not None and m_main is not None and w_wish is not None
+        assert th_done.active_task_id is None
+        assert th_done.last_session_id == m_main.session_id
+        assert th_done.last_session_id != w_wish.session_id
+        assert th_done.last_task_id == fu.task_id
+    finally:
+        release_a.set()
+        release_mission.set()
+        await sched.close()
+        await storage.close()
+
+
+async def test_hidden_wish_excluded_from_rosters_handoff_and_plain_routing(
+    tmp_path: Path,
+) -> None:
+    from support import STATIC_URI as _STATIC
+    from support import run_web_module
+
+    from nika.feishu_live import FeishuStateSyncListener
+    from nika.http_client_api import _card_agents_payload
+    from nika.orchestration import _OrchestrationHandlers
+
+    storage = build_ledger_store(tmp_path / "hidden_roster.db")
+    runtime = NikaToolRuntime()
+    register_integration_tools(tmp_path, runtime, storage.store, storage.ledger)
+    packs = load_integration_packs(runtime)
+    bus = OutputEventBus(storage.ledger)
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=storage.ledger,
+            store=storage.store,
+            provider=_WishFlowProvider(),
+            runtime=runtime,
+            packs=packs,  # type: ignore[arg-type]
+            feishu_transport=RecordedFeishuTransport(),
+            event_bus=bus,
+        )
+    )
+    tk = "web:hidden_check"
+    try:
+        tw = await sched.ingest(
+            IngressEnvelope(
+                event_id="ev_hid_w",
+                source="web",
+                thread_key=tk,
+                prompt="/wish review src/demo.py",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await asyncio.wait_for(sched.drain(), timeout=5)
+        agents = await _card_agents_payload(
+            storage.ledger, tk=tk, focus="main", packs=packs
+        )
+        assert "wish" not in {a["specialist"] for a in agents}
+        listener = FeishuStateSyncListener(
+            bus=bus, transport=RecordedFeishuTransport()
+        )
+        roster = await listener._ledger_roster(tk)
+        assert "wish" not in {r[0] for r in roster}
+
+        # Plain message explicitly naming specialist="wish" falls back to main.
+        plain = await sched.ingest(
+            IngressEnvelope(
+                event_id="ev_hid_plain",
+                source="web",
+                thread_key=tk,
+                prompt="hello",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                requested_specialist="wish",
+            )
+        )
+        await asyncio.wait_for(sched.drain(), timeout=5)
+        plain_task = await storage.ledger.get_task(plain)
+        assert plain_task is not None
+        assert str(plain_task.specialist) == "main"
+
+        # report_task(status="handoff", target="wish") is rejected.
+        coder_tasks = await storage.ledger.list_tasks_for_thread(tk)
+        coder_task = next(
+            t for t in coder_tasks if str(t.specialist) == "coder"
+        )
+        ident = SessionIdentity(
+            session_id=coder_task.session_id,
+            task_id=coder_task.task_id,
+            specialist=SpecialistId.CODER,
+            kind=TaskKind.DISPATCH,
+            depth=0,
+        )
+        runtime.bind_session(ident)
+        handlers = _OrchestrationHandlers(
+            runtime,
+            storage.ledger,
+            packs,
+            lambda _t: asyncio.sleep(0, result=None),
+        )
+        from nextloop import ToolContext
+
+        ctx = ToolContext(
+            session_id=coder_task.session_id,
+            turn=1,
+            step=1,
+            cancel=asyncio.Event(),
+        )
+        with pytest.raises(ValueError, match="hidden"):
+            await handlers.report(
+                {"status": "handoff", "target": "wish", "summary": "go"}, ctx
+            )
+        assert tw
+    finally:
+        await sched.close()
+        await storage.close()
+
+    js = run_web_module(
+        f"import {{ AgentBar }} from '{_STATIC}agent_bar.js';\n"
+        "globalThis.fetch = async () => ({ ok: true, json: async () => ({ ok: true }) });\n"
+        "const root = new FakeEl('div');\n"
+        "const bar = new AgentBar(fakeDoc, root, { onFocus() {} });\n"
+        "bar.threadKey = 'web:x';\n"
+        "bar.load({ focus_specialist: 'main', agents: [\n"
+        "  { specialist: 'main', status: 'idle' },\n"
+        "  { specialist: 'wish', status: 'done' },\n"
+        "]});\n"
+        "bar.applyEvent({ kind: 'final', specialist: 'wish', session_id: 's_w' });\n"
+        "void bar.switchTo('wish');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  tabs: [...bar.agents.keys()], focus: bar.focus,\n"
+        "}));"
+    )
+    assert js["tabs"] == ["main"]
+    assert js["focus"] == "main"

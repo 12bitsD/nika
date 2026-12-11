@@ -1653,7 +1653,7 @@ def test_r81_r82_error_humanization_and_secret_redaction() -> None:
     from nika.error_view import humanize_error, redact_error_text
 
     fake_key = "sk-" + "FAKEKEY123456789"
-    raw = f"ProviderError: HTTP 401 invalid api_key={fake_key} Bearer tok_xyz"
+    raw = f"ProviderError: HTTP 401 invalid api_key={fake_key} Bearer tok_xyz123"
     msg, detail = humanize_error(raw)
     assert "凭证" in msg
     assert fake_key not in detail and "tok_xyz" not in detail
