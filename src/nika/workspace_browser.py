@@ -18,12 +18,16 @@ import os
 import re
 import sqlite3
 import stat
-from collections.abc import Iterator, Sequence
+import threading
+import time
+from collections import OrderedDict, deque
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from .error_view import redact_display_text
 from .proc import run_bounded_process
 from .workspace import HAS_NOFOLLOW_DIR_FD as _HAS_NOFOLLOW_DIR_FD
 from .workspace import resolve_dir_nofollow
@@ -45,6 +49,24 @@ _FILE_FLAGS = (
     os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 )
 _MUTATING_TOOLS = frozenset({"write", "edit", "batch_edit"})
+_READ_TOOLS = frozenset({"read", "grep"})
+_STREAM_PATH_RE = re.compile(r'"path"\s*:\s*"((?:\\.|[^"\\])*)"')
+_STREAM_CWD_RE = re.compile(r'"cwd"\s*:\s*"((?:\\.|[^"\\])*)"')
+_FOLLOW_MARKERS = (".git", "pyproject.toml", "package.json")
+_FOLLOW_SOURCE_EXTS = frozenset(
+    {
+        ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go",
+        ".rs", ".java", ".kt", ".c", ".h", ".cpp", ".rb", ".sh",
+        ".toml", ".yaml", ".yml", ".json", ".md", ".css", ".html",
+        ".sql", ".vue", ".svelte",
+    }
+)
+_FOLLOW_BLOCKED_ROOTS = frozenset(
+    {
+        "/", "/etc", "/usr", "/var", "/proc", "/dev", "/sys", "/run",
+        "/bin", "/sbin", "/lib", "/lib64", "/boot", "/opt", "/tmp",
+    }
+)
 
 _RASTER_MIME = {
     ".png": "image/png",
@@ -143,6 +165,8 @@ _GIT_PREFIX = (
     "core.checkStat=minimal",
     "-c",
     "core.attributesFile=/dev/null",
+    "-c",
+    "core.excludesFile=/dev/null",
     "-c",
     "core.untrackedCache=false",
     "-c",
@@ -423,6 +447,222 @@ def resolve_effective_root(
     )
 
 
+def _resolved_roots(workspace_roots: Sequence[Path]) -> list[Path]:
+    roots: list[Path] = []
+    for raw_root in workspace_roots:
+        try:
+            resolved = raw_root.expanduser().resolve()
+            if resolved.is_dir() and resolved not in roots:
+                roots.append(resolved)
+        except OSError:
+            continue
+    return roots
+
+
+def _has_marker_at(anchor: Path, parts: Sequence[str]) -> bool:
+    try:
+        with _open_dir(anchor, parts) as fd:
+            for marker in _FOLLOW_MARKERS:
+                try:
+                    os.stat(marker, dir_fd=fd, follow_symlinks=False)
+                    return True
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return False
+
+
+def _follow_root_allowed(anchor: Path, parts: Sequence[str]) -> bool:
+    if not parts or any(is_denied_segment(s) for s in parts):
+        return False
+    cand = anchor.joinpath(*parts)
+    cstr = str(cand)
+    blocked = _FOLLOW_BLOCKED_ROOTS | {str(Path.home().resolve())}
+    if cstr in blocked:
+        return False
+    if any(str(parent) in ("/etc", "/proc", "/sys", "/dev") for parent in cand.parents):
+        return False
+    return _can_walk(anchor, parts)
+
+
+def _nearest_project_root(
+    anchor: Path, parts: tuple[str, ...]
+) -> tuple[str, ...] | None:
+    """Climb at most 3 levels for a project marker; never return anchor."""
+    cur = parts
+    for _ in range(4):
+        if not cur:
+            return None
+        if _follow_root_allowed(anchor, cur) and _has_marker_at(anchor, cur):
+            return cur
+        cur = cur[:-1]
+    return None
+
+
+def _regular_file_under(anchor: Path, rel: str) -> bool:
+    try:
+        clean = normalize_rel_path(rel)
+    except PathValidationError:
+        return False
+    parts = clean.split("/")
+    try:
+        with _open_dir(anchor, parts[:-1]) as pfd:
+            st = os.stat(parts[-1], dir_fd=pfd, follow_symlinks=False)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+
+
+def _candidate_bases(anchor: Path) -> list[tuple[str, ...]]:
+    """Bounded walk (<=2 levels, <=48 dirs) for project dirs under anchor."""
+    out: list[tuple[str, ...]] = []
+    frontier: list[tuple[str, ...]] = [()]
+    for _depth in range(2):
+        nxt: list[tuple[str, ...]] = []
+        for prefix in frontier:
+            try:
+                with _open_dir(anchor, prefix) as fd:
+                    names = sorted(os.listdir(fd))[:64]
+                    for name in names:
+                        if len(out) >= 48:
+                            return out
+                        if is_denied_segment(name) or name.startswith("."):
+                            continue
+                        try:
+                            st = os.stat(
+                                name, dir_fd=fd, follow_symlinks=False
+                            )
+                        except OSError:
+                            continue
+                        if not stat.S_ISDIR(st.st_mode):
+                            continue
+                        parts = (*prefix, name)
+                        out.append(parts)
+                        nxt.append(parts)
+            except OSError:
+                continue
+        frontier = nxt
+        if not frontier or len(out) >= 48:
+            break
+    return out
+
+
+def resolve_followed_root(
+    workspace_roots: Sequence[Path],
+    thread_workspace: str | None,
+    activities: Sequence[Mapping[str, Any]] = (),
+) -> EffectiveRoot | WorkspaceUnavailable:
+    """Explicit /ws wins; otherwise infer only on strong in-root evidence."""
+    if (thread_workspace or "").strip():
+        return resolve_effective_root(workspace_roots, thread_workspace)
+    roots = _resolved_roots(workspace_roots)
+    if not roots:
+        return WorkspaceUnavailable("roots_not_configured")
+
+    def _match_anchor(raw: str) -> tuple[Path, tuple[str, ...]] | None:
+        if not raw or _has_control_or_bad_sep(raw):
+            return None
+        if raw.startswith(("~", "/")):
+            if raw.startswith("~"):
+                return None
+            norm = Path(os.path.normpath(raw))
+            matching = [r for r in roots if _contained(r, norm)]
+            if not matching:
+                return None
+            anchor = max(matching, key=lambda p: len(p.parts))
+            return anchor, norm.relative_to(anchor).parts
+        parts = raw.split("/")
+        if any(p in ("", ".", "..") for p in parts):
+            return None
+        for anchor in roots:
+            if _can_walk(anchor, parts):
+                return anchor, tuple(parts)
+            for base in _candidate_bases(anchor):
+                if _can_walk(anchor, (*base, *parts)):
+                    return anchor, (*base, *parts)
+        return None
+
+    # 1. Explicit absolute bash cwd inside a configured root.
+    for act in reversed(activities):
+        cwd_raw = str(act.get("cwd") or "")
+        if act.get("op") != "bash" or not cwd_raw.startswith("/"):
+            continue
+        hit = _match_anchor(cwd_raw)
+        if hit is None:
+            continue
+        anchor, parts = hit
+        proj = _nearest_project_root(anchor, parts)
+        chosen = proj if proj is not None else parts
+        if _follow_root_allowed(anchor, chosen):
+            return EffectiveRoot(
+                anchor_root=anchor,
+                root_rel_parts=chosen,
+                root_path=anchor.joinpath(*chosen),
+                display_name="/".join(chosen),
+            )
+
+    # 2. >=2 distinct source files under one candidate project root.
+    counts: dict[tuple[Path, tuple[str, ...]], set[str]] = {}
+    order: list[tuple[Path, tuple[str, ...]]] = []
+    for act in activities:
+        if act.get("op") not in ("read", "write") or not act.get("path"):
+            continue
+        raw_path = str(act["path"])
+        ext = Path(raw_path).suffix.lower()
+        if ext not in _FOLLOW_SOURCE_EXTS:
+            continue
+        if raw_path.startswith(("/", "~")):
+            hit = _match_anchor(raw_path)
+        else:
+            hit = None
+            for anchor in roots:
+                if _regular_file_under(anchor, raw_path):
+                    hit = (anchor, tuple(raw_path.split("/")))
+                    break
+                for base in _candidate_bases(anchor):
+                    if _regular_file_under(
+                        anchor, "/".join((*base, raw_path))
+                    ):
+                        hit = (anchor, (*base, *raw_path.split("/")))
+                        break
+                if hit is not None:
+                    break
+        if hit is None:
+            continue
+        anchor, fparts = hit
+        parent = fparts[:-1]
+        for depth in range(min(4, len(parent))):
+            cand = parent[: len(parent) - depth]
+            if not cand or not _follow_root_allowed(anchor, cand):
+                continue
+            key = (anchor, cand)
+            if key not in counts:
+                counts[key] = set()
+                order.append(key)
+            counts[key].add("/".join(fparts))
+    for key in reversed(order):
+        anchor, cand = key
+        proj = _nearest_project_root(anchor, cand)
+        if proj is None:
+            continue
+        proj_files = {
+            f
+            for (a, _c), files in counts.items()
+            if a == anchor
+            for f in files
+            if f.startswith("/".join(proj) + "/")
+        }
+        if len(proj_files) >= 2:
+            return EffectiveRoot(
+                anchor_root=anchor,
+                root_rel_parts=proj,
+                root_path=anchor.joinpath(*proj),
+                display_name="/".join(proj),
+            )
+    return WorkspaceUnavailable("workspace_not_set")
+
+
 def _read_regular_file(
     eff: EffectiveRoot, rel: str, *, byte_cap: int = MAX_FILE_BYTES
 ) -> tuple[bytes, os.stat_result]:
@@ -691,6 +931,8 @@ def build_file_index(eff: EffectiveRoot) -> FileIndex:
 def _clamp_touched_path(raw_path: str, eff: EffectiveRoot) -> str | None:
     if not raw_path or len(raw_path) > 4096:
         return None
+    if redact_display_text(raw_path) != raw_path or "[REDACTED]" in raw_path:
+        return None
     native_absolute = Path(raw_path).is_absolute()
     if not native_absolute and _has_control_or_bad_sep(raw_path):
         return None
@@ -724,26 +966,194 @@ def _clamp_touched_path(raw_path: str, eff: EffectiveRoot) -> str | None:
     return clean
 
 
-def _extract_tool_paths(name: str, arguments: Any) -> list[str]:
-    if name not in _MUTATING_TOOLS:
-        return []
+def extract_tool_ws_hint(name: str, arguments: Any) -> dict[str, str] | None:
+    """Extract non-sensitive path/cwd hint from tool args or stream prefix."""
+    if name in _MUTATING_TOOLS:
+        op, key = "write", "path"
+    elif name in _READ_TOOLS:
+        op, key = "read", "path"
+    elif name == "bash":
+        op, key = "bash", "cwd"
+    else:
+        return None
     payload = arguments
     if isinstance(arguments, str):
         try:
-            payload = json.loads(arguments)
+            payload = json.loads(arguments) if arguments else None
         except ValueError:
-            return []
-    if not isinstance(payload, dict):
-        return []
-    path = payload.get("path")
-    return [path] if isinstance(path, str) else []
+            payload = None
+    raw_val: Any = payload.get(key) if isinstance(payload, Mapping) else None
+    if not isinstance(raw_val, str) and isinstance(arguments, str):
+        rex = _STREAM_CWD_RE if key == "cwd" else _STREAM_PATH_RE
+        m = rex.search(arguments[:4096])
+        if m:
+            try:
+                raw_val = json.loads('"' + m.group(1) + '"')
+            except ValueError:
+                raw_val = None
+    if not isinstance(raw_val, str):
+        return None
+    val = _clean_ws_value(raw_val)
+    if val is None:
+        return None
+    return {"op": op, key: val}
+
+
+def _clean_ws_value(raw: str) -> str | None:
+    """Drop secret-bearing, redacted, or sensitive path/cwd hints."""
+    val = raw.strip()
+    if not val or len(val) > 1024 or _has_control_or_bad_sep(val):
+        return None
+    redacted = redact_display_text(val)
+    if redacted != val or "[REDACTED]" in redacted or "***" in redacted:
+        return None
+    segs = val.split("/")
+    if any(seg == ".." or is_denied_segment(seg) for seg in segs if seg):
+        return None
+    return val
+
+
+class WorkspaceActivityTracker:
+    """Bounded per-thread in-memory activity ledger updated on step emit."""
+
+    def __init__(
+        self, *, max_threads: int = 64, max_events: int = 200
+    ) -> None:
+        self._max_threads = max_threads
+        self._max_events = max_events
+        self._threads: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
+        self._latest_seq: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def record(
+        self,
+        thread_key: str,
+        *,
+        seq: int,
+        session_id: str = "",
+        specialist: str = "",
+        payload: Mapping[str, Any],
+        created_at: str = "",
+    ) -> None:
+        if not thread_key:
+            return
+        tools = payload.get("tools")
+        with self._lock:
+            self._latest_seq[thread_key] = max(
+                int(seq), self._latest_seq.get(thread_key, 0)
+            )
+        if not isinstance(tools, list) or not tools:
+            return
+        spec = str(specialist or "main")
+        sid = str(session_id or "")
+        prepared: list[dict[str, Any]] = []
+        for tool in tools:
+            if not isinstance(tool, Mapping) or tool.get("is_error"):
+                continue
+            name = str(tool.get("name") or "")
+            hint = _tool_hint_from_step(name, tool)
+            if hint is None:
+                continue
+            path = str(hint.get("path") or "")
+            cwd = str(hint.get("cwd") or "")
+            if not path and not cwd:
+                continue
+            prepared.append(
+                {
+                    "seq": int(seq),
+                    "sid": sid,
+                    "spec": spec,
+                    "tool": name or str(hint.get("op") or ""),
+                    "op": str(hint.get("op") or "read"),
+                    "path": path,
+                    "cwd": cwd,
+                    "at": str(created_at or ""),
+                }
+            )
+        if not prepared:
+            return
+        with self._lock:
+            buf = self._threads.get(thread_key)
+            if buf is None:
+                buf = deque(maxlen=self._max_events)
+                self._threads[thread_key] = buf
+            self._threads.move_to_end(thread_key)
+            buf.extend(prepared)
+            while len(self._threads) > self._max_threads:
+                old_tk, _ = self._threads.popitem(last=False)
+                self._latest_seq.pop(old_tk, None)
+
+    def activities(
+        self, thread_key: str, limit: int = 80
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            buf = self._threads.get(thread_key)
+            return list(buf)[-limit:] if buf else []
+
+    def records_after(
+        self, thread_key: str, after_seq: int
+    ) -> tuple[list[dict[str, Any]], int]:
+        with self._lock:
+            latest = self._latest_seq.get(thread_key, 0)
+            buf = self._threads.get(thread_key)
+            if not buf:
+                return [], latest
+            return [r for r in tuple(buf) if r["seq"] > after_seq], latest
+
+
+def _summary_path(summary: Any) -> str:
+    text = str(summary or "").strip()
+    if len(text) >= 2 and text.startswith("`") and text.endswith("`"):
+        inner = text[1:-1].strip()
+        if inner and "…" not in inner and "..." not in inner:
+            return inner
+    return ""
+
+
+def _tool_hint_from_step(
+    name: str, tool: Mapping[str, Any]
+) -> dict[str, str] | None:
+    if tool.get("is_error"):
+        return None
+    ws = tool.get("ws")
+    if isinstance(ws, Mapping):
+        op = str(ws.get("op") or "")
+        path = _clean_ws_value(str(ws.get("path") or ""))
+        cwd = _clean_ws_value(str(ws.get("cwd") or ""))
+        out: dict[str, str] = {}
+        if op:
+            out["op"] = op
+        if path is not None:
+            out["path"] = path
+        if cwd is not None:
+            out["cwd"] = cwd
+        if "path" in out or "cwd" in out:
+            return out
+    edit = tool.get("edit")
+    if isinstance(edit, Mapping) and edit.get("path"):
+        hint = extract_tool_ws_hint(
+            name if name in _MUTATING_TOOLS else "edit",
+            {"path": edit.get("path")},
+        )
+        if hint is not None:
+            return hint
+    if tool.get("args"):
+        hint = extract_tool_ws_hint(name, tool.get("args"))
+        if hint is not None:
+            return hint
+    spath = _summary_path(tool.get("args_summary"))
+    if spath and name in (_MUTATING_TOOLS | _READ_TOOLS):
+        return extract_tool_ws_hint(name, {"path": spath})
+    return None
 
 
 def _paths_from_session_payload(payload: dict[str, Any]) -> list[str]:
     out: list[str] = []
     name = payload.get("name")
-    if isinstance(name, str):
-        out.extend(_extract_tool_paths(name, payload.get("arguments")))
+    if isinstance(name, str) and name in _MUTATING_TOOLS:
+        hint = extract_tool_ws_hint(name, payload.get("arguments"))
+        if hint and hint.get("path"):
+            out.append(hint["path"])
     calls = payload.get("tool_calls")
     if not isinstance(calls, list):
         msg = payload.get("message")
@@ -760,9 +1170,54 @@ def _paths_from_session_payload(payload: dict[str, Any]) -> list[str]:
             else:
                 cname = call.get("name")
                 cargs = call.get("arguments")
-            if isinstance(cname, str):
-                out.extend(_extract_tool_paths(cname, cargs))
+            if isinstance(cname, str) and cname in _MUTATING_TOOLS:
+                hint = extract_tool_ws_hint(cname, cargs)
+                if hint and hint.get("path"):
+                    out.append(hint["path"])
     return out
+
+
+def _rel_cwd(eff: EffectiveRoot, raw_cwd: str) -> str:
+    if not raw_cwd:
+        return ""
+    try:
+        if raw_cwd.startswith("/"):
+            norm = Path(os.path.normpath(raw_cwd))
+            if not _contained(eff.root_path, norm):
+                return ""
+            rel = norm.relative_to(eff.root_path).as_posix()
+        else:
+            rel = raw_cwd
+        clean = normalize_rel_path(rel, allow_empty=True)
+    except (OSError, ValueError, PathValidationError):
+        return ""
+    if clean and not _can_walk(
+        eff.anchor_root, (*eff.root_rel_parts, *clean.split("/"))
+    ):
+        return ""
+    return clean
+
+
+def compute_active_dir(
+    eff: EffectiveRoot,
+    ordered_files: Sequence[Mapping[str, Any]],
+    cwd: str = "",
+) -> str:
+    """Latest write parent > in-root bash cwd > latest read parent."""
+    for op_want in ("write", "bash", "read"):
+        if op_want == "bash":
+            rel_cwd = _rel_cwd(eff, cwd)
+            if rel_cwd:
+                return rel_cwd
+            continue
+        for item in ordered_files:
+            if item.get("op") != op_want:
+                continue
+            parent = str(item.get("path") or "").rsplit("/", 1)
+            if len(parent) == 2:
+                return parent[0]
+            break
+    return ""
 
 
 def collect_touched_files(
@@ -771,84 +1226,126 @@ def collect_touched_files(
     thread_key: str,
     eff: EffectiveRoot,
     after_seq: int = 0,
-    max_rows: int = 2000,
+    max_rows: int = 200,
+    tracker: WorkspaceActivityTracker | None = None,
+    check_paths: Iterable[str] = (),
+    followed: bool = False,
 ) -> dict[str, Any]:
-    """Aggregate write/edit/batch_edit paths from recent session/output events."""
-    rows = conn.execute(
-        "SELECT seq, session_id, specialist, kind, payload_json, created_at "
-        "FROM (SELECT seq, session_id, specialist, kind, payload_json, created_at "
-        "FROM output_events WHERE thread_key = ? AND seq > ? "
-        "ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
-        (thread_key, after_seq, max_rows),
-    ).fetchall()
-    latest_seq = int(rows[-1]["seq"]) if rows else after_seq
-    session_ids = {str(r["session_id"]) for r in rows if r["session_id"]}
-    if not session_ids:
-        task_rows = conn.execute(
-            "SELECT DISTINCT session_id FROM tasks "
-            "WHERE thread_key = ? AND session_id IS NOT NULL LIMIT 64",
-            (thread_key,),
-        ).fetchall()
-        session_ids.update(str(r["session_id"]) for r in task_rows)
+    """Merge hot in-memory hints with a bounded recent step SQL window."""
+    mem_records: list[dict[str, Any]] = []
+    mem_latest = 0
+    if tracker is not None:
+        mem_records, mem_latest = tracker.records_after(thread_key, after_seq)
 
-    records: list[tuple[int, str, str, str, str]] = []
+    min_seq = after_seq
+    if after_seq == 0:
+        row_max = conn.execute(
+            "SELECT MAX(seq) AS m FROM output_events WHERE thread_key = ?",
+            (thread_key,),
+        ).fetchone()
+        max_seq_val = int(row_max["m"] or 0) if row_max else 0
+        min_seq = max(0, max_seq_val - 400)
+    step_cap = min(max(1, max_rows), 200)
+    rows = conn.execute(
+        "SELECT seq, session_id, specialist, payload_json, created_at "
+        "FROM (SELECT seq, session_id, specialist, payload_json, created_at "
+        "FROM output_events WHERE thread_key = ? AND kind = 'step' "
+        "AND seq > ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
+        (thread_key, min_seq, step_cap),
+    ).fetchall()
+    sql_latest = int(rows[-1]["seq"]) if rows else after_seq
+    latest_seq = max(after_seq, mem_latest, sql_latest)
+
+    records: list[tuple[int, str, str, str, str]] = list(
+        (
+            int(r["seq"]),
+            str(r["sid"]),
+            str(r["spec"]),
+            str(r["tool"]),
+            str(r["path"]),
+        )
+        for r in mem_records
+        if r.get("path")
+    )
+    cwd_candidates: list[tuple[int, str]] = [
+        (int(r["seq"]), str(r["cwd"])) for r in mem_records if r.get("cwd")
+    ]
     session_meta: dict[str, dict[str, Any]] = {}
+    active_sessions: list[str] = []
     buffers: dict[tuple[str, int, int], dict[str, Any]] = {}
     for row in rows:
         seq = int(row["seq"])
         sid = str(row["session_id"] or "")
         spec = str(row["specialist"] or "main")
-        if sid:
-            meta = session_meta.setdefault(
-                sid,
-                {"specs": set(), "seq": seq, "tool": "", "at": ""},
-            )
-            if spec:
-                meta["specs"].add(spec)
-            meta["seq"] = max(int(meta["seq"]), seq)
-            if not meta["at"] and row["created_at"]:
-                meta["at"] = str(row["created_at"])
-        if str(row["kind"]) != "step":
-            continue
         try:
             payload = json.loads(str(row["payload_json"]))
         except ValueError:
             continue
         if not isinstance(payload, dict):
             continue
-        if payload.get("channel") == "tool_call":
+        tools = payload.get("tools")
+        is_stream = payload.get("channel") == "tool_call"
+        has_tools = isinstance(tools, list) and bool(tools)
+        if sid and (has_tools or is_stream):
+            meta = session_meta.setdefault(
+                sid, {"specs": set(), "seq": seq, "tool": "", "at": ""}
+            )
+            if spec:
+                meta["specs"].add(spec)
+            meta["seq"] = max(int(meta["seq"]), seq)
+            if row["created_at"]:
+                meta["at"] = str(row["created_at"])
+            if sid not in active_sessions:
+                active_sessions.append(sid)
+        if is_stream:
             try:
                 step = int(payload.get("step", 0) or 0)
                 idx = int(payload.get("index", 0) or 0)
             except (TypeError, ValueError):
                 continue
             buf = buffers.setdefault(
-                (sid, step, idx), {"name": "", "parts": [], "size": 0}
+                (sid, step, idx),
+                {"name": "", "parts": [], "size": 0, "done": False},
             )
+            if buf["done"]:
+                continue
             if payload.get("name"):
                 buf["name"] = str(payload["name"])
             delta = str(payload.get("args_delta", ""))
-            if buf["size"] < 16384 and delta:
-                buf["parts"].append(delta)
+            if buf["size"] < 4096 and delta:
+                buf["parts"].append(delta[: 4096 - buf["size"]])
                 buf["size"] += len(delta)
-            text = "".join(buf["parts"])
-            try:
-                json.loads(text)
-            except ValueError:
-                continue
-            for path in _extract_tool_paths(str(buf["name"]), text):
-                records.append((seq, sid, spec, str(buf["name"]), path))
-            buf["parts"] = []
-            buf["size"] = 0
-        for tool in payload.get("tools") or []:
-            if not isinstance(tool, dict):
-                continue
-            tname = str(tool.get("name", ""))
-            if tname in _MUTATING_TOOLS and sid in session_meta:
-                session_meta[sid]["tool"] = tname
-                session_meta[sid]["seq"] = max(
-                    int(session_meta[sid]["seq"]), seq
-                )
+            hint = extract_tool_ws_hint(
+                str(buf["name"]), "".join(buf["parts"])
+            )
+            if hint is not None:
+                if hint.get("path"):
+                    records.append(
+                        (seq, sid, spec, str(buf["name"]), hint["path"])
+                    )
+                if hint.get("cwd"):
+                    cwd_candidates.append((seq, hint["cwd"]))
+                buf["done"] = True
+                buf["parts"] = []
+        if isinstance(tools, list):
+            for tool in tools:
+                if not isinstance(tool, dict):
+                    continue
+                tname = str(tool.get("name") or "")
+                if sid and tname in _MUTATING_TOOLS:
+                    session_meta[sid]["tool"] = tname
+                    session_meta[sid]["seq"] = max(
+                        int(session_meta[sid]["seq"]), seq
+                    )
+                hint = _tool_hint_from_step(tname, tool)
+                if hint is None:
+                    continue
+                if hint.get("path"):
+                    records.append(
+                        (seq, sid, spec, tname or hint.get("op", ""), hint["path"])
+                    )
+                if hint.get("cwd"):
+                    cwd_candidates.append((seq, hint["cwd"]))
 
     has_sessions = (
         conn.execute(
@@ -858,18 +1355,34 @@ def collect_touched_files(
         is not None
     )
     if has_sessions:
-        for sid in sorted(session_ids)[-32:]:
+        if active_sessions:
+            scan_sids = active_sessions[-8:]
+            per_sid = 100
+        elif not rows:
+            task_rows = conn.execute(
+                "SELECT DISTINCT session_id FROM tasks "
+                "WHERE thread_key = ? AND session_id IS NOT NULL LIMIT 4",
+                (thread_key,),
+            ).fetchall()
+            scan_sids = [str(r["session_id"]) for r in task_rows]
+            per_sid = 50
+        else:
+            scan_sids = []
+            per_sid = 0
+        for sid in scan_sids:
+            if not per_sid:
+                break
             srows = conn.execute(
                 "SELECT payload_json FROM session_events "
                 "WHERE session_id = ? AND event_type IN ('tool/call', "
-                "'TOOL_CALL', 'assistant/message') ORDER BY seq DESC LIMIT 200",
-                (sid,),
+                "'TOOL_CALL', 'assistant/message') ORDER BY seq DESC LIMIT ?",
+                (sid, per_sid),
             ).fetchall()
             meta = session_meta.get(sid, {})
             specs = sorted(meta.get("specs") or ())
             spec_label = specs[-1] if specs else ""
             seq_rank = int(meta.get("seq") or latest_seq or 0)
-            tool_label = str(meta.get("tool") or "")
+            tool_label = str(meta.get("tool") or "edit")
             for srow in srows:
                 try:
                     sp = json.loads(str(srow["payload_json"]))
@@ -878,12 +1391,21 @@ def collect_touched_files(
                 if not isinstance(sp, dict):
                     continue
                 for path in _paths_from_session_payload(sp):
-                    records.append(
-                        (seq_rank, sid, spec_label, tool_label, path)
-                    )
+                    records.append((seq_rank, sid, spec_label, tool_label, path))
+
+    check_set: set[str] = set()
+    for raw_chk in check_paths:
+        try:
+            check_set.add(normalize_rel_path(str(raw_chk)))
+        except PathValidationError:
+            continue
+        if len(check_set) >= 200:
+            break
 
     merged: dict[str, dict[str, Any]] = {}
-    for seq, _sid, spec, tname, raw_path in records:
+    for seq, sid, spec, tname, raw_path in sorted(
+        records, key=lambda r: r[0]
+    ):
         if not raw_path:
             continue
         clean = _clamp_touched_path(raw_path, eff)
@@ -898,10 +1420,10 @@ def collect_touched_files(
                 "specialists": set(),
                 "last_tool": tname or "edit",
                 "last_touched_at": str(
-                    session_meta.get(_sid, {}).get("at") or ""
+                    session_meta.get(sid, {}).get("at") or ""
                 ),
                 "last_seq": seq,
-                "ops": {"write": 0, "edit": 0},
+                "ops": {"write": 0, "edit": 0, "read": 0},
             }
             merged[clean] = entry
         if spec:
@@ -909,17 +1431,49 @@ def collect_touched_files(
         if seq >= entry["last_seq"] and tname:
             entry["last_tool"] = tname
             entry["last_seq"] = seq
-        op_key = "write" if tname == "write" else "edit"
-        if tname:
-            entry["ops"][op_key] += 1
+            at = session_meta.get(sid, {}).get("at")
+            if at:
+                entry["last_touched_at"] = str(at)
+        if tname in _READ_TOOLS:
+            entry["ops"]["read"] += 1
+        elif tname == "write":
+            entry["ops"]["write"] += 1
+        elif tname:
+            entry["ops"]["edit"] += 1
+
+    deleted_paths: list[str] = []
+    for clean in check_set:
+        entry = merged.get(clean)
+        exists = probe_path(eff, clean).exists
+        if not exists:
+            deleted_paths.append(clean)
+        if entry is not None:
+            entry["exists"] = exists
+        elif after_seq > 0:
+            merged[clean] = {
+                "path": clean,
+                "exists": exists,
+                "specialists": set(),
+                "last_tool": "edit",
+                "last_touched_at": "",
+                "last_seq": after_seq,
+                "ops": {"write": 0, "edit": 0, "read": 0},
+            }
 
     ordered = sorted(
         merged.values(),
         key=lambda e: (int(e["last_seq"]), str(e["path"])),
         reverse=True,
     )
+    cwd = ""
+    for _cseq, raw_cwd in sorted(cwd_candidates, key=lambda x: x[0]):
+        rel_cwd = _rel_cwd(eff, raw_cwd)
+        if rel_cwd:
+            cwd = rel_cwd
     out_files = []
     for entry in ordered[:200]:
+        ops = entry["ops"]
+        is_write = bool(ops["write"] or ops["edit"])
         out_files.append(
             {
                 "path": entry["path"],
@@ -928,13 +1482,19 @@ def collect_touched_files(
                 "last_tool": entry["last_tool"],
                 "last_touched_at": entry["last_touched_at"],
                 "last_seq": entry["last_seq"],
-                "ops": entry["ops"],
+                "ops": ops,
+                "op": "write" if is_write else "read",
             }
         )
+    active_dir = compute_active_dir(eff, out_files, cwd)
     return {
         "files": out_files,
         "latest_seq": latest_seq,
-        "truncated": len(ordered) > 200 or len(rows) >= max_rows,
+        "truncated": len(ordered) > 200 or len(rows) >= step_cap,
+        "cwd": cwd,
+        "active_dir": active_dir,
+        "followed": followed,
+        "deleted": deleted_paths,
     }
 
 
@@ -1050,12 +1610,59 @@ def _preflight_dot_git(eff: EffectiveRoot) -> str:
     return ""
 
 
+def lightweight_git_info(eff: EffectiveRoot) -> dict[str, Any] | None:
+    """O(1) branch probe without spawning git; None when worktree/unknown."""
+    pre = _preflight_dot_git(eff)
+    if pre:
+        ctx = GitContext(is_repo=False, degraded=True, degraded_reason=pre)
+        return _git_envelope(ctx)
+    dot_git = eff.root_path / ".git"
+    try:
+        st = os.lstat(dot_git)
+    except OSError:
+        return _git_envelope(GitContext(is_repo=False))
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    if _has_info_attributes(dot_git):
+        ctx = GitContext(
+            is_repo=True,
+            work_tree=eff.root_path,
+            git_dir=dot_git,
+            common_dir=dot_git,
+            degraded=True,
+            degraded_reason="custom_git_attributes",
+        )
+        return _git_envelope(ctx)
+    raw = _read_small_regular(dot_git / "HEAD", 4096)
+    if raw is None:
+        return None
+    head = raw.decode("utf-8", errors="replace").strip()
+    info = _git_envelope(GitContext(is_repo=True))
+    if head.startswith("ref:"):
+        ref = head[4:].strip()
+        info["branch"] = (
+            ref[len("refs/heads/") :] if ref.startswith("refs/heads/") else ref
+        )
+        try:
+            has_ref = (dot_git / ref).exists() or bool(
+                _read_small_regular(dot_git / "packed-refs", 65536)
+            )
+            info["unborn"] = not has_ref
+        except OSError:
+            pass
+    elif re.fullmatch(r"[0-9a-fA-F]{40,64}", head):
+        info["detached"] = True
+        info["head"] = head
+    return info
+
+
 class WorkspaceGitReader:
     """Bounded, semaphore-limited read-only Git queries for one workspace."""
 
     def __init__(self, sem: asyncio.Semaphore) -> None:
         self._sem = sem
         self._git_version: tuple[int, int] | None = None
+        self._status_cooldowns: dict[str, float] = {}
 
     async def _version(self, eff: EffectiveRoot) -> tuple[int, int] | None:
         if self._git_version is not None:
@@ -1187,10 +1794,20 @@ class WorkspaceGitReader:
     async def status(
         self, eff: EffectiveRoot, *, include_untracked: bool = True
     ) -> dict[str, Any]:
+        root_key = str(eff.root_path)
+        if self._status_cooldowns.get(root_key, 0.0) > time.monotonic():
+            cd_ctx = GitContext(
+                is_repo=True, degraded=True, degraded_reason="git_timeout"
+            )
+            return {
+                **_git_envelope(cd_ctx), "files": [], "truncated": False
+            }
         ctx = await self.discover(eff)
         base = _git_envelope(ctx)
+        if ctx.degraded_reason == "git_timeout":
+            self._status_cooldowns[root_key] = time.monotonic() + 30.0
         if not ctx.is_repo or ctx.degraded or ctx.work_tree is None:
-            return {**base, "files": []}
+            return {**base, "files": [], "truncated": False}
         if await self._recheck_attrs(ctx):
             return {
                 **base,
@@ -1212,11 +1829,14 @@ class WorkspaceGitReader:
         )
         if timed_out or rc is None or rc != 0:
             reason = "git_timeout" if timed_out else "git_unavailable"
+            if timed_out:
+                self._status_cooldowns[root_key] = time.monotonic() + 30.0
             return {
                 **base,
                 "degraded": True,
                 "degraded_reason": reason,
                 "files": [],
+                "truncated": False,
             }
         prefix = eff.root_path.relative_to(ctx.work_tree).as_posix()
         prefix = "" if prefix == "." else prefix + "/"
@@ -1267,7 +1887,11 @@ class WorkspaceGitReader:
                 except PathValidationError:
                     orig_clean = "[sensitive]"
             files.append(_status_entry(clean, orig_clean, xy))
-        return {**base, "files": files[:1000]}
+        return {
+            **base,
+            "files": files[:1000],
+            "truncated": len(files) > 1000,
+        }
 
     async def diff(
         self, eff: EffectiveRoot, rel: str, *, staged: bool
