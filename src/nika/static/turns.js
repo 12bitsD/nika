@@ -305,6 +305,10 @@ export class FeedView {
     view.steps.onPreserveAnchor = view.onPreserveAnchor;
     view.onMediaLoad = (img, prevH) => this.handleImageLoad(img, prevH);
     view.onFork = (taskId) => this.hooks.onFork?.(taskId);
+    view.onRegenerate = (taskId, model) =>
+      this.hooks.onRegenerate?.(taskId, model);
+    view.onFetchPrompt = (taskId) => this.hooks.onFetchTaskPrompt?.(taskId);
+    view.onFetchModels = (spec) => this.hooks.onFetchModels?.(spec);
     view.onOpenAttachment = (att) =>
       this.hooks.codeActions?.onOpenAttachment?.(att);
     view.onWaitingTick = (elapsed) => {
@@ -425,6 +429,7 @@ export class FeedView {
     this.approvalId = nextId;
     if (changed) {
       this.hooks.onApproval(pending);
+      this.syncRegenGate();
     }
     this.hooks.onPromptIndex?.();
   }
@@ -636,6 +641,9 @@ export class FeedView {
       turn,
     );
     view.createdAt = turn.created_at || '';
+    view.isBlocked = turn.status === 'blocked';
+    view.isTopLevel = turn.kind === 'ingress' && !turn.parent_task_id;
+    view.promptTruncated = Boolean(turn.prompt_truncated);
     if (this.isStructuredDispatch(turn)) {
       view.updateDispatch(
         {
@@ -656,7 +664,6 @@ export class FeedView {
         origin: this.originForKind(turn.kind, turn),
       });
     }
-    view.isTopLevel = turn.kind === 'ingress';
     if (view.isTopLevel && turn.status && !ACTIVE_STATUSES.has(turn.status)) {
       view.markSettled();
     }
@@ -687,8 +694,9 @@ export class FeedView {
     const p = ev.payload || {};
     const view = this.ensureEventTurn(ev);
     if (p.kind) {
-      view.isTopLevel = p.kind === 'ingress';
+      view.isTopLevel = p.kind === 'ingress' && !p.parent_task_id;
     }
+    view.promptTruncated = Boolean(p.prompt_truncated);
     view.setCreatedAt(p.created_at || ev.created_at);
     if (this.isStructuredDispatch(p)) {
       view.updateDispatch(
@@ -840,7 +848,24 @@ export class FeedView {
     });
   }
 
+  syncRegenGate() {
+    let reason = '';
+    if (this.replaying) {
+      reason = '正在加载历史记录，请稍候';
+    } else if (
+      [...this.activeTasks].some((id) => !this.turns.get(id)?.isBlocked)
+    ) {
+      reason = '当前会话有任务正在运行，结束后可重新生成';
+    } else if (this.waitingTasks.size > 0 || this.approvalId) {
+      reason = '有待拍板的审批，处理后可重新生成';
+    }
+    for (const view of new Set(this.turns.values())) {
+      view.setRegenBlocked(reason);
+    }
+  }
+
   syncRunning(specialist) {
+    this.syncRegenGate();
     const running = this.visibleTaskIds(this.activeTasks);
     const waiting = this.visibleTaskIds(this.waitingTasks);
     const ids = running.length ? running : waiting;
@@ -911,6 +936,7 @@ export class FeedView {
 
   onDelta(ev) {
     const view = this.ensureEventTurn(ev);
+    view.isBlocked = false;
     this.consumeTaskResumeActivity(ev.task_id);
     const step = Number(ev.payload?.step) || 0;
     if (Number.isFinite(ev.payload?.ttft_ms)) {
@@ -960,7 +986,8 @@ export class FeedView {
     if (this.isTurnVisible(view) && !this.replaying) {
       announceStatus(this.doc, (view.spec || 'main') + ' 回复已完成');
     }
-    if (ev.payload?.alert_reason === 'blocked') {
+    view.isBlocked = ev.payload?.alert_reason === 'blocked';
+    if (view.isBlocked) {
       this.markActive(ev.task_id, ev.specialist);
     } else {
       this.markInactive(ev.task_id);
@@ -989,6 +1016,7 @@ export class FeedView {
       });
     }
     this.settleTurn(view, { text, label: 'done' });
+    view.isBlocked = ev.payload?.report_status === 'blocked';
     view.isTopLevel = false;
     if (!this.activeTasks.has(ev.task_id)) {
       this.markInactive(ev.task_id);

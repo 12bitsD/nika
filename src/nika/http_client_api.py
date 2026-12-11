@@ -7,7 +7,9 @@ import hashlib
 import logging
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -38,10 +40,13 @@ from .dispatch_view import dispatch_preview, recover_dispatch_brief
 from .error_view import redact_display_text
 from .events import _clip
 from .fork_ops import (
+    _ATT_ID_RE,
+    _MAX_IDEMPOTENCY_KEY_CHARS,
     ForkBoundaryError,
     ForkBusyError,
     ForkNotFoundError,
     ForkValidationError,
+    check_regenerate_binding,
     fork_thread,
 )
 from .history_view import (
@@ -76,6 +81,7 @@ from .wish_mode import WISH_SPECIALIST
 
 _MAX_CLIENT_JSON_BYTES = 1_048_576
 _SPECIALIST_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_REGEN_LOCK_MAX = 256
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
@@ -85,6 +91,18 @@ if TYPE_CHECKING:
     from .db import NikaLedger
     from .http_app import HttpDaemonDeps
     from .ledger_records import TaskRecord, ThreadGroupRecord
+
+
+def _split_trailing_attachments(prompt: str) -> tuple[str, str]:
+    """Split body text and trailing [Attachments] block (multiline-safe)."""
+    stripped = prompt.rstrip()
+    marker = "\n\n[Attachments]\n"
+    idx = stripped.rfind(marker)
+    if idx >= 0:
+        return stripped[:idx].rstrip(), stripped[idx + 2 :]
+    if stripped.startswith("[Attachments]\n"):
+        return "", stripped
+    return prompt, ""
 
 
 def _prompt_is_truncated(task: Any, limit: int) -> bool:
@@ -343,6 +361,22 @@ class ClientThreadApi:
 
     def __init__(self, deps: HttpDaemonDeps) -> None:
         self._deps = deps
+        self._regen_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
+
+    def _regen_lock(self, key: str) -> asyncio.Lock:
+        lock = self._regen_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._regen_locks[key] = lock
+        self._regen_locks.move_to_end(key)
+        while len(self._regen_locks) > _REGEN_LOCK_MAX:
+            old_key, old_lock = self._regen_locks.popitem(last=False)
+            if not old_lock.locked():
+                continue
+            self._regen_locks[old_key] = old_lock
+            self._regen_locks.move_to_end(old_key)
+            break
+        return lock
 
     async def list_threads(self, request: Request) -> Response:
         deps = self._deps
@@ -669,11 +703,12 @@ class ClientThreadApi:
             return JSONResponse({"error": "task_not_found"}, status_code=404)
         raw_summary = str(task.summary or "")
         if len(task.prompt) > 8 * 1024:
-            prompt, prompt_clipped, _ = await asyncio.to_thread(
-                _clip, task.prompt, 64 * 1024
+            prompt = await asyncio.to_thread(
+                redact_display_text, task.prompt
             )
         else:
-            prompt, prompt_clipped, _ = _clip(task.prompt, 64 * 1024)
+            prompt = redact_display_text(task.prompt)
+        prompt_clipped = False
         if len(raw_summary) > 8 * 1024:
             summary, _, _ = await asyncio.to_thread(
                 _clip, raw_summary, 32 * 1024
@@ -1042,6 +1077,209 @@ class ClientThreadApi:
             }
         )
 
+    async def post_regenerate(self, request: Request) -> Response:
+        from .attachments import format_attachments_block
+
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None or deps.scheduler is None:
+            return JSONResponse(
+                {"ok": False, "error": "scheduler_unavailable"},
+                status_code=503,
+            )
+        raw_body, within_limit = await _read_bounded_body(
+            request, _MAX_CLIENT_JSON_BYTES
+        )
+        if not within_limit:
+            return JSONResponse(
+                {"ok": False, "error": "payload_too_large"}, status_code=413
+            )
+        payload, ok = _parse_json_object(raw_body)
+        if not ok:
+            return JSONResponse(
+                {"ok": False, "error": ERR_INVALID_JSON}, status_code=400
+            )
+        for field in ("task_id", "model", "idempotency_key"):
+            if field in payload and not isinstance(payload[field], str):
+                return JSONResponse(
+                    {"ok": False, "error": "invalid_regenerate_request"},
+                    status_code=400,
+                )
+        task_id = _str_field(payload, "task_id").strip()
+        model = _str_field(payload, "model").strip()
+        key = _str_field(payload, "idempotency_key").strip()
+        if not task_id or not key or len(key) > _MAX_IDEMPOTENCY_KEY_CHARS:
+            return JSONResponse(
+                {"ok": False, "error": "invalid_regenerate_request"},
+                status_code=400,
+            )
+        tk = str(request.path_params["thread_key"])
+        task = await deps.ledger.get_task(task_id)
+        if task is None or task.thread_key != tk:
+            return JSONResponse(
+                {"ok": False, "error": "task_not_found"}, status_code=404
+            )
+        if task.kind != TaskKind.INGRESS or task.parent_task_id is not None:
+            return JSONResponse(
+                {"ok": False, "error": "anchor_must_be_top_level_turn"},
+                status_code=422,
+            )
+        if task.status not in (
+            TaskStatus.DONE,
+            TaskStatus.FAILED,
+            TaskStatus.INTERRUPTED,
+        ):
+            return JSONResponse(
+                {"ok": False, "error": "task_not_settled"}, status_code=409
+            )
+        if model:
+            router = _resolve_model_router(deps)
+            backends = getattr(router, "_backends", None)
+            if not isinstance(backends, Mapping) or model not in backends:
+                return JSONResponse(
+                    {"ok": False, "error": "unknown_model"}, status_code=400
+                )
+
+        # Bind the deterministic ingress event to (key, model) so replaying
+        # the same idempotency key with another model fails closed.
+        model_tag = hashlib.sha256(model.encode("utf-8")).hexdigest()[:16]
+        regen_event_id = f"web:regen:{key}:{model_tag}"
+        store = deps.scheduler._deps.store
+        attachments = (
+            deps.attachments
+            if isinstance(deps.attachments, AttachmentStore)
+            else None
+        )
+        async with self._regen_lock(key):
+            try:
+                await check_regenerate_binding(
+                    deps.ledger,
+                    store,
+                    idempotency_key=key,
+                    thread_key=tk,
+                    anchor_task_id=task_id,
+                    event_id=regen_event_id,
+                )
+                fork_res = await fork_thread(
+                    deps.ledger,
+                    store,
+                    attachments,
+                    thread_key=tk,
+                    anchor_task_id=task_id,
+                    idempotency_key=key,
+                    exclude_anchor=True,
+                )
+            except ForkNotFoundError as exc:
+                return JSONResponse(
+                    {"ok": False, "error": str(exc)}, status_code=404
+                )
+            except ForkBusyError as exc:
+                return JSONResponse(
+                    {"ok": False, "error": str(exc)}, status_code=409
+                )
+            except ForkBoundaryError as exc:
+                return JSONResponse(
+                    {"ok": False, "error": str(exc)}, status_code=422
+                )
+            except ForkValidationError as exc:
+                return JSONResponse(
+                    {"ok": False, "error": str(exc)}, status_code=400
+                )
+
+            replay_prompt = task.prompt
+            cloned_refs = []
+            base_text, raw_att_block = _split_trailing_attachments(
+                task.prompt
+            )
+            att_ids = list(dict.fromkeys(_ATT_ID_RE.findall(raw_att_block)))
+            if att_ids:
+                refs = []
+                for aid in att_ids:
+                    ref = (
+                        await asyncio.to_thread(attachments.get_ref, aid)
+                        if attachments is not None
+                        else None
+                    )
+                    if ref is not None:
+                        refs.append(ref)
+                path_map: dict[str, str] = {}
+                if refs and attachments is not None:
+                    try:
+                        path_map = await asyncio.to_thread(
+                            attachments.clone_refs_for_session,
+                            refs,
+                            fork_res.thread_key,
+                        )
+                    except OSError as exc:
+                        logger.warning(
+                            "Regenerate attachment clone failed: %s", exc
+                        )
+                cloned_refs = [
+                    replace(ref, local_path=path_map[ref.local_path])
+                    for ref in refs
+                    if ref.local_path in path_map
+                ]
+                cloned_ids = {ref.attachment_id for ref in cloned_refs}
+                att_block = format_attachments_block(cloned_refs)
+                for aid in att_ids:
+                    if aid not in cloned_ids:
+                        att_block = att_block or "[Attachments]"
+                        att_block += f"\n- expired:{aid} (原附件已过期)"
+                if att_block:
+                    replay_prompt = (
+                        "\n\n".join(
+                            p for p in (base_text, att_block) if p
+                        )
+                        or "[附件]"
+                    )
+
+            outcome = await deps.scheduler.ingest_with_outcome(
+                IngressEnvelope(
+                    event_id=regen_event_id,
+                    source=IngressSource.WEB,
+                    thread_key=fork_res.thread_key,
+                    prompt=replay_prompt,
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    actor_id="web_owner",
+                    speaker=SpeakerContext(
+                        actor_id="web_owner", is_owner=True
+                    ),
+                    attachments=tuple(cloned_refs),
+                    requested_specialist=str(task.specialist),
+                    requested_model=model or None,
+                    send_mode="auto",
+                )
+            )
+        if deps.event_bus is not None and not fork_res.reused:
+            await deps.event_bus.emit(
+                thread_key=fork_res.thread_key,
+                task_id="",
+                session_id="",
+                specialist="",
+                kind="title_updated",
+                payload={
+                    "title": fork_res.title,
+                    "custom_title": fork_res.custom_title,
+                },
+            )
+        return JSONResponse(
+            {
+                "ok": True,
+                "thread_key": fork_res.thread_key,
+                "task_id": outcome.task_id,
+                "title": fork_res.title,
+                "custom_title": fork_res.custom_title,
+                "anchor_task_id": task_id,
+                "forked_from_thread_key": tk,
+                "model": model,
+                "group_id": fork_res.group_id,
+                "reused": fork_res.reused,
+                "duplicate": outcome.duplicate,
+            }
+        )
+
     async def post_control(self, request: Request) -> Response:
         deps = self._deps
         deny = _require_web_auth(deps, request)
@@ -1297,6 +1535,11 @@ class ClientThreadApi:
             Route(
                 "/api/threads/{thread_key:path}/fork",
                 self.post_fork,
+                methods=["POST"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/regenerate",
+                self.post_regenerate,
                 methods=["POST"],
             ),
             Route(
