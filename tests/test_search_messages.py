@@ -482,7 +482,7 @@ async def test_fts_tool_calls_outputs_truncation_and_compaction(
                 2,
                 chat_message_payload("assistant", "读取 /etc/shadow 失败"),
             ),
-            (EventType.FINAL_MESSAGE, 2, {"content": "读取 /etc/shadow 失败"}),
+            (EventType.FINAL_MESSAGE, 2, {"final_message_id": "fm_tools", "content": "读取 /etc/shadow 失败"}),
             (
                 EventType.COMPACTION,
                 3,
@@ -1387,3 +1387,62 @@ def test_frontend_highlight_maps_expanding_lowercase_and_emoji() -> None:
     assert out["count"] == 1
     assert out["text"] == ["great"]
     assert out["full"] == "İstanbul ✅ is great"
+
+
+async def test_glpat_and_presigned_url_signatures_redacted_before_fts_index(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "redact_extra.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    try:
+        secret_glpat = "glpat-xYzAbCdEfGh12345678"
+        amz_sig = "https://s3.amazonaws.com/b/k?X-Amz-Signature=9b8f7e6d5c4b3a291827364554637281"
+        azure_sig = "https://acct.blob.core.windows.net/c?sv=1&sig=AbCdEfGhIjKlMnOpQrStUvWxYz123456%3D"
+        prompt = f"check {secret_glpat} and {amz_sig} and {azure_sig}"
+        await _seed_thread_turn(
+            ledger, store, event_id="ev_extra_sec", thread_key="web:sec", prompt=prompt
+        )
+        await ledger.index_search_backlog()
+        raw = ledger._conn.execute("SELECT content FROM search_docs").fetchall()
+        joined = "\n".join(str(r[0]) for r in raw)
+        assert secret_glpat not in joined
+        assert "9b8f7e6d5c4b3a291827364554637281" not in joined
+        assert "AbCdEfGhIjKlMnOpQrStUvWxYz123456" not in joined
+        hits, _ = await ledger.search_messages("xYzAbCdEfGh12345678")
+        assert hits == []
+    finally:
+        store.close()
+        await ledger.close()
+
+
+async def test_case_sensitive_search_uses_fts_prefilter_and_exposes_timeout_reason(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "case_fts.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    try:
+        await _seed_thread_turn(
+            ledger, store, event_id="ev_case1", thread_key="web:c1", prompt="EncryptionKey rotation"
+        )
+        await _seed_thread_turn(
+            ledger, store, event_id="ev_case2", thread_key="web:c2", prompt="encryptionkey lowercase"
+        )
+        await ledger.index_search_backlog()
+        hits, partial, reason = await ledger.search_messages(
+            "EncryptionKey", match_case=True, with_reason=True
+        )
+        assert len(hits) == 1 and hits[0].thread_key == "web:c1"
+        assert partial is False and reason == ""
+        plan = ledger._conn.execute(
+            "EXPLAIN QUERY PLAN SELECT d.* FROM search_fts f "
+            "JOIN search_docs d ON d.doc_id = f.rowid "
+            "WHERE search_fts MATCH ? AND instr(d.content, ?) > 0",
+            ('"EncryptionKey"', "EncryptionKey"),
+        ).fetchall()
+        details = " | ".join(str(r[-1]) for r in plan)
+        assert "SCAN search_docs" not in details and "SCAN d" not in details, details
+    finally:
+        store.close()
+        await ledger.close()

@@ -3447,9 +3447,10 @@ class NikaLedger:
         match_case: bool = False,
         before_doc_id: int | None = None,
         limit: int = 50,
-    ) -> tuple[list[SearchHit], bool]:
+        with_reason: bool = False,
+    ) -> Any:
         """Search redacted messages/tool traces without holding the write lock."""
-        hits, truncated = await self._read_fast(
+        hits, truncated, reason = await self._read_fast(
             partial(
                 query_search_docs,
                 query=clean_query(query),
@@ -3465,7 +3466,7 @@ class NikaLedger:
             )
         )
         if not hits:
-            return hits, truncated
+            return (hits, truncated, reason) if with_reason else (hits, truncated)
         keys = list(dict.fromkeys(h.thread_key for h in hits))
         threads = await self.get_threads_by_keys(keys)
         visible = [
@@ -3474,7 +3475,7 @@ class NikaLedger:
             if (th := threads.get(h.thread_key)) is not None
             and th.purged_at is None
         ]
-        return visible, truncated
+        return (visible, truncated, reason) if with_reason else (visible, truncated)
 
     async def create_schedule(
         self,
