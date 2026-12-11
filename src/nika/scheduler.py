@@ -283,6 +283,7 @@ class NikaScheduler:
         verify_nextloop_version()
         self._deps = deps
         self._loop = AgentLoop()
+        self.watch_runner: Any | None = None
         self._runs = RunQueue(
             deps.ledger,
             self._loop,
@@ -819,6 +820,11 @@ class NikaScheduler:
 
     def _spawn_runner(self, task: TaskRecord) -> None:
         self._runs.ensure_task(task)
+
+    async def launch_watch_task(self, task: TaskRecord) -> None:
+        """Start a ledger-claimed watch turn without re-running ingress."""
+        await self._emit_task_started(task)
+        self._spawn_runner(task)
 
     def _assemble_runtime_and_config(
         self,
@@ -1820,6 +1826,10 @@ class NikaScheduler:
             ),
             grant_scope=task.pending_approval_scope or None,
         )
+        if self.watch_runner is not None:
+            await self.watch_runner.notify_human_decision(
+                action.thread_key, outcome.task_id
+            )
         await self._emit_decided(ctx, decision=action.decision)
         return {"ok": True, "action": "decide", "task_id": outcome.task_id}
 
@@ -1897,10 +1907,17 @@ class NikaScheduler:
 
     async def _approve_plan(self, ctx: DecisionContext) -> dict[str, Any]:
         """Approve a submitted plan: flip thread to normal and resume execution."""
+        from .watch_guard import invalidate_watch_cache
+
+        wid = await self._deps.ledger.approve_watch_plan(
+            ctx.action.thread_key, ctx.task.plan_json
+        )
         await self._deps.ledger.set_thread_execution_mode(
             ctx.action.thread_key, "normal"
         )
         invalidate_plan_cache()
+        if wid:
+            invalidate_watch_cache()
         target_task = await self._deps.ledger.get_latest_card_agent(
             ctx.action.thread_key, str(ctx.task.specialist)
         )

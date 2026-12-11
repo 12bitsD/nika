@@ -133,6 +133,7 @@ class _ServeResources:
     ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
     extension_engine: FilesystemExtensionEngine | None = None
     poll_task: asyncio.Task[None] | None = None
+    watch_settle_task: asyncio.Task[None] | None = None
     hup_registered: bool = False
     active_provider: ModelProvider | None = None
     provider_http: httpx.AsyncClient | None = None
@@ -219,9 +220,16 @@ async def _stop_serve_background(
 ) -> None:
     if resources.hup_registered:
         loop.remove_signal_handler(signal.SIGHUP)
-    if resources.poll_task is not None:
-        resources.poll_task.cancel()
-        await asyncio.gather(resources.poll_task, return_exceptions=True)
+    for bg in (resources.poll_task, resources.watch_settle_task):
+        if bg is not None:
+            bg.cancel()
+    bg_tasks = [
+        t
+        for t in (resources.poll_task, resources.watch_settle_task)
+        if t is not None
+    ]
+    if bg_tasks:
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
     if resources.ws_bridge is not None:
         await stop_bridge_safely(resources.ws_bridge)
     if resources.listener is not None:
@@ -483,6 +491,18 @@ async def serve_async(
                     ),
                 )
             )
+            from ..watches import WatchRunner
+
+            watch_runner = WatchRunner(
+                ledger,
+                sched,
+                store=store,
+                event_bus=bus,
+                http_client=cb_http,
+                env=merged_env,
+            )
+            sched.watch_runner = watch_runner
+            runtime.watch_runner = watch_runner
             _apply_boot_grants(runtime, cfg)
             if configured.skill_admin is not None:
                 configured.skill_admin.rebind(packs=packs, runtime=runtime)
@@ -515,6 +535,9 @@ async def serve_async(
                 sched.ingest,
                 owner_dm_channel=merged_env.get("NIKA_OWNER_DM_CHANNEL", ""),
                 home_channel_resolver=im_supervisor.home_channel,
+            )
+            watch_runner.reply_target_resolver = (
+                schedule_runner.reply_target_for_watch
             )
             maintenance = runtime_hooks.maintenance_type(
                 cfg=cfg,
@@ -560,7 +583,7 @@ async def serve_async(
             async def _poll_schedules() -> None:
                 while True:
                     try:
-                        await schedule_runner.poll_due()
+                        await watch_runner.poll_due()
                         await _refresh_status_health(
                             status_state,
                             mem_dir,
@@ -743,9 +766,13 @@ async def serve_async(
             loop.add_signal_handler(signal.SIGHUP, _reload_config)
             hup_registered = True
             await sched.recover()
+            await watch_runner.recover_watches()
             bound = await server.start(spec.host, spec.port)
             if ws_bridge is not None:
                 ws_bridge.start(loop)
+            watch_settle_task = asyncio.create_task(
+                watch_runner.run_fast_settle()
+            )
             poll_task = asyncio.create_task(_poll_schedules())
             print(json.dumps({"status": "serving", "port": bound}), flush=True)
             await runtime_hooks.wait_stop()
@@ -758,6 +785,7 @@ async def serve_async(
             resources.ws_bridge = ws_bridge
             resources.extension_engine = extension_engine
             resources.poll_task = poll_task
+            resources.watch_settle_task = watch_settle_task
             resources.hup_registered = hup_registered
     finally:
         await _shutdown_serve(resources, loop, spec)

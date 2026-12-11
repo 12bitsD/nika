@@ -729,11 +729,34 @@ class _WorkspaceToolSet:
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
         limit = _BashLimit(cancel=ctx.cancel, timeout=timeout)
-        ledger = getattr(self._runtime, "plan_ledger", None)
+        ledger = getattr(self._runtime, "watch_ledger", None) or getattr(
+            self._runtime, "plan_ledger", None
+        )
         if ledger is not None:
-            from .plan_mode import is_session_in_plan
+            import tempfile
 
-            if await is_session_in_plan(ledger, self._runtime, ctx.session_id):
+            from .plan_mode import is_session_in_plan
+            from .watch_guard import isolated_watch_env, resolve_session_watch
+
+            _, watch_autonomy = await resolve_session_watch(
+                ledger, self._runtime, ctx.session_id
+            )
+            readonly = watch_autonomy == "read_only" or await is_session_in_plan(
+                ledger, self._runtime, ctx.session_id
+            )
+            if watch_autonomy in ("read_only", "pr_only"):
+                with tempfile.TemporaryDirectory(
+                    prefix="nika-watch-gh-"
+                ) as gh_dir:
+                    env = isolated_watch_env(self._env, gh_dir)
+                    if readonly:
+                        return await run_plan_readonly_command(
+                            str(args["command"]), cwd, env, limit
+                        )
+                    return await _run_bash_command(
+                        str(args["command"]), cwd, env, limit
+                    )
+            if readonly:
                 return await run_plan_readonly_command(
                     str(args["command"]), cwd, self._env, limit
                 )
