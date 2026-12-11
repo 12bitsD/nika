@@ -523,6 +523,241 @@ def test_steer_uses_server_task_label_and_keeps_turn_specialist() -> None:
     assert out["aSpec"] == "main"
 
 
+def test_steer_with_attachments_renders_once_in_both_race_orders() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ createComposerHooks }} from '{_STATIC}wiring.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.appendUserMessage('parent', 't1', { specialist: 'main' });\n"
+        "const app = {\n"
+        "  feed, nav: { curThread: 'web:t' },\n"
+        "  composer: { specialist: 'main', workspace: '' },\n"
+        "  setMobilePage: () => {}, applyTheme: () => {}, slashDefs: [],\n"
+        "  palette: { close: () => {}, updateSlash: () => {} },\n"
+        "};\n"
+        "const composer = new ComposerController(fakeDoc, createComposerHooks(app));\n"
+        "app.composer = composer;\n"
+        "composer.input.value = '';\n"
+        "const rawText = '碰到了个前端的bug顺手提多个PR修了吧';\n"
+        "const serverPrompt = rawText + '\\n\\n[Attachments]\\n- image:att_1 (image.png, image/png, path=web_t/att_1_image.png)';\n"
+        "const atts = [{ attachment_id: 'att_1', filename: 'image.png' }];\n"
+        "const data = { steered: true, task_id: 't1', text: serverPrompt };\n"
+        "const syncEv = {\n"
+        "  kind: 'state_sync', task_id: 't1', specialist: 'main',\n"
+        "  payload: { state: 'steered', text: serverPrompt },\n"
+        "};\n"
+        "const send = () => composer.afterSend({\n"
+        "  threadKey: 'web:t', isCurrent: () => true, text: rawText, atts, data,\n"
+        "});\n"
+        "// Order 1: SSE steer sync arrives before HTTP POST resolves\n"
+        "feed.applyEvent(syncEv);\n"
+        "send();\n"
+        "const afterSseFirst = feed.turns.get('t1')\n"
+        "  .root.querySelectorAll('.user-line').length;\n"
+        "// Order 2: fresh turn where HTTP POST resolves before SSE steer sync\n"
+        "feed.appendUserMessage('parent2', 't2', { specialist: 'main' });\n"
+        "data.task_id = 't2'; syncEv.task_id = 't2';\n"
+        "send();\n"
+        "feed.applyEvent(syncEv);\n"
+        "const afterHttpFirst = feed.turns.get('t2')\n"
+        "  .root.querySelectorAll('.user-line').length;\n"
+        "const rendered = feed.turns.get('t2').root.querySelectorAll('.user-line')\n"
+        "  .map((el) => el.children[1].textContent);\n"
+        "process.stdout.write(JSON.stringify({ afterSseFirst, afterHttpFirst, rendered }));"
+    )
+    assert out["afterSseFirst"] == 2  # parent + single deduped steer line
+    assert out["afterHttpFirst"] == 2
+    assert out["rendered"][1].startswith("碰到了个前端的bug顺手提多个PR修了吧")
+    assert "[Attachments]" in out["rendered"][1]
+
+
+def test_attachment_echo_consistent_across_modes_races_and_history() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ createComposerHooks }} from '{_STATIC}wiring.js';\n"
+        "const results = {};\n"
+        "const secret = 'ghp_' + 'a1B2'.repeat(6);\n"
+        "const rawText = 'use token ' + secret + ' now';\n"
+        "const redacted = 'use token [REDACTED] now'\n"
+        "  + '\\n\\n[Attachments]\\n- image:att_1 (a.png, image/png, '\n"
+        "  + 'path=web_t/att_1_a.png)';\n"
+        "const atts = [{ attachment_id: 'att_1', filename: 'a.png' }];\n"
+        "for (const mode of ['auto', 'queue', 'steer']) {\n"
+        "  for (const order of ['httpFirst', 'sseFirst']) {\n"
+        "    const feed = makeFeedView(FeedView);\n"
+        "    const app = {\n"
+        "      feed, nav: { curThread: 'web:t' },\n"
+        "      composer: { specialist: 'main', workspace: '' },\n"
+        "      setMobilePage: () => {}, applyTheme: () => {}, slashDefs: [],\n"
+        "      palette: { close: () => {}, updateSlash: () => {} },\n"
+        "    };\n"
+        "    const composer = new ComposerController(\n"
+        "      fakeDoc, createComposerHooks(app),\n"
+        "    );\n"
+        "    app.composer = composer;\n"
+        "    feed.appendUserMessage('parent', 't1', { specialist: 'main' });\n"
+        "    const steered = mode === 'steer';\n"
+        "    const tid = steered ? 't1' : 'q1';\n"
+        "    const data = {\n"
+        "      steered, queued: !steered, task_id: tid, text: redacted,\n"
+        "    };\n"
+        "    const ev = steered\n"
+        "      ? { kind: 'state_sync', task_id: tid, specialist: 'main',\n"
+        "          payload: { state: 'steered', text: redacted } }\n"
+        "      : { kind: 'task_started', task_id: tid, specialist: 'main',\n"
+        "          payload: {\n"
+        "            kind: 'ingress', prompt: redacted, status: 'queued',\n"
+        "          } };\n"
+        "    const send = () => composer.afterSend({\n"
+        "      threadKey: 'web:t', isCurrent: () => true,\n"
+        "      text: rawText, atts,\n"
+        "      data, sendMode: mode,\n"
+        "    });\n"
+        "    if (order === 'sseFirst') { feed.applyEvent(ev); send(); }\n"
+        "    else { send(); feed.applyEvent(ev); }\n"
+        "    const liveLines = feed.turns.get(tid).userInputs\n"
+        "      .map((u) => u.text);\n"
+        "    feed.reset();\n"
+        "    if (steered) {\n"
+        "      feed.applyHistory(\n"
+        "        [{ task_id: 't1', kind: 'ingress', prompt: 'parent',\n"
+        "           specialist: 'main', status: 'running' }],\n"
+        "        [{ ...ev, seq: 2 }],\n"
+        "      );\n"
+        "    } else {\n"
+        "      feed.applyHistory(\n"
+        "        [{ task_id: 'q1', kind: 'ingress', prompt: redacted,\n"
+        "           specialist: 'main', status: 'queued' }],\n"
+        "        [],\n"
+        "      );\n"
+        "    }\n"
+        "    const histLines = feed.turns.get(tid).userInputs\n"
+        "      .map((u) => u.text);\n"
+        "    results[mode + '_' + order] = { liveLines, histLines };\n"
+        "  }\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify(results));"
+    )
+    for mode in ("auto", "queue", "steer"):
+        for order in ("httpFirst", "sseFirst"):
+            entry = out[f"{mode}_{order}"]
+            live = entry["liveLines"]
+            hist = entry["histLines"]
+            assert len(live) == (2 if mode == "steer" else 1)
+            assert live[-1] == hist[-1]
+            assert "[Attachments]" in live[-1]
+            assert "[REDACTED]" in live[-1]
+            assert "ghp_" not in live[-1]
+
+
+def test_retired_queue_task_ignores_late_started_and_nonterminal_sync() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const res = {};\n"
+        "for (const op of ['deleted', 'steered']) {\n"
+        "  const qid = 'q_' + op;\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'state_sync', task_id: '', specialist: 'main',\n"
+        "    payload: { state: 'queue_updated', op, task_id: qid },\n"
+        "  });\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'task_started', task_id: qid, specialist: 'main',\n"
+        "    payload: { kind: 'ingress', prompt: 'ghost', status: 'queued' },\n"
+        "  });\n"
+        "  const sysBefore = feed.sysLines.length;\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'state_sync', task_id: qid, specialist: 'main',\n"
+        "    payload: { state: 'queued', queue_position: 2 },\n"
+        "  });\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'state_sync', task_id: qid, specialist: 'main',\n"
+        "    payload: { state: 'running' },\n"
+        "  });\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'step', task_id: qid, specialist: 'main',\n"
+        "    payload: { step: 1, channel: 'tool_call', name: 'bash', status: 'done' },\n"
+        "  });\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'final', task_id: qid, specialist: 'main',\n"
+        "    payload: { text: 'late final' },\n"
+        "  });\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'state_sync', task_id: qid, specialist: 'main',\n"
+        "    payload: { state: 'stopped' },\n"
+        "  });\n"
+        "  res[op] = {\n"
+        "    hasTurn: feed.turns.has(qid),\n"
+        "    active: feed.activeTasks.has(qid),\n"
+        "    sysAdded: feed.sysLines.length - sysBefore,\n"
+        "  };\n"
+        "}\n"
+        "feed.reset();\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'q_deleted', specialist: 'main',\n"
+        "  payload: { kind: 'ingress', prompt: 'fresh', status: 'queued' },\n"
+        "});\n"
+        "res.afterReset = feed.turns.has('q_deleted');\n"
+        "process.stdout.write(JSON.stringify(res));"
+    )
+    for op in ("deleted", "steered"):
+        assert out[op]["hasTurn"] is False
+        assert out[op]["active"] is False
+        assert out[op]["sysAdded"] == 0
+    assert out["afterReset"] is True
+
+
+def test_history_replay_steer_does_not_pollute_steer_balance() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ createComposerHooks }} from '{_STATIC}wiring.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const app = {\n"
+        "  feed, nav: { curThread: 'web:t' },\n"
+        "  composer: { specialist: 'main', workspace: '' },\n"
+        "  setMobilePage: () => {}, applyTheme: () => {}, slashDefs: [],\n"
+        "  palette: { close: () => {}, updateSlash: () => {} },\n"
+        "};\n"
+        "const composer = new ComposerController(\n"
+        "  fakeDoc, createComposerHooks(app),\n"
+        ");\n"
+        "app.composer = composer;\n"
+        "feed.applyHistory(\n"
+        "  [{ task_id: 't1', kind: 'ingress', prompt: 'parent',\n"
+        "     specialist: 'main', status: 'running' }],\n"
+        "  [{ kind: 'state_sync', seq: 2, task_id: 't1', specialist: 'main',\n"
+        "     payload: { state: 'steered', text: 'same steer' } }],\n"
+        ");\n"
+        "const view = feed.turns.get('t1');\n"
+        "const steerCount = () => view.userInputs\n"
+        "  .filter((u) => u.isSteer).length;\n"
+        "const replaySteers = steerCount();\n"
+        "const balanceSizeAfterReplay = view.steerBalance.size;\n"
+        "composer.afterSend({\n"
+        "  threadKey: 'web:t', isCurrent: () => true,\n"
+        "  text: 'same steer', atts: [],\n"
+        "  data: { steered: true, task_id: 't1', text: 'same steer' },\n"
+        "});\n"
+        "const optimisticSteers = steerCount();\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 't1', specialist: 'main',\n"
+        "  payload: { state: 'steered', text: 'same steer' },\n"
+        "});\n"
+        "const finalSteers = steerCount();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  replaySteers, balanceSizeAfterReplay,\n"
+        "  optimisticSteers, finalSteers,\n"
+        "}));"
+    )
+    assert out["replaySteers"] == 1
+    assert out["balanceSizeAfterReplay"] == 0
+    assert out["optimisticSteers"] == 2
+    assert out["finalSteers"] == 2
+
+
 def test_step_rows_skip_unchanged_innerhtml_writes() -> None:
     out = _run_node(
         f"import {{ TurnView }} from '{_STATIC}turn_view.js';\n"

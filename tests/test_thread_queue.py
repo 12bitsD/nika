@@ -16,6 +16,7 @@ from nextloop import (
 )
 from support import LedgerStore, build_ledger_store, make_scheduler_deps
 
+from nika.attachments import AttachmentStore
 from nika.auth import SingleUserAuth
 from nika.contracts import (
     ControlAction,
@@ -1059,6 +1060,178 @@ async def test_queue_endpoint_reports_specialist_busy_elsewhere(
             assert data["running_task_id"] == ""
             assert data["specialist_busy"] is True
             assert data["items"][0]["prompt"] == "WAIT_HERE"
+    finally:
+        provider.gate.set()
+        await sched.close()
+        await storage.close()
+
+
+async def test_web_attachment_echo_redacts_and_matches_sse_and_history(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "echo_redact.db")
+    provider = _GateProvider()
+    deps = make_scheduler_deps(storage, provider, NikaToolRuntime())
+    sched = NikaScheduler(deps)
+    store = AttachmentStore(tmp_path / "atts")
+    att = store.save_bytes(
+        "web:q24", "shot.png", "image/png", b"\x89PNG\r\n\x1a\n"
+    )
+    secret = "ghp_" + "a1B2" * 6
+    auth = SingleUserAuth.from_plaintext("pw")
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(
+                scheduler=sched,
+                allowlist=frozenset(),
+                transport=RecordedFeishuTransport(),
+            ),
+            auth=auth,
+            scheduler=sched,
+            ledger=storage.ledger,
+            event_bus=deps.event_bus,
+            attachments=store,
+        )
+    )
+    try:
+        t1_id = await sched.ingest(_env("ev_t1_echo", "T1_RUNNING"))
+        await asyncio.wait_for(provider.first_started.wait(), timeout=2)
+        async with (
+            deps.event_bus.subscribe("web:q24") as bus_q,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test.local",
+            ) as client,
+        ):
+            client.cookies.set(
+                "nika_session", auth.login("127.0.0.1", "pw").token
+            )
+
+            def drain() -> list[Any]:
+                out = []
+                while not bus_q.empty():
+                    out.append(bus_q.get_nowait())
+                return out
+
+            # 1. Direct steer with secret + attachment: HTTP and SSE must
+            # both redact the secret and share the exact same text.
+            r_steer = await client.post(
+                "/api/threads/web:q24/messages",
+                json={
+                    "text": f"use token {secret} now",
+                    "attachment_ids": [att.attachment_id],
+                    "send_mode": "steer",
+                },
+            )
+            assert r_steer.status_code == 200
+            steer_body = r_steer.json()
+            assert steer_body["steered"] is True
+            assert steer_body["task_id"] == t1_id
+            steer_evs = [
+                e
+                for e in drain()
+                if e.kind == "state_sync"
+                and e.payload.get("state") == "steered"
+            ]
+            assert len(steer_evs) == 1
+            assert secret not in steer_body["text"]
+            assert "[REDACTED]" in steer_body["text"]
+            assert "[Attachments]" in steer_body["text"]
+            assert secret not in steer_evs[0].payload["text"]
+            assert steer_evs[0].payload["text"] == steer_body["text"]
+
+            # 2. Queued message with secret + attachment: HTTP text must
+            # match task_started prompt, and queue_steer SSE must redact.
+            r_queue = await client.post(
+                "/api/threads/web:q24/messages",
+                json={
+                    "text": f"queued {secret}",
+                    "attachment_ids": [att.attachment_id],
+                    "send_mode": "queue",
+                },
+            )
+            assert r_queue.status_code == 200
+            queue_body = r_queue.json()
+            assert queue_body["queued"] is True
+            assert queue_body["steered"] is False
+            q_evs = drain()
+            q_started = next(
+                e
+                for e in q_evs
+                if e.kind == "task_started"
+                and e.task_id == queue_body["task_id"]
+            )
+            assert secret not in queue_body["text"]
+            assert "[Attachments]" in queue_body["text"]
+            assert queue_body["text"] == q_started.payload["prompt"]
+
+            promoted = await sched.apply_control(
+                ControlAction(
+                    action=ControlActionKind.QUEUE_STEER,
+                    thread_key="web:q24",
+                    source="web",
+                    target=queue_body["task_id"],
+                    specialist="main",
+                )
+            )
+            assert promoted["ok"] is True
+            qs_evs = [
+                e
+                for e in drain()
+                if e.kind == "state_sync"
+                and e.payload.get("state") == "steered"
+                and e.task_id == t1_id
+            ]
+            assert len(qs_evs) == 1
+            assert secret not in qs_evs[0].payload["text"]
+            assert qs_evs[0].payload["text"] == queue_body["text"]
+
+            # 3. Auto (START_NEW) after T1 settles: HTTP text, task_started,
+            # and /history must agree on the redacted attachment prompt.
+            provider.gate.set()
+            await asyncio.wait_for(sched.drain(), timeout=2)
+            drain()
+            r_auto = await client.post(
+                "/api/threads/web:q24/messages",
+                json={
+                    "text": f"fresh {secret}",
+                    "attachment_ids": [att.attachment_id],
+                    "send_mode": "auto",
+                },
+            )
+            assert r_auto.status_code == 200
+            auto_body = r_auto.json()
+            assert auto_body["steered"] is False
+            a_started = next(
+                e
+                for e in drain()
+                if e.kind == "task_started"
+                and e.task_id == auto_body["task_id"]
+            )
+            assert "[Attachments]" in auto_body["text"]
+            assert secret not in auto_body["text"]
+            assert auto_body["text"] == a_started.payload["prompt"]
+            await asyncio.wait_for(sched.drain(), timeout=2)
+            drain()
+
+            hist = await client.get("/api/threads/web:q24/history")
+            assert hist.status_code == 200
+            hdata = hist.json()
+            hturn = next(
+                t
+                for t in hdata["turns"]
+                if t["task_id"] == auto_body["task_id"]
+            )
+            assert hturn["prompt"] == auto_body["text"]
+            hsteer = next(
+                e
+                for e in hdata["events"]
+                if e["kind"] == "state_sync"
+                and e["payload"].get("state") == "steered"
+                and e["task_id"] == t1_id
+            )
+            assert secret not in hsteer["payload"]["text"]
+            assert hsteer["payload"]["text"] == steer_body["text"]
     finally:
         provider.gate.set()
         await sched.close()
