@@ -116,6 +116,7 @@ def _turn_wire_dict(
         "updated_at": task.updated_at,
         "status": task.status.value,
         "parent_task_id": task.parent_task_id or "",
+        "origin_event_id": task.origin_event_id or "",
         "origin_call_id": task.origin_call_id or "",
         "report_status": (
             task.report_status.value if task.report_status else ""
@@ -684,6 +685,7 @@ class ClientThreadApi:
                 task.report_status.value if task.report_status else ""
             ),
             "parent_task_id": task.parent_task_id or "",
+            "origin_event_id": task.origin_event_id or "",
             "origin_call_id": task.origin_call_id or "",
             "created_at": task.created_at,
             "updated_at": task.updated_at,

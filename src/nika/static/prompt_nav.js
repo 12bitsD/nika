@@ -57,9 +57,11 @@ export class PromptNavigator {
     if (!navEl || !this.root.querySelector?.('.prompt-nav-head')) {
       this.root.append(head, this.list);
     }
-    if (this.isWide()) {
-      this.syncToggleBtn(true);
-    }
+    const parent = this.root.parentNode;
+    const closed = parent
+      ? parent.classList.contains('prompt-nav-closed')
+      : Boolean(this.hooks.onToggle);
+    this.syncToggleBtn(this.isWide() ? !closed : this.root.classList.contains('is-open'));
     this.feedEl.addEventListener?.('scroll', () => this.scheduleSpy());
   }
 

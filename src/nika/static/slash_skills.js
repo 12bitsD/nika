@@ -74,18 +74,29 @@ export class SlashSkillCatalog {
 
   async ensureSkill(name) {
     const role = this.getRole() || 'main';
+    const now = this.now();
     const hit = this.cache.get(role);
     if (hit && hit.items.some((s) => s.name === name)) {
       return true;
     }
-    this.cache.delete(role);
+    const wasFresh = Boolean(hit && now - hit.ts < this.ttlMs);
+    if (wasFresh && hit.missChecked) {
+      return false;
+    }
+    if (hit) {
+      hit.missChecked = true;
+    }
     this.failed.delete(role);
     await this.refresh(role);
     const fresh = this.cache.get(role);
     if (!fresh) {
       return true;
     }
-    return fresh.items.some((s) => s.name === name);
+    const found = fresh.items.some((s) => s.name === name);
+    if (wasFresh && !found) {
+      fresh.missChecked = true;
+    }
+    return found;
   }
 
   isUnavailable() {

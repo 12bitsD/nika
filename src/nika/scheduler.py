@@ -1851,6 +1851,7 @@ class NikaScheduler:
             "sender_specialist": by,
             "queue_position": await self._queue_position(task),
             "parent_task_id": task.parent_task_id or "",
+            "origin_event_id": task.origin_event_id or "",
             "origin_call_id": task.origin_call_id or "",
             "report_status": (
                 task.report_status.value if task.report_status else ""

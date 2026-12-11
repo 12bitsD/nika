@@ -1,3 +1,4 @@
+import { shouldAcceptSseSeq } from './session_state.js';
 import { threadApiUrl } from './store.js';
 
 const RECONNECT_MS = 1500;
@@ -141,7 +142,10 @@ export class ThreadSession {
         return;
       }
       const ev = JSON.parse(event.data);
-      this.noteSeq(ev.seq);
+      if (!shouldAcceptSseSeq(this.lastSeq, ev.seq)) {
+        return;
+      }
+      this.lastSeq = Number(ev.seq);
       ctx.handlers.onEvent(ev);
     };
     source.onerror = () => {

@@ -1,3 +1,4 @@
+import { isImeComposing } from './controls.js';
 import { setIconText } from './icons.js';
 import {
   CLICK_SUPPRESS_MS,
@@ -787,6 +788,7 @@ function startInlineRename(doc, model, item, titleEl, row, onRename) {
   input.ondblclick = (e) => e.stopPropagation();
   input.onkeydown = (e) => {
     e.stopPropagation();
+    if (isImeComposing(e)) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       return commit();
@@ -1060,6 +1062,7 @@ function startGroupInput(doc, head, initial, placeholder, onSubmit, onCancel) {
   input.ondblclick = (e) => e.stopPropagation();
   input.onkeydown = (e) => {
     e.stopPropagation();
+    if (isImeComposing(e)) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       return commit();
