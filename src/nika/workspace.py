@@ -224,7 +224,7 @@ def resolve_dir_nofollow(
         if (
             seg in ("", ".", "..")
             or any(ch in seg for ch in ("/", "\\", ":"))
-            or seg.rstrip(" .") in ("", ".", "..")
+            or seg != seg.rstrip(" .")
         ):
             raise PermissionError(f"Invalid path segment: {seg!r}")
         candidate = current / seg
