@@ -1128,3 +1128,86 @@ def test_vision_responses_failed_status_raises_and_incomplete_call_dropped() -> 
     assert res.content == "partial"
     assert res.tool_calls == ()
     assert res.finish_reason == FinishReason.LENGTH
+
+
+async def test_vision_responses_explicit_cap_overrides_learned_and_retries_400(
+    tmp_path: Path,
+) -> None:
+    img = tmp_path / "shot.png"
+    raw = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    img.write_bytes(raw)
+    caps: list[int] = []
+    image_blocks: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        caps.append(int(body["max_output_tokens"]))
+        image_blocks.append(body["input"][-1]["content"][1])
+        if body["max_output_tokens"] > 4096:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "max_output_tokens must be at most 4096"
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": "vision clamped ok",
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+
+    entry = _entry("responses", parameters={"max_output_tokens": 16_000})
+    model = ModelEntry(
+        alias="vis",
+        provider="resp",
+        model_id="gpt-vis",
+        vision=True,
+        context_window=128_000,
+    )
+    backend = _build_backend(entry, model, "k", _default_provider_factory)
+    assert isinstance(backend, VisionModelProvider)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        backend._http = client
+        backend._inner._clients._external = client  # type: ignore[attr-defined]
+        router = RoutingModelProvider(
+            models={"vis": model},
+            backends={"vis": backend},
+            providers={"resp": entry},
+            model_alias="vis",
+        )
+        key = ("openai-responses", entry.base_url, "gpt-vis")
+        router._graph.learned_output_limits[key] = ("max_output_tokens", 2048)
+        try:
+            res = await router.complete(
+                _image_request(img), attempt=1, cancel=asyncio.Event()
+            )
+            assert res.content == "vision clamped ok"
+            assert caps == [16_000, 4096]
+            assert router._graph.learned_output_limits[key] == (
+                "max_output_tokens",
+                4096,
+            )
+        finally:
+            await router.close()
+    expected_b64 = base64.b64encode(raw).decode("ascii")
+    for block in image_blocks:
+        assert block == {
+            "type": "input_image",
+            "image_url": f"data:image/png;base64,{expected_b64}",
+        }

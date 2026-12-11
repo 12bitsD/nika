@@ -14,6 +14,7 @@ import inspect
 import json
 import logging
 import re
+import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -176,7 +177,7 @@ async def _default_remote_fetcher(
     client_factory: Callable[..., httpx.AsyncClient] = httpx.AsyncClient,
 ) -> list[str]:
     """List live model IDs from an OpenAI-compatible `{base_url}/models`."""
-    url = entry.base_url.rstrip("/") + "/models"
+    url = entry.base_url.rstrip("/").removesuffix("/responses") + "/models"
     async with client_factory(timeout=10.0) as client:
         resp = await client.get(
             url, headers={"Authorization": f"Bearer {api_key}"}
@@ -245,6 +246,9 @@ class _GraphState:
     base_default: str = DEFAULT_MODEL_ALIAS
     learned_output_limits: dict[tuple[str, str, str], tuple[str, int]] = (
         field(default_factory=dict)
+    )
+    learned_output_limit_expiry: dict[tuple[str, str, str], float] = field(
+        default_factory=dict
     )
 
 
@@ -414,6 +418,7 @@ def overlay_backend_params(
 
 
 _OVERLAY_CACHE_MAX = 32
+_GUESSED_LIMIT_TTL_SECONDS = 30 * 60
 _REMAINING_TOKEN_BUCKET = 2048
 _MIN_OUTPUT_CAP = 2048
 _TOKEN_PARAM_KEYS = ("max_output_tokens", "max_completion_tokens", "max_tokens")
@@ -454,6 +459,10 @@ _TEMPORARY_CAP_HINTS = (
     "quota",
     "rate limit",
     "overloaded",
+    "out of memory",
+    "oom",
+    "busy",
+    "try again",
 )
 _PROMPT_NUM_RE = re.compile(r"\bprompt\s+\d+")
 _PLUS_TOKENS_RE = re.compile(r"\b\d+\s*\+\s*\d+\b")
@@ -618,6 +627,7 @@ class RoutingModelProvider:
         self._budget_alert = budget_alert
         self._extra_parameters = dict(extra_parameters or {})
         self._param_overlays: OrderedDict[Any, ModelProvider] = OrderedDict()
+        self._param_overlay_sources: dict[Any, ModelProvider] = {}
         self._alerted_day: list[str] = [""]
 
     @classmethod
@@ -720,6 +730,7 @@ class RoutingModelProvider:
             if overlay not in self._backends.values():
                 await _close_one_backend(overlay)
         self._param_overlays.clear()
+        self._param_overlay_sources.clear()
 
     def current_alias(self) -> str:
         """Resolve the effective alias, honoring live /model overrides."""
@@ -1000,6 +1011,20 @@ class RoutingModelProvider:
             model.model_id,
         )
 
+    def _learned_output_limit(
+        self, backend: ModelProvider, model: ModelEntry
+    ) -> tuple[str, int] | None:
+        cache_key = self._limit_cache_key(backend, model)
+        learned = self._graph.learned_output_limits.get(cache_key)
+        if learned is None:
+            return None
+        expiry = self._graph.learned_output_limit_expiry.get(cache_key)
+        if expiry is not None and time.monotonic() >= expiry:
+            self._graph.learned_output_limits.pop(cache_key, None)
+            self._graph.learned_output_limit_expiry.pop(cache_key, None)
+            return None
+        return learned
+
     def _configured_token_cap(
         self,
         model: ModelEntry,
@@ -1058,18 +1083,14 @@ class RoutingModelProvider:
         default_cap = model.max_output_tokens or default_max_output_tokens(
             model.context_window
         )
-        learned = self._graph.learned_output_limits.get(
-            self._limit_cache_key(backend, model)
-        )
+        learned = self._learned_output_limit(backend, model)
         configured = self._configured_token_cap(
             model, backend, protocol, default_cap
         )
-        if learned is not None:
-            key, cap = learned
-            if configured is not None:
-                cap = min(cap, configured[1])
-        elif configured is not None:
+        if configured is not None:
             key, cap = configured
+        elif learned is not None:
+            key, cap = learned
         else:
             key, cap = (
                 "max_output_tokens"
@@ -1114,9 +1135,10 @@ class RoutingModelProvider:
         created = self._overlay_backend(backend, merged, drop)
         if created is not backend:
             self._param_overlays[cache_id] = created
-            self._param_overlays.move_to_end(cache_id)
+            self._param_overlay_sources[cache_id] = backend
             while len(self._param_overlays) > _OVERLAY_CACHE_MAX:
-                self._param_overlays.popitem(last=False)
+                old_id, _ = self._param_overlays.popitem(last=False)
+                self._param_overlay_sources.pop(old_id, None)
         return created
 
     @staticmethod
@@ -1170,13 +1192,19 @@ class RoutingModelProvider:
             return
         learned_cap = min(first.cap, second.cap)
         cache_key = self._limit_cache_key(backend, model)
-        existing = self._graph.learned_output_limits.get(cache_key)
+        existing = self._learned_output_limit(backend, model)
         if existing is not None and existing[0] == second.key:
             learned_cap = min(learned_cap, existing[1])
         self._graph.learned_output_limits[cache_key] = (
             second.key,
             max(_MIN_OUTPUT_CAP, learned_cap),
         )
+        if second.explicit:
+            self._graph.learned_output_limit_expiry.pop(cache_key, None)
+        else:
+            self._graph.learned_output_limit_expiry[cache_key] = (
+                time.monotonic() + _GUESSED_LIMIT_TTL_SECONDS
+            )
 
     async def _invoke(
         self,
@@ -1241,6 +1269,7 @@ class RoutingModelProvider:
                     adjusted.key,
                     adjusted.cap,
                 )
+                self._graph.learned_output_limit_expiry.pop(cache_key, None)
             return res
 
     async def _run_with_fallback(
