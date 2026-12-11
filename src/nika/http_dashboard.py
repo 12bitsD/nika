@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -18,6 +17,8 @@ from .http_auth import _require_web_auth
 from .http_errors import CACHE_NO_CACHE
 from .memory_prefix import _resolve_contained_file
 from .proc import run_bounded_process
+from .redaction import _SECRET_PATTERNS as _SECRET_PATTERNS
+from .redaction import redact_secrets as redact_secrets
 
 if TYPE_CHECKING:
     from .http_app import HttpDaemonDeps
@@ -63,34 +64,9 @@ SQL_RECENT_TASKS = (
 
 _MEMORY_FILE_CAP = 32 * 1024
 _TOPICS_CAP = 30
-_SECRET_PATTERNS = (
-    re.compile(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?"
-        r"(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
-    ),
-    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"gh[pousr]?_[A-Za-z0-9_]{16,}"),
-    re.compile(r"github_pat_[A-Za-z0-9_]{16,}"),
-    re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
-    re.compile(r"AKIA[0-9A-Z]{16}"),
-    re.compile(r"AIza[0-9A-Za-z_-]{30,}"),
-    re.compile(r"Bearer\s+[A-Za-z0-9._-]{12,}"),
-    re.compile(
-        r"(?i)(secret|api_key|password|token)\s*[:=]\s*"
-        r"[\"']?[A-Za-z0-9+/=_-]{16,}"
-    ),
-)
 _ACTIVE_WATCH_STATES = frozenset(
     {"active", "sleeping", "waiting_event", "planning"}
 )
-
-
-def redact_secrets(text: str) -> str:
-    """Strip common API tokens, Bearer headers, and private key headers."""
-    out = text
-    for pattern in _SECRET_PATTERNS:
-        out = pattern.sub("[REDACTED]", out)
-    return out
 
 
 def _read_capped(path: Path | None) -> str:

@@ -111,6 +111,17 @@ try {
       </header>
       <div id="agentBar" class="agent-bar hidden" role="tablist" aria-label="任务分身"></div>
 
+      <div id="findBar" class="find-bar hidden" role="search" aria-label="会话内搜索">
+        <span class="find-icon" data-icon="search" aria-hidden="true"></span>
+        <input id="findInput" class="find-input" type="text" placeholder="在当前会话中搜索（含工具输出）…" autocomplete="off" spellcheck="false" aria-label="搜索当前会话" />
+        <span id="findCount" class="find-count" aria-live="polite"></span>
+        <span id="findStatus" class="find-status muted"></span>
+        <button id="findPrevBtn" class="icon-btn find-btn" type="button" title="上一条 (Shift+Enter)" aria-label="上一条">↑</button>
+        <button id="findNextBtn" class="icon-btn find-btn" type="button" title="下一条 (Enter)" aria-label="下一条">↓</button>
+        <button id="findCaseBtn" class="btn subtle sm find-case" type="button" title="区分大小写" aria-label="区分大小写" aria-pressed="false">Aa</button>
+        <button id="findCloseBtn" class="icon-btn find-btn" type="button" title="关闭 (Esc)" aria-label="关闭搜索">×</button>
+      </div>
+
       <div class="studio-body">
         <main id="feed" class="studio-feed tty-feed"></main>
         <div id="wsDrawerBackdrop" class="ws-drawer-backdrop hidden" aria-hidden="true"></div>
