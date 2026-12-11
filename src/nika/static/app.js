@@ -54,6 +54,7 @@ class NikaApp {
     this.doc = doc;
     this.win = win;
     this.curTheme = 'amber';
+    this.executionMode = 'normal';
     this.api = this.api.bind(this);
     this.initModules();
   }
@@ -168,6 +169,10 @@ class NikaApp {
       api: this.api,
       isMobile: () => this.isMobile(),
       setMobilePage: (page) => this.setMobilePage(page),
+      onExecutionMode: (mode) => {
+        this.executionMode = mode;
+        this.syncModeChip();
+      },
     });
     this.actions = new ThreadActions(this.doc, {
       api: this.api,
@@ -455,6 +460,7 @@ class NikaApp {
     bindComposerEvents(this.doc, this.composer, this.palette, {
       currentThread: () => this.nav.curThread,
       generation: () => this.session.generation,
+      togglePlanMode: () => this.togglePlanMode(),
       stopCurrent: () => postControl(
         this.nav.curThread,
         { action: 'stop' },
@@ -478,6 +484,7 @@ class NikaApp {
     bindConfigEvents(this.composer, this.palette, {
       renderThreadLists: () => this.nav.renderLists(),
       searchThreads: (q) => this.nav.refresh(q),
+      togglePlanMode: () => this.togglePlanMode(),
       searchPalette: (q) => this.nav.refreshPalette(q),
       firstMatch: (q) => this.model.filtered(q)[0],
       selectThread: (tk) => this.nav.select(tk),
@@ -522,6 +529,38 @@ class NikaApp {
         this.nav.renderLists();
       }
     });
+  }
+
+  syncModeChip() {
+    const btn = byId(this.doc, 'modeBtn');
+    if (!btn) {
+      return;
+    }
+    const isPlan = this.executionMode === 'plan';
+    btn.textContent = isPlan ? '计划模式' : '执行模式';
+    btn.classList.toggle('plan-on', isPlan);
+    btn.setAttribute('aria-pressed', String(isPlan));
+    btn.title = isPlan
+      ? '计划模式（只读规划，批准后开始执行）· Shift+Tab 切换'
+      : '执行模式 · Shift+Tab 切换到计划模式';
+  }
+
+  async togglePlanMode() {
+    const next = this.executionMode === 'plan' ? 'normal' : 'plan';
+    const r = await postControl(
+      this.nav.curThread,
+      { action: 'plan', target: next },
+      this.api,
+    );
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || data.ok === false) {
+      this.feed.appendSystem(
+        '切换模式失败: ' + (data.error || String(r.status)),
+      );
+      return;
+    }
+    this.executionMode = data.execution_mode || next;
+    this.syncModeChip();
   }
 
   togglePalette() {

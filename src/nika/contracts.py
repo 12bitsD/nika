@@ -106,6 +106,7 @@ class IngressSource(StrEnum):
 
 
 class ApprovalScope(StrEnum):
+    PLAN_APPROVAL = "plan_approval"
     GIT_HOST_PUSH = "git_host_push"
     LARK_HIGH_RISK = "lark_high_risk"
     WIKI_CURATE = "wiki_curate"
@@ -215,6 +216,7 @@ class ControlActionKind(StrEnum):
     SWITCH_MODEL = "switch_model"
     RESUME = "resume"
     RETRY = "retry"
+    PLAN = "plan"
 
 
 def normalize_source(raw: IngressSource | str) -> str:

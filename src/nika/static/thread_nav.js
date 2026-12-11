@@ -639,6 +639,7 @@ export class ThreadNavigator {
       onHistory: (data) => {
         feed.setConnectionNotice?.('');
         feed.reset();
+        this.deps.onExecutionMode?.(data.execution_mode || 'normal');
         if (agentBar) {
           agentBar.load(data);
         }
@@ -652,6 +653,9 @@ export class ThreadNavigator {
         });
       },
       onEvent: (ev) => {
+        if (ev.kind === 'state_sync' && ev.payload?.execution_mode) {
+          this.deps.onExecutionMode?.(ev.payload.execution_mode);
+        }
         if (ev.kind === 'title_updated') {
           const tk = ev.thread_key || this.curThread;
           const row = this.deps.model.byKey.get(tk);
