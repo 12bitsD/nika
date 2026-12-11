@@ -14,6 +14,7 @@ import asyncio
 import json
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from nextloop import (
@@ -64,9 +65,9 @@ _FIX_INTENT_RE = re.compile(
     r"|fix (?:this|the|these|it)|apply (?:the )?fix",
     re.IGNORECASE,
 )
-_MSG_CTX_RE = re.compile(r"\[MessageContext\]\n[\s\S]*?(?:\n\n|\Z)")
-_QUEUE_REMINDER_RE = re.compile(r"\[QueueReminder\]\n[\s\S]*?(?:\n\n|\Z)")
-_SKILLS_BLOCK_RE = re.compile(r"^Available Skills:\n[\s\S]*?(?:\n\n|\Z)")
+_MSG_CTX_RE = re.compile(r"\[MessageContext\]\n[\s\S]*?\n\n")
+_QUEUE_REMINDER_RE = re.compile(r"\[QueueReminder\]\n[\s\S]*?\n\n")
+_SKILLS_BLOCK_RE = re.compile(r"^Available Skills:\n(?:- [^\n]*(?:\n|$))+")
 _RUNTIME_CTX_RE = re.compile(r"^\[RuntimeContext:[^\n]*\]\n?", re.MULTILINE)
 _WORKING_CTX_RE = re.compile(r"^\[WorkingContext[^\n]*\]", re.MULTILINE)
 
@@ -140,11 +141,21 @@ class ReadOnlyToolView:
         return getattr(self._inner, name)
 
     def catalog(self) -> Sequence[ToolSpec]:
-        return [
-            spec
-            for spec in self._inner.catalog()
-            if spec.name not in _WISH_WRITE_TOOLS
-        ]
+        specs: list[ToolSpec] = []
+        for spec in self._inner.catalog():
+            if spec.name in _WISH_WRITE_TOOLS:
+                continue
+            if spec.name == "feishu_doc":
+                params = dict(spec.parameters)
+                props = dict(params.get("properties") or {})
+                action = dict(props.get("action") or {})
+                if "enum" in action:
+                    action["enum"] = [a for a in action["enum"] if a == "read"]
+                    props["action"] = action
+                    params["properties"] = props
+                    spec = replace(spec, parameters=params)
+            specs.append(spec)
+        return specs
 
     def validate(
         self, calls: Sequence[ToolCall]

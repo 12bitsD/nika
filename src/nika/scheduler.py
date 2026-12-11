@@ -269,6 +269,7 @@ class NikaScheduler:
         self._card_sessions: dict[str, tuple[str, LiveStatusCardSession]] = {}
         self._prefixes = FrozenPrefixAssembler(deps.memory_dir)
         self._live_prefix_sessions: set[str] = set()
+        self._wish_provider: ModelProvider | None = None
         self._completed_prefix_sessions: deque[str] = deque()
         self._control_locks: dict[str, asyncio.Lock] = {}
         self._active_dispatches: dict[str, set[str]] = {}
@@ -1044,11 +1045,17 @@ class NikaScheduler:
             else self._deps.provider
         )
         if str(task.specialist) == WISH_SPECIALIST:
-            with_params = getattr(base, "with_parameters", None)
-            if callable(with_params):
-                return cast(
-                    ModelProvider, with_params({"reasoning_effort": "low"})
+            if self._wish_provider is None:
+                with_params = getattr(base, "with_parameters", None)
+                self._wish_provider = (
+                    cast(
+                        ModelProvider,
+                        with_params({"reasoning_effort": "low"}),
+                    )
+                    if callable(with_params)
+                    else base
                 )
+            return self._wish_provider
         return base
 
     async def _run_task(
@@ -1176,10 +1183,28 @@ class NikaScheduler:
         )
         try:
             if str(task.specialist) == WISH_SPECIALIST:
-                if not extract_wish_body(task.prompt):
-                    await self._deliver_wish_usage(task, bridge)
+                try:
+                    if not extract_wish_body(task.prompt):
+                        await self._deliver_wish_usage(task, bridge)
+                        return
+                    await self._seed_wish_context(task)
+                except Exception as exc:
+                    logger.exception(
+                        "Wish setup for task %s crashed", task.task_id
+                    )
+                    await self._deps.ledger.set_task_status(
+                        task.task_id, TaskStatus.FAILED
+                    )
+                    await self._notify_task_failure(
+                        task.task_id, f"{type(exc).__name__}: {exc}", bridge
+                    )
+                    self._bridges.pop(task.session_id, None)
+                    if bridge is not None:
+                        await bridge.flush()
+                    await self._release_turn_resources(
+                        task.session_id, task.task_id
+                    )
                     return
-                await self._seed_wish_context(task)
             tools, loop_cfg = await self._runtime_for_task(task, pack)
             skills_block = self._skills_prompt_block(pack)
             initial_input = await self._drain_initial_prompt(task)
@@ -2146,6 +2171,10 @@ class NikaScheduler:
     async def close(self) -> None:
         """Cancel and await all background runners during shutdown."""
         await self._runs.close()
+        close_overlays = getattr(self._wish_provider, "close_overlays", None)
+        if callable(close_overlays):
+            await close_overlays()
+        self._wish_provider = None
         sessions = self._live_prefix_sessions.union(
             self._completed_prefix_sessions
         )
