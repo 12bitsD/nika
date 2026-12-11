@@ -8,7 +8,7 @@ import {
 function handleSent(app, label, steered, taskId) {
   const id = taskId || app.feed.lastTaskId;
   const resumed = steered && Boolean(app.feed.approvalId);
-  const agent = app.agentBar?.focus || app.composer.specialist || 'main';
+  const agent = app.composer.specialist || app.agentBar?.focus || 'main';
   const sessionId = app.agentBar?.activeSessionId() || '';
   app.feed.appendUserMessage(label, id, {
     isSteer: steered,
@@ -39,7 +39,10 @@ export function createComposerHooks(app) {
       app.agentBar?.activeSessionId() || '',
     ),
     closePalette: () => app.palette.close(),
-    openPalette: (mode) => app.palette.open(mode),
+    openPalette: (mode) => {
+      app.composer.mention?.hide();
+      app.palette.open(mode);
+    },
     setMobilePage: (page) => app.setMobilePage(page),
     isMobile: () => app.isMobile(),
     hasTurns: () => app.feed.turns.size > 0,
@@ -52,10 +55,13 @@ export function createComposerHooks(app) {
     slashSkillsUnavailable: () => app.slashSkills?.isUnavailable() || false,
     switchModel: (alias) => app.switchModel(alias),
     switchAgent: (spec) => {
+      app.composer.setSpecialist(spec);
       if (app.agentBar) {
         void app.agentBar.switchTo(spec);
       }
     },
+    hideSlash: () => app.palette.hideSlash(),
+    threads: () => app.model?.threads || [],
     onSlashInput: (val) => app.palette.updateSlash(val),
     onSettled: (tk) => {
       if (tk) {
@@ -82,7 +88,10 @@ function rootCommands(app) {
       app.composer.setInputValue('/wish ');
       app.composer.focus();
     },
-    openPalette: (mode) => app.palette.open(mode),
+    openPalette: (mode) => {
+      app.composer.mention?.hide();
+      app.palette.open(mode);
+    },
     focusWorkspace: () => app.focusWorkspace(),
     toggleArchived: () => {
       app.actions.toggleArchived();

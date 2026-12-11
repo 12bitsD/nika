@@ -18,7 +18,10 @@ import re
 import shlex
 import stat
 import tempfile
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -284,10 +287,11 @@ def _grep_single_file(
 
 
 def _is_pruned_dir(name: str, extra: frozenset[str]) -> bool:
+    low = name.lower()
     return (
-        name in _PRUNED_WALK_DIRS
-        or name in extra
-        or name.endswith(".egg-info")
+        low in _PRUNED_WALK_DIRS
+        or low in extra
+        or low.endswith(".egg-info")
     )
 
 
@@ -322,6 +326,411 @@ def walk_safe_files(root: Path, *, suffix: str = "") -> list[Path]:
     if not resolved_root.is_dir():
         return []
     return list(_iter_safe_files(resolved_root, suffix=suffix))
+
+
+_INDEX_PRUNE_DIRS = frozenset(
+    {
+        "dist",
+        "build",
+        "target",
+        "coverage",
+        ".tox",
+        ".nox",
+        ".cache",
+        ".hg",
+        ".svn",
+        ".turbo",
+        ".nika",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+    }
+)
+_INDEX_MAX_VISITED = 60_000
+_INDEX_MAX_FILES = 20_000
+_INDEX_MAX_MERGED = 40_000
+_INDEX_MAX_DEPTH = 12
+_INDEX_SCAN_SECONDS = 0.25
+_INDEX_CACHE_SIZE = 16
+_INDEX_FALLBACK_TTL = 3.0
+_INDEX_FALLBACK_CACHE_SIZE = 64
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+# (ref, ref_lower, name_lower, depth)
+_FileEntry = tuple[str, str, str, int]
+
+
+def _is_sensitive_index_name(name: str) -> bool:
+    low = name.lower()
+    return (
+        low.startswith(".env")
+        or low == "secrets.env"
+        or low.endswith((".pem", ".key"))
+        or low.startswith(("id_rsa", "id_ed25519"))
+    )
+
+
+def _resolve_workspace_root(
+    raw_ws: str, roots: Sequence[Path]
+) -> tuple[Path, Path] | None:
+    """Resolve a workspace alias strictly inside configured workspace roots."""
+    resolved: list[Path] = []
+    for root in roots:
+        try:
+            cand = root.expanduser().resolve()
+            if cand.is_dir():
+                resolved.append(cand)
+        except OSError:
+            continue
+    if not resolved:
+        return None
+    if not raw_ws:
+        return resolved[0], resolved[0]
+    raw = Path(raw_ws).expanduser()
+    if raw.is_absolute():
+        try:
+            cand = raw.resolve()
+        except OSError:
+            return None
+        matches = [r for r in resolved if cand == r or r in cand.parents]
+        if not matches or not cand.is_dir():
+            return None
+        return cand, max(matches, key=lambda r: len(r.parts))
+    for r in resolved:
+        try:
+            cand = (r / raw).resolve()
+            if (cand == r or r in cand.parents) and cand.is_dir():
+                return cand, r
+        except OSError:
+            continue
+    return None
+
+
+def _scan_workspace_files(
+    ws_root: Path,
+    mount_root: Path,
+    deadline: float,
+    *,
+    ordered: bool = False,
+    match_query: str = "",
+) -> tuple[tuple[_FileEntry, ...], bool]:
+    """Iteratively scan regular files within depth/entry/file/time budgets."""
+    entries: list[_FileEntry] = []
+    stack: list[tuple[Path, int]] = [(ws_root, 0)]
+    visited = 0
+    truncated = False
+    while stack:
+        cur_dir, depth = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                items = (
+                    sorted(it, key=lambda e: e.name, reverse=True)
+                    if ordered
+                    else list(it)
+                )
+        except OSError:
+            continue
+        for entry in items:
+            visited += 1
+            if visited > _INDEX_MAX_VISITED:
+                return tuple(entries), True
+            if visited % 256 == 0 and time.monotonic() > deadline:
+                return tuple(entries), True
+            name = entry.name
+            if _CONTROL_CHARS.search(name):
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if _is_pruned_dir(name, _INDEX_PRUNE_DIRS):
+                        continue
+                    if depth < _INDEX_MAX_DEPTH:
+                        stack.append((Path(entry.path), depth + 1))
+                    else:
+                        truncated = True
+                elif entry.is_file(follow_symlinks=False):
+                    if _is_sensitive_index_name(name):
+                        continue
+                    ref = Path(entry.path).relative_to(mount_root).as_posix()
+                    low_ref = ref.lower()
+                    low_name = name.lower()
+                    if (
+                        match_query
+                        and _score_file(match_query, ref, low_ref, low_name)
+                        is None
+                    ):
+                        continue
+                    entries.append((ref, low_ref, low_name, depth))
+                    if len(entries) >= _INDEX_MAX_FILES:
+                        return tuple(entries), True
+            except OSError:
+                continue
+    return tuple(entries), truncated
+
+
+def _has_pruned_component(parts: Sequence[str]) -> bool:
+    return any(_is_pruned_dir(p, _INDEX_PRUNE_DIRS) for p in parts)
+
+
+def _is_allowed_index_ref(ref: str, ws_prefix: str) -> bool:
+    """Verify no directory below ws_root is pruned and filename is safe."""
+    rel = ref[len(ws_prefix) :] if ws_prefix else ref
+    parts = rel.split("/")
+    if _has_pruned_component(parts[:-1]):
+        return False
+    name = parts[-1]
+    return not (
+        _is_sensitive_index_name(name) or _CONTROL_CHARS.search(name)
+    )
+
+
+def _safe_query_subdir(ws_root: Path, query: str) -> Path | None:
+    """Resolve a literal directory prefix from query strictly inside ws_root."""
+    if "/" not in query or "\x00" in query:
+        return None
+    raw = query.strip().strip("/")
+    if not raw:
+        return None
+    parts = raw.split("/")[:-1]
+    if (
+        not parts
+        or any(p in ("", ".", "..") for p in parts)
+        or _has_pruned_component(parts)
+    ):
+        return None
+    try:
+        cand = ws_root.joinpath(*parts).resolve()
+        if not ((cand == ws_root or ws_root in cand.parents) and cand.is_dir()):
+            return None
+        if _has_pruned_component(cand.relative_to(ws_root).parts):
+            return None
+        return cand
+    except OSError:
+        return None
+
+
+def _rank_entries(
+    entries: Sequence[_FileEntry], query_lower: str, limit: int
+) -> list[_FileEntry]:
+    if not query_lower:
+        return sorted(entries, key=lambda e: (e[3], e[0]))[:limit]
+    q = query_lower
+    scored: list[tuple[int, str, _FileEntry]] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if q in entry[1]:
+            sc = _score_file(q, entry[0], entry[1], entry[2])
+            if sc is not None:
+                seen.add(entry[0])
+                scored.append((-sc, entry[0], entry))
+    if len(scored) < limit:
+        for entry in entries:
+            if entry[0] in seen:
+                continue
+            sc = _score_file(q, entry[0], entry[1], entry[2])
+            if sc is not None:
+                scored.append((-sc, entry[0], entry))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in scored[:limit]]
+
+
+def _score_file(
+    query: str, ref: str, ref_lower: str, name_lower: str
+) -> int | None:
+    """Subsequence match query against ref; higher score is a better hit."""
+    pos = 0
+    score = 100 - min(len(ref), 100)
+    prev_idx = -2
+    for ch in query:
+        idx = ref_lower.find(ch, pos)
+        if idx < 0:
+            return None
+        if idx == prev_idx + 1:
+            score += 3
+        if idx == 0 or ref_lower[idx - 1] in "/_-.":
+            score += 2
+        prev_idx = idx
+        pos = idx + 1
+    if name_lower.startswith(query):
+        score += 200
+    elif query in name_lower:
+        score += 120
+    elif query in ref_lower:
+        score += 60
+    return score
+
+
+class WorkspaceFileIndex:
+    """Short-TTL single-flight LRU snapshot index for composer file mentions."""
+
+    def __init__(
+        self,
+        *,
+        ttl: float = 5.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._ttl = ttl
+        self._clock = clock
+        self._cond = threading.Condition(threading.Lock())
+        self._cache: OrderedDict[
+            str, tuple[float, tuple[_FileEntry, ...], bool]
+        ] = OrderedDict()
+        self._inflight: set[str] = set()
+        self._fallback_cache: OrderedDict[
+            tuple[str, str], tuple[float, tuple[_FileEntry, ...]]
+        ] = OrderedDict()
+
+    def _snapshot(
+        self, ws_root: Path, mount_root: Path
+    ) -> tuple[tuple[_FileEntry, ...], bool]:
+        key = str(ws_root)
+        with self._cond:
+            while True:
+                hit = self._cache.get(key)
+                if hit is not None and hit[0] > self._clock():
+                    self._cache.move_to_end(key)
+                    return hit[1], hit[2]
+                if key not in self._inflight:
+                    self._inflight.add(key)
+                    break
+                self._cond.wait(timeout=1.0)
+        try:
+            deadline = self._clock() + _INDEX_SCAN_SECONDS
+            entries, truncated = _scan_workspace_files(
+                ws_root, mount_root, deadline
+            )
+            with self._cond:
+                expires = self._clock() + self._ttl
+                self._cache[key] = (expires, entries, truncated)
+                self._cache.move_to_end(key)
+                while len(self._cache) > _INDEX_CACHE_SIZE:
+                    self._cache.popitem(last=False)
+            return entries, truncated
+        finally:
+            with self._cond:
+                self._inflight.discard(key)
+                self._cond.notify_all()
+
+    def _ws_prefix(self, ws_root: Path, mount_root: Path) -> str:
+        if ws_root == mount_root:
+            return ""
+        return ws_root.relative_to(mount_root).as_posix() + "/"
+
+    def _fallback_entries(
+        self, ws_root: Path, mount_root: Path, query: str
+    ) -> tuple[_FileEntry, ...]:
+        ws_prefix = self._ws_prefix(ws_root, mount_root)
+        deadline = self._clock() + _INDEX_SCAN_SECONDS
+        q = query.lower()
+        subdir = _safe_query_subdir(ws_root, query)
+        entries: tuple[_FileEntry, ...] = ()
+        if subdir is not None:
+            entries, _ = _scan_workspace_files(
+                subdir, mount_root, deadline, ordered=True, match_query=q
+            )
+        if not entries:
+            entries, _ = _scan_workspace_files(
+                ws_root, mount_root, deadline, ordered=True, match_query=q
+            )
+        return tuple(
+            e for e in entries if _is_allowed_index_ref(e[0], ws_prefix)
+        )
+
+    def _cached_fallback(
+        self, key: tuple[str, str]
+    ) -> tuple[_FileEntry, ...] | None:
+        with self._cond:
+            hit = self._fallback_cache.get(key)
+            if hit is None:
+                return None
+            if hit[0] <= self._clock():
+                del self._fallback_cache[key]
+                return None
+            self._fallback_cache.move_to_end(key)
+            return hit[1]
+
+    def _store_fallback(
+        self, key: tuple[str, str], entries: tuple[_FileEntry, ...]
+    ) -> None:
+        expires = self._clock() + min(self._ttl, _INDEX_FALLBACK_TTL)
+        with self._cond:
+            self._fallback_cache[key] = (expires, entries)
+            self._fallback_cache.move_to_end(key)
+            while len(self._fallback_cache) > _INDEX_FALLBACK_CACHE_SIZE:
+                self._fallback_cache.popitem(last=False)
+
+    def _merge_snapshot(
+        self,
+        ws_root: Path,
+        mount_root: Path,
+        entries: tuple[_FileEntry, ...],
+        extra: tuple[_FileEntry, ...],
+    ) -> tuple[_FileEntry, ...]:
+        ws_prefix = self._ws_prefix(ws_root, mount_root)
+        seen = {e[0] for e in entries}
+        merged = list(entries)
+        for item in extra:
+            if item[0] not in seen and _is_allowed_index_ref(
+                item[0], ws_prefix
+            ):
+                seen.add(item[0])
+                merged.append(item)
+                if len(merged) >= _INDEX_MAX_MERGED:
+                    break
+        out = tuple(merged)
+        key = str(ws_root)
+        with self._cond:
+            hit = self._cache.get(key)
+            if hit is not None:
+                self._cache[key] = (hit[0], out, hit[2])
+                self._cache.move_to_end(key)
+        return out
+
+    def search(
+        self,
+        raw_ws: str,
+        roots: Sequence[Path],
+        query: str,
+        limit: int,
+    ) -> dict[str, Any]:
+        """Resolve workspace, scan via cache, and return ranked file hits."""
+        resolved = _resolve_workspace_root(raw_ws, roots)
+        if resolved is None:
+            return {
+                "workspace": raw_ws,
+                "workspace_found": False,
+                "truncated": False,
+                "files": [],
+            }
+        ws_root, mount_root = resolved
+        entries, truncated = self._snapshot(ws_root, mount_root)
+        q = query.lower()
+        picked = _rank_entries(entries, q, limit)
+        if q and truncated and len(picked) < limit:
+            fb_key = (str(ws_root), q)
+            extra = self._cached_fallback(fb_key)
+            if extra is None:
+                extra = self._fallback_entries(ws_root, mount_root, query)
+                self._store_fallback(fb_key, extra)
+            if extra:
+                entries = self._merge_snapshot(
+                    ws_root, mount_root, entries, extra
+                )
+                picked = _rank_entries(entries, q, limit)
+        prefix = self._ws_prefix(ws_root, mount_root)
+        files = [
+            {
+                "path": ref[len(prefix) :],
+                "ref": ref,
+                "name": ref.rsplit("/", 1)[-1],
+                "dir": ref[len(prefix) :].rpartition("/")[0],
+            }
+            for ref, _, _, _ in picked
+        ]
+        return {
+            "workspace": raw_ws,
+            "workspace_found": True,
+            "truncated": truncated,
+            "files": files,
+        }
 
 
 def _collect_grep_files(target: Path) -> Iterable[Path]:

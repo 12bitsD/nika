@@ -374,7 +374,10 @@ export class CommandPalette {
   }
 
   handleSlashKey(event) {
-    if (isImeComposing(event) || !this.slashMatches.length) {
+    if (isImeComposing(event)) {
+      return false;
+    }
+    if (!this.slashMatches.length) {
       return false;
     }
     const key = event.key;
