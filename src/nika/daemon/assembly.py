@@ -852,13 +852,17 @@ def build_configured_serve_runtime(
     skill_admin: SkillAdmin | None = None,
 ) -> ConfiguredServeRuntime:
     wiki_registry = WikiRegistry(cfg.wikis) if cfg.wikis else None
-    admin = skill_admin or SkillAdmin(
+    # Stage pack/skill scanning in an isolated SkillAdmin so a failed reload
+    # never mutates the live singleton before commit; tool handlers still
+    # point at the live admin when one is supplied.
+    staging_admin = SkillAdmin(
         repo_root=repo_root,
         home_dir=cfg.runtime.home_dir,
         workspace_roots=cfg.workspace.roots,
         scratch_root=cfg.workspace.scratch_root,
         attachments_dir=cfg.runtime.attachments_dir,
     )
+    admin = skill_admin or staging_admin
     runtime = _assemble_serve_tool_runtime(
         cfg=cfg,
         store=store,
@@ -871,7 +875,9 @@ def build_configured_serve_runtime(
         feishu_doc_transport=feishu_doc_transport,
         skill_admin=admin,
     )
-    packs = _load_serve_packs(repo_root, runtime, cfg, skill_admin=admin)
+    packs = _load_serve_packs(
+        repo_root, runtime, cfg, skill_admin=staging_admin
+    )
     register_skill_admin(runtime, admin=admin)
     specialist_tools = _serve_specialist_tools(cfg, runtime)
     specialist_mcp_configs = {
@@ -887,5 +893,5 @@ def build_configured_serve_runtime(
         packs=packs,
         specialist_tools=specialist_tools,
         specialist_mcp_configs=specialist_mcp_configs,
-        skill_admin=admin,
+        skill_admin=staging_admin,
     )

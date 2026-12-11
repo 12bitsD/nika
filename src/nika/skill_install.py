@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import errno
 import ipaddress
+import lzma
 import os
 import re
 import shutil
 import socket
 import stat
 import zipfile
+import zlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -29,6 +32,8 @@ MAX_ZIP_TOTAL_BYTES = 10 * 1024 * 1024
 MAX_SKILL_MD_BYTES = 256 * 1024
 GIT_CLONE_TIMEOUT_SECONDS = 30.0
 DNS_TIMEOUT_SECONDS = 5.0
+MAX_SKILL_DEPTH = 16
+MAX_GIT_PROXY_BYTES = 64 * 1024 * 1024
 
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _STAGE_PATH_RE = re.compile(r"[^\s:'\"]*\.skill-stage-[^\s:'\"/]*")
@@ -58,6 +63,15 @@ _GIT_ENV_DENYLIST = (
 
 class _SkillNotFoundError(ValueError):
     """No SKILL.md at the current candidate level (search may continue)."""
+
+
+class _TransferLimitExceeded(OSError):
+    """Relayed bytes exceeded MAX_GIT_PROXY_BYTES."""
+
+
+def _reject_dot_git(names: Sequence[str]) -> None:
+    if ".git" in names:
+        raise ValueError("Skill payload contains a forbidden .git entry")
 
 
 def _valid_skill_name(name: str) -> bool:
@@ -153,6 +167,8 @@ def _looks_like_script(path: Path, mode: int) -> bool:
 def _check_payload_entry(
     name: str, st: os.stat_result, *, is_dir: bool
 ) -> None:
+    if name == ".git":
+        raise ValueError("Skill payload contains a forbidden .git entry")
     if stat.S_ISLNK(st.st_mode):
         raise ValueError(f"Skill payload contains a symlink: {name}")
     if is_dir:
@@ -169,9 +185,9 @@ def _scan_payload_scripts(root: Path) -> tuple[bool, tuple[str, ...]]:
     scripts: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         base = Path(dirpath)
-        if (base / ".git").is_symlink():
-            raise ValueError("Skill payload contains a symlinked .git")
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        _reject_dot_git(dirnames)
+        _reject_dot_git(filenames)
+        dirnames.sort()
         for d in dirnames:
             target = base / d
             _check_payload_entry(d, target.lstat(), is_dir=True)
@@ -238,9 +254,20 @@ def _stage_payload(
     dst_dir.mkdir(parents=True, exist_ok=False)
     for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
         base = Path(dirpath)
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
         rel_base = base.relative_to(src_dir)
+        if len(rel_base.parts) > MAX_SKILL_DEPTH:
+            raise ValueError(
+                f"Skill payload exceeds {MAX_SKILL_DEPTH} directory levels"
+            )
+        _reject_dot_git(dirnames)
+        _reject_dot_git(filenames)
+        dirnames.sort()
         for d in dirnames:
+            entries += 1
+            if entries > MAX_ZIP_ENTRIES:
+                raise ValueError(
+                    f"Skill payload exceeds {MAX_ZIP_ENTRIES} entries"
+                )
             src_sub = base / d
             _check_payload_entry(d, src_sub.lstat(), is_dir=True)
             (dst_dir / rel_base / d).mkdir(mode=0o755)
@@ -248,7 +275,7 @@ def _stage_payload(
             entries += 1
             if entries > MAX_ZIP_ENTRIES:
                 raise ValueError(
-                    f"Skill payload exceeds {MAX_ZIP_ENTRIES} files"
+                    f"Skill payload exceeds {MAX_ZIP_ENTRIES} entries"
                 )
             src_file = base / fname
             _check_payload_entry(fname, src_file.lstat(), is_dir=False)
@@ -391,6 +418,8 @@ def _validate_zip_member(info: zipfile.ZipInfo) -> tuple[str, ...]:
         raise ValueError(f"Path traversal in zip member: {name!r}")
     if ":" in parts[0]:
         raise ValueError(f"Unsafe zip member stream/drive: {name!r}")
+    if ".git" in parts:
+        raise ValueError(f"Forbidden .git entry in zip: {name!r}")
     mode = info.external_attr >> 16
     ftype = stat.S_IFMT(mode)
     if stat.S_ISLNK(mode):
@@ -404,24 +433,65 @@ def _validate_zip_member(info: zipfile.ZipInfo) -> tuple[str, ...]:
     return tuple(parts)
 
 
+def _check_zip_prefix_conflict(
+    parts: tuple[str, ...],
+    *,
+    is_dir: bool,
+    files: set[tuple[str, ...]],
+    dirs: set[tuple[str, ...]],
+    raw_name: str,
+) -> None:
+    for idx in range(1, len(parts)):
+        if parts[:idx] in files:
+            raise ValueError(f"Conflicting zip member paths: {raw_name!r}")
+    if not is_dir and parts in dirs:
+        raise ValueError(f"Conflicting zip member paths: {raw_name!r}")
+    if is_dir and parts in files:
+        raise ValueError(f"Conflicting zip member paths: {raw_name!r}")
+    (dirs if is_dir else files).add(parts)
+
+
 def _extract_zip_safely(zip_path: Path, dest_dir: Path) -> None:
     """Validate every ZipInfo before writing anything, then stream-extract."""
     try:
-        archive = zipfile.ZipFile(zip_path)
-    except zipfile.BadZipFile as exc:
-        raise ValueError("Invalid zip archive") from exc
-    with archive:
+        _extract_zip_inner(zip_path, dest_dir)
+    except (
+        NotImplementedError,
+        RuntimeError,
+        zlib.error,
+        zipfile.BadZipFile,
+        lzma.LZMAError,
+        EOFError,
+    ) as exc:
+        raise ValueError(f"Cannot extract zip archive: {exc}") from exc
+
+
+def _extract_zip_inner(zip_path: Path, dest_dir: Path) -> None:
+    with zipfile.ZipFile(zip_path) as archive:
         infos = archive.infolist()
         if len(infos) > MAX_ZIP_ENTRIES:
             raise ValueError(f"Zip archive exceeds {MAX_ZIP_ENTRIES} entries")
         total = 0
         seen: set[tuple[str, ...]] = set()
+        files_seen: set[tuple[str, ...]] = set()
+        dirs_seen: set[tuple[str, ...]] = set()
         validated: list[tuple[zipfile.ZipInfo, tuple[str, ...]]] = []
         for info in infos:
             parts = _validate_zip_member(info)
             if parts in seen:
                 raise ValueError(f"Duplicate zip member: {info.filename!r}")
             seen.add(parts)
+            if len(parts) > MAX_SKILL_DEPTH + 1:
+                raise ValueError(
+                    f"Zip member exceeds {MAX_SKILL_DEPTH} directory levels"
+                )
+            _check_zip_prefix_conflict(
+                parts,
+                is_dir=info.is_dir(),
+                files=files_seen,
+                dirs=dirs_seen,
+                raw_name=info.filename,
+            )
             if info.file_size > MAX_ZIP_FILE_BYTES:
                 raise ValueError(
                     f"Zip member exceeds 1 MiB: {info.filename!r}"
@@ -595,10 +665,18 @@ async def _resolve_public_git_ip(hostname: str) -> str:
 
 
 def _assert_public_dns(hostname: str) -> None:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(
+        socket.getaddrinfo, hostname, 443, 0, socket.SOCK_STREAM
+    )
     try:
-        infos = socket.getaddrinfo(hostname, 443, 0, socket.SOCK_STREAM)
+        infos = future.result(timeout=DNS_TIMEOUT_SECONDS)
+    except concurrent.futures.TimeoutError as exc:
+        raise ValueError(f"Timed out resolving Git host: {hostname}") from exc
     except OSError as exc:
         raise ValueError(f"Cannot resolve Git host {hostname}") from exc
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     _pick_public_ip(hostname, infos)
 
 
@@ -626,6 +704,8 @@ class _PinnedConnectProxy:
         self._server: asyncio.Server | None = None
         self._clients: set[asyncio.Task[None]] = set()
         self._writers: set[asyncio.StreamWriter] = set()
+        self._bytes_relayed = 0
+        self.limit_exceeded = False
         self.port = 0
 
     async def __aenter__(self) -> _PinnedConnectProxy:
@@ -676,15 +756,18 @@ class _PinnedConnectProxy:
             sock.close()
             raise
 
-    @staticmethod
     async def _pipe(
-        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         try:
             while True:
                 chunk = await reader.read(65_536)
                 if not chunk:
                     break
+                self._bytes_relayed += len(chunk)
+                if self._bytes_relayed > MAX_GIT_PROXY_BYTES:
+                    self.limit_exceeded = True
+                    raise _TransferLimitExceeded("Git transfer exceeded 64 MiB")
                 writer.write(chunk)
                 await writer.drain()
         except OSError:
@@ -819,6 +902,8 @@ async def _clone_git_repo(
         raise ValueError("Git clone cancelled")
     if proc.timed_out:
         raise ValueError("Git clone timed out after 30s")
+    if proxy.limit_exceeded:
+        raise ValueError("Git clone exceeded 64 MiB transfer limit")
     if proc.returncode != 0:
         detail = _redact_text(
             (proc.stderr or proc.stdout).strip()[:400], stage_root

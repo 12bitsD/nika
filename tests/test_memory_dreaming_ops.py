@@ -2494,3 +2494,152 @@ async def test_open_card_tasks_block_dreaming_and_purge(tmp_path: Path) -> None:
         assert await ledger.list_purgeable_threads(retention_days=0) == ()
     finally:
         await ledger.close()
+
+
+async def test_serve_sighup_reload_failure_keeps_live_skill_admin_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reload failing after pack load must not detach the live SkillAdmin."""
+    import nika.daemon.assembly as assembly_module
+
+    real_specialist_tools = assembly_module._serve_specialist_tools
+    home = tmp_path / "serve-skill-hup"
+    home.mkdir()
+    db_path = home / "serve.db"
+    config_path = home / "config.toml"
+    _write_serve_config(config_path, home, "fast")
+    (home / "secrets.env").write_text(
+        "SERVE_TEST_API_KEY=from-secrets\n", encoding="utf-8"
+    )
+    write_auth_hash(home / "auth.json", "serve-pass-123")
+    monkeypatch.setattr(nika_cli, "_lark_cli_available", lambda: True)
+    monkeypatch.setattr(nika_cli, "_memory_git_head", lambda _m: "abc123")
+    ws_bridge = _ServeWsDouble()
+    monkeypatch.setattr(
+        nika_cli, "_configured_ws_bridge", lambda **_kwargs: ws_bridge
+    )
+    stop_event = asyncio.Event()
+
+    async def _wait_for_test_stop() -> None:
+        await stop_event.wait()
+
+    monkeypatch.setattr(nika_cli, "_wait_stop_signal", _wait_for_test_stop)
+    built: list[Any] = []
+    real_build = nika_cli._build_configured_serve_runtime
+
+    def _record_build(**kwargs: Any) -> Any:
+        out = real_build(**kwargs)
+        built.append(out)
+        return out
+
+    monkeypatch.setattr(
+        nika_cli, "_build_configured_serve_runtime", _record_build
+    )
+    config_loads = 0
+    real_load = nika_cli.load_nika_config
+
+    def _count_load(path: Path | None = None) -> Any:
+        nonlocal config_loads
+        config_loads += 1
+        return real_load(path)
+
+    monkeypatch.setattr(nika_cli, "load_nika_config", _count_load)
+    schedulers: list[NikaScheduler] = []
+    real_scheduler_init = NikaScheduler.__init__
+
+    def _record_scheduler(self: NikaScheduler, deps: SchedulerDeps) -> None:
+        real_scheduler_init(self, deps)
+        schedulers.append(self)
+
+    monkeypatch.setattr(NikaScheduler, "__init__", _record_scheduler)
+    ports: list[int] = []
+    real_start = NikaHttpServer.start
+
+    async def _record_port(
+        self: NikaHttpServer, host: str = "127.0.0.1", port: int = 8787
+    ) -> int:
+        bound = await real_start(self, host, port)
+        ports.append(bound)
+        return bound
+
+    monkeypatch.setattr(NikaHttpServer, "start", _record_port)
+    spec = ServeSpec(
+        repo=REPO_ROOT,
+        db_path=db_path,
+        cfg_path=config_path,
+        home_dir=home,
+        extensions_dir=home / "extensions",
+        host="127.0.0.1",
+        port=0,
+    )
+    serve_task = asyncio.create_task(nika_cli._serve_async(spec, {}))
+    try:
+        await wait_for_condition(
+            lambda: bool(ports and schedulers and (home / "nika.pid").is_file())
+        )
+        assert len(built) == 1
+        live_admin = built[0].skill_admin
+        assert live_admin is not None
+        deps = schedulers[0]._deps
+        boot_packs = deps.packs
+        boot_runtime = deps.runtime
+        assert live_admin._packs is boot_packs
+
+        # Force a failure AFTER _load_serve_packs has already run on reload.
+        def _bad_specialist_tools(*_a: object, **_k: object) -> Any:
+            raise ValueError("invalid specialist tool injected on reload")
+
+        monkeypatch.setattr(
+            assembly_module, "_serve_specialist_tools", _bad_specialist_tools
+        )
+        os.kill(os.getpid(), signal.SIGHUP)
+        await wait_for_condition(lambda: config_loads >= 2)
+        await asyncio.sleep(0.2)
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{ports[0]}", timeout=5.0
+        ) as http:
+            await http.post("/auth/login", json={"password": "serve-pass-123"})
+            st = (await http.get("/api/status")).json()
+            assert st["config_reloads"] == 0
+        assert deps.packs is boot_packs
+        assert deps.runtime is boot_runtime
+        assert live_admin._packs is boot_packs
+        assert live_admin._runtime is boot_runtime
+
+        probe_dir = home / "attachments" / "probe_src"
+        probe_dir.mkdir(parents=True)
+        (probe_dir / "SKILL.md").write_text(
+            "---\nname: reload_probe\ndescription: probe\n---\n\nBODY\n",
+            encoding="utf-8",
+        )
+        ins = await live_admin.install(str(probe_dir), role="coder")
+        assert ins["installed"] is True
+        assert "reload_probe" in deps.packs[SpecialistId.CODER].skills
+
+        # A subsequent healthy reload commits cleanly to the same singleton.
+        monkeypatch.setattr(
+            assembly_module, "_serve_specialist_tools", real_specialist_tools
+        )
+        _write_serve_config(config_path, home, "reasoning")
+        os.kill(os.getpid(), signal.SIGHUP)
+        await wait_for_condition(lambda: len(built) >= 2)
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{ports[0]}", timeout=5.0
+        ) as http:
+            await http.post("/auth/login", json={"password": "serve-pass-123"})
+            for _ in range(300):
+                st = (await http.get("/api/status")).json()
+                if st.get("config_reloads") == 1:
+                    break
+                await asyncio.sleep(0.01)
+            assert st["config_reloads"] == 1
+        assert deps.packs is not boot_packs
+        assert live_admin._packs is deps.packs
+        assert live_admin._runtime is deps.runtime
+        live_admin.set_enabled(
+            name="reload_probe", role="coder", enabled=False
+        )
+        assert "reload_probe" not in deps.packs[SpecialistId.CODER].skills
+    finally:
+        stop_event.set()
+        assert await asyncio.wait_for(serve_task, timeout=10.0) == 0
