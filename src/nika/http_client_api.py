@@ -349,12 +349,14 @@ class ClientThreadApi:
         gid = request.query_params.get("group_id") or None
         raw_limit = _parse_ascii_uint(request.query_params.get("limit", ""))
         limit = min(raw_limit, 200) if raw_limit else 50
+        ungrouped_after = request.query_params.get("ungrouped_after") or None
         rows, groups = await deps.ledger.list_sidebar_payload(
             source=src,
             include_archived=inc,
             query=query,
             group_id=gid,
             limit=limit,
+            ungrouped_after=ungrouped_after,
         )
         titles = await deps.ledger.first_prompts_for_threads(
             [r.thread_key for r in rows if not r.custom_title]

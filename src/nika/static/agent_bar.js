@@ -18,6 +18,7 @@ export class AgentBar {
     this.threadKey = '';
     this.switchSeq = 0;
     this.renderedSig = null;
+    this.buttons = new Map();
   }
 
   reset(threadKey) {
@@ -26,6 +27,7 @@ export class AgentBar {
     this.sessions = new Map();
     this.focus = 'main';
     this.switchSeq = 0;
+    this.buttons.clear();
     this.render();
   }
 
@@ -125,7 +127,7 @@ export class AgentBar {
 
   async switchTo(spec) {
     const target = !spec || HIDDEN_AGENTS.has(spec) ? 'main' : spec;
-    if (!this.threadKey) {
+    if (!this.threadKey || (target === this.focus && this.agents.has(target))) {
       return;
     }
     this.switchSeq += 1;
@@ -142,7 +144,8 @@ export class AgentBar {
 
   render() {
     const show = this.agents.size > 0;
-    const entries = [...this.agents].map(([k, v]) => k + ':' + v).join(',');
+    const specs = show ? [...this.agents.keys()] : [];
+    const entries = specs.map((k) => k + ':' + this.agents.get(k)).join(',');
     const sig = show ? this.focus + '|' + entries : '';
     if (sig === this.renderedSig) {
       return;
@@ -150,36 +153,65 @@ export class AgentBar {
     this.renderedSig = sig;
     this.el.classList.toggle('hidden', !show);
     if (!show) {
+      this.buttons.clear();
       this.el.replaceChildren();
       return;
     }
-    const specs = [...this.agents.keys()];
-    const buttons = specs.map((spec, idx) => {
+    const desired = [];
+    specs.forEach((spec, idx) => {
       const status = this.agents.get(spec);
-      const btn = this.doc.createElement('button');
-      btn.type = 'button';
       const active = spec === this.focus;
-      btn.className = 'agent-tab' + (active ? ' active' : '');
-      btn.setAttribute('role', 'tab');
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-      btn.tabIndex = active ? 0 : -1;
-      btn.dataset.agent = spec;
-      btn.textContent = spec + (STATUS_MARKS[status] || '');
-      btn.onclick = () => {
-        void this.switchTo(spec);
-      };
-      btn.onkeydown = (e) => {
-        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') {
-          return;
-        }
-        e.preventDefault();
-        const step = e.key === 'ArrowRight' ? 1 : -1;
-        const next = specs[(idx + step + specs.length) % specs.length];
-        void this.switchTo(next);
-        buttons[(idx + step + specs.length) % specs.length]?.focus();
-      };
-      return btn;
+      let btn = this.buttons.get(spec);
+      if (!btn) {
+        btn = this.doc.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('role', 'tab');
+        btn.dataset.agent = spec;
+        btn.onclick = () => {
+          void this.switchTo(spec);
+        };
+        btn.onkeydown = (e) => {
+          if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') {
+            return;
+          }
+          e.preventDefault();
+          const order = [...this.agents.keys()];
+          const cur = order.indexOf(spec);
+          const step = e.key === 'ArrowRight' ? 1 : -1;
+          const next = order[(cur + step + order.length) % order.length];
+          void this.switchTo(next);
+          this.buttons.get(next)?.focus?.({ preventScroll: true });
+        };
+        this.buttons.set(spec, btn);
+      }
+      const cls = 'agent-tab' + (active ? ' active' : '');
+      if (btn.className !== cls) {
+        btn.className = cls;
+      }
+      const sel = active ? 'true' : 'false';
+      if (btn.getAttribute('aria-selected') !== sel) {
+        btn.setAttribute('aria-selected', sel);
+      }
+      const tabIdx = active ? 0 : -1;
+      if (btn.tabIndex !== tabIdx) {
+        btn.tabIndex = tabIdx;
+      }
+      const label = spec + (STATUS_MARKS[status] || '');
+      if (btn.textContent !== label) {
+        btn.textContent = label;
+      }
+      desired.push(btn);
+      if (this.el.children[idx] !== btn) {
+        this.el.insertBefore(btn, this.el.children[idx] || null);
+      }
     });
-    this.el.replaceChildren(...buttons);
+    for (const [spec, btn] of this.buttons) {
+      if (!this.agents.has(spec)) {
+        this.buttons.delete(spec);
+        if (btn.parentNode === this.el) {
+          this.el.removeChild(btn);
+        }
+      }
+    }
   }
 }
