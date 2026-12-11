@@ -60,6 +60,14 @@ def iter_surface_messages(
         except (KeyError, TypeError, ValueError):
             continue
         content = msg.content or ""
+        if msg.role == "user" and content.startswith(
+            "Available Skills:\n- "
+        ):
+            head, sep, rest = content.partition("\n\n")
+            if sep and all(
+                line.startswith("- ") for line in head.splitlines()[1:]
+            ):
+                content = rest
         if exclude_working_context and (
             ev.event_type
             not in (EventType.USER_MESSAGE, EventType.ASSISTANT_MESSAGE)

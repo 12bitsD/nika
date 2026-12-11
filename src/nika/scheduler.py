@@ -38,7 +38,6 @@ from nextloop import (
     TurnOutcome,
     TurnStatus,
     new_id,
-    skill_view,
 )
 from nextloop.execute.result_read import with_result_reads
 
@@ -98,6 +97,7 @@ from .plan_mode import (
     record_task_plan_taint,
 )
 from .run_queue import RunQueue
+from .skill_admin import safe_skill_view
 from .team_ops import (
     TEAM_CTL_SPEC as TEAM_CTL_SPEC,
 )
@@ -861,18 +861,13 @@ class NikaScheduler:
         )
         if pack.skill_registry is not None:
             skill_reg = ToolRegistry()
-            skill_reg.register(SKILL_VIEW_SPEC, skill_view(pack.skill_registry))
-            scoped = CompositeToolRuntime([scoped, skill_reg])
-            meta = "\n".join(
-                f"- {s.name}: {s.description}"
-                for s in pack.skill_registry.list()
-            )
-            loop_cfg = replace(
-                loop_cfg,
-                system_prompt=(
-                    f"{loop_cfg.system_prompt}\n\nAvailable Skills:\n{meta}"
+            skill_reg.register(
+                SKILL_VIEW_SPEC,
+                safe_skill_view(
+                    pack.skill_registry, allowed_roots=self._deps.skill_roots
                 ),
             )
+            scoped = CompositeToolRuntime([scoped, skill_reg])
         wrapped = with_result_reads(
             scoped, self._deps.store, loop_cfg.tool_result_bytes
         )
@@ -895,6 +890,15 @@ class NikaScheduler:
             outer, identity, self._deps.tool_disclosure
         )
         return presented, loop_cfg
+
+    @staticmethod
+    def _skills_prompt_block(pack: SpecialistPack) -> str:
+        if pack.skill_registry is None:
+            return ""
+        meta = "\n".join(
+            f"- {s.name}: {s.description}" for s in pack.skill_registry.list()
+        )
+        return f"Available Skills:\n{meta}\n\n" if meta else ""
 
     async def _drain_initial_prompt(self, task: TaskRecord) -> str:
         base = task.prompt
@@ -1206,9 +1210,11 @@ class NikaScheduler:
             await self._run_wish_turn(task, provider, bridge)
             return
         tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
+        skills_block = self._skills_prompt_block(pack)
+        initial_input = await self._drain_initial_prompt(task)
         ctx = TurnContext(
             session_id=task.session_id,
-            initial_input=await self._drain_initial_prompt(task),
+            initial_input=f"{skills_block}{initial_input}",
             config=loop_cfg,
             store=self._deps.store,
             provider=provider,

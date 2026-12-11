@@ -192,6 +192,9 @@ export function bindConfigEvents(composer, palette, actions) {
     doc.getElementById('settingsTabIm').onclick = () => {
       actions.openSettingsTab('im');
     };
+    doc.getElementById('settingsTabSkills').onclick = () => {
+      actions.openSettingsTab('skills');
+    };
   }
   doc.getElementById(IDS.threadTitleBtn).onclick = actions.openSessions;
   doc.getElementById(IDS.themeBtn).onclick = () => palette.open('theme');

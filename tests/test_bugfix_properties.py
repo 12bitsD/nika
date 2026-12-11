@@ -619,3 +619,298 @@ def test_prop_config_secrets_and_export_redaction(tmp_path: Path) -> None:
             assert "[REDACTED]" in redacted
     with pytest.raises(ValueError, match="Unsafe specialist"):
         _write_grouped_jsonl(tmp_path / "out", [{"specialist": "../evil"}])
+
+
+# ---------------------------------------------------------------------------
+# 8. Subsystem: Skill lifecycle & install containment properties (Issue #18)
+# ---------------------------------------------------------------------------
+
+
+async def test_prop_skill_random_lifecycle_matches_reference_model(
+    tmp_path: Path,
+) -> None:
+    """Random lifecycle sequences keep SkillAdmin equivalent to a set model."""
+    import hashlib
+    import shutil
+
+    from nika.config import RuntimePathsConfig, WorkspaceConfig
+    from nika.contracts import SessionIdentity, SpecialistId, TaskKind
+    from nika.daemon.assembly import _load_serve_packs
+    from nika.skill_admin import SkillAdmin, register_skill_admin
+
+    rng = random.Random(18)
+    home = tmp_path / "home"
+    ws = tmp_path / "ws"
+    repo = tmp_path / "repo"
+    home.mkdir()
+    ws.mkdir()
+    support_root = Path(__file__).parent.parent
+    shutil.copytree(support_root / "specialists", repo / "specialists")
+    shutil.copytree(support_root / "skills", repo / "skills")
+    repo_hash_before = {
+        str(p.relative_to(repo)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted((repo / "skills").rglob("SKILL.md"))
+    }
+    runtime = NikaToolRuntime()
+    for tool_name in ("wiki", "read", "bash"):
+        runtime.register(
+            ToolSpec(
+                name=tool_name,
+                description=tool_name,
+                parameters={"type": "object", "properties": {}},
+                mode=ToolExecutionMode.PARALLEL,
+                effect=ToolEffect.READ_ONLY,
+            ),
+            lambda _a, _c: Completed("ok"),
+        )
+    cfg = NikaConfig(
+        runtime=RuntimePathsConfig(
+            home_dir=home,
+            db_path=tmp_path / "p.db",
+            memory_dir=tmp_path / "mem",
+            extensions_dir=tmp_path / "ext",
+            attachments_dir=tmp_path / "att",
+            logs_dir=tmp_path / "logs",
+        ),
+        workspace=WorkspaceConfig(roots=(ws,), scratch_root=tmp_path / "scr"),
+    )
+    admin = SkillAdmin(
+        repo_root=repo,
+        home_dir=home,
+        workspace_roots=cfg.workspace.roots,
+        scratch_root=cfg.workspace.scratch_root,
+    )
+    packs = _load_serve_packs(repo, runtime, cfg, skill_admin=admin)
+    register_skill_admin(runtime, admin=admin, roles=("main", "coder", "eval"))
+    for spec in (SpecialistId.MAIN, SpecialistId.CODER, SpecialistId.EVAL):
+        runtime.bind_session(
+            SessionIdentity(
+                session_id=f"sess_{spec}",
+                task_id=f"task_{spec}",
+                specialist=spec,
+                kind=TaskKind.INGRESS,
+            )
+        )
+
+    skill_names = ("alpha", "beta", "wiki")
+    src_root = ws / "sources"
+    for sname in skill_names:
+        sdir = src_root / sname
+        sdir.mkdir(parents=True)
+        req = "[wiki, read]" if sname == "wiki" else ""
+        (sdir / "SKILL.md").write_text(
+            f"---\nname: {sname}\ndescription: prop {sname}\n"
+            f"{('requires_tools: ' + req + chr(10)) if req else ''}---\n\n"
+            f"BODY_{sname}\n",
+            encoding="utf-8",
+        )
+
+    roles = ("main", "coder", "eval")
+    ref_user: set[str] = set()
+    ref_corrupt: set[str] = set()
+    ref_enabled: dict[str, set[str]] = {n: set() for n in skill_names}
+    ref_disabled: dict[str, set[str]] = {n: set() for n in skill_names}
+    builtin_defaults = {"wiki": {"main", "doc_research"}}
+
+    for _ in range(50):
+        op = rng.choice(
+            ["install", "enable", "disable", "remove", "tamper", "repair"]
+        )
+        sname = rng.choice(skill_names)
+        role = rng.choice(roles)
+        caller = rng.choice(roles)
+        allow_override = rng.choice([False, True])
+        if op == "install":
+            res = await runtime.invoke_direct(
+                "skill_manage",
+                {
+                    "action": "install",
+                    "source": str(src_root / sname),
+                    "allow_override": allow_override,
+                },
+                session_id=f"sess_{caller}",
+            )
+            exists = sname in ref_user or sname in builtin_defaults
+            expect_ok = caller == "main" and (not exists or allow_override)
+            assert res.is_error is not expect_ok, (op, res.content)
+            if expect_ok:
+                ref_user.add(sname)
+                ref_corrupt.discard(sname)
+        elif op == "remove":
+            res = await runtime.invoke_direct(
+                "skill_manage",
+                {"action": "remove", "name": sname},
+                session_id=f"sess_{caller}",
+            )
+            expect_ok = caller == "main" and sname in ref_user
+            assert res.is_error is not expect_ok
+            if expect_ok:
+                ref_user.discard(sname)
+                ref_corrupt.discard(sname)
+                ref_enabled[sname].clear()
+                if sname not in builtin_defaults:
+                    ref_disabled[sname].clear()
+        elif op in ("enable", "disable"):
+            res = await runtime.invoke_direct(
+                "skill_manage",
+                {"action": op, "name": sname, "role": role},
+                session_id=f"sess_{caller}",
+            )
+            exists = sname in ref_user or sname in builtin_defaults
+            valid = exists and sname not in ref_corrupt
+            tools_ok = role in ("main", "doc_research") or sname != "wiki"
+            auth_ok = caller == "main" or caller == role
+            expect_ok = auth_ok and (
+                op == "disable" and exists or (valid and tools_ok)
+            )
+            assert res.is_error is not expect_ok, (op, sname, role, res.content)
+            if expect_ok:
+                if op == "enable":
+                    ref_enabled[sname].add(role)
+                    ref_disabled[sname].discard(role)
+                else:
+                    ref_disabled[sname].add(role)
+                    ref_enabled[sname].discard(role)
+        elif op == "tamper" and sname in ref_user:
+            (home / "skills" / sname / "SKILL.md").write_text(
+                "corrupted", encoding="utf-8"
+            )
+            ref_corrupt.add(sname)
+            admin.refresh()
+        elif op == "repair" and sname in ref_user:
+            shutil.copyfile(
+                src_root / sname / "SKILL.md",
+                home / "skills" / sname / "SKILL.md",
+            )
+            ref_corrupt.discard(sname)
+            admin.refresh()
+
+        snap = admin.snapshot()
+        assert packs
+        by_name = {item["name"]: item for item in snap["skills"]}
+        for name in skill_names:
+            if name not in ref_user and name not in builtin_defaults:
+                assert name not in by_name
+                continue
+            item = by_name[name]
+            defaults = builtin_defaults.get(name, set())
+            if name in ref_user:
+                expected_origin = (
+                    "user(overrides builtin)"
+                    if name in builtin_defaults
+                    else "user"
+                )
+            else:
+                expected_origin = "builtin"
+                if name in ref_corrupt:
+                    assert item["shadow_error"]
+                    expected_valid = True
+            assert item["origin"] == expected_origin
+            expected_valid = name not in ref_corrupt
+            assert (item["status"] == "ok") is expected_valid
+            eff = (defaults | ref_enabled[name]) - ref_disabled[name]
+            assert set(item["enabled_roles"]) == eff
+            if expected_valid:
+                active = {
+                    r
+                    for r in eff
+                    if r in ("main", "doc_research") or name != "wiki"
+                }
+                assert set(item["active_roles"]) == active
+            else:
+                assert item["active_roles"] == []
+
+    repo_hash_after = {
+        str(p.relative_to(repo)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted((repo / "skills").rglob("SKILL.md"))
+    }
+    assert repo_hash_after == repo_hash_before
+
+
+def test_prop_skill_malicious_archives_and_paths_never_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *_a, **_k: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    """Random malicious archive member names never escape user skills root."""
+    import io
+    import zipfile
+
+    from nika.skill_admin import (
+        SKILL_NAME_RE,
+        _extract_zip_safely,
+        _valid_skill_name,
+        _validate_git_url,
+    )
+
+    rng = random.Random(18018)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside_sentinel"
+    outside.mkdir()
+    sentinel = outside / "AGENTS.md"
+    sentinel.write_text("UNTOUCHED", encoding="utf-8")
+    bad_fragments = [
+        "../",
+        "..\\",
+        "/",
+        "\\\\",
+        "\x00",
+        "C:",
+        "..",
+        ".git",
+        "~",
+        " ",
+        "\n",
+    ]
+    for idx in range(60):
+        frag = rng.choice(bad_fragments)
+        member = (
+            f"{frag}{_rand_str(rng, string.ascii_letters, 1, 8)}/SKILL.md"
+            if idx % 2 == 0
+            else f"../../outside_sentinel/{frag}AGENTS.md"
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("SKILL.md", "---\nname: ok\ndescription: d\n---\nx\n")
+            zf.writestr(member, b"evil")
+        archive = ws / f"arch_{idx}.zip"
+        archive.write_bytes(buf.getvalue())
+        dest = tmp_path / "stage" / f"d_{idx}"
+        escaped = False
+        try:
+            _extract_zip_safely(archive, dest)
+        except ValueError:
+            escaped = True
+        has_bad = any(
+            x in member for x in ("..", "\\", "\x00", "\n", "C:")
+        )
+        assert escaped is (has_bad or member.startswith("/"))
+        assert sentinel.read_text(encoding="utf-8") == "UNTOUCHED"
+        assert list(outside.iterdir()) == [sentinel]
+
+    for _ in range(80):
+        candidate = _rand_str(
+            rng, string.ascii_letters + string.digits + "_-./\\", 0, 20
+        )
+        valid = _valid_skill_name(candidate)
+        if valid:
+            assert SKILL_NAME_RE.fullmatch(candidate)
+            assert ".." not in candidate and "/" not in candidate
+        else:
+            assert (
+                not SKILL_NAME_RE.fullmatch(candidate)
+                or ".." in candidate
+                or "/" in candidate
+                or "\\" in candidate
+            )
+        url = f"https://{candidate}/repo.git"
+        try:
+            _validate_git_url(url)
+            accepted = True
+        except ValueError:
+            accepted = False
+        if any(ch in candidate for ch in ("/", "\\", " ", "\n", "\x00", "..")):
+            assert not accepted

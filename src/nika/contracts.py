@@ -38,6 +38,7 @@ CONSULT_FORBIDDEN_TOOLS = frozenset(
         "message_peer",
         "team_ctl",
         "tool_manage",
+        "skill_manage",
     }
 )
 CONSULT_GUARDED_TOOLS = frozenset(
