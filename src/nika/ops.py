@@ -360,6 +360,9 @@ def _cmd_reload(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
         print(json.dumps({"status": "error", "reason": "pid_file_missing"}))
         return 1
     pid = int(pid_file.read_text(encoding="utf-8").strip())
+    if not hasattr(signal, "SIGHUP"):
+        print(json.dumps({"status": "error", "reason": "sighup_unsupported"}))
+        return 1
     os.kill(pid, signal.SIGHUP)
     print(json.dumps({"status": "ok", "pid": pid, "signal": "SIGHUP"}))
     return 0

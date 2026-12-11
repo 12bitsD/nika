@@ -83,12 +83,17 @@ class ServeSpec:
 async def _wait_stop_signal() -> None:
     stop_ev = asyncio.Event()
     loop = asyncio.get_running_loop()
+    registered: list[signal.Signals] = []
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop_ev.set)
+        try:
+            loop.add_signal_handler(sig, stop_ev.set)
+        except NotImplementedError:
+            continue
+        registered.append(sig)
     try:
         await stop_ev.wait()
     finally:
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        for sig in registered:
             loop.remove_signal_handler(sig)
 
 
@@ -217,8 +222,9 @@ def _track_replaced_provider(
 async def _stop_serve_background(
     resources: _ServeResources, loop: asyncio.AbstractEventLoop
 ) -> None:
-    if resources.hup_registered:
-        loop.remove_signal_handler(signal.SIGHUP)
+    sighup = getattr(signal, "SIGHUP", None)
+    if resources.hup_registered and sighup is not None:
+        loop.remove_signal_handler(sighup)
     if resources.poll_task is not None:
         resources.poll_task.cancel()
         await asyncio.gather(resources.poll_task, return_exceptions=True)
@@ -713,8 +719,12 @@ async def serve_async(
                 im_credential_probe=im_supervisor.credential_probe,
             )
             listener.start()
-            loop.add_signal_handler(signal.SIGHUP, _reload_config)
-            hup_registered = True
+            if hasattr(signal, "SIGHUP"):
+                try:
+                    loop.add_signal_handler(signal.SIGHUP, _reload_config)
+                    hup_registered = True
+                except NotImplementedError:
+                    logger.warning("SIGHUP reload is unavailable on this platform")
             await sched.recover()
             bound = await server.start(spec.host, spec.port)
             if ws_bridge is not None:

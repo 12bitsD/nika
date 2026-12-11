@@ -408,7 +408,7 @@ class _WishTools:
 
     async def bash(self, a: _Args, c: nl.ToolContext) -> nl.Completed:
         rc, out = await _run_cmd(
-            self.rr, ["/bin/bash", "-c", str(a["command"])],
+            self.rr, [ws._bash_executable(), "-c", str(a["command"])],
             replace(self.sc, cancel=c.cancel),
         )
         return nl.Completed(out[-4000:] or f"(exit {rc})", is_error=rc != 0)

@@ -15,6 +15,7 @@ import asyncio
 import math
 import os
 import re
+import shutil
 import stat
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -407,15 +408,47 @@ def _local_bash_timeout(raw_timeout: Any) -> float:
     return timeout
 
 
+def _bash_executable() -> str:
+    if os.name != "nt":
+        return "/bin/bash"
+    override = os.environ.get("NIKA_BASH_PATH", "").strip()
+    if override:
+        override_path = Path(override).expanduser()
+        if override_path.is_file():
+            return str(override_path)
+        raise FileNotFoundError(
+            f"NIKA_BASH_PATH does not point to a file: {override_path}"
+        )
+    candidates = [shutil.which("bash")]
+    git = shutil.which("git")
+    if git:
+        candidates.extend(
+            str(root / shell_path)
+            for root in Path(git).resolve().parents
+            for shell_path in (
+                Path("bin/bash.exe"),
+                Path("usr/bin/bash.exe"),
+            )
+        )
+    program_files = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+    candidates.append(str(Path(program_files) / "Git" / "bin" / "bash.exe"))
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    raise FileNotFoundError(
+        "Git Bash was not found; install Git for Windows or set NIKA_BASH_PATH"
+    )
+
+
 async def _run_bash_command(
     command: str,
     cwd: Path,
     clean_env: Mapping[str, str],
     limit: _BashLimit,
 ) -> ToolOutcome:
-    """Execute bash in a new session; SIGKILL entire pgid on cancel or timeout."""
+    """Execute bash in a new session; kill its process tree on early exit."""
     result = await run_bounded_process(
-        ["/bin/bash", "-c", command],
+        [_bash_executable(), "-c", command],
         cwd=cwd,
         env=clean_env,
         max_seconds=limit.timeout,
