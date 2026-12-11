@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
@@ -36,8 +37,15 @@ from nextloop.execute.tools import ToolHandler, validate_calls
 from .contracts import (
     CONSULT_FORBIDDEN_TOOLS,
     CONSULT_GUARDED_TOOLS,
+    ExecutionMode,
     SessionIdentity,
     TaskKind,
+)
+from .plan_mode import (
+    PLAN_BASH_GRANT_USED,
+    PLAN_VETO_CHECKED,
+    PlanBashRequest,
+    plan_execution_veto,
 )
 from .tool_actions import ActionSchema
 from .tool_compact import (
@@ -216,7 +224,18 @@ class ScopedToolRuntime:
             )
             if veto is not None:
                 return veto
-        if spec is None or call.name not in self._visible:
+        if spec is not None and not PLAN_VETO_CHECKED.get():
+            plan_veto = plan_execution_veto(
+                self._parent, session_id, call, spec, arguments
+            )
+            if plan_veto is not None:
+                return plan_veto
+        plan_submit = (
+            call.name == "submit_plan"
+            and self._parent.session_execution_mode(session_id)
+            == ExecutionMode.PLAN.value
+        )
+        if spec is None or (call.name not in self._visible and not plan_submit):
             return Completed(
                 f"Tool '{call.name}' is not permitted for {self._identity.specialist}",
                 is_error=True,
@@ -252,6 +271,13 @@ class NikaToolRuntime:
         self._session_strategies: dict[str, str] = {}
         self._pre_tool_hook: PreToolHook | None = None
         self._session_successors: dict[str, NikaToolRuntime] = {}
+        self._thread_successor: NikaToolRuntime | None = None
+        self._plan_modes: dict[str, str] = {}
+        self._plan_epochs: dict[str, int] = {}
+        self._plan_bash_grants: dict[str, dict[str, int]] = {}
+        self._plan_bash_requests: dict[str, dict[str, PlanBashRequest]] = {}
+        self._plan_bash_tasks: dict[str, PlanBashRequest] = {}
+        self._plan_lock = threading.Lock()
         self.write_journal = FileWriteJournal()
 
     def set_pre_tool_hook(self, hook: PreToolHook | None) -> None:
@@ -356,6 +382,163 @@ class NikaToolRuntime:
             cur = nxt
             nxt = cur._session_successors.get(session_id)
         return cur
+
+    def _thread_target(self) -> NikaToolRuntime:
+        cur = self
+        while cur._thread_successor is not None:
+            cur = cur._thread_successor
+        return cur
+
+    def set_thread_mode(self, thread_key: str, mode: str) -> None:
+        """Update live execution mode observed by all sessions on a thread."""
+        target = self._thread_target()
+        normalized = ExecutionMode(mode).value
+        with target._plan_lock:
+            target._plan_modes[thread_key] = normalized
+
+    def thread_mode(self, thread_key: str) -> str:
+        """Return the live execution mode for thread_key (default normal)."""
+        if not thread_key:
+            return ExecutionMode.NORMAL.value
+        target = self._thread_target()
+        with target._plan_lock:
+            return target._plan_modes.get(
+                thread_key, ExecutionMode.NORMAL.value
+            )
+
+    def session_execution_mode(self, session_id: str) -> str:
+        """Resolve live thread execution mode for a bound session."""
+        ident = self.get_identity(session_id)
+        if ident is None or not ident.thread_key:
+            return ExecutionMode.NORMAL.value
+        return self.thread_mode(ident.thread_key)
+
+    def plan_epoch(self, thread_key: str) -> int:
+        """Return the current plan generation for thread_key."""
+        target = self._thread_target()
+        with target._plan_lock:
+            return target._plan_epochs.get(thread_key, 0)
+
+    def bump_plan_epoch(self, thread_key: str) -> int:
+        """Advance plan generation so prior PLAN_BASH grants cannot replay."""
+        target = self._thread_target()
+        with target._plan_lock:
+            nxt = target._plan_epochs.get(thread_key, 0) + 1
+            target._plan_epochs[thread_key] = nxt
+            return nxt
+
+    def grant_plan_bash(
+        self, session_id: str, key: str, *, uses: int = 1
+    ) -> None:
+        """Grant exact-key PLAN_BASH uses (no wildcard or cross-key match)."""
+        target = self._thread_target()
+        with target._plan_lock:
+            grants = target._plan_bash_grants.setdefault(session_id, {})
+            grants[key] = grants.get(key, 0) + uses
+
+    def consume_plan_bash_grant(self, session_id: str, key: str) -> bool:
+        """Atomically consume one exact-key PLAN_BASH grant before spawning."""
+        target = self._thread_target()
+        with target._plan_lock:
+            grants = target._plan_bash_grants.get(session_id)
+            if not grants:
+                return False
+            remaining = grants.get(key, 0)
+            if remaining < 1:
+                return False
+            if remaining == 1:
+                grants.pop(key, None)
+            else:
+                grants[key] = remaining - 1
+            if not grants:
+                target._plan_bash_grants.pop(session_id, None)
+            return True
+
+    def record_plan_bash_request(
+        self, session_id: str, request: PlanBashRequest
+    ) -> None:
+        """Store the exact denied bash tuple server-side for owner approval."""
+        target = self._thread_target()
+        with target._plan_lock:
+            reqs = target._plan_bash_requests.setdefault(session_id, {})
+            reqs[request.key] = request
+            while len(reqs) > 8:
+                oldest = next(iter(reqs))
+                reqs.pop(oldest, None)
+
+    def bind_plan_bash_task(
+        self, task_id: str, request: PlanBashRequest
+    ) -> None:
+        """Freeze a denied bash request onto its approval task_id."""
+        target = self._thread_target()
+        with target._plan_lock:
+            target._plan_bash_tasks[task_id] = request
+
+    def get_plan_bash_task(self, task_id: str) -> PlanBashRequest | None:
+        """Read the frozen bash request bound to task_id (if current epoch)."""
+        target = self._thread_target()
+        with target._plan_lock:
+            req = target._plan_bash_tasks.get(task_id)
+            if req is None:
+                return None
+            epoch = target._plan_epochs.get(req.thread_key, 0)
+            return req if req.epoch == epoch else None
+
+    def pop_plan_bash_task(self, task_id: str) -> PlanBashRequest | None:
+        """Pop the frozen bash request for task_id when owner approves."""
+        target = self._thread_target()
+        with target._plan_lock:
+            req = target._plan_bash_tasks.pop(task_id, None)
+            if req is None:
+                return None
+            epoch = target._plan_epochs.get(req.thread_key, 0)
+            return req if req.epoch == epoch else None
+
+    def clear_plan_bash_requests(self, session_id: str) -> None:
+        """Clear unfrozen session requests once one is bound to a task."""
+        target = self._thread_target()
+        with target._plan_lock:
+            target._plan_bash_requests.pop(session_id, None)
+
+    def latest_plan_bash_request(
+        self, session_id: str, thread_key: str
+    ) -> PlanBashRequest | None:
+        """Return the latest current-epoch denied bash request for a session."""
+        target = self._thread_target()
+        with target._plan_lock:
+            epoch = target._plan_epochs.get(thread_key, 0)
+            reqs = target._plan_bash_requests.get(session_id, {})
+            for req in reversed(tuple(reqs.values())):
+                if req.thread_key == thread_key and req.epoch == epoch:
+                    return req
+        return None
+
+    def revoke_plan_bash_grants(
+        self, *, thread_key: str = "", session_id: str = ""
+    ) -> None:
+        """Drop unconsumed PLAN_BASH grants for a thread, session, or all."""
+        target = self._thread_target()
+        with target._plan_lock:
+            if session_id:
+                target._plan_bash_grants.pop(session_id, None)
+            if thread_key:
+                sids = {
+                    sid
+                    for sid, ident in target._sessions.items()
+                    if ident.thread_key == thread_key
+                }
+                for sid in sids:
+                    target._plan_bash_grants.pop(sid, None)
+            if thread_key:
+                stale_tids = [
+                    tid
+                    for tid, req in target._plan_bash_tasks.items()
+                    if req.thread_key == thread_key
+                ]
+                for tid in stale_tids:
+                    target._plan_bash_tasks.pop(tid, None)
+            if not thread_key and not session_id:
+                target._plan_bash_grants.clear()
 
     def release_session_state(self, session_id: str) -> None:
         """Drop frozen tool snapshot and hint state when a session closes."""
@@ -501,6 +684,19 @@ class NikaToolRuntime:
         if previous is self:
             return
         self.write_journal = previous.write_journal
+        for tk, mode_val in previous._plan_modes.items():
+            self._plan_modes.setdefault(tk, mode_val)
+        for tk, epoch_val in previous._plan_epochs.items():
+            self._plan_epochs.setdefault(tk, epoch_val)
+        for sid, grants in previous._plan_bash_grants.items():
+            dest = self._plan_bash_grants.setdefault(sid, {})
+            for grant_key, uses in grants.items():
+                dest[grant_key] = dest.get(grant_key, 0) + uses
+        for sid, reqs in previous._plan_bash_requests.items():
+            self._plan_bash_requests.setdefault(sid, {}).update(reqs)
+        for tid, req in previous._plan_bash_tasks.items():
+            self._plan_bash_tasks.setdefault(tid, req)
+        previous._thread_successor = self
         ids = (
             set(session_ids)
             if session_ids is not None
@@ -624,6 +820,7 @@ class NikaToolRuntime:
         target = self._target_for(session_id)
         target._sessions.pop(session_id, None)
         target._approvals.pop(session_id, None)
+        self.revoke_plan_bash_grants(session_id=session_id)
 
     def cleanup_session(self, session_id: str) -> None:
         """Release all per-session state after a terminal outcome."""
@@ -800,7 +997,33 @@ class OutermostToolRuntime:
             )
             if consult_veto is not None:
                 return consult_veto
+        plan_checked = False
+        if spec is not None:
+            plan_veto = plan_execution_veto(
+                self._parent,
+                session_id,
+                call,
+                spec,
+                arguments,
+                external=(
+                    call.name in self._routes
+                    and self._routes[call.name] is not self._inner
+                ),
+            )
+            if plan_veto is not None:
+                return plan_veto
+            plan_checked = (
+                self._parent.session_execution_mode(session_id)
+                == ExecutionMode.PLAN.value
+            )
         runtime = self._routes.get(call.name)
+        if (
+            runtime is None
+            and call.name == "submit_plan"
+            and plan_checked
+            and any(s.name == "submit_plan" for s in self._parent.catalog())
+        ):
+            runtime = self._inner
         if spec is None:
             return Completed(f"Unknown Tool name '{call.name}'", is_error=True)
         if runtime is None:
@@ -813,6 +1036,10 @@ class OutermostToolRuntime:
         if veto is not None:
             return veto
         token = _PRE_TOOL_HOOK_ACTIVE.set(True)
+        plan_token = (
+            PLAN_VETO_CHECKED.set(True) if plan_checked else None
+        )
+        bash_token = PLAN_BASH_GRANT_USED.set(PLAN_BASH_GRANT_USED.get())
         try:
             return await runtime.execute(
                 call,
@@ -823,6 +1050,9 @@ class OutermostToolRuntime:
                 cancel=cancel,
             )
         finally:
+            PLAN_BASH_GRANT_USED.reset(bash_token)
+            if plan_token is not None:
+                PLAN_VETO_CHECKED.reset(plan_token)
             _PRE_TOOL_HOOK_ACTIVE.reset(token)
 
     async def start(self) -> None:

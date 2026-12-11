@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from nextloop import EventStore, FinalMessage, ModelProvider, ToolConfig
 
 from .attachments import MAX_ATTACHMENT_BYTES, AttachmentStore
 from .contracts import (
+    ApprovalScope,
     ControlAction,
     OutputEventKind,
     ReplyKind,
@@ -105,6 +107,14 @@ def failure_or_pending(task: TaskRecord) -> bool:
     )
 
 
+def _sanitize_plan_card_text(text: str) -> str:
+    """Neutralize Feishu <at> tags and mass mentions in untrusted plan text."""
+    safe = re.sub(r"<\s*(at\b)", r"＜\1", text, flags=re.IGNORECASE)
+    return re.sub(
+        r"@(all|所有人)\b", lambda m: "@\u200b" + m.group(1), safe
+    )
+
+
 def _append_missing_receipts(text: str, receipts: Sequence[str]) -> str:
     """Guarantee Wiki commit receipts appear in the delivered reply."""
     missing = [rec for rec in receipts if rec not in text]
@@ -114,7 +124,17 @@ def _append_missing_receipts(text: str, receipts: Sequence[str]) -> str:
 def _decision_validation_error(
     action: ControlAction, active: TaskRecord | None
 ) -> dict[str, Any] | None:
-    if action.decision.lower() not in ("approve", "reject"):
+    decision = action.decision.lower()
+    if decision not in ("approve", "reject", "revise"):
+        return {
+            "ok": False,
+            "action": "decide",
+            "error": "invalid_decision",
+        }
+    if decision == "revise" and (
+        active is None
+        or active.pending_approval_scope != ApprovalScope.PLAN_EXECUTE.value
+    ):
         return {
             "ok": False,
             "action": "decide",
@@ -266,7 +286,13 @@ class TaskDeliveryOwner:
             else "final"
         )
         brief = (
-            await build_approval_brief(task, self._deps.store)
+            await build_approval_brief(
+                task,
+                self._deps.store,
+                plan_request=self._deps.runtime.get_plan_bash_task(
+                    task.task_id
+                ),
+            )
             if ev_kind == "need_decision"
             else ApprovalBrief()
         )
@@ -448,8 +474,16 @@ class TaskDeliveryOwner:
     async def _approval_card_text(
         self, pending: TaskRecord, fallback: str
     ) -> str:
-        brief = await build_approval_brief(pending, self._deps.store)
+        brief = await build_approval_brief(
+            pending,
+            self._deps.store,
+            plan_request=self._deps.runtime.get_plan_bash_task(
+                pending.task_id
+            ),
+        )
         body = (pending.summary or fallback).strip()
+        if pending.pending_approval_scope == ApprovalScope.PLAN_EXECUTE.value:
+            body = _sanitize_plan_card_text(body)
         header = ""
         if pending.task_id != self._task.task_id:
             who = specialist_label(str(pending.specialist))
@@ -498,6 +532,7 @@ class TaskDeliveryOwner:
         state: str,
         approval_id: str,
         footer: str,
+        approval_scope: str = "",
     ) -> None:
         if isinstance(self._deps.feishu_transport, ActionCardTransport):
             await self._deps.feishu_transport.send_action_card(
@@ -507,6 +542,7 @@ class TaskDeliveryOwner:
                     thread_key=task.thread_key,
                     state=state,
                     approval_id=approval_id,
+                    approval_scope=approval_scope,
                     footer=footer,
                 ),
             )
@@ -544,6 +580,7 @@ class TaskDeliveryOwner:
         state: str,
         approval_id: str,
         footer: str,
+        approval_scope: str = "",
     ) -> None:
         for idx, chunk in enumerate(chunks):
             first = idx == 0
@@ -554,6 +591,7 @@ class TaskDeliveryOwner:
                 state if first else CardState.FINAL,
                 approval_id if first else "",
                 footer if first else "",
+                approval_scope=approval_scope if first else "",
             )
 
     async def _send_feishu_card(
@@ -597,6 +635,9 @@ class TaskDeliveryOwner:
             state=state,
             approval_id=approval_id,
             footer=footer,
+            approval_scope=(
+                pending.pending_approval_scope if pending is not None else ""
+            ),
         )
 
     async def _send_external(

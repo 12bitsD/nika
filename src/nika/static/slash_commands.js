@@ -35,6 +35,7 @@ export class SlashCommandRouter {
       '/agent': () => this.agent(arg),
       '/ws': () => this.workspace(arg),
       '/model': () => this.model(arg),
+      '/plan': () => this.hooks.toggleMode?.(arg),
     };
     if (handlers[name]) {
       handlers[name]();

@@ -52,7 +52,7 @@ async def _seed_thread(
 async def test_schema_v8_migrates_from_v6_preserving_threads(
     tmp_path: Path,
 ) -> None:
-    assert SCHEMA_VERSION == 9
+    assert SCHEMA_VERSION == 10
     db_path = tmp_path / "v6.db"
     ledger = NikaLedger(db_path)
     await _seed_thread(ledger, "web:keep", "keep me")
@@ -109,6 +109,7 @@ async def test_schema_v8_migrates_from_v6_preserving_threads(
             ).fetchall()
         }
         assert "group_id" in cols
+        assert "execution_mode" in cols
         idx = {
             str(r[1])
             for r in migrated._conn.execute(

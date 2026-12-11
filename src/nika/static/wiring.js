@@ -45,6 +45,7 @@ export function createComposerHooks(app) {
     applyTheme: (id) => app.applyTheme(id),
     slashCommands: () => app.slashDefs,
     switchModel: (alias) => app.switchModel(alias),
+    toggleMode: (arg) => app.togglePlanMode(arg),
     switchAgent: (spec) => {
       if (app.agentBar) {
         void app.agentBar.switchTo(spec);
@@ -70,6 +71,10 @@ function rootCommands(app) {
       app.palette.close();
       app.composer.setInputValue('/wish ');
       app.composer.focus();
+    },
+    toggleMode: () => {
+      app.palette.close();
+      void app.togglePlanMode('');
     },
     openPalette: (mode) => app.palette.open(mode),
     focusWorkspace: () => app.focusWorkspace(),

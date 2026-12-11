@@ -96,6 +96,7 @@ def _thread_wire_dict(row: Any, auto_title: str) -> dict[str, Any]:
         "group_id": row.group_id,
         "sort_order": row.sort_order,
         "forked_from_thread_key": getattr(row, "forked_from_thread_key", None),
+        "execution_mode": getattr(row, "execution_mode", "normal") or "normal",
     }
 
 
@@ -334,6 +335,7 @@ class ClientThreadApi:
                     "turns": [],
                     "agents": [],
                     "focus_specialist": "main",
+                    "execution_mode": "normal",
                 }
             )
         tk = str(request.path_params["thread_key"])
@@ -364,6 +366,9 @@ class ClientThreadApi:
                 "turns": turns,
                 "agents": agents,
                 "focus_specialist": focus,
+                "execution_mode": (
+                    thread.execution_mode if thread is not None else "normal"
+                ),
                 "latest_seq": latest_seq,
                 "total_turns": total_turns,
                 "has_more_turns": has_more,

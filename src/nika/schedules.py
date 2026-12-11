@@ -26,8 +26,9 @@ from nextloop import (
 
 from .contracts import IngressEnvelope, IngressSource, ReplyKind, ReplyTarget
 from .db import NikaLedger, ScheduleRecord
+from .plan_mode import plan_mode_guard
 from .tool_actions import ActionSchema, ActionSpec
-from .tools import NikaToolRuntime
+from .tools import NikaToolRuntime, read_only_refiner
 
 logger = logging.getLogger(__name__)
 
@@ -299,6 +300,9 @@ def register_schedule_tools(
                 for r in rows
             ]
             return Completed("\n".join(lines))
+        guard = plan_mode_guard(runtime, _ctx.session_id)
+        if guard is not None:
+            return guard
         if action == "delete":
             sid = str(args.get("schedule_id", "")).strip()
             ok = await ledger.delete_schedule(sid) if sid else False
@@ -332,5 +336,8 @@ def register_schedule_tools(
         )
 
     runtime.register(
-        SCHEDULE_CTL_SPEC, _handle, actions=SCHEDULE_CTL_ACTION_SCHEMA
+        SCHEDULE_CTL_SPEC,
+        _handle,
+        refiner=read_only_refiner({"list"}),
+        actions=SCHEDULE_CTL_ACTION_SCHEMA,
     )

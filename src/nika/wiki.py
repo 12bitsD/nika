@@ -32,6 +32,7 @@ from nextloop import (
 from .contracts import SpecialistId, TaskKind
 from .doc_lint import format_doc_lint_notice, lint_document_markdown
 from .markdown_sections import h2_outline
+from .plan_mode import plan_mode_guard
 from .tool_actions import ActionSchema, ActionSpec
 from .tools import WIKI_GIT_LOCK, NikaToolRuntime
 from .workspace import (
@@ -664,6 +665,9 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
                 f"Unknown Wiki repo '{repo_name}' (available: {known})",
                 is_error=True,
             )
+        guard = plan_mode_guard(runtime, ctx.session_id)
+        if guard is not None:
+            return guard
         ident = runtime.get_identity(ctx.session_id)
         if ident is not None and ident.kind == TaskKind.CONSULT:
             return Completed("Consult peer review is read-only", is_error=True)

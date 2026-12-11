@@ -29,6 +29,8 @@ from .contracts import (
     CONSULT_FORBIDDEN_TOOLS as CONSULT_FORBIDDEN_TOOLS,
 )
 from .contracts import (
+    ApprovalScope,
+    ExecutionMode,
     ReportStatus,
     SessionIdentity,
     SpecialistId,
@@ -113,12 +115,18 @@ CONSULT_PEER_SPEC = ToolSpec(
 
 
 def _require_report_args(
-    ident: SessionIdentity | None, args: Mapping[str, Any]
+    ident: SessionIdentity | None,
+    args: Mapping[str, Any],
+    *,
+    allow_main_need_decision: bool = False,
 ) -> tuple[SessionIdentity, ReportStatus, str]:
     """Validate report_task role, non-empty summary, and consult-done rule."""
     if ident is None:
         raise ValueError("Unbound session identity")
-    if ident.specialist == SpecialistId.MAIN:
+    if ident.specialist == SpecialistId.MAIN and not (
+        allow_main_need_decision
+        and str(args.get("status")) == ReportStatus.NEED_DECISION.value
+    ):
         target = str(args.get("target") or "").strip()
         if str(args.get("status")) != ReportStatus.HANDOFF.value or target in (
             "",
@@ -194,8 +202,21 @@ class _OrchestrationHandlers:
     async def report(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
+        raw_ident = self.runtime.get_identity(ctx.session_id)
+        plan_bash_req = (
+            self.runtime.latest_plan_bash_request(
+                ctx.session_id, raw_ident.thread_key
+            )
+            if raw_ident is not None
+            and raw_ident.thread_key
+            and self.runtime.session_execution_mode(ctx.session_id)
+            == ExecutionMode.PLAN.value
+            else None
+        )
         ident, rep, summary = _require_report_args(
-            self.runtime.get_identity(ctx.session_id), args
+            raw_ident,
+            args,
+            allow_main_need_decision=plan_bash_req is not None,
         )
         task = await self.ledger.get_task(ident.task_id)
         if task is None:
@@ -215,8 +236,20 @@ class _OrchestrationHandlers:
                     raise ValueError(
                         f"Handoff target '{handoff_target}' unavailable"
                     )
+        scope = (
+            ApprovalScope.PLAN_BASH.value
+            if rep == ReportStatus.NEED_DECISION and plan_bash_req is not None
+            else None
+        )
+        if scope == ApprovalScope.PLAN_BASH.value and plan_bash_req is not None:
+            self.runtime.bind_plan_bash_task(task.task_id, plan_bash_req)
+            self.runtime.clear_plan_bash_requests(ctx.session_id)
         await self.ledger.record_report(
-            task.task_id, rep, summary, handoff_target=handoff_target
+            task.task_id,
+            rep,
+            summary,
+            approval_scope=scope,
+            handoff_target=handoff_target,
         )
         return Completed(summary, concludes_turn=True)
 

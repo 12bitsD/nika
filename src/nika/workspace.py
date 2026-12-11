@@ -41,6 +41,13 @@ from .device_link import (
     DeviceLinkRunner,
     RemoteExecRequest,
 )
+from .plan_mode import (
+    PLAN_BASH_GRANT_USED,
+    build_plan_bash_request,
+    classify_plan_bash,
+    plan_mode_guard,
+    plan_readonly_env,
+)
 from .proc import BoundedProcessResult, run_bounded_process
 from .tools import NikaToolRuntime
 
@@ -573,6 +580,9 @@ class _WorkspaceToolSet:
         return ident.task_id if ident is not None else ""
 
     def write(self, args: Mapping[str, Any], ctx: ToolContext) -> Completed:
+        guard = plan_mode_guard(self._runtime, ctx.session_id)
+        if guard is not None:
+            return guard
         roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
         target = resolve_write_path(
             str(args["path"]), roots, self._mount.denied_write_roots
@@ -587,6 +597,9 @@ class _WorkspaceToolSet:
         return Completed(f"Wrote {target}")
 
     def edit(self, args: Mapping[str, Any], ctx: ToolContext) -> Completed:
+        guard = plan_mode_guard(self._runtime, ctx.session_id)
+        if guard is not None:
+            return guard
         roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
         target = resolve_write_path(
             str(args["path"]), roots, self._mount.denied_write_roots
@@ -640,7 +653,37 @@ class _WorkspaceToolSet:
     async def bash(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> ToolOutcome:
+        command = str(args["command"])
         device = str(args.get("device") or "").strip()
+        if self._runtime.session_execution_mode(ctx.session_id) == "plan":
+            raw_cwd = str(args.get("cwd") or "").strip()
+            verdict = classify_plan_bash(
+                command,
+                device=device,
+                detach=bool(args.get("detach", False)),
+                cwd=raw_cwd,
+            )
+            if verdict.allow_readonly:
+                timeout = _local_bash_timeout(args.get("timeout_seconds"))
+                cwd = await asyncio.to_thread(_resolve_bash_cwd, raw_cwd)
+                if not cwd.is_dir():
+                    return Completed(
+                        f"cwd is not a directory: {cwd}", is_error=True
+                    )
+                limit = _BashLimit(cancel=ctx.cancel, timeout=timeout)
+                return await _run_bash_command(
+                    verdict.rewritten,
+                    cwd,
+                    plan_readonly_env(self._env),
+                    limit,
+                )
+            req = build_plan_bash_request(self._runtime, ctx.session_id, args)
+            if req is None or PLAN_BASH_GRANT_USED.get() != req.key:
+                return Completed(
+                    "[PLAN_MODE] Non-read-only bash requires an exact "
+                    "one-shot owner approval in Plan Mode.",
+                    is_error=True,
+                )
         if device and device != "local":
             return await self._bash_remote(device, args, ctx)
         if args.get("detach"):

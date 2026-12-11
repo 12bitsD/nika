@@ -176,6 +176,7 @@ class ForkPlan:
     output_rows: tuple[_OutputCopy, ...]
     attachment_ids: frozenset[str]
     attachment_session_key: str
+    execution_mode: str = "normal"
 
 
 def _validate_idempotency_key(raw: str) -> str:
@@ -705,6 +706,14 @@ def prepare_fork(
                 conn.execute("ROLLBACK")
 
     focus = str(thread_row["focus_specialist"] or "main")
+    t_cols = set(thread_row.keys())
+    exec_mode = (
+        str(thread_row["execution_mode"] or "normal")
+        if "execution_mode" in t_cols
+        else "normal"
+    )
+    if exec_mode not in ("normal", "plan"):
+        exec_mode = "normal"
     card_tasks = [t for t in kept if str(t["kind"]) != "consult"]
     latest_card_tid = (
         str(card_tasks[-1]["task_id"]) if card_tasks else anchor_tid
@@ -727,6 +736,7 @@ def prepare_fork(
             else None
         ),
         focus_specialist=focus,
+        execution_mode=exec_mode,
         parent_last_task_id=thread_row["last_task_id"],
         parent_last_specialist=thread_row["last_specialist"],
         parent_last_session_id=thread_row["last_session_id"],
@@ -888,9 +898,9 @@ def commit_fork(
                 "archived_at, dreamed_at, exported_at, purged_at, "
                 "last_output_seq, updated_at, focus_specialist, custom_title, "
                 "group_id, forked_from_thread_key, forked_from_task_id, "
-                "fork_request_id"
+                "fork_request_id, execution_mode"
                 ") VALUES (?, 'web', ?, NULL, ?, ?, ?, NULL, ?, NULL, NULL, "
-                "0, ?, ?, ?, ?, ?, ?, ?)",
+                "0, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     child_tk,
                     plan.workspace,
@@ -905,6 +915,7 @@ def commit_fork(
                     plan.source_thread_key,
                     plan.anchor_task_id,
                     key or None,
+                    plan.execution_mode,
                 ),
             )
             conn.executemany(

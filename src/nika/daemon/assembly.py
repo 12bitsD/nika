@@ -57,6 +57,7 @@ from ..mcp_bridge import build_nextloop_mcp_configs
 from ..models import RoutingModelProvider, configured_model_alias
 from ..orchestration import CONSULT_PEER_SPEC, REPORT_TASK_SPEC
 from ..packs import SpecialistPack, load_specialist_packs
+from ..plan_mode import SUBMIT_PLAN_SPEC
 from ..pocket import (
     POCKET_TOOL_SPEC,
     PocketAdapter,
@@ -128,6 +129,7 @@ _DECLARED_TOOL_SPECS = (
     TOOL_MANAGE_SPEC,
     DEVICE_LINK_SPEC,
     DEVICE_TRANSFER_SPEC,
+    SUBMIT_PLAN_SPEC,
 )
 ALL_DECLARED_TOOLS = tuple(spec.name for spec in _DECLARED_TOOL_SPECS)
 

@@ -1,4 +1,5 @@
 import { headingSlug } from './escape.js';
+import { renderPlanCard } from './plan_card.js';
 import {
   DEFAULT_THREAD,
   IDS,
@@ -108,16 +109,57 @@ function renderApprovalBrief(briefEl, brief) {
   for (const item of data.items || []) {
     parts.push(item);
   }
+  if (data.command) {
+    parts.push('待执行命令（逐字）：\n' + data.command);
+    if (data.cwd) {
+      parts.push('工作目录：' + data.cwd);
+    }
+    if (data.device && data.device !== 'local') {
+      parts.push('远端设备：' + data.device);
+    }
+  }
   briefEl.textContent = parts.join('\n');
   briefEl.classList.toggle('hidden', parts.length === 0);
 }
 
-export function showApprovalUi(doc, approval) {
+export function setModeChip(doc, mode) {
+  const isPlan = mode === 'plan';
+  const btn = doc.getElementById('modeBtn');
+  if (!btn) {
+    return;
+  }
+  btn.textContent = isPlan ? 'Plan · 只读' : 'Normal';
+  btn.dataset.mode = isPlan ? 'plan' : 'normal';
+  btn.classList.toggle('plan-active', isPlan);
+  btn.setAttribute('aria-pressed', isPlan ? 'true' : 'false');
+}
+
+function mountPlanCard(doc, approval, onDecide) {
+  const mount = doc.getElementById('planCardMount');
+  const prompt = doc.getElementById(IDS.decisionPrompt);
+  const actions = doc.querySelector?.('#decisionBar .decision-actions');
+  const isPlan = Boolean(approval && approval.brief?.scope === 'plan_execute');
+  if (!mount) {
+    return;
+  }
+  if (isPlan) {
+    renderPlanCard(doc, mount, approval, onDecide);
+    mount.classList.remove('hidden');
+  } else {
+    mount.replaceChildren();
+    mount.classList.add('hidden');
+  }
+  prompt?.classList.toggle('hidden', isPlan);
+  actions?.classList.toggle('hidden', isPlan);
+}
+
+export function showApprovalUi(doc, approval, onDecide) {
   const bar = doc.getElementById(IDS.decisionBar);
   const briefEl = doc.getElementById(IDS.decisionBrief);
   const noteEl = doc.getElementById(IDS.decisionNote);
   if (!approval) {
     bar.classList.add('hidden');
+    mountPlanCard(doc, null, onDecide);
     if (noteEl) {
       noteEl.value = '';
     }
@@ -128,6 +170,7 @@ export function showApprovalUi(doc, approval) {
   }
   bar.dataset.approvalId = String(approval.id || '');
   doc.getElementById(IDS.decisionPrompt).textContent = approval.text;
+  mountPlanCard(doc, approval, onDecide);
   renderApprovalBrief(briefEl, approval.brief);
   bar.classList.remove('hidden');
   announceStatus(doc, '需要人工拍板：' + approval.text);
@@ -228,6 +271,9 @@ export function bindGlobalUi(doc, win, handlers) {
       handlers.onTogglePalette();
     } else if (e.key === 'Escape') {
       handlers.onEscape();
+    } else if (e.key === 'Tab' && e.shiftKey && !e.defaultPrevented) {
+      e.preventDefault();
+      handlers.onToggleMode?.();
     } else if (isApproveShortcut(e)) {
       const bar = doc.getElementById(IDS.decisionBar);
       if (bar && !bar.classList.contains('hidden')) {

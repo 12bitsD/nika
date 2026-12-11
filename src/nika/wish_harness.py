@@ -43,6 +43,7 @@ class WishWorkflowConfig:
     workspace_root: Path | None = None
     doc_craft_prompt: str = ""
     doc_research_prompt: str = ""
+    read_only: bool = False
     base_env: Mapping[str, str] | None = None
     max_shards: int = 4
     verifier_steps: int = 8
@@ -306,6 +307,13 @@ class WishRunCtx:
             if paths is not None
             else None
         )
+        if self.cfg.read_only:
+            return WishToolScope(
+                allow_write=False, allow_bash=False,
+                allowed_write_paths=None, worker_tag=tag,
+                base_env=self.cfg.base_env, gate_cache=None,
+                test_fallback="skip", cancel=self.cancel,
+            )
         return WishToolScope(
             allow_write=paths is not None, allow_bash=paths is None,
             allowed_write_paths=paths, worker_tag=tag,

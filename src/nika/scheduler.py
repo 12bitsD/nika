@@ -44,8 +44,10 @@ from nextloop.execute.result_read import with_result_reads
 
 from .contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from .contracts import (
+    ApprovalScope,
     ControlAction,
     ControlActionKind,
+    ExecutionMode,
     IngestOutcome,
     IngressEnvelope,
     PeerMessageRequest,
@@ -91,6 +93,7 @@ from .orchestration import (
     register_specialist_orchestration,
 )
 from .packs import SpecialistPack
+from .plan_mode import register_plan_tools
 from .run_queue import RunQueue
 from .team_ops import (
     TEAM_CTL_SPEC as TEAM_CTL_SPEC,
@@ -168,6 +171,31 @@ MESSAGE_PEER_SPEC = ToolSpec(
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _plan_mode_envelope(
+    task: TaskRecord, thread: Any
+) -> str:
+    if thread is None or thread.execution_mode != ExecutionMode.PLAN.value:
+        return ""
+    if task.specialist != SpecialistId.MAIN or task.kind == TaskKind.DISPATCH:
+        return (
+            "[PlanMode]\n"
+            "Parent thread is in read-only Plan Mode: investigate with "
+            "read-only tools only (no file writes or mutating bash) and "
+            "report findings via report_task."
+        )
+    return (
+        "[PlanMode]\n"
+        "This thread is in Plan Mode (read-only exploration → plan approval "
+        "→ execution).\n"
+        "- Do NOT modify files, run mutating commands, or call write/edit/"
+        "git_host_push.\n"
+        "- Explore with read, grep, wiki search/read, and read-only bash; "
+        "message_peer/consult_peer children also run read-only.\n"
+        "- When ready, call submit_plan(plan=...) with a concrete "
+        "implementation plan (context, files, steps, risks) for approval."
+    )
 
 
 def _is_within_roots(cand: Path, roots: Sequence[Path]) -> bool:
@@ -354,6 +382,7 @@ class NikaScheduler:
             self._deps.ledger,
             self._deps.store,
         )
+        register_plan_tools(self._deps.runtime, self._deps.ledger)
 
     async def _run_consult_child(self, child: TaskRecord) -> str | None:
         """Run an isolated depth=1 consult child synchronously for its parent."""
@@ -761,7 +790,11 @@ class NikaScheduler:
         return IngestOutcome(task.task_id, steered=True)
 
     async def _ingest(
-        self, envelope: IngressEnvelope, *, grant_scope: str | None
+        self,
+        envelope: IngressEnvelope,
+        *,
+        grant_scope: str | None,
+        plan_bash_key: str | None = None,
     ) -> IngestOutcome:
         decision = await self._deps.ledger.accept_ingress(envelope)
         if decision.action == IngressAction.DUPLICATE:
@@ -777,8 +810,19 @@ class NikaScheduler:
                 return await self._steer_active_ingress(envelope, task)
             case IngressAction.RESUME_DECISION:
                 if grant_scope is not None:
-                    self._deps.runtime.grant_approval(
-                        task.session_id, grant_scope, uses=1
+                    mode = self._deps.runtime.thread_mode(envelope.thread_key)
+                    if mode != ExecutionMode.PLAN.value:
+                        self._deps.runtime.grant_approval(
+                            task.session_id, grant_scope, uses=1
+                        )
+                elif plan_bash_key is not None:
+                    self._deps.runtime.grant_plan_bash(
+                        task.session_id, plan_bash_key
+                    )
+                else:
+                    self._deps.runtime.bump_plan_epoch(envelope.thread_key)
+                    self._deps.runtime.revoke_plan_bash_grants(
+                        thread_key=envelope.thread_key
                     )
                 self._spawn_runner(task)
                 return IngestOutcome(task.task_id)
@@ -838,6 +882,7 @@ class NikaScheduler:
             specialist=task.specialist,
             kind=task.kind,
             depth=task.depth,
+            thread_key=task.thread_key,
         )
         scoped: ToolRuntime = self._deps.runtime.scope(identity, allowed)
         frozen_sys = self._prefixes.assemble(
@@ -895,6 +940,9 @@ class NikaScheduler:
         )
         thread = await self._deps.ledger.get_thread(task.thread_key)
         envelope = await build_turn_envelope(self._deps.ledger, task, thread)
+        plan_note = _plan_mode_envelope(task, thread)
+        if plan_note:
+            body = f"{plan_note}\n\n{body}"
         if self._deps.memory_dir is None:
             return f"{envelope}\n\n{body}"
         source = (
@@ -941,6 +989,14 @@ class NikaScheduler:
                 for t in agents
             ]
 
+        async def _approval_scope() -> str:
+            pending = await self._deps.ledger.get_latest_need_decision_task(
+                task.thread_key
+            )
+            return (
+                pending.pending_approval_scope if pending is not None else ""
+            )
+
         reply_to = (
             ""
             if target.thread_id
@@ -955,6 +1011,7 @@ class NikaScheduler:
             on_card_created=_on_card_created,
             agent_roster=_agent_roster,
             card_sync=self._deps.feishu_card_sync,
+            approval_scope_provider=_approval_scope,
         )
         self._card_sessions[task.thread_key] = (task.task_id, card)
         label = (
@@ -1087,10 +1144,15 @@ class NikaScheduler:
         thread = await self._deps.ledger.get_thread(task.thread_key)
         raw_ws = (thread.workspace or "").strip() if thread is not None else ""
         doc_sp, doc_craft = self._load_wish_doc_prompts()
+        read_only = (
+            thread is not None
+            and thread.execution_mode == ExecutionMode.PLAN.value
+        )
         return WishWorkflowConfig(
             workspace_root=self._resolve_wish_workspace(raw_ws),
             doc_craft_prompt=doc_craft,
             doc_research_prompt=doc_sp,
+            read_only=read_only,
         )
 
     async def _emit_wish_step(
@@ -1189,6 +1251,11 @@ class NikaScheduler:
             return
         if not await self._deps.ledger.mark_task_running(task.task_id):
             return
+        thread = await self._deps.ledger.get_thread(task.thread_key)
+        self._deps.runtime.set_thread_mode(
+            task.thread_key,
+            thread.execution_mode if thread is not None else "normal",
+        )
         bridge = await self._start_task_bridge(task)
         provider = self._provider_for(task)
         if task.kind == TaskKind.INGRESS and is_wish_prompt(task.prompt):
@@ -1662,6 +1729,10 @@ class NikaScheduler:
         )
 
     async def _control_stop(self, action: ControlAction) -> dict[str, Any]:
+        self._deps.runtime.bump_plan_epoch(action.thread_key)
+        self._deps.runtime.revoke_plan_bash_grants(
+            thread_key=action.thread_key
+        )
         active = await self._deps.ledger.get_active_task(action.thread_key)
         stopped = await self.stop(action.thread_key)
         if stopped:
@@ -1682,6 +1753,10 @@ class NikaScheduler:
         return {"ok": stopped, "action": "stop"}
 
     async def _control_archive(self, action: ControlAction) -> dict[str, Any]:
+        self._deps.runtime.bump_plan_epoch(action.thread_key)
+        self._deps.runtime.revoke_plan_bash_grants(
+            thread_key=action.thread_key
+        )
         thread = await self._deps.ledger.get_thread(action.thread_key)
         archived = await self._deps.ledger.archive_thread(action.thread_key)
         if archived:
@@ -1767,10 +1842,15 @@ class NikaScheduler:
                 "approval_id": ctx.approval_id,
                 "decision": decision,
                 "note": ctx.note,
+                "approval_scope": ctx.task.pending_approval_scope,
             },
         )
 
     async def _reject_decision(self, ctx: DecisionContext) -> dict[str, Any]:
+        self._deps.runtime.bump_plan_epoch(ctx.action.thread_key)
+        self._deps.runtime.revoke_plan_bash_grants(
+            thread_key=ctx.action.thread_key
+        )
         await self.stop(ctx.action.thread_key)
         await self._emit_decided(ctx, decision="reject")
         return {
@@ -1845,6 +1925,137 @@ class NikaScheduler:
         )
         return {"ok": False, "action": "decide", "error": "approval_expired"}
 
+    async def _approve_plan_bash(self, ctx: DecisionContext) -> dict[str, Any]:
+        task, action = ctx.task, ctx.action
+        req = self._deps.runtime.pop_plan_bash_task(task.task_id)
+        reply_target = (
+            task.reply_target
+            or await self._deps.ledger.get_thread_reply_target(
+                action.thread_key
+            )
+            or ReplyTarget(ReplyKind.WEB_ONLY)
+        )
+        outcome = await self._ingest(
+            IngressEnvelope(
+                event_id=(
+                    f"decide:{action.source}:{task.task_id}:{ctx.approval_id}"
+                ),
+                source=action.source,
+                thread_key=action.thread_key,
+                prompt=f"[Decision from {action.source}: {ctx.note}]",
+                reply_target=reply_target,
+                actor_id=action.actor_id,
+                requested_specialist=str(task.specialist),
+            ),
+            grant_scope=None,
+            plan_bash_key=req.key if req is not None else None,
+        )
+        await self._emit_decided(ctx, decision=action.decision)
+        return {"ok": True, "action": "decide", "task_id": outcome.task_id}
+
+    async def _decide_plan_execute(
+        self, ctx: DecisionContext
+    ) -> dict[str, Any]:
+        task, action = ctx.task, ctx.action
+        decision = action.decision.lower()
+        open_before = await self._deps.ledger.list_open_card_tasks(
+            action.thread_key
+        )
+        settled, followup = await self._deps.ledger.settle_plan_decision(
+            action.thread_key,
+            task.task_id,
+            decision,
+            ctx.note,
+            action.source,
+            task.reply_target,
+        )
+        if settled is None:
+            await self._decide_notice(
+                action, task, "该审批已处理或已失效，无需重复点击"
+            )
+            return {
+                "ok": False,
+                "action": "decide",
+                "error": "already_settled",
+            }
+        mode = "normal" if decision == "approve" else "plan"
+        self._deps.runtime.set_thread_mode(action.thread_key, mode)
+        self._deps.runtime.bump_plan_epoch(action.thread_key)
+        self._deps.runtime.revoke_plan_bash_grants(
+            thread_key=action.thread_key
+        )
+        if decision == "reject":
+            for other in open_before:
+                if (
+                    other.task_id != task.task_id
+                    and other.status == TaskStatus.RUNNING
+                ):
+                    await self._runs.cancel_session(other.session_id)
+            self._runs.wake_all()
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=settled,
+            state=StateSyncState.DECIDED,
+            source=action.source,
+            detail={
+                "approval_id": ctx.approval_id,
+                "decision": decision,
+                "note": ctx.note,
+                "execution_mode": mode,
+            },
+        )
+        result: dict[str, Any] = {
+            "ok": True,
+            "action": "decide",
+            "decision": decision,
+            "task_id": settled.task_id,
+            "execution_mode": mode,
+        }
+        if followup is not None:
+            await self._emit_task_started(followup)
+            self._spawn_runner(followup)
+            result["task_id"] = followup.task_id
+        return result
+
+    async def _control_set_mode(self, action: ControlAction) -> dict[str, Any]:
+        target = action.target.strip().lower()
+        if target not in ("plan", "normal"):
+            return {
+                "ok": False,
+                "action": "set_mode",
+                "error": "invalid_mode",
+            }
+        sids = await self._deps.ledger.set_thread_execution_mode(
+            action.thread_key, target
+        )
+        self._deps.runtime.set_thread_mode(action.thread_key, target)
+        self._deps.runtime.bump_plan_epoch(action.thread_key)
+        self._deps.runtime.revoke_plan_bash_grants(
+            thread_key=action.thread_key
+        )
+        if target == "plan":
+            for sid in sids:
+                await self._loop.steer(
+                    sid,
+                    "[System: Plan Mode enabled by owner. Immediately stop "
+                    "all writes/mutations; continue read-only exploration "
+                    "and call submit_plan when ready.]",
+                    input_id=f"set_mode:{action.thread_key}:{time.time_ns()}",
+                )
+        text = (
+            "已进入计划模式（只读探索 → 提交方案审批）"
+            if target == "plan"
+            else "已退出计划模式（正常执行）"
+        )
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=None,
+            state=StateSyncState.NOTICE,
+            source=action.source,
+            detail={"execution_mode": target, "text": text},
+        )
+        return {"ok": True, "action": "set_mode", "execution_mode": target}
+
     async def _control_decide(self, action: ControlAction) -> dict[str, Any]:
         active = await self._resolve_decision_task(action)
         expired_res = await self._expired_decision_result(action, active)
@@ -1861,15 +2072,19 @@ class NikaScheduler:
                 )
             return validation_error
         assert active is not None
-        default_note = (
-            "已批准，继续执行"
-            if action.decision.lower() == "approve"
-            else "已拒绝，停止执行"
-        )
+        decision = action.decision.lower()
+        default_note = {
+            "approve": "已批准，继续执行",
+            "revise": "请修改计划",
+        }.get(decision, "已拒绝，停止执行")
         note = action.text or default_note
         ctx = DecisionContext(task=active, action=action, note=note)
-        if action.decision.lower() == "reject":
+        if active.pending_approval_scope == ApprovalScope.PLAN_EXECUTE.value:
+            return await self._decide_plan_execute(ctx)
+        if decision == "reject":
             return await self._reject_decision(ctx)
+        if active.pending_approval_scope == ApprovalScope.PLAN_BASH.value:
+            return await self._approve_plan_bash(ctx)
         return await self._approve_decision(ctx)
 
     async def _control_send(self, action: ControlAction) -> dict[str, Any]:
@@ -2011,6 +2226,7 @@ class NikaScheduler:
             ControlActionKind.SWITCH_MODEL: self._control_switch_model,
             ControlActionKind.RESUME: self._control_resume,
             ControlActionKind.RETRY: self._control_retry,
+            ControlActionKind.SET_MODE: self._control_set_mode,
         }
         lock = self._control_locks.setdefault(
             action.thread_key, asyncio.Lock()

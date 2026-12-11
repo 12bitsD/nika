@@ -77,6 +77,8 @@ def _short_snippet(raw: Any, limit: int = 60) -> str:
 def _decision_banner(prefix: str, decision: str) -> str:
     if decision == "reject":
         return f"🚫 {prefix}拒绝，停止执行"
+    if decision == "revise":
+        return f"✏️ {prefix}要求修改计划，继续只读探索"
     return f"✅ {prefix}拍板确认，继续执行"
 
 
@@ -188,7 +190,10 @@ def parse_lark_card_action(
         return None
     raw_kind = str(val.get("action", "")).strip().lower()
     thread_key = str(val.get("thread_key", "")).strip()
-    known = ("stop", "decide", "switch", "switch_model", "resume", "retry")
+    known = (
+        "stop", "decide", "switch", "switch_model", "resume", "retry",
+        "set_mode",
+    )
     if raw_kind not in known or not thread_key:
         return None
     op = source_obj.get("operator")

@@ -257,6 +257,13 @@ class _CodePipeline:
         roi, orders = await self._verify_roi(shards, hunts)
         if not orders and roi.lstrip().startswith(_SHARD_ERR):
             return f"## ⚠️ `/wish` 全部分片失败\n```text\n{roi}\n```", False
+        if self.ctx.cfg.read_only:
+            return (
+                "[PLAN_MODE] Plan Mode is active: `/wish` skipped all "
+                "implementation shards and test gates (read-only). Approve "
+                "a plan or exit Plan Mode to apply changes.\n\n"
+                f"### `main` ROI 实施工单（未执行）\n{roi}"
+            ), True
         approved = [
             (i, f, orders[f]) for i, f in enumerate(fs, 1) if f in orders
         ]

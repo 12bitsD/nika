@@ -36,6 +36,7 @@ from .lark_tools import (
     _parse_lark_response,
 )
 from .markdown_sections import find_h2_indices as _find_h2_indices
+from .plan_mode import plan_mode_guard
 from .tool_actions import ActionSchema, ActionSpec
 from .tools import NikaToolRuntime, read_only_refiner
 
@@ -539,6 +540,9 @@ def register_feishu_doc_tools(
             raise ValueError("doc_token must be a non-empty string")
         if action == "read":
             return Completed(_format_doc_read(await store.read_doc(token)))
+        guard = plan_mode_guard(runtime, ctx.session_id)
+        if guard is not None:
+            return guard
         ident = runtime.get_identity(ctx.session_id)
         if ident is not None and ident.kind == TaskKind.CONSULT:
             raise PermissionError("Consult peer review is read-only")
