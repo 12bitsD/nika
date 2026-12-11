@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -222,7 +223,7 @@ def overlay_backend_params(
             default_parameters={**backend.default_parameters, **extra},
         )
     if isinstance(backend, AnthropicProvider):
-        return AnthropicProvider(
+        cloned_ant = AnthropicProvider(
             model_id=backend.model_id,
             base_url=backend.base_url,
             api_key=backend.api_key,
@@ -230,10 +231,11 @@ def overlay_backend_params(
             timeout_seconds=backend.timeout_seconds,
             http_client=backend.http_client,
         )
+        return cloned_ant
     if not isinstance(backend, OpenAIProvider):
         return backend
     merged = {**backend.default_parameters, **extra}
-    return OpenAIProvider(
+    cloned_oai = OpenAIProvider(
         model_id=backend.model_id,
         base_url=backend.base_url,
         api_key=backend.api_key,
@@ -241,6 +243,7 @@ def overlay_backend_params(
         timeout_seconds=backend.timeout_seconds,
         http_client=backend.http_client,
     )
+    return cloned_oai
 
 
 
@@ -249,9 +252,17 @@ _TOKEN_400_HINTS = (
     "max_tokens",
     "max_completion_tokens",
     "max_output_tokens",
-    "context length",
-    "context_length",
+    "completion tokens",
+    "completion token",
     "output tokens",
+    "output token",
+)
+_PROMPT_TOO_LONG_HINTS = (
+    "messages resulted in",
+    "prompt is too long",
+    "input is too long",
+    "too many tokens in the messages",
+    "reduce the length of the messages",
 )
 _EXPLICIT_LIMIT_RE = re.compile(
     r"(?:at most|maximum(?: of| is)?|<=?|up to|limit(?: is| of|:)?)\s*"
@@ -270,6 +281,8 @@ def _parse_400_output_adjustment(
 ) -> tuple[str, int] | None:
     lowered = message.lower()
     if "400" not in lowered:
+        return None
+    if any(hint in lowered for hint in _PROMPT_TOO_LONG_HINTS):
         return None
     if not any(hint in lowered for hint in _TOKEN_400_HINTS):
         return None
@@ -636,7 +649,8 @@ class RoutingModelProvider:
         return bool(self._fallback_chain())
 
     async def close(self) -> None:
-        """Close each distinct backend client owned by this provider graph."""
+        """Close each distinct backend and overlay client in this graph."""
+        await self.close_overlays()
         seen: set[int] = set()
         for backend in self._backends.values():
             if id(backend) in seen:
@@ -730,7 +744,8 @@ class RoutingModelProvider:
         merged = {**params, **self._extra_parameters}
         if not merged and not drop:
             return backend
-        cache_id = (id(backend), tuple(sorted(merged.items())), drop)
+        fingerprint = json.dumps(merged, sort_keys=True, default=str)
+        cache_id = (id(backend), fingerprint, drop)
         cached = self._param_overlays.get(cache_id)
         if cached is None:
             cached = self._overlay_backend(backend, merged, drop)
@@ -752,9 +767,7 @@ class RoutingModelProvider:
                 if k not in drop
             }
             inner = RoutingModelProvider._overlay_backend(
-                backend._inner,
-                {k: v for k, v in base_params.items() if k != "max_tokens"},
-                (),
+                backend._inner, merged, drop
             )
             return VisionModelProvider(
                 inner,
@@ -773,7 +786,7 @@ class RoutingModelProvider:
             k: v for k, v in raw_params.items() if k not in drop
         }
         if isinstance(backend, AnthropicProvider):
-            return AnthropicProvider(
+            cloned_ant = AnthropicProvider(
                 model_id=backend.model_id,
                 base_url=backend.base_url,
                 api_key=backend.api_key,
@@ -781,8 +794,9 @@ class RoutingModelProvider:
                 timeout_seconds=backend.timeout_seconds,
                 http_client=backend.http_client,
             )
+            return cloned_ant
         if isinstance(backend, OpenAIProvider):
-            return OpenAIProvider(
+            cloned_oai = OpenAIProvider(
                 model_id=backend.model_id,
                 base_url=backend.base_url,
                 api_key=backend.api_key,
@@ -790,6 +804,7 @@ class RoutingModelProvider:
                 timeout_seconds=backend.timeout_seconds,
                 http_client=backend.http_client,
             )
+            return cloned_oai
         return overlay_backend_params(backend, merged)
 
     async def _call_target(
@@ -843,19 +858,20 @@ class RoutingModelProvider:
             if adjusted is None:
                 raise
             new_key, new_cap = adjusted
-            cache_key = (self._backend_base_url(backend), model.model_id)
-            self._graph.learned_output_limits[cache_key] = (new_key, new_cap)
             drop = ("max_tokens",) if new_key != key else ()
             retry_target = self._target_with_params(
                 backend, {new_key: new_cap}, drop=drop
             )
-            return await self._call_target(
+            res = await self._call_target(
                 retry_target,
                 request,
                 attempt=attempt,
                 cancel=cancel,
                 emit=emit,
             )
+            cache_key = (self._backend_base_url(backend), model.model_id)
+            self._graph.learned_output_limits[cache_key] = (new_key, new_cap)
+            return res
 
     async def _run_with_fallback(
         self,
@@ -1108,11 +1124,10 @@ class VisionModelProvider:
         self._api_key = api_key
         self._model_id = model_id
         self._http = http
-        fallback_tokens = DEFAULT_MAX_OUTPUT_TOKENS
-        self.default_parameters: dict[str, Any] = {
-            "max_tokens": fallback_tokens,
-            **dict(default_parameters or {}),
-        }
+        params = dict(default_parameters or {})
+        if "max_completion_tokens" not in params:
+            params = {"max_tokens": DEFAULT_MAX_OUTPUT_TOKENS, **params}
+        self.default_parameters: dict[str, Any] = params
 
     @staticmethod
     def _extract_images(
