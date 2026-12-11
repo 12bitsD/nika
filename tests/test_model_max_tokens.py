@@ -1,0 +1,661 @@
+"""Default max_tokens wiring and gateway-budget compaction regression tests."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+from nextloop import (
+    AgentLoop,
+    AnthropicProvider,
+    CandidateRequest,
+    Event,
+    EventType,
+    InMemoryEventStore,
+    LoopConfig,
+    MemoryDeliveryOwner,
+    Message,
+    ModelProvider,
+    OpenAIProvider,
+    ToolRegistry,
+    TurnContext,
+    TurnOutcome,
+    TurnStatus,
+)
+
+from nika.config import (
+    DEFAULT_MAX_TOKENS,
+    ModelEntry,
+    ProviderEntry,
+    load_nika_config,
+)
+from nika.eval.runner import LiveProviderSettings, build_openai_provider
+from nika.models import (
+    RoutingModelProvider,
+    VisionModelProvider,
+    _build_backend,
+    _default_provider_factory,
+    overlay_backend_params,
+)
+
+COMPACTION_PROMPT = "Summarize the conversation so far into a compact brief."
+SUMMARY_TEXT = "User pasted filler text and has not asked a question yet."
+
+
+def _openai_sse(chunks: list[dict[str, Any]]) -> bytes:
+    frames = [f"data: {json.dumps(chunk)}\n\n" for chunk in chunks]
+    frames.append("data: [DONE]\n\n")
+    return "".join(frames).encode()
+
+
+def _openai_chunk(
+    delta: dict[str, Any], finish_reason: str | None = None
+) -> dict[str, Any]:
+    return {
+        "choices": [{"delta": delta, "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": 32, "completion_tokens": 8},
+    }
+
+
+def _anthropic_sse(text: str) -> bytes:
+    events = [
+        (
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {"usage": {"input_tokens": 9}},
+            },
+        ),
+        (
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
+        ),
+        (
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": text},
+            },
+        ),
+        (
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 4},
+            },
+        ),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    return "".join(
+        f"event: {name}\ndata: {json.dumps(payload)}\n\n"
+        for name, payload in events
+    ).encode()
+
+
+def _stream_mock(bodies: list[dict[str, Any]]) -> httpx.MockTransport:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        if request.url.path.endswith("/v1/messages"):
+            payload = _anthropic_sse("ok")
+        else:
+            payload = _openai_sse([_openai_chunk({"content": "ok"}, "stop")])
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=payload,
+        )
+
+    return httpx.MockTransport(_handler)
+
+
+def _vision_mock(bodies: list[dict[str, Any]]) -> httpx.MockTransport:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        if request.url.path.endswith("/v1/messages"):
+            return httpx.Response(
+                200,
+                json={
+                    "content": [{"type": "text", "text": "image ok"}],
+                    "stop_reason": "end_turn",
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "image ok"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    return httpx.MockTransport(_handler)
+
+
+def _image_request(img: Path) -> CandidateRequest:
+    prompt = (
+        "Describe this screenshot\n\n[Attachments]\n"
+        f"- image:att_1 (shot.png, image/png, path={img})"
+    )
+    return CandidateRequest(
+        session_id="s_img",
+        turn=1,
+        step=1,
+        messages=(Message(role="user", content=prompt),),
+        tools=(),
+    )
+
+
+def _text_request() -> CandidateRequest:
+    return CandidateRequest(
+        session_id="s_txt",
+        turn=1,
+        step=1,
+        messages=(Message(role="user", content="hello"),),
+        tools=(),
+    )
+
+
+def test_default_factory_sets_max_tokens_and_provider_overrides() -> None:
+    oai_entry = ProviderEntry(
+        name="oai",
+        protocol="openai",
+        base_url="https://oai.example.com/v1",
+        api_key_env="TEST_KEY",
+    )
+    ant_entry = ProviderEntry(
+        name="ant",
+        protocol="anthropic",
+        base_url="https://ant.example.com",
+        api_key_env="TEST_KEY",
+    )
+    model = ModelEntry(alias="fast", provider="oai", model_id="m")
+
+    oai = _default_provider_factory(oai_entry, model, "test-key")
+    ant = _default_provider_factory(ant_entry, model, "test-key")
+    assert isinstance(oai, OpenAIProvider)
+    assert isinstance(ant, AnthropicProvider)
+    assert oai.default_parameters == {"max_tokens": 16384}
+    assert ant.default_parameters == {"max_tokens": 4096}
+
+    custom = ProviderEntry(
+        name="custom",
+        protocol="openai",
+        base_url="https://oai.example.com/v1",
+        api_key_env="TEST_KEY",
+        parameters={"max_tokens": 8192, "temperature": 0.2},
+    )
+    tuned = _default_provider_factory(custom, model, "test-key")
+    assert isinstance(tuned, OpenAIProvider)
+    assert tuned.default_parameters == {"max_tokens": 8192, "temperature": 0.2}
+
+
+def test_config_parses_provider_parameters_tables(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        """
+[providers.gw]
+protocol = "openai"
+base_url = "https://gw.example.com/v1"
+api_key_env = "TEST_KEY"
+
+[providers.gw.parameters]
+max_tokens = 8192
+
+[providers.ant]
+protocol = "anthropic"
+base_url = "https://ant.example.com"
+api_key_env = "TEST_KEY"
+default_parameters = { max_tokens = 12288 }
+
+[models.fast]
+provider = "gw"
+model_id = "m"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_nika_config(cfg_path)
+    assert cfg.providers["gw"].parameters == {"max_tokens": 8192}
+    assert cfg.providers["ant"].parameters == {"max_tokens": 12288}
+
+
+async def test_openai_and_anthropic_wire_max_tokens_and_overrides() -> None:
+    bodies: list[dict[str, Any]] = []
+    async with httpx.AsyncClient(transport=_stream_mock(bodies)) as client:
+        for cls in (OpenAIProvider, AnthropicProvider):
+            base_url = (
+                "https://ant.example.com"
+                if cls is AnthropicProvider
+                else "https://oai.example.com/v1"
+            )
+            provider = cls(
+                model_id="m",
+                base_url=base_url,
+                api_key="test-key",
+                default_parameters={"max_tokens": DEFAULT_MAX_TOKENS},
+                http_client=client,
+            )
+            await provider.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+            tuned = cls(
+                model_id="m",
+                base_url=base_url,
+                api_key="test-key",
+                default_parameters={"max_tokens": 8192},
+                http_client=client,
+            )
+            await tuned.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+
+    assert [b["max_tokens"] for b in bodies] == [16384, 8192, 16384, 8192]
+
+    oai_bodies: list[dict[str, Any]] = []
+    async with httpx.AsyncClient(transport=_stream_mock(oai_bodies)) as client:
+        base = _default_provider_factory(
+            ProviderEntry(
+                name="oai",
+                protocol="openai",
+                base_url="https://oai.example.com/v1",
+                api_key_env="TEST_KEY",
+            ),
+            ModelEntry(alias="fast", provider="oai", model_id="m"),
+            "test-key",
+        )
+        assert isinstance(base, OpenAIProvider)
+        base.http_client = client
+        overlaid = overlay_backend_params(base, {"max_tokens": 4096})
+        assert isinstance(overlaid, OpenAIProvider)
+        await overlaid.complete(
+            _text_request(), attempt=1, cancel=asyncio.Event()
+        )
+    assert oai_bodies[0]["max_tokens"] == 4096
+    assert isinstance(base, OpenAIProvider)
+    assert base.default_parameters == {"max_tokens": 16384}
+    gc.collect()
+    await asyncio.sleep(0)
+
+
+async def test_vision_payloads_send_max_tokens_without_hardcoded_cap(
+    tmp_path: Path,
+) -> None:
+    img = tmp_path / "shot.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfakepng")
+    for protocol in ("openai", "anthropic"):
+        bodies: list[dict[str, Any]] = []
+        base_url = (
+            "https://ant.example.com"
+            if protocol == "anthropic"
+            else "https://oai.example.com/v1"
+        )
+        async with httpx.AsyncClient(transport=_vision_mock(bodies)) as client:
+            entry = ProviderEntry(
+                name="gw",
+                protocol=protocol,
+                base_url=base_url,
+                api_key_env="TEST_KEY",
+            )
+            model = ModelEntry(
+                alias="vis", provider="gw", model_id="m-vis", vision=True
+            )
+            backend = _build_backend(
+                entry, model, "test-key", _default_provider_factory
+            )
+            assert isinstance(backend, VisionModelProvider)
+            expected_default = 16384 if protocol == "openai" else 4096
+            assert backend.default_parameters == {
+                "max_tokens": expected_default
+            }
+            backend = VisionModelProvider(
+                backend._inner,
+                vision=True,
+                protocol=protocol,
+                base_url=base_url,
+                api_key="test-key",
+                model_id="m-vis",
+                http=client,
+                default_parameters=backend.default_parameters,
+            )
+            resp = await backend.complete(
+                _image_request(img), attempt=1, cancel=asyncio.Event()
+            )
+            assert resp.content == "image ok"
+
+            tuned_entry = ProviderEntry(
+                name="gw",
+                protocol=protocol,
+                base_url=base_url,
+                api_key_env="TEST_KEY",
+                parameters={"max_tokens": 8192},
+            )
+            tuned = _build_backend(
+                tuned_entry, model, "test-key", _default_provider_factory
+            )
+            assert isinstance(tuned, VisionModelProvider)
+            assert tuned.default_parameters == {"max_tokens": 8192}
+            tuned = VisionModelProvider(
+                tuned._inner,
+                vision=True,
+                protocol=protocol,
+                base_url=base_url,
+                api_key="test-key",
+                model_id="m-vis",
+                http=client,
+                default_parameters=tuned.default_parameters,
+            )
+            await tuned.complete(
+                _image_request(img), attempt=1, cancel=asyncio.Event()
+            )
+            if protocol == "openai":
+                overlaid = overlay_backend_params(
+                    backend, {"max_tokens": 4096}
+                )
+                assert isinstance(overlaid, VisionModelProvider)
+                overlaid._http = client
+                await overlaid.complete(
+                    _image_request(img), attempt=1, cancel=asyncio.Event()
+                )
+
+        expected = (
+            [16384, 8192, 4096] if protocol == "openai" else [4096, 8192]
+        )
+        assert [b["max_tokens"] for b in bodies] == expected
+
+
+async def test_build_openai_provider_sends_default_max_tokens() -> None:
+    bodies: list[dict[str, Any]] = []
+    async with httpx.AsyncClient(transport=_stream_mock(bodies)) as client:
+        settings = LiveProviderSettings(
+            base_url="https://oai.example.com/v1", api_key="test-key"
+        )
+        provider = build_openai_provider(settings, client)
+        await provider.complete(
+            _text_request(), attempt=1, cancel=asyncio.Event()
+        )
+    assert bodies[0]["max_tokens"] == 16384
+    assert bodies[0]["temperature"] == 1
+    gc.collect()
+    await asyncio.sleep(0)
+
+
+class _TinyBudgetGateway:
+    """Fake gateway: tiny default budget burns all tokens on reasoning."""
+
+    def __init__(self) -> None:
+        self.bodies: list[dict[str, Any]] = []
+        self._server: asyncio.Server | None = None
+
+    @property
+    def base_url(self) -> str:
+        assert self._server is not None
+        sock = self._server.sockets[0]
+        return f"http://127.0.0.1:{sock.getsockname()[1]}/v1"
+
+    async def __aenter__(self) -> _TinyBudgetGateway:
+        self._server = await asyncio.start_server(
+            self._handle, host="127.0.0.1", port=0
+        )
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        assert self._server is not None
+        self._server.close()
+        await self._server.wait_closed()
+
+    def _reply(self, body: dict[str, Any]) -> bytes:
+        is_compaction = (
+            body["messages"][0].get("content") == COMPACTION_PROMPT
+        )
+        budget = body.get("max_tokens")
+        effective = 512 if budget is None else int(budget)
+        if is_compaction:
+            if effective < 2048:
+                return _openai_sse(
+                    [
+                        _openai_chunk({"reasoning_content": "thinking " * 64}),
+                        _openai_chunk({}, "length"),
+                    ]
+                )
+            return _openai_sse(
+                [
+                    _openai_chunk({"reasoning_content": "condensing context"}),
+                    _openai_chunk({"content": SUMMARY_TEXT}, "stop"),
+                ]
+            )
+        if not body.get("stream"):
+            return json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "vision ok",
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ]
+                }
+            ).encode()
+        return _openai_sse([_openai_chunk({"content": "Ready."}, "stop")])
+
+    async def _handle(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            length = 0
+            for line in head.decode("latin-1").split("\r\n"):
+                if line.lower().startswith("content-length:"):
+                    length = int(line.split(":", 1)[1].strip())
+            raw = await reader.readexactly(length)
+            body = json.loads(raw)
+            self.bodies.append(body)
+            payload = self._reply(body)
+            is_stream = bool(body.get("stream"))
+            content_type = (
+                b"text/event-stream" if is_stream else b"application/json"
+            )
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: "
+                + content_type
+                + b"\r\n"
+                + f"Content-Length: {len(payload)}\r\n".encode()
+                + b"Connection: close\r\n\r\n"
+                + payload
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+def _write_gateway_config(tmp_path: Path, base_url: str) -> Path:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        f"""
+[providers.gw]
+protocol = "openai"
+base_url = "{base_url}"
+api_key_env = "TEST_GW_KEY"
+
+[models.fast]
+provider = "gw"
+model_id = "reasoning-model"
+""",
+        encoding="utf-8",
+    )
+    return cfg_path
+
+
+def _loop_config() -> LoopConfig:
+    return LoopConfig(
+        system_prompt="You are terse.",
+        compaction_prompt=COMPACTION_PROMPT,
+        context_window=2000,
+        output_reserve=200,
+        retry_backoff_seconds=0.0,
+    )
+
+
+async def _run_compaction_turn(
+    provider: ModelProvider, session_id: str
+) -> tuple[TurnOutcome, list[Event]]:
+    store = InMemoryEventStore()
+    context = TurnContext(
+        session_id=session_id,
+        initial_input="Remember token ZEBRA-42. " + ("filler " * 1200),
+        config=_loop_config(),
+        store=store,
+        provider=provider,
+        tools=ToolRegistry(),
+        delivery=MemoryDeliveryOwner(),
+    )
+    outcome = await AgentLoop().run(context)
+    events = list(await store.load_surface(session_id))
+    return outcome, events
+
+
+async def test_routing_and_upserted_models_send_default_max_tokens(
+    tmp_path: Path,
+) -> None:
+    img = tmp_path / "shot.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfakepng")
+    async with _TinyBudgetGateway() as gw:
+        cfg = load_nika_config(_write_gateway_config(tmp_path, gw.base_url))
+        router = RoutingModelProvider.from_config(
+            cfg, {"TEST_GW_KEY": "test-key"}
+        )
+        try:
+            await router.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+            tuned = router.with_parameters({"max_tokens": 8192})
+            await tuned.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+            await router.upsert_model("added", model_id="m-added")
+            added = router.for_specialist("main", "added")
+            await added.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+
+            await router.upsert_model("vis", model_id="m-vis", vision=True)
+            vis = router.for_specialist("main", "vis")
+            await vis.complete(
+                _image_request(img), attempt=1, cancel=asyncio.Event()
+            )
+            vis_tuned = vis.with_parameters({"max_tokens": 4096})
+            await vis_tuned.complete(
+                _image_request(img), attempt=1, cancel=asyncio.Event()
+            )
+            await vis_tuned.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+            await router.close_overlays()
+            await tuned.close_overlays()
+            await vis_tuned.close_overlays()
+        finally:
+            await router.close()
+        gc.collect()
+        await asyncio.sleep(0)
+
+    sent = [b["max_tokens"] for b in gw.bodies]
+    assert sent == [16384, 8192, 16384, 16384, 4096, 4096]
+
+
+async def test_compaction_succeeds_with_default_max_tokens_and_failed_without(
+    tmp_path: Path,
+) -> None:
+    async with _TinyBudgetGateway() as gw:
+        cfg = load_nika_config(_write_gateway_config(tmp_path, gw.base_url))
+        router = RoutingModelProvider.from_config(
+            cfg, {"TEST_GW_KEY": "test-key"}
+        )
+        try:
+            ok_outcome, ok_events = await _run_compaction_turn(
+                router, "s_fixed"
+            )
+            compacted = [
+                e for e in ok_events if e.event_type == EventType.COMPACTION
+            ]
+            assert ok_outcome.status == TurnStatus.SUCCEEDED, ok_outcome.error
+            assert len(compacted) == 1
+            assert compacted[0].payload["summary"] == SUMMARY_TEXT
+            assert len(gw.bodies) == 2
+            assert gw.bodies[0]["messages"][0]["content"] == (
+                COMPACTION_PROMPT
+            )
+            assert gw.bodies[0]["max_tokens"] == 16384
+
+            gw.bodies.clear()
+            legacy = OpenAIProvider(
+                model_id="reasoning-model",
+                base_url=gw.base_url,
+                api_key="test-key",
+            )
+            try:
+                bad_outcome, _ = await _run_compaction_turn(legacy, "s_legacy")
+            finally:
+                await legacy.close()
+            assert bad_outcome.status == TurnStatus.FAILED
+            assert (
+                bad_outcome.error
+                == "Compaction returned an empty or non-shrinking summary"
+            )
+            assert "max_tokens" not in gw.bodies[0]
+
+            gw.bodies.clear()
+            tiny = router.with_parameters({"max_tokens": 512})
+            tiny_outcome, _ = await _run_compaction_turn(tiny, "s_tiny")
+            assert tiny_outcome.status == TurnStatus.FAILED
+            assert tiny_outcome.error == (
+                "Compaction returned an empty or non-shrinking summary"
+            )
+            assert gw.bodies[0]["max_tokens"] == 512
+        finally:
+            await router.close()
+        gc.collect()
+        await asyncio.sleep(0)
+
+
+async def test_vision_payload_pins_non_streaming(
+    tmp_path: Path,
+) -> None:
+    img = tmp_path / "shot.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfakepng")
+    bodies: list[dict[str, Any]] = []
+    async with httpx.AsyncClient(transport=_vision_mock(bodies)) as client:
+        entry = ProviderEntry(
+            name="gw",
+            protocol="openai",
+            base_url="https://oai.example.com/v1",
+            api_key_env="TEST_KEY",
+            parameters={"stream": True, "stream_options": {"include_usage": True}},
+        )
+        model = ModelEntry(
+            alias="vis", provider="gw", model_id="m-vis", vision=True
+        )
+        backend = _build_backend(
+            entry, model, "test-key", _default_provider_factory
+        )
+        assert isinstance(backend, VisionModelProvider)
+        backend._http = client
+        await backend.complete(
+            _image_request(img), attempt=1, cancel=asyncio.Event()
+        )
+    assert bodies[0]["stream"] is False
+    assert "stream_options" not in bodies[0]
+    assert bodies[0]["max_tokens"] == 16384

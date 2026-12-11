@@ -30,6 +30,7 @@ from nextloop import (
 )
 
 from .config import (
+    DEFAULT_MAX_TOKENS,
     DEFAULT_MODEL_ALIAS,
     ModelEntry,
     NikaConfig,
@@ -78,12 +79,15 @@ def _default_provider_factory(
             model_id=model.model_id,
             base_url=entry.base_url,
             api_key=api_key,
+            default_parameters=dict(entry.parameters),
             timeout_seconds=entry.timeout_seconds,
         )
+    params = {"max_tokens": DEFAULT_MAX_TOKENS, **entry.parameters}
     return OpenAIProvider(
         model_id=model.model_id,
         base_url=entry.base_url,
         api_key=api_key,
+        default_parameters=params,
         timeout_seconds=entry.timeout_seconds,
     )
 
@@ -125,6 +129,8 @@ def _build_backend(
     backend = factory(entry, model, api_key)
     if not model.vision:
         return backend
+    raw_params = getattr(backend, "default_parameters", None)
+    params = dict(raw_params) if isinstance(raw_params, Mapping) else None
     return VisionModelProvider(
         backend,
         vision=True,
@@ -132,6 +138,7 @@ def _build_backend(
         base_url=entry.base_url,
         api_key=api_key,
         model_id=model.model_id,
+        default_parameters=params,
     )
 
 
@@ -190,8 +197,24 @@ def overlay_backend_params(
     backend: ModelProvider,
     extra: Mapping[str, Any],
 ) -> ModelProvider:
-    """Clone an OpenAIProvider with merged default_parameters."""
-    if not extra or not isinstance(backend, OpenAIProvider):
+    """Clone an OpenAI backend (including vision wrapper) with merged params."""
+    if not extra:
+        return backend
+    if isinstance(backend, VisionModelProvider):
+        inner = overlay_backend_params(backend._inner, extra)
+        if inner is backend._inner:
+            return backend
+        return VisionModelProvider(
+            inner,
+            vision=backend._vision,
+            protocol=backend._protocol,
+            base_url=backend._base_url,
+            api_key=backend._api_key,
+            model_id=backend._model_id,
+            http=backend._http,
+            default_parameters={**backend.default_parameters, **extra},
+        )
+    if not isinstance(backend, OpenAIProvider):
         return backend
     merged = {**backend.default_parameters, **extra}
     return OpenAIProvider(
@@ -880,6 +903,7 @@ class VisionModelProvider:
         api_key: str = "",
         model_id: str = "",
         http: Any | None = None,
+        default_parameters: Mapping[str, Any] | None = None,
     ) -> None:
         self._inner = inner
         self._vision = vision
@@ -888,6 +912,13 @@ class VisionModelProvider:
         self._api_key = api_key
         self._model_id = model_id
         self._http = http
+        fallback_tokens = (
+            4096 if self._protocol == "anthropic" else DEFAULT_MAX_TOKENS
+        )
+        self.default_parameters: dict[str, Any] = {
+            "max_tokens": fallback_tokens,
+            **dict(default_parameters or {}),
+        }
 
     @staticmethod
     def _extract_images(
@@ -915,10 +946,15 @@ class VisionModelProvider:
             system, msgs = _anthropic_vision_messages(request, idx, images)
             headers["x-api-key"] = self._api_key
             headers["anthropic-version"] = "2023-06-01"
+            params = {
+                k: v for k, v in self.default_parameters.items()
+                if k != "stream_options"
+            }
             body: dict[str, Any] = {
+                **params,
                 "model": self._model_id,
-                "max_tokens": 4096,
                 "messages": msgs,
+                "stream": False,
             }
             if system:
                 body["system"] = system
@@ -933,9 +969,15 @@ class VisionModelProvider:
                 ]
             return f"{self._base_url}/v1/messages", body, headers
         headers["Authorization"] = f"Bearer {self._api_key}"
+        params = {
+            k: v for k, v in self.default_parameters.items()
+            if k != "stream_options"
+        }
         body = {
+            **params,
             "model": self._model_id,
             "messages": _openai_vision_messages(request, idx, images),
+            "stream": False,
         }
         if request.tools:
             body["tools"] = _openai_tools(request)
@@ -1015,3 +1057,6 @@ class VisionModelProvider:
         return await self._inner.complete(
             request, attempt=attempt, cancel=cancel
         )
+
+    async def close(self) -> None:
+        await _close_one_backend(self._inner)

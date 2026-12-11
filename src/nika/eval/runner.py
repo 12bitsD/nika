@@ -27,6 +27,8 @@ from nextloop import (
     ProviderError,
 )
 
+from ..config import DEFAULT_MAX_TOKENS
+
 DEFAULT_EVAL_MODEL = "kimi-k3.1-pro"
 DEFAULT_EVAL_TIMEOUT = 90.0
 
@@ -123,7 +125,7 @@ def build_openai_provider(
         model_id=settings.model_id,
         base_url=settings.base_url,
         api_key=settings.api_key,
-        default_parameters={"temperature": 1},
+        default_parameters={"max_tokens": DEFAULT_MAX_TOKENS, "temperature": 1},
         timeout_seconds=DEFAULT_EVAL_TIMEOUT,
         http_client=client,
     )
