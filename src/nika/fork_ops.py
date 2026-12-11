@@ -25,7 +25,7 @@ import sqlite3
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -181,6 +181,8 @@ class ForkPlan:
     output_rows: tuple[_OutputCopy, ...]
     attachment_ids: frozenset[str]
     attachment_session_key: str
+    exclude_anchor: bool = False
+    source_max_seqs: dict[str, int] = field(default_factory=dict)
 
 
 def _validate_idempotency_key(raw: str) -> str:
@@ -814,6 +816,21 @@ def prepare_fork(
                 is not None
             )
             session_rows_by_sid: dict[str, list[sqlite3.Row]] = {}
+            source_max_seqs: dict[str, int] = {}
+            if exclude_anchor and has_session_table:
+                source_max_seqs = {
+                    str(r["session_id"]): int(r["max_seq"])
+                    for r in conn.execute(
+                        "SELECT session_id, MAX(seq) AS max_seq "
+                        "FROM session_events WHERE session_id IN ("
+                        "SELECT DISTINCT session_id FROM tasks "
+                        "WHERE thread_key = ? UNION "
+                        "SELECT last_session_id FROM threads "
+                        "WHERE thread_key = ?) GROUP BY session_id",
+                        (thread_key, thread_key),
+                    ).fetchall()
+                    if r["max_seq"] is not None
+                }
             if exclude_anchor:
                 if kept:
                     kept = _align_clean_kept_tasks(
@@ -1010,6 +1027,8 @@ def prepare_fork(
         output_rows=tuple(output_rows),
         attachment_ids=frozenset(attachment_ids),
         attachment_session_key=primary_sid,
+        exclude_anchor=exclude_anchor,
+        source_max_seqs=source_max_seqs,
     )
 
 
@@ -1097,6 +1116,14 @@ def _check_fences(conn: sqlite3.Connection, plan: ForkPlan) -> None:
         raise ForkBusyError("thread_purged")
     if plan.require_idle and row["active_task_id"] is not None:
         raise ForkBusyError("thread_busy")
+    if plan.exclude_anchor:
+        open_task = conn.execute(
+            "SELECT 1 FROM tasks WHERE thread_key = ? "
+            "AND status IN ('queued', 'running', 'need_decision') LIMIT 1",
+            (plan.source_thread_key,),
+        ).fetchone()
+        if open_task is not None:
+            raise ForkBusyError("thread_busy")
     anchor = conn.execute(
         "SELECT status, updated_at FROM tasks WHERE task_id = ?",
         (plan.anchor_task_id,),
@@ -1115,6 +1142,16 @@ def _check_fences(conn: sqlite3.Connection, plan: ForkPlan) -> None:
         ).fetchone()
         if fence is None or str(fence["event_id"]) != expected_eid:
             raise ForkBusyError("session_changed")
+    if plan.exclude_anchor:
+        for src_sid, snap_seq in plan.source_max_seqs.items():
+            max_row = conn.execute(
+                "SELECT MAX(seq) AS max_seq FROM session_events "
+                "WHERE session_id = ?",
+                (src_sid,),
+            ).fetchone()
+            cur_max = max_row["max_seq"] if max_row is not None else None
+            if cur_max != snap_seq:
+                raise ForkBusyError("session_changed")
 
 
 def _resolve_child_cursor(
