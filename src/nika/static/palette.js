@@ -145,12 +145,22 @@ export class CommandPalette {
     const hits = Array.isArray(data?.hits) ? data.hits : [];
     this._searchItems = this.actions.searchItems(hits, q);
     if (!this._searchItems.length) {
+      const timedOut = data?.reason === 'timeout';
       this._searchItems = [
-        { label: '没有匹配的消息或工具输出', hint: q, run: () => {} },
+        {
+          label: timedOut
+            ? '搜索超时，请输入 ≥3 个字或缩小时间/来源范围'
+            : '没有匹配的消息或工具输出',
+          hint: timedOut ? 'timeout' : q,
+          run: () => {},
+        },
       ];
     } else if (data?.partial) {
       this._searchItems.push({
-        label: '仅显示前 ' + String(hits.length || 50) + ' 条，请细化关键词',
+        label:
+          data?.reason === 'timeout'
+            ? '搜索超时，仅显示近期部分结果，请细化关键词'
+            : '仅显示前 ' + String(hits.length || 50) + ' 条，请细化关键词',
         hint: 'partial',
         isNotice: true,
         run: () => {},

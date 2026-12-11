@@ -479,8 +479,29 @@ async def test_plan_mode_end_to_end_control_flow(tmp_path: Path) -> None:
                 assert hist.status_code == 200
                 assert hist.json()["execution_mode"] == "normal"
                 latest = (await stack.ledger.list_tasks_for_thread(tk))[-1]
+                sw = await client.post(
+                    f"/api/threads/{tk}/control",
+                    json={"action": "switch", "target": "coder"},
+                )
+                assert sw.status_code == 200
+                coder_task = await stack.ledger.create_card_agent_task(
+                    ChildTaskSpec(
+                        parent_task_id=latest.task_id,
+                        origin_event_id="ev-plan-coder",
+                        origin_call_id="call-plan-coder",
+                        thread_key=tk,
+                        kind=TaskKind.DISPATCH,
+                        specialist="coder",
+                        depth=0,
+                        prompt="write hello",
+                    )
+                )
                 ident3 = SessionIdentity(
-                    latest.session_id, latest.task_id, "main", TaskKind.INGRESS, 0
+                    coder_task.session_id,
+                    coder_task.task_id,
+                    "coder",
+                    TaskKind.DISPATCH,
+                    0,
                 )
                 scoped3 = stack.sched._deps.runtime.scope(ident3, all_tools)
                 target = ws / "hello.txt"
@@ -488,7 +509,7 @@ async def test_plan_mode_end_to_end_control_flow(tmp_path: Path) -> None:
                     scoped3,
                     "write",
                     {"path": str(target), "content": "hi"},
-                    latest.session_id,
+                    coder_task.session_id,
                 )
                 assert isinstance(res, Completed) and not res.is_error, res
                 assert target.read_text() == "hi"

@@ -120,6 +120,7 @@ export class FindBar {
     this.hits = [];
     this.activeIdx = -1;
     this.partial = false;
+    this.reason = '';
     this.matchCase = false;
     this.threadKey = '';
     this.seq = 0;
@@ -251,6 +252,7 @@ export class FindBar {
     this.hits = [];
     this.activeIdx = -1;
     this.partial = false;
+    this.reason = '';
     this.renderStatus();
   }
 
@@ -266,7 +268,7 @@ export class FindBar {
     let text = '';
     if (q) {
       if (!this.hits.length) {
-        text = '无结果';
+        text = this.reason === 'timeout' ? '搜索超时，请细化关键词' : '无结果';
       } else {
         const suffix = this.partial ? '+' : '';
         text = `${this.activeIdx + 1} / ${this.hits.length}${suffix}`;
@@ -276,7 +278,12 @@ export class FindBar {
       count.textContent = text;
     }
     if (status) {
-      status.textContent = this.partial && this.hits.length ? '结果较多，可细化关键词' : '';
+      status.textContent =
+        this.partial && this.hits.length
+          ? this.reason === 'timeout'
+            ? '搜索超时，仅显示部分命中'
+            : '结果较多，可细化关键词'
+          : '';
     }
   }
 
@@ -330,6 +337,7 @@ export class FindBar {
     this.clearHighlights();
     this.hits = Array.isArray(data?.hits) ? data.hits : [];
     this.partial = Boolean(data?.partial);
+    this.reason = String(data?.reason || '');
     this.activeIdx = this.hits.length ? 0 : -1;
     this.renderStatus();
     if (this.hits.length) {

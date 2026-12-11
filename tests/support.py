@@ -615,8 +615,13 @@ class FakeEl {
   setAttribute(k, v) { this.attrs[k] = String(v); this[k] = String(v); }
   getAttribute(k) { return this.attrs[k] ?? this[k] ?? null; }
   append(...nodes) {
-    for (const n of nodes) { n.parentNode = this; this.children.push(n); }
+    for (const n of nodes) {
+      if (n && n.nodeType === 11) { this.append(...n.children); continue; }
+      if (n && typeof n === 'object') { n.parentNode = this; this.children.push(n); }
+      else { this.children.push(new FakeText(n)); }
+    }
   }
+
   appendChild(n) { this.append(n); return n; }
   insertBefore(n, ref) {
     const i = this.children.indexOf(ref);

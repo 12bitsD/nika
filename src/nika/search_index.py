@@ -545,11 +545,11 @@ def query_search_docs(
     before_doc_id: int | None = None,
     limit: int = 50,
     budget_ms: float = 150.0,
-) -> tuple[list[SearchHit], bool]:
+) -> tuple[list[SearchHit], bool, str]:
     """Run bounded literal substring search on a read connection."""
     q = clean_query(query)
     if not q:
-        return [], False
+        return [], False, ""
     cap = 500 if thread_key else 50
     lim = max(1, min(int(limit), cap))
     filters = ""
@@ -573,18 +573,23 @@ def query_search_docs(
     filters += src_sql
     params.extend(src_params)
 
-    if thread_key and len(q) >= 3 and not match_case:
-        # FTS5 trigram folds full Unicode (unlike SQLite LIKE which folds
-        # ASCII only), keeping in-session and global results consistent.
+    if thread_key and len(q) >= 3:
+        # Trigram MATCH is case-insensitive; for match_case add instr() as an
+        # exact post-filter so case-sensitive search stays O(hits), not O(N).
         fts_q = '"' + q.replace('"', '""') + '"'
+        case_sql = " AND instr(d.content, ?) > 0" if match_case else ""
         sql = (
             "SELECT d.* FROM search_fts f "
             "JOIN search_docs d ON d.doc_id = f.rowid "
             "WHERE search_fts MATCH ? AND d.thread_key = ?"
-            f"{filters} "
+            f"{case_sql}{filters} "
             "ORDER BY d.doc_id ASC LIMIT ?"
         )
-        sql_params = [fts_q, thread_key, *params, lim + 1]
+        sql_params = (
+            [fts_q, thread_key, q, *params, lim + 1]
+            if match_case
+            else [fts_q, thread_key, *params, lim + 1]
+        )
     elif thread_key:
         match_sql = (
             "instr(d.content, ?) > 0"
@@ -598,15 +603,20 @@ def query_search_docs(
             "ORDER BY d.doc_id ASC LIMIT ?"
         )
         sql_params = [thread_key, needle, *params, lim + 1]
-    elif len(q) >= 3 and not match_case:
+    elif len(q) >= 3:
         fts_q = '"' + q.replace('"', '""') + '"'
+        case_sql = " AND instr(d.content, ?) > 0" if match_case else ""
         sql = (
             "SELECT d.* FROM search_fts f "
             "JOIN search_docs d ON d.doc_id = f.rowid "
-            f"WHERE search_fts MATCH ?{filters} "
+            f"WHERE search_fts MATCH ?{case_sql}{filters} "
             "ORDER BY f.rowid DESC LIMIT ?"
         )
-        sql_params = [fts_q, *params, lim + 1]
+        sql_params = (
+            [fts_q, q, *params, lim + 1]
+            if match_case
+            else [fts_q, *params, lim + 1]
+        )
     else:
         match_sql = (
             "instr(d.content, ?) > 0"
@@ -627,6 +637,7 @@ def query_search_docs(
 
     rows: list[sqlite3.Row] = []
     partial = False
+    reason = ""
     conn.set_progress_handler(_budget_check, 2000)
     try:
         cur = conn.execute(sql, sql_params)
@@ -639,11 +650,13 @@ def query_search_docs(
         if "interrupt" not in str(exc).lower():
             raise
         partial = True
+        reason = "timeout"
     finally:
         conn.set_progress_handler(None, 0)
     if len(rows) > lim:
         rows = rows[:lim]
         partial = True
+        reason = "limit"
     hits = [
         SearchHit(
             doc_id=int(r["doc_id"]),
@@ -667,4 +680,4 @@ def query_search_docs(
             _build_snippet(str(r["content"]), q, match_case),
         )
     ]
-    return hits, partial
+    return hits, partial, reason

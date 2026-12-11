@@ -91,7 +91,8 @@ _AUTH_HEADER_RE = re.compile(
 )
 _URL_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|token|key"
-    r"|secret|password|passwd)=)([^&#\s'\"<>]{4,})"
+    r"|secret|password|passwd|x-amz-signature|x-amz-credential|signature|sig)=)"
+    r"([^&#\s'\"<>]{4,})"
 )
 _URI_CREDENTIAL_RE = re.compile(
     r"([a-zA-Z](?>[a-zA-Z0-9+.-]{0,31})://)[^/\s:@'\"<>]*:[^@\s/'\"<>]{1,256}@"
@@ -102,6 +103,7 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk[-_](?:live|test)[_:][A-Za-z0-9]{8,}"),
     re.compile(r"gh[pousr]?_[A-Za-z0-9_]{16,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{16,}"),
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{16,}"),
     re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{24,}"),

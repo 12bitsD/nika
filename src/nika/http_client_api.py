@@ -364,7 +364,7 @@ class ClientThreadApi:
                 await ledger.index_search_backlog(max_rows=150)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Pre-search catch-up skipped: %s", exc)
-        hits, partial = await ledger.search_messages(
+        hits, partial, reason = await ledger.search_messages(
             q[:MAX_QUERY_CHARS],
             thread_key=tk or None,
             specialist=specialist or None,
@@ -375,6 +375,7 @@ class ClientThreadApi:
             match_case=match_case,
             before_doc_id=before_doc_id,
             limit=limit,
+            with_reason=True,
         )
         keys = list(dict.fromkeys(h.thread_key for h in hits))
         threads = await ledger.get_threads_by_keys(keys)
@@ -415,7 +416,7 @@ class ClientThreadApi:
                 }
             )
         return JSONResponse(
-            {"hits": payload, "partial": partial},
+            {"hits": payload, "partial": partial, "reason": reason},
             headers={"Cache-Control": CACHE_NO_CACHE},
         )
 
