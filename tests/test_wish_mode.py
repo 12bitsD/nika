@@ -673,30 +673,34 @@ async def test_bare_wish_does_not_spawn_main_followup(
         await storage.close()
 
 
-async def test_v10_index_migrates_to_v11_allowing_concurrent_wish(
+async def test_v11_index_migrates_to_v12_allowing_concurrent_wish(
     tmp_path: Path,
 ) -> None:
     from nika.db import SCHEMA_SQL, NikaLedger
 
-    db_path = tmp_path / "v10.db"
+    db_path = tmp_path / "v11.db"
     v10_schema = SCHEMA_SQL.replace(
         "AND kind != 'consult' AND specialist NOT IN ('main', 'wish');",
         "AND kind != 'consult' AND specialist != 'main';",
     )
     conn = sqlite3.connect(db_path)
     conn.executescript(v10_schema)
-    conn.execute("PRAGMA user_version = 10")
+    conn.execute("PRAGMA user_version = 11")
     conn.commit()
     conn.close()
 
     ledger = NikaLedger(db_path)
     try:
         ver = ledger._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == 11
+        assert ver == 12
         groups_row = ledger._conn.execute(
             "SELECT name FROM sqlite_master WHERE name = 'thread_groups'"
         ).fetchone()
         assert groups_row is not None
+        watches_row = ledger._conn.execute(
+            "SELECT name FROM sqlite_master WHERE name = 'watches'"
+        ).fetchone()
+        assert watches_row is not None
         sql_row = ledger._conn.execute(
             "SELECT sql FROM sqlite_master "
             "WHERE name = 'tasks_running_specialist_idx'"
