@@ -774,7 +774,7 @@ class SkillAdmin:
         if not _ROLE_RE.fullmatch(role):
             raise ValueError(f"Invalid role name: {role!r}")
         for pack in self._packs.values():
-            if str(pack.specialist) == role:
+            if str(pack.specialist) == role and not pack.hidden:
                 return pack
         raise ValueError(f"Unknown role: {role}")
 

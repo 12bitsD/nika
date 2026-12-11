@@ -361,6 +361,10 @@ export class ComposerController {
         this.submitting.add(threadKey);
         try {
           await this.hooks.slashSkillsReady();
+          const m = /^\/([a-z0-9][a-z0-9_-]*)(?:\s|$)/i.exec(text);
+          if (m && this.hooks.slashSkillsEnsure) {
+            await this.hooks.slashSkillsEnsure(m[1]);
+          }
         } finally {
           this.submitting.delete(threadKey);
         }

@@ -48,6 +48,8 @@ export function createComposerHooks(app) {
     slashCommands: () => app.slashDefs,
     slashSkills: () => app.slashSkills?.list() || [],
     slashSkillsReady: () => app.slashSkills?.ready(),
+    slashSkillsEnsure: (name) => app.slashSkills?.ensureSkill(name),
+    slashSkillsUnavailable: () => app.slashSkills?.isUnavailable() || false,
     switchModel: (alias) => app.switchModel(alias),
     switchAgent: (spec) => {
       if (app.agentBar) {
