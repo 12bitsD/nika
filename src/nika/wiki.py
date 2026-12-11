@@ -16,6 +16,7 @@ import re
 import secrets
 import stat
 import subprocess
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -43,6 +44,13 @@ from .workspace import (
 HEX_REV_RE = re.compile(r"^[0-9a-fA-F]{6,40}$")
 _GIT_TIMEOUT_S = 30.0
 _GIT_REV_PARSE = "rev-parse"
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_HAS_NOFOLLOW_DIR_FD = (
+    os.open in os.supports_dir_fd
+    and hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NOFOLLOW")
+)
 
 
 @dataclass(frozen=True)
@@ -197,16 +205,32 @@ def git_head_sha(root: Path) -> str:
 
 def _open_parent_nofollow(target: Path) -> int:
     return os.open(
-        target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        target.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW
     )
+
+
+def _read_file_direct(target: Path, max_bytes: int | None) -> bytes:
+    with target.open("rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError(f"Not a regular file: {target}")
+        if max_bytes is not None and opened.st_size > max_bytes:
+            raise ValueError(f"File exceeds 4 MiB read limit: {target}")
+        data = stream.read()
+    current = target.stat(follow_symlinks=False)
+    if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+        raise OSError(f"File changed while reading: {target}")
+    return data
 
 
 def _read_file_nofollow(target: Path, max_bytes: int | None = None) -> bytes:
     """Read one regular file without following a swapped-in final symlink."""
+    if not _HAS_NOFOLLOW_DIR_FD:
+        return _read_file_direct(target, max_bytes)
     parent_fd = _open_parent_nofollow(target)
     try:
         file_fd = os.open(
-            target.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd
+            target.name, os.O_RDONLY | _O_NOFOLLOW, dir_fd=parent_fd
         )
         with os.fdopen(file_fd, "rb") as stream:
             opened = os.fstat(stream.fileno())
@@ -228,8 +252,29 @@ def _read_file_nofollow(target: Path, max_bytes: int | None = None) -> bytes:
         os.close(parent_fd)
 
 
+def _atomic_write_direct(target: Path, content: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+    )
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, target)
+        temp_name = ""
+    finally:
+        if temp_name:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temp_name)
+
+
 def _atomic_write_nofollow(target: Path, content: bytes) -> None:
     """Atomically replace target via a no-follow parent dirfd and temp file."""
+    if not _HAS_NOFOLLOW_DIR_FD:
+        _atomic_write_direct(target, content)
+        return
     parent_fd = _open_parent_nofollow(target)
     temp_name: str | None = None
     try:
@@ -238,7 +283,7 @@ def _atomic_write_nofollow(target: Path, content: bytes) -> None:
             try:
                 temp_fd = os.open(
                     candidate,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW,
                     0o600,
                     dir_fd=parent_fd,
                 )
@@ -276,12 +321,15 @@ def _restore_uncommitted(
     index_bytes: bytes | None,
 ) -> None:
     if prior_bytes is None:
-        parent_fd = _open_parent_nofollow(target)
-        try:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(target.name, dir_fd=parent_fd)
-        finally:
-            os.close(parent_fd)
+        if not _HAS_NOFOLLOW_DIR_FD:
+            target.unlink(missing_ok=True)
+        else:
+            parent_fd = _open_parent_nofollow(target)
+            try:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(target.name, dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
     else:
         _atomic_write_nofollow(target, prior_bytes)
     if index_bytes is None:
@@ -400,9 +448,25 @@ def _read_target_path(
     return resolve_read_path(raw_path, (*repos.values(), *extra_roots))
 
 
-def _list_dir_nofollow(target: Path) -> str | None:
+def _list_dir_direct(target: Path) -> str | None:
     try:
-        dir_fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        with os.scandir(target) as entries:
+            names = sorted(
+                entry.name
+                + ("/" if entry.is_dir(follow_symlinks=False) else "")
+                for entry in entries
+                if entry.name != ".git"
+            )
+    except NotADirectoryError:
+        return None
+    return "\n".join(names) if names else "(empty directory)"
+
+
+def _list_dir_nofollow(target: Path) -> str | None:
+    if not _HAS_NOFOLLOW_DIR_FD:
+        return _list_dir_direct(target)
+    try:
+        dir_fd = os.open(target, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
     except NotADirectoryError:
         return None
     try:

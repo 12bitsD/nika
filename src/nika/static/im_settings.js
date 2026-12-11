@@ -14,16 +14,20 @@ const IM_IDS = {
 };
 
 export function switchSettingsTab(doc, tab) {
-  const active = ['model', 'im', 'skills'].includes(tab) ? tab : 'model';
+  const active = ['model', 'im', 'skills', 'plugins'].includes(tab)
+    ? tab
+    : 'model';
   const panels = {
     model: 'modelCfgBody',
     im: 'imCfgPanel',
     skills: 'skillsCfgPanel',
+    plugins: 'pluginsCfgPanel',
   };
   const tabs = {
     model: 'settingsTabModel',
     im: 'settingsTabIm',
     skills: 'settingsTabSkills',
+    plugins: 'settingsTabPlugins',
   };
   Object.keys(panels).forEach((key) => {
     const selected = key === active;
