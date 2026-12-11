@@ -16,6 +16,7 @@
 <link rel="modulepreload" href="/static/steps.js" />
 <link rel="modulepreload" href="/static/sidebar.js" />
 <link rel="modulepreload" href="/static/composer.js" />
+<link rel="modulepreload" href="/static/mentions.js" />
 <link rel="modulepreload" href="/static/markdown.js" />
 <link rel="modulepreload" href="/static/session.js" />
 <link rel="modulepreload" href="/static/thread_nav.js" />
@@ -157,7 +158,9 @@ try {
 
         <form id="composeForm" class="studio-compose tty-compose">
           <div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="斜杠命令"></div>
+          <div id="mentionMenu" class="slash-menu mention-menu hidden" role="listbox" aria-label="引用上下文"></div>
           <div id="attBar" class="att-bar" aria-label="待发送附件"></div>
+          <div id="refBar" class="att-bar ref-bar" aria-label="已引用上下文"></div>
           <div class="composer-box prompt-box">
             <button type="button" id="pickFileBtn" class="icon-btn compose-icon" data-icon="clip" title="上传附件（支持粘贴/拖拽）" aria-label="上传附件"></button>
             <div class="composer-input-wrap is-idle-empty">

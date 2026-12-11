@@ -182,9 +182,14 @@ class WorkspaceApi:
         thread = await self._deps.ledger.get_thread(tk)
         if thread is None:
             return WorkspaceUnavailable("thread_not_found")
+        sched_deps = getattr(self._deps.scheduler, "_deps", None)
+        live_roots = (
+            getattr(sched_deps, "workspace_roots", None) if sched_deps else None
+        )
+        roots = tuple(live_roots) if live_roots else self._deps.workspace_roots
         return await asyncio.to_thread(
             resolve_effective_root,
-            self._deps.workspace_roots,
+            roots,
             thread.workspace,
         )
 

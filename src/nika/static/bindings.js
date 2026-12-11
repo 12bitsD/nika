@@ -18,12 +18,18 @@ function collectPastedFiles(clipboardData) {
 
 export function bindComposerEvents(doc, composer, palette, handlers) {
   const input = composer.input;
-  input.addEventListener('input', () => composer.updateChrome());
+  input.addEventListener('input', () => {
+    composer.mention?.noteInput();
+    composer.updateChrome();
+  });
   input.addEventListener('focus', () => composer.updateChrome());
   input.addEventListener('blur', () => {
     setTimeout(() => composer.updateChrome(), 120);
   });
   input.addEventListener('keydown', (e) => {
+    if (composer.mention?.handleKey(e)) {
+      return;
+    }
     if (palette.handleSlashKey(e)) {
       return;
     }
@@ -37,6 +43,22 @@ export function bindComposerEvents(doc, composer, palette, handlers) {
       e.preventDefault();
       doc.getElementById('composeForm').requestSubmit();
     }
+  });
+  input.addEventListener('keyup', (e) => {
+    const navKeys = [
+      'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
+      'Home', 'End', 'PageUp', 'PageDown',
+    ];
+    if (navKeys.includes(e.key)) {
+      composer.mention?.onCaretMove();
+    }
+  });
+  input.addEventListener('click', () => composer.mention?.onCaretMove());
+  input.addEventListener('compositionstart', () => {
+    composer.mention?.setComposing(true);
+  });
+  input.addEventListener('compositionend', () => {
+    composer.mention?.setComposing(false);
   });
   input.addEventListener('paste', (e) => {
     const files = collectPastedFiles(e.clipboardData);
