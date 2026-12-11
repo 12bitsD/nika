@@ -726,6 +726,7 @@ export class ThreadNavigator {
     if (location.hash !== targetHash) {
       history.replaceState(null, '', targetHash);
     }
+    this.deps.onThreadWillOpen?.(tk);
     feed.reset();
     if (agentBar) {
       agentBar.reset(tk);
@@ -733,7 +734,7 @@ export class ThreadNavigator {
     this.syncTitlebar();
     composer.activateThread(tk);
     this.pruneAbandonedGroupThread(prevTk, tk);
-    void session.open(tk, this.sessionHandlers());
+    return session.open(tk, this.sessionHandlers());
   }
 
   newSession() {

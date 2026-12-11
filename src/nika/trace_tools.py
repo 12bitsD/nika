@@ -1,11 +1,11 @@
 """FTS5 trace search tool and two-stage safe physical purge.
 
 Spec / Ownership:
-- Exposes 'search_trace' querying Nika's independent trace_search_fts table.
+- Exposes 'search_trace' querying redacted session_events via search_docs.
 - Implements Contract 3.3 Stage-2 physical purge: ONLY purges threads where
   archived_at AND dreamed_at are set AND (exported_at IS NOT NULL OR past
   retention_days), calling nextloop's official `store.delete_session(sid)`
-  before clearing Nika-owned FTS5 rows, output_events, and attachments.
+  before clearing Nika-owned search_docs/FTS rows, output_events, and files.
 """
 
 from __future__ import annotations
@@ -36,6 +36,14 @@ SEARCH_TRACE_SPEC = ToolSpec(
         "properties": {
             "query": {"type": "string", "minLength": 1},
             "source": {"type": "string"},
+            "thread_key": {
+                "type": "string",
+                "description": "可选：限定在某个会话内搜索",
+            },
+            "specialist": {
+                "type": "string",
+                "description": "可选：按分身过滤（如 main / coder）",
+            },
             "limit": {
                 "type": "integer",
                 "minimum": 1,
@@ -57,13 +65,26 @@ def register_trace_tools(runtime: NikaToolRuntime, ledger: NikaLedger) -> None:
     async def _handle(args: Mapping[str, Any], _ctx: ToolContext) -> Completed:
         query = str(args["query"]).strip()
         raw_src = str(args.get("source", "")).strip() or None
-        limit = int(args.get("limit", 10))
-        hits = await ledger.search_trace_fts(query, source=raw_src, limit=limit)
+        thread_key = str(args.get("thread_key", "")).strip() or None
+        specialist = str(args.get("specialist", "")).strip() or None
+        limit = max(1, min(int(args.get("limit", 10)), 30))
+        try:
+            await ledger.index_search_backlog(max_rows=150)
+            hits, _partial = await ledger.search_messages(
+                query,
+                source=raw_src,
+                thread_key=thread_key,
+                specialist=specialist,
+                limit=limit,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return Completed(f"search_trace failed: {exc}", is_error=True)
         if not hits:
             return Completed(f"No trace matches for: {query}")
         lines = [
             f"- [{h.source}:{h.specialist}] thread={h.thread_key} "
-            f"session={h.session_id} @ {h.occurred_at}\n  {h.snippet}"
+            f"task={h.task_id} turn={h.turn} kind={h.kind} "
+            f"@ {h.occurred_at}\n  {h.snippet}"
             for h in hits
         ]
         return Completed("\n".join(lines))

@@ -406,15 +406,6 @@ class TaskDeliveryOwner:
             text,
             policy=self._settle_policy(latest, orchestrated_child=child),
         )
-        source = getattr(thread, "source", latest.thread_key.split(":", 1)[0])
-        await self._deps.ledger.upsert_trace_fts(
-            task_id=latest.task_id,
-            session_id=latest.session_id,
-            thread_key=latest.thread_key,
-            source=source,
-            specialist=str(latest.specialist),
-            content=f"USER: {latest.prompt}\nAGENT: {text}",
-        )
         self._deps.runtime.pop_wiki_receipts(latest.session_id)
         self._deps.runtime.pop_cloud_locked(latest.session_id)
 

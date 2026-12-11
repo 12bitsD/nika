@@ -133,6 +133,7 @@ class _ServeResources:
     ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
     extension_engine: FilesystemExtensionEngine | None = None
     poll_task: asyncio.Task[None] | None = None
+    search_index_task: asyncio.Task[None] | None = None
     watch_settle_task: asyncio.Task[None] | None = None
     hup_registered: bool = False
     active_provider: ModelProvider | None = None
@@ -220,12 +221,17 @@ async def _stop_serve_background(
 ) -> None:
     if resources.hup_registered:
         loop.remove_signal_handler(signal.SIGHUP)
-    for bg in (resources.poll_task, resources.watch_settle_task):
+    bg_all = (
+        resources.poll_task,
+        resources.watch_settle_task,
+        resources.search_index_task,
+    )
+    for bg in bg_all:
         if bg is not None:
             bg.cancel()
     bg_tasks = [
         t
-        for t in (resources.poll_task, resources.watch_settle_task)
+        for t in bg_all
         if t is not None
     ]
     if bg_tasks:
@@ -393,6 +399,7 @@ async def serve_async(
         ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
         extension_engine: FilesystemExtensionEngine | None = None
         poll_task: asyncio.Task[None] | None = None
+        search_index_task: asyncio.Task[None] | None = None
         hup_registered = False
         try:
             store = SQLiteEventStore(str(spec.db_path))
@@ -790,6 +797,24 @@ async def serve_async(
                 watch_runner.run_fast_settle()
             )
             poll_task = asyncio.create_task(_poll_schedules())
+
+            async def _index_search_loop() -> None:
+                while True:
+                    try:
+                        n = await ledger.index_search_backlog(max_rows=150)
+                    except asyncio.CancelledError:
+                        return
+                    except RuntimeError as exc:
+                        if "closed" in str(exc).lower():
+                            return
+                        logger.warning("Background search indexing failed: %s", exc)
+                        n = 0
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Background search indexing failed: %s", exc)
+                        n = 0
+                    await asyncio.sleep(0.05 if n >= 150 else 2.0)
+
+            search_index_task = asyncio.create_task(_index_search_loop())
             print(json.dumps({"status": "serving", "port": bound}), flush=True)
             await runtime_hooks.wait_stop()
         finally:
@@ -801,6 +826,7 @@ async def serve_async(
             resources.ws_bridge = ws_bridge
             resources.extension_engine = extension_engine
             resources.poll_task = poll_task
+            resources.search_index_task = search_index_task
             resources.watch_settle_task = watch_settle_task
             resources.hup_registered = hup_registered
     finally:

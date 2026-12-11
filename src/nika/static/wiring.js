@@ -148,6 +148,8 @@ export function createPaletteActions(app) {
       app.composer?.focus();
     },
     refreshThreads: (q) => app.nav.refreshPalette(q),
+    searchMessages: (q, opt) => app.searchMessagesGlobal(q, opt),
+    searchItems: (hits, q) => app.buildGlobalSearchItems(hits, q),
     focusComposer: () => app.composer.focus(),
     onVisibilityChange: () => app.syncInert?.(),
     clearComposer: () => app.composer.clear(),
