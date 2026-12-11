@@ -1,9 +1,15 @@
 import { mountCodeBlockActions } from './code_preview.js';
 import { smoothStreamingText } from './fence_tracker.js';
-import { onLanguageLoaded } from './highlight.js';
+import { highlightCode, onLanguageLoaded } from './highlight.js';
 import { setIconText } from './icons.js';
 import { renderMarkdown } from './markdown.js';
 import { linkifyInlineCodePaths } from './path_links.js';
+import {
+  initialBlockState,
+  isBlockBusy,
+  planBlockAction,
+  transitionBlock,
+} from './stream_state.js';
 
 function buildBlockElement(doc, html) {
   const wrap = doc.createElement('div');
@@ -50,21 +56,184 @@ function preserveInteractiveState(prevEl, nextEl) {
   preservePreviewFrames(prevEl, nextEl);
 }
 
+function containsNode(root, node) {
+  return Boolean(root && node && typeof root.contains === 'function' && root.contains(node));
+}
+
 export class MarkdownStreamView {
-  constructor(doc, host, { render = renderMarkdown } = {}) {
+  constructor(doc, host, { render = renderMarkdown, onPreserveAnchor = null } = {}) {
     this.doc = doc;
     this.host = host;
     this.render = render;
+    this.onPreserveAnchor = onPreserveAnchor;
     this.stream = render.createStream ? render.createStream() : null;
     this.slots = [];
     this.pendingLangs = new Set();
     this.lastText = '';
     this.lastStreaming = false;
+    this._releaseBound = false;
+    this._onRelease = () => this.flushDeferred();
     this.unsubscribe = onLanguageLoaded((lang) => {
-      if (this.lastText && this.pendingLangs.has(lang)) {
-        this.update(this.lastText, this.lastStreaming);
+      if (!this.lastText || !this.pendingLangs.has(lang)) {
+        return;
+      }
+      const apply = () => {
+        let patchedAny = false;
+        for (const slot of this.slots) {
+          const block = slot.el?.querySelector?.('.code-block');
+          if (block && block.getAttribute('data-lang') === lang) {
+            const codeEl = block.querySelector('code');
+            if (codeEl && !this.hasBusyNode(codeEl)) {
+              codeEl.innerHTML = highlightCode(codeEl.textContent, lang);
+              slot.key = slot.key.replace(':pending-hl', '');
+              slot.state = transitionBlock(slot.state, { type: 'hljs-loaded' });
+              patchedAny = true;
+            }
+          }
+        }
+        if (!patchedAny) {
+          this.update(this.lastText, this.lastStreaming);
+        }
+      };
+      if (this.onPreserveAnchor) {
+        this.onPreserveAnchor(apply);
+      } else {
+        apply();
       }
     });
+  }
+
+  hasSelectionIn(el) {
+    const sel = this.doc.getSelection?.();
+    return Boolean(
+      sel &&
+        !sel.isCollapsed &&
+        sel.rangeCount > 0 &&
+        (containsNode(el, sel.anchorNode) || containsNode(el, sel.focusNode)),
+    );
+  }
+
+  hasBusyNode(el) {
+    return isBlockBusy({
+      hasSelection: this.hasSelectionIn(el),
+      hasFocus: containsNode(el, this.doc.activeElement),
+    });
+  }
+
+  tryPatchCodeBlock(prevEl, html, busy) {
+    const prevBlock = prevEl?.querySelector?.('.code-block');
+    if (!prevBlock) {
+      return false;
+    }
+    const tpl = this.doc.createElement('div');
+    tpl.innerHTML = html;
+    const nextBlock = tpl.querySelector?.('.code-block');
+    if (!nextBlock) {
+      return false;
+    }
+    if (prevBlock.getAttribute('data-lang') !== nextBlock.getAttribute('data-lang')) {
+      return false;
+    }
+    const prevCode = prevBlock.querySelector('code');
+    const nextCode = nextBlock.querySelector('code');
+    if (!prevCode || !nextCode || !prevBlock.querySelector('.code-actions')) {
+      return false;
+    }
+    const nextText = nextCode.textContent;
+    const sameText = prevCode.textContent === nextText;
+    const needsHighlightSwap = prevCode.innerHTML !== nextCode.innerHTML;
+    if (busy) {
+      if (!sameText) {
+        const prevText = prevCode.textContent;
+        const codeBusy = this.hasBusyNode(prevCode);
+        if (!codeBusy) {
+          // Focus is on a toolbar button, not inside <code>; safe to update text.
+          prevCode.textContent = nextText;
+          preservePreviewFrames(prevEl, tpl);
+          return needsHighlightSwap ? 'patched-dirty' : 'patched';
+        }
+        if (!nextText.startsWith(prevText)) {
+          return 'defer';
+        }
+        // Blink clears Selection ranges when mutating CharacterData.data of a
+        // selected Text node. Append/extend ONLY an unselected trailing Text
+        // node so the user's selected prefix Text node is never touched.
+        const suffix = nextText.slice(prevText.length);
+        const last = prevCode.lastChild;
+        if (
+          last &&
+          last.nodeType === 3 &&
+          !containsNode(last, this.doc.getSelection?.()?.anchorNode) &&
+          !containsNode(last, this.doc.getSelection?.()?.focusNode)
+        ) {
+          last.data += suffix;
+        } else if (suffix) {
+          prevCode.appendChild(this.doc.createTextNode(suffix));
+        }
+        preservePreviewFrames(prevEl, tpl);
+        return needsHighlightSwap ? 'patched-dirty' : 'patched';
+      }
+      if (needsHighlightSwap) {
+        return 'defer';
+      }
+    } else {
+      if (needsHighlightSwap) {
+        prevCode.innerHTML = nextCode.innerHTML;
+      } else if (!sameText) {
+        if (prevCode.childNodes?.length === 1 && prevCode.firstChild?.nodeType === 3) {
+          prevCode.firstChild.data = nextText;
+        } else {
+          prevCode.textContent = nextText;
+        }
+      }
+    }
+    const prevLang = prevBlock.querySelector('.code-lang');
+    const nextLang = nextBlock.querySelector('.code-lang');
+    if (prevLang && nextLang && prevLang.textContent !== nextLang.textContent) {
+      prevLang.textContent = nextLang.textContent;
+    }
+    preservePreviewFrames(prevEl, tpl);
+    return 'patched';
+  }
+
+  armReleaseListener() {
+    if (this._releaseBound) {
+      return;
+    }
+    this._releaseBound = true;
+    this.doc.addEventListener?.('selectionchange', this._onRelease);
+    this.doc.addEventListener?.('focusin', this._onRelease);
+    this.doc.addEventListener?.('pointerup', this._onRelease);
+    this.doc.addEventListener?.('keyup', this._onRelease);
+  }
+
+  disarmReleaseListener() {
+    if (!this._releaseBound) {
+      return;
+    }
+    this._releaseBound = false;
+    this.doc.removeEventListener?.('selectionchange', this._onRelease);
+    this.doc.removeEventListener?.('focusin', this._onRelease);
+    this.doc.removeEventListener?.('pointerup', this._onRelease);
+    this.doc.removeEventListener?.('keyup', this._onRelease);
+  }
+
+  flushDeferred() {
+    if (!this.slots.some((s) => s.dirty && !this.hasBusyNode(s.el))) {
+      if (!this.slots.some((s) => s.dirty)) {
+        this.disarmReleaseListener();
+      }
+      return;
+    }
+    for (const slot of this.slots) {
+      if (slot.dirty && !this.hasBusyNode(slot.el)) {
+        slot.state = transitionBlock(slot.state, { type: 'release' });
+      }
+    }
+    this.sync(this.computeBlocks(this.lastText, this.lastStreaming));
+    if (!this.slots.some((s) => s.dirty)) {
+      this.disarmReleaseListener();
+    }
   }
 
   sync(blocks) {
@@ -75,23 +244,104 @@ export class MarkdownStreamView {
         this.pendingLangs.add(lang);
       }
       const prev = this.slots[index];
-      if (prev && prev.key === block.key) {
+      const busy = prev ? this.hasBusyNode(prev.el) : false;
+      if (
+        prev &&
+        prev.key === block.key &&
+        !prev.dirty &&
+        !prev.state.pendingSync &&
+        (this.lastStreaming || prev.state.sealed)
+      ) {
+        prev.state = transitionBlock(prev.state, {
+          type: 'delta',
+          busy,
+          inPlace: true,
+        });
         next.push(prev);
         return;
       }
+      if (prev) {
+        const prevBlock = prev.el?.querySelector?.('.code-block');
+        const nextHasCode = block.html.includes('code-block');
+        const canPatchCode = Boolean(prevBlock && nextHasCode);
+        const action = planBlockAction({
+          sameKey: prev.key === block.key,
+          dirty: Boolean(prev.dirty),
+          busy,
+          canPatchCode,
+          needsHighlightSwap: false,
+        });
+        if (action === 'keep') {
+          if (!this.lastStreaming && !prev.state.sealed) {
+            prev.state = transitionBlock(prev.state, { type: 'seal', busy: false });
+          }
+          next.push(prev);
+          return;
+        }
+        if (canPatchCode) {
+          const patched = this.tryPatchCodeBlock(prev.el, block.html, busy);
+          if (patched === 'patched' || patched === 'patched-dirty') {
+            prev.key = block.key;
+            prev.dirty = patched === 'patched-dirty';
+            if (prev.dirty) {
+              this.armReleaseListener();
+            }
+            prev.state = transitionBlock(prev.state, {
+              type: 'delta',
+              busy: false,
+              inPlace: true,
+            });
+            next.push(prev);
+            return;
+          }
+          if (patched === 'defer') {
+            prev.dirty = true;
+            prev.state = transitionBlock(prev.state, {
+              type: 'delta',
+              busy: true,
+              inPlace: false,
+            });
+            this.armReleaseListener();
+            next.push(prev);
+            return;
+          }
+        } else if (action === 'defer') {
+          prev.dirty = true;
+          prev.state = transitionBlock(prev.state, {
+            type: 'delta',
+            busy: true,
+            inPlace: false,
+          });
+          this.armReleaseListener();
+          next.push(prev);
+          return;
+        }
+      }
       const el = buildBlockElement(this.doc, block.html);
+      const prevEpoch = prev?.state?.domEpoch ?? -1;
       if (prev) {
         preserveInteractiveState(prev.el, el);
         this.host.replaceChild(el, prev.el);
       } else {
         this.host.appendChild(el);
       }
-      next.push({ key: block.key, el });
+      next.push({
+        key: block.key,
+        el,
+        dirty: false,
+        state: transitionBlock(
+          { ...initialBlockState(this.lastStreaming), domEpoch: prevEpoch },
+          { type: 'synced' },
+        ),
+      });
     });
     for (let i = blocks.length; i < this.slots.length; i++) {
       this.host.removeChild(this.slots[i].el);
     }
     this.slots = next;
+    if (!this.slots.some((s) => s.dirty)) {
+      this.disarmReleaseListener();
+    }
   }
 
   computeBlocks(text, streaming) {
@@ -117,12 +367,19 @@ export class MarkdownStreamView {
   }
 
   finish(text) {
+    for (const slot of this.slots) {
+      slot.state = transitionBlock(slot.state, {
+        type: 'seal',
+        busy: this.hasBusyNode(slot.el),
+      });
+    }
     this.update(text, false);
   }
 
   dispose() {
     this.unsubscribe?.();
     this.unsubscribe = null;
+    this.disarmReleaseListener();
     this.lastText = '';
     this.pendingLangs.clear();
     this.slots = [];

@@ -3,6 +3,11 @@ import { announceStatus, bindInternalAnchors } from './controls.js';
 import { buildBootBanner } from './sidebar.js';
 import { SmartScrollController } from './smart_scroll.js';
 import {
+  READING,
+  resolveRestoredScroll,
+  saveViewScroll,
+} from './scroll_state.js';
+import {
   APPROVAL_CLEAR_STATES,
   SYS_TURN,
   TERMINAL_SYNC_STATES,
@@ -61,7 +66,20 @@ export class FeedView {
     this.approvalId = '';
     this.approvalSeq = 0;
     this.replaying = false;
+    this.scrollCache = new Map();
+    this.viewKey = '';
+    this.domReady = false;
     this.scroller = new SmartScrollController(doc, feedEl);
+    feedEl.addEventListener?.(
+      'load',
+      (ev) => {
+        const img = ev.target;
+        if (img?.tagName === 'IMG' && !img.dataset?.scrollHandled) {
+          this.handleImageLoad(img, 0);
+        }
+      },
+      true,
+    );
     this.frames = new StreamingFrameScheduler((views) => {
       for (const view of views) {
         view.flushStreaming();
@@ -91,12 +109,57 @@ export class FeedView {
     this.scroller.scrollToBottom();
   }
 
+  setViewKey(key) {
+    if (!key || key === this.viewKey) {
+      return;
+    }
+    if (this.viewKey && this.domReady) {
+      saveViewScroll(this.scrollCache, this.viewKey, {
+        top: this.feedEl.scrollTop,
+        mode: this.scroller.mode,
+      });
+    }
+    this.viewKey = key;
+  }
+
+  restoreViewScroll() {
+    const saved = resolveRestoredScroll(this.scrollCache.get(this.viewKey));
+    if (saved.mode === READING) {
+      this.scroller.restore(saved.top);
+    } else {
+      this.scroller.scrollToBottom();
+    }
+  }
+
+  handleImageLoad(img, prevH = 0) {
+    if (!this.domReady) {
+      return;
+    }
+    if (this.scroller.pinned) {
+      this.scroller.scrollToBottom();
+      return;
+    }
+    if (typeof img.getBoundingClientRect !== 'function' || !img.isConnected) {
+      return;
+    }
+    const feedRect = this.feedEl.getBoundingClientRect?.();
+    if (!feedRect) {
+      return;
+    }
+    const rect = img.getBoundingClientRect();
+    if (rect.bottom <= feedRect.top + 2) {
+      const dh = rect.height - (Number(prevH) || 0);
+      this.scroller.compensateDelta(dh);
+    }
+  }
+
   hideBoot() {
     this.bootBanner?.remove();
     this.bootBanner = null;
   }
 
   reset() {
+    this.domReady = false;
     const disposed = new Set(this.turns.values());
     for (const view of disposed) {
       view.dispose();
@@ -191,6 +254,10 @@ export class FeedView {
     }
     this.hideBoot();
     const view = new TurnView(this.doc, key, specialist);
+    view.feedEl = this.feedEl;
+    view.onPreserveAnchor = (fn) => this.scroller.preserveAnchor(fn);
+    view.steps.onPreserveAnchor = view.onPreserveAnchor;
+    view.onMediaLoad = (img, prevH) => this.handleImageLoad(img, prevH);
     view.onFork = (taskId) => this.hooks.onFork?.(taskId);
     view.onOpenAttachment = (att) =>
       this.hooks.codeActions?.onOpenAttachment?.(att);
@@ -415,7 +482,8 @@ export class FeedView {
     this.applyFilter();
     this.syncRunning();
     if (!preserveScroll) {
-      this.scroller.follow();
+      this.domReady = true;
+      this.restoreViewScroll();
     }
     this.hooks.onPromptIndex?.();
   }
@@ -438,6 +506,7 @@ export class FeedView {
         this.hooks.currentThread ? this.hooks.currentThread() : '',
       onSwitch: (spec) => this.hooks.onSwitchSpecialist?.(spec),
       onFileChip: (file, taskId) => this.hooks.onFileChip?.(file, taskId),
+      onPreserveAnchor: (fn) => this.scroller.preserveAnchor(fn),
     };
   }
 

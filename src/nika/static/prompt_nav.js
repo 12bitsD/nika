@@ -188,7 +188,14 @@ export class PromptNavigator {
       input.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } else {
       const top = input.el.offsetTop ?? input.el.parentNode?.offsetTop ?? 0;
-      this.feedEl.scrollTop = Math.max(0, top - 12);
+      const apply = () => {
+        this.feedEl.scrollTop = Math.max(0, top - 12);
+      };
+      if (this.feed?.scroller?.runProgrammatic) {
+        this.feed.scroller.runProgrammatic(apply);
+      } else {
+        apply();
+      }
     }
     this.flash(input.el);
     this.setActive(clamped);

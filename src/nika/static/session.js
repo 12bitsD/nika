@@ -72,9 +72,15 @@ export class ThreadSession {
     const delay = Math.min(15000, RECONNECT_MS * 2 ** backoff);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.isCurrent(ctx)) {
-        void this.open(ctx.threadKey, ctx.handlers, true);
+      if (!this.isCurrent(ctx)) {
+        return;
       }
+      if (this.lastSeq > 0) {
+        ctx.handlers.onConnState('connecting…');
+        this.connect(ctx);
+        return;
+      }
+      void this.open(ctx.threadKey, ctx.handlers, true);
     }, delay);
   }
 
@@ -125,6 +131,7 @@ export class ThreadSession {
     this.source = source;
     source.onopen = () => {
       if (this.isCurrent(ctx) && source === this.source) {
+        this.retryFailures = 0;
         ctx.handlers.onConnState('live');
       }
     };

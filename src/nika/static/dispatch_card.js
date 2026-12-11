@@ -240,8 +240,15 @@ export class DispatchCard {
         this.hooks.onError?.('加载完整任务书失败，请重试');
       }
     }
-    this.goalExpanded = !this.goalExpanded;
-    this.render();
+    const apply = () => {
+      this.goalExpanded = !this.goalExpanded;
+      this.render();
+    };
+    if (this.hooks.onPreserveAnchor) {
+      this.hooks.onPreserveAnchor(apply);
+    } else {
+      apply();
+    }
   }
 
   renderGoal() {

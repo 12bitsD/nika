@@ -52,6 +52,7 @@ import { ThreadNavigator } from './thread_nav.js';
 import { GroupMenuController } from './group_menu.js';
 import { DashboardController } from './dashboard.js';
 import { FeedView } from './turns.js';
+import { viewScrollKey } from './scroll_state.js';
 import { WorkspaceApiClient } from './workspace_api.js';
 import { WorkspaceDrawerController } from './workspace_drawer.js';
 import { createComposerHooks, createPaletteActions } from './wiring.js';
@@ -142,17 +143,9 @@ class NikaApp {
         this.agentBar?.activeSessionId() || '',
       ),
     });
-    this.sessionScroll = new Map();
-    let prevSession = '';
     this.agentBar = new AgentBar(doc, byId(doc, 'agentBar'), {
       onFocus: (spec) => {
-        const feedEl = byId(doc, 'feed');
-        if (prevSession) {
-          this.sessionScroll.set(prevSession, {
-            top: feedEl.scrollTop,
-            pinned: this.feed.scroller.pinned,
-          });
-        }
+        this.feed.setViewKey(viewScrollKey(this.nav?.curThread, spec));
         this.composer.setSpecialist(spec);
         this.slashSkills?.list();
         const input = byId(doc, 'msgInput');
@@ -167,16 +160,9 @@ class NikaApp {
         this.feed.applyFilter();
         this.feed.syncRunning();
         this.queueBar?.setContext();
-        const nextSession = this.agentBar.activeSessionId();
-        const saved = this.sessionScroll.get(nextSession);
-        if (saved) {
-          feedEl.scrollTop = saved.top;
-          this.feed.scroller.pinned = saved.pinned;
-          this.feed.scroller.lastTop = feedEl.scrollTop;
-        } else {
-          this.feed.scroller.scrollToBottom();
+        if (this.feed.domReady) {
+          this.feed.restoreViewScroll();
         }
-        prevSession = nextSession;
       },
       onSession: () => this.feed.applyFilter(),
     });
