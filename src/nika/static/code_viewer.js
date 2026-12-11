@@ -1,3 +1,4 @@
+import { isPreviewablePath } from './artifact_preview.js';
 import { highlightCode, loadLanguage } from './highlight.js';
 import { icon } from './icons.js';
 
@@ -13,7 +14,8 @@ const EXT_LANG = Object.freeze({
   '.bash': 'bash', '.zsh': 'bash', '.rs': 'rust', '.sql': 'sql',
   '.yaml': 'yaml', '.yml': 'yaml', '.toml': 'ini', '.ini': 'ini',
   '.css': 'css', '.html': 'xml', '.htm': 'xml', '.xml': 'xml',
-  '.diff': 'diff', '.patch': 'diff',
+  '.svg': 'xml', '.markdown': 'markdown', '.mmd': 'plaintext',
+  '.mermaid': 'plaintext', '.diff': 'diff', '.patch': 'diff',
 });
 
 export function extToLang(path) {
@@ -35,7 +37,8 @@ function clampInt(val, lo, hi) {
 }
 
 export class CodeViewerController {
-  constructor(doc, root, { api, onQuote, onSendToAgent } = {}) {
+  constructor(doc, root, { api, onQuote, onSendToAgent, onPreviewPath } = {}) {
+    this.onPreviewPath = onPreviewPath;
     this.doc = doc;
     this.root = root;
     this.api = api;
@@ -63,6 +66,10 @@ export class CodeViewerController {
     this._renderStatus('正在打开 ' + path + '…');
     const data = await this.api?.file(path, { offset: 1, limit: 500 });
     if (gen !== this._gen) {
+      return;
+    }
+    if (data?.error === 'binary_file' && isPreviewablePath(path)) {
+      this.onPreviewPath?.(path);
       return;
     }
     if (!data || data.available === false || data.error) {
@@ -159,7 +166,13 @@ export class CodeViewerController {
     meta.className = 'cv-meta';
     meta.textContent = st.totalLines + ' 行';
     const quoteTop = this._makeButton('btn subtle sm', '引用', 'data-cv-quote');
-    head.append(pathEl, meta, quoteTop);
+    head.append(pathEl, meta);
+    if (!st.isSnippet && isPreviewablePath(st.path) && this.onPreviewPath) {
+      head.appendChild(
+        this._makeButton('btn subtle sm', '预览', 'data-cv-preview'),
+      );
+    }
+    head.appendChild(quoteTop);
     frag.appendChild(head);
 
     const bar = this.doc.createElement('div');
@@ -361,6 +374,12 @@ export class CodeViewerController {
     }
     this.root.addEventListener('click', (ev) => {
       const target = ev.target;
+      if (target?.closest?.('[data-cv-preview]')) {
+        if (this.state?.path) {
+          this.onPreviewPath?.(this.state.path);
+        }
+        return;
+      }
       if (target?.closest?.('[data-cv-quote]')) {
         const st = this.state;
         if (st) {

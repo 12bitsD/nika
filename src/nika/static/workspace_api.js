@@ -106,6 +106,64 @@ export class WorkspaceApiClient {
     );
   }
 
+  rawUrl(path) {
+    if (!this.threadKey) {
+      return '';
+    }
+    const qs = new URLSearchParams({ path: String(path || '') });
+    return (
+      threadApiUrl(this.threadKey, '/workspace/raw') + '?' + qs.toString()
+    );
+  }
+
+  async fetchRaw(path, { as = 'text', ifNoneMatch = '' } = {}) {
+    if (!this.threadKey) {
+      return null;
+    }
+    if (!this._ctrl && typeof AbortController === 'function') {
+      this._ctrl = new AbortController();
+    }
+    const gen = this._gen;
+    const opt = { cache: 'no-store' };
+    if (this._ctrl) {
+      opt.signal = this._ctrl.signal;
+    }
+    if (ifNoneMatch) {
+      opt.headers = { 'If-None-Match': ifNoneMatch };
+    }
+    let resp;
+    try {
+      resp = await this.fetch(this.rawUrl(path), opt);
+    } catch (err) {
+      if (gen !== this._gen) {
+        return null;
+      }
+      throw err;
+    }
+    if (gen !== this._gen) {
+      return null;
+    }
+    if (resp.status === 304) {
+      return { ok: true, status: 304, notModified: true, etag: ifNoneMatch };
+    }
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      return gen === this._gen
+        ? {
+            ok: false,
+            status: resp.status,
+            error: data.error || String(resp.status),
+          }
+        : null;
+    }
+    const etag = resp.headers?.get?.('etag') || '';
+    const body = as === 'blob' ? await resp.blob() : await resp.text();
+    if (gen !== this._gen) {
+      return null;
+    }
+    return { ok: true, status: resp.status, etag, [as]: body };
+  }
+
   touched(afterSeq = 0) {
     return this._get('/workspace/touched', { after_seq: String(afterSeq) });
   }

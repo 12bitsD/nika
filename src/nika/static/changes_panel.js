@@ -1,3 +1,4 @@
+import { isPreviewablePath } from './artifact_preview.js';
 import { STORAGE_KEYS, readText, writeText } from './store.js';
 
 const MAX_DIFF_ROWS = 1500;
@@ -117,8 +118,9 @@ export class ChangesPanelController {
   constructor(
     doc,
     root,
-    { api, onOpenFile, onPromptAgent, onConfirmRollback } = {},
+    { api, onOpenFile, onPreviewFile, onPromptAgent, onConfirmRollback } = {},
   ) {
+    this.onPreviewFile = onPreviewFile;
     this.doc = doc;
     this.root = root;
     this.api = api;
@@ -325,6 +327,9 @@ export class ChangesPanelController {
       for (const spec of item.specialists || []) {
         row.appendChild(el(this.doc, 'span', 'chg-chip', spec));
       }
+      if (item.exists && isPreviewablePath(item.path) && this.onPreviewFile) {
+        row.appendChild(actionBtn(this.doc, '预览', 'data-chg-preview', item.path));
+      }
       touchedSec.appendChild(row);
     }
     frag.appendChild(touchedSec);
@@ -346,6 +351,9 @@ export class ChangesPanelController {
       open.title = f.path;
       open.setAttribute('data-chg-diff', f.path);
       const acts = el(this.doc, 'div', 'chg-actions');
+      if (isPreviewablePath(f.path) && this.onPreviewFile) {
+        acts.appendChild(actionBtn(this.doc, '预览', 'data-chg-preview', f.path));
+      }
       acts.append(
         actionBtn(this.doc, '审查', 'data-chg-review', f.path),
         actionBtn(this.doc, '继续改', 'data-chg-edit', f.path),
@@ -410,6 +418,8 @@ export class ChangesPanelController {
         this.onPromptAgent?.('继续修改 `' + p + '`：');
       } else if ((btn = hit('data-chg-rollback'))) {
         this.onConfirmRollback?.(btn.getAttribute('data-chg-rollback'));
+      } else if ((btn = hit('data-chg-preview'))) {
+        this.onPreviewFile?.(btn.getAttribute('data-chg-preview'));
       } else if ((btn = hit('data-chg-commit'))) {
         const [sha, subject] = String(btn.getAttribute('data-chg-commit')).split('||');
         this.onPromptAgent?.('请帮我审查提交 ' + sha + '（' + (subject || '') + '）。');

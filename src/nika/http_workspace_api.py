@@ -27,6 +27,7 @@ from .workspace_browser import (
     list_directory,
     normalize_rel_path,
     read_file_window,
+    read_raw_file,
     resolve_effective_root,
 )
 
@@ -37,6 +38,14 @@ _HEADERS = {
     "Cache-Control": "private, no-store",
     "X-Content-Type-Options": "nosniff",
 }
+_RAW_HEADERS = {
+    **_HEADERS,
+    "Content-Security-Policy": "sandbox; default-src 'none'",
+    "Referrer-Policy": "no-referrer",
+}
+_INLINE_RAW_MIME = frozenset(
+    {"image/png", "image/jpeg", "image/gif", "image/webp"}
+)
 _INT_RE = re.compile(r"[+-]?\d+")
 _INDEX_TTL_SECONDS = 15.0
 _INDEX_CACHE_MAX = 8
@@ -122,6 +131,23 @@ def _lang_for_path(path: str) -> str:
     return _EXT_LANG.get(Path(path).suffix.lower(), "plaintext")
 
 
+def _safe_ascii_filename(rel: str) -> str:
+    base = rel.rsplit("/", 1)[-1]
+    cleaned = "".join(
+        ch
+        if 32 <= ord(ch) < 127 and ch not in ('"', "\\", "/", ";", "<", ">")
+        else "_"
+        for ch in base
+    ).lstrip(". ")
+    return cleaned[:120] or "artifact"
+
+
+def _etag_matches(header: str, etag: str) -> bool:
+    return any(
+        tag.strip() in (etag, "*") for tag in header.split(",") if tag.strip()
+    )
+
+
 class WorkspaceApi:
     """GET-only workspace inspection routes behind single-user cookie auth."""
 
@@ -138,6 +164,7 @@ class WorkspaceApi:
             Route(f"{base}/tree", self.tree, methods=["GET"]),
             Route(f"{base}/index", self.index, methods=["GET"]),
             Route(f"{base}/file", self.file, methods=["GET"]),
+            Route(f"{base}/raw", self.raw, methods=["GET"]),
             Route(f"{base}/touched", self.touched, methods=["GET"]),
             Route(f"{base}/git/status", self.git_status, methods=["GET"]),
             Route(f"{base}/git/diff", self.git_diff, methods=["GET"]),
@@ -282,6 +309,37 @@ class WorkspaceApi:
         return _json(
             {"available": True, **asdict(win), "lang": _lang_for_path(rel)}
         )
+
+    async def raw(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        try:
+            rel = normalize_rel_path(request.query_params.get("path", ""))
+        except PathValidationError as exc:
+            return _path_error(exc)
+        eff = await self._root(request)
+        if isinstance(eff, WorkspaceUnavailable):
+            return _json(
+                {"error": "file_not_found", "reason": eff.reason},
+                status_code=404,
+            )
+        try:
+            data, mime, st = await asyncio.to_thread(read_raw_file, eff, rel)
+        except WorkspaceFsError as exc:
+            return _json({"error": exc.code}, status_code=exc.status)
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        disposition = "inline" if mime in _INLINE_RAW_MIME else "attachment"
+        headers = {
+            **_RAW_HEADERS,
+            "Content-Disposition": (
+                f'{disposition}; filename="{_safe_ascii_filename(rel)}"'
+            ),
+            "ETag": etag,
+        }
+        if _etag_matches(request.headers.get("if-none-match", ""), etag):
+            return Response(status_code=304, headers=headers)
+        return Response(content=data, media_type=mime, headers=headers)
 
     async def touched(self, request: Request) -> Response:
         denied = _require_web_auth(self._deps, request)
