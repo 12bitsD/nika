@@ -19,6 +19,7 @@ from typing import Any
 
 from nextloop import HarnessError, LoopConfig, SkillRegistry
 
+from .config import default_loop_output_reserve
 from .contracts import (
     EXPECTED_EVENT_SCHEMA,
     EXPECTED_NEXTLOOP_API,
@@ -177,7 +178,7 @@ def _build_loop_config(
                 "loop.output_reserve must be below context_window"
             )
     else:
-        output_reserve = min(16_384, max(1, context_window // 4))
+        output_reserve = default_loop_output_reserve(context_window)
     defaults = _compaction_profile_defaults()
     compaction_values: dict[str, Any] = {
         "compaction_soft_ratio": _loop_ratio(
