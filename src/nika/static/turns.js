@@ -205,6 +205,7 @@ export class FeedView {
       onSwitch: (spec) => this.hooks.onSwitchSpecialist?.(spec),
       onLocate: (id) => this.locateTurn(id),
       fetchBoard: () => this.fetchDispatchBoard(),
+      onBoardTasks: (list) => this.applyDispatchBoardTasks(list, true),
     });
     this.bootBanner = buildBootBanner(this.doc, this.hooks.bootStarters());
     this.inner.appendChild(this.bootBanner);
@@ -258,8 +259,8 @@ export class FeedView {
     this._locateTimer?.unref?.();
   }
 
-  applyDispatchBoardTasks(list) {
-    this.board?.applyTasks(list);
+  applyDispatchBoardTasks(list, boardApplied = false) {
+    if (!boardApplied) this.board?.applyTasks(list);
     for (const item of list) {
       const view = this.turns.get(item.task_id);
       if (!view?.dispatchCard) continue;
@@ -1192,7 +1193,7 @@ export class FeedView {
     }
   }
 
-  applyLifecycleSync(p, id, specialist) {
+  applyLifecycleSync(p, id, specialist, evCreatedAt = '') {
     const view = this.turns.get(id);
     if (
       view?.terminal
@@ -1226,6 +1227,7 @@ export class FeedView {
           allowResume: true,
           status: 'running',
           reportStatus: '',
+          resumedAt: evCreatedAt || undefined,
         });
         this.board?.upsertFromCard(view.dispatchCard);
       }
@@ -1341,7 +1343,7 @@ export class FeedView {
       this.hooks.onSettled();
       return;
     }
-    this.applyLifecycleSync(p, id, ev.specialist);
+    this.applyLifecycleSync(p, id, ev.specialist, ev.created_at);
     if (APPROVAL_CLEAR_STATES.has(p.state)) {
       this.applyFilter();
       this.syncRunning();

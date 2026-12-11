@@ -279,6 +279,7 @@ async def build_dispatch_board(
     *,
     hidden_specialists: frozenset[str] = frozenset(),
     prefetched_queues: Mapping[str, Sequence[Any]] | None = None,
+    include_started_at: bool = True,
 ) -> dict[str, Any]:
     """Snapshot open worker dispatches with global per-specialist queue ranks."""
     open_tasks = await ledger.list_open_card_tasks(thread_key)
@@ -299,29 +300,27 @@ async def build_dispatch_board(
             active_specs.add(spec)
         elif task.status == TaskStatus.QUEUED:
             queued += 1
-        elif task.status in (TaskStatus.NEED_DECISION, TaskStatus.BLOCKED):
+        elif task.status == TaskStatus.NEED_DECISION:
             waiting += 1
-        if _is_worker_dispatch(task):
+        if task.status != TaskStatus.BLOCKED and _is_worker_dispatch(task):
             candidates.append(task)
             worker_specs.add(spec)
 
-    snapshots = (
-        prefetched_queues
-        if prefetched_queues is not None
-        and worker_specs.issubset(prefetched_queues)
-        else (
-            await ledger.list_team_queue_snapshots(
-                sorted(worker_specs), limit=_BOARD_QUEUE_LIMIT
-            )
-            if worker_specs
-            else {}
+    snapshots: Mapping[str, Sequence[Any]] = prefetched_queues or {}
+    missing_specs = sorted(worker_specs - set(snapshots))
+    if missing_specs:
+        extra = await ledger.list_team_queue_snapshots(
+            missing_specs, limit=_BOARD_QUEUE_LIMIT
         )
-    )
+        if isinstance(prefetched_queues, dict):
+            prefetched_queues.update(extra)
+        else:
+            snapshots = {**snapshots, **extra}
     started_ids = [
         t.task_id for t in candidates if t.status != TaskStatus.QUEUED
     ]
     started_at_map: dict[str, str] = {}
-    if started_ids:
+    if include_started_at and started_ids:
         task_evs = await ledger.list_output_events_for_tasks(
             thread_key, started_ids, include_thread_events=False
         )
@@ -362,6 +361,9 @@ async def build_dispatch_board(
             sender = parent_specs.get(str(task.parent_task_id or ""), "main")
         parsed = parse_dispatch_prompt(task.prompt)
         is_queued = task.status == TaskStatus.QUEUED
+        started_at = ""
+        if not is_queued and include_started_at:
+            started_at = started_at_map.get(task.task_id, task.created_at)
         items.append(
             {
                 "task_id": task.task_id,
@@ -379,11 +381,7 @@ async def build_dispatch_board(
                     for f in parsed["files"][:_FILES_PREVIEW_COUNT]
                 ],
                 "created_at": task.created_at,
-                "started_at": (
-                    ""
-                    if is_queued
-                    else started_at_map.get(task.task_id, task.updated_at)
-                ),
+                "started_at": started_at,
                 "updated_at": task.updated_at,
                 "summary_preview": redact_display_text(
                     str(task.summary or "")[:600]

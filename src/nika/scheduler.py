@@ -1971,6 +1971,7 @@ class NikaScheduler:
             thread_key,
             hidden_specialists=hidden,
             prefetched_queues=prefetched_queues,
+            include_started_at=False,
         )
         await self._emit_state_sync(
             thread_key=thread_key,
