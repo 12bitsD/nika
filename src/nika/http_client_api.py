@@ -36,7 +36,11 @@ from .contracts import (
     TaskKind,
     TaskStatus,
 )
-from .dispatch_view import dispatch_preview, recover_dispatch_brief
+from .dispatch_view import (
+    build_dispatch_board,
+    dispatch_preview,
+    recover_dispatch_brief,
+)
 from .error_view import redact_display_text
 from .events import _clip
 from .fork_ops import (
@@ -116,6 +120,7 @@ def _turn_wire_dict(
     *,
     started: Mapping[str, Any] | None = None,
     parent_specialist: str = "",
+    started_at: str = "",
 ) -> dict[str, Any]:
     limit = 2000 if task.kind == TaskKind.INGRESS else 800
     prompt_truncated = _prompt_is_truncated(task, limit)
@@ -147,6 +152,8 @@ def _turn_wire_dict(
         ),
         "summary_preview": summary,
     }
+    if started_at:
+        out["started_at"] = started_at
     if (
         task.status == TaskStatus.FAILED
         and task.summary in QUEUE_TOMBSTONE_MARKERS
@@ -558,6 +565,21 @@ class ClientThreadApi:
             started_map.update(
                 await self._deps.ledger.get_task_started_map(tk, missing)
             )
+        running_at: dict[str, str] = {}
+        for e in evs:
+            payload = getattr(e, "payload", None)
+            if (
+                getattr(e, "kind", "") == "state_sync"
+                and isinstance(payload, Mapping)
+                and payload.get("state") == "running"
+            ):
+                tid = str(getattr(e, "task_id", "") or "")
+                if tid and tid not in running_at:
+                    running_at[tid] = str(
+                        payload.get("started_at")
+                        or getattr(e, "created_at", "")
+                        or ""
+                    )
         return [
             _turn_wire_dict(
                 t,
@@ -567,6 +589,7 @@ class ClientThreadApi:
                     if t.parent_task_id and t.parent_task_id in by_id
                     else ""
                 ),
+                started_at=running_at.get(t.task_id, ""),
             )
             for t in selected
         ]
@@ -654,6 +677,14 @@ class ClientThreadApi:
         )
         evs, turns, total_turns, has_more = loaded
         execution_mode = await deps.ledger.get_thread_execution_mode(tk)
+        hidden = frozenset(
+            str(k)
+            for k in (packs or {})
+            if is_hidden_specialist(packs, str(k))
+        )
+        board = await build_dispatch_board(
+            deps.ledger, tk, hidden_specialists=hidden
+        )
         return JSONResponse(
             {
                 "events": evs,
@@ -665,6 +696,8 @@ class ClientThreadApi:
                 "has_more_turns": has_more,
                 "execution_mode": execution_mode,
                 "queue_counts": _queue_counts(tasks),
+                "dispatch_tasks": board["dispatch_tasks"],
+                "thread_activity": board["thread_activity"],
             },
             headers=headers,
         )
@@ -737,7 +770,38 @@ class ClientThreadApi:
         }
         if task.kind == TaskKind.DISPATCH:
             payload["dispatch"] = await self._dispatch_detail(task)
+            if task.status == TaskStatus.QUEUED:
+                board = await build_dispatch_board(deps.ledger, tk)
+                for item in board["dispatch_tasks"]:
+                    if item["task_id"] == task_id:
+                        payload["queue_position"] = item["queue_position"]
+                        payload["ahead_count"] = item["ahead_count"]
+                        payload["busy_elsewhere"] = item["busy_elsewhere"]
+                        payload["running_preview"] = item["running_preview"]
+                        break
         return JSONResponse(payload)
+
+    async def get_dispatch_board(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        tk = str(request.path_params["thread_key"])
+        sched_deps = getattr(deps.scheduler, "_deps", None)
+        packs = getattr(sched_deps, "packs", None)
+        hidden = frozenset(
+            str(k)
+            for k in (packs or {})
+            if is_hidden_specialist(packs, str(k))
+        )
+        board = await build_dispatch_board(
+            deps.ledger, tk, hidden_specialists=hidden
+        )
+        return JSONResponse({"ok": True, "thread_key": tk, **board})
 
     async def post_message(self, request: Request) -> Response:
         deps = self._deps
@@ -1586,6 +1650,11 @@ class ClientThreadApi:
             Route(
                 "/api/threads/{thread_key:path}/context",
                 self.get_context,
+                methods=["GET"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/dispatch-board",
+                self.get_dispatch_board,
                 methods=["GET"],
             ),
             Route(

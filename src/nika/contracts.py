@@ -125,6 +125,7 @@ class StateSyncState(StrEnum):
     DECIDED = "decided"
     STEERED = "steered"
     QUEUED = "queued"
+    RUNNING = "running"
     INTERRUPTED = "interrupted"
     ARCHIVED = "archived"
     SWITCHED = "switched"

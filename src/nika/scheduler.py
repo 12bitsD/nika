@@ -17,7 +17,7 @@ import logging
 import re
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, assert_never, cast
 
@@ -70,7 +70,11 @@ from .delivery import (
 from .delivery import (
     SchedulerDeps as SchedulerDeps,
 )
-from .dispatch_view import dispatch_brief_from_request, dispatch_preview
+from .dispatch_view import (
+    build_dispatch_board,
+    dispatch_brief_from_request,
+    dispatch_preview,
+)
 from .error_view import redact_display_text
 from .events import UnifiedPreviewBridge
 from .feishu import LiveStatusCardSession, PreviewProgressBridge
@@ -657,6 +661,9 @@ class NikaScheduler:
             dispatch_full=dispatch_brief_from_request(req, mode=mode),
         )
         position = await self._emit_queued_if_waiting(child, source="dispatch")
+        await self._emit_dispatch_boards_for_specialist(
+            str(spec_id), extra_thread=parent.thread_key
+        )
         self._active_dispatches.setdefault(parent.thread_key, set()).add(
             spec_id.value
         )
@@ -780,6 +787,10 @@ class NikaScheduler:
                 prior.session_id, supersede_task_id=prior.task_id
             )
         self._runs.wake_all()
+        if prior is not None:
+            await self._emit_dispatch_boards_for_specialist(
+                str(prior.specialist), extra_thread=prior.thread_key
+            )
         restore_note = (
             " | running_writes=restore_on_exit" if was_running else ""
         )
@@ -865,6 +876,10 @@ class NikaScheduler:
             )
         )
         await self._emit_task_started(followup)
+        if str(followup.specialist) != SpecialistId.MAIN.value:
+            await self._emit_dispatch_boards_for_specialist(
+                str(followup.specialist), extra_thread=followup.thread_key
+            )
         position = max(2, await self._queue_position(followup))
         await self._emit_state_sync(
             thread_key=envelope.thread_key,
@@ -937,6 +952,10 @@ class NikaScheduler:
                     self._deps.runtime.grant_approval(
                         task.session_id, grant_scope, uses=1
                     )
+                if str(task.specialist) != SpecialistId.MAIN.value:
+                    await self._emit_dispatch_boards_for_specialist(
+                        str(task.specialist), extra_thread=task.thread_key
+                    )
                 self._spawn_runner(task)
                 return IngestOutcome(task.task_id)
             case IngressAction.START_NEW:
@@ -970,6 +989,10 @@ class NikaScheduler:
                             "specialist": str(task.specialist),
                             "queue_position": shown_position,
                         },
+                    )
+                if str(task.specialist) != SpecialistId.MAIN.value:
+                    await self._emit_dispatch_boards_for_specialist(
+                        str(task.specialist), extra_thread=task.thread_key
                     )
                 self._spawn_runner(task)
                 return IngestOutcome(task.task_id, queued=queued_behind)
@@ -1409,6 +1432,34 @@ class NikaScheduler:
             return
         if not await self._deps.ledger.mark_task_running(task.task_id):
             return
+        ui_visible = (
+            task.kind != TaskKind.CONSULT
+            and str(task.specialist) != SpecialistId.MAIN.value
+            and (
+                task.reply_target is None
+                or task.reply_target.kind != ReplyKind.POCKET_CALLBACK
+            )
+        )
+        if ui_visible:
+            running_task = await self._deps.ledger.get_task(task.task_id)
+            started_at = (
+                running_task.updated_at
+                if running_task is not None
+                else task.updated_at
+            )
+            await self._emit_state_sync(
+                thread_key=task.thread_key,
+                task=task,
+                state=StateSyncState.RUNNING,
+                source="runner",
+                detail={
+                    "specialist": str(task.specialist),
+                    "started_at": started_at,
+                },
+            )
+            await self._emit_dispatch_boards_for_specialist(
+                str(task.specialist), extra_thread=task.thread_key
+            )
         bridge = await self._start_task_bridge(task)
         provider = self._provider_for(task)
         from .models import USAGE_LINEAGE
@@ -1482,6 +1533,10 @@ class NikaScheduler:
                 await self._spawn_wish_main_followup(latest)
         finally:
             USAGE_LINEAGE.reset(lineage_token)
+            if ui_visible:
+                await self._emit_dispatch_boards_for_specialist(
+                    str(task.specialist), extra_thread=task.thread_key
+                )
 
     async def _stopped_before_loop(self, task_id: str) -> bool:
         latest = await self._deps.ledger.get_task(task_id)
@@ -1895,6 +1950,84 @@ class NikaScheduler:
                 ),
             )
         )
+
+    async def _emit_dispatch_board(
+        self,
+        thread_key: str,
+        *,
+        specialist: str = "",
+        prefetched_queues: Mapping[str, Sequence[Any]] | None = None,
+    ) -> None:
+        """Push open dispatch tasks + card activity to one thread via SSE."""
+        if self._deps.event_bus is None or not thread_key:
+            return
+        hidden = frozenset(
+            str(key)
+            for key, pack in self._deps.packs.items()
+            if getattr(pack, "hidden", False)
+        )
+        board = await build_dispatch_board(
+            self._deps.ledger,
+            thread_key,
+            hidden_specialists=hidden,
+            prefetched_queues=prefetched_queues,
+        )
+        await self._emit_state_sync(
+            thread_key=thread_key,
+            task=None,
+            state=StateSyncState.QUEUE_UPDATED,
+            source="dispatch_board",
+            detail={
+                "op": "dispatch_board",
+                "specialist": specialist,
+                **board,
+            },
+        )
+
+    async def _emit_dispatch_boards_for_specialist(
+        self, specialist: str, *, extra_thread: str = ""
+    ) -> None:
+        """Single-flight + coalesced board push for one worker specialist."""
+        spec = str(specialist)
+        if self._deps.event_bus is None or spec == SpecialistId.MAIN.value:
+            return
+        inflight: set[str] = getattr(self, "_board_inflight", set())
+        dirty: set[str] = getattr(self, "_board_dirty", set())
+        extra_map: dict[str, set[str]] = getattr(self, "_board_extra", {})
+        self._board_inflight = inflight
+        self._board_dirty = dirty
+        self._board_extra = extra_map
+        if extra_thread:
+            extra_map.setdefault(spec, set()).add(extra_thread)
+        if spec in inflight:
+            dirty.add(spec)
+            return
+        inflight.add(spec)
+        try:
+            while True:
+                # Let synchronous enqueue/settle bursts coalesce into one read.
+                await asyncio.sleep(0)
+                dirty.discard(spec)
+                extra = extra_map.pop(spec, set())
+                snapshots = await self._deps.ledger.list_team_queue_snapshots(
+                    [spec], limit=50
+                )
+                threads = set(extra)
+                threads.update(
+                    snap.task.thread_key for snap in snapshots.get(spec, ())
+                )
+                for tk in sorted(threads):
+                    await self._emit_dispatch_board(
+                        tk,
+                        specialist=spec,
+                        prefetched_queues=snapshots,
+                    )
+                if spec not in dirty:
+                    break
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to emit dispatch board sync: %s", exc)
+        finally:
+            inflight.discard(spec)
 
     async def _emit_task_started(
         self,
@@ -2782,6 +2915,10 @@ class NikaScheduler:
         for sid in {t.session_id for t in open_tasks}:
             await self._runs.cancel_session(sid)
         self._runs.wake_all()
+        for spec in {str(t.specialist) for t in open_tasks}:
+            await self._emit_dispatch_boards_for_specialist(
+                spec, extra_thread=thread_key
+            )
         return True
 
     async def drain(self) -> None:

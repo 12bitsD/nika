@@ -1,6 +1,8 @@
 import { CodePreviewController } from './code_preview.js';
 import { announceStatus, bindInternalAnchors } from './controls.js';
 import { buildBootBanner } from './sidebar.js';
+import { summarizeStepActivity } from './dispatch_card.js';
+import { DispatchBoard } from './dispatch_board.js';
 import { SmartScrollController } from './smart_scroll.js';
 import {
   READING,
@@ -198,8 +200,15 @@ export class FeedView {
     this.feedEl.innerHTML = '';
     this.inner = this.doc.createElement('div');
     this.inner.className = 'feed-inner';
+    this.board?.dispose();
+    this.board = new DispatchBoard(this.doc, {
+      onSwitch: (spec) => this.hooks.onSwitchSpecialist?.(spec),
+      onLocate: (id) => this.locateTurn(id),
+      fetchBoard: () => this.fetchDispatchBoard(),
+    });
     this.bootBanner = buildBootBanner(this.doc, this.hooks.bootStarters());
     this.inner.appendChild(this.bootBanner);
+    this.feedEl.appendChild(this.board.root);
     this.feedEl.appendChild(this.inner);
   }
 
@@ -222,6 +231,50 @@ export class FeedView {
     const view = this.turns.get(taskId);
     if (view?.decidedAt) {
       this.consumeResumeLatch(view);
+    }
+  }
+
+  async fetchDispatchBoard() {
+    const tk = this.hooks.currentThread ? this.hooks.currentThread() : '';
+    if (!tk || typeof this.hooks.api !== 'function') return null;
+    const r = await this.hooks.api(
+      '/api/threads/' + encodeURIComponent(tk) + '/dispatch-board',
+    );
+    if (!r?.ok) return null;
+    return r.json();
+  }
+
+  locateTurn(taskId) {
+    const view = this.turns.get(taskId);
+    if (!view?.dispatchCard) return;
+    view.root.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    view.dispatchCard.root.classList.remove('is-located');
+    void view.dispatchCard.root.offsetWidth;
+    view.dispatchCard.root.classList.add('is-located');
+    clearTimeout(this._locateTimer);
+    this._locateTimer = setTimeout(() => {
+      view.dispatchCard?.root.classList.remove('is-located');
+    }, 1400);
+    this._locateTimer?.unref?.();
+  }
+
+  applyDispatchBoardTasks(list) {
+    this.board?.applyTasks(list);
+    for (const item of list) {
+      const view = this.turns.get(item.task_id);
+      if (!view?.dispatchCard) continue;
+      if (item.status === 'running' && view.dispatchCard.state.status === 'queued') {
+        view.updateDispatch({
+          status: 'running',
+          startedAt: item.started_at || undefined,
+        });
+      }
+      view.dispatchCard.setQueueInfo({
+        queuePosition: item.queue_position || 0,
+        aheadCount: item.ahead_count || 0,
+        busyElsewhere: Boolean(item.busy_elsewhere),
+        runningPreview: item.running_preview || '',
+      });
     }
   }
 
@@ -258,6 +311,7 @@ export class FeedView {
     this.pendingResumeIds.delete(key);
     this.consumeResumeLatch(parent);
     parent.setSpecialist(specialist);
+    parent.syncDispatchProjection?.(this.hooks.activeAgent ? this.hooks.activeAgent() : '');
     if (sessionId && parent.sessionId !== sessionId) {
       parent.sessionId = sessionId;
       parent.root.dataset.sessionId = sessionId;
@@ -321,6 +375,8 @@ export class FeedView {
     }
     view.sessionId = sessionId || '';
     view.root.dataset.sessionId = view.sessionId;
+    const activeAgent = this.hooks.activeAgent ? this.hooks.activeAgent() : '';
+    view.syncDispatchProjection?.(activeAgent);
     view.root.classList.toggle('hidden', !this.isTurnVisible(view));
     this.turns.set(key, view);
     if (key !== SYS_TURN && this.activeTasks.size === 0) {
@@ -352,7 +408,11 @@ export class FeedView {
   isTurnVisible(view) {
     const agent = this.hooks.activeAgent ? this.hooks.activeAgent() : '';
     if (agent) {
-      return (view.spec || 'main') === agent;
+      if ((view.spec || 'main') === agent) {
+        return true;
+      }
+      const sender = view.dispatchCard?.state?.sender || 'main';
+      return Boolean(view.dispatchCard) && sender === agent;
     }
     return this.isSessionVisible(view.sessionId);
   }
@@ -406,7 +466,9 @@ export class FeedView {
     }
     let pending = null;
     let visibleCount = 0;
+    const activeAgent = this.hooks.activeAgent ? this.hooks.activeAgent() : '';
     for (const view of new Set(this.turns.values())) {
+      view.syncDispatchProjection?.(activeAgent);
       const visible = this.isTurnVisible(view);
       view.root.classList.toggle('hidden', !visible);
       if (visible) {
@@ -431,6 +493,7 @@ export class FeedView {
       this.hooks.onApproval(pending);
       this.syncRegenGate();
     }
+    this.board?.setAgent(activeAgent);
     this.hooks.onPromptIndex?.();
   }
 
@@ -570,17 +633,27 @@ export class FeedView {
       this.hooks = live;
       this.replaying = false;
       this.syncLoadMore(meta.hasMoreTurns, meta.onLoadEarlier);
-      this.finishHistory(meta.preserveScroll);
+      this.finishHistory(meta.preserveScroll, meta.dispatchTasks);
     }
   }
 
-  finishHistory(preserveScroll = false) {
+  finishHistory(preserveScroll = false, dispatchTasks = null) {
     const placed = new Set(this.turns.values());
+    const cards = [];
     for (const view of placed) {
       view.steps.flush();
       if (!view.placed) {
         this.placeTurn(view, Number.POSITIVE_INFINITY);
       }
+      if (view.dispatchCard) {
+        cards.push(view.dispatchCard);
+      }
+    }
+    this.board?.seedFromCards(cards);
+    if (Array.isArray(dispatchTasks)) {
+      this.applyDispatchBoardTasks(dispatchTasks);
+    } else if (this.board?.items.size) {
+      this.board.scheduleBoardFetch();
     }
     this.applyFilter();
     this.syncRunning();
@@ -653,12 +726,14 @@ export class FeedView {
           reportStatus: turn.report_status,
           summary: turn.summary_preview,
           createdAt: turn.created_at,
+          startedAt: turn.started_at || '',
           updatedAt: turn.updated_at,
           promptTruncated: turn.prompt_truncated,
           dispatch: turn.dispatch,
         },
         this.dispatchHooks(),
       );
+      this.board?.upsertFromCard(view.dispatchCard);
     } else if (prompt) {
       view.addUserLine(prompt, {
         origin: this.originForKind(turn.kind, turn),
@@ -712,6 +787,7 @@ export class FeedView {
         },
         this.dispatchHooks(),
       );
+      this.board?.upsertFromCard(view.dispatchCard);
     } else if (p.prompt) {
       view.addUserLine(p.prompt, { origin: this.originForKind(p.kind, p) });
     }
@@ -835,16 +911,28 @@ export class FeedView {
     if (view) {
       this.placeTurn(view, ev.seq);
     }
-    if (!this.replaying && ev.kind !== 'text_delta') {
+    const projected = Boolean(
+      view?.root?.classList?.contains?.('is-dispatch-projection'),
+    );
+    if (!this.replaying && ev.kind !== 'text_delta' && !projected) {
       this.applyFilter();
       this.scroller.follow();
+    } else if (!this.replaying && projected && ev.kind !== 'step') {
+      this.applyFilter();
     }
   }
 
   visibleTaskIds(pool) {
+    const agent = this.hooks.activeAgent ? this.hooks.activeAgent() : '';
     return [...pool].filter((id) => {
       const view = this.turns.get(id);
-      return view && this.isTurnVisible(view);
+      if (!view) {
+        return false;
+      }
+      if (agent) {
+        return (view.spec || 'main') === agent;
+      }
+      return this.isSessionVisible(view.sessionId);
     });
   }
 
@@ -916,6 +1004,12 @@ export class FeedView {
     if (Number.isFinite(payload.ttft_ms)) {
       view.recordTtft(Number(payload.step) || 0, payload.ttft_ms);
     }
+    if (view.dispatchCard) {
+      const act = summarizeStepActivity(payload);
+      view.dispatchCard.setActivity(act, ev.created_at);
+      this.board?.upsertFromCard(view.dispatchCard);
+      this.board?.setActivity(ev.task_id, act, ev.created_at);
+    }
     if (view.recordStep(payload, { live: !this.replaying })) {
       this.markActive(ev.task_id, ev.specialist);
     }
@@ -946,7 +1040,12 @@ export class FeedView {
       return;
     }
     this.markActive(ev.task_id, ev.specialist);
-    if (this.isTurnVisible(view)) {
+    if (view.dispatchCard?.state?.status === 'queued') {
+      view.dispatchCard.setActivity('正在生成回复…', ev.created_at);
+      this.board?.upsertFromCard(view.dispatchCard);
+    }
+    const projected = view.root.classList.contains('is-dispatch-projection');
+    if (this.isTurnVisible(view) && !projected) {
       this.frames.schedule(view);
     }
   }
@@ -977,6 +1076,7 @@ export class FeedView {
         summary: view.dispatchCard.state.summary || ev.payload?.text || '',
         updatedAt: ev.created_at,
       });
+      this.board?.upsertFromCard(view.dispatchCard);
     }
     this.settleTurn(view, {
       text: ev.payload?.text || '', terminal: true, finalized: true,
@@ -1014,6 +1114,7 @@ export class FeedView {
         summary: text || view.dispatchCard.state.summary,
         updatedAt: ev.created_at,
       });
+      this.board?.upsertFromCard(view.dispatchCard);
     }
     this.settleTurn(view, { text, label: 'done' });
     view.isBlocked = ev.payload?.report_status === 'blocked';
@@ -1041,6 +1142,7 @@ export class FeedView {
       status: 'need_decision',
       updatedAt: ev.created_at,
     });
+    if (view.dispatchCard) this.board?.upsertFromCard(view.dispatchCard);
     this.settleTurn(view, { text: p.text || '', label: 'waiting' });
     this.activeTasks.delete(ev.task_id);
     this.waitingTasks.add(ev.task_id);
@@ -1053,6 +1155,7 @@ export class FeedView {
     const view = this.ensureEventTurn(ev);
     this.consumeTaskResumeActivity(ev.task_id);
     view.dispatchCard?.update({ status: 'failed', updatedAt: ev.created_at });
+    if (view.dispatchCard) this.board?.upsertFromCard(view.dispatchCard);
     this.settleTurn(view, { label: 'failed', terminal: true });
     view.appendError(p.text || p.error || 'unknown error', {
       retryable: Boolean(p.retryable),
@@ -1114,6 +1217,17 @@ export class FeedView {
               ? cur
               : p.state;
         view.updateDispatch({ status: next });
+      }
+      this.board?.upsertFromCard(view.dispatchCard);
+    }
+    if (isResumedDecision(p) || p.state === 'resumed') {
+      if (view?.dispatchCard) {
+        view.updateDispatch({
+          allowResume: true,
+          status: 'running',
+          reportStatus: '',
+        });
+        this.board?.upsertFromCard(view.dispatchCard);
       }
     }
     if (isResumedDecision(p)) {
@@ -1178,6 +1292,23 @@ export class FeedView {
 
   onStateSync(ev) {
     const p = ev.payload || {};
+    if (p.state === 'queue_updated' && p.op === 'dispatch_board') {
+      const list = Array.isArray(p.dispatch_tasks) ? p.dispatch_tasks : [];
+      this.applyDispatchBoardTasks(list);
+      this.hooks.onThreadActivity?.(p.thread_activity || null);
+      return;
+    }
+    if (p.state === 'running') {
+      const view = this.ensureEventTurn(ev);
+      if (view.dispatchCard) {
+        view.updateDispatch({
+          status: 'running',
+          startedAt: p.started_at || ev.created_at,
+        });
+        this.board?.upsertFromCard(view.dispatchCard);
+      }
+      return;
+    }
     if (p.state === 'queue_updated') {
       if ((p.op === 'deleted' || p.op === 'steered') && p.task_id) {
         this.retiredQueueTasks.add(p.task_id);
