@@ -42,6 +42,8 @@ from nextloop.execute.result_read import with_result_reads
 
 from .contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from .contracts import (
+    QUEUE_DELETED_MARKER,
+    QUEUE_STEERED_MARKER,
     ApprovalScope,
     ControlAction,
     ControlActionKind,
@@ -1004,7 +1006,12 @@ class NikaScheduler:
 
     async def _drain_initial_prompt(self, task: TaskRecord) -> str:
         pack = _lookup_pack(self._deps.packs, task.specialist)
-        base = _expand_mention_prompt(_expand_skill_slash_prompt(task.prompt, pack))
+        raw_prompt = task.prompt
+        if task.kind == TaskKind.INGRESS:
+            latest = await self._deps.ledger.get_task(task.task_id)
+            if latest is not None:
+                raw_prompt = latest.prompt
+        base = _expand_mention_prompt(_expand_skill_slash_prompt(raw_prompt, pack))
         queued = self._runs.pop_steers(task.task_id)
         body = (
             "\n\n".join([base, *(text for _, text in queued)])
@@ -1302,6 +1309,14 @@ class NikaScheduler:
     ) -> None:
         pack = await self._require_task_pack(task)
         if pack is None:
+            return
+        if task.kind != TaskKind.CONSULT and (
+            await self._deps.ledger.has_pending_decision(
+                task.thread_key,
+                str(task.specialist),
+                exclude_task_id=task.task_id,
+            )
+        ):
             return
         if not await self._deps.ledger.mark_task_running(task.task_id):
             return
@@ -2352,7 +2367,7 @@ class NikaScheduler:
             action.target,
             thread_key=action.thread_key,
             specialist=spec,
-            marker="queue_deleted",
+            marker=QUEUE_DELETED_MARKER,
         )
         if retired is None:
             return {
@@ -2379,49 +2394,76 @@ class NikaScheduler:
             active.session_id, tagged, input_id=input_id
         ):
             return True
-        if not is_wish_prompt(active.prompt):
-            if await self._await_loop_activation_steer(
-                active, tagged, input_id
-            ):
-                return True
+        if await self._await_loop_activation_steer(active, tagged, input_id):
+            return True
         return self._runs.buffer_steer(
             active.task_id, input_id=input_id, text=tagged
+        )
+
+    async def _specialist_busy_elsewhere(
+        self, thread_key: str, spec: str
+    ) -> bool:
+        if spec in (SpecialistId.MAIN.value, WISH_SPECIALIST):
+            return False
+        rows = await self._deps.ledger.list_specialist_queue(spec, limit=1)
+        return bool(
+            rows
+            and rows[0].status == TaskStatus.RUNNING
+            and rows[0].thread_key != thread_key
         )
 
     async def _promote_queued_now(
         self, action: ControlAction, queued: TaskRecord
     ) -> dict[str, Any]:
         spec = str(queued.specialist)
-        busy_elsewhere = False
-        if spec != SpecialistId.MAIN.value:
-            rows = await self._deps.ledger.list_specialist_queue(
-                spec, limit=1
-            )
-            busy_elsewhere = bool(
-                rows and rows[0].status == TaskStatus.RUNNING
-            )
+        busy_elsewhere = await self._specialist_busy_elsewhere(
+            action.thread_key, spec
+        )
+        position = await self._queue_position(queued)
         self._runs.ensure_task(queued)
         self._runs.wake_all()
+        waiting = busy_elsewhere or position > 1
         await self._emit_queue_updated(
             action,
             spec,
-            op="queued" if busy_elsewhere else "promoted",
+            op="queued" if waiting else "promoted",
             task_id=queued.task_id,
         )
-        if busy_elsewhere:
-            return {
+        if waiting:
+            res: dict[str, Any] = {
                 "ok": True,
                 "action": "queue_steer",
                 "task_id": queued.task_id,
                 "promoted": False,
-                "reason": "specialist_busy",
+                "reason": "specialist_busy" if busy_elsewhere else "queued",
             }
+            if position > 1:
+                res["position"] = position
+            return res
         return {
             "ok": True,
             "action": "queue_steer",
             "task_id": queued.task_id,
             "promoted": True,
         }
+
+    async def _rollback_claimed_steer(
+        self, action: ControlAction, claimed: TaskRecord
+    ) -> TaskRecord | None:
+        restored = await self._deps.ledger.restore_queued_ingress(
+            claimed.task_id,
+            thread_key=action.thread_key,
+            specialist=str(claimed.specialist),
+            marker=QUEUE_STEERED_MARKER,
+        )
+        if restored is not None:
+            await self._emit_queue_updated(
+                action,
+                str(claimed.specialist),
+                op="restored",
+                task_id=restored.task_id,
+            )
+        return restored
 
     async def _control_queue_steer(
         self, action: ControlAction
@@ -2446,19 +2488,9 @@ class NikaScheduler:
                 "action": "queue_steer",
                 "error": "already_started",
             }
-        open_tasks = await self._deps.ledger.list_open_card_tasks(
-            action.thread_key
-        )
-        awaiting = next(
-            (
-                t for t in open_tasks
-                if str(t.specialist) == spec
-                and t.status == TaskStatus.NEED_DECISION
-                and t.task_id != queued.task_id
-            ),
-            None,
-        )
-        if awaiting is not None:
+        if await self._deps.ledger.has_pending_decision(
+            action.thread_key, spec, exclude_task_id=queued.task_id
+        ):
             return {
                 "ok": False,
                 "action": "queue_steer",
@@ -2469,56 +2501,58 @@ class NikaScheduler:
         )
         if active is None or active.task_id == queued.task_id:
             return await self._promote_queued_now(action, queued)
-        delivered = await self._try_deliver_queue_steer(active, queued)
-        latest = await self._deps.ledger.get_task(queued.task_id)
-        if latest is None or latest.status != TaskStatus.QUEUED:
+        # Claim via atomic CAS BEFORE injecting steer so RunQueue can never
+        # start the queued row concurrently if the active turn settles now.
+        claimed = await self._deps.ledger.supersede_queued_ingress(
+            queued.task_id,
+            thread_key=action.thread_key,
+            specialist=spec,
+            marker=QUEUE_STEERED_MARKER,
+        )
+        if claimed is None:
             return {
                 "ok": False,
                 "action": "queue_steer",
                 "error": "already_started",
             }
+        delivered = await self._try_deliver_queue_steer(active, claimed)
         if not delivered:
             still = await self._deps.ledger.get_task(active.task_id)
+            restored = await self._rollback_claimed_steer(action, claimed)
+            if restored is None:
+                return {
+                    "ok": False,
+                    "action": "queue_steer",
+                    "error": "already_started",
+                }
             if still is None or still.status != TaskStatus.RUNNING:
-                return await self._promote_queued_now(action, latest)
-            self._runs.ensure_task(latest)
+                return await self._promote_queued_now(action, restored)
+            self._runs.ensure_task(restored)
             return {
                 "ok": False,
                 "action": "queue_steer",
                 "error": "turn_busy",
             }
-        retired = await self._deps.ledger.supersede_queued_ingress(
-            latest.task_id,
-            thread_key=action.thread_key,
-            specialist=spec,
-            marker="queue_steered",
-        )
-        if retired is None:
-            return {
-                "ok": False,
-                "action": "queue_steer",
-                "error": "already_started",
-            }
-        self._runs.notify_settled(retired.task_id)
+        self._runs.notify_settled(claimed.task_id)
         await self._emit_state_sync(
             thread_key=action.thread_key,
             task=active,
             state=StateSyncState.STEERED,
             source=action.source,
-            detail={"text": latest.prompt},
+            detail={"text": claimed.prompt},
         )
         await self._emit_queue_updated(
             action,
             spec,
             op="steered",
-            task_id=retired.task_id,
+            task_id=claimed.task_id,
             into_task_id=active.task_id,
         )
         return {
             "ok": True,
             "action": "queue_steer",
             "task_id": active.task_id,
-            "steered_task_id": retired.task_id,
+            "steered_task_id": claimed.task_id,
         }
 
     async def apply_control(self, action: ControlAction) -> dict[str, Any]:

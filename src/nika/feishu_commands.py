@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import Any, Protocol
 
 from .contracts import ControlAction, ControlActionKind
+from .error_view import queue_error_message
 from .ledger_records import display_thread_title
 from .plan_mode import invalidate_plan_cache
 from .progress import SPECIALIST_LABELS, specialist_label
@@ -396,19 +397,18 @@ async def _cmd_queue(
         )
     )
     if not res.get("ok"):
-        err = res.get("error", "")
-        if err == "already_started":
-            return "这条消息已经开始执行了，无法修改队列。"
-        if err == "awaiting_decision":
-            return "当前分身正在等待人工拍板，请先批准或拒绝后再转插话。"
-        return "当前任务暂时无法接收插话，消息仍保留在队列中。"
+        return queue_error_message(str(res.get("error", "")))
     if kind == ControlActionKind.QUEUE_DELETE:
         return f"🗑 已删除队列第 {pos} 条：{_queue_preview(row.prompt, 40)}"
-    if res.get("reason") == "specialist_busy":
-        return (
-            f"⏳ `{focus}` 正忙其他会话，已置顶队列第 {pos} 条，"
-            "当前任务收尾后立即执行。"
-        )
+    reason = str(res.get("reason", ""))
+    if reason in ("specialist_busy", "queued"):
+        qpos = int(res.get("position", pos))
+        if reason == "specialist_busy":
+            return (
+                f"⏳ `{focus}` 正忙其他会话，原队列第 {pos} 条仍在队列中"
+                f"（第 {qpos} 位），空闲后按序执行。"
+            )
+        return f"⏳ 原队列第 {pos} 条按原顺序等待执行（第 {qpos} 位）。"
     if res.get("promoted"):
         return f"🚀 已立即启动队列第 {pos} 条：{_queue_preview(row.prompt, 40)}"
     return f"↳ 已将队列第 {pos} 条转为插话注入当前任务。"

@@ -74,3 +74,19 @@ def humanize_error(raw: str) -> tuple[str, str]:
         head = "💥 这轮跑挂了（详细原因已记入日志），点下方「重试」或回复一句即可重跑。"
     detail = safe.splitlines()[0][:220]
     return f"{head}\n\n> 详情：{detail}", safe
+
+
+_QUEUE_ERROR_TEXTS = {
+    "already_started": "这条消息已经开始执行了，无法修改队列。",
+    "awaiting_decision": "当前分身正在等待人工拍板，请先批准或拒绝后再操作。",
+    "invalid_prompt": "消息内容不能为空或超出长度上限。",
+    "not_queued": "这条消息不在待发队列中。",
+    "turn_busy": "当前任务暂时无法接收插话，消息仍保留在队列中。",
+}
+
+
+def queue_error_message(error: str) -> str:
+    """Map queue control error codes to one shared owner-facing message."""
+    return _QUEUE_ERROR_TEXTS.get(
+        error, "当前任务暂时无法接收插话，消息仍保留在队列中。"
+    )

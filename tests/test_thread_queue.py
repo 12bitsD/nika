@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -274,11 +275,18 @@ async def test_cas_race_runner_vs_queue_mutations_200_rounds(
 async def test_queue_steer_when_buffer_refuses_never_loses_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from support import load_integration_packs
+
     storage = build_ledger_store(tmp_path / "busy.db")
-    deps = make_scheduler_deps(storage, _GateProvider(), NikaToolRuntime())
+    runtime = NikaToolRuntime()
+    provider = _GateProvider()
+    deps = make_scheduler_deps(
+        storage, provider, runtime, packs=load_integration_packs(runtime)
+    )
     sched = NikaScheduler(deps)
     try:
         t1_id = await sched.ingest(_env("ev_b1", "RUNNING_WISH", tk="web:busy"))
+        await asyncio.wait_for(provider.first_started.wait(), timeout=2)
         q = await storage.ledger.accept_ingress(
             _env("ev_bq", "PRECIOUS_QUEUED_MSG", tk="web:busy", mode="queue")
         )
@@ -293,9 +301,6 @@ async def test_queue_steer_when_buffer_refuses_never_loses_message(
         monkeypatch.setattr(sched._loop, "steer", _no_steer)
         monkeypatch.setattr(
             sched._runs, "buffer_steer", lambda *_a, **_k: False
-        )
-        monkeypatch.setattr(
-            "nika.scheduler.is_wish_prompt", lambda _p: True
         )
         res = await sched.apply_control(
             ControlAction(
@@ -312,6 +317,7 @@ async def test_queue_steer_when_buffer_refuses_never_loses_message(
         assert still.status == TaskStatus.QUEUED
         assert still.prompt == "PRECIOUS_QUEUED_MSG"
     finally:
+        provider.gate.set()
         await sched.close()
         await storage.close()
 
@@ -511,7 +517,7 @@ async def test_feishu_queue_slash_parity(tmp_path: Path) -> None:
         await storage.close()
 
 
-async def test_queue_endpoint_redacts_pem_and_bare_tokens(
+async def test_queue_endpoint_returns_raw_prompt_to_owner_only(
     tmp_path: Path,
 ) -> None:
     storage = build_ledger_store(tmp_path / "red24.db")
@@ -553,13 +559,33 @@ async def test_queue_endpoint_redacts_pem_and_bare_tokens(
             transport=httpx.ASGITransport(app=app),
             base_url="http://test.local",
         ) as client:
+            unauth = await client.get(
+                "/api/threads/web:red/queue?specialist=main"
+            )
+            assert unauth.status_code in (401, 403)
+            assert prompt not in unauth.text
+
             client.cookies.set(
                 "nika_session", auth.login("127.0.0.1", "pw").token
             )
             r = await client.get("/api/threads/web:red/queue?specialist=main")
             assert r.status_code == 200
-            for needle in secrets:
-                assert needle not in r.text, needle
+            items = r.json()["items"]
+            assert len(items) == 1
+            assert items[0]["prompt"] == prompt
+            edit = await client.post(
+                "/api/threads/web:red/control",
+                json={
+                    "action": "queue_edit",
+                    "target": items[0]["task_id"],
+                    "specialist": "main",
+                    "text": items[0]["prompt"] + "\nkeep exact secrets",
+                },
+            )
+            assert edit.status_code == 200 and edit.json()["ok"] is True
+            saved = await storage.ledger.get_task(items[0]["task_id"])
+            assert saved is not None
+            assert saved.prompt == prompt + "\nkeep exact secrets"
     finally:
         await sched.close()
         await storage.close()
@@ -659,7 +685,17 @@ async def test_queue_steer_cross_thread_busy_reports_not_promoted(
             "task_id": q.task.task_id,
             "promoted": False,
             "reason": "specialist_busy",
+            "position": 2,
         }
+        reply = await handle_feishu_slash_command(
+            "/queue steer 1",
+            thread_key="web:my_room",
+            actor_id="ou_owner",
+            scheduler=sched,
+            ledger=storage.ledger,
+        )
+        assert reply is not None
+        assert "正忙其他会话" in reply and "已置顶" not in reply
         after = await storage.ledger.get_task(q.task.task_id)
         assert after is not None and after.status == TaskStatus.QUEUED
         provider.gate.set()
@@ -667,5 +703,363 @@ async def test_queue_steer_cross_thread_busy_reports_not_promoted(
         settled = await storage.ledger.get_task(q.task.task_id)
         assert settled is not None and settled.status == TaskStatus.DONE
     finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_queue_mode_on_need_decision_never_auto_approves_or_runs(
+    tmp_path: Path,
+) -> None:
+    """Path A + B: queue mode never clears need_decision and waits for approval."""
+    from nextloop import ToolCall
+    from support import load_integration_packs, register_integration_tools
+
+    from nika.contracts import ApprovalScope
+
+    storage = build_ledger_store(tmp_path / "nd_queue.db")
+    runtime = NikaToolRuntime()
+    register_integration_tools(tmp_path, runtime, storage.store, storage.ledger)
+    t1_started = asyncio.Event()
+    release_t1 = asyncio.Event()
+
+    class _NdProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.prompts: list[str] = []
+
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del attempt, cancel
+            self.calls += 1
+            users = [
+                str(m.content or "")
+                for m in request.messages
+                if m.role == "user"
+            ]
+            self.prompts.append(users[-1] if users else "")
+            if self.calls == 1:
+                t1_started.set()
+                await release_t1.wait()
+                return ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            "nd1",
+                            "report_task",
+                            json.dumps(
+                                {
+                                    "status": "need_decision",
+                                    "summary": (
+                                        "[NEED_DECISION] git_host_push "
+                                        "to origin for 'main' requires "
+                                        "a server-side owner approval "
+                                        "grant after need_decision "
+                                        "confirmation."
+                                    ),
+                                }
+                            ),
+                        ),
+                    ),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            return ModelResponse(content="ok", finish_reason=FinishReason.STOP)
+
+    provider = _NdProvider()
+    deps = make_scheduler_deps(
+        storage, provider, runtime, packs=load_integration_packs(runtime)
+    )
+    sched = NikaScheduler(deps)
+    tk = "web:nd_guard"
+    try:
+        t1 = await sched.ingest(
+            _env("ev_nd_t1", "T1_RUN", tk=tk, specialist="coder")
+        )
+        await asyncio.wait_for(t1_started.wait(), timeout=2)
+        # Path B: queued while T1 is running; T1 then settles as need_decision.
+        q1 = await sched.ingest(
+            _env(
+                "ev_nd_q1",
+                "Q1_WAIT_FOR_APPROVAL",
+                tk=tk,
+                mode="queue",
+                specialist="coder",
+            )
+        )
+        release_t1.set()
+        await asyncio.wait_for(sched.drain(), timeout=3)
+        t1_row = await storage.ledger.get_task(t1)
+        q1_row = await storage.ledger.get_task(q1)
+        assert t1_row is not None and t1_row.status == TaskStatus.NEED_DECISION
+        assert t1_row.pending_approval_scope == ApprovalScope.GIT_HOST_PUSH.value
+        assert q1_row is not None and q1_row.status == TaskStatus.QUEUED
+        assert provider.calls == 1
+        assert (
+            await storage.ledger.get_next_queued_specialist_task("coder") is None
+        )
+
+        # Path A: latest task is need_decision; queue mode must not auto-approve.
+        q2 = await sched.ingest(
+            _env(
+                "ev_nd_q2",
+                "Q2_ALSO_WAIT",
+                tk=tk,
+                mode="queue",
+                specialist="coder",
+            )
+        )
+        t1_after_q2 = await storage.ledger.get_task(t1)
+        q2_row = await storage.ledger.get_task(q2)
+        assert t1_after_q2 is not None
+        assert t1_after_q2.status == TaskStatus.NEED_DECISION
+        assert t1_after_q2.pending_approval_scope == ApprovalScope.GIT_HOST_PUSH.value
+        assert q2_row is not None and q2_row.status == TaskStatus.QUEUED
+        assert provider.calls == 1
+
+        # Another card for the same specialist is NOT blocked by this approval.
+        other = await sched.ingest(
+            _env("ev_nd_other", "OTHER_CARD_OK", tk="web:other_nd", specialist="coder")
+        )
+        await asyncio.wait_for(sched.drain(), timeout=3)
+        other_row = await storage.ledger.get_task(other)
+        assert other_row is not None and other_row.status == TaskStatus.DONE
+        assert (await storage.ledger.get_task(q1)).status == TaskStatus.QUEUED
+
+        # Approving resumes T1 and then drains Q1, Q2 in order.
+        res = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key=tk,
+                source="web",
+                actor_id="web_owner",
+                target=t1,
+                approval_id=t1,
+                decision="approve",
+            )
+        )
+        assert res["ok"] is True
+        await asyncio.wait_for(sched.drain(), timeout=3)
+        settled_q1 = await storage.ledger.get_task(q1)
+        settled_q2 = await storage.ledger.get_task(q2)
+        assert settled_q1 is not None and settled_q1.status == TaskStatus.DONE
+        assert settled_q2 is not None and settled_q2.status == TaskStatus.DONE
+        order_idx = []
+        for marker in ("[Decision from web:", "Q1_WAIT_FOR_APPROVAL", "Q2_ALSO_WAIT"):
+            order_idx.append(
+                next(i for i, ptxt in enumerate(provider.prompts) if ptxt.rstrip().endswith(marker) or (marker.startswith('[Decision') and '\n[Decision from web:' in ptxt))
+            )
+        assert order_idx == sorted(order_idx), provider.prompts
+    finally:
+        release_t1.set()
+        await sched.close()
+        await storage.close()
+
+
+async def test_queue_steer_turn_finish_race_executes_at_most_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If active turn finishes mid-steer, CAS prevents double execution."""
+    storage = build_ledger_store(tmp_path / "race_steer.db")
+    provider = _GateProvider()
+    deps = make_scheduler_deps(storage, provider, NikaToolRuntime())
+    sched = NikaScheduler(deps)
+    tk = "web:steer_race"
+    try:
+        await sched.ingest(_env("ev_sr_t1", "T1_HOLD", tk=tk))
+        await asyncio.wait_for(provider.first_started.wait(), timeout=2)
+        q1 = await sched.ingest(
+            _env("ev_sr_q1", "Q1_STEER_ONCE", tk=tk, mode="queue")
+        )
+        claimed_during_steer: list[str] = []
+
+        async def _finish_then_miss_steer(
+            session_id: str, content: str, *, input_id: str | None = None
+        ) -> bool:
+            # Active turn finishes right here, after queued row was CAS-claimed.
+            provider.gate.set()
+            await asyncio.sleep(0.05)
+            row = await storage.ledger.get_task(q1)
+            assert row is not None
+            claimed_during_steer.append(row.status.value)
+            return False
+
+        async def _no_activation(*_a: Any, **_k: Any) -> bool:
+            return False
+
+        monkeypatch.setattr(sched._loop, "steer", _finish_then_miss_steer)
+        monkeypatch.setattr(sched, "_await_loop_activation_steer", _no_activation)
+        monkeypatch.setattr(
+            sched._runs, "buffer_steer", lambda *_a, **_k: False
+        )
+        res = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.QUEUE_STEER,
+                thread_key=tk,
+                source="web",
+                target=q1,
+                specialist="main",
+            )
+        )
+        assert res["ok"] is True
+        await asyncio.wait_for(sched.drain(), timeout=3)
+        assert claimed_during_steer == [TaskStatus.FAILED.value]
+        # Exactly T1 + Q1 ran once each; Q1 was rolled back and promoted, never
+        # delivered twice.
+        assert provider.turn_count == 1  # gate only consumed by T1
+        seen = "\n".join(u for turn in provider.seen_users for u in turn)
+        assert seen.count("Q1_STEER_ONCE") == 1
+        q1_row = await storage.ledger.get_task(q1)
+        assert q1_row is not None and q1_row.status == TaskStatus.DONE
+    finally:
+        provider.gate.set()
+        await sched.close()
+        await storage.close()
+
+
+async def test_queue_tombstones_use_failed_and_never_hijack_resume_or_retry(
+    tmp_path: Path,
+) -> None:
+    from nika.contracts import QUEUE_DELETED_MARKER, QUEUE_STEERED_MARKER
+    from nika.http_client_api import _turn_wire_dict
+
+    storage = build_ledger_store(tmp_path / "tomb.db")
+    deps = make_scheduler_deps(storage, _GateProvider(), NikaToolRuntime())
+    sched = NikaScheduler(deps)
+    tk = "web:tomb"
+    try:
+        t1 = await sched.ingest(_env("ev_tb_t1", "T1", tk=tk))
+        q_del = await sched.ingest(
+            _env("ev_tb_del", "DEL_ME", tk=tk, mode="queue")
+        )
+        q_st = await sched.ingest(
+            _env("ev_tb_st", "STEER_ME", tk=tk, mode="queue")
+        )
+        res_del = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.QUEUE_DELETE,
+                thread_key=tk,
+                source="web",
+                target=q_del,
+                specialist="main",
+            )
+        )
+        assert res_del["ok"] is True
+        res_st = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.QUEUE_STEER,
+                thread_key=tk,
+                source="web",
+                target=q_st,
+                specialist="main",
+            )
+        )
+        assert res_st["ok"] is True
+        del_row = await storage.ledger.get_task(q_del)
+        st_row = await storage.ledger.get_task(q_st)
+        assert del_row is not None and del_row.status == TaskStatus.FAILED
+        assert del_row.summary == QUEUE_DELETED_MARKER
+        assert st_row is not None and st_row.status == TaskStatus.FAILED
+        assert st_row.summary == QUEUE_STEERED_MARKER
+        assert _turn_wire_dict(del_row)["queue_state"] == QUEUE_DELETED_MARKER
+        assert _turn_wire_dict(st_row)["queue_state"] == QUEUE_STEERED_MARKER
+        assert await storage.ledger.get_latest_interrupted_task(tk) is None
+        assert await storage.ledger.get_latest_failed_task(tk) is None
+
+        await storage.ledger.set_task_status(t1, TaskStatus.INTERRUPTED)
+        real = await storage.ledger.get_latest_interrupted_task(tk)
+        assert real is not None and real.task_id == t1
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_drain_initial_prompt_rereads_latest_edited_ingress(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "toctou.db")
+    deps = make_scheduler_deps(storage, _GateProvider(), NikaToolRuntime())
+    sched = NikaScheduler(deps)
+    tk = "web:toctou"
+    try:
+        decision = await storage.ledger.accept_ingress(
+            _env("ev_tc_1", "STALE_PROMPT", tk=tk, mode="queue")
+        )
+        assert decision.task is not None
+        stale = decision.task
+        ok = await storage.ledger.update_queued_prompt(
+            stale.task_id,
+            thread_key=tk,
+            specialist="main",
+            prompt="FRESH_EDITED_PROMPT",
+        )
+        assert ok is True
+        rendered = await sched._drain_initial_prompt(stale)
+        assert "FRESH_EDITED_PROMPT" in rendered
+        assert "STALE_PROMPT" not in rendered
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_queue_endpoint_reports_specialist_busy_elsewhere(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "busy_flag.db")
+    provider = _GateProvider()
+    deps = make_scheduler_deps(storage, provider, NikaToolRuntime())
+    sched = NikaScheduler(deps)
+    auth = SingleUserAuth.from_plaintext("pw")
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(
+                scheduler=sched,
+                allowlist=frozenset(),
+                transport=RecordedFeishuTransport(),
+            ),
+            auth=auth,
+            scheduler=sched,
+            ledger=storage.ledger,
+            event_bus=deps.event_bus,
+        )
+    )
+    try:
+        await sched.ingest(
+            _env(
+                "ev_bf_1",
+                "OTHER_BUSY",
+                tk="web:other_busy",
+                specialist="coder",
+            )
+        )
+        await asyncio.wait_for(provider.first_started.wait(), timeout=2)
+        await sched.ingest(
+            _env(
+                "ev_bf_2",
+                "WAIT_HERE",
+                tk="web:mine_idle",
+                mode="queue",
+                specialist="coder",
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test.local",
+        ) as client:
+            client.cookies.set(
+                "nika_session", auth.login("127.0.0.1", "pw").token
+            )
+            r = await client.get(
+                "/api/threads/web:mine_idle/queue?specialist=coder"
+            )
+            assert r.status_code == 200
+            data = r.json()
+            assert data["running_task_id"] == ""
+            assert data["specialist_busy"] is True
+            assert data["items"][0]["prompt"] == "WAIT_HERE"
+    finally:
+        provider.gate.set()
         await sched.close()
         await storage.close()

@@ -1158,109 +1158,163 @@ async def test_formal_skill_lifecycle_concrete_refinement(
 # ===========================================================================
 
 
-@dataclass(frozen=True)
-class _QueueItemModelState:
-    """Lifecycle of one queued ingress item across runner and user ops."""
+async def test_formal_thread_queue_item_bfs_invariants(
+    tmp_path: Path,
+) -> None:
+    """Explore queue lifecycle transitions against real SQLite CAS methods."""
+    from nextloop import FinishReason, ModelResponse
+    from support import build_ledger_store, make_scheduler_deps
 
-    # queued | claimed_by_runner | running | edited | deleted | steered | done
-    status: str
-    scheduler_busy: bool
-    specialist: str = "main"
-    runner_entries: int = 0
+    from nika.contracts import (
+        QUEUE_DELETED_MARKER,
+        QUEUE_STEERED_MARKER,
+        IngressEnvelope,
+        IngressSource,
+        ReplyKind,
+        ReplyTarget,
+        TaskStatus,
+    )
+    from nika.scheduler import NikaScheduler
+    from nika.tools import NikaToolRuntime
 
+    class _OkProvider:
+        async def complete(
+            self, request: object, *, attempt: int, cancel: object
+        ) -> ModelResponse:
+            del request, attempt, cancel
+            return ModelResponse(content="ok", finish_reason=FinishReason.STOP)
 
-_QUEUE_OPEN_STATES = ("queued", "edited")
-
-
-def _queue_item_step(
-    st: _QueueItemModelState,
-    action: str,
-    caller_spec: str = "main",
-) -> _QueueItemModelState:
-    is_open = st.status in _QUEUE_OPEN_STATES
-    if action == "runner_claim":
-        if not is_open or st.scheduler_busy:
-            return st
-        return _QueueItemModelState(
-            "claimed_by_runner",
-            True,
-            st.specialist,
-            st.runner_entries,
+    async def _step(
+        tmp_dir: Path,
+        spec: str,
+        busy: bool,
+        history: tuple[str, ...],
+    ) -> tuple[str, str, int, bool]:
+        storage = build_ledger_store(
+            tmp_dir / f"q_{len(history)}_{abs(hash((spec, busy, history)))}.db"
         )
-    if action == "runner_start":
-        if st.status != "claimed_by_runner":
-            return st
-        return _QueueItemModelState(
-            "running", True, st.specialist, st.runner_entries + 1
+        sched = NikaScheduler(
+            make_scheduler_deps(storage, _OkProvider(), NikaToolRuntime())
         )
-    if action == "runner_finish":
-        if st.status != "running":
-            return st
-        return _QueueItemModelState(
-            "done", False, st.specialist, st.runner_entries
-        )
-    if caller_spec != st.specialist:
-        return st
-    if action == "queue_edit":
-        return (
-            _QueueItemModelState(
-                "edited", st.scheduler_busy, st.specialist, st.runner_entries
+        tk = "web:bfs"
+        try:
+            # Seed a resident session without spawning background runners.
+            anchor = await storage.ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id="ev_anchor",
+                    source=IngressSource.WEB,
+                    thread_key=tk,
+                    prompt="anchor",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    requested_specialist=spec,
+                )
             )
-            if is_open
-            else st
-        )
-    if action == "queue_delete":
-        return (
-            _QueueItemModelState(
-                "deleted", st.scheduler_busy, st.specialist, st.runner_entries
+            assert anchor.task is not None
+            if busy:
+                assert await storage.ledger.mark_task_running(anchor.task.task_id)
+            else:
+                await storage.ledger.settle_delivered(
+                    anchor.task.task_id, "fm_a", "done"
+                )
+            q = await storage.ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id="ev_q",
+                    source=IngressSource.WEB,
+                    thread_key=tk,
+                    prompt="Q_BODY",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    requested_specialist=spec,
+                    send_mode="queue",
+                )
             )
-            if is_open
-            else st
-        )
-    if action == "queue_steer":
-        if not is_open:
-            return st
-        if st.scheduler_busy:
-            return _QueueItemModelState(
-                "steered", True, st.specialist, st.runner_entries
+            assert q.task is not None
+            qid = q.task.task_id
+            runs = 0
+            for act, caller in zip(history[0::2], history[1::2], strict=True):
+                row = await storage.ledger.get_task(qid)
+                assert row is not None
+                if act == "runner_claim":
+                    if await storage.ledger.mark_task_running(qid):
+                        runs += 1
+                elif act == "runner_finish":
+                    if row.status == TaskStatus.RUNNING:
+                        await storage.ledger.settle_delivered(qid, f"fm_{len(history)}", "ok")
+                elif act == "queue_edit":
+                    await storage.ledger.update_queued_prompt(
+                        qid, thread_key=tk, specialist=caller, prompt="Q_EDITED"
+                    )
+                elif act == "queue_delete":
+                    await storage.ledger.supersede_queued_ingress(
+                        qid,
+                        thread_key=tk,
+                        specialist=caller,
+                        marker=QUEUE_DELETED_MARKER,
+                    )
+                elif act == "queue_steer":
+                    await storage.ledger.supersede_queued_ingress(
+                        qid,
+                        thread_key=tk,
+                        specialist=caller,
+                        marker=QUEUE_STEERED_MARKER,
+                    )
+                after = await storage.ledger.get_task(qid)
+                assert after is not None
+                assert runs <= 1
+                if after.summary in (QUEUE_DELETED_MARKER, QUEUE_STEERED_MARKER):
+                    assert after.status == TaskStatus.FAILED
+                    assert runs == 0
+                    assert await storage.ledger.get_latest_interrupted_task(tk) is None
+                if after.status != TaskStatus.QUEUED:
+                    assert not await storage.ledger.update_queued_prompt(
+                        qid, thread_key=tk, specialist=spec, prompt="LATE"
+                    )
+                    assert await storage.ledger.supersede_queued_ingress(
+                        qid, thread_key=tk, specialist=spec, marker="x"
+                    ) is None
+                if caller != spec and act.startswith("queue_"):
+                    assert after.prompt == row.prompt
+                    assert after.status == row.status
+                    assert after.summary == row.summary
+            final = await storage.ledger.get_task(qid)
+            assert final is not None
+            nd = await storage.ledger.get_latest_interrupted_task(tk)
+            return (
+                final.status.value,
+                final.summary or ("edited" if final.prompt == "Q_EDITED" else "orig"),
+                runs,
+                nd is not None,
             )
-        return st
-    return st
+        finally:
+            await sched.close()
+            await storage.close()
 
-
-def test_formal_thread_queue_item_bfs_invariants() -> None:
-    """Prove at-most-once entry, running immutability, and role isolation."""
-    total = 0
-    for busy0 in (False, True):
-        for spec in ("main", "coder"):
-            start = _QueueItemModelState("queued", busy0, spec)
-            seen = {start}
-            queue: deque[_QueueItemModelState] = deque([start])
-            while queue:
-                st = queue.popleft()
-                assert st.runner_entries <= 1, st
-                if st.status in ("deleted", "steered"):
-                    assert st.runner_entries == 0, st
-                for action in (
-                    "runner_claim",
-                    "runner_start",
-                    "runner_finish",
-                    "queue_edit",
-                    "queue_delete",
-                    "queue_steer",
-                ):
-                    for caller in ("main", "coder"):
-                        nxt = _queue_item_step(st, action, caller)
-                        assert nxt.runner_entries <= 1
-                        # Immutability once claimed/running/terminal.
-                        is_qop = action.startswith("queue_")
-                        if st.status not in _QUEUE_OPEN_STATES and is_qop:
-                            assert nxt == st
-                        # Cross-specialist operations never mutate the item.
-                        if caller != st.specialist and is_qop:
-                            assert nxt == st
-                        if nxt not in seen:
-                            seen.add(nxt)
-                            queue.append(nxt)
-            total += len(seen)
-    assert total == 20
+    actions = (
+        "runner_claim",
+        "runner_finish",
+        "queue_edit",
+        "queue_delete",
+        "queue_steer",
+    )
+    callers = ("main", "coder")
+    outcomes: set[tuple[str, str, int, bool]] = set()
+    sub_id = 0
+    for spec in ("main", "coder"):
+        for busy in (False, True):
+            seen_states: set[tuple[str, str, int, bool]] = set()
+            work: deque[tuple[str, ...]] = deque([()])
+            while work:
+                hist = work.popleft()
+                sub_id += 1
+                out = await _step(tmp_path / f"s{sub_id}", spec, busy, hist)
+                outcomes.add(out)
+                if out in seen_states or len(hist) >= 8:
+                    continue
+                seen_states.add(out)
+                for act in actions:
+                    for caller in callers:
+                        work.append((*hist, act, caller))
+            assert len(seen_states) >= 4
+    assert sub_id > 50
+    assert all(runs <= 1 for _, _, runs, _ in outcomes)
+    assert any(st == TaskStatus.DONE.value and runs == 1 for st, _, runs, _ in outcomes)
+    assert any(st == TaskStatus.FAILED.value for st, _, _, _ in outcomes)

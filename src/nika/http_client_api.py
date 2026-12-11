@@ -13,6 +13,7 @@ from starlette.routing import Route
 
 from .attachments import AttachmentStore
 from .contracts import (
+    QUEUE_TOMBSTONE_MARKERS,
     ControlAction,
     ControlActionKind,
     IngressEnvelope,
@@ -30,7 +31,6 @@ from .fork_ops import (
     ForkValidationError,
     fork_thread,
 )
-from .error_view import redact_error_text
 from .history_view import (
     HISTORY_TURN_WINDOW,
     load_windowed_events,
@@ -57,6 +57,7 @@ from .webhook_ingress import (
     _read_bounded_body,
     _str_field,
 )
+from .wish_mode import WISH_SPECIALIST
 
 _MAX_CLIENT_JSON_BYTES = 1_048_576
 
@@ -82,8 +83,8 @@ def _turn_wire_dict(task: Any) -> dict[str, Any]:
         "status": task.status.value,
     }
     if (
-        task.status == TaskStatus.INTERRUPTED
-        and task.summary in ("queue_deleted", "queue_steered")
+        task.status == TaskStatus.FAILED
+        and task.summary in QUEUE_TOMBSTONE_MARKERS
     ):
         out["queue_state"] = task.summary
     return out
@@ -784,15 +785,26 @@ class ClientThreadApi:
             spec = (await deps.ledger.get_focus_specialist(tk)) or "main"
         rows = await deps.ledger.list_thread_queue(tk, spec)
         running = await deps.ledger.get_running_specialist_task(tk, spec)
+        busy_elsewhere = False
+        if spec not in ("main", WISH_SPECIALIST):
+            head = await deps.ledger.list_specialist_queue(spec, limit=1)
+            busy_elsewhere = bool(
+                head
+                and head[0].status == TaskStatus.RUNNING
+                and (running is None or head[0].task_id != running.task_id)
+            )
         return JSONResponse(
             {
                 "ok": True,
                 "specialist": spec,
                 "running_task_id": running.task_id if running else "",
+                "specialist_busy": busy_elsewhere,
+                # Authenticated single-user owner view: return the exact raw
+                # prompt so queue_edit never overwrites secrets with "***".
                 "items": [
                     {
                         "task_id": t.task_id,
-                        "prompt": redact_error_text(t.prompt),
+                        "prompt": t.prompt,
                         "created_at": t.created_at,
                         "position": idx,
                     }
