@@ -7,7 +7,7 @@
   <p>
     <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+">
     <img src="https://img.shields.io/badge/版本-0.2.0-5f5b54?style=flat-square" alt="Version 0.2.0">
-    <img src="https://img.shields.io/badge/平台-macOS%20%C2%B7%20Linux-5f5b54?style=flat-square" alt="macOS and Linux">
+    <img src="https://img.shields.io/badge/平台-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-5f5b54?style=flat-square" alt="macOS, Linux and Windows">
     <a href="https://github.com/12bitsD/nika/blob/main/LICENSE"><img src="https://img.shields.io/badge/开源协议-MIT-2e7d4f?style=flat-square" alt="MIT License"></a>
   </p>
   <p>
@@ -147,6 +147,30 @@ nika serve
 
 ```sh
 ssh -L 8787:127.0.0.1:8787 用户名@服务器地址
+```
+
+## Windows 桌面版
+
+桌面版使用 Electron 嵌入完整的 Nika Runtime 和网页工作台，不单独实现或裁剪功能。它自动启动或连接本机后端，继续读取 `~/.nika` 中的配置、密钥、会话和记忆；关闭窗口时会等待由它启动的后端退出。
+
+先按快速开始创建 `.venv`，再安装 Node.js 22+ 和打包工具：
+
+```powershell
+.venv\Scripts\python.exe -m pip install pyinstaller==6.22.3
+cd desktop
+npm install
+```
+
+开发模式使用项目里的 `.venv`：
+
+```powershell
+npm start
+```
+
+生成自带 Runtime 的 Windows 安装包与便携版，产物位于 `desktop/dist/`：
+
+```powershell
+npm run dist
 ```
 
 ## 接入更多能力

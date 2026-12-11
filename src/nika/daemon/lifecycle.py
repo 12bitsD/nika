@@ -84,12 +84,17 @@ class ServeSpec:
 async def _wait_stop_signal() -> None:
     stop_ev = asyncio.Event()
     loop = asyncio.get_running_loop()
+    registered: list[signal.Signals] = []
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop_ev.set)
+        try:
+            loop.add_signal_handler(sig, stop_ev.set)
+        except NotImplementedError:
+            continue
+        registered.append(sig)
     try:
         await stop_ev.wait()
     finally:
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        for sig in registered:
             loop.remove_signal_handler(sig)
 
 
@@ -220,8 +225,9 @@ def _track_replaced_provider(
 async def _stop_serve_background(
     resources: _ServeResources, loop: asyncio.AbstractEventLoop
 ) -> None:
-    if resources.hup_registered:
-        loop.remove_signal_handler(signal.SIGHUP)
+    sighup = getattr(signal, "SIGHUP", None)
+    if resources.hup_registered and sighup is not None:
+        loop.remove_signal_handler(sighup)
     bg_all = (
         resources.poll_task,
         resources.watch_settle_task,
@@ -230,11 +236,7 @@ async def _stop_serve_background(
     for bg in bg_all:
         if bg is not None:
             bg.cancel()
-    bg_tasks = [
-        t
-        for t in bg_all
-        if t is not None
-    ]
+    bg_tasks = [t for t in bg_all if t is not None]
     if bg_tasks:
         await asyncio.gather(*bg_tasks, return_exceptions=True)
     if resources.ws_bridge is not None:
@@ -790,8 +792,12 @@ async def serve_async(
                 workspace_roots=cfg.workspace.roots,
             )
             listener.start()
-            loop.add_signal_handler(signal.SIGHUP, _reload_config)
-            hup_registered = True
+            if hasattr(signal, "SIGHUP"):
+                try:
+                    loop.add_signal_handler(signal.SIGHUP, _reload_config)
+                    hup_registered = True
+                except NotImplementedError:
+                    logger.warning("SIGHUP reload is unavailable on this platform")
             await sched.recover()
             await watch_runner.recover_watches()
             bound = await server.start(spec.host, spec.port)

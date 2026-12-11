@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -132,11 +133,14 @@ async def collect_watch_facts(
     )
     cwd_raw = str(watch.check_spec.get("cwd") or "").strip()
     cwd = Path(cwd_raw) if cwd_raw else None
+    check_env = _check_env(env if env is not None else os.environ)
+    if os.name == "nt" and argv[0].lower() in ("python", "python3", "python3.exe"):
+        argv[0] = shutil.which("python", path=check_env["PATH"]) or argv[0]
     try:
         res = await run_bounded_process(
             argv,
             cwd=cwd,
-            env=_check_env(env if env is not None else os.environ),
+            env=check_env,
             max_seconds=timeout,
             max_output_bytes=_CHECK_MAX_BYTES,
         )

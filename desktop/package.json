@@ -1,0 +1,60 @@
+{
+  "name": "nika-desktop",
+  "version": "0.2.0",
+  "private": true,
+  "author": "Nika contributors",
+  "description": "Nika desktop application with the complete Nika runtime and web interface",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "smoke": "electron . --smoke-test",
+    "build:runtime": "..\\.venv\\Scripts\\python.exe -m PyInstaller nika-runtime.spec --clean --noconfirm --distpath runtime --workpath build/pyi",
+    "dist": "npm run build:runtime && electron-builder --win nsis portable",
+    "dist:dir": "npm run build:runtime && electron-builder --dir"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0"
+  },
+  "overrides": {
+    "tar": "8.1.7"
+  },
+  "build": {
+    "appId": "com.nika.desktop",
+    "productName": "Nika",
+    "asar": true,
+    "files": [
+      "main.js",
+      "preload.js",
+      "loading.html",
+      "assets/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "runtime/nika-runtime",
+        "to": "nika-runtime"
+      }
+    ],
+    "directories": {
+      "output": "dist"
+    },
+    "win": {
+      "icon": "assets/icon.png",
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Nika",
+      "artifactName": "Nika-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Nika-Portable-${version}.${ext}"
+    }
+  }
+}
