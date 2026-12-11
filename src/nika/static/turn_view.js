@@ -1,3 +1,4 @@
+import { DispatchCard } from './dispatch_card.js';
 import { TurnSteps } from './steps.js';
 import { MarkdownStreamView } from './stream_markdown.js';
 
@@ -53,6 +54,15 @@ export class TurnView {
     if (badge) {
       badge.textContent = specialist;
     }
+    this.dispatchCard?.update({ specialist });
+  }
+
+  updateDispatch(meta, hooks) {
+    if (!this.dispatchCard) {
+      this.dispatchCard = new DispatchCard(this.doc, hooks || {});
+      this.root.insertBefore(this.dispatchCard.root, this.steps.box);
+    }
+    this.dispatchCard.update({ specialist: this.spec, ...meta });
   }
 
   setCreatedAt(ts) {

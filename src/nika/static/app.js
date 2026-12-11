@@ -10,7 +10,7 @@ import {
   byId,
   postControl,
   showApprovalUi,
-  threadFromHash,
+  threadFromHash, copyText,
 } from './controls.js';
 import { FindBar } from './find_bar.js';
 import { hydrateIcons, setIconText } from './icons.js';
@@ -105,6 +105,12 @@ class NikaApp {
       activeAgent: () => this.agentBar.focus,
       activeSession: () => this.agentBar.activeSessionId(),
       onQueueEvent: (ev) => this.queueBar?.onEvent(ev),
+      api: (url, opt) => this.api(url, opt),
+      currentThread: () => this.nav.curThread,
+      onSwitchSpecialist: (spec) => this.agentBar?.switchTo(spec),
+      onFileChip: (file) => {
+        void copyText(this.doc, file);
+      },
     });
     this.promptNav = new PromptNavigator(
       doc,

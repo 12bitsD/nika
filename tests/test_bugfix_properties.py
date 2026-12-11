@@ -944,3 +944,114 @@ def test_prop_skill_malicious_archives_and_paths_never_escape(
             accepted = False
         if any(ch in candidate for ch in ("/", "\\", " ", "\n", "\x00", "..")):
             assert not accepted
+
+
+# ---------------------------------------------------------------------------
+
+
+def test_prop_clip_utf8_bounded_and_redaction_idempotent() -> None:
+    """Random Unicode/secret mixes clip in byte cap and redact idempotently."""
+    from nika.error_view import redact_display_text
+    from nika.events import _clip
+
+    rng = random.Random(141516)
+    alphabet = string.ascii_letters + string.digits + " \n\t=:\"'&?#你好🦆"
+    for _ in range(60):
+        token_tail = _rand_str(
+            rng, string.ascii_letters + "0123456789", 20, 32
+        )
+        secret = "sk-" + token_tail
+        text = (
+            _rand_str(rng, alphabet, 0, 3000)
+            + f' OPENAI_API_KEY="{secret}" '
+            + _rand_str(rng, alphabet, 0, 6000)
+        )
+        cap = rng.choice([256, 1024, 2048, 8192])
+        clipped, _, total = _clip(text, cap)
+        assert total == len(text)
+        assert len(clipped.encode("utf-8")) <= cap
+        assert "\ufffd" not in clipped
+        assert secret not in clipped
+        once = redact_display_text(text)
+        assert redact_display_text(once) == once
+        assert secret not in once
+
+
+def test_prop_edit_metadata_matches_unified_diff_exactly() -> None:
+    """Random (old, new) files produce exact +/- line counts vs difflib."""
+    import difflib
+
+    from nika.workspace import _edit_metadata
+
+    rng = random.Random(1516)
+    vocab = ["alpha", "beta", "你好", "", "x = 1", "  indented", "🦆"]
+    for idx in range(60):
+        n_old = rng.randint(0, 40)
+        old_lines = [rng.choice(vocab) for _ in range(n_old)]
+        new_lines = list(old_lines)
+        for _ in range(rng.randint(1, 12)):
+            op = rng.choice(["insert", "delete", "replace"])
+            pos = rng.randint(0, len(new_lines))
+            if op == "insert":
+                new_lines.insert(pos, rng.choice(vocab))
+            elif op == "delete" and new_lines:
+                new_lines.pop(min(pos, len(new_lines) - 1))
+            elif new_lines:
+                new_lines[min(pos, len(new_lines) - 1)] = rng.choice(vocab)
+        eol = "\r\n" if idx % 3 == 0 else "\n"
+        old_end = eol if idx % 2 == 0 and old_lines else ""
+        before = eol.join(old_lines) + old_end
+        new_end = eol if idx % 4 != 0 and new_lines else ""
+        after = eol.join(new_lines) + new_end
+        meta = _edit_metadata(Path(f"f{idx}.txt"), before, after)
+        added = removed = 0
+        for line in difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile="a/x",
+            tofile="b/x",
+            n=3,
+        ):
+            if line.startswith("+++") or line.startswith("---"):
+                continue
+            if line.startswith("+"):
+                added += 1
+            elif line.startswith("-"):
+                removed += 1
+        assert meta["added_lines"] == added
+        assert meta["removed_lines"] == removed
+        assert meta["stats_truncated"] is False
+
+
+def test_prop_dispatch_tail_parse_roundtrip() -> None:
+    """PeerMessageRequest.render_prompt() tail parsing roundtrips cleanly."""
+    from nika.contracts import PeerMessageRequest, SpecialistId
+    from nika.dispatch_view import dispatch_preview, parse_dispatch_prompt
+
+    rng = random.Random(1414)
+    safe_alpha = string.ascii_letters + string.digits + " _-./:,\n你好"
+    for _ in range(60):
+        goal = _rand_str(rng, safe_alpha, 1, 400).strip() or "goal"
+        files = tuple(
+            f"src/{_rand_str(rng, string.ascii_lowercase, 3, 10)}.py"
+            for _ in range(rng.randint(0, 5))
+        )
+        cons = _rand_str(rng, safe_alpha, 0, 200).strip()
+        acc = _rand_str(rng, safe_alpha, 0, 200).strip()
+        wait = rng.choice([True, False])
+        req = PeerMessageRequest(
+            specialist=SpecialistId.CODER,
+            message=goal,
+            files=files,
+            constraints=cons,
+            acceptance=acc,
+            wait=wait,
+        )
+        parsed = parse_dispatch_prompt(req.render_prompt())
+        assert parsed["goal"] == req.message
+        assert parsed["files"] == list(req.files)
+        assert parsed["constraints"] == req.constraints
+        assert parsed["acceptance"] == req.acceptance
+        prev = dispatch_preview(req)
+        assert prev["mode"] == ("sync" if wait else "async")
+        assert prev["goal"] == req.message

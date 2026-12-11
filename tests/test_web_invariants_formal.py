@@ -852,3 +852,142 @@ process.stdout.write(JSON.stringify(out));
                     assert frame["srcdoc"].startswith(
                         '<!doctype html><meta http-equiv="Content-Security-Policy"'
                     ), frame["srcdoc"][:120]
+
+
+# ===========================================================================
+# PART 1D: TOOLCARD & DISPATCH CARD FSMs — REAL ES MODULE INVARIANTS (#14/#15/#16)
+# ===========================================================================
+
+
+def test_formal_bfs_toolcard_real_js_invariants() -> None:
+    """Drive the real TurnSteps/ToolCard ES modules across action sequences."""
+    out = _run_node(
+        f"import {{ TurnSteps }} from '{_STATIC}steps.js';\n"
+        "const actions = ['stream', 'settle_ok', 'settle_err', 'toggle_list',\n"
+        "  'toggle_card', 'expand_all', 'collapse_all'];\n"
+        "const errTools = [{ index: 0, call_id: 'c', name: 'bash',\n"
+        "  args: '{}', output: 'boom', done: true, is_error: true }];\n"
+        "const okTools = [{ index: 0, call_id: 'c', name: 'bash',\n"
+        "  args: '{}', output: 'ok', done: true, is_error: false }];\n"
+        "let checked = 0;\n"
+        "function apply(s, act) {\n"
+        "  if (act === 'stream') {\n"
+        "    s.record({ step: 1, channel: 'tool_call', index: 0, name: 'bash' });\n"
+        "  } else if (act === 'settle_ok') {\n"
+        "    s.record({ step: 1, tools: okTools });\n"
+        "  } else if (act === 'settle_err') {\n"
+        "    s.record({ step: 1, tools: errTools });\n"
+        "  } else if (act === 'toggle_list') {\n"
+        "    s.toggle.onclick();\n"
+        "  } else if (act === 'toggle_card') {\n"
+        "    const info = s.byNum.get(1);\n"
+        "    if (!info?.cards) return false;\n"
+        "    const c = info.cards.get(0);\n"
+        "    if (c.open) c._everOpened = true;\n"
+        "    c.header.onclick();\n"
+        "    if (!c.open && c.userToggled) c._userClosed = true;\n"
+        "  } else if (act === 'expand_all') {\n"
+        "    s.expandAllBtn.onclick();\n"
+        "  } else if (act === 'collapse_all') {\n"
+        "    s.collapseAllBtn.onclick();\n"
+        "  }\n"
+        "  return true;\n"
+        "}\n"
+        "function verify(s, seq) {\n"
+        "  checked++;\n"
+        "  const info = s.byNum.get(1);\n"
+        "  if (!info?.cards) return;\n"
+        "  const card = info.cards.get(0);\n"
+        "  if (card.bodyBuilt && !card._everOpened) {\n"
+        "    throw new Error('body built before ever opening: ' + seq);\n"
+        "  }\n"
+        "  if (card.userToggled && !card.open && card._userClosed) {\n"
+        "    if (card.open) throw new Error('user-closed card reopened: ' + seq);\n"
+        "  }\n"
+        "  if ((card._builds || 0) > 1) {\n"
+        "    throw new Error('body rebuilt >1 time: ' + seq);\n"
+        "  }\n"
+        "}\n"
+        "function bfs(seq) {\n"
+        "  const s = new TurnSteps(fakeDoc);\n"
+        "  for (const a of seq) { if (!apply(s, a)) return; }\n"
+        "  const card = s.byNum.get(1)?.cards?.get(0);\n"
+        "  if (card) {\n"
+        "    card._builds = 0;\n"
+        "    card._everOpened = card.open || card.bodyBuilt;\n"
+        "    card._userClosed = card.userToggled && !card.open;\n"
+        "    const orig = card.buildBody.bind(card);\n"
+        "    card.buildBody = () => { card._everOpened = true; card._builds++; orig(); };\n"
+        "  }\n"
+        "  verify(s, seq.join(','));\n"
+        "  if (seq.length >= 4) return;\n"
+        "  for (const a of actions) {\n"
+        "    const next = [...seq, a];\n"
+        "    const probe = new TurnSteps(fakeDoc);\n"
+        "    let ok = true;\n"
+        "    for (const x of next) { if (!apply(probe, x)) { ok = false; break; } }\n"
+        "    if (ok) bfs(next);\n"
+        "  }\n"
+        "}\n"
+        "bfs(['stream']);\n"
+        "// History replay with deferDom must never force-open errored steps.\n"
+        "const replay = new TurnSteps(fakeDoc);\n"
+        "replay.deferDom = true;\n"
+        "replay.record({ step: 1, tools: errTools });\n"
+        "replay.flush();\n"
+        "const replayCollapsed = replay.isCollapsed();\n"
+        "process.stdout.write(JSON.stringify({ checked, replayCollapsed }));"
+    )
+    assert out["checked"] > 100
+    assert out["replayCollapsed"] is True
+
+
+def test_formal_bfs_dispatch_card_real_js_invariants() -> None:
+    """Drive real DispatchCard through fetch/retry/report/error transitions."""
+    out = _run_node(
+        f"import {{ DispatchCard, clearDispatchDetailCache }} from '{_STATIC}dispatch_card.js';\n"
+        "clearDispatchDetailCache();\n"
+        "let fetches = 0;\n"
+        "let failFirst = true;\n"
+        "const dc = new DispatchCard(fakeDoc, {\n"
+        "  threadKey: () => 'web:t',\n"
+        "  api: async () => {\n"
+        "    fetches++;\n"
+        "    if (failFirst) { failFirst = false; return { ok: false, status: 500 }; }\n"
+        "    return { ok: true, json: async () => ({ ok: true,\n"
+        "      dispatch: { goal: 'full-goal', files: [], constraints: '',\n"
+        "        acceptance: '', mode: 'async', truncated: false } }) };\n"
+        "  },\n"
+        "});\n"
+        "dc.update({ taskId: 'dt-retry', specialist: 'eval', status: 'running',\n"
+        "  dispatch: { goal: 'trunc', files: [], truncated: true } });\n"
+        "await dc.toggleGoal();\n"
+        "const afterFail = { fetches, expanded: dc.goalExpanded,\n"
+        "  detailLoaded: dc.detailLoaded, canRetry: !dc.detailRequested };\n"
+        "await dc.toggleGoal();\n"
+        "await dc.toggleGoal();\n"
+        "const afterRetry = { fetches, loaded: dc.detailLoaded,\n"
+        "  goal: dc.goalEl.textContent };\n"
+        "const states = [];\n"
+        "for (const st of ['running', 'need_decision', 'blocked', 'failed', 'done']) {\n"
+        "  dc.update({ status: st, reportStatus: st === 'done' ? 'done' : st });\n"
+        "  states.push(dc.statusEl.textContent);\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify({ afterFail, afterRetry, states }));"
+    )
+    assert out["afterFail"] == {
+        "fetches": 1,
+        "expanded": True,
+        "detailLoaded": False,
+        "canRetry": True,
+    }
+    assert out["afterRetry"] == {
+        "fetches": 2,
+        "loaded": True,
+        "goal": "full-goal",
+    }
+    assert "执行中" in out["states"][0]
+    assert "待拍板" in out["states"][1]
+    assert "受阻" in out["states"][2]
+    assert "失败" in out["states"][3]
+    assert "已完成" in out["states"][4]

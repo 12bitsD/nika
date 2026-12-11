@@ -2618,6 +2618,41 @@ class NikaLedger:
 
         return await self._read_fast(_read)
 
+    async def get_task_started_map(
+        self, thread_key: str, task_ids: Sequence[str] = ()
+    ) -> dict[str, dict[str, Any]]:
+        """Read persisted task_started payloads via (thread_key, task_id, seq)."""
+
+        def _read(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+            out: dict[str, dict[str, Any]] = {}
+            if task_ids:
+                keys = list(dict.fromkeys(k for k in task_ids if k))
+                marks = ",".join("?" for _ in keys)
+                if not keys:
+                    return out
+                rows = conn.execute(
+                    "SELECT task_id, payload_json FROM output_events "
+                    f"WHERE thread_key = ? AND kind = 'task_started' "
+                    f"AND task_id IN ({marks}) ORDER BY seq ASC",
+                    (thread_key, *keys),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT task_id, payload_json FROM output_events "
+                    "WHERE thread_key = ? AND kind = 'task_started' "
+                    "ORDER BY seq ASC",
+                    (thread_key,),
+                ).fetchall()
+            for r in rows:
+                tid = str(r["task_id"])
+                if tid not in out:
+                    data = json.loads(str(r["payload_json"]))
+                    if isinstance(data, dict):
+                        out[tid] = data
+            return out
+
+        return await self._read_fast(_read)
+
     async def list_output_events_for_tasks(
         self,
         thread_key: str,
