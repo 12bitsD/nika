@@ -185,6 +185,8 @@ export class DispatchCard {
       promptTruncated: false,
       createdAt: '',
       startedAt: '',
+      pausedAt: '',
+      pausedMs: 0,
       updatedAt: '',
       finishedAt: '',
       summary: '',
@@ -331,12 +333,42 @@ export class DispatchCard {
           (prevStatus !== 'running' ? new Date().toISOString() : '');
       }
     }
+    if (nextStatus === 'need_decision' && prevStatus !== 'need_decision') {
+      next.pausedAt =
+        patch.pausedAt ||
+        patch.updatedAt ||
+        next.updatedAt ||
+        new Date().toISOString();
+    }
+    if (prevStatus === 'need_decision' && nextStatus === 'running') {
+      const pausedStart = Date.parse(this.state.pausedAt || '');
+      const resumedAt = Date.parse(
+        patch.resumedAt || patch.updatedAt || new Date().toISOString(),
+      );
+      if (Number.isFinite(pausedStart) && Number.isFinite(resumedAt)) {
+        next.pausedMs =
+          (Number(this.state.pausedMs) || 0) +
+          Math.max(0, resumedAt - pausedStart);
+      }
+      next.pausedAt = '';
+      if (patch.startedAt === undefined) {
+        next.startedAt = this.state.startedAt;
+      }
+    }
     if (TERMINAL.has(nextStatus) && !TERMINAL.has(prevStatus)) {
       next.finishedAt =
         patch.finishedAt ||
         patch.updatedAt ||
         next.updatedAt ||
         new Date().toISOString();
+      const pausedStart = Date.parse(this.state.pausedAt || '');
+      const finished = Date.parse(next.finishedAt);
+      if (Number.isFinite(pausedStart) && Number.isFinite(finished)) {
+        next.pausedMs =
+          (Number(this.state.pausedMs) || 0) +
+          Math.max(0, finished - pausedStart);
+      }
+      next.pausedAt = '';
     }
     next.status = nextStatus;
     this.state = next;
@@ -410,8 +442,10 @@ export class DispatchCard {
   }
 
   renderDuration(now = Date.now()) {
-    const { status, reportStatus, createdAt, startedAt, updatedAt, finishedAt } =
-      this.state;
+    const {
+      status, reportStatus, createdAt, startedAt, updatedAt, finishedAt,
+    } = this.state;
+    const pausedMs = Number(this.state.pausedMs) || 0;
     const key = normalizeDispatchStatus(status, reportStatus);
     if (key === 'queued') {
       this.durationEl.textContent = '—';
@@ -433,7 +467,9 @@ export class DispatchCard {
         this.durationEl.textContent = '—';
         return;
       }
-      this.durationEl.textContent = formatDispatchElapsed(end - start);
+      this.durationEl.textContent = formatDispatchElapsed(
+        Math.max(0, end - start - pausedMs),
+      );
       this.durationEl.title = startedAt
         ? '实际执行耗时（不含排队）'
         : '任务总耗时';
@@ -441,14 +477,16 @@ export class DispatchCard {
     }
     if (key === 'running') {
       registerDispatchTicker(this._tick);
-      this.durationEl.textContent = formatDispatchElapsed(now - start);
+      this.durationEl.textContent = formatDispatchElapsed(
+        Math.max(0, now - start - pausedMs),
+      );
       this.durationEl.title = '已执行时长';
     } else {
       unregisterDispatchTicker(this._tick);
-      const end = Date.parse(updatedAt);
+      const end = Date.parse(this.state.pausedAt || updatedAt);
       this.durationEl.textContent = Number.isFinite(end)
-        ? formatDispatchElapsed(end - start)
-        : formatDispatchElapsed(now - start);
+        ? formatDispatchElapsed(Math.max(0, end - start - pausedMs))
+        : formatDispatchElapsed(Math.max(0, now - start - pausedMs));
     }
   }
 

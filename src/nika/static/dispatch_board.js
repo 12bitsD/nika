@@ -8,8 +8,7 @@ import {
 const STATUS_ORDER = Object.freeze({
   running: 0,
   need_decision: 1,
-  blocked: 2,
-  queued: 3,
+  queued: 2,
 });
 
 const ROW_LABELS = Object.freeze({
@@ -88,6 +87,8 @@ export class DispatchBoard {
           mode: s.mode || '',
           title: String(s.goal || '').replace(/\s+/g, ' ').slice(0, 120),
           started_at: s.startedAt || '',
+          paused_ms: Number(s.pausedMs) || 0,
+          paused_at: s.pausedAt || '',
           created_at: s.createdAt || '',
           queue_position: s.queuePosition || 0,
           ahead_count: s.aheadCount || 0,
@@ -117,6 +118,8 @@ export class DispatchBoard {
         mode: raw.mode || '',
         title: String(raw.title || '').replace(/\s+/g, ' ').slice(0, 120),
         started_at: raw.started_at || prior?.started_at || '',
+        paused_ms: Number(prior?.paused_ms) || 0,
+        paused_at: key === 'need_decision' ? prior?.paused_at || '' : '',
         created_at: raw.created_at || prior?.created_at || '',
         queue_position: Number(raw.queue_position) || 0,
         ahead_count: Number(raw.ahead_count) || 0,
@@ -130,6 +133,7 @@ export class DispatchBoard {
   }
 
   upsertFromCard(card) {
+    this.epoch += 1;
     const s = card?.state;
     if (!s?.taskId || !s.specialist) return;
     const key = normalizeDispatchStatus(s.status, s.reportStatus);
@@ -150,6 +154,8 @@ export class DispatchBoard {
         prior?.title ||
         '',
       started_at: s.startedAt || prior?.started_at || '',
+      paused_ms: Number(s.pausedMs ?? prior?.paused_ms) || 0,
+      paused_at: key === 'need_decision' ? s.pausedAt || prior?.paused_at || '' : '',
       created_at: s.createdAt || prior?.created_at || '',
       queue_position: s.queuePosition || prior?.queue_position || 0,
       ahead_count: s.aheadCount || prior?.aheadCount || 0,
@@ -161,6 +167,7 @@ export class DispatchBoard {
   }
 
   setActivity(taskId, text, nowIso = '') {
+    this.epoch += 1;
     const item = this.items.get(taskId);
     if (!item) return;
     if (item.status === 'queued') {
@@ -223,7 +230,7 @@ export class DispatchBoard {
     for (const it of this.visibleItems()) {
       if (it.status === 'running') counts.running += 1;
       else if (it.status === 'queued') counts.queued += 1;
-      else counts.waiting += 1;
+      else if (it.status === 'need_decision') counts.waiting += 1;
     }
     const parts = [];
     if (counts.running) parts.push(`${counts.running} 执行中`);
@@ -282,7 +289,10 @@ export class DispatchBoard {
       if (item.status === 'running') {
         hasRunning = true;
         const start = parseTime(item.started_at);
-        row.dur.textContent = start ? formatDispatchElapsed(now - start) : '…';
+        const paused = Number(item.paused_ms) || 0;
+        row.dur.textContent = start
+          ? formatDispatchElapsed(Math.max(0, now - start - paused))
+          : '…';
       } else {
         row.dur.textContent = '';
       }

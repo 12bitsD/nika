@@ -10,7 +10,7 @@ from support import REPO_ROOT
 from support import STATIC_URI as _STATIC
 from support import run_web_module as _run_node
 
-from nika.contracts import SpecialistId, TaskKind, TaskStatus
+from nika.contracts import ReportStatus, SpecialistId, TaskKind, TaskStatus
 from nika.db import NikaLedger
 from nika.dispatch_view import build_dispatch_board
 from nika.ledger_records import ChildTaskSpec
@@ -542,3 +542,252 @@ async def test_partial_prefetched_queue_does_not_wipe_other_specialist_ranks(
         assert by_id["coder"]["busy_elsewhere"] is True
     finally:
         await ledger.close()
+
+
+def test_inflight_http_snapshot_cannot_revive_done_and_syncs_queue() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const pending = [];\n"
+        "const api = () => new Promise((res) => {\n"
+        "  pending.push((data) => res({ ok: true, json: async () => data }));\n"
+        "});\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  currentThread: () => 'web:t',\n"
+        "  api,\n"
+        "});\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 'd1', session_id: 's1', kind: 'dispatch', specialist: 'coder', prompt: 'job', status: 'running' },\n"
+        "], []);\n"
+        "const view = feed.turns.get('d1');\n"
+        "view.updateDispatch({\n"
+        "  taskId: 'd1', sender: 'main', specialist: 'coder', status: 'running',\n"
+        "  mode: 'async', startedAt: '2026-12-11T00:00:00Z',\n"
+        "});\n"
+        "feed.board.upsertFromCard(view.dispatchCard);\n"
+        "feed.board.scheduleBoardFetch();\n"
+        "await new Promise((r) => setTimeout(r, 90));\n"
+        "// Task settles via SSE while HTTP snapshot is still in flight.\n"
+        "feed.applyEvent({\n"
+        "  kind: 'agent_report', task_id: 'd1', session_id: 's1', specialist: 'coder',\n"
+        "  payload: { text: 'done', report_status: 'done' },\n"
+        "  created_at: '2026-12-11T00:00:10Z',\n"
+        "});\n"
+        "const afterDone = feed.board.items.has('d1');\n"
+        "pending[0]({\n"
+        "  dispatch_tasks: [{ task_id: 'd1', specialist: 'coder', sender_specialist: 'main', status: 'running', title: 'stale' }],\n"
+        "});\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const afterStaleHttp = feed.board.items.has('d1');\n"
+        "// Fallback HTTP board fetch must also sync queue ranks onto cards.\n"
+        "const q = feed.ensureTurn('q1', 'coder', 's2');\n"
+        "q.updateDispatch({\n"
+        "  taskId: 'q1', sender: 'main', specialist: 'coder', status: 'queued',\n"
+        "  mode: 'async', createdAt: '2026-12-11T00:01:00Z',\n"
+        "});\n"
+        "feed.board.upsertFromCard(q.dispatchCard);\n"
+        "feed.board.scheduleBoardFetch();\n"
+        "await new Promise((r) => setTimeout(r, 90));\n"
+        "pending[1]({\n"
+        "  dispatch_tasks: [{\n"
+        "    task_id: 'q1', specialist: 'coder', sender_specialist: 'main',\n"
+        "    status: 'queued', title: 'q', queue_position: 3, ahead_count: 2,\n"
+        "    busy_elsewhere: true, running_preview: 'other card job',\n"
+        "  }],\n"
+        "});\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const qState = {\n"
+        "  pos: q.dispatchCard.state.queuePosition,\n"
+        "  ahead: q.dispatchCard.state.aheadCount,\n"
+        "  busy: q.dispatchCard.state.busyElsewhere,\n"
+        "};\n"
+        "feed.board.dispose();\n"
+        "process.stdout.write(JSON.stringify({ afterDone, afterStaleHttp, qState }));"
+    )
+    assert out["afterDone"] is False
+    assert out["afterStaleHttp"] is False
+    assert out["qState"] == {"pos": 3, "ahead": 2, "busy": True}
+
+
+def test_approval_pause_excluded_from_card_and_board_duration() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const view = feed.ensureTurn('d_ap', 'coder', 's1');\n"
+        "view.updateDispatch({\n"
+        "  taskId: 'd_ap', sender: 'main', specialist: 'coder', status: 'running',\n"
+        "  mode: 'async', startedAt: '2026-12-11T00:00:10Z',\n"
+        "  createdAt: '2026-12-11T00:00:00Z',\n"
+        "});\n"
+        "feed.board.upsertFromCard(view.dispatchCard);\n"
+        "// Enter need_decision after 5s of execution.\n"
+        "feed.applyEvent({\n"
+        "  kind: 'need_decision', task_id: 'd_ap', session_id: 's1', specialist: 'coder',\n"
+        "  payload: { approval_id: 'ap_1', text: 'ok?' },\n"
+        "  created_at: '2026-12-11T00:00:15Z',\n"
+        "});\n"
+        "const frozenDur = view.dispatchCard.durationEl.textContent;\n"
+        "// Wait 120s for human approval, then resume via state_sync(resumed).\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 'd_ap', session_id: 's1', specialist: 'coder',\n"
+        "  payload: { state: 'resumed' },\n"
+        "  created_at: '2026-12-11T00:02:15Z',\n"
+        "});\n"
+        "// 5s after resume: total active execution = 5s + 5s = 10.0s.\n"
+        "const nowAfterResume = Date.parse('2026-12-11T00:02:20Z');\n"
+        "view.dispatchCard.renderDuration(nowAfterResume);\n"
+        "feed.board.renderTimers(nowAfterResume);\n"
+        "const cardAfterResume = view.dispatchCard.durationEl.textContent;\n"
+        "const boardAfterResume = feed.board.rows.get('d_ap').dur.textContent;\n"
+        "// Settle 10s after resume: total active execution = 15.0s.\n"
+        "feed.applyEvent({\n"
+        "  kind: 'agent_report', task_id: 'd_ap', session_id: 's1', specialist: 'coder',\n"
+        "  payload: { text: 'done', report_status: 'done' },\n"
+        "  created_at: '2026-12-11T00:02:25Z',\n"
+        "});\n"
+        "const finalDur = view.dispatchCard.durationEl.textContent;\n"
+        "feed.board.dispose();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  frozenDur, cardAfterResume, boardAfterResume, finalDur,\n"
+        "}));"
+    )
+    assert out["frozenDur"] == "5.0s"
+    assert out["cardAfterResume"] == "10.0s"
+    assert out["boardAfterResume"] == "10.0s"
+    assert out["finalDur"] == "15.0s"
+
+
+async def test_legacy_started_at_fallback_and_blocked_not_waiting(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "waiting.db")
+    try:
+        t_legacy = await _mk_dispatch(
+            ledger, "legacy_run", thread="web:w", spec="coder"
+        )
+        await ledger._run_write(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET status = ?, created_at = ?, updated_at = ? "
+                "WHERE task_id = ?",
+                (
+                    TaskStatus.RUNNING.value,
+                    "2026-12-11T00:00:00+00:00",
+                    "2026-12-11T00:05:00+00:00",
+                    t_legacy.task_id,
+                ),
+            )
+        )
+        t_wait = await _mk_dispatch(
+            ledger, "need_ap", thread="web:w", spec="eval"
+        )
+        await ledger.set_task_status(t_wait.task_id, TaskStatus.NEED_DECISION)
+        await ledger.record_report(
+            t_wait.task_id,
+            ReportStatus.NEED_DECISION,
+            "是否允许执行？ [scope: session]",
+        )
+        t_blocked = await _mk_dispatch(
+            ledger, "blocked_old", thread="web:w", spec="coder"
+        )
+        await ledger.record_report(
+            t_blocked.task_id, ReportStatus.BLOCKED, "等待外部依赖"
+        )
+        await ledger.set_task_status(t_blocked.task_id, TaskStatus.BLOCKED)
+
+        board = await build_dispatch_board(ledger, "web:w")
+        by_id = {it["task_id"]: it for it in board["dispatch_tasks"]}
+        assert (
+            by_id[t_legacy.task_id]["started_at"]
+            == "2026-12-11T00:00:00+00:00"
+        )
+        assert board["thread_activity"]["waiting"] == 1
+        assert t_blocked.task_id not in by_id
+    finally:
+        await ledger.close()
+
+    out = _run_node(
+        f"import {{ DispatchBoard }} from '{_STATIC}dispatch_board.js';\n"
+        "const board = new DispatchBoard(fakeDoc, {});\n"
+        "board.applyTasks([\n"
+        "  { task_id: 'b1', specialist: 'coder', status: 'blocked', report_status: 'blocked', title: 'old blocked' },\n"
+        "  { task_id: 'n1', specialist: 'coder', status: 'need_decision', report_status: 'need_decision', title: 'pending' },\n"
+        "]);\n"
+        "const stats = board.headStats.textContent;\n"
+        "const size = board.items.size;\n"
+        "board.dispose();\n"
+        "process.stdout.write(JSON.stringify({ stats, size }));"
+    )
+    assert out["stats"] == "1 待处理"
+    assert out["size"] == 1
+
+
+async def test_sse_board_push_skips_started_at_sql_and_caches_queues(
+    tmp_path: Path,
+) -> None:
+    from support import build_ledger_store, make_scheduler_deps
+
+    from nika.events import OutputEventBus
+    from nika.scheduler import NikaScheduler
+    from nika.tools import NikaToolRuntime
+
+    storage = build_ledger_store(tmp_path / "sse_sql.db")
+    ledger = storage.ledger
+    bus = OutputEventBus(ledger)
+    deps = make_scheduler_deps(storage, None, NikaToolRuntime())
+    deps.event_bus = bus
+    sched = NikaScheduler(deps)
+    output_queries = 0
+    snapshot_calls: list[list[str]] = []
+    orig_output = ledger.list_output_events_for_tasks
+    orig_snapshots = ledger.list_team_queue_snapshots
+
+    async def _spy_output(*a: Any, **k: Any) -> Any:
+        nonlocal output_queries
+        output_queries += 1
+        return await orig_output(*a, **k)
+
+    async def _spy_snapshots(specs: list[str], **k: Any) -> Any:
+        snapshot_calls.append(sorted(specs))
+        return await orig_snapshots(specs, **k)
+
+    spied: Any = ledger
+    spied.list_output_events_for_tasks = _spy_output
+    spied.list_team_queue_snapshots = _spy_snapshots
+    try:
+        first_id = ""
+        for idx in (1, 2, 3):
+            tk = f"web:card{idx}"
+            tc = await _mk_dispatch(ledger, f"c_{idx}", thread=tk, spec="coder")
+            await ledger.mark_task_running(tc.task_id)
+            running_row = await ledger.get_task(tc.task_id)
+            assert running_row is not None
+            await bus.emit(
+                thread_key=tk,
+                task_id=tc.task_id,
+                session_id=tc.session_id,
+                specialist="coder",
+                kind="state_sync",
+                payload={
+                    "state": "running",
+                    "started_at": running_row.updated_at,
+                },
+            )
+            await _mk_dispatch(ledger, f"e_{idx}", thread=tk, spec="eval")
+            if idx == 1:
+                first_id = tc.task_id
+
+        snapshot_calls.clear()
+        output_queries = 0
+        await sched._emit_dispatch_boards_for_specialist(
+            "coder", extra_thread="web:card1"
+        )
+        assert output_queries == 0
+        assert snapshot_calls == [["coder"], ["eval"]]
+
+        # HTTP / initial load still backfills exact started_at once.
+        board = await build_dispatch_board(ledger, "web:card1")
+        assert output_queries == 1
+        by_id = {it["task_id"]: it for it in board["dispatch_tasks"]}
+        assert by_id[first_id]["started_at"]
+    finally:
+        await sched.close()
+        await storage.close()
