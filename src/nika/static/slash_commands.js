@@ -40,6 +40,7 @@ export class SlashCommandRouter {
       '/agent': () => this.agent(arg),
       '/ws': () => this.workspace(arg),
       '/model': () => this.model(arg),
+      '/compact': () => this.hooks.compactContext?.(),
     };
     if (handlers[name]) {
       handlers[name]();

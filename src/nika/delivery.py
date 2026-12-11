@@ -17,6 +17,7 @@ from .attachments import (
     AttachmentStore,
     probe_image_dimensions,
 )
+from .context_meter import CONTEXT_METERS
 from .contracts import (
     ApprovalScope,
     ControlAction,
@@ -57,6 +58,7 @@ from .progress import (
     build_approval_brief,
     latest_turn_telemetry,
     specialist_label,
+    telemetry_from_traces,
 )
 from .tools import NikaToolRuntime
 
@@ -298,26 +300,64 @@ class TaskDeliveryOwner:
             if ev_kind == "need_decision"
             else ApprovalBrief()
         )
-        telemetry = await latest_turn_telemetry(
-            self._deps.store,
-            task.session_id,
-            elapsed_ms=self._bridge_elapsed_ms(),
+        telemetry, ttft_ms = await self._final_telemetry(task)
+        context_snap = CONTEXT_METERS.snapshot_cached(
+            task.session_id, specialist=str(task.specialist)
         )
+        payload: dict[str, Any] = {
+            "text": text,
+            "final_message_id": message.final_message_id,
+            "alert_reason": alert_reason,
+            "approval_id": task.task_id,
+            "approval_brief": brief.as_payload(),
+            "telemetry": telemetry,
+            "context": context_snap,
+        }
+        if ttft_ms is not None:
+            payload["ttft_ms"] = ttft_ms
         await self._deps.event_bus.emit(
             thread_key=task.thread_key,
             task_id=task.task_id,
             session_id=task.session_id,
             specialist=str(task.specialist),
             kind=ev_kind,
-            payload={
-                "text": text,
-                "final_message_id": message.final_message_id,
-                "alert_reason": alert_reason,
-                "approval_id": task.task_id,
-                "approval_brief": brief.as_payload(),
-                "telemetry": telemetry,
-            },
+            payload=payload,
         )
+
+    async def _final_telemetry(
+        self, task: TaskRecord
+    ) -> tuple[str, float | None]:
+        from nextloop import TurnTrace, project_traces
+
+        loader = getattr(self._deps.store, "load_recovery", None)
+        if loader is None:
+            loader = self._deps.store.load_surface
+        try:
+            events = await loader(task.session_id)
+            traces = project_traces(events)
+        except Exception:  # noqa: BLE001
+            logger.debug("Turn telemetry unavailable", exc_info=True)
+            return "", None
+        CONTEXT_METERS.fold_events(task.session_id, events)
+        telemetry = telemetry_from_traces(
+            traces, elapsed_ms=self._bridge_elapsed_ms()
+        )
+        turn = max(
+            (t.turn for t in traces if isinstance(t, TurnTrace)), default=0
+        )
+        _step_ms, ttft_ms = (
+            CONTEXT_METERS.ttft_for(task.session_id, turn, 1)
+            if turn > 0
+            else (None, None)
+        )
+        if ttft_ms is None:
+            return telemetry, None
+        label = f"首字 {ttft_ms / 1000:.1f}s"
+        if telemetry.startswith("🐾 "):
+            return f"🐾 {label} · {telemetry[2:]}", ttft_ms
+        if telemetry:
+            return f"🐾 {label} · {telemetry}", ttft_ms
+        return f"🐾 {label}", ttft_ms
 
     async def _emit_child_report(self, task: TaskRecord, text: str) -> None:
         if self._deps.event_bus is None:
