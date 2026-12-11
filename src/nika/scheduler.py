@@ -68,7 +68,7 @@ from .delivery import (
 from .delivery import (
     SchedulerDeps as SchedulerDeps,
 )
-from .dispatch_view import dispatch_preview
+from .dispatch_view import dispatch_brief_from_request, dispatch_preview
 from .error_view import redact_display_text
 from .events import UnifiedPreviewBridge
 from .feishu import LiveStatusCardSession, PreviewProgressBridge
@@ -627,13 +627,15 @@ class NikaScheduler:
             )
         )
         rendered = req.render_prompt()
+        mode = "sync" if req.wait else "async"
         await self._emit_task_started(
             child,
             dispatch=dispatch_preview(
                 req,
-                mode="sync" if req.wait else "async",
+                mode=mode,
                 truncated=len(rendered) > 800,
             ),
+            dispatch_full=dispatch_brief_from_request(req, mode=mode),
         )
         position = await self._emit_queued_if_waiting(child, source="dispatch")
         self._active_dispatches.setdefault(parent.thread_key, set()).add(
@@ -1811,12 +1813,17 @@ class NikaScheduler:
         task: TaskRecord,
         *,
         dispatch: Mapping[str, Any] | None = None,
+        dispatch_full: Mapping[str, Any] | None = None,
     ) -> None:
         if self._deps.event_bus is None:
             return
         limit = 2000 if task.kind == TaskKind.INGRESS else 800
-        full_preview = task_prompt_preview(task, limit=1_048_576)
-        prompt_truncated = len(full_preview) > limit
+        if task.kind == TaskKind.CONSULT:
+            prompt_truncated = (
+                len(task_prompt_preview(task, limit=limit + 2)) > limit + 1
+            )
+        else:
+            prompt_truncated = len(task.prompt.strip()) > limit
         by = ""
         if task.parent_task_id:
             parent = await self._deps.ledger.get_task(task.parent_task_id)
@@ -1849,6 +1856,8 @@ class NikaScheduler:
                     truncated=prompt_truncated,
                 )
             )
+        if dispatch_full is not None:
+            payload["dispatch_full"] = dict(dispatch_full)
         await self._deps.event_bus.emit(
             thread_key=task.thread_key,
             task_id=task.task_id,

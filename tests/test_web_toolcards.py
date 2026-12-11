@@ -389,3 +389,110 @@ def test_live_vs_compact_retry_step_title_parity() -> None:
     assert out["histToggle"] == out["liveToggle"]
     assert out["histHtml"] == out["liveHtml"]
     assert out["histHasCards"] is True
+
+
+def test_dispatch_card_status_mapping_and_history_sender_parity() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const mkStart = (id, spec, sender) => ({\n"
+        "  kind: 'task_started', task_id: id, specialist: spec, seq: 1,\n"
+        "  payload: { kind: 'dispatch', sender: 'agent',\n"
+        "    sender_specialist: sender, status: 'running',\n"
+        "    dispatch: { goal: 'g-' + id, files: [], mode: 'sync' } },\n"
+        "});\n"
+        "feed.applyEvent(mkStart('d_err', 'coder', 'main'));\n"
+        "feed.applyEvent({ kind: 'error', task_id: 'd_err', specialist: 'coder',\n"
+        "  seq: 2, payload: { text: 'boom' } });\n"
+        "feed.applyEvent(mkStart('d_blk', 'eval', 'coder'));\n"
+        "feed.applyEvent({ kind: 'agent_report', task_id: 'd_blk', specialist: 'eval',\n"
+        "  seq: 3, payload: { text: 'blocked', report_status: 'blocked' } });\n"
+        "feed.applyEvent(mkStart('d_nd', 'coder', 'main'));\n"
+        "feed.applyEvent({ kind: 'agent_report', task_id: 'd_nd', specialist: 'coder',\n"
+        "  seq: 4, payload: { text: 'need approval', report_status: 'need_decision' } });\n"
+        "feed.applyEvent(mkStart('d_wait', 'eval', 'coder'));\n"
+        "feed.applyEvent({ kind: 'need_decision', task_id: 'd_wait', specialist: 'eval',\n"
+        "  seq: 5, payload: { approval_id: 'a1', text: 'ok?' } });\n"
+        "const live = {\n"
+        "  err: feed.turns.get('d_err').dispatchCard.statusEl.textContent,\n"
+        "  blk: feed.turns.get('d_blk').dispatchCard.statusEl.textContent,\n"
+        "  nd: feed.turns.get('d_nd').dispatchCard.statusEl.textContent,\n"
+        "  wait: feed.turns.get('d_wait').dispatchCard.statusEl.textContent,\n"
+        "};\n"
+        "const feed2 = makeFeedView(FeedView);\n"
+        "feed2.applyHistory(\n"
+        "  [{ task_id: 'd_hist', specialist: 'eval', kind: 'dispatch',\n"
+        "     sender: 'agent', sender_specialist: 'coder', status: 'done',\n"
+        "     prompt: 'g', dispatch: { goal: 'g', files: [], mode: 'async' } }],\n"
+        "  [{ task_id: 'd_hist', specialist: 'eval', kind: 'step', seq: 1,\n"
+        "     payload: { step: 1, tools: [{ index: 0, name: 'bash', done: true,\n"
+        "       is_error: true, output: 'old error' }] } }],\n"
+        ");\n"
+        "const histRoute = feed2.turns.get('d_hist').dispatchCard.routeEl.textContent;\n"
+        "const histCollapsed = feed2.turns.get('d_hist').steps.isCollapsed();\n"
+        "process.stdout.write(JSON.stringify({ live, histRoute, histCollapsed }));"
+    )
+    assert "失败" in out["live"]["err"]
+    assert "受阻" in out["live"]["blk"]
+    assert "待拍板" in out["live"]["nd"]
+    assert "待拍板" in out["live"]["wait"]
+    assert out["histRoute"].startswith("coder → eval")
+    assert out["histCollapsed"] is True
+
+
+def test_dispatch_detail_cache_lru_and_retry_and_truncated_diff_sections() -> None:
+    out = _run_node(
+        f"import {{ DispatchCard, clearDispatchDetailCache }} from '{_STATIC}dispatch_card.js';\n"
+        f"import {{ TurnSteps }} from '{_STATIC}steps.js';\n"
+        "clearDispatchDetailCache();\n"
+        "for (let i = 0; i < 130; i++) {\n"
+        "  const dc = new DispatchCard(fakeDoc, {\n"
+        "    threadKey: () => 'web:t',\n"
+        "    api: async () => ({ ok: true, json: async () => ({\n"
+        "      ok: true, dispatch: { goal: 'g' + i, files: [], truncated: false },\n"
+        "    }) }),\n"
+        "  });\n"
+        "  dc.update({ taskId: 'lru_' + i, specialist: 'coder',\n"
+        "    dispatch: { goal: 'x', files: [], truncated: true } });\n"
+        "  await dc.toggleGoal();\n"
+        "}\n"
+        "const s = new TurnSteps(fakeDoc);\n"
+        "s.record({ step: 1, tools: [{\n"
+        "  index: 0, name: 'edit', args: '{\"path\":\"big.py\"}',\n"
+        "  output: 'Edited big.py', done: true, is_error: false,\n"
+        "  edit: { path: 'big.py', diff: '@@ -1 +1 @@\\n-a\\n+b\\n',\n"
+        "    diff_truncated: true, added_lines: 261, removed_lines: 260,\n"
+        "    stats_truncated: false },\n"
+        "}] });\n"
+        "s.toggle.onclick();\n"
+        "const card = s.byNum.get(1).cards.get(0);\n"
+        "card.setOpen(true);\n"
+        "const bodyText = card.body.textContent;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  hasDiff: bodyText.includes('+261 -260'),\n"
+        "  hasArgs: bodyText.includes('Args') && bodyText.includes('big.py'),\n"
+        "  hasOutput: bodyText.includes('Edited big.py'),\n"
+        "}));"
+    )
+    assert out["hasDiff"] is True
+    assert out["hasArgs"] is True
+    assert out["hasOutput"] is True
+
+
+def test_copy_text_exec_command_fallback_on_plain_http() -> None:
+    out = _run_node(
+        f"import {{ copyText }} from '{_STATIC}controls.js';\n"
+        "const copied = [];\n"
+        "Object.defineProperty(globalThis, 'navigator', {\n"
+        "  configurable: true, value: {},\n"
+        "});\n"
+        "fakeDoc.body = new FakeEl('body');\n"
+        "fakeDoc.execCommand = (cmd) => { copied.push(cmd); return true; };\n"
+        "const btn = new FakeEl('button');\n"
+        "btn.textContent = '复制';\n"
+        "const ok = await copyText(fakeDoc, 'hello-http', btn);\n"
+        "process.stdout.write(JSON.stringify({ ok, copied, label: btn.textContent }));"
+    )
+    assert out["ok"] is True
+    assert out["copied"] == ["copy"]
+    assert out["label"] == "已复制"

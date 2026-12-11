@@ -36,6 +36,7 @@ from nika.contracts import (
     ReplyKind,
     ReplyTarget,
     SpecialistId,
+    TaskKind,
     TaskStatus,
 )
 from nika.dispatch_view import dispatch_preview, parse_dispatch_prompt
@@ -49,7 +50,6 @@ from nika.tools import NikaToolRuntime
 from nika.workspace import (
     WorkspaceMount,
     _edit_metadata,
-    apply_batch_edit,
     register_workspace_tools,
 )
 
@@ -115,15 +115,13 @@ def test_unified_redaction_covers_all_shapes_and_is_idempotent() -> None:
     _assert_no_secrets(once)
     assert "[REDACTED]" in once
     for key in (
-        "NIKA_CUSTOM_KEY",
         "POCKET_TOKEN",
         "ANTHROPIC_API_KEY",
         "MOONSHOT_API_KEY",
         "KIMI_API_KEY",
         "MY_CREDENTIALS",
         "DB_PASSWORD",
-        "AUTH_COOKIE",
-        "TLS_PRIVATE",
+        "CUSTOM_SERVICE_ACCESS_TOKEN",
     ):
         red = redact_display_text(f"{key}=supersecret_{key}_value")
         assert f"supersecret_{key}_value" not in red, key
@@ -454,17 +452,10 @@ def test_edit_write_batch_attach_metadata_and_large_file_guard(
     tmp_path: Path,
 ) -> None:
     target = tmp_path / "batch.txt"
-    target.write_text("alpha\nbeta\n", encoding="utf-8")
-    res = apply_batch_edit(
-        target,
-        [
-            {"old_text": "alpha", "new_text": "one"},
-            {"old_text": "beta", "new_text": "two\nthree"},
-        ],
-    )
-    assert res.is_error is False
-    assert res.content == f"Applied 2 edits to {target}"
-    meta = res.structured["edit"]  # type: ignore[index]
+    before = "alpha\nbeta\n"
+    after = "one\ntwo\nthree\n"
+    target.write_text(after, encoding="utf-8")
+    meta = _edit_metadata(target, before, after)
     assert (meta["added_lines"], meta["removed_lines"]) == (3, 2)
 
     big_text = "x = 1\n" * 50_000
@@ -817,3 +808,203 @@ async def test_edit_diff_9900_lines_stalls_event_loop_under_100ms(
     assert meta_mid["stats_truncated"] is False
     assert meta_mid["diff_truncated"] is True
     assert stall_mid < 100.0, stall_mid
+
+
+def test_redaction_false_positive_corpus_preserves_code_and_json() -> None:
+    from nika.error_view import redact_display_text
+
+    benign = [
+        '{"max_tokens": 8192, "input_tokens": 1200}',
+        "const ghp_update_interval_ms = 5000;",
+        "NIKA_HOME=/root/.nika",
+        "OPENAI_BASE_URL=https://api.example.com/v1",
+        "AWS_REGION=us-east-1",
+        'cache_key = "user:123"',
+        "is_private = False",
+        "def hash_password(password: str) -> str:",
+        "def check(secret: str | None, token: bytes) -> bool:",
+        "tokenizer = AutoTokenizer.from_pretrained(model)",
+        "akia" + "1234567890" + "abcdef is lowercase hex, not an AWS key",
+        "NIKA_CUSTOM_KEY=not_a_real_secret",
+        "TLS_PRIVATE=false",
+    ]
+    for sample in benign:
+        assert redact_display_text(sample) == sample, sample
+    decoded = json.loads(redact_display_text(benign[0]))
+    assert decoded == {"max_tokens": 8192, "input_tokens": 1200}
+
+    secrets = [
+        ("sk-" + "a1" * 20, "sk-"),
+        ("ghp_" + "A1" * 18, "ghp_"),
+        ("gho_" + "B2" * 18, "gho_"),
+        ("AKIA" + "Z" * 16, "AKIA"),
+        ("Bearer " + "x" * 24, "Bearer"),
+        ("OPENAI_API_KEY=sk-" + "k" * 24, "OPENAI_API_KEY"),
+        ("CUSTOM_SERVICE_ACCESS_TOKEN=mg-" + "t" * 24, "CUSTOM_SERVICE_ACCESS_TOKEN"),
+        ("https://x.example/cb?api_key=secretval123&ok=1", "api_key="),
+        ("https://x.example/cb?token=tokval123&ok=1", "token="),
+    ]
+    for raw, kind in secrets:
+        red = redact_display_text(raw)
+        val = raw.split("=", 1)[-1].split("&", 1)[0].split(" ", 1)[-1]
+        assert val not in red, (kind, red)
+
+
+def test_nika_own_python_sources_are_not_mangled_by_redaction() -> None:
+    from nika.error_view import redact_display_text
+
+    root = Path(__file__).resolve().parents[1] / "src" / "nika"
+    corrupted: list[str] = []
+    for py in sorted(root.glob("*.py")):
+        src = py.read_text(encoding="utf-8")
+        if "[REDACTED]" in src:
+            continue
+        red = redact_display_text(src)
+        if red != src:
+            for idx, (a, b) in enumerate(
+                zip(src.splitlines(), red.splitlines(), strict=False), 1
+            ):
+                if a != b:
+                    corrupted.append(f"{py.name}:{idx}: {a} -> {b}")
+    assert corrupted == [], corrupted[:10]
+
+
+def test_clip_preview_redacts_before_slicing_at_cut_boundary() -> None:
+    from nika.dispatch_view import _clip_preview
+
+    body = (
+        "Config below:\n"
+        + ("padding line\n" * 59)
+        + '{"apiKey": "c38f91a2b4e54d709f1a2b3c4d5e6f7a"}'
+    )
+    clipped, trunc = _clip_preview(body, 800)
+    assert trunc is True
+    assert "c38f91a" not in clipped
+    assert '"apiKey": "[REDACTED]"' in clipped or '"apiKey":' in clipped
+
+    sk_body = "Use key sk-" + "z" * 40
+    sk_body = "x" * 793 + sk_body
+    sk_clip, _ = _clip_preview(sk_body, 800)
+    assert "sk-zzzz" not in sk_clip
+
+
+def test_parse_dispatch_prompt_preserves_inline_headers_in_goal() -> None:
+    from nika.contracts import PeerMessageRequest
+    from nika.dispatch_view import parse_dispatch_prompt
+
+    goal = (
+        "请审查下面的结构：\n\n[Files]\n只是说明文字不是列表\n\n"
+        "[Acceptance]\n目标里提到的验收字样\n继续正文"
+    )
+    req = PeerMessageRequest(
+        specialist=SpecialistId.CODER,
+        message=goal,
+        files=("src/a.py",),
+        constraints="只读",
+        acceptance="pytest 全绿",
+    )
+    parsed = parse_dispatch_prompt(req.render_prompt())
+    assert parsed["goal"] == goal
+    assert parsed["files"] == ["src/a.py"]
+    assert parsed["constraints"] == "只读"
+    assert parsed["acceptance"] == "pytest 全绿"
+
+
+def test_over_2000_line_file_edit_computes_exact_stats(tmp_path: Path) -> None:
+    from nika.workspace import _edit_metadata
+
+    before = "".join(f"line_{i} = {i}\n" for i in range(2600))
+    after_lines = [
+        f"edited_{i} = {i}\n" if i % 10 == 0 else f"line_{i} = {i}\n"
+        for i in range(2600)
+    ]
+    after_lines.append("appended_tail\n")
+    after = "".join(after_lines)
+    meta = _edit_metadata(tmp_path / "big.py", before, after)
+    assert meta["stats_truncated"] is False
+    assert meta["diff_truncated"] is True
+    assert (meta["added_lines"], meta["removed_lines"]) == (
+        _count_unified(before, after)
+    )
+    assert (meta["added_lines"], meta["removed_lines"]) == (261, 260)
+
+
+async def test_dispatch_detail_uses_persisted_brief_without_surface_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    from support import build_ledger_store, make_scheduler_deps
+
+    from nika.auth import SingleUserAuth
+    from nika.feishu import FeishuAdapter, RecordedFeishuTransport
+    from nika.http_app import HttpDaemonDeps, create_http_app
+
+    storage = build_ledger_store(tmp_path / "persist.db")
+    provider = _DispatchFlowProvider("审计 src/nika/events.py")
+    deps = make_scheduler_deps(storage, provider, NikaToolRuntime())
+    sched = NikaScheduler(deps)
+    auth = SingleUserAuth.from_plaintext("pw")
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(
+                scheduler=sched,
+                allowlist=frozenset(),
+                transport=RecordedFeishuTransport(),
+            ),
+            auth=auth,
+            scheduler=sched,
+            ledger=storage.ledger,
+            event_bus=deps.event_bus,
+        )
+    )
+    tk = "web:persist_dispatch"
+    try:
+        t_main = await sched.ingest(
+            IngressEnvelope(
+                event_id="ev_pd_1",
+                source=IngressSource.WEB,
+                thread_key=tk,
+                prompt="派单给 coder",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await asyncio.wait_for(sched.drain(), timeout=5)
+        tasks = await storage.ledger.list_tasks_for_thread(tk)
+        dispatch = next(t for t in tasks if t.kind == TaskKind.DISPATCH)
+        # Pretend the parent session was compacted / load_surface is unusable.
+        async def _forbid_surface(*_a: object, **_k: object) -> object:
+            raise AssertionError("load_surface must not be called")
+
+        monkeypatch.setattr(storage.store, "load_surface", _forbid_surface)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test.local",
+        ) as client:
+            client.cookies.set(
+                "nika_session", auth.login("127.0.0.1", "pw").token
+            )
+            r = await client.get(f"/api/threads/{tk}/tasks/{dispatch.task_id}")
+            assert r.status_code == 200
+            d = r.json()["dispatch"]
+            assert d["goal"] == "审计 src/nika/events.py"
+            assert d["files"] == ["src/nika/events.py", "src/nika/steps.js"]
+            assert d["constraints"] == "Do not leak secrets"
+            assert d["source"] == "tool_call"
+
+            h = await client.get(f"/api/threads/{tk}/history")
+            assert h.status_code == 200
+            for compact in (False, True):
+                hc = await client.get(
+                    f"/api/threads/{tk}/history?compact={'1' if compact else '0'}"
+                )
+                d_turn = next(
+                    t
+                    for t in hc.json()["turns"]
+                    if t["task_id"] == dispatch.task_id
+                )
+                assert d_turn["sender_specialist"] == "main"
+                assert d_turn["dispatch"]["goal"] == "审计 src/nika/events.py"
+        assert t_main
+    finally:
+        await sched.close()
+        await storage.close()

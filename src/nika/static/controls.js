@@ -298,3 +298,65 @@ export function bindGlobalUi(doc, win, handlers) {
     }
   });
 }
+
+const _copyTimers = new WeakMap();
+
+function _fallbackCopy(doc, text) {
+  if (typeof doc?.execCommand !== 'function' || !doc?.body) {
+    return false;
+  }
+  const prevFocus = doc.activeElement;
+  const area = doc.createElement('textarea');
+  area.value = String(text ?? '');
+  area.setAttribute('readonly', '');
+  if (area.style) {
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+  }
+  doc.body.appendChild(area);
+  area.select();
+  let ok = false;
+  try {
+    ok = Boolean(doc.execCommand('copy'));
+  } catch {
+    ok = false;
+  }
+  area.remove();
+  prevFocus?.focus?.();
+  return ok;
+}
+
+export async function copyText(doc, text, btn = null) {
+  const value = String(text ?? '');
+  const clip = globalThis.navigator?.clipboard;
+  let ok = false;
+  if (clip && typeof clip.writeText === 'function') {
+    try {
+      await clip.writeText(value);
+      ok = true;
+    } catch {
+      ok = false;
+    }
+  }
+  if (!ok) {
+    ok = _fallbackCopy(doc, value);
+  }
+  if (btn) {
+    const prev = btn.dataset.copyLabel ?? btn.textContent;
+    btn.dataset.copyLabel = prev;
+    btn.textContent = ok ? '已复制' : '复制失败';
+    btn.classList.toggle('copied', ok);
+    clearTimeout(_copyTimers.get(btn));
+    _copyTimers.set(
+      btn,
+      setTimeout(() => {
+        btn.textContent = prev;
+        btn.classList.remove('copied');
+      }, 1200),
+    );
+  }
+  if (!ok) {
+    announceStatus(doc, '复制失败，请手动选择文本复制');
+  }
+  return ok;
+}

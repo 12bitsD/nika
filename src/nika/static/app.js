@@ -10,7 +10,7 @@ import {
   byId,
   postControl,
   showApprovalUi,
-  threadFromHash,
+  threadFromHash, copyText,
 } from './controls.js';
 import { FindBar } from './find_bar.js';
 import { hydrateIcons, setIconText } from './icons.js';
@@ -109,10 +109,7 @@ class NikaApp {
       currentThread: () => this.nav.curThread,
       onSwitchSpecialist: (spec) => this.agentBar?.switchTo(spec),
       onFileChip: (file) => {
-        const clip = globalThis.navigator?.clipboard;
-        if (clip && typeof clip.writeText === 'function') {
-          void Promise.resolve(clip.writeText(file)).catch(() => {});
-        }
+        void copyText(this.doc, file);
       },
     });
     this.promptNav = new PromptNavigator(

@@ -361,7 +361,7 @@ export class TurnSteps {
     const hasError =
       Array.isArray(payload.tools) &&
       payload.tools.some((t) => Boolean(t?.is_error));
-    if (hasError && this.isCollapsed()) {
+    if (hasError && this.isCollapsed() && !this.deferDom) {
       this.setListOpen(true);
     }
     this.renderIncremental(stepNum);
