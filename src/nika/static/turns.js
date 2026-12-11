@@ -788,6 +788,14 @@ export class FeedView {
 
   applyEvent(ev) {
     const id = ev.task_id || '';
+    if (
+      !this.replaying
+      && id
+      && this.retiredQueueTasks.has(id)
+      && !this.turns.has(id)
+    ) {
+      return;
+    }
     const key = id || SYS_TURN;
     const existing = this.turns.get(key);
     if (existing) {
@@ -1124,7 +1132,7 @@ export class FeedView {
     }
     if (
       this.retiredQueueTasks.has(ev.task_id)
-      && !TERMINAL_SYNC_STATES.has(p.state)
+      && (!this.turns.has(ev.task_id) || !TERMINAL_SYNC_STATES.has(p.state))
     ) {
       return;
     }
