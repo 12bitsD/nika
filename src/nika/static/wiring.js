@@ -50,6 +50,7 @@ export function createComposerHooks(app) {
     applyTheme: (id) => app.applyTheme(id),
     slashCommands: () => app.slashDefs,
     slashSkills: () => app.slashSkills?.list() || [],
+    workspaceApi: () => app.wsDrawer?.api,
     slashSkillsReady: () => app.slashSkills?.ready(),
     slashSkillsEnsure: (name) => app.slashSkills?.ensureSkill(name),
     slashSkillsUnavailable: () => app.slashSkills?.isUnavailable() || false,

@@ -58,6 +58,13 @@ function makeWorld() {{
   }});
   composer = makeComposer(ComposerController, {{
     currentThread: () => cur,
+    workspaceApi: () => ({{
+      setThread() {{}},
+      fileIndex: () => new Promise((resolve) => pending.push({{
+        url: '/workspace/index',
+        resolve: async (r) => {{ const d = r.__raw ? r.__raw : await r.json(); resolve({{ files: d.files || [] }}); }},
+      }})),
+    }}),
     threads: () => [
       {{ thread_key: 'web:a', title: 'Alpha 会话', source: 'web' }},
       {{ thread_key: 'web:b', title: 'Beta 会话', source: 'web' }},
@@ -167,7 +174,7 @@ function makeWorld() {{
       await flush();
       const batch = pending.splice(0, pending.length);
       for (const p of batch) {{
-        const isFiles = p.url.startsWith('/api/workspace/files');
+        const isFiles = p.url.includes('/workspace/index');
         p.resolve({{
           ok: true,
           json: async () => (isFiles

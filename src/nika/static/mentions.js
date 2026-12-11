@@ -1,3 +1,4 @@
+import { buildFilePaletteItems } from './palette_items.js';
 import { isImeComposing } from './controls.js';
 import { AGENTS } from './store.js';
 
@@ -585,17 +586,26 @@ export class MentionController {
         this.trigger?.query === q
       );
     };
-    const params = new URLSearchParams({ q, limit: '12' });
-    if (ws) {
-      params.set('workspace', ws);
+    const wsApi = this.hooks.workspaceApi?.();
+    if (wsApi?.setThread && this.hooks.currentThread) {
+      wsApi.setThread(this.hooks.currentThread());
     }
-    const filesUrl = '/api/workspace/files?' + params.toString();
-    const jobs = [
-      this.hooks
-        .api(filesUrl, { signal: ctrl.signal })
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null),
-    ];
+    const filesPromise = wsApi?.fileIndex
+      ? Promise.resolve(wsApi.fileIndex())
+          .then((d) => {
+            if (!d || !Array.isArray(d.files)) return null;
+            const ranked = buildFilePaletteItems(d.files, q).slice(0, 12);
+            return {
+              files: ranked.map((it) => ({
+                ref: it.path,
+                name: it.label,
+                dir: it.hint,
+              })),
+            };
+          })
+          .catch(() => null)
+      : Promise.resolve(null);
+    const jobs = [filesPromise];
     if (needThreads) {
       const tp = new URLSearchParams({ q, limit: '10' });
       jobs.push(
