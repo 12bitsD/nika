@@ -152,6 +152,30 @@ class ThreadRecord:
 
 
 @dataclass(frozen=True)
+class ThreadActivity:
+    """Derived open-task presence for one card (independent of single-slot lock)."""
+
+    running: int = 0
+    queued: int = 0
+    waiting: int = 0
+    running_specs: tuple[str, ...] = ()
+
+    @property
+    def state(self) -> str:
+        if self.running > 0:
+            return "running"
+        if self.waiting > 0:
+            return "waiting"
+        if self.queued > 0:
+            return "queued"
+        return "idle"
+
+    @property
+    def active(self) -> bool:
+        return bool(self.running or self.queued or self.waiting)
+
+
+@dataclass(frozen=True)
 class ThreadGroupRecord:
     """Immutable snapshot of one sidebar session group."""
 

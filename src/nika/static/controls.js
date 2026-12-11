@@ -84,6 +84,13 @@ export function bindInternalAnchors(root, doc) {
 
 export function setRunningUi(doc, running, label) {
   doc.getElementById(IDS.stopBtn).classList.toggle('hidden', !running);
+  const stop = doc.getElementById(IDS.stopBtn);
+  if (stop) {
+    const multi = running && /\+\d+/.test(String(label || ''));
+    const stopLabel = multi ? '停止当前会话全部运行任务' : '停止运行';
+    stop.title = stopLabel;
+    stop.setAttribute('aria-label', stopLabel);
+  }
   const send = doc.getElementById(IDS.sendBtn);
   send.classList.remove('hidden');
   send.title = running ? '插话 (Enter)' : '发送 (Enter)';

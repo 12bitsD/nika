@@ -3380,4 +3380,16 @@ mark.find-hit.active,
   .dispatch-board-chev {
     transition: none !important;
   }
+
+/* Live runtime presence: sidebar sessions & specialist tabs */
+.thread-item[data-activity="running"] > .th-title { color: var(--fg); }
+.thread-item[data-waiting="1"] > .th-title { color: var(--accent); }
+.agent-tab[data-status="running"] { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
+.agent-tab[data-status="waiting"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.agent-tab[data-status="busy"],
+.agent-tab[data-status="queued"] { color: var(--fg-dim); border-style: dashed; }
+.agent-tab.active[data-status="running"] { color: var(--accent); }
+@media (prefers-reduced-motion: no-preference) {
+  .thread-item[data-activity="running"] > .th-title::first-letter { animation: pulse-dot 1.6s var(--ease-out) infinite; }
+}
 }

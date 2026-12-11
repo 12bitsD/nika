@@ -637,6 +637,12 @@ class NikaApp {
   }
 
   bindEvents() {
+    this.doc.addEventListener?.('visibilitychange', () =>
+      this.nav.handleVisibility(),
+    );
+    this.win.addEventListener?.('focus', () =>
+      this.nav.handleVisibility(),
+    );
     bindComposerEvents(this.doc, this.composer, this.palette, {
       currentThread: () => this.nav.curThread,
       generation: () => this.session.generation,

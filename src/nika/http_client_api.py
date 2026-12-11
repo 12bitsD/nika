@@ -71,7 +71,11 @@ from .http_sse import (
     _read_history_events,
     _sse_event_stream,
 )
-from .ledger_records import display_thread_title, task_prompt_preview
+from .ledger_records import (
+    ThreadActivity,
+    display_thread_title,
+    task_prompt_preview,
+)
 from .message_context import sender_kind
 from .packs import is_hidden_specialist
 from .search_index import MAX_QUERY_CHARS, SEARCH_KINDS, clean_query
@@ -195,7 +199,26 @@ def _parse_iso_bound(raw: str) -> str | None:
     return dt.astimezone(UTC).isoformat()
 
 
-def _thread_wire_dict(row: Any, auto_title: str) -> dict[str, Any]:
+def _thread_activity_wire(
+    activity: ThreadActivity | None,
+) -> dict[str, Any]:
+    act = activity or ThreadActivity()
+    state = act.state
+    return {
+        "activity_state": state,
+        "running_count": act.running,
+        "queued_count": act.queued,
+        "waiting_count": act.waiting,
+        "has_waiting": act.waiting > 0,
+        "running_specs": list(act.running_specs),
+    }
+
+
+def _thread_wire_dict(
+    row: Any,
+    auto_title: str,
+    activity: ThreadActivity | None = None,
+) -> dict[str, Any]:
     return {
         "thread_key": row.thread_key,
         "title": display_thread_title(row, auto_title) or row.thread_key,
@@ -210,6 +233,7 @@ def _thread_wire_dict(row: Any, auto_title: str) -> dict[str, Any]:
         "group_id": row.group_id,
         "sort_order": row.sort_order,
         "forked_from_thread_key": getattr(row, "forked_from_thread_key", None),
+        **_thread_activity_wire(activity),
     }
 
 
@@ -335,6 +359,45 @@ async def _card_agents_payload(
         for t in card_agents
         if not is_hidden_specialist(packs, str(t.specialist))
     ]
+    worker_specs = [
+        str(a["specialist"])
+        for a in agents
+        if str(a["specialist"]) != "main"
+    ]
+    snapshots = (
+        await ledger.list_team_queue_snapshots(worker_specs, limit=200)
+        if worker_specs
+        else {}
+    )
+    for agent in agents:
+        spec = str(agent["specialist"])
+        queue = snapshots.get(spec, ())
+        local_queued = 0
+        first_local_pos = 0
+        for idx, snap in enumerate(queue, start=1):
+            cur = snap.task
+            if idx == 1 and cur.status == TaskStatus.RUNNING:
+                agent["global_status"] = "running"
+                if cur.thread_key == tk:
+                    agent["status"] = "running"
+                    agent["task_id"] = cur.task_id
+                    if cur.session_id:
+                        agent["session_id"] = cur.session_id
+                else:
+                    agent["busy_elsewhere"] = True
+                    agent["running_thread_key"] = cur.thread_key
+                    agent["running_preview"] = redact_display_text(
+                        " ".join(str(cur.prompt or "").split())
+                    )[:80]
+            if cur.status == TaskStatus.QUEUED and cur.thread_key == tk:
+                local_queued += 1
+                if not first_local_pos:
+                    first_local_pos = idx
+        if first_local_pos:
+            agent["queue_position"] = first_local_pos
+            agent["ahead_count"] = first_local_pos - 1
+        if local_queued:
+            agent["local_queued_count"] = local_queued
     if focus not in {a["specialist"] for a in agents}:
         agents.append(
             {
@@ -392,6 +455,18 @@ class ClientThreadApi:
             return deny
         if deps.ledger is None:
             return JSONResponse({"threads": []})
+        if request.query_params.get("fields") == "activity":
+            activity_map, group_active = await deps.ledger.get_open_activity()
+            return JSONResponse(
+                {
+                    "activity": {
+                        tk: _thread_activity_wire(act)
+                        for tk, act in activity_map.items()
+                    },
+                    "group_active": group_active,
+                },
+                headers={"Cache-Control": CACHE_NO_CACHE},
+            )
         src = request.query_params.get("source") or None
         inc = request.query_params.get("include_archived") in ("1", "true")
         query = request.query_params.get("q") or None
@@ -407,16 +482,26 @@ class ClientThreadApi:
             limit=limit,
             ungrouped_after=ungrouped_after,
         )
+        activity_map, group_active = await deps.ledger.get_open_activity()
         titles = await deps.ledger.first_prompts_for_threads(
             [r.thread_key for r in rows if not r.custom_title]
         )
+        wire_groups = []
+        for g in groups:
+            gd = _group_wire_dict(g)
+            gd["active_count"] = group_active.get(g.group_id, 0)
+            wire_groups.append(gd)
         return JSONResponse(
             {
                 "threads": [
-                    _thread_wire_dict(r, titles.get(r.thread_key, ""))
+                    _thread_wire_dict(
+                        r,
+                        titles.get(r.thread_key, ""),
+                        activity_map.get(r.thread_key),
+                    )
                     for r in rows
                 ],
-                "groups": [_group_wire_dict(g) for g in groups],
+                "groups": wire_groups,
             }
         )
 
@@ -653,6 +738,17 @@ class ClientThreadApi:
         tk = str(request.path_params["thread_key"])
         after = _parse_after_seq(request)
         thread = await deps.ledger.get_thread(tk)
+        focus = thread.focus_specialist if thread is not None else "main"
+        sched_deps = getattr(deps.scheduler, "_deps", None)
+        packs = getattr(sched_deps, "packs", None)
+        agents = await _card_agents_payload(
+            deps.ledger, tk=tk, focus=focus, packs=packs
+        )
+        if request.query_params.get("agents_only") in ("1", "true"):
+            return JSONResponse(
+                {"agents": agents, "focus_specialist": focus},
+                headers={"Cache-Control": CACHE_NO_CACHE},
+            )
         headers, latest_seq, turn_limit, compact, before_turn = (
             self._history_cache_headers(request, thread, tk)
         )
@@ -661,12 +757,6 @@ class ClientThreadApi:
         if inm and (inm == "*" or etag in inm):
             return Response(status_code=304, headers=headers)
         tasks = await deps.ledger.list_tasks_for_thread(tk)
-        focus = thread.focus_specialist if thread is not None else "main"
-        sched_deps = getattr(deps.scheduler, "_deps", None)
-        packs = getattr(sched_deps, "packs", None)
-        agents = await _card_agents_payload(
-            deps.ledger, tk=tk, focus=focus, packs=packs
-        )
         loaded = await self._history_events_and_turns(
             tk,
             tasks,
