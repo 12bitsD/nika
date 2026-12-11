@@ -117,6 +117,7 @@ try {
           <div class="decision-body">
             <div class="decision-title">需要你的拍板</div>
             <div id="decisionPrompt" class="decision-text"></div>
+            <div id="planCardMount" class="plan-card-mount hidden"></div>
             <div id="decisionBrief" class="decision-brief hidden"></div>
             <input id="decisionNote" class="decision-note" type="text" placeholder="可选：补充要求或拒绝原因" autocomplete="off" />
           </div>
@@ -142,6 +143,7 @@ try {
           <div class="studio-statusbar tty-statusbar desktop-only">
             <div class="status-left">
               <label class="status-chip status-item" title="指定分身 (/agent)"><span data-icon="bot"></span><select id="specSel" aria-label="选择分身"></select></label>
+              <button type="button" id="modeBtn" class="status-chip status-item" data-mode="normal" aria-pressed="false" title="切换计划模式 (Shift+Tab / /plan)">Normal</button>
               <button type="button" id="modelBtn" class="status-chip status-item" title="切换或配置模型 (/model)"><span data-icon="sparkle"></span><span id="modelBtnLabel">模型</span></button>
               <button type="button" id="wsBtn" class="status-chip status-item" data-icon="folder" title="目标代码仓 (/ws)">本地</button>
               <input id="wsInput" class="ws-input hidden" placeholder="仓库名称 ↵ 确认 · Esc 取消" aria-label="目标代码仓" />

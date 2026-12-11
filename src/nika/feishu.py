@@ -93,6 +93,7 @@ class CardMeta:
     thread_key: str = ""
     state: str = CardState.RUNNING
     approval_id: str = ""
+    approval_scope: str = ""
     agents: Sequence[tuple[str, str, bool]] = ()
     model_choices: Sequence[tuple[str, str, bool]] = ()
     model_role: str = "main"
@@ -279,6 +280,7 @@ def _card_interactive_elements(
     state: str,
     thread_key: str,
     approval_id: str,
+    approval_scope: str = "",
     agents: Sequence[tuple[str, str, bool]],
     model_choices: Sequence[tuple[str, str, bool]],
     model_role: str,
@@ -301,7 +303,9 @@ def _card_interactive_elements(
                 ),
             }
         )
-    actions = _card_action_buttons(state, thread_key, approval_id)
+    actions = _card_action_buttons(
+        state, thread_key, approval_id, approval_scope=approval_scope
+    )
     if actions and state == CardState.NEED_DECISION:
         out.append(_decision_form_element(actions))
     elif actions:
@@ -324,6 +328,7 @@ def build_cardkit2_payload(
     thread_key: str = "",
     state: str = CardState.RUNNING,
     approval_id: str = "",
+    approval_scope: str = "",
     agents: Sequence[tuple[str, str, bool]] = (),
     model_choices: Sequence[tuple[str, str, bool]] = (),
     model_role: str = "main",
@@ -350,6 +355,7 @@ def build_cardkit2_payload(
             state=state,
             thread_key=thread_key,
             approval_id=approval_id,
+            approval_scope=approval_scope,
             agents=agents,
             model_choices=model_choices,
             model_role=model_role,
@@ -364,7 +370,11 @@ def build_cardkit2_payload(
 
 
 def _card_action_buttons(
-    state: str, thread_key: str, approval_id: str
+    state: str,
+    thread_key: str,
+    approval_id: str,
+    *,
+    approval_scope: str = "",
 ) -> list[dict[str, Any]]:
     if not thread_key.strip():
         return []
@@ -392,6 +402,26 @@ def _card_action_buttons(
                     "thread_key": thread_key,
                 },
             }
+        ]
+    if state == CardState.NEED_DECISION and approval_scope == "plan_execute":
+        buttons = [
+            ("批准执行", "primary", "approve"),
+            ("修改计划", "default", "revise"),
+            ("拒绝", "danger", "reject"),
+        ]
+        return [
+            {
+                "tag": "button",
+                "type": btn_type,
+                "text": {"tag": "plain_text", "content": label},
+                "value": {
+                    "action": "decide",
+                    "decision": decision,
+                    "approval_id": approval_id,
+                    "thread_key": thread_key,
+                },
+            }
+            for label, btn_type, decision in buttons
         ]
     if state == CardState.NEED_DECISION:
         return [
@@ -505,6 +535,7 @@ def _encode_action_card(text: str, meta: CardMeta | None) -> str:
             thread_key=m.thread_key,
             state=m.state,
             approval_id=m.approval_id,
+            approval_scope=m.approval_scope,
             agents=m.agents,
             model_choices=m.model_choices,
             model_role=m.model_role,
@@ -958,6 +989,7 @@ class LiveStatusCardSession:
     card_sync: CardSyncPort | None = None
     steps_board: CardStepsBoard = field(default_factory=CardStepsBoard)
     footer_provider: Callable[[], str] | None = None
+    approval_scope_provider: Callable[[], Awaitable[str]] | None = None
     _finalized: bool = field(default=False, init=False)
     _pending_progress: str | None = field(default=None, init=False, repr=False)
     _lock: asyncio.Lock = field(
@@ -990,10 +1022,16 @@ class LiveStatusCardSession:
             else []
         )
         steps = self.steps_board.lines()
+        scope = (
+            await self.approval_scope_provider()
+            if self.approval_scope_provider is not None
+            else ""
+        )
         return CardMeta(
             thread_key=self.thread_key,
             state=state,
             approval_id=approval_id,
+            approval_scope=scope,
             agents=agents,
             steps=steps,
             footer=(

@@ -637,6 +637,10 @@ export class ThreadNavigator {
     const { doc, feed, session, agentBar } = this.deps;
     return {
       onHistory: (data) => {
+        const mode = data.execution_mode
+          || this.deps.model.byKey.get(this.curThread)?.execution_mode
+          || 'normal';
+        this.deps.onModeChange?.(mode);
         feed.setConnectionNotice?.('');
         feed.reset();
         if (agentBar) {

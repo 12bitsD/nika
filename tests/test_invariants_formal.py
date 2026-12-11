@@ -48,7 +48,7 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import ChildTaskSpec, NikaLedger
+from nika.db import ChildTaskSpec, NikaLedger, TaskRecord
 from nika.delivery import SchedulerDeps
 from nika.dreaming import DreamingEngine, DreamingProposal
 from nika.events import OutputEventBus
@@ -699,3 +699,487 @@ async def test_ce_6_2_dreaming_does_not_archive_reopened_active_thread(
     finally:
         store.close()
         await ledger.close()
+
+
+# ===========================================================================
+# PART 1B: EXHAUSTIVE BFS FINITE-STATE MODEL CHECKING OF PLAN MODE
+# ===========================================================================
+
+
+@dataclass(frozen=True)
+class _PlanModeState:
+    """Abstract finite-state model of Plan Mode, approvals, children, grants."""
+
+    mode: str  # normal | plan
+    epoch: int  # 0 | 1 | 2 (plan generation)
+    task: str  # idle | running | wait_plan | wait_bash | wait_other
+    child: str  # none | queued | running | wait_child
+    grant_epoch: int  # -1 = none; 0|1|2 = stored grant bound to that epoch
+
+
+_PLAN_EVENTS = (
+    "enter_plan",
+    "exit_plan_manual",
+    "submit_plan",
+    "request_bash",
+    "approve_plan",
+    "revise_plan",
+    "reject_plan",
+    "approve_bash",
+    "consume_bash_exact",
+    "finish_task",
+    "dispatch_child",
+    "start_child",
+    "child_ask",
+    "finish_child",
+    "non_approval_wake",
+    "fork_thread",
+)
+_EPOCH_EVENTS = frozenset(
+    {
+        "enter_plan",
+        "exit_plan_manual",
+        "approve_plan",
+        "revise_plan",
+        "reject_plan",
+    }
+)
+_CLEAR_EVENTS = _EPOCH_EVENTS | {"submit_plan"}
+
+
+def _plan_step(
+    st: _PlanModeState,
+    event: str,
+    *,
+    bump_on: frozenset[str] = _EPOCH_EVENTS,
+    clear_on: frozenset[str] = _CLEAR_EVENTS,
+) -> _PlanModeState | None:
+    epoch = (st.epoch + 1) % 3 if event in bump_on else st.epoch
+    grant = -1 if event in clear_on else st.grant_epoch
+    if event == "enter_plan":
+        if st.mode != "normal":
+            return None
+        return _PlanModeState("plan", epoch, st.task, st.child, grant)
+    if event == "exit_plan_manual":
+        if st.mode != "plan" or st.task == "wait_plan":
+            return None
+        return _PlanModeState("normal", epoch, st.task, st.child, grant)
+    if event == "submit_plan":
+        if st.mode != "plan" or st.task != "running":
+            return None
+        sub_grant = -1 if "submit_plan" in clear_on else st.grant_epoch
+        return _PlanModeState(
+            st.mode, st.epoch, "wait_plan", st.child, sub_grant
+        )
+    if event == "request_bash":
+        if st.mode != "plan" or st.task != "running":
+            return None
+        return _PlanModeState(st.mode, st.epoch, "wait_bash", st.child, -1)
+    if event == "approve_plan":
+        if st.mode != "plan" or st.task != "wait_plan":
+            return None
+        return _PlanModeState("normal", epoch, "running", st.child, -1)
+    if event == "revise_plan":
+        if st.task != "wait_plan":
+            return None
+        return _PlanModeState("plan", epoch, "running", st.child, grant)
+    if event == "reject_plan":
+        if st.task not in ("wait_plan", "wait_bash"):
+            return None
+        return _PlanModeState("plan", epoch, "idle", "none", -1)
+    if event == "approve_bash":
+        if st.mode != "plan" or st.task != "wait_bash":
+            return None
+        return _PlanModeState(
+            st.mode, st.epoch, "running", st.child, st.epoch
+        )
+    if event == "consume_bash_exact":
+        fresh = st.grant_epoch != -1 and st.grant_epoch == st.epoch
+        if st.mode != "plan" or st.task != "running" or not fresh:
+            return None
+        return _PlanModeState(st.mode, st.epoch, st.task, st.child, -1)
+    if event == "finish_task":
+        if st.task != "running":
+            return None
+        return _PlanModeState(st.mode, st.epoch, "idle", st.child, -1)
+    if event == "dispatch_child":
+        if st.mode != "plan" or st.task != "running" or st.child != "none":
+            return None
+        return _PlanModeState(
+            st.mode, st.epoch, st.task, "queued", st.grant_epoch
+        )
+    if event == "start_child":
+        if st.child != "queued":
+            return None
+        return _PlanModeState(
+            st.mode, st.epoch, st.task, "running", st.grant_epoch
+        )
+    if event == "child_ask":
+        if st.child != "running":
+            return None
+        return _PlanModeState(
+            st.mode, st.epoch, st.task, "wait_child", st.grant_epoch
+        )
+    if event == "finish_child":
+        if st.child not in ("running", "wait_child"):
+            return None
+        return _PlanModeState(
+            st.mode, st.epoch, st.task, "none", st.grant_epoch
+        )
+    if event == "non_approval_wake":
+        if st.task == "idle":
+            return _PlanModeState(
+                st.mode, st.epoch, "running", st.child, st.grant_epoch
+            )
+        if st.task in ("wait_plan", "wait_bash", "wait_other"):
+            return _PlanModeState(
+                st.mode, st.epoch, "running", st.child, -1
+            )
+        return None
+    if event == "fork_thread":
+        return _PlanModeState(st.mode, st.epoch, "idle", "none", -1)
+    raise AssertionError(f"unknown event {event}")
+
+
+def _plan_bfs(
+    *,
+    bump_on: frozenset[str] = _EPOCH_EVENTS,
+    clear_on: frozenset[str] = _CLEAR_EVENTS,
+) -> tuple[
+    set[_PlanModeState],
+    dict[tuple[_PlanModeState, str], _PlanModeState],
+    dict[_PlanModeState, tuple[_PlanModeState | None, str]],
+]:
+    init = _PlanModeState("normal", 0, "idle", "none", -1)
+    visited = {init}
+    edges: dict[tuple[_PlanModeState, str], _PlanModeState] = {}
+    parent: dict[_PlanModeState, tuple[_PlanModeState | None, str]] = {
+        init: (None, "")
+    }
+    queue: deque[_PlanModeState] = deque([init])
+    while queue:
+        st = queue.popleft()
+        for ev in _PLAN_EVENTS:
+            nxt = _plan_step(st, ev, bump_on=bump_on, clear_on=clear_on)
+            if nxt is None:
+                continue
+            edges[(st, ev)] = nxt
+            if nxt not in visited:
+                visited.add(nxt)
+                parent[nxt] = (st, ev)
+                queue.append(nxt)
+    return visited, edges, parent
+
+
+def _trace_to(
+    parent: dict[_PlanModeState, tuple[_PlanModeState | None, str]],
+    target: _PlanModeState,
+) -> list[str]:
+    path: list[str] = []
+    cur: _PlanModeState | None = target
+    seen: set[_PlanModeState] = set()
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        prev, ev = parent[cur]
+        if ev:
+            path.append(ev)
+        cur = prev
+    return list(reversed(path))
+
+
+def test_formal_bfs_plan_mode_invariants() -> None:
+    """Exhaustively verify P1-P6 over every reachable Plan Mode state."""
+    visited, edges, _ = _plan_bfs()
+    assert 30 <= len(visited) <= 160, len(visited)
+    for st in visited:
+        # P1 & P2: atomic mode/approval coherence
+        assert not (st.mode == "normal" and st.task == "wait_plan"), st
+        if st.task == "wait_plan":
+            assert st.mode == "plan", st
+        # P3: grant confinement (grant only exists while plan + running)
+        if st.grant_epoch != -1:
+            assert st.mode == "plan" and st.task == "running", st
+            assert st.grant_epoch == st.epoch, st
+        # P4: no stale grant (grant_epoch != current epoch) ever lingers
+        assert not (st.grant_epoch != -1 and st.grant_epoch != st.epoch), st
+    for (src, ev), dst in edges.items():
+        # P5: only explicit exit or approve_plan may leave plan mode; only
+        # approve_bash may mint a fresh grant.
+        if src.mode == "plan" and dst.mode == "normal":
+            assert ev in ("approve_plan", "exit_plan_manual"), (src, ev, dst)
+        if src.grant_epoch == -1 and dst.grant_epoch != -1:
+            assert ev == "approve_bash", (src, ev, dst)
+        if ev not in _EPOCH_EVENTS:
+            assert dst.epoch == src.epoch, (src, ev, dst)
+
+
+@pytest.mark.parametrize(
+    ("no_bump", "no_clear", "boundary"),
+    [
+        ({"revise_plan"}, {"submit_plan", "revise_plan"}, "revise_plan"),
+        (
+            {"exit_plan_manual"},
+            {"exit_plan_manual", "enter_plan"},
+            "exit_plan_manual",
+        ),
+        (set(), {"exit_plan_manual", "enter_plan"}, "exit_plan_manual"),
+    ],
+)
+def test_formal_bfs_plan_mode_mutation_detects_stale_grant(
+    no_bump: set[str], no_clear: set[str], boundary: str
+) -> None:
+    """Meta-test: missing epoch bump (or mod-3 wrap without revoke) replays."""
+    bump_on = _EPOCH_EVENTS - no_bump
+    clear_on = _CLEAR_EVENTS - no_clear
+    _, edges, parent = _plan_bfs(bump_on=bump_on, clear_on=clear_on)
+    # Search full graph (not just shortest-path tree) for a replay after
+    # crossing the boundary since the most recent approve_bash.
+    counterexamples: list[list[str]] = []
+    starts = [
+        (dst, [*_trace_to(parent, src), "approve_bash"])
+        for (src, ev), dst in edges.items()
+        if ev == "approve_bash"
+    ]
+    q: deque[tuple[_PlanModeState, bool, list[str]]] = deque(
+        (st, False, tr) for st, tr in starts
+    )
+    seen_pairs: set[tuple[_PlanModeState, bool]] = {
+        (st, False) for st, _ in starts
+    }
+    while q and len(counterexamples) < 4:
+        cur, crossed, trace = q.popleft()
+        for ev in _PLAN_EVENTS:
+            nxt = _plan_step(cur, ev, bump_on=bump_on, clear_on=clear_on)
+            if nxt is None:
+                continue
+            if ev == "consume_bash_exact" and crossed:
+                counterexamples.append([*trace, ev])
+                continue
+            if ev == "approve_bash":
+                key = (nxt, False)
+                item = (nxt, False, ["approve_bash"])
+            else:
+                now_crossed = crossed or ev == boundary
+                key = (nxt, now_crossed)
+                item = (nxt, now_crossed, [*trace, ev])
+            if key not in seen_pairs:
+                seen_pairs.add(key)
+                q.append(item)
+    assert counterexamples, f"mutant {no_bump}/{no_clear} escaped BFS"
+    # Sanity: none of these replay traces is legal in the unmutated model.
+    for trace in counterexamples:
+        cur = _PlanModeState("normal", 0, "idle", "none", -1)
+        replayed = True
+        for ev in trace:
+            nxt = _plan_step(cur, ev)
+            if nxt is None:
+                replayed = False
+                break
+            cur = nxt
+        assert not replayed, trace
+
+
+# ===========================================================================
+# PART 2B: CONCRETE PLAN MODE DB / SCHEDULER ATOMICITY & WAKE SAFETY
+# ===========================================================================
+
+
+async def _seed_pending_plan(
+    ledger: NikaLedger, thread_key: str
+) -> TaskRecord:
+    from nika.contracts import ExecutionMode
+
+    await ledger.set_thread_execution_mode(
+        thread_key, ExecutionMode.PLAN.value
+    )
+    dec = await ledger.accept_ingress(
+        IngressEnvelope(
+            f"ev_{thread_key}",
+            IngressSource.WEB,
+            thread_key,
+            "plan this feature",
+            ReplyTarget(ReplyKind.WEB_ONLY),
+        )
+    )
+    assert dec.task is not None
+    tid = dec.task.task_id
+    await ledger.record_report(
+        tid,
+        ReportStatus.NEED_DECISION,
+        "1. read a.py\n2. edit a.py",
+        approval_scope=ApprovalScope.PLAN_EXECUTE,
+    )
+    await ledger.set_task_status(tid, TaskStatus.NEED_DECISION)
+    task = await ledger.get_task(tid)
+    assert task is not None
+    return task
+
+
+async def test_plan_approve_atomic_under_lock(tmp_path: Path) -> None:
+    from support import (
+        AckModelProvider,
+        build_ledger_store,
+        make_scheduler_deps,
+    )
+
+    storage = build_ledger_store(tmp_path / "atomic.db")
+    runtime = NikaToolRuntime()
+    sched = NikaScheduler(make_scheduler_deps(storage, AckModelProvider(), runtime))
+    try:
+        tk = "web:plan_atomic"
+        plan_task = await _seed_pending_plan(storage.ledger, tk)
+        observed: list[tuple[str, str, str]] = []
+        stop_read = asyncio.Event()
+
+        async def _reader() -> None:
+            conn = storage.ledger._read_conn or storage.ledger._conn
+            while not stop_read.is_set():
+                # Single WAL snapshot query: mode and task state at one instant
+                row = conn.execute(
+                    "SELECT th.execution_mode AS m, t.status AS s, "
+                    "t.pending_approval_scope AS sc FROM threads th "
+                    "JOIN tasks t ON t.thread_key = th.thread_key "
+                    "WHERE th.thread_key = ? AND t.task_id = ?",
+                    (tk, plan_task.task_id),
+                ).fetchone()
+                if row is not None:
+                    observed.append((row["m"], row["s"], row["sc"]))
+                await asyncio.sleep(0)
+
+        reader = asyncio.create_task(_reader())
+        try:
+            res = await sched.apply_control(
+                ControlAction(
+                    ControlActionKind.DECIDE,
+                    tk,
+                    "web",
+                    approval_id=plan_task.task_id,
+                    decision="approve",
+                )
+            )
+        finally:
+            stop_read.set()
+            await reader
+        assert res["ok"] is True
+        assert observed
+        for mode, status, scope in observed:
+            assert not (mode == "normal" and status == "need_decision")
+            assert not (mode == "plan" and status == "done" and not scope)
+        th = await storage.ledger.get_thread(tk)
+        assert th is not None and th.execution_mode == "normal"
+        await sched.drain()
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_plan_double_approve_single_resume(tmp_path: Path) -> None:
+    from support import (
+        AckModelProvider,
+        build_ledger_store,
+        make_scheduler_deps,
+    )
+
+    storage = build_ledger_store(tmp_path / "dbl.db")
+    runtime = NikaToolRuntime()
+    sched = NikaScheduler(make_scheduler_deps(storage, AckModelProvider(), runtime))
+    try:
+        tk = "web:plan_dbl"
+        plan_task = await _seed_pending_plan(storage.ledger, tk)
+        results = await asyncio.gather(
+            *[
+                sched.apply_control(
+                    ControlAction(
+                        ControlActionKind.DECIDE,
+                        tk,
+                        "web",
+                        approval_id=plan_task.task_id,
+                        decision="approve",
+                    )
+                )
+                for _ in range(8)
+            ]
+        )
+        oks = [r for r in results if r.get("ok")]
+        assert len(oks) == 1
+        resumed_tid = oks[0]["task_id"]
+        assert resumed_tid != plan_task.task_id
+        tasks = await storage.ledger.list_tasks_for_thread(tk)
+        resumes = [t for t in tasks if t.task_id != plan_task.task_id]
+        assert len(resumes) == 1
+        assert resumes[0].session_id == plan_task.session_id
+        assert resumes[0].specialist == plan_task.specialist
+        await sched.drain()
+        events = await storage.store.load_surface(plan_task.session_id)
+        user_msgs = [
+            e for e in events if e.event_type == EventType.USER_MESSAGE
+        ]
+        assert len(user_msgs) == 1
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_plan_cron_and_peer_wake_never_approve(tmp_path: Path) -> None:
+    from support import (
+        AckModelProvider,
+        build_ledger_store,
+        make_scheduler_deps,
+    )
+
+    storage = build_ledger_store(tmp_path / "wake.db")
+    runtime = NikaToolRuntime()
+    sent: list[str] = []
+
+    async def _pocket_cb(notice: Any) -> None:
+        sent.append(notice.content)
+
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage,
+            AckModelProvider(),
+            runtime,
+            pocket_callback_sender=_pocket_cb,
+        )
+    )
+    try:
+        tk = "web:plan_wake"
+        plan_task = await _seed_pending_plan(storage.ledger, tk)
+        runtime.set_thread_mode(tk, "plan")
+        # 1) Cron wake on the awaiting thread
+        cron_res = await sched.ingest(
+            IngressEnvelope(
+                "cron:wake1",
+                IngressSource.CRON,
+                tk,
+                "periodic check",
+                ReplyTarget(ReplyKind.CRON_NOTIFY),
+                actor_id="cron",
+            )
+        )
+        assert cron_res == plan_task.task_id
+        # 2) Async peer reply wake
+        child = await storage.ledger.create_child_task(
+            ChildTaskSpec(
+                parent_task_id=plan_task.task_id,
+                origin_event_id=plan_task.origin_event_id,
+                origin_call_id="call_1",
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist=SpecialistId.CODER,
+                depth=0,
+                prompt="inspect",
+            )
+        )
+        await sched._deliver_async_reply(plan_task, child, "peer findings")
+        await sched.drain()
+        th = await storage.ledger.get_thread(tk)
+        still = await storage.ledger.get_task(plan_task.task_id)
+        assert th is not None and th.execution_mode == "plan"
+        assert still is not None
+        assert still.status == TaskStatus.NEED_DECISION
+        assert still.pending_approval_scope == ApprovalScope.PLAN_EXECUTE.value
+        assert not runtime.has_approval(plan_task.session_id, "*")
+    finally:
+        await sched.close()
+        await storage.close()

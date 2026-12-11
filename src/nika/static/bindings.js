@@ -54,6 +54,10 @@ export function bindComposerEvents(doc, composer, palette, handlers) {
   doc.getElementById(IDS.stopBtn).onclick = handlers.stopCurrent;
   doc.getElementById('approveBtn').onclick = () => handlers.decide('approve');
   doc.getElementById('rejectBtn').onclick = () => handlers.decide('reject');
+  const modeBtn = doc.getElementById('modeBtn');
+  if (modeBtn) {
+    modeBtn.onclick = () => handlers.toggleMode?.();
+  }
 }
 
 export function bindNavEvents(doc, actions) {

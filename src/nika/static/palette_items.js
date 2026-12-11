@@ -9,6 +9,11 @@ export function buildSlashDefinitions(actions) {
       run: actions.startWish,
     },
     {
+      cmd: '/plan',
+      desc: '切换计划模式（只读探索 → 提交计划审批）',
+      run: () => actions.toggleMode?.(),
+    },
+    {
       cmd: '/sessions',
       desc: '浏览并切换会话',
       run: actions.openSessions,
@@ -49,6 +54,11 @@ export function buildRootCommands(getContext, actions) {
   return [
     { section: '命令', label: '新建会话', hint: '/new', run: actions.newSession },
     { label: '许愿模式', hint: '/wish', run: actions.startWish },
+    {
+      label: '计划模式（只读探索）',
+      hint: '/plan',
+      run: () => actions.toggleMode?.(),
+    },
     {
       label: '浏览全部会话', hint: '/sessions',
       run: () => actions.openPalette('sessions'),

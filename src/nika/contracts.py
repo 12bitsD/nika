@@ -109,6 +109,13 @@ class ApprovalScope(StrEnum):
     GIT_HOST_PUSH = "git_host_push"
     LARK_HIGH_RISK = "lark_high_risk"
     WIKI_CURATE = "wiki_curate"
+    PLAN_EXECUTE = "plan_execute"
+    PLAN_BASH = "plan_bash"
+
+
+class ExecutionMode(StrEnum):
+    NORMAL = "normal"
+    PLAN = "plan"
 
 
 class StateSyncState(StrEnum):
@@ -215,6 +222,7 @@ class ControlActionKind(StrEnum):
     SWITCH_MODEL = "switch_model"
     RESUME = "resume"
     RETRY = "retry"
+    SET_MODE = "set_mode"
 
 
 def normalize_source(raw: IngressSource | str) -> str:
@@ -414,6 +422,7 @@ class SessionIdentity:
     specialist: SpecialistId | str
     kind: TaskKind
     depth: int = 0
+    thread_key: str = ""
 
     def __post_init__(self) -> None:
         _normalize_required(self, "session_id")

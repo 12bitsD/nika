@@ -34,6 +34,7 @@ from .config import WikiRepoConfig
 from .contracts import ApprovalScope, TaskKind
 from .markdown_sections import extract_h2_section as _extract_section
 from .markdown_sections import h2_outline as _shared_h2_outline
+from .plan_mode import plan_mode_guard
 from .tools import WIKI_GIT_LOCK, NikaToolRuntime
 from .workspace import (
     resolve_read_path,
@@ -663,6 +664,9 @@ def register_wiki_registry_tools(
         return Completed(res)
 
     async def _propose(args: Mapping[str, Any], ctx: ToolContext) -> Completed:
+        guard = plan_mode_guard(runtime, ctx.session_id)
+        if guard is not None:
+            return guard
         ident = runtime.get_identity(ctx.session_id)
         if ident is not None and ident.kind == TaskKind.CONSULT:
             return Completed("Consult peer review is read-only", is_error=True)

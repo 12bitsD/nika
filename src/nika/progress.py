@@ -311,14 +311,30 @@ class ApprovalBrief:
     items: tuple[str, ...] = ()
     expires_at: str | None = None
     detail: str = ""
+    command: str = ""
+    cwd: str = ""
+    device: str = ""
+    detach: bool = False
 
     def render_markdown(self) -> str:
         scope = f"（范围：`{self.scope}`）" if self.scope else ""
         lines = [f"**⚠️ 待拍板操作**{scope}"]
         lines.extend(f"- {item}" for item in self.items)
+        if self.command:
+            fence = "````" if "```" in self.command else "```"
+            lines.append(
+                f"- 待执行命令（服务端绑定，逐字）：\n{fence}bash\n"
+                f"{self.command}\n{fence}"
+            )
+            if self.cwd:
+                lines.append(f"- 工作目录：`{self.cwd}`")
+            if self.device and self.device != "local":
+                lines.append(f"- 远端设备：`{self.device}`")
+            if self.detach:
+                lines.append("- 后台执行：`detach=true`")
         if self.expires_at:
             lines.append(f"- 过期时间：`{self.expires_at}`")
-        if self.detail and not self.items:
+        if self.detail and not self.items and not self.command:
             lines.append(f"- 原因：{self.detail}")
         return "\n".join(lines)
 
@@ -328,6 +344,16 @@ class ApprovalBrief:
             "items": list(self.items),
             "expires_at": self.expires_at,
             "detail": self.detail,
+            **(
+                {
+                    "command": self.command,
+                    "cwd": self.cwd,
+                    "device": self.device,
+                    "detach": self.detach,
+                }
+                if self.command
+                else {}
+            ),
         }
 
 
@@ -382,7 +408,8 @@ def _result_denial(payload: Mapping[str, Any]) -> tuple[str, str]:
     if "[NEED_DECISION]" not in text:
         return "", ""
     cid = str(msg.get("tool_call_id") or payload.get("tool_call_id") or "")
-    return cid, text.strip().splitlines()[0][:160]
+    idx = text.find("[NEED_DECISION]")
+    return cid, text[idx:].strip().splitlines()[0][:160]
 
 
 def _collect_risky_calls(
@@ -456,7 +483,9 @@ async def _native_approval_items(
     )
 
 
-async def build_approval_brief(task: Any, store: Any) -> ApprovalBrief:
+async def build_approval_brief(
+    task: Any, store: Any, *, plan_request: Any = None
+) -> ApprovalBrief:
     """Reconstruct concrete tool/args/scope behind a NEED_DECISION task."""
     sid = str(task.session_id)
     items, detail = await _safe_surface(store, sid)
@@ -465,11 +494,22 @@ async def build_approval_brief(task: Any, store: Any) -> ApprovalBrief:
     if not detail and "[NEED_DECISION]" in summary:
         idx = summary.find("[NEED_DECISION]")
         detail = summary[idx:].splitlines()[0][:160]
+    command, cwd, device, detach = "", "", "", False
+    if plan_request is not None:
+        command = str(plan_request.command)
+        cwd = str(plan_request.cwd)
+        device = str(plan_request.device)
+        detach = bool(plan_request.detach)
+        items = ()
     return ApprovalBrief(
         scope=str(getattr(task, "pending_approval_scope", "") or ""),
         items=items or native_items,
         expires_at=expires_at,
         detail=detail,
+        command=command,
+        cwd=cwd,
+        device=device,
+        detach=detach,
     )
 
 

@@ -25,7 +25,13 @@ function syncNoteText(p) {
     stopped: '⏹ 已停止执行',
     interrupted: '⚠️ 进程重启导致执行中断',
     archived: '📦 话题已归档',
-    decided: p.decision === 'reject' ? '🚫 已拒绝，停止执行' : '✅ 已拍板确认，继续执行',
+    decided: p.decision === 'reject'
+      ? p.execution_mode === 'plan' || p.approval_scope === 'plan_execute'
+        ? '🚫 已拒绝该计划（保持只读 Plan 模式）'
+        : '🚫 已拒绝，停止执行'
+      : p.decision === 'revise'
+        ? '✏️ 已要求修改计划，继续只读探索'
+        : '✅ 已拍板确认，继续执行',
   };
   if (p.state === 'notice') {
     return p.text || '提示';
@@ -800,6 +806,9 @@ export class FeedView {
 
   onStateSync(ev) {
     const p = ev.payload || {};
+    if (p.execution_mode) {
+      this.hooks.onModeChange?.(p.execution_mode);
+    }
     const id = ev.task_id || '';
     const sessionId = ev.session_id || this.turns.get(id)?.sessionId || '';
     if (this.handleSteerSync(ev, p, id, sessionId)) {

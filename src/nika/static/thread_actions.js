@@ -1,4 +1,4 @@
-import { postControl } from './controls.js';
+import { postControl, setModeChip } from './controls.js';
 import { IDS } from './store.js';
 
 export class ThreadActions {
@@ -44,6 +44,28 @@ export class ThreadActions {
     }
   }
 
+  async setMode(mode, goal = '') {
+    this.deps.closePalette();
+    const res = await this.runControl(
+      { action: 'set_mode', target: mode },
+      '切换模式',
+    );
+    if (!res?.isCurrent()) {
+      return false;
+    }
+    const next = res.data?.execution_mode || mode;
+    setModeChip(this.doc, next);
+    const row = this.deps.model.byKey.get(this.deps.currentThread());
+    if (row) {
+      row.execution_mode = next;
+    }
+    this.deps.refreshThreads();
+    if (goal) {
+      await this.deps.sendGoal?.(goal);
+    }
+    return true;
+  }
+
   setDecisionBusy(busy) {
     for (const id of ['approveBtn', 'rejectBtn']) {
       const btn = this.doc.getElementById(id);
@@ -51,6 +73,9 @@ export class ThreadActions {
         btn.disabled = busy;
       }
     }
+    this.doc.querySelectorAll?.('[data-plan-decision]')?.forEach((btn) => {
+      btn.disabled = busy;
+    });
   }
 
   async decide(decision) {
@@ -65,15 +90,23 @@ export class ThreadActions {
       const oldTaskId = feed.taskIdForApproval(feed.approvalId);
       const noteEl = this.doc.getElementById('decisionNote');
       const note = noteEl && noteEl.value ? noteEl.value.trim() : '';
+      const text = note || (decision === 'revise' ? '请修改计划' : '');
       const body = {
         action: 'decide',
         decision,
         approval_id: feed.approvalId,
-        ...(note ? { text: note } : {}),
+        ...(text ? { text } : {}),
       };
       const res = await this.runControl(body, '拍板');
       if (!res?.isCurrent()) {
         return;
+      }
+      if (res.data?.execution_mode) {
+        setModeChip(this.doc, res.data.execution_mode);
+        const row = this.deps.model.byKey.get(this.deps.currentThread());
+        if (row) {
+          row.execution_mode = res.data.execution_mode;
+        }
       }
       if (decision !== 'reject' && res.data?.task_id) {
         feed.adoptResumedTask(oldTaskId, res.data.task_id);

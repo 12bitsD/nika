@@ -22,7 +22,7 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 THREAD_TITLE_MAX = 20
 THREAD_GROUP_NAME_MAX = 20
 APPROVAL_SCOPES = frozenset(ApprovalScope)
@@ -60,6 +60,13 @@ _APPROVAL_DENIAL_PATTERNS = (
             re.DOTALL,
         ),
         ApprovalScope.WIKI_CURATE,
+    ),
+    (
+        re.compile(
+            r"\[NEED_DECISION\] Plan mode bash blocked \(command: .+\)\..*",
+            re.DOTALL,
+        ),
+        ApprovalScope.PLAN_BASH,
     ),
 )
 
@@ -145,6 +152,7 @@ class ThreadRecord:
     sort_order: int = 0
     forked_from_thread_key: str | None = None
     forked_from_task_id: str | None = None
+    execution_mode: str = "normal"
 
 
 @dataclass(frozen=True)
@@ -377,6 +385,11 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
             row["forked_from_task_id"]
             if "forked_from_task_id" in keys
             else None
+        ),
+        execution_mode=(
+            str(row["execution_mode"] or "normal")
+            if "execution_mode" in keys
+            else "normal"
         ),
     )
 

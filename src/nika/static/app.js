@@ -9,6 +9,7 @@ import {
   bindGlobalUi,
   byId,
   postControl,
+  setModeChip,
   showApprovalUi,
   threadFromHash,
 } from './controls.js';
@@ -73,7 +74,12 @@ class NikaApp {
         this.nav.syncTitlebar();
       },
       onRunning: (running, label) => this.nav.syncRunningUi(running, label),
-      onApproval: (approval) => showApprovalUi(doc, approval),
+      onApproval: (approval) => showApprovalUi(
+        doc,
+        approval,
+        (d) => this.actions.decide(d),
+      ),
+      onModeChange: (mode) => setModeChip(doc, mode),
       onRetry: () => this.actions.runControl({ action: 'retry' }, '重试'),
       onFork: (taskId) => this.nav.forkThread(this.nav.curThread, taskId),
       onResume: () => this.actions.runControl({ action: 'resume' }, '续跑'),
@@ -165,6 +171,7 @@ class NikaApp {
       palette: this.palette,
       groupMenu: this.groupMenu,
       agentBar: this.agentBar,
+      onModeChange: (mode) => setModeChip(this.doc, mode),
       api: this.api,
       isMobile: () => this.isMobile(),
       setMobilePage: (page) => this.setMobilePage(page),
@@ -184,6 +191,15 @@ class NikaApp {
       closePalette: () => this.palette.close(),
       refreshThreads: () => this.nav.refresh(),
       showLogin: () => this.showLogin(),
+      sendGoal: async (text) => {
+        const tk = this.nav.curThread;
+        const gen = this.session.generation;
+        this.composer.setInputValue(text);
+        await this.composer.submit(
+          tk,
+          () => this.nav.curThread === tk && this.session.generation === gen,
+        );
+      },
     });
     this.slashDefs = buildSlashDefinitions({
       newSession: () => this.nav.newSession(),
@@ -191,6 +207,7 @@ class NikaApp {
         this.composer.setInputValue('/wish ');
         this.composer.focus();
       },
+      toggleMode: () => this.togglePlanMode(''),
       openSessions: () => this.openSessions(),
       openPalette: (mode) => this.palette.open(mode),
       focusWorkspace: () => this.focusWorkspace(),
@@ -305,6 +322,24 @@ class NikaApp {
     void this.syncModelChip();
     this.nav.open(this.nav.curThread);
     this.composer.focus();
+  }
+
+  async togglePlanMode(arg = '') {
+    const raw = String(arg || '').trim();
+    const lowered = raw.toLowerCase();
+    const btn = byId(this.doc, 'modeBtn');
+    const cur = btn?.dataset.mode === 'plan' ? 'plan' : 'normal';
+    let next = cur === 'plan' ? 'normal' : 'plan';
+    let goal = '';
+    if (lowered === 'on') {
+      next = 'plan';
+    } else if (lowered === 'off') {
+      next = 'normal';
+    } else if (raw) {
+      next = 'plan';
+      goal = raw;
+    }
+    await this.actions.setMode(next, goal);
   }
 
   async switchModel(alias, specialist = '') {
@@ -461,6 +496,7 @@ class NikaApp {
         this.api,
       ),
       decide: (d) => this.actions.decide(d),
+      toggleMode: () => this.togglePlanMode(''),
     });
     bindNavEvents(this.doc, {
       newSession: () => this.nav.newSession(),
@@ -496,6 +532,7 @@ class NikaApp {
       onTogglePalette: () => this.togglePalette(),
       onEscape: () => this.handleEscape(),
       onDecide: (d) => this.actions.decide(d),
+      onToggleMode: () => this.togglePlanMode(''),
       onHashThread: (tk) => {
         if (tk !== this.nav.curThread) {
           this.nav.open(tk);

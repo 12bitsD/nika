@@ -31,8 +31,9 @@ from nextloop import (
 )
 
 from .contracts import SpecialistId, TaskKind
+from .plan_mode import plan_mode_guard
 from .tool_actions import ActionSchema, ActionSpec
-from .tools import NikaToolRuntime
+from .tools import NikaToolRuntime, read_only_refiner
 
 _ROLE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _TOOL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
@@ -332,6 +333,9 @@ def register_tool_admin(
         tool = str(args.get("tool", "")).strip()
         if action == "ls":
             return _list_catalog(runtime, tool)
+        guard = plan_mode_guard(runtime, ctx.session_id)
+        if guard is not None:
+            return guard
         if tool not in runtime.roles_map():
             return Completed(f"Unknown tool: {tool}", is_error=True)
         updated = store.update(role=role, action=action, tool=tool)
@@ -345,6 +349,7 @@ def register_tool_admin(
     runtime.register(
         TOOL_MANAGE_SPEC,
         _handle,
+        refiner=read_only_refiner({"ls"}),
         roles=roles,
         actions=TOOL_MANAGE_ACTION_SCHEMA,
     )

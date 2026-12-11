@@ -28,6 +28,7 @@ from typing import Any, TypeVar
 from nextloop import new_id, utc_now
 
 from .contracts import (
+    ExecutionMode,
     IngressEnvelope,
     IngressSource,
     OutputEvent,
@@ -208,7 +209,9 @@ CREATE TABLE IF NOT EXISTS threads (
     sort_order      INTEGER NOT NULL DEFAULT 0,
     forked_from_thread_key TEXT,
     forked_from_task_id TEXT,
-    fork_request_id TEXT
+    fork_request_id TEXT,
+    execution_mode TEXT NOT NULL DEFAULT 'normal'
+        CHECK (execution_mode IN ('normal', 'plan'))
 );
 CREATE INDEX IF NOT EXISTS tasks_thread_specialist_idx
     ON tasks(thread_key, specialist) WHERE kind != 'consult';
@@ -872,6 +875,20 @@ class NikaLedger:
         )
         self._run_migration_statements(statements)
 
+    def _migrate_v10_locked(self) -> None:
+        thread_cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(threads)")
+        }
+        if "execution_mode" not in thread_cols:
+            self._run_migration_statements(
+                [
+                    "ALTER TABLE threads ADD COLUMN execution_mode "
+                    "TEXT NOT NULL DEFAULT 'normal' "
+                    "CHECK (execution_mode IN ('normal', 'plan'))"
+                ]
+            )
+
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
@@ -904,6 +921,8 @@ class NikaLedger:
             self._migrate_v8_locked()
         if version < 9:
             self._migrate_v9_locked()
+        if version < 10:
+            self._migrate_v10_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -913,6 +932,8 @@ class NikaLedger:
         self._conn.executescript(SCHEMA_SQL)
         if version < 9:
             self._migrate_v9_locked()
+        if version < 10:
+            self._migrate_v10_locked()
         if version < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -1190,6 +1211,21 @@ class NikaLedger:
                     IngressAction.DUPLICATE,
                     self._get_task_locked(str(existing["task_id"])),
                 )
+            if src == IngressSource.CRON.value:
+                pending_row = conn.execute(
+                    "SELECT * FROM tasks WHERE thread_key = ? "
+                    "AND status = 'need_decision' "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    (envelope.thread_key,),
+                ).fetchone()
+                if pending_row is not None:
+                    pending_task = _row_to_task(pending_row)
+                    self._record_ingress_event_locked(
+                        envelope, pending_task.task_id, now
+                    )
+                    return IngressDecision(
+                        IngressAction.DUPLICATE, pending_task
+                    )
             specialist = _resolve_card_focus(conn, envelope, now)
             agent_row = conn.execute(
                 _LATEST_CARD_AGENT_SQL,
@@ -2136,6 +2172,151 @@ class NikaLedger:
                 (thread_key, normalize_source(source), utc_now()),
             )
         )
+
+    async def set_thread_execution_mode(
+        self, thread_key: str, mode: str
+    ) -> list[str]:
+        """Persist thread execution_mode and settle stale plan cards on exit."""
+        normalized = ExecutionMode(mode).value
+
+        def _set_mode(conn: sqlite3.Connection) -> list[str]:
+            now = utc_now()
+            conn.execute(
+                "INSERT OR IGNORE INTO threads("
+                "thread_key, source, updated_at) VALUES (?, 'web', ?)",
+                (thread_key, now),
+            )
+            conn.execute(
+                "UPDATE threads SET execution_mode = ?, updated_at = ? "
+                "WHERE thread_key = ?",
+                (normalized, now, thread_key),
+            )
+            if normalized == ExecutionMode.NORMAL.value:
+                conn.execute(
+                    "UPDATE tasks SET status = ?, pending_approval_scope = '', "
+                    "updated_at = ? WHERE thread_key = ? "
+                    "AND status = 'need_decision' "
+                    "AND pending_approval_scope = 'plan_execute'",
+                    (TaskStatus.DONE.value, now, thread_key),
+                )
+                conn.execute(
+                    "UPDATE threads SET active_task_id = NULL "
+                    "WHERE thread_key = ? AND active_task_id NOT IN ("
+                    "  SELECT task_id FROM tasks WHERE thread_key = ? "
+                    "  AND status IN ('queued', 'running', 'need_decision')"
+                    ")",
+                    (thread_key, thread_key),
+                )
+            rows = conn.execute(
+                "SELECT DISTINCT session_id FROM tasks "
+                "WHERE thread_key = ? AND status IN ('queued', 'running')",
+                (thread_key,),
+            ).fetchall()
+            return [str(r["session_id"]) for r in rows]
+
+        return await self._run_write(_set_mode)
+
+    async def settle_plan_decision(
+        self,
+        thread_key: str,
+        task_id: str,
+        decision: str,
+        note: str,
+        source: str,
+        reply_target: ReplyTarget | None = None,
+    ) -> tuple[TaskRecord | None, TaskRecord | None]:
+        """Atomically CAS-settle a plan_execute card and enqueue follow-up."""
+        if decision not in ("approve", "revise", "reject"):
+            raise ValueError(f"Unsupported plan decision: {decision}")
+
+        def _settle(
+            conn: sqlite3.Connection,
+        ) -> tuple[TaskRecord | None, TaskRecord | None]:
+            now = utc_now()
+            row = conn.execute(
+                "UPDATE tasks SET status = ?, pending_approval_scope = '', "
+                "updated_at = ? WHERE task_id = ? AND thread_key = ? "
+                "AND status = 'need_decision' "
+                "AND pending_approval_scope = 'plan_execute' "
+                "AND parent_task_id IS NULL AND kind = 'ingress' RETURNING *",
+                (TaskStatus.DONE.value, now, task_id, thread_key),
+            ).fetchone()
+            if row is None:
+                return None, None
+            plan_task = _row_to_task(row)
+            if decision == "reject":
+                conn.execute(
+                    "UPDATE tasks SET status = ?, updated_at = ? "
+                    "WHERE thread_key = ? AND kind != 'consult' "
+                    "AND status IN "
+                    "('queued', 'running', 'need_decision', 'blocked')",
+                    (TaskStatus.FAILED.value, now, thread_key),
+                )
+                conn.execute(
+                    "UPDATE threads SET execution_mode = 'plan', "
+                    "active_task_id = NULL, updated_at = ? "
+                    "WHERE thread_key = ?",
+                    (now, thread_key),
+                )
+                return plan_task, None
+            if decision == "approve":
+                conn.execute(
+                    "UPDATE threads SET execution_mode = 'normal', "
+                    "updated_at = ? WHERE thread_key = ?",
+                    (now, thread_key),
+                )
+                prompt = (
+                    f"[Plan approved by {source}: {note}]\n\n"
+                    f"Execute the approved plan:\n{plan_task.summary or ''}"
+                )
+            else:
+                prompt = (
+                    f"[Plan revision requested by {source}]\n"
+                    "Stay in read-only Plan Mode. Revise the plan based on "
+                    f"this feedback and call submit_plan again:\n{note}"
+                )
+            event_id = f"plan_decide:{task_id}:{decision}"
+            target = (
+                reply_target
+                or plan_task.reply_target
+                or _thread_reply_target_locked(conn, thread_key)
+            )
+            followup = self._insert_task_locked(
+                ChildTaskSpec(
+                    parent_task_id=None,
+                    origin_event_id=event_id,
+                    origin_call_id=None,
+                    thread_key=thread_key,
+                    kind=TaskKind.INGRESS,
+                    specialist=plan_task.specialist,
+                    depth=0,
+                    prompt=prompt,
+                    reply_target=target,
+                ),
+                now,
+                session_id=plan_task.session_id,
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO ingress_events("
+                "event_id, source, thread_key, task_id, received_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    event_id,
+                    normalize_source(source),
+                    thread_key,
+                    followup.task_id,
+                    now,
+                ),
+            )
+            self._bind_active_thread_locked(
+                thread_key,
+                followup.task_id,
+                now,
+                focus_specialist=str(plan_task.specialist),
+            )
+            return plan_task, followup
+
+        return await self._run_write(_settle)
 
     async def set_thread_workspace(
         self, thread_key: str, workspace: str

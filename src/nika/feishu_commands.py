@@ -16,6 +16,7 @@ HELP_TEXT = (
     "- `/new`：归档当前话题，下一条消息开启全新会话\n"
     "- `/stop`：停止当前任务卡上的所有执行\n"
     "- `/wish <愿望>`：启动破界许愿模式（并发多视角深挖 + 独立验真 + ROI 裁剪）\n"
+    "- `/plan [on|off|<目标>]`：切换计划模式（只读探索 → 提交方案审批后执行）\n"
     "- `/agent [角色]`：查看或切换对话分身（如 `/agent coder`）\n"
     "- `/model [别名]`：查看或切换当前分身的模型（如 `/model k28`）\n"
     "- `/model add <别名> <模型ID> [vision]`：新增模型并切换（免重启）\n"
@@ -307,6 +308,42 @@ def _passthrough_slash(name: str, arg: str) -> bool:
     return is_path_like(name) or (name.lower() == "/wish" and bool(arg))
 
 
+async def _cmd_plan(
+    arg: str,
+    tk: str,
+    actor: str,
+    scheduler: SlashControlTarget,
+    ledger: Any,
+) -> str | None:
+    lowered = arg.lower()
+    if lowered in ("on", "off"):
+        target = "plan" if lowered == "on" else "normal"
+    elif arg:
+        target = "plan"
+    else:
+        thread = await ledger.get_thread(tk) if ledger is not None else None
+        cur = thread.execution_mode if thread is not None else "normal"
+        target = "normal" if cur == "plan" else "plan"
+    res = await scheduler.apply_control(
+        ControlAction(
+            action=ControlActionKind.SET_MODE,
+            thread_key=tk,
+            source="feishu_text",
+            actor_id=actor,
+            target=target,
+        )
+    )
+    if not res.get("ok"):
+        return f"切换计划模式失败：{res.get('error', '未知错误')}"
+    if arg and lowered not in ("on", "off"):
+        return None
+    return (
+        "📋 已进入计划模式（只读探索 → 提交方案审批后执行）"
+        if target == "plan"
+        else "▶️ 已退出计划模式（正常执行）"
+    )
+
+
 def _static_slash_reply(name: str) -> str | None:
     if name == "/help":
         return HELP_TEXT
@@ -331,6 +368,8 @@ async def handle_feishu_slash_command(
         return None
     parts = cleaned_text.split(None, 1)
     name, arg = parts[0], (parts[1].strip() if len(parts) > 1 else "")
+    if name.lower() == "/plan":
+        return await _cmd_plan(arg, thread_key, actor_id, scheduler, ledger)
     if _passthrough_slash(name, arg):
         return None
     static = _static_slash_reply(name)
