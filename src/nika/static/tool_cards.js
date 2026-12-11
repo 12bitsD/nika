@@ -1,3 +1,4 @@
+import { copyText } from './controls.js';
 import { highlightCode, loadLanguage } from './highlight.js';
 
 function stripTicks(text) {
@@ -15,13 +16,6 @@ function formatSeconds(ms) {
   return '(' + (Math.max(0.1, Number(ms) / 1000)).toFixed(1) + 's)';
 }
 
-function copyText(text) {
-  const clip = globalThis.navigator?.clipboard;
-  if (clip && typeof clip.writeText === 'function') {
-    void Promise.resolve(clip.writeText(String(text ?? ''))).catch(() => {});
-  }
-}
-
 function makeEl(doc, tag, className, text) {
   const el = doc.createElement(tag);
   if (className) {
@@ -33,14 +27,14 @@ function makeEl(doc, tag, className, text) {
   return el;
 }
 
-function makeSection(doc, label, copyValue) {
+function makeSection(doc, label, copyValue, card) {
   const section = makeEl(doc, 'div', 'tool-card-section');
   const bar = makeEl(doc, 'div', 'tool-card-sec-head');
   bar.appendChild(makeEl(doc, 'span', 'tool-card-sec-label', label));
   if (copyValue !== null) {
     const btn = makeEl(doc, 'button', 'tool-copy-btn', '复制');
     btn.type = 'button';
-    btn.onclick = () => copyText(copyValue());
+    btn.onclick = () => void copyText(doc, copyValue(), btn);
     bar.appendChild(btn);
   }
   const pre = makeEl(doc, 'pre', 'tool-card-pre');
@@ -140,18 +134,20 @@ export class ToolCard {
     const d = this.data;
     this.body.replaceChildren();
     this.outPre = null;
+    let diffShown = false;
     if (d.edit && (d.edit.diff || d.edit.path)) {
       const bar = makeEl(doc, 'div', 'tool-card-sec-head');
       const add = Number(d.edit.added_lines) || 0;
       const del = Number(d.edit.removed_lines) || 0;
+      const suffix = d.edit.diff_truncated ? ' (preview truncated)' : '';
       const label = d.edit.stats_truncated
         ? 'Diff (stats truncated)'
-        : `Diff (+${add} -${del})`;
+        : `Diff (+${add} -${del})${suffix}`;
       bar.appendChild(makeEl(doc, 'span', 'tool-card-sec-label', label));
       const btn = makeEl(doc, 'button', 'tool-copy-btn', '复制 Diff');
       btn.type = 'button';
       const diffText = String(d.edit.diff || '');
-      btn.onclick = () => copyText(diffText);
+      btn.onclick = () => void copyText(doc, diffText, btn);
       bar.appendChild(btn);
       this.body.appendChild(bar);
       const pre = makeEl(doc, 'pre', 'tool-card-pre tool-diff');
@@ -161,21 +157,29 @@ export class ToolCard {
       };
       paint();
       if (diffText) {
-        void loadLanguage('diff').then(paint);
+        void loadLanguage('diff').then(paint).catch(() => {});
       }
       pre.appendChild(code);
       this.body.appendChild(pre);
-      return;
+      diffShown = true;
+      if (!d.edit.diff_truncated && !d.edit.stats_truncated) {
+        this.settledBodyRendered = this.isDone();
+        return;
+      }
     }
-    const argsSec = makeSection(doc, 'Args', () => d.args || '');
+    const argsSec = makeSection(doc, 'Args', () => d.args || '', this);
     argsSec.pre.classList.add('tool-args');
     argsSec.pre.textContent = String(d.args || d.args_summary || '');
-    const outSec = makeSection(doc, 'Output', () => d.output || '');
+    const outSec = makeSection(doc, 'Output', () => d.output || '', this);
     outSec.pre.classList.add('tool-output');
     outSec.pre.textContent = this.isDone()
       ? String(d.output || '')
       : 'Running…';
     this.outPre = outSec.pre;
+    if (diffShown) {
+      const hint = makeEl(doc, 'div', 'tool-card-sec-label', 'Diff 已截断，以下为完整参数与输出：');
+      this.body.appendChild(hint);
+    }
     this.body.append(argsSec.section, outSec.section);
     if (d.is_error) {
       this.outPre.scrollTop = this.outPre.scrollHeight || 0;

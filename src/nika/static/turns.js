@@ -729,9 +729,14 @@ export class FeedView {
   onFinal(ev) {
     const view = this.ensureEventTurn(ev);
     if (view.dispatchCard) {
-      const blocked = ev.payload?.alert_reason === 'blocked';
+      const reason = ev.payload?.alert_reason || '';
+      const status = reason === 'blocked'
+        ? 'blocked'
+        : reason === 'need_decision'
+          ? 'need_decision'
+          : 'done';
       view.updateDispatch({
-        status: blocked ? 'blocked' : 'done',
+        status,
         summary: view.dispatchCard.state.summary || ev.payload?.text || '',
         updatedAt: ev.created_at,
       });
@@ -756,9 +761,17 @@ export class FeedView {
     const view = this.ensureEventTurn(ev);
     const text = ev.payload?.text || '';
     if (view.dispatchCard) {
+      const rep = ev.payload?.report_status || 'done';
+      const status = rep === 'need_decision'
+        ? 'need_decision'
+        : rep === 'blocked'
+          ? 'blocked'
+          : rep === 'handoff'
+            ? 'handoff'
+            : 'done';
       view.updateDispatch({
-        status: 'done',
-        reportStatus: ev.payload?.report_status || 'done',
+        status,
+        reportStatus: rep,
         summary: text || view.dispatchCard.state.summary,
         updatedAt: ev.created_at,
       });
@@ -781,6 +794,10 @@ export class FeedView {
       text: p.text || '需要拍板',
       brief: p.approval_brief || null,
     };
+    view.dispatchCard?.update({
+      status: 'need_decision',
+      updatedAt: ev.created_at,
+    });
     this.settleTurn(view, { text: p.text || '', label: 'waiting' });
     this.activeTasks.delete(ev.task_id);
     this.waitingTasks.add(ev.task_id);
@@ -791,6 +808,7 @@ export class FeedView {
   onError(ev) {
     const p = ev.payload || {};
     const view = this.ensureEventTurn(ev);
+    view.dispatchCard?.update({ status: 'failed', updatedAt: ev.created_at });
     this.settleTurn(view, { label: 'failed', terminal: true });
     view.appendError(p.text || p.error || 'unknown error', {
       retryable: Boolean(p.retryable),
@@ -826,6 +844,10 @@ export class FeedView {
     if (view?.dispatchCard) {
       if (p.state === 'queued' || p.state === 'running') {
         view.updateDispatch({ status: p.state });
+      } else if (p.state === 'waiting') {
+        view.updateDispatch({ status: 'need_decision' });
+      } else if (p.state === 'blocked') {
+        view.updateDispatch({ status: 'blocked' });
       } else if (TERMINAL_SYNC_STATES.has(p.state)) {
         const cur = view.dispatchCard.state.status;
         const next =

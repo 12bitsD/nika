@@ -1,5 +1,8 @@
+import { copyText } from './controls.js';
+
 const GOAL_COLLAPSE_CHARS = 360;
-const TERMINAL = new Set(['done', 'failed', 'interrupted', 'stopped']);
+const DETAIL_CACHE_MAX = 100;
+const TERMINAL = new Set(['done', 'failed', 'interrupted', 'stopped', 'handoff']);
 const detailCache = new Map();
 
 const REPORT_LABELS = Object.freeze({
@@ -19,6 +22,7 @@ const STATUS_LABELS = Object.freeze({
   failed: '✗ 失败',
   interrupted: '⚠ 已中断',
   stopped: '⏹ 已停止',
+  handoff: '↪ 已转交',
 });
 
 function makeEl(doc, tag, className, text) {
@@ -32,27 +36,38 @@ function makeEl(doc, tag, className, text) {
   return el;
 }
 
-function copyText(text) {
-  const clip = globalThis.navigator?.clipboard;
-  if (clip && typeof clip.writeText === 'function') {
-    void Promise.resolve(clip.writeText(String(text ?? ''))).catch(() => {});
-  }
-}
-
 function fetchDetailOnce(api, threadKey, taskId) {
-  if (!detailCache.has(taskId)) {
-    const url =
-      '/api/threads/' +
-      encodeURIComponent(threadKey) +
-      '/tasks/' +
-      encodeURIComponent(taskId);
-    const pending = Promise.resolve()
-      .then(() => api(url))
-      .then((r) => (r && r.ok ? r.json() : null))
-      .catch(() => null);
-    detailCache.set(taskId, pending);
+  const cached = detailCache.get(taskId);
+  if (cached) {
+    detailCache.delete(taskId);
+    detailCache.set(taskId, cached);
+    return cached;
   }
-  return detailCache.get(taskId);
+  const url =
+    '/api/threads/' +
+    encodeURIComponent(threadKey) +
+    '/tasks/' +
+    encodeURIComponent(taskId);
+  const pending = Promise.resolve()
+    .then(() => api(url))
+    .then((r) => (r && r.ok ? r.json() : null))
+    .then((data) => {
+      if (!data || !data.ok) {
+        detailCache.delete(taskId);
+        return null;
+      }
+      return data;
+    })
+    .catch(() => {
+      detailCache.delete(taskId);
+      return null;
+    });
+  detailCache.set(taskId, pending);
+  while (detailCache.size > DETAIL_CACHE_MAX) {
+    const oldest = detailCache.keys().next().value;
+    detailCache.delete(oldest);
+  }
+  return pending;
 }
 
 export function clearDispatchDetailCache() {
@@ -220,6 +235,9 @@ export class DispatchCard {
         });
         s.truncated = Boolean(data.dispatch?.truncated);
         s.promptTruncated = Boolean(data.prompt_truncated);
+      } else {
+        this.detailRequested = false;
+        this.hooks.onError?.('加载完整任务书失败，请重试');
       }
     }
     this.goalExpanded = !this.goalExpanded;
@@ -265,7 +283,7 @@ export class DispatchCard {
         if (this.hooks.onFileChip) {
           this.hooks.onFileChip(file, this.state.taskId);
         } else {
-          copyText(file);
+          void copyText(this.doc, file, chip);
         }
       };
       return chip;

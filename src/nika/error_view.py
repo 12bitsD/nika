@@ -4,53 +4,49 @@ from __future__ import annotations
 
 import re
 
-_KV_SECRET_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])([A-Za-z0-9_]{0,128}"
-    r"(?:api[_-]?key|apikey|token|secret|password|authorization)"
-    r"[A-Za-z0-9_]{0,128}[\"']?\s*[:=]\s*)"
-    r"[\"']?[^\s\"',}&]+"
-_ENV_PREFIX_NAMES = (
-    r"(?:NIKA|FEISHU|POCKET|OPENAI|ANTHROPIC|MOONSHOT|KIMI|AWS)_[A-Za-z0-9_]*"
+# High-confidence secret key names only: no broad NIKA_*/AWS_* prefixes, no
+# generic *_KEY / *_PRIVATE / *_COOKIE suffixes, and no substring hints that
+# mangle max_tokens / cache_key / tokenizer / password: str annotations.
+_SECRET_EXACT_NAMES = (
+    r"token|access_token|refresh_token|callback_token|verification_token"
+    r"|auth_token|id_token|api_key|apikey|secret|app_secret|client_secret"
+    r"|password|private_key|encrypt_key|authorization|proxy-authorization"
+    r"|cookie|set-cookie|nika_session"
+    r"|accessToken|refreshToken|callbackToken|verificationToken|authToken"
+    r"|idToken|apiKey|appSecret|clientSecret|privateKey|encryptKey"
 )
-_ENV_SUFFIX_NAMES = (
-    r"[A-Za-z_][A-Za-z0-9_]*(?:_API_KEY|_ACCESS_KEY|_PRIVATE_KEY|_SECRET"
-    r"|_SECRET_KEY|_TOKEN|_PASSWORD|_KEY|_CREDENTIAL|_CREDENTIALS|_COOKIE"
-    r"|_PRIVATE|_ENCRYPT_KEY)"
+_SECRET_SUFFIX_NAMES = (
+    r"[A-Za-z_][A-Za-z0-9_]*(?:_API_KEY|_ACCESS_KEY|_ACCESS_KEY_ID"
+    r"|_PRIVATE_KEY|_ENCRYPT_KEY|_SECRET|_SECRET_KEY|_APP_SECRET"
+    r"|_CLIENT_SECRET|_PASSWORD|_TOKEN|_CREDENTIAL|_CREDENTIALS)"
 )
 _HYPHEN_SECRET_NAMES = (
     r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*-(?:api-key|apikey|auth-token"
     r"|security-token|access-token|refresh-token|secret-key|client-secret"
-    r"|app-secret|signature|credential|credentials|password|token|secret)"
-    r"|proxy-authorization"
+    r"|app-secret|password)"
+    r"|x-amz-security-token"
 )
 _SECRET_KEY_PATTERN = (
-    rf"(?:{_ENV_PREFIX_NAMES}"
-    rf"|{_ENV_SUFFIX_NAMES}"
-    rf"|{_HYPHEN_SECRET_NAMES}"
-    r"|[A-Za-z_][A-Za-z0-9_]*_CREDENTIAL[A-Za-z0-9_]*"
-    r"|SSH_AUTH_SOCK"
-    r"|token|access_token|refresh_token|callback_token|verification_token"
-    r"|encrypt_key|api_key|secret|app_secret|client_secret|password"
-    r"|private_key|nika_session|cookie|set-cookie|authorization"
-    r"|accessToken|refreshToken|callbackToken|verificationToken|encryptKey"
-    r"|apiKey|appSecret|clientSecret)"
+    rf"(?:{_SECRET_EXACT_NAMES}|{_SECRET_SUFFIX_NAMES}|{_HYPHEN_SECRET_NAMES}"
+    r"|SSH_AUTH_SOCK)"
 )
 
+# Case-sensitive token prefixes; only Bearer/Basic scheme is case-insensitive.
 REDACT_TOKEN_RE = re.compile(
     r"(-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?"
     r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
     r"|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*$"
-    r"|sk-[A-Za-z0-9_-]{12,}"
-    r"|(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"
-    r"|gh[pousr]_[A-Za-z0-9_]{12,}"
+    r"|sk-[A-Za-z0-9_-]{6,}"
+    r"|(?i:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"|(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{16,}"
     r"|github_pat_[A-Za-z0-9_]{12,}"
+    r"|\bcli_[A-Za-z0-9]{20,}"
     r"|xox[baprs]-[A-Za-z0-9-]{12,}"
     r"|\bhf_[A-Za-z0-9]{30,}"
     r"|\bpypi-[A-Za-z0-9_-]{30,}"
     r"|\bnpm_[A-Za-z0-9]{30,}"
-    r"|AKIA[0-9A-Z]{16}"
-    r"|AIza[0-9A-Za-z_-]{30,})",
-    re.IGNORECASE,
+    r"|\bAKIA[0-9A-Z]{16}"
+    r"|\bAIza[0-9A-Za-z_-]{30,})"
 )
 
 REDACT_KV_RE = re.compile(
@@ -58,62 +54,41 @@ REDACT_KV_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Unquoted values skip Python type annotations (password: str) and literals.
+_BARE_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_DOTTED_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+")
+_TYPE_OR_LITERAL_RE = re.compile(
+    r"^\s*(?:str|int|float|bool|bytes|dict|list|tuple|set|frozenset"
+    r"|None|True|False|Optional|Any)\b",
+    re.IGNORECASE,
+)
+
 REDACT_ENV_KV_RE = re.compile(
-    rf"(?P<prefix>(?<![A-Za-z0-9_-])(?:export\s+)?(?P<quote>[\"']?)"
+    rf"(?P<prefix>(?<![A-Za-z0-9_\[-])(?:export[ \t]+)?(?P<quote>[\"']?)"
     rf"{_SECRET_KEY_PATTERN}"
-    r"(?P=quote))(?P<spacing>\s*(?:=|:)\s*)"
+    r"(?P=quote))(?P<spacing>[ \t]*(?:=(?!=)|:)[ \t]*)"
     r"(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"
     r"|(?!\s*\[REDACTED\])"
-    r"[^\r\n,;\"'\]\}]+?(?=\s+#|\r?$|[\"'\]\},;]))",
+    r"[^\r\n,;\"'\]\})]+?(?=\s+#|\r?$|[\"'\]\},;)]))",
     re.IGNORECASE | re.MULTILINE,
 )
 
-_HEADER_SECRET_RE = re.compile(
-    r"(?i)\b((?:proxy-authorization|authorization|cookie|set-cookie"
+_HEADER_OR_URL_SECRET_RE = re.compile(
+    r"(?:(?:(?<=^)|(?<=[\r\n;]))[ \t]*(?i:(?:proxy-authorization|authorization|cookie|set-cookie"
     r"|x-api-key|x-auth-token|x-amz-security-token)\s*:\s*)[^\r\n]+"
-)
-_URL_QUERY_NAMES = (
-    r"key|token|api_key|apikey|secret|access_token|signature|sig"
-    r"|x-amz-signature|x-amz-credential|x-amz-security-token"
-)
-_URL_QUERY_SECRET_RE = re.compile(
-    rf"(?i)([?&](?:{_URL_QUERY_NAMES})=)"
-    r"(?!\[REDACTED\]|\*\*\*)[^&\s\"']+"
+    r"|(?i:[?&](?:key|token|api_key|apikey|secret|access_token|signature"
+    r"|sig|x-amz-signature|x-amz-credential|x-amz-security-token)=)"
+    r"(?!\[REDACTED\])[^&\s\"']+)"
 )
 
-_KV_CANDIDATE_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{1,128}[\"']?\s*[:=]\s*)"
-    r"(\"[^\"\r\n]*\"|\'[^\'\r\n]*\'|[^\s\"',}&\]]+)"
-)
-_KV_KEY_HINT_RE = re.compile(
-    r"(?i)(?:api[_-]?key|apikey|token|secret|password|authorization"
-    r"|signature|credential)"
-)
-_URL_SECRET_RE = re.compile(
-    rf"(?i)([?&](?:{_URL_QUERY_NAMES})=)"
-    r"(?!\[REDACTED\]|\*\*\*)[^&\s]+"
-)
-_BARE_SECRET_RES = (
-    re.compile(
-        r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?"
-        r"(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)"
-    ),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{6,}"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{6,}"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{12,}"),
-    re.compile(r"\bcli_[A-Za-z0-9]{6,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{12,}"),
-    re.compile(r"\bhf_[A-Za-z0-9]{30,}"),
-    re.compile(r"\bpypi-[A-Za-z0-9_-]{30,}"),
-    re.compile(r"\bnpm_[A-Za-z0-9]{30,}"),
-    re.compile(r"(?:Bearer|Basic)\s+\S+", re.IGNORECASE),
-    re.compile(r"\bhf_[A-Za-z0-9]{30,}"),
-    re.compile(r"\bpypi-[A-Za-z0-9_-]{30,}"),
-    re.compile(r"\bnpm_[A-Za-z0-9]{30,}"),
-    re.compile(r"Bearer\s+\S+", re.IGNORECASE),
-)
+
+def _replace_header_or_url(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    if raw.startswith(("?", "&")):
+        sep = raw.index("=") + 1
+        return raw[:sep] + "[REDACTED]"
+    sep = raw.index(":") + 1
+    return raw[:sep] + " [REDACTED]"
 
 
 def redact_secrets(text: str) -> str:
@@ -123,38 +98,39 @@ def redact_secrets(text: str) -> str:
 
     def _replace_env_secret(match: re.Match[str]) -> str:
         value = match.group("value")
-        redacted = (
-            f"{value[0]}[REDACTED]{value[0]}"
-            if value[:1] in ('"', "'")
-            else "[REDACTED]"
-        )
+        if value[:1] in ('"', "'"):
+            redacted = f"{value[0]}[REDACTED]{value[0]}"
+        else:
+            raw_key = match.group("prefix").strip().strip("\"'").split()[-1]
+            stripped = value.strip()
+            is_code_ref = (
+                bool(_BARE_IDENT_RE.fullmatch(stripped))
+                and (any(c.islower() for c in raw_key) or stripped == raw_key)
+            )
+            if (
+                _TYPE_OR_LITERAL_RE.match(value)
+                or any(ch in value for ch in "([{")
+                or bool(_DOTTED_IDENT_RE.fullmatch(stripped))
+                or stripped == raw_key
+                or stripped.startswith(".")
+                or is_code_ref
+                or (match.group("quote") and value[:1] not in ('"', "'"))
+            ):
+                return match.group(0)
+            redacted = "[REDACTED]"
         return f"{match.group('prefix')}{match.group('spacing')}{redacted}"
 
     step3 = REDACT_ENV_KV_RE.sub(_replace_env_secret, step2)
-    step4 = _HEADER_SECRET_RE.sub(r"\1[REDACTED]", step3)
-    return _URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", step4)
-
-
-def _redact_kv_candidate(match: re.Match[str]) -> str:
-    key, value = match.group(1), match.group(2)
-    if not _KV_KEY_HINT_RE.search(key):
-        return match.group(0)
-    if value.lstrip("\"'").startswith(("[REDACTED", "***")):
-        return match.group(0)
-    return f"{key}***"
+    return _HEADER_OR_URL_SECRET_RE.sub(_replace_header_or_url, step3)
 
 
 def redact_error_text(text: str) -> str:
-    out = _KV_CANDIDATE_RE.sub(_redact_kv_candidate, text)
-    out = _URL_SECRET_RE.sub(r"\1***", out)
-    for pattern in _BARE_SECRET_RES:
-        out = pattern.sub("***", out)
-    return out
+    return redact_secrets(text)
 
 
 def redact_display_text(text: str) -> str:
     """Unified display redaction for Web cards, history, SSE, and exports."""
-    return redact_error_text(redact_secrets(text))
+    return redact_secrets(text)
 
 
 def is_cancellation(error: str) -> bool:

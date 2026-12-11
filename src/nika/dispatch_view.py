@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -17,39 +18,61 @@ _FILES_PREVIEW_COUNT = 12
 _FILE_PREVIEW_CHARS = 240
 _FULL_GOAL_CHARS = 64 * 1024
 _FULL_SECTION_CHARS = 32 * 1024
-_TAIL_HEADERS = ("Acceptance", "Constraints", "Files")
+
+
+_SEAM_TAIL_RE = re.compile(r"[A-Za-z0-9_+/=:.-]{3,512}$")
+_DANGLING_KV_RE = re.compile(
+    r"(?i)(?:^|(?<=[\s;]))(?:export\s+)?"
+    r"[A-Za-z_][A-Za-z0-9_]{0,127}[:=]\s*[\"']?[A-Za-z0-9_+/=-]{0,512}$"
+)
+_PRE_REDACT_MARGIN = 4096
 
 
 def _clip_preview(text: str, limit: int) -> tuple[str, bool]:
+    """Bound regex work to a small seam-safe window, redact, then slice."""
     cleaned = text.strip()
     if len(cleaned) <= limit:
         return redact_display_text(cleaned), False
-    return redact_display_text(cleaned[:limit].rstrip() + "…"), True
+    window = cleaned[: limit + _PRE_REDACT_MARGIN]
+    seam = _DANGLING_KV_RE.sub("", window[-640:])
+    window = window[:-640] + seam if len(window) > 640 else seam
+    redacted = redact_display_text(window)
+    if len(redacted) <= limit:
+        return redacted.rstrip() + "…", True
+    head = redacted[:limit]
+    trimmed = _SEAM_TAIL_RE.sub("", head[-512:])
+    head = (head[:-512] + trimmed if len(head) > 512 else trimmed).rstrip()
+    return head + "…", True
 
 
 def parse_dispatch_prompt(prompt: str) -> dict[str, Any]:
-    """Parse PeerMessageRequest.render_prompt() tail sections into fields."""
+    """Parse render_prompt() sections strictly from the tail in render order.
+
+    Headers like [Files] or [Acceptance] appearing inside the user's goal or
+    constraints are left intact instead of being split by rfind.
+    """
     rest = prompt.strip()
     files: list[str] = []
     constraints = ""
     acceptance = ""
-    for header in _TAIL_HEADERS:
-        marker = f"\n\n[{header}]\n"
-        idx = rest.rfind(marker)
-        if idx < 0:
-            continue
-        body = rest[idx + len(marker) :].strip()
+    acc_mark = "\n\n[Acceptance]\n"
+    idx = rest.rfind(acc_mark)
+    if idx >= 0:
+        acceptance = rest[idx + len(acc_mark) :].strip()
         rest = rest[:idx].rstrip()
-        if header == "Files":
-            files = [
-                line[2:].strip()
-                for line in body.splitlines()
-                if line.startswith("- ")
-            ]
-        elif header == "Constraints":
-            constraints = body
-        else:
-            acceptance = body
+        cons_mark = "\n\n[Constraints]\n"
+        idx = rest.rfind(cons_mark)
+        if idx >= 0:
+            constraints = rest[idx + len(cons_mark) :].strip()
+            rest = rest[:idx].rstrip()
+            files_mark = "\n\n[Files]\n"
+            idx = rest.rfind(files_mark)
+            if idx >= 0:
+                body = rest[idx + len(files_mark) :].strip()
+                lines = body.splitlines()
+                if lines and all(ln.startswith("- ") for ln in lines):
+                    files = [ln[2:].strip() for ln in lines]
+                    rest = rest[:idx].rstrip()
     return {
         "goal": rest,
         "files": files,
@@ -107,6 +130,23 @@ def dispatch_preview(
             truncated or g_trunc or c_trunc or a_trunc or f_trunc
         ),
     }
+
+
+def dispatch_brief_from_request(
+    req: PeerMessageRequest, *, mode: str = ""
+) -> dict[str, Any]:
+    """Build the full redacted brief directly from structured request fields."""
+    resolved_mode = _mode_for_request(req, mode)
+    return _full_dispatch_fields(
+        {
+            "message": req.message,
+            "files": list(req.files),
+            "constraints": req.constraints,
+            "acceptance": req.acceptance,
+            "mode": resolved_mode,
+        },
+        fallback_mode=resolved_mode,
+    )
 
 
 def _call_id_matches(
