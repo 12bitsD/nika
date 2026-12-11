@@ -357,6 +357,18 @@ export class ComposerController {
     }
     const text = this.input.value.trim();
     if (text.startsWith('/')) {
+      if (this.hooks.slashSkillsReady) {
+        this.submitting.add(threadKey);
+        try {
+          await this.hooks.slashSkillsReady();
+          const m = /^\/([a-z0-9][a-z0-9_-]*)(?:\s|$)/i.exec(text);
+          if (m && this.hooks.slashSkillsEnsure) {
+            await this.hooks.slashSkillsEnsure(m[1]);
+          }
+        } finally {
+          this.submitting.delete(threadKey);
+        }
+      }
       const slash = this.slash.execute(text);
       if (slash) {
         if (slash === 'handled') {

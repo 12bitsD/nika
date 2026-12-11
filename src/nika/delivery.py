@@ -81,6 +81,7 @@ class SchedulerDeps:
     specialist_mcp_configs: Mapping[str, Sequence[ToolConfig]] | None = None
     tool_disclosure: str | bool = "auto"
     skill_roots: Sequence[Path] = ()
+    skill_admin: Any | None = None
 
 
 @dataclass(frozen=True)
