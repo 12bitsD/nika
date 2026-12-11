@@ -189,7 +189,10 @@ class RunQueue:
         """Buffer only before initial prompt drain; False if already drained."""
         if task_id in self._prompt_drained:
             return False
-        self._pending_steers.setdefault(task_id, []).append((input_id, text))
+        bucket = self._pending_steers.setdefault(task_id, [])
+        if any(existing_id == input_id for existing_id, _ in bucket):
+            return True
+        bucket.append((input_id, text))
         return True
 
     def pop_steers(self, task_id: str) -> list[tuple[str, str]]:

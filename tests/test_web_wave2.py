@@ -140,7 +140,7 @@ def test_queue_bar_list_expand_edit_delete_steer_and_events() -> None:
         "bar.onEvent({\n"
         "  kind: 'state_sync', payload: { state: 'queue_updated' },\n"
         "});\n"
-        "await new Promise((r) => setTimeout(r, 0));\n"
+        "await new Promise((r) => setTimeout(r, 150));\n"
         "const steerDisabledIdle =\n"
         "  bar.root.querySelector('.queue-steer-btn').disabled;\n"
         "running = 't_run2';\n"
@@ -208,3 +208,85 @@ def test_queue_bar_xss_never_writes_untrusted_innerhtml() -> None:
     assert out["hasScript"] is False
     assert out["badTag"] is False
     assert out["inputVal"] == evil
+
+
+def test_queue_bar_preserves_edit_textarea_focus_ime_and_shortcuts() -> None:
+    out = _run_node(
+        f"import {{ QueueBar }} from '{_STATIC}queue_bar.js';\n"
+        "let items = [\n"
+        "  { task_id: 'q1', prompt: 'original', position: 1 },\n"
+        "  { task_id: 'q2', prompt: 'second', position: 2 },\n"
+        "];\n"
+        "const calls = [];\n"
+        "const api = async (url, opt = {}) => {\n"
+        "  if (url.includes('/queue?')) {\n"
+        "    return { ok: true, json: async () => ({\n"
+        "      ok: true, running_task_id: 't_run', specialist_busy: false,\n"
+        "      items: items.map((it, i) => ({ ...it, position: i + 1 })),\n"
+        "    }) };\n"
+        "  }\n"
+        "  const body = JSON.parse(opt.body);\n"
+        "  calls.push(body.action + ':' + body.text);\n"
+        "  if (body.action === 'queue_edit') {\n"
+        "    items = items.map((it) => it.task_id === body.target\n"
+        "      ? { ...it, prompt: body.text } : it);\n"
+        "  }\n"
+        "  return { ok: true, json: async () => ({ ok: true }) };\n"
+        "};\n"
+        "const bar = new QueueBar(fakeDoc, {\n"
+        "  api, currentThread: () => 'web:q', currentSpecialist: () => 'main',\n"
+        "});\n"
+        "await bar.refresh();\n"
+        "bar.root.querySelector('.queue-edit-btn').onclick();\n"
+        "const ta1 = bar.root.querySelector('.queue-edit-input');\n"
+        "ta1.focus();\n"
+        "ta1.value = '编辑中的中文草稿';\n"
+        "ta1.oninput();\n"
+        "bar.onEvent({ kind: 'state_sync', payload: { state: 'queue_updated' } });\n"
+        "bar.onEvent({ kind: 'final', payload: {} });\n"
+        "await new Promise((r) => setTimeout(r, 160));\n"
+        "const ta2 = bar.root.querySelector('.queue-edit-input');\n"
+        "const sameNode = ta1 === ta2;\n"
+        "const focusKept = fakeDoc.activeElement === ta2;\n"
+        "const draftKept = ta2.value === '编辑中的中文草稿';\n"
+        "let imeSaved = false;\n"
+        "ta2.onkeydown({ key: 'Enter', ctrlKey: true, isComposing: true,\n"
+        "  preventDefault() { imeSaved = true; } });\n"
+        "const imeBlocked = !imeSaved && calls.length === 0;\n"
+        "ta2.onkeydown({ key: 'Enter', metaKey: true, isComposing: false,\n"
+        "  preventDefault() {} });\n"
+        "await new Promise((r) => setTimeout(r, 20));\n"
+        "const savedViaModEnter = calls.includes('queue_edit:编辑中的中文草稿');\n"
+        "bar.root.querySelector('.queue-edit-btn').onclick();\n"
+        "const ta3 = bar.root.querySelector('.queue-edit-input');\n"
+        "ta3.value = 'discard me';\n"
+        "ta3.oninput();\n"
+        "ta3.onkeydown({ key: 'Escape', preventDefault() {} });\n"
+        "const cancelled = !bar.root.querySelector('.queue-edit-input')\n"
+        "  && bar.root.querySelector('.queue-full-text').textContent === '编辑中的中文草稿';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  sameNode, focusKept, draftKept, imeBlocked, savedViaModEnter, cancelled,\n"
+        "}));"
+    )
+    assert out["sameNode"] is True
+    assert out["focusKept"] is True
+    assert out["draftKept"] is True
+    assert out["imeBlocked"] is True
+    assert out["savedViaModEnter"] is True
+    assert out["cancelled"] is True
+
+
+def test_queue_bar_shows_busy_elsewhere_hint() -> None:
+    out = _run_node(
+        f"import {{ QueueBar }} from '{_STATIC}queue_bar.js';\n"
+        "const bar = new QueueBar(fakeDoc, {\n"
+        "  currentThread: () => 'web:q', currentSpecialist: () => 'coder',\n"
+        "  api: async () => ({ ok: true, json: async () => ({\n"
+        "    ok: true, running_task_id: '', specialist_busy: true,\n"
+        "    items: [{ task_id: 'q1', prompt: 'x', position: 1 }],\n"
+        "  }) }),\n"
+        "});\n"
+        "await bar.refresh();\n"
+        "process.stdout.write(JSON.stringify({ hint: bar.hintText() }));"
+    )
+    assert "正忙其他会话" in out["hint"]

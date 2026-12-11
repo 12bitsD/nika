@@ -1,6 +1,8 @@
+import { isImeComposing } from './controls.js';
 import { threadApiUrl } from './store.js';
 
 const PREVIEW_CHARS = 80;
+const REFRESH_DEBOUNCE_MS = 100;
 const REFRESH_STATES = new Set([
   'queued', 'queue_updated', 'stopped', 'decided', 'resumed', 'switched',
 ]);
@@ -30,11 +32,14 @@ export class QueueBar {
     this.root = doc.getElementById('queueBar') || makeEl(doc, 'div', 'queue-bar hidden');
     this.items = [];
     this.runningTaskId = '';
+    this.specialistBusy = false;
     this.counts = {};
     this.expanded = new Set();
     this.editing = new Set();
     this.drafts = new Map();
+    this.editRows = new Map();
     this.reqSeq = 0;
+    this.refreshTimer = null;
   }
 
   scope() {
@@ -45,9 +50,14 @@ export class QueueBar {
   }
 
   setContext() {
+    if (this.refreshTimer !== null) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = null;
+    }
     this.expanded.clear();
     this.editing.clear();
     this.drafts.clear();
+    this.editRows.clear();
     this.items = [];
     this.render();
     void this.refresh();
@@ -58,13 +68,23 @@ export class QueueBar {
     void this.refresh();
   }
 
+  scheduleRefresh() {
+    if (this.refreshTimer !== null) {
+      clearTimeout(this.refreshTimer);
+    }
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null;
+      void this.refresh();
+    }, REFRESH_DEBOUNCE_MS);
+  }
+
   onEvent(ev) {
     if (ev?.kind === 'state_sync' && REFRESH_STATES.has(ev.payload?.state)) {
-      void this.refresh();
+      this.scheduleRefresh();
       return;
     }
     if (ev?.kind === 'final' || ev?.kind === 'agent_report' || ev?.kind === 'error') {
-      void this.refresh();
+      this.scheduleRefresh();
     }
   }
 
@@ -90,6 +110,7 @@ export class QueueBar {
       }
       this.items = Array.isArray(data.items) ? data.items : [];
       this.runningTaskId = String(data.running_task_id || '');
+      this.specialistBusy = Boolean(data.specialist_busy);
       this.render();
     } catch {
       // Keep last known queue state on transient network errors.
@@ -112,7 +133,7 @@ export class QueueBar {
         const msg = data?.error === 'turn_busy'
           ? '当前任务暂时无法接收插话，消息仍在队列中'
           : data?.error === 'awaiting_decision'
-            ? '当前分身正在等待拍板，请先批准或拒绝后再转插话'
+            ? '当前分身正在等待拍板，请先批准或拒绝后再操作'
             : '队列状态已变化（可能已开始执行）';
         this.hooks.notify?.(msg);
         await this.refresh();
@@ -123,6 +144,27 @@ export class QueueBar {
     } catch {
       this.hooks.notify?.('队列操作失败：网络错误');
       return false;
+    }
+  }
+
+  cancelEdit(id) {
+    this.editing.delete(id);
+    this.drafts.delete(id);
+    this.editRows.delete(id);
+    this.render();
+  }
+
+  syncRowActions(row, item) {
+    if (!row._previewBtn) {
+      return;
+    }
+    const prompt = String(item.prompt || '');
+    const isOpen = this.expanded.has(item.task_id);
+    row._previewBtn.textContent = `#${item.position} ${previewOf(prompt)}`;
+    row._previewBtn.title = prompt;
+    row._previewBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    if (row._steerBtn) {
+      row._steerBtn.disabled = !this.runningTaskId;
     }
   }
 
@@ -153,20 +195,21 @@ export class QueueBar {
       }
       this.render();
     };
+    row._previewBtn = expandBtn;
 
     const actions = makeEl(doc, 'div', 'queue-item-actions');
     const editBtn = makeEl(doc, 'button', 'ghost-btn sm queue-edit-btn', isEditing ? '取消' : '编辑');
     editBtn.type = 'button';
     editBtn.onclick = () => {
       if (this.editing.has(id)) {
-        this.editing.delete(id);
-        this.drafts.delete(id);
+        this.cancelEdit(id);
       } else {
+        const latest = this.items.find((it) => String(it.task_id) === id);
         this.editing.add(id);
         this.expanded.add(id);
-        this.drafts.set(id, prompt);
+        this.drafts.set(id, String(latest?.prompt ?? prompt));
+        this.render();
       }
-      this.render();
     };
     const delBtn = makeEl(doc, 'button', 'ghost-btn sm queue-del-btn', '删除');
     delBtn.type = 'button';
@@ -182,6 +225,7 @@ export class QueueBar {
     steerBtn.onclick = () => {
       void this.control('queue_steer', item);
     };
+    row._steerBtn = steerBtn;
     actions.append(editBtn, delBtn, steerBtn);
     head.append(expandBtn, actions);
     row.appendChild(head);
@@ -192,6 +236,20 @@ export class QueueBar {
       input.rows = 3;
       input.value = this.drafts.has(id) ? this.drafts.get(id) : prompt;
       input.oninput = () => this.drafts.set(id, input.value);
+      input.onkeydown = (e) => {
+        if (isImeComposing(e)) {
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          this.cancelEdit(id);
+          return;
+        }
+        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.shiftKey) {
+          e.preventDefault();
+          void this.saveEdit(item, input.value);
+        }
+      };
       const saveBtn = makeEl(doc, 'button', 'btn primary sm queue-save-btn', '保存');
       saveBtn.type = 'button';
       saveBtn.onclick = () => {
@@ -199,6 +257,7 @@ export class QueueBar {
       };
       editWrap.append(input, saveBtn);
       row.appendChild(editWrap);
+      this.editRows.set(id, row);
     } else if (isOpen) {
       row.appendChild(makeEl(doc, 'div', 'queue-full-text', prompt));
     }
@@ -212,34 +271,64 @@ export class QueueBar {
       return;
     }
     if (await this.control('queue_edit', item, cleaned)) {
-      this.editing.delete(String(item.task_id));
-      this.drafts.delete(String(item.task_id));
+      const id = String(item.task_id);
+      this.editing.delete(id);
+      this.drafts.delete(id);
+      this.editRows.delete(id);
       this.render();
     }
+  }
+
+  hintText() {
+    if (this.runningTaskId) {
+      return '等当前任务收尾后按序执行';
+    }
+    if (this.specialistBusy) {
+      return '分身正忙其他会话，空闲后按序执行';
+    }
+    return '即将执行';
   }
 
   render() {
     const doc = this.doc;
     const items = this.items || [];
     this.root.classList.toggle('hidden', items.length === 0);
-    this.root.replaceChildren();
-    if (!items.length) {
-      return;
-    }
     const head = makeEl(doc, 'div', 'queue-bar-head');
     head.appendChild(makeEl(doc, 'span', 'queue-bar-title', `待发队列 (${items.length})`));
-    head.appendChild(
-      makeEl(
-        doc,
-        'span',
-        'queue-bar-hint muted',
-        this.runningTaskId ? '等当前任务收尾后按序执行' : '即将执行',
-      ),
-    );
-    const list = makeEl(doc, 'div', 'queue-list');
-    for (const item of items) {
-      list.appendChild(this.renderItem(item));
+    head.appendChild(makeEl(doc, 'span', 'queue-bar-hint muted', this.hintText()));
+    if (!items.length) {
+      this.editRows.clear();
+      this.root.replaceChildren(head);
+      return;
     }
-    this.root.append(head, list);
+    const list = makeEl(doc, 'div', 'queue-list');
+    const liveIds = new Set();
+    const nextEditRows = new Map();
+    for (const item of items) {
+      const id = String(item.task_id);
+      liveIds.add(id);
+      const existingEdit = this.editRows.get(id);
+      if (this.editing.has(id) && existingEdit) {
+        // Keep the live <textarea> node untouched across SSE refreshes so
+        // focus, cursor selection, and active IME composition survive.
+        this.syncRowActions(existingEdit, item);
+        nextEditRows.set(id, existingEdit);
+        list.appendChild(existingEdit);
+      } else {
+        const built = this.renderItem(item);
+        if (this.editing.has(id)) {
+          nextEditRows.set(id, built);
+        }
+        list.appendChild(built);
+      }
+    }
+    for (const oldId of this.editRows.keys()) {
+      if (!liveIds.has(oldId)) {
+        this.editing.delete(oldId);
+        this.drafts.delete(oldId);
+      }
+    }
+    this.editRows = nextEditRows;
+    this.root.replaceChildren(head, list);
   }
 }

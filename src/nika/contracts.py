@@ -22,6 +22,12 @@ from nextloop import API_VERSION, EVENT_SCHEMA_VERSION, HarnessError
 EXPECTED_NEXTLOOP_API = "1.3.1"
 EXPECTED_EVENT_SCHEMA = "1.1"
 
+QUEUE_DELETED_MARKER = "queue_deleted"
+QUEUE_STEERED_MARKER = "queue_steered"
+QUEUE_TOMBSTONE_MARKERS = frozenset(
+    {QUEUE_DELETED_MARKER, QUEUE_STEERED_MARKER}
+)
+
 CONSULT_FORBIDDEN_TOOLS = frozenset(
     {
         "write",
