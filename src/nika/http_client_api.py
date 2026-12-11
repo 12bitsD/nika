@@ -16,6 +16,12 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from .attachments import AttachmentStore
+from .context_meter import (
+    CONTEXT_METERS,
+    DEFAULT_METER_RESERVE,
+    DEFAULT_METER_WINDOW,
+    empty_snapshot,
+)
 from .contracts import (
     QUEUE_TOMBSTONE_MARKERS,
     ControlAction,
@@ -1141,6 +1147,81 @@ class ClientThreadApi:
         target = router.for_specialist(role, "fast")
         return JSONResponse(target.describe_models())
 
+    async def get_context(self, request: Request) -> Response:
+        from .scheduler import _lookup_pack
+
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None or deps.scheduler is None:
+            return JSONResponse(
+                {"error": "scheduler_unavailable"}, status_code=503
+            )
+        tk = str(request.path_params["thread_key"])
+        role = await self._focused_role(
+            tk, request.query_params.get("specialist", "")
+        )
+        pack = _lookup_pack(deps.scheduler._deps.packs, role)
+        window = (
+            pack.loop_config.context_window
+            if pack is not None
+            else DEFAULT_METER_WINDOW
+        )
+        reserve = (
+            pack.loop_config.output_reserve
+            if pack is not None
+            else DEFAULT_METER_RESERVE
+        )
+        model_alias: str | None = None
+        router = _resolve_model_router(deps)
+        if router is not None:
+            try:
+                info = router.for_specialist(role, "fast").describe_models()
+            except Exception:  # noqa: BLE001
+                info = {}
+            if isinstance(info, Mapping):
+                raw_model = info.get("model")
+                if isinstance(raw_model, str) and raw_model:
+                    model_alias = raw_model
+                raw_window = info.get("context_window")
+                if (
+                    isinstance(raw_window, int)
+                    and not isinstance(raw_window, bool)
+                    and raw_window > 0
+                ):
+                    window = raw_window
+        reserve = min(reserve, max(0, window // 4))
+        agent_task = await deps.ledger.get_latest_card_agent(tk, role)
+        if agent_task is None or not agent_task.session_id:
+            snap = empty_snapshot(
+                specialist=role,
+                context_window=window,
+                output_reserve=reserve,
+                model=model_alias,
+            )
+            return JSONResponse(snap, headers={"Cache-Control": CACHE_NO_CACHE})
+        sid = agent_task.session_id
+        thread = await deps.ledger.get_thread(tk)
+        busy = bool(thread and thread.active_task_id) or (
+            sid in deps.scheduler._bridges
+        )
+        if not busy:
+            busy = (
+                await deps.ledger.get_active_session_task(sid) is not None
+            )
+        archived = bool(thread and thread.archived_at)
+        snap = await CONTEXT_METERS.snapshot_for(
+            deps.scheduler._deps.store,
+            sid,
+            specialist=role,
+            context_window=window,
+            output_reserve=reserve,
+            can_compact=not busy and not archived,
+            model=model_alias,
+        )
+        return JSONResponse(snap, headers={"Cache-Control": CACHE_NO_CACHE})
+
     async def post_model(self, request: Request) -> Response:
         deps = self._deps
         deny = _require_web_auth(deps, request)
@@ -1257,6 +1338,11 @@ class ClientThreadApi:
             Route(
                 "/api/threads/{thread_key:path}/events",
                 self.stream_events,
+                methods=["GET"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/context",
+                self.get_context,
                 methods=["GET"],
             ),
             Route(

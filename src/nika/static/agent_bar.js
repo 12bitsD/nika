@@ -14,6 +14,7 @@ export class AgentBar {
     this.hooks = hooks;
     this.agents = new Map();
     this.sessions = new Map();
+    this.consultSessions = new Set();
     this.focus = 'main';
     this.threadKey = '';
     this.switchSeq = 0;
@@ -25,6 +26,8 @@ export class AgentBar {
     this.threadKey = threadKey;
     this.agents = new Map();
     this.sessions = new Map();
+    this.consultSessions = new Set();
+    this.consultSessions = new Set();
     this.focus = 'main';
     this.switchSeq = 0;
     this.buttons.clear();
@@ -40,6 +43,12 @@ export class AgentBar {
     this.focus = HIDDEN_AGENTS.has(rawFocus) ? 'main' : rawFocus;
     this.agents = new Map();
     this.sessions = new Map();
+    this.consultSessions = new Set();
+    for (const t of data.turns || []) {
+      if (t.kind === 'consult' && t.session_id) {
+        this.consultSessions.add(t.session_id);
+      }
+    }
     for (const a of data.agents || []) {
       if (HIDDEN_AGENTS.has(a.specialist)) {
         continue;
@@ -56,6 +65,13 @@ export class AgentBar {
 
   trackSession(ev) {
     if (!ev.specialist || !ev.session_id) {
+      return;
+    }
+    if (ev.kind === 'task_started' && ev.payload?.kind === 'consult') {
+      this.consultSessions.add(ev.session_id);
+      return;
+    }
+    if (this.consultSessions.has(ev.session_id)) {
       return;
     }
     const isNew = this.sessions.get(ev.specialist) !== ev.session_id;

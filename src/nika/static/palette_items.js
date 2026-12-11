@@ -105,6 +105,11 @@ export function buildSlashDefinitions(actions) {
       run: actions.archiveCurrent,
     },
     { cmd: '/stop', desc: '停止当前运行任务', run: actions.stopCurrent },
+    {
+      cmd: '/compact',
+      desc: '整理当前分身上下文（释放窗口）',
+      run: actions.compactContext,
+    },
     { cmd: '/dashboard', desc: '打开看板 (盯盘 · 分身 · 记忆)', run: actions.openDashboard },
     { cmd: '/help', desc: '查看可用命令', run: actions.showHelp },
   ];
@@ -123,6 +128,11 @@ export function buildRootCommands(getContext, actions) {
     },
     { label: '切换计划模式', hint: '/plan', run: actions.togglePlanMode },
     { label: '打开看板', hint: '/dashboard', run: actions.openDashboard },
+    {
+      label: '整理当前分身上下文',
+      hint: '/compact',
+      run: actions.compactContext,
+    },
     { label: '许愿模式', hint: '/wish', run: actions.startWish },
     {
       label: '浏览全部会话', hint: '/sessions',
