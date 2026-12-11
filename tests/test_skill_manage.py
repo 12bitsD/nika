@@ -2822,6 +2822,24 @@ async def test_zip_prefix_conflict_and_encrypted_or_unsupported_normalized(
     assert r_conflict.is_error is True
     assert "Conflicting zip member" in r_conflict.content
 
+    rev_conflict = ws / "rev_conflict.zip"
+    rev_conflict.write_bytes(
+        _zip_bytes(
+            [
+                ("SKILL.md", _skill_md_bytes("rev_conflict_zip"), 0o100644),
+                ("a/b", b"child", 0o100644),
+                ("a", b"file", 0o100644),
+            ]
+        )
+    )
+    r_rev = await runtime.invoke_direct(
+        "skill_manage",
+        {"action": "install", "source": str(rev_conflict)},
+        session_id="s_main",
+    )
+    assert r_rev.is_error is True
+    assert "Conflicting zip member" in r_rev.content
+
     # Encrypted flag bit 0 makes zipfile raise RuntimeError on open().
     encrypted = ws / "encrypted.zip"
     raw = bytearray(

@@ -444,6 +444,7 @@ def _check_zip_prefix_conflict(
     for idx in range(1, len(parts)):
         if parts[:idx] in files:
             raise ValueError(f"Conflicting zip member paths: {raw_name!r}")
+        dirs.add(parts[:idx])
     if not is_dir and parts in dirs:
         raise ValueError(f"Conflicting zip member paths: {raw_name!r}")
     if is_dir and parts in files:
