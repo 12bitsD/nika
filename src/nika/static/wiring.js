@@ -5,7 +5,7 @@ import {
   buildStarterPaletteItems,
 } from './palette_items.js';
 
-function handleSent(app, label, steered, taskId) {
+function handleSent(app, label, steered, taskId, meta = {}) {
   const id = taskId || app.feed.lastTaskId;
   const resumed = steered && Boolean(app.feed.approvalId);
   const agent = app.composer.specialist || app.agentBar?.focus || 'main';
@@ -18,6 +18,11 @@ function handleSent(app, label, steered, taskId) {
   if (steered) {
     const note = resumed ? '已恢复等待中的任务' : '已注入当前运行中的任务';
     app.feed.appendSystem(note, sessionId, agent);
+    return;
+  }
+  if (meta.queued) {
+    app.feed.appendSystem('已加入待发队列，等当前任务收尾后按序执行', sessionId, agent);
+    void app.queueBar?.refresh();
     return;
   }
   if (app.feed.turns.get(id)?.terminal) {
@@ -70,8 +75,8 @@ export function createComposerHooks(app) {
       }
       void app.nav.refresh();
     },
-    onSent: (label, steered, taskId) => {
-      handleSent(app, label, steered, taskId);
+    onSent: (label, steered, taskId, meta) => {
+      handleSent(app, label, steered, taskId, meta);
     },
   };
 }

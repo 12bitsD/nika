@@ -20,6 +20,7 @@ import { SlashSkillCatalog, isSlashQuery } from './slash_skills.js';
 import { CommandPalette } from './palette.js';
 import { bindWorkspacePathLinks } from './path_links.js';
 import { PromptNavigator } from './prompt_nav.js';
+import { QueueBar } from './queue_bar.js';
 import {
   buildModelPaletteItems,
   buildSlashDefinitions,
@@ -101,6 +102,7 @@ class NikaApp {
       },
       activeAgent: () => this.agentBar.focus,
       activeSession: () => this.agentBar.activeSessionId(),
+      onQueueEvent: (ev) => this.queueBar?.onEvent(ev),
     });
     this.promptNav = new PromptNavigator(
       doc,
@@ -122,6 +124,15 @@ class NikaApp {
     this.wsApi.setThread(threadFromHash());
     bindWorkspacePathLinks(byId(doc, 'feed'), {
       onOpenPath: (path, opt) => this.wsDrawer.openFile(path, opt),
+    });
+    this.queueBar = new QueueBar(doc, {
+      api: (url, opt) => this.api(url, opt),
+      currentThread: () => this.nav.curThread,
+      currentSpecialist: () => this.agentBar?.focus || this.composer.specialist || 'main',
+      notify: (msg) => this.feed.appendSystem(
+        msg,
+        this.agentBar?.activeSessionId() || '',
+      ),
     });
     this.sessionScroll = new Map();
     let prevSession = '';
@@ -147,6 +158,7 @@ class NikaApp {
         }
         this.feed.applyFilter();
         this.feed.syncRunning();
+        this.queueBar?.setContext();
         const nextSession = this.agentBar.activeSessionId();
         const saved = this.sessionScroll.get(nextSession);
         if (saved) {
@@ -227,6 +239,8 @@ class NikaApp {
         this.syncModeChip();
       },
       onThreadChanged: (tk) => this.wsDrawer?.setThread(tk),
+      onHistory: (data) => this.queueBar?.applyHistory(data),
+      onEvent: (ev) => this.queueBar?.onEvent(ev),
     });
     this.actions = new ThreadActions(this.doc, {
       api: this.api,
