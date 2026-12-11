@@ -1029,6 +1029,13 @@ export class FeedView {
     if (view.recordStep(payload, { live: !this.replaying })) {
       this.markActive(ev.task_id, ev.specialist);
     }
+    if (!this.replaying && Array.isArray(payload.tools) && payload.tools.length) {
+      this.hooks.onStepTools?.(payload, {
+        specialist: ev.specialist || 'main',
+        sessionId: ev.session_id || '',
+        taskId: ev.task_id || '',
+      });
+    }
     if (
       !this.replaying &&
       Array.isArray(payload.tools) &&
@@ -1108,6 +1115,7 @@ export class FeedView {
     } else {
       this.markInactive(ev.task_id);
     }
+    this.hooks.onTurnSettled?.();
     this.hooks.onSettled();
   }
 
@@ -1179,6 +1187,7 @@ export class FeedView {
     });
     this.clearApproval(ev.task_id);
     this.markInactive(ev.task_id);
+    this.hooks.onTurnSettled?.();
     this.hooks.onSettled();
   }
 
@@ -1267,7 +1276,8 @@ export class FeedView {
       }
       this.settleTurn(view, { label: p.state, terminal: true });
       this.markInactive(id);
-      this.hooks.onSettled();
+      this.hooks.onTurnSettled?.();
+    this.hooks.onSettled();
     }
   }
 
@@ -1358,7 +1368,8 @@ export class FeedView {
     }
     this.renderInterruptedResume(p, id);
     if (p.state === 'archived') {
-      this.hooks.onSettled();
+      this.hooks.onTurnSettled?.();
+    this.hooks.onSettled();
       return;
     }
     this.applyLifecycleSync(p, id, ev.specialist, ev.created_at);

@@ -9,6 +9,7 @@ export class WorkspaceApiClient {
     this._ctrl = null;
     this._gen = 0;
     this._cache = new Map();
+    this._inflight = new Map();
   }
 
   setThread(tk) {
@@ -22,6 +23,7 @@ export class WorkspaceApiClient {
     this._ctrl =
       typeof AbortController === 'function' ? new AbortController() : null;
     this._cache.clear();
+    this._inflight.clear();
   }
 
   invalidate() {
@@ -48,34 +50,47 @@ export class WorkspaceApiClient {
         return hit.data;
       }
     }
+    if (!refresh && this._inflight.has(cacheKey)) {
+      return this._inflight.get(cacheKey);
+    }
     const gen = this._gen;
     const opt = this._ctrl ? { signal: this._ctrl.signal } : {};
-    let resp;
-    try {
-      resp = await this.fetch(url, opt);
-    } catch (err) {
+    const req = (async () => {
+      let resp;
+      try {
+        resp = await this.fetch(url, opt);
+      } catch (err) {
+        if (gen !== this._gen) {
+          return null;
+        }
+        throw err;
+      }
       if (gen !== this._gen) {
         return null;
       }
-      throw err;
-    }
-    if (gen !== this._gen) {
-      return null;
-    }
-    const data = await resp.json().catch(() => ({}));
-    if (gen !== this._gen) {
-      return null;
-    }
-    if (!resp.ok) {
-      return { available: false, error: data.error || String(resp.status), status: resp.status };
-    }
-    if (ttl > 0) {
-      this._cache.set(cacheKey, { at: now, data });
-      while (this._cache.size > MAX_CACHE_ENTRIES) {
-        this._cache.delete(this._cache.keys().next().value);
+      const data = await resp.json().catch(() => ({}));
+      if (gen !== this._gen) {
+        return null;
+      }
+      if (!resp.ok) {
+        return { available: false, error: data.error || String(resp.status), status: resp.status };
+      }
+      if (ttl > 0) {
+        this._cache.set(cacheKey, { at: Date.now(), data });
+        while (this._cache.size > MAX_CACHE_ENTRIES) {
+          this._cache.delete(this._cache.keys().next().value);
+        }
+      }
+      return data;
+    })();
+    this._inflight.set(cacheKey, req);
+    try {
+      return await req;
+    } finally {
+      if (this._inflight.get(cacheKey) === req) {
+        this._inflight.delete(cacheKey);
       }
     }
-    return data;
   }
 
   meta({ refresh = false } = {}) {
@@ -160,8 +175,12 @@ export class WorkspaceApiClient {
     return { ok: true, status: resp.status, etag, [as]: body };
   }
 
-  touched(afterSeq = 0) {
-    return this._get('/workspace/touched', { after_seq: String(afterSeq) });
+  touched(afterSeq = 0, checkPaths = []) {
+    const params = { after_seq: String(afterSeq) };
+    if (Array.isArray(checkPaths) && checkPaths.length) {
+      params.check_paths = checkPaths.slice(0, 200).join(',');
+    }
+    return this._get('/workspace/touched', params);
   }
 
   gitStatus({ refresh = false } = {}) {

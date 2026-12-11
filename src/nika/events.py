@@ -27,6 +27,10 @@ from .contracts import OutputEvent, OutputEventKind
 from .db import NikaLedger
 from .error_view import redact_display_text
 from .feishu import PreviewProgressBridge
+from .workspace_browser import (
+    WorkspaceActivityTracker,
+    extract_tool_ws_hint,
+)
 
 _SUBSCRIBER_QUEUE_MAX = 256
 _SSE_REPLAY_PAGE_SIZE = 200
@@ -178,6 +182,15 @@ def _format_step_tools(
         )
         if isinstance(edit, Mapping):
             entry["edit"] = _redact_edit_meta(edit)
+        if not tr.is_error:
+            ws_hint = extract_tool_ws_hint(tr.name, tr.arguments or "")
+            if ws_hint is None and isinstance(edit, Mapping):
+                ws_hint = extract_tool_ws_hint(
+                    tr.name if tr.name else "edit",
+                    {"path": edit.get("path") or ""},
+                )
+            if ws_hint is not None:
+                entry["ws"] = ws_hint
         out.append(entry)
     return out
 
@@ -190,6 +203,7 @@ class OutputEventBus:
         self._thread_subs: dict[str, set[asyncio.Queue[OutputEvent]]] = {}
         self._global_subs: set[asyncio.Queue[OutputEvent]] = set()
         self._overflowed: set[asyncio.Queue[OutputEvent]] = set()
+        self.workspace_activity = WorkspaceActivityTracker()
 
     def consume_overflow(self, queue: asyncio.Queue[OutputEvent]) -> bool:
         """Return and clear whether any event was dropped from queue."""
@@ -251,6 +265,15 @@ class OutputEventBus:
             kind=kind,
             payload=payload,
         )
+        if event.kind == "step":
+            self.workspace_activity.record(
+                thread_key,
+                seq=event.seq,
+                session_id=session_id,
+                specialist=specialist,
+                payload=event.payload,
+                created_at=event.created_at,
+            )
         self._broadcast(thread_key, event)
         return event
 
@@ -274,6 +297,15 @@ class OutputEventBus:
             items=items,
         )
         for event in events:
+            if event.kind == "step":
+                self.workspace_activity.record(
+                    thread_key,
+                    seq=event.seq,
+                    session_id=session_id,
+                    specialist=specialist,
+                    payload=event.payload,
+                    created_at=event.created_at,
+                )
             self._broadcast(thread_key, event)
         return events
 

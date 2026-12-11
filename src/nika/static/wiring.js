@@ -57,6 +57,7 @@ export function createComposerHooks(app) {
     slashCommands: () => app.slashDefs,
     slashSkills: () => app.slashSkills?.list() || [],
     workspaceApi: () => app.wsDrawer?.api,
+    onWorkspaceChange: () => app.wsDrawer?.onWorkspaceChanged?.(),
     slashSkillsReady: () => app.slashSkills?.ready(),
     slashSkillsEnsure: (name) => app.slashSkills?.ensureSkill(name),
     slashSkillsUnavailable: () => app.slashSkills?.isUnavailable() || false,

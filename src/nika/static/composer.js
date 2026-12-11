@@ -96,10 +96,15 @@ export class ComposerController {
   }
 
   setWorkspace(repo) {
-    this.workspace = repo || '';
+    const next = repo || '';
+    const changed = next !== this.workspace;
+    this.workspace = next;
     writeText(STORAGE_KEYS.workspace, this.workspace);
     this.updateWsUi();
     this.mention?.onWorkspaceChange();
+    if (changed) {
+      this.hooks.onWorkspaceChange?.(this.workspace);
+    }
   }
 
   updateWsUi() {

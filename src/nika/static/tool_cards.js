@@ -1,5 +1,6 @@
 import { copyText } from './controls.js';
 import { highlightCode, loadLanguage } from './highlight.js';
+import { extractToolFileRefs } from './workspace_activity.js';
 
 function stripTicks(text) {
   const s = String(text || '');
@@ -51,6 +52,7 @@ export class ToolCard {
     this.bodyBuilt = false;
     this.settledBodyRendered = false;
     this.outPre = null;
+    this.filePath = '';
 
     this.root = makeEl(doc, 'div', 'tool-card');
     this.header = makeEl(doc, 'button', 'tool-card-head');
@@ -65,7 +67,11 @@ export class ToolCard {
       this.userToggled = true;
       this.setOpen(!this.open);
     };
-    this.root.append(this.header, this.body);
+    this.openBtn = makeEl(doc, 'button', 'tool-card-open hidden', '↗');
+    this.openBtn.type = 'button';
+    this.openBtn.title = '在侧栏查看文件';
+    this.openBtn.setAttribute('aria-label', '在侧栏查看文件');
+    this.root.append(this.header, this.openBtn, this.body);
   }
 
   summaryText(tool) {
@@ -102,6 +108,18 @@ export class ToolCard {
     }
     this.root.classList.toggle('is-error', err);
     this.root.classList.toggle('is-running', !done);
+    const ref = extractToolFileRefs(this.data).find((r) => r.path);
+    this.filePath = ref ? ref.path : '';
+    if (ref) {
+      this.root.setAttribute('data-tool-path', ref.path);
+      this.openBtn.setAttribute('data-ws-path', ref.path);
+      this.openBtn.setAttribute('data-ws-line', String(ref.line || 1));
+      this.openBtn.classList.remove('hidden');
+      this.openBtn.title = '在侧栏查看 ' + ref.path;
+    } else {
+      this.root.removeAttribute?.('data-tool-path');
+      this.openBtn.classList.add('hidden');
+    }
     if (err && !this.userToggled && !this.open) {
       this.setOpen(true);
     }
@@ -110,6 +128,13 @@ export class ToolCard {
       this.fillBody();
     } else if (this.bodyBuilt && !wasDone && done && this.outPre) {
       this.outPre.textContent = String(this.data.output || '');
+    }
+  }
+
+  setWorkspaceActive(on) {
+    const want = Boolean(on && this.filePath);
+    if (this.root.classList.contains('is-ws-active') !== want) {
+      this.root.classList.toggle('is-ws-active', want);
     }
   }
 

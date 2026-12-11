@@ -20,16 +20,19 @@ from .workspace_browser import (
     EffectiveRoot,
     FileIndex,
     PathValidationError,
+    WorkspaceActivityTracker,
     WorkspaceFsError,
     WorkspaceGitReader,
     WorkspaceUnavailable,
     build_file_index,
     collect_touched_files,
+    compute_active_dir,
+    lightweight_git_info,
     list_directory,
     normalize_rel_path,
     read_file_window,
     read_raw_file,
-    resolve_effective_root,
+    resolve_followed_root,
 )
 
 if TYPE_CHECKING:
@@ -158,6 +161,9 @@ class WorkspaceApi:
         self._index_cache: OrderedDict[
             str, tuple[float, FileIndex]
         ] = OrderedDict()
+        self._index_locks: dict[str, asyncio.Lock] = {}
+        self._status_inflight: dict[str, asyncio.Task[dict[str, Any]]] = {}
+        self._fallback_tracker = WorkspaceActivityTracker()
 
     def routes(self) -> list[Route]:
         base = "/api/threads/{thread_key:path}/workspace"
@@ -173,24 +179,82 @@ class WorkspaceApi:
             Route(base, self.meta, methods=["GET"]),
         ]
 
-    async def _root(
+    def _tracker(self) -> WorkspaceActivityTracker:
+        bus = getattr(self._deps, "event_bus", None)
+        tracker = getattr(bus, "workspace_activity", None)
+        if isinstance(tracker, WorkspaceActivityTracker):
+            return tracker
+        return self._fallback_tracker
+
+    async def _root_info(
         self, request: Request
-    ) -> EffectiveRoot | WorkspaceUnavailable:
+    ) -> tuple[EffectiveRoot | WorkspaceUnavailable, bool]:
         tk = str(request.path_params.get("thread_key", ""))
         if self._deps.ledger is None:
-            return WorkspaceUnavailable("thread_not_found")
+            return WorkspaceUnavailable("thread_not_found"), False
         thread = await self._deps.ledger.get_thread(tk)
         if thread is None:
-            return WorkspaceUnavailable("thread_not_found")
+            return WorkspaceUnavailable("thread_not_found"), False
         sched_deps = getattr(self._deps.scheduler, "_deps", None)
         live_roots = (
             getattr(sched_deps, "workspace_roots", None) if sched_deps else None
         )
         roots = tuple(live_roots) if live_roots else self._deps.workspace_roots
-        return await asyncio.to_thread(
-            resolve_effective_root,
+        explicit = bool((thread.workspace or "").strip())
+        acts = (
+            () if explicit else self._tracker().activities(tk)
+        )
+        eff = await asyncio.to_thread(
+            resolve_followed_root,
             roots,
             thread.workspace,
+            acts,
+        )
+        return eff, not explicit and not isinstance(eff, WorkspaceUnavailable)
+
+    async def _root(
+        self, request: Request
+    ) -> EffectiveRoot | WorkspaceUnavailable:
+        eff, _followed = await self._root_info(request)
+        return eff
+
+    async def _git_status_singleflight(
+        self, eff: EffectiveRoot, *, include_untracked: bool = True
+    ) -> dict[str, Any]:
+        """Coalesce concurrent status calls on one root without stale TTL."""
+        key = str(eff.root_path) + (":u" if include_untracked else ":t")
+        task = self._status_inflight.get(key)
+        if task is None:
+            task = asyncio.create_task(
+                self._git.status(eff, include_untracked=include_untracked)
+            )
+            self._status_inflight[key] = task
+
+            def _done(t: asyncio.Task[dict[str, Any]], k: str = key) -> None:
+                if self._status_inflight.get(k) is t:
+                    self._status_inflight.pop(k, None)
+
+            task.add_done_callback(_done)
+        return await asyncio.shield(task)
+
+    async def _active_dir_for(
+        self, tk: str, eff: EffectiveRoot
+    ) -> str:
+        acts = self._tracker().activities(tk, limit=40)
+        cwd = ""
+        writes: list[dict[str, Any]] = []
+        reads: list[dict[str, Any]] = []
+        for act in acts:
+            if act.get("op") == "bash" and act.get("cwd"):
+                cwd = str(act["cwd"])
+            elif act.get("path"):
+                item = {"path": str(act["path"]), "op": act.get("op")}
+                if act.get("op") == "write":
+                    writes.insert(0, item)
+                else:
+                    reads.insert(0, item)
+        return await asyncio.to_thread(
+            compute_active_dir, eff, [*writes, *reads], cwd
         )
 
     def _cached_index(self, eff: EffectiveRoot, refresh: bool) -> FileIndex:
@@ -211,25 +275,35 @@ class WorkspaceApi:
         denied = _require_web_auth(self._deps, request)
         if denied is not None:
             return denied
-        eff = await self._root(request)
+        eff, followed = await self._root_info(request)
         if isinstance(eff, WorkspaceUnavailable):
             return _json(
                 _unavailable(
                     eff.reason,
                     workspace="",
                     root_name="",
+                    followed=False,
+                    active_dir="",
                     git={"is_repo": False},
                 )
             )
-        status = await self._git.status(eff, include_untracked=False)
-        git_info = {
-            k: v for k, v in status.items() if k not in ("files", "available")
-        }
+        git_info = await asyncio.to_thread(lightweight_git_info, eff)
+        if git_info is None:
+            status = await self._git_status_singleflight(eff, include_untracked=False)
+            git_info = {
+                k: v
+                for k, v in status.items()
+                if k not in ("files", "available", "truncated")
+            }
+        tk = str(request.path_params.get("thread_key", ""))
+        active_dir = await self._active_dir_for(tk, eff)
         return _json(
             {
                 "available": True,
                 "workspace": eff.display_name,
                 "root_name": eff.root_path.name or eff.display_name,
+                "followed": followed,
+                "active_dir": active_dir,
                 "git": git_info,
             }
         )
@@ -274,7 +348,13 @@ class WorkspaceApi:
                     generated_at=0,
                 )
             )
-        idx = await asyncio.to_thread(self._cached_index, eff, refresh)
+        ikey = str(eff.root_path)
+        lock = self._index_locks.get(ikey)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._index_locks[ikey] = lock
+        async with lock:
+            idx = await asyncio.to_thread(self._cached_index, eff, refresh)
         return _json(
             {
                 "available": True,
@@ -351,11 +431,18 @@ class WorkspaceApi:
             after_seq = _int_param(request, "after_seq", 0, minimum=0)
         except _ParamError:
             return _json({"error": "invalid_param"}, status_code=400)
-        eff = await self._root(request)
+        raw_checks = request.query_params.get("check_paths", "")[:16384]
+        check_paths = [s for s in raw_checks.split(",") if s][:200]
+        eff, followed = await self._root_info(request)
         if isinstance(eff, WorkspaceUnavailable):
             return _json(
                 _unavailable(
-                    eff.reason, files=[], latest_seq=after_seq, truncated=False
+                    eff.reason,
+                    files=[],
+                    latest_seq=after_seq,
+                    truncated=False,
+                    followed=False,
+                    active_dir="",
                 )
             )
         tk = str(request.path_params.get("thread_key", ""))
@@ -369,10 +456,17 @@ class WorkspaceApi:
                 )
             )
         ledger = self._deps.ledger
+        tracker = self._tracker()
         if str(ledger.path) == ":memory:":
             data = await ledger._locked(
                 lambda: collect_touched_files(
-                    ledger._conn, thread_key=tk, eff=eff, after_seq=after_seq
+                    ledger._conn,
+                    thread_key=tk,
+                    eff=eff,
+                    after_seq=after_seq,
+                    tracker=tracker,
+                    check_paths=check_paths,
+                    followed=followed,
                 )
             )
         else:
@@ -382,6 +476,9 @@ class WorkspaceApi:
                 tk,
                 eff,
                 after_seq,
+                tracker,
+                check_paths,
+                followed,
             )
         return _json({"available": True, **data})
 
@@ -396,8 +493,8 @@ class WorkspaceApi:
                     eff.reason, is_repo=False, files=[], truncated=False
                 )
             )
-        data = await self._git.status(eff)
-        return _json({"available": True, "truncated": False, **data})
+        data = await self._git_status_singleflight(eff)
+        return _json({"available": True, **data})
 
     async def git_diff(self, request: Request) -> Response:
         denied = _require_web_auth(self._deps, request)
@@ -458,7 +555,13 @@ class WorkspaceApi:
 
 
 def _read_touched_off_loop(
-    db_path: Path, thread_key: str, eff: EffectiveRoot, after_seq: int
+    db_path: Path,
+    thread_key: str,
+    eff: EffectiveRoot,
+    after_seq: int,
+    tracker: WorkspaceActivityTracker | None = None,
+    check_paths: tuple[str, ...] | list[str] = (),
+    followed: bool = False,
 ) -> dict[str, Any]:
     uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
@@ -467,7 +570,13 @@ def _read_touched_off_loop(
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA busy_timeout=2000")
         return collect_touched_files(
-            conn, thread_key=thread_key, eff=eff, after_seq=after_seq
+            conn,
+            thread_key=thread_key,
+            eff=eff,
+            after_seq=after_seq,
+            tracker=tracker,
+            check_paths=check_paths,
+            followed=followed,
         )
     finally:
         conn.close()
