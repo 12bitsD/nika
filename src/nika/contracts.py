@@ -349,6 +349,7 @@ class IngressEnvelope:
     attachments: tuple[AttachmentRef, ...] = ()
     requested_specialist: str | None = None
     requested_workspace: str | None = None
+    requested_model: str | None = None
     send_mode: str = "auto"
 
     def __post_init__(self) -> None:
@@ -370,6 +371,9 @@ class IngressEnvelope:
         if self.requested_workspace is not None:
             cleaned_ws = self.requested_workspace.strip()
             object.__setattr__(self, "requested_workspace", cleaned_ws or None)
+        if self.requested_model is not None:
+            cleaned_model = self.requested_model.strip()
+            object.__setattr__(self, "requested_model", cleaned_model or None)
         cleaned_mode = self.send_mode.strip().lower()
         if cleaned_mode not in ("auto", "steer", "queue"):
             raise ValueError(

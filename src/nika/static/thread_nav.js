@@ -204,6 +204,12 @@ export class ThreadNavigator {
       }
       return null;
     }
+    this._adoptForkedThread(tk, data);
+    return data;
+  }
+
+  _adoptForkedThread(tk, data) {
+    const { model } = this.deps;
     if (data.thread_key && !model.byKey.has(data.thread_key)) {
       const row = {
         thread_key: data.thread_key,
@@ -222,7 +228,63 @@ export class ThreadNavigator {
       this.navigate(data.thread_key);
       void this.refresh();
     }
+  }
+
+  async regenerateTurn(tk, taskId, model = '') {
+    const { api, feed } = this.deps;
+    const notify = (msg) => feed?.appendSystem?.(msg);
+    const idempotencyKey =
+      globalThis.crypto?.randomUUID?.() ||
+      'regen-' + String(Date.now()) + '-' + Math.random().toString(16).slice(2);
+    let r;
+    try {
+      r = await api(threadApiUrl(tk, '/regenerate'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task_id: taskId,
+          model: model || '',
+          idempotency_key: idempotencyKey,
+        }),
+      });
+    } catch {
+      notify('重新生成失败：网络错误，请重试');
+      return null;
+    }
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data.ok) {
+      if (r.status === 409) {
+        notify('该轮正在运行或等待拍板，请先停止或处理后再重跑');
+      } else if (r.status === 422) {
+        notify('该轮次之前没有完整可配对的干净边界，无法重新生成');
+      } else {
+        notify('重新生成失败: ' + (data.error || String(r.status)));
+      }
+      return null;
+    }
+    this._adoptForkedThread(tk, data);
     return data;
+  }
+
+  async fetchTaskPrompt(tk, taskId) {
+    const { api } = this.deps;
+    const r = await api(threadApiUrl(tk, `/tasks/${encodeURIComponent(taskId)}`));
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data.ok) {
+      throw new Error(data.error || String(r.status));
+    }
+    return String(data.prompt ?? '');
+  }
+
+  async fetchAvailableModels(tk, specialist = 'main') {
+    const { api } = this.deps;
+    const qs = new URLSearchParams({ specialist: specialist || 'main' });
+    const r = await api(`${threadApiUrl(tk, '/model')}?${qs}`);
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      throw new Error(data.error || String(r.status));
+    }
+    return Array.isArray(data.available) ? data.available : [];
   }
 
   async renameThread(tk, title) {

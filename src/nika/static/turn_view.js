@@ -1,3 +1,4 @@
+import { copyText } from './controls.js';
 import { DispatchCard } from './dispatch_card.js';
 import { TurnSteps } from './steps.js';
 import { MarkdownStreamView } from './stream_markdown.js';
@@ -5,6 +6,17 @@ import { shouldAutoCollapse } from './scroll_state.js';
 
 const LONG_REPLY_CHARS = 1500;
 const LONG_REPLY_BLOCKS = 16;
+
+function nodeContains(root, target) {
+  let cur = target;
+  while (cur) {
+    if (cur === root) {
+      return true;
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
 
 export class TurnView {
   constructor(doc, taskId, specialist) {
@@ -31,7 +43,20 @@ export class TurnView {
     this.terminal = false;
     this.finalized = false;
     this.onFork = null;
+    this.onRegenerate = null;
+    this.onFetchPrompt = null;
+    this.onFetchModels = null;
     this.forkBtn = null;
+    this.actionsEl = null;
+    this.modelMenuEl = null;
+    this.regenBtn = null;
+    this.modelBtn = null;
+    this.regenPending = false;
+    this.promptTruncated = false;
+    this._finalText = '';
+    this._menuSeq = 0;
+    this._menuDocClick = null;
+    this._menuDocKey = null;
     this.isTopLevel = true;
     this.waitTimer = null;
     this.onWaitingTick = null;
@@ -187,6 +212,10 @@ export class TurnView {
     }
   }
 
+  agentMarkdown() {
+    return this._finalText || this._rawText || this.composeText();
+  }
+
   composeText() {
     const prior = this._segments.join('\n\n---\n\n');
     if (!prior) {
@@ -237,6 +266,9 @@ export class TurnView {
     this.stopWaiting();
     this.terminal = this.terminal || terminal;
     this.finalized = this.finalized || finalized;
+    if (finalized && text) {
+      this._finalText = String(text);
+    }
     if (label === 'waiting') {
       this.sealSegment(text);
     } else if (text) {
@@ -260,25 +292,223 @@ export class TurnView {
 
   markSettled() {
     const sysTurn = this.key === '__sys__';
-    if (this.forkBtn || !this.onFork || !this.isTopLevel || sysTurn) {
+    if (
+      this.actionsEl ||
+      !this.isTopLevel ||
+      sysTurn ||
+      (!this.onFork && !this.onRegenerate)
+    ) {
       return;
     }
-    const host = this.userInputs[0]?.el || this.head;
-    if (!host) {
-      return;
-    }
-    const btn = this.doc.createElement('button');
-    btn.type = 'button';
-    btn.className = 'turn-fork-btn';
-    btn.textContent = '分叉';
-    btn.title = '从此轮分叉为新会话';
-    btn.setAttribute('aria-label', '从此轮分叉');
-    btn.onclick = (e) => {
-      e.stopPropagation();
-      void this.onFork(this.key);
+    const bar = this.doc.createElement('div');
+    bar.className = 'turn-actions';
+
+    const copyBtn = this.doc.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'turn-copy-btn';
+    copyBtn.textContent = '复制';
+    copyBtn.title = '复制原始 Markdown 回复';
+    copyBtn.setAttribute('aria-label', '复制回复 Markdown');
+    copyBtn.onclick = (e) => {
+      e?.stopPropagation?.();
+      const hit = e?.target?.closest?.('.turn-copy-btn') || copyBtn;
+      void copyText(this.doc, this.agentMarkdown(), hit);
     };
-    host.appendChild(btn);
-    this.forkBtn = btn;
+    bar.appendChild(copyBtn);
+
+    if (this.onRegenerate) {
+      const regenBtn = this.doc.createElement('button');
+      regenBtn.type = 'button';
+      regenBtn.className = 'turn-regen-btn';
+      regenBtn.textContent = '重新生成';
+      regenBtn.title = '排除该轮后分叉并重新生成';
+      regenBtn.setAttribute('aria-label', '重新生成该轮');
+      regenBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        const hit = e?.target?.closest?.('.turn-regen-btn') || regenBtn;
+        if (hit.disabled || this.regenPending) {
+          return;
+        }
+        this.triggerRegenerate('');
+      };
+      bar.appendChild(regenBtn);
+      this.regenBtn = regenBtn;
+
+      const modelBtn = this.doc.createElement('button');
+      modelBtn.type = 'button';
+      modelBtn.className = 'turn-model-btn';
+      modelBtn.textContent = '换模型重跑 ▾';
+      modelBtn.title = '选择模型重新生成该轮';
+      modelBtn.setAttribute('aria-label', '换模型重新生成');
+      modelBtn.setAttribute('aria-haspopup', 'menu');
+      modelBtn.setAttribute('aria-expanded', 'false');
+      modelBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        const hit = e?.target?.closest?.('.turn-model-btn') || modelBtn;
+        if (hit.disabled || this.regenPending) {
+          return;
+        }
+        this.toggleModelMenu(hit);
+      };
+      bar.appendChild(modelBtn);
+      this.modelBtn = modelBtn;
+    }
+
+    if (this.onFork) {
+      const btn = this.doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'turn-fork-btn';
+      btn.textContent = '分叉';
+      btn.title = '从此轮分叉为新会话';
+      btn.setAttribute('aria-label', '从此轮分叉');
+      btn.onclick = (e) => {
+        e?.stopPropagation?.();
+        void this.onFork?.(this.key);
+      };
+      bar.appendChild(btn);
+      this.forkBtn = btn;
+    }
+
+    this.root.appendChild(bar);
+    this.actionsEl = bar;
+  }
+
+  syncRegenBusy() {
+    for (const btn of [this.regenBtn, this.modelBtn]) {
+      if (btn) {
+        btn.disabled = this.regenPending;
+        btn.setAttribute('aria-busy', String(this.regenPending));
+      }
+    }
+  }
+
+  triggerRegenerate(model = '') {
+    if (this.regenPending || !this.onRegenerate) {
+      return;
+    }
+    this.regenPending = true;
+    this.syncRegenBusy();
+    this.closeModelMenu();
+    Promise.resolve(this.onRegenerate(this.key, model))
+      .catch(() => {})
+      .finally(() => {
+        this.regenPending = false;
+        this.syncRegenBusy();
+      });
+  }
+
+  toggleModelMenu(anchor) {
+    if (this.modelMenuEl) {
+      this.closeModelMenu();
+      return;
+    }
+    const seq = ++this._menuSeq;
+    const menu = this.doc.createElement('div');
+    menu.className = 'turn-model-menu';
+    menu.setAttribute('role', 'menu');
+    const loading = this.doc.createElement('div');
+    loading.className = 'turn-model-empty';
+    loading.textContent = '加载可用模型…';
+    menu.appendChild(loading);
+    this.actionsEl?.appendChild(menu);
+    this.modelMenuEl = menu;
+    anchor?.setAttribute('aria-expanded', 'true');
+
+    this._menuDocClick = (e) => {
+      const target = e?.target;
+      if (
+        nodeContains(menu, target) ||
+        (this.modelBtn && nodeContains(this.modelBtn, target))
+      ) {
+        return;
+      }
+      this.closeModelMenu();
+    };
+    this._menuDocKey = (e) => {
+      if (e?.key === 'Escape') {
+        this.closeModelMenu();
+      }
+    };
+    this.doc.addEventListener?.('click', this._menuDocClick);
+    this.doc.addEventListener?.('keydown', this._menuDocKey);
+
+    Promise.resolve(this.onFetchModels ? this.onFetchModels(this.spec) : [])
+      .then((list) => {
+        if (seq !== this._menuSeq || this.modelMenuEl !== menu) {
+          return;
+        }
+        if (loading.parentNode) {
+          loading.parentNode.removeChild(loading);
+        }
+        const items = Array.isArray(list) ? list : [];
+        if (!items.length) {
+          const empty = this.doc.createElement('div');
+          empty.className = 'turn-model-empty';
+          empty.textContent = '暂无可用模型';
+          menu.appendChild(empty);
+          return;
+        }
+        for (const entry of items) {
+          const alias = String(entry?.alias || '').trim();
+          if (!alias) {
+            continue;
+          }
+          const modelId = String(entry?.model_id || '').trim();
+          const item = this.doc.createElement('button');
+          item.type = 'button';
+          item.className = 'turn-model-item';
+          item.dataset.model = alias;
+          item.setAttribute('role', 'menuitem');
+          item.textContent =
+            modelId && modelId !== alias ? `${alias} · ${modelId}` : alias;
+          item.onclick = (e) => {
+            e?.stopPropagation?.();
+            const hit = e?.target?.closest?.('.turn-model-item') || item;
+            this.triggerRegenerate(hit?.dataset?.model || alias);
+          };
+          menu.appendChild(item);
+        }
+      })
+      .catch(() => {
+        if (seq !== this._menuSeq || this.modelMenuEl !== menu) {
+          return;
+        }
+        loading.textContent = '模型列表加载失败';
+      });
+  }
+
+  closeModelMenu() {
+    this._menuSeq += 1;
+    if (this._menuDocClick) {
+      this.doc.removeEventListener?.('click', this._menuDocClick);
+      this._menuDocClick = null;
+    }
+    if (this._menuDocKey) {
+      this.doc.removeEventListener?.('keydown', this._menuDocKey);
+      this._menuDocKey = null;
+    }
+    if (this.modelMenuEl) {
+      if (this.modelMenuEl.parentNode) {
+        this.modelMenuEl.parentNode.removeChild(this.modelMenuEl);
+      }
+      this.modelMenuEl = null;
+    }
+    this.modelBtn?.setAttribute('aria-expanded', 'false');
+  }
+
+  async copyUserPrompt(entry, btn) {
+    let text = entry.text;
+    if (this.promptTruncated && this.onFetchPrompt) {
+      try {
+        const full = await this.onFetchPrompt(this.key);
+        if (typeof full === 'string' && full) {
+          text = full;
+        }
+      } catch {
+        // Fall back to the rendered preview when the detail request fails.
+      }
+    }
+    await copyText(this.doc, text, btn);
   }
 
   sealSegment(text) {
@@ -368,8 +598,24 @@ export class TurnView {
     content.className = 'user-line-text';
     content.textContent = text;
     el.append(sign, content);
+    const entry = { el, text: String(text || ''), isSteer, copyBtn: null };
+    if (!isSteer && this.isTopLevel) {
+      const copyBtn = this.doc.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'turn-copy-user-btn';
+      copyBtn.textContent = '复制';
+      copyBtn.title = '复制原文';
+      copyBtn.setAttribute('aria-label', '复制用户消息原文');
+      copyBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        const hit = e?.target?.closest?.('.turn-copy-user-btn') || copyBtn;
+        void this.copyUserPrompt(entry, hit);
+      };
+      el.appendChild(copyBtn);
+      entry.copyBtn = copyBtn;
+    }
     this.root.insertBefore(el, this.steps.box);
-    this.userInputs.push({ el, text: String(text || ''), isSteer });
+    this.userInputs.push(entry);
     if (this.terminal) {
       this.markSettled();
     }
@@ -450,6 +696,7 @@ export class TurnView {
 
   dispose() {
     this.stopWaiting();
+    this.closeModelMenu();
     this.md?.dispose();
   }
 

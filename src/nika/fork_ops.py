@@ -263,15 +263,28 @@ def _is_clean_prefix(events: Sequence[Event]) -> bool:
         return False
 
 
-def _primary_input_id(task: sqlite3.Row) -> str:
-    """Mirror RunQueue._run_session and NikaScheduler._run_consult_child."""
-    if str(task["kind"]) == TaskKind.CONSULT.value:
-        return str(task["task_id"])
-    return str(
-        task["origin_call_id"]
-        or task["origin_event_id"]
-        or task["task_id"]
+def _task_input_ids(task: sqlite3.Row) -> tuple[str, ...]:
+    """Candidate INPUT_ACCEPTED input_ids; consult uses task_id first."""
+    keys = (
+        ("task_id", "origin_call_id", "origin_event_id")
+        if str(task["kind"]) == TaskKind.CONSULT.value
+        else ("origin_call_id", "origin_event_id", "task_id")
     )
+    ids: list[str] = []
+    for key in keys:
+        val = str(task[key] or "").strip()
+        if val and val not in ids:
+            ids.append(val)
+    return tuple(ids)
+
+
+def _accepted_turn(
+    task: sqlite3.Row, accepted: Mapping[str, int]
+) -> int | None:
+    for iid in _task_input_ids(task):
+        if iid in accepted:
+            return accepted[iid]
+    return None
 
 
 def _select_session_prefix(
@@ -297,12 +310,7 @@ def _select_session_prefix(
     matched_turns = [
         turn
         for t in session_tasks
-        if (
-            turn := accepted.get(
-                _primary_input_id(t), accepted.get(str(t["task_id"]))
-            )
-        )
-        is not None
+        if (turn := _accepted_turn(t, accepted)) is not None
     ]
     if not matched_turns:
         # Causal fallback: align kept tasks on this session to sequential
@@ -498,6 +506,7 @@ def _select_kept_tasks(
     anchor: sqlite3.Row,
     *,
     explicit_anchor: bool,
+    exclude_anchor: bool = False,
 ) -> tuple[list[sqlite3.Row], int | None]:
     """Tip clones all terminal tasks; explicit anchors cut at the anchor watermark."""
     anchor_rowid = int(anchor["rowid"])
@@ -507,6 +516,20 @@ def _select_kept_tasks(
         if explicit_anchor
         else None
     )
+    if exclude_anchor:
+        prior_top = [
+            t
+            for t in tasks
+            if _is_top_level_turn(t)
+            and int(t["rowid"]) < anchor_rowid
+            and TaskStatus(str(t["status"])) in _TERMINAL_STATUSES
+        ]
+        if not prior_top:
+            return [], None
+        # Handoff / async children settle after tip.updated_at but before T_k
+        # was created; admit terminal descendants completed pre-anchor.
+        anchor_ts = str(anchor["created_at"])
+        q_anchor = None
     kept: list[sqlite3.Row] = []
     kept_ids: set[str] = set()
     for task in tasks:
@@ -515,11 +538,18 @@ def _select_kept_tasks(
         tid = str(task["task_id"])
         pid = task["parent_task_id"]
         if pid is None:
-            if _is_top_level_turn(task) and int(task["rowid"]) <= anchor_rowid:
+            in_scope = (
+                int(task["rowid"]) < anchor_rowid
+                if exclude_anchor
+                else int(task["rowid"]) <= anchor_rowid
+            )
+            if _is_top_level_turn(task) and in_scope:
                 kept.append(task)
                 kept_ids.add(tid)
         elif str(pid) in kept_ids:
-            if explicit_anchor and not _within_watermark(
+            if exclude_anchor and int(task["rowid"]) >= anchor_rowid:
+                continue
+            if (explicit_anchor or exclude_anchor) and not _within_watermark(
                 _task_max_seq(conn, thread_key, tid),
                 q_anchor,
                 str(task["updated_at"]),
@@ -529,6 +559,116 @@ def _select_kept_tasks(
             kept.append(task)
             kept_ids.add(tid)
     return kept, q_anchor
+
+
+def _prefix_input_ids(prefix: Sequence[sqlite3.Row]) -> set[str]:
+    ids: set[str] = set()
+    for row in prefix:
+        if row["event_type"] == EventType.INPUT_ACCEPTED.value:
+            payload = json.loads(str(row["payload_json"]))
+            iid = str(payload.get("input_id") or "")
+            if iid:
+                ids.add(iid)
+    return ids
+
+
+def _clean_session_task_ids(
+    rows: Sequence[sqlite3.Row],
+    prefix: Sequence[sqlite3.Row],
+    session_tasks: Sequence[sqlite3.Row],
+) -> set[str]:
+    if not prefix or not session_tasks:
+        return set()
+    accepted: dict[str, int] = {}
+    max_turn = 0
+    for row in rows:
+        max_turn = max(max_turn, int(row["turn"]))
+        if row["event_type"] == EventType.INPUT_ACCEPTED.value:
+            payload = json.loads(str(row["payload_json"]))
+            iid = str(payload.get("input_id") or "")
+            if iid:
+                accepted.setdefault(iid, int(row["turn"]))
+    matched = [
+        turn
+        for t in session_tasks
+        if (turn := _accepted_turn(t, accepted)) is not None
+    ]
+    if not matched:
+        cutoff_turn = int(prefix[-1]["turn"])
+        ordered = sorted(session_tasks, key=lambda t: int(t["rowid"]))
+        return {
+            str(t["task_id"])
+            for idx, t in enumerate(ordered, start=1)
+            if idx <= min(cutoff_turn, max_turn)
+        }
+    inputs = _prefix_input_ids(prefix)
+    return {
+        str(t["task_id"])
+        for t in session_tasks
+        if not inputs.isdisjoint(_task_input_ids(t))
+    }
+
+
+def _align_clean_kept_tasks(
+    conn: sqlite3.Connection,
+    kept: list[sqlite3.Row],
+    *,
+    has_session_table: bool,
+    session_rows_by_sid: dict[str, list[sqlite3.Row]],
+    max_occurred_at: str | None = None,
+) -> list[sqlite3.Row]:
+    """Align kept UI tasks with the clean paired prefix of each session."""
+    while kept:
+        kept_top = [t for t in kept if _is_top_level_turn(t)]
+        if not kept_top:
+            return []
+        clean_by_sid: dict[str, set[str]] = {}
+        for sid in dict.fromkeys(str(t["session_id"]) for t in kept):
+            if sid not in session_rows_by_sid:
+                session_rows_by_sid[sid] = (
+                    conn.execute(
+                        "SELECT * FROM session_events "
+                        "WHERE session_id = ? ORDER BY seq ASC",
+                        (sid,),
+                    ).fetchall()
+                    if has_session_table
+                    else []
+                )
+            rows = session_rows_by_sid[sid]
+            sid_tasks = [t for t in kept if str(t["session_id"]) == sid]
+            prefix, _fence = _select_session_prefix(
+                rows,
+                sid_tasks,
+                is_anchor_session=False,
+                max_occurred_at=max_occurred_at,
+            )
+            clean_by_sid[sid] = _clean_session_task_ids(
+                rows, prefix, sid_tasks
+            )
+        uncovered_top = [
+            t
+            for t in kept_top
+            if str(t["task_id"])
+            not in clean_by_sid.get(str(t["session_id"]), set())
+        ]
+        if not uncovered_top:
+            aligned: list[sqlite3.Row] = []
+            aligned_ids: set[str] = set()
+            for t in kept:
+                tid = str(t["task_id"])
+                pid = t["parent_task_id"]
+                if tid not in clean_by_sid.get(str(t["session_id"]), set()):
+                    continue
+                if pid is not None and str(pid) not in aligned_ids:
+                    continue
+                aligned.append(t)
+                aligned_ids.add(tid)
+            return aligned
+        cut_rowid = int(uncovered_top[0]["rowid"])
+        kept = [t for t in kept if int(t["rowid"]) < cut_rowid]
+        if not kept:
+            raise ForkBoundaryError("no_clean_fork_boundary")
+    return kept
 
 
 def _max_output_seq(
@@ -618,10 +758,13 @@ def prepare_fork(
     anchor_task_id: str = "",
     title: str = "",
     history_cache: CompactedTaskCache = HISTORY_CACHE,
+    exclude_anchor: bool = False,
 ) -> ForkPlan:
     """Read a consistent WAL snapshot and build a validated fork plan."""
     custom_title = _normalize_title(title)
     cleaned_anchor = anchor_task_id.strip()
+    if exclude_anchor and not cleaned_anchor:
+        raise ForkValidationError("exclude_anchor_requires_explicit_anchor")
     with _connect(db_path, readonly=True) as conn:
         owns_tx = not conn.in_transaction
         if owns_tx:
@@ -652,23 +795,17 @@ def prepare_fork(
             anchor_tid = str(anchor["task_id"])
             explicit = bool(cleaned_anchor)
             kept, q_anchor = _select_kept_tasks(
-                conn, thread_key, tasks, anchor, explicit_anchor=explicit
+                conn,
+                thread_key,
+                tasks,
+                anchor,
+                explicit_anchor=explicit,
+                exclude_anchor=exclude_anchor,
             )
-            if not any(str(t["task_id"]) == anchor_tid for t in kept):
+            if not exclude_anchor and not any(
+                str(t["task_id"]) == anchor_tid for t in kept
+            ):
                 raise ForkBoundaryError("anchor_outside_cutoff")
-            q_cut = (
-                q_anchor
-                if explicit and q_anchor is not None
-                else _max_output_seq(conn, thread_key, kept)
-            )
-            max_occurred_at = str(anchor["updated_at"]) if explicit else None
-
-            task_map = {str(t["task_id"]): new_id("task") for t in kept}
-            session_ids = list(dict.fromkeys(str(t["session_id"]) for t in kept))
-            session_map = {sid: new_id("sess") for sid in session_ids}
-            event_id_map: dict[str, str] = {}
-            raw_session_prefixes: list[tuple[str, list[sqlite3.Row]]] = []
-            fences: list[tuple[str, int, str]] = []
             has_session_table = (
                 conn.execute(
                     "SELECT 1 FROM sqlite_master "
@@ -676,21 +813,65 @@ def prepare_fork(
                 ).fetchone()
                 is not None
             )
+            session_rows_by_sid: dict[str, list[sqlite3.Row]] = {}
+            if exclude_anchor:
+                if kept:
+                    kept = _align_clean_kept_tasks(
+                        conn,
+                        kept,
+                        has_session_table=has_session_table,
+                        session_rows_by_sid=session_rows_by_sid,
+                        max_occurred_at=str(anchor["created_at"]),
+                    )
+                q_cut = _max_output_seq(conn, thread_key, kept)
+            else:
+                q_cut = (
+                    q_anchor
+                    if explicit and q_anchor is not None
+                    else _max_output_seq(conn, thread_key, kept)
+                )
+            kept_top = [t for t in kept if _is_top_level_turn(t)]
+            effective_anchor = (
+                kept_top[-1]
+                if exclude_anchor and kept_top
+                else (None if exclude_anchor else anchor)
+            )
+            max_occurred_at = (
+                str(anchor["created_at"])
+                if exclude_anchor
+                else (
+                    str(effective_anchor["updated_at"])
+                    if effective_anchor is not None and explicit
+                    else None
+                )
+            )
+
+            task_map = {str(t["task_id"]): new_id("task") for t in kept}
+            session_ids = list(dict.fromkeys(str(t["session_id"]) for t in kept))
+            session_map = {sid: new_id("sess") for sid in session_ids}
+            event_id_map: dict[str, str] = {}
+            raw_session_prefixes: list[tuple[str, list[sqlite3.Row]]] = []
+            fences: list[tuple[str, int, str]] = []
             for sid in session_ids:
                 sid_tasks = [t for t in kept if str(t["session_id"]) == sid]
-                rows = (
-                    conn.execute(
-                        "SELECT * FROM session_events "
-                        "WHERE session_id = ? ORDER BY seq ASC",
-                        (sid,),
-                    ).fetchall()
-                    if has_session_table
-                    else []
-                )
+                if sid not in session_rows_by_sid:
+                    session_rows_by_sid[sid] = (
+                        conn.execute(
+                            "SELECT * FROM session_events "
+                            "WHERE session_id = ? ORDER BY seq ASC",
+                            (sid,),
+                        ).fetchall()
+                        if has_session_table
+                        else []
+                    )
+                rows = session_rows_by_sid[sid]
                 prefix, fence = _select_session_prefix(
                     rows,
                     sid_tasks,
-                    is_anchor_session=sid == str(anchor["session_id"]),
+                    is_anchor_session=(
+                        effective_anchor is not None
+                        and sid == str(effective_anchor["session_id"])
+                    ),
                     max_occurred_at=max_occurred_at,
                 )
                 for row in prefix:
@@ -791,9 +972,15 @@ def prepare_fork(
     focus = str(thread_row["focus_specialist"] or "main")
     card_tasks = [t for t in kept if str(t["kind"]) != "consult"]
     latest_card_tid = (
-        str(card_tasks[-1]["task_id"]) if card_tasks else anchor_tid
+        str(card_tasks[-1]["task_id"])
+        if card_tasks
+        else ("" if exclude_anchor else anchor_tid)
     )
-    primary_sid = session_map.get(str(anchor["session_id"]), "")
+    primary_sid = (
+        session_map.get(str(effective_anchor["session_id"]), "")
+        if effective_anchor is not None
+        else ""
+    )
     for t in card_tasks:
         if str(t["specialist"]) == focus:
             primary_sid = session_map[str(t["session_id"])]
@@ -826,6 +1013,45 @@ def prepare_fork(
     )
 
 
+def _rebuild_session_map(
+    conn: sqlite3.Connection, parent_tk: str, child_tk: str
+) -> dict[str, str]:
+    """Pair cloned prefix tasks to source tasks in rowid order (R46-5)."""
+    cols = "session_id, kind, specialist, depth, created_at, updated_at"
+    parent_rows = conn.execute(
+        f"SELECT {cols} FROM tasks WHERE thread_key = ? ORDER BY rowid ASC",
+        (parent_tk,),
+    ).fetchall()
+    cloned_rows = conn.execute(
+        f"SELECT {cols} FROM tasks WHERE thread_key = ? "
+        "AND origin_event_id IS NULL ORDER BY rowid ASC",
+        (child_tk,),
+    ).fetchall()
+
+    def _sig(r: sqlite3.Row) -> tuple[str, str, int, str, str]:
+        return (
+            str(r["kind"]),
+            str(r["specialist"]),
+            int(r["depth"]),
+            str(r["created_at"]),
+            str(r["updated_at"]),
+        )
+
+    session_map: dict[str, str] = {}
+    idx = 0
+    for child in cloned_rows:
+        sig = _sig(child)
+        while idx < len(parent_rows):
+            parent = parent_rows[idx]
+            idx += 1
+            if _sig(parent) == sig:
+                session_map[str(parent["session_id"])] = str(
+                    child["session_id"]
+                )
+                break
+    return session_map
+
+
 def _lookup_existing_fork(
     conn: sqlite3.Connection,
     idempotency_key: str,
@@ -844,22 +1070,7 @@ def _lookup_existing_fork(
     ):
         raise ForkValidationError("idempotency_key_conflict")
     child_tk = str(row["thread_key"])
-    parent_by_created = {
-        str(r["created_at"]): str(r["session_id"])
-        for r in conn.execute(
-            "SELECT session_id, created_at FROM tasks WHERE thread_key = ?",
-            (thread_key,),
-        )
-    }
-    session_map = {
-        parent_by_created[str(c["created_at"])]: str(c["session_id"])
-        for c in conn.execute(
-            "SELECT session_id, created_at FROM tasks WHERE thread_key = ? "
-            "ORDER BY rowid ASC",
-            (child_tk,),
-        )
-        if str(c["created_at"]) in parent_by_created
-    }
+    session_map = _rebuild_session_map(conn, thread_key, child_tk)
     return ForkResult(
         thread_key=child_tk,
         title=str(row["custom_title"] or "") or child_tk,
@@ -923,9 +1134,16 @@ def _resolve_child_cursor(
         ):
             last_session_id = plan.session_map[plan.parent_last_session_id]
         last_specialist = plan.parent_last_specialist
-    else:
+    elif (
+        plan.latest_card_task_id
+        and plan.latest_card_task_id in plan.task_map
+    ):
         last_task_id = plan.task_map[plan.latest_card_task_id]
         last_session_id = plan.attachment_session_key or None
+        last_specialist = (
+            None if plan.focus_specialist == "main" else plan.focus_specialist
+        )
+    else:
         last_specialist = (
             None if plan.focus_specialist == "main" else plan.focus_specialist
         )
@@ -1127,6 +1345,67 @@ def _replay_lookup(
                 conn.execute("ROLLBACK")
 
 
+def _check_regen_binding_sync(
+    target: DbTarget,
+    key: str,
+    thread_key: str,
+    anchor_task_id: str,
+    event_id: str,
+) -> None:
+    """Validate an existing fork_request_id replay against (anchor, model)."""
+    with _connect(target, readonly=True) as conn:
+        owns_tx = not conn.in_transaction
+        if owns_tx:
+            conn.execute("BEGIN")
+        try:
+            row = conn.execute(
+                "SELECT thread_key, forked_from_thread_key, forked_from_task_id "
+                "FROM threads WHERE fork_request_id = ?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                return
+            if (
+                str(row["forked_from_thread_key"] or "") != thread_key
+                or str(row["forked_from_task_id"] or "") != anchor_task_id
+            ):
+                raise ForkValidationError("idempotency_key_conflict")
+            child_tk = str(row["thread_key"])
+            prefix = f"web:regen:{key}:"
+            events = conn.execute(
+                "SELECT event_id FROM ingress_events "
+                "WHERE thread_key = ? ORDER BY rowid ASC",
+                (child_tk,),
+            ).fetchall()
+            for ev in events:
+                eid = str(ev["event_id"])
+                if eid.startswith(prefix) and eid != event_id:
+                    raise ForkValidationError("idempotency_key_conflict")
+        finally:
+            if owns_tx and conn.in_transaction:
+                conn.execute("ROLLBACK")
+
+
+async def check_regenerate_binding(
+    ledger: NikaLedger,
+    store: EventStore | None,
+    *,
+    idempotency_key: str,
+    thread_key: str,
+    anchor_task_id: str,
+    event_id: str,
+) -> None:
+    target = _resolve_db_target(ledger, store)
+    await asyncio.to_thread(
+        _check_regen_binding_sync,
+        target,
+        idempotency_key,
+        thread_key,
+        anchor_task_id,
+        event_id,
+    )
+
+
 async def fork_thread(
     ledger: NikaLedger,
     store: EventStore | None,
@@ -1136,10 +1415,13 @@ async def fork_thread(
     anchor_task_id: str = "",
     title: str = "",
     idempotency_key: str = "",
+    exclude_anchor: bool = False,
 ) -> ForkResult:
     """Async facade: snapshot in a worker thread, then commit atomically."""
     key = _validate_idempotency_key(idempotency_key)
     cleaned_anchor = anchor_task_id.strip()
+    if exclude_anchor and not cleaned_anchor:
+        raise ForkValidationError("exclude_anchor_requires_explicit_anchor")
     target = _resolve_db_target(ledger, store)
     if key:
         existing, child_last_sid, att_ids = await asyncio.to_thread(
@@ -1158,6 +1440,7 @@ async def fork_thread(
         thread_key,
         anchor_task_id=cleaned_anchor,
         title=title,
+        exclude_anchor=exclude_anchor,
     )
     path_map: dict[str, str] = {}
     if attachments is not None and plan.attachment_ids:
