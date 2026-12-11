@@ -1072,11 +1072,19 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
             orig_drain = sched._drain_initial_prompt
             activation_waits: list[int] = []
             orig_wait = sched._await_loop_activation_steer
+            coder_in_drain = asyncio.Event()
+            release_drain = asyncio.Event()
+            long_sleeps: list[float] = []
+            tracking_sleep = False
+            real_sleep = asyncio.sleep
 
             async def _slow_drain(task: TaskRecord) -> str:
                 body = await orig_drain(task)
                 if task.specialist == SpecialistId.CODER:
-                    await asyncio.sleep(0.01)
+                    # Hold coder in the RUNNING-but-not-yet-active window
+                    # deterministically instead of racing a wall-clock sleep.
+                    coder_in_drain.set()
+                    await release_drain.wait()
                 return body
 
             async def _count_wait(
@@ -1085,10 +1093,20 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
                 activation_waits.append(1)
                 return await orig_wait(task, tagged, event_id)
 
+            async def _spy_sleep(
+                delay: float = 0, *args: object, **kwargs: object
+            ) -> object:
+                if tracking_sleep and delay >= 0.05:
+                    long_sleeps.append(delay)
+                return await real_sleep(  # type: ignore[arg-type]
+                    delay, *args, **kwargs
+                )
+
             monkeypatch.setattr(sched, "_drain_initial_prompt", _slow_drain)
             monkeypatch.setattr(
                 sched, "_await_loop_activation_steer", _count_wait
             )
+            monkeypatch.setattr(asyncio, "sleep", _spy_sleep)
             try:
                 tk = "web:fast_steer"
                 await sched.ingest(
@@ -1108,14 +1126,12 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
                         target="coder",
                     )
                 )
-                for _ in range(200):
-                    agent = await storage.ledger.get_latest_card_agent(
-                        tk, "coder"
-                    )
-                    if agent is not None and agent.status == TaskStatus.RUNNING:
-                        break
-                    await asyncio.sleep(0)
+                await asyncio.wait_for(coder_in_drain.wait(), timeout=2.0)
+                tracking_sleep = True
                 t0 = time.perf_counter()
+                asyncio.get_running_loop().call_later(
+                    0.01, release_drain.set
+                )
                 await sched.ingest(
                     IngressEnvelope(
                         event_id="ev_fs_2",
@@ -1125,8 +1141,11 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
                         reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
                     )
                 )
+                tracking_sleep = False
+                release_drain.set()
                 elapsed_ms = (time.perf_counter() - t0) * 1000
                 assert len(activation_waits) == 1
+                assert long_sleeps == []
                 assert elapsed_ms < 250.0, f"steer took {elapsed_ms:.2f}ms"
                 tasks_now = await storage.ledger.list_tasks_for_thread(tk)
                 followups = [

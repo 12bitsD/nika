@@ -489,8 +489,12 @@ def test_real_repo_bench_fail_closed_and_silent_regressions(
     tmp_path: Path,
 ) -> None:
     from nika.eval.rsi.bank.real_repo_bench import REAL_REPO_BENCH_CASES
+    from nika.eval.rsi.repo_snapshot import A4N_SRC, POCKET_SRC
     from nika.eval.rsi.suites.real_repo_common import run_cmd_probe
 
+    missing = [str(p) for p in (POCKET_SRC, A4N_SRC) if not p.is_dir()]
+    if missing:
+        pytest.skip(f"External benchmark repos not present: {missing}")
     assert len(select_cases("real_repo_bench", "all")) == 6
     reports = {
         cid: (ws / "repo", rep)
@@ -602,6 +606,14 @@ async def test_comm_harness_timeout_collects_partial_artifacts(
     assert float(art.setup_meta["wall_seconds"]) >= 0.2
 
 
+def test_repo_snapshot_missing_source_fails_closed(tmp_path: Path) -> None:
+    from nika.eval.rsi.repo_snapshot import snapshot_worktree
+
+    missing = tmp_path / "no_such_checkout"
+    with pytest.raises(FileNotFoundError):
+        snapshot_worktree(missing, tmp_path / "dst")
+
+
 def test_real_repo_snapshots_isolate_dependencies(tmp_path: Path) -> None:
     from nika.eval.rsi.repo_snapshot import (
         POCKET_SRC,
@@ -609,6 +621,8 @@ def test_real_repo_snapshots_isolate_dependencies(tmp_path: Path) -> None:
         snapshot_worktree,
     )
 
+    if not POCKET_SRC.is_dir():
+        pytest.skip(f"External benchmark repo not present: {POCKET_SRC}")
     dst = tmp_path / "snap"
     snapshot_worktree(POCKET_SRC, dst)
     assert (dst / "node_modules").is_symlink()
