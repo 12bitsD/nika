@@ -769,6 +769,9 @@ export class FeedView {
     }
     const p = ev.payload || {};
     const view = this.ensureEventTurn(ev);
+    if (p.status === 'running') {
+      this.markActive(ev.task_id, ev.specialist);
+    }
     if (p.kind) {
       view.isTopLevel = p.kind === 'ingress' && !p.parent_task_id;
     }
@@ -925,13 +928,16 @@ export class FeedView {
 
   visibleTaskIds(pool) {
     const agent = this.hooks.activeAgent ? this.hooks.activeAgent() : '';
-    return [...pool].filter((id) => {
+    return [...new Set(pool)].filter((id) => {
       const view = this.turns.get(id);
       if (!view) {
         return false;
       }
       if (agent) {
-        return (view.spec || 'main') === agent;
+        if ((view.spec || 'main') === agent) {
+          return true;
+        }
+        return !(view.dispatchCard || view.isTopLevel === false);
       }
       return this.isSessionVisible(view.sessionId);
     });
@@ -955,17 +961,26 @@ export class FeedView {
 
   syncRunning(specialist) {
     this.syncRegenGate();
+    const focused = this.hooks.activeAgent ? this.hooks.activeAgent() : '';
     const running = this.visibleTaskIds(this.activeTasks);
-    const waiting = this.visibleTaskIds(this.waitingTasks);
+    const waiting = this.visibleTaskIds(this.waitingTasks).filter(
+      (id) => !this.activeTasks.has(id),
+    );
     const ids = running.length ? running : waiting;
     if (!ids.length) {
       this.hooks.onRunning(false, '');
       return;
     }
-    const specs = ids.map((id) => this.turns.get(id)?.spec);
-    const spec = specialist || specs.find(Boolean) || 'main';
+    const specs = ids.map((id) => this.turns.get(id)?.spec || 'main');
+    const preferred =
+      (focused && specs.includes(focused) ? focused : '') ||
+      specs.find((s) => s && s !== 'main') ||
+      specs.find(Boolean) ||
+      'main';
+    const spec = specialist && specs.includes(specialist) ? specialist : preferred;
     const state = running.length ? 'running' : 'waiting approval';
-    this.hooks.onRunning(true, spec + ' · ' + state);
+    const extra = ids.length > 1 ? ` +${ids.length - 1}` : '';
+    this.hooks.onRunning(true, spec + extra + ' · ' + state);
   }
 
   markActive(taskId, specialist) {
@@ -1231,6 +1246,9 @@ export class FeedView {
         });
         this.board?.upsertFromCard(view.dispatchCard);
       }
+    }
+    if (p.state === 'running') {
+      this.markActive(id, specialist);
     }
     if (isResumedDecision(p)) {
       if (view) {
