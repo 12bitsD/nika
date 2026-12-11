@@ -104,7 +104,6 @@ try {
           <button id="mobileNewBtn" class="icon-btn mobile-only" data-icon="plus" title="新对话" aria-label="新对话"></button>
           <button id="forkBtn" class="btn subtle sm" data-icon="fork" title="分叉当前会话">分叉</button>
           <button id="archBtn" class="btn subtle sm" data-icon="archive" title="归档当前会话">归档</button>
-          <button id="imBtn" class="btn subtle sm" title="飞书 IM 连接与自检设置">飞书 IM</button>
           <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="工作区侧栏（输入 · 改动 · 文件 · 预览，⌘P 搜索文件）" aria-label="工作区侧栏" aria-controls="wsDrawer" aria-expanded="false"></button>
           <button id="paletteBtn" class="btn subtle sm desktop-only" title="命令面板 (Cmd/Ctrl+K)"><span data-icon="command"></span><kbd>⌘K</kbd></button>
           <button id="dashboardBtn" class="health-badge desktop-only" type="button" title="看板 (盯盘 · 分身 · 记忆)" aria-label="打开看板"><span data-icon="dashboard"></span><span class="dash-live-dot dot-ok" aria-hidden="true">●</span><span id="healthDot">就绪</span><span id="dashboardBadge" class="dash-count-pill hidden"></span></button>
@@ -298,7 +297,7 @@ try {
     <div class="dash-head">
       <div>
         <h2 class="dash-title">看板</h2>
-        <div class="dash-subtitle">盯盘与定时提醒 · 分身与用量 · 共享记忆</div>
+        <div class="dash-subtitle">盯盘与通知投递 · 分身与用量 · 共享记忆</div>
       </div>
       <div class="dash-head-controls">
         <select id="dashRange" class="dash-select" aria-label="统计时间范围">
@@ -354,13 +353,12 @@ try {
     <div class="model-cfg-head">
       <div>
         <div class="model-cfg-title">设置</div>
-        <div class="muted">模型目录与飞书 IM 连接，保存后立即生效，无需重启</div>
+        <div class="muted">模型目录与技能配置，保存后立即生效，无需重启</div>
       </div>
       <button type="button" id="modelCfgCloseBtn" class="icon-btn" aria-label="关闭设置">✕</button>
     </div>
     <div class="settings-tabs" role="tablist" aria-label="设置分类">
       <button type="button" id="settingsTabModel" class="settings-tab active" role="tab" aria-selected="true">模型配置</button>
-      <button type="button" id="settingsTabIm" class="settings-tab" role="tab" aria-selected="false">飞书 IM</button>
       <button type="button" id="settingsTabSkills" class="settings-tab" role="tab" aria-selected="false">技能</button>
     </div>
     <div id="modelCfgBody" class="model-cfg-body">
@@ -404,41 +402,6 @@ try {
       <div class="field-label">已配置模型</div>
       <div id="modelCfgList" class="model-cfg-list"></div>
     </div>
-    </div>
-    <div id="imCfgPanel" class="model-cfg-body hidden">
-      <div class="model-cfg-form">
-        <div class="model-cfg-row-head">
-          <label class="model-cfg-check"><input id="imEnabled" type="checkbox" checked /> 启用飞书 IM</label>
-          <span id="imBridgeBadge" class="field-label" role="status">○ 检测中…</span>
-        </div>
-        <div id="imCfgStatus" class="muted model-cfg-status" role="status"></div>
-        <div id="imChecks" class="im-checks" aria-label="飞书连接自检"></div>
-        <div class="model-cfg-grid">
-          <label class="field-label">连接模式
-            <select id="imTransport" class="text-input">
-              <option value="lark_cli_event">lark_cli_event（复用 lark-cli 事件流）</option>
-              <option value="lark_oapi">lark_oapi（官方 SDK 长连接）</option>
-            </select>
-          </label>
-          <label class="field-label">连发聚合窗口 (ms，0 关闭)
-            <input id="imBurstMs" class="text-input" type="number" min="0" max="5000" step="100" value="800" />
-          </label>
-          <label class="field-label">主人 Open ID (owner_open_id)
-            <input id="imOwner" class="text-input" placeholder="ou_xxxxxxxx" autocomplete="off" />
-          </label>
-          <label class="field-label">额外白名单（逗号分隔 open_id）
-            <input id="imAllowlist" class="text-input" placeholder="留空则仅主人可用" autocomplete="off" />
-          </label>
-        </div>
-        <div class="model-cfg-row-head">
-          <span id="imHomeLabel" class="muted">默认投递口：未绑定</span>
-          <button type="button" id="imHomeClearBtn" class="ghost-btn sm hidden">解绑投递口</button>
-        </div>
-        <div class="model-cfg-foot">
-          <span class="muted">身份授权在终端执行 lark-cli auth login</span>
-          <button type="button" id="imSaveBtn" class="btn primary sm">保存并重连</button>
-        </div>
-      </div>
     </div>
     <div id="skillsCfgPanel" class="model-cfg-body hidden">
       <div class="model-cfg-form">

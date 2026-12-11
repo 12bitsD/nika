@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 from support import REPO_ROOT
@@ -2465,66 +2466,82 @@ def test_web_remote_models_render_visible_section_and_survive_refresh() -> (
     assert re.search(r"kimi-k3.*已配置", out["listTextAfterSave"])
 
 
-def test_web_im_settings_tab_and_controller() -> None:
-    """Web 设置弹窗支持「飞书 IM」页签：加载自检、保存热重连、解绑默认投递口。"""
-    from support import REPO_ROOT
-
-    index_path = REPO_ROOT / "src/nika/static/index.html"
-    html = index_path.read_text(encoding="utf-8")
-    assert 'id="settingsTabModel"' in html and 'id="settingsTabIm"' in html
-    assert 'id="imCfgPanel"' in html and 'id="imChecks"' in html
-
+def test_web_im_settings_scoped_panel_moved_out_of_global_modal() -> None:
+    html = (REPO_ROOT / "src/nika/static/index.html").read_text(encoding="utf-8")
+    assert 'id="imBtn"' not in html
+    assert 'id="settingsTabIm"' not in html
+    assert 'id="imCfgPanel"' not in html
     out = _run_node(
-        "import { ImSettingsController, switchSettingsTab } from "
-        f"'{_STATIC}im_settings.js';\n"
+        f"import {{ ImSettingsController }} from '{_STATIC}im_settings.js';\n"
+        f"import {{ switchSettingsTab }} from '{_STATIC}model_settings.js';\n"
         "const calls = [];\n"
-        "let homeBound = true;\n"
-        "const api = async (url, opt = {}) => {\n"
-        "  const method = opt.method || 'GET';\n"
-        "  calls.push(method + ' ' + url + ' ' + (opt.body || ''));\n"
-        "  if (url === '/api/im/home') {\n"
-        "    homeBound = false;\n"
-        "  }\n"
-        "  return { ok: true, json: async () => ({\n"
-        "    ok: true, ready: false, app_id_masked: 'cli_ab…1234',\n"
-        "    settings: {\n"
-        "      enabled: true, ws_transport: 'lark_cli_event', owner_open_id: 'ou_owner',\n"
-        "      allowlist: ['ou_owner'], home_channel_id: homeBound ? 'oc_home' : '',\n"
-        "      burst_enabled: true, burst_window_ms: 800,\n"
-        "    },\n"
-        "    bridge: { connected: true, card_actions_ready: false },\n"
-        "    checks: [\n"
-        "      { id: 'message_event', label: '消息接收', ok: true, detail: '长连接已就绪', hint: '' },\n"
-        "      { id: 'card_callback', label: '卡片按钮回调', ok: false, detail: '未订阅', hint: '回调配置 → 添加 card.action.trigger' },\n"
-        "    ],\n"
-        "  }) };\n"
-        "};\n"
         "const notices = [];\n"
-        "const ctl = new ImSettingsController(fakeDoc, {}, { api, notify: (m) => notices.push(m) });\n"
-        "switchSettingsTab(fakeDoc, 'im');\n"
-        "const imTabActive = !fakeDoc.getElementById('imCfgPanel').classList.contains('hidden')\n"
-        "  && fakeDoc.getElementById('modelCfgBody').classList.contains('hidden');\n"
+        "let saved = null;\n"
+        "let cleared = false;\n"
+        "const statusPayload = () => ({\n"
+        "  ok: true,\n"
+        "  settings: {\n"
+        "    enabled: true, ws_transport: 'lark_cli_event', owner_open_id: 'ou_owner',\n"
+        "    allowlist: ['ou_a'], burst_window_ms: 1500, ...(saved || {}),\n"
+        "    home_channel_id: cleared ? '' : (saved?.home_channel_id || 'oc_home'),\n"
+        "  },\n"
+        "  bridge: { connected: true, mode: 'lark_cli_event', action_card_ready: true },\n"
+        "  checks: [{ id: 'bridge_alive', ok: true, detail: 'alive' }],\n"
+        "});\n"
+        "const api = async (url, opt = {}) => {\n"
+        "  calls.push({ url, method: opt.method || 'GET', body: opt.body || '' });\n"
+        "  if (url === '/api/im/config') {\n"
+        "    const b = JSON.parse(opt.body);\n"
+        "    saved = { ...b, home_channel_id: 'oc_home' };\n"
+        "    return { ok: true, json: async () => statusPayload() };\n"
+        "  }\n"
+        "  if (url === '/api/im/home') {\n"
+        "    cleared = true;\n"
+        "    return { ok: true, json: async () => statusPayload() };\n"
+        "  }\n"
+        "  return { ok: true, json: async () => statusPayload() };\n"
+        "};\n"
+        "const summaries = [];\n"
+        "const ctl = new ImSettingsController(fakeDoc, {\n"
+        "  api, notify: (m) => notices.push(m), onStatus: (s) => summaries.push(s),\n"
+        "});\n"
+        "const hostA = fakeDoc.createElement('div');\n"
+        "const hostB = fakeDoc.createElement('div');\n"
+        "ctl.mount(hostA);\n"
+        "ctl.mount(hostB);\n"
+        "const sameRootMountedOnce = hostB.children[0] === ctl.root && hostA.children.length === 0;\n"
+        "const hasGlobalIds = ctl.root.querySelectorAll('[id]').length;\n"
         "await ctl.load();\n"
-        "const checksText = fakeDoc.getElementById('imChecks').textContent;\n"
-        "fakeDoc.getElementById('imTransport').value = 'lark_oapi';\n"
-        "fakeDoc.getElementById('imBurstMs').value = '600';\n"
+        "ctl.els.owner.value = 'ou_new';\n"
+        "ctl.els.allowlist.value = 'ou_a, ou_b\\nou_c';\n"
+        "ctl.els.burstMs.value = '2000';\n"
         "await ctl.save();\n"
         "await ctl.clearHome();\n"
-        "switchSettingsTab(fakeDoc, 'model');\n"
-        "const modelTabBack = !fakeDoc.getElementById('modelCfgBody').classList.contains('hidden')\n"
-        "  && fakeDoc.getElementById('imCfgPanel').classList.contains('hidden');\n"
-        "process.stdout.write(JSON.stringify({ imTabActive, checksText, calls, notices, modelTabBack }));"
+        "switchSettingsTab(fakeDoc, 'skills');\n"
+        "const skillsOk = !fakeDoc.getElementById('skillsCfgPanel').classList.contains('hidden')\n"
+        "  && fakeDoc.getElementById('modelCfgBody').classList.contains('hidden');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  sameRootMountedOnce, hasGlobalIds, calls, notices, summaries, skillsOk,\n"
+        "  clearHidden: ctl.els.homeClearBtn.classList.contains('hidden'),\n"
+        "}));"
     )
-    assert out["imTabActive"] is True
-    assert "card.action.trigger" in out["checksText"]
+    assert out["sameRootMountedOnce"] is True
+    assert out["hasGlobalIds"] == 0
+    assert out["skillsOk"] is True
+    assert out["clearHidden"] is True
+    assert out["summaries"][-1] == {"enabled": True, "connected": True, "home": ""}
+    put = next(c for c in out["calls"] if c["method"] == "PUT")
+    assert json.loads(put["body"]) == {
+        "enabled": True,
+        "ws_transport": "lark_cli_event",
+        "owner_open_id": "ou_new",
+        "allowlist": ["ou_a", "ou_b", "ou_c"],
+        "burst_window_ms": 2000,
+    }
     assert any(
-        c.startswith("PUT /api/im/config ")
-        and '"ws_transport":"lark_oapi"' in c
-        and '"burst_window_ms":600' in c
+        c["method"] == "POST" and c["url"] == "/api/im/home"
         for c in out["calls"]
     )
-    assert any(c.startswith("POST /api/im/home") for c in out["calls"])
-    assert out["modelTabBack"] is True
 
 
 def test_feed_isolates_turns_by_focused_agent_without_session_id() -> None:
