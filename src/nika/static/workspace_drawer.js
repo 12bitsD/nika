@@ -264,6 +264,10 @@ export class WorkspaceDrawerController {
   }
 
   setThread(tk) {
+    if (this._activityTimer) {
+      clearTimeout(this._activityTimer);
+      this._activityTimer = null;
+    }
     this.api?.setThread(tk);
     this._loadedKey = '';
     this._wsAvailable = null;
@@ -271,6 +275,8 @@ export class WorkspaceDrawerController {
     this.changes.clear();
     this.codeViewer.clear();
     this.snippetViewer.clear();
+    this.doc.getElementById?.('wsPreviewPlaceholder')?.classList.remove('hidden');
+    this.doc.getElementById?.('wsSnippetViewer')?.classList.add('hidden');
     const open = this.isWide() ? this.isDockedOpen() : this.isOverlayOpen();
     if (open && this.activeTab === 'changes') {
       void this.changes.refresh();
@@ -320,6 +326,20 @@ export class WorkspaceDrawerController {
     }, 3000);
   }
 
+  _setAppInert(on) {
+    const appEl = this.doc.getElementById?.('appView');
+    if (!appEl) {
+      return;
+    }
+    if (on) {
+      this._appInertPrev = Boolean(appEl.inert);
+      appEl.inert = true;
+    } else {
+      appEl.inert = Boolean(this._appInertPrev);
+      this._appInertPrev = false;
+    }
+  }
+
   openRollbackConfirm(path) {
     this._rollbackPath = String(path || '');
     if (this.rollbackPathEl) {
@@ -327,15 +347,34 @@ export class WorkspaceDrawerController {
     }
     this._rollbackFocus = this.doc.activeElement || null;
     this.rollbackOverlay?.classList.remove('hidden');
+    this._setAppInert(true);
     this.doc.getElementById?.('wsRollbackConfirmBtn')?.focus?.();
   }
 
   _closeRollback(restoreFocus = true) {
-    this.rollbackOverlay?.classList.add('hidden');
+    if (this.isRollbackOpen()) {
+      this.rollbackOverlay?.classList.add('hidden');
+      this._setAppInert(false);
+    }
     if (restoreFocus) {
       this._rollbackFocus?.focus?.();
     }
     this._rollbackFocus = null;
+  }
+
+  _trapRollbackTab(ev) {
+    const cancel = this.doc.getElementById?.('wsRollbackCancelBtn');
+    const confirm = this.doc.getElementById?.('wsRollbackConfirmBtn');
+    const items = [cancel, confirm].filter(Boolean);
+    if (!items.length) {
+      return;
+    }
+    ev.preventDefault();
+    const cur = this.doc.activeElement;
+    const idx = items.indexOf(cur);
+    const step = ev.shiftKey ? -1 : 1;
+    const next = idx < 0 ? 0 : (idx + step + items.length) % items.length;
+    items[next]?.focus?.();
   }
 
   confirmRollback() {
@@ -384,6 +423,8 @@ export class WorkspaceDrawerController {
         ev.preventDefault();
         ev.stopPropagation?.();
         this._closeRollback();
+      } else if (ev.key === 'Tab') {
+        this._trapRollbackTab(ev);
       }
     });
   }

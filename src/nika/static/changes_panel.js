@@ -133,12 +133,16 @@ export class ChangesPanelController {
     this.commits = [];
     this.diffPath = '';
     this.diffData = null;
-    this._gen = 0;
+    this._listGen = 0;
+    this._diffGen = 0;
+    this._touchedSeq = 0;
     this._bind();
   }
 
   clear() {
-    this._gen += 1;
+    this._listGen += 1;
+    this._diffGen += 1;
+    this._touchedSeq = 0;
     this.status = null;
     this.touched = [];
     this.commits = [];
@@ -147,26 +151,42 @@ export class ChangesPanelController {
   }
 
   async refresh({ force = false } = {}) {
-    const gen = ++this._gen;
+    const gen = ++this._listGen;
     if (force) {
       this.api?.invalidate();
+      this._touchedSeq = 0;
     }
+    const afterSeq = this._touchedSeq;
     const [status, touched, log] = await Promise.all([
       this.api?.gitStatus({ refresh: force }),
-      this.api?.touched(0),
+      this.api?.touched(afterSeq),
       this.api?.gitLog({ limit: 15 }),
     ]);
-    if (gen !== this._gen) {
+    if (gen !== this._listGen) {
       return;
     }
     this.status = status || { available: false, is_repo: false };
-    this.touched = touched?.files || [];
+    const incoming = touched?.files || [];
+    if (!afterSeq) {
+      this.touched = incoming;
+    } else if (incoming.length) {
+      const byPath = new Map(this.touched.map((f) => [f.path, f]));
+      for (const f of incoming) {
+        byPath.set(f.path, { ...byPath.get(f.path), ...f });
+      }
+      this.touched = [...byPath.values()].sort(
+        (a, b) => (b.last_seq || 0) - (a.last_seq || 0),
+      );
+    }
+    if (touched?.latest_seq) {
+      this._touchedSeq = Math.max(this._touchedSeq, touched.latest_seq);
+    }
     this.commits = log?.commits || [];
     this.render();
   }
 
   async openDiff(path, { staged = false } = {}) {
-    const gen = ++this._gen;
+    const gen = ++this._diffGen;
     this.diffPath = path;
     this.diffData = null;
     this.render();
@@ -174,7 +194,7 @@ export class ChangesPanelController {
     if (!staged && data && !data.patch && this._stagedOnly(path)) {
       data = await this.api?.gitDiff(path, { staged: true });
     }
-    if (gen !== this._gen) {
+    if (gen !== this._diffGen) {
       return;
     }
     this.diffData = data;

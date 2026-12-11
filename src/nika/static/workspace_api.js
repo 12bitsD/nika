@@ -25,11 +25,7 @@ export class WorkspaceApiClient {
   }
 
   invalidate() {
-    for (const key of [...this._cache.keys()]) {
-      if (!key.includes('/workspace/file?')) {
-        this._cache.delete(key);
-      }
-    }
+    this._cache.clear();
   }
 
   async _get(suffix, params = {}, { ttl = 0, refresh = false } = {}) {
