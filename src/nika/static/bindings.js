@@ -257,6 +257,7 @@ export function bindConfigEvents(composer, palette, actions) {
   doc.getElementById(IDS.themeBtn).onclick = () => palette.open('theme');
   doc.getElementById('wsBtn').onclick = actions.focusWorkspace;
   composer.wsInput.addEventListener('keydown', (e) => {
+    if (isImeComposing(e)) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       composer.commitWorkspace();
