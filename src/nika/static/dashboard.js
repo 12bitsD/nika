@@ -68,6 +68,30 @@ export function watchStateLabel(state) {
   return STATE_LABELS[state] || state || '未知';
 }
 
+function cleanTaskTitle(raw) {
+  return String(raw || '').replace(/`/g, '').replace(/\s+/g, ' ').trim();
+}
+
+function formatTaskTime(iso) {
+  if (!iso) {
+    return '';
+  }
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    return '';
+  }
+  const hm = d.toLocaleTimeString('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear()
+    && d.getMonth() === now.getMonth()
+    && d.getDate() === now.getDate();
+  return sameDay ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+}
+
 export function formatNextWake(iso) {
   if (!iso) {
     return '无定时（事件触发）';
@@ -381,12 +405,19 @@ export class DashboardController {
     return card;
   }
 
-  sectionCard(title, rightText) {
+  sectionCard(title, rightText, rightTab = '') {
     const card = this.el('section', 'dash-card');
     const head = this.el('div', 'dash-card-head');
     head.appendChild(this.el('h3', 'dash-card-title', title));
     if (rightText) {
-      head.appendChild(this.el('span', 'dash-card-hint', rightText));
+      if (rightTab) {
+        const btn = this.el('button', 'dash-card-link', rightText);
+        btn.type = 'button';
+        btn.onclick = () => this.switchTab(rightTab);
+        head.appendChild(btn);
+      } else {
+        head.appendChild(this.el('span', 'dash-card-hint', rightText));
+      }
     }
     card.appendChild(head);
     return card;
@@ -453,9 +484,7 @@ export class DashboardController {
     body.appendChild(chartsRow);
 
     const bottomRow = this.el('div', 'dash-grid-1-1');
-    const watchCard = this.sectionCard('盯盘动态', '查看全部 →');
-    watchCard.querySelector('.dash-card-head').style.cursor = 'pointer';
-    watchCard.querySelector('.dash-card-head').onclick = () => this.switchTab('watches');
+    const watchCard = this.sectionCard('盯盘动态', '查看全部 →', 'watches');
     const activeWatches = this.watches
       .filter((w) => w.state !== 'done')
       .slice(0, 4);
@@ -468,13 +497,11 @@ export class DashboardController {
     }
     bottomRow.appendChild(watchCard);
 
-    const actCard = this.sectionCard('最新分身动态', '分身与用量 →');
-    actCard.querySelector('.dash-card-head').style.cursor = 'pointer';
-    actCard.querySelector('.dash-card-head').onclick = () => this.switchTab('specialists');
+    const actCard = this.sectionCard('最新分身动态', '分身与用量 →', 'specialists');
     const recent = (this.data.specialists || [])
       .flatMap((s) => s.recent_tasks || [])
       .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
-      .slice(0, 5);
+      .slice(0, 4);
     if (!recent.length) {
       actCard.appendChild(this.el('div', 'dash-empty sm', '暂无任务记录'));
     } else {
@@ -586,9 +613,16 @@ export class DashboardController {
     st.innerHTML = renderWatchStateIcon(w.state);
     st.appendChild(this.el('span', '', watchStateLabel(w.state)));
     const main = this.el('div', 'dash-compact-main');
-    main.appendChild(this.el('div', 'dash-compact-title', w.name || w.watch_id));
-    main.appendChild(
-      this.el('div', 'dash-compact-sub', `${w.kind === 'schedule' ? '定时提醒' : '盯盘'} · ${formatNextWake(w.next_check_at)}`),
+    const titleText = w.name || w.watch_id;
+    const titleEl = this.el('div', 'dash-compact-title', titleText);
+    titleEl.title = titleText;
+    const kindLabel = w.kind === 'schedule' ? '定时提醒' : '盯盘';
+    const wakeText = w.state === 'paused'
+      ? '已暂停，不会自动唤醒'
+      : formatNextWake(w.next_check_at);
+    main.append(
+      titleEl,
+      this.el('div', 'dash-compact-sub', `${kindLabel} · ${wakeText}`),
     );
     row.append(st, main);
     return row;
@@ -599,11 +633,16 @@ export class DashboardController {
     row.type = 'button';
     const av = this.el('span', 'dash-task-avatar');
     av.innerHTML = renderSpecialistAvatar(t.specialist);
+    const titleText = cleanTaskTitle(t.title) || t.task_id;
+    const titleEl = this.el('div', 'dash-compact-title', titleText);
+    titleEl.title = titleText;
+    const statusKey = Object.hasOwn(TASK_STATUS_LABELS, t.status) ? t.status : '';
+    const statusCls = statusKey ? ` st-${statusKey}` : '';
+    const label = TASK_STATUS_LABELS[statusKey] || t.status || '未知';
+    const when = formatTaskTime(t.updated_at || t.created_at);
+    const sub = `${t.specialist} · ${label}${when ? ` · ${when}` : ''}`;
     const body = this.el('div', 'dash-compact-main');
-    body.appendChild(this.el('div', 'dash-compact-title', t.title || t.task_id));
-    body.appendChild(
-      this.el('div', 'dash-compact-sub', `${t.specialist} · ${TASK_STATUS_LABELS[t.status] || t.status}`),
-    );
+    body.append(titleEl, this.el('div', `dash-compact-sub${statusCls}`, sub));
     row.append(av, body, this.el('span', 'dash-task-chevron', '›'));
     row.onclick = () => {
       const tk = t.thread_key;
@@ -678,7 +717,9 @@ export class DashboardController {
     meta.append(
       this.el('span', '', `唤醒 ${budgetTxt}`),
       this.el('span', '', `Tokens ${tokTxt}`),
-      this.el('span', '', formatNextWake(w.next_check_at)),
+      this.el('span', '', w.state === 'paused'
+        ? '已暂停，不会自动唤醒'
+        : formatNextWake(w.next_check_at)),
     );
     card.appendChild(meta);
 
@@ -848,7 +889,9 @@ export class DashboardController {
         this.memorySel.kind === item.kind && this.memorySel.key === item.key;
       const btn = this.el('button', 'dash-mem-item' + (active ? ' active' : ''));
       btn.type = 'button';
-      btn.appendChild(this.el('div', 'dash-mem-item-title', item.title));
+      const titleEl = this.el('div', 'dash-mem-item-title', item.title);
+      titleEl.title = item.title;
+      btn.appendChild(titleEl);
       btn.appendChild(this.el('div', 'dash-mem-item-sub', item.sub));
       btn.onclick = () => {
         this.memorySel = { kind: item.kind, key: item.key };
