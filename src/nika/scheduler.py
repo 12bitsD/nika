@@ -885,7 +885,7 @@ class NikaScheduler:
             task=task,
             state=StateSyncState.STEERED,
             source=envelope.source,
-            detail={"text": envelope.prompt},
+            detail={"text": redact_display_text(envelope.prompt)},
         )
         return IngestOutcome(task.task_id, steered=True)
 
@@ -2617,7 +2617,7 @@ class NikaScheduler:
             task=active,
             state=StateSyncState.STEERED,
             source=action.source,
-            detail={"text": claimed.prompt},
+            detail={"text": redact_display_text(claimed.prompt)},
         )
         await self._emit_queue_updated(
             action,

@@ -337,13 +337,16 @@ export class TurnView {
     return !matched;
   }
 
-  addUserLine(text, { isSteer = false, isEcho = false, origin = '' } = {}) {
+  addUserLine(text, opts = {}) {
+    const {
+      isSteer = false, isEcho = false, skipBalance = false, origin = '',
+    } = opts;
     if (!isSteer) {
       if (this.promptRendered) {
         return false;
       }
       this.promptRendered = true;
-    } else if (!this.claimSteerLine(text, isEcho)) {
+    } else if (!skipBalance && !this.claimSteerLine(text, isEcho)) {
       return false;
     }
     const el = this.doc.createElement('div');

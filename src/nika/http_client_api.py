@@ -276,6 +276,7 @@ async def _dispatch_web_message(
             "task_id": outcome.task_id,
             "steered": outcome.steered,
             "queued": outcome.queued,
+            "text": redact_display_text(envelope.prompt),
         }
     )
 
