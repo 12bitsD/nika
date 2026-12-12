@@ -1922,7 +1922,7 @@ class NikaLedger:
                 "th.group_id, th.archived_at "
                 "FROM tasks t JOIN threads th ON th.thread_key = t.thread_key "
                 "WHERE t.status IN "
-                "('running', 'need_decision', 'blocked', 'queued') "
+                "('running', 'need_decision', 'queued') "
                 "AND t.kind != 'consult' AND th.purged_at IS NULL"
             ).fetchall()
             running: dict[str, int] = {}

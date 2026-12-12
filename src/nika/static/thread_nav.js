@@ -215,11 +215,12 @@ export class ThreadNavigator {
     this.scheduleActivityRefreshSoon();
   }
 
-  async refreshAgents(tk, baseEventSeq = 0) {
+  async refreshAgents(tk, baseLifecycleSeq) {
     const { api, agentBar } = this.deps;
     if (!tk || !agentBar || typeof api !== 'function') {
       return;
     }
+    const stamp = baseLifecycleSeq ?? (agentBar.lifecycleSeq || 0);
     try {
       const r = await api(
         threadApiUrl(tk, '/history?agents_only=1'),
@@ -231,7 +232,7 @@ export class ThreadNavigator {
       const d = await r.json();
       if (
         tk === this.curThread &&
-        (agentBar.eventSeq || 0) === baseEventSeq &&
+        (agentBar.lifecycleSeq || 0) === stamp &&
         Array.isArray(d?.agents)
       ) {
         const focus = agentBar.focus;
@@ -1069,7 +1070,7 @@ export class ThreadNavigator {
         this.deps.onExecutionMode?.(data.execution_mode || 'normal');
         if (agentBar) {
           agentBar.load(data);
-          void this.refreshAgents(this.curThread, agentBar.eventSeq || 0);
+          void this.refreshAgents(this.curThread, agentBar.lifecycleSeq || 0);
         }
         session.noteSeq(data.latest_seq || 0);
         for (const ev of data.events || []) {
@@ -1128,7 +1129,7 @@ export class ThreadNavigator {
         } else if (text === 'live' && this.sseWasRetry) {
           this.sseWasRetry = false;
           if (agentBar) {
-            void this.refreshAgents(this.curThread, agentBar.eventSeq || 0);
+            void this.refreshAgents(this.curThread, agentBar.lifecycleSeq || 0);
           }
           this.scheduleActivityRefreshSoon();
         }

@@ -4,6 +4,9 @@ const HIDDEN_AGENTS = new Set(['wish']);
 
 const CLOSED_STATES = new Set(['stopped', 'interrupted', 'archived']);
 const SETTLED_KINDS = new Set(['final', 'agent_report', 'error']);
+const LIFECYCLE_KINDS = new Set([
+  'task_started', 'final', 'error', 'agent_report', 'need_decision', 'state_sync',
+]);
 
 const STATUS_MARKS = Object.freeze({
   running: ' ●',
@@ -48,6 +51,7 @@ export class AgentBar {
     this.threadKey = '';
     this.switchSeq = 0;
     this.eventSeq = 0;
+    this.lifecycleSeq = 0;
     this.renderedSig = null;
     this.buttons = new Map();
   }
@@ -60,6 +64,7 @@ export class AgentBar {
     this.presence = new Map();
     this.focus = 'main';
     this.switchSeq = 0;
+    this.lifecycleSeq = 0;
     this.buttons.clear();
     this.render();
   }
@@ -127,6 +132,9 @@ export class AgentBar {
 
   applyEvent(ev) {
     this.eventSeq += 1;
+    if (LIFECYCLE_KINDS.has(ev?.kind)) {
+      this.lifecycleSeq += 1;
+    }
     if (HIDDEN_AGENTS.has(ev?.specialist)) {
       return;
     }
@@ -232,10 +240,30 @@ export class AgentBar {
     }
   }
 
+  applyAgentsSnapshot(list) {
+    for (const a of list) {
+      const spec = String(a?.specialist || '');
+      if (!spec || HIDDEN_AGENTS.has(spec)) {
+        continue;
+      }
+      this.agents.set(spec, a.status || this.agents.get(spec) || 'idle');
+      this.presence.set(spec, presenceOf(a));
+      if (a.session_id) {
+        this.sessions.set(spec, a.session_id);
+      }
+    }
+  }
+
   applySync(payload, ev = {}) {
     this.applySwitchSync(payload);
-    if (payload.op === 'dispatch_board' && Array.isArray(payload.dispatch_tasks)) {
-      this.applyDispatchTasks(payload.dispatch_tasks);
+    if (payload.op === 'dispatch_board') {
+      if (Array.isArray(payload.agents)) {
+        this.applyAgentsSnapshot(payload.agents);
+      } else if (Array.isArray(payload.dispatch_tasks)) {
+        this.applyDispatchTasks(payload.dispatch_tasks);
+      }
+      this.render();
+      return;
     }
     const spec = ev.specialist || payload.specialist || '';
     if (spec && !HIDDEN_AGENTS.has(spec)) {

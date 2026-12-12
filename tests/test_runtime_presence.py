@@ -15,11 +15,13 @@ from nika.contracts import (
     IngressEnvelope,
     ReplyKind,
     ReplyTarget,
+    ReportStatus,
     SpecialistId,
     TaskKind,
     TaskStatus,
 )
 from nika.db import NikaLedger
+from nika.dispatch_view import build_dispatch_board
 from nika.events import OutputEventBus
 from nika.feishu import FeishuAdapter
 from nika.http_app import HttpDaemonDeps, create_http_app
@@ -350,3 +352,171 @@ async def test_history_etag_stable_across_remote_queue_and_agents_only_fresh(
         agents = {a["specialist"]: a for a in fresh.json()["agents"]}
         assert agents["coder"]["running_preview"].startswith("job gamma")
         assert agents["eval"]["local_queued_count"] == 2
+
+
+async def test_dispatch_board_unified_agents_share_queue_snapshots(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "unified_agents.db")
+    ledger = storage.ledger
+    try:
+        pa = await _seed_thread(ledger, "web:cardA")
+        pb = await _seed_thread(ledger, "web:cardB")
+        await ledger.mark_task_running(pa.task_id)
+        await ledger.set_task_status(pa.task_id, TaskStatus.DONE)
+        await ledger.mark_task_running(pb.task_id)
+        await ledger.set_task_status(pb.task_id, TaskStatus.DONE)
+
+        old_coder = await _add_dispatch(
+            ledger, "web:cardB", pb.task_id, SpecialistId.CODER, "old local"
+        )
+        await ledger.mark_task_running(old_coder.task_id)
+        await ledger.set_task_status(old_coder.task_id, TaskStatus.DONE)
+
+        remote_coder = await _add_dispatch(
+            ledger, "web:cardA", pa.task_id, SpecialistId.CODER, "remote audit"
+        )
+        assert await ledger.mark_task_running(remote_coder.task_id)
+        local_eval = await _add_dispatch(
+            ledger, "web:cardB", pb.task_id, SpecialistId.EVAL, "local eval"
+        )
+        assert await ledger.mark_task_running(local_eval.task_id)
+
+        snap_specs: list[list[str]] = []
+        orig_snaps = ledger.list_team_queue_snapshots
+
+        async def _spy(specs: list[str], **kw: Any) -> Any:
+            snap_specs.append(sorted(specs))
+            return await orig_snaps(specs, **kw)
+
+        spied: Any = ledger
+        spied.list_team_queue_snapshots = _spy
+        board = await build_dispatch_board(
+            ledger, "web:cardB", focus="main", include_agents=True
+        )
+        assert {t["specialist"] for t in board["dispatch_tasks"]} == {"eval"}
+        agents = {a["specialist"]: a for a in board["agents"]}
+        assert agents["coder"]["busy_elsewhere"] is True
+        assert agents["coder"]["running_thread_key"] == "web:cardA"
+        assert agents["eval"]["status"] == "running"
+        # coder + eval resolved in a single batch, zero duplicate SQL.
+        assert snap_specs == [["coder", "eval"]]
+    finally:
+        await storage.close()
+
+
+async def test_open_activity_and_sidebar_ignore_settled_blocked(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "blocked_activity.db")
+    ledger = storage.ledger
+    app = _make_app(ledger, OutputEventBus(ledger))
+    try:
+        parent = await _seed_thread(ledger, "web:blocked_card")
+        def _assign_group(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT INTO thread_groups (group_id, name, created_at) "
+                "VALUES (?, ?, ?)",
+                ("grp_blocked", "受阻组", "2026-12-11T00:00:00+00:00"),
+            )
+            conn.execute(
+                "UPDATE threads SET group_id = ? WHERE thread_key = ?",
+                ("grp_blocked", "web:blocked_card"),
+            )
+
+        await ledger._run_write(_assign_group)
+        await ledger.mark_task_running(parent.task_id)
+        await ledger.set_task_status(parent.task_id, TaskStatus.DONE)
+        blocked = await _add_dispatch(
+            ledger,
+            "web:blocked_card",
+            parent.task_id,
+            SpecialistId.CODER,
+            "blocked job",
+        )
+        await ledger.mark_task_running(blocked.task_id)
+        await ledger.record_report(
+            blocked.task_id, ReportStatus.BLOCKED, "等待外部接口恢复"
+        )
+        await ledger.set_task_status(blocked.task_id, TaskStatus.BLOCKED)
+
+        by_thread, group_active = await ledger.get_open_activity()
+        act = by_thread.get("web:blocked_card")
+        assert act is None or (
+            act.running == 0 and act.queued == 0 and act.waiting == 0
+        )
+        assert group_active.get("grp_blocked", 0) == 0
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.post("/auth/login", json={"password": "pw"})
+            r = await client.get("/api/threads")
+            row = next(
+                t
+                for t in r.json()["threads"]
+                if t["thread_key"] == "web:blocked_card"
+            )
+            assert row["activity_state"] == "idle"
+            assert row["has_waiting"] is False
+            assert row["waiting_count"] == 0
+    finally:
+        await storage.close()
+
+
+async def test_history_304_short_circuits_before_cross_card_queue_sql(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "etag_304.db")
+    ledger = storage.ledger
+    app = _make_app(ledger, OutputEventBus(ledger))
+    try:
+        parent = await _seed_thread(ledger, "web:etag_card")
+        await ledger.mark_task_running(parent.task_id)
+        await ledger.set_task_status(parent.task_id, TaskStatus.DONE)
+        coder = await _add_dispatch(
+            ledger,
+            "web:etag_card",
+            parent.task_id,
+            SpecialistId.CODER,
+            "queued job",
+        )
+        await ledger.set_task_status(coder.task_id, TaskStatus.DONE)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.post("/auth/login", json={"password": "pw"})
+            first = await client.get("/api/threads/web:etag_card/history")
+            assert first.status_code == 200
+            etag = first.headers["etag"]
+
+            calls = {"snaps": 0, "agents": 0}
+            orig_snaps = ledger.list_team_queue_snapshots
+            orig_agents = ledger.get_card_agents
+
+            async def _spy_snaps(*a: Any, **k: Any) -> Any:
+                calls["snaps"] += 1
+                return await orig_snaps(*a, **k)
+
+            async def _spy_agents(*a: Any, **k: Any) -> Any:
+                calls["agents"] += 1
+                return await orig_agents(*a, **k)
+
+            spied: Any = ledger
+            spied.list_team_queue_snapshots = _spy_snaps
+            spied.get_card_agents = _spy_agents
+            r304 = await client.get(
+                "/api/threads/web:etag_card/history",
+                headers={"If-None-Match": etag},
+            )
+            assert r304.status_code == 304
+            assert calls == {"snaps": 0, "agents": 0}
+
+            r_agents = await client.get(
+                "/api/threads/web:etag_card/history?agents_only=1"
+            )
+            assert r_agents.status_code == 200
+            assert calls["snaps"] == 1
+    finally:
+        await storage.close()

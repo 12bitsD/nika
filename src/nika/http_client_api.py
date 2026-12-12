@@ -37,6 +37,7 @@ from .contracts import (
     TaskStatus,
 )
 from .dispatch_view import (
+    build_card_agents,
     build_dispatch_board,
     dispatch_preview,
     recover_dispatch_brief,
@@ -353,63 +354,12 @@ async def _card_agents_payload(
     focus: str,
     packs: Mapping[Any, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    card_agents = await ledger.get_card_agents(tk)
-    agents = [
-        _agent_wire_dict(t, focus)
-        for t in card_agents
-        if not is_hidden_specialist(packs, str(t.specialist))
-    ]
-    worker_specs = [
-        str(a["specialist"])
-        for a in agents
-        if str(a["specialist"]) != "main"
-    ]
-    snapshots = (
-        await ledger.list_team_queue_snapshots(worker_specs, limit=200)
-        if worker_specs
-        else {}
+    hidden = frozenset(
+        str(k) for k in (packs or {}) if is_hidden_specialist(packs, str(k))
     )
-    for agent in agents:
-        spec = str(agent["specialist"])
-        queue = snapshots.get(spec, ())
-        local_queued = 0
-        first_local_pos = 0
-        for idx, snap in enumerate(queue, start=1):
-            cur = snap.task
-            if idx == 1 and cur.status == TaskStatus.RUNNING:
-                agent["global_status"] = "running"
-                if cur.thread_key == tk:
-                    agent["status"] = "running"
-                    agent["task_id"] = cur.task_id
-                    if cur.session_id:
-                        agent["session_id"] = cur.session_id
-                else:
-                    agent["busy_elsewhere"] = True
-                    agent["running_thread_key"] = cur.thread_key
-                    agent["running_preview"] = redact_display_text(
-                        " ".join(str(cur.prompt or "").split())
-                    )[:80]
-            if cur.status == TaskStatus.QUEUED and cur.thread_key == tk:
-                local_queued += 1
-                if not first_local_pos:
-                    first_local_pos = idx
-        if first_local_pos:
-            agent["queue_position"] = first_local_pos
-            agent["ahead_count"] = first_local_pos - 1
-        if local_queued:
-            agent["local_queued_count"] = local_queued
-    if focus not in {a["specialist"] for a in agents}:
-        agents.append(
-            {
-                "specialist": focus,
-                "session_id": "",
-                "task_id": "",
-                "status": "idle",
-                "focused": True,
-            }
-        )
-    return agents
-
+    return await build_card_agents(
+        ledger, tk, focus=focus, hidden_specialists=hidden
+    )
 
 def _visible_turn_dicts(
     tasks: Sequence[TaskRecord],
@@ -741,10 +691,10 @@ class ClientThreadApi:
         focus = thread.focus_specialist if thread is not None else "main"
         sched_deps = getattr(deps.scheduler, "_deps", None)
         packs = getattr(sched_deps, "packs", None)
-        agents = await _card_agents_payload(
-            deps.ledger, tk=tk, focus=focus, packs=packs
-        )
         if request.query_params.get("agents_only") in ("1", "true"):
+            agents = await _card_agents_payload(
+                deps.ledger, tk=tk, focus=focus, packs=packs
+            )
             return JSONResponse(
                 {"agents": agents, "focus_specialist": focus},
                 headers={"Cache-Control": CACHE_NO_CACHE},
@@ -756,6 +706,9 @@ class ClientThreadApi:
         etag = headers["ETag"]
         if inm and (inm == "*" or etag in inm):
             return Response(status_code=304, headers=headers)
+        agents = await _card_agents_payload(
+            deps.ledger, tk=tk, focus=focus, packs=packs
+        )
         tasks = await deps.ledger.list_tasks_for_thread(tk)
         loaded = await self._history_events_and_turns(
             tk,
