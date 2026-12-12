@@ -948,7 +948,7 @@ async def test_schema_v12_migration_drops_legacy_fts_without_sync_backfill(
     try:
         assert migrate_ms < 200
         ver = ledger._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert int(ver) == SCHEMA_VERSION == 13
+        assert int(ver) == SCHEMA_VERSION == 14
         old = ledger._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE name='trace_search_fts'"
         ).fetchone()

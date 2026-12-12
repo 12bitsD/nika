@@ -157,9 +157,12 @@ export class FeedView {
   }
 
   restoreViewScroll() {
+    const hasSaved = this.scrollCache.has(this.viewKey);
     const saved = resolveRestoredScroll(this.scrollCache.get(this.viewKey));
     if (saved.mode === READING) {
       this.scroller.restore(saved.top);
+    } else if (!hasSaved && this.hooks.onRestoreUnreadScroll?.()) {
+      return;
     } else {
       this.scroller.scrollToBottom();
     }
@@ -194,6 +197,7 @@ export class FeedView {
 
   reset() {
     this.domReady = false;
+    this.historyMeta = {};
     const disposed = new Set(this.turns.values());
     for (const view of disposed) {
       view.dispose();
@@ -529,6 +533,9 @@ export class FeedView {
     }
     this.board?.setAgent(activeAgent);
     this.hooks.onPromptIndex?.();
+    if (!this.replaying) {
+      this.hooks.onFilterChanged?.();
+    }
   }
 
   taskIdForApproval(approvalId) {
@@ -589,8 +596,9 @@ export class FeedView {
 
   placeTurn(view, seq) {
     const prevSeq = view.firstSeq;
-    if (Number.isFinite(Number(seq))) {
+    if (Number.isFinite(Number(seq)) && Number(seq) > 0) {
       view.firstSeq = Math.min(view.firstSeq, Number(seq));
+      view.lastSeq = Math.max(view.lastSeq || 0, Number(seq));
     }
     if (view.placed && !shouldRepositionTurn(prevSeq, view.firstSeq)) {
       return;
@@ -651,6 +659,7 @@ export class FeedView {
   }
 
   applyHistory(turns, events, meta = {}) {
+    this.historyMeta = meta;
     const live = this.hooks;
     const nil = () => {};
     this.replaying = true;
@@ -691,9 +700,13 @@ export class FeedView {
     }
     this.applyFilter();
     this.syncRunning();
+    this.hooks.onHistoryRendered?.(Boolean(preserveScroll));
     if (!preserveScroll) {
       this.domReady = true;
       this.restoreViewScroll();
+      if (this.scroller.pinned) {
+        this.hooks.onHistoryPinned?.();
+      }
     }
     this.hooks.onPromptIndex?.();
   }
@@ -748,6 +761,12 @@ export class FeedView {
       turn,
     );
     view.createdAt = turn.created_at || '';
+    if (Number(turn.first_seq) > 0) {
+      view.firstSeq = Math.min(view.firstSeq, Number(turn.first_seq));
+    }
+    if (Number(turn.last_seq) > 0) {
+      view.lastSeq = Math.max(view.lastSeq || 0, Number(turn.last_seq));
+    }
     view.isBlocked = turn.status === 'blocked';
     view.isTopLevel = turn.kind === 'ingress' && !turn.parent_task_id;
     view.promptTruncated = Boolean(turn.prompt_truncated);
@@ -867,8 +886,9 @@ export class FeedView {
     this.connNoticeEl = el;
   }
 
-  appendSystem(text, sessionId, specialist = '') {
+  appendSystem(text, sessionId, specialist = '', seq = 0) {
     const el = this.doc.createElement('div');
+    el._seq = Number(seq) || 0;
     el.className = 'sys-line';
     el.dataset.sessionId = sessionId || '';
     el.dataset.specialist =
@@ -903,6 +923,7 @@ export class FeedView {
     this.hooks.onUserPrompt(text);
     this.scroller.scrollToBottom();
     this.hooks.onPromptIndex?.();
+    this.hooks.onUserSent?.();
   }
 
   clearApproval(taskId = '') {
@@ -1441,7 +1462,9 @@ export class FeedView {
       return;
     }
     if (p.state !== 'switched' && !(this.replaying && p.transient)) {
-      this.appendSystem(syncNoteText(p), sessionId, this.syncOwnerFor(ev, p));
+      this.appendSystem(
+        syncNoteText(p), sessionId, this.syncOwnerFor(ev, p), ev.seq,
+      );
     }
     this.renderInterruptedResume(p, id);
     if (p.state === 'archived') {

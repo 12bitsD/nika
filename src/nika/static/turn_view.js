@@ -38,6 +38,7 @@ export class TurnView {
     this.head = null;
     this.steps = new TurnSteps(doc);
     this.firstSeq = Number.POSITIVE_INFINITY;
+    this.lastSeq = 0;
     this.placed = false;
     this.promptRendered = false;
     this.terminal = false;

@@ -16,6 +16,8 @@ import {
 import { FindBar } from './find_bar.js';
 import { hydrateIcons, setIconText } from './icons.js';
 import { ModelSettingsController, switchSettingsTab } from './model_settings.js';
+import { NotificationController } from './notifications.js';
+import { UnreadController } from './unread.js';
 import { SkillSettingsController } from './skill_settings.js';
 import { SlashSkillCatalog, isSlashQuery } from './slash_skills.js';
 import { CommandPalette } from './palette.js';
@@ -123,6 +125,18 @@ class NikaApp {
       activeAgent: () => this.agentBar.focus,
       activeSession: () => this.agentBar.activeSessionId(),
       onQueueEvent: (ev) => this.queueBar?.onEvent(ev),
+      onHistoryRendered: (isPrepend) => this.unread?.syncFromHistory(
+        this.nav?.curThread || '',
+        this.feed.historyMeta || {},
+        this.feed,
+        { isPrepend },
+      ),
+      onRestoreUnreadScroll: () =>
+        this.unread?.restoreScrollIfNeeded(this.feed),
+      onHistoryPinned: () => this.unread?.maybeAutoRead(this.feed),
+      onFilterChanged: () => this.unread?.syncDivider(this.feed),
+      onUserSent: () =>
+        this.unread?.onUserSent(this.nav?.curThread || '', this.feed),
       api: (url, opt) => this.api(url, opt),
       currentThread: () => this.nav.curThread,
       onSwitchSpecialist: (spec) => this.agentBar?.switchTo(spec),
@@ -269,7 +283,25 @@ class NikaApp {
       onThreadWillOpen: (tk) => this.findBar?.onThreadChange(tk),
       onThreadOpen: (tk) => {
         this.ctxHud?.reset(tk);
+        this.notifications?.notifyThreadSeen(tk);
       },
+      onUnreadEvent: (tk, ev, feed) =>
+        this.unread?.onLiveEvent(tk, ev, feed),
+    });
+    this.notifications = new NotificationController({
+      doc: this.doc,
+      win: this.win,
+      getCurrentThread: () => this.nav?.curThread || '',
+      onOpenThread: (tk) => this.nav?.navigate(tk),
+    });
+    this.unread = new UnreadController({
+      doc: this.doc,
+      win: this.win,
+      getCurrentThread: () => this.nav?.curThread || '',
+      apiFetch: this.api,
+    });
+    this.unread.bindFeed(this.feed, {
+      onLoadEarlier: () => this.nav.loadEarlier(this.feed.oldestTurnId()),
     });
     this.findBar = new FindBar(
       this.doc,
@@ -467,6 +499,7 @@ class NikaApp {
     this.palette.close();
     this.dashboard.close();
     this.feed.clearApproval();
+    this.notifications?.releaseLock();
     byId(this.doc, IDS.loginView).classList.remove('hidden');
     byId(this.doc, IDS.appView).classList.add('hidden');
     byId(this.doc, 'pwd')?.focus();
@@ -479,6 +512,7 @@ class NikaApp {
     void this.loadStatus();
     void this.syncModelChip();
     this.slashSkills?.list();
+    this.notifications?.start();
     this.nav.open(this.nav.curThread);
     this.composer.focus();
   }

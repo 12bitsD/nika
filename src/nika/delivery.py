@@ -170,6 +170,13 @@ def _is_watch_delivery(task: TaskRecord) -> bool:
     )
 
 
+def _is_feishu_target(target: ReplyTarget | None) -> bool:
+    return target is not None and target.kind in (
+        ReplyKind.FEISHU_CARD,
+        ReplyKind.FEISHU_COMMENT,
+    )
+
+
 class TaskDeliveryOwner:
     """Single-flight delivery sink bridging nextloop FinalMessage to channels."""
 
@@ -415,11 +422,13 @@ class TaskDeliveryOwner:
             )
         elif not handed_over:
             web_text = text
+            external_ok = True
             try:
                 await self._send_external(task, text, alert_reason)
             except Exception as exc:  # noqa: BLE001
                 if not _is_watch_delivery(task):
                     raise
+                external_ok = False
                 logger.warning(
                     "Watch Feishu delivery failed for %s, "
                     "falling back to Web: %s",
@@ -430,6 +439,10 @@ class TaskDeliveryOwner:
             await self._emit_final_event(
                 task, message, text=web_text, alert_reason=alert_reason
             )
+            if external_ok and _is_feishu_target(task.reply_target):
+                await self._deps.ledger.mark_thread_read_current(
+                    task.thread_key
+                )
             return web_text
         return text
 
@@ -509,6 +522,10 @@ class TaskDeliveryOwner:
                 logger.warning("Failed to emit task error event: %s", exc)
         if self._task.kind != TaskKind.CONSULT:
             await self._send_external(self._task, text, "failed", failure=True)
+            if _is_feishu_target(self._task.reply_target):
+                await self._deps.ledger.mark_thread_read_current(
+                    self._task.thread_key
+                )
 
     async def _resolve_card_decision(
         self, task: TaskRecord, *, failure: bool
