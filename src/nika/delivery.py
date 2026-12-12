@@ -103,6 +103,7 @@ class SchedulerDeps:
     skill_roots: Sequence[Path] = ()
     skill_admin: Any | None = None
     workspace_roots: Sequence[Path] = ()
+    worktrees: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -456,6 +457,16 @@ class TaskDeliveryOwner:
         orchestrated_child: bool,
         live_approval: ApprovalBrief | None = None,
     ) -> str:
+        wt_manager = getattr(self._deps, "worktrees", None)
+        if wt_manager is not None and str(task.specialist) == SpecialistId.CODER.value:
+            try:
+                receipt = await wt_manager.receipt_for_session(
+                    task.session_id
+                )
+            except Exception:
+                receipt = ""
+            if receipt and receipt not in text:
+                text = f"{text}\n\n{receipt}" if text else receipt
         if orchestrated_child:
             await self._emit_child_report(task, text)
             if task.report_status == ReportStatus.NEED_DECISION:

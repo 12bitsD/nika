@@ -50,15 +50,21 @@ async def _blank_envelope(*_args: Any, **_kwargs: Any) -> str:
 
 
 async def _legacy_fifo_specialist(
-    self: NikaLedger, specialist: str
+    self: NikaLedger, session_id: str
 ) -> TaskRecord | None:
+    row = await self._query_one_task(
+        "SELECT specialist FROM tasks WHERE session_id = ? LIMIT 1",
+        (session_id,),
+    )
+    if row is None:
+        return None
     return await self._query_one_task(
         "SELECT * FROM tasks WHERE specialist = ? AND kind != 'consult' "
         "AND status = 'queued' AND NOT EXISTS ("
         "  SELECT 1 FROM tasks r WHERE r.specialist = tasks.specialist "
         "  AND r.kind != 'consult' AND r.status = 'running'"
         ") ORDER BY created_at ASC, rowid ASC LIMIT 1",
-        (specialist,),
+        (str(row.specialist),),
     )
 
 
@@ -94,7 +100,7 @@ def _strip_envelope_if_disabled() -> None:
 
         setattr(  # noqa: B010
             NikaLedger,
-            "get_next_queued_specialist_task",
+            "get_next_queued_session_task",
             _legacy_fifo_specialist,
         )
         setattr(  # noqa: B010

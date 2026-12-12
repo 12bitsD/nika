@@ -522,6 +522,7 @@ async def serve_async(
                     workspace_roots=tuple(
                         r.expanduser() for r in cfg.workspace.roots
                     ),
+                    worktrees=getattr(runtime, "worktree_manager", None),
                 )
             )
             from ..watches import WatchRunner

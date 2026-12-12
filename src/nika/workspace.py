@@ -112,6 +112,11 @@ def _sanitize_env(base_env: Mapping[str, str]) -> dict[str, str]:
     return {k: v for k, v in base_env.items() if not _is_secret_env_key(k)}
 
 
+def _session_worktree(runtime: NikaToolRuntime, session_id: str) -> Any | None:
+    lookup = getattr(runtime, "session_worktree", None)
+    return lookup(session_id) if callable(lookup) else None
+
+
 def _allowed_roots_for(
     runtime: NikaToolRuntime, session_id: str, mount: WorkspaceMount
 ) -> tuple[Path, ...]:
@@ -119,8 +124,33 @@ def _allowed_roots_for(
     ident = runtime.get_identity(session_id)
     if ident is not None and ident.specialist == SpecialistId.TOP_TALENT:
         return tuple(r.expanduser().resolve() for r in mount.scratch_roots)
-    combined = (*mount.roots, *mount.scratch_roots)
+    wt = _session_worktree(runtime, session_id)
+    prefix = (wt.path,) if wt is not None else ()
+    combined = (*prefix, *mount.roots, *mount.scratch_roots)
     return tuple(r.expanduser().resolve() for r in combined)
+
+
+def _guard_main_checkout_write(
+    runtime: NikaToolRuntime, session_id: str, raw_path: str
+) -> Completed | None:
+    """Redirect coder file-tool writes from the shared checkout to its worktree."""
+    wt = _session_worktree(runtime, session_id)
+    if wt is None:
+        return None
+    raw = Path(raw_path).expanduser()
+    if not raw.is_absolute():
+        return None
+    try:
+        resolved = raw.resolve()
+        rel = resolved.relative_to(wt.main_repo)
+    except ValueError:
+        return None
+    if wt.path == wt.main_repo or wt.path in resolved.parents:
+        return None
+    return Completed(
+        f"主仓目录为共享只读视图，请改写到本卡片独立 worktree：{wt.path / rel}",
+        is_error=True,
+    )
 
 
 def _has_symlink_below_root(matching_root: Path, lexical: Path) -> bool:
@@ -1101,6 +1131,11 @@ class _WorkspaceToolSet:
     async def write(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
+        blocked = _guard_main_checkout_write(
+            self._runtime, ctx.session_id, str(args["path"])
+        )
+        if blocked is not None:
+            return blocked
         roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
         target = resolve_write_path(
             str(args["path"]), roots, self._mount.denied_write_roots
@@ -1120,6 +1155,11 @@ class _WorkspaceToolSet:
     async def edit(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
+        blocked = _guard_main_checkout_write(
+            self._runtime, ctx.session_id, str(args["path"])
+        )
+        if blocked is not None:
+            return blocked
         roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
         target = resolve_write_path(
             str(args["path"]), roots, self._mount.denied_write_roots
@@ -1269,6 +1309,10 @@ class _WorkspaceToolSet:
                 is_error=True,
             )
         timeout = _local_bash_timeout(args.get("timeout_seconds"))
+        if not raw_cwd:
+            wt = _session_worktree(self._runtime, ctx.session_id)
+            if wt is not None and wt.path.is_dir():
+                raw_cwd = str(wt.path)
         cwd = await asyncio.to_thread(_resolve_bash_cwd, raw_cwd)
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)

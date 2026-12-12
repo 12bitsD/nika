@@ -69,16 +69,16 @@ async def test_dispatch_board_computes_global_queue_ahead_and_busy_elsewhere(
 
         q1 = by_id[t_q1.task_id]
         assert q1["status"] == "queued"
-        assert q1["queue_position"] == 2
-        assert q1["ahead_count"] == 1
-        assert q1["busy_elsewhere"] is True
-        assert "修掉派单卡" in q1["running_preview"]
+        assert q1["queue_position"] == 1
+        assert q1["ahead_count"] == 0
+        assert q1["busy_elsewhere"] is False
+        assert q1["running_preview"] == ""
         assert q1["files"] == ["src/nika/static/dispatch_card.js"]
 
         q2 = by_id[t_q2.task_id]
-        assert q2["queue_position"] == 3
-        assert q2["ahead_count"] == 2
-        assert q2["busy_elsewhere"] is True
+        assert q2["queue_position"] == 2
+        assert q2["ahead_count"] == 1
+        assert q2["busy_elsewhere"] is False
 
         ev = by_id[t_ev.task_id]
         assert ev["ahead_count"] == 0
@@ -537,9 +537,9 @@ async def test_partial_prefetched_queue_does_not_wipe_other_specialist_ranks(
             ledger, "web:home", prefetched_queues=partial
         )
         by_id = {it["specialist"]: it for it in board["dispatch_tasks"]}
-        assert by_id["coder"]["ahead_count"] == 1
-        assert by_id["coder"]["queue_position"] == 2
-        assert by_id["coder"]["busy_elsewhere"] is True
+        assert by_id["coder"]["ahead_count"] == 0
+        assert by_id["coder"]["queue_position"] == 1
+        assert by_id["coder"]["busy_elsewhere"] is False
     finally:
         await ledger.close()
 
