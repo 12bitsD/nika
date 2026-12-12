@@ -619,6 +619,28 @@ class NikaToolRuntime:
         grants = self._target_for(session_id)._approvals.get(session_id, {})
         return grants.get(normalized_scope, 0) > 0 or grants.get("*", 0) > 0
 
+    def revoke_approval(
+        self, session_id: str, scope: str, *, uses: int = 1
+    ) -> None:
+        """Revoke unconsumed exact-scope grants (never wildcard '*')."""
+        normalized_scope = scope.strip()
+        if not normalized_scope or uses < 1:
+            return
+        target = self._target_for(session_id)
+        grants = target._approvals.get(session_id)
+        if not grants:
+            return
+        remaining = grants.get(normalized_scope, 0)
+        if remaining <= 0:
+            return
+        left = max(0, remaining - uses)
+        if left == 0:
+            grants.pop(normalized_scope, None)
+        else:
+            grants[normalized_scope] = left
+        if not grants:
+            target._approvals.pop(session_id, None)
+
     def consume_approval(self, session_id: str, scope: str) -> bool:
         """Consume one exact-scope approval use, falling back to wildcard."""
         target = self._target_for(session_id)

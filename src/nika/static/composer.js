@@ -343,12 +343,27 @@ export class ComposerController {
     }
   }
 
+  newClientRequestId() {
+    const c = globalThis.crypto;
+    if (c && typeof c.randomUUID === 'function') return c.randomUUID();
+    let hex = '';
+    if (c && typeof c.getRandomValues === 'function') {
+      const bytes = c.getRandomValues(new Uint8Array(16));
+      hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    } else {
+      hex = `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}${Math.random().toString(16).slice(2)}`;
+    }
+    hex = hex.replace(/[^0-9a-f]/gi, '').padEnd(32, '0').slice(0, 32);
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+  }
+
   messageBody(text, atts, sendMode = '', route = null) {
     const mode = sendMode === 'queue' || sendMode === 'steer'
       ? sendMode
       : this.sendMode;
     return {
       text,
+      client_request_id: this.newClientRequestId(),
       specialist: route ? route.specialist : this.specialist,
       workspace: route ? (route.workspace || null) : (this.workspace || null),
       attachment_ids: atts.map((a) => a.attachment_id),
