@@ -358,6 +358,7 @@ export class DispatchCard {
     if (TERMINAL.has(nextStatus) && !TERMINAL.has(prevStatus)) {
       next.finishedAt =
         patch.finishedAt ||
+        patch.completedAt ||
         patch.updatedAt ||
         next.updatedAt ||
         new Date().toISOString();
@@ -370,9 +371,40 @@ export class DispatchCard {
       }
       next.pausedAt = '';
     }
+    if (nextStatus !== 'queued') {
+      next.queuePosition = 0;
+      next.aheadCount = 0;
+    }
     next.status = nextStatus;
     this.state = next;
     this.render();
+  }
+
+  durationText(now = Date.now()) {
+    const {
+      status, reportStatus, createdAt, startedAt, updatedAt,
+      finishedAt, completedAt,
+    } = this.state;
+    const key = normalizeDispatchStatus(status, reportStatus);
+    if (key === 'queued') {
+      return '—';
+    }
+    const start = Date.parse(startedAt || (TERMINAL.has(key) ? createdAt : ''));
+    if (!Number.isFinite(start)) {
+      return '—';
+    }
+    const pausedMs = Number(this.state.pausedMs) || 0;
+    const end = TERMINAL.has(key)
+      ? Date.parse(finishedAt || completedAt || updatedAt)
+      : now;
+    if (!Number.isFinite(end)) {
+      return '—';
+    }
+    return formatDispatchElapsed(Math.max(0, end - start - pausedMs));
+  }
+
+  tickDuration(now = Date.now()) {
+    this.renderDuration(now);
   }
 
   setActivity(text, nowIso = '') {
