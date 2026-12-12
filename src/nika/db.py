@@ -217,6 +217,12 @@ _TASKS_COLUMNS = (
     "pending_approval_scope, live_card_id, handoff_target"
 )
 
+_LOCAL_JOBS_TABLE_BODY = (
+    "(job_id TEXT PRIMARY KEY, pgid INTEGER NOT NULL, "
+    "status TEXT NOT NULL, command TEXT NOT NULL, cwd TEXT NOT NULL, "
+    "created_at TEXT NOT NULL, exited_at TEXT, exit_code INTEGER, "
+    "log_path TEXT NOT NULL)"
+)
 _TASKS_TABLE_BODY = """(
     task_id           TEXT PRIMARY KEY,
     session_id        TEXT NOT NULL,
@@ -335,6 +341,7 @@ CREATE INDEX IF NOT EXISTS control_receipts_thread_idx
     ON control_receipts(thread_key, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS tasks {_TASKS_TABLE_BODY};
+CREATE TABLE IF NOT EXISTS local_jobs {_LOCAL_JOBS_TABLE_BODY};
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_consult_call_idx
     ON tasks(parent_task_id, origin_call_id) WHERE kind = 'consult';
 CREATE INDEX IF NOT EXISTS tasks_session_idx ON tasks(session_id);
@@ -1752,6 +1759,63 @@ class NikaLedger:
                 "COALESCE(last_read_seq, 0), ?) WHERE thread_key = ?",
                 (seen_seq, envelope.thread_key),
             )
+
+    async def insert_local_job(self, record: Mapping[str, Any]) -> None:
+        """Persist a newly spawned local background job row."""
+        await self._run_write(
+            lambda conn: conn.execute(
+                "INSERT INTO local_jobs (job_id, pgid, status, command, cwd, "
+                "created_at, log_path) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    record["job_id"],
+                    record["pgid"],
+                    record["status"],
+                    record["command"],
+                    record["cwd"],
+                    record["created_at"],
+                    record["log_path"],
+                ),
+            )
+        )
+
+    async def finish_local_job(
+        self, job_id: str, *, status: str, exited_at: str, exit_code: int | None
+    ) -> None:
+        """Record terminal state for a local background job."""
+        await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE local_jobs SET status = ?, exited_at = ?, "
+                "exit_code = ? WHERE job_id = ?",
+                (status, exited_at, exit_code, job_id),
+            )
+        )
+
+    async def get_local_job(self, job_id: str) -> dict[str, Any] | None:
+        """Fetch one local background job row by id."""
+
+        def _read(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT job_id, pgid, status, command, cwd, created_at, "
+                "exited_at, exit_code, log_path FROM local_jobs "
+                "WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return await self._read_fast(_read)
+
+    async def list_running_local_jobs(self) -> tuple[dict[str, Any], ...]:
+        """Return all rows still marked running in local_jobs."""
+
+        def _read(conn: sqlite3.Connection) -> tuple[dict[str, Any], ...]:
+            rows = conn.execute(
+                "SELECT job_id, pgid, status, command, cwd, created_at, "
+                "exited_at, exit_code, log_path FROM local_jobs "
+                "WHERE status = 'running' ORDER BY created_at ASC"
+            ).fetchall()
+            return tuple(dict(row) for row in rows)
+
+        return await self._read_fast(_read)
 
     def _require_task_locked(self, task_id: str) -> TaskRecord:
         found = self._get_task_locked(task_id)
