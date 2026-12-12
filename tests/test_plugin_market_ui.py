@@ -6,7 +6,7 @@ from support import STATIC_URI, run_web_module
 def test_plugin_market_settings_flow() -> None:
     out = run_web_module(
         f"import {{ PluginSettingsController }} from '{STATIC_URI}plugin_settings.js';\n"
-        f"import {{ switchSettingsTab }} from '{STATIC_URI}im_settings.js';\n"
+        f"import {{ switchSettingsTab }} from '{STATIC_URI}model_settings.js';\n"
         "const calls = [];\n"
         "const api = async (url, options = {}) => {\n"
         "  calls.push({ url, options });\n"

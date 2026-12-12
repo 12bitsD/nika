@@ -118,7 +118,15 @@ export class ChangesPanelController {
   constructor(
     doc,
     root,
-    { api, onOpenFile, onPreviewFile, onPromptAgent, onConfirmRollback } = {},
+    {
+      api,
+      onOpenFile,
+      onPreviewFile,
+      onPromptAgent,
+      onConfirmRollback,
+      onSummary,
+      checkPaths,
+    } = {},
   ) {
     this.onPreviewFile = onPreviewFile;
     this.doc = doc;
@@ -127,6 +135,9 @@ export class ChangesPanelController {
     this.onOpenFile = onOpenFile;
     this.onPromptAgent = onPromptAgent;
     this.onConfirmRollback = onConfirmRollback;
+    this.onSummary = onSummary;
+    this.checkPaths = checkPaths;
+    this._secOpen = { touched: true, git: true, log: false };
     this.mode = readText(STORAGE_KEYS.diffMode, 'unified') === 'side'
       ? 'side'
       : 'unified';
@@ -161,20 +172,26 @@ export class ChangesPanelController {
     const afterSeq = this._touchedSeq;
     const [status, touched, log] = await Promise.all([
       this.api?.gitStatus({ refresh: force }),
-      this.api?.touched(afterSeq),
+      this.api?.touched(afterSeq, this.checkPaths ? this.checkPaths() : []),
       this.api?.gitLog({ limit: 15 }),
     ]);
     if (gen !== this._listGen) {
       return;
     }
     this.status = status || { available: false, is_repo: false };
+    this._lastTouched = touched || null;
     const incoming = touched?.files || [];
     if (!afterSeq) {
       this.touched = incoming;
     } else if (incoming.length) {
       const byPath = new Map(this.touched.map((f) => [f.path, f]));
       for (const f of incoming) {
-        byPath.set(f.path, { ...byPath.get(f.path), ...f });
+        const prev = byPath.get(f.path);
+        byPath.set(f.path, {
+          ...prev,
+          ...f,
+          exists: f.exists !== undefined ? f.exists : prev?.exists,
+        });
       }
       this.touched = [...byPath.values()].sort(
         (a, b) => (b.last_seq || 0) - (a.last_seq || 0),
@@ -299,7 +316,35 @@ export class ChangesPanelController {
     if (!this.root) {
       return;
     }
+    const prevScroll = this.root.scrollTop || 0;
+    const active = this.doc.activeElement;
+    let focusSel = '';
+    if (active && this.root.contains?.(active) !== false) {
+      for (const attr of ['data-chg-diff', 'data-chg-open-file', 'data-chg-refresh', 'data-chg-mode', 'data-chg-preview']) {
+        const hit = active?.closest?.('[' + attr + ']');
+        if (hit) {
+          const val = hit.getAttribute(attr);
+          focusSel = attr + '\0' + (val || '');
+          break;
+        }
+      }
+    }
+    const oldSecs = this.root.querySelectorAll?.('.chg-sec') || [];
+    const secKeys = ['touched', 'git', 'log'];
+    oldSecs.forEach((sec, i) => {
+      if (secKeys[i] && typeof sec.open === 'boolean') {
+        this._secOpen[secKeys[i]] = sec.open;
+      }
+    });
     const st = this.status || {};
+    const filesAll = st.files || [];
+    this.onSummary?.({
+      available: st.available !== false,
+      isRepo: Boolean(st.is_repo),
+      changeCount: filesAll.length,
+      touchedCount: this.touched.length,
+      truncated: Boolean(st.truncated),
+    });
     const frag = this.doc.createDocumentFragment
       ? this.doc.createDocumentFragment()
       : el(this.doc, 'div');
@@ -331,7 +376,7 @@ export class ChangesPanelController {
     }
 
     const touchedSec = el(this.doc, 'details', 'chg-sec');
-    touchedSec.open = true;
+    touchedSec.open = this._secOpen.touched;
     touchedSec.appendChild(
       el(this.doc, 'summary', 'chg-summary', '本会话触碰 (' + this.touched.length + ')'),
     );
@@ -347,6 +392,9 @@ export class ChangesPanelController {
       for (const spec of item.specialists || []) {
         row.appendChild(el(this.doc, 'span', 'chg-chip', spec));
       }
+      if (!item.exists) {
+        row.appendChild(el(this.doc, 'span', 'chg-chip is-deleted', '已删除'));
+      }
       if (item.exists && isPreviewablePath(item.path) && this.onPreviewFile) {
         row.appendChild(actionBtn(this.doc, '预览', 'data-chg-preview', item.path));
       }
@@ -356,7 +404,7 @@ export class ChangesPanelController {
 
     const files = st.files || [];
     const gitSec = el(this.doc, 'details', 'chg-sec');
-    gitSec.open = true;
+    gitSec.open = this._secOpen.git;
     gitSec.appendChild(
       el(this.doc, 'summary', 'chg-summary', '工作区改动 (' + files.length + ')'),
     );
@@ -387,7 +435,7 @@ export class ChangesPanelController {
 
     if (st.is_repo) {
       const logSec = el(this.doc, 'details', 'chg-sec');
-      logSec.open = false;
+      logSec.open = this._secOpen.log;
       logSec.appendChild(
         el(this.doc, 'summary', 'chg-summary', '最近提交 (' + this.commits.length + ')'),
       );
@@ -404,6 +452,15 @@ export class ChangesPanelController {
       frag.appendChild(logSec);
     }
     this.root.replaceChildren(frag);
+    this.root.scrollTop = prevScroll;
+    if (focusSel) {
+      const [attr, val] = focusSel.split('\0');
+      const cands = this.root.querySelectorAll?.('button') || [];
+      const hit = Array.from(cands).find(
+        (b) => b.getAttribute(attr) !== null && (b.getAttribute(attr) || '') === val,
+      );
+      hit?.focus?.({ preventScroll: true });
+    }
   }
 
   _bind() {

@@ -216,10 +216,17 @@ owner_open_id = ""                  # 留空时自动取 lark-cli 已登录 User
 ws_transport = "lark_oapi"          # "lark_oapi" | "lark_cli_event"
 
 [providers.primary]
-protocol = "openai"                 # "openai" | "anthropic"
+protocol = "openai"                 # "openai" | "openai-responses" (alias "responses") | "anthropic"
 base_url = "https://api.example.com/v1"
 api_key_env = "NIKA_PRIMARY_API_KEY"
 timeout_seconds = 90.0
+
+# 可选：仅暴露 OpenAI Responses API（POST /responses）的网关，输出预算统一用 max_output_tokens
+# [providers.openai_resp]
+# protocol = "openai-responses"     # 或别名 "responses"；默认注入按窗口缩放的 max_output_tokens
+# base_url = "https://api.openai.com/v1"
+# api_key_env = "OPENAI_API_KEY"
+# parameters = { reasoning = { effort = "medium" } }
 
 [providers.fallback]
 protocol = "anthropic"

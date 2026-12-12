@@ -22,7 +22,7 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 THREAD_TITLE_MAX = 20
 THREAD_GROUP_NAME_MAX = 20
 APPROVAL_SCOPES = frozenset(ApprovalScope)
@@ -149,6 +149,31 @@ class ThreadRecord:
     forked_from_thread_key: str | None = None
     forked_from_task_id: str | None = None
     execution_mode: str = "normal"
+    last_read_seq: int = 0
+
+
+@dataclass(frozen=True)
+class ThreadActivity:
+    """Derived open-task presence for one card (independent of single-slot lock)."""
+
+    running: int = 0
+    queued: int = 0
+    waiting: int = 0
+    running_specs: tuple[str, ...] = ()
+
+    @property
+    def state(self) -> str:
+        if self.running > 0:
+            return "running"
+        if self.waiting > 0:
+            return "waiting"
+        if self.queued > 0:
+            return "queued"
+        return "idle"
+
+    @property
+    def active(self) -> bool:
+        return bool(self.running or self.queued or self.waiting)
 
 
 @dataclass(frozen=True)
@@ -240,6 +265,22 @@ WATCH_STATES = frozenset(
         "failed",
     }
 )
+
+
+WATCH_TARGET_SOURCES = frozenset({"web", "feishu_dm", "cron_notify"})
+
+
+def normalize_watch_target_source(
+    value: object, *, default: str = "web"
+) -> str:
+    """Normalize a watch/schedule delivery target, rejecting unknown names."""
+    raw = str(default if value is None else value).strip()
+    if raw == "":
+        raw = default
+    if raw not in WATCH_TARGET_SOURCES:
+        allowed = ", ".join(sorted(WATCH_TARGET_SOURCES))
+        raise ValueError(f"invalid watch target_source: {raw} (allowed: {allowed})")
+    return raw
 
 
 @dataclass(frozen=True)
@@ -460,6 +501,11 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
             row["forked_from_task_id"]
             if "forked_from_task_id" in keys
             else None
+        ),
+        last_read_seq=(
+            max(0, int(row["last_read_seq"] or 0))
+            if "last_read_seq" in keys
+            else 0
         ),
     )
 

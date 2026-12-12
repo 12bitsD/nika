@@ -7,6 +7,7 @@ import re
 from collections.abc import Mapping
 from typing import Any, Protocol
 
+from .btw_mode import BTW_USAGE_TEXT
 from .contracts import ControlAction, ControlActionKind
 from .error_view import queue_error_message
 from .ledger_records import display_thread_title
@@ -21,6 +22,7 @@ HELP_TEXT = (
     "- `/stop`：停止当前任务卡上的所有执行\n"
     "- `/queue`：查看待发队列（`/queue del N` 删除，`/queue steer N` 转插话）\n"
     "- `/wish <愿望>`：启动破界许愿模式（并发多视角深挖 + 独立验真 + ROI 裁剪）\n"
+    "- `/btw <问题>`：只读旁路快问，不打断当前主任务\n"
     "- `/agent [角色]`：查看或切换对话分身（如 `/agent coder`）\n"
     "- `/model [别名]`：查看或切换当前分身的模型（如 `/model k28`）\n"
     "- `/model add <别名> <模型ID> [vision]`：新增模型并切换（免重启）\n"
@@ -32,6 +34,7 @@ HELP_TEXT = (
     "- `/plan [on|off]`：切换计划模式（只读规划，批准后开始执行）\n"
     "- `/<技能名> [参数]`：调用技能（如 `/wiki 部署手册`、`/feishu_doc 总结这篇`）\n"
     "- `/archive`：归档当前话题\n"
+    "- `/compact`：整理当前分身上下文（空闲时生效）\n"
     "- `/help`：查看本帮助"
 )
 _FILE_PATH_RE = re.compile(r"^/[^/\s]+\.[A-Za-z0-9]+$")
@@ -413,6 +416,21 @@ async def _cmd_queue(
         return f"🚀 已立即启动队列第 {pos} 条：{_queue_preview(row.prompt, 40)}"
     return f"↳ 已将队列第 {pos} 条转为插话注入当前任务。"
 
+async def _cmd_compact(tk: str, actor: str, target: SlashControlTarget) -> str:
+    res = await target.apply_control(
+        ControlAction(
+            action=ControlActionKind.COMPACT,
+            thread_key=tk,
+            source="feishu_text",
+            actor_id=actor,
+        )
+    )
+    if not res.get("ok"):
+        return str(res.get("error") or "整理上下文失败")
+    before = int(res.get("before_tokens") or 0) / 1000
+    after = int(res.get("after_tokens") or 0) / 1000
+    return f"🗜️ 已整理上下文（{before:.1f}k → {after:.1f}k tokens）"
+
 
 def _passthrough_slash(name: str, arg: str) -> bool:
     return is_path_like(name) or (name.lower() == "/wish" and bool(arg))
@@ -423,6 +441,8 @@ def _static_slash_reply(name: str) -> str | None:
         return HELP_TEXT
     if name.lower() == "/wish":
         return WISH_USAGE_TEXT
+    if name.lower() == "/btw":
+        return BTW_USAGE_TEXT
     return None
 
 
@@ -456,6 +476,8 @@ async def handle_feishu_slash_command(
         return await _cmd_archive(name, thread_key, actor_id, scheduler)
     if name == "/plan":
         return await _cmd_plan(arg, thread_key, actor_id, scheduler)
+    if name == "/compact":
+        return await _cmd_compact(thread_key, actor_id, scheduler)
     if name == "/agent":
         return await _cmd_agent(
             arg, thread_key, actor_id, scheduler, packs, ledger

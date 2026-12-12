@@ -85,6 +85,7 @@ try {
       </div>
 
       <div class="side-foot">
+        <button id="notifyBtn" class="ghost-btn sm" type="button" data-icon="bell" title="后台系统通知" aria-pressed="false">通知</button>
         <div id="themeDots" class="theme-dots" role="group" aria-label="切换主题"></div>
         <button id="logoutBtn" class="ghost-btn sm" data-icon="logout" title="退出登录">退出</button>
       </div>
@@ -98,13 +99,13 @@ try {
           <button id="threadTitleBtn" class="thread-crumb crumb" title="切换会话 (Cmd/Ctrl+K)">新会话</button>
           <button id="forkOrigin" class="fork-origin hidden" type="button" title=""></button>
           <span id="runState" class="run-state" role="status"></span>
+          <button type="button" id="mCtxHudBtn" class="status-chip ctx-hud mobile-only" data-level="normal" title="上下文用量 (/compact)" aria-label="上下文用量"><span id="mCtxHudLabel">0%</span></button>
         </div>
         <div class="title-right">
           <button id="mobileNewBtn" class="icon-btn mobile-only" data-icon="plus" title="新对话" aria-label="新对话"></button>
           <button id="forkBtn" class="btn subtle sm" data-icon="fork" title="分叉当前会话">分叉</button>
           <button id="archBtn" class="btn subtle sm" data-icon="archive" title="归档当前会话">归档</button>
-          <button id="imBtn" class="btn subtle sm" title="飞书 IM 连接与自检设置">飞书 IM</button>
-          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="工作区侧栏（输入 · 改动 · 文件 · 预览，⌘P 搜索文件）" aria-label="工作区侧栏" aria-controls="wsDrawer" aria-expanded="false"></button>
+          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="工作区侧栏（输入 · 改动 · 文件 · 预览，⌘P 搜索文件）" aria-label="工作区侧栏" aria-controls="wsDrawer" aria-expanded="false"><span id="wsToggleDot" class="ws-live-dot hidden" aria-hidden="true"></span></button>
           <button id="paletteBtn" class="btn subtle sm desktop-only" title="命令面板 (Cmd/Ctrl+K)"><span data-icon="command"></span><kbd>⌘K</kbd></button>
           <button id="dashboardBtn" class="health-badge desktop-only" type="button" title="看板 (盯盘 · 分身 · 记忆)" aria-label="打开看板"><span data-icon="dashboard"></span><span class="dash-live-dot dot-ok" aria-hidden="true">●</span><span id="healthDot">就绪</span><span id="dashboardBadge" class="dash-count-pill hidden"></span></button>
         </div>
@@ -128,10 +129,11 @@ try {
         <aside id="wsDrawer" class="ws-drawer" aria-label="工作区侧栏">
           <div id="wsDrawerResizer" class="ws-drawer-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整侧栏宽度" aria-valuemin="320" aria-valuemax="960" aria-valuenow="320"></div>
           <div class="ws-drawer-tabs" role="tablist" aria-label="工作区面板">
-            <button type="button" id="wsTabPrompts" class="ws-drawer-tab active" role="tab" aria-selected="true" aria-controls="wsPanePrompts" data-ws-tab="prompts">输入</button>
-            <button type="button" id="wsTabChanges" class="ws-drawer-tab" role="tab" aria-selected="false" aria-controls="wsPaneChanges" data-ws-tab="changes">改动 <span id="wsChangesBadge" class="ws-tab-badge hidden"></span></button>
-            <button type="button" id="wsTabFiles" class="ws-drawer-tab" role="tab" aria-selected="false" aria-controls="wsPaneFiles" data-ws-tab="files">文件</button>
-            <button type="button" id="wsTabPreview" class="ws-drawer-tab" role="tab" aria-selected="false" aria-controls="wsPanePreview" data-ws-tab="preview">预览</button>
+            <button type="button" id="wsTabPrompts" class="ws-drawer-tab active" role="tab" tabindex="0" aria-selected="true" aria-controls="wsPanePrompts" data-ws-tab="prompts">输入</button>
+            <button type="button" id="wsTabChanges" class="ws-drawer-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="wsPaneChanges" data-ws-tab="changes">改动 <span id="wsChangesBadge" class="ws-tab-badge hidden"></span></button>
+            <button type="button" id="wsTabFiles" class="ws-drawer-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="wsPaneFiles" data-ws-tab="files">文件</button>
+            <button type="button" id="wsTabPreview" class="ws-drawer-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="wsPanePreview" data-ws-tab="preview">预览 <span id="wsPreviewDot" class="ws-tab-dot hidden" aria-hidden="true"></span></button>
+            <button type="button" id="wsDrawerPinBtn" class="icon-btn ws-drawer-pin hidden" aria-pressed="false" aria-label="并排停靠侧栏" title="并排停靠分屏">⇤</button>
             <button type="button" id="wsDrawerCloseBtn" class="icon-btn ws-drawer-close" data-icon="close" aria-label="收起侧栏" title="收起侧栏 (Esc)"></button>
           </div>
           <div id="wsPanePrompts" class="ws-drawer-pane" role="tabpanel" aria-labelledby="wsTabPrompts">
@@ -168,9 +170,30 @@ try {
         </div>
 
         <div id="queueBar" class="queue-bar hidden" aria-label="待发消息队列"></div>
+        <button type="button" id="mWsBar" class="m-ws-bar hidden"><span id="mWsBarText">工作区</span><span class="m-ws-bar-act">查看 ›</span></button>
         <form id="composeForm" class="studio-compose tty-compose">
           <div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="斜杠命令"></div>
           <div id="mentionMenu" class="slash-menu mention-menu hidden" role="listbox" aria-label="引用上下文"></div>
+          <div id="ctxHudPopover" class="ctx-hud-popover hidden" data-level="normal" role="dialog" aria-label="上下文用量详情">
+            <div class="ctx-pop-head">
+              <span id="ctxPopTitle" class="ctx-pop-title">上下文</span>
+              <span id="ctxPopModel" class="muted ctx-pop-model"></span>
+            </div>
+            <div class="ctx-pop-meter">
+              <span id="ctxPopBar" class="ctx-pop-track" role="progressbar" aria-label="上下文水位详情" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="ctxPopFill" class="ctx-hud-fill"></span></span>
+              <span id="ctxPopUsage" class="ctx-pop-usage">0 / 128k</span>
+            </div>
+            <div id="ctxPopThreshold" class="ctx-pop-sub muted"></div>
+            <div class="ctx-pop-grid">
+              <span class="muted">最近调用缓存</span><span id="ctxPopCacheLast">—</span>
+              <span class="muted">会话累计缓存</span><span id="ctxPopCacheTotal">—</span>
+              <span class="muted">会话累计 tokens</span><span id="ctxPopTokens">0</span>
+              <span class="muted">累计活动</span><span id="ctxPopCounts">0 轮 · 0 步 · 已整理 ×0</span>
+            </div>
+            <div class="ctx-pop-actions">
+              <button type="button" id="ctxCompactBtn" class="btn subtle sm">整理上下文 (/compact)</button>
+            </div>
+          </div>
           <div id="attBar" class="att-bar" aria-label="待发送附件"></div>
           <div id="refBar" class="att-bar ref-bar" aria-label="已引用上下文"></div>
           <div class="composer-box prompt-box">
@@ -194,6 +217,11 @@ try {
               <button type="button" id="guideFocusBtn" class="status-chip status-item" data-icon="sparkle" title="查看快捷指令">快捷指令</button>
             </div>
             <div class="status-right">
+              <button type="button" id="ctxHudBtn" class="status-chip status-item ctx-hud" data-level="normal" title="上下文用量 (/compact)" aria-haspopup="dialog" aria-expanded="false">
+                <span id="ctxHudBar" class="ctx-hud-bar" role="progressbar" aria-label="上下文水位" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="ctxHudFill" class="ctx-hud-fill"></span></span>
+                <span id="ctxHudLabel">0%</span>
+                <span id="ctxHudCache" class="muted"></span>
+              </button>
               <button type="button" id="themeBtn" class="status-chip status-item" data-icon="palette" title="切换主题 (/theme)">amber</button>
               <span id="connState" class="status-chip muted" role="status">connecting…</span>
             </div>
@@ -272,7 +300,7 @@ try {
     <div class="dash-head">
       <div>
         <h2 class="dash-title">看板</h2>
-        <div class="dash-subtitle">盯盘与定时提醒 · 分身与用量 · 共享记忆</div>
+        <div class="dash-subtitle">盯盘与通知投递 · 分身与用量 · 共享记忆</div>
       </div>
       <div class="dash-head-controls">
         <select id="dashRange" class="dash-select" aria-label="统计时间范围">
@@ -328,13 +356,12 @@ try {
     <div class="model-cfg-head">
       <div>
         <div class="model-cfg-title">设置</div>
-        <div class="muted">模型目录与飞书 IM 连接，保存后立即生效，无需重启</div>
+        <div class="muted">模型目录与技能配置，保存后立即生效，无需重启</div>
       </div>
       <button type="button" id="modelCfgCloseBtn" class="icon-btn" aria-label="关闭设置">✕</button>
     </div>
     <div class="settings-tabs" role="tablist" aria-label="设置分类">
       <button type="button" id="settingsTabModel" class="settings-tab active" role="tab" aria-selected="true">模型配置</button>
-      <button type="button" id="settingsTabIm" class="settings-tab" role="tab" aria-selected="false">飞书 IM</button>
       <button type="button" id="settingsTabSkills" class="settings-tab" role="tab" aria-selected="false">技能</button>
       <button type="button" id="settingsTabPlugins" class="settings-tab" role="tab" aria-selected="false">插件市场</button>
     </div>
@@ -379,41 +406,6 @@ try {
       <div class="field-label">已配置模型</div>
       <div id="modelCfgList" class="model-cfg-list"></div>
     </div>
-    </div>
-    <div id="imCfgPanel" class="model-cfg-body hidden">
-      <div class="model-cfg-form">
-        <div class="model-cfg-row-head">
-          <label class="model-cfg-check"><input id="imEnabled" type="checkbox" checked /> 启用飞书 IM</label>
-          <span id="imBridgeBadge" class="field-label" role="status">○ 检测中…</span>
-        </div>
-        <div id="imCfgStatus" class="muted model-cfg-status" role="status"></div>
-        <div id="imChecks" class="im-checks" aria-label="飞书连接自检"></div>
-        <div class="model-cfg-grid">
-          <label class="field-label">连接模式
-            <select id="imTransport" class="text-input">
-              <option value="lark_cli_event">lark_cli_event（复用 lark-cli 事件流）</option>
-              <option value="lark_oapi">lark_oapi（官方 SDK 长连接）</option>
-            </select>
-          </label>
-          <label class="field-label">连发聚合窗口 (ms，0 关闭)
-            <input id="imBurstMs" class="text-input" type="number" min="0" max="5000" step="100" value="800" />
-          </label>
-          <label class="field-label">主人 Open ID (owner_open_id)
-            <input id="imOwner" class="text-input" placeholder="ou_xxxxxxxx" autocomplete="off" />
-          </label>
-          <label class="field-label">额外白名单（逗号分隔 open_id）
-            <input id="imAllowlist" class="text-input" placeholder="留空则仅主人可用" autocomplete="off" />
-          </label>
-        </div>
-        <div class="model-cfg-row-head">
-          <span id="imHomeLabel" class="muted">默认投递口：未绑定</span>
-          <button type="button" id="imHomeClearBtn" class="ghost-btn sm hidden">解绑投递口</button>
-        </div>
-        <div class="model-cfg-foot">
-          <span class="muted">身份授权在终端执行 lark-cli auth login</span>
-          <button type="button" id="imSaveBtn" class="btn primary sm">保存并重连</button>
-        </div>
-      </div>
     </div>
     <div id="skillsCfgPanel" class="model-cfg-body hidden">
       <div class="model-cfg-form">

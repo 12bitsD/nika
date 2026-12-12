@@ -1514,3 +1514,248 @@ def test_smooth_stream_handles_crlf_fences_without_phantom_block() -> None:
     assert out["closed"] == "```js\r\nconst a = 1;\r\n```"
     assert out["open"] == "```js\r\nconst a = 1;\n```"
     assert out["after"] == "```js\r\nconst a = 1;\r\n```\r\n\r\nAfter"
+
+
+def test_feed_view_coalesces_non_delta_filter_and_scroll_into_raf() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ setRunningUi }} from '{_STATIC}controls.js';\n"
+        "const rafs = mockAnimationFrames();\n"
+        "const feedEl = fakeDoc.getElementById('feed');\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  onRunning: (r, l) => setRunningUi(fakeDoc, r, l),\n"
+        "}, feedEl);\n"
+        "feed.appendUserMessage('go', 't1');\n"
+        "for (const fn of [...rafs.values()]) { fn(); }\n"
+        "rafs.clear();\n"
+        "let filterCalls = 0;\n"
+        "let followCalls = 0;\n"
+        "let scrollReads = 0;\n"
+        "const origFilter = feed.applyFilter.bind(feed);\n"
+        "feed.applyFilter = () => { filterCalls++; return origFilter(); };\n"
+        "const origFollow = feed.scroller.follow.bind(feed.scroller);\n"
+        "feed.scroller.follow = () => { followCalls++; return origFollow(); };\n"
+        "Object.defineProperty(feedEl, 'scrollHeight', {\n"
+        "  get: () => { scrollReads++; return 2000; },\n"
+        "});\n"
+        "for (let i = 1; i <= 200; i++) {\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'step', task_id: 't1', specialist: 'main', seq: i + 1,\n"
+        "    payload: { step: i, channel: 'tool_call', name: 'bash' },\n"
+        "  });\n"
+        "}\n"
+        "const syncFollow = followCalls;\n"
+        "const syncFilter = filterCalls;\n"
+        "const pendingRafs = rafs.size;\n"
+        "for (const fn of [...rafs.values()]) { fn(); }\n"
+        "rafs.clear();\n"
+        "const flushedFollow = followCalls;\n"
+        "const flushedFilter = filterCalls;\n"
+        "const flushedReads = scrollReads;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'need_decision', task_id: 't1', specialist: 'main', seq: 202,\n"
+        "  payload: { approval_id: 'ap_sync', text: 'ok?' },\n"
+        "});\n"
+        "const approvalSync = feed.approvalId;\n"
+        "const followAfterDecision = followCalls - flushedFollow;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'final', task_id: 't1', specialist: 'main', seq: 203,\n"
+        "  payload: { text: 'done' },\n"
+        "});\n"
+        "const followAfterFinal = followCalls - flushedFollow - followAfterDecision;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  syncFollow, syncFilter, pendingRafs,\n"
+        "  flushedFollow, flushedFilter, flushedReads, approvalSync,\n"
+        "  followAfterDecision, followAfterFinal,\n"
+        "  activeAfterFinal: feed.activeTasks.size,\n"
+        "  approvalAfterFinal: feed.approvalId,\n"
+        "  stopHidden: fakeDoc.getElementById('stopBtn')\n"
+        "    .classList.contains('hidden'),\n"
+        "}));"
+    )
+    assert out["syncFollow"] == 0
+    assert out["syncFilter"] == 0
+    assert 1 <= out["pendingRafs"] <= 2
+    assert out["flushedFollow"] == 1
+    assert out["flushedFilter"] <= 1
+    assert out["flushedReads"] <= 4
+    assert out["approvalSync"] == "ap_sync"
+    assert out["followAfterDecision"] == 1
+    assert out["followAfterFinal"] == 1
+    assert out["activeAfterFinal"] == 0
+    assert out["approvalAfterFinal"] == ""
+    assert out["stopHidden"] is True
+
+
+def test_stream_resolve_links_skips_prefix_relex_without_references() -> None:
+    out = _run_node(
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        "const render = createMarkdownRenderer();\n"
+        "const stream = render.createStream();\n"
+        "let prefixLexes = 0;\n"
+        "const origLex = stream.cache.lex.bind(stream.cache);\n"
+        "stream.cache.lex = (src, links) => {\n"
+        "  if (src && src === stream.settledRaw) { prefixLexes++; }\n"
+        "  return origLex(src, links);\n"
+        "};\n"
+        "stream.update('# T\\n\\nPara [missing] ref.\\n\\nTail', (t) => t);\n"
+        "const firstPrefixLexes = prefixLexes;\n"
+        "const origStringify = JSON.stringify;\n"
+        "let linkStringifies = 0;\n"
+        "JSON.stringify = (v, ...rest) => {\n"
+        "  if (v && typeof v === 'object' && !Array.isArray(v)\n"
+        "    && Object.keys(v).length === 0) {\n"
+        "    linkStringifies++;\n"
+        "  }\n"
+        "  return origStringify(v, ...rest);\n"
+        "};\n"
+        "stream.update('# T\\n\\nPara [missing] ref.\\n\\nTail 1', (t) => t);\n"
+        "stream.update(\n"
+        "  '# T\\n\\nPara [missing] ref.\\n\\nTail 1 2', (t) => t,\n"
+        ");\n"
+        "JSON.stringify = origStringify;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  settledLen: stream.settledRaw.length,\n"
+        "  firstPrefixLexes, prefixLexes, linkStringifies,\n"
+        "}));"
+    )
+    assert out["settledLen"] > 0
+    assert out["firstPrefixLexes"] == 0
+    assert out["prefixLexes"] == 0
+    assert out["linkStringifies"] == 0
+
+
+def test_concurrent_specialists_delta_does_not_flicker_running_hook() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const calls = [];\n"
+        "feed.hooks.onRunning = (running, label) => calls.push([running, label]);\n"
+        "for (let i = 0; i < 6; i += 1) {\n"
+        "  for (const [tid, spec] of [['t_main', 'main'], ['t_coder', 'coder']]) {\n"
+        "    feed.applyEvent({\n"
+        "      kind: 'text_delta', task_id: tid, specialist: spec, seq: 10 + i,\n"
+        "      payload: { delta: 'x', step: 1 },\n"
+        "    });\n"
+        "  }\n"
+        "}\n"
+        "feed.applyEvent({\n"
+        "  kind: 'final', task_id: 't_main', specialist: 'main', seq: 30,\n"
+        "  payload: { text: 'done' },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'final', task_id: 't_coder', specialist: 'coder', seq: 31,\n"
+        "  payload: { text: 'done' },\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify({ calls }));"
+    )
+    calls = out["calls"]
+    assert calls == [
+        [True, "main · running"],
+        [True, "main · running"],
+        [True, "coder · running"],
+        [False, ""],
+    ]
+
+
+def test_projected_dispatch_events_never_steal_main_scroller_follow() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const rafs = mockAnimationFrames();\n"
+        "const feed = makeFeedView(FeedView, { activeAgent: () => 'main' });\n"
+        "let follows = 0;\n"
+        "feed.scroller.follow = () => { follows += 1; };\n"
+        "const flushRafs = () => {\n"
+        "  for (const [, fn] of [...rafs]) fn();\n"
+        "  rafs.clear();\n"
+        "};\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'd1', session_id: 's_c', specialist: 'coder',\n"
+        "  payload: {\n"
+        "    kind: 'dispatch', status: 'running', sender_specialist: 'main',\n"
+        "    dispatch: { goal: '后台修单测', files: [], mode: 'async' },\n"
+        "  },\n"
+        "});\n"
+        "flushRafs();\n"
+        "const afterStart = follows;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 'd1', session_id: 's_c', specialist: 'coder',\n"
+        "  payload: { step: 1, status: 'running', tools: [{ index: 0, name: 'bash', args_summary: 'pytest' }] },\n"
+        "});\n"
+        "flushRafs();\n"
+        "const afterProjStep = follows;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'agent_report', task_id: 'd1', session_id: 's_c', specialist: 'coder',\n"
+        "  payload: { status: 'done', text: 'patched' },\n"
+        "});\n"
+        "const afterProjDone = follows;\n"
+        "// Foreground main turn still follows on batched step and synchronously on final.\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 't_main', session_id: 's_m', specialist: 'main',\n"
+        "  payload: { step: 1, status: 'running' },\n"
+        "});\n"
+        "flushRafs();\n"
+        "const afterMainStep = follows;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'final', task_id: 't_main', session_id: 's_m', specialist: 'main',\n"
+        "  payload: { text: 'done' },\n"
+        "});\n"
+        "const afterMainFinalSync = follows;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterStart, afterProjStep, afterProjDone, afterMainStep, afterMainFinalSync,\n"
+        "}));"
+    )
+    assert out["afterStart"] == 0
+    assert out["afterProjStep"] == 0
+    assert out["afterProjDone"] == 0
+    assert out["afterMainStep"] == 1
+    assert out["afterMainFinalSync"] == 2
+
+
+def test_standalone_non_delta_frames_flush_ui_without_delta_and_no_projected_follow() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const rafs = [];\n"
+        "globalThis.requestAnimationFrame = (cb) => { rafs.push(cb); return rafs.length; };\n"
+        "globalThis.cancelAnimationFrame = () => {};\n"
+        "const flushRafs = () => { const q = rafs.splice(0); for (const cb of q) cb(16); };\n"
+        "let follows = 0;\n"
+        "const runningLabels = [];\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.scroller.follow = () => { follows += 1; };\n"
+        "feed.hooks.activeAgent = () => 'main';\n"
+        "feed.hooks.onRunning = (on, label) => runningLabels.push((on ? '1:' : '0:') + label);\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 'u0', session_id: 's_m', specialist: 'main', kind: 'ingress', prompt: 'hi', status: 'done' },\n"
+        "], []);\n"
+        "// Standalone running state_sync with no text_delta must update running UI on rAF.\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'm1', session_id: 's_m', specialist: 'main',\n"
+        "  payload: { kind: 'ingress', prompt: 'run', status: 'running' },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 'm1', session_id: 's_m', specialist: 'main',\n"
+        "  payload: { state: 'running' },\n"
+        "});\n"
+        "flushRafs();\n"
+        "// Projected delta + step on non-focused specialist must never force scroll follow.\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'c1', session_id: 's_c', specialist: 'coder',\n"
+        "  payload: { kind: 'dispatch', sender: 'main', prompt: 'sub', status: 'running', dispatch: { specialist: 'coder', goal: 'sub' } },\n"
+        "});\n"
+        "const beforeProj = follows;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'text_delta', task_id: 'c1', session_id: 's_c', specialist: 'coder',\n"
+        "  payload: { step: 1, delta: 'chunk' },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 'c1', session_id: 's_c', specialist: 'coder',\n"
+        "  payload: { step: 1, status: 'running' },\n"
+        "});\n"
+        "flushRafs();\n"
+        "const afterProjDelta = follows;\n"
+        "const projHidden = feed.turns.get('c1').root.classList.contains('hidden');\n"
+        "process.stdout.write(JSON.stringify({ runningLabels, beforeProj, afterProjDelta, projHidden }));"
+    )
+    assert any(lbl.startswith("1:") for lbl in out["runningLabels"])
+    assert out["beforeProj"] == out["afterProjDelta"]

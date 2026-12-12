@@ -59,6 +59,26 @@ export function suggestAlias(modelId, existing = []) {
   return base + '-' + String(Date.now() % 1000);
 }
 
+export function switchSettingsTab(doc, tab) {
+  const panels = {
+    model: 'modelCfgBody',
+    skills: 'skillsCfgPanel',
+    plugins: 'pluginsCfgPanel',
+  };
+  const tabs = {
+    model: 'settingsTabModel',
+    skills: 'settingsTabSkills',
+    plugins: 'settingsTabPlugins',
+  };
+  const active = panels[tab] ? tab : 'model';
+  for (const [key, panelId] of Object.entries(panels)) {
+    doc.getElementById(panelId)?.classList.toggle('hidden', key !== active);
+    const btn = doc.getElementById(tabs[key]);
+    btn?.classList.toggle('active', key === active);
+    btn?.setAttribute('aria-selected', key === active ? 'true' : 'false');
+  }
+}
+
 export class ModelSettingsController {
   constructor(doc, els = {}, hooks = {}) {
     this.doc = doc;

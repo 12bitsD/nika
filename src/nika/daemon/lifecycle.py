@@ -85,55 +85,25 @@ async def _wait_stop_signal() -> None:
     stop_ev = asyncio.Event()
     loop = asyncio.get_running_loop()
     registered: list[signal.Signals] = []
+    prior_sigint: Any = None
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop_ev.set)
         except NotImplementedError:
             continue
         registered.append(sig)
+    if signal.SIGINT not in registered:
+        prior_sigint = signal.getsignal(signal.SIGINT)
+        signal.signal(
+            signal.SIGINT, lambda *_: loop.call_soon_threadsafe(stop_ev.set)
+        )
     try:
         await stop_ev.wait()
     finally:
         for sig in registered:
             loop.remove_signal_handler(sig)
-
-
-def _register_sighup(
-    loop: asyncio.AbstractEventLoop, callback: Callable[[], None]
-) -> bool:
-    if not hasattr(signal, "SIGHUP"):
-        return False
-    try:
-        loop.add_signal_handler(signal.SIGHUP, callback)
-        return True
-    except NotImplementedError:
-        logger.warning("SIGHUP reload is unavailable on this platform")
-        return False
-
-
-def _start_ws_bridge(loop: asyncio.AbstractEventLoop, bridge: Any) -> None:
-    if bridge is not None:
-        bridge.start(loop)
-
-
-def _start_search_index_task(ledger: NikaLedger) -> asyncio.Task[None]:
-    async def _index_search_loop() -> None:
-        while True:
-            try:
-                n = await ledger.index_search_backlog(max_rows=150)
-            except asyncio.CancelledError:
-                return
-            except RuntimeError as exc:
-                if "closed" in str(exc).lower():
-                    return
-                logger.warning("Background search indexing failed: %s", exc)
-                n = 0
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Background search indexing failed: %s", exc)
-                n = 0
-            await asyncio.sleep(0.05 if n >= 150 else 2.0)
-
-    return asyncio.create_task(_index_search_loop())
+        if prior_sigint is not None:
+            signal.signal(signal.SIGINT, prior_sigint)
 
 
 def _memory_git_head(mem_dir: Path | None) -> str:
@@ -274,7 +244,11 @@ async def _stop_serve_background(
     for bg in bg_all:
         if bg is not None:
             bg.cancel()
-    bg_tasks = [t for t in bg_all if t is not None]
+    bg_tasks = [
+        t
+        for t in bg_all
+        if t is not None
+    ]
     if bg_tasks:
         await asyncio.gather(*bg_tasks, return_exceptions=True)
     if resources.ws_bridge is not None:
@@ -456,7 +430,9 @@ async def serve_async(
             listener = FeishuStateSyncListener(
                 bus=bus, transport=tx, ledger=ledger
             )
-            extension_engine = FilesystemExtensionEngine(spec.extensions_dir)
+            extension_engine = FilesystemExtensionEngine(
+                spec.extensions_dir
+            )
             status_state: dict[str, Any] = {
                 "latest_dreamed_at": None,
                 "memory_head": "",
@@ -767,7 +743,9 @@ async def serve_async(
                             default_roles=staged_admin.default_roles,
                         )
                         live_admin.refresh()
-                    sched.set_tool_disclosure(next_cfg.runtime.tool_disclosure)
+                    sched.set_tool_disclosure(
+                        next_cfg.runtime.tool_disclosure
+                    )
                     if "server" in locals() and server is not None:
                         object.__setattr__(
                             server._deps,
@@ -826,17 +804,39 @@ async def serve_async(
                 workspace_roots=cfg.workspace.roots,
             )
             listener.start()
-            hup_registered = _register_sighup(loop, _reload_config)
+            if hasattr(signal, "SIGHUP"):
+                try:
+                    loop.add_signal_handler(signal.SIGHUP, _reload_config)
+                    hup_registered = True
+                except NotImplementedError:
+                    logger.warning("SIGHUP reload is unavailable on this platform")
             await sched.recover()
             await watch_runner.recover_watches()
             bound = await server.start(spec.host, spec.port)
-            _start_ws_bridge(loop, ws_bridge)
+            if ws_bridge is not None:
+                ws_bridge.start(loop)
             watch_settle_task = asyncio.create_task(
                 watch_runner.run_fast_settle()
             )
             poll_task = asyncio.create_task(_poll_schedules())
 
-            search_index_task = _start_search_index_task(ledger)
+            async def _index_search_loop() -> None:
+                while True:
+                    try:
+                        n = await ledger.index_search_backlog(max_rows=150)
+                    except asyncio.CancelledError:
+                        return
+                    except RuntimeError as exc:
+                        if "closed" in str(exc).lower():
+                            return
+                        logger.warning("Background search indexing failed: %s", exc)
+                        n = 0
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Background search indexing failed: %s", exc)
+                        n = 0
+                    await asyncio.sleep(0.05 if n >= 150 else 2.0)
+
+            search_index_task = asyncio.create_task(_index_search_loop())
             print(json.dumps({"status": "serving", "port": bound}), flush=True)
             await runtime_hooks.wait_stop()
         finally:

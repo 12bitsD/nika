@@ -39,6 +39,7 @@ export function createComposerHooks(app) {
     currentThread: () => app.nav.curThread,
     togglePlanMode: () => app.togglePlanMode(),
     openDashboard: () => app.dashboard?.open(),
+    compactContext: () => app.compactContext(),
     notify: (msg) => app.feed.appendSystem(
       msg,
       app.agentBar?.activeSessionId() || '',
@@ -56,9 +57,14 @@ export function createComposerHooks(app) {
     slashCommands: () => app.slashDefs,
     slashSkills: () => app.slashSkills?.list() || [],
     workspaceApi: () => app.wsDrawer?.api,
+    onWorkspaceChange: () => app.wsDrawer?.onWorkspaceChanged?.(),
     slashSkillsReady: () => app.slashSkills?.ready(),
     slashSkillsEnsure: (name) => app.slashSkills?.ensureSkill(name),
     slashSkillsUnavailable: () => app.slashSkills?.isUnavailable() || false,
+    onBtw: (question) => app.btwPanel?.ask(
+      question,
+      app.nav.curThread || 'web:draft',
+    ),
     switchModel: (alias) => app.switchModel(alias),
     switchAgent: (spec) => {
       app.composer.setSpecialist(spec);
@@ -88,6 +94,10 @@ function rootCommands(app) {
     openDashboard: () => {
       app.palette.close();
       app.dashboard?.open();
+    },
+    compactContext: () => {
+      app.palette.close();
+      void app.compactContext();
     },
     startWish: () => {
       app.palette.close();

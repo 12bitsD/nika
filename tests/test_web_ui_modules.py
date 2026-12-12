@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import re
+
+from support import REPO_ROOT
 from support import STATIC_URI as _STATIC
 from support import run_web_module as _run_node
 
@@ -518,6 +522,241 @@ def test_steer_uses_server_task_label_and_keeps_turn_specialist() -> None:
     assert out["aLines"] == ["parent"]
     assert out["bLines"] == ["[附件: a.png]"]
     assert out["aSpec"] == "main"
+
+
+def test_steer_with_attachments_renders_once_in_both_race_orders() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ createComposerHooks }} from '{_STATIC}wiring.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.appendUserMessage('parent', 't1', { specialist: 'main' });\n"
+        "const app = {\n"
+        "  feed, nav: { curThread: 'web:t' },\n"
+        "  composer: { specialist: 'main', workspace: '' },\n"
+        "  setMobilePage: () => {}, applyTheme: () => {}, slashDefs: [],\n"
+        "  palette: { close: () => {}, updateSlash: () => {} },\n"
+        "};\n"
+        "const composer = new ComposerController(fakeDoc, createComposerHooks(app));\n"
+        "app.composer = composer;\n"
+        "composer.input.value = '';\n"
+        "const rawText = '碰到了个前端的bug顺手提多个PR修了吧';\n"
+        "const serverPrompt = rawText + '\\n\\n[Attachments]\\n- image:att_1 (image.png, image/png, path=web_t/att_1_image.png)';\n"
+        "const atts = [{ attachment_id: 'att_1', filename: 'image.png' }];\n"
+        "const data = { steered: true, task_id: 't1', text: serverPrompt };\n"
+        "const syncEv = {\n"
+        "  kind: 'state_sync', task_id: 't1', specialist: 'main',\n"
+        "  payload: { state: 'steered', text: serverPrompt },\n"
+        "};\n"
+        "const send = () => composer.afterSend({\n"
+        "  threadKey: 'web:t', isCurrent: () => true, text: rawText, atts, data,\n"
+        "});\n"
+        "// Order 1: SSE steer sync arrives before HTTP POST resolves\n"
+        "feed.applyEvent(syncEv);\n"
+        "send();\n"
+        "const afterSseFirst = feed.turns.get('t1')\n"
+        "  .root.querySelectorAll('.user-line').length;\n"
+        "// Order 2: fresh turn where HTTP POST resolves before SSE steer sync\n"
+        "feed.appendUserMessage('parent2', 't2', { specialist: 'main' });\n"
+        "data.task_id = 't2'; syncEv.task_id = 't2';\n"
+        "send();\n"
+        "feed.applyEvent(syncEv);\n"
+        "const afterHttpFirst = feed.turns.get('t2')\n"
+        "  .root.querySelectorAll('.user-line').length;\n"
+        "const rendered = feed.turns.get('t2').root.querySelectorAll('.user-line')\n"
+        "  .map((el) => el.children[1].textContent);\n"
+        "process.stdout.write(JSON.stringify({ afterSseFirst, afterHttpFirst, rendered }));"
+    )
+    assert out["afterSseFirst"] == 2  # parent + single deduped steer line
+    assert out["afterHttpFirst"] == 2
+    assert out["rendered"][1].startswith("碰到了个前端的bug顺手提多个PR修了吧")
+    assert "[Attachments]" in out["rendered"][1]
+
+
+def test_attachment_echo_consistent_across_modes_races_and_history() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ createComposerHooks }} from '{_STATIC}wiring.js';\n"
+        "const results = {};\n"
+        "const secret = 'ghp_' + 'a1B2'.repeat(6);\n"
+        "const rawText = 'use token ' + secret + ' now';\n"
+        "const redacted = 'use token [REDACTED] now'\n"
+        "  + '\\n\\n[Attachments]\\n- image:att_1 (a.png, image/png, '\n"
+        "  + 'path=web_t/att_1_a.png)';\n"
+        "const atts = [{ attachment_id: 'att_1', filename: 'a.png' }];\n"
+        "for (const mode of ['auto', 'queue', 'steer']) {\n"
+        "  for (const order of ['httpFirst', 'sseFirst']) {\n"
+        "    const feed = makeFeedView(FeedView);\n"
+        "    const app = {\n"
+        "      feed, nav: { curThread: 'web:t' },\n"
+        "      composer: { specialist: 'main', workspace: '' },\n"
+        "      setMobilePage: () => {}, applyTheme: () => {}, slashDefs: [],\n"
+        "      palette: { close: () => {}, updateSlash: () => {} },\n"
+        "    };\n"
+        "    const composer = new ComposerController(\n"
+        "      fakeDoc, createComposerHooks(app),\n"
+        "    );\n"
+        "    app.composer = composer;\n"
+        "    feed.appendUserMessage('parent', 't1', { specialist: 'main' });\n"
+        "    const steered = mode === 'steer';\n"
+        "    const tid = steered ? 't1' : 'q1';\n"
+        "    const data = {\n"
+        "      steered, queued: !steered, task_id: tid, text: redacted,\n"
+        "    };\n"
+        "    const ev = steered\n"
+        "      ? { kind: 'state_sync', task_id: tid, specialist: 'main',\n"
+        "          payload: { state: 'steered', text: redacted } }\n"
+        "      : { kind: 'task_started', task_id: tid, specialist: 'main',\n"
+        "          payload: {\n"
+        "            kind: 'ingress', prompt: redacted, status: 'queued',\n"
+        "          } };\n"
+        "    const send = () => composer.afterSend({\n"
+        "      threadKey: 'web:t', isCurrent: () => true,\n"
+        "      text: rawText, atts,\n"
+        "      data, sendMode: mode,\n"
+        "    });\n"
+        "    if (order === 'sseFirst') { feed.applyEvent(ev); send(); }\n"
+        "    else { send(); feed.applyEvent(ev); }\n"
+        "    const liveLines = feed.turns.get(tid).userInputs\n"
+        "      .map((u) => u.text);\n"
+        "    feed.reset();\n"
+        "    if (steered) {\n"
+        "      feed.applyHistory(\n"
+        "        [{ task_id: 't1', kind: 'ingress', prompt: 'parent',\n"
+        "           specialist: 'main', status: 'running' }],\n"
+        "        [{ ...ev, seq: 2 }],\n"
+        "      );\n"
+        "    } else {\n"
+        "      feed.applyHistory(\n"
+        "        [{ task_id: 'q1', kind: 'ingress', prompt: redacted,\n"
+        "           specialist: 'main', status: 'queued' }],\n"
+        "        [],\n"
+        "      );\n"
+        "    }\n"
+        "    const histLines = feed.turns.get(tid).userInputs\n"
+        "      .map((u) => u.text);\n"
+        "    results[mode + '_' + order] = { liveLines, histLines };\n"
+        "  }\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify(results));"
+    )
+    for mode in ("auto", "queue", "steer"):
+        for order in ("httpFirst", "sseFirst"):
+            entry = out[f"{mode}_{order}"]
+            live = entry["liveLines"]
+            hist = entry["histLines"]
+            assert len(live) == (2 if mode == "steer" else 1)
+            assert live[-1] == hist[-1]
+            assert "[Attachments]" in live[-1]
+            assert "[REDACTED]" in live[-1]
+            assert "ghp_" not in live[-1]
+
+
+def test_retired_queue_task_ignores_late_started_and_nonterminal_sync() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const res = {};\n"
+        "for (const op of ['deleted', 'steered']) {\n"
+        "  const qid = 'q_' + op;\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'state_sync', task_id: '', specialist: 'main',\n"
+        "    payload: { state: 'queue_updated', op, task_id: qid },\n"
+        "  });\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'task_started', task_id: qid, specialist: 'main',\n"
+        "    payload: { kind: 'ingress', prompt: 'ghost', status: 'queued' },\n"
+        "  });\n"
+        "  const sysBefore = feed.sysLines.length;\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'state_sync', task_id: qid, specialist: 'main',\n"
+        "    payload: { state: 'queued', queue_position: 2 },\n"
+        "  });\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'state_sync', task_id: qid, specialist: 'main',\n"
+        "    payload: { state: 'running' },\n"
+        "  });\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'step', task_id: qid, specialist: 'main',\n"
+        "    payload: { step: 1, channel: 'tool_call', name: 'bash', status: 'done' },\n"
+        "  });\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'final', task_id: qid, specialist: 'main',\n"
+        "    payload: { text: 'late final' },\n"
+        "  });\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'state_sync', task_id: qid, specialist: 'main',\n"
+        "    payload: { state: 'stopped' },\n"
+        "  });\n"
+        "  res[op] = {\n"
+        "    hasTurn: feed.turns.has(qid),\n"
+        "    active: feed.activeTasks.has(qid),\n"
+        "    sysAdded: feed.sysLines.length - sysBefore,\n"
+        "  };\n"
+        "}\n"
+        "feed.reset();\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'q_deleted', specialist: 'main',\n"
+        "  payload: { kind: 'ingress', prompt: 'fresh', status: 'queued' },\n"
+        "});\n"
+        "res.afterReset = feed.turns.has('q_deleted');\n"
+        "process.stdout.write(JSON.stringify(res));"
+    )
+    for op in ("deleted", "steered"):
+        assert out[op]["hasTurn"] is False
+        assert out[op]["active"] is False
+        assert out[op]["sysAdded"] == 0
+    assert out["afterReset"] is True
+
+
+def test_history_replay_steer_does_not_pollute_steer_balance() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ createComposerHooks }} from '{_STATIC}wiring.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const app = {\n"
+        "  feed, nav: { curThread: 'web:t' },\n"
+        "  composer: { specialist: 'main', workspace: '' },\n"
+        "  setMobilePage: () => {}, applyTheme: () => {}, slashDefs: [],\n"
+        "  palette: { close: () => {}, updateSlash: () => {} },\n"
+        "};\n"
+        "const composer = new ComposerController(\n"
+        "  fakeDoc, createComposerHooks(app),\n"
+        ");\n"
+        "app.composer = composer;\n"
+        "feed.applyHistory(\n"
+        "  [{ task_id: 't1', kind: 'ingress', prompt: 'parent',\n"
+        "     specialist: 'main', status: 'running' }],\n"
+        "  [{ kind: 'state_sync', seq: 2, task_id: 't1', specialist: 'main',\n"
+        "     payload: { state: 'steered', text: 'same steer' } }],\n"
+        ");\n"
+        "const view = feed.turns.get('t1');\n"
+        "const steerCount = () => view.userInputs\n"
+        "  .filter((u) => u.isSteer).length;\n"
+        "const replaySteers = steerCount();\n"
+        "const balanceSizeAfterReplay = view.steerBalance.size;\n"
+        "composer.afterSend({\n"
+        "  threadKey: 'web:t', isCurrent: () => true,\n"
+        "  text: 'same steer', atts: [],\n"
+        "  data: { steered: true, task_id: 't1', text: 'same steer' },\n"
+        "});\n"
+        "const optimisticSteers = steerCount();\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 't1', specialist: 'main',\n"
+        "  payload: { state: 'steered', text: 'same steer' },\n"
+        "});\n"
+        "const finalSteers = steerCount();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  replaySteers, balanceSizeAfterReplay,\n"
+        "  optimisticSteers, finalSteers,\n"
+        "}));"
+    )
+    assert out["replaySteers"] == 1
+    assert out["balanceSizeAfterReplay"] == 0
+    assert out["optimisticSteers"] == 2
+    assert out["finalSteers"] == 2
 
 
 def test_step_rows_skip_unchanged_innerhtml_writes() -> None:
@@ -2227,66 +2466,82 @@ def test_web_remote_models_render_visible_section_and_survive_refresh() -> (
     assert re.search(r"kimi-k3.*已配置", out["listTextAfterSave"])
 
 
-def test_web_im_settings_tab_and_controller() -> None:
-    """Web 设置弹窗支持「飞书 IM」页签：加载自检、保存热重连、解绑默认投递口。"""
-    from support import REPO_ROOT
-
-    index_path = REPO_ROOT / "src/nika/static/index.html"
-    html = index_path.read_text(encoding="utf-8")
-    assert 'id="settingsTabModel"' in html and 'id="settingsTabIm"' in html
-    assert 'id="imCfgPanel"' in html and 'id="imChecks"' in html
-
+def test_web_im_settings_scoped_panel_moved_out_of_global_modal() -> None:
+    html = (REPO_ROOT / "src/nika/static/index.html").read_text(encoding="utf-8")
+    assert 'id="imBtn"' not in html
+    assert 'id="settingsTabIm"' not in html
+    assert 'id="imCfgPanel"' not in html
     out = _run_node(
-        "import { ImSettingsController, switchSettingsTab } from "
-        f"'{_STATIC}im_settings.js';\n"
+        f"import {{ ImSettingsController }} from '{_STATIC}im_settings.js';\n"
+        f"import {{ switchSettingsTab }} from '{_STATIC}model_settings.js';\n"
         "const calls = [];\n"
-        "let homeBound = true;\n"
-        "const api = async (url, opt = {}) => {\n"
-        "  const method = opt.method || 'GET';\n"
-        "  calls.push(method + ' ' + url + ' ' + (opt.body || ''));\n"
-        "  if (url === '/api/im/home') {\n"
-        "    homeBound = false;\n"
-        "  }\n"
-        "  return { ok: true, json: async () => ({\n"
-        "    ok: true, ready: false, app_id_masked: 'cli_ab…1234',\n"
-        "    settings: {\n"
-        "      enabled: true, ws_transport: 'lark_cli_event', owner_open_id: 'ou_owner',\n"
-        "      allowlist: ['ou_owner'], home_channel_id: homeBound ? 'oc_home' : '',\n"
-        "      burst_enabled: true, burst_window_ms: 800,\n"
-        "    },\n"
-        "    bridge: { connected: true, card_actions_ready: false },\n"
-        "    checks: [\n"
-        "      { id: 'message_event', label: '消息接收', ok: true, detail: '长连接已就绪', hint: '' },\n"
-        "      { id: 'card_callback', label: '卡片按钮回调', ok: false, detail: '未订阅', hint: '回调配置 → 添加 card.action.trigger' },\n"
-        "    ],\n"
-        "  }) };\n"
-        "};\n"
         "const notices = [];\n"
-        "const ctl = new ImSettingsController(fakeDoc, {}, { api, notify: (m) => notices.push(m) });\n"
-        "switchSettingsTab(fakeDoc, 'im');\n"
-        "const imTabActive = !fakeDoc.getElementById('imCfgPanel').classList.contains('hidden')\n"
-        "  && fakeDoc.getElementById('modelCfgBody').classList.contains('hidden');\n"
+        "let saved = null;\n"
+        "let cleared = false;\n"
+        "const statusPayload = () => ({\n"
+        "  ok: true,\n"
+        "  settings: {\n"
+        "    enabled: true, ws_transport: 'lark_cli_event', owner_open_id: 'ou_owner',\n"
+        "    allowlist: ['ou_a'], burst_window_ms: 1500, ...(saved || {}),\n"
+        "    home_channel_id: cleared ? '' : (saved?.home_channel_id || 'oc_home'),\n"
+        "  },\n"
+        "  bridge: { connected: true, mode: 'lark_cli_event', action_card_ready: true },\n"
+        "  checks: [{ id: 'bridge_alive', ok: true, detail: 'alive' }],\n"
+        "});\n"
+        "const api = async (url, opt = {}) => {\n"
+        "  calls.push({ url, method: opt.method || 'GET', body: opt.body || '' });\n"
+        "  if (url === '/api/im/config') {\n"
+        "    const b = JSON.parse(opt.body);\n"
+        "    saved = { ...b, home_channel_id: 'oc_home' };\n"
+        "    return { ok: true, json: async () => statusPayload() };\n"
+        "  }\n"
+        "  if (url === '/api/im/home') {\n"
+        "    cleared = true;\n"
+        "    return { ok: true, json: async () => statusPayload() };\n"
+        "  }\n"
+        "  return { ok: true, json: async () => statusPayload() };\n"
+        "};\n"
+        "const summaries = [];\n"
+        "const ctl = new ImSettingsController(fakeDoc, {\n"
+        "  api, notify: (m) => notices.push(m), onStatus: (s) => summaries.push(s),\n"
+        "});\n"
+        "const hostA = fakeDoc.createElement('div');\n"
+        "const hostB = fakeDoc.createElement('div');\n"
+        "ctl.mount(hostA);\n"
+        "ctl.mount(hostB);\n"
+        "const sameRootMountedOnce = hostB.children[0] === ctl.root && hostA.children.length === 0;\n"
+        "const hasGlobalIds = ctl.root.querySelectorAll('[id]').length;\n"
         "await ctl.load();\n"
-        "const checksText = fakeDoc.getElementById('imChecks').textContent;\n"
-        "fakeDoc.getElementById('imTransport').value = 'lark_oapi';\n"
-        "fakeDoc.getElementById('imBurstMs').value = '600';\n"
+        "ctl.els.owner.value = 'ou_new';\n"
+        "ctl.els.allowlist.value = 'ou_a, ou_b\\nou_c';\n"
+        "ctl.els.burstMs.value = '2000';\n"
         "await ctl.save();\n"
         "await ctl.clearHome();\n"
-        "switchSettingsTab(fakeDoc, 'model');\n"
-        "const modelTabBack = !fakeDoc.getElementById('modelCfgBody').classList.contains('hidden')\n"
-        "  && fakeDoc.getElementById('imCfgPanel').classList.contains('hidden');\n"
-        "process.stdout.write(JSON.stringify({ imTabActive, checksText, calls, notices, modelTabBack }));"
+        "switchSettingsTab(fakeDoc, 'skills');\n"
+        "const skillsOk = !fakeDoc.getElementById('skillsCfgPanel').classList.contains('hidden')\n"
+        "  && fakeDoc.getElementById('modelCfgBody').classList.contains('hidden');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  sameRootMountedOnce, hasGlobalIds, calls, notices, summaries, skillsOk,\n"
+        "  clearHidden: ctl.els.homeClearBtn.classList.contains('hidden'),\n"
+        "}));"
     )
-    assert out["imTabActive"] is True
-    assert "card.action.trigger" in out["checksText"]
+    assert out["sameRootMountedOnce"] is True
+    assert out["hasGlobalIds"] == 0
+    assert out["skillsOk"] is True
+    assert out["clearHidden"] is True
+    assert out["summaries"][-1] == {"enabled": True, "connected": True, "home": ""}
+    put = next(c for c in out["calls"] if c["method"] == "PUT")
+    assert json.loads(put["body"]) == {
+        "enabled": True,
+        "ws_transport": "lark_cli_event",
+        "owner_open_id": "ou_new",
+        "allowlist": ["ou_a", "ou_b", "ou_c"],
+        "burst_window_ms": 2000,
+    }
     assert any(
-        c.startswith("PUT /api/im/config ")
-        and '"ws_transport":"lark_oapi"' in c
-        and '"burst_window_ms":600' in c
+        c["method"] == "POST" and c["url"] == "/api/im/home"
         for c in out["calls"]
     )
-    assert any(c.startswith("POST /api/im/home") for c in out["calls"])
-    assert out["modelTabBack"] is True
 
 
 def test_feed_isolates_turns_by_focused_agent_without_session_id() -> None:
@@ -2525,6 +2780,59 @@ def test_feed_live_task_started_renders_prompt_and_origin_badge() -> None:
     assert out["running"] is False
 
 
+def test_peer_origin_sign_uses_pill_class_not_fixed_avatar() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'c1', specialist: 'top_talent',\n"
+        "  session_id: 'sess_t', seq: 1,\n"
+        "  payload: {\n"
+        "    kind: 'consult', sender: 'consult', sender_specialist: 'main',\n"
+        "    prompt: 'Blind review',\n"
+        "  },\n"
+        "});\n"
+        "feed.appendUserMessage('normal user text', 'u1', { specialist: 'main' });\n"
+        "feed.appendUserMessage('steer text', 'u1', { isSteer: true });\n"
+        "const consultSign = feed.turns.get('c1')\n"
+        "  .root.querySelector('.prompt-sign');\n"
+        "const userLines = feed.turns.get('u1').root.querySelectorAll('.user-line');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  consultText: consultSign.textContent,\n"
+        "  consultTitle: consultSign.title || '',\n"
+        "  consultIsOrigin: consultSign.classList.contains('prompt-sign-origin'),\n"
+        "  userIsOrigin: userLines[0].querySelector('.prompt-sign')\n"
+        "    .classList.contains('prompt-sign-origin'),\n"
+        "  steerIsOrigin: userLines[1].querySelector('.prompt-sign')\n"
+        "    .classList.contains('prompt-sign-origin'),\n"
+        "}));"
+    )
+    assert out["consultText"] == "来自 main · 盲审"
+    assert out["consultTitle"] == "来自 main · 盲审"
+    assert out["consultIsOrigin"] is True
+    assert out["userIsOrigin"] is False
+    assert out["steerIsOrigin"] is False
+    blank = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.appendUserMessage('peer', 'b1', { specialist: 'main' });\n"
+        "const view = feed.turns.get('b1');\n"
+        "view.promptRendered = false;\n"
+        "view.addUserLine('peer', { origin: '   ' });\n"
+        "const sign = view.root.querySelector('.prompt-sign');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  text: sign.textContent,\n"
+        "  isOrigin: sign.classList.contains('prompt-sign-origin'),\n"
+        "}));"
+    )
+    assert blank == {"text": "你", "isOrigin": False}
+    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    assert re.search(
+        r"\.user-line \.prompt-sign\.prompt-sign-origin\s*\{[^}]*width:\s*auto",
+        css,
+    )
+
+
 def test_sidebar_truncates_titles_to_20_chars_and_renames_inline() -> None:
     out = _run_node(
         f"import {{ SidebarView, ThreadListModel }} from '{_STATIC}sidebar.js';\n"
@@ -2575,3 +2883,89 @@ def test_thread_list_css_prevents_horizontal_overflow() -> None:
     item_rule = css.split(".thread-item {", 1)[1].split("}", 1)[0]
     assert "minmax(0, 1fr)" in list_rule
     assert "min-width: 0" in item_rule
+
+
+def test_styles_css_braces_are_balanced_outside_comments_and_strings() -> None:
+    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    stripped = re.sub(
+        r'/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+        "",
+        css,
+        flags=re.S,
+    )
+    depth = 0
+    for ch in stripped:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            assert depth >= 0, "styles.css has an unmatched closing brace"
+    assert depth == 0, f"styles.css has {depth} unclosed '{{' block(s)"
+
+def test_set_running_ui_skips_redundant_dom_attribute_writes() -> None:
+    out = _run_node(
+        f"import {{ setRunningUi }} from '{_STATIC}controls.js';\n"
+        "const send = fakeDoc.getElementById('sendBtn');\n"
+        "const stop = fakeDoc.getElementById('stopBtn');\n"
+        "const state = fakeDoc.getElementById('runState');\n"
+        "let writes = 0;\n"
+        "for (const el of [send, stop, state]) {\n"
+        "  for (const m of ['add', 'remove', 'toggle']) {\n"
+        "    const orig = el.classList[m].bind(el.classList);\n"
+        "    el.classList[m] = (...a) => { writes++; return orig(...a); };\n"
+        "  }\n"
+        "}\n"
+        "const origSetAttr = send.setAttribute.bind(send);\n"
+        "send.setAttribute = (...a) => { writes++; return origSetAttr(...a); };\n"
+        "let title = '';\n"
+        "Object.defineProperty(send, 'title', {\n"
+        "  get: () => title,\n"
+        "  set: (v) => { writes++; title = v; },\n"
+        "});\n"
+        "setRunningUi(fakeDoc, true, 'main · running');\n"
+        "const initialWrites = writes;\n"
+        "writes = 0;\n"
+        "for (let i = 0; i < 600; i++) {\n"
+        "  setRunningUi(fakeDoc, true, 'main · running');\n"
+        "}\n"
+        "const steadyWrites = writes;\n"
+        "writes = 0;\n"
+        "setRunningUi(fakeDoc, false, '');\n"
+        "const settleWrites = writes;\n"
+        "writes = 0;\n"
+        "for (let i = 0; i < 100; i++) {\n"
+        "  setRunningUi(fakeDoc, false, '');\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  initialWrites, steadyWrites, settleWrites, idleWrites: writes,\n"
+        "  title: send.title, aria: send.getAttribute('aria-label'),\n"
+        "  stopHidden: stop.classList.contains('hidden'),\n"
+        "}));"
+    )
+    assert out["initialWrites"] > 0
+    assert out["steadyWrites"] == 0
+    assert out["settleWrites"] > 0
+    assert out["idleWrites"] == 0
+    assert out["title"] == "发送 (Enter)"
+    assert out["aria"] == "发送消息"
+    assert out["stopHidden"] is True
+
+
+def test_slash_definitions_keep_files_and_search_distinct() -> None:
+    out = _run_node(
+        f"import {{ buildSlashDefinitions }} from '{_STATIC}palette_items.js';\n"
+        "const calls = [];\n"
+        "const cmds = buildSlashDefinitions({\n"
+        "  openPalette: (mode) => calls.push(mode),\n"
+        "});\n"
+        "const files = cmds.filter((c) => c.cmd === '/files');\n"
+        "const search = cmds.filter((c) => c.cmd === '/search');\n"
+        "files[0]?.run();\n"
+        "search[0]?.run();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  files: files.length, search: search.length, calls,\n"
+        "}));"
+    )
+    assert out["files"] == 1
+    assert out["search"] == 1
+    assert out["calls"] == ["files", "search"]

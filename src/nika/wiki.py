@@ -36,6 +36,10 @@ from .markdown_sections import h2_outline
 from .tool_actions import ActionSchema, ActionSpec
 from .tools import WIKI_GIT_LOCK, NikaToolRuntime
 from .workspace import (
+    HAS_NOFOLLOW_DIR_FD as _HAS_NOFOLLOW_DIR_FD,
+)
+from .workspace import (
+    resolve_dir_nofollow,
     resolve_read_path,
     resolve_write_path,
     walk_safe_files,
@@ -46,11 +50,6 @@ _GIT_TIMEOUT_S = 30.0
 _GIT_REV_PARSE = "rev-parse"
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_HAS_NOFOLLOW_DIR_FD = (
-    os.open in os.supports_dir_fd
-    and hasattr(os, "O_DIRECTORY")
-    and hasattr(os, "O_NOFOLLOW")
-)
 
 
 @dataclass(frozen=True)
@@ -209,11 +208,64 @@ def _open_parent_nofollow(target: Path) -> int:
     )
 
 
+def _is_link_or_junction(path: Path, st: os.stat_result) -> bool:
+    isjunction = getattr(os.path, "isjunction", None)
+    return stat.S_ISLNK(st.st_mode) or bool(
+        isjunction is not None and isjunction(path)
+    )
+
+
+def _anchored_dir_nofollow(start_dir: Path, *, create: bool = False) -> Path:
+    """Resolve start_dir from nearest real existing ancestor, no symlinks."""
+    cur = start_dir
+    while True:
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            pass
+        else:
+            if not _is_link_or_junction(cur, st):
+                if not stat.S_ISDIR(st.st_mode):
+                    raise NotADirectoryError(str(cur))
+                rel_parts = start_dir.relative_to(cur).parts
+                return resolve_dir_nofollow(cur, rel_parts, create=create)
+        parent = cur.parent
+        if parent == cur:
+            raise PermissionError(f"No real ancestor directory: {start_dir}")
+        cur = parent
+
+
+def _rooted_dir_nofollow(
+    directory: Path, root: Path | None, *, create: bool = False
+) -> Path:
+    if root is None:
+        return _anchored_dir_nofollow(directory, create=create)
+    base = root.resolve()
+    try:
+        rel_parts = directory.relative_to(base).parts
+    except ValueError:
+        raise PermissionError(f"Directory escapes root: {directory}") from None
+    return resolve_dir_nofollow(base, rel_parts, create=create)
+
+
+def _safe_parent_dir(
+    target: Path, *, root: Path | None, create: bool = False
+) -> Path:
+    return _rooted_dir_nofollow(target.parent, root, create=create)
+
+
 def _read_file_direct(target: Path, max_bytes: int | None) -> bytes:
+    before = os.lstat(target)
+    if _is_link_or_junction(target, before):
+        raise PermissionError(f"Symlink read denied: {target}")
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError(f"Not a regular file: {target}")
     with target.open("rb") as stream:
         opened = os.fstat(stream.fileno())
         if not stat.S_ISREG(opened.st_mode):
             raise ValueError(f"Not a regular file: {target}")
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise OSError(f"File swapped before read: {target}")
         if max_bytes is not None and opened.st_size > max_bytes:
             raise ValueError(f"File exceeds 4 MiB read limit: {target}")
         data = stream.read()
@@ -223,10 +275,13 @@ def _read_file_direct(target: Path, max_bytes: int | None) -> bytes:
     return data
 
 
-def _read_file_nofollow(target: Path, max_bytes: int | None = None) -> bytes:
+def _read_file_nofollow(
+    target: Path, max_bytes: int | None = None, *, root: Path | None = None
+) -> bytes:
     """Read one regular file without following a swapped-in final symlink."""
     if not _HAS_NOFOLLOW_DIR_FD:
-        return _read_file_direct(target, max_bytes)
+        safe_dir = _safe_parent_dir(target, root=root)
+        return _read_file_direct(safe_dir / target.name, max_bytes)
     parent_fd = _open_parent_nofollow(target)
     try:
         file_fd = os.open(
@@ -254,6 +309,9 @@ def _read_file_nofollow(target: Path, max_bytes: int | None = None) -> bytes:
 
 def _atomic_write_direct(target: Path, content: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
+    dir_before = os.lstat(target.parent)
+    if _is_link_or_junction(target.parent, dir_before):
+        raise PermissionError(f"Symlink directory denied: {target.parent}")
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
     )
@@ -262,18 +320,34 @@ def _atomic_write_direct(target: Path, content: bytes) -> None:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+        dir_after = os.lstat(target.parent)
+        if _is_link_or_junction(target.parent, dir_after) or (
+            (dir_after.st_dev, dir_after.st_ino)
+            != (dir_before.st_dev, dir_before.st_ino)
+        ):
+            raise PermissionError(
+                f"Parent directory changed during write: {target.parent}"
+            )
         os.replace(temp_name, target)
         temp_name = ""
     finally:
         if temp_name:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(temp_name)
+            with contextlib.suppress(OSError):
+                cur_dir = os.lstat(target.parent)
+                if (cur_dir.st_dev, cur_dir.st_ino) == (
+                    dir_before.st_dev,
+                    dir_before.st_ino,
+                ):
+                    os.unlink(temp_name)
 
 
-def _atomic_write_nofollow(target: Path, content: bytes) -> None:
+def _atomic_write_nofollow(
+    target: Path, content: bytes, *, root: Path | None = None
+) -> None:
     """Atomically replace target via a no-follow parent dirfd and temp file."""
     if not _HAS_NOFOLLOW_DIR_FD:
-        _atomic_write_direct(target, content)
+        safe_dir = _safe_parent_dir(target, root=root, create=True)
+        _atomic_write_direct(safe_dir / target.name, content)
         return
     parent_fd = _open_parent_nofollow(target)
     temp_name: str | None = None
@@ -319,10 +393,13 @@ def _restore_uncommitted(
     prior_bytes: bytes | None,
     index_path: Path,
     index_bytes: bytes | None,
+    root: Path | None = None,
 ) -> None:
     if prior_bytes is None:
         if not _HAS_NOFOLLOW_DIR_FD:
-            target.unlink(missing_ok=True)
+            with contextlib.suppress(FileNotFoundError):
+                safe_dir = _safe_parent_dir(target, root=root)
+                (safe_dir / target.name).unlink(missing_ok=True)
         else:
             parent_fd = _open_parent_nofollow(target)
             try:
@@ -331,7 +408,7 @@ def _restore_uncommitted(
             finally:
                 os.close(parent_fd)
     else:
-        _atomic_write_nofollow(target, prior_bytes)
+        _atomic_write_nofollow(target, prior_bytes, root=root)
     if index_bytes is None:
         index_path.unlink(missing_ok=True)
     else:
@@ -342,14 +419,17 @@ def _upsert_sync(root: Path, spec: WikiUpsertSpec) -> str:
     """Write a Wiki page within its configured root and return a Git receipt."""
     target = _resolve_wiki_write(root, spec.rel_path)
     try:
-        prior_bytes: bytes | None = _read_file_nofollow(target)
+        prior_bytes: bytes | None = _read_file_nofollow(target, root=root)
     except FileNotFoundError:
         prior_bytes = None
     content_bytes = spec.content.encode("utf-8")
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if not _HAS_NOFOLLOW_DIR_FD:
+        _safe_parent_dir(target, root=root, create=True)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
     index_path = _git_path(root, "index")
     index_bytes = index_path.read_bytes() if index_path.exists() else None
-    _atomic_write_nofollow(target, content_bytes)
+    _atomic_write_nofollow(target, content_bytes, root=root)
     rel_clean = target.relative_to(root).as_posix()
     committed = False
     try:
@@ -373,6 +453,7 @@ def _upsert_sync(root: Path, spec: WikiUpsertSpec) -> str:
                 prior_bytes=prior_bytes,
                 index_path=index_path,
                 index_bytes=index_bytes,
+                root=root,
             )
         raise
 
@@ -448,12 +529,12 @@ def _read_target_path(
     return resolve_read_path(raw_path, (*repos.values(), *extra_roots))
 
 
-def _list_dir_direct(target: Path) -> str | None:
+def _list_dir_direct(target: Path, *, root: Path | None = None) -> str | None:
     try:
-        with os.scandir(target) as entries:
+        safe_dir = _rooted_dir_nofollow(target, root)
+        with os.scandir(safe_dir) as entries:
             names = sorted(
-                entry.name
-                + ("/" if entry.is_dir(follow_symlinks=False) else "")
+                entry.name + ("/" if entry.is_dir(follow_symlinks=False) else "")
                 for entry in entries
                 if entry.name != ".git"
             )
@@ -462,9 +543,11 @@ def _list_dir_direct(target: Path) -> str | None:
     return "\n".join(names) if names else "(empty directory)"
 
 
-def _list_dir_nofollow(target: Path) -> str | None:
+def _list_dir_nofollow(
+    target: Path, *, root: Path | None = None
+) -> str | None:
     if not _HAS_NOFOLLOW_DIR_FD:
-        return _list_dir_direct(target)
+        return _list_dir_direct(target, root=root)
     try:
         dir_fd = os.open(target, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
     except NotADirectoryError:
@@ -490,13 +573,17 @@ def _list_dir_nofollow(target: Path) -> str | None:
 
 
 def format_read_slice(
-    target: Path, start_line: int | None, end_line: int | None
+    target: Path,
+    start_line: int | None,
+    end_line: int | None,
+    *,
+    root: Path | None = None,
 ) -> str:
     """Format a directory listing or 1-indexed line slice from target."""
-    listing = _list_dir_nofollow(target)
+    listing = _list_dir_nofollow(target, root=root)
     if listing is not None:
         return listing
-    data = _read_file_nofollow(target, max_bytes=4 * 1024 * 1024)
+    data = _read_file_nofollow(target, max_bytes=4 * 1024 * 1024, root=root)
     lines = data.decode("utf-8", errors="replace").splitlines()
     lo = max(1, start_line or 1)
     hi = min(len(lines), end_line or len(lines))
@@ -618,6 +705,15 @@ def _optional_int(args: Mapping[str, Any], key: str) -> int | None:
     return int(val) if val is not None else None
 
 
+def _matching_read_root(target: Path, roots: Sequence[Path]) -> Path | None:
+    matches = [
+        resolved
+        for resolved in (r.expanduser().resolve() for r in roots)
+        if target == resolved or resolved in target.parents
+    ]
+    return max(matches, key=lambda r: len(r.parts)) if matches else None
+
+
 def _make_read_handler(
     runtime: NikaToolRuntime,
     *,
@@ -635,13 +731,22 @@ def _make_read_handler(
                     is_error=True,
                 )
             target = resolve_read_path(raw_path, scratch_roots)
+            allowed_root = _matching_read_root(target, scratch_roots)
         else:
             target = _read_target_path(raw_path, wiki_repos, read_roots)
+            prefix = raw_path.split(":", 1)[0] if ":" in raw_path else ""
+            candidates: Sequence[Path] = (
+                (wiki_repos[prefix],)
+                if prefix in wiki_repos
+                else (*wiki_repos.values(), *read_roots)
+            )
+            allowed_root = _matching_read_root(target, candidates)
         return Completed(
             format_read_slice(
                 target,
                 _optional_int(args, "start_line"),
                 _optional_int(args, "end_line"),
+                root=allowed_root,
             )
         )
 

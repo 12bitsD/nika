@@ -242,12 +242,8 @@ export function bindConfigEvents(composer, palette, actions) {
     };
   }
   if (actions.openSettingsTab) {
-    doc.getElementById('imBtn').onclick = () => actions.openSettingsTab('im');
     doc.getElementById('settingsTabModel').onclick = () => {
       actions.openSettingsTab('model');
-    };
-    doc.getElementById('settingsTabIm').onclick = () => {
-      actions.openSettingsTab('im');
     };
     doc.getElementById('settingsTabSkills').onclick = () => {
       actions.openSettingsTab('skills');

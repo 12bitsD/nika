@@ -1138,9 +1138,19 @@ export class ArtifactPreviewController {
         if (!DATA_IMAGE_RE.test(src)) {
           img.removeAttribute('src');
         }
-      } else if (/^https?:\/\//i.test(src)) {
+      } else if (/^https?:\/\//i.test(src) || src.startsWith('//')) {
+        const extUrl = src.startsWith('//') ? 'https:' + src : src;
+        img.removeAttribute('src');
+        img.setAttribute('data-ap-ext-src', extUrl);
+        img.classList.add('hidden');
+        const btn = this.doc.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ap-ext-img';
+        btn.setAttribute('data-ap-ext-load', extUrl);
+        btn.textContent = '外链图片已拦截 · 点击加载';
+        img.parentNode?.insertBefore?.(btn, img);
         continue;
-      } else if (SCHEME_RE.test(src) || src.startsWith('//')) {
+      } else if (SCHEME_RE.test(src)) {
         img.removeAttribute('src');
       } else {
         const resolved = this._resolveRelative(src);
@@ -1387,6 +1397,19 @@ export class ArtifactPreviewController {
     this.root?.addEventListener?.('click', (ev) => {
       const t = ev.target;
       const hit = (attr) => t?.closest?.('[' + attr + ']');
+      const extBtn = t?.closest?.('[data-ap-ext-load]');
+      if (extBtn) {
+        ev.preventDefault();
+        const url = extBtn.getAttribute('data-ap-ext-load') || '';
+        if (/^https?:\/\//i.test(url)) {
+          const im = this.doc.createElement('img');
+          im.setAttribute('referrerpolicy', 'no-referrer');
+          im.setAttribute('src', url);
+          im.alt = extBtn.textContent || 'external image';
+          extBtn.parentNode?.replaceChild?.(im, extBtn);
+        }
+        return;
+      }
       const mdLink = t?.closest?.('[data-ap-md-link]');
       if (mdLink) {
         ev.preventDefault();

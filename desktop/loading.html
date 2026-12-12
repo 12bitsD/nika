@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nika</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #12100d; color: #f3efe6; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+    main { width: min(460px, calc(100vw - 48px)); text-align: center; }
+    .logo { width: 72px; height: 72px; margin: 0 auto 24px; display: grid; place-items: center; border-radius: 22px; background: #e8a84c; color: #12100d; font-size: 38px; font-weight: 750; box-shadow: 0 16px 50px #0006; }
+    h1 { margin: 0 0 12px; font-size: 28px; letter-spacing: .02em; }
+    p { margin: 0; color: #b9b0a2; line-height: 1.7; }
+    .spinner { width: 28px; height: 28px; margin: 30px auto 0; border: 3px solid #3b342a; border-top-color: #e8a84c; border-radius: 50%; animation: spin .9s linear infinite; }
+    #error { display: none; }
+    #error.visible { display: block; }
+    #details { max-height: 150px; overflow: auto; margin-top: 18px; padding: 12px; border-radius: 10px; background: #1c1813; color: #c9bdac; text-align: left; white-space: pre-wrap; word-break: break-word; font: 12px/1.5 Consolas, monospace; }
+    button { margin-top: 22px; padding: 10px 24px; border: 0; border-radius: 9px; background: #e8a84c; color: #12100d; font-weight: 650; cursor: pointer; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="logo">N</div>
+    <h1>Nika</h1>
+    <div id="loading">
+      <p>正在启动你的个人助理…</p>
+      <div class="spinner"></div>
+    </div>
+    <div id="error">
+      <p id="message"></p>
+      <pre id="details"></pre>
+      <button id="retry" type="button">重新启动</button>
+    </div>
+  </main>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const error = params.get('error');
+    if (error) {
+      document.querySelector('#loading').style.display = 'none';
+      document.querySelector('#error').classList.add('visible');
+      document.querySelector('#message').textContent = error;
+      document.querySelector('#details').textContent = params.get('details') || '';
+      document.querySelector('#retry').addEventListener('click', () => window.nikaDesktop.restart());
+    }
+  </script>
+</body>
+</html>

@@ -17,6 +17,7 @@ from .attachments import (
     AttachmentStore,
     probe_image_dimensions,
 )
+from .context_meter import CONTEXT_METERS
 from .contracts import (
     ApprovalScope,
     ControlAction,
@@ -57,6 +58,7 @@ from .progress import (
     build_approval_brief,
     latest_turn_telemetry,
     specialist_label,
+    telemetry_from_traces,
 )
 from .tools import NikaToolRuntime
 
@@ -160,6 +162,19 @@ def _decision_validation_error(
             "error": "invalid_approval_scope",
         }
     return None
+
+
+def _is_watch_delivery(task: TaskRecord) -> bool:
+    return task.thread_key.startswith(("cron:", "watch:")) or bool(
+        task.watch_id
+    )
+
+
+def _is_feishu_target(target: ReplyTarget | None) -> bool:
+    return target is not None and target.kind in (
+        ReplyKind.FEISHU_CARD,
+        ReplyKind.FEISHU_COMMENT,
+    )
 
 
 class TaskDeliveryOwner:
@@ -298,26 +313,64 @@ class TaskDeliveryOwner:
             if ev_kind == "need_decision"
             else ApprovalBrief()
         )
-        telemetry = await latest_turn_telemetry(
-            self._deps.store,
-            task.session_id,
-            elapsed_ms=self._bridge_elapsed_ms(),
+        telemetry, ttft_ms = await self._final_telemetry(task)
+        context_snap = CONTEXT_METERS.snapshot_cached(
+            task.session_id, specialist=str(task.specialist)
         )
+        payload: dict[str, Any] = {
+            "text": text,
+            "final_message_id": message.final_message_id,
+            "alert_reason": alert_reason,
+            "approval_id": task.task_id,
+            "approval_brief": brief.as_payload(),
+            "telemetry": telemetry,
+            "context": context_snap,
+        }
+        if ttft_ms is not None:
+            payload["ttft_ms"] = ttft_ms
         await self._deps.event_bus.emit(
             thread_key=task.thread_key,
             task_id=task.task_id,
             session_id=task.session_id,
             specialist=str(task.specialist),
             kind=ev_kind,
-            payload={
-                "text": text,
-                "final_message_id": message.final_message_id,
-                "alert_reason": alert_reason,
-                "approval_id": task.task_id,
-                "approval_brief": brief.as_payload(),
-                "telemetry": telemetry,
-            },
+            payload=payload,
         )
+
+    async def _final_telemetry(
+        self, task: TaskRecord
+    ) -> tuple[str, float | None]:
+        from nextloop import TurnTrace, project_traces
+
+        loader = getattr(self._deps.store, "load_recovery", None)
+        if loader is None:
+            loader = self._deps.store.load_surface
+        try:
+            events = await loader(task.session_id)
+            traces = project_traces(events)
+        except Exception:  # noqa: BLE001
+            logger.debug("Turn telemetry unavailable", exc_info=True)
+            return "", None
+        CONTEXT_METERS.fold_events(task.session_id, events)
+        telemetry = telemetry_from_traces(
+            traces, elapsed_ms=self._bridge_elapsed_ms()
+        )
+        turn = max(
+            (t.turn for t in traces if isinstance(t, TurnTrace)), default=0
+        )
+        _step_ms, ttft_ms = (
+            CONTEXT_METERS.ttft_for(task.session_id, turn, 1)
+            if turn > 0
+            else (None, None)
+        )
+        if ttft_ms is None:
+            return telemetry, None
+        label = f"首字 {ttft_ms / 1000:.1f}s"
+        if telemetry.startswith("🐾 "):
+            return f"🐾 {label} · {telemetry[2:]}", ttft_ms
+        if telemetry:
+            return f"🐾 {label} · {telemetry}", ttft_ms
+        return f"🐾 {label}", ttft_ms
 
     async def _emit_child_report(self, task: TaskRecord, text: str) -> None:
         if self._deps.event_bus is None:
@@ -344,21 +397,21 @@ class TaskDeliveryOwner:
         text: str,
         alert_reason: str,
         orchestrated_child: bool,
-    ) -> None:
+    ) -> str:
         if orchestrated_child:
             await self._emit_child_report(task, text)
             if task.report_status == ReportStatus.NEED_DECISION:
                 await self._emit_final_event(
                     task, message, text=text, alert_reason=alert_reason
                 )
-            return
+            return text
         handed_over = task.report_status in (
             ReportStatus.HANDOFF,
             ReportStatus.DISPATCHED,
         )
         if task.kind == TaskKind.CONSULT:
             await self._emit_child_report(task, text)
-            return
+            return text
         if (
             task.specialist == SpecialistId.MAIN
             and task.report_status == ReportStatus.HANDOFF
@@ -368,10 +421,30 @@ class TaskDeliveryOwner:
                 task, f"↪ 转交 `{task.handoff_target}`：{text}", alert_reason
             )
         elif not handed_over:
-            await self._send_external(task, text, alert_reason)
+            web_text = text
+            external_ok = True
+            try:
+                await self._send_external(task, text, alert_reason)
+            except Exception as exc:  # noqa: BLE001
+                if not _is_watch_delivery(task):
+                    raise
+                external_ok = False
+                logger.warning(
+                    "Watch Feishu delivery failed for %s, "
+                    "falling back to Web: %s",
+                    task.task_id,
+                    exc,
+                )
+                web_text = f"{text}\n\n（飞书推送暂时失败，请在此查看）"
             await self._emit_final_event(
-                task, message, text=text, alert_reason=alert_reason
+                task, message, text=web_text, alert_reason=alert_reason
             )
+            if external_ok and _is_feishu_target(task.reply_target):
+                await self._deps.ledger.mark_thread_read_current(
+                    task.thread_key
+                )
+            return web_text
+        return text
 
     def _settle_policy(
         self, task: TaskRecord, *, orchestrated_child: bool
@@ -408,7 +481,7 @@ class TaskDeliveryOwner:
         )
         if not child and latest.kind != TaskKind.CONSULT:
             text = await self._publish_outbound(latest, text)
-        await self._deliver_output(
+        text = await self._deliver_output(
             latest,
             message,
             text=text,
@@ -449,6 +522,10 @@ class TaskDeliveryOwner:
                 logger.warning("Failed to emit task error event: %s", exc)
         if self._task.kind != TaskKind.CONSULT:
             await self._send_external(self._task, text, "failed", failure=True)
+            if _is_feishu_target(self._task.reply_target):
+                await self._deps.ledger.mark_thread_read_current(
+                    self._task.thread_key
+                )
 
     async def _resolve_card_decision(
         self, task: TaskRecord, *, failure: bool
