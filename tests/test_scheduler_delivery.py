@@ -3454,3 +3454,55 @@ async def test_user_steer_into_running_specialist_is_tagged_as_boss(
             for _, content in call
         )
         assert "[来自 牢大（本人插话，优先响应）]" in all_text
+
+
+async def test_watch_feishu_push_timeout_degrades_to_web_final(
+    tmp_path: Path,
+) -> None:
+    from support import StaticModelProvider
+
+    class _TimeoutFeishuTransport:
+        async def send_card(self, dest: str, text: str) -> None:
+            raise TimeoutError(f"feishu gateway timeout for {dest}")
+
+    provider = StaticModelProvider()
+    async with _round10b_stack(tmp_path, provider=provider) as stack:
+        stack.sched._deps.feishu_transport = _TimeoutFeishuTransport()
+        ledger = stack.ledger
+        bus = stack.sched._deps.event_bus
+        assert bus is not None
+        task = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="watch:w_push75:wake:1",
+                origin_call_id=None,
+                thread_key="watch:w_push75",
+                kind=TaskKind.INGRESS,
+                specialist="main",
+                depth=0,
+                prompt="盯盘汇报",
+                reply_target=ReplyTarget(
+                    kind=ReplyKind.FEISHU_CARD,
+                    channel_id="oc_home",
+                    chat_id="oc_home",
+                ),
+            )
+        )
+        await ledger._run_write(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET watch_id = ? WHERE task_id = ?",
+                ("w_push75", task.task_id),
+            )
+        )
+        await stack.sched.launch_watch_task(task)
+        await asyncio.wait_for(stack.sched.drain(), timeout=5)
+
+        settled = await ledger.get_task(task.task_id)
+        assert settled is not None and settled.status == TaskStatus.DONE
+        evs = await ledger.list_output_events("watch:w_push75")
+        finals = [e for e in evs if e.kind == "final"]
+        errors = [e for e in evs if e.kind == "error"]
+        assert not errors
+        assert len(finals) == 1
+        assert finals[0].payload["text"].strip()
+        assert "飞书推送暂时失败" in finals[0].payload["text"]

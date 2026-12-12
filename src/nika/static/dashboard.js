@@ -158,6 +158,7 @@ export class DashboardController {
     this.abortCtrl = null;
     this.imExpanded = false;
     this.imStatus = null;
+    this.targetPending = new Set();
     this.notifyCardEl = null;
     this.notifySummaryEl = null;
     this.notifyCountsEl = null;
@@ -841,6 +842,10 @@ export class DashboardController {
   }
 
   async changeWatchTarget(w, select, hintEl) {
+    const watchId = String(w?.watch_id || '');
+    if (!watchId || this.targetPending.has(watchId)) {
+      return;
+    }
     const prev = watchTargetValue(w);
     const next = select.value === 'feishu_dm' ? 'feishu_dm' : 'web';
     if (prev === next) {
@@ -855,6 +860,7 @@ export class DashboardController {
     hintEl.textContent = this.watchTargetHintText(w);
     hintEl.classList.toggle('hidden', !hintEl.textContent);
     this.syncNotifySummary();
+    this.targetPending.add(watchId);
     select.disabled = true;
     try {
       const r = await this.hooks.api(
@@ -897,7 +903,16 @@ export class DashboardController {
       this.hooks.notify?.(`更新投递渠道失败：${err?.message || err}`);
     } finally {
       if (live._targetSeq === seq) {
+        this.targetPending.delete(watchId);
         select.disabled = false;
+        const selects =
+          this.watchListEl?.querySelectorAll?.('.dash-watch-target') || [];
+        for (const el of selects) {
+          if (el.dataset?.watchId === watchId) {
+            el.disabled = false;
+            el.value = watchTargetValue(live);
+          }
+        }
       }
     }
   }
@@ -1028,6 +1043,8 @@ export class DashboardController {
       opt.value = val;
       targetSel.appendChild(opt);
     }
+    targetSel.dataset.watchId = String(w.watch_id || '');
+    targetSel.disabled = this.targetPending.has(targetSel.dataset.watchId);
     targetSel.value = watchTargetValue(w);
     const hintEl = this.el(
       'div',

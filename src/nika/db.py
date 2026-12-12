@@ -1609,8 +1609,9 @@ class NikaLedger:
         status = str(agent_row["status"])
         if status == "need_decision":
             self._conn.execute(
-                "UPDATE tasks SET status = ?, pending_approval_scope = '', "
-                "updated_at = ? WHERE task_id = ? AND status = 'need_decision'",
+                "UPDATE tasks SET status = ?, report_status = NULL, "
+                "pending_approval_scope = '', updated_at = ? "
+                "WHERE task_id = ? AND status = 'need_decision'",
                 (TaskStatus.DONE.value, now, str(agent_row["task_id"])),
             )
         created = self._insert_ingress_locked(
@@ -2529,6 +2530,12 @@ class NikaLedger:
         now = utc_now()
         with self._write_tx() as conn:
             task = self._require_task_locked(task_id)
+            if task.status not in (
+                TaskStatus.RUNNING,
+                TaskStatus.QUEUED,
+                TaskStatus.NEED_DECISION,
+            ):
+                return task
             next_status = _SETTLE_STATUS.get(
                 task.report_status, TaskStatus.DONE
             )

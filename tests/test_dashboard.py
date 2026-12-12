@@ -1683,3 +1683,62 @@ async def test_dashboard_watch_notify_real_chromium_focus_and_mobile(
             chromium.wait(timeout=5)
         server.should_exit = True
         await asyncio.wait_for(serve_task, timeout=5)
+
+
+def test_dashboard_inflight_target_patch_stays_locked_across_rerender() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "let patchCalls = 0;\n"
+        "let releasePatch;\n"
+        "const api = (url, opt = {}) => {\n"
+        "  if (opt.method === 'PATCH') {\n"
+        "    patchCalls += 1;\n"
+        "    return new Promise((res) => {\n"
+        "      releasePatch = () => res({\n"
+        "        ok: true,\n"
+        "        json: async () => ({ ok: true, watch: { target_source: 'feishu_dm' } }),\n"
+        "      });\n"
+        "    });\n"
+        "  }\n"
+        "  return Promise.resolve({ ok: true, json: async () => ({}) });\n"
+        "};\n"
+        "const dash = new DashboardController(fakeDoc, { api });\n"
+        "dash.opened = true;\n"
+        "dash.tab = 'watches';\n"
+        "dash.imStatus = { enabled: true, connected: true, home: 'oc_home' };\n"
+        "dash.watches = [{\n"
+        "  watch_id: 'w_lock', name: '盯盘A', kind: 'watch', state: 'active',\n"
+        "  target_source: 'web', wake_spec: {}, match_expr: '', until_expr: '',\n"
+        "  cursor: {}, work_keys: {}, standing_notes: [],\n"
+        "}];\n"
+        "dash.data = { overview: {}, tasks: [], usage: {}, watches: [] };\n"
+        "dash.renderBody();\n"
+        "const findSel = () => dash.watchListEl.querySelectorAll('.dash-watch-target')[0];\n"
+        "const sel1 = findSel();\n"
+        "sel1.value = 'feishu_dm';\n"
+        "const p = dash.changeWatchTarget(\n"
+        "  dash.watches[0], sel1, fakeDoc.createElement('div'),\n"
+        ");\n"
+        "const disabledBefore = sel1.disabled;\n"
+        "// 30s poll re-render while PATCH is still in flight.\n"
+        "dash.renderBody();\n"
+        "const sel2 = findSel();\n"
+        "const rebuilt = sel2 !== sel1;\n"
+        "const disabledDuringPoll = sel2.disabled;\n"
+        "sel2.value = 'web';\n"
+        "void dash.changeWatchTarget(dash.watches[0], sel2, fakeDoc.createElement('div'));\n"
+        "const callsWhilePending = patchCalls;\n"
+        "releasePatch();\n"
+        "await p;\n"
+        "const disabledAfter = sel2.disabled;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  disabledBefore: Boolean(disabledBefore), rebuilt,\n"
+        "  disabledDuringPoll: Boolean(disabledDuringPoll), callsWhilePending,\n"
+        "  disabledAfter: Boolean(disabledAfter),\n"
+        "}));"
+    )
+    assert out["disabledBefore"] is True
+    assert out["rebuilt"] is True
+    assert out["disabledDuringPoll"] is True
+    assert out["callsWhilePending"] == 1
+    assert out["disabledAfter"] is False
