@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -229,7 +230,13 @@ class TaskDeliveryOwner:
         )
 
     async def _send_feishu_media(
-        self, target: ReplyTarget, path: Path, data: bytes, mime: str
+        self,
+        target: ReplyTarget,
+        path: Path,
+        data: bytes,
+        mime: str,
+        *,
+        attachment_id: str = "",
     ) -> None:
         if self._offline:
             return
@@ -237,10 +244,31 @@ class TaskDeliveryOwner:
         if not isinstance(tx, OutboundMediaTransport):
             return
         dest = _reply_dest(target)
-        if is_native_feishu_image(path.name, mime):
-            await tx.send_image(dest, data, path.name)
-        else:
-            await tx.send_file(dest, data, path.name, mime)
+        digest = hashlib.sha256(data).hexdigest()[:16]
+        msg_id = self._final_message_id or "pending"
+        meta_json = json.dumps(
+            {
+                "attachment_id": attachment_id,
+                "filename": path.name,
+                "mime": mime,
+            },
+            ensure_ascii=False,
+        )
+
+        async def _send_one(_key: str) -> str:
+            if is_native_feishu_image(path.name, mime):
+                return await tx.send_image(dest, data, path.name)
+            return await tx.send_file(dest, data, path.name, mime)
+
+        media_key = f"feishu_media:{self._task.task_id}:{msg_id}:{digest}"
+        await self._send_via_outbox(
+            self._task,
+            idempotency_key=media_key,
+            target=target,
+            chunk_index=-1,
+            text=meta_json,
+            send_fn=_send_one,
+        )
 
     async def _publish_outbound(self, task: TaskRecord, text: str) -> str:
         store = self._deps.attachments
@@ -292,7 +320,13 @@ class TaskDeliveryOwner:
             )
             if is_card and target is not None:
                 try:
-                    await self._send_feishu_media(target, path, data, mime)
+                    await self._send_feishu_media(
+                        target,
+                        path,
+                        data,
+                        mime,
+                        attachment_id=ref.attachment_id,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Outbound Feishu media failed for %s: %s", path, exc
@@ -774,17 +808,44 @@ class TaskDeliveryOwner:
             return rec.external_id
         if self._offline:
             return ""
+        claim = await self._deps.ledger.claim_outbox_intent(rec.outbox_id)
+        if not claim:
+            fresh = await self._deps.ledger.get_outbox_intent(
+                rec.idempotency_key
+            )
+            if fresh is not None and fresh.status in (
+                "sent",
+                "acked",
+                "superseded",
+            ):
+                if (
+                    chunk_index == 0
+                    and fresh.external_id
+                    and target.kind == ReplyKind.FEISHU_CARD
+                ):
+                    await self._deps.ledger.set_live_card_id(
+                        task.task_id, fresh.external_id
+                    )
+                return fresh.external_id
+            return ""
         try:
             ext_id = await send_fn(rec.idempotency_key)
         except Exception as exc:
             await self._deps.ledger.mark_outbox_attempt_failed(
-                rec.outbox_id, str(exc)
+                rec.outbox_id, str(exc), claim=claim
             )
             if self._deps.on_outbox_retry is not None:
                 self._deps.on_outbox_retry()
             raise
+        except BaseException:
+            await asyncio.shield(
+                self._deps.ledger.release_outbox_claim(
+                    rec.outbox_id, claim=claim
+                )
+            )
+            raise
         await self._deps.ledger.mark_outbox_sent(
-            rec.outbox_id, external_id=ext_id or ""
+            rec.outbox_id, external_id=ext_id or "", claim=claim
         )
         if (
             chunk_index == 0
@@ -891,13 +952,10 @@ class TaskDeliveryOwner:
         )
         dest = _reply_dest(target)
         for idx, extra in enumerate(chunks[1:], 1):
-            await self._send_via_outbox(
-                task,
-                idempotency_key=intents[idx].idempotency_key,
-                target=target,
-                chunk_index=idx,
-                text=extra,
-                send_fn=lambda key, chunk=extra: self._send_card_dest(
+            async def _send_extra(
+                key: str, chunk: str = extra
+            ) -> str:
+                return await self._send_card_dest(
                     dest,
                     chunk,
                     task,
@@ -905,7 +963,15 @@ class TaskDeliveryOwner:
                     "",
                     "",
                     idempotency_key=key,
-                ),
+                )
+
+            await self._send_via_outbox(
+                task,
+                idempotency_key=intents[idx].idempotency_key,
+                target=target,
+                chunk_index=idx,
+                text=extra,
+                send_fn=_send_extra,
                 intent=intents[idx],
             )
 
@@ -930,7 +996,7 @@ class TaskDeliveryOwner:
             chunk_state = state if first else CardState.FINAL
             chunk_approval = approval_id if first else ""
             chunk_footer = head_footer if first else ""
-            card_id = task.live_card_id if first else ""
+            card_id = (task.live_card_id or "") if first else ""
 
             async def _send_one(
                 key: str,

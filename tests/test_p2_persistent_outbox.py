@@ -3314,3 +3314,452 @@ async def test_pre_settle_crash_redeliver_preserves_persisted_footer(
             await sched.close()
     finally:
         await storage.close()
+
+
+async def test_pocket_callback_outbox_retry_settles_blocked_task(
+    tmp_path: Path,
+) -> None:
+    """PR #99 R1 P1: deferred Pocket retry must close BLOCKED -> DONE."""
+    from nika.delivery import PocketCallbackNotice
+
+    storage = build_ledger_store(tmp_path / "pocket_retry.db")
+    fail_first = True
+    notices: list[PocketCallbackNotice] = []
+
+    async def _sender(notice: PocketCallbackNotice) -> None:
+        nonlocal fail_first
+        if fail_first:
+            fail_first = False
+            raise ConnectionError("pocket 502")
+        notices.append(notice)
+
+    target = ReplyTarget(
+        kind=ReplyKind.POCKET_CALLBACK,
+        callback_url="https://pocket.example/cb",
+        callback_token="tok",
+        notify_channel_id="oc_1",
+    )
+    deps = make_scheduler_deps(
+        storage,
+        StaticModelProvider(),
+        NikaToolRuntime(),
+        pocket_callback_sender=_sender,
+    )
+    sched = NikaScheduler(deps)
+    try:
+        tk = "pocket:delivery:cb_retry"
+        tid = await sched.ingest(
+            IngressEnvelope("pk_r1", "pocket", tk, "do work", target)
+        )
+        from contextlib import suppress
+
+        with suppress(ConnectionError):
+            await sched.drain()
+        t1 = await storage.ledger.get_task(tid)
+        assert t1 is not None and t1.status == TaskStatus.BLOCKED
+        assert not t1.final_message_id
+
+        await sched._drain_pending_outbox()
+        t2 = await storage.ledger.get_task(tid)
+        assert len(notices) == 1
+        assert t2 is not None and t2.status == TaskStatus.DONE
+        assert t2.final_message_id
+        rows = storage.ledger._conn.execute(
+            "SELECT status FROM delivery_outbox WHERE task_id = ?", (tid,)
+        ).fetchall()
+        assert [r[0] for r in rows] == ["acked"]
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_outbox_atomic_claim_prevents_concurrent_double_send(
+    tmp_path: Path,
+) -> None:
+    """PR #99 R1 P1: claim_outbox_intent serializes online vs drain sends."""
+    from nika.delivery import PocketCallbackNotice
+
+    storage = build_ledger_store(tmp_path / "claim_race.db")
+    sends: list[str] = []
+    gate = asyncio.Event()
+
+    async def _sender(notice: PocketCallbackNotice) -> None:
+        sends.append(notice.text)
+        await gate.wait()
+
+    target = ReplyTarget(
+        kind=ReplyKind.POCKET_CALLBACK,
+        callback_url="https://pocket.example/cb",
+        callback_token="tok",
+        notify_channel_id="oc_1",
+    )
+    deps = make_scheduler_deps(
+        storage,
+        StaticModelProvider(),
+        NikaToolRuntime(),
+        pocket_callback_sender=_sender,
+    )
+    sched = NikaScheduler(deps)
+    try:
+        tk = "pocket:delivery:claim_race"
+        dec = await storage.ledger.accept_ingress(
+            IngressEnvelope("cr_1", "pocket", tk, "work", target)
+        )
+        task = dec.task
+        assert task is not None
+        await storage.ledger.mark_task_running(task.task_id)
+        key = f"pocket:{task.task_id}:fm_race"
+        await storage.ledger.ensure_outbox_intent(
+            thread_key=tk,
+            task_id=task.task_id,
+            kind="final",
+            idempotency_key=key,
+            reply_target=target,
+            chunk_index=0,
+            text="hello",
+            alert_reason="done",
+        )
+        owner = TaskDeliveryOwner(task, deps)
+        owner._final_message_id = "fm_race"
+        owner._outbox_kind = "final"
+        t_bg = asyncio.create_task(sched._drain_pending_outbox())
+        await asyncio.sleep(0.01)
+        t_live = asyncio.create_task(
+            owner._send_external(task, "hello", "done")
+        )
+        await asyncio.sleep(0.02)
+        gate.set()
+        await asyncio.gather(t_bg, t_live)
+        assert sends == ["hello"]
+
+        # Crash reclaim resets stranded claimed_at back to pending.
+        await storage.ledger.ensure_outbox_intent(
+            thread_key=tk,
+            task_id=task.task_id,
+            kind="final",
+            idempotency_key=f"{key}_2",
+            reply_target=target,
+            chunk_index=0,
+            text="second",
+            alert_reason="done",
+        )
+        rec2 = await storage.ledger.get_outbox_intent(f"{key}_2")
+        assert rec2 is not None
+        assert await storage.ledger.claim_outbox_intent(rec2.outbox_id)
+        assert await storage.ledger.list_pending_outbox() == ()
+        assert await storage.ledger.clear_stale_outbox_claims() == 1
+        assert len(await storage.ledger.list_pending_outbox()) == 1
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_approval_snapshot_redacts_secrets_before_truncation(
+    tmp_path: Path,
+) -> None:
+    """PR #99 R1 P1: approval items/snapshots redact secrets before slicing."""
+    from nika.progress import (
+        ApprovalBrief,
+        _format_approval_call,
+        encode_waiting_approval,
+        summarize_tool_args,
+    )
+
+    ghp = "ghp_" + "a1B2" * 6
+    sk = "sk-" + "Xy9" * 10
+    long_secret = "prefix " + ghp + (" " + sk) * 4
+    bash_args = json.dumps(
+        {"command": f"curl -H 'Authorization: Bearer {ghp}' https://x.test"}
+    )
+    out_bash = _format_approval_call("bash", bash_args)
+    assert ghp not in out_bash and "[REDACTED]" in out_bash
+    push_args = json.dumps(
+        {"repo_path": f"https://u:{ghp}@github.com/o/r.git", "branch": sk}
+    )
+    out_push = _format_approval_call("git_host_push", push_args)
+    assert ghp not in out_push and sk not in out_push
+    out_raw = summarize_tool_args("bash", f"not-json {long_secret}", limit=80)
+    assert ghp not in out_raw and sk not in out_raw
+    assert len(out_raw) <= 84
+
+    snap = encode_waiting_approval(
+        ApprovalBrief(
+            scope=sk,
+            items=(out_bash, f"token={sk}"),
+            detail=f"Authorization: Bearer {ghp}",
+        ),
+        requested_at="2026-12-12T00:00:00+00:00",
+    )
+    assert ghp not in snap and sk not in snap
+    assert "[REDACTED]" in snap
+    brief = approval_brief_from_snapshot(snap)
+    assert brief is not None
+    assert ghp not in json.dumps(brief.as_payload())
+    assert ghp not in brief.render_markdown()
+    del tmp_path
+
+
+async def test_failed_task_final_outbox_superseded_not_sent_as_final(
+    tmp_path: Path,
+) -> None:
+    """PR #99 R1 P2: FAILED/INTERRUPTED tasks never drain final cards."""
+    tx = RecordedFeishuTransport()
+    storage = build_ledger_store(tmp_path / "failed_drain.db")
+    deps = make_scheduler_deps(
+        storage, StaticModelProvider(), NikaToolRuntime(), feishu_transport=tx
+    )
+    sched = NikaScheduler(deps)
+    try:
+        tk = "feishu:dm:oc_failed_drain"
+        dec = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                "fd_1",
+                "feishu_dm",
+                tk,
+                "work",
+                ReplyTarget(ReplyKind.FEISHU_CARD, "oc_failed_drain"),
+            )
+        )
+        task = dec.task
+        assert task is not None
+        await storage.ledger.mark_task_running(task.task_id)
+        await storage.ledger.ensure_outbox_intent(
+            thread_key=tk,
+            task_id=task.task_id,
+            kind="final",
+            idempotency_key=f"feishu:{task.task_id}:fm_x:0",
+            reply_target=task.reply_target,
+            chunk_index=0,
+            text="partial final",
+        )
+        await storage.ledger.set_task_status(task.task_id, TaskStatus.FAILED)
+        await sched._drain_pending_outbox()
+        assert tx.created_cards == [] and tx.action_card_states == []
+        rec = await storage.ledger.get_outbox_intent(
+            f"feishu:{task.task_id}:fm_x:0"
+        )
+        assert rec is not None and rec.status == "superseded"
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_outbox_gc_retains_recent_and_prunes_old_acked_superseded(
+    tmp_path: Path,
+) -> None:
+    """PR #99 R1 P2: bounded 7d GC via ledger and maintenance housekeeping."""
+    from datetime import UTC, datetime, timedelta
+
+    from nika.attachments import AttachmentStore
+    from nika.config import load_nika_config
+    from nika.daemon.maintenance import _ServeMaintenance
+
+    storage = build_ledger_store(tmp_path / "gc.db")
+    ledger = storage.ledger
+    try:
+        tk = "web:gc"
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                "gc_1", "web", tk, "work", ReplyTarget(ReplyKind.WEB_ONLY)
+            )
+        )
+        task = dec.task
+        assert task is not None
+        for idx, st in enumerate(("acked", "superseded", "acked", "sent")):
+            key = f"gc:{idx}"
+            await ledger.ensure_outbox_intent(
+                thread_key=tk,
+                task_id=task.task_id,
+                kind="final",
+                idempotency_key=key,
+                reply_target=RT_CARD,
+                chunk_index=0,
+                text=f"row {idx}",
+            )
+            ledger._conn.execute(
+                "UPDATE delivery_outbox SET status = ? "
+                "WHERE idempotency_key = ?",
+                (st, key),
+            )
+        old = (datetime.now(UTC) - timedelta(days=8)).isoformat()
+        ledger._conn.execute(
+            "UPDATE delivery_outbox SET updated_at = ? "
+            "WHERE idempotency_key IN ('gc:0', 'gc:1', 'gc:3')",
+            (old,),
+        )
+        ledger._conn.commit()
+        assert await ledger.cleanup_outbox_history(retention_days=7) == 2
+        left = {
+            r[0]
+            for r in ledger._conn.execute(
+                "SELECT idempotency_key FROM delivery_outbox"
+            ).fetchall()
+        }
+        assert left == {"gc:2", "gc:3"}
+
+        # Maintenance poll invokes GC during housekeeping.
+        ledger._conn.execute(
+            "UPDATE delivery_outbox SET updated_at = ? "
+            "WHERE idempotency_key = 'gc:2'",
+            (old,),
+        )
+        ledger._conn.commit()
+        cfg_path = tmp_path / "cfg.toml"
+        cfg_path.write_text(
+            f'[runtime]\nhome_dir = "{tmp_path}"\n'
+            "[providers.primary]\nprotocol = 'openai'\n"
+            "base_url = 'http://127.0.0.1:9/v1'\napi_key = 'test'\n",
+            encoding="utf-8",
+        )
+        cfg = load_nika_config(cfg_path)
+
+        async def _noop_purge(*_a: Any, **_kw: Any) -> list[str]:
+            return []
+
+        maint = _ServeMaintenance(
+            cfg=cfg,
+            ledger=ledger,
+            store=storage.store,
+            attachments=AttachmentStore(tmp_path / "atts"),
+            dreaming=None,
+            purge_threads=_noop_purge,
+        )
+        await maint.poll()
+        assert left - {"gc:2"} == {
+            r[0]
+            for r in ledger._conn.execute(
+                "SELECT idempotency_key FROM delivery_outbox"
+            ).fetchall()
+        }
+    finally:
+        await storage.close()
+
+
+async def test_outbound_feishu_media_outbox_skips_already_sent_on_redeliver(
+    tmp_path: Path,
+) -> None:
+    """PR #99 R1 P2: media intents dedupe crash redelivery & drain retries."""
+    from nextloop import FinalMessage
+
+    from nika.attachments import AttachmentStore
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    png = out_dir / "chart.png"
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
+        b"\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+        b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01"
+        b"\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    png.write_bytes(png_bytes)
+    storage = build_ledger_store(tmp_path / "media.db")
+    tx = RecordedFeishuTransport()
+    deps = make_scheduler_deps(
+        storage, StaticModelProvider(), NikaToolRuntime(), feishu_transport=tx
+    )
+    deps.attachments = AttachmentStore(tmp_path / "atts")
+    deps.outbound_roots = (out_dir,)
+    sched = NikaScheduler(deps)
+    try:
+        tk = "feishu:dm:oc_media"
+        dec = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                "md_1",
+                "feishu_dm",
+                tk,
+                "plot",
+                ReplyTarget(ReplyKind.FEISHU_CARD, "oc_media"),
+            )
+        )
+        task = dec.task
+        assert task is not None
+        await storage.ledger.mark_task_running(task.task_id)
+        msg = FinalMessage(
+            content=f"see ![chart]({png})",
+            final_message_id="fm_media_1",
+            session_id=task.session_id,
+            turn=1,
+            step=1,
+        )
+        # First publish sends the image once; simulate crash before settle.
+        owner1 = TaskDeliveryOwner(task, deps)
+        owner1._final_message_id = msg.final_message_id
+        rewritten = await owner1._publish_outbound(task, msg.content)
+        assert "/api/attachments/" in rewritten
+        assert len(tx.sent_images) == 1
+
+        # Redelivery must skip the already-sent media intent.
+        owner2 = TaskDeliveryOwner(task, deps)
+        owner2._final_message_id = msg.final_message_id
+        await owner2._publish_outbound(task, msg.content)
+        assert len(tx.sent_images) == 1
+
+        # A second file deferred to outbox can be resent from AttachmentStore.
+        report = out_dir / "report.txt"
+        report.write_bytes(b"report-body")
+        orig_send_file = tx.send_file
+        calls = 0
+
+        async def _fail_file(*a: Any, **kw: Any) -> str:
+            nonlocal calls
+            calls += 1
+            raise ConnectionError("media upload timeout")
+
+        tx.send_file = _fail_file  # type: ignore[method-assign]
+        owner3 = TaskDeliveryOwner(task, deps)
+        owner3._final_message_id = "fm_media_2"
+        await owner3._publish_outbound(task, f"[report]({report})")
+        assert calls == 1 and tx.sent_files == []
+        tx.send_file = orig_send_file  # type: ignore[method-assign]
+        await sched._drain_pending_outbox()
+        assert len(tx.sent_files) == 1
+        assert tx.sent_files[0][2] == b"report-body"
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_stale_outbox_claim_token_cannot_clobber_new_holder(
+    tmp_path: Path,
+) -> None:
+    from support import build_ledger_store
+
+    from nika.contracts import ReplyKind, ReplyTarget
+
+    storage = build_ledger_store(tmp_path / "fence.db")
+    ledger = storage.ledger
+    try:
+        rec = await ledger.ensure_outbox_intent(
+            thread_key="web:fence",
+            task_id="t_fence",
+            kind="final",
+            idempotency_key="fence:k1",
+            reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, "oc_fence"),
+            chunk_index=0,
+            text="hello",
+        )
+        stale_claim = await ledger.claim_outbox_intent(
+            rec.outbox_id, stale_seconds=0.0
+        )
+        assert stale_claim
+        fresh_claim = await ledger.claim_outbox_intent(
+            rec.outbox_id, stale_seconds=-1.0
+        )
+        assert fresh_claim and fresh_claim != stale_claim
+        assert not await ledger.release_outbox_claim(
+            rec.outbox_id, claim=stale_claim
+        )
+        assert not await ledger.mark_outbox_attempt_failed(
+            rec.outbox_id, "late error", claim=stale_claim
+        )
+        assert not await ledger.mark_outbox_sent(
+            rec.outbox_id, external_id="late", claim=stale_claim
+        )
+        cur = await ledger.get_outbox_intent("fence:k1")
+        assert cur is not None and cur.claimed_at == fresh_claim
+        assert await ledger.mark_outbox_sent(
+            rec.outbox_id, external_id="ok", claim=fresh_claim
+        )
+    finally:
+        await storage.close()

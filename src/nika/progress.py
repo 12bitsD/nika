@@ -23,6 +23,8 @@ from nextloop import (
     TurnTrace,
 )
 
+from .error_view import redact_display_text
+
 logger = logging.getLogger(__name__)
 
 _KEY_ARG_FIELDS = (
@@ -65,7 +67,7 @@ def format_duration_ms(ms: float | None) -> str:
 
 
 def _truncate(text: str, limit: int) -> str:
-    cleaned = " ".join(text.strip().split())
+    cleaned = " ".join(redact_display_text(text).strip().split())
     return f"{cleaned[:limit]}…" if len(cleaned) > limit else cleaned
 
 
@@ -316,21 +318,24 @@ class ApprovalBrief:
     data: dict[str, Any] = field(default_factory=dict)
 
     def render_markdown(self) -> str:
-        scope = f"（范围：`{self.scope}`）" if self.scope else ""
+        safe_scope = redact_display_text(self.scope)
+        scope = f"（范围：`{safe_scope}`）" if safe_scope else ""
         lines = [f"**⚠️ 待拍板操作**{scope}"]
-        lines.extend(f"- {item}" for item in self.items)
+        lines.extend(
+            f"- {redact_display_text(item)}" for item in self.items
+        )
         if self.expires_at:
             lines.append(f"- 过期时间：`{self.expires_at}`")
         if self.detail and not self.items:
-            lines.append(f"- 原因：{self.detail}")
+            lines.append(f"- 原因：{redact_display_text(self.detail)}")
         return "\n".join(lines)
 
     def as_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "scope": self.scope,
-            "items": list(self.items),
+            "scope": redact_display_text(self.scope),
+            "items": [redact_display_text(i) for i in self.items],
             "expires_at": self.expires_at,
-            "detail": self.detail,
+            "detail": redact_display_text(self.detail),
         }
         if self.kind != "approval":
             payload["kind"] = self.kind
@@ -344,13 +349,14 @@ def _format_approval_call(name: str, raw_args: str) -> str:
         parsed = json.loads(raw_args)
     except ValueError:
         parsed = None
+    safe_name = redact_display_text(name)
     if name == "git_host_push" and isinstance(parsed, Mapping):
-        repo = str(parsed.get("repo_path", ""))
-        remote = str(parsed.get("remote", "origin"))
-        branch = str(parsed.get("branch", "HEAD"))
+        repo = redact_display_text(str(parsed.get("repo_path", "")))[:160]
+        remote = redact_display_text(str(parsed.get("remote", "origin")))[:80]
+        branch = redact_display_text(str(parsed.get("branch", "HEAD")))[:80]
         return f"`git_host_push`：`{repo}` → `{remote}/{branch}`"
-    summary = summarize_tool_args(name, raw_args, limit=80)
-    return f"`{name}` {summary}".rstrip()
+    summary = summarize_tool_args(safe_name, raw_args, limit=80)
+    return f"`{safe_name}` {summary}".rstrip()
 
 
 def _decode_call(call: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -390,7 +396,7 @@ def _result_denial(payload: Mapping[str, Any]) -> tuple[str, str]:
     if "[NEED_DECISION]" not in text:
         return "", ""
     cid = str(msg.get("tool_call_id") or payload.get("tool_call_id") or "")
-    return cid, text.strip().splitlines()[0][:160]
+    return cid, redact_display_text(text.strip().splitlines()[0])[:160]
 
 
 def _collect_risky_calls(
@@ -479,10 +485,10 @@ def encode_waiting_approval(
     payload: dict[str, Any] = {
         "version": WAITING_APPROVAL_SNAPSHOT_VERSION,
         "requested_at": requested_at,
-        "scope": brief.scope,
-        "items": list(brief.items),
+        "scope": redact_display_text(brief.scope),
+        "items": [redact_display_text(i) for i in brief.items],
         "expires_at": brief.expires_at,
-        "detail": brief.detail,
+        "detail": redact_display_text(brief.detail),
         "kind": brief.kind,
         "data": dict(brief.data),
     }
@@ -650,7 +656,7 @@ def fallback_waiting_approval_snapshot(
     detail = ""
     if "[NEED_DECISION]" in summary:
         idx = summary.find("[NEED_DECISION]")
-        detail = summary[idx:].splitlines()[0][:160]
+        detail = redact_display_text(summary[idx:].splitlines()[0])[:160]
     brief = ApprovalBrief(scope=scope, detail=detail)
     return encode_waiting_approval(brief, requested_at=requested_at)
 
@@ -685,7 +691,7 @@ async def build_approval_brief(
     summary = str(getattr(task, "summary", "") or "")
     if not detail and "[NEED_DECISION]" in summary:
         idx = summary.find("[NEED_DECISION]")
-        detail = summary[idx:].splitlines()[0][:160]
+        detail = redact_display_text(summary[idx:].splitlines()[0])[:160]
     return ApprovalBrief(
         scope=scope,
         items=items or native_items,
