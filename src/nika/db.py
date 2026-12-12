@@ -11,6 +11,7 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import sqlite3
@@ -158,6 +159,7 @@ from .wish_mode import (
     is_wish_prompt,
     wish_requests_fix,
 )
+from .write_journal import JournalEntry
 
 _T = TypeVar("_T")
 
@@ -342,6 +344,46 @@ CREATE INDEX IF NOT EXISTS control_receipts_thread_idx
 
 CREATE TABLE IF NOT EXISTS tasks {_TASKS_TABLE_BODY};
 CREATE TABLE IF NOT EXISTS local_jobs {_LOCAL_JOBS_TABLE_BODY};
+CREATE TABLE IF NOT EXISTS file_checkpoints (
+    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    checkpoint_id TEXT NOT NULL UNIQUE,
+    thread_key    TEXT NOT NULL,
+    task_id       TEXT NOT NULL,
+    kind          TEXT NOT NULL DEFAULT 'turn',
+    prompt        TEXT NOT NULL DEFAULT '',
+    file_count    INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_file_checkpoints_thread
+    ON file_checkpoints(thread_key, seq DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_file_checkpoints_task
+    ON file_checkpoints(thread_key, task_id, kind);
+
+CREATE TABLE IF NOT EXISTS checkpoint_blobs (
+    sha256 TEXT PRIMARY KEY,
+    data   BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS checkpoint_entries (
+    checkpoint_id TEXT NOT NULL,
+    path          TEXT NOT NULL,
+    before_hash   TEXT NOT NULL,
+    after_hash    TEXT NOT NULL,
+    PRIMARY KEY (checkpoint_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_checkpoint_entries_cp
+    ON checkpoint_entries(checkpoint_id);
+
+CREATE TABLE IF NOT EXISTS rewind_backups (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    backup_id   TEXT NOT NULL UNIQUE,
+    thread_key  TEXT NOT NULL,
+    anchor_task_id TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rewind_backups_thread
+    ON rewind_backups(thread_key, seq DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_consult_call_idx
     ON tasks(parent_task_id, origin_call_id) WHERE kind = 'consult';
 CREATE INDEX IF NOT EXISTS tasks_session_idx ON tasks(session_id);
@@ -1814,6 +1856,134 @@ class NikaLedger:
                 "WHERE status = 'running' ORDER BY created_at ASC"
             ).fetchall()
             return tuple(dict(row) for row in rows)
+
+        return await self._read_fast(_read)
+
+    @staticmethod
+    def _checkpoint_prompt_locked(
+        conn: sqlite3.Connection, task_id: str
+    ) -> str:
+        row = conn.execute(
+            "SELECT prompt, parent_task_id FROM tasks WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        seen: set[str] = set()
+        while (
+            row is not None
+            and row["parent_task_id"] is not None
+            and str(row["parent_task_id"]) not in seen
+        ):
+            seen.add(str(row["parent_task_id"]))
+            parent = conn.execute(
+                "SELECT prompt, parent_task_id FROM tasks WHERE task_id = ?",
+                (str(row["parent_task_id"]),),
+            ).fetchone()
+            if parent is None:
+                break
+            row = parent
+        if row is None:
+            return ""
+        first = next(
+            (
+                ln.strip()
+                for ln in str(row["prompt"] or "").splitlines()
+                if ln.strip() and not ln.strip().startswith("[")
+            ),
+            "",
+        )
+        return first[:120]
+
+    async def archive_checkpoint(
+        self,
+        *,
+        thread_key: str,
+        task_id: str,
+        entries: Sequence[JournalEntry],
+        keep: int = 50,
+    ) -> None:
+        """Persist one task file snapshot and prune old thread anchors."""
+
+        def _write(conn: sqlite3.Connection) -> None:
+            cp_id = f"cp_{task_id}"
+            prompt = self._checkpoint_prompt_locked(conn, task_id)
+            conn.execute(
+                "INSERT OR REPLACE INTO file_checkpoints("
+                "checkpoint_id, thread_key, task_id, kind, prompt, "
+                "file_count, created_at) VALUES (?, ?, ?, 'turn', ?, ?, ?)",
+                (
+                    cp_id,
+                    thread_key,
+                    task_id,
+                    prompt,
+                    len(entries),
+                    utc_now(),
+                ),
+            )
+            conn.execute(
+                "DELETE FROM checkpoint_entries WHERE checkpoint_id = ?",
+                (cp_id,),
+            )
+            for entry in entries:
+                before_hash = (
+                    hashlib.sha256(entry.before).hexdigest()
+                    if entry.before is not None
+                    else ""
+                )
+                if entry.before is not None:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO checkpoint_blobs(sha256, data) "
+                        "VALUES (?, ?)",
+                        (before_hash, entry.before),
+                    )
+                conn.execute(
+                    "INSERT OR REPLACE INTO checkpoint_entries("
+                    "checkpoint_id, path, before_hash, after_hash"
+                    ") VALUES (?, ?, ?, ?)",
+                    (cp_id, entry.path, before_hash, entry.after_hash),
+                )
+            stale = conn.execute(
+                "SELECT checkpoint_id FROM file_checkpoints "
+                "WHERE thread_key = ? AND kind = 'turn' AND rowid NOT IN ("
+                "SELECT rowid FROM file_checkpoints "
+                "WHERE thread_key = ? AND kind = 'turn' "
+                "ORDER BY rowid DESC LIMIT ?)",
+                (thread_key, thread_key, max(1, keep)),
+            ).fetchall()
+            if not stale:
+                return
+            ids = [str(r["checkpoint_id"]) for r in stale]
+            marks = ",".join("?" for _ in ids)
+            conn.execute(
+                "DELETE FROM checkpoint_entries "
+                f"WHERE checkpoint_id IN ({marks})",
+                ids,
+            )
+            conn.execute(
+                "DELETE FROM file_checkpoints "
+                f"WHERE checkpoint_id IN ({marks})",
+                ids,
+            )
+            conn.execute(
+                "DELETE FROM checkpoint_blobs WHERE sha256 NOT IN ("
+                "SELECT DISTINCT before_hash FROM checkpoint_entries "
+                "WHERE before_hash != '')"
+            )
+
+        await self._run_write(_write)
+
+    async def list_thread_checkpoints(
+        self, thread_key: str, *, limit: int = 20
+    ) -> tuple[dict[str, Any], ...]:
+        """Return recent checkpoint anchors for one thread, newest first."""
+
+        def _read(conn: sqlite3.Connection) -> tuple[dict[str, Any], ...]:
+            rows = conn.execute(
+                "SELECT checkpoint_id, thread_key, task_id, kind, prompt, "
+                "file_count, created_at FROM file_checkpoints "
+                "WHERE thread_key = ? ORDER BY rowid DESC LIMIT ?",
+                (thread_key, max(1, min(limit, 100))),
+            ).fetchall()
+            return tuple(dict(r) for r in rows)
 
         return await self._read_fast(_read)
 
