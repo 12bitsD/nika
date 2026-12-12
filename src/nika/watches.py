@@ -26,7 +26,13 @@ from nextloop import (
     utc_now,
 )
 
-from .contracts import OutputEventKind, ReplyKind, ReplyTarget
+from .contracts import (
+    TASK_EXECUTABLE_STATUSES,
+    OutputEventKind,
+    ReplyKind,
+    ReplyTarget,
+    TaskStatus,
+)
 from .db import NikaLedger, WatchEventRecord, WatchRecord
 from .events import OutputEventBus
 from .ledger_records import TaskRecord
@@ -438,7 +444,7 @@ class WatchRunner:
                 if watch.lease_task_id
                 else None
             )
-            if task is not None and task.status.value in ("queued", "running"):
+            if task is not None and task.status in TASK_EXECUTABLE_STATUSES:
                 if watch.state == "active" and watch.lease_until:
                     exp = _parse_iso(watch.lease_until)
                     if (exp - ref).total_seconds() < 300:
@@ -472,9 +478,10 @@ class WatchRunner:
                     lease_until=lease_exp,
                 )
                 continue
-            if task is not None and task.status.value in (
-                "need_decision",
-                "blocked",
+            # Product policy: a blocked/need_decision wake suspends the Watch.
+            if task is not None and task.status in (
+                TaskStatus.NEED_DECISION,
+                TaskStatus.BLOCKED,
             ):
                 if watch.state != "need_decision":
                     tr = step_watch(

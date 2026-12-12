@@ -18,24 +18,20 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 
-from .contracts import OutputEvent, TaskKind, TaskStatus
+from .contracts import (
+    TASK_OPEN_STATUSES,
+    TASK_TERMINAL_STATUSES,
+    OutputEvent,
+    TaskKind,
+)
 from .http_sse import _event_wire_dict
 
 HISTORY_TURN_WINDOW = 40
 _VISIBLE_KINDS = frozenset(
     {TaskKind.INGRESS, TaskKind.DISPATCH, TaskKind.CONSULT}
 )
-_ACTIVE_STATUSES = frozenset(
-    {
-        TaskStatus.QUEUED,
-        TaskStatus.RUNNING,
-        TaskStatus.NEED_DECISION,
-        TaskStatus.BLOCKED,
-    }
-)
-_TERMINAL_STATUSES = frozenset(
-    {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.INTERRUPTED}
-)
+_ACTIVE_STATUSES = TASK_OPEN_STATUSES
+_TERMINAL_STATUSES = TASK_TERMINAL_STATUSES
 
 
 class CompactedTaskCache:

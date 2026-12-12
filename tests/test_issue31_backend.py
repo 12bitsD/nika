@@ -163,7 +163,7 @@ async def _settle_done(ledger: NikaLedger, task: TaskRecord) -> None:
 async def test_p01_schema_v14_migration_idempotent_default_zero(
     tmp_path: Path,
 ) -> None:
-    assert SCHEMA_VERSION == 15
+    assert SCHEMA_VERSION == 16
     fresh = tmp_path / "fresh.db"
     ledger = NikaLedger(fresh)
     try:
@@ -199,7 +199,7 @@ async def test_p01_schema_v14_migration_idempotent_default_zero(
         migrated = NikaLedger(legacy)
         try:
             ver = migrated._conn.execute("PRAGMA user_version").fetchone()[0]
-            assert int(ver) == SCHEMA_VERSION == 15
+            assert int(ver) == SCHEMA_VERSION == 16
             th = await migrated.get_thread("web:legacy")
             assert th is not None
             assert th.last_read_seq == 0

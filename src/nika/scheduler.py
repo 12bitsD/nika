@@ -38,6 +38,7 @@ from nextloop import (
     TurnOutcome,
     TurnStatus,
     new_id,
+    utc_now,
 )
 from nextloop.execute.result_read import with_result_reads
 
@@ -48,6 +49,7 @@ from .contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from .contracts import (
     QUEUE_DELETED_MARKER,
     QUEUE_STEERED_MARKER,
+    TASK_EXECUTABLE_STATUSES,
     ApprovalScope,
     ControlAction,
     ControlActionKind,
@@ -108,6 +110,11 @@ from .plan_mode import (
     PLAN_BLOCKED_TOOLS,
     invalidate_plan_cache,
     record_task_plan_taint,
+)
+from .progress import (
+    build_approval_brief,
+    encode_waiting_approval,
+    native_approval_expired_from_snapshot,
 )
 from .run_queue import RunQueue
 from .skill_admin import safe_skill_view
@@ -1178,7 +1185,7 @@ class NikaScheduler:
         spec_busy = any(
             t.task_id != task.task_id
             and str(t.specialist) == str(task.specialist)
-            and t.status in (TaskStatus.RUNNING, TaskStatus.QUEUED)
+            and t.status in TASK_EXECUTABLE_STATUSES
             and t.created_at <= task.created_at
             for t in open_tasks
         )
@@ -1922,8 +1929,14 @@ class NikaScheduler:
         }.get(status)
         if next_status is None:
             return None
+        waiting_json = ""
+        if next_status == TaskStatus.NEED_DECISION:
+            brief = await build_approval_brief(latest, self._deps.store)
+            waiting_json = encode_waiting_approval(
+                brief, requested_at=utc_now()
+            )
         changed = await self._deps.ledger.set_task_status(
-            task_id, next_status
+            task_id, next_status, waiting_approval_json=waiting_json
         )
         if not changed:
             return await self._deps.ledger.get_task(task_id)
@@ -2357,7 +2370,7 @@ class NikaScheduler:
                 "focus_specialist": focus or specialist,
                 "active": (
                     active is not None
-                    and active.status in (TaskStatus.QUEUED, TaskStatus.RUNNING)
+                    and active.status in TASK_EXECUTABLE_STATUSES
                 ),
                 **extra,
             },
@@ -2429,7 +2442,7 @@ class NikaScheduler:
         if (
             active is None
             or not action.text
-            or active.status not in (TaskStatus.QUEUED, TaskStatus.RUNNING)
+            or active.status not in TASK_EXECUTABLE_STATUSES
         ):
             return {"ok": False, "action": "steer"}
         steered = await self._loop.steer(active.session_id, action.text)
@@ -2566,6 +2579,12 @@ class NikaScheduler:
         no_scope = not task.pending_approval_scope
         if task.status != TaskStatus.NEED_DECISION or not no_scope:
             return False
+        if task.waiting_approval_json:
+            expired = native_approval_expired_from_snapshot(
+                task.waiting_approval_json
+            )
+            if expired is not None:
+                return expired
         try:
             from nextloop.events.approval import (
                 approval_expired,
