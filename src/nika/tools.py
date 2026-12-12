@@ -275,6 +275,7 @@ class NikaToolRuntime:
         self.worktree_manager: Any | None = None
         self.session_worktree: Any = None
         self._btw_guard_registered: bool = False
+        self._bash_guard_registered: bool = False
         self._session_successors: dict[str, NikaToolRuntime] = {}
         self.write_journal = FileWriteJournal()
 
