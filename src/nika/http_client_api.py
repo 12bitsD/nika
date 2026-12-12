@@ -37,6 +37,7 @@ from .contracts import (
     TaskStatus,
 )
 from .dispatch_view import (
+    build_card_agents,
     build_dispatch_board,
     dispatch_preview,
     recover_dispatch_brief,
@@ -71,7 +72,11 @@ from .http_sse import (
     _read_history_events,
     _sse_event_stream,
 )
-from .ledger_records import display_thread_title, task_prompt_preview
+from .ledger_records import (
+    ThreadActivity,
+    display_thread_title,
+    task_prompt_preview,
+)
 from .message_context import sender_kind
 from .packs import is_hidden_specialist
 from .search_index import MAX_QUERY_CHARS, SEARCH_KINDS, clean_query
@@ -195,7 +200,26 @@ def _parse_iso_bound(raw: str) -> str | None:
     return dt.astimezone(UTC).isoformat()
 
 
-def _thread_wire_dict(row: Any, auto_title: str) -> dict[str, Any]:
+def _thread_activity_wire(
+    activity: ThreadActivity | None,
+) -> dict[str, Any]:
+    act = activity or ThreadActivity()
+    state = act.state
+    return {
+        "activity_state": state,
+        "running_count": act.running,
+        "queued_count": act.queued,
+        "waiting_count": act.waiting,
+        "has_waiting": act.waiting > 0,
+        "running_specs": list(act.running_specs),
+    }
+
+
+def _thread_wire_dict(
+    row: Any,
+    auto_title: str,
+    activity: ThreadActivity | None = None,
+) -> dict[str, Any]:
     return {
         "thread_key": row.thread_key,
         "title": display_thread_title(row, auto_title) or row.thread_key,
@@ -210,6 +234,7 @@ def _thread_wire_dict(row: Any, auto_title: str) -> dict[str, Any]:
         "group_id": row.group_id,
         "sort_order": row.sort_order,
         "forked_from_thread_key": getattr(row, "forked_from_thread_key", None),
+        **_thread_activity_wire(activity),
     }
 
 
@@ -329,24 +354,12 @@ async def _card_agents_payload(
     focus: str,
     packs: Mapping[Any, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    card_agents = await ledger.get_card_agents(tk)
-    agents = [
-        _agent_wire_dict(t, focus)
-        for t in card_agents
-        if not is_hidden_specialist(packs, str(t.specialist))
-    ]
-    if focus not in {a["specialist"] for a in agents}:
-        agents.append(
-            {
-                "specialist": focus,
-                "session_id": "",
-                "task_id": "",
-                "status": "idle",
-                "focused": True,
-            }
-        )
-    return agents
-
+    hidden = frozenset(
+        str(k) for k in (packs or {}) if is_hidden_specialist(packs, str(k))
+    )
+    return await build_card_agents(
+        ledger, tk, focus=focus, hidden_specialists=hidden
+    )
 
 def _visible_turn_dicts(
     tasks: Sequence[TaskRecord],
@@ -392,6 +405,18 @@ class ClientThreadApi:
             return deny
         if deps.ledger is None:
             return JSONResponse({"threads": []})
+        if request.query_params.get("fields") == "activity":
+            activity_map, group_active = await deps.ledger.get_open_activity()
+            return JSONResponse(
+                {
+                    "activity": {
+                        tk: _thread_activity_wire(act)
+                        for tk, act in activity_map.items()
+                    },
+                    "group_active": group_active,
+                },
+                headers={"Cache-Control": CACHE_NO_CACHE},
+            )
         src = request.query_params.get("source") or None
         inc = request.query_params.get("include_archived") in ("1", "true")
         query = request.query_params.get("q") or None
@@ -407,16 +432,26 @@ class ClientThreadApi:
             limit=limit,
             ungrouped_after=ungrouped_after,
         )
+        activity_map, group_active = await deps.ledger.get_open_activity()
         titles = await deps.ledger.first_prompts_for_threads(
             [r.thread_key for r in rows if not r.custom_title]
         )
+        wire_groups = []
+        for g in groups:
+            gd = _group_wire_dict(g)
+            gd["active_count"] = group_active.get(g.group_id, 0)
+            wire_groups.append(gd)
         return JSONResponse(
             {
                 "threads": [
-                    _thread_wire_dict(r, titles.get(r.thread_key, ""))
+                    _thread_wire_dict(
+                        r,
+                        titles.get(r.thread_key, ""),
+                        activity_map.get(r.thread_key),
+                    )
                     for r in rows
                 ],
-                "groups": [_group_wire_dict(g) for g in groups],
+                "groups": wire_groups,
             }
         )
 
@@ -653,6 +688,17 @@ class ClientThreadApi:
         tk = str(request.path_params["thread_key"])
         after = _parse_after_seq(request)
         thread = await deps.ledger.get_thread(tk)
+        focus = thread.focus_specialist if thread is not None else "main"
+        sched_deps = getattr(deps.scheduler, "_deps", None)
+        packs = getattr(sched_deps, "packs", None)
+        if request.query_params.get("agents_only") in ("1", "true"):
+            agents = await _card_agents_payload(
+                deps.ledger, tk=tk, focus=focus, packs=packs
+            )
+            return JSONResponse(
+                {"agents": agents, "focus_specialist": focus},
+                headers={"Cache-Control": CACHE_NO_CACHE},
+            )
         headers, latest_seq, turn_limit, compact, before_turn = (
             self._history_cache_headers(request, thread, tk)
         )
@@ -660,13 +706,10 @@ class ClientThreadApi:
         etag = headers["ETag"]
         if inm and (inm == "*" or etag in inm):
             return Response(status_code=304, headers=headers)
-        tasks = await deps.ledger.list_tasks_for_thread(tk)
-        focus = thread.focus_specialist if thread is not None else "main"
-        sched_deps = getattr(deps.scheduler, "_deps", None)
-        packs = getattr(sched_deps, "packs", None)
         agents = await _card_agents_payload(
             deps.ledger, tk=tk, focus=focus, packs=packs
         )
+        tasks = await deps.ledger.list_tasks_for_thread(tk)
         loaded = await self._history_events_and_turns(
             tk,
             tasks,
