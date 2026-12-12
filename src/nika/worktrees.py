@@ -43,6 +43,17 @@ _MAX_INCLUDE_FILES = 32
 _GIT_TIMEOUT_S = 30.0
 _GIT_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 logger = logging.getLogger(__name__)
+
+
+class _NullAsyncLock:
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+
+_NULL_LOCK = _NullAsyncLock()
 _FALLBACK_AUTHOR = ("Nika Coder", "coder@nika.local")
 
 WORKTREE_CTL_SPEC = ToolSpec(
@@ -679,6 +690,11 @@ class WorktreeManager:
                 "主仓暂存区（index）有已 staged 的改动，为避免混入本次合入已中止；"
                 "请先提交或 unstage 主仓改动。"
             )
+        main_git_dir = Path(_git(main, "rev-parse", "--git-dir")).resolve()
+        if (main_git_dir / "MERGE_HEAD").exists():
+            raise WorktreeError(
+                "主仓当前有未完成的合并（MERGE_HEAD 存在），请先处理完主仓合并再 apply。"
+            )
         main_head = _git(main, "rev-parse", "HEAD")
         fast_forward = main_head == info.base_commit
         if fast_forward:
@@ -788,14 +804,19 @@ class WorktreeManager:
                 return await asyncio.to_thread(
                     self._status_sync, thread_key, thread
                 )
-            if action == "apply":
-                return await asyncio.to_thread(
-                    self._apply_sync, thread_key, thread, message
-                )
-            if action == "discard":
-                return await asyncio.to_thread(
-                    self._discard_sync, thread_key, thread, force=force
-                )
+            repo = self._resolve_repo(thread)
+            repo_guard = (
+                self._lock(f"repo:{repo}") if repo is not None else _NULL_LOCK
+            )
+            async with repo_guard:
+                if action == "apply":
+                    return await asyncio.to_thread(
+                        self._apply_sync, thread_key, thread, message
+                    )
+                if action == "discard":
+                    return await asyncio.to_thread(
+                        self._discard_sync, thread_key, thread, force=force
+                    )
         raise ValueError(f"Unsupported worktree_ctl action '{action}'")
 
 
