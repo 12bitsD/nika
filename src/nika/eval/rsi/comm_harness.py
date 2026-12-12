@@ -53,7 +53,7 @@ async def _legacy_fifo_specialist(
     self: NikaLedger, session_id: str
 ) -> TaskRecord | None:
     row = await self._query_one_task(
-        "SELECT specialist FROM tasks WHERE session_id = ? LIMIT 1",
+        "SELECT * FROM tasks WHERE session_id = ? AND kind != 'consult' LIMIT 1",
         (session_id,),
     )
     if row is None:
