@@ -982,7 +982,7 @@ async def test_v15_to_v16_migration_and_legacy_empty_snapshot_fallback(
         ver = upgraded.ledger._conn.execute(
             "PRAGMA user_version"
         ).fetchone()[0]
-        assert SCHEMA_VERSION == 16 and ver == 16
+        assert SCHEMA_VERSION == 17 and ver == 17
         cols = {
             r[1]
             for r in upgraded.ledger._conn.execute("PRAGMA table_info(tasks)")
@@ -1330,5 +1330,60 @@ async def test_comm_harness_collects_archived_need_decision_task(
         assert artifacts.setup_meta is not None
         all_recs = json.loads(artifacts.setup_meta["comm_all_turns_json"])
         assert any(r["task_id"] == t.task_id for r in all_recs)
+    finally:
+        await storage.close()
+
+
+async def test_purge_thread_also_deletes_delivery_outbox_rows(
+    tmp_path: Path,
+) -> None:
+    """PR #99 R1 P2: physical thread purge removes delivery_outbox rows."""
+    from datetime import UTC, datetime, timedelta
+
+    from nika.trace_tools import purge_eligible_threads
+
+    storage = build_ledger_store(tmp_path / "purge_outbox.db")
+    ledger, store = storage.ledger, storage.store
+    try:
+        tk = "web:purge_outbox_fsm"
+        target = ReplyTarget(
+            kind=ReplyKind.POCKET_CALLBACK,
+            callback_url="https://pocket.example/cb",
+            callback_token="tok",
+        )
+        dec = await ledger.accept_ingress(
+            IngressEnvelope("ev_purge_ob", "feishu_dm", tk, "push", target)
+        )
+        t = dec.task
+        assert t is not None
+        await ledger.mark_task_running(t.task_id)
+        await ledger.ensure_outbox_intent(
+            thread_key=tk,
+            task_id=t.task_id,
+            kind="final",
+            idempotency_key=f"pocket:{t.task_id}:fm1",
+            reply_target=target,
+            chunk_index=0,
+            text="sensitive outbound body",
+            alert_reason="done",
+        )
+        await ledger.settle_delivered(t.task_id, "fm1", "done")
+        await ledger.archive_thread(tk)
+        await ledger.mark_thread_dreamed(tk)
+        old = (datetime.now(UTC) - timedelta(days=60)).isoformat()
+        ledger._conn.execute(
+            "UPDATE threads SET updated_at = ?, archived_at = ? "
+            "WHERE thread_key = ?",
+            (old, old, tk),
+        )
+        ledger._conn.commit()
+        purged = await purge_eligible_threads(
+            ledger, store, retention_days=30
+        )
+        assert purged == [tk]
+        left = ledger._conn.execute(
+            "SELECT 1 FROM delivery_outbox WHERE thread_key = ?", (tk,)
+        ).fetchall()
+        assert left == []
     finally:
         await storage.close()
