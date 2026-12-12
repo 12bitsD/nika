@@ -65,6 +65,7 @@ from .contracts import (
     StateSyncState,
     TaskKind,
     TaskStatus,
+    parse_specialist,
     verify_nextloop_version,
 )
 from .delivery import (
@@ -358,6 +359,31 @@ def _runtime_overhead_bytes(loop_cfg: LoopConfig, tools: ToolRuntime) -> int:
     return size
 
 
+def peer_specialist_names(
+    packs: Mapping[Any, SpecialistPack],
+) -> list[str]:
+    """Return sorted visible non-main specialist names for peer tool schemas."""
+    return sorted(
+        {
+            str(p.specialist)
+            for p in packs.values()
+            if not p.hidden and str(p.specialist) != SpecialistId.MAIN.value
+        }
+    )
+
+
+def _message_peer_spec(specialists: Sequence[str]) -> ToolSpec:
+    params = dict(MESSAGE_PEER_SPEC.parameters)
+    props = dict(params["properties"])
+    fallback = ["coder", "doc_research", "eval", "top_talent"]
+    props["specialist"] = {
+        **props["specialist"],
+        "enum": list(specialists) or fallback,
+    }
+    params["properties"] = props
+    return replace(MESSAGE_PEER_SPEC, parameters=params)
+
+
 def _parse_peer_message_request(args: Mapping[str, Any]) -> PeerMessageRequest:
     raw_files = args.get("files") or ()
     files = (
@@ -367,7 +393,7 @@ def _parse_peer_message_request(args: Mapping[str, Any]) -> PeerMessageRequest:
     )
     raw_wait = args.get("wait", True)
     return PeerMessageRequest(
-        specialist=SpecialistId(str(args["specialist"])),
+        specialist=parse_specialist(str(args["specialist"]).strip()),
         message=str(args.get("message") or ""),
         files=files,
         constraints=str(args.get("constraints") or ""),
@@ -540,9 +566,10 @@ class NikaScheduler:
 
     def _register_orchestration_tools(self) -> None:
         existing = {spec.name for spec in self._deps.runtime.catalog()}
+        peers = peer_specialist_names(self._deps.packs)
         if "message_peer" not in existing:
             self._deps.runtime.register(
-                MESSAGE_PEER_SPEC,
+                _message_peer_spec(peers),
                 self._handle_message_peer_tool,
                 roles=["main"],
             )
@@ -551,11 +578,13 @@ class NikaScheduler:
             self._deps.ledger,
             self._deps.packs,
             self._run_consult_child,
+            specialists=peers,
         )
         register_team_ops(
             self._deps.runtime,
             self._deps.ledger,
             self._deps.store,
+            specialists=peers,
         )
 
     async def _run_consult_child(self, child: TaskRecord) -> str | None:
@@ -660,13 +689,13 @@ class NikaScheduler:
     async def _restore_focus_after_dispatch(
         self,
         parent: TaskRecord,
-        spec_id: SpecialistId,
+        spec_id: SpecialistId | str,
         *,
         settled: TaskRecord | None,
     ) -> None:
         active = self._active_dispatches.get(parent.thread_key)
         if active is not None:
-            active.discard(spec_id.value)
+            active.discard(str(spec_id))
             if not active:
                 self._active_dispatches.pop(parent.thread_key, None)
         if settled is not None and settled.report_status == (
@@ -741,11 +770,11 @@ class NikaScheduler:
     ) -> Completed:
         spec_id = req.specialist
         active_queue = await self._deps.ledger.list_specialist_queue(
-            spec_id.value, limit=6
+            str(spec_id), limit=6
         )
         overlap_notice = format_cross_card_inflight(
             active_queue,
-            specialist=spec_id.value,
+            specialist=str(spec_id),
             thread_key=parent.thread_key,
         )
         session_busy = await self._session_busy(
@@ -755,7 +784,7 @@ class NikaScheduler:
         if req.wait:
             gate = await self._deps.ledger.get_dispatch_detach_gate(
                 parent.thread_key,
-                spec_id.value,
+                str(spec_id),
                 exclude_task_id=parent.task_id,
             )
             if gate.nd_gate:
@@ -793,7 +822,7 @@ class NikaScheduler:
             str(spec_id), extra_thread=parent.thread_key
         )
         self._active_dispatches.setdefault(parent.thread_key, set()).add(
-            spec_id.value
+            str(spec_id)
         )
         await self._emit_focus_switch(
             parent.thread_key, child, specialist=str(spec_id), source="dispatch"
@@ -802,9 +831,9 @@ class NikaScheduler:
         if not req.wait:
             self._track_async_watcher(parent, child)
             return Completed(
-                f"[queued task_id={child.task_id} | specialist={spec_id.value} "
+                f"[queued task_id={child.task_id} | specialist={str(spec_id)} "
                 f"| queue_position={position}]\n"
-                f"已加入 {spec_id.value} 的消息队列（第 {position} 位）；"
+                f"已加入 {str(spec_id)} 的消息队列（第 {position} 位）；"
                 "完成后会自动把结果送回给你，请先继续处理其他事或直接回复牢大进展。"
                 f"{overlap_notice}"
             )
@@ -906,11 +935,7 @@ class NikaScheduler:
     ) -> None:
         try:
             settled = await self._runs.wait_settled(child.task_id)
-            spec_id = (
-                child.specialist
-                if isinstance(child.specialist, SpecialistId)
-                else SpecialistId(str(child.specialist))
-            )
+            spec_id = parse_specialist(str(child.specialist))
             if settled is None or settled.stop_reason:
                 return
             if not settled.async_wait and settled.status in (
@@ -931,7 +956,7 @@ class NikaScheduler:
             if settled.status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
                 prompt = (
                     f"[异步回包 | peer_reply_{child.task_id}]\n"
-                    f"你之前通过 message_peer 发给 {spec_id.value} "
+                    f"你之前通过 message_peer 发给 {str(spec_id)} "
                     f"的异步子任务（task_id={child.task_id}）"
                     f"因进程重启或执行异常中断（状态：{settled.status.value}），"
                     "未产出最终结果。请按需重发该子任务，"
@@ -946,7 +971,7 @@ class NikaScheduler:
                 )
                 prompt = (
                     f"[异步回包 | peer_reply_{child.task_id}]\n"
-                    f"你之前通过 message_peer 发给 {spec_id.value} 的异步排队任务"
+                    f"你之前通过 message_peer 发给 {str(spec_id)} 的异步排队任务"
                     f"（task_id={child.task_id}，含 wait=False 或忙时自动降级）"
                     f"已完成：\n"
                     f"{report.content}\n"
@@ -1101,7 +1126,7 @@ class NikaScheduler:
         req = _parse_peer_message_request(args)
         if req.specialist not in self._deps.packs and len(self._deps.packs) > 1:
             raise ValueError(
-                f"Specialist '{req.specialist.value}' is not configured"
+                f"Specialist '{str(req.specialist)}' is not configured"
             )
         parent = await self._deps.ledger.get_task(identity.task_id)
         if parent is None:

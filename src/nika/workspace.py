@@ -54,7 +54,9 @@ from .tools import NikaToolRuntime
 PROTECTED_LOWER = frozenset(
     {"agents.md", "claude.md", ".agents", "skills", "specialists", ".git"}
 )
-PROTECTED_ANYWHERE = frozenset({"agents.md", "claude.md", ".git"})
+PROTECTED_ANYWHERE = frozenset(
+    {"agents.md", "claude.md", ".git", ".nika", "specialists"}
+)
 
 SECRET_PREFIXES = (
     "NIKA_",

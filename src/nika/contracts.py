@@ -161,7 +161,7 @@ class SpecialistId(StrEnum):
 class PeerMessageRequest:
     """Validated message_peer request queued for one specialist."""
 
-    specialist: SpecialistId
+    specialist: SpecialistId | str
     message: str = ""
     files: tuple[str, ...] = ()
     constraints: str = ""
