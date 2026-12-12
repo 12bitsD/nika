@@ -285,12 +285,30 @@ function pendingCodeLang(tok) {
   return norm !== 'plaintext' && !isLanguageLoaded(raw) ? norm : '';
 }
 
+function collectPendingCodeLangs(tokens, out = []) {
+  for (const tok of tokens || []) {
+    const lang = pendingCodeLang(tok);
+    if (lang) {
+      out.push(lang);
+    } else if (tok.type === 'blockquote') {
+      collectPendingCodeLangs(tok.tokens || [], out);
+    } else if (tok.type === 'list') {
+      for (const item of tok.items || []) {
+        collectPendingCodeLangs(item?.tokens || [], out);
+      }
+    }
+  }
+  return out;
+}
+
 function normalizeRefLabel(label) {
   return String(label || '').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
-const FULL_REF_RE = /\[((?:\\.|[^\]\\])*)\]\[((?:\\.|[^\]\\])*)\]/g;
-const SHORT_REF_RE = /\[((?:\\.|[^\]\\])+)\]/g;
+// Link reference labels cannot contain unescaped '[' or ']'; skip escaped
+// openers so '\[notref\]' never swallows a later real '[ref]'.
+const FULL_REF_RE = /(?<!\\)\[((?:\\.|[^\]\\[])*)\]\[((?:\\.|[^\]\\[])*)\]/g;
+const SHORT_REF_RE = /(?<!\\)\[((?:\\.|[^\]\\[])+)\]/g;
 
 function collectTextRefs(raw, out) {
   if (!raw || !raw.includes('[')) {
@@ -305,9 +323,28 @@ function collectTextRefs(raw, out) {
   }
 }
 
+function maskInlineRaw(raw, tokens) {
+  if (!tokens?.length || !raw.includes('[')) {
+    return raw;
+  }
+  let masked = raw;
+  for (const sub of tokens) {
+    if (
+      sub.raw &&
+      sub.raw.includes('[') &&
+      (sub.type === 'codespan' || sub.type === 'html')
+    ) {
+      masked = masked.replace(sub.raw, ' '.repeat(sub.raw.length));
+    }
+  }
+  return masked;
+}
+
 function collectSliceRefs(slice, out = new Set()) {
   for (const tok of slice) {
     if (
+      !tok.raw ||
+      !tok.raw.includes('[') ||
       tok.type === 'code' ||
       tok.type === 'codespan' ||
       tok.type === 'escape' ||
@@ -318,12 +355,13 @@ function collectSliceRefs(slice, out = new Set()) {
     }
     if (tok.type === 'link' || tok.type === 'image') {
       if (
-        !tok.raw?.startsWith('<') &&
-        !/^!?\[[\s\S]*\]\(/.test(tok.raw || '')
+        !tok.raw.startsWith('<') &&
+        !/^!?\[[\s\S]*\]\(/.test(tok.raw)
       ) {
-        const full = /^!?\[[\s\S]*\]\[([\s\S]*)\]$/.exec(tok.raw || '');
+        const full = /^!?\[[\s\S]*\]\[([\s\S]*)\]$/.exec(tok.raw);
         out.add(normalizeRefLabel(full ? full[1] || tok.text : tok.text));
       }
+      continue;
     }
     if (tok.type === 'list') {
       for (const item of tok.items || []) {
@@ -338,11 +376,13 @@ function collectSliceRefs(slice, out = new Set()) {
           collectSliceRefs(cell?.tokens || [], out);
         }
       }
-    }
-    if (tok.tokens) {
-      collectSliceRefs(tok.tokens, out);
-    } else if (tok.type === 'text') {
-      collectTextRefs(tok.raw, out);
+    } else if (tok.type === 'blockquote') {
+      collectSliceRefs(tok.tokens || [], out);
+    } else {
+      // Scan the block's raw text once: unresolved shortcut/collapsed refs
+      // with inline formatting or escapes (e.g. [**b**][], [`x`], [a\*b])
+      // are split across sibling inline tokens by marked's lexer.
+      collectTextRefs(maskInlineRaw(tok.raw, tok.tokens), out);
     }
   }
   return out;
@@ -369,14 +409,8 @@ function sliceLinkSig(refs, links) {
 }
 
 function sliceMeta(slice, links, deferCode) {
-  const pendingLangs = [];
+  const pendingLangs = collectPendingCodeLangs(slice);
   const refs = collectSliceRefs(slice);
-  for (const tok of slice) {
-    const lang = pendingCodeLang(tok);
-    if (lang) {
-      pendingLangs.push(lang);
-    }
-  }
   const suffix = sliceLinkSig(refs, links) +
     (pendingLangs.length && !deferCode ? ':pending-hl' : '') +
     (deferCode ? ':defer-hl' : '');
@@ -423,6 +457,7 @@ class IncrementalBlockStream {
     this.frontier = 0;
     this.settledRaw = '';
     this.settledEntries = [];
+    this.pendingSettled = 0;
     this.resolvedLinks = Object.create(null);
     this.lastText = '';
   }
@@ -431,8 +466,31 @@ class IncrementalBlockStream {
     this.frontier = 0;
     this.settledRaw = '';
     this.settledEntries = [];
+    this.pendingSettled = 0;
     this.resolvedLinks = Object.create(null);
     this.lastText = '';
+  }
+
+  // Settled blocks parsed before a lazy highlight grammar finished loading
+  // keep ':pending-hl' in their cached key/HTML. Re-parse them once the
+  // grammar arrives so a later deferred sync (e.g. after Selection release)
+  // does not write the stale unhighlighted block back and disarm listeners.
+  refreshLoadedLangs() {
+    if (!this.pendingSettled) {
+      return;
+    }
+    for (let i = 0; i < this.settledEntries.length; i += 1) {
+      const entry = this.settledEntries[i];
+      const pending = entry.block.pendingLangs;
+      if (!pending?.length || !pending.some((lang) => isLanguageLoaded(lang))) {
+        continue;
+      }
+      const nextBlock = this.cache.parseSlice(entry.slice, this.resolvedLinks);
+      this.settledEntries[i] = { ...entry, block: nextBlock };
+      if (!nextBlock.pendingLangs?.length) {
+        this.pendingSettled = Math.max(0, this.pendingSettled - 1);
+      }
+    }
   }
 
   pickNewLinks(allLinks, known) {
@@ -452,6 +510,7 @@ class IncrementalBlockStream {
     if (!freshSet.size || !this.settledEntries.length) {
       return;
     }
+    this.refreshLoadedLangs();
     for (let i = 0; i < this.settledEntries.length; i += 1) {
       const entry = this.settledEntries[i];
       let hit = false;
@@ -466,11 +525,13 @@ class IncrementalBlockStream {
       }
       const raw = entry.slice.map((t) => t.raw).join('');
       const tokens = this.cache.lex(raw, this.resolvedLinks);
-      const rebound = groupBlockTokens(tokens).map((group) => ({
-        slice: group,
-        refs: collectSliceRefs(group),
-        block: this.cache.parseSlice(group, this.resolvedLinks),
-      }));
+      const rebound = groupBlockTokens(tokens).map((group) => {
+        const block = this.cache.parseSlice(group, this.resolvedLinks);
+        if (block.pendingLangs?.length) {
+          this.pendingSettled += 1;
+        }
+        return { slice: group, refs: collectSliceRefs(group), block };
+      });
       this.settledEntries.splice(i, 1, ...rebound);
       i += rebound.length - 1;
     }
@@ -490,10 +551,14 @@ class IncrementalBlockStream {
         this.rebindSettled(fresh);
       }
       for (const group of groupBlockTokens(tokens)) {
+        const block = this.cache.parseSlice(group, this.resolvedLinks);
+        if (block.pendingLangs?.length) {
+          this.pendingSettled += 1;
+        }
         this.settledEntries.push({
           slice: group,
           refs: collectSliceRefs(group),
-          block: this.cache.parseSlice(group, this.resolvedLinks),
+          block,
         });
       }
       this.frontier = next;
@@ -533,6 +598,7 @@ class IncrementalBlockStream {
       return [];
     }
     this.advanceFrontier(text);
+    this.refreshLoadedLangs();
     const rawTail = text.slice(this.frontier);
     const tail = prepareTail(rawTail);
     const autoClosed = tail !== rawTail;
