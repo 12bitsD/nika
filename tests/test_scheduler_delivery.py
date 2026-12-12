@@ -3155,7 +3155,7 @@ async def test_orchestrate_direct_chat_on_degraded_card_sends_new_card(
         )
 
 
-async def test_specialist_queue_serializes_same_specialist_across_threads(
+async def test_session_queue_serializes_within_card_and_runs_parallel_across_cards(
     tmp_path: Path,
 ) -> None:
     from nextloop import AgentLoop
@@ -3220,6 +3220,9 @@ async def test_specialist_queue_serializes_same_specialist_across_threads(
         a1 = await ledger.create_card_agent_task(
             _spec("web:card_a", "ev_a1", "coder", "a1")
         )
+        a3 = await ledger.create_card_agent_task(
+            _spec("web:card_a", "ev_a3", "coder", "a3")
+        )
         a2 = await ledger.create_card_agent_task(
             _spec("web:card_b", "ev_a2", "coder", "a2")
         )
@@ -3229,18 +3232,21 @@ async def test_specialist_queue_serializes_same_specialist_across_threads(
         rq = RunQueue(ledger, AgentLoop(), _run_turn)
         rq.ensure_task(a1)
         await asyncio.wait_for(probe.first_started.wait(), timeout=2)
+        rq.ensure_task(a3)
         rq.ensure_task(a2)
         rq.ensure_task(m1)
         await asyncio.sleep(0.05)
-        assert probe.order == ["a1", "m1"]
-        a2_now = await ledger.get_task(a2.task_id)
-        assert a2_now is not None and a2_now.status == TaskStatus.QUEUED
+        assert "a1" in probe.order and "a2" in probe.order and "m1" in probe.order
+        assert "a3" not in probe.order
+        a3_now = await ledger.get_task(a3.task_id)
+        assert a3_now is not None and a3_now.status == TaskStatus.QUEUED
+        assert probe.max_coders == 2
         assert probe.main_ran_while_busy is True
         probe.release_first.set()
-        await asyncio.wait_for(rq.wait_settled(a2.task_id), timeout=2)
+        await asyncio.wait_for(rq.wait_settled(a3.task_id), timeout=2)
         await rq.drain()
-        assert probe.order == ["a1", "m1", "a2"]
-        assert probe.max_coders == 1
+        assert probe.order[-1] == "a3"
+        assert a1.session_id == a3.session_id
         assert a1.session_id != a2.session_id
     finally:
         await ledger.close()
@@ -3270,15 +3276,20 @@ async def test_ledger_specialist_queue_queries_and_running_guard(
             _spec("web:q_a", "q1", "coder", "first")
         )
         t2 = await ledger.create_card_agent_task(
-            _spec("web:q_b", "q2", "coder", "second")
+            _spec("web:q_a", "q2", "coder", "second")
+        )
+        t3 = await ledger.create_card_agent_task(
+            _spec("web:q_b", "q3", "coder", "other card")
         )
         assert await ledger.mark_task_running(t1.task_id) is True
-        assert await ledger.get_next_queued_specialist_task("coder") is None
+        assert await ledger.get_next_queued_session_task(t1.session_id) is None
         assert await ledger.mark_task_running(t2.task_id) is False
-        queue = await ledger.list_specialist_queue("coder")
+        assert await ledger.mark_task_running(t3.task_id) is True
+        queue = await ledger.list_session_queue(t1.session_id)
         assert [t.task_id for t in queue] == [t1.task_id, t2.task_id]
+        await ledger.settle_delivered(t3.task_id, "fm_q3", "done")
         await ledger.settle_delivered(t1.task_id, "fm_q1", "done")
-        nxt = await ledger.get_next_queued_specialist_task("coder")
+        nxt = await ledger.get_next_queued_session_task(t1.session_id)
         assert nxt is not None and nxt.task_id == t2.task_id
     finally:
         await ledger.close()
@@ -3316,9 +3327,7 @@ class _EnvelopeProbeProvider:
                 finish_reason=FinishReason.TOOL_CALLS,
             )
         user_p = request.messages[-1].content or ""
-        if any(m.role == "tool" for m in request.messages) or (
-            "dispatch" not in user_p
-        ):
+        if "dispatch" not in user_p or "peer_reply_" in user_p:
             return ModelResponse(
                 content="main done", finish_reason=FinishReason.STOP
             )
@@ -3340,11 +3349,8 @@ async def test_message_envelope_distinguishes_agent_queue_and_user_switch(
     provider = _EnvelopeProbeProvider()
     async with _stage3_harness(tmp_path, provider) as h:
         tk_a = "web:env_a"
-        tk_b = "web:env_b"
-        tk_c = "web:env_c"
         for eid, tk, text, spec in (
             ("web:env_a1", tk_a, "dispatch from main a", "main"),
-            ("web:env_c1", tk_c, "warm up card c", "main"),
         ):
             await h.sched.ingest(
                 IngressEnvelope(
@@ -3357,25 +3363,30 @@ async def test_message_envelope_distinguishes_agent_queue_and_user_switch(
                 )
             )
         await asyncio.wait_for(provider.first_coder_started.wait(), timeout=5)
-        await h.sched.ingest(
-            IngressEnvelope(
-                event_id="web:env_b1",
-                source="web",
-                thread_key=tk_b,
-                prompt="dispatch from main b",
-                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+        coder_a = await h.ledger.get_latest_card_agent(tk_a, "coder")
+        assert coder_a is not None
+        await h.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=coder_a.parent_task_id,
+                origin_event_id="web:env_b1",
+                origin_call_id="call_env_b1",
+                thread_key=tk_a,
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="fix retry bug",
             )
         )
         await h.sched.apply_control(
             ControlAction(
                 action=ControlActionKind.SWITCH,
-                thread_key=tk_c,
+                thread_key=tk_a,
                 source="web",
                 target="coder",
             )
         )
         for _ in range(50):
-            open_b = await h.ledger.list_open_card_tasks(tk_b)
+            open_b = await h.ledger.list_open_card_tasks(tk_a)
             if any(
                 str(t.specialist) == "coder" and t.status == TaskStatus.QUEUED
                 for t in open_b
@@ -3386,8 +3397,10 @@ async def test_message_envelope_distinguishes_agent_queue_and_user_switch(
             IngressEnvelope(
                 event_id="web:env_c2",
                 source="web",
-                thread_key=tk_c,
+                thread_key=tk_a,
                 prompt="牢大直接问一句",
+                requested_specialist="coder",
+                send_mode="queue",
                 reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
             )
         )
@@ -3399,21 +3412,21 @@ async def test_message_envelope_distinguishes_agent_queue_and_user_switch(
         assert "from: main（分身协作 · Web 会话「web:env_a」）" in first_prompt
         assert "report_task" in first_prompt
 
-        second_prompt = provider.coder_calls[1][0][1]
-        assert "from: 牢大（本人直聊 · Web 会话「web:env_c」）" in second_prompt
+        second_prompt = provider.coder_calls[1][-1][1]
+        assert "from: 牢大（本人直聊 · Web 会话「web:env_a」）" in second_prompt
         assert "不要调用 report_task" in second_prompt
         assert "queue: 正在处理第 1 条，后面还有 1 条排队" in second_prompt
         assert "[等待中] main" in second_prompt
         assert "[QueueReminder]" in second_prompt
 
-        third_prompt = provider.coder_calls[2][0][1]
-        assert "from: main（分身协作 · Web 会话「web:env_b」）" in third_prompt
+        third_prompt = provider.coder_calls[2][-1][1]
+        assert "from: main（分身协作 · Web 会话「web:env_a」）" in third_prompt
         assert "report_task" in third_prompt
 
         await h.sched.apply_control(
             ControlAction(
                 action=ControlActionKind.SWITCH,
-                thread_key=tk_c,
+                thread_key=tk_a,
                 source="web",
                 target="main",
             )
@@ -3422,14 +3435,14 @@ async def test_message_envelope_distinguishes_agent_queue_and_user_switch(
             IngressEnvelope(
                 event_id="web:env_c3",
                 source="web",
-                thread_key=tk_c,
-                prompt="dispatch main c followup",
+                thread_key=tk_a,
+                prompt="dispatch main a followup",
                 reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
             )
         )
         await asyncio.wait_for(h.sched.drain(), timeout=5)
         fourth_prompt = provider.coder_calls[-1][-1][1]
-        assert "from: main（分身协作 · Web 会话「web:env_c」）" in fourth_prompt
+        assert "from: main（分身协作 · Web 会话「web:env_a」）" in fourth_prompt
         assert "[QueueReminder]" in fourth_prompt
 
 

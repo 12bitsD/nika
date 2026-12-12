@@ -283,7 +283,7 @@ async def test_gate_nd_and_unconsumed_peer_reply_stickiness(
         await storage.close()
 
 
-async def test_running_foreign_ahead_detaches_within_grace(
+async def test_running_same_session_ahead_detaches_within_grace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(scheduler_mod, "_SYNC_DISPATCH_QUEUE_GRACE_S", 0.05)
@@ -299,7 +299,7 @@ async def test_running_foreign_ahead_detaches_within_grace(
     monkeypatch.setattr(sched, "_emit_state_sync", _spy_sync)
     try:
         blocker = await ledger.create_card_agent_task(
-            _spec("web:card_a", "ev_a", TaskKind.INGRESS, "coder", "busy")
+            _spec("web:card_b", "ev_a", TaskKind.INGRESS, "coder", "busy")
         )
         await ledger.mark_task_running(blocker.task_id)
         parent = await _make_parent(ledger, "web:card_b", "ev_b")
@@ -593,7 +593,7 @@ async def test_e2e_autodetach_wake_and_crash_recovery_exactly_once(
             IngressEnvelope(
                 event_id="ev_hold_a",
                 source="web",
-                thread_key="web:card_a",
+                thread_key="web:card_b",
                 prompt="HOLD_A",
                 reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
                 requested_specialist="coder",
@@ -601,8 +601,14 @@ async def test_e2e_autodetach_wake_and_crash_recovery_exactly_once(
         )
 
         async def _a_running() -> bool:
-            t = await storage.ledger.get_latest_card_agent("web:card_a", "coder")
-            return t is not None and t.status == TaskStatus.RUNNING
+            hold = await storage.ledger.get_latest_card_agent("web:card_b", "coder")
+            if hold is None:
+                return False
+            rows = await storage.ledger.list_session_queue(hold.session_id)
+            return any(
+                t.status == TaskStatus.RUNNING and t.kind == TaskKind.INGRESS
+                for t in rows
+            )
 
         await wait_for_condition(_a_running)
         t0 = time.perf_counter()
@@ -613,6 +619,7 @@ async def test_e2e_autodetach_wake_and_crash_recovery_exactly_once(
                 thread_key="web:card_b",
                 prompt="DISPATCH_B",
                 reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                requested_specialist="main",
             )
         )
 

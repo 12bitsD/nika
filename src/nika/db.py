@@ -3,7 +3,7 @@
 Spec / Ownership:
 - Owns atomic ingress dedupe, per-thread active_task_id exclusivity, child
   task idempotency (consult_peer unique index), atomic handoff creation,
-  schema migrations (user_version=13), output_events, search_docs/FTS5,
+  schema migrations (user_version=18), output_events, search_docs/FTS5,
   schedules, and usage_stats.
 - Never mutates nextloop-owned internal tables (session_events/session_writers).
 """
@@ -340,9 +340,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS tasks_consult_call_idx
 CREATE INDEX IF NOT EXISTS tasks_session_idx ON tasks(session_id);
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_running_session_idx
     ON tasks(session_id) WHERE status = 'running';
-CREATE UNIQUE INDEX IF NOT EXISTS tasks_running_specialist_idx
-    ON tasks(specialist) WHERE status = 'running'
-    AND kind != 'consult' AND specialist NOT IN ('main', 'wish');
 CREATE INDEX IF NOT EXISTS tasks_status_created_idx
     ON tasks(status, created_at);
 CREATE INDEX IF NOT EXISTS tasks_thread_created_idx
@@ -771,9 +768,9 @@ _QUEUE_ORDER_SQL = (
     "CASE WHEN t.kind = 'ingress' THEN 0 ELSE 1 END, "
     "t.created_at ASC, t.rowid ASC"
 )
-_PICKED_SPECIALIST_CTE = (
+_PICKED_SESSION_CTE = (
     "WITH picked AS (SELECT t.rowid AS rid FROM tasks t "
-    "WHERE t.specialist = ? AND t.kind != 'consult' "
+    "WHERE t.session_id = ? AND t.kind != 'consult' "
     f"AND t.status IN ({_EXECUTABLE_STATUS_IN}) "
     f"ORDER BY {_QUEUE_ORDER_SQL} LIMIT ?) "
 )
@@ -1364,6 +1361,9 @@ class NikaLedger:
             "WHERE origin_call_id LIKE 'peer_reply_%'"
         )
 
+    def _migrate_v18_locked(self) -> None:
+        self._conn.execute("DROP INDEX IF EXISTS tasks_running_specialist_idx")
+
     def _dedupe_peer_reply_wakes_locked(self) -> None:
         dupes = self._conn.execute(
             "SELECT parent_task_id, origin_call_id FROM tasks "
@@ -1434,6 +1434,8 @@ class NikaLedger:
             self._migrate_v16_locked()
         if version < 17:
             self._migrate_v17_locked()
+        if version < 18:
+            self._migrate_v18_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -1459,6 +1461,8 @@ class NikaLedger:
             self._migrate_v16_locked()
         if version < 17:
             self._migrate_v17_locked()
+        if version < 18:
+            self._migrate_v18_locked()
         if version < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -3172,37 +3176,19 @@ class NikaLedger:
     async def get_next_queued_session_task(
         self, session_id: str
     ) -> TaskRecord | None:
-        """Return the oldest queued task on session_id when none is running."""
+        """Return the next queued task on session_id when none is running."""
         return await self._query_one_task(
-            "SELECT * FROM tasks WHERE session_id = ? AND status = 'queued' "
-            "AND NOT EXISTS ("
-            "  SELECT 1 FROM tasks r WHERE r.session_id = tasks.session_id "
-            "  AND r.status = 'running'"
-            ") AND NOT EXISTS ("
-            "  SELECT 1 FROM tasks nd WHERE nd.session_id = tasks.session_id "
-            "  AND nd.status = 'need_decision'"
-            ") ORDER BY CASE WHEN origin_event_id LIKE 'decide:%' "
-            "THEN 0 ELSE 1 END, created_at ASC, rowid ASC LIMIT 1",
-            (session_id,),
-        )
-
-    async def get_next_queued_specialist_task(
-        self, specialist: str
-    ) -> TaskRecord | None:
-        """Return next queued task: human ingress first, then background FIFO."""
-        return await self._query_one_task(
-            "SELECT * FROM tasks WHERE specialist = ? AND kind != 'consult' "
+            "SELECT * FROM tasks WHERE session_id = ? AND kind != 'consult' "
             "AND status = 'queued' AND NOT EXISTS ("
-            "  SELECT 1 FROM tasks r WHERE r.specialist = tasks.specialist "
+            "  SELECT 1 FROM tasks r WHERE r.session_id = tasks.session_id "
             "  AND r.kind != 'consult' AND r.status = 'running'"
             ") AND NOT EXISTS ("
-            "  SELECT 1 FROM tasks nd WHERE nd.thread_key = tasks.thread_key "
-            "  AND nd.specialist = tasks.specialist "
-            "  AND nd.status = 'need_decision'"
+            "  SELECT 1 FROM tasks nd WHERE nd.session_id = tasks.session_id "
+            "  AND nd.kind != 'consult' AND nd.status = 'need_decision'"
             ") ORDER BY CASE WHEN origin_event_id LIKE 'decide:%' "
             "THEN 0 ELSE 1 END, CASE WHEN kind = 'ingress' THEN 0 ELSE 1 END, "
             "created_at ASC, rowid ASC LIMIT 1",
-            (specialist,),
+            (session_id,),
         )
 
     async def list_specialist_queue(
@@ -3223,38 +3209,64 @@ class NikaLedger:
 
         return await self._read_fast(_read)
 
-    async def list_specialist_queue_snapshot(
-        self, specialist: str, *, limit: int = 6
-    ) -> tuple[QueueRowSnapshot, ...]:
-        """Fetch queue + parent specialist + thread title in one narrow read."""
+    async def list_session_queue(
+        self, session_id: str, *, limit: int = 6
+    ) -> tuple[TaskRecord, ...]:
+        """Return running then queued tasks for one specialist session."""
         sql = (
-            _PICKED_SPECIALIST_CTE
+            "SELECT * FROM tasks t WHERE t.session_id = ? AND t.kind != 'consult' "
+            f"AND t.status IN ({_EXECUTABLE_STATUS_IN}) "
+            f"ORDER BY {_QUEUE_ORDER_SQL} LIMIT ?"
+        )
+
+        def _read(conn: sqlite3.Connection) -> tuple[TaskRecord, ...]:
+            rows = conn.execute(sql, (session_id, max(1, limit))).fetchall()
+            return tuple(_row_to_task(r) for r in rows)
+
+        return await self._read_fast(_read)
+
+    async def list_session_queue_snapshot(
+        self, session_id: str, *, limit: int = 6
+    ) -> tuple[QueueRowSnapshot, ...]:
+        """Fetch one session's queue + parent specialist in one narrow read."""
+        sql = (
+            _PICKED_SESSION_CTE
             + _QUEUE_SNAPSHOT_SELECT
             + f"ORDER BY {_QUEUE_ORDER_SQL}"
         )
 
         def _read(conn: sqlite3.Connection) -> tuple[QueueRowSnapshot, ...]:
-            rows = conn.execute(sql, (specialist, max(1, limit))).fetchall()
+            rows = conn.execute(sql, (session_id, max(1, limit))).fetchall()
             return tuple(_row_to_queue_snapshot(r) for r in rows)
 
         return await self._read_fast(_read)
 
     async def list_team_queue_snapshots(
-        self, specialists: Sequence[str], *, limit: int = 6
+        self,
+        specialists: Sequence[str],
+        *,
+        limit: int = 6,
+        thread_key: str | None = None,
     ) -> dict[str, tuple[QueueRowSnapshot, ...]]:
-        """Fetch all worker queues in one windowed SQL query."""
+        """Fetch worker queues in one windowed SQL query, optionally per card."""
         specs = list(dict.fromkeys(specialists))
         if not specs:
             return {}
-        sql = self._team_queue_sql(specs)
+        sql = self._team_queue_sql(specs, thread_key=thread_key)
+        params: tuple[object, ...] = (
+            (*specs, thread_key, max(1, limit))
+            if thread_key is not None
+            else (*specs, max(1, limit))
+        )
         return await self._read_fast(
-            lambda conn: self._read_team_queue_sync(
-                conn, sql, specs, max(1, limit)
-            )
+            lambda conn: self._read_team_queue_sync(conn, sql, specs, params)
         )
 
-    def _team_queue_sql(self, specs: Sequence[str]) -> str:
+    def _team_queue_sql(
+        self, specs: Sequence[str], *, thread_key: str | None = None
+    ) -> str:
         marks = ",".join("?" for _ in specs)
+        scope = "AND t.thread_key = ? " if thread_key is not None else ""
         return (
             "WITH ranked AS ("
             "SELECT t.rowid AS rid, t.specialist AS rk_spec, "
@@ -3262,6 +3274,7 @@ class NikaLedger:
             f"{_QUEUE_ORDER_SQL}) AS rn "
             "FROM tasks t "
             f"WHERE t.specialist IN ({marks}) AND t.kind != 'consult' "
+            f"{scope}"
             f"AND t.status IN ({_EXECUTABLE_STATUS_IN})"
             ") "
             "SELECT r.rk_spec, t.task_id, t.session_id, t.parent_task_id, "
@@ -3281,10 +3294,10 @@ class NikaLedger:
         conn: sqlite3.Connection,
         sql: str,
         specs: Sequence[str],
-        limit: int,
+        params: Sequence[object],
     ) -> dict[str, tuple[QueueRowSnapshot, ...]]:
         out: dict[str, list[QueueRowSnapshot]] = {s: [] for s in specs}
-        rows = conn.execute(sql, (*specs, limit)).fetchall()
+        rows = conn.execute(sql, tuple(params)).fetchall()
         for row in rows:
             out[str(row["rk_spec"])].append(_row_to_queue_snapshot(row))
         return {k: tuple(v) for k, v in out.items()}
@@ -3319,12 +3332,12 @@ class NikaLedger:
             queue: tuple[QueueRowSnapshot, ...] = ()
             if with_queue:
                 qsql = (
-                    _PICKED_SPECIALIST_CTE
+                    _PICKED_SESSION_CTE
                     + _QUEUE_SNAPSHOT_SELECT
                     + f"ORDER BY {_QUEUE_ORDER_SQL}"
                 )
                 qrows = conn.execute(
-                    qsql, (str(task.specialist), max(1, queue_limit))
+                    qsql, (task.session_id, max(1, queue_limit))
                 ).fetchall()
                 queue = tuple(_row_to_queue_snapshot(r) for r in qrows)
             return EnvelopeSnapshot(

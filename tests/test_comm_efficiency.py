@@ -69,19 +69,19 @@ async def test_human_ingress_jumps_ahead_of_queued_background_dispatches(
         )
         bg1 = await ledger.create_card_agent_task(
             _child_spec(
-                "web:b", "b1", TaskKind.DISPATCH, "coder", "bg queued 1"
+                "web:a", "b1", TaskKind.DISPATCH, "coder", "bg queued 1"
             )
         )
         bg2 = await ledger.create_card_agent_task(
             _child_spec(
-                "web:c", "c1", TaskKind.DISPATCH, "coder", "bg queued 2"
+                "web:a", "c1", TaskKind.DISPATCH, "coder", "bg queued 2"
             )
         )
         human = await ledger.create_card_agent_task(
-            _child_spec("web:d", "u1", TaskKind.INGRESS, "coder", "boss urgent")
+            _child_spec("web:a", "u1", TaskKind.INGRESS, "coder", "boss urgent")
         )
         await ledger.mark_task_running(running.task_id)
-        queue = await ledger.list_specialist_queue("coder")
+        queue = await ledger.list_session_queue(running.session_id)
         assert [t.task_id for t in queue] == [
             running.task_id,
             human.task_id,
@@ -89,7 +89,7 @@ async def test_human_ingress_jumps_ahead_of_queued_background_dispatches(
             bg2.task_id,
         ]
         await ledger.settle_delivered(running.task_id, "fm_a", "ok")
-        nxt = await ledger.get_next_queued_specialist_task("coder")
+        nxt = await ledger.get_next_queued_session_task(running.session_id)
         assert nxt is not None and nxt.task_id == human.task_id
     finally:
         await ledger.close()
@@ -881,7 +881,7 @@ async def test_envelope_and_team_queue_use_single_snapshot_reads(
 
     from nika.message_context import (
         describe_sender,
-        load_specialist_queue,
+        load_session_queue,
     )
     from nika.team_ops import _handle_queue
 
@@ -941,7 +941,7 @@ async def test_envelope_and_team_queue_use_single_snapshot_reads(
         thread = await ledger.get_thread("web:card_x")
 
         parent = await ledger.get_task(active.parent_task_id or "")
-        q_tasks = await ledger.list_specialist_queue("coder", limit=5)
+        q_tasks = await ledger.list_session_queue(active.session_id, limit=5)
         parents = await ledger.get_tasks_by_ids(
             [t.parent_task_id or "" for t in q_tasks]
         )
@@ -984,7 +984,7 @@ async def test_envelope_and_team_queue_use_single_snapshot_reads(
             assert line in env
         assert "发版热修" in env and "x" * 200 not in env
         assert "发版热修" in team_out.content
-        queue_view = await load_specialist_queue(ledger, "coder", limit=5)
+        queue_view = await load_session_queue(ledger, active.session_id, limit=5)
         assert queue_view[0].task.task_id == running.task_id
     finally:
         await ledger.close()
@@ -994,7 +994,7 @@ async def test_team_queue_snapshot_defers_payload_fetch_and_strips_ws(
     tmp_path: Path,
 ) -> None:
     from nika.ledger_records import task_prompt_preview
-    from nika.message_context import load_specialist_queue
+    from nika.message_context import load_session_queue
     from nika.team_ops import _TEAM_SPECIALISTS, _handle_queue
 
     ledger = NikaLedger(tmp_path / "topn.db")
@@ -1021,7 +1021,7 @@ async def test_team_queue_snapshot_defers_payload_fetch_and_strips_ws(
         resident = await ledger.get_latest_card_agent("web:topn", "coder")
         assert resident is not None
         expected = task_prompt_preview(resident, limit=42)
-        view = await load_specialist_queue(ledger, "coder", limit=6)
+        view = await load_session_queue(ledger, resident.session_id, limit=6)
         assert expected and view[0].preview == expected
 
         t0 = time.perf_counter()
@@ -1649,7 +1649,7 @@ async def test_recovery_resumes_detached_async_child_and_wakes_main(
             )
             blocker = await storage.ledger.create_card_agent_task(
                 _child_spec(
-                    "web:blocker", "blk1", TaskKind.INGRESS, "coder", "hold"
+                    "web:crash_async", "blk1", TaskKind.INGRESS, "coder", "hold"
                 )
             )
             await storage.ledger.mark_task_running(blocker.task_id)

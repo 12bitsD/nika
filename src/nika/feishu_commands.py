@@ -377,8 +377,8 @@ async def _cmd_queue(
     parts = arg.split()
     if not parts:
         if not rows:
-            return f"📭 `{focus}` 当前没有排队待发的消息。"
-        lines = [f"📬 `{focus}` 待发队列（共 {len(rows)} 条）："]
+            return f"📭 本卡 `{focus}` 当前没有排队待发的消息。"
+        lines = [f"📬 本卡 `{focus}` 待发队列（共 {len(rows)} 条）："]
         for idx, row in enumerate(rows, start=1):
             lines.append(f"{idx}. {_queue_preview(row.prompt)}")
         lines.append("用法：`/queue del 序号` 删除 · `/queue steer 序号` 立即插话")
@@ -413,11 +413,11 @@ async def _cmd_queue(
     if kind == ControlActionKind.QUEUE_DELETE:
         return f"🗑 已删除队列第 {pos} 条：{_queue_preview(row.prompt, 40)}"
     reason = str(res.get("reason", ""))
-    if reason in ("specialist_busy", "queued"):
+    if reason in ("session_busy", "queued"):
         qpos = int(res.get("position", pos))
-        if reason == "specialist_busy":
+        if reason == "session_busy":
             return (
-                f"⏳ `{focus}` 正忙其他会话，原队列第 {pos} 条仍在队列中"
+                f"⏳ `{focus}` 正在本卡忙，原队列第 {pos} 条仍在队列中"
                 f"（第 {qpos} 位），空闲后按序执行。"
             )
         return f"⏳ 原队列第 {pos} 条按原顺序等待执行（第 {qpos} 位）。"

@@ -679,9 +679,10 @@ async def test_v11_index_migrates_to_v12_allowing_concurrent_wish(
     from nika.db import SCHEMA_SQL, NikaLedger
 
     db_path = tmp_path / "v11.db"
-    v10_schema = SCHEMA_SQL.replace(
-        "AND kind != 'consult' AND specialist NOT IN ('main', 'wish');",
-        "AND kind != 'consult' AND specialist != 'main';",
+    v10_schema = SCHEMA_SQL + (
+        "\nCREATE UNIQUE INDEX IF NOT EXISTS tasks_running_specialist_idx "
+        "ON tasks(specialist) WHERE status = 'running' "
+        "AND kind != 'consult' AND specialist != 'main';\n"
     )
     conn = sqlite3.connect(db_path)
     conn.executescript(v10_schema)
@@ -705,8 +706,12 @@ async def test_v11_index_migrates_to_v12_allowing_concurrent_wish(
             "SELECT sql FROM sqlite_master "
             "WHERE name = 'tasks_running_specialist_idx'"
         ).fetchone()
-        assert sql_row is not None
-        assert "NOT IN ('main', 'wish')" in str(sql_row[0])
+        assert sql_row is None
+        sess_row = ledger._conn.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE name = 'tasks_running_session_idx'"
+        ).fetchone()
+        assert sess_row is not None
         for idx in (1, 2):
             ledger._conn.execute(
                 "INSERT INTO tasks(task_id, session_id, thread_key, kind, "

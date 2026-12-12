@@ -109,6 +109,11 @@ from ..workspace import (
     WorkspaceMount,
     register_workspace_tools,
 )
+from ..worktrees import (
+    WORKTREE_CTL_SPEC,
+    WorktreeManager,
+    register_worktree_tools,
+)
 
 _DECLARED_TOOL_SPECS = (
     WIKI_TOOL_SPEC,
@@ -137,6 +142,7 @@ _DECLARED_TOOL_SPECS = (
     SKILL_MANAGE_SPEC,
     DEVICE_LINK_SPEC,
     DEVICE_TRANSFER_SPEC,
+    WORKTREE_CTL_SPEC,
 )
 ALL_DECLARED_TOOLS = tuple(spec.name for spec in _DECLARED_TOOL_SPECS)
 
@@ -741,19 +747,27 @@ def _assemble_serve_tool_runtime(
         base_env=env,
     )
     dl_runner = _configured_device_link_runner(cfg, env)
+    worktrees_root = cfg.runtime.home_dir / "worktrees"
+    scratch_roots = (cfg.workspace.scratch_root, worktrees_root)
     register_workspace_tools(
         runtime,
         WorkspaceMount(
             roots=cfg.workspace.roots,
-            scratch_roots=(cfg.workspace.scratch_root,),
+            scratch_roots=scratch_roots,
         ),
         base_env=env,
         device_link=dl_runner,
     )
+    wt_manager = WorktreeManager(
+        cfg.runtime.home_dir, workspace_roots=cfg.workspace.roots
+    )
+    runtime.worktree_manager = wt_manager
+    runtime.session_worktree = wt_manager.session_info
+    register_worktree_tools(runtime, wt_manager)
     register_read_tool(
         runtime,
-        read_roots=(*cfg.workspace.roots, cfg.workspace.scratch_root),
-        scratch_roots=(cfg.workspace.scratch_root,),
+        read_roots=(*cfg.workspace.roots, *scratch_roots),
+        scratch_roots=scratch_roots,
         wiki_repos={name: repo.root_path for name, repo in cfg.wikis.items()},
     )
     _register_configured_wiki_tools(runtime, cfg, wiki_registry)
