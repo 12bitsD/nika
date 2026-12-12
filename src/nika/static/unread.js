@@ -504,7 +504,20 @@ export class UnreadController {
       return false;
     }
     const readSeq = advanceReadFloor(st.readSeq, this.getFloor(tk));
-    return this.latestVisibleSeq(feed) > readSeq;
+    for (const view of new Set(feed.turns.values())) {
+      if (
+        feed.isTurnVisible(view)
+        && (Number(view.lastSeq) || 0) > readSeq
+      ) {
+        return true;
+      }
+    }
+    for (const el of feed.sysLines || []) {
+      if (!el.classList.contains('hidden') && (Number(el._seq) || 0) > readSeq) {
+        return true;
+      }
+    }
+    return false;
   }
 
   onUserSent(tk, feed) {

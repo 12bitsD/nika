@@ -1003,3 +1003,20 @@ def test_r5_peer_tab_focus_suppresses_leader_notification() -> None:
     assert out["whilePeerFocused"] == 0
     assert out["withOtherThreadPeer"] == 1
     assert out["afterTtlExpiry"] == 2
+
+
+def test_peer_blur_is_scoped_to_tab_id_and_resumed_clears_waiting() -> None:
+    out = _run_node(
+        f"import {{ NotificationController, reduceNotifyEvent, createNotifyState }} from '{_STATIC}notifications.js';\n"
+        "const ctrl = new NotificationController({ doc: fakeDoc, win: {}, getCurrentThread: () => 'web:a' });\n"
+        "const now = Date.now();\n"
+        "ctrl.handleBroadcast({ type: 'focus', tabId: 'tab_b', threadKey: 'web:a', ts: now });\n"
+        "ctrl.handleBroadcast({ type: 'focus', tabId: 'tab_a', threadKey: 'web:a', ts: now - 100 });\n"
+        "ctrl.handleBroadcast({ type: 'blur', tabId: 'tab_a', threadKey: 'web:a' });\n"
+        "const stillFocused = ctrl.hasPeerFocus('web:a', now);\n"
+        "const st0 = reduceNotifyEvent(createNotifyState(), { seq: 0, kind: 'task_started', task_id: 't0', thread_key: 'web:a', specialist: 'coder', payload: {} }).state;\n"
+        "const st1 = reduceNotifyEvent(st0, { seq: 1, kind: 'need_decision', task_id: 't1', thread_key: 'web:a', specialist: 'coder', payload: { approval_id: 'a1' } }).state;\n"
+        "const st2 = reduceNotifyEvent(st1, { seq: 2, kind: 'state_sync', task_id: 't1', thread_key: 'web:a', specialist: 'coder', payload: { state: 'running', task_id: 't1' } }).state;\n"
+        "process.stdout.write(JSON.stringify({ stillFocused, waitingAfterRun: st2.cards.get('web:a').waiting.size }));"
+    )
+    assert out == {"stillFocused": True, "waitingAfterRun": 0}
