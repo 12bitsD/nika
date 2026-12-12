@@ -466,6 +466,12 @@ class TaskDeliveryOwner:
         latest = await self._deps.ledger.get_task(self._task.task_id)
         if latest is None:
             raise LookupError(f"Task missing on delivery: {self._task.task_id}")
+        if latest.stop_reason or latest.status in (
+            TaskStatus.FAILED,
+            TaskStatus.INTERRUPTED,
+            TaskStatus.DONE,
+        ):
+            return
         receipts = self._deps.runtime.get_wiki_receipts(latest.session_id)
         alert_reason = self._alert_reason(
             latest.session_id, latest.report_status
@@ -488,12 +494,17 @@ class TaskDeliveryOwner:
             alert_reason=alert_reason,
             orchestrated_child=child,
         )
-        await self._deps.ledger.settle_delivered(
+        settled = await self._deps.ledger.settle_delivered(
             latest.task_id,
             message.final_message_id,
             text,
             policy=self._settle_policy(latest, orchestrated_child=child),
         )
+        if settled.stop_reason or settled.status in (
+            TaskStatus.FAILED,
+            TaskStatus.INTERRUPTED,
+        ):
+            return
         self._deps.runtime.pop_wiki_receipts(latest.session_id)
         self._deps.runtime.pop_cloud_locked(latest.session_id)
 
@@ -501,7 +512,7 @@ class TaskDeliveryOwner:
         """Emit and deliver a terminal failure without settling the task."""
         from .error_view import humanize_error, is_cancellation
 
-        if is_cancellation(error):
+        if is_cancellation(error) or self._task.stop_reason:
             return
         if self._bridge is not None:
             try:
@@ -708,6 +719,14 @@ class TaskDeliveryOwner:
         *,
         failure: bool = False,
     ) -> None:
+        current = await self._deps.ledger.get_task(task.task_id)
+        if current is None or current.stop_reason:
+            return
+        if not failure and current.status in (
+            TaskStatus.FAILED,
+            TaskStatus.INTERRUPTED,
+        ):
+            return
         target = task.reply_target
         if target is None:
             return
