@@ -719,7 +719,10 @@ GREP_SPEC = ToolSpec(
 
 BASH_SPEC = ToolSpec(
     name="bash",
-    description="在本机或指定 Device Link 设备执行 shell 命令（默认同步，超时杀进程）",
+    description=(
+        "在本机或 Device Link 设备执行 shell 命令"
+        "（默认跟随会话绑定设备，超时杀进程）"
+    ),
     parameters={
         "type": "object",
         "properties": {
@@ -739,7 +742,12 @@ BASH_SPEC = ToolSpec(
             },
             "device": {
                 "type": ["string", "null"],
-                "description": "Device Link 设备名；不填或 local 表示本机执行",
+                "description": (
+                    "Device Link 设备名；缺省跟随会话默认设备（未绑定为本机），"
+                    "显式传 'local' 强制本机执行；非本机时 "
+                    "read/write/edit/grep 与工作区面板仍操作本机，"
+                    "只读/Plan 模式禁止远端执行"
+                ),
             },
             "detach": {
                 "type": "boolean",
@@ -766,11 +774,13 @@ class _WorkspaceToolSet:
         mount: WorkspaceMount,
         clean_env: Mapping[str, str],
         device_link: DeviceLinkRunner | None = None,
+        ledger: Any | None = None,
     ) -> None:
         self._runtime = runtime
         self._mount = mount
         self._env = clean_env
         self._device_link = device_link
+        self._ledger = ledger
 
     def _journal_task_id(self, session_id: str) -> str:
         ident = self._runtime.get_identity(session_id)
@@ -828,13 +838,74 @@ class _WorkspaceToolSet:
             _run_grep_sync, target, str(args["pattern"])
         )
 
+    async def _resolve_bash_device(
+        self, args: Mapping[str, Any], ctx: ToolContext
+    ) -> tuple[str, Completed | None]:
+        from .contracts import normalize_requested_device
+
+        ident = self._runtime.get_identity(ctx.session_id)
+        is_top_talent = ident is not None and (
+            str(ident.specialist) == SpecialistId.TOP_TALENT
+        )
+        raw = args.get("device")
+        has_explicit = raw is not None and (
+            not isinstance(raw, str) or bool(raw.strip())
+        )
+        if has_explicit:
+            try:
+                device = normalize_requested_device(raw) or "local"
+            except ValueError as exc:
+                return "local", Completed(str(exc), is_error=True)
+            if device != "local" and is_top_talent:
+                return "local", Completed(
+                    "top_talent is restricted to local scratch_roots; "
+                    f"remote bash on '{device}' is not permitted.",
+                    is_error=True,
+                )
+            return device, None
+        ledger = (
+            self._ledger
+            or getattr(self._runtime, "watch_ledger", None)
+            or getattr(self._runtime, "plan_ledger", None)
+        )
+        if is_top_talent or ledger is None or ident is None:
+            return "local", None
+        task = await ledger.get_task(ident.task_id)
+        if task is None:
+            return "local", None
+        thread = await ledger.get_thread(task.thread_key)
+        if thread is None:
+            return "local", None
+        return thread.device or "local", None
+
+    async def _session_guard_state(
+        self, session_id: str
+    ) -> tuple[str, bool]:
+        ledger = (
+            self._ledger
+            or getattr(self._runtime, "watch_ledger", None)
+            or getattr(self._runtime, "plan_ledger", None)
+        )
+        if ledger is None:
+            return "", False
+        from .plan_mode import is_session_in_plan
+        from .watch_guard import resolve_session_watch
+
+        _, watch_autonomy = await resolve_session_watch(
+            ledger, self._runtime, session_id
+        )
+        readonly = watch_autonomy == "read_only" or await is_session_in_plan(
+            ledger, self._runtime, session_id
+        )
+        return watch_autonomy, readonly
+
     async def _bash_remote(
         self, device: str, args: Mapping[str, Any], ctx: ToolContext
     ) -> ToolOutcome:
         if self._device_link is None:
             return Completed(
-                "Remote bash requires [device_link] configuration and the "
-                "`dl` binary; omit 'device' to run locally.",
+                f"Remote bash on device '{device}' requires [device_link] "
+                "configuration and the `dl` binary; refusing local fallback.",
                 is_error=True,
             )
         detach = bool(args.get("detach", False))
@@ -852,13 +923,34 @@ class _WorkspaceToolSet:
             timeout_seconds=timeout,
             detach=detach,
         )
-        return await self._device_link.exec_remote(req, ctx.cancel)
+        outcome = await self._device_link.exec_remote(req, ctx.cancel)
+        if (
+            isinstance(outcome, Completed)
+            and outcome.is_error
+            and device not in outcome.content
+        ):
+            return Completed(
+                f"[device={device}] {outcome.content}", is_error=True
+            )
+        return outcome
 
     async def bash(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> ToolOutcome:
-        device = str(args.get("device") or "").strip()
-        if device and device != "local":
+        device, device_err = await self._resolve_bash_device(args, ctx)
+        if device_err is not None:
+            return device_err
+        watch_autonomy, readonly = await self._session_guard_state(
+            ctx.session_id
+        )
+        if device != "local":
+            if readonly:
+                return Completed(
+                    f"Remote bash on device '{device}' is disabled in "
+                    "read-only (Plan / Watch read_only) mode; pass "
+                    "device='local' for sandboxed local read-only commands.",
+                    is_error=True,
+                )
             return await self._bash_remote(device, args, ctx)
         if args.get("detach"):
             return Completed(
@@ -872,37 +964,24 @@ class _WorkspaceToolSet:
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
         limit = _BashLimit(cancel=ctx.cancel, timeout=timeout)
-        ledger = getattr(self._runtime, "watch_ledger", None) or getattr(
-            self._runtime, "plan_ledger", None
-        )
-        if ledger is not None:
-            import tempfile
+        if watch_autonomy in ("read_only", "pr_only"):
+            from .watch_guard import isolated_watch_env
 
-            from .plan_mode import is_session_in_plan
-            from .watch_guard import isolated_watch_env, resolve_session_watch
-
-            _, watch_autonomy = await resolve_session_watch(
-                ledger, self._runtime, ctx.session_id
-            )
-            readonly = watch_autonomy == "read_only" or await is_session_in_plan(
-                ledger, self._runtime, ctx.session_id
-            )
-            if watch_autonomy in ("read_only", "pr_only"):
-                with tempfile.TemporaryDirectory(
-                    prefix="nika-watch-gh-"
-                ) as gh_dir:
-                    env = isolated_watch_env(self._env, gh_dir)
-                    if readonly:
-                        return await run_plan_readonly_command(
-                            str(args["command"]), cwd, env, limit
-                        )
-                    return await _run_bash_command(
+            with tempfile.TemporaryDirectory(
+                prefix="nika-watch-gh-"
+            ) as gh_dir:
+                env = isolated_watch_env(self._env, gh_dir)
+                if readonly:
+                    return await run_plan_readonly_command(
                         str(args["command"]), cwd, env, limit
                     )
-            if readonly:
-                return await run_plan_readonly_command(
-                    str(args["command"]), cwd, self._env, limit
+                return await _run_bash_command(
+                    str(args["command"]), cwd, env, limit
                 )
+        if readonly:
+            return await run_plan_readonly_command(
+                str(args["command"]), cwd, self._env, limit
+            )
         return await _run_bash_command(
             str(args["command"]), cwd, self._env, limit
         )
@@ -914,12 +993,15 @@ def register_workspace_tools(
     *,
     base_env: Mapping[str, str] | None = None,
     device_link: DeviceLinkRunner | None = None,
+    ledger: Any | None = None,
 ) -> None:
     """Register write/edit/grep/bash with sanitized subprocess environment."""
     clean_env = _sanitize_env(
         base_env if base_env is not None else {"PATH": "/usr/bin:/bin"}
     )
-    toolset = _WorkspaceToolSet(runtime, mount, clean_env, device_link)
+    toolset = _WorkspaceToolSet(
+        runtime, mount, clean_env, device_link, ledger=ledger
+    )
     fs_roles = ["coder", "top_talent"]
     read_roles = ["main", "coder", "doc_research", "eval", "top_talent"]
     runtime.register(WRITE_SPEC, toolset.write, roles=fs_roles)

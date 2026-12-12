@@ -609,7 +609,7 @@ async def test_v9_to_v10_migration_adds_plan_and_watch_schema(tmp_path: Path) ->
     ledger = NikaLedger(db_path)
     try:
         ver = ledger._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == SCHEMA_VERSION == 13
+        assert ver == SCHEMA_VERSION == 14
         tcols = {r[1] for r in ledger._conn.execute("PRAGMA table_info(tasks)")}
         assert {"watch_id", "plan_taint", "plan_json"} <= tcols
         thcols = {r[1] for r in ledger._conn.execute("PRAGMA table_info(threads)")}

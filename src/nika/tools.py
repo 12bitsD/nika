@@ -255,6 +255,7 @@ class NikaToolRuntime:
         self.plan_taint_for_task: Callable[[str], bool] | None = None
         self.watch_runner: Any | None = None
         self.watch_ledger: Any | None = None
+        self.device_link: Any | None = None
         self._session_successors: dict[str, NikaToolRuntime] = {}
         self.write_journal = FileWriteJournal()
 

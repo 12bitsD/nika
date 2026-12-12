@@ -28,6 +28,7 @@ from starlette.routing import BaseRoute, Mount, Route
 from .attachments import AttachmentStore
 from .auth import SingleUserAuth
 from .db import NikaLedger
+from .device_link import DeviceDirectory, DeviceLinkRunner
 from .events import OutputEventBus
 from .feishu import FeishuAdapter
 from .http_attachments import AttachmentApi
@@ -74,6 +75,7 @@ class HttpDaemonDeps:
     status_provider: Callable[[], dict[str, Any]] | None = None
     skill_admin: Any | None = None
     workspace_roots: tuple[Path, ...] = ()
+    device_link: DeviceLinkRunner | None = None
     trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 
 
@@ -107,6 +109,7 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
             headers={"Cache-Control": CACHE_NO_CACHE},
         )
 
+    device_directory = DeviceDirectory(deps.device_link)
     routes: list[BaseRoute] = [
         Route("/", handle_index, methods=["GET"]),
         Mount("/static", app=create_static_app(), name="static"),
@@ -117,8 +120,8 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
         Route("/webhooks/pocket", _build_pocket_route(deps), methods=["POST"]),
         *_auth_routes(deps),
         *AttachmentApi(deps).routes(),
-        *WorkspaceApi(deps).routes(),
-        *ClientThreadApi(deps).routes(),
+        *WorkspaceApi(deps, devices=device_directory).routes(),
+        *ClientThreadApi(deps, devices=device_directory).routes(),
         *ModelCatalogApi(deps).routes(),
         *ImSettingsApi(deps).routes(),
         *SkillSettingsApi(deps).routes(),

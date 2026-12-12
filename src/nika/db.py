@@ -260,6 +260,7 @@ CREATE TABLE IF NOT EXISTS threads (
     last_output_seq INTEGER NOT NULL DEFAULT 0,
     updated_at      TEXT NOT NULL,
     focus_specialist TEXT NOT NULL DEFAULT 'main',
+    device          TEXT NOT NULL DEFAULT 'local',
     custom_title    TEXT NOT NULL DEFAULT '',
     execution_mode  TEXT NOT NULL DEFAULT 'normal' CHECK (execution_mode IN ('normal','plan')),
     group_id        TEXT REFERENCES thread_groups(group_id) ON DELETE SET NULL,
@@ -1137,6 +1138,17 @@ class NikaLedger:
             "VALUES ('session_events_rowid', 0)"
         )
 
+    def _migrate_v14_locked(self) -> None:
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(threads)")
+        }
+        if "device" not in columns:
+            self._conn.execute(
+                "ALTER TABLE threads ADD COLUMN device "
+                "TEXT NOT NULL DEFAULT 'local'"
+            )
+
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
@@ -1177,6 +1189,8 @@ class NikaLedger:
             self._migrate_v12_locked()
         if version < 13:
             self._migrate_v13_locked()
+        if version < 14:
+            self._migrate_v14_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -1194,6 +1208,8 @@ class NikaLedger:
             self._migrate_v12_locked()
         if version < 13:
             self._migrate_v13_locked()
+        if version < 14:
+            self._migrate_v14_locked()
         if version < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -1332,6 +1348,7 @@ class NikaLedger:
         source: str | None = None,
         workspace: str | None = None,
         focus_specialist: str | None = None,
+        device: str | None = None,
         bind_active: bool = True,
     ) -> None:
         src = source or "feishu"
@@ -1343,8 +1360,8 @@ class NikaLedger:
         self._conn.execute(
             "INSERT INTO threads("
             "thread_key, source, workspace, active_task_id, updated_at, "
-            "focus_specialist"
-            ") VALUES (?, ?, ?, ?, ?, ?) "
+            "focus_specialist, device"
+            ") VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, 'local')) "
             "ON CONFLICT(thread_key) DO UPDATE SET "
             f"{active_sql}"
             "workspace = COALESCE(excluded.workspace, threads.workspace), "
@@ -1353,7 +1370,8 @@ class NikaLedger:
             "exported_at = NULL, "
             "purged_at = NULL, "
             "updated_at = excluded.updated_at, "
-            "focus_specialist = COALESCE(?, threads.focus_specialist)",
+            "focus_specialist = COALESCE(?, threads.focus_specialist), "
+            "device = COALESCE(?, threads.device)",
             (
                 thread_key,
                 src,
@@ -1361,7 +1379,9 @@ class NikaLedger:
                 task_id if bind_active else None,
                 now,
                 focus_specialist or "main",
+                device,
                 focus_specialist,
+                device,
             ),
         )
 
@@ -1373,6 +1393,7 @@ class NikaLedger:
         source: str | None = None,
         workspace: str | None = None,
         focus_specialist: str | None = None,
+        device: str | None = None,
     ) -> None:
         """Update thread metadata without hijacking threads.active_task_id."""
         self._bind_active_thread_locked(
@@ -1382,6 +1403,7 @@ class NikaLedger:
             source=source,
             workspace=workspace,
             focus_specialist=focus_specialist,
+            device=device,
             bind_active=False,
         )
 
@@ -1514,6 +1536,7 @@ class NikaLedger:
                 source=src,
                 workspace=envelope.requested_workspace,
                 focus_specialist=focus,
+                device=envelope.requested_device,
             )
         else:
             self._touch_thread_locked(
@@ -1522,6 +1545,7 @@ class NikaLedger:
                 source=src,
                 workspace=envelope.requested_workspace,
                 focus_specialist=focus,
+                device=envelope.requested_device,
             )
         return created
 
@@ -1605,6 +1629,17 @@ class NikaLedger:
             elif active_row is not None:
                 active = _row_to_task(active_row)
                 self._record_ingress_event_locked(envelope, active.task_id, now)
+                if (
+                    envelope.requested_workspace is not None
+                    or envelope.requested_device is not None
+                ):
+                    self._touch_thread_locked(
+                        envelope.thread_key,
+                        now,
+                        source=src,
+                        workspace=envelope.requested_workspace,
+                        device=envelope.requested_device,
+                    )
                 return IngressDecision(IngressAction.STEER_ACTIVE, active)
         status = str(agent_row["status"])
         if status == "need_decision":
@@ -2965,24 +3000,64 @@ class NikaLedger:
         )
 
     async def set_thread_workspace(
-        self, thread_key: str, workspace: str
+        self, thread_key: str, workspace: str | None
     ) -> None:
-        """Persist the active workspace label for one thread."""
-        cleaned = workspace.strip()
-        if not cleaned:
-            raise ValueError("workspace must be non-empty")
+        """Persist the active workspace label without bumping updated_at."""
+        cleaned: str | None = (
+            workspace.strip() if isinstance(workspace, str) else None
+        )
+        cleaned = cleaned or None
+        source = "web" if thread_key.startswith("web:") else "feishu"
 
         def _upd(conn: sqlite3.Connection) -> None:
             now = utc_now()
             conn.execute(
                 "INSERT INTO threads(thread_key, source, workspace, updated_at) "
-                "VALUES (?, 'feishu', ?, ?) "
+                "VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(thread_key) DO UPDATE SET "
-                "workspace = excluded.workspace, updated_at = excluded.updated_at",
-                (thread_key, cleaned, now),
+                "workspace = excluded.workspace",
+                (thread_key, source, cleaned, now),
             )
 
         await self._run_write(_upd)
+
+    async def set_thread_device(
+        self, thread_key: str, device: str | None
+    ) -> None:
+        """Persist default bash device without touching updated_at."""
+        from .contracts import normalize_requested_device
+
+        normalized = normalize_requested_device(device) or "local"
+        source = "web" if thread_key.startswith("web:") else "feishu"
+
+        def _upd(conn: sqlite3.Connection) -> None:
+            now = utc_now()
+            conn.execute(
+                "INSERT INTO threads(thread_key, source, device, updated_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(thread_key) DO UPDATE SET "
+                "device = excluded.device",
+                (thread_key, source, normalized, now),
+            )
+
+        await self._run_write(_upd)
+
+    async def list_recent_thread_workspaces(
+        self, *, limit: int = 20
+    ) -> list[tuple[str, str]]:
+        """Return (workspace, last_used_at) ordered by most recent activity."""
+
+        def _query(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+            rows = conn.execute(
+                "SELECT workspace, MAX(updated_at) AS last_used_at "
+                "FROM threads WHERE workspace IS NOT NULL "
+                "AND trim(workspace) != '' GROUP BY workspace "
+                "ORDER BY last_used_at DESC LIMIT ?",
+                (max(1, limit),),
+            ).fetchall()
+            return [(str(r["workspace"]), str(r["last_used_at"])) for r in rows]
+
+        return await self._read_fast(_query)
 
     async def resolve_dm_thread_key(self, chat_id: str) -> str:
         """Return the latest unarchived DM topic, or mint a fresh one after /new."""

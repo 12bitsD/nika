@@ -35,7 +35,9 @@ from .contracts import (
     SpeakerContext,
     TaskKind,
     TaskStatus,
+    normalize_requested_device,
 )
+from .device_link import DeviceDirectory
 from .dispatch_view import (
     build_card_agents,
     build_dispatch_board,
@@ -226,6 +228,7 @@ def _thread_wire_dict(
         "custom_title": row.custom_title,
         "source": row.source,
         "workspace": row.workspace,
+        "device": getattr(row, "device", "local") or "local",
         "active_task_id": row.active_task_id,
         "last_specialist": row.last_specialist,
         "focus_specialist": row.focus_specialist,
@@ -310,12 +313,35 @@ def _web_envelope(
         attachments=refs,
         requested_specialist=_str_field(payload, "specialist") or None,
         requested_workspace=_str_field(payload, "workspace") or None,
+        requested_device=normalize_requested_device(payload.get("device")),
         send_mode=mode,
     )
 
 
+def _workspace_syntax_error(raw: Any) -> str | None:
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        return "workspace must be a string"
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if (
+        len(cleaned) > 1024
+        or "\x00" in cleaned
+        or any(ord(c) < 32 or ord(c) == 127 for c in cleaned)
+        or ".." in cleaned.replace("\\", "/").split("/")
+    ):
+        return "workspace_outside_roots"
+    return None
+
+
 async def _dispatch_web_message(
-    deps: HttpDaemonDeps, tk: str, payload: Mapping[str, Any]
+    deps: HttpDaemonDeps,
+    tk: str,
+    payload: Mapping[str, Any],
+    *,
+    devices: DeviceDirectory | None = None,
 ) -> Response:
     assert deps.scheduler is not None
     text = _str_field(payload, "text")
@@ -324,6 +350,26 @@ async def _dispatch_web_message(
     )
     if attachment_error is not None:
         return attachment_error
+    try:
+        requested_device = normalize_requested_device(payload.get("device"))
+    except ValueError:
+        return JSONResponse({"error": "invalid_device"}, status_code=400)
+    if _workspace_syntax_error(payload.get("workspace")) is not None:
+        return JSONResponse({"error": "invalid_workspace"}, status_code=400)
+    effective_device = requested_device
+    if effective_device is None and deps.ledger is not None:
+        thread = await deps.ledger.get_thread(tk)
+        effective_device = (
+            (thread.device or "local") if thread is not None else "local"
+        )
+    if effective_device and effective_device != "local":
+        directory = devices or DeviceDirectory(deps.device_link)
+        err_code = await directory.check_remote(effective_device)
+        if err_code is not None:
+            return JSONResponse(
+                {"error": err_code, "device": effective_device},
+                status_code=409,
+            )
     envelope = _web_envelope(tk=tk, text=text, refs=refs, payload=payload)
     outcome = await deps.scheduler.ingest_with_outcome(envelope)
     return JSONResponse(
@@ -379,8 +425,14 @@ def _visible_turn_dicts(
 class ClientThreadApi:
     """Authenticated thread listing, history, message, control, and SSE routes."""
 
-    def __init__(self, deps: HttpDaemonDeps) -> None:
+    def __init__(
+        self,
+        deps: HttpDaemonDeps,
+        *,
+        devices: DeviceDirectory | None = None,
+    ) -> None:
         self._deps = deps
+        self._devices = devices or DeviceDirectory(deps.device_link)
         self._regen_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
 
     def _regen_lock(self, key: str) -> asyncio.Lock:
@@ -738,6 +790,15 @@ class ClientThreadApi:
                 "total_turns": total_turns,
                 "has_more_turns": has_more,
                 "execution_mode": execution_mode,
+                "thread_exists": thread is not None,
+                "workspace": (
+                    thread.workspace if thread is not None else None
+                ),
+                "device": (
+                    (thread.device or "local")
+                    if thread is not None
+                    else "local"
+                ),
                 "queue_counts": _queue_counts(tasks),
                 "dispatch_tasks": board["dispatch_tasks"],
                 "thread_activity": board["thread_activity"],
@@ -864,7 +925,10 @@ class ClientThreadApi:
         if not ok:
             return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
         return await _dispatch_web_message(
-            deps, str(request.path_params["thread_key"]), payload
+            deps,
+            str(request.path_params["thread_key"]),
+            payload,
+            devices=self._devices,
         )
 
     async def put_thread_title(self, request: Request) -> Response:

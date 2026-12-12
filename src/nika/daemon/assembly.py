@@ -490,6 +490,7 @@ def _build_serve_http(
             status_provider=status_provider,
             skill_admin=skill_admin,
             workspace_roots=tuple(workspace_roots),
+            device_link=getattr(sched._deps.runtime, "device_link", None),
         )
     )
 
@@ -698,6 +699,7 @@ def _assemble_serve_tool_runtime(
         base_env=env,
     )
     dl_runner = _configured_device_link_runner(cfg, env)
+    runtime.device_link = dl_runner
     register_workspace_tools(
         runtime,
         WorkspaceMount(
@@ -706,6 +708,7 @@ def _assemble_serve_tool_runtime(
         ),
         base_env=env,
         device_link=dl_runner,
+        ledger=ledger,
     )
     register_read_tool(
         runtime,

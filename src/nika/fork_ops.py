@@ -167,6 +167,7 @@ class ForkPlan:
     require_idle: bool
     custom_title: str
     workspace: str | None
+    device: str
     group_id: str | None
     focus_specialist: str
     parent_last_task_id: str | None
@@ -1009,6 +1010,11 @@ def prepare_fork(
         require_idle=not cleaned_anchor,
         custom_title=custom_title,
         workspace=thread_row["workspace"],
+        device=(
+            str(thread_row["device"] or "local")
+            if "device" in set(thread_row.keys())
+            else "local"
+        ),
         group_id=(
             str(thread_row["group_id"])
             if "group_id" in set(thread_row.keys()) and thread_row["group_id"]
@@ -1222,17 +1228,18 @@ def commit_fork(
                     group_id = None
             conn.execute(
                 "INSERT INTO threads("
-                "thread_key, source, workspace, active_task_id, "
+                "thread_key, source, workspace, device, active_task_id, "
                 "last_session_id, last_specialist, last_task_id, "
                 "archived_at, dreamed_at, exported_at, purged_at, "
                 "last_output_seq, updated_at, focus_specialist, custom_title, "
                 "group_id, forked_from_thread_key, forked_from_task_id, "
                 "fork_request_id"
-                ") VALUES (?, 'web', ?, NULL, ?, ?, ?, NULL, ?, NULL, NULL, "
+                ") VALUES (?, 'web', ?, ?, NULL, ?, ?, ?, NULL, ?, NULL, NULL, "
                 "0, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     child_tk,
                     plan.workspace,
+                    plan.device,
                     last_sid,
                     last_spec,
                     last_tid,

@@ -1117,6 +1117,9 @@ class NikaScheduler:
                 workspace=(
                     thread.workspace or "" if thread is not None else ""
                 ),
+                device=(
+                    thread.device or "local" if thread is not None else "local"
+                ),
             )
         )
         return f"{header}\n{envelope}\n\n{body}"

@@ -286,6 +286,13 @@ export class FileTreeController {
         ? '根据本会话分身读写目录自动定位项目根'
         : '由 /ws 显式指定的工作区';
       titleRow.appendChild(srcTag);
+      if (this.meta.device && this.meta.device !== 'local') {
+        const devTag = this.doc.createElement('span');
+        devTag.className = 'ft-src ft-device';
+        devTag.textContent = 'bash @ ' + this.meta.device;
+        devTag.title = '文件面板展示本机工作区，bash 默认在远端 ' + this.meta.device + ' 执行';
+        titleRow.appendChild(devTag);
+      }
     }
     titleWrap.appendChild(titleRow);
     if (this.activeDir) {
