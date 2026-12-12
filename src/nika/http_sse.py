@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from starlette.requests import Request
 
+from .contracts import OutputEvent
 from .db import NikaLedger
 from .events import _SSE_REPLAY_PAGE_SIZE, OutputEventBus
 from .webhook_ingress import _parse_ascii_uint
 
 SSE_HEARTBEAT_SECONDS = 15.0
+_DELTA_COALESCE_MAX_EVENTS = 64
+_DELTA_COALESCE_MAX_BYTES = 32 * 1024
+_LIVE_COALESCE_MAX_EVENTS = 32
 
 
 def _format_sse_event(seq: int, data: Mapping[str, Any]) -> bytes:
@@ -41,27 +46,95 @@ def _event_wire_dict(ev: Any) -> dict[str, Any]:
     }
 
 
+def _same_delta_stream(prev: OutputEvent, ev: OutputEvent) -> bool:
+    return (
+        prev.kind == "text_delta"
+        and ev.kind == "text_delta"
+        and prev.task_id == ev.task_id
+        and prev.session_id == ev.session_id
+        and prev.specialist == ev.specialist
+        and prev.payload.get("step") == ev.payload.get("step")
+        and prev.payload.get("channel") == ev.payload.get("channel")
+    )
+
+
+def _delta_nbytes(ev: OutputEvent) -> int:
+    return len(str(ev.payload.get("delta") or "").encode("utf-8"))
+
+
+def _merge_delta_run(run: Sequence[OutputEvent]) -> OutputEvent:
+    if len(run) == 1:
+        return run[0]
+    first = run[0]
+    last = run[-1]
+    delta = "".join(str(ev.payload.get("delta") or "") for ev in run)
+    return replace(
+        first,
+        seq=last.seq,
+        created_at=last.created_at,
+        payload={**first.payload, "delta": delta},
+    )
+
+
+def _format_merged_run(run: Sequence[OutputEvent]) -> bytes:
+    merged = _merge_delta_run(run)
+    return _format_sse_event(merged.seq, _event_wire_dict(merged))
+
+
 async def _replay_since(
     bus: OutputEventBus,
     thread_key: str,
     *,
     after_seq: int,
     remaining: int,
-) -> tuple[list[bytes], int]:
+) -> tuple[list[bytes], int, int]:
+    """Replay persisted events, coalescing contiguous same-stream deltas.
+
+    `remaining` caps source events consumed, not coalesced SSE frames, so
+    `Last-Event-ID` / `?limit=N` resume from the exact last consumed seq.
+    """
     chunks: list[bytes] = []
     cursor = after_seq
-    while not remaining or len(chunks) < remaining:
+    scanned = 0
+    run: list[OutputEvent] = []
+    run_bytes = 0
+
+    def flush_run() -> None:
+        nonlocal run, run_bytes
+        if not run:
+            return
+        chunks.append(_format_merged_run(run))
+        run = []
+        run_bytes = 0
+
+    while not remaining or scanned < remaining:
         page = await bus.replay(
             thread_key, after_seq=cursor, limit=_SSE_REPLAY_PAGE_SIZE
         )
         for ev in page:
             cursor = ev.seq
-            chunks.append(_format_sse_event(ev.seq, _event_wire_dict(ev)))
-            if remaining and len(chunks) >= remaining:
-                return chunks, cursor
+            scanned += 1
+            nbytes = _delta_nbytes(ev) if ev.kind == "text_delta" else 0
+            if run and (
+                not _same_delta_stream(run[-1], ev)
+                or len(run) >= _DELTA_COALESCE_MAX_EVENTS
+                or run_bytes + nbytes > _DELTA_COALESCE_MAX_BYTES
+            ):
+                flush_run()
+            if ev.kind == "text_delta":
+                run.append(ev)
+                run_bytes += nbytes
+            else:
+                chunks.append(
+                    _format_sse_event(ev.seq, _event_wire_dict(ev))
+                )
+            if remaining and scanned >= remaining:
+                flush_run()
+                return chunks, cursor, scanned
         if len(page) < _SSE_REPLAY_PAGE_SIZE:
             break
-    return chunks, cursor
+    flush_run()
+    return chunks, cursor, scanned
 
 
 async def _drain_overflow(
@@ -72,7 +145,7 @@ async def _drain_overflow(
     cursor: int,
     sent: int,
     max_events: int,
-) -> tuple[list[bytes], int] | None:
+) -> tuple[list[bytes], int, int] | None:
     if not bus.consume_overflow(queue):
         return None
     rem = max_events - sent if max_events else 0
@@ -92,6 +165,7 @@ async def _live_sse_event_stream(
 ) -> AsyncIterator[bytes]:
     sent = 0
     cursor = last_seq
+    pending: OutputEvent | None = None
     while not max_events or sent < max_events:
         if await request.is_disconnected():
             return
@@ -104,37 +178,86 @@ async def _live_sse_event_stream(
             max_events=max_events,
         )
         if replayed is not None:
-            chunks, cursor = replayed
-            sent += len(chunks)
+            chunks, cursor, consumed = replayed
+            sent += consumed
             for chunk in chunks:
                 yield chunk
             continue
-        try:
-            ev = await asyncio.wait_for(
-                queue.get(), timeout=SSE_HEARTBEAT_SECONDS
+        if pending is not None:
+            ev, pending = pending, None
+            if ev.seq <= cursor:
+                continue
+        else:
+            try:
+                ev = await asyncio.wait_for(
+                    queue.get(), timeout=SSE_HEARTBEAT_SECONDS
+                )
+            except TimeoutError:
+                yield b": ping\n\n"
+                continue
+            if ev.seq <= cursor:
+                continue
+            replayed = await _drain_overflow(
+                bus,
+                thread_key,
+                queue,
+                cursor=cursor,
+                sent=sent,
+                max_events=max_events,
             )
-        except TimeoutError:
-            yield b": ping\n\n"
+            if replayed is not None:
+                chunks, cursor, consumed = replayed
+                sent += consumed
+                for chunk in chunks:
+                    yield chunk
+                continue
+        if ev.kind != "text_delta" or (max_events and sent + 1 >= max_events):
+            cursor = ev.seq
+            sent += 1
+            yield _format_sse_event(ev.seq, _event_wire_dict(ev))
             continue
-        if ev.seq <= cursor:
-            continue
-        replayed = await _drain_overflow(
-            bus,
-            thread_key,
-            queue,
-            cursor=cursor,
-            sent=sent,
-            max_events=max_events,
-        )
-        if replayed is not None:
-            chunks, cursor = replayed
-            sent += len(chunks)
+        run = [ev]
+        run_bytes = _delta_nbytes(ev)
+        overflowed = False
+        while (
+            len(run) < _LIVE_COALESCE_MAX_EVENTS
+            and run_bytes < _DELTA_COALESCE_MAX_BYTES
+            and (not max_events or sent + len(run) < max_events)
+        ):
+            if bus.consume_overflow(queue):
+                overflowed = True
+                break
+            try:
+                nxt = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if bus.consume_overflow(queue):
+                overflowed = True
+                break
+            if nxt.seq <= run[-1].seq:
+                continue
+            nbytes = _delta_nbytes(nxt) if nxt.kind == "text_delta" else 0
+            if (
+                not _same_delta_stream(run[-1], nxt)
+                or run_bytes + nbytes > _DELTA_COALESCE_MAX_BYTES
+            ):
+                pending = nxt
+                break
+            run.append(nxt)
+            run_bytes += nbytes
+        if overflowed:
+            rem = max_events - sent if max_events else 0
+            chunks, cursor, consumed = await _replay_since(
+                bus, thread_key, after_seq=cursor, remaining=rem
+            )
+            sent += consumed
             for chunk in chunks:
                 yield chunk
             continue
-        cursor = ev.seq
-        sent += 1
-        yield _format_sse_event(ev.seq, _event_wire_dict(ev))
+        merged = _merge_delta_run(run)
+        cursor = merged.seq
+        sent += len(run)
+        yield _format_sse_event(merged.seq, _event_wire_dict(merged))
 
 
 async def _sse_event_stream(
@@ -147,14 +270,14 @@ async def _sse_event_stream(
 ) -> AsyncIterator[bytes]:
     yield b": ping\n\n"
     async with bus.subscribe(thread_key) as queue:
-        chunks, cursor = await _replay_since(
+        chunks, cursor, scanned = await _replay_since(
             bus, thread_key, after_seq=after_seq, remaining=max_events
         )
         for chunk in chunks:
             yield chunk
-        if max_events and len(chunks) >= max_events:
+        if max_events and scanned >= max_events:
             return
-        remaining = max_events - len(chunks) if max_events else 0
+        remaining = max_events - scanned if max_events else 0
         async for chunk in _live_sse_event_stream(
             bus,
             thread_key,

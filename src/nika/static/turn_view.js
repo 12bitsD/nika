@@ -43,6 +43,10 @@ export class TurnView {
     this.promptRendered = false;
     this.terminal = false;
     this.finalized = false;
+    this.settledAt = '';
+    this.streaming = false;
+    this.longMeasured = false;
+    this._frameIntersecting = null;
     this.onFork = null;
     this.onRegenerate = null;
     this.onFetchPrompt = null;
@@ -70,6 +74,28 @@ export class TurnView {
     this.slot = doc.createElement('div');
     this.slot.className = 'turn-slot';
     this.root.append(this.steps.box, this.slot);
+    this.syncLiveFlag();
+  }
+
+  syncLiveFlag() {
+    const live = !this.terminal || Boolean(this.approval);
+    this.root?.classList?.toggle('is-live', live);
+    const attr = this.streaming ? 'true' : 'false';
+    if (this.root?.dataset && this.root.dataset.streaming !== attr) {
+      this.root.dataset.streaming = attr;
+    }
+  }
+
+  reopenForRun() {
+    this.isBlocked = false;
+    this.approval = null;
+    this.terminal = false;
+    this.finalized = false;
+    this.settledAt = '';
+    this.streaming = true;
+    this.steps.settled = false;
+    this.steps.awaitingResume = false;
+    this.syncLiveFlag();
   }
 
   get rawText() {
@@ -171,20 +197,62 @@ export class TurnView {
     return btn;
   }
 
-  syncLongReply(text, streaming, { manual = false } = {}) {
+  needsLongLayout() {
+    const blocks = this.md?.slots?.length || 0;
+    return (
+      this.composeText().length >= LONG_REPLY_CHARS ||
+      blocks >= LONG_REPLY_BLOCKS
+    );
+  }
+
+  measureStreaming(getFeedRect) {
+    if (!this.needsLongLayout()) {
+      this._frameIntersecting = Boolean(this.root?.isConnected);
+      return;
+    }
+    let intersecting = Boolean(this.root?.isConnected);
+    if (
+      this.root?.isConnected &&
+      !this.root.classList.contains('hidden') &&
+      typeof this.root.getBoundingClientRect === 'function' &&
+      typeof this.feedEl?.getBoundingClientRect === 'function'
+    ) {
+      const fr = getFeedRect();
+      if (fr) {
+        const r = this.root.getBoundingClientRect();
+        intersecting = r.bottom > fr.top && r.top < fr.bottom;
+      }
+    }
+    this._frameIntersecting = intersecting;
+  }
+
+  syncLongReply(
+    text,
+    streaming,
+    { manual = false, selection = null, measured = false } = {},
+  ) {
     if (!this.body) {
       return;
     }
     const blocks = this.md?.slots?.length || 0;
     const isLong =
       text.length >= LONG_REPLY_CHARS || blocks >= LONG_REPLY_BLOCKS;
-    const sel = this.doc.getSelection?.();
-    const hasSelection = Boolean(
-      sel && !sel.isCollapsed && this.body.contains?.(sel.anchorNode),
-    );
-    let intersecting = Boolean(this.root?.isConnected);
+    const sel = selection || this.doc.getSelection?.();
+    const hasSelection = selection
+      ? Boolean(
+          !selection.collapsed &&
+            (this.body.contains?.(selection.anchorNode) ||
+              this.body.contains?.(selection.focusNode)),
+        )
+      : Boolean(sel && !sel.isCollapsed && this.body.contains?.(sel.anchorNode));
+    let intersecting =
+      measured && this._frameIntersecting !== null
+        ? this._frameIntersecting
+        : Boolean(this.root?.isConnected);
     if (
       !manual &&
+      !measured &&
+      isLong &&
       this.root?.isConnected &&
       !this.root.classList.contains('hidden') &&
       typeof this.root.getBoundingClientRect === 'function' &&
@@ -194,16 +262,27 @@ export class TurnView {
       const fr = this.feedEl.getBoundingClientRect();
       intersecting = r.bottom > fr.top && r.top < fr.bottom;
     }
+    const wasCollapsed = this.body.classList.contains('is-collapsed');
+    const skippedOffscreen =
+      !manual &&
+      this.root?.isConnected &&
+      typeof this.root.checkVisibility === 'function' &&
+      this.root.checkVisibility({ contentVisibilityAuto: true }) === false;
+    if (!skippedOffscreen && (isLong || wasCollapsed)) {
+      this.longMeasured = true;
+    }
     const collapsed = manual
       ? Boolean(isLong && !this.longExpanded)
-      : shouldAutoCollapse({
-          isLong,
-          streaming,
-          expanded: this.longExpanded,
-          intersecting,
-          hasSelection,
-        });
-    const wasCollapsed = this.body.classList.contains('is-collapsed');
+      : Boolean(
+          (wasCollapsed && !streaming && !this.longExpanded && !hasSelection) ||
+            shouldAutoCollapse({
+              isLong,
+              streaming,
+              expanded: this.longExpanded,
+              intersecting,
+              hasSelection,
+            }),
+        );
     const apply = () => {
       this.body.classList.toggle('is-collapsed', collapsed);
       if (!isLong && !this.longToggle) {
@@ -211,10 +290,16 @@ export class TurnView {
       }
       const btn = this.ensureLongToggle();
       btn.classList.toggle('hidden', !isLong);
-      btn.textContent = collapsed
+      const label = collapsed
         ? '展开全文（约 ' + String(text.length) + ' 字）⌄'
         : '收起长回复 ⌃';
-      btn.setAttribute('aria-expanded', String(!collapsed));
+      if (btn.textContent !== label) {
+        btn.textContent = label;
+      }
+      const expanded = String(!collapsed);
+      if (btn.getAttribute('aria-expanded') !== expanded) {
+        btn.setAttribute('aria-expanded', expanded);
+      }
     };
     if (collapsed !== wasCollapsed && this.onPreserveAnchor && this.root?.isConnected) {
       this.onPreserveAnchor(apply);
@@ -235,15 +320,24 @@ export class TurnView {
     return this._rawText ? `${prior}\n\n---\n\n${this._rawText}` : prior;
   }
 
-  renderBody({ streaming = false } = {}) {
+  renderBody({ streaming = false, selection = null, measured = false } = {}) {
     this.ensureBody();
-    const text = this.composeText();
-    if (streaming) {
-      this.md.update(text, true);
-    } else {
-      this.md.finish(text);
+    if (this.streaming !== streaming) {
+      this.streaming = streaming;
+      this.syncLiveFlag();
     }
-    this.syncLongReply(text, streaming);
+    const text = this.composeText();
+    const sel =
+      selection ||
+      (this.md?.snapshotInteraction
+        ? this.md.snapshotInteraction()
+        : this.doc.getSelection?.());
+    if (streaming) {
+      this.md.update(text, true, { selection: sel });
+    } else {
+      this.md.finish(text, { selection: sel });
+    }
+    this.syncLongReply(text, streaming, { selection: sel, measured });
   }
 
   ingestDelta(delta, step = 0) {
@@ -267,6 +361,10 @@ export class TurnView {
       this.finalizeStreaming();
       return 'final';
     }
+    if (!this.streaming) {
+      this.streaming = true;
+      this.syncLiveFlag();
+    }
     return 'stream';
   }
 
@@ -277,6 +375,8 @@ export class TurnView {
     this.stopWaiting();
     this.terminal = this.terminal || terminal;
     this.finalized = this.finalized || finalized;
+    this.streaming = false;
+    this.syncLiveFlag();
     if (finalized && text) {
       this._finalText = String(text);
     }
@@ -446,6 +546,7 @@ export class TurnView {
     loading.className = 'turn-model-empty';
     loading.textContent = '加载可用模型…';
     menu.appendChild(loading);
+    this.root?.classList?.add('has-menu');
     this.actionsEl?.appendChild(menu);
     this.modelMenuEl = menu;
     anchor?.setAttribute('aria-expanded', 'true');
@@ -529,6 +630,7 @@ export class TurnView {
       }
       this.modelMenuEl = null;
     }
+    this.root?.classList?.remove('has-menu');
     this.modelBtn?.setAttribute('aria-expanded', 'false');
   }
 
@@ -578,8 +680,12 @@ export class TurnView {
     this.slot.appendChild(box);
   }
 
-  flushStreaming() {
-    this.renderBody({ streaming: true });
+  flushStreaming({ selection = null, measured = false } = {}) {
+    try {
+      this.renderBody({ streaming: true, selection, measured });
+    } finally {
+      this._frameIntersecting = null;
+    }
   }
 
   finalizeStreaming() {

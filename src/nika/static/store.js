@@ -330,7 +330,44 @@ export function promptTitle(prompt) {
   return truncateTitle(String(prompt || '').split('\n', 1)[0]);
 }
 
-export function formatTime(iso) {
+let _timeFormatter = null;
+const _timeMemo = new Map();
+const TIME_MEMO_MAX = 2048;
+const DAY_BUCKET_REFRESH_MS = 15000;
+let _dayBucket = '';
+let _dayBucketAt = -Infinity;
+
+function getTimeFormatter() {
+  if (!_timeFormatter) {
+    _timeFormatter =
+      typeof Intl !== 'undefined' && typeof Intl.DateTimeFormat === 'function'
+        ? new Intl.DateTimeFormat('zh-CN', {
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+          })
+        : null;
+  }
+  return _timeFormatter;
+}
+
+function dayKeyOf(d) {
+  return String(d.getFullYear()) + '-' + String(d.getMonth()) + '-' + String(d.getDate());
+}
+
+function currentDayBucket(nowMs) {
+  if (
+    !_dayBucket ||
+    nowMs < _dayBucketAt ||
+    nowMs - _dayBucketAt >= DAY_BUCKET_REFRESH_MS
+  ) {
+    _dayBucket = dayKeyOf(new Date(nowMs));
+    _dayBucketAt = nowMs;
+  }
+  return _dayBucket;
+}
+
+export function formatDayLabel(iso) {
   if (!iso) {
     return '';
   }
@@ -338,12 +375,38 @@ export function formatTime(iso) {
   if (Number.isNaN(d.getTime())) {
     return '';
   }
-  if (new Date().toDateString() === d.toDateString()) {
-    return d.toLocaleTimeString('zh-CN', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
+  return String(d.getFullYear()) + '/' + String(d.getMonth() + 1) + '/' + String(d.getDate());
+}
+
+export function formatTime(iso) {
+  if (!iso) {
+    return '';
   }
-  return String(d.getMonth() + 1) + '/' + String(d.getDate());
+  const bucket = currentDayBucket(Date.now());
+  const key = String(iso) + '|' + bucket;
+  const cached = _timeMemo.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const d = new Date(iso);
+  let out = '';
+  if (!Number.isNaN(d.getTime())) {
+    if (dayKeyOf(d) === bucket) {
+      const fmt = getTimeFormatter();
+      out = fmt
+        ? fmt.format(d)
+        : d.toLocaleTimeString('zh-CN', {
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+          });
+    } else {
+      out = String(d.getMonth() + 1) + '/' + String(d.getDate());
+    }
+  }
+  if (_timeMemo.size >= TIME_MEMO_MAX) {
+    _timeMemo.clear();
+  }
+  _timeMemo.set(key, out);
+  return out;
 }

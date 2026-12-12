@@ -1259,16 +1259,19 @@ async def test_sse_replay_paginates_beyond_two_hundred_events(
             )
         ]
         events = [chunk for chunk in chunks if chunk.startswith(b"id: ")]
-        assert len(events) == 250
-        assert [int(chunk.split(b"\n", 1)[0][4:]) for chunk in events] == list(
-            range(1, 251)
-        )
-        assert [
+        assert [int(chunk.split(b"\n", 1)[0][4:]) for chunk in events] == [
+            64,
+            128,
+            192,
+            250,
+        ]
+        joined = "".join(
             json.loads(chunk.split(b"data: ", 1)[1].split(b"\n", 1)[0])[
                 "payload"
             ]["delta"]
             for chunk in events
-        ] == [str(idx) for idx in range(250)]
+        )
+        assert joined == "".join(str(idx) for idx in range(250))
     finally:
         await ledger.close()
 

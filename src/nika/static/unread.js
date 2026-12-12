@@ -270,7 +270,7 @@ export class UnreadController {
     this.boundFeed = feed;
     this.onLoadEarlier = onLoadEarlier || null;
     feed.feedEl.addEventListener?.('scroll', () => {
-      this.maybeAutoRead(feed);
+      this.scheduleScrollRead(feed);
     }, { passive: true });
     this.win.addEventListener?.('focus', () => this.maybeAutoRead(feed));
     this.doc.addEventListener?.('visibilitychange', () => {
@@ -411,7 +411,29 @@ export class UnreadController {
     feed.scroller.applyAction({ type: 'restore', mode: READING });
   }
 
+  scheduleScrollRead(feed) {
+    if (typeof this.win.requestAnimationFrame !== 'function') {
+      this.maybeAutoRead(feed);
+      return;
+    }
+    this.pendingScrollFeed = feed;
+    if (this.scrollRaf) {
+      return;
+    }
+    this.scrollRaf = this.win.requestAnimationFrame(() => {
+      this.scrollRaf = 0;
+      const target = this.pendingScrollFeed;
+      this.pendingScrollFeed = null;
+      if (target) {
+        this.maybeAutoRead(target);
+      }
+    });
+  }
+
   distanceFromBottom(feed) {
+    if (feed?.scroller?.pinned === true) {
+      return 0;
+    }
     const el = feed?.feedEl;
     if (!el) {
       return Number.POSITIVE_INFINITY;
@@ -426,10 +448,17 @@ export class UnreadController {
   }
 
   canReport(tk, feed) {
+    if (
+      (this.doc.visibilityState || 'visible') !== 'visible' ||
+      this.getCurrentThread() !== tk ||
+      !this.isPageFocused()
+    ) {
+      return false;
+    }
     return shouldReportRead({
-      visibilityState: this.doc.visibilityState || 'visible',
-      hasFocus: this.isPageFocused(),
-      isCurrentThread: this.getCurrentThread() === tk,
+      visibilityState: 'visible',
+      hasFocus: true,
+      isCurrentThread: true,
       distanceFromBottom: this.distanceFromBottom(feed),
     });
   }
