@@ -73,7 +73,7 @@ export class SkillSettingsController {
     const missing = (skill.missing_tools_by_role || {})[role] || [];
     const invalid = skill.status !== 'ok';
     const checked = (skill.enabled_roles || []).includes(role);
-    const label = makeEl(this.doc, 'label', 'model-cfg-check');
+    const label = makeEl(this.doc, 'label', 'skill-cfg-check');
     const input = this.doc.createElement('input');
     input.type = 'checkbox';
     input.checked = checked;
@@ -81,6 +81,7 @@ export class SkillSettingsController {
       Boolean(this._locked) || (!checked && (invalid || missing.length > 0));
     input.dataset.skill = skill.name;
     input.dataset.role = role;
+    input.setAttribute('aria-label', skill.name + ' · ' + role);
     let tip = invalid
       ? '技能无效: ' + (skill.error || 'SKILL.md 解析失败')
       : '';
@@ -105,30 +106,32 @@ export class SkillSettingsController {
 
   renderSkill(skill) {
     const ok = skill.status === 'ok';
-    const row = makeEl(this.doc, 'div', 'im-check-row' + (ok ? ' ok' : ' fail'));
+    const row = makeEl(this.doc, 'div', 'skill-cfg-card' + (ok ? ' ok' : ' fail'));
     const origin = skill.origin || 'builtin';
     const head = makeEl(
       this.doc,
       'div',
-      'im-check-head',
+      'skill-cfg-head',
       (ok ? '' : '! ') + skill.name + ' · ' + origin,
     );
     row.appendChild(head);
     if (skill.description) {
-      row.appendChild(makeEl(this.doc, 'div', 'im-check-hint', skill.description));
+      row.appendChild(makeEl(this.doc, 'div', 'skill-cfg-hint', skill.description));
     }
     if (skill.error) {
-      row.appendChild(makeEl(this.doc, 'div', 'err-text', skill.error));
+      row.appendChild(makeEl(this.doc, 'div', 'skill-cfg-error err-text', skill.error));
     }
     if (skill.shadow_error) {
       row.appendChild(
-        makeEl(this.doc, 'div', 'im-check-hint', '⚠ ' + skill.shadow_error),
+        makeEl(this.doc, 'div', 'skill-cfg-hint', '⚠ ' + skill.shadow_error),
       );
     }
     if (skill.warning) {
-      row.appendChild(makeEl(this.doc, 'div', 'im-check-hint', '⚠ ' + skill.warning));
+      row.appendChild(makeEl(this.doc, 'div', 'skill-cfg-hint', '⚠ ' + skill.warning));
     }
-    const roles = makeEl(this.doc, 'div', 'model-cfg-row-head');
+    const roles = makeEl(this.doc, 'div', 'skill-cfg-roles');
+    roles.setAttribute('role', 'group');
+    roles.setAttribute('aria-label', skill.name + ' 启用角色');
     (this.roles || []).forEach((role) => {
       roles.appendChild(this.renderRoleCheckbox(skill, role));
     });
@@ -147,7 +150,7 @@ export class SkillSettingsController {
         makeEl(
           this.doc,
           'div',
-          'im-check-row fail',
+          'skill-cfg-card fail',
           'skills.toml 配置异常（修改已锁定，请先修复文件）: ' + data.registry_error,
         ),
       );
@@ -157,7 +160,7 @@ export class SkillSettingsController {
         makeEl(
           this.doc,
           'div',
-          'im-check-row fail',
+          'skill-cfg-card fail',
           '技能目录读取警告: ' + data.scan_error,
         ),
       );
