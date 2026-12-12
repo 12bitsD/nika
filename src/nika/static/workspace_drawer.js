@@ -79,6 +79,8 @@ export class WorkspaceDrawerController {
     this._loadedKey = '';
     this._wsAvailable = null;
     this._activityTimer = null;
+    this._activityRaf = 0;
+    this._lastNotifiedPath = null;
     this._resizeState = null;
     this._resizeRaf = 0;
     this._resizePending = false;
@@ -447,7 +449,33 @@ export class WorkspaceDrawerController {
     }
   }
 
+  _scheduleActivitySync() {
+    if (this._activityRaf) {
+      return;
+    }
+    const raf =
+      globalThis.requestAnimationFrame || ((fn) => setTimeout(fn, 16));
+    this._activityRaf = raf(() => {
+      this._activityRaf = 0;
+      this._syncActivityUi();
+    });
+  }
+
+  _cancelActivitySync() {
+    if (!this._activityRaf) {
+      return;
+    }
+    const cancel = globalThis.cancelAnimationFrame || ((id) => clearTimeout(id));
+    cancel(this._activityRaf);
+    this._activityRaf = 0;
+  }
+
   _notifyActiveFile(path) {
+    const next = String(path || '');
+    if (this._lastNotifiedPath === next) {
+      return;
+    }
+    this._lastNotifiedPath = next;
     const cards = this.feedEl?.querySelectorAll?.('.tool-card') || [];
     for (const card of cards) {
       const hit = Boolean(path) && card.getAttribute?.('data-tool-path') === path;
@@ -600,6 +628,8 @@ export class WorkspaceDrawerController {
   }
 
   setThread(tk) {
+    this._cancelActivitySync();
+    this._lastNotifiedPath = null;
     if (this._activityTimer) {
       clearTimeout(this._activityTimer);
       this._activityTimer = null;
@@ -621,6 +651,7 @@ export class WorkspaceDrawerController {
     this.previewDot?.classList.add('hidden');
     this._syncBadges({ changeCount: 0 });
     this._notifyActiveFile('');
+    this._syncActivityUi();
     const open = this.isWide() ? this.isDockedOpen() : this.isOverlayOpen();
     if (open && this.activeTab === 'changes') {
       void this.changes.refresh();
@@ -635,6 +666,8 @@ export class WorkspaceDrawerController {
   }
 
   resetForLogout() {
+    this._cancelActivitySync();
+    this._lastNotifiedPath = null;
     this._endResize({ persist: false });
     if (this._previewMax) {
       this.setPreviewMax(false, { restoreFocus: false });
@@ -755,7 +788,7 @@ export class WorkspaceDrawerController {
         this.previewDot?.classList.remove('hidden');
       }
     }
-    this._syncActivityUi();
+    this._scheduleActivitySync();
     if (mutating) {
       const idleMs = Date.now() - this._lastRefreshAt;
       this._scheduleFlush(idleMs > 2000 ? 0 : 400);
@@ -763,6 +796,8 @@ export class WorkspaceDrawerController {
   }
 
   onTurnSettled() {
+    this._cancelActivitySync();
+    this._syncActivityUi();
     this.api?.invalidate();
     if (
       this._dirty.changes ||

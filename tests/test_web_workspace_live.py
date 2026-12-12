@@ -382,3 +382,88 @@ def test_styles_css_braces_balanced_and_split_rules_not_swallowed() -> None:
         elif ch == "}":
             depth -= 1
     assert depth <= 1, f"split rule nested at depth {depth}"
+
+
+def test_code_viewer_reload_keeps_offset_window_at_line_800() -> None:
+    out = _run_node(
+        f"import {{ CodeViewerController }} from '{_STATIC}code_viewer.js';\n"
+        "const offsets = [];\n"
+        "const api = {\n"
+        "  file: async (path, opt) => {\n"
+        "    const offset = Number(opt.offset) || 1;\n"
+        "    offsets.push(offset);\n"
+        "    return {\n"
+        "      available: true, path, lang: 'python', offset,\n"
+        "      lines: Array.from({ length: 500 }, (_, i) => 'line ' + (offset + i)),\n"
+        "      total_lines: 1200, next_offset: offset + 500, truncated: false,\n"
+        "    };\n"
+        "  },\n"
+        "};\n"
+        "const cv = new CodeViewerController(fakeDoc, fakeDoc.createElement('div'), { api });\n"
+        "await cv.openPath('big.py', { line: 800 });\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const before = { firstLine: cv.state.firstLine, selStart: cv.state.selStart };\n"
+        "cv.markExternalChange('big.py');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const after = {\n"
+        "  firstLine: cv.state.firstLine,\n"
+        "  lastLoaded: cv.state.firstLine + cv.state.lines.length - 1,\n"
+        "  selStart: cv.state.selStart,\n"
+        "};\n"
+        "process.stdout.write(JSON.stringify({ before, after, offsets }));"
+    )
+    assert out["before"]["firstLine"] == 700
+    assert out["after"]["firstLine"] >= 700
+    assert out["after"]["firstLine"] <= 800 <= out["after"]["lastLoaded"]
+    assert out["offsets"][-1] >= 700
+
+
+def test_workspace_step_ui_sync_coalesced_and_dirty_checked() -> None:
+    out = _run_node(
+        f"import {{ WorkspaceDrawerController }} from '{_STATIC}workspace_drawer.js';\n"
+        "const rafs = mockAnimationFrames();\n"
+        "const win = { innerWidth: 1440, addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout };\n"
+        "const api = { threadKey: 'web:perf', setThread() {}, invalidate() {} };\n"
+        "const drawer = new WorkspaceDrawerController(fakeDoc, win, { api });\n"
+        "let treeRenders = 0;\n"
+        "drawer.fileTree.meta = { available: true, active_dir: 'src' };\n"
+        "drawer.fileTree._renderHead = () => { treeRenders += 1; };\n"
+        "drawer.fileTree._renderRecent = () => { treeRenders += 1; };\n"
+        "drawer.fileTree._renderTree = () => { treeRenders += 1; };\n"
+        "drawer.fileTree._sessionSig = null;\n"
+        "let cardScans = 0;\n"
+        "drawer.feedEl = {\n"
+        "  querySelectorAll(sel) {\n"
+        "    if (sel === '.tool-card') cardScans += 1;\n"
+        "    return [];\n"
+        "  },\n"
+        "};\n"
+        "for (let i = 0; i < 5; i++) drawer._notifyActiveFile('src/a.py');\n"
+        "drawer._notifyActiveFile('src/b.py');\n"
+        "const stepPayload = (p) => ({\n"
+        "  step: 1,\n"
+        "  tools: [{ index: 0, name: 'read', done: true, ws: { op: 'read', path: p } }],\n"
+        "});\n"
+        "for (let i = 0; i < 10; i++) drawer.onStepTools(stepPayload('src/same.py'));\n"
+        "const beforeFrame = treeRenders;\n"
+        "for (const [, fn] of [...rafs]) fn();\n"
+        "rafs.clear();\n"
+        "const afterFirstFrame = treeRenders;\n"
+        "for (let i = 0; i < 5; i++) drawer.onStepTools(stepPayload('src/same.py'));\n"
+        "for (const [, fn] of [...rafs]) fn();\n"
+        "rafs.clear();\n"
+        "const afterSamePathFrame = treeRenders;\n"
+        "// Terminal settle flushes synchronously when a new path arrives.\n"
+        "drawer.onStepTools(stepPayload('src/final.py'));\n"
+        "drawer.onTurnSettled();\n"
+        "const afterSettledSync = treeRenders;\n"
+        "if (drawer._activityTimer) clearTimeout(drawer._activityTimer);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  cardScans, beforeFrame, afterFirstFrame, afterSamePathFrame, afterSettledSync,\n"
+        "}));"
+    )
+    assert out["cardScans"] == 2
+    assert out["beforeFrame"] == 0
+    assert out["afterFirstFrame"] == 3
+    assert out["afterSamePathFrame"] == 3
+    assert out["afterSettledSync"] == 6

@@ -14,12 +14,16 @@ from typing import Any
 
 import httpx
 import pytest
+from nextloop import EventType, NewEvent
 
+from nika import workspace_browser as wb_module
 from nika.auth import SingleUserAuth, write_auth_hash
+from nika.contracts import TaskKind
 from nika.db import NikaLedger
 from nika.events import OutputEventBus, _format_step_tools
 from nika.feishu import FeishuAdapter
 from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.ledger_records import ChildTaskSpec
 from nika.workspace_browser import (
     WorkspaceActivityTracker,
     WorkspaceGitReader,
@@ -660,3 +664,235 @@ async def test_git_status_singleflight_caller_cancel_isolated(
         gate.set()
         await client.aclose()
         await ledger.close()
+
+
+async def test_cold_start_after_500_deltas_recovers_recent_write(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws_cold"
+    (ws / "src").mkdir(parents=True)
+    _init_repo(ws)
+    (ws / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    client, ledger, bus = await _live_client(tmp_path, (ws,))
+    try:
+        tk = "web:cold_stream"
+        await ledger.set_thread_workspace(tk, str(ws))
+        await bus.emit(
+            thread_key=tk,
+            task_id="t_cold",
+            session_id="s_cold",
+            specialist="coder",
+            kind="step",
+            payload={
+                "step": 1,
+                "tools": [
+                    {
+                        "index": 0,
+                        "name": "write",
+                        "done": True,
+                        "ws": {"op": "write", "path": "src/app.py"},
+                    }
+                ],
+            },
+        )
+        await bus.emit_batch(
+            thread_key=tk,
+            task_id="t_cold",
+            session_id="s_cold",
+            specialist="coder",
+            items=[
+                (
+                    "text_delta",
+                    {"step": 2, "delta": f"chunk-{i} "},
+                )
+                for i in range(500)
+            ],
+        )
+        eff = resolve_effective_root((ws,), str(ws))
+        assert not isinstance(eff, WorkspaceUnavailable)
+        empty_tracker = WorkspaceActivityTracker()
+        uri = f"{ledger.path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            out = collect_touched_files(
+                conn,
+                thread_key=tk,
+                eff=eff,
+                after_seq=0,
+                tracker=empty_tracker,
+            )
+        finally:
+            conn.close()
+        paths = [f["path"] for f in out["files"]]
+        assert "src/app.py" in paths, paths
+    finally:
+        await client.aclose()
+        await ledger.close()
+
+
+async def test_session_events_scan_scoped_to_card_turns(
+    tmp_path: Path,
+) -> None:
+    from support import build_ledger_store
+
+    root = tmp_path / "ws_bleed"
+    proj = root / "proj_a"
+    (proj / "src").mkdir(parents=True)
+    _init_repo(proj)
+    (proj / "a1.py").write_text("a = 1\n", encoding="utf-8")
+    (proj / "other_thread_file.py").write_text("b = 2\n", encoding="utf-8")
+
+    ls = build_ledger_store(tmp_path / "bleed.db")
+    bus = OutputEventBus(ls.ledger)
+    try:
+        for tk, ev_id, _tid in (
+            ("web:A", "ev_a", "task_a"),
+            ("web:B", "ev_b", "task_b"),
+        ):
+            t = await ls.ledger.create_card_agent_task(
+                ChildTaskSpec(
+                    parent_task_id=None,
+                    origin_event_id=ev_id,
+                    origin_call_id=None,
+                    thread_key=tk,
+                    kind=TaskKind.INGRESS,
+                    specialist="main",
+                    depth=0,
+                    prompt=f"work on {tk}",
+                )
+            )
+            await ls.ledger._run_write(
+                lambda conn, task_id=t.task_id: conn.execute(
+                    "UPDATE tasks SET session_id = ? WHERE task_id = ?",
+                    ("sess_shared", task_id),
+                )
+            )
+        await bus.emit(
+            thread_key="web:A",
+            task_id="task_a",
+            session_id="sess_shared",
+            specialist="main",
+            kind="step",
+            payload={
+                "step": 1,
+                "tools": [
+                    {
+                        "index": 0,
+                        "name": "edit",
+                        "done": True,
+                        "ws": {"op": "write", "path": "a1.py"},
+                    }
+                ],
+            },
+        )
+        ep, last_seq, _ = await ls.store.attach_writer("sess_shared")
+        await ls.store.append(
+            "sess_shared",
+            ep,
+            last_seq + 1,
+            [
+                NewEvent(
+                    EventType.INPUT_ACCEPTED,
+                    1,
+                    0,
+                    payload={"input_id": "ev_b", "content": "thread B turn"},
+                ),
+                NewEvent(EventType.TURN_START, 1, 0),
+                NewEvent(
+                    EventType.TOOL_CALL,
+                    1,
+                    1,
+                    payload={
+                        "name": "write",
+                        "arguments": json.dumps(
+                            {
+                                "path": str(proj / "other_thread_file.py"),
+                                "content": "x",
+                            }
+                        ),
+                    },
+                ),
+                NewEvent(
+                    EventType.TURN_END, 1, 2, payload={"status": "succeeded"}
+                ),
+            ],
+        )
+        eff = resolve_effective_root((root,), "proj_a")
+        assert not isinstance(eff, WorkspaceUnavailable)
+        uri = f"{ls.path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            touched_a = collect_touched_files(
+                conn,
+                thread_key="web:A",
+                eff=eff,
+                tracker=WorkspaceActivityTracker(),
+            )
+        finally:
+            conn.close()
+        paths_a = [f["path"] for f in touched_a["files"]]
+        assert "a1.py" in paths_a, paths_a
+        assert "other_thread_file.py" not in paths_a, paths_a
+    finally:
+        await ls.close()
+
+
+def test_tracker_latest_seq_bounded_and_advances_on_pathless_steps() -> None:
+    tracker = WorkspaceActivityTracker(max_threads=16, max_events=20)
+    for i in range(200):
+        tracker.record(
+            f"web:noise_{i}",
+            seq=i + 1,
+            session_id="s",
+            specialist="main",
+            payload={"step": 1, "tools": [{"name": "bash", "args": "ls"}]},
+        )
+    assert len(tracker._latest_seq) <= 16
+
+    solo = WorkspaceActivityTracker()
+    solo.record(
+        "web:solo",
+        seq=5,
+        session_id="s",
+        specialist="main",
+        payload={"step": 1, "tools": [{"name": "bash", "args": "pwd"}]},
+    )
+    solo.record(
+        "web:solo",
+        seq=10,
+        session_id="s",
+        specialist="main",
+        payload={
+            "step": 2,
+            "tools": [
+                {"name": "write", "ws": {"op": "write", "path": "src/x.py"}}
+            ],
+        },
+    )
+    recs, latest = solo.records_after("web:solo", 0)
+    assert latest == 10
+    assert [r["path"] for r in recs] == ["src/x.py"]
+    recs_after, latest_after = solo.records_after("web:solo", latest)
+    assert recs_after == []
+    assert latest_after == 10
+
+
+def test_follow_root_helpers_work_without_dir_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(wb_module, "_HAS_NOFOLLOW_DIR_FD", False)
+    anchor = tmp_path / "repos"
+    proj = anchor / "demo"
+    (proj / "src").mkdir(parents=True)
+    (proj / "pyproject.toml").write_text("[project]\nname='demo'\n")
+    (proj / "src" / "main.py").write_text("print(1)\n")
+    assert wb_module._has_marker_at(anchor, ("demo",)) is True
+    assert wb_module._regular_file_under(anchor, "demo/src/main.py") is True
+    assert ("demo",) in wb_module._candidate_bases(anchor)
+    eff = resolve_followed_root(
+        (anchor,), "", [{"op": "bash", "cwd": str(proj / "src")}]
+    )
+    assert not isinstance(eff, WorkspaceUnavailable)
+    assert eff.root_path == proj.resolve()

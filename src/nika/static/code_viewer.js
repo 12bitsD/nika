@@ -224,7 +224,7 @@ export class CodeViewerController {
     const path = st.path;
     const prevWin = this._winStart;
     const anchorLine = preserveView ? st.selStart || st.firstLine || 1 : 1;
-    const fetchOffset = prevWin > 0 ? st.firstLine : 1;
+    const fetchOffset = st.firstLine > 0 ? st.firstLine : 1;
     const data = await this.api.file(path, {
       offset: fetchOffset,
       limit: Math.max(500, st.lines.length || 500),
