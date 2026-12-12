@@ -1309,3 +1309,83 @@ async def test_watch_http_target_source_patch_and_feishu_wake(
     finally:
         await sched.close()
         await storage.close()
+
+
+async def test_late_settle_after_plan_approve_never_revives_need_decision(
+    tmp_path: Path,
+) -> None:
+    from support import build_ledger_store
+
+    from nika.contracts import (
+        IngressEnvelope,
+        ReplyKind,
+        ReplyTarget,
+        ReportStatus,
+        TaskKind,
+        TaskStatus,
+    )
+
+    storage = build_ledger_store(tmp_path / "plan_race.db")
+    ledger = storage.ledger
+    try:
+        tk = "watch:w_race75"
+        task_a = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="watch:w_race75:wake:0",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.INGRESS,
+                specialist="main",
+                depth=0,
+                prompt="draft plan",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await ledger._run_write(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET watch_id = ? WHERE task_id = ?",
+                ("w_race75", task_a.task_id),
+            )
+        )
+        assert await ledger.mark_task_running(task_a.task_id)
+        await ledger.record_report(
+            task_a.task_id,
+            ReportStatus.NEED_DECISION,
+            "请批准计划",
+        )
+        await ledger.set_task_status(
+            task_a.task_id,
+            TaskStatus.NEED_DECISION,
+        )
+
+        # Approve spawns continuation task_B and completes task_A.
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id=(
+                    f"decide:web:{task_a.task_id}:{task_a.task_id}"
+                ),
+                source="web",
+                thread_key=tk,
+                prompt="[Decision from web: ]",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        task_b = dec.task
+        assert task_b.task_id != task_a.task_id
+        after_approve = await ledger.get_task(task_a.task_id)
+        assert after_approve is not None
+        assert after_approve.status == TaskStatus.DONE
+        assert after_approve.report_status is None
+
+        # Background deliver() for task_A finishes late; must be a no-op.
+        settled_a = await ledger.settle_delivered(
+            task_a.task_id, "fm_late", "plan submitted"
+        )
+        assert settled_a.status == TaskStatus.DONE
+        # Continuation task_B must be schedulable on the same session.
+        nxt = await ledger.get_next_queued_session_task(task_b.session_id)
+        assert nxt is not None and nxt.task_id == task_b.task_id
+    finally:
+        await storage.close()
