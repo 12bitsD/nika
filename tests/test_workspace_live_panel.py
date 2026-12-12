@@ -896,3 +896,113 @@ def test_follow_root_helpers_work_without_dir_fd(
     )
     assert not isinstance(eff, WorkspaceUnavailable)
     assert eff.root_path == proj.resolve()
+
+
+async def test_shared_session_origin_call_id_and_unowned_turn_isolation(
+    tmp_path: Path,
+) -> None:
+    from support import build_ledger_store
+
+    root = tmp_path / "ws"
+    proj = root / "proj"
+    proj.mkdir(parents=True)
+    _init_repo(proj)
+    (proj / "dispatch_file.py").write_text("x = 1\n", encoding="utf-8")
+    (proj / "foreign_unowned.py").write_text("y = 2\n", encoding="utf-8")
+
+    ls = build_ledger_store(tmp_path / "callid.db")
+    bus = OutputEventBus(ls.ledger)
+    try:
+        for tk in ("web:A", "web:B"):
+            t = await ls.ledger.create_card_agent_task(
+                ChildTaskSpec(
+                    parent_task_id="parent_a" if tk == "web:A" else None,
+                    origin_event_id=None,
+                    origin_call_id="op_dispatch_a" if tk == "web:A" else None,
+                    thread_key=tk,
+                    kind=TaskKind.DISPATCH if tk == "web:A" else TaskKind.INGRESS,
+                    specialist="coder",
+                    depth=1 if tk == "web:A" else 0,
+                    prompt=f"work {tk}",
+                )
+            )
+            await ls.ledger._run_write(
+                lambda conn, task_id=t.task_id: conn.execute(
+                    "UPDATE tasks SET session_id = ? WHERE task_id = ?",
+                    ("sess_shared_c", task_id),
+                )
+            )
+        ep, last_seq, _ = await ls.store.attach_writer("sess_shared_c")
+        await ls.store.append(
+            "sess_shared_c",
+            ep,
+            last_seq + 1,
+            [
+                NewEvent(
+                    EventType.INPUT_ACCEPTED,
+                    2,
+                    0,
+                    payload={"input_id": "op_dispatch_a", "content": "dispatch"},
+                ),
+                NewEvent(
+                    EventType.TOOL_CALL,
+                    2,
+                    1,
+                    payload={
+                        "name": "write",
+                        "arguments": json.dumps(
+                            {
+                                "path": str(proj / "dispatch_file.py"),
+                                "content": "x",
+                            }
+                        ),
+                    },
+                ),
+                NewEvent(
+                    EventType.TOOL_CALL,
+                    99,
+                    1,
+                    payload={
+                        "name": "write",
+                        "arguments": json.dumps(
+                            {
+                                "path": str(proj / "foreign_unowned.py"),
+                                "content": "y",
+                            }
+                        ),
+                    },
+                ),
+            ],
+        )
+        for _ in range(600):
+            await bus.emit(
+                thread_key="web:A",
+                task_id="",
+                session_id="sess_shared_c",
+                specialist="coder",
+                kind="text_delta",
+                payload={"delta": "tok"},
+            )
+        evs = await ls.ledger.list_output_events("web:A", limit=1000)
+        max_seq = max(e.seq for e in evs)
+        eff = resolve_effective_root((root,), "proj")
+        assert not isinstance(eff, WorkspaceUnavailable)
+        conn = sqlite3.connect(
+            f"{ls.path.resolve().as_uri()}?mode=ro", uri=True
+        )
+        conn.row_factory = sqlite3.Row
+        try:
+            res = collect_touched_files(
+                conn,
+                thread_key="web:A",
+                eff=eff,
+                tracker=WorkspaceActivityTracker(),
+            )
+        finally:
+            conn.close()
+        paths = [f["path"] for f in res["files"]]
+        assert "dispatch_file.py" in paths, paths
+        assert "foreign_unowned.py" not in paths, paths
+        assert res["latest_seq"] == max_seq
+    finally:
+        await ls.close()
