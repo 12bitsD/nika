@@ -211,8 +211,12 @@ try {
               <label class="status-chip status-item" title="指定分身 (/agent)"><span data-icon="bot"></span><select id="specSel" aria-label="选择分身"></select></label>
               <button type="button" id="modeBtn" class="status-chip status-item" title="切换计划模式 (Shift+Tab / /plan)" aria-pressed="false">执行模式</button>
               <button type="button" id="modelBtn" class="status-chip status-item" title="切换或配置模型 (/model)"><span data-icon="sparkle"></span><span id="modelBtnLabel">模型</span></button>
-              <button type="button" id="wsBtn" class="status-chip status-item" data-icon="folder" title="目标代码仓 (/ws)">本地</button>
-              <input id="wsInput" class="ws-input hidden" placeholder="仓库名称 ↵ 确认 · Esc 取消" aria-label="目标代码仓" />
+              <div class="ws-picker-wrap">
+                <button type="button" id="wsBtn" class="status-chip status-item" data-icon="folder" title="目标代码仓 (/ws)" aria-haspopup="menu" aria-expanded="false">默认</button>
+                <div id="wsMenu" class="ws-menu hidden" role="menu" aria-label="选择工作区"></div>
+              </div>
+              <input id="wsInput" class="ws-input hidden" placeholder="仓库名称或路径 ↵ 确认 · Esc 取消" aria-label="目标代码仓" />
+              <label class="status-chip status-item" title="bash 执行设备"><span data-icon="dashboard"></span><select id="deviceSel" aria-label="执行设备"><option value="local">本机</option></select></label>
               <button type="button" id="guideFocusBtn" class="status-chip status-item" data-icon="sparkle" title="查看快捷指令">快捷指令</button>
             </div>
             <div class="status-right">
@@ -269,7 +273,11 @@ try {
           <select id="mSpecSel" aria-label="移动端选择分身"></select>
         </label>
         <label class="m-field">目标仓库
-          <input id="mWsInput" type="text" placeholder="留空为本地默认" autocomplete="off" />
+          <select id="mWsSelect" aria-label="移动端选择工作区"><option value="">默认 / 未设置</option></select>
+          <input id="mWsInput" type="text" placeholder="留空为本地默认，或输入自定义路径" autocomplete="off" />
+        </label>
+        <label class="m-field">执行设备
+          <select id="mDeviceSel" aria-label="移动端执行设备"><option value="local">本机</option></select>
         </label>
         <div class="side-sec-title m-sec-gap"><span>界面主题</span></div>
         <div id="mThemeList" class="m-theme-list"></div>

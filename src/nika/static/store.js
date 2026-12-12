@@ -34,6 +34,7 @@ export const IDS = {
 export const STORAGE_KEYS = {
   theme: 'nika-theme',
   workspace: 'nika-ws',
+  device: 'nika-device',
   titles: 'nika-titles',
   sidebar: 'nika-sidebar-collapsed',
   lastThread: 'nika-last-thread',

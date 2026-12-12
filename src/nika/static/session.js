@@ -110,6 +110,7 @@ export class ThreadSession {
       if (!this.isCurrent(ctx)) {
         return;
       }
+      ctx.handlers.onThreadMeta?.(data);
       ctx.handlers.onHistory(data);
       if (!this.isCurrent(ctx)) {
         return;

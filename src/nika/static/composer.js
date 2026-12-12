@@ -30,8 +30,12 @@ export class ComposerController {
     this.specSel = doc.getElementById('specSel');
     this.mSpecSel = doc.getElementById('mSpecSel');
     this.wsBtn = doc.getElementById('wsBtn');
+    this.wsMenu = doc.getElementById('wsMenu');
     this.wsInput = doc.getElementById('wsInput');
     this.mWsInput = doc.getElementById('mWsInput');
+    this.mWsSelect = doc.getElementById('mWsSelect');
+    this.deviceSel = doc.getElementById('deviceSel');
+    this.mDeviceSel = doc.getElementById('mDeviceSel');
     this.fileInput = doc.getElementById('fileInput');
     this.modeToggle = doc.getElementById('sendModeToggle');
     this.sendMode = readSendMode();
@@ -53,7 +57,16 @@ export class ComposerController {
     this._mentionSending = 0;
     this.mention = new MentionController(doc, this, this.hooks);
     this.workspace = readText(STORAGE_KEYS.workspace, '');
+    this.device = readText(STORAGE_KEYS.device, 'local') || 'local';
+    this.workspaces = [];
+    this.devices = [{ name: 'local', label: '本机', online: true }];
+    this._selectGen = 0;
+    this._editGen = -1;
+    this._threadHasRow = false;
+    this._catalogLoaded = false;
+    this._catalogPromise = null;
     this.updateWsUi();
+    this.updateDeviceUi();
   }
 
   setSendMode(mode, persist = true) {
@@ -95,33 +108,342 @@ export class ComposerController {
     this.mSpecSel.value = role;
   }
 
+  _setSelectOptions(sel, items, currentValue) {
+    if (!sel) return;
+    const list = items.some((it) => it.value === currentValue)
+      ? items
+      : [...items, {
+        value: currentValue,
+        label: currentValue || '默认 / 未设置',
+        disabled: false,
+      }];
+    if (
+      typeof sel.replaceChildren === 'function'
+      && typeof this.doc.createElement === 'function'
+    ) {
+      const nodes = list.map((it) => {
+        const opt = this.doc.createElement('option');
+        opt.value = it.value;
+        opt.textContent = it.label;
+        opt.disabled = Boolean(it.disabled);
+        return opt;
+      });
+      sel.replaceChildren(...nodes);
+      if (
+        typeof globalThis.HTMLOptionsCollection === 'undefined'
+        || !(sel.options instanceof globalThis.HTMLOptionsCollection)
+      ) {
+        sel.options = nodes;
+      }
+    } else {
+      sel.options = list.map((it) => ({
+        value: it.value, label: it.label, disabled: Boolean(it.disabled),
+      }));
+    }
+    sel.value = currentValue;
+  }
+
+  _renderWsMenu() {
+    if (
+      !this.wsMenu
+      || typeof this.wsMenu.replaceChildren !== 'function'
+      || typeof this.doc.createElement !== 'function'
+    ) {
+      return;
+    }
+    const mkItem = (value, name, meta, dirty, isCustom = false) => {
+      const btn = this.doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ws-menu-item'
+        + (!isCustom && value === this.workspace ? ' is-active' : '');
+      btn.setAttribute('role', 'menuitem');
+      if (isCustom) {
+        btn.dataset.wsCustom = '1';
+      } else {
+        btn.dataset.wsValue = value;
+      }
+      const nameSpan = this.doc.createElement('span');
+      nameSpan.className = 'ws-menu-name';
+      nameSpan.textContent = name;
+      btn.appendChild(nameSpan);
+      if (meta || dirty) {
+        const metaSpan = this.doc.createElement('span');
+        metaSpan.className = 'ws-menu-meta';
+        metaSpan.textContent = meta || '';
+        if (dirty) {
+          const dot = this.doc.createElement('span');
+          dot.className = 'ws-menu-dirty';
+          dot.textContent = '●';
+          dot.title = '有未提交改动';
+          metaSpan.appendChild(dot);
+        }
+        btn.appendChild(metaSpan);
+      }
+      return btn;
+    };
+    const nodes = [mkItem('', '默认 / 未设置', '', false)];
+    for (const w of this.workspaces) {
+      const val = w.display_name || w.path || w.name;
+      const branch = w.is_repo ? (w.branch || 'git') : '';
+      nodes.push(mkItem(val, w.name || val, branch, Boolean(w.dirty)));
+    }
+    nodes.push(mkItem('', '自定义…', '', false, true));
+    this.wsMenu.replaceChildren(...nodes);
+  }
+
   setWorkspace(repo) {
-    const next = repo || '';
+    const next = String(repo || '').trim();
     const changed = next !== this.workspace;
+    this._editGen = this._selectGen;
     this.workspace = next;
     writeText(STORAGE_KEYS.workspace, this.workspace);
     this.updateWsUi();
     this.mention?.onWorkspaceChange();
     if (changed) {
       this.hooks.onWorkspaceChange?.(this.workspace);
+      void this._persistSelection('workspace', next);
     }
   }
 
+  setDevice(dev) {
+    const next = String(dev || 'local').trim() || 'local';
+    const changed = next !== this.device;
+    this._editGen = this._selectGen;
+    this.device = next;
+    writeText(STORAGE_KEYS.device, next);
+    this.updateDeviceUi();
+    if (changed) {
+      void this._persistSelection('device', next);
+    }
+  }
+
+  async _persistSelection(kind, value) {
+    if (!this._threadHasRow || !this.hooks.api) return;
+    const tk = this.hooks.currentThread();
+    const gen = this._selectGen;
+    const path = kind === 'device' ? '/device' : '/workspace';
+    const payload = kind === 'workspace'
+      ? { workspace: value || null }
+      : { device: value || 'local' };
+    try {
+      const r = await this.hooks.api(threadApiUrl(tk, path), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (gen !== this._selectGen || this.hooks.currentThread() !== tk) return;
+      const data = typeof r.json === 'function'
+        ? await r.json().catch(() => null)
+        : null;
+      if (gen !== this._selectGen || this.hooks.currentThread() !== tk) return;
+      if (r.status === 404) {
+        this._threadHasRow = false;
+        return;
+      }
+      if (!r.ok) {
+        const code = data?.error || String(r.status);
+        const msg = code === 'device_offline'
+          ? '设备 ' + value + ' 当前离线，未切换'
+          : code === 'invalid_workspace' || code === 'invalid_device'
+            ? '无效的' + (kind === 'device' ? '设备名' : '工作区路径')
+            : '保存' + (kind === 'device' ? '设备' : '工作区') + '失败: ' + code;
+        this.hooks.notify?.(msg);
+        const row = this.hooks.threadRow?.(tk);
+        if (row) this._applyRemoteSelection(row.workspace || '', row.device || 'local');
+        return;
+      }
+      const row = this.hooks.threadRow?.(tk);
+      if (row) row[kind] = kind === 'workspace' ? (value || null) : value;
+      if (kind === 'workspace') this.hooks.onWorkspaceChange?.(this.workspace);
+    } catch {
+      if (gen === this._selectGen) this.hooks.notify?.('保存失败: 网络错误');
+    }
+  }
+
+  _applyRemoteSelection(workspace, device) {
+    this.workspace = String(workspace || '').trim();
+    this.device = String(device || 'local').trim() || 'local';
+    writeText(STORAGE_KEYS.workspace, this.workspace);
+    writeText(STORAGE_KEYS.device, this.device);
+    this.updateWsUi();
+    this.updateDeviceUi();
+  }
+
+  _applyDraftSelection() {
+    this.workspace = readText(STORAGE_KEYS.workspace, '');
+    let dev = readText(STORAGE_KEYS.device, 'local') || 'local';
+    const entry = this.devices.find((d) => d.name === dev);
+    if (this._catalogLoaded && entry && !entry.online) {
+      dev = 'local';
+      writeText(STORAGE_KEYS.device, 'local');
+    }
+    this.device = dev;
+    this.updateWsUi();
+    this.updateDeviceUi();
+  }
+
+  syncThreadMeta(threadKey, meta) {
+    if (!meta || threadKey !== this.hooks.currentThread()) return;
+    const exists = Boolean(meta.thread_key || meta.thread_exists);
+    if (this._editGen === this._selectGen) {
+      if (exists) this._threadHasRow = true;
+      return;
+    }
+    if (exists) {
+      this._threadHasRow = true;
+      this._applyRemoteSelection(meta.workspace || '', meta.device || 'local');
+    } else if (meta.thread_exists === false) {
+      this._threadHasRow = false;
+    }
+  }
+
+  async refreshCatalogs(gen = this._selectGen, force = false) {
+    if (!this.hooks.api) return;
+    if (this._catalogPromise && !force && this._catalogGen === gen) {
+      return this._catalogPromise;
+    }
+    this._catalogGen = gen;
+    this._catalogPromise = (async () => {
+      try {
+        const [wsResp, devResp] = await Promise.all([
+          this.hooks.api('/api/workspaces').catch(() => null),
+          this.hooks.api('/api/devices').catch(() => null),
+        ]);
+        if (gen !== this._selectGen) return;
+        if (wsResp?.ok && typeof wsResp.json === 'function') {
+          const d = await wsResp.json().catch(() => null);
+          if (gen !== this._selectGen) return;
+          if (Array.isArray(d?.workspaces)) this.workspaces = d.workspaces;
+        }
+        if (devResp?.ok && typeof devResp.json === 'function') {
+          const d = await devResp.json().catch(() => null);
+          if (gen !== this._selectGen) return;
+          if (Array.isArray(d?.devices) && d.devices.length) {
+            this.devices = d.devices;
+          }
+        }
+        this._catalogLoaded = true;
+        this._catalogLoadedAt = Date.now();
+        if (!this._threadHasRow && gen === this._selectGen) {
+          const cur = this.devices.find((d) => d.name === this.device);
+          if (cur && !cur.online) {
+            this.device = 'local';
+            writeText(STORAGE_KEYS.device, 'local');
+          }
+        }
+        this.updateWsUi();
+        this.updateDeviceUi();
+      } finally {
+        if (this._catalogGen === gen) this._catalogPromise = null;
+      }
+    })();
+    return this._catalogPromise;
+  }
+
+  async ensureCatalogs(force = false) {
+    const fresh = Date.now() - (this._catalogLoadedAt || 0) < 3000;
+    if (!force && this._catalogLoaded && fresh) return;
+    return this.refreshCatalogs(this._selectGen, force);
+  }
+
   updateWsUi() {
-    const label = this.workspace || '本地';
-    setIconText(this.wsBtn, 'folder', label);
-    this.wsBtn.title = '目标代码仓: ' + label + ' (/ws)';
-    this.wsInput.value = this.workspace;
-    if (this.doc.activeElement !== this.mWsInput) {
+    const entry = this.workspaces.find(
+      (w) => (w.display_name || w.path) === this.workspace || w.path === this.workspace,
+    );
+    const shortName = this.workspace
+      ? (entry?.name || this.workspace.split('/').filter(Boolean).pop() || this.workspace)
+      : '默认';
+    const label = shortName + (entry?.dirty ? ' ●' : '');
+    if (this.wsBtn) {
+      setIconText(this.wsBtn, 'folder', label);
+      const branch = entry?.branch ? ' (' + entry.branch + ')' : '';
+      this.wsBtn.title = '目标代码仓: ' + (this.workspace || '默认') + branch + ' (/ws)';
+    }
+    if (this.wsInput && this.doc.activeElement !== this.wsInput) {
+      this.wsInput.value = this.workspace;
+    }
+    if (this.mWsInput && this.doc.activeElement !== this.mWsInput) {
       this.mWsInput.value = this.workspace;
     }
+    this._renderWsMenu();
+    if (this.mWsSelect) {
+      const opts = [{ value: '', label: '默认 / 未设置', disabled: false }];
+      for (const w of this.workspaces) {
+        const val = w.display_name || w.path || w.name;
+        const tag = w.branch ? ' (' + w.branch + (w.dirty ? ' ●' : '') + ')' : '';
+        opts.push({ value: val, label: (w.name || val) + tag, disabled: false });
+      }
+      if (this.workspace && !opts.some((o) => o.value === this.workspace)) {
+        opts.push({ value: this.workspace, label: this.workspace, disabled: false });
+      }
+      opts.push({ value: '__custom__', label: '自定义…', disabled: false });
+      this._setSelectOptions(this.mWsSelect, opts, this.workspace || '');
+    }
+  }
+
+  updateDeviceUi() {
+    const opts = this.devices.map((d) => ({
+      value: d.name,
+      label: d.name === 'local'
+        ? (d.label || '本机')
+        : (d.online ? d.name : '⚠ ' + d.name + ' (离线)'),
+      disabled: !d.online,
+    }));
+    const cur = this.devices.find((d) => d.name === this.device);
+    const offline = this.device !== 'local' && Boolean(cur && !cur.online);
+    for (const sel of [this.deviceSel, this.mDeviceSel]) {
+      if (!sel) continue;
+      this._setSelectOptions(sel, opts, this.device);
+      sel.classList.toggle('is-offline', offline);
+      sel.title = offline
+        ? '当前绑定设备 ' + this.device + ' 已离线，请切回本机或在线节点'
+        : 'bash 默认执行设备（文件工具仍操作本机工作区）';
+    }
+  }
+
+  toggleWsMenu(force) {
+    if (!this.wsMenu) {
+      this.focusCustomWorkspace(false);
+      return;
+    }
+    const show = typeof force === 'boolean'
+      ? force
+      : this.wsMenu.classList.contains('hidden');
+    this.wsMenu.classList.toggle('hidden', !show);
+    this.wsBtn?.setAttribute('aria-expanded', show ? 'true' : 'false');
+    if (show) {
+      this.hooks.closePalette();
+      this.wsInput?.classList.add('hidden');
+      void this.ensureCatalogs(false);
+    }
+  }
+
+  closeWsMenu() {
+    this.wsMenu?.classList.add('hidden');
+    this.wsBtn?.setAttribute('aria-expanded', 'false');
   }
 
   focusWorkspace(isMobile) {
     this.hooks.closePalette();
     if (isMobile) {
       this.hooks.setMobilePage('guide');
-      this.mWsInput.focus();
+      void this.ensureCatalogs(false);
+      (this.mWsSelect || this.mWsInput)?.focus();
+      return;
+    }
+    if (this.wsMenu) {
+      this.toggleWsMenu(true);
+      return;
+    }
+    this.focusCustomWorkspace(false);
+  }
+
+  focusCustomWorkspace(isMobile) {
+    this.closeWsMenu();
+    this.hooks.closePalette();
+    if (isMobile) {
+      this.hooks.setMobilePage('guide');
+      this.mWsInput?.focus();
       return;
     }
     this.wsInput.classList.remove('hidden');
@@ -137,6 +459,7 @@ export class ComposerController {
   cancelWorkspace() {
     this.wsInput.value = this.workspace;
     this.wsInput.classList.add('hidden');
+    this.closeWsMenu();
   }
 
   focus() {
@@ -343,6 +666,20 @@ export class ComposerController {
     }
   }
 
+  _liveSelection(threadKey, snap) {
+    if (this.hooks.currentThread?.() === threadKey) {
+      return { workspace: this.workspace, device: this.device };
+    }
+    const row = this.hooks.threadRow?.(threadKey);
+    if (row) {
+      return {
+        workspace: row.workspace || '',
+        device: row.device || 'local',
+      };
+    }
+    return { workspace: snap.workspace, device: snap.device };
+  }
+
   messageBody(text, atts, sendMode = '', route = null) {
     const mode = sendMode === 'queue' || sendMode === 'steer'
       ? sendMode
@@ -351,6 +688,7 @@ export class ComposerController {
       text,
       specialist: route ? route.specialist : this.specialist,
       workspace: route ? (route.workspace || null) : (this.workspace || null),
+      device: route ? (route.device || 'local') : (this.device || 'local'),
       attachment_ids: atts.map((a) => a.attachment_id),
       send_mode: mode,
     };
@@ -377,10 +715,22 @@ export class ComposerController {
   }
 
   activateThread(threadKey) {
+    this._selectGen += 1;
+    const gen = this._selectGen;
+    this.closeWsMenu();
+    this.wsInput?.classList.add('hidden');
     const next = this.drafts.switchTo(threadKey, this.input.value);
     this.mention?.resetForThread();
     this.setInputValue(next);
     this.renderAtts(threadKey);
+    const row = this.hooks.threadRow?.(threadKey) || null;
+    if (row) {
+      this._threadHasRow = true;
+      this._applyRemoteSelection(row.workspace || '', row.device || 'local');
+    } else {
+      this._threadHasRow = false;
+      this._applyDraftSelection();
+    }
   }
 
   failDraft({ threadKey, text, message }) {
@@ -415,10 +765,15 @@ export class ComposerController {
       });
       return;
     }
+    const devErr = res.data?.error;
     const reason =
-      res.status === 409
-        ? '任务阻塞中，请先停止当前任务'
-        : String(res.status);
+      res.status === 409 && (devErr === 'device_offline' || devErr === 'device_unavailable' || devErr === 'unknown_device')
+        ? '目标设备 ' + (res.data?.device || '') + ' 不可用或离线，请切回本机'
+        : res.status === 400 && devErr === 'invalid_device'
+          ? '无效的设备名'
+          : res.status === 409
+            ? '任务阻塞中，请先停止当前任务'
+            : String(res.status);
     const msg = '发送失败: ' + reason + '；草稿和附件已保留';
     this.failDraft({ threadKey, text, message: msg });
   }
@@ -438,6 +793,7 @@ export class ComposerController {
       rawInput: this.input.value,
       specialist: this.specialist,
       workspace: this.workspace,
+      device: this.device,
       sendMode: mode,
       mentionAgent: this._mentionAgent,
       mentionPrevSpec: this._mentionPrevSpec,
@@ -465,6 +821,7 @@ export class ComposerController {
         rawInput: this.input.value,
         specialist: this.specialist,
         workspace: this.workspace,
+        device: this.device,
         sendMode: mode,
         mentionAgent: this._mentionAgent,
         mentionPrevSpec: this._mentionPrevSpec,
@@ -568,9 +925,13 @@ export class ComposerController {
       if (!text && !atts.length) {
         return;
       }
+      const sel = snap.fromQueue
+        ? this._liveSelection(threadKey, snap)
+        : { workspace: snap.workspace, device: snap.device };
       const body = this.messageBody(text, atts, snap.sendMode, {
         specialist: snap.specialist,
-        workspace: snap.workspace,
+        workspace: sel.workspace,
+        device: sel.device,
       });
       this._mentionSending += 1;
       let res;

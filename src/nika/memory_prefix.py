@@ -27,6 +27,7 @@ class SoftAwareness:
     workspace: str = ""
     elapsed_seconds: float = 0.0
     step_count: int = 0
+    device: str = "local"
 
 
 def format_soft_awareness(info: SoftAwareness) -> str:
@@ -38,7 +39,17 @@ def format_soft_awareness(info: SoftAwareness) -> str:
         parts.append(f"steps={info.step_count}")
     if info.elapsed_seconds > 0:
         parts.append(f"elapsed={int(info.elapsed_seconds)}s")
-    return f"[RuntimeContext: {' | '.join(parts)}]"
+    device = (info.device or "local").strip() or "local"
+    if device != "local":
+        parts.append(f"device={device}")
+    line = f"[RuntimeContext: {' | '.join(parts)}]"
+    if device != "local":
+        line += (
+            f" | bash 默认在远端设备 {device} 执行，"
+            "read/write/edit/grep 与工作区面板仍操作本机工作区，"
+            "显式传 device='local' 回本机执行"
+        )
+    return line
 
 
 def _read_capped_lines(path: Path, max_lines: int | None = None) -> str:
