@@ -144,9 +144,6 @@ export function bindNavEvents(doc, actions) {
   }
   doc.getElementById(IDS.archToggleBtn).onclick = actions.toggleArchived;
   doc.getElementById(IDS.mArchToggleBtn).onclick = actions.toggleArchived;
-  doc.getElementById('guideFocusBtn').onclick = () => {
-    actions.openPalette?.('root');
-  };
   doc.querySelectorAll('.src-tab').forEach((btn) => {
     btn.onclick = () => actions.selectSource(btn.dataset.src || '');
   });

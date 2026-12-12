@@ -12,7 +12,7 @@ const PLACEHOLDERS = {
   model: '切换当前分身模型…',
   source: '按来源筛选会话…',
   search: '搜索全部会话与工具输出… (Esc 返回)',
-  root: '搜索会话、快捷指令或命令…',
+  root: '搜索会话或命令…',
 };
 
 export class CommandPalette {
@@ -198,7 +198,6 @@ export class CommandPalette {
   rootItems() {
     return [
       ...this.actions.commands(),
-      ...this.actions.starterItems(),
       ...this.actions.sessionItems(),
     ];
   }

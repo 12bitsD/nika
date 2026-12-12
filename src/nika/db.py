@@ -47,6 +47,7 @@ from .contracts import (
     normalize_source,
     parse_specialist,
 )
+from .error_view import redact_display_text
 from .ledger_records import (
     APPROVAL_SCOPES as APPROVAL_SCOPES,
 )
@@ -5421,6 +5422,136 @@ class NikaLedger:
             return tuple(_row_to_watch(r) for r in rows)
 
         return await self._read_fast(_fetch)
+
+    async def list_watches_enriched(self) -> list[dict[str, Any]]:
+        """List watches with lease status, group, and recent runs."""
+
+        def _fetch(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                "SELECT w.*, th.group_id AS group_id, "
+                "tg.name AS group_name FROM watches w "
+                "LEFT JOIN threads th ON th.thread_key = w.owner_thread_key "
+                "LEFT JOIN thread_groups tg ON tg.group_id = th.group_id "
+                "ORDER BY w.created_at ASC, w.rowid ASC"
+            ).fetchall()
+            if not rows:
+                return []
+            lease_ids = [
+                str(r["lease_task_id"])
+                for r in rows
+                if r["lease_task_id"]
+            ]
+            leases: dict[str, str] = {}
+            for start in range(0, len(lease_ids), 200):
+                chunk = lease_ids[start : start + 200]
+                marks = ", ".join("?" for _ in chunk)
+                for t in conn.execute(
+                    f"SELECT task_id, status FROM tasks "
+                    f"WHERE task_id IN ({marks})",
+                    chunk,
+                ).fetchall():
+                    leases[str(t["task_id"])] = str(t["status"])
+            recent: dict[str, list[dict[str, Any]]] = {}
+            recent_sql = (
+                "SELECT task_id, thread_key, status, created_at, prompt "
+                "FROM tasks WHERE watch_id = ? AND kind = 'ingress' "
+                "ORDER BY created_at DESC, task_id DESC LIMIT 3"
+            )
+            for row in rows:
+                wid = str(row["watch_id"])
+                runs = []
+                for r in conn.execute(recent_sql, (wid,)).fetchall():
+                    title = auto_title_from_prompt(
+                        redact_display_text(str(r["prompt"] or ""))
+                    )
+                    runs.append(
+                        {
+                            "task_id": str(r["task_id"]),
+                            "thread_key": str(r["thread_key"]),
+                            "status": str(r["status"]),
+                            "created_at": str(r["created_at"]),
+                            "title": truncate_thread_title(title, limit=60),
+                        }
+                    )
+                if runs:
+                    recent[wid] = runs
+            out: list[dict[str, Any]] = []
+            open_values = {s.value for s in TASK_OPEN_STATUSES}
+            for r in rows:
+                w = _row_to_watch(r)
+                lease_status = (
+                    leases.get(w.lease_task_id) if w.lease_task_id else None
+                )
+                is_open = lease_status in open_values
+                out.append(
+                    {
+                        "watch": w,
+                        "lease_open": is_open,
+                        "lease_status": lease_status if is_open else None,
+                        "active_task_id": (
+                            w.lease_task_id if is_open else None
+                        ),
+                        "group_id": (
+                            str(r["group_id"]) if r["group_id"] else None
+                        ),
+                        "group_name": (
+                            str(r["group_name"]) if r["group_name"] else None
+                        ),
+                        "recent_runs": recent.get(w.watch_id, []),
+                    }
+                )
+            return out
+
+        return await self._read_fast(_fetch)
+
+    async def delete_watch_safe(self, key: str) -> str:
+        """Atomically delete an ended/paused watch with no open tasks."""
+        open_vals = sorted(s.value for s in TASK_OPEN_STATUSES)
+        open_in = ", ".join(f"'{v}'" for v in open_vals)
+
+        def _tx(conn: sqlite3.Connection) -> str:
+            row = conn.execute(
+                "SELECT * FROM watches WHERE watch_id = ? OR schedule_id = ? "
+                "LIMIT 1",
+                (key, key),
+            ).fetchone()
+            if row is None:
+                return "not_found"
+            w = _row_to_watch(row)
+            if w.state not in ("done", "failed", "paused"):
+                return "active"
+            if w.lease_task_id:
+                lease = conn.execute(
+                    "SELECT status FROM tasks WHERE task_id = ?",
+                    (w.lease_task_id,),
+                ).fetchone()
+                if lease is not None and str(lease["status"]) in {
+                    s.value for s in TASK_OPEN_STATUSES
+                }:
+                    return "lease_active"
+            busy = conn.execute(
+                f"SELECT 1 FROM tasks WHERE thread_key = ? "
+                f"AND status IN ({open_in}) LIMIT 1",
+                (w.owner_thread_key,),
+            ).fetchone()
+            if busy is not None:
+                return "lease_active"
+            conn.execute(
+                "DELETE FROM watches WHERE watch_id = ?", (w.watch_id,)
+            )
+            if w.schedule_id:
+                has_sched = conn.execute(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type='table' AND name='schedules'"
+                ).fetchone()
+                if has_sched is not None:
+                    conn.execute(
+                        "DELETE FROM schedules WHERE schedule_id = ?",
+                        (w.schedule_id,),
+                    )
+            return "deleted"
+
+        return await self._run_write(_tx)
 
     async def update_watch_state(
         self,

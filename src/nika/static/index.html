@@ -107,7 +107,7 @@ try {
           <button id="archBtn" class="btn subtle sm" data-icon="archive" title="归档当前会话">归档</button>
           <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="工作区侧栏（输入 · 改动 · 文件 · 预览，⌘P 搜索文件）" aria-label="工作区侧栏" aria-controls="wsDrawer" aria-expanded="false"><span id="wsToggleDot" class="ws-live-dot hidden" aria-hidden="true"></span></button>
           <button id="paletteBtn" class="btn subtle sm desktop-only" title="命令面板 (Cmd/Ctrl+K)"><span data-icon="command"></span><kbd>⌘K</kbd></button>
-          <button id="dashboardBtn" class="health-badge desktop-only" type="button" title="看板 (盯盘 · 分身 · 记忆)" aria-label="打开看板"><span data-icon="dashboard"></span><span class="dash-live-dot dot-ok" aria-hidden="true">●</span><span id="healthDot">就绪</span><span id="dashboardBadge" class="dash-count-pill hidden"></span></button>
+          <button id="dashboardBtn" class="health-badge desktop-only" type="button" title="看板 (盯盘 · 分身 · 记忆)" aria-label="打开看板"><span data-icon="dashboard"></span><span class="dash-live-dot dot-ok" aria-hidden="true">●</span><span id="healthDot">就绪</span></button>
         </div>
       </header>
       <div id="agentBar" class="agent-bar hidden" role="tablist" aria-label="任务分身"></div>
@@ -214,7 +214,6 @@ try {
               <button type="button" id="modelBtn" class="status-chip status-item" title="切换或配置模型 (/model)"><span data-icon="sparkle"></span><span id="modelBtnLabel">模型</span></button>
               <button type="button" id="wsBtn" class="status-chip status-item" data-icon="folder" title="目标代码仓 (/ws)">本地</button>
               <input id="wsInput" class="ws-input hidden" placeholder="仓库名称 ↵ 确认 · Esc 取消" aria-label="目标代码仓" />
-              <button type="button" id="guideFocusBtn" class="status-chip status-item" data-icon="sparkle" title="查看快捷指令">快捷指令</button>
             </div>
             <div class="status-right">
               <button type="button" id="ctxHudBtn" class="status-chip status-item ctx-hud" data-level="normal" title="上下文用量 (/compact)" aria-haspopup="dialog" aria-expanded="false">
@@ -246,7 +245,7 @@ try {
           <input id="mSearch" type="search" placeholder="搜索会话…" autocomplete="off" aria-label="搜索会话" />
         </div>
         <button id="mOpenDashboard" class="m-guide-link" type="button"><span data-icon="dashboard"></span> 盯盘与分身看板 <span data-icon="chevron"></span></button>
-        <button id="mOpenGuide" class="m-guide-link"><span data-icon="sparkle"></span> 快捷指令与执行设置 <span data-icon="chevron"></span></button>
+        <button id="mOpenGuide" class="m-guide-link"><span data-icon="sparkle"></span> 执行与主题设置 <span data-icon="chevron"></span></button>
         <div id="mSourceTabs" class="source-tabs m-tabs" role="tablist" aria-label="会话来源"></div>
         <div id="mThreadList" class="thread-list m-threads"></div>
         <div class="m-foot">
@@ -256,16 +255,14 @@ try {
       </div>
     </section>
 
-    <section id="mobileGuide" class="m-page" aria-label="快捷指令与设置">
+    <section id="mobileGuide" class="m-page" aria-label="执行与主题设置">
       <header class="m-head">
         <button class="btn subtle sm" data-icon="back" data-m-back>返回</button>
-        <span class="m-title">快捷指令与设置</span>
+        <span class="m-title">执行与主题设置</span>
         <span class="m-spacer"></span>
       </header>
       <div class="m-body">
-        <div class="side-sec-title"><span>快捷指令</span><span class="muted">点击填入</span></div>
-        <div id="mStarterList" class="starter-list"></div>
-        <div class="side-sec-title m-sec-gap"><span>执行配置</span></div>
+        <div class="side-sec-title"><span>执行配置</span></div>
         <label class="m-field">执行分身
           <select id="mSpecSel" aria-label="移动端选择分身"></select>
         </label>
@@ -343,7 +340,7 @@ try {
   <div class="palette" role="dialog" aria-modal="true" aria-label="命令面板">
     <div class="palette-head">
       <span class="search-icon" data-icon="search"></span>
-      <input id="paletteInput" type="text" placeholder="搜索会话、快捷指令或命令…" autocomplete="off" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" />
+      <input id="paletteInput" type="text" placeholder="搜索会话或命令…" autocomplete="off" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" />
       <kbd>esc</kbd>
     </div>
     <div id="paletteList" class="palette-list" role="listbox"></div>

@@ -1,4 +1,4 @@
-import { STARTERS, formatTime, sourceLabel } from './store.js';
+import { formatTime, sourceLabel } from './store.js';
 
 export function fuzzyPathScore(query, path) {
   const q = String(query || '').trim().toLowerCase();
@@ -197,17 +197,6 @@ export function buildModelPaletteItems(
     run: () => onConfigure(),
   });
   return items;
-}
-
-export function buildStarterPaletteItems(onPick) {
-  return STARTERS.map((s) => ({
-    section: '快捷指令',
-    label: s.label,
-    hint: s.tag,
-    run: () => {
-      onPick(s);
-    },
-  }));
 }
 
 export function buildSessionPaletteItems(
