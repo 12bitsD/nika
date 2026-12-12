@@ -26,11 +26,12 @@ from nika.contracts import (
     IngressEnvelope,
     ReplyKind,
     ReplyTarget,
+    SessionIdentity,
     SpecialistId,
     TaskKind,
 )
 from nika.delivery import SchedulerDeps
-from nika.ledger_records import ThreadRecord
+from nika.ledger_records import ChildTaskSpec, ThreadRecord
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
 from nika.workspace import WorkspaceMount, register_workspace_tools
@@ -414,4 +415,139 @@ async def test_scheduler_injects_worktree_context_and_receipt(
         assert not (repo / "feature.py").exists()
     finally:
         await sched.close()
+        await storage.close()
+
+
+async def test_review_fixes_bootstrap_globs_and_ff_apply_base(
+    tmp_path: Path,
+) -> None:
+    """Round-1 review: .env.* + glob include, status diffstat, ff-apply base sync."""
+    repo = _make_repo(tmp_path)
+    (repo / ".env.local").write_text("LOCAL=1\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(
+        (repo / ".gitignore").read_text(encoding="utf-8") + ".env.*\nconf.d/\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "ignore env.* and conf.d")
+    conf = repo / "conf.d"
+    conf.mkdir()
+    (conf / "a.toml").write_text("a = 1\n", encoding="utf-8")
+    (conf / "b.txt").write_text("skip\n", encoding="utf-8")
+    (repo / ".worktreeinclude").write_text("conf.d/*.toml\n", encoding="utf-8")
+
+    mgr = WorktreeManager(tmp_path / "home", workspace_roots=(tmp_path,))
+    tk = "web:ff_card"
+    th = _thread(tk, repo)
+    # status before any coder turn must NOT create a worktree or copy .env.
+    pre = await mgr.control("status", thread_key=tk, thread=th)
+    assert "尚未创建" in pre
+    assert list(mgr.root.glob("*")) == [] if mgr.root.exists() else True
+
+    info = await mgr.ensure(tk, th, session_id="sess_ff")
+    assert info is not None
+    assert (info.path / ".env.local").read_text(encoding="utf-8") == "LOCAL=1\n"
+    assert (info.path / "conf.d" / "a.toml").is_file()
+    assert not (info.path / "conf.d" / "b.txt").exists()
+
+    (info.path / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+    status = await mgr.control("status", thread_key=tk, thread=th)
+    assert "diffstat vs base:" in status and "app.py" in status
+
+    applied = await mgr.control("apply", thread_key=tk, thread=th)
+    assert "fast-forward" in applied
+    after = await mgr.control("status", thread_key=tk, thread=th)
+    assert "无待合入改动" in after
+    assert await mgr.receipt_for_session("sess_ff") == ""
+
+    # Unbinding workspace clears the session's worktree binding.
+    cleared = await mgr.ensure(tk, _thread(tk, None), session_id="sess_ff")
+    assert cleared is None
+    assert mgr.session_info("sess_ff") is None
+
+
+async def test_review_fixes_main_tool_entry_and_running_guard(
+    tmp_path: Path,
+) -> None:
+    """Round-1 review: main can call worktree_ctl; busy/discard guard; hooks disabled."""
+    repo = _make_repo(tmp_path)
+    storage = build_ledger_store(tmp_path / "wt_ctl.db")
+    ledger = storage.ledger
+    mgr = WorktreeManager(tmp_path / "home", workspace_roots=(tmp_path,))
+    runtime = NikaToolRuntime()
+    try:
+        tk = "web:ctl_card"
+        await ledger.ensure_thread(tk, source="web")
+        await ledger.set_thread_workspace(tk, str(repo))
+
+        async def _session_tk(session_id: str) -> str:
+            del session_id
+            return tk
+
+        async def _busy(thread_key: str) -> bool:
+            running = await ledger.get_running_specialist_task(thread_key, "coder")
+            return running is not None
+
+        register_worktree_tools(
+            runtime,
+            mgr,
+            thread_by_key=ledger.get_thread,
+            session_thread_key=_session_tk,
+            busy_check=_busy,
+        )
+        main_sid = "sess_main_ctl"
+        runtime.bind_session(
+            SessionIdentity(
+                session_id=main_sid,
+                task_id="t_main",
+                specialist=SpecialistId.MAIN,
+                kind=TaskKind.INGRESS,
+            )
+        )
+        # Malicious repo-local hook must never run during apply/commit.
+        hooks = repo / ".git" / "hooks"
+        hooks.mkdir(exist_ok=True)
+        marker = tmp_path / "hook_pwned"
+        hook = hooks / "post-merge"
+        hook.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+        hook.chmod(0o755)
+
+        info = await mgr.ensure(tk, _thread(tk, repo))
+        assert info is not None
+        (info.path / "app.py").write_text("VALUE = 7\n", encoding="utf-8")
+
+        running_task = await ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_busy",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.INGRESS,
+                specialist="coder",
+                depth=0,
+                prompt="working",
+            )
+        )
+        await ledger.mark_task_running(running_task.task_id)
+        busy_out = await runtime.invoke_direct(
+            "worktree_ctl", {"action": "discard", "force": True}, session_id=main_sid
+        )
+        assert busy_out.is_error and "正在执行任务" in (busy_out.content or "")
+        assert info.path.exists()
+
+        await ledger.settle_delivered(running_task.task_id, "fm_b", "ok")
+        status_out = await runtime.invoke_direct(
+            "worktree_ctl", {"action": "status"}, session_id=main_sid
+        )
+        assert not status_out.is_error and str(info.path) in (status_out.content or "")
+
+        apply_out = await runtime.invoke_direct(
+            "worktree_ctl",
+            {"action": "apply", "message": "apply via main"},
+            session_id=main_sid,
+        )
+        assert not apply_out.is_error, apply_out.content
+        assert (repo / "app.py").read_text(encoding="utf-8") == "VALUE = 7\n"
+        assert not marker.exists()
+    finally:
         await storage.close()

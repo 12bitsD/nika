@@ -763,7 +763,25 @@ def _assemble_serve_tool_runtime(
     )
     runtime.worktree_manager = wt_manager
     runtime.session_worktree = wt_manager.session_info
-    register_worktree_tools(runtime, wt_manager)
+
+    async def _worktree_session_thread(session_id: str) -> str:
+        ident = runtime.get_identity(session_id)
+        if ident is None:
+            return ""
+        task = await ledger.get_task(ident.task_id)
+        return task.thread_key if task is not None else ""
+
+    async def _worktree_thread_busy(thread_key: str) -> bool:
+        running = await ledger.get_running_specialist_task(thread_key, "coder")
+        return running is not None
+
+    register_worktree_tools(
+        runtime,
+        wt_manager,
+        thread_by_key=ledger.get_thread,
+        session_thread_key=_worktree_session_thread,
+        busy_check=_worktree_thread_busy,
+    )
     register_read_tool(
         runtime,
         read_roots=(*cfg.workspace.roots, *scratch_roots),

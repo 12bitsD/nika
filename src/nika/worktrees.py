@@ -12,7 +12,9 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import hashlib
+import logging
 import os
 import re
 import stat
@@ -37,8 +39,10 @@ from .tool_actions import ActionSchema, ActionSpec
 from .tools import NikaToolRuntime
 
 _MAX_INCLUDE_BYTES = 1024 * 1024
-_MAX_INCLUDE_FILES = 64
+_MAX_INCLUDE_FILES = 32
 _GIT_TIMEOUT_S = 30.0
+_GIT_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+logger = logging.getLogger(__name__)
 _FALLBACK_AUTHOR = ("Nika Coder", "coder@nika.local")
 
 WORKTREE_CTL_SPEC = ToolSpec(
@@ -145,21 +149,52 @@ def write_bytes_atomic(
         tmp_path.unlink(missing_ok=True)
 
 
-def _git(
+def _git_env() -> dict[str, str]:
+    """Non-inheriting git env: blocks global/system config, hooks, and filters."""
+    raw_path = os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+    safe_parts = [
+        part
+        for part in raw_path.split(os.pathsep)
+        if Path(part).is_absolute() and ".." not in Path(part).parts
+    ]
+    return {
+        "PATH": os.pathsep.join(safe_parts) or "/usr/bin:/bin",
+        "HOME": os.environ.get("HOME") or str(Path.home()),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_COUNT": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ATTR_SOURCE": _GIT_EMPTY_TREE,
+        "GIT_SSH_COMMAND": "",
+        "GIT_PAGER": "cat",
+        "PAGER": "cat",
+    }
+
+
+def _git_run(
     repo: Path, *args: str, extra_config: Sequence[str] = ()
-) -> str:
-    cmd = ["git"]
+) -> subprocess.CompletedProcess[str]:
+    cmd = ["git", "-c", "core.hooksPath=/dev/null"]
     for cfg in extra_config:
         cmd.extend(["-c", cfg])
     cmd.extend(args)
-    proc = subprocess.run(
+    return subprocess.run(
         cmd,
         cwd=repo,
+        env=_git_env(),
         capture_output=True,
         text=True,
         timeout=_GIT_TIMEOUT_S,
         check=False,
     )
+
+
+def _git(
+    repo: Path, *args: str, extra_config: Sequence[str] = ()
+) -> str:
+    proc = _git_run(repo, *args, extra_config=extra_config)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         raise WorktreeError(f"git {' '.join(args[:2])} failed: {detail}")
@@ -168,20 +203,11 @@ def _git(
 
 
 def _author_config(repo: Path) -> tuple[str, ...]:
-    missing = False
-    for key in ("user.name", "user.email"):
-        probe = subprocess.run(
-            ["git", "config", key],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            timeout=_GIT_TIMEOUT_S,
-            check=False,
-        )
-        if probe.returncode != 0 or not probe.stdout.strip():
-            missing = True
-    if not missing:
-        return ()
+    """Use repo-local author if configured, else Nika's fallback identity."""
+    name = _git_run(repo, "config", "--local", "user.name").stdout.strip()
+    email = _git_run(repo, "config", "--local", "user.email").stdout.strip()
+    if name and email:
+        return (f"user.name={name}", f"user.email={email}")
     return (
         f"user.name={_FALLBACK_AUTHOR[0]}",
         f"user.email={_FALLBACK_AUTHOR[1]}",
@@ -222,24 +248,74 @@ def _safe_include_rel(repo: Path, raw: str) -> Path | None:
     return cand
 
 
+def _tracked_paths(repo: Path) -> set[str]:
+    raw = _git(repo, "ls-files", "-z")
+    return {p for p in raw.split("\0") if p}
+
+
+def _expand_include_pattern(
+    repo: Path, pattern: str, tracked: set[str]
+) -> list[Path]:
+    pat = pattern.strip()
+    if (
+        not pat
+        or pat.startswith("#")
+        or pat.startswith("/")
+        or ".." in Path(pat).parts
+        or ".git" in Path(pat).parts
+    ):
+        return []
+    if any(ch in pat for ch in "*?[") :
+        matches: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(repo):
+            dirnames[:] = [
+                d for d in dirnames if d not in (".git", ".venv", "node_modules")
+            ]
+            rel_dir = Path(dirpath).relative_to(repo)
+            for name in filenames:
+                rel_file = (rel_dir / name).as_posix()
+                if fnmatch.fnmatch(rel_file, pat):
+                    matches.append(Path(rel_file))
+                    if len(matches) >= _MAX_INCLUDE_FILES:
+                        break
+            if len(matches) >= _MAX_INCLUDE_FILES:
+                break
+        matches.sort()
+    else:
+        matches = [Path(pat)]
+    out: list[Path] = []
+    for cand in matches:
+        rel_str = cand.as_posix()
+        if rel_str in tracked:
+            continue
+        safe_rel = _safe_include_rel(repo, rel_str)
+        if safe_rel is not None:
+            out.append(safe_rel)
+    return out
+
+
 def _include_candidates(repo: Path) -> list[Path]:
-    raws = [".env"]
+    patterns = [".env", ".env.*"]
     manifest = repo / ".worktreeinclude"
     if manifest.is_file() and not manifest.is_symlink():
         try:
             if manifest.stat().st_size <= _MAX_INCLUDE_BYTES:
-                raws.extend(
+                patterns.extend(
                     manifest.read_text(encoding="utf-8").splitlines()
                 )
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("Skipping unreadable .worktreeinclude: %s", exc)
+    try:
+        tracked = _tracked_paths(repo)
+    except (WorktreeError, OSError, subprocess.TimeoutExpired):
+        tracked = set()
     out: list[Path] = []
-    for raw in raws:
-        rel = _safe_include_rel(repo, raw)
-        if rel is not None and rel not in out:
-            out.append(rel)
-        if len(out) >= _MAX_INCLUDE_FILES:
-            break
+    for pat in patterns:
+        for rel in _expand_include_pattern(repo, pat, tracked):
+            if rel not in out:
+                out.append(rel)
+            if len(out) >= _MAX_INCLUDE_FILES:
+                return out
     return out
 
 
@@ -386,11 +462,9 @@ class WorktreeManager:
         return resolved
 
     def _ensure_sync(
-        self, thread_key: str, thread: ThreadRecord | None
+        self, thread_key: str, thread: ThreadRecord | None, *, create: bool = True
     ) -> WorktreeInfo | None:
         repo = self._resolve_repo(thread)
-        if repo is None:
-            return None
         if repo is None:
             return None
         slug, digest = _slug_hash(thread_key, repo.name)
@@ -398,14 +472,13 @@ class WorktreeManager:
         branch = f"nika/{slug}-{digest}"
         git_file = wt_path / ".git"
         if not git_file.exists():
+            if not create:
+                return None
             self._root.mkdir(parents=True, exist_ok=True)
             head = _git(repo, "rev-parse", "HEAD")
             branch_exists = (
-                subprocess.run(
-                    ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
-                    cwd=repo,
-                    check=False,
-                    timeout=_GIT_TIMEOUT_S,
+                _git_run(
+                    repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"
                 ).returncode
                 == 0
             )
@@ -453,8 +526,11 @@ class WorktreeManager:
                 info = await asyncio.to_thread(self._ensure_sync, thread_key, thread)
             except (WorktreeError, OSError, subprocess.TimeoutExpired):
                 return None
-            if info is not None and session_id:
-                self._by_session[session_id] = info
+            if session_id:
+                if info is not None:
+                    self._by_session[session_id] = info
+                else:
+                    self._by_session.pop(session_id, None)
             return info
 
     async def ensure_for_turn(
@@ -468,9 +544,9 @@ class WorktreeManager:
     def _status_sync(
         self, thread_key: str, thread: ThreadRecord | None
     ) -> str:
-        info = self._ensure_sync(thread_key, thread)
+        info = self._ensure_sync(thread_key, thread, create=False)
         if info is None:
-            return "当前会话未绑定 git 仓库，没有 coder worktree。"
+            return "当前卡片尚未创建 coder worktree（首次 coder 任务运行时自动创建）。"
         wt = info.path
         git_dir = Path(_git(wt, "rev-parse", "--git-dir")).resolve()
         head = _git(wt, "rev-parse", "HEAD")
@@ -479,6 +555,7 @@ class WorktreeManager:
             wt, "rev-list", "--left-right", "--count", f"{info.base_commit}...HEAD"
         ).split()
         behind, ahead = (counts[0], counts[1]) if len(counts) == 2 else ("0", "0")
+        diffstat = _git(wt, "diff", "--stat", info.base_commit)
         lines = [
             f"worktree: {wt}",
             f"branch: {info.branch}",
@@ -486,6 +563,8 @@ class WorktreeManager:
             f"base: {info.base_commit[:12]} | head: {head[:12]} "
             f"(ahead {ahead}, behind {behind})",
         ]
+        if diffstat:
+            lines.append(f"diffstat vs base:\n{diffstat}")
         if changes:
             lines.append(f"changed_files ({len(changes)}):")
             lines.extend(f"  {xy.strip() or '?':>2} {p}" for xy, p in changes[:30])
@@ -552,9 +631,9 @@ class WorktreeManager:
     def _apply_sync(
         self, thread_key: str, thread: ThreadRecord | None, message: str
     ) -> str:
-        info = self._ensure_sync(thread_key, thread)
+        info = self._ensure_sync(thread_key, thread, create=False)
         if info is None:
-            raise WorktreeError("当前会话未绑定 git 仓库，无法 apply worktree。")
+            raise WorktreeError("当前卡片尚未创建 coder worktree，无改动可合入。")
         wt = info.path
         main = info.main_repo
         msg = message.strip() or f"nika(coder): apply worktree {info.branch}"
@@ -596,33 +675,25 @@ class WorktreeManager:
                 "请先提交或 unstage 主仓改动。"
             )
         main_head = _git(main, "rev-parse", "HEAD")
-        if main_head == info.base_commit:
+        fast_forward = main_head == info.base_commit
+        if fast_forward:
             _git(main, "merge", "--ff-only", wt_head)
-            return (
-                f"已合入主仓（fast-forward）：commit {wt_head[:12]}，"
-                f"{len(touched)} 个文件。worktree 保留在 {wt}。"
-            )
-
-        try:
-            _git(
-                main,
-                "merge",
-                "--no-edit",
-                wt_head,
-                extra_config=_author_config(main),
-            )
-        except WorktreeError as exc:
-            conflicted = _git(main, "diff", "--name-only", "--diff-filter=U")
-            subprocess.run(
-                ["git", "merge", "--abort"],
-                cwd=main,
-                capture_output=True,
-                check=False,
-                timeout=_GIT_TIMEOUT_S,
-            )
-            raise WorktreeError(
-                f"合入主仓发生 git 冲突（{conflicted or '见详情'}），已中止并还原主仓：{exc}"
-            ) from exc
+        else:
+            try:
+                _git(
+                    main,
+                    "merge",
+                    "--no-edit",
+                    wt_head,
+                    extra_config=_author_config(main),
+                )
+            except WorktreeError as exc:
+                conflicted = _git(main, "diff", "--name-only", "--diff-filter=U")
+                _git_run(main, "merge", "--abort")
+                raise WorktreeError(
+                    f"合入主仓发生 git 冲突（{conflicted or '见详情'}），"
+                    f"已中止并还原主仓：{exc}"
+                ) from exc
         new_main_head = _git(main, "rev-parse", "HEAD")
         _git(wt, "merge", "--ff-only", new_main_head)
         git_dir = Path(_git(wt, "rev-parse", "--git-dir")).resolve()
@@ -638,6 +709,11 @@ class WorktreeManager:
                     branch=bound.branch,
                     base_commit=new_main_head,
                 )
+        if fast_forward:
+            return (
+                f"已合入主仓（fast-forward）：commit {new_main_head[:12]}，"
+                f"{len(touched)} 个文件。worktree 保留在 {wt}。"
+            )
         return (
             f"已合入主仓：commit {new_main_head[:12]}，{len(touched)} 个文件"
             f"（分支 {info.branch} 已同步）。"
@@ -674,11 +750,8 @@ class WorktreeManager:
         else:
             _git(repo, "worktree", "prune")
         branch_gone = (
-            subprocess.run(
-                ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
-                cwd=repo,
-                check=False,
-                timeout=_GIT_TIMEOUT_S,
+            _git_run(
+                repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"
             ).returncode
             != 0
         )
@@ -697,9 +770,15 @@ class WorktreeManager:
         thread: ThreadRecord | None,
         message: str = "",
         force: bool = False,
+        busy_check: Callable[[str], Awaitable[bool]] | None = None,
     ) -> str:
         """Run status/apply/discard serialized per card."""
         async with self._lock(thread_key):
+            if action in ("apply", "discard") and busy_check is not None:
+                if await busy_check(thread_key):
+                    raise WorktreeError(
+                        "本卡 coder 正在执行任务，请等任务结束或停止后再操作 worktree。"
+                    )
             if action == "status":
                 return await asyncio.to_thread(
                     self._status_sync, thread_key, thread
@@ -718,7 +797,10 @@ class WorktreeManager:
 def register_worktree_tools(
     runtime: NikaToolRuntime,
     manager: WorktreeManager,
-    thread_lookup: Callable[[str], Awaitable[ThreadRecord | None]] | None = None,
+    *,
+    thread_by_key: Callable[[str], Awaitable[ThreadRecord | None]] | None = None,
+    session_thread_key: Callable[[str], Awaitable[str]] | None = None,
+    busy_check: Callable[[str], Awaitable[bool]] | None = None,
 ) -> None:
     """Register ``worktree_ctl`` for coder and main sessions."""
     if "worktree_ctl" in {spec.name for spec in runtime.catalog()}:
@@ -727,17 +809,22 @@ def register_worktree_tools(
 
     async def _handle(args: Mapping[str, Any], ctx: ToolContext) -> Completed:
         info = manager.session_info(ctx.session_id)
-        thread = await thread_lookup(ctx.session_id) if thread_lookup else None
+        caller_tk = await session_thread_key(ctx.session_id) if session_thread_key else ""
         thread_key = (
             str(args.get("thread_key") or "").strip()
-            or (thread.thread_key if thread is not None else "")
             or (info.thread_key if info is not None else "")
+            or caller_tk
         )
         if not thread_key:
             return Completed(
                 "当前会话尚未绑定卡片 worktree，请传 thread_key。", is_error=True
             )
-        if thread is None and info is not None and thread_key == info.thread_key:
+        thread = await thread_by_key(thread_key) if thread_by_key else None
+        if (
+            (thread is None or not thread.workspace)
+            and info is not None
+            and thread_key == info.thread_key
+        ):
             thread = ThreadRecord(
                 thread_key=info.thread_key,
                 source="web",
@@ -760,6 +847,7 @@ def register_worktree_tools(
                 thread=thread,
                 message=str(args.get("message") or ""),
                 force=bool(args.get("force", False)),
+                busy_check=busy_check,
             )
         except WorktreeError as exc:
             return Completed(str(exc), is_error=True)

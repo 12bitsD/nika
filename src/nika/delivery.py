@@ -430,6 +430,19 @@ class TaskDeliveryOwner:
             return f"🐾 {label} · {telemetry}", ttft_ms
         return f"🐾 {label}", ttft_ms
 
+    async def _with_worktree_receipt(self, task: TaskRecord, text: str) -> str:
+        wt_manager = getattr(self._deps, "worktrees", None)
+        if wt_manager is None or str(task.specialist) != SpecialistId.CODER.value:
+            return text
+        try:
+            receipt = await wt_manager.receipt_for_session(task.session_id)
+        except Exception:
+            logger.debug("Worktree receipt lookup failed", exc_info=True)
+            return text
+        if not receipt or receipt in text:
+            return text
+        return f"{text}\n\n{receipt}" if text else receipt
+
     async def _emit_child_report(self, task: TaskRecord, text: str) -> None:
         if self._deps.event_bus is None:
             return
@@ -457,16 +470,7 @@ class TaskDeliveryOwner:
         orchestrated_child: bool,
         live_approval: ApprovalBrief | None = None,
     ) -> str:
-        wt_manager = getattr(self._deps, "worktrees", None)
-        if wt_manager is not None and str(task.specialist) == SpecialistId.CODER.value:
-            try:
-                receipt = await wt_manager.receipt_for_session(
-                    task.session_id
-                )
-            except Exception:
-                receipt = ""
-            if receipt and receipt not in text:
-                text = f"{text}\n\n{receipt}" if text else receipt
+        text = await self._with_worktree_receipt(task, text)
         if orchestrated_child:
             await self._emit_child_report(task, text)
             if task.report_status == ReportStatus.NEED_DECISION:
