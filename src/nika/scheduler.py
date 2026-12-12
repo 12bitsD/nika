@@ -1966,12 +1966,17 @@ class NikaScheduler:
             for key, pack in self._deps.packs.items()
             if getattr(pack, "hidden", False)
         )
+        focus = (
+            await self._deps.ledger.get_focus_specialist(thread_key) or "main"
+        )
         board = await build_dispatch_board(
             self._deps.ledger,
             thread_key,
             hidden_specialists=hidden,
             prefetched_queues=prefetched_queues,
             include_started_at=False,
+            focus=focus,
+            include_agents=True,
         )
         await self._emit_state_sync(
             thread_key=thread_key,
@@ -2011,7 +2016,7 @@ class NikaScheduler:
                 dirty.discard(spec)
                 extra = extra_map.pop(spec, set())
                 snapshots = await self._deps.ledger.list_team_queue_snapshots(
-                    [spec], limit=50
+                    [spec], limit=200
                 )
                 threads = set(extra)
                 threads.update(

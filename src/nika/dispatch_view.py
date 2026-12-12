@@ -9,8 +9,14 @@ from typing import Any
 
 from nextloop import EventType
 
-from .contracts import PeerMessageRequest, SpecialistId, TaskKind, TaskStatus
+from .contracts import (
+    PeerMessageRequest,
+    SpecialistId,
+    TaskKind,
+    TaskStatus,
+)
 from .error_view import redact_display_text
+from .wish_mode import WISH_SPECIALIST
 
 _GOAL_PREVIEW_CHARS = 800
 _SECTION_PREVIEW_CHARS = 600
@@ -19,6 +25,7 @@ _FILE_PREVIEW_CHARS = 240
 _FULL_GOAL_CHARS = 64 * 1024
 _FULL_SECTION_CHARS = 32 * 1024
 _BOARD_QUEUE_LIMIT = 50
+_AGENT_QUEUE_LIMIT = 200
 _BOARD_TITLE_CHARS = 120
 
 
@@ -273,6 +280,103 @@ def _is_worker_dispatch(task: Any) -> bool:
     )
 
 
+def _is_hidden_spec(spec: str, hidden_specialists: frozenset[str]) -> bool:
+    return spec == WISH_SPECIALIST or spec in hidden_specialists
+
+
+def _merge_card_agents(
+    card_agents: Sequence[Any],
+    snapshots: Mapping[str, Sequence[Any]],
+    *,
+    tk: str,
+    focus: str,
+    hidden_specialists: frozenset[str],
+) -> list[dict[str, Any]]:
+    agents = [
+        {
+            "specialist": str(t.specialist),
+            "session_id": t.session_id,
+            "task_id": t.task_id,
+            "status": t.status.value,
+            "focused": str(t.specialist) == focus,
+        }
+        for t in card_agents
+        if not _is_hidden_spec(str(t.specialist), hidden_specialists)
+    ]
+    for agent in agents:
+        spec = str(agent["specialist"])
+        queue = snapshots.get(spec, ())
+        local_queued = 0
+        first_local_pos = 0
+        for idx, snap in enumerate(queue, start=1):
+            cur = snap.task
+            if idx == 1 and cur.status == TaskStatus.RUNNING:
+                agent["global_status"] = "running"
+                if cur.thread_key == tk:
+                    agent["status"] = "running"
+                    agent["task_id"] = cur.task_id
+                    if cur.session_id:
+                        agent["session_id"] = cur.session_id
+                else:
+                    agent["busy_elsewhere"] = True
+                    agent["running_thread_key"] = cur.thread_key
+                    flat = " ".join(str(cur.prompt or "").split())
+                    agent["running_preview"], _ = _clip_preview(flat, 80)
+            if cur.status == TaskStatus.QUEUED and cur.thread_key == tk:
+                local_queued += 1
+                if not first_local_pos:
+                    first_local_pos = idx
+        if first_local_pos:
+            agent["queue_position"] = first_local_pos
+            agent["ahead_count"] = first_local_pos - 1
+        if local_queued:
+            agent["local_queued_count"] = local_queued
+    if focus not in {str(a["specialist"]) for a in agents}:
+        agents.append(
+            {
+                "specialist": focus,
+                "session_id": "",
+                "task_id": "",
+                "status": "idle",
+                "focused": True,
+            }
+        )
+    return agents
+
+
+async def build_card_agents(
+    ledger: Any,
+    tk: str,
+    *,
+    focus: str = "main",
+    hidden_specialists: frozenset[str] = frozenset(),
+) -> list[dict[str, Any]]:
+    """Snapshot card specialists enriched with global queue presence."""
+    card_agents = await ledger.get_card_agents(tk)
+    worker_specs = sorted(
+        {
+            str(t.specialist)
+            for t in card_agents
+            if str(t.specialist) != "main"
+            and not _is_hidden_spec(str(t.specialist), hidden_specialists)
+        }
+    )
+    snapshots = (
+        await ledger.list_team_queue_snapshots(
+            worker_specs, limit=_AGENT_QUEUE_LIMIT
+        )
+        if worker_specs
+        else {}
+    )
+    return _merge_card_agents(
+        card_agents,
+        snapshots,
+        tk=tk,
+        focus=focus,
+        hidden_specialists=hidden_specialists,
+    )
+
+
 async def build_dispatch_board(
     ledger: Any,
     thread_key: str,
@@ -280,6 +384,8 @@ async def build_dispatch_board(
     hidden_specialists: frozenset[str] = frozenset(),
     prefetched_queues: Mapping[str, Sequence[Any]] | None = None,
     include_started_at: bool = True,
+    focus: str = "main",
+    include_agents: bool = False,
 ) -> dict[str, Any]:
     """Snapshot open worker dispatches with global per-specialist queue ranks."""
     open_tasks = await ledger.list_open_card_tasks(thread_key)
@@ -293,7 +399,9 @@ async def build_dispatch_board(
     for task in open_tasks:
         spec = str(task.specialist)
         parent_specs[task.task_id] = spec
-        if task.kind == TaskKind.CONSULT or spec in hidden_specialists:
+        if task.kind == TaskKind.CONSULT or _is_hidden_spec(
+            spec, hidden_specialists
+        ):
             continue
         if task.status == TaskStatus.RUNNING:
             running += 1
@@ -306,11 +414,22 @@ async def build_dispatch_board(
             candidates.append(task)
             worker_specs.add(spec)
 
+    card_agents = (
+        await ledger.get_card_agents(thread_key) if include_agents else ()
+    )
+    if include_agents:
+        for t in card_agents:
+            spec = str(t.specialist)
+            if spec != "main" and not _is_hidden_spec(
+                spec, hidden_specialists
+            ):
+                worker_specs.add(spec)
     snapshots: Mapping[str, Sequence[Any]] = prefetched_queues or {}
     missing_specs = sorted(worker_specs - set(snapshots))
     if missing_specs:
+        limit = _AGENT_QUEUE_LIMIT if include_agents else _BOARD_QUEUE_LIMIT
         extra = await ledger.list_team_queue_snapshots(
-            missing_specs, limit=_BOARD_QUEUE_LIMIT
+            missing_specs, limit=limit
         )
         if isinstance(prefetched_queues, dict):
             prefetched_queues.update(extra)
@@ -392,7 +511,7 @@ async def build_dispatch_board(
                 "running_preview": running_preview,
             }
         )
-    return {
+    out: dict[str, Any] = {
         "dispatch_tasks": items,
         "thread_activity": {
             "running": running,
@@ -401,3 +520,12 @@ async def build_dispatch_board(
             "specs": sorted(active_specs),
         },
     }
+    if include_agents:
+        out["agents"] = _merge_card_agents(
+            card_agents,
+            snapshots,
+            tk=thread_key,
+            focus=focus,
+            hidden_specialists=hidden_specialists,
+        )
+    return out
