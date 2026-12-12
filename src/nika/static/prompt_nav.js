@@ -242,17 +242,17 @@ export class PromptNavigator {
   }
 
   updateSpy() {
-    if (
-      !this.items.length ||
-      typeof this.feedEl.getBoundingClientRect !== 'function'
-    ) {
+    if (!this.items.length) {
       return;
     }
-    const feedRect = this.feedEl.getBoundingClientRect();
     if (this.feed?.scroller?.pinned) {
       this.setActive(this.items.length - 1);
       return;
     }
+    if (typeof this.feedEl.getBoundingClientRect !== 'function') {
+      return;
+    }
+    const feedRect = this.feedEl.getBoundingClientRect();
     const line = feedRect.top + 96;
     let current = 0;
     for (let i = 0; i < this.items.length; i++) {

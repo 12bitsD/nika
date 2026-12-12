@@ -1651,7 +1651,7 @@ def test_archive_notice_does_not_leak_after_thread_switch() -> None:
     assert out["notices"] == []
 
 
-def test_blocked_task_keeps_stop_available_live_and_after_reload() -> None:
+def test_blocked_task_settles_live_and_after_reload_and_resumes() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
         "const runs = [];\n"
@@ -1663,13 +1663,32 @@ def test_blocked_task_keeps_stop_available_live_and_after_reload() -> None:
         "  kind: 'final', task_id: 't1', specialist: 'coder',\n"
         "  payload: { text: 'waiting on X', alert_reason: 'blocked' },\n"
         "});\n"
+        "const blockedView = live.turns.get('t1');\n"
+        "const blockedState = {\n"
+        "  running: runs.at(-1),\n"
+        "  isBlocked: blockedView.isBlocked,\n"
+        "  active: live.activeTasks.has('t1'),\n"
+        "  actions: Boolean(blockedView.root.querySelector('.turn-actions')),\n"
+        "};\n"
+        "// Same task_id one-click resume must reopen running and stream.\n"
+        "live.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 't1', specialist: 'coder',\n"
+        "  payload: { state: 'running' },\n"
+        "});\n"
+        "const resumedRunning = runs.at(-1);\n"
+        "const resumedPhase = live.taskProgress.get('t1')?.phase;\n"
+        "live.applyEvent({\n"
+        "  kind: 'text_delta', task_id: 't1', specialist: 'coder',\n"
+        "  payload: { step: 2, delta: 'resumed tail' },\n"
+        "});\n"
+        "live.frames.flushNow({ follow: false });\n"
         "const replayRuns = [];\n"
         "const replay = makeFeedView(FeedView, {\n"
         "  onRunning: (r) => replayRuns.push(r),\n"
         "});\n"
         "replay.applyHistory([\n"
         "  { task_id: 't1', prompt: 'do it', status: 'blocked',\n"
-        "    specialist: 'coder' },\n"
+        "    kind: 'ingress', specialist: 'coder' },\n"
         "], []);\n"
         "const doneRuns = [];\n"
         "const done = makeFeedView(FeedView, {\n"
@@ -1681,11 +1700,28 @@ def test_blocked_task_keeps_stop_available_live_and_after_reload() -> None:
         "  payload: { text: 'ok', alert_reason: '' },\n"
         "});\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  live: runs.at(-1), replay: replayRuns.at(-1), done: doneRuns.at(-1),\n"
+        "  blockedState, resumedRunning, resumedPhase,\n"
+        "  resumedBlocked: blockedView.isBlocked,\n"
+        "  resumedText: blockedView.composeText(),\n"
+        "  replay: replayRuns.at(-1),\n"
+        "  replayActions: Boolean(\n"
+        "    replay.turns.get('t1').root.querySelector('.turn-actions'),\n"
+        "  ),\n"
+        "  done: doneRuns.at(-1),\n"
         "}));"
     )
-    assert out["live"] is True
-    assert out["replay"] is True
+    assert out["blockedState"] == {
+        "running": False,
+        "isBlocked": True,
+        "active": False,
+        "actions": True,
+    }
+    assert out["resumedRunning"] is True
+    assert out["resumedPhase"] == "running"
+    assert out["resumedBlocked"] is False
+    assert "resumed tail" in out["resumedText"]
+    assert out["replay"] is False
+    assert out["replayActions"] is True
     assert out["done"] is False
 
 
