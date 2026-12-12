@@ -82,18 +82,41 @@ export function bindInternalAnchors(root, doc) {
   });
 }
 
+function setClassIfChanged(el, name, force) {
+  if (el.classList.contains(name) !== force) {
+    el.classList.toggle(name, force);
+  }
+}
+
 export function setRunningUi(doc, running, label) {
-  doc.getElementById(IDS.stopBtn).classList.toggle('hidden', !running);
+  const stop = doc.getElementById(IDS.stopBtn);
+  setClassIfChanged(stop, 'hidden', !running);
+  if (stop) {
+    const multi = running && /\+\d+/.test(String(label || ''));
+    const stopLabel = multi ? '停止当前会话全部运行任务' : '停止运行';
+    if (stop.title !== stopLabel) {
+      stop.title = stopLabel;
+    }
+    if (stop.getAttribute('aria-label') !== stopLabel) {
+      stop.setAttribute('aria-label', stopLabel);
+    }
+  }
   const send = doc.getElementById(IDS.sendBtn);
-  send.classList.remove('hidden');
-  send.title = running ? '插话 (Enter)' : '发送 (Enter)';
-  send.setAttribute('aria-label', running ? '向运行中的任务插话' : '发送消息');
+  setClassIfChanged(send, 'hidden', false);
+  const title = running ? '插话 (Enter)' : '发送 (Enter)';
+  if (send.title !== title) {
+    send.title = title;
+  }
+  const aria = running ? '向运行中的任务插话' : '发送消息';
+  if (send.getAttribute('aria-label') !== aria) {
+    send.setAttribute('aria-label', aria);
+  }
   const state = doc.getElementById(IDS.runState);
   const next = running ? label || 'running' : '';
   if (state.textContent !== next) {
     state.textContent = next;
   }
-  state.classList.toggle('running', running);
+  setClassIfChanged(state, 'running', running);
 }
 
 function renderApprovalBrief(briefEl, brief) {

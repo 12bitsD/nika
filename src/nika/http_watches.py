@@ -105,6 +105,7 @@ class WatchApi:
                 next_check_at=None,
                 max_wakes=int(payload.get("max_wakes") or 0),
                 token_budget=int(payload.get("token_budget") or 0),
+                target_source=str(payload.get("target_source") or "web"),
             )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
@@ -144,6 +145,34 @@ class WatchApi:
             return JSONResponse({"error": "watch_not_found"}, status_code=404)
         return JSONResponse({"watch": watch_wire_dict(updated)})
 
+    async def update_watch(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        if self._deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        body, within = await _read_bounded_body(request, _MAX_CONTROL_BYTES)
+        payload, ok = _parse_json_object(body) if within else ({}, False)
+        if not ok:
+            return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
+        target = payload.get("target_source")
+        if not isinstance(target, str) or target not in ("web", "feishu_dm"):
+            return JSONResponse(
+                {"error": "invalid_target_source"}, status_code=400
+            )
+        try:
+            updated = await self._deps.ledger.update_watch_spec(
+                request.path_params["watch_id"],
+                target_source=target,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if updated is None:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        return JSONResponse({"ok": True, "watch": watch_wire_dict(updated)})
+
     def routes(self) -> list[Route]:
         return [
             Route(
@@ -155,6 +184,11 @@ class WatchApi:
                 "/api/watches",
                 self.create_watch,
                 methods=["POST"],
+            ),
+            Route(
+                "/api/watches/{watch_id}",
+                self.update_watch,
+                methods=["PATCH"],
             ),
             Route(
                 "/api/watches/{watch_id}/control",

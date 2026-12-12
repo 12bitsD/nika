@@ -327,6 +327,8 @@ async def _format_roster_entry(
     spec: str,
     task: TaskRecord | None,
     queue: tuple[QueuedMessage, ...] = (),
+    *,
+    thread_key: str = "",
 ) -> list[str]:
     running = next(
         (q for q in queue if q.task.status == TaskStatus.RUNNING), None
@@ -335,7 +337,48 @@ async def _format_roster_entry(
     if task is None and running is None and not waiting:
         return [f"- {spec}: idle (尚未在本卡启动会话)"]
     lines: list[str] = []
-    if task is not None:
+    local_running = (
+        task is not None and task.status == TaskStatus.RUNNING
+    )
+    covered_running = running is not None and not local_running
+    remote_running = (
+        covered_running
+        and running is not None
+        and running.task.thread_key != thread_key
+    )
+    if covered_running and running is not None:
+        events = await _load_surface_safe(store, running.task.session_id)
+        receipt = format_execution_receipt(extract_turn_telemetry(events))
+        if remote_running:
+            lines.append(
+                f"- {spec}: status=busy (正在其他会话处理消息) | {receipt}"
+            )
+        else:
+            lines.append(f"- {spec}: status=running | {receipt}")
+        if task is not None and task.status == TaskStatus.QUEUED:
+            pos = next(
+                (
+                    q.position
+                    for q in waiting
+                    if q.task.task_id == task.task_id
+                ),
+                0,
+            )
+            rank = (
+                f"（全局第 {pos} 位，前面还有 {max(0, pos - 1)} 单）"
+                if pos > 1
+                else "（下一单执行）"
+            )
+            lines.append(f"  local_queued: task_id={task.task_id} {rank}")
+    elif local_running and task is not None:
+        events = await _load_surface_safe(store, task.session_id)
+        receipt = format_execution_receipt(extract_turn_telemetry(events))
+        rep = task.report_status.value if task.report_status else "-"
+        lines.append(
+            f"- {spec}: status=running | report={rep} "
+            f"| updated={task.updated_at} | {receipt}"
+        )
+    elif task is not None:
         events = await _load_surface_safe(store, task.session_id)
         receipt = format_execution_receipt(extract_turn_telemetry(events))
         rep = task.report_status.value if task.report_status else "-"
@@ -346,6 +389,12 @@ async def _format_roster_entry(
         )
         if summary:
             lines.append(f"  last_summary: {summary}")
+    elif running is not None:
+        events = await _load_surface_safe(store, running.task.session_id)
+        receipt = format_execution_receipt(extract_turn_telemetry(events))
+        lines.append(
+            f"- {spec}: status=busy (正在其他会话处理消息) | {receipt}"
+        )
     else:
         lines.append(f"- {spec}: status=busy (正在其他会话处理消息)")
     if running is not None:
@@ -377,7 +426,9 @@ async def _handle_roster(
     for spec in _TEAM_SPECIALISTS:
         queue = queue_rows_to_messages(snapshots.get(spec, ()))
         lines.extend(
-            await _format_roster_entry(store, spec, by_spec.get(spec), queue)
+            await _format_roster_entry(
+                store, spec, by_spec.get(spec), queue, thread_key=thread_key
+            )
         )
     return Completed("\n".join(lines))
 

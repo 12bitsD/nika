@@ -10,6 +10,7 @@ import {
   renderUsageTrendChart,
   renderWatchStateIcon,
 } from './dashboard_charts.js';
+import { ImSettingsController } from './im_settings.js';
 import { createDomPurifySanitizer } from './sanitize.js';
 import { createMarkdownRenderer } from './markdown.js';
 
@@ -126,6 +127,21 @@ function sanitizeMemoryHtml(rawHtml) {
   return purify(String(rawHtml || ''), MEMORY_SANITIZE_CFG);
 }
 
+function watchTargetValue(w) {
+  return String(w?.target_source || '').startsWith('feishu')
+    ? 'feishu_dm'
+    : 'web';
+}
+
+function isWithin(node, ancestor) {
+  let cur = node;
+  while (cur) {
+    if (cur === ancestor) return true;
+    cur = cur.parentNode || null;
+  }
+  return false;
+}
+
 export class DashboardController {
   constructor(doc, hooks = {}) {
     this.doc = doc;
@@ -140,6 +156,24 @@ export class DashboardController {
     this.opened = false;
     this.returnFocus = null;
     this.abortCtrl = null;
+    this.imExpanded = false;
+    this.imStatus = null;
+    this.targetPending = new Set();
+    this.notifyCardEl = null;
+    this.notifySummaryEl = null;
+    this.notifyCountsEl = null;
+    this.notifyDotEl = null;
+    this.notifyToggleBtn = null;
+    this.notifyBodyEl = null;
+    this.imMounted = false;
+    this.imSettings = new ImSettingsController(doc, {
+      api: (...args) => this.hooks.api?.(...args),
+      notify: (msg) => this.hooks.notify?.(msg),
+      onStatus: (summary) => {
+        this.imStatus = summary;
+        this.syncNotifySummary();
+      },
+    });
     this.mdRenderer = createMarkdownRenderer({
       sanitize: (html) => sanitizeMemoryHtml(html),
     });
@@ -281,25 +315,37 @@ export class DashboardController {
     this.abortCtrl = ctrl;
     const reqOpt = ctrl ? { signal: ctrl.signal } : {};
     try {
-      const [dashRes, watchRes] = await Promise.all([
+      const [dashRes, watchRes, imRes] = await Promise.all([
         this.hooks.api(`/api/dashboard?days=${this.days}`, reqOpt),
         this.hooks.api('/api/watches', reqOpt),
+        this.hooks.api('/api/im/status', reqOpt).catch(() => null),
       ]);
       if (!dashRes.ok || !watchRes.ok) {
         throw new Error(`HTTP ${dashRes.status}/${watchRes.status}`);
       }
-      const [dash, watchPayload] = await Promise.all([
+      const [dash, watchPayload, imPayload] = await Promise.all([
         dashRes.json(),
         watchRes.json(),
+        imRes && imRes.ok ? imRes.json().catch(() => null) : null,
       ]);
-      if (!this.opened) {
+      if (!this.opened || (ctrl && this.abortCtrl !== ctrl)) {
         return;
       }
       this.data = dash;
       this.watches = watchPayload.watches || [];
+      if (imPayload?.ok) {
+        this.imSettings.applyPayload(imPayload, { quiet: true });
+      } else if (imRes && imPayload?.error === 'im_settings_unavailable') {
+        this.imStatus = {
+          enabled: false,
+          connected: false,
+          home: '',
+          unavailable: true,
+        };
+      }
       this.syncPendingBadge(dash.overview?.pending_decisions || 0);
       this.renderChrome();
-      this.renderBody();
+      this.renderBody({ quiet });
     } catch (err) {
       if (err?.name === 'AbortError' || !this.opened || quiet) {
         return;
@@ -371,12 +417,54 @@ export class DashboardController {
     this.renderBody();
   }
 
-  renderBody() {
+  renderBody({ quiet = false } = {}) {
     const body = this.bodyEl();
     if (!body || !this.data) {
       return;
     }
+    const focused = this.doc.activeElement;
+    const editingNotify =
+      focused &&
+      this.notifyCardEl &&
+      isWithin(focused, this.notifyCardEl) &&
+      /^(INPUT|TEXTAREA|SELECT)$/.test(String(focused.tagName || '').toUpperCase());
+    if (quiet && this.tab === 'watches' && editingNotify) {
+      this.syncNotifySummary();
+      if (this.watchListEl) {
+        this.renderWatchList(this.watchListEl);
+      }
+      return;
+    }
+    let focusState = null;
+    if (this.notifyCardEl && isWithin(this.notifyCardEl, body)) {
+      const active = this.doc.activeElement;
+      if (active && isWithin(active, this.notifyCardEl)) {
+        focusState = {
+          el: active,
+          start: active.selectionStart,
+          end: active.selectionEnd,
+        };
+      }
+      this.notifyCardEl.remove();
+    }
     body.replaceChildren();
+    if (focusState) {
+      const { el, start, end } = focusState;
+      queueMicrotask(() => {
+        el.focus?.();
+        if (
+          typeof start === 'number' &&
+          typeof end === 'number' &&
+          typeof el.setSelectionRange === 'function'
+        ) {
+          try {
+            el.setSelectionRange(start, end);
+          } catch {
+            // Non-text inputs do not support selection ranges.
+          }
+        }
+      });
+    }
     if (this.tab === 'watches') {
       this.renderWatchesTab(body);
     } else if (this.tab === 'specialists') {
@@ -617,12 +705,14 @@ export class DashboardController {
     const titleEl = this.el('div', 'dash-compact-title', titleText);
     titleEl.title = titleText;
     const kindLabel = w.kind === 'schedule' ? '定时提醒' : '盯盘';
+    const targetLabel =
+      watchTargetValue(w) === 'feishu_dm' ? '飞书推送' : '仅 Web';
     const wakeText = w.state === 'paused'
       ? '已暂停，不会自动唤醒'
       : formatNextWake(w.next_check_at);
     main.append(
       titleEl,
-      this.el('div', 'dash-compact-sub', `${kindLabel} · ${wakeText}`),
+      this.el('div', 'dash-compact-sub', `${kindLabel} · ${targetLabel} · ${wakeText}`),
     );
     row.append(st, main);
     return row;
@@ -652,7 +742,191 @@ export class DashboardController {
     return row;
   }
 
+  ensureNotifyCard() {
+    if (this.notifyCardEl) {
+      return this.notifyCardEl;
+    }
+    const card = this.el('section', 'dash-card dash-notify-card');
+    const head = this.el('div', 'dash-notify-head');
+    const main = this.el('div', 'dash-notify-main');
+    const titleRow = this.el('div', 'dash-notify-title-row');
+    this.notifyDotEl = this.el('span', 'dash-notify-dot is-off');
+    titleRow.append(
+      this.notifyDotEl,
+      this.el('span', 'dash-notify-title', '通知与投递（飞书 IM）'),
+    );
+    this.notifySummaryEl = this.el('div', 'dash-notify-summary muted');
+    main.append(titleRow, this.notifySummaryEl);
+
+    const right = this.el('div', 'dash-notify-controls');
+    this.notifyCountsEl = this.el('span', 'dash-kind-tag');
+    this.notifyToggleBtn = this.el('button', 'btn subtle sm', '连接与投递设置');
+    this.notifyToggleBtn.type = 'button';
+    this.notifyToggleBtn.setAttribute('aria-expanded', 'false');
+    this.notifyToggleBtn.onclick = () => {
+      this.imExpanded = !this.imExpanded;
+      this.syncNotifyCard();
+      if (this.imExpanded && !this.imMounted) {
+        this.imSettings.mount(this.notifyBodyEl);
+        this.imMounted = true;
+        void this.imSettings.load();
+      }
+    };
+    right.append(this.notifyCountsEl, this.notifyToggleBtn);
+    head.append(main, right);
+
+    this.notifyBodyEl = this.el('div', 'dash-notify-body hidden');
+    card.append(head, this.notifyBodyEl);
+    this.notifyCardEl = card;
+    this.syncNotifyCard();
+    return card;
+  }
+
+  syncNotifyCard() {
+    if (!this.notifyCardEl) {
+      return;
+    }
+    this.notifyBodyEl.classList.toggle('hidden', !this.imExpanded);
+    this.notifyToggleBtn.setAttribute(
+      'aria-expanded',
+      this.imExpanded ? 'true' : 'false',
+    );
+    this.notifyToggleBtn.textContent = this.imExpanded
+      ? '收起设置'
+      : '连接与投递设置';
+    this.syncNotifySummary();
+  }
+
+  syncNotifySummary() {
+    if (!this.notifyCardEl) {
+      return;
+    }
+    const im = this.imStatus;
+    const connected = Boolean(im?.enabled && im?.connected);
+    this.notifyDotEl.classList.toggle('is-on', connected);
+    this.notifyDotEl.classList.toggle('is-off', !connected);
+    let text = '正在检测飞书连接状态…';
+    if (im) {
+      if (im.unavailable) {
+        text = '当前部署未挂载飞书配置存储 · 盯盘结果在 Web 站内展示';
+      } else if (!im.enabled) {
+        text = '飞书 IM 已停用 · 盯盘结果仅在 Web 站内展示';
+      } else if (!im.connected) {
+        text = '飞书未连接 · 盯盘结果暂在 Web 站内展示';
+      } else if (im.home) {
+        text = `飞书已连接 · 默认投递口：${im.home}`;
+      } else {
+        text = '飞书已连接 · 未绑定默认投递口（在飞书目标会话发 /set-home 绑定）';
+      }
+    }
+    this.notifySummaryEl.textContent = text;
+    const feishuCount = this.watches.filter(
+      (w) => watchTargetValue(w) === 'feishu_dm',
+    ).length;
+    const webCount = this.watches.length - feishuCount;
+    this.notifyCountsEl.textContent = `飞书 ${feishuCount} · Web ${webCount}`;
+  }
+
+  watchTargetHintText(w) {
+    if (watchTargetValue(w) !== 'feishu_dm') {
+      return '';
+    }
+    const im = this.imStatus;
+    if (!im || !im.enabled || !im.connected) {
+      return '飞书未连接：当前结果会先在 Web 展示，连接后自动推送。';
+    }
+    if (!im.home) {
+      return '未绑定默认投递口：在飞书私聊或目标群聊发送 /set-home 后即可推送。';
+    }
+    return '';
+  }
+
+  async changeWatchTarget(w, select, hintEl) {
+    const watchId = String(w?.watch_id || '');
+    if (!watchId || this.targetPending.has(watchId)) {
+      return;
+    }
+    const prev = watchTargetValue(w);
+    const next = select.value === 'feishu_dm' ? 'feishu_dm' : 'web';
+    if (prev === next) {
+      return;
+    }
+    const live = this.watches.find((x) => x.watch_id === w.watch_id) || w;
+    const seq = (this.targetSeq = (this.targetSeq || 0) + 1);
+    live._targetSeq = seq;
+    this.abortCtrl?.abort();
+    live.target_source = next;
+    w.target_source = next;
+    hintEl.textContent = this.watchTargetHintText(w);
+    hintEl.classList.toggle('hidden', !hintEl.textContent);
+    this.syncNotifySummary();
+    this.targetPending.add(watchId);
+    select.disabled = true;
+    try {
+      const r = await this.hooks.api(
+        `/api/watches/${encodeURIComponent(w.watch_id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target_source: next }),
+        },
+      );
+      const data = r && typeof r.json === 'function'
+        ? await r.json().catch(() => ({}))
+        : {};
+      if (live._targetSeq !== seq) {
+        return;
+      }
+      if (!r || !r.ok || data?.ok === false) {
+        throw new Error(data?.error || String(r?.status || '网络错误'));
+      }
+      if (data.watch) {
+        live.target_source = data.watch.target_source;
+        w.target_source = data.watch.target_source;
+      }
+      this.syncNotifySummary();
+      this.hooks.notify?.(
+        next === 'feishu_dm'
+          ? `已将「${w.name || w.watch_id}」设为飞书推送`
+          : `已将「${w.name || w.watch_id}」设为仅 Web 展示`,
+      );
+    } catch (err) {
+      if (live._targetSeq !== seq) {
+        return;
+      }
+      live.target_source = prev;
+      w.target_source = prev;
+      select.value = prev;
+      hintEl.textContent = this.watchTargetHintText(w);
+      hintEl.classList.toggle('hidden', !hintEl.textContent);
+      this.syncNotifySummary();
+      this.hooks.notify?.(`更新投递渠道失败：${err?.message || err}`);
+    } finally {
+      if (live._targetSeq === seq) {
+        this.targetPending.delete(watchId);
+        select.disabled = false;
+        const selects =
+          this.watchListEl?.querySelectorAll?.('.dash-watch-target') || [];
+        for (const el of selects) {
+          if (el.dataset?.watchId === watchId) {
+            el.disabled = false;
+            el.value = watchTargetValue(live);
+          }
+        }
+      }
+    }
+  }
+
   renderWatchesTab(body) {
+    this.syncNotifySummary();
+    body.appendChild(this.ensureNotifyCard());
+    this.watchListEl = this.el('div', 'dash-watch-list');
+    this.renderWatchList(this.watchListEl);
+    body.appendChild(this.watchListEl);
+  }
+
+  renderWatchList(container) {
+    container.replaceChildren();
     const bar = this.el('div', 'dash-filter-bar');
     const filters = this.el('div', 'dash-seg');
     [
@@ -675,20 +949,20 @@ export class DashboardController {
       this.hooks.onNewWatch?.();
     };
     bar.append(filters, newBtn);
-    body.appendChild(bar);
+    container.appendChild(bar);
 
     const list = this.watches.filter(
       (w) => this.watchFilter === 'all' || (w.kind || 'watch') === this.watchFilter,
     );
     if (!list.length) {
-      body.appendChild(
+      container.appendChild(
         this.el('div', 'dash-empty', '还没有盯盘或定时提醒。点击「新建盯盘」用计划模式描述目标即可创建。'),
       );
       return;
     }
     const grid = this.el('div', 'dash-watch-grid');
     list.forEach((w) => grid.appendChild(this.watchCard(w)));
-    body.appendChild(grid);
+    container.appendChild(grid);
   }
 
   watchCard(w) {
@@ -751,6 +1025,38 @@ export class DashboardController {
     );
     details.appendChild(pre);
     card.appendChild(details);
+
+    const targetRow = this.el('div', 'dash-watch-target-row');
+    const targetLabel = this.el('span', 'dash-watch-target-label', '结果投递');
+    const targetSel = this.el('select', 'dash-select dash-watch-target');
+    targetSel.setAttribute(
+      'aria-label',
+      `${w.name || w.watch_id} 投递渠道`,
+    );
+    const im = this.imStatus;
+    const feishuReady = Boolean(im?.enabled && im?.connected && im?.home);
+    for (const [val, label] of [
+      ['feishu_dm', feishuReady ? '飞书推送' : '飞书推送（暂走 Web）'],
+      ['web', '仅 Web'],
+    ]) {
+      const opt = this.el('option', '', label);
+      opt.value = val;
+      targetSel.appendChild(opt);
+    }
+    targetSel.dataset.watchId = String(w.watch_id || '');
+    targetSel.disabled = this.targetPending.has(targetSel.dataset.watchId);
+    targetSel.value = watchTargetValue(w);
+    const hintEl = this.el(
+      'div',
+      'dash-watch-target-hint muted',
+      this.watchTargetHintText(w),
+    );
+    hintEl.classList.toggle('hidden', !hintEl.textContent);
+    targetSel.onchange = () => {
+      void this.changeWatchTarget(w, targetSel, hintEl);
+    };
+    targetRow.append(targetLabel, targetSel);
+    card.append(targetRow, hintEl);
 
     const actions = this.el('div', 'dash-watch-actions');
     const mkBtn = (label, action, cls = 'btn sm subtle') => {

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import time
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +19,18 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from .attachments import AttachmentStore
+from .btw_mode import (
+    BtwBusyError,
+    BtwClosedError,
+    BtwHandle,
+    is_btw_prompt,
+)
+from .context_meter import (
+    CONTEXT_METERS,
+    DEFAULT_METER_RESERVE,
+    DEFAULT_METER_WINDOW,
+    empty_snapshot,
+)
 from .contracts import (
     QUEUE_TOMBSTONE_MARKERS,
     ControlAction,
@@ -28,14 +43,22 @@ from .contracts import (
     TaskKind,
     TaskStatus,
 )
-from .dispatch_view import dispatch_preview, recover_dispatch_brief
+from .dispatch_view import (
+    build_card_agents,
+    build_dispatch_board,
+    dispatch_preview,
+    recover_dispatch_brief,
+)
 from .error_view import redact_display_text
 from .events import _clip
 from .fork_ops import (
+    _ATT_ID_RE,
+    _MAX_IDEMPOTENCY_KEY_CHARS,
     ForkBoundaryError,
     ForkBusyError,
     ForkNotFoundError,
     ForkValidationError,
+    check_regenerate_binding,
     fork_thread,
 )
 from .history_view import (
@@ -52,11 +75,16 @@ from .http_errors import (
 from .http_model_api import _resolve_model_router
 from .http_sse import (
     _event_wire_dict,
+    _global_sse_event_stream,
     _parse_after_seq,
     _read_history_events,
     _sse_event_stream,
 )
-from .ledger_records import display_thread_title, task_prompt_preview
+from .ledger_records import (
+    ThreadActivity,
+    display_thread_title,
+    task_prompt_preview,
+)
 from .message_context import sender_kind
 from .packs import is_hidden_specialist
 from .search_index import MAX_QUERY_CHARS, SEARCH_KINDS, clean_query
@@ -70,6 +98,7 @@ from .wish_mode import WISH_SPECIALIST
 
 _MAX_CLIENT_JSON_BYTES = 1_048_576
 _SPECIALIST_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_REGEN_LOCK_MAX = 256
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
@@ -79,6 +108,18 @@ if TYPE_CHECKING:
     from .db import NikaLedger
     from .http_app import HttpDaemonDeps
     from .ledger_records import TaskRecord, ThreadGroupRecord
+
+
+def _split_trailing_attachments(prompt: str) -> tuple[str, str]:
+    """Split body text and trailing [Attachments] block (multiline-safe)."""
+    stripped = prompt.rstrip()
+    marker = "\n\n[Attachments]\n"
+    idx = stripped.rfind(marker)
+    if idx >= 0:
+        return stripped[:idx].rstrip(), stripped[idx + 2 :]
+    if stripped.startswith("[Attachments]\n"):
+        return "", stripped
+    return prompt, ""
 
 
 def _prompt_is_truncated(task: Any, limit: int) -> bool:
@@ -92,6 +133,9 @@ def _turn_wire_dict(
     *,
     started: Mapping[str, Any] | None = None,
     parent_specialist: str = "",
+    started_at: str = "",
+    first_seq: int | None = None,
+    last_seq: int | None = None,
 ) -> dict[str, Any]:
     limit = 2000 if task.kind == TaskKind.INGRESS else 800
     prompt_truncated = _prompt_is_truncated(task, limit)
@@ -122,7 +166,11 @@ def _turn_wire_dict(
             task.report_status.value if task.report_status else ""
         ),
         "summary_preview": summary,
+        "first_seq": first_seq,
+        "last_seq": last_seq,
     }
+    if started_at:
+        out["started_at"] = started_at
     if (
         task.status == TaskStatus.FAILED
         and task.summary in QUEUE_TOMBSTONE_MARKERS
@@ -164,7 +212,26 @@ def _parse_iso_bound(raw: str) -> str | None:
     return dt.astimezone(UTC).isoformat()
 
 
-def _thread_wire_dict(row: Any, auto_title: str) -> dict[str, Any]:
+def _thread_activity_wire(
+    activity: ThreadActivity | None,
+) -> dict[str, Any]:
+    act = activity or ThreadActivity()
+    state = act.state
+    return {
+        "activity_state": state,
+        "running_count": act.running,
+        "queued_count": act.queued,
+        "waiting_count": act.waiting,
+        "has_waiting": act.waiting > 0,
+        "running_specs": list(act.running_specs),
+    }
+
+
+def _thread_wire_dict(
+    row: Any,
+    auto_title: str,
+    activity: ThreadActivity | None = None,
+) -> dict[str, Any]:
     return {
         "thread_key": row.thread_key,
         "title": display_thread_title(row, auto_title) or row.thread_key,
@@ -179,6 +246,7 @@ def _thread_wire_dict(row: Any, auto_title: str) -> dict[str, Any]:
         "group_id": row.group_id,
         "sort_order": row.sort_order,
         "forked_from_thread_key": getattr(row, "forked_from_thread_key", None),
+        **_thread_activity_wire(activity),
     }
 
 
@@ -258,11 +326,32 @@ def _web_envelope(
     )
 
 
+async def _btw_sse_stream(
+    request: Request, handle: BtwHandle
+) -> AsyncIterator[bytes]:
+    try:
+        while not await request.is_disconnected():
+            try:
+                item = await asyncio.wait_for(handle.events.get(), timeout=1.0)
+            except TimeoutError:
+                yield b": ping\n\n"
+                continue
+            if item is None:
+                break
+            event = str(item.get("event") or "message")
+            payload = json.dumps(item, ensure_ascii=False)
+            yield f"event: {event}\ndata: {payload}\n\n".encode()
+    finally:
+        handle.cancel()
+
+
 async def _dispatch_web_message(
     deps: HttpDaemonDeps, tk: str, payload: Mapping[str, Any]
 ) -> Response:
     assert deps.scheduler is not None
     text = _str_field(payload, "text")
+    if is_btw_prompt(text):
+        return JSONResponse({"error": "use_btw_endpoint"}, status_code=400)
     refs, attachment_error = _resolve_message_attachments(
         deps, text, payload.get("attachment_ids")
     )
@@ -276,6 +365,7 @@ async def _dispatch_web_message(
             "task_id": outcome.task_id,
             "steered": outcome.steered,
             "queued": outcome.queued,
+            "text": redact_display_text(envelope.prompt),
         }
     )
 
@@ -297,24 +387,12 @@ async def _card_agents_payload(
     focus: str,
     packs: Mapping[Any, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    card_agents = await ledger.get_card_agents(tk)
-    agents = [
-        _agent_wire_dict(t, focus)
-        for t in card_agents
-        if not is_hidden_specialist(packs, str(t.specialist))
-    ]
-    if focus not in {a["specialist"] for a in agents}:
-        agents.append(
-            {
-                "specialist": focus,
-                "session_id": "",
-                "task_id": "",
-                "status": "idle",
-                "focused": True,
-            }
-        )
-    return agents
-
+    hidden = frozenset(
+        str(k) for k in (packs or {}) if is_hidden_specialist(packs, str(k))
+    )
+    return await build_card_agents(
+        ledger, tk, focus=focus, hidden_specialists=hidden
+    )
 
 def _visible_turn_dicts(
     tasks: Sequence[TaskRecord],
@@ -336,6 +414,22 @@ class ClientThreadApi:
 
     def __init__(self, deps: HttpDaemonDeps) -> None:
         self._deps = deps
+        self._regen_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
+
+    def _regen_lock(self, key: str) -> asyncio.Lock:
+        lock = self._regen_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._regen_locks[key] = lock
+        self._regen_locks.move_to_end(key)
+        while len(self._regen_locks) > _REGEN_LOCK_MAX:
+            old_key, old_lock = self._regen_locks.popitem(last=False)
+            if not old_lock.locked():
+                continue
+            self._regen_locks[old_key] = old_lock
+            self._regen_locks.move_to_end(old_key)
+            break
+        return lock
 
     async def list_threads(self, request: Request) -> Response:
         deps = self._deps
@@ -344,6 +438,18 @@ class ClientThreadApi:
             return deny
         if deps.ledger is None:
             return JSONResponse({"threads": []})
+        if request.query_params.get("fields") == "activity":
+            activity_map, group_active = await deps.ledger.get_open_activity()
+            return JSONResponse(
+                {
+                    "activity": {
+                        tk: _thread_activity_wire(act)
+                        for tk, act in activity_map.items()
+                    },
+                    "group_active": group_active,
+                },
+                headers={"Cache-Control": CACHE_NO_CACHE},
+            )
         src = request.query_params.get("source") or None
         inc = request.query_params.get("include_archived") in ("1", "true")
         query = request.query_params.get("q") or None
@@ -359,16 +465,26 @@ class ClientThreadApi:
             limit=limit,
             ungrouped_after=ungrouped_after,
         )
+        activity_map, group_active = await deps.ledger.get_open_activity()
         titles = await deps.ledger.first_prompts_for_threads(
             [r.thread_key for r in rows if not r.custom_title]
         )
+        wire_groups = []
+        for g in groups:
+            gd = _group_wire_dict(g)
+            gd["active_count"] = group_active.get(g.group_id, 0)
+            wire_groups.append(gd)
         return JSONResponse(
             {
                 "threads": [
-                    _thread_wire_dict(r, titles.get(r.thread_key, ""))
+                    _thread_wire_dict(
+                        r,
+                        titles.get(r.thread_key, ""),
+                        activity_map.get(r.thread_key),
+                    )
                     for r in rows
                 ],
-                "groups": [_group_wire_dict(g) for g in groups],
+                "groups": wire_groups,
             }
         )
 
@@ -486,9 +602,10 @@ class ClientThreadApi:
         before_turn = qp.get("before_turn", "").strip()
         latest_seq = thread.last_output_seq if thread is not None else 0
         stamp = thread.updated_at if thread is not None else ""
+        read_seq = thread.last_read_seq if thread is not None else 0
         etag_src = (
-            f"v1|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
-            f"|{turn_limit}|{before_turn}"
+            f"v2|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
+            f"|{turn_limit}|{before_turn}|lr:{read_seq}"
         )
         etag = '"' + hashlib.sha256(etag_src.encode()).hexdigest()[:20] + '"'
         headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
@@ -502,6 +619,9 @@ class ClientThreadApi:
         evs: Sequence[Any],
     ) -> list[dict[str, Any]]:
         assert self._deps.ledger is not None
+        seq_ranges = await self._deps.ledger.task_output_seq_ranges(
+            tk, [t.task_id for t in selected]
+        )
         by_id = {t.task_id: t for t in all_tasks}
         started_map = {
             str(e.task_id): e.payload
@@ -517,6 +637,21 @@ class ClientThreadApi:
             started_map.update(
                 await self._deps.ledger.get_task_started_map(tk, missing)
             )
+        running_at: dict[str, str] = {}
+        for e in evs:
+            payload = getattr(e, "payload", None)
+            if (
+                getattr(e, "kind", "") == "state_sync"
+                and isinstance(payload, Mapping)
+                and payload.get("state") == "running"
+            ):
+                tid = str(getattr(e, "task_id", "") or "")
+                if tid and tid not in running_at:
+                    running_at[tid] = str(
+                        payload.get("started_at")
+                        or getattr(e, "created_at", "")
+                        or ""
+                    )
         return [
             _turn_wire_dict(
                 t,
@@ -525,6 +660,17 @@ class ClientThreadApi:
                     str(by_id[t.parent_task_id].specialist)
                     if t.parent_task_id and t.parent_task_id in by_id
                     else ""
+                ),
+                started_at=running_at.get(t.task_id, ""),
+                first_seq=(
+                    seq_ranges[t.task_id][0]
+                    if t.task_id in seq_ranges
+                    else None
+                ),
+                last_seq=(
+                    seq_ranges[t.task_id][1]
+                    if t.task_id in seq_ranges
+                    else None
                 ),
             )
             for t in selected
@@ -584,11 +730,23 @@ class ClientThreadApi:
                     "turns": [],
                     "agents": [],
                     "focus_specialist": "main",
+                    "last_read_seq": 0,
                 }
             )
         tk = str(request.path_params["thread_key"])
         after = _parse_after_seq(request)
         thread = await deps.ledger.get_thread(tk)
+        focus = thread.focus_specialist if thread is not None else "main"
+        sched_deps = getattr(deps.scheduler, "_deps", None)
+        packs = getattr(sched_deps, "packs", None)
+        if request.query_params.get("agents_only") in ("1", "true"):
+            agents = await _card_agents_payload(
+                deps.ledger, tk=tk, focus=focus, packs=packs
+            )
+            return JSONResponse(
+                {"agents": agents, "focus_specialist": focus},
+                headers={"Cache-Control": CACHE_NO_CACHE},
+            )
         headers, latest_seq, turn_limit, compact, before_turn = (
             self._history_cache_headers(request, thread, tk)
         )
@@ -596,13 +754,10 @@ class ClientThreadApi:
         etag = headers["ETag"]
         if inm and (inm == "*" or etag in inm):
             return Response(status_code=304, headers=headers)
-        tasks = await deps.ledger.list_tasks_for_thread(tk)
-        focus = thread.focus_specialist if thread is not None else "main"
-        sched_deps = getattr(deps.scheduler, "_deps", None)
-        packs = getattr(sched_deps, "packs", None)
         agents = await _card_agents_payload(
             deps.ledger, tk=tk, focus=focus, packs=packs
         )
+        tasks = await deps.ledger.list_tasks_for_thread(tk)
         loaded = await self._history_events_and_turns(
             tk,
             tasks,
@@ -613,6 +768,14 @@ class ClientThreadApi:
         )
         evs, turns, total_turns, has_more = loaded
         execution_mode = await deps.ledger.get_thread_execution_mode(tk)
+        hidden = frozenset(
+            str(k)
+            for k in (packs or {})
+            if is_hidden_specialist(packs, str(k))
+        )
+        board = await build_dispatch_board(
+            deps.ledger, tk, hidden_specialists=hidden
+        )
         return JSONResponse(
             {
                 "events": evs,
@@ -622,8 +785,13 @@ class ClientThreadApi:
                 "latest_seq": latest_seq,
                 "total_turns": total_turns,
                 "has_more_turns": has_more,
+                "last_read_seq": (
+                    thread.last_read_seq if thread is not None else 0
+                ),
                 "execution_mode": execution_mode,
                 "queue_counts": _queue_counts(tasks),
+                "dispatch_tasks": board["dispatch_tasks"],
+                "thread_activity": board["thread_activity"],
             },
             headers=headers,
         )
@@ -662,11 +830,12 @@ class ClientThreadApi:
             return JSONResponse({"error": "task_not_found"}, status_code=404)
         raw_summary = str(task.summary or "")
         if len(task.prompt) > 8 * 1024:
-            prompt, prompt_clipped, _ = await asyncio.to_thread(
-                _clip, task.prompt, 64 * 1024
+            prompt = await asyncio.to_thread(
+                redact_display_text, task.prompt
             )
         else:
-            prompt, prompt_clipped, _ = _clip(task.prompt, 64 * 1024)
+            prompt = redact_display_text(task.prompt)
+        prompt_clipped = False
         if len(raw_summary) > 8 * 1024:
             summary, _, _ = await asyncio.to_thread(
                 _clip, raw_summary, 32 * 1024
@@ -695,7 +864,38 @@ class ClientThreadApi:
         }
         if task.kind == TaskKind.DISPATCH:
             payload["dispatch"] = await self._dispatch_detail(task)
+            if task.status == TaskStatus.QUEUED:
+                board = await build_dispatch_board(deps.ledger, tk)
+                for item in board["dispatch_tasks"]:
+                    if item["task_id"] == task_id:
+                        payload["queue_position"] = item["queue_position"]
+                        payload["ahead_count"] = item["ahead_count"]
+                        payload["busy_elsewhere"] = item["busy_elsewhere"]
+                        payload["running_preview"] = item["running_preview"]
+                        break
         return JSONResponse(payload)
+
+    async def get_dispatch_board(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        tk = str(request.path_params["thread_key"])
+        sched_deps = getattr(deps.scheduler, "_deps", None)
+        packs = getattr(sched_deps, "packs", None)
+        hidden = frozenset(
+            str(k)
+            for k in (packs or {})
+            if is_hidden_specialist(packs, str(k))
+        )
+        board = await build_dispatch_board(
+            deps.ledger, tk, hidden_specialists=hidden
+        )
+        return JSONResponse({"ok": True, "thread_key": tk, **board})
 
     async def post_message(self, request: Request) -> Response:
         deps = self._deps
@@ -716,6 +916,52 @@ class ClientThreadApi:
             return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
         return await _dispatch_web_message(
             deps, str(request.path_params["thread_key"]), payload
+        )
+
+    async def post_btw(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.scheduler is None:
+            return JSONResponse(
+                {"error": "scheduler_unavailable"}, status_code=503
+            )
+        raw_body, within_limit = await _read_bounded_body(
+            request, _MAX_CLIENT_JSON_BYTES
+        )
+        if not within_limit:
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
+        payload, ok = _parse_json_object(raw_body)
+        if not ok:
+            return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
+        tk = str(request.path_params["thread_key"])
+        text = _str_field(payload, "text")
+        if not text:
+            return JSONResponse(
+                {"error": "empty_btw_question"}, status_code=400
+            )
+        try:
+            handle = await deps.scheduler.start_btw(
+                thread_key=tk, question=text
+            )
+        except BtwBusyError:
+            return JSONResponse(
+                {"error": "btw_concurrency_limit"}, status_code=429
+            )
+        except BtwClosedError:
+            return JSONResponse(
+                {"error": "scheduler_closed"}, status_code=503
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return StreamingResponse(
+            _btw_sse_stream(request, handle),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": CACHE_NO_CACHE,
+                "X-Accel-Buffering": "no",
+            },
         )
 
     async def put_thread_title(self, request: Request) -> Response:
@@ -1035,6 +1281,209 @@ class ClientThreadApi:
             }
         )
 
+    async def post_regenerate(self, request: Request) -> Response:
+        from .attachments import format_attachments_block
+
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None or deps.scheduler is None:
+            return JSONResponse(
+                {"ok": False, "error": "scheduler_unavailable"},
+                status_code=503,
+            )
+        raw_body, within_limit = await _read_bounded_body(
+            request, _MAX_CLIENT_JSON_BYTES
+        )
+        if not within_limit:
+            return JSONResponse(
+                {"ok": False, "error": "payload_too_large"}, status_code=413
+            )
+        payload, ok = _parse_json_object(raw_body)
+        if not ok:
+            return JSONResponse(
+                {"ok": False, "error": ERR_INVALID_JSON}, status_code=400
+            )
+        for field in ("task_id", "model", "idempotency_key"):
+            if field in payload and not isinstance(payload[field], str):
+                return JSONResponse(
+                    {"ok": False, "error": "invalid_regenerate_request"},
+                    status_code=400,
+                )
+        task_id = _str_field(payload, "task_id").strip()
+        model = _str_field(payload, "model").strip()
+        key = _str_field(payload, "idempotency_key").strip()
+        if not task_id or not key or len(key) > _MAX_IDEMPOTENCY_KEY_CHARS:
+            return JSONResponse(
+                {"ok": False, "error": "invalid_regenerate_request"},
+                status_code=400,
+            )
+        tk = str(request.path_params["thread_key"])
+        task = await deps.ledger.get_task(task_id)
+        if task is None or task.thread_key != tk:
+            return JSONResponse(
+                {"ok": False, "error": "task_not_found"}, status_code=404
+            )
+        if task.kind != TaskKind.INGRESS or task.parent_task_id is not None:
+            return JSONResponse(
+                {"ok": False, "error": "anchor_must_be_top_level_turn"},
+                status_code=422,
+            )
+        if task.status not in (
+            TaskStatus.DONE,
+            TaskStatus.FAILED,
+            TaskStatus.INTERRUPTED,
+        ):
+            return JSONResponse(
+                {"ok": False, "error": "task_not_settled"}, status_code=409
+            )
+        if model:
+            router = _resolve_model_router(deps)
+            backends = getattr(router, "_backends", None)
+            if not isinstance(backends, Mapping) or model not in backends:
+                return JSONResponse(
+                    {"ok": False, "error": "unknown_model"}, status_code=400
+                )
+
+        # Bind the deterministic ingress event to (key, model) so replaying
+        # the same idempotency key with another model fails closed.
+        model_tag = hashlib.sha256(model.encode("utf-8")).hexdigest()[:16]
+        regen_event_id = f"web:regen:{key}:{model_tag}"
+        store = deps.scheduler._deps.store
+        attachments = (
+            deps.attachments
+            if isinstance(deps.attachments, AttachmentStore)
+            else None
+        )
+        async with self._regen_lock(key):
+            try:
+                await check_regenerate_binding(
+                    deps.ledger,
+                    store,
+                    idempotency_key=key,
+                    thread_key=tk,
+                    anchor_task_id=task_id,
+                    event_id=regen_event_id,
+                )
+                fork_res = await fork_thread(
+                    deps.ledger,
+                    store,
+                    attachments,
+                    thread_key=tk,
+                    anchor_task_id=task_id,
+                    idempotency_key=key,
+                    exclude_anchor=True,
+                )
+            except ForkNotFoundError as exc:
+                return JSONResponse(
+                    {"ok": False, "error": str(exc)}, status_code=404
+                )
+            except ForkBusyError as exc:
+                return JSONResponse(
+                    {"ok": False, "error": str(exc)}, status_code=409
+                )
+            except ForkBoundaryError as exc:
+                return JSONResponse(
+                    {"ok": False, "error": str(exc)}, status_code=422
+                )
+            except ForkValidationError as exc:
+                return JSONResponse(
+                    {"ok": False, "error": str(exc)}, status_code=400
+                )
+
+            replay_prompt = task.prompt
+            cloned_refs = []
+            base_text, raw_att_block = _split_trailing_attachments(
+                task.prompt
+            )
+            att_ids = list(dict.fromkeys(_ATT_ID_RE.findall(raw_att_block)))
+            if att_ids:
+                refs = []
+                for aid in att_ids:
+                    ref = (
+                        await asyncio.to_thread(attachments.get_ref, aid)
+                        if attachments is not None
+                        else None
+                    )
+                    if ref is not None:
+                        refs.append(ref)
+                path_map: dict[str, str] = {}
+                if refs and attachments is not None:
+                    try:
+                        path_map = await asyncio.to_thread(
+                            attachments.clone_refs_for_session,
+                            refs,
+                            fork_res.thread_key,
+                        )
+                    except OSError as exc:
+                        logger.warning(
+                            "Regenerate attachment clone failed: %s", exc
+                        )
+                cloned_refs = [
+                    replace(ref, local_path=path_map[ref.local_path])
+                    for ref in refs
+                    if ref.local_path in path_map
+                ]
+                cloned_ids = {ref.attachment_id for ref in cloned_refs}
+                att_block = format_attachments_block(cloned_refs)
+                for aid in att_ids:
+                    if aid not in cloned_ids:
+                        att_block = att_block or "[Attachments]"
+                        att_block += f"\n- expired:{aid} (原附件已过期)"
+                if att_block:
+                    replay_prompt = (
+                        "\n\n".join(
+                            p for p in (base_text, att_block) if p
+                        )
+                        or "[附件]"
+                    )
+
+            outcome = await deps.scheduler.ingest_with_outcome(
+                IngressEnvelope(
+                    event_id=regen_event_id,
+                    source=IngressSource.WEB,
+                    thread_key=fork_res.thread_key,
+                    prompt=replay_prompt,
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                    actor_id="web_owner",
+                    speaker=SpeakerContext(
+                        actor_id="web_owner", is_owner=True
+                    ),
+                    attachments=tuple(cloned_refs),
+                    requested_specialist=str(task.specialist),
+                    requested_model=model or None,
+                    send_mode="auto",
+                )
+            )
+        if deps.event_bus is not None and not fork_res.reused:
+            await deps.event_bus.emit(
+                thread_key=fork_res.thread_key,
+                task_id="",
+                session_id="",
+                specialist="",
+                kind="title_updated",
+                payload={
+                    "title": fork_res.title,
+                    "custom_title": fork_res.custom_title,
+                },
+            )
+        return JSONResponse(
+            {
+                "ok": True,
+                "thread_key": fork_res.thread_key,
+                "task_id": outcome.task_id,
+                "title": fork_res.title,
+                "custom_title": fork_res.custom_title,
+                "anchor_task_id": task_id,
+                "forked_from_thread_key": tk,
+                "model": model,
+                "group_id": fork_res.group_id,
+                "reused": fork_res.reused,
+                "duplicate": outcome.duplicate,
+            }
+        )
+
     async def post_control(self, request: Request) -> Response:
         deps = self._deps
         deny = _require_web_auth(deps, request)
@@ -1140,6 +1589,81 @@ class ClientThreadApi:
         target = router.for_specialist(role, "fast")
         return JSONResponse(target.describe_models())
 
+    async def get_context(self, request: Request) -> Response:
+        from .scheduler import _lookup_pack
+
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None or deps.scheduler is None:
+            return JSONResponse(
+                {"error": "scheduler_unavailable"}, status_code=503
+            )
+        tk = str(request.path_params["thread_key"])
+        role = await self._focused_role(
+            tk, request.query_params.get("specialist", "")
+        )
+        pack = _lookup_pack(deps.scheduler._deps.packs, role)
+        window = (
+            pack.loop_config.context_window
+            if pack is not None
+            else DEFAULT_METER_WINDOW
+        )
+        reserve = (
+            pack.loop_config.output_reserve
+            if pack is not None
+            else DEFAULT_METER_RESERVE
+        )
+        model_alias: str | None = None
+        router = _resolve_model_router(deps)
+        if router is not None:
+            try:
+                info = router.for_specialist(role, "fast").describe_models()
+            except Exception:  # noqa: BLE001
+                info = {}
+            if isinstance(info, Mapping):
+                raw_model = info.get("model")
+                if isinstance(raw_model, str) and raw_model:
+                    model_alias = raw_model
+                raw_window = info.get("context_window")
+                if (
+                    isinstance(raw_window, int)
+                    and not isinstance(raw_window, bool)
+                    and raw_window > 0
+                ):
+                    window = raw_window
+        reserve = min(reserve, max(0, window // 4))
+        agent_task = await deps.ledger.get_latest_card_agent(tk, role)
+        if agent_task is None or not agent_task.session_id:
+            snap = empty_snapshot(
+                specialist=role,
+                context_window=window,
+                output_reserve=reserve,
+                model=model_alias,
+            )
+            return JSONResponse(snap, headers={"Cache-Control": CACHE_NO_CACHE})
+        sid = agent_task.session_id
+        thread = await deps.ledger.get_thread(tk)
+        busy = bool(thread and thread.active_task_id) or (
+            sid in deps.scheduler._bridges
+        )
+        if not busy:
+            busy = (
+                await deps.ledger.get_active_session_task(sid) is not None
+            )
+        archived = bool(thread and thread.archived_at)
+        snap = await CONTEXT_METERS.snapshot_for(
+            deps.scheduler._deps.store,
+            sid,
+            specialist=role,
+            context_window=window,
+            output_reserve=reserve,
+            can_compact=not busy and not archived,
+            model=model_alias,
+        )
+        return JSONResponse(snap, headers={"Cache-Control": CACHE_NO_CACHE})
+
     async def post_model(self, request: Request) -> Response:
         deps = self._deps
         deny = _require_web_auth(deps, request)
@@ -1193,8 +1717,67 @@ class ClientThreadApi:
             },
         )
 
+    async def post_thread_read(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "scheduler_unavailable"}, status_code=503
+            )
+        tk = str(request.path_params["thread_key"])
+        thread = await deps.ledger.get_thread(tk)
+        if thread is None:
+            return JSONResponse(
+                {"error": "thread_not_found"}, status_code=404
+            )
+        raw_body, within_limit = await _read_bounded_body(request, 4096)
+        if not within_limit:
+            return JSONResponse(
+                {"error": "payload_too_large"}, status_code=413
+            )
+        payload, ok = _parse_json_object(raw_body)
+        raw_seq = payload.get("seq") if ok else None
+        if isinstance(raw_seq, bool) or not isinstance(raw_seq, int):
+            return JSONResponse({"error": "invalid_seq"}, status_code=400)
+        if raw_seq < 0:
+            return JSONResponse({"error": "invalid_seq"}, status_code=400)
+        read_seq = await deps.ledger.mark_thread_read(tk, raw_seq)
+        return JSONResponse(
+            {"ok": True, "thread_key": tk, "last_read_seq": read_seq}
+        )
+
+    async def stream_global_events(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.event_bus is None or deps.ledger is None:
+            return JSONResponse(
+                {"error": "event_bus_not_configured"}, status_code=503
+            )
+        after = _parse_after_seq(request)
+        raw_lim = request.query_params.get("limit", "")
+        lim = _parse_ascii_uint(raw_lim) or 0
+        return StreamingResponse(
+            _global_sse_event_stream(
+                deps.event_bus,
+                deps.ledger,
+                request,
+                after_seq=after,
+                max_events=lim,
+            ),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": CACHE_NO_CACHE,
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     def routes(self) -> list[Route]:
         return [
+            Route("/api/events", self.stream_global_events, methods=["GET"]),
             Route("/api/search", self.get_search, methods=["GET"]),
             Route("/api/threads", self.list_threads, methods=["GET"]),
             Route(
@@ -1213,8 +1796,18 @@ class ClientThreadApi:
                 methods=["POST"],
             ),
             Route(
+                "/api/threads/{thread_key:path}/btw",
+                self.post_btw,
+                methods=["POST"],
+            ),
+            Route(
                 "/api/threads/{thread_key:path}/fork",
                 self.post_fork,
+                methods=["POST"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/regenerate",
+                self.post_regenerate,
                 methods=["POST"],
             ),
             Route(
@@ -1231,6 +1824,11 @@ class ClientThreadApi:
                 "/api/threads/{thread_key:path}/title",
                 self.put_thread_title,
                 methods=["PUT"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/read",
+                self.post_thread_read,
+                methods=["POST"],
             ),
             Route(
                 "/api/threads/{thread_key:path}/group",
@@ -1256,6 +1854,16 @@ class ClientThreadApi:
             Route(
                 "/api/threads/{thread_key:path}/events",
                 self.stream_events,
+                methods=["GET"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/context",
+                self.get_context,
+                methods=["GET"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/dispatch-board",
+                self.get_dispatch_board,
                 methods=["GET"],
             ),
             Route(

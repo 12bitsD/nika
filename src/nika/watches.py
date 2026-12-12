@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -68,25 +69,20 @@ def _parse_iso(raw: str) -> datetime:
     )
 
 
-def _next_cron(wake_spec: Mapping[str, Any], ref: datetime) -> str | None:
-    cron = str(wake_spec.get("cron") or "").strip()
-    if not cron and wake_spec.get("kind") == "cron":
-        cron = str(wake_spec.get("expr") or "").strip()
-    if not cron:
-        return None
-    try:
-        return _iso(compute_next_cron_run(cron, ref))
-    except ValueError:
-        return None
-
-
-def next_watch_check(wake_spec: Mapping[str, Any], ref: datetime) -> str | None:
+def next_watch_check(
+    wake_spec: Mapping[str, Any], ref: datetime
+) -> str | None:
     """Compute next timer wake (cron preferred, else interval_sec)."""
     if wake_spec.get("kind") == "once":
         return None
-    cron_result = _next_cron(wake_spec, ref)
-    if cron_result is not None:
-        return cron_result
+    cron = str(wake_spec.get("cron") or "").strip()
+    if not cron and wake_spec.get("kind") == "cron":
+        cron = str(wake_spec.get("expr") or "").strip()
+    if cron:
+        try:
+            return _iso(compute_next_cron_run(cron, ref))
+        except ValueError:
+            return None
     raw_interval = wake_spec.get("interval_sec") or wake_spec.get(
         "wake_interval_sec"
     )
@@ -109,31 +105,6 @@ def _check_env(source: Mapping[str, str]) -> dict[str, str]:
     return env
 
 
-async def _run_watch_check(
-    watch: WatchRecord, argv: list[str], env: Mapping[str, str] | None
-) -> Any:
-    timeout = min(
-        _CHECK_MAX_SECONDS,
-        max(1.0, float(watch.check_spec.get("timeout_sec") or 15)),
-    )
-    cwd_raw = str(watch.check_spec.get("cwd") or "").strip()
-    cwd = Path(cwd_raw) if cwd_raw else None
-    check_env = _check_env(env if env is not None else os.environ)
-    if os.name == "nt" and argv[0].lower() in (
-        "python",
-        "python3",
-        "python3.exe",
-    ):
-        argv[0] = shutil.which("python", path=check_env["PATH"]) or argv[0]
-    return await run_bounded_process(
-        argv,
-        cwd=cwd,
-        env=check_env,
-        max_seconds=timeout,
-        max_output_bytes=_CHECK_MAX_BYTES,
-    )
-
-
 async def collect_watch_facts(
     watch: WatchRecord, *, env: Mapping[str, str] | None = None
 ) -> dict[str, Any]:
@@ -153,10 +124,30 @@ async def collect_watch_facts(
     if not argv or any("\x00" in a for a in argv):
         facts["exit_code"] = 127
         facts["data"] = watch.cursor.get("data")
-        facts["count"] = int(watch.cursor.get("count", len(watch.work_keys)))
+        facts["count"] = int(
+            watch.cursor.get("count", len(watch.work_keys))
+        )
         return facts
+    timeout = min(
+        _CHECK_MAX_SECONDS,
+        max(1.0, float(watch.check_spec.get("timeout_sec") or 15)),
+    )
+    cwd_raw = str(watch.check_spec.get("cwd") or "").strip()
+    cwd = Path(cwd_raw) if cwd_raw else None
+    check_env = _check_env(env if env is not None else os.environ)
+    if os.name == "nt" and argv[0].lower() in ("python", "python3", "python3.exe"):
+        if not getattr(sys, "frozen", False) and sys.executable:
+            argv[0] = sys.executable
+        else:
+            argv[0] = shutil.which("python", path=check_env["PATH"]) or argv[0]
     try:
-        res = await _run_watch_check(watch, argv, env)
+        res = await run_bounded_process(
+            argv,
+            cwd=cwd,
+            env=check_env,
+            max_seconds=timeout,
+            max_output_bytes=_CHECK_MAX_BYTES,
+        )
     except (OSError, ValueError) as exc:
         logger.warning(
             "Watch %s check failed to start: %s", watch.watch_id, exc
@@ -198,7 +189,10 @@ def build_wake_prompt(
         watch.step_prompt,
         "",
         "## 长期备注（standing notes）",
-        *([f"- {note}" for note in watch.standing_notes[-20:]] or ["（无）"]),
+        *(
+            [f"- {note}" for note in watch.standing_notes[-20:]]
+            or ["（无）"]
+        ),
         "",
         "## 进度游标（cursor）",
         json.dumps(watch.cursor, ensure_ascii=False)[:2000],
@@ -211,10 +205,8 @@ def build_wake_prompt(
     if events:
         for ev in reversed(events[-10:]):
             raw = json.dumps(ev.payload, ensure_ascii=False)[:_EVENT_TEXT_MAX]
-            body = (
-                raw.replace("&", "&amp;")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
+            body = raw.replace("&", "&amp;").replace("<", "&lt;").replace(
+                ">", "&gt;"
             )
             src = re.sub(r"[^a-zA-Z0-9_.:-]", "_", ev.source)[:48]
             kind = re.sub(r"[^a-zA-Z0-9_.:-]", "_", ev.kind)[:48]
@@ -401,7 +393,14 @@ class WatchRunner:
         reasons = [*(watch.wake_reasons or []), reason]
         events = await self._ledger.list_watch_events(watch_id, limit=10)
         prompt = build_wake_prompt(watch, reasons, events)
-        task = await self._ledger.try_wake_watch(watch_id, reason, prompt)
+        target: ReplyTarget | None = None
+        if str(watch.target_source or "").startswith("feishu"):
+            resolved = self.reply_target_resolver(watch)
+            if resolved.kind != ReplyKind.CRON_NOTIFY:
+                target = resolved
+        task = await self._ledger.try_wake_watch(
+            watch_id, reason, prompt, reply_target=target
+        )
         if task is None:
             after = await self._ledger.get_watch(watch_id)
             if after is not None and after.state == "need_decision":
@@ -506,18 +505,65 @@ class WatchRunner:
                     continue
             await self._settle_watch(watch, task, ref)
 
-    async def _finish_watch_settle(
-        self,
-        watch: WatchRecord,
-        tr: Any,
-        status: TaskStatus | None,
-        receipt: dict[str, Any],
-        ref: datetime,
+    async def _settle_watch(
+        self, watch: WatchRecord, task: TaskRecord | None, ref: datetime
     ) -> None:
+        status: TaskStatus | None = task.status if task is not None else None
+        interrupted = status is not None and status.value == "interrupted"
+        failed = status is None or status.value == "failed" or (
+            interrupted and watch.schedule_id is None
+        )
+        facts = await collect_watch_facts(watch, env=self._env)
+        until_ok = bool(evaluate(watch.until_expr, facts))
+        sched_kind = (
+            str(watch.wake_spec.get("kind") or "") if watch.schedule_id else ""
+        )
+        budget_out = (
+            watch.max_wakes > 0 and watch.wake_count >= watch.max_wakes
+        ) or (
+            watch.token_budget > 0 and watch.tokens_used >= watch.token_budget
+        )
+        snap = WatchSnapshot(
+            state=watch.state,
+            dirty=watch.dirty,
+            lease="done",
+            until_true=until_ok,
+            fails=watch.consecutive_failures,
+            has_timer=self._has_timer(watch),
+            schedule_kind=sched_kind,
+            budget_exhausted=budget_out,
+            has_woken=watch.wake_count > 0,
+        )
+        tr = step_watch(snap, "settle_failed" if failed else "settle_done")
+        nxt = (
+            next_watch_check(watch.wake_spec, ref)
+            if tr.snap.state == "sleeping"
+            else None
+        )
+        if (
+            sched_kind == "cron"
+            and tr.snap.state == "sleeping"
+            and watch.next_check_at
+            and _parse_iso(watch.next_check_at) > ref
+        ):
+            nxt = watch.next_check_at
+        current = await self._ledger.get_watch(watch.watch_id)
+        live_tokens = current.tokens_used if current is not None else watch.tokens_used
+        receipt = {
+            "wake": watch.wake_count,
+            "trigger_reasons": watch.wake_reasons,
+            "until_satisfied": until_ok,
+            "next_check_at": nxt,
+            "wake_count": watch.wake_count,
+            "tokens_used": live_tokens,
+            "exit_code": facts.get("exit_code", 0),
+            "count": facts.get("count", 0),
+            "status": status.value if status is not None else "orphaned",
+        }
         updated = await self._ledger.update_watch_state(
             watch.watch_id,
             tr.snap.state,
-            next_check_at=receipt["next_check_at"],
+            next_check_at=nxt,
             release_lease=tr.release_lease,
             dirty=tr.snap.dirty,
             last_receipt=receipt,
@@ -568,67 +614,6 @@ class WatchRunner:
         if tr.wake:
             await self.wake_now(updated.watch_id, "coalesced:dirty")
 
-    async def _settle_watch(
-        self, watch: WatchRecord, task: TaskRecord | None, ref: datetime
-    ) -> None:
-        status: TaskStatus | None = task.status if task is not None else None
-        interrupted = status is not None and status.value == "interrupted"
-        failed = (
-            status is None
-            or status.value == "failed"
-            or (interrupted and watch.schedule_id is None)
-        )
-        facts = await collect_watch_facts(watch, env=self._env)
-        until_ok = bool(evaluate(watch.until_expr, facts))
-        sched_kind = (
-            str(watch.wake_spec.get("kind") or "") if watch.schedule_id else ""
-        )
-        budget_out = (
-            watch.max_wakes > 0 and watch.wake_count >= watch.max_wakes
-        ) or (
-            watch.token_budget > 0 and watch.tokens_used >= watch.token_budget
-        )
-        snap = WatchSnapshot(
-            state=watch.state,
-            dirty=watch.dirty,
-            lease="done",
-            until_true=until_ok,
-            fails=watch.consecutive_failures,
-            has_timer=self._has_timer(watch),
-            schedule_kind=sched_kind,
-            budget_exhausted=budget_out,
-            has_woken=watch.wake_count > 0,
-        )
-        tr = step_watch(snap, "settle_failed" if failed else "settle_done")
-        nxt = (
-            next_watch_check(watch.wake_spec, ref)
-            if tr.snap.state == "sleeping"
-            else None
-        )
-        if (
-            sched_kind == "cron"
-            and tr.snap.state == "sleeping"
-            and watch.next_check_at
-            and _parse_iso(watch.next_check_at) > ref
-        ):
-            nxt = watch.next_check_at
-        current = await self._ledger.get_watch(watch.watch_id)
-        live_tokens = (
-            current.tokens_used if current is not None else watch.tokens_used
-        )
-        receipt = {
-            "wake": watch.wake_count,
-            "trigger_reasons": watch.wake_reasons,
-            "until_satisfied": until_ok,
-            "next_check_at": nxt,
-            "wake_count": watch.wake_count,
-            "tokens_used": live_tokens,
-            "exit_code": facts.get("exit_code", 0),
-            "count": facts.get("count", 0),
-            "status": status.value if status is not None else "orphaned",
-        }
-        await self._finish_watch_settle(watch, tr, status, receipt, ref)
-
     async def recover_watches(self) -> None:
         """Boot recovery: release orphaned leases left by a crashed daemon."""
         await self.reconcile_watches()
@@ -664,7 +649,9 @@ class WatchRunner:
         await self._ledger.update_watch_state(
             wid,
             tr.snap.state,
-            next_check_at=(watch.next_check_at if watch.schedule_id else None),
+            next_check_at=(
+                watch.next_check_at if watch.schedule_id else None
+            ),
             lease_task_id=task_id,
             lease_until=lease_exp,
         )
@@ -718,56 +705,14 @@ class WatchRunner:
             updated = await self._ledger.get_watch(watch_id)
         return updated
 
-    @staticmethod
-    def _internal_event_allowed(
-        watch: WatchRecord, spec: Mapping[str, Any], row: Any, own_seq: int
-    ) -> bool:
-        kinds = {
-            str(k)
-            for k in (spec.get("kinds") or ("final", "error", "agent_report"))
-        }
-        if row.seq <= own_seq or row.kind not in kinds:
-            return False
-        threads = [str(t) for t in spec.get("threads") or [] if str(t)]
-        if not threads and watch.owner_thread_key:
-            threads = [watch.owner_thread_key]
-        if threads and row.thread_key not in threads:
-            return False
-        return bool(row.thread_key != watch_thread_key(watch))
-
-    async def _poll_internal_watch(
-        self, watch: WatchRecord, rows: Sequence[Any], max_seq: int
+    async def _poll_internal_all(
+        self, watches: Sequence[WatchRecord]
     ) -> None:
-        spec = watch.wake_spec.get("internal")
-        if not isinstance(spec, Mapping):
-            return
-        own_seq = int(_poller_bookmarks(watch).get("internal_seq") or 0)
-        matched = False
-        for row in rows:
-            if not self._internal_event_allowed(watch, spec, row, own_seq):
-                continue
-            inserted = await self._ledger.insert_watch_event(
-                source="internal",
-                kind=row.kind,
-                payload={"thread_key": row.thread_key, **dict(row.payload)},
-                dedup_key=f"internal:{row.seq}",
-                watch_id=watch.watch_id,
-            )
-            matched = matched or inserted
-        if matched or max_seq > own_seq:
-            bookmarks = _poller_bookmarks(watch)
-            bookmarks["internal_seq"] = max_seq
-            await self._ledger.merge_watch_cursor(
-                watch.watch_id,
-                {"_poller": bookmarks},
-                allow_poller=True,
-            )
-
-    async def _poll_internal_all(self, watches: Sequence[WatchRecord]) -> None:
         if not watches:
             return
         seqs = [
-            int(_poller_bookmarks(w).get("internal_seq") or 0) for w in watches
+            int(_poller_bookmarks(w).get("internal_seq") or 0)
+            for w in watches
         ]
         if self._internal_seq is None:
             self._internal_seq = min(seqs)
@@ -780,29 +725,49 @@ class WatchRunner:
         max_seq = max(last_seq, max(r.seq for r in rows))
         self._internal_seq = max_seq
         for watch in watches:
-            await self._poll_internal_watch(watch, rows, max_seq)
+            spec = watch.wake_spec.get("internal")
+            if not isinstance(spec, Mapping):
+                continue
+            threads = [str(t) for t in spec.get("threads") or [] if str(t)]
+            if not threads and watch.owner_thread_key:
+                threads = [watch.owner_thread_key]
+            kinds = {
+                str(k)
+                for k in (
+                    spec.get("kinds") or ("final", "error", "agent_report")
+                )
+            }
+            own_seq = int(_poller_bookmarks(watch).get("internal_seq") or 0)
+            matched = False
+            for row in rows:
+                if row.seq <= own_seq or row.kind not in kinds:
+                    continue
+                if threads and row.thread_key not in threads:
+                    continue
+                if row.thread_key == watch_thread_key(watch):
+                    continue
+                inserted = await self._ledger.insert_watch_event(
+                    source="internal",
+                    kind=row.kind,
+                    payload={
+                        "thread_key": row.thread_key,
+                        **dict(row.payload),
+                    },
+                    dedup_key=f"internal:{row.seq}",
+                    watch_id=watch.watch_id,
+                )
+                matched = matched or inserted
+            if matched or max_seq > own_seq:
+                bookmarks = _poller_bookmarks(watch)
+                bookmarks["internal_seq"] = max_seq
+                await self._ledger.merge_watch_cursor(
+                    watch.watch_id,
+                    {"_poller": bookmarks},
+                    allow_poller=True,
+                )
 
     async def _poll_internal(self, watch: WatchRecord) -> None:
         await self._poll_internal_all([watch])
-
-    async def _poll_github_client(
-        self,
-        watch: WatchRecord,
-        client: httpx.AsyncClient,
-        headers: dict[str, str],
-        repo: str,
-        kinds: Sequence[str],
-        etags: dict[str, Any],
-        sinces: dict[str, Any],
-    ) -> bool:
-        inserted_any = False
-        for kind in kinds:
-            cursor_key = f"{repo}:{kind}"
-            inserted = await self._poll_github_kind(
-                watch, client, headers, repo, kind, cursor_key, etags, sinces
-            )
-            inserted_any = inserted_any or inserted
-        return inserted_any
 
     async def _poll_github(self, watch: WatchRecord) -> None:
         spec = watch.wake_spec.get("github")
@@ -832,10 +797,24 @@ class WatchRunner:
         owns_client = self._http is None
         client = self._http or httpx.AsyncClient(timeout=10.0)
         try:
-            inserted_any = await self._poll_github_client(
-                watch, client, headers, repo, kinds, etags, sinces
-            )
-            if inserted_any or etags != orig_etags or sinces != orig_sinces:
+            for kind in kinds:
+                cursor_key = f"{repo}:{kind}"
+                inserted = await self._poll_github_kind(
+                    watch,
+                    client,
+                    headers,
+                    repo,
+                    kind,
+                    cursor_key,
+                    etags,
+                    sinces,
+                )
+                inserted_any = inserted_any or inserted
+            if (
+                inserted_any
+                or etags != orig_etags
+                or sinces != orig_sinces
+            ):
                 bookmarks["gh_etag"] = etags
                 bookmarks["gh_since"] = sinces
                 await self._ledger.merge_watch_cursor(
@@ -1057,9 +1036,11 @@ class WatchRunner:
 
 def watch_wire_dict(watch: WatchRecord) -> dict[str, Any]:
     """Serialize WatchRecord with decoded JSON fields for HTTP/UI."""
+    default_target = "feishu_dm" if watch.schedule_id else "web"
     return {
         **asdict(watch),
         "kind": "schedule" if watch.schedule_id else "watch",
+        "target_source": watch.target_source or default_target,
     }
 
 
@@ -1083,6 +1064,11 @@ WATCH_CTL_ACTION_SCHEMA = ActionSchema(
                 "plan_first": {"type": "boolean"},
                 "max_wakes": {"type": "integer"},
                 "token_budget": {"type": "integer"},
+                "target_source": {
+                    "type": "string",
+                    "enum": ["web", "feishu_dm", "cron_notify"],
+                    "description": "结果投递渠道，默认 web",
+                },
             },
         ),
         "list": ActionSpec(),
@@ -1253,6 +1239,7 @@ def register_watch_tools(
                 next_check_at=next_at,
                 max_wakes=int(args.get("max_wakes") or 0),
                 token_budget=int(args.get("token_budget") or 0),
+                target_source=str(args.get("target_source") or "web"),
             )
         except ValueError as exc:
             return Completed(f"Invalid watch spec: {exc}", is_error=True)

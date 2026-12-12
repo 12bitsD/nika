@@ -112,6 +112,158 @@ export const STARTERS = [
   },
 ];
 
+export function threadActivity(row) {
+  if (!row) {
+    return {
+      state: 'idle',
+      running: 0,
+      queued: 0,
+      waiting: 0,
+      hasWaiting: false,
+      specs: [],
+    };
+  }
+  if (row.activity_state) {
+    const waiting = Number(row.waiting_count) || (row.has_waiting ? 1 : 0);
+    return {
+      state: row.activity_state,
+      running: Number(row.running_count) || 0,
+      queued: Number(row.queued_count) || 0,
+      waiting,
+      hasWaiting: Boolean(
+        row.has_waiting || waiting > 0 || row.activity_state === 'waiting',
+      ),
+      specs: Array.isArray(row.running_specs)
+        ? row.running_specs.filter(Boolean)
+        : [],
+    };
+  }
+  const running = row.active_task_id ? 1 : 0;
+  return {
+    state: running ? 'running' : 'idle',
+    running,
+    queued: 0,
+    waiting: 0,
+    hasWaiting: false,
+    specs: [],
+  };
+}
+
+export function threadStatusDot(row) {
+  const act = threadActivity(row);
+  if (act.state === 'running') {
+    return '● ';
+  }
+  if (act.state === 'waiting') {
+    return '! ';
+  }
+  if (act.state === 'queued') {
+    return '◌ ';
+  }
+  return '○ ';
+}
+
+export function threadActivityLabel(row) {
+  const act = threadActivity(row);
+  const parts = [];
+  if (act.running > 0) {
+    parts.push(act.specs.length ? act.specs.join(',') + ' 运行中' : '运行中');
+  } else if (act.queued > 0) {
+    parts.push('排队 ' + act.queued);
+  }
+  if (act.hasWaiting) {
+    parts.push('待拍板');
+  }
+  return parts.join(' · ');
+}
+
+export function applyThreadActivityPayload(row, detail) {
+  if (!row || !detail || typeof detail !== 'object') {
+    return false;
+  }
+  const running = Math.max(0, Number(detail.running) || 0);
+  const queued = Math.max(0, Number(detail.queued) || 0);
+  const waiting = Math.max(0, Number(detail.waiting) || 0);
+  const specs = Array.isArray(detail.specs)
+    ? detail.specs.map(String).filter(Boolean)
+    : [];
+  const state = running > 0
+    ? 'running'
+    : waiting > 0
+      ? 'waiting'
+      : queued > 0
+        ? 'queued'
+        : 'idle';
+  const changed =
+    row.activity_state !== state ||
+    (Number(row.running_count) || 0) !== running ||
+    (Number(row.queued_count) || 0) !== queued ||
+    (Number(row.waiting_count) || 0) !== waiting ||
+    JSON.stringify(row.running_specs || []) !== JSON.stringify(specs);
+  row.activity_state = state;
+  row.running_count = running;
+  row.queued_count = queued;
+  row.waiting_count = waiting;
+  row.has_waiting = waiting > 0;
+  row.running_specs = specs;
+  if (state === 'idle') {
+    row.active_task_id = null;
+  }
+  return changed;
+}
+
+export function mergeSlimActivityRow(row, slim) {
+  if (!row || !slim || typeof slim !== 'object') {
+    return false;
+  }
+  const before = JSON.stringify([
+    row.activity_state,
+    row.running_count,
+    row.queued_count,
+    row.waiting_count,
+    row.has_waiting,
+    row.running_specs,
+    row.active_task_id,
+  ]);
+  if ('activity_state' in slim) {
+    row.activity_state = slim.activity_state;
+  }
+  if ('running_count' in slim) {
+    row.running_count = slim.running_count;
+  }
+  if ('queued_count' in slim) {
+    row.queued_count = slim.queued_count;
+  }
+  if ('waiting_count' in slim) {
+    row.waiting_count = slim.waiting_count;
+  }
+  if ('has_waiting' in slim) {
+    row.has_waiting = slim.has_waiting;
+  }
+  if ('running_specs' in slim) {
+    row.running_specs = slim.running_specs;
+  }
+  if ('active_task_id' in slim) {
+    row.active_task_id = slim.active_task_id;
+  } else if (slim.activity_state === 'idle') {
+    row.active_task_id = null;
+  }
+  if (slim.updated_at && String(slim.updated_at) > String(row.updated_at || '')) {
+    row.updated_at = slim.updated_at;
+  }
+  const after = JSON.stringify([
+    row.activity_state,
+    row.running_count,
+    row.queued_count,
+    row.waiting_count,
+    row.has_waiting,
+    row.running_specs,
+    row.active_task_id,
+  ]);
+  return before !== after;
+}
+
+
 export function readJson(key, fallback) {
   try {
     return JSON.parse(localStorage.getItem(key) || '') || fallback;

@@ -7,7 +7,7 @@
   <p>
     <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+">
     <img src="https://img.shields.io/badge/版本-0.2.0-5f5b54?style=flat-square" alt="Version 0.2.0">
-    <img src="https://img.shields.io/badge/平台-macOS%20%C2%B7%20Linux-5f5b54?style=flat-square" alt="macOS and Linux">
+    <img src="https://img.shields.io/badge/平台-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-5f5b54?style=flat-square" alt="macOS, Linux and Windows">
     <a href="https://github.com/12bitsD/nika/blob/main/LICENSE"><img src="https://img.shields.io/badge/开源协议-MIT-2e7d4f?style=flat-square" alt="MIT License"></a>
   </p>
   <p>
@@ -154,6 +154,32 @@ ssh -L 8787:127.0.0.1:8787 用户名@服务器地址
 设置的「插件市场」支持读取 DSH format-1 索引（HTTPS 地址或本地绝对路径），浏览插件并检查兼容性。当前可安装两类高确定性资产：静态 stdio MCP 配置和纯 `SKILL.md` 文档。MCP 会写入 `~/.nika/config.toml` 并加入所选分身白名单，Skill 会安装到 `~/.nika/skills/`。
 
 检查过程不执行插件、npm 安装脚本或 `!!js` 表达式；npm 包需要 HTTPS 下载地址和完整性校验。动态 Host、React UI、Electron 原生接口和无法静态判断的包会明确标为需要原生移植，不会强行转换。安装先经过暂存和用户确认，凭证仍由用户在 `secrets.env` 中单独配置。
+
+## Windows 桌面版
+
+桌面版使用 Electron 嵌入完整的 Nika Runtime 和网页工作台，不单独实现或裁剪功能。它自动启动或连接本机后端，继续读取 `~/.nika` 中的配置、密钥、会话和记忆；关闭窗口时会等待由它启动的后端退出。
+
+先按快速开始创建 `.venv`，再安装 Node.js 22+ 和打包工具：
+
+```powershell
+.venv\Scripts\python.exe -m pip install pyinstaller==6.22.3
+cd desktop
+npm install
+```
+
+开发模式使用项目里的 `.venv`：
+
+```powershell
+npm start
+```
+
+生成自带 Runtime 的 Windows 安装包与便携版，产物位于 `desktop/dist/`：
+
+```powershell
+npm run dist
+```
+
+## Windows 桌面版
 ## 接入更多能力
 
 | 能力 | 能干什么 | 需要准备什么 |

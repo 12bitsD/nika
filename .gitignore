@@ -13,3 +13,5 @@ build/
 .ruff_cache/
 .mypy_cache/
 bits-report.json
+node_modules/
+desktop/runtime/

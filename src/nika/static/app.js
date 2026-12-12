@@ -4,7 +4,9 @@ import {
   bindConfigEvents,
   bindNavEvents,
 } from './bindings.js';
+import { BtwPanel } from './btw_panel.js';
 import { ComposerController } from './composer.js';
+import { ContextHudController } from './context_hud.js';
 import {
   bindGlobalUi,
   byId,
@@ -14,9 +16,10 @@ import {
 } from './controls.js';
 import { FindBar } from './find_bar.js';
 import { hydrateIcons, setIconText } from './icons.js';
-import { ImSettingsController, switchSettingsTab } from './im_settings.js';
-import { ModelSettingsController } from './model_settings.js';
+import { ModelSettingsController, switchSettingsTab } from './model_settings.js';
+import { NotificationController } from './notifications.js';
 import { PluginSettingsController } from './plugin_settings.js';
+import { UnreadController } from './unread.js';
 import { SkillSettingsController } from './skill_settings.js';
 import { SlashSkillCatalog, isSlashQuery } from './slash_skills.js';
 import { CommandPalette } from './palette.js';
@@ -86,15 +89,29 @@ class NikaApp {
         this.nav.syncTitlebar();
       },
       onRunning: (running, label) => this.nav.syncRunningUi(running, label),
+      onWaitingFirstToken: () => {
+        this.feed?.syncRunning();
+      },
+      onContext: (sid, ctx, opts) => {
+        this.ctxHud?.applyLive(sid, ctx, opts);
+      },
       onApproval: (approval) => showApprovalUi(doc, approval),
       onRetry: () => this.actions.runControl({ action: 'retry' }, '重试'),
       onFork: (taskId) => this.nav.forkThread(this.nav.curThread, taskId),
+      onRegenerate: (taskId, model) =>
+        this.nav.regenerateTurn(this.nav.curThread, taskId, model),
+      onFetchTaskPrompt: (taskId) =>
+        this.nav.fetchTaskPrompt(this.nav.curThread, taskId),
+      onFetchModels: (spec) =>
+        this.nav.fetchAvailableModels(this.nav.curThread, spec),
       onResume: () => this.actions.runControl({ action: 'resume' }, '续跑'),
       onSettled: () => {
         this.slashSkills?.invalidate();
         this.nav.refresh();
         this.wsDrawer?.onTurnActivity();
       },
+      onTurnSettled: () => this.wsDrawer?.onTurnSettled?.(),
+      onStepTools: (payload, meta) => this.wsDrawer?.onStepTools?.(payload, meta),
       onToolActivity: () => this.wsDrawer?.onTurnActivity(),
       codeActions: {
         onOpenInDrawer: (target) => this.openCodeInDrawer(target),
@@ -107,6 +124,21 @@ class NikaApp {
       activeAgent: () => this.agentBar.focus,
       activeSession: () => this.agentBar.activeSessionId(),
       onQueueEvent: (ev) => this.queueBar?.onEvent(ev),
+      onHistoryRendered: (isPrepend) => this.unread?.syncFromHistory(
+        this.nav?.curThread || '',
+        this.feed.historyMeta || {},
+        this.feed,
+        { isPrepend },
+      ),
+      onRestoreUnreadScroll: () =>
+        this.unread?.restoreScrollIfNeeded(this.feed),
+      onHistoryPinned: () => this.unread?.maybeAutoRead(this.feed),
+      hasUnreadHistory: () =>
+        this.unread?.hasUnreadInFeed(this.nav?.curThread || '', this.feed)
+        ?? false,
+      onFilterChanged: () => this.unread?.syncDivider(this.feed),
+      onUserSent: () =>
+        this.unread?.onUserSent(this.nav?.curThread || '', this.feed),
       api: (url, opt) => this.api(url, opt),
       currentThread: () => this.nav.curThread,
       onSwitchSpecialist: (spec) => this.agentBar?.switchTo(spec),
@@ -130,6 +162,7 @@ class NikaApp {
       composer: this.composer,
       onNotify: (msg) => this.feed.appendSystem(msg),
       onOpenSearch: () => this.openFiles(),
+      onFocusWorkspace: () => this.focusWorkspace(),
     });
     this.wsApi.setThread(threadFromHash());
     bindWorkspacePathLinks(byId(doc, 'feed'), {
@@ -164,8 +197,17 @@ class NikaApp {
         if (this.feed.domReady) {
           this.feed.restoreViewScroll();
         }
+        this.syncContextHud();
       },
-      onSession: () => this.feed.applyFilter(),
+      onSession: () => {
+        this.feed.applyFilter();
+        this.syncContextHud();
+      },
+    });
+    this.ctxHud = new ContextHudController(doc, this.win, {
+      api: this.api,
+      notify: (msg, sid) => this.feed.appendSystem(msg, sid),
+      isReplaying: () => this.feed.replaying,
     });
     this.paletteActions = createPaletteActions(this);
     this.palette = new CommandPalette(
@@ -201,6 +243,10 @@ class NikaApp {
     });
     this.dashboard = new DashboardController(doc, {
       api: this.api,
+      notify: (msg) => this.feed.appendSystem(
+        msg,
+        this.agentBar?.activeSessionId() || '',
+      ),
       isMobile: () => this.isMobile(),
       isPaletteOpen: () => this.palette.isOpen(),
       setMobilePage: (page) => this.setMobilePage(page),
@@ -237,6 +283,27 @@ class NikaApp {
       onHistory: (data) => this.queueBar?.applyHistory(data),
       onEvent: (ev) => this.queueBar?.onEvent(ev),
       onThreadWillOpen: (tk) => this.findBar?.onThreadChange(tk),
+      onThreadOpen: (tk) => {
+        this.ctxHud?.reset(tk);
+        this.notifications?.notifyThreadSeen(tk);
+      },
+      onUnreadEvent: (tk, ev, feed) =>
+        this.unread?.onLiveEvent(tk, ev, feed),
+    });
+    this.notifications = new NotificationController({
+      doc: this.doc,
+      win: this.win,
+      getCurrentThread: () => this.nav?.curThread || '',
+      onOpenThread: (tk) => this.nav?.navigate(tk),
+    });
+    this.unread = new UnreadController({
+      doc: this.doc,
+      win: this.win,
+      getCurrentThread: () => this.nav?.curThread || '',
+      apiFetch: this.api,
+    });
+    this.unread.bindFeed(this.feed, {
+      onLoadEarlier: () => this.nav.loadEarlier(this.feed.oldestTurnId()),
     });
     this.findBar = new FindBar(
       this.doc,
@@ -274,10 +341,18 @@ class NikaApp {
       refreshThreads: () => this.nav.refresh(),
       showLogin: () => this.showLogin(),
     });
+    this.btwPanel = new BtwPanel(this.doc, {
+      api: (url, opt) => this.api(url, opt),
+      currentThread: () => this.nav.curThread,
+    });
     this.slashDefs = buildSlashDefinitions({
       newSession: () => this.nav.newSession(),
       startWish: () => {
         this.composer.setInputValue('/wish ');
+        this.composer.focus();
+      },
+      startBtw: () => {
+        this.composer.setInputValue('/btw ');
         this.composer.focus();
       },
       openSessions: () => this.openSessions(),
@@ -289,14 +364,8 @@ class NikaApp {
       focusWorkspace: () => this.focusWorkspace(),
       archiveCurrent: () => this.actions.archiveCurrent(),
       stopCurrent: () => byId(this.doc, IDS.stopBtn).click(),
+      compactContext: () => this.compactContext(),
       showHelp: () => this.showHelp(),
-    });
-    this.imSettings = new ImSettingsController(this.doc, {}, {
-      api: this.api,
-      notify: (msg) => this.feed.appendSystem(
-        msg,
-        this.agentBar?.activeSessionId() || '',
-      ),
     });
     this.slashSkills = new SlashSkillCatalog({
       api: this.api,
@@ -336,8 +405,24 @@ class NikaApp {
           this.palette._modelCache = [];
         }
         void this.syncModelChip();
+        this.ctxHud?.scheduleRefresh(0);
       },
     });
+  }
+
+  syncContextHud() {
+    if (!this.ctxHud || !this.nav) {
+      return;
+    }
+    this.ctxHud.setTarget(
+      this.nav.curThread,
+      this.agentBar.focus,
+      this.agentBar.activeSessionId(),
+    );
+  }
+
+  compactContext() {
+    return this.ctxHud?.compact();
   }
 
   isMobile() {
@@ -427,6 +512,7 @@ class NikaApp {
     this.palette.close();
     this.dashboard.close();
     this.feed.clearApproval();
+    this.notifications?.releaseLock();
     byId(this.doc, IDS.loginView).classList.remove('hidden');
     byId(this.doc, IDS.appView).classList.add('hidden');
     byId(this.doc, 'pwd')?.focus();
@@ -439,6 +525,7 @@ class NikaApp {
     void this.loadStatus();
     void this.syncModelChip();
     this.slashSkills?.list();
+    this.notifications?.start();
     this.nav.open(this.nav.curThread);
     this.composer.focus();
   }
@@ -517,13 +604,6 @@ class NikaApp {
   }
 
   openSettingsTab(tab) {
-    if (tab === 'im') {
-      switchSettingsTab(this.doc, 'im');
-      this.modelSettings.els.overlay.classList.remove('hidden');
-      this.syncInert();
-      void this.imSettings.load();
-      return;
-    }
     if (tab === 'skills') {
       switchSettingsTab(this.doc, 'skills');
       this.modelSettings.els.overlay.classList.remove('hidden');
@@ -602,6 +682,12 @@ class NikaApp {
   }
 
   bindEvents() {
+    this.doc.addEventListener?.('visibilitychange', () =>
+      this.nav.handleVisibility(),
+    );
+    this.win.addEventListener?.('focus', () =>
+      this.nav.handleVisibility(),
+    );
     bindComposerEvents(this.doc, this.composer, this.palette, {
       currentThread: () => this.nav.curThread,
       generation: () => this.session.generation,
@@ -896,6 +982,8 @@ class NikaApp {
   handleEscape() {
     if (this.wsDrawer?.isRollbackOpen()) {
       this.wsDrawer.closeOverlay();
+    } else if (this.ctxHud?.popoverOpen) {
+      this.ctxHud.closePopover();
     } else if (this.palette.isOpen()) {
       this.palette.backOrClose();
       this.syncInert();

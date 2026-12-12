@@ -9,8 +9,14 @@ from typing import Any
 
 from nextloop import EventType
 
-from .contracts import PeerMessageRequest
+from .contracts import (
+    PeerMessageRequest,
+    SpecialistId,
+    TaskKind,
+    TaskStatus,
+)
 from .error_view import redact_display_text
+from .wish_mode import WISH_SPECIALIST
 
 _GOAL_PREVIEW_CHARS = 800
 _SECTION_PREVIEW_CHARS = 600
@@ -18,6 +24,9 @@ _FILES_PREVIEW_COUNT = 12
 _FILE_PREVIEW_CHARS = 240
 _FULL_GOAL_CHARS = 64 * 1024
 _FULL_SECTION_CHARS = 32 * 1024
+_BOARD_QUEUE_LIMIT = 50
+_AGENT_QUEUE_LIMIT = 200
+_BOARD_TITLE_CHARS = 120
 
 
 _SEAM_TAIL_RE = re.compile(r"[A-Za-z0-9_+/=:.-]{3,512}$")
@@ -60,19 +69,19 @@ def parse_dispatch_prompt(prompt: str) -> dict[str, Any]:
     if idx >= 0:
         acceptance = rest[idx + len(acc_mark) :].strip()
         rest = rest[:idx].rstrip()
-        cons_mark = "\n\n[Constraints]\n"
-        idx = rest.rfind(cons_mark)
-        if idx >= 0:
-            constraints = rest[idx + len(cons_mark) :].strip()
+    cons_mark = "\n\n[Constraints]\n"
+    idx = rest.rfind(cons_mark)
+    if idx >= 0:
+        constraints = rest[idx + len(cons_mark) :].strip()
+        rest = rest[:idx].rstrip()
+    files_mark = "\n\n[Files]\n"
+    idx = rest.rfind(files_mark)
+    if idx >= 0:
+        body = rest[idx + len(files_mark) :].strip()
+        lines = body.splitlines()
+        if lines and all(ln.startswith("- ") for ln in lines):
+            files = [ln[2:].strip() for ln in lines]
             rest = rest[:idx].rstrip()
-            files_mark = "\n\n[Files]\n"
-            idx = rest.rfind(files_mark)
-            if idx >= 0:
-                body = rest[idx + len(files_mark) :].strip()
-                lines = body.splitlines()
-                if lines and all(ln.startswith("- ") for ln in lines):
-                    files = [ln[2:].strip() for ln in lines]
-                    rest = rest[:idx].rstrip()
     return {
         "goal": rest,
         "files": files,
@@ -245,3 +254,304 @@ def recover_dispatch_brief(
         "truncated": len(parsed["goal"]) > _FULL_GOAL_CHARS,
         "source": "prompt",
     }
+
+
+def _board_title(prompt: str) -> str:
+    """Flatten and redact a dispatch goal into a single-line board title."""
+    goal = parse_dispatch_prompt(prompt)["goal"] or prompt
+    for marker in ("\n\n[Files]", "\n\n[Constraints]", "\n\n[Acceptance]"):
+        idx = goal.find(marker)
+        if idx > 0:
+            goal = goal[:idx]
+    flat = " ".join(str(goal).split())
+    clipped, _ = _clip_preview(flat, _BOARD_TITLE_CHARS)
+    return clipped
+
+
+def _is_worker_dispatch(task: Any) -> bool:
+    if task.kind != TaskKind.DISPATCH:
+        return False
+    if str(task.specialist) == SpecialistId.MAIN.value:
+        return False
+    origin = str(task.origin_call_id or "")
+    return not (
+        task.task_id.startswith("peer_reply_")
+        or origin.startswith("peer_reply_")
+    )
+
+
+def _is_hidden_spec(spec: str, hidden_specialists: frozenset[str]) -> bool:
+    return spec == WISH_SPECIALIST or spec in hidden_specialists
+
+
+def _merge_card_agents(
+    card_agents: Sequence[Any],
+    snapshots: Mapping[str, Sequence[Any]],
+    *,
+    tk: str,
+    focus: str,
+    hidden_specialists: frozenset[str],
+) -> list[dict[str, Any]]:
+    agents = [
+        {
+            "specialist": str(t.specialist),
+            "session_id": t.session_id,
+            "task_id": t.task_id,
+            "status": t.status.value,
+            "focused": str(t.specialist) == focus,
+        }
+        for t in card_agents
+        if not _is_hidden_spec(str(t.specialist), hidden_specialists)
+    ]
+    for agent in agents:
+        spec = str(agent["specialist"])
+        queue = snapshots.get(spec, ())
+        local_queued = 0
+        first_local_pos = 0
+        for idx, snap in enumerate(queue, start=1):
+            cur = snap.task
+            if idx == 1 and cur.status == TaskStatus.RUNNING:
+                agent["global_status"] = "running"
+                if cur.thread_key == tk:
+                    agent["status"] = "running"
+                    agent["task_id"] = cur.task_id
+                    if cur.session_id:
+                        agent["session_id"] = cur.session_id
+                else:
+                    agent["busy_elsewhere"] = True
+                    agent["running_thread_key"] = cur.thread_key
+                    flat = " ".join(str(cur.prompt or "").split())
+                    agent["running_preview"], _ = _clip_preview(flat, 80)
+            if cur.status == TaskStatus.QUEUED and cur.thread_key == tk:
+                local_queued += 1
+                if not first_local_pos:
+                    first_local_pos = idx
+        if first_local_pos:
+            agent["queue_position"] = first_local_pos
+            agent["ahead_count"] = first_local_pos - 1
+        if local_queued:
+            agent["local_queued_count"] = local_queued
+    if focus not in {str(a["specialist"]) for a in agents}:
+        agents.append(
+            {
+                "specialist": focus,
+                "session_id": "",
+                "task_id": "",
+                "status": "idle",
+                "focused": True,
+            }
+        )
+    return agents
+
+
+async def build_card_agents(
+    ledger: Any,
+    tk: str,
+    *,
+    focus: str = "main",
+    hidden_specialists: frozenset[str] = frozenset(),
+) -> list[dict[str, Any]]:
+    """Snapshot card specialists enriched with global queue presence."""
+    card_agents = await ledger.get_card_agents(tk)
+    worker_specs = sorted(
+        {
+            str(t.specialist)
+            for t in card_agents
+            if str(t.specialist) != "main"
+            and not _is_hidden_spec(str(t.specialist), hidden_specialists)
+        }
+    )
+    snapshots = (
+        await ledger.list_team_queue_snapshots(
+            worker_specs, limit=_AGENT_QUEUE_LIMIT
+        )
+        if worker_specs
+        else {}
+    )
+    return _merge_card_agents(
+        card_agents,
+        snapshots,
+        tk=tk,
+        focus=focus,
+        hidden_specialists=hidden_specialists,
+    )
+
+
+def format_cross_card_inflight(
+    tasks: Sequence[Any],
+    *,
+    specialist: str,
+    thread_key: str,
+) -> str:
+    """Objective cross-card in-flight notice; no intent guessing."""
+    foreign = [
+        t for t in tasks
+        if t.kind != TaskKind.CONSULT
+        and t.status in (TaskStatus.RUNNING, TaskStatus.QUEUED)
+        and t.thread_key != thread_key
+    ]
+    if not foreign:
+        return ""
+    cards = len({t.thread_key for t in foreign})
+    flat = " ".join(str(foreign[0].prompt or "").split())
+    preview, _ = _clip_preview(redact_display_text(flat), 64)
+    preview = preview.replace("`", "'")
+    tail = f"，最近：`{preview}`" if preview else ""
+    return (
+        f"\n\n提示：{specialist} 另在 {cards} 张卡有 "
+        f"{len(foreign)} 个任务在途{tail}，注意错开文件分工。"
+    )
+
+
+async def build_dispatch_board(
+    ledger: Any,
+    thread_key: str,
+    *,
+    hidden_specialists: frozenset[str] = frozenset(),
+    prefetched_queues: Mapping[str, Sequence[Any]] | None = None,
+    include_started_at: bool = True,
+    focus: str = "main",
+    include_agents: bool = False,
+) -> dict[str, Any]:
+    """Snapshot open worker dispatches with global per-specialist queue ranks."""
+    open_tasks = await ledger.list_open_card_tasks(thread_key)
+    running = 0
+    queued = 0
+    waiting = 0
+    active_specs: set[str] = set()
+    candidates: list[Any] = []
+    worker_specs: set[str] = set()
+    parent_specs: dict[str, str] = {}
+    for task in open_tasks:
+        spec = str(task.specialist)
+        parent_specs[task.task_id] = spec
+        if task.kind == TaskKind.CONSULT or _is_hidden_spec(
+            spec, hidden_specialists
+        ):
+            continue
+        if task.status == TaskStatus.RUNNING:
+            running += 1
+            active_specs.add(spec)
+        elif task.status == TaskStatus.QUEUED:
+            queued += 1
+        elif task.status == TaskStatus.NEED_DECISION:
+            waiting += 1
+        if task.status != TaskStatus.BLOCKED and _is_worker_dispatch(task):
+            candidates.append(task)
+            worker_specs.add(spec)
+
+    card_agents = (
+        await ledger.get_card_agents(thread_key) if include_agents else ()
+    )
+    if include_agents:
+        for t in card_agents:
+            spec = str(t.specialist)
+            if spec != "main" and not _is_hidden_spec(
+                spec, hidden_specialists
+            ):
+                worker_specs.add(spec)
+    snapshots: Mapping[str, Sequence[Any]] = prefetched_queues or {}
+    missing_specs = sorted(worker_specs - set(snapshots))
+    if missing_specs:
+        limit = _AGENT_QUEUE_LIMIT if include_agents else _BOARD_QUEUE_LIMIT
+        extra = await ledger.list_team_queue_snapshots(
+            missing_specs, limit=limit
+        )
+        if isinstance(prefetched_queues, dict):
+            prefetched_queues.update(extra)
+        else:
+            snapshots = {**snapshots, **extra}
+    started_ids = [
+        t.task_id for t in candidates if t.status != TaskStatus.QUEUED
+    ]
+    started_at_map: dict[str, str] = {}
+    if include_started_at and started_ids:
+        task_evs = await ledger.list_output_events_for_tasks(
+            thread_key, started_ids, include_thread_events=False
+        )
+        for ev in task_evs:
+            if (
+                ev.kind == "state_sync"
+                and isinstance(ev.payload, Mapping)
+                and ev.payload.get("state") == "running"
+                and ev.task_id not in started_at_map
+            ):
+                started_at_map[ev.task_id] = str(
+                    ev.payload.get("started_at") or ev.created_at or ""
+                )
+    items: list[dict[str, Any]] = []
+    for task in candidates:
+        spec = str(task.specialist)
+        queue = snapshots.get(spec, ())
+        queue_pos = 0
+        ahead = 0
+        busy_elsewhere = False
+        running_preview = ""
+        sender = ""
+        for idx, snap in enumerate(queue):
+            cur = snap.task
+            if cur.task_id == task.task_id:
+                queue_pos = idx + 1
+                ahead = idx
+                if snap.parent is not None:
+                    sender = str(snap.parent.specialist)
+            if idx == 0 and cur.status == TaskStatus.RUNNING:
+                if cur.task_id != task.task_id:
+                    busy_elsewhere = cur.thread_key != thread_key
+                    flat = " ".join(str(cur.prompt or "").split())
+                    running_preview, _ = _clip_preview(
+                        flat, _BOARD_TITLE_CHARS
+                    )
+        if not sender:
+            sender = parent_specs.get(str(task.parent_task_id or ""), "main")
+        parsed = parse_dispatch_prompt(task.prompt)
+        is_queued = task.status == TaskStatus.QUEUED
+        started_at = ""
+        if not is_queued and include_started_at:
+            started_at = started_at_map.get(task.task_id, task.created_at)
+        items.append(
+            {
+                "task_id": task.task_id,
+                "parent_task_id": task.parent_task_id or "",
+                "specialist": spec,
+                "sender_specialist": sender or "main",
+                "status": task.status.value,
+                "report_status": (
+                    task.report_status.value if task.report_status else ""
+                ),
+                "mode": "async" if task.async_wait else "sync",
+                "title": _board_title(task.prompt),
+                "files": [
+                    redact_display_text(f)[:_FILE_PREVIEW_CHARS]
+                    for f in parsed["files"][:_FILES_PREVIEW_COUNT]
+                ],
+                "created_at": task.created_at,
+                "started_at": started_at,
+                "updated_at": task.updated_at,
+                "summary_preview": redact_display_text(
+                    str(task.summary or "")[:600]
+                ),
+                "queue_position": queue_pos if is_queued and queue_pos else 0,
+                "ahead_count": ahead if is_queued and queue_pos else 0,
+                "busy_elsewhere": busy_elsewhere,
+                "running_preview": running_preview,
+            }
+        )
+    out: dict[str, Any] = {
+        "dispatch_tasks": items,
+        "thread_activity": {
+            "running": running,
+            "queued": queued,
+            "waiting": waiting,
+            "specs": sorted(active_specs),
+        },
+    }
+    if include_agents:
+        out["agents"] = _merge_card_agents(
+            card_agents,
+            snapshots,
+            tk=thread_key,
+            focus=focus,
+            hidden_specialists=hidden_specialists,
+        )
+    return out

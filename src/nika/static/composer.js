@@ -96,10 +96,15 @@ export class ComposerController {
   }
 
   setWorkspace(repo) {
-    this.workspace = repo || '';
+    const next = repo || '';
+    const changed = next !== this.workspace;
+    this.workspace = next;
     writeText(STORAGE_KEYS.workspace, this.workspace);
     this.updateWsUi();
     this.mention?.onWorkspaceChange();
+    if (changed) {
+      this.hooks.onWorkspaceChange?.(this.workspace);
+    }
   }
 
   updateWsUi() {
@@ -513,7 +518,8 @@ export class ComposerController {
     this.activeSnaps.set(threadKey, snap);
     try {
       if (text.startsWith('/')) {
-        if (this.hooks.slashSkillsReady) {
+        const isBtw = /^\/btw(?:\s|$)/i.test(text);
+        if (!isBtw && this.hooks.slashSkillsReady) {
           await this.hooks.slashSkillsReady();
           const m = /^\/([a-z0-9][a-z0-9_-]*)(?:\s|$)/i.exec(text);
           if (m && this.hooks.slashSkillsEnsure) {
@@ -524,7 +530,25 @@ export class ComposerController {
         const slash = this.slash.execute(text, { canPrefill: canApply });
         const action = planSlashOutcome(slash, canApply);
         if (slash) {
-          if (action === 'clear' && !snap.fromQueue) {
+          if (action === 'async') {
+            let result = false;
+            try {
+              result = await slash;
+            } catch {
+              result = false;
+            }
+            if (result === 'cancelled' || result) {
+              if (canApply && !snap.fromQueue) {
+                this.clearDraftIfUnchanged(text, isCurrent);
+              }
+            } else {
+              this.failDraft({
+                threadKey,
+                text,
+                message: '旁路快问发送失败；草稿已保留',
+              });
+            }
+          } else if (action === 'clear' && !snap.fromQueue) {
             this.clearDraftIfUnchanged(text, isCurrent);
           }
           return;
@@ -609,7 +633,7 @@ export class ComposerController {
       return;
     }
     const fallback = text || atts.map((a) => a.filename).join(', ');
-    const label = data.steered && data.text ? data.text : fallback;
+    const label = data.text || fallback;
     this.hooks.onSent(label, Boolean(data.steered), data.task_id, {
       queued: Boolean(data.queued),
       sendMode,
