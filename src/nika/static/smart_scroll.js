@@ -61,6 +61,7 @@ export class SmartScrollController {
     el.addEventListener(
       'wheel',
       (e) => {
+        this.cancelAnchorSettle();
         if (e.deltaY < -1) {
           this._clearProgrammatic();
           this.applyAction({
@@ -93,6 +94,9 @@ export class SmartScrollController {
         }
         const dy = y - this._touchY;
         this._touchY = y;
+        if (Math.abs(dy) > 3) {
+          this.cancelAnchorSettle();
+        }
         if (dy > 3) {
           this._clearProgrammatic();
           this.applyAction({ type: 'wheel-up', canScrollUp: el.scrollTop > 1 });
@@ -114,6 +118,7 @@ export class SmartScrollController {
         }
         const rect = el.getBoundingClientRect?.();
         if (rect && typeof e.clientX === 'number' && e.clientX >= rect.right - SCROLLBAR_TRACK_PX) {
+          this.cancelAnchorSettle();
           this._programmatic = false;
           this.applyAction({ type: 'drag-start' });
         }
@@ -275,6 +280,7 @@ export class SmartScrollController {
   }
 
   scrollToBottom(smooth = false) {
+    this.cancelAnchorSettle();
     this.applyAction({ type: 'pin' });
     const el = this.feedEl;
     const useSmooth = Boolean(smooth && typeof el.scrollTo === 'function' && el.isConnected);
@@ -365,7 +371,7 @@ export class SmartScrollController {
     return null;
   }
 
-  restoreAnchor(snap) {
+  restoreAnchor(snap, { settle = true } = {}) {
     if (!snap?.el?.isConnected || typeof snap.el.getBoundingClientRect !== 'function') {
       return;
     }
@@ -376,23 +382,92 @@ export class SmartScrollController {
       target === snap.fallbackEl ? snap.fallbackTop : snap.top;
     const dh = target.getBoundingClientRect().top - prevTop;
     this.compensateDelta(dh);
+    if (settle) {
+      this.scheduleAnchorSettle(target, prevTop);
+    }
+  }
+
+  cancelAnchorSettle() {
+    if (this._anchorSettleRaf) {
+      const win = this.doc.defaultView || globalThis;
+      (win.cancelAnimationFrame || globalThis.cancelAnimationFrame)?.(
+        this._anchorSettleRaf,
+      );
+      this._anchorSettleRaf = 0;
+    }
+  }
+
+  scheduleAnchorSettle(target, prevTop) {
+    this.cancelAnchorSettle();
+    const win = this.doc.defaultView || globalThis;
+    if (typeof win.requestAnimationFrame !== 'function' || this.pinned) {
+      return;
+    }
+    // Offscreen content-visibility:auto placeholders materialize and native
+    // scroll anchoring settles during the first paint after prepend; verify
+    // the anchor once more on the following frame after that paint.
+    this._anchorSettleRaf = win.requestAnimationFrame(() => {
+      this._anchorSettleRaf = win.requestAnimationFrame(() => {
+        this._anchorSettleRaf = 0;
+        if (this.pinned || this.state.mode === DRAGGING || !target.isConnected) {
+          return;
+        }
+        const residual = target.getBoundingClientRect().top - prevTop;
+        if (Math.abs(residual) > 0.5) {
+          this.compensateDelta(residual);
+        }
+      });
+    });
+  }
+
+  prepareFrame() {
+    this._inFrame = true;
+    this._frameAnchorDirty = false;
+    this._frameAnchor = this.pinned ? null : this.captureAnchor();
+  }
+
+  finishFrame({ follow = false } = {}) {
+    const snap = this._frameAnchor;
+    const dirty = this._frameAnchorDirty;
+    this._inFrame = false;
+    this._frameAnchor = null;
+    this._frameAnchorDirty = false;
+    if (snap && dirty) {
+      this.restoreAnchor(snap, { settle: false });
+    }
+    if (follow) {
+      this.follow();
+    }
   }
 
   preserveAnchor(fn) {
     if (this.pinned) {
       fn();
-      this.scrollToBottom();
+      if (!this._inFrame) {
+        this.scrollToBottom();
+      }
+      return;
+    }
+    if (this._inFrame) {
+      fn();
+      if (this._frameAnchor) {
+        this._frameAnchorDirty = true;
+      }
       return;
     }
     const snap = this.captureAnchor();
     try {
       fn();
     } finally {
-      this.restoreAnchor(snap);
+      this.restoreAnchor(snap, { settle: false });
     }
   }
 
   reset() {
+    this.cancelAnchorSettle();
+    this._inFrame = false;
+    this._frameAnchor = null;
+    this._frameAnchorDirty = false;
     this.applyAction({ type: 'reset' });
     this.runProgrammatic(() => {
       this.feedEl.scrollTop = 0;
