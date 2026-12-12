@@ -3583,3 +3583,39 @@ mark.find-hit.active,
   #mWsBarText { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 11px; }
   .m-ws-bar-act { color: var(--accent); flex-shrink: 0; }
 }
+
+/* Issue #31: cross-device unread divider and earlier-unread banner */
+.unread-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0;
+  color: var(--accent);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  user-select: none;
+  pointer-events: none;
+}
+.unread-divider::before,
+.unread-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.unread-above-banner {
+  display: block;
+  width: 100%;
+  margin: 6px 0 10px;
+  padding: 6px 10px;
+  border: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--accent);
+  font-size: 12px;
+  text-align: center;
+  cursor: pointer;
+}
+.unread-above-banner:hover {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+}

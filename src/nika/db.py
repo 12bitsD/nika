@@ -266,7 +266,8 @@ CREATE TABLE IF NOT EXISTS threads (
     sort_order      INTEGER NOT NULL DEFAULT 0,
     forked_from_thread_key TEXT,
     forked_from_task_id TEXT,
-    fork_request_id TEXT
+    fork_request_id TEXT,
+    last_read_seq INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS tasks_thread_specialist_idx
     ON tasks(thread_key, specialist) WHERE kind != 'consult';
@@ -1137,6 +1138,17 @@ class NikaLedger:
             "VALUES ('session_events_rowid', 0)"
         )
 
+    def _migrate_v14_locked(self) -> None:
+        thread_cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(threads)")
+        }
+        if "last_read_seq" not in thread_cols:
+            self._conn.execute(
+                "ALTER TABLE threads ADD COLUMN "
+                "last_read_seq INTEGER NOT NULL DEFAULT 0"
+            )
+
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
@@ -1177,6 +1189,8 @@ class NikaLedger:
             self._migrate_v12_locked()
         if version < 13:
             self._migrate_v13_locked()
+        if version < 14:
+            self._migrate_v14_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -1194,6 +1208,8 @@ class NikaLedger:
             self._migrate_v12_locked()
         if version < 13:
             self._migrate_v13_locked()
+        if version < 14:
+            self._migrate_v14_locked()
         if version < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -1400,6 +1416,18 @@ class NikaLedger:
                 now,
             ),
         )
+        if normalize_source(envelope.source) in ("feishu", "pocket"):
+            seq_row = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM output_events "
+                "WHERE thread_key = ?",
+                (envelope.thread_key,),
+            ).fetchone()
+            seen_seq = int(seq_row[0] or 0) if seq_row else 0
+            self._conn.execute(
+                "UPDATE threads SET last_read_seq = MAX("
+                "COALESCE(last_read_seq, 0), ?) WHERE thread_key = ?",
+                (seen_seq, envelope.thread_key),
+            )
 
     def _require_task_locked(self, task_id: str) -> TaskRecord:
         found = self._get_task_locked(task_id)
@@ -3528,6 +3556,95 @@ class NikaLedger:
             ).rowcount
             > 0
         )
+
+    async def mark_thread_read(self, thread_key: str, seq: int) -> int:
+        """Monotonically advance last_read_seq clamped to last_output_seq."""
+        target = max(0, int(seq))
+        key = str(thread_key).strip()
+        if not key:
+            return 0
+
+        def _mark(conn: sqlite3.Connection) -> int:
+            cur = conn.execute(
+                "UPDATE threads SET last_read_seq = MAX("
+                "COALESCE(last_read_seq, 0), "
+                "MIN(?, COALESCE(last_output_seq, 0))) "
+                "WHERE thread_key = ?",
+                (target, key),
+            )
+            if cur.rowcount == 0:
+                return 0
+            row = conn.execute(
+                "SELECT last_read_seq FROM threads WHERE thread_key = ?",
+                (key,),
+            ).fetchone()
+            return max(0, int(row[0] or 0)) if row else 0
+
+        return await self._run_write(_mark)
+
+    async def mark_thread_read_current(self, thread_key: str) -> int:
+        """Mark a thread read up to its latest persisted OutputEvent seq."""
+        row = await self._read_fast(
+            lambda conn: conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM output_events "
+                "WHERE thread_key = ?",
+                (thread_key,),
+            ).fetchone()
+        )
+        return await self.mark_thread_read(
+            thread_key, int(row[0] or 0) if row else 0
+        )
+
+    async def max_global_output_seq(self) -> int:
+        row = await self._read_fast(
+            lambda conn: conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM output_events"
+            ).fetchone()
+        )
+        return int(row[0] or 0) if row else 0
+
+    async def list_attention_tasks(self) -> tuple[TaskRecord, ...]:
+        """Unfinished non-consult tasks on non-archived cards for SSE."""
+        return await self._query_tasks(
+            "SELECT t.* FROM tasks t "
+            "JOIN threads th ON th.thread_key = t.thread_key "
+            "WHERE t.kind != 'consult' AND t.status IN "
+            "('queued', 'running', 'need_decision') "
+            "AND th.archived_at IS NULL "
+            "ORDER BY t.created_at ASC, t.rowid ASC"
+        )
+
+    async def task_output_seq_ranges(
+        self, thread_key: str, task_ids: Sequence[str]
+    ) -> dict[str, tuple[int, int]]:
+        """Raw [first_seq, last_seq] per task before history compaction."""
+        ids = [str(tid) for tid in dict.fromkeys(task_ids) if tid]
+        if not ids:
+            return {}
+        out: dict[str, tuple[int, int]] = {}
+        for start in range(0, len(ids), 200):
+            chunk = ids[start : start + 200]
+            placeholders = ", ".join("?" for _ in chunk)
+
+            def _query(
+                conn: sqlite3.Connection, ph: str = placeholders,
+                batch: list[str] = chunk,
+            ) -> list[sqlite3.Row]:
+                return conn.execute(
+                    "SELECT task_id, MIN(seq) AS first_seq, "
+                    "MAX(seq) AS last_seq FROM output_events "
+                    f"WHERE thread_key = ? AND task_id IN ({ph}) "
+                    "GROUP BY task_id",
+                    (thread_key, *batch),
+                ).fetchall()
+
+            rows = await self._read_fast(_query)
+            for row in rows:
+                out[str(row["task_id"])] = (
+                    int(row["first_seq"]),
+                    int(row["last_seq"]),
+                )
+        return out
 
     async def search_threads_by_title(
         self, query: str, *, limit: int = 10
