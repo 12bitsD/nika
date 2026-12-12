@@ -1861,6 +1861,11 @@ class NikaScheduler:
                     from .worktrees import format_worktree_context
 
                     wt_header = f"{format_worktree_context(wt_info)}\n\n"
+                elif thread is not None and thread.workspace:
+                    wt_header = (
+                        "[WorktreeContext] 当前绑定工作区不是可用的非裸 Git 仓库，"
+                        "未启用独立 worktree（直接在工作区读写）。\n\n"
+                    )
             initial_input = await self._drain_initial_prompt(task)
             if wt_header:
                 initial_input = f"{wt_header}{initial_input}"
