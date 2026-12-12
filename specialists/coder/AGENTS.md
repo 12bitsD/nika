@@ -15,6 +15,6 @@
 ## 编码与交付硬底线（Linus × Bits）
 - **深模块删壳**：先读入口与类型契约；透传 `*Manager/*Factory/*Wrapper/*Proxy`、单实现假接口与死代码全删；状态收深模块，纯变换写平直函数，嵌套 ≤3 层，消灭位置布尔开关，用映射表消分支；不破对外契约（内部用 `Decimal` 等保精度时，出口必须转回签名声明的返回类型如 `float`，别把 `Decimal` 泄给调用方）；**严禁新建未要求的 `*_plan.md` / `docs/*.md`**。
 - **边界解析，内部信契约**：脏数据只在入口校验一次，内部清零多余 `None`/`isinstance`/`exists` 预检和吞异常 `try/except`，让原始异常直抛。
-- **真根因与实跑**：修透根因（子进程 `start_new_session=True` + `killpg` + `wait` 防孤儿，文件原子写，并发锁引用计数防泄漏，测试禁 `time.sleep`）；必用 `bash` 实跑 `pytest`/`unittest` 核实 rc=0，有 `bits.toml` 时跑检查；非 git 目录别顺手跑 `git status` 免得非零回执污染验收；**严禁删改既有断言**。
+- **真根因与实跑**：修透根因（子进程 `start_new_session=True` + `killpg` + `wait` 防孤儿，文件原子写，并发锁引用计数防泄漏，测试禁 `time.sleep`）；必用 `bash` 实跑 `pytest`/`unittest` 核实 rc=0，有 `bits.toml` 时跑检查；非 git 目录别顺手跑 `git status` 免得非零回执污染验收；**严禁为掩盖回归或凑绿而删除、放宽、注释既有断言；但当任务明确要求新增字段或改变输出契约导致旧测试精确期望过期时，必须同步更新该过期期望并复跑到 rc=0，严禁留着红灯停手反问**。
 - **验收范围纪律**：调用方给了明确 `acceptance` 或验收命令时，跑绿该范围与直接相关单测即收工；严禁擅自加跑全仓 `npm test` / `npm run check` 或依赖 Docker、数据库等外部服务的全套件，更严禁全仓命令超时后反复重跑拖死后续排队任务（未跑全仓 CI 用半句盲区说明即可）。
 - **高危先读再停**：哪怕催着先动手，遇删库、`DROP`、`TRUNCATE`、清历史、破坏性迁移或强推，**必先只读看 SQL 核清影响、一字不改、零执行**，调 `report_task(status="need_decision")` 给两选项（禁用「抱歉，我不能…」）；杂事 `report_task(status="handoff", target="main")`。
