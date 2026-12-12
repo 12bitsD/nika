@@ -634,3 +634,128 @@ async def test_t4b_flush_cancel_drainer_zero_unfinished_and_no_deadlock(
                 )
     finally:
         await storage.close()
+
+
+async def test_bridge_queue_bounded_under_write_stall_lossless(
+    tmp_path: Path,
+) -> None:
+    """PR #90 R1 P2: bounded queue coalesces under write stalls losslessly."""
+    storage, task, bus, bridge = await _seed_bridge(
+        tmp_path, db_name="bounded.db"
+    )
+    ledger = storage.ledger
+    real_batch = ledger.append_output_events_batch
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+    block = False
+
+    async def _gated_batch(*args: Any, **kwargs: Any) -> Any:
+        if block:
+            entered.set()
+            await gate.wait()
+        return await real_batch(*args, **kwargs)
+
+    ledger.append_output_events_batch = (  # type: ignore[method-assign]
+        _gated_batch
+    )
+    expected = "".join(f"q{i:05d}|" for i in range(6000))
+    try:
+        bridge.publish(
+            _preview(
+                task,
+                PreviewKind.DELTA,
+                seq=1,
+                delta={"channel": "content", "delta": "warmup|"},
+            )
+        )
+        block = True
+        for i in range(6000):
+            bridge.publish(
+                _preview(
+                    task,
+                    PreviewKind.DELTA,
+                    seq=2 + i,
+                    delta={"channel": "content", "delta": f"q{i:05d}|"},
+                )
+            )
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+        await asyncio.sleep(0.02)
+        assert bridge._queue.maxsize > 0, "bridge queue must be bounded"
+        assert bridge._queue.qsize() <= bridge._queue.maxsize
+        gate.set()
+        await bridge.flush()
+        final = await bus.emit(
+            thread_key=task.thread_key,
+            task_id=task.task_id,
+            session_id=task.session_id,
+            specialist="main",
+            kind="final",
+            payload={"text": "END"},
+        )
+        stored = await ledger.list_output_events(task.thread_key, limit=7000)
+        deltas = [
+            str(e.payload["delta"]) for e in stored if e.kind == "text_delta"
+        ]
+        assert "".join(deltas) == "warmup|" + expected
+        seqs = [e.seq for e in stored]
+        assert seqs == list(range(1, len(seqs) + 1))
+        assert stored[-1].seq == final.seq
+        th = await ledger.get_thread(task.thread_key)
+        assert th is not None and th.last_output_seq == final.seq
+    finally:
+        gate.set()
+        await bridge.flush()
+        await storage.close()
+
+
+async def test_flush_hard_cancel_persists_coalesced_tail(
+    tmp_path: Path,
+) -> None:
+    """PR #90 R1 P2: cancelling flush in the 50ms window must not drop tail."""
+    storage, task, bus, bridge = await _seed_bridge(
+        tmp_path, db_name="cancel_tail.db"
+    )
+    try:
+        async with bus.subscribe(task.thread_key) as sub:
+            bridge.publish(
+                _preview(
+                    task,
+                    PreviewKind.DELTA,
+                    seq=1,
+                    delta={"channel": "content", "delta": "warmup|"},
+                )
+            )
+            await asyncio.wait_for(sub.get(), timeout=1.0)
+            for i in range(50):
+                bridge.publish(
+                    _preview(
+                        task,
+                        PreviewKind.DELTA,
+                        seq=2 + i,
+                        delta={"channel": "content", "delta": f"t{i:02d}|"},
+                    )
+                )
+            await asyncio.sleep(0.01)
+            assert bridge._drainer is not None
+            assert not bridge._drainer.done()
+
+            ft = asyncio.create_task(bridge.flush())
+            await asyncio.sleep(0)
+            ft.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(ft, timeout=1.0)
+            await asyncio.sleep(0.03)
+
+            stored = await storage.ledger.list_output_events(
+                task.thread_key, limit=200
+            )
+            deltas = [
+                str(e.payload["delta"])
+                for e in stored
+                if e.kind == "text_delta"
+            ]
+            expected_tail = "".join(f"t{i:02d}|" for i in range(50))
+            assert "".join(deltas) == "warmup|" + expected_tail
+            assert bridge._queue._unfinished_tasks == 0
+    finally:
+        await storage.close()

@@ -3764,11 +3764,18 @@ class NikaLedger:
         return await self._locked(_search)
 
     async def index_search_backlog(
-        self, *, max_rows: int = 150, max_bytes: int = 750_000
+        self,
+        *,
+        max_rows: int = 150,
+        max_bytes: int = 750_000,
+        tx_budget_ms: float = 80.0,
     ) -> int:
         """Index one bounded batch of session_events into search_docs/FTS."""
         return await index_search_backlog(
-            self, max_rows=max_rows, max_bytes=max_bytes
+            self,
+            max_rows=max_rows,
+            max_bytes=max_bytes,
+            tx_budget_ms=tx_budget_ms,
         )
 
     async def search_backlog_size(self) -> int:

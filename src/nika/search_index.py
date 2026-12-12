@@ -8,8 +8,7 @@ import logging
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -549,9 +548,14 @@ def _commit_search_batch(
     if current_wm != snapshot.watermark:
         return False
     deadline = time.monotonic() + tx_budget_ms / 1000.0
+    interrupted = False
 
     def _budget_check() -> int:
-        return 1 if time.monotonic() > deadline else 0
+        nonlocal interrupted
+        if time.monotonic() > deadline:
+            interrupted = True
+            return 1
+        return 0
 
     tx.set_progress_handler(_budget_check, 2000)
     try:
@@ -584,9 +588,56 @@ def _commit_search_batch(
             "VALUES ('session_events_rowid', ?)",
             (snapshot.last_rowid,),
         )
+    except sqlite3.OperationalError as exc:
+        if interrupted or "interrupted" in str(exc).lower():
+            raise _SearchTxBudgetExceeded(str(exc)) from exc
+        raise
     finally:
         tx.set_progress_handler(None, 0)
     return True
+
+
+class _SearchTxBudgetExceeded(sqlite3.OperationalError):
+    """Own progress handler aborted the batch before commit."""
+
+
+_TX_BUDGET_MAX_RETRIES = 16
+
+
+async def _index_one_search_batch(
+    ledger: NikaLedger,
+    *,
+    max_rows: int,
+    max_bytes: int,
+    tx_budget_ms: float,
+) -> tuple[int, bool]:
+    """Run one snapshot/prepare/commit attempt. Returns (size, committed)."""
+
+    def _read_snapshot() -> _SearchSnapshot | None:
+        with ledger._lock:
+            return _snapshot_search_backlog(
+                ledger._conn,
+                max_rows=max_rows,
+                max_bytes=max_bytes,
+            )
+
+    snapshot = await ledger._submit(_read_snapshot)
+    if snapshot is None:
+        return 0, False
+    prepared = (
+        await asyncio.to_thread(_prepare_search_batch, snapshot)
+        if snapshot.bounded
+        else []
+    )
+
+    def _write() -> bool:
+        with ledger._write_tx() as tx:
+            return _commit_search_batch(
+                tx, snapshot, prepared, tx_budget_ms
+            )
+
+    committed = await ledger._submit(_write)
+    return len(snapshot.bounded), committed
 
 
 async def index_search_backlog(
@@ -596,61 +647,53 @@ async def index_search_backlog(
     max_bytes: int = 300_000,
     tx_budget_ms: float = 30.0,
 ) -> int:
-    """Snapshot on ledger thread, clean off-loop, commit in a short write tx."""
+    """Snapshot on ledger thread, clean off-loop, commit in a short write tx.
 
-    def _read_snapshot() -> _SearchSnapshot | None:
-        with ledger._lock:
-            return _snapshot_search_backlog(
-                ledger._conn, max_rows=max_rows, max_bytes=max_bytes
+    Returns 0 only when the backlog is empty or a concurrent worker advanced
+    the watermark. Budget interruptions shrink the batch and retry; if even a
+    single row cannot commit, raise instead of reporting a false empty state.
+    """
+    batch_rows = max_rows
+    batch_bytes = max_bytes
+    for attempt in range(1, _TX_BUDGET_MAX_RETRIES + 1):
+        attempt_budget = (
+            max(tx_budget_ms * 4, 250.0)
+            if batch_rows <= 1 and attempt == _TX_BUDGET_MAX_RETRIES
+            else tx_budget_ms
+        )
+        try:
+            size, committed = await _index_one_search_batch(
+                ledger,
+                max_rows=batch_rows,
+                max_bytes=batch_bytes,
+                tx_budget_ms=attempt_budget,
             )
-
-    snapshot = await ledger._submit(_read_snapshot)
-    if snapshot is None:
-        return 0
-    prepared = (
-        await asyncio.to_thread(_prepare_search_batch, snapshot)
-        if snapshot.bounded
-        else []
+        except _SearchTxBudgetExceeded as exc:
+            if batch_rows <= 1 and attempt >= _TX_BUDGET_MAX_RETRIES:
+                raise sqlite3.OperationalError(
+                    "Search index batch deferred: interrupted under budget"
+                ) from exc
+            # Yield briefly so a transient OS/IO stall does not cascade-halve
+            # all the way to 1 row before the next commit attempt.
+            await asyncio.sleep(min(0.005 * attempt, 0.05))
+            if batch_rows > 1:
+                batch_rows = max(1, batch_rows // 2)
+                batch_bytes = max(1024, batch_bytes // 2)
+                logger.info(
+                    "Search index tx budget %.1fms exceeded; retrying with "
+                    "max_rows=%d",
+                    tx_budget_ms,
+                    batch_rows,
+                )
+            continue
+        except sqlite3.OperationalError as exc:
+            logger.warning("Search index batch deferred: %s", exc)
+            raise
+        return size if committed else 0
+    raise sqlite3.OperationalError(
+        "Search index batch deferred: budget retries exhausted"
     )
 
-    def _write() -> bool:
-        with ledger._write_tx() as tx:
-            return _commit_search_batch(tx, snapshot, prepared, tx_budget_ms)
-
-    try:
-        committed = await ledger._submit(_write)
-    except sqlite3.OperationalError as exc:
-        logger.warning("Search index batch deferred: %s", exc)
-        return 0
-    return len(snapshot.bounded) if committed else 0
-
-
-def index_search_backlog_locked_conn(
-    conn: sqlite3.Connection,
-    write_tx: Callable[[], AbstractContextManager[sqlite3.Connection]],
-    *,
-    max_rows: int = 100,
-    max_bytes: int = 300_000,
-    tx_budget_ms: float = 100.0,
-) -> int:
-    """Synchronous wrapper used on the ledger thread."""
-    snapshot = _snapshot_search_backlog(
-        conn, max_rows=max_rows, max_bytes=max_bytes
-    )
-    if snapshot is None:
-        return 0
-    prepared = (
-        _prepare_search_batch(snapshot) if snapshot.bounded else []
-    )
-    try:
-        with write_tx() as tx:
-            committed = _commit_search_batch(
-                tx, snapshot, prepared, tx_budget_ms
-            )
-    except sqlite3.OperationalError as exc:
-        logger.warning("Search index batch deferred: %s", exc)
-        return 0
-    return len(snapshot.bounded) if committed else 0
 
 def _escape_like(text: str) -> str:
     return (
