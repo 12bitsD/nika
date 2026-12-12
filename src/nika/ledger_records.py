@@ -666,6 +666,7 @@ class OutboxRecord:
     sent_at: str
     created_at: str
     updated_at: str
+    claimed_at: str = ""
 
 
 def _row_to_outbox(row: sqlite3.Row) -> OutboxRecord:
@@ -688,4 +689,5 @@ def _row_to_outbox(row: sqlite3.Row) -> OutboxRecord:
         sent_at=str(row["sent_at"] or ""),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
+        claimed_at=str(row["claimed_at"] or ""),
     )
