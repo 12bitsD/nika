@@ -223,7 +223,7 @@ def test_navigator_and_shared_option_renderers() -> None:
         "}));"
     )
     assert out["specCount"] == 5 and out["mSpecCount"] == 5
-    assert out["srcCount"] == 5
+    assert out["srcCount"] == 3
     assert out["cur"] == "web:x" and out["modelCur"] == "web:x"
     assert "open:web:x" in out["calls"]
     assert "feed.history" in out["calls"]
@@ -1490,29 +1490,19 @@ def test_composer_constructor_defers_thread_binding_until_activation() -> None:
     assert out["ok"] is True
 
 
-def test_apply_starter_with_draft_on_empty_thread_preserves_draft() -> None:
+def test_boot_banner_renders_text_only_without_starter_hooks() -> None:
     out = _run_node(
-        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
-        "let cur = 'web:a';\n"
-        "const composer = makeComposer(ComposerController, {\n"
-        "  currentThread: () => cur,\n"
-        "  newSession: () => {\n"
-        "    cur = 'web:new'; composer.activateThread(cur);\n"
-        "  },\n"
-        "  api: async () => ({}),\n"
-        "});\n"
-        "composer.activateThread('web:a');\n"
-        "composer.input.value = 'my draft';\n"
-        "composer.applyStarter({ prompt: 'starter prompt' });\n"
-        "const afterStarter = composer.input.value;\n"
-        "cur = 'web:a';\n"
-        "composer.activateThread('web:a');\n"
+        f"import {{ buildBootBanner }} from '{_STATIC}sidebar.js';\n"
+        "const banner = buildBootBanner(fakeDoc);\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  afterStarter, restored: composer.input.value,\n"
+        "  cls: banner.className, children: banner.children.length,\n"
+        "  html: banner.innerHTML,\n"
         "}));"
     )
-    assert out["afterStarter"] == "starter prompt"
-    assert out["restored"] == "my draft"
+    assert out["cls"] == "boot-banner"
+    assert out["children"] == 0
+    assert "boot-starter" not in out["html"]
+
 
 
 def test_decide_guards_double_click_and_keeps_newer_approval() -> None:

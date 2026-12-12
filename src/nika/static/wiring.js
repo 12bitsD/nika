@@ -3,7 +3,6 @@ import { threadStore } from './thread_store.js';
 import {
   buildRootCommands,
   buildSessionPaletteItems,
-  buildStarterPaletteItems,
 } from './palette_items.js';
 
 function handleSent(app, label, steered, taskId, meta = {}) {
@@ -130,9 +129,6 @@ export function createPaletteActions(app) {
       showArchived: app.model.showArchived,
     }),
     commands: () => rootCommands(app),
-    starterItems: () => buildStarterPaletteItems((s) => {
-      app.composer.applyStarter(s);
-    }),
     sessionItems: () => buildSessionPaletteItems(
       app.model,
       app.nav.paletteRows,

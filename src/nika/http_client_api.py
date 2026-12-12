@@ -87,6 +87,7 @@ from .http_sse import (
 )
 from .ledger_records import (
     ThreadActivity,
+    auto_title_from_prompt,
     display_thread_title,
     task_prompt_preview,
 )
@@ -651,7 +652,7 @@ class ClientThreadApi:
         stamp = thread.updated_at if thread is not None else ""
         read_seq = thread.last_read_seq if thread is not None else 0
         etag_src = (
-            f"v2|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
+            f"v3|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
             f"|{turn_limit}|{before_turn}|lr:{read_seq}"
         )
         etag = '"' + hashlib.sha256(etag_src.encode()).hexdigest()[:20] + '"'
@@ -973,8 +974,21 @@ class ClientThreadApi:
                 if board_specs
                 else {}
             )
+            auto_title = ""
+            for t in tasks:
+                if t.kind.value == "ingress":
+                    auto_title = auto_title_from_prompt(
+                        redact_display_text(t.prompt or "")
+                    )
+                    break
+            thread_wire = (
+                _thread_wire_dict(thread, auto_title)
+                if thread is not None
+                else None
+            )
             return {
                 "thread": thread,
+                "thread_wire": thread_wire,
                 "card_agents": card_agents,
                 "agent_queues": agent_queues,
                 "tasks": tasks,
@@ -1095,6 +1109,7 @@ class ClientThreadApi:
             {
                 "epoch": epoch,
                 "activity_seq": activity_seq,
+                "thread": snap.get("thread_wire"),
                 "events": evs,
                 "turns": turns,
                 "agents": agents,

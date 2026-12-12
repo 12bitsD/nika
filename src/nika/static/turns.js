@@ -362,7 +362,7 @@ export class FeedView {
       fetchBoard: () => this.fetchDispatchBoard(),
       onBoardTasks: (list) => this.applyDispatchBoardTasks(list, true),
     });
-    this.bootBanner = buildBootBanner(this.doc, this.hooks.bootStarters());
+    this.bootBanner = buildBootBanner(this.doc);
     this.inner.appendChild(this.bootBanner);
     this.feedEl.appendChild(this.board.root);
     this.feedEl.appendChild(this.inner);

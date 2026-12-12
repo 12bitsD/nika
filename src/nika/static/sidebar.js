@@ -110,43 +110,15 @@ export function syncThemeControls(doc, themeId) {
   });
 }
 
-export function buildStarterButton(doc, starter, cls, onPick) {
-  const btn = doc.createElement('button');
-  btn.type = 'button';
-  btn.className = cls;
-  const tag = doc.createElement('span');
-  tag.className = 'starter-tag';
-  tag.textContent = starter.tag;
-  const label = doc.createElement('span');
-  label.textContent = starter.label;
-  btn.append(tag, label);
-  btn.onclick = () => {
-    onPick(starter);
-  };
-  return btn;
-}
-
-export function buildBootBanner(doc, starters) {
+export function buildBootBanner(doc) {
   const banner = doc.createElement('div');
   banner.className = 'boot-banner';
   banner.innerHTML =
     '<div class="boot-title">今天想一起推进什么？</div>' +
     '<div class="boot-sub">1 个主理分身 + 4 个专家分身已就绪。' +
-    '从下方挑一个任务，或直接输入（<kbd>/</kbd> 命令 · ' +
-    '<kbd>⌘K</kbd> 命令面板）</div>';
-  const quick = doc.createElement('div');
-  quick.className = 'boot-starters';
-  for (const btn of starters) {
-    quick.appendChild(btn);
-  }
-  banner.appendChild(quick);
+    '直接输入目标，或用 <kbd>/</kbd> 命令 · ' +
+    '<kbd>⌘K</kbd> 命令面板开始</div>';
   return banner;
-}
-
-export function renderStarterLists(doc, starters, onPick) {
-  renderPaired(doc, ['mStarterList'], starters, (s) => {
-    return buildStarterButton(doc, s, 'starter-item', onPick);
-  });
 }
 
 export function syncSourceTabs(doc, sourceFilter) {
@@ -458,6 +430,19 @@ export class ThreadListModel {
       return truncateTitle(row.title);
     }
     return this.localTitles[threadKey] || fallbackTitle(threadKey);
+  }
+
+  applyHistoryThread(row) {
+    if (!row || !row.thread_key) {
+      return;
+    }
+    const tk = row.thread_key;
+    const prev = this.byKey.get(tk);
+    this.byKey.set(tk, prev ? Object.assign(prev, row) : { ...row });
+    const title = row.custom_title || row.title;
+    if (title) {
+      this.localTitles[tk] = truncateTitle(title);
+    }
   }
 
   setCustomTitle(threadKey, title) {

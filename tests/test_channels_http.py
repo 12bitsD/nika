@@ -1730,7 +1730,7 @@ def test_web_ui_shell_has_module_entry_landmarks_and_themes() -> None:
         assert f'data-theme="{removed}"' not in css
     for landmark in (
         'id="sidebar"',
-        'id="mStarterList"',
+        'id="mSpecSel"',
         'id="sourceTabs"',
         'id="themeDots"',
         'id="mobileSessions"',
