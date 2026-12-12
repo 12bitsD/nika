@@ -88,11 +88,8 @@ class NikaApp {
         this.nav.syncTitlebar();
       },
       onRunning: (running, label) => this.nav.syncRunningUi(running, label),
-      onWaitingFirstToken: (spec, sec) => {
-        this.nav.syncRunningUi(
-          true,
-          spec + ' · 等待首字 ' + sec.toFixed(1) + 's…',
-        );
+      onWaitingFirstToken: () => {
+        this.feed?.syncRunning();
       },
       onContext: (sid, ctx, opts) => {
         this.ctxHud?.applyLive(sid, ctx, opts);

@@ -43,6 +43,11 @@ export class TurnSteps {
     this.lastNum = 0;
     this.prevLastNum = 0;
     this.lastLabel = '';
+    this.attemptByStep = new Map();
+    this.phase = 'idle';
+    this.phaseSince = 0;
+    this.activeTool = '';
+    this.activeAttempts = 0;
     this.box = doc.createElement('div');
     this.box.className = 'steps-box hidden';
     this.toggle = doc.createElement('button');
@@ -277,12 +282,15 @@ export class TurnSteps {
     if (existing) {
       return existing;
     }
-    this.prevLastNum = this.lastNum;
-    this.lastNum = stepNum;
+    if (stepNum >= this.lastNum) {
+      this.prevLastNum = this.lastNum;
+      this.lastNum = stepNum;
+    }
     const info = {
       row: null,
       stepNum,
-      isLast: true,
+      isLast: stepNum >= this.lastNum,
+      settled: false,
       label: 'step ' + String(stepNum) + ' · running',
       baseLabel: 'step ' + String(stepNum) + ' · running',
       ttftMs: null,
@@ -325,8 +333,14 @@ export class TurnSteps {
   }
 
   labelFor(stepNum, payload) {
+    if (Number(payload.attempt) > 1) {
+      const cur = this.attemptByStep.get(stepNum) || 1;
+      this.attemptByStep.set(stepNum, Math.max(cur, Number(payload.attempt)));
+    }
     if (payload.status === 'retry') {
-      const attempt = String(payload.attempt || 2);
+      const prev = this.attemptByStep.get(stepNum) || 1;
+      const attempt = Math.max(prev, Number(payload.attempt) || prev + 1);
+      this.attemptByStep.set(stepNum, attempt);
       return 'step ' + String(stepNum) + ' · 第 ' + attempt + ' 次重试';
     }
     if (Array.isArray(payload.tools) && payload.tools.length) {
@@ -341,8 +355,39 @@ export class TurnSteps {
         .map((c) => (c.summary ? c.name + ' ' + c.summary : c.name))
         .join(', ');
     }
+    const attempts = this.attemptByStep.get(stepNum) || 0;
+    if (attempts > 1) {
+      return 'step ' + String(stepNum) + ' · 等待首字（第 ' + attempts + ' 次重试）';
+    }
     const status = payload.status || 'running';
     return 'step ' + String(stepNum) + ' · ' + status;
+  }
+
+  notePhase(phase, since) {
+    if (this.settled || this.awaitingResume) {
+      return;
+    }
+    this.phase = phase;
+    if (since && (!this.phaseSince || since < this.phaseSince)) {
+      this.phaseSince = since;
+    }
+  }
+
+  tickStopwatch(now) {
+    if (
+      this.settled
+      || this.awaitingResume
+      || !this.byNum.size
+      || this.phase !== 'tool'
+    ) {
+      return;
+    }
+    const sec = (Math.max(0, now - (this.phaseSince || now)) / 1000).toFixed(1);
+    const label = `step ${this.lastNum} · 执行工具 ${this.activeTool} ${sec}s…`;
+    const next = stepSummary(this.byNum.size, label);
+    if (this.toggle.textContent !== next) {
+      this.toggle.textContent = next;
+    }
   }
 
   resetForResume() {
@@ -350,6 +395,10 @@ export class TurnSteps {
     this.byNum.clear();
     this.toolByStep.clear();
     this.settledToolsByStep.clear();
+    this.attemptByStep.clear();
+    this.phase = 'idle';
+    this.activeTool = '';
+    this.activeAttempts = 0;
     this.rowsRendered = false;
     this.lastNum = 0;
     this.prevLastNum = 0;
@@ -368,9 +417,12 @@ export class TurnSteps {
     if (isEmptyArg) {
       return true;
     }
-    if (Array.isArray(payload.tools) && payload.tools.length) {
+    const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
+    const toolsSettled = hasTools && payload.tools.every((t) => t.done !== false);
+    if (toolsSettled) {
       this.settledToolsByStep.set(stepNum, payload.tools);
     }
+    const isNewest = stepNum >= this.lastNum;
     const wasHidden = this.box.classList.contains('hidden');
     const hasError =
       Array.isArray(payload.tools) &&
@@ -379,9 +431,12 @@ export class TurnSteps {
       this.settled = false;
       this.box.classList.remove('hidden');
       const info = this.ensureRow(stepNum);
+      if (hasTools) {
+        info.settled = toolsSettled;
+      }
       info.baseLabel = this.labelFor(stepNum, payload);
       if (
-        payload.status === 'running' &&
+        (payload.status === 'running' || payload.status === 'retry') &&
         live &&
         info.ttftMs == null &&
         !info.waitingSince
@@ -398,8 +453,11 @@ export class TurnSteps {
         info.waitingSince = 0;
       }
       info.label = this.withTtft(info.baseLabel, info.ttftMs);
-      this.lastLabel = info.label;
-      this.toggle.textContent = stepSummary(this.byNum.size, info.label);
+      if (isNewest) {
+        this.lastLabel = info.label;
+        this.toggle.textContent = stepSummary(this.byNum.size, info.label);
+        this.syncPhaseFromPayload(stepNum, payload, info);
+      }
       if (hasError && this.isCollapsed() && !this.deferDom) {
         this.setListOpen(true);
       }
@@ -458,13 +516,47 @@ export class TurnSteps {
   }
 
   renderWaiting(elapsedSec) {
-    const label = '等待首字 ' + Math.max(0, elapsedSec).toFixed(1) + 's…';
-    this.toggle.textContent = stepSummary(this.byNum.size, label);
+    const retry = this.activeAttempts > 1
+      ? `（第 ${this.activeAttempts} 次重试）`
+      : '';
+    const label = '等待首字' + retry + ' '
+      + Math.max(0, elapsedSec).toFixed(1) + 's…';
+    const next = stepSummary(this.byNum.size, label);
+    if (this.toggle.textContent !== next) {
+      this.toggle.textContent = next;
+    }
   }
 
   clearWaiting() {
     for (const info of this.byNum.values()) {
       info.waitingSince = 0;
+    }
+  }
+
+  syncPhaseFromPayload(stepNum, payload, info) {
+    if (payload.status === 'retry' || payload.status === 'running') {
+      this.phase = 'ttft';
+      this.activeAttempts = this.attemptByStep.get(stepNum) || 0;
+      this.activeTool = '';
+      return;
+    }
+    if (Array.isArray(payload.tools) && payload.tools.length) {
+      if (info.settled) {
+        if (this.phase === 'tool') {
+          this.phase = 'running';
+          this.activeTool = '';
+        }
+      } else {
+        this.phase = 'tool';
+        this.activeTool = payload.tools[payload.tools.length - 1].name || 'tool';
+      }
+      return;
+    }
+    if (payload.channel === 'tool_call' && !info.settled) {
+      this.phase = 'tool';
+      const calls = this.toolByStep.get(stepNum);
+      const cur = calls?.get(Number(payload.index) || 0)?.name || payload.name || '';
+      this.activeTool = cur.split(' ')[0] || 'tool';
     }
   }
 

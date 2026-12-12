@@ -377,6 +377,32 @@ async def build_card_agents(
     )
 
 
+def format_cross_card_inflight(
+    tasks: Sequence[Any],
+    *,
+    specialist: str,
+    thread_key: str,
+) -> str:
+    """Objective cross-card in-flight notice; no intent guessing."""
+    foreign = [
+        t for t in tasks
+        if t.kind != TaskKind.CONSULT
+        and t.status in (TaskStatus.RUNNING, TaskStatus.QUEUED)
+        and t.thread_key != thread_key
+    ]
+    if not foreign:
+        return ""
+    cards = len({t.thread_key for t in foreign})
+    flat = " ".join(str(foreign[0].prompt or "").split())
+    preview, _ = _clip_preview(redact_display_text(flat), 64)
+    preview = preview.replace("`", "'")
+    tail = f"，最近：`{preview}`" if preview else ""
+    return (
+        f"\n\n提示：{specialist} 另在 {cards} 张卡有 "
+        f"{len(foreign)} 个任务在途{tail}，注意错开文件分工。"
+    )
+
+
 async def build_dispatch_board(
     ledger: Any,
     thread_key: str,

@@ -61,6 +61,7 @@ export class TurnView {
     this._menuDocKey = null;
     this.isTopLevel = true;
     this.waitTimer = null;
+    this.waitTick = null;
     this.onWaitingTick = null;
 
     this.root = doc.createElement('section');
@@ -718,11 +719,13 @@ export class TurnView {
       this.steps.renderWaiting(elapsed);
       this.onWaitingTick?.(elapsed);
     };
+    this.waitTick = tick;
     this.waitTimer = setInterval(tick, 100);
     this.waitTimer?.unref?.();
   }
 
   stopWaiting() {
+    this.waitTick = null;
     if (this.waitTimer !== null) {
       clearInterval(this.waitTimer);
       this.waitTimer = null;
