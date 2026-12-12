@@ -36,6 +36,7 @@ from .tools import NikaToolRuntime
 from .workspace import _sanitize_env
 
 HOOK_VETO_EXIT_CODE = 2
+_POST_TOOL_HOOK_TIMEOUT = 5.0
 
 logger = logging.getLogger(__name__)
 
@@ -184,8 +185,42 @@ class FilesystemExtensionEngine:
                 )
         return HookResult(allowed=True, warnings=tuple(warnings))
 
+    async def run_post_tool_use(self, payload: Mapping[str, Any]) -> str:
+        """Run executable post_tool_use hooks and return stdout (fail-open)."""
+        hooks_dir = self.root / "hooks" / "post_tool_use"
+        scripts = await asyncio.to_thread(_list_executables, hooks_dir)
+        if not scripts:
+            return ""
+        raw = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
+        budget = min(self._timeout, _POST_TOOL_HOOK_TIMEOUT)
+        outputs: list[str] = []
+        for script in scripts:
+            try:
+                rc, out, err, timed_out = await _exec_hook_script(
+                    script, raw, budget
+                )
+            except OSError as exc:
+                logger.warning(
+                    "post_tool_use %s: spawn error (%s)", script.name, exc
+                )
+                continue
+            if timed_out or rc != 0:
+                logger.warning(
+                    "post_tool_use %s: fail-open (rc=%s, err=%s)",
+                    script.name,
+                    rc,
+                    err[:120],
+                )
+            if out:
+                outputs.append(out)
+        return "\n".join(outputs)
+
     async def run_lifecycle_hook(
-        self, event_name: str, payload: Mapping[str, Any]
+        self,
+        event_name: str,
+        payload: Mapping[str, Any],
+        *,
+        max_seconds: float | None = None,
     ) -> list[str]:
         """Run turn_start/turn_end/daemon_up/daemon_down hooks (fail-open)."""
         hooks_dir = self.root / "hooks" / event_name
@@ -195,11 +230,16 @@ class FilesystemExtensionEngine:
         raw = json.dumps(
             {"event": event_name, **dict(payload)}, ensure_ascii=False
         ).encode("utf-8")
+        budget = (
+            self._timeout
+            if max_seconds is None
+            else min(self._timeout, max_seconds)
+        )
         warnings: list[str] = []
         for script in scripts:
             try:
                 rc, _, err, timed_out = await _exec_hook_script(
-                    script, raw, self._timeout
+                    script, raw, budget
                 )
             except OSError as exc:
                 warnings.append(f"{script.name}: {exc}")
@@ -227,7 +267,16 @@ class FilesystemExtensionEngine:
                 logger.warning("pre_tool_use %s: %s", tool_name, warning)
             return res.allowed, res.reason
 
+        async def _turn_end_hook(payload: Mapping[str, Any]) -> None:
+            warnings = await self.run_lifecycle_hook(
+                "turn_end", payload, max_seconds=_POST_TOOL_HOOK_TIMEOUT
+            )
+            for warning in warnings:
+                logger.warning("turn_end: %s", warning)
+
         runtime.set_pre_tool_hook(_hook)
+        runtime.set_post_tool_hook(self.run_post_tool_use)
+        runtime.set_turn_end_hook(_turn_end_hook)
 
     def discover_tools_sync(self) -> list[tuple[ToolSpec, Path]]:
         """Discover executable custom tools under extensions/tools/<name>/."""
