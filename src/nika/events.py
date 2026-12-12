@@ -35,6 +35,7 @@ from .workspace_browser import (
 _SUBSCRIBER_QUEUE_MAX = 256
 _SSE_REPLAY_PAGE_SIZE = 200
 _BRIDGE_BATCH_MAX = 128
+_BRIDGE_QUEUE_MAX = 4096
 _DELTA_FLUSH_INTERVAL_S = 0.05
 _DELTA_BATCH_MAX = 64
 _DELTA_BYTES_MAX = 32 * 1024
@@ -387,8 +388,10 @@ class UnifiedPreviewBridge:
         self._close_signalled = asyncio.Event()
         self._queue: asyncio.Queue[
             tuple[OutputEventKind, dict[str, Any]] | None
-        ] = asyncio.Queue()
+        ] = asyncio.Queue(maxsize=_BRIDGE_QUEUE_MAX)
         self._drainer: asyncio.Task[None] | None = None
+        self._closing = False
+        self._close_sentinel_queued = False
 
     def set_context_config(
         self,
@@ -467,11 +470,86 @@ class UnifiedPreviewBridge:
             return
         if self._drainer is None:
             self._drainer = asyncio.create_task(self._drain())
-        self._queue.put_nowait((kind, payload))
+        if self._queue.full():
+            self._coalesce_into_full_queue(kind, payload)
+        else:
+            self._queue.put_nowait((kind, payload))
+        self._arm_close_sentinel()
+
+    async def _put_when_drained(
+        self, kind: OutputEventKind, payload: dict[str, Any]
+    ) -> None:
+        await self._queue.put((kind, payload))
+        self._arm_close_sentinel()
+
+    @staticmethod
+    def _merge_delta_payload(
+        prev: Mapping[str, Any], nxt: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        merged = dict(prev)
+        merged["delta"] = str(prev.get("delta", "")) + str(
+            nxt.get("delta", "")
+        )
+        if "ttft_ms" in nxt and "ttft_ms" not in merged:
+            merged["ttft_ms"] = nxt["ttft_ms"]
+        return merged
+
+    def _coalesce_into_full_queue(
+        self, kind: OutputEventKind, payload: dict[str, Any]
+    ) -> None:
+        """Bound memory under SQLite stalls by merging adjacent text deltas."""
+        drained: list[tuple[OutputEventKind, dict[str, Any]] | None] = []
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            # Paired with the re-enqueue of each surviving item below.
+            self._queue.task_done()
+            drained.append(item)
+        merged_any = False
+        out: list[tuple[OutputEventKind, dict[str, Any]] | None] = []
+        for item in drained:
+            prev = out[-1] if out else None
+            if (
+                prev is not None
+                and item is not None
+                and prev[0] == "text_delta"
+                and item[0] == "text_delta"
+                and prev[1].get("step") == item[1].get("step")
+            ):
+                out[-1] = (
+                    "text_delta",
+                    self._merge_delta_payload(prev[1], item[1]),
+                )
+                merged_any = True
+            else:
+                out.append(item)
+        for item in out:
+            self._queue.put_nowait(item)
+        if merged_any or not self._queue.full():
+            self._queue.put_nowait((kind, payload))
+        else:
+            # Pathological all-barrier burst: FIFO async backpressure.
+            self._loop.create_task(self._put_when_drained(kind, payload))
+
+    def _arm_close_sentinel(self) -> None:
+        if (
+            not self._closing
+            or self._close_sentinel_queued
+            or self._drainer is None
+            or self._drainer.done()
+        ):
+            return
+        try:
+            self._queue.put_nowait(None)
+            self._close_sentinel_queued = True
+        except asyncio.QueueFull:
+            pass
 
     def _signal_close(self) -> None:
-        if self._drainer is not None:
-            self._queue.put_nowait(None)
+        self._closing = True
+        self._arm_close_sentinel()
         self._close_signalled.set()
 
     def _pop_ready_batch(
@@ -528,8 +606,11 @@ class UnifiedPreviewBridge:
         if stop or any(kind != "text_delta" for kind, _ in batch):
             return stop
         now = self._loop.time()
-        if now - last_delta_at >= _DELTA_FLUSH_INTERVAL_S:
-            # Idle fast path: persist immediately to preserve TTFT.
+        if (
+            now - last_delta_at >= _DELTA_FLUSH_INTERVAL_S
+            or self._queue.full()
+        ):
+            # Idle fast path (or full-queue relief): persist immediately.
             return False
         nbytes = sum(self._delta_nbytes(payload) for _, payload in batch)
         deadline = now + _DELTA_FLUSH_INTERVAL_S
@@ -552,13 +633,23 @@ class UnifiedPreviewBridge:
             nbytes += self._delta_nbytes(nxt[1])
         return False
 
-    def _discard_unconsumed(self) -> None:
+    async def _flush_unconsumed(self) -> None:
+        pending: list[tuple[OutputEventKind, Mapping[str, Any]]] = []
+        popped = 0
         while True:
             try:
-                self._queue.get_nowait()
+                item = self._queue.get_nowait()
             except asyncio.QueueEmpty:
-                return
-            self._queue.task_done()
+                break
+            popped += 1
+            if item is not None:
+                pending.append(item)
+        try:
+            if pending:
+                await asyncio.shield(self._emit_batch_safely(pending))
+        finally:
+            for _ in range(popped):
+                self._queue.task_done()
 
     async def _drain(self) -> None:
         last_delta_at = 0.0
@@ -572,19 +663,28 @@ class UnifiedPreviewBridge:
                         self._queue.task_done()
                         return
                     batch.append(first)
-                    stop = await self._collect_batch(batch, last_delta_at)
+                    try:
+                        stop = await self._collect_batch(batch, last_delta_at)
+                    except asyncio.CancelledError:
+                        # Hard cancel during the coalesce window: persist the
+                        # dequeued tail best-effort before unwinding.
+                        await asyncio.shield(self._emit_batch_safely(batch))
+                        raise
                     if any(kind != "text_delta" for kind, _ in batch):
                         last_delta_at = 0.0
                     else:
                         last_delta_at = self._loop.time()
                     await self._emit_batch_safely(batch)
                 finally:
+                    # +1 balances the None stop sentinel popped by
+                    # _collect_batch/_pop_ready_batch but not added to batch.
                     for _ in range(len(batch) + (1 if stop else 0)):
                         self._queue.task_done()
+                    self._arm_close_sentinel()
                 if stop:
                     return
         finally:
-            self._discard_unconsumed()
+            await self._flush_unconsumed()
 
     async def _wait_pending_deltas(self) -> None:
         drainer = self._drainer

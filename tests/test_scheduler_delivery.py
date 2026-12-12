@@ -3506,3 +3506,64 @@ async def test_watch_feishu_push_timeout_degrades_to_web_final(
         assert len(finals) == 1
         assert finals[0].payload["text"].strip()
         assert "飞书推送暂时失败" in finals[0].payload["text"]
+
+
+async def test_turn_crash_flushes_tail_deltas_before_error_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #90 R1 P2: crash path must flush bridge before emitting error."""
+    from nextloop import PreviewEvent, PreviewKind
+
+    from nika.events import UnifiedPreviewBridge
+
+    async with _round10b_stack(tmp_path) as st:
+        task = await _round10b_ingress(st.ledger)
+
+        async def _crash_with_deltas(ctx: Any) -> TurnOutcome:
+            bridge = ctx.preview
+            assert isinstance(bridge, UnifiedPreviewBridge)
+            bridge.publish(
+                PreviewEvent(
+                    stream_id="s",
+                    seq=1,
+                    session_id=ctx.session_id,
+                    turn=1,
+                    step=1,
+                    attempt=1,
+                    kind=PreviewKind.DELTA,
+                    delta={"channel": "content", "delta": "warmup|"},
+                )
+            )
+            await asyncio.sleep(0.005)
+            for i in range(50):
+                bridge.publish(
+                    PreviewEvent(
+                        stream_id="s",
+                        seq=2 + i,
+                        session_id=ctx.session_id,
+                        turn=1,
+                        step=1,
+                        attempt=1,
+                        kind=PreviewKind.DELTA,
+                        delta={"channel": "content", "delta": f"tail{i}|"},
+                    )
+                )
+            await asyncio.sleep(0.005)
+            raise RuntimeError("provider exploded mid-stream")
+
+        monkeypatch.setattr(st.sched._loop, "run", _crash_with_deltas)
+        with pytest.raises(RuntimeError, match="provider exploded"):
+            await st.sched._run_task(task, None)
+
+        events = await st.ledger.list_output_events(
+            task.thread_key, limit=200
+        )
+        errors = [e for e in events if e.kind == "error"]
+        deltas = [e for e in events if e.kind == "text_delta"]
+        assert len(errors) == 1
+        assert len(deltas) == 51
+        assert max(e.seq for e in deltas) < errors[0].seq, (
+            "tail deltas landed after terminal error event"
+        )
+        joined = "".join(str(e.payload["delta"]) for e in deltas)
+        assert joined == "warmup|" + "".join(f"tail{i}|" for i in range(50))
