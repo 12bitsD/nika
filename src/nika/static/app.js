@@ -18,6 +18,7 @@ import { FindBar } from './find_bar.js';
 import { hydrateIcons, setIconText } from './icons.js';
 import { ModelSettingsController, switchSettingsTab } from './model_settings.js';
 import { NotificationController } from './notifications.js';
+import { threadStore } from './thread_store.js';
 import { UnreadController } from './unread.js';
 import { SkillSettingsController } from './skill_settings.js';
 import { SlashSkillCatalog, isSlashQuery } from './slash_skills.js';
@@ -294,6 +295,21 @@ class NikaApp {
       win: this.win,
       getCurrentThread: () => this.nav?.curThread || '',
       onOpenThread: (tk) => this.nav?.navigate(tk),
+      onGlobalSnapshot: (snap) => {
+        const { epochChanged } = threadStore.applyGlobalSnapshot(snap);
+        if (epochChanged) {
+          void this.nav?.refresh();
+          void this.nav?.reloadCurrent?.();
+        }
+      },
+      onGlobalEvent: (ev) => {
+        const tk = ev?.thread_key || '';
+        if (tk) {
+          threadStore.applySseEvent(tk, ev, {
+            row: this.model?.byKey?.get?.(tk),
+          });
+        }
+      },
     });
     this.unread = new UnreadController({
       doc: this.doc,

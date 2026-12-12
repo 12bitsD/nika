@@ -358,11 +358,15 @@ export class NotificationController {
     win,
     getCurrentThread,
     onOpenThread,
+    onGlobalSnapshot = null,
+    onGlobalEvent = null,
   }) {
     this.doc = doc;
     this.win = win;
     this.getCurrentThread = getCurrentThread;
     this.onOpenThread = onOpenThread;
+    this.onGlobalSnapshot = onGlobalSnapshot;
+    this.onGlobalEvent = onGlobalEvent;
     this.state = createNotifyState();
     this.cursor = 0;
     this.lockRole = 'NONE';
@@ -674,6 +678,7 @@ export class NotificationController {
     }
     this.state = applyActivitySnapshot(this.state, snap);
     this.cursor = Math.max(this.cursor, this.state.cursor);
+    this.onGlobalSnapshot?.(snap);
     this.renderChrome();
     if (broadcast) {
       const tasks = (snap?.tasks || []).slice(0, 200).map((t) => ({
@@ -684,6 +689,7 @@ export class NotificationController {
       }));
       this.bc?.postMessage?.({
         type: 'snapshot',
+        epoch: String(snap?.epoch || ''),
         cursor: snapCursor,
         tasks,
       });
@@ -720,6 +726,7 @@ export class NotificationController {
     const { state, intents } = reduceNotifyEvent(this.state, ev);
     this.state = state;
     this.cursor = Math.max(this.cursor, state.cursor);
+    this.onGlobalEvent?.(ev, asLeader);
     if (asLeader && dispatchable && intents.length > 0) {
       // Persist cursor synchronously BEFORE constructing any Notification.
       this.writeStoredSeq(state.cursor);

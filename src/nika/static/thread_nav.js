@@ -5,24 +5,15 @@ import { viewScrollKey } from './scroll_state.js';
 import {
   IDS,
   STORAGE_KEYS,
-  applyThreadActivityPayload,
-  mergeSlimActivityRow,
   threadActivity,
   threadApiUrl,
   writeText,
 } from './store.js';
+import { threadStore } from './thread_store.js';
 
 const ACTIVITY_ACTIVE_MS = 4000;
 const ACTIVITY_IDLE_MS = 15000;
 const ACTIVITY_SSE_DEBOUNCE_MS = 350;
-const ACTIVITY_KEYS = [
-  'activity_state',
-  'running_count',
-  'queued_count',
-  'waiting_count',
-  'has_waiting',
-  'running_specs',
-];
 
 export class ThreadNavigator {
   constructor(initialThread, deps) {
@@ -73,6 +64,7 @@ export class ThreadNavigator {
   async refresh(query, { resetOrder = false } = {}) {
     const { model, api, palette } = this.deps;
     const seq = ++this.refreshSeq;
+    const startStamp = threadStore.stamp;
     const gRev = model.groupRevision || 0;
     this.needsGroupRefresh = false;
     const term = String(query ?? this.currentSearchQuery()).trim();
@@ -89,7 +81,15 @@ export class ThreadNavigator {
       if (groupChanged) {
         this.needsGroupRefresh = true;
       }
-      const incoming = d.threads || [];
+      const mergedThreads = threadStore.mergeThreads(d, {
+        rows: model.byKey?.values?.(),
+        startStamp,
+        preserveMissing: !term && !model.sourceFilter && !model.showArchived,
+      });
+      if (mergedThreads.dropped) {
+        return;
+      }
+      const incoming = mergedThreads.threads;
       if (
         !term &&
         !model.sourceFilter &&
@@ -193,11 +193,15 @@ export class ThreadNavigator {
     void this.refreshActivity();
   }
 
-  applySseActivity(tk, detail) {
-    const row = this.deps.model.byKey.get(tk);
+  applySseActivity(tk, detail, seq = 0) {
+    const row = this.deps.model.byKey?.get?.(tk);
     this.sseActivitySeq += 1;
     this.threadSseStamp.set(tk, this.sseActivitySeq);
-    const changed = applyThreadActivityPayload(row, detail);
+    const accepted = threadStore.applySseActivity(tk, detail, { seq, row });
+    if (!accepted) {
+      return;
+    }
+    const changed = threadStore.lastActivityChanged;
     if (changed) {
       if (tk === this.curThread) {
         this.syncRunningUi(this.deps.feed.activeTasks.size > 0, '');
@@ -209,9 +213,10 @@ export class ThreadNavigator {
     this.scheduleActivitySync();
   }
 
-  noteSseLifecycle(tk) {
+  noteSseLifecycle(tk, seq = 0) {
     this.sseActivitySeq += 1;
     this.threadSseStamp.set(tk, this.sseActivitySeq);
+    threadStore.noteLifecycle(tk, seq);
     this.scheduleActivityRefreshSoon();
   }
 
@@ -256,7 +261,7 @@ export class ThreadNavigator {
     }
     this.activityInFlight = true;
     const seq = ++this.activitySeq;
-    const startStamp = this.sseActivitySeq;
+    const startStamp = threadStore.stamp;
     const base = this.threadsUrl(this.currentSearchQuery());
     const url = base + (base.includes('?') ? '&' : '?') + 'fields=activity';
     try {
@@ -268,33 +273,17 @@ export class ThreadNavigator {
       if (seq !== this.activitySeq || this.isDocHidden()) {
         return;
       }
-      let changed = false;
-      const activity = d?.activity || {};
-      for (const [tk, row] of model.byKey) {
-        if (!row) {
-          continue;
-        }
-        const localStamp = this.threadSseStamp.get(tk) || 0;
-        if (localStamp > startStamp) {
-          continue;
-        }
-        const act = activity[tk];
-        if (act) {
-          if (mergeSlimActivityRow(row, act)) {
-            changed = true;
-          }
-        } else if (row.activity_state && row.activity_state !== 'idle') {
-          const cleared = mergeSlimActivityRow(row, {
-            activity_state: 'idle',
-            running_count: 0,
-            queued_count: 0,
-            waiting_count: 0,
-            has_waiting: false,
-            running_specs: [],
-            active_task_id: null,
-          });
-          changed = changed || cleared;
-        }
+      const merged = threadStore.mergeSlimActivity(d, {
+        rows: model.byKey.values(),
+        startStamp,
+      });
+      if (merged.dropped) {
+        return;
+      }
+      let changed = merged.changed.size > 0;
+      if (merged.epochChanged) {
+        void this.refresh();
+        void this.reloadCurrent();
       }
       const derivedGroups = new Map();
       for (const row of model.byKey.values()) {
@@ -548,12 +537,11 @@ export class ThreadNavigator {
       );
       return;
     }
+    const row = model.byKey.get(tk);
+    threadStore.applyTitle(tk, data, { row });
     model.setCustomTitle(tk, data.custom_title || '');
-    if (data.title) {
-      const row = model.byKey.get(tk);
-      if (row) {
-        row.title = data.title;
-      }
+    if (data.title && row) {
+      row.title = data.title;
     }
     this.syncTitlebar();
   }
@@ -1050,6 +1038,7 @@ export class ThreadNavigator {
       lastReadSeq: Number(data.last_read_seq) || 0,
       onLoadEarlier: (tid) => this.loadEarlier(tid),
       preserveScroll: true,
+      historicalOnly: true,
     });
     if (snap) {
       scroller.restoreAnchor(snap);
@@ -1067,22 +1056,72 @@ export class ThreadNavigator {
 
   sessionHandlers() {
     const { doc, feed, session, agentBar } = this.deps;
+    const tk = this.curThread;
+    const baseGen = threadStore.localGen(tk);
+    const baseSeq = threadStore.threadSeq(tk);
+    const baseStamp = threadStore.threadStamp(tk);
+    const startStamp = threadStore.stamp;
     return {
       onHistory: (data) => {
         this.deps.onHistory?.(data);
-        if (data?.thread_activity) {
-          this.applySseActivity(this.curThread, data.thread_activity);
+        const epChanged = Boolean(
+          data?.epoch
+          && threadStore.epoch
+          && data.epoch !== threadStore.epoch
+          && !threadStore.retiredEpochs.has(data.epoch),
+        );
+        const histSeq = Number(data?.activity_seq ?? data?.latest_seq) || 0;
+        const hasNewerLive = !epChanged && (
+          threadStore.localGen(tk) !== baseGen
+          || threadStore.threadStamp(tk) > baseStamp
+          || threadStore.threadSeq(tk) > Math.max(baseSeq, histSeq)
+        );
+        const merged = threadStore.mergeHistoryActivity(tk, data, {
+          row: this.deps.model.byKey?.get?.(tk),
+          startStamp: hasNewerLive ? -1 : startStamp,
+        });
+        if (merged.dropped) {
+          return;
+        }
+        if (data?.thread_activity && merged.applied) {
+          if (tk === this.curThread) {
+            this.syncRunningUi(this.deps.feed.activeTasks.size > 0, '');
+          }
+          if (!this.deps.sidebar?.dragTk) {
+            this.renderLists();
+          }
         }
         feed?.setConnectionNotice?.('');
-        feed.reset();
         this.deps.onExecutionMode?.(data.execution_mode || 'normal');
-        if (agentBar) {
-          agentBar.load(data);
-          void this.refreshAgents(this.curThread, agentBar.lifecycleSeq || 0);
-        }
         session.noteSeq(data.latest_seq || 0);
         for (const ev of data.events || []) {
           session.noteSeq(ev.seq);
+        }
+        if (hasNewerLive) {
+          // Optimistic send or live SSE arrived while /history was in flight:
+          // backfill older turns without wiping optimistic/live state.
+          if (agentBar) {
+            if (agentBar.threadKey !== tk) {
+              agentBar.load(data);
+            } else if (Array.isArray(data.agents)) {
+              agentBar.applyAgentsSnapshot(data.agents, histSeq);
+            }
+            void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
+          }
+          feed.applyHistory(data.turns || [], data.events || [], {
+            hasMoreTurns: Boolean(data.has_more_turns),
+            lastReadSeq: Number(data.last_read_seq) || 0,
+            onLoadEarlier: (tid) => this.loadEarlier(tid),
+            preserveScroll: true,
+            historicalOnly: true,
+            backfillOpen: true,
+          });
+          return;
+        }
+        feed.reset();
+        if (agentBar) {
+          agentBar.load(data);
+          void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
         }
         feed.applyHistory(data.turns, data.events, {
           hasMoreTurns: Boolean(data.has_more_turns),
@@ -1091,20 +1130,23 @@ export class ThreadNavigator {
         });
       },
       onEvent: (ev) => {
+        const evTk = ev.thread_key || this.curThread;
+        threadStore.applySseEvent(evTk, ev, {
+          row: this.deps.model.byKey?.get?.(evTk),
+        });
         if (ev.kind === 'state_sync' && ev.payload?.execution_mode) {
           this.deps.onExecutionMode?.(ev.payload.execution_mode);
         }
         if (ev.kind === 'title_updated') {
-          const tk = ev.thread_key || this.curThread;
-          const row = this.deps.model.byKey.get(tk);
+          const row = this.deps.model.byKey.get(evTk);
           this.deps.model.setCustomTitle(
-            tk,
+            evTk,
             ev.payload?.custom_title || '',
           );
           if (row && ev.payload?.title) {
             row.title = ev.payload.title;
           }
-          this.deps.sidebar?.updateThreadTitle?.(tk);
+          this.deps.sidebar?.updateThreadTitle?.(evTk);
           this.syncTitlebar();
           return;
         }
@@ -1115,7 +1157,7 @@ export class ThreadNavigator {
         this.deps.onEvent?.(ev);
         const p = ev.payload || {};
         if (p.thread_activity) {
-          this.applySseActivity(this.curThread, p.thread_activity);
+          this.applySseActivity(this.curThread, p.thread_activity, ev.seq);
         } else if (
           ev.kind === 'task_started' ||
           ev.kind === 'final' ||
@@ -1126,7 +1168,7 @@ export class ThreadNavigator {
             p.state !== 'switched' &&
             p.state !== 'notice')
         ) {
-          this.noteSseLifecycle(this.curThread);
+          this.noteSseLifecycle(this.curThread, ev.seq);
         }
         this.deps.onUnreadEvent?.(this.curThread, ev, feed);
       },
@@ -1211,6 +1253,14 @@ export class ThreadNavigator {
     composer.activateThread(tk);
     this.pruneAbandonedGroupThread(prevTk, tk);
     return session.open(tk, this.sessionHandlers());
+  }
+
+  reloadCurrent() {
+    const tk = this.curThread;
+    if (!tk || !this.deps.session) {
+      return Promise.resolve();
+    }
+    return this.deps.session.open(tk, this.sessionHandlers());
   }
 
   newSession() {

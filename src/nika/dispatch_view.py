@@ -350,9 +350,15 @@ async def build_card_agents(
     *,
     focus: str = "main",
     hidden_specialists: frozenset[str] = frozenset(),
+    prefetched_card_agents: Sequence[Any] | None = None,
+    prefetched_queues: Mapping[str, Sequence[Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Snapshot card specialists enriched with global queue presence."""
-    card_agents = await ledger.get_card_agents(tk)
+    card_agents = (
+        list(prefetched_card_agents)
+        if prefetched_card_agents is not None
+        else await ledger.get_card_agents(tk)
+    )
     worker_specs = sorted(
         {
             str(t.specialist)
@@ -361,13 +367,18 @@ async def build_card_agents(
             and not _is_hidden_spec(str(t.specialist), hidden_specialists)
         }
     )
-    snapshots = (
-        await ledger.list_team_queue_snapshots(
-            worker_specs, limit=_AGENT_QUEUE_LIMIT
+    if prefetched_queues is not None and all(
+        s in prefetched_queues for s in worker_specs
+    ):
+        snapshots = prefetched_queues
+    else:
+        snapshots = (
+            await ledger.list_team_queue_snapshots(
+                worker_specs, limit=_AGENT_QUEUE_LIMIT
+            )
+            if worker_specs
+            else {}
         )
-        if worker_specs
-        else {}
-    )
     return _merge_card_agents(
         card_agents,
         snapshots,
@@ -412,9 +423,15 @@ async def build_dispatch_board(
     include_started_at: bool = True,
     focus: str = "main",
     include_agents: bool = False,
+    prefetched_open_tasks: Sequence[Any] | None = None,
+    prefetched_card_agents: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Snapshot open worker dispatches with global per-specialist queue ranks."""
-    open_tasks = await ledger.list_open_card_tasks(thread_key)
+    open_tasks = (
+        tuple(prefetched_open_tasks)
+        if prefetched_open_tasks is not None
+        else await ledger.list_open_card_tasks(thread_key)
+    )
     running = 0
     queued = 0
     waiting = 0
@@ -441,7 +458,13 @@ async def build_dispatch_board(
             worker_specs.add(spec)
 
     card_agents = (
-        await ledger.get_card_agents(thread_key) if include_agents else ()
+        (
+            list(prefetched_card_agents)
+            if prefetched_card_agents is not None
+            else await ledger.get_card_agents(thread_key)
+        )
+        if include_agents
+        else ()
     )
     if include_agents:
         for t in card_agents:
