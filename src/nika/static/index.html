@@ -365,6 +365,17 @@ try {
       <button type="button" id="settingsTabSkills" class="settings-tab" role="tab" aria-selected="false">技能</button>
     </div>
     <div id="modelCfgBody" class="model-cfg-body">
+    <div class="model-cfg-form" id="dreamingModelCard">
+      <div class="model-cfg-row-head">
+        <span class="field-label">记忆整理模型 (Memory / Dreaming)</span>
+        <span id="dreamingModelCurrent" class="muted"></span>
+      </div>
+      <div class="model-cfg-row-head">
+        <select id="dreamingModelSelect" class="text-input" style="flex:1; min-width:0" aria-label="记忆整理模型"></select>
+        <button type="button" id="dreamingModelSaveBtn" class="primary-btn sm">保存</button>
+      </div>
+      <div class="muted">用于后台提炼、合并与体检长期记忆；保存后下一轮自动生效，无需重启</div>
+    </div>
     <div class="model-cfg-form">
       <div class="model-cfg-row-head">
         <span class="field-label">新增 / 编辑模型别名</span>

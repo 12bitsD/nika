@@ -1344,6 +1344,7 @@ class NikaScheduler:
         frozen_sys = self._prefixes.assemble(
             session_id=task.session_id,
             base_system_prompt=pack.loop_config.system_prompt,
+            specialist=str(task.specialist),
         )
         loop_cfg = _with_provider_context_window(
             replace(pack.loop_config, system_prompt=frozen_sys),

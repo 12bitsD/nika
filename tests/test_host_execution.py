@@ -526,20 +526,28 @@ async def test_kv_cache_prefix_freeze_and_role_isolation(
         assert (
             "[RuntimeContext: role=main | source=web]" in provider.user_texts[0]
         )
+        unchanged_sys = sched._prefixes.assemble(
+            session_id=dec.task.session_id,
+            base_system_prompt="fallback",
+        )
+        assert (
+            hashlib.sha256(unchanged_sys.encode("utf-8")).hexdigest()
+            == provider.system_hashes[0]
+        )
         (mem / "MEMORY.md").write_text(
             "# Memory v2\n- updated\n", encoding="utf-8"
         )
         (mem / "roles" / "main.md").write_text(
             "# Main Role v2\n", encoding="utf-8"
         )
-        same_sys = sched._prefixes.assemble(
+        refreshed_sys = sched._prefixes.assemble(
             session_id=dec.task.session_id,
             base_system_prompt="fallback",
         )
-        assert (
-            hashlib.sha256(same_sys.encode("utf-8")).hexdigest()
-            == provider.system_hashes[0]
-        )
+        # V2: unchanged memory keeps byte-identical prefix; edited MEMORY.md
+        # refreshes on the next turn while legacy roles/ remains ignored.
+        assert "# Memory v2" in refreshed_sys
+        assert "Main Role v2" not in refreshed_sys
         await sched.ingest(
             IngressEnvelope(
                 event_id="web:kv_3",
