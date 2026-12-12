@@ -6,9 +6,12 @@ import {
   applyThreadActivityPayload,
   mergeSlimActivityRow,
 } from './store.js';
+import { TERMINAL_TASK_STATUS_SET } from './task_status.js';
 
+// RunLatch also treats the state_sync pseudo-state 'stopped' as settled.
 export const TERMINAL_RUN_STATUSES = new Set([
-  'done', 'failed', 'interrupted', 'stopped', 'blocked',
+  ...TERMINAL_TASK_STATUS_SET,
+  'stopped',
 ]);
 
 const MAX_RUN_LATCHES = 64;

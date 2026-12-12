@@ -360,10 +360,15 @@ async def _collect_comm_artifacts(
     marks: Mapping[str, float] | None = None,
     wall_seconds: float = 0.0,
 ) -> ExecutionArtifacts:
-    all_tasks = [
-        *(await ledger.list_settled_tasks()),
-        *(await ledger.list_unfinished_tasks()),
+    settled = await ledger.list_settled_tasks()
+    unfinished = await ledger.list_unfinished_tasks()
+    known_ids = {t.task_id for t in (*settled, *unfinished)}
+    waiting = [
+        t
+        for t in await ledger.list_waiting_approval_tasks()
+        if t.task_id not in known_ids
     ]
+    all_tasks = [*settled, *unfinished, *waiting]
     non_consult = [
         t
         for t in all_tasks

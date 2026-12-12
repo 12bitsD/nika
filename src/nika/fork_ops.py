@@ -44,7 +44,14 @@ from nextloop.events.pending import pending_inputs
 from nextloop.events.project import _require_paired_tool_intents
 
 from .attachments import AttachmentStore
-from .contracts import AttachmentRef, OutputEvent, TaskKind, TaskStatus
+from .contracts import (
+    TASK_OPEN_STATUSES,
+    TASK_TERMINAL_STATUSES,
+    AttachmentRef,
+    OutputEvent,
+    TaskKind,
+    TaskStatus,
+)
 from .db import NikaLedger
 from .history_view import (
     HISTORY_CACHE,
@@ -65,9 +72,7 @@ logger = logging.getLogger(__name__)
 _VISIBLE_KINDS = frozenset(
     {TaskKind.INGRESS, TaskKind.DISPATCH, TaskKind.CONSULT}
 )
-_TERMINAL_STATUSES = frozenset(
-    {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.INTERRUPTED}
-)
+_TERMINAL_STATUSES = TASK_TERMINAL_STATUSES
 _MAX_IDEMPOTENCY_KEY_CHARS = 200
 _PAGE_EVENT_ID_RE = re.compile(
     r"(\[(?:Tool result (?:page|preview)|Folded tool result): event_id=)"
@@ -1117,10 +1122,14 @@ def _check_fences(conn: sqlite3.Connection, plan: ForkPlan) -> None:
     if plan.require_idle and row["active_task_id"] is not None:
         raise ForkBusyError("thread_busy")
     if plan.exclude_anchor:
+        placeholders = ",".join("?" for _ in TASK_OPEN_STATUSES)
         open_task = conn.execute(
             "SELECT 1 FROM tasks WHERE thread_key = ? "
-            "AND status IN ('queued', 'running', 'need_decision') LIMIT 1",
-            (plan.source_thread_key,),
+            f"AND status IN ({placeholders}) LIMIT 1",
+            (
+                plan.source_thread_key,
+                *(st.value for st in sorted(TASK_OPEN_STATUSES, key=str)),
+            ),
         ).fetchone()
         if open_task is not None:
             raise ForkBusyError("thread_busy")

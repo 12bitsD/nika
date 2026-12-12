@@ -30,6 +30,10 @@ from nextloop import new_id, utc_now
 
 from .contracts import (
     QUEUE_TOMBSTONE_MARKERS,
+    TASK_EXECUTABLE_STATUSES,
+    TASK_OPEN_STATUSES,
+    TASK_TERMINAL_STATUSES,
+    TASK_WAITING_APPROVAL_STATUSES,
     IngressEnvelope,
     IngressSource,
     OutputEvent,
@@ -123,6 +127,11 @@ from .ledger_records import (
     truncate_thread_title,
 )
 from .models import UsageEvent
+from .progress import (
+    encode_waiting_approval,
+    fallback_waiting_approval_snapshot,
+    plan_brief_from_json,
+)
 from .search_index import (
     SEARCH_SCHEMA_SQL,
     clean_query,
@@ -149,7 +158,36 @@ _T = TypeVar("_T")
 
 logger = logging.getLogger(__name__)
 
-_WATCH_OPEN_TASK_STATUSES = ("queued", "running", "need_decision", "blocked")
+def _task_status_in(statuses: frozenset[TaskStatus]) -> str:
+    """Render a deterministic SQL IN-list from an authoritative set."""
+    return ", ".join(f"'{s.value}'" for s in TaskStatus if s in statuses)
+
+
+_EXECUTABLE_STATUS_IN = _task_status_in(TASK_EXECUTABLE_STATUSES)
+_OPEN_STATUS_IN = _task_status_in(TASK_OPEN_STATUSES)
+_WAITING_APPROVAL_STATUS_IN = _task_status_in(
+    TASK_WAITING_APPROVAL_STATUSES
+)
+_TERMINAL_STATUS_IN = _task_status_in(TASK_TERMINAL_STATUSES)
+
+# Product policy exceptions (see P2-S2 FSM contract §1.1):
+# 1. A blocked/need_decision latest run still suspends the Watch itself,
+#    but only TASK_OPEN_STATUSES hold an active lease.
+_WATCH_OPEN_TASK_STATUSES: frozenset[TaskStatus] = TASK_OPEN_STATUSES
+_WATCH_SUSPENDED_STATUSES = TASK_OPEN_STATUSES | {TaskStatus.BLOCKED}
+_WATCH_SUSPENDED_STATUS_IN = _task_status_in(_WATCH_SUSPENDED_STATUSES)
+# 2. Read-only route check: need_decision/blocked decide START_NEW; a blocked
+#    row is never rewritten or revived as a side effect of routing.
+_ROUTE_DECISION_OR_BLOCKED = TASK_WAITING_APPROVAL_STATUSES | {
+    TaskStatus.BLOCKED
+}
+_ROUTE_DECISION_OR_BLOCKED_IN = _task_status_in(_ROUTE_DECISION_OR_BLOCKED)
+# 3. Detached children still wake main on done / need_decision / blocked.
+_DETACHED_WAKE_STATUSES = frozenset(
+    {TaskStatus.DONE, TaskStatus.NEED_DECISION, TaskStatus.BLOCKED}
+)
+_DETACHED_WAKE_STATUS_IN = _task_status_in(_DETACHED_WAKE_STATUSES)
+
 _WATCH_LEASE_SECONDS = 1800
 _WATCH_REASON_CAP = 20
 _WATCH_NOTE_CAP = 50
@@ -204,7 +242,8 @@ _TASKS_TABLE_BODY = """(
     plan_taint      INTEGER NOT NULL DEFAULT 0,
     plan_json       TEXT NOT NULL DEFAULT '',
     stop_reason     TEXT NOT NULL DEFAULT '',
-    granted_approval_scope TEXT NOT NULL DEFAULT ''
+    granted_approval_scope TEXT NOT NULL DEFAULT '',
+    waiting_approval_json TEXT NOT NULL DEFAULT ''
 )"""
 
 _THREAD_GROUPS_TABLE_SQL = """
@@ -581,7 +620,7 @@ _LATEST_CARD_AGENT_SQL = (
 )
 _ACTIVE_SESSION_TASK_SQL = (
     "SELECT * FROM tasks WHERE session_id = ? "
-    "AND status IN ('running', 'queued') "
+    f"AND status IN ({_EXECUTABLE_STATUS_IN}) "
     "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, "
     "created_at ASC, rowid ASC LIMIT 1"
 )
@@ -589,7 +628,7 @@ _NO_OPEN_CARD_TASKS_SQL = (
     "NOT EXISTS (SELECT 1 FROM tasks open_t "
     "WHERE open_t.thread_key = threads.thread_key "
     "AND open_t.kind != 'consult' "
-    "AND open_t.status IN ('queued', 'running', 'need_decision', 'blocked'))"
+    f"AND open_t.status IN ({_OPEN_STATUS_IN}))"
 )
 
 
@@ -684,7 +723,8 @@ _QUEUE_ORDER_SQL = (
 _PICKED_SPECIALIST_CTE = (
     "WITH picked AS (SELECT t.rowid AS rid FROM tasks t "
     "WHERE t.specialist = ? AND t.kind != 'consult' "
-    f"AND t.status IN ('running', 'queued') ORDER BY {_QUEUE_ORDER_SQL} LIMIT ?) "
+    f"AND t.status IN ({_EXECUTABLE_STATUS_IN}) "
+    f"ORDER BY {_QUEUE_ORDER_SQL} LIMIT ?) "
 )
 
 
@@ -1222,6 +1262,17 @@ class NikaLedger:
             "ON control_receipts(thread_key, created_at DESC)"
         )
 
+    def _migrate_v16_locked(self) -> None:
+        task_cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(tasks)")
+        }
+        if task_cols and "waiting_approval_json" not in task_cols:
+            self._conn.execute(
+                "ALTER TABLE tasks ADD COLUMN "
+                "waiting_approval_json TEXT NOT NULL DEFAULT ''"
+            )
+
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
@@ -1266,6 +1317,8 @@ class NikaLedger:
             self._migrate_v14_locked()
         if version < 15:
             self._migrate_v15_locked()
+        if version < 16:
+            self._migrate_v16_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -1287,6 +1340,8 @@ class NikaLedger:
             self._migrate_v14_locked()
         if version < 15:
             self._migrate_v15_locked()
+        if version < 16:
+            self._migrate_v16_locked()
         if version < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -1788,7 +1843,7 @@ class NikaLedger:
         return await self._run_write(
             lambda conn: conn.execute(
                 "UPDATE tasks SET granted_approval_scope = '' "
-                "WHERE status IN ('done', 'failed', 'interrupted') "
+                f"WHERE status IN ({_TERMINAL_STATUS_IN}) "
                 "AND granted_approval_scope != ''"
             ).rowcount
         )
@@ -1938,6 +1993,7 @@ class NikaLedger:
                 conn.execute(
                     "UPDATE tasks SET status = 'failed', "
                     "report_status = NULL, pending_approval_scope = '', "
+                    "waiting_approval_json = '', "
                     "granted_approval_scope = '', stop_reason = ?, "
                     "updated_at = ? WHERE task_id = ? "
                     "AND status = 'need_decision'",
@@ -1959,8 +2015,8 @@ class NikaLedger:
                 conn.execute(
                     "UPDATE tasks SET status = 'done', "
                     "report_status = NULL, pending_approval_scope = '', "
-                    "updated_at = ? WHERE task_id = ? "
-                    "AND status = 'need_decision'",
+                    "waiting_approval_json = '', updated_at = ? "
+                    "WHERE task_id = ? AND status = 'need_decision'",
                     (now, approval_task_id),
                 )
                 target = _decode_target(
@@ -2039,7 +2095,7 @@ class NikaLedger:
                     "SELECT t.* FROM tasks t JOIN ingress_events ie "
                     "ON ie.task_id = t.task_id WHERE t.thread_key = ? "
                     "AND ie.event_id LIKE 'resume:%' AND t.status IN ("
-                    "'queued', 'running', 'need_decision') "
+                    f"{_OPEN_STATUS_IN}) "
                     "ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1",
                     (thread_key,),
                 ).fetchone()
@@ -2053,7 +2109,8 @@ class NikaLedger:
                 return self._get_task_locked(str(seen["task_id"]))
             now = utc_now()
             conn.execute(
-                "UPDATE tasks SET status = 'failed', updated_at = ? "
+                "UPDATE tasks SET status = 'failed', "
+                "waiting_approval_json = '', updated_at = ? "
                 "WHERE task_id = ? AND status = 'interrupted'",
                 (now, row["task_id"]),
             )
@@ -2201,7 +2258,7 @@ class NikaLedger:
         sid = str(agent_row["session_id"])
         decision_row = self._conn.execute(
             "SELECT * FROM tasks WHERE thread_key = ? AND specialist = ? "
-            "AND status IN ('need_decision', 'blocked') "
+            f"AND status IN ({_ROUTE_DECISION_OR_BLOCKED_IN}) "
             "ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (envelope.thread_key, spec),
         ).fetchone()
@@ -2209,11 +2266,16 @@ class NikaLedger:
             _ACTIVE_SESSION_TASK_SQL, (sid,)
         ).fetchone()
         if envelope.send_mode == "queue":
+            # Read-only check: blocked rows decide START_NEW,
+            # never get rewritten.
+            agent_decision_or_blocked = (
+                str(agent_row["status"])
+                in {s.value for s in _ROUTE_DECISION_OR_BLOCKED}
+            )
             if (
                 decision_row is not None
                 or active_row is not None
-                or str(agent_row["status"])
-                in (TaskStatus.NEED_DECISION.value, TaskStatus.BLOCKED.value)
+                or agent_decision_or_blocked
             ):
                 created = self._insert_ingress_locked(
                     envelope,
@@ -2240,7 +2302,8 @@ class NikaLedger:
         if status == "need_decision":
             self._conn.execute(
                 "UPDATE tasks SET status = ?, report_status = NULL, "
-                "pending_approval_scope = '', updated_at = ? "
+                "pending_approval_scope = '', granted_approval_scope = '', "
+                "waiting_approval_json = '', updated_at = ? "
                 "WHERE task_id = ? AND status = 'need_decision'",
                 (TaskStatus.DONE.value, now, str(agent_row["task_id"])),
             )
@@ -2509,7 +2572,8 @@ class NikaLedger:
             "(EXISTS(SELECT 1 FROM tasks c "
             "WHERE c.thread_key = ? AND c.specialist = ? "
             "AND c.kind = 'dispatch' AND c.kind != 'consult' "
-            "AND c.async_wait = 1 AND c.status IN ('queued', 'running') "
+            "AND c.async_wait = 1 "
+            f"AND c.status IN ({_EXECUTABLE_STATUS_IN}) "
             "AND c.reply_delivered_at IS NULL) "
             "OR EXISTS(SELECT 1 FROM tasks c "
             "CROSS JOIN tasks r ON r.parent_task_id = c.task_id "
@@ -2517,7 +2581,7 @@ class NikaLedger:
             "WHERE c.thread_key = ? AND c.specialist = ? "
             "AND c.kind = 'dispatch' AND c.kind != 'consult' "
             "AND c.async_wait = 1 "
-            "AND r.status IN ('queued', 'running') "
+            f"AND r.status IN ({_EXECUTABLE_STATUS_IN}) "
             "AND r.task_id != ?)) AS open_detached_sibling"
         )
         params = (
@@ -2584,7 +2648,8 @@ class NikaLedger:
                 return None
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, summary = ?, "
-                "granted_approval_scope = '', updated_at = ? "
+                "granted_approval_scope = '', waiting_approval_json = '', "
+                "updated_at = ? "
                 "WHERE task_id = ? AND thread_key = ? AND specialist = ? "
                 "AND status = 'queued' AND kind = 'ingress'",
                 (
@@ -2623,7 +2688,8 @@ class NikaLedger:
         def _update(conn: sqlite3.Connection) -> TaskRecord | None:
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, summary = '', "
-                "granted_approval_scope = ?, updated_at = ? "
+                "granted_approval_scope = ?, waiting_approval_json = '', "
+                "updated_at = ? "
                 "WHERE task_id = ? AND thread_key = ? AND specialist = ? "
                 "AND status = ? AND kind = 'ingress' AND summary = ?",
                 (
@@ -2662,8 +2728,7 @@ class NikaLedger:
             "SELECT t.thread_key, t.specialist, t.status, "
             "th.group_id, th.archived_at "
             "FROM tasks t JOIN threads th ON th.thread_key = t.thread_key "
-            "WHERE t.status IN "
-            "('running', 'need_decision', 'queued') "
+            f"WHERE t.status IN ({_OPEN_STATUS_IN}) "
             "AND t.kind != 'consult' AND th.purged_at IS NULL"
         ).fetchall()
         running: dict[str, int] = {}
@@ -2705,14 +2770,18 @@ class NikaLedger:
         """Scan only open non-consult tasks via status index; derive card/group activity."""
         return await self._read_fast(self._read_open_activity_sync)
 
+    _OPEN_CARD_TASKS_SQL = (
+        "SELECT * FROM tasks WHERE thread_key = ? AND kind != 'consult' "
+        f"AND status IN ({_OPEN_STATUS_IN}) "
+        "ORDER BY created_at ASC, rowid ASC"
+    )
+
     async def list_open_card_tasks(
         self, thread_key: str
     ) -> tuple[TaskRecord, ...]:
         """Return all unfinished non-consult tasks on a task card."""
         return await self._query_tasks(
-            "SELECT * FROM tasks WHERE thread_key = ? AND kind != 'consult' "
-            "AND status IN ('queued', 'running', 'need_decision', 'blocked') "
-            "ORDER BY created_at ASC, rowid ASC",
+            self._OPEN_CARD_TASKS_SQL,
             (thread_key,),
         )
 
@@ -2731,13 +2800,11 @@ class NikaLedger:
                     "WITH RECURSIVE tree(task_id, is_root) AS ("
                     "  SELECT task_id, 1 FROM tasks "
                     "  WHERE thread_key = ? AND kind != 'consult' "
-                    "  AND status IN ("
-                    "    'queued', 'running', 'need_decision', 'blocked') "
+                    f"  AND status IN ({_OPEN_STATUS_IN}) "
                     "  UNION "
                     "  SELECT t.task_id, 0 FROM tasks t "
                     "  JOIN tree p ON t.parent_task_id = p.task_id "
-                    "  WHERE t.status IN ("
-                    "    'queued', 'running', 'need_decision', 'blocked')"
+                    f"  WHERE t.status IN ({_OPEN_STATUS_IN})"
                     ") SELECT t.*, MAX(tree.is_root) AS _is_root "
                     "FROM tasks t JOIN tree ON t.task_id = tree.task_id "
                     "GROUP BY t.task_id",
@@ -2754,7 +2821,7 @@ class NikaLedger:
                 conn.execute(
                     f"UPDATE tasks SET status = 'failed', "
                     "report_status = NULL, pending_approval_scope = '', "
-                    "granted_approval_scope = '', "
+                    "waiting_approval_json = '', granted_approval_scope = '', "
                     f"stop_reason = ?, updated_at = ? "
                     f"WHERE task_id IN ({ph})",
                     (STOP_REASON_PARENT_CANCEL, now, *ids),
@@ -2937,7 +3004,7 @@ class NikaLedger:
         """Return running task then queued tasks (human priority, then FIFO)."""
         sql = (
             "SELECT * FROM tasks WHERE specialist = ? AND kind != 'consult' "
-            "AND status IN ('running', 'queued') "
+            f"AND status IN ({_EXECUTABLE_STATUS_IN}) "
             "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, "
             "CASE WHEN kind = 'ingress' THEN 0 ELSE 1 END, "
             "created_at ASC, rowid ASC LIMIT ?"
@@ -2988,7 +3055,7 @@ class NikaLedger:
             f"{_QUEUE_ORDER_SQL}) AS rn "
             "FROM tasks t "
             f"WHERE t.specialist IN ({marks}) AND t.kind != 'consult' "
-            "AND t.status IN ('running', 'queued')"
+            f"AND t.status IN ({_EXECUTABLE_STATUS_IN})"
             ") "
             "SELECT r.rk_spec, t.task_id, t.session_id, t.parent_task_id, "
             "t.origin_call_id, t.thread_key, t.kind, t.specialist, t.status, "
@@ -3074,7 +3141,7 @@ class NikaLedger:
             row = conn.execute(
                 "SELECT * FROM tasks WHERE task_id = ? AND thread_key = ? "
                 "AND kind IN ('dispatch', 'consult') AND status IN ("
-                "'queued', 'running', 'need_decision', 'blocked')",
+                f"{_OPEN_STATUS_IN})",
                 (task_id, thread_key),
             ).fetchone()
             if row is None:
@@ -3086,8 +3153,7 @@ class NikaLedger:
                 "  UNION "
                 "  SELECT t.task_id, 0 FROM tasks t "
                 "  JOIN tree p ON t.parent_task_id = p.task_id "
-                "  WHERE t.status IN ("
-                "    'queued', 'running', 'need_decision', 'blocked')"
+                f"  WHERE t.status IN ({_OPEN_STATUS_IN})"
                 ") SELECT t.*, tree.is_root AS _is_root "
                 "FROM tasks t JOIN tree ON t.task_id = tree.task_id",
                 (task_id,),
@@ -3101,7 +3167,7 @@ class NikaLedger:
             conn.execute(
                 f"UPDATE tasks SET status = 'failed', "
                 "report_status = NULL, pending_approval_scope = '', "
-                "granted_approval_scope = '', "
+                "waiting_approval_json = '', granted_approval_scope = '', "
                 f"stop_reason = ?, updated_at = ? WHERE task_id IN ({ph})",
                 (STOP_REASON_PARENT_CANCEL, now, *ids),
             )
@@ -3134,7 +3200,8 @@ class NikaLedger:
         """Atomically cancel a still-queued task on thread_key."""
         return await self._run_write(
             lambda conn: conn.execute(
-                "UPDATE tasks SET status = ?, updated_at = ? "
+                "UPDATE tasks SET status = ?, waiting_approval_json = '', "
+                "updated_at = ? "
                 "WHERE task_id = ? AND thread_key = ? AND status = 'queued'",
                 (TaskStatus.FAILED.value, utc_now(), task_id, thread_key),
             ).rowcount
@@ -3177,7 +3244,8 @@ class NikaLedger:
             now = utc_now()
             try:
                 cur = conn.execute(
-                    "UPDATE tasks SET status = ?, updated_at = ? "
+                    "UPDATE tasks SET status = ?, "
+                    "waiting_approval_json = '', updated_at = ? "
                     "WHERE task_id = ? AND status = 'queued' "
                     "AND stop_reason = ''",
                     (TaskStatus.RUNNING.value, now, task_id),
@@ -3221,6 +3289,7 @@ class NikaLedger:
         *,
         approval_scope: str | None = None,
         stop_reason: str | None = None,
+        waiting_approval_json: str = "",
     ) -> bool:
         """Transition task status; stopped/settled tasks reject revival."""
 
@@ -3229,11 +3298,7 @@ class NikaLedger:
             task = self._require_task_locked(task_id)
             if task.stop_reason:
                 return False
-            if task.status in (
-                TaskStatus.DONE,
-                TaskStatus.FAILED,
-                TaskStatus.INTERRUPTED,
-            ):
+            if task.status in TASK_TERMINAL_STATUSES:
                 retry_consult = (
                     task.status == TaskStatus.FAILED
                     and status == TaskStatus.QUEUED
@@ -3249,20 +3314,44 @@ class NikaLedger:
                 and task.status != TaskStatus.QUEUED
             ):
                 return False
-            scope = task.pending_approval_scope
-            if (
-                status == TaskStatus.NEED_DECISION
-                and approval_scope is not None
-            ):
-                scope = _validated_approval_scope(approval_scope)
+            snapshot = ""
+            scope = ""
+            if status == TaskStatus.NEED_DECISION:
+                scope = (
+                    _validated_approval_scope(approval_scope)
+                    if approval_scope is not None
+                    else task.pending_approval_scope
+                )
+                snapshot = waiting_approval_json
+                if not snapshot and scope == task.pending_approval_scope:
+                    snapshot = task.waiting_approval_json
+                if not snapshot:
+                    snapshot = fallback_waiting_approval_snapshot(
+                        plan_json=task.plan_json,
+                        summary=task.summary or "",
+                        scope=scope,
+                        requested_at=now,
+                    )
             reason = (
                 stop_reason if stop_reason is not None else task.stop_reason
             )
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, "
                 "pending_approval_scope = ?, stop_reason = ?, "
+                "waiting_approval_json = ?, "
+                "report_status = CASE WHEN ? != 'need_decision' "
+                "AND report_status = 'need_decision' "
+                "THEN NULL ELSE report_status END, "
                 "updated_at = ? WHERE task_id = ? AND stop_reason = ''",
-                (status.value, scope, reason, now, task_id),
+                (
+                    status.value,
+                    scope,
+                    reason,
+                    snapshot,
+                    status.value,
+                    now,
+                    task_id,
+                ),
             )
             if cur.rowcount == 0:
                 return False
@@ -3275,7 +3364,11 @@ class NikaLedger:
                     "WHERE active_task_id = ?",
                     (task_id, task_id, now, task_id),
                 )
-            elif status in (TaskStatus.DONE, TaskStatus.FAILED):
+            elif status in (
+                TaskStatus.DONE,
+                TaskStatus.FAILED,
+                TaskStatus.BLOCKED,
+            ):
                 conn.execute(
                     "UPDATE threads SET active_task_id = NULL, "
                     "updated_at = ? WHERE active_task_id = ?",
@@ -3298,28 +3391,37 @@ class NikaLedger:
 
         def _update(conn: sqlite3.Connection) -> bool:
             task = self._require_task_locked(task_id)
-            if task.stop_reason or task.status in (
-                TaskStatus.DONE,
-                TaskStatus.FAILED,
-                TaskStatus.INTERRUPTED,
-            ):
+            if task.stop_reason or task.status in TASK_TERMINAL_STATUSES:
                 return False
             scope = task.pending_approval_scope
+            snapshot = task.waiting_approval_json
             if status == ReportStatus.NEED_DECISION:
                 scope = _validated_approval_scope(
                     approval_scope
                     if approval_scope is not None
                     else _approval_scope_from_text(summary)
                 )
+                if (
+                    scope != task.pending_approval_scope
+                    or summary != (task.summary or "")
+                ):
+                    # Scope/reason changed: drop stale snapshot so delivery
+                    # rebuilds the brief from the live store (no IO in lock).
+                    snapshot = ""
+            elif task.status == TaskStatus.NEED_DECISION:
+                scope = ""
+                snapshot = ""
             conn.execute(
                 "UPDATE tasks SET report_status = ?, summary = ?, "
                 "pending_approval_scope = ?, handoff_target = ?, "
+                "waiting_approval_json = ?, "
                 "updated_at = ? WHERE task_id = ?",
                 (
                     status.value,
                     summary,
                     scope,
                     handoff_target,
+                    snapshot,
                     utc_now(),
                     task_id,
                 ),
@@ -3348,6 +3450,7 @@ class NikaLedger:
         content: str,
         *,
         policy: SettlePolicy | None = None,
+        waiting_approval_json: str = "",
     ) -> TaskRecord:
         """Settle a delivered task under the given thread/handoff policy."""
         return await self._submit(
@@ -3357,6 +3460,7 @@ class NikaLedger:
                 final_message_id,
                 content,
                 policy or SettlePolicy(),
+                waiting_approval_json=waiting_approval_json,
             )
         )
 
@@ -3373,12 +3477,14 @@ class NikaLedger:
                 "  UNION "
                 "  SELECT t.task_id FROM tasks t "
                 "  JOIN tree p ON t.parent_task_id = p.task_id"
-                ") UPDATE tasks SET status = ?, "
+                ") UPDATE tasks SET status = ?, report_status = NULL, "
+                "pending_approval_scope = '', waiting_approval_json = '', "
+                "granted_approval_scope = '', "
                 "stop_reason = CASE WHEN stop_reason != '' "
                 f"THEN stop_reason ELSE '{STOP_REASON_PARENT_CANCEL}' END, "
                 "updated_at = ? WHERE task_id IN ("
                 "  SELECT task_id FROM tree) AND status IN ("
-                "  'queued', 'running', 'need_decision', 'blocked') "
+                f"  {_OPEN_STATUS_IN}) "
                 "RETURNING task_id",
                 (task_id, TaskStatus.FAILED.value, now),
             ).fetchall()
@@ -3436,26 +3542,38 @@ class NikaLedger:
         final_message_id: str,
         content: str,
         policy: SettlePolicy,
+        *,
+        waiting_approval_json: str = "",
     ) -> TaskRecord:
         now = utc_now()
         with self._write_tx() as conn:
             task = self._require_task_locked(task_id)
-            if task.stop_reason or task.status not in (
-                TaskStatus.RUNNING,
-                TaskStatus.QUEUED,
-                TaskStatus.NEED_DECISION,
-            ):
+            if task.stop_reason or task.status not in TASK_OPEN_STATUSES:
                 return task
             next_status = _SETTLE_STATUS.get(
                 task.report_status, TaskStatus.DONE
             )
+            snapshot = ""
+            if next_status == TaskStatus.NEED_DECISION:
+                snapshot = (
+                    waiting_approval_json or task.waiting_approval_json
+                )
+                if not snapshot:
+                    snapshot = fallback_waiting_approval_snapshot(
+                        plan_json=task.plan_json,
+                        summary=content or (task.summary or ""),
+                        scope=task.pending_approval_scope,
+                        requested_at=now,
+                    )
             updated = conn.execute(
-                "UPDATE tasks SET status = ?, summary = ?, final_message_id = ?, "
+                "UPDATE tasks SET status = ?, summary = ?, "
+                "final_message_id = ?, waiting_approval_json = ?, "
                 "updated_at = ? WHERE task_id = ? RETURNING *",
                 (
                     next_status.value,
                     content or task.summary,
                     final_message_id,
+                    snapshot,
                     now,
                     task_id,
                 ),
@@ -3502,7 +3620,7 @@ class NikaLedger:
         if task.kind == TaskKind.CONSULT:
             return
         if (
-            next_status == TaskStatus.FAILED
+            next_status in (TaskStatus.FAILED, TaskStatus.BLOCKED)
             or task.report_status == ReportStatus.DISPATCHED
         ):
             self._conn.execute(
@@ -3891,21 +4009,43 @@ class NikaLedger:
         await self._run_write(_clear)
 
     async def mark_task_plan_pending(
-        self, task_id: str, plan_json: str
+        self,
+        task_id: str,
+        plan_json: str,
+        *,
+        waiting_approval_json: str = "",
     ) -> bool:
         """Move a task to need_decision with a structured plan payload."""
-        return await self._run_write(
-            lambda conn: conn.execute(
+
+        def _mark(conn: sqlite3.Connection) -> bool:
+            now = utc_now()
+            snapshot = waiting_approval_json
+            if not snapshot:
+                brief = plan_brief_from_json(
+                    plan_json, scope="plan_approval"
+                )
+                snapshot = (
+                    encode_waiting_approval(brief, requested_at=now)
+                    if brief is not None
+                    else fallback_waiting_approval_snapshot(
+                        summary="[NEED_DECISION] 等待计划审批",
+                        scope="plan_approval",
+                        requested_at=now,
+                    )
+                )
+            cur = conn.execute(
                 "UPDATE tasks SET status = 'need_decision', "
                 "report_status = 'need_decision', "
                 "pending_approval_scope = 'plan_approval', plan_json = ?, "
-                "updated_at = ? WHERE task_id = ? "
-                "AND status IN ('queued', 'running') "
+                "waiting_approval_json = ?, updated_at = ? "
+                "WHERE task_id = ? "
+                f"AND status IN ({_EXECUTABLE_STATUS_IN}) "
                 "AND stop_reason = ''",
-                (plan_json, utc_now(), task_id),
-            ).rowcount
-            > 0
-        )
+                (plan_json, snapshot, now, task_id),
+            )
+            return cur.rowcount > 0
+
+        return await self._run_write(_mark)
 
     async def set_thread_workspace(
         self, thread_key: str, workspace: str
@@ -4600,8 +4740,7 @@ class NikaLedger:
     _ATTENTION_TASKS_SQL = (
         "SELECT t.* FROM tasks t "
         "JOIN threads th ON th.thread_key = t.thread_key "
-        "WHERE t.kind != 'consult' AND t.status IN "
-        "('queued', 'running', 'need_decision') "
+        f"WHERE t.kind != 'consult' AND t.status IN ({_OPEN_STATUS_IN}) "
         "AND th.archived_at IS NULL "
         "ORDER BY t.created_at ASC, t.rowid ASC"
     )
@@ -5603,7 +5742,7 @@ class NikaLedger:
             open_row = conn.execute(
                 "SELECT task_id, status FROM tasks WHERE thread_key = ? "
                 "AND kind != 'consult' AND status IN "
-                "('queued', 'running', 'need_decision', 'blocked') "
+                f"({_WATCH_SUSPENDED_STATUS_IN}) "
                 "ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 (thread_key,),
             ).fetchone()
@@ -5734,7 +5873,8 @@ class NikaLedger:
 
         def _rollback(conn: sqlite3.Connection) -> None:
             conn.execute(
-                "UPDATE tasks SET status = 'failed', updated_at = ? "
+                "UPDATE tasks SET status = 'failed', "
+                "waiting_approval_json = '', updated_at = ? "
                 "WHERE task_id = ? AND status = 'queued'",
                 (utc_now(), task_id),
             )
@@ -5908,7 +6048,7 @@ class NikaLedger:
         return await self._run_write(
             lambda conn: conn.execute(
                 "UPDATE tasks SET async_wait = 1, updated_at = ? "
-                "WHERE task_id = ? AND status IN ('queued', 'running') "
+                f"WHERE task_id = ? AND status IN ({_EXECUTABLE_STATUS_IN}) "
                 "AND kind = 'dispatch' AND async_wait = 0",
                 (utc_now(), task_id),
             ).rowcount
@@ -5927,7 +6067,7 @@ class NikaLedger:
             "AND c.reply_delivered_at IS NULL "
             "AND c.stop_reason = '' AND p.stop_reason = '' "
             "AND p.specialist = 'main' AND p.status = 'done' "
-            "AND c.status IN ('done', 'need_decision', 'blocked') "
+            f"AND c.status IN ({_DETACHED_WAKE_STATUS_IN}) "
             "AND NOT EXISTS ("
             "  SELECT 1 FROM tasks r WHERE r.parent_task_id = c.task_id "
             "  AND r.origin_call_id = 'peer_reply_' || c.task_id"
@@ -5978,7 +6118,16 @@ class NikaLedger:
     async def list_unfinished_tasks(self) -> tuple[TaskRecord, ...]:
         """List all QUEUED/RUNNING tasks across threads for startup recovery."""
         return await self._query_tasks(
-            "SELECT * FROM tasks WHERE status IN ('queued', 'running') "
+            "SELECT * FROM tasks WHERE status IN "
+            f"({_EXECUTABLE_STATUS_IN}) "
+            "ORDER BY created_at ASC"
+        )
+
+    async def list_waiting_approval_tasks(self) -> tuple[TaskRecord, ...]:
+        """List all NEED_DECISION tasks across threads (including archived)."""
+        return await self._query_tasks(
+            "SELECT * FROM tasks WHERE status IN "
+            f"({_WAITING_APPROVAL_STATUS_IN}) "
             "ORDER BY created_at ASC"
         )
 
@@ -5986,6 +6135,6 @@ class NikaLedger:
         """List all terminal/paused tasks for JSONL trajectory export."""
         return await self._query_tasks(
             "SELECT * FROM tasks WHERE status IN "
-            "('done', 'need_decision', 'blocked', 'interrupted', 'failed') "
+            f"({_TERMINAL_STATUS_IN}) "
             "ORDER BY created_at ASC"
         )

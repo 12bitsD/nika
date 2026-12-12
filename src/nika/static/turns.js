@@ -20,6 +20,10 @@ import {
   shouldRepositionTurn,
 } from './session_state.js';
 import { StreamingFrameScheduler } from './stream_frames.js';
+import {
+  OPEN_TASK_STATUS_SET,
+  TERMINAL_TASK_STATUS_SET,
+} from './task_status.js';
 import { TurnView } from './turn_view.js';
 import {
   isResumePayload,
@@ -27,11 +31,10 @@ import {
   threadStore,
 } from './thread_store.js';
 
-const ACTIVE_STATUSES = new Set([
-  'queued', 'running', 'need_decision',
-]);
+const ACTIVE_STATUSES = OPEN_TASK_STATUS_SET;
 const DECISION_PROMPT_RE = /^\[Decision from [^\]]+\]$/;
-const TERMINAL = new Set(['done', 'failed', 'interrupted', 'stopped', 'blocked']);
+// Sync pseudo-state 'stopped' stays local, outside TaskStatus sets.
+const TERMINAL = new Set([...TERMINAL_TASK_STATUS_SET, 'stopped']);
 const PHASE_RANK = Object.freeze({
   queued: 1,
   running: 2,
@@ -962,7 +965,7 @@ export class FeedView {
       }
     } else {
       view.isBlocked = turn.status === 'blocked';
-      if (['done', 'failed', 'interrupted', 'stopped', 'blocked'].includes(turn.status)) {
+      if (TERMINAL.has(turn.status)) {
         view.settledAt = turn.completed_at || turn.updated_at || view.settledAt || '';
       }
       view.runStartedAt = turn.started_at || view.runStartedAt || '';
