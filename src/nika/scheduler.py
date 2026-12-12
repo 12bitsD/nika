@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from collections import OrderedDict, deque
@@ -1882,6 +1883,15 @@ class NikaScheduler:
             )
             outcome = await self._execute_turn_safely(
                 task.task_id, ctx, bridge
+            )
+            await self._deps.runtime.run_turn_end_hook(
+                {
+                    "task_id": task.task_id,
+                    "session_id": task.session_id,
+                    "specialist": str(task.specialist),
+                    "status": outcome.status.value,
+                    "cwd": os.getcwd(),
+                }
             )
             latest = await self._finalize_non_delivered_outcome(
                 task.task_id,

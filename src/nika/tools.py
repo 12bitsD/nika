@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
@@ -52,10 +54,18 @@ SpecRefiner = Callable[[ToolSpec, Mapping[str, Any]], ToolSpec]
 PreToolHook = Callable[
     [str, Mapping[str, Any], str, str], Awaitable[tuple[bool, str]]
 ]
+PostToolHook = Callable[[Mapping[str, Any]], Awaitable[str]]
+TurnEndHook = Callable[[Mapping[str, Any]], Awaitable[None]]
+
+logger = logging.getLogger(__name__)
 
 _PRE_TOOL_HOOK_ACTIVE: ContextVar[bool] = ContextVar(
     "nika_pre_tool_hook_active", default=False
 )
+_POST_TOOL_HOOK_ACTIVE: ContextVar[bool] = ContextVar(
+    "nika_post_tool_hook_active", default=False
+)
+_POST_TOOL_DEFAULT_TOOLS = frozenset({"write", "edit", "bash"})
 WIKI_GIT_LOCK = "wiki_git_lock"
 _CONSULT_ORCHESTRATION_TOOLS = frozenset({"consult_peer", "report_task"})
 _CHECKED_SCHEMAS_BY_ID: dict[int, Mapping[str, Any]] = {}
@@ -252,6 +262,8 @@ class NikaToolRuntime:
         ] = {}
         self._session_strategies: dict[str, str] = {}
         self._pre_tool_hook: PreToolHook | None = None
+        self._post_tool_hook: PostToolHook | None = None
+        self._turn_end_hook: TurnEndHook | None = None
         self._guard_hooks: list[PreToolHook] = []
         self.plan_taint_for_task: Callable[[str], bool] | None = None
         self.plan_ledger: Any | None = None
@@ -267,6 +279,23 @@ class NikaToolRuntime:
     def set_pre_tool_hook(self, hook: PreToolHook | None) -> None:
         """Attach an async pre_tool_use hook (returns (allowed, reason))."""
         self._pre_tool_hook = hook
+
+    def set_post_tool_hook(self, hook: PostToolHook | None) -> None:
+        """Attach an async post_tool_use hook returning feedback text."""
+        self._post_tool_hook = hook
+
+    def set_turn_end_hook(self, hook: TurnEndHook | None) -> None:
+        """Attach an async turn_end lifecycle hook."""
+        self._turn_end_hook = hook
+
+    async def run_turn_end_hook(self, payload: Mapping[str, Any]) -> None:
+        """Invoke the configured turn_end hook without blocking turn settle."""
+        if self._turn_end_hook is None:
+            return
+        try:
+            await self._turn_end_hook(payload)
+        except Exception as exc:
+            logger.warning("turn_end hook failed: %s", exc)
 
     def add_guard_hook(self, hook: PreToolHook) -> None:
         """Register a built-in guard evaluated before the extension hook."""
@@ -460,13 +489,50 @@ class NikaToolRuntime:
             veto = await self.run_pre_tool_hook(call, arguments, session_id)
             if veto is not None:
                 return veto
-        return await self._registry.execute(
+        outcome = await self._registry.execute(
             call,
             arguments,
             session_id=session_id,
             turn=turn,
             step=step,
             cancel=cancel,
+        )
+        if isinstance(outcome, Completed):
+            return await self._apply_post_tool_hook(
+                call.name, arguments, outcome
+            )
+        return outcome
+
+    async def _apply_post_tool_hook(
+        self, tool_name: str, arguments: Mapping[str, Any], outcome: Completed
+    ) -> Completed:
+        if (
+            self._post_tool_hook is None
+            or tool_name not in _POST_TOOL_DEFAULT_TOOLS
+            or _POST_TOOL_HOOK_ACTIVE.get()
+        ):
+            return outcome
+        payload = {
+            "tool": tool_name,
+            "arguments": dict(arguments),
+            "is_error": outcome.is_error,
+            "cwd": str(arguments.get("cwd") or "") or os.getcwd(),
+        }
+        token = _POST_TOOL_HOOK_ACTIVE.set(True)
+        try:
+            feedback = await self._post_tool_hook(payload)
+        except Exception as exc:
+            logger.warning(
+                "post_tool_use hook failed for %s: %s", tool_name, exc
+            )
+            return outcome
+        finally:
+            _POST_TOOL_HOOK_ACTIVE.reset(token)
+        feedback = feedback.strip()
+        if not feedback:
+            return outcome
+        return replace(
+            outcome, content=f"{outcome.content}\n\n[post_tool_use] {feedback}"
         )
 
     async def run_pre_tool_hook(
@@ -524,6 +590,10 @@ class NikaToolRuntime:
         if previous is self:
             return
         self.write_journal = previous.write_journal
+        if self._post_tool_hook is None:
+            self._post_tool_hook = previous._post_tool_hook
+        if self._turn_end_hook is None:
+            self._turn_end_hook = previous._turn_end_hook
         ids = (
             set(session_ids)
             if session_ids is not None
