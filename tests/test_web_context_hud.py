@@ -188,7 +188,11 @@ def test_hud_isolates_specialists_consult_and_history_replay() -> None:
 
 
 def test_ttft_waiting_timer_lifecycle_and_replay() -> None:
-    """INV-4 / INV-12 / INV-14: timer only runs while awaiting first token."""
+    """INV-4 / INV-12 / INV-14: timers only run while awaiting first token.
+
+    Two intervals run pre-first-token (TurnSteps waiting label + FeedView
+    dispatch stopwatch); both must stop on first delta, final, and reset.
+    """
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
         "const intervals = new Map();\n"
@@ -233,13 +237,13 @@ def test_ttft_waiting_timer_lifecycle_and_replay() -> None:
         "  replayLabel, legacyHasTtft, finalIntervals: intervals.size,\n"
         "}));"
     )
-    assert out["activeAfterStart"] == 1
+    assert out["activeAfterStart"] == 2
     assert "等待首字 0.0s…" in out["tickLabel"]
     assert out["activeAfterDelta"] == 0
     assert "TTFT 0.3s" in out["frozenLabel"]
     assert out["activeAfterFinal"] == 0
     assert out["settledLabel"] == "▸ 1 step · TTFT 0.3s · done"
-    assert out["activeBeforeReset"] == 1
+    assert out["activeBeforeReset"] == 2
     assert out["activeAfterReset"] == 0
     assert out["replayLabel"] == "▸ 1 step · TTFT 0.5s · done"
     assert out["legacyHasTtft"] is False
