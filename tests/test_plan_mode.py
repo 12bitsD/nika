@@ -930,3 +930,141 @@ async def test_p4_env_and_repo_config_rce_neutralized(tmp_path: Path) -> None:
         out = await run_plan_readonly_command(cmd, ws, hostile_env, limit)
         assert isinstance(out, Completed) and not out.is_error, (cmd, out)
         assert not marker.exists(), (cmd, "RCE executed!")
+
+
+def test_r1_bare_dollar_var_expansion_denied_even_under_shell() -> None:
+    """P0: /btw and read-only Watch execute via bash -lc, where bare $VAR and
+    $IFS expand outside single quotes even though execve plan bash does not."""
+    for cmd in (
+        "cat $HOME/.npmrc",
+        "cat $IFS/etc/passwd",
+        "cat $IFS/proc/self/environ",
+        "rg token $HOME",
+        'cat "$HOME/.npmrc"',
+        "cat ${HOME}/.npmrc",
+    ):
+        ok, _ = classify_plan_bash(cmd)
+        assert ok is False, cmd
+    # Literal $ inside single quotes must remain readable/searchable.
+    for cmd in ("rg '\\$HOME' src", "grep '$IFS' a.txt"):
+        ok, reason = classify_plan_bash(cmd)
+        assert ok is True, (cmd, reason)
+
+
+def test_r2_git_long_option_prefix_bypass_denied() -> None:
+    """P2: git accepts unique long-option prefixes; dangerous flags must be
+    normalized before deny checks and ambiguous/unknown flags fail closed."""
+    for cmd in (
+        "git diff --no-ind a.txt b.txt",
+        "git grep --no-ind pattern -- a.txt",
+        "git diff --ext-d",
+        "git show --textc HEAD",
+        "git log --out=/tmp/out",
+        "git diff --out=/tmp/out",
+        "git diff --attr-s=HEAD",
+        "git blame --cont=/tmp/x a.txt",
+        "git --git-d=/tmp status",
+        "git --work-t=/tmp status",
+        "git --exec-p status",
+    ):
+        ok, _ = classify_plan_bash(cmd)
+        assert ok is False, cmd
+    for cmd in (
+        "git diff --stat",
+        "git diff --stat=10",
+        "git log --oneline -5",
+        "git status --short",
+        "git rev-parse --git-dir",
+        "git show HEAD:a.txt",
+        "git grep -n foo -- a.txt",
+        "git branch --list",
+        "git tag -l",
+    ):
+        ok, reason = classify_plan_bash(cmd)
+        assert ok is True, (cmd, reason)
+
+
+def test_r3_git_tag_branch_list_positional_pattern_allowed() -> None:
+    """P2: -l/--list turns positional ref args into read-only glob patterns."""
+    for cmd in (
+        "git tag -l 'v*'",
+        "git tag --list 'release-*'",
+        "git tag -l -- 'v1.*'",
+        "git branch -l 'feat/*'",
+        "git branch --list -- 'fix-*'",
+        "git branch -a -l 'topic/*'",
+    ):
+        ok, reason = classify_plan_bash(cmd)
+        assert ok is True, (cmd, reason)
+    for cmd in (
+        "git tag -l '../evil'",
+        "git tag -l 'a..b'",
+        "git tag -l -f v1",
+        "git tag v1",
+        "git branch pwn",
+    ):
+        ok, _ = classify_plan_bash(cmd)
+        assert ok is False, cmd
+
+
+async def test_r4_git_status_split_index_zero_mtime_mutation(
+    tmp_path: Path,
+) -> None:
+    """P2: git status under splitIndex/untrackedCache must leave every file
+    under .git/ byte- and mtime-identical and clean up its temp index."""
+    import asyncio
+    import os
+    import subprocess
+
+    from nika.workspace import _BashLimit, run_plan_readonly_command
+
+    ws = tmp_path / "repo"
+    init_git_repo(
+        ws, {f"f{i}.txt": f"content {i}\n" for i in range(30)}
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "-C", str(ws), "update-index", "--split-index",
+         "--untracked-cache"],
+        check=True,
+        capture_output=True,
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "-C", str(ws), "status"],
+        check=True,
+        capture_output=True,
+    )
+    git_dir = ws / ".git"
+    shared_before = list(git_dir.glob("sharedindex.*"))
+    assert shared_before, "expected splitIndex sharedindex file"
+
+    tmp_root = tmp_path / "scratch_tmp"
+    tmp_root.mkdir()
+
+    def snap_git() -> dict[str, tuple[int, int, bytes]]:
+        return {
+            str(p.relative_to(git_dir)): (
+                p.stat().st_mtime_ns,
+                p.stat().st_size,
+                p.read_bytes(),
+            )
+            for p in sorted(git_dir.rglob("*"))
+            if p.is_file()
+        }
+
+    before = snap_git()
+    (ws / "f0.txt").write_text("modified working tree\n", encoding="utf-8")
+    await asyncio.sleep(0.02)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_root),
+    }
+    limit = _BashLimit(cancel=asyncio.Event(), timeout=10.0)
+    for cmd in ("git status", "git diff --stat", "git status --short"):
+        out = await run_plan_readonly_command(cmd, ws, env, limit)
+        assert not out.is_error, (cmd, out)
+    after = snap_git()
+    assert after == before
+    assert list(tmp_root.iterdir()) == []

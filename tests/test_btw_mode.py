@@ -1514,3 +1514,100 @@ def test_btw_sse_zero_answer_error_restores_draft_and_midstream_stop() -> None:
     ttft = out["afterTtftStop"]
     assert ttft["notices"] == []
     assert ttft["status"] == "已停止"
+
+
+async def test_btw_bare_dollar_guard_blocks_home_and_ifs(
+    tmp_path: Path,
+) -> None:
+    """P0: /btw bash must reject bare $VAR / $IFS before any shell runs."""
+    import subprocess
+
+    ws = tmp_path / "ws"
+    init_git_repo(ws, {"ok.txt": "price is $5 and $HOME literal\n"})
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    (fake_home / ".npmrc").write_text(
+        "//registry/:_authToken=secret-npm-token\n", encoding="utf-8"
+    )
+
+    storage = build_ledger_store(tmp_path / "btw_dollar.db")
+    runtime = NikaToolRuntime()
+    register_workspace_tools(runtime, WorkspaceMount(roots=(ws,)))
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, BtwProbeProvider(), runtime)
+    )
+    try:
+        guard = make_btw_guard(runtime)
+        sid = "btw_dollar_sess"
+        ident = SessionIdentity(
+            sid, "btw_dollar_t", "btw", TaskKind.INGRESS, 1
+        )
+        runtime.bind_session(ident)
+        for cmd in (
+            "cat $HOME/.npmrc",
+            "cat $IFS/etc/passwd",
+            "rg token $HOME",
+            'cat "$HOME/.npmrc"',
+        ):
+            ok, _ = await guard("bash", {"command": cmd}, sid, "btw")
+            assert ok is False, cmd
+            # Even if passed straight to bash -lc, the guard result must
+            # refuse execution rather than letting the shell expand $VAR.
+            res = await run_plan_readonly_command(
+                cmd,
+                ws,
+                {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                 "HOME": str(fake_home)},
+                _BashLimit(cancel=asyncio.Event(), timeout=5.0),
+            )
+            assert res.is_error is True, cmd
+            assert "secret-npm-token" not in res.content
+
+        # Real shell sanity check: bash -lc WOULD have expanded $HOME, which
+        # proves the guard (not shell quoting luck) blocked the escape.
+        proof = await asyncio.to_thread(
+            subprocess.run,
+            ["/bin/bash", "-lc", "cat $HOME/.npmrc"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "HOME": str(fake_home)},
+        )
+        assert "secret-npm-token" in proof.stdout
+
+        ok_lit, _ = await guard(
+            "bash", {"command": "grep '$HOME' ok.txt", "cwd": str(ws)},
+            sid, "btw",
+        )
+        assert ok_lit is True
+        lit_out = await run_plan_readonly_command(
+            "grep '$HOME' ok.txt",
+            ws,
+            {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+             "HOME": str(fake_home)},
+            _BashLimit(cancel=asyncio.Event(), timeout=5.0),
+        )
+        assert not lit_out.is_error
+        assert "$HOME literal" in lit_out.content
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+
+def test_readonly_guard_rejects_brace_expansion_outside_single_quotes() -> None:
+    import shlex
+
+    from nika.plan_mode import classify_plan_bash, validate_readonly_operands
+
+    for cmd in (
+        "cat {/etc/passwd,}",
+        "rg foo {/etc,}/passwd",
+        'cat "{/etc/passwd,}"',
+    ):
+        assert classify_plan_bash(cmd)[0] is False, cmd
+    ok, _ = classify_plan_bash("rg '{a,b}' README.md")
+    assert ok is True
+    assert validate_readonly_operands(
+        shlex.split("rg '{a,b}' README.md"), REPO_ROOT, [REPO_ROOT]
+    )

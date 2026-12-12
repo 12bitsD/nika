@@ -21,7 +21,7 @@ import shutil
 import stat
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -817,6 +817,90 @@ def _git_readonly_argv(
     return [argv[0], *_GIT_PLAN_OVERRIDES, *pin, sub, *extra, *sub_args]
 
 
+_GIT_INDEX_SUBCOMMANDS = frozenset({"status", "diff", "ls-files", "grep"})
+
+
+@contextmanager
+def _readonly_git_index_env(
+    sub: str,
+    cwd: Path,
+    env: dict[str, str],
+    sub_args: Sequence[str] = (),
+) -> Iterator[None]:
+    """Isolate git index reads into a TemporaryDirectory copy.
+
+    Even with GIT_OPTIONAL_LOCKS=0 and core.splitIndex=false, `git status`
+    calls utime() on .git/sharedindex.* resolved via GIT_DIR. For index-
+    reading commands, copy index (+ sharedindex.*) and, when splitIndex is
+    active, expose an overlay GIT_DIR so .git stays byte/mtime untouched.
+    """
+    reads_stage = sub in ("show", "cat-file", "rev-parse") and any(
+        a.startswith(":") for a in sub_args
+    )
+    if sub not in _GIT_INDEX_SUBCOMMANDS and not reads_stage:
+        yield
+        return
+    try:
+        _, git_dir, err = _discover_git_dirs(cwd.expanduser().resolve(), ())
+    except OSError:
+        git_dir, err = None, "oserror"
+    if git_dir is None or err:
+        yield
+        return
+    index = git_dir / "index"
+    if index.is_symlink():
+        raise PermissionError("Read-only git denied: symlinked .git/index")
+    with tempfile.TemporaryDirectory(prefix="nika-git-ro-") as tmp:
+        tmp_dir = Path(tmp)
+        if not index.is_file():
+            env["GIT_INDEX_FILE"] = str(tmp_dir / "index.empty")
+            yield
+            return
+        shared_files = [
+            p
+            for p in git_dir.glob("sharedindex.*")
+            if p.is_file() and not p.is_symlink()
+        ]
+        if not shared_files:
+            shutil.copyfile(index, tmp_dir / "index", follow_symlinks=False)
+            env["GIT_INDEX_FILE"] = str(tmp_dir / "index")
+            yield
+            return
+        overlay = tmp_dir / "gitdir"
+        overlay.mkdir()
+        try:
+            for item in git_dir.iterdir():
+                dst = overlay / item.name
+                if item.is_symlink():
+                    continue
+                if item.is_dir():
+                    dst.symlink_to(item, target_is_directory=True)
+                elif item.name == "commondir":
+                    raw = Path(item.read_text(encoding="utf-8").strip())
+                    common = (
+                        (git_dir / raw).resolve()
+                        if not raw.is_absolute()
+                        else raw.resolve()
+                    )
+                    dst.write_text(str(common) + "\n", encoding="utf-8")
+                elif item.is_file():
+                    shutil.copyfile(item, dst, follow_symlinks=False)
+        except OSError:
+            # Platforms without symlink privileges (e.g. unprivileged
+            # Windows) still get an isolated GIT_INDEX_FILE copy.
+            shutil.copyfile(index, tmp_dir / "index", follow_symlinks=False)
+            for shared in shared_files:
+                shutil.copyfile(
+                    shared, tmp_dir / shared.name, follow_symlinks=False
+                )
+            env["GIT_INDEX_FILE"] = str(tmp_dir / "index")
+            yield
+            return
+        env["GIT_DIR"] = str(overlay)
+        env["GIT_INDEX_FILE"] = str(overlay / "index")
+        yield
+
+
 async def run_plan_readonly_command(
     command: str,
     cwd: Path,
@@ -840,19 +924,31 @@ async def run_plan_readonly_command(
             "Read-only bash path escapes allowed workspace roots",
             is_error=True,
         )
-    if argv and argv[0].rsplit("/", 1)[-1] == "git":
+    env = _minimal_plan_env(clean_env)
+    is_git = bool(argv and argv[0].rsplit("/", 1)[-1] == "git")
+    git_sub = ""
+    git_args: list[str] = []
+    if is_git:
+        from .plan_mode import _split_git_subcommand
+
+        git_sub, git_args = _split_git_subcommand(argv[1:])
         try:
             argv = _git_readonly_argv(argv, cwd, allowed_roots)
         except PermissionError as exc:
             return Completed(str(exc), is_error=True)
-    env = _minimal_plan_env(clean_env)
-    result = await run_bounded_process(
-        argv,
-        cwd=cwd,
-        env=env,
-        max_seconds=min(limit.timeout, 30.0),
-        cancel=limit.cancel,
-    )
+    try:
+        with nullcontext() if not is_git else _readonly_git_index_env(
+            git_sub, cwd, env, git_args
+        ):
+            result = await run_bounded_process(
+                argv,
+                cwd=cwd,
+                env=env,
+                max_seconds=min(limit.timeout, 30.0),
+                cancel=limit.cancel,
+            )
+    except PermissionError as exc:
+        return Completed(str(exc), is_error=True)
     if result.cancelled:
         return Cancelled(
             settled=True, partial_content="Command cancelled; pgid killed"
