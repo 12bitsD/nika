@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sqlite3
 import threading
@@ -50,11 +51,13 @@ SQL_USAGE_BY_SPECIALIST = (
 )
 SQL_TASK_COUNTS_BY_SPECIALIST = (
     "SELECT specialist, status, COUNT(*) AS n FROM tasks "
-    f"WHERE specialist IN ({SPEC_IN}) GROUP BY specialist, status"
+    f"WHERE specialist IN ({SPEC_IN}) AND kind != 'consult' "
+    "GROUP BY specialist, status"
 )
 SQL_TASK_STATUS_OVERVIEW = (
     "SELECT status, COUNT(*) AS n FROM tasks "
-    f"WHERE status IN ({_ALL_TASK_STATUSES}) GROUP BY status"
+    f"WHERE status IN ({_ALL_TASK_STATUSES}) AND kind != 'consult' "
+    "GROUP BY status"
 )
 SQL_WATCH_COUNTS = "SELECT state, COUNT(*) AS n FROM watches GROUP BY state"
 SQL_RECENT_TASKS = (
@@ -69,6 +72,23 @@ _TOPICS_CAP = 30
 _ACTIVE_WATCH_STATES = frozenset(
     {"active", "sleeping", "waiting_event", "planning"}
 )
+
+
+def _read_capped_with_flag(path: Path | None) -> tuple[str, bool]:
+    if path is None:
+        return "", False
+    try:
+        if path.stat().st_nlink > 1:
+            return "", False
+        with path.open("rb") as fh:
+            raw = fh.read(_MEMORY_FILE_CAP + 1)
+    except OSError:
+        return "", False
+    truncated = len(raw) > _MEMORY_FILE_CAP
+    text = redact_secrets(
+        raw[:_MEMORY_FILE_CAP].decode("utf-8", errors="replace")
+    )
+    return text, truncated
 
 
 def _read_capped(path: Path | None) -> str:
@@ -136,15 +156,15 @@ def _read_skill_proposals(root: Path) -> list[dict[str, str]]:
 
 def _collect_memory_dir(
     root: Path, subdir: str, kind: str
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], int]:
     folder = root / subdir
     entries: list[tuple[float, str, Path]] = []
     if folder.is_symlink() or not folder.is_dir():
-        return []
+        return [], 0
     try:
         candidates = sorted(folder.iterdir())
     except OSError:
-        return []
+        return [], 0
     for cand in candidates:
         if cand.suffix.lower() != ".md" or cand.name.startswith("."):
             continue
@@ -181,7 +201,7 @@ def _collect_memory_dir(
                 ).isoformat(),
             }
         )
-    return items
+    return items, len(entries)
 
 
 _MEMORY_CACHE_MAX = 8
@@ -249,6 +269,9 @@ def _read_memory_files(root: Path) -> dict[str, Any]:
             "domains": [],
             "skill_proposals": [],
             "skill_proposal_count": 0,
+            "global_truncated": False,
+            "topics_truncated": False,
+            "total_topics": 0,
         }
     cache_key = str(root)
     with _MEMORY_CACHE_LOCK:
@@ -264,10 +287,12 @@ def _read_memory_files(root: Path) -> dict[str, Any]:
 
 
 def _read_memory_files_uncached(root: Path) -> dict[str, Any]:
-    global_md = _read_capped(_resolve_contained_file(root, root / "MEMORY.md"))
+    global_md, global_truncated = _read_capped_with_flag(
+        _resolve_contained_file(root, root / "MEMORY.md")
+    )
     log_md = _read_capped(_resolve_contained_file(root, root / "log.md"))
-    domains = _collect_memory_dir(root, "domains", "domain")
-    topics = _collect_memory_dir(root, "topics", "topic")
+    domains, _ = _collect_memory_dir(root, "domains", "domain")
+    topics, total_topics = _collect_memory_dir(root, "topics", "topic")
     proposals = _read_skill_proposals(root)
     return {
         "global_memory": global_md,
@@ -276,7 +301,21 @@ def _read_memory_files_uncached(root: Path) -> dict[str, Any]:
         "domains": domains,
         "skill_proposals": proposals,
         "skill_proposal_count": len(proposals),
+        "global_truncated": global_truncated,
+        "topics_truncated": total_topics > _TOPICS_CAP,
+        "total_topics": total_topics,
     }
+
+
+async def _load_memory_payload(deps: HttpDaemonDeps) -> dict[str, Any]:
+    root = _resolve_memory_root(deps)
+    memory_files = (
+        await asyncio.to_thread(_read_memory_files, root)
+        if root is not None
+        else _read_memory_files(Path("__nonexistent_memory_root__"))
+    )
+    commits = await _read_memory_commits(root) if root is not None else []
+    return {**memory_files, "commits": commits}
 
 
 async def _read_memory_commits(root: Path) -> list[dict[str, str]]:
@@ -375,16 +414,40 @@ def _build_dashboard_payload(
     specs: dict[str, dict[str, Any]] = {
         name: _empty_spec_stats() for name in DASHBOARD_SPECIALISTS
     }
+    extra_names: list[str] = []
+
+    def _ensure_spec(raw_name: Any) -> dict[str, Any] | None:
+        name = str(raw_name or "").strip()
+        if not name:
+            return None
+        spec = specs.get(name)
+        if spec is None:
+            spec = _empty_spec_stats()
+            specs[name] = spec
+            extra_names.append(name)
+        return spec
+
     for r in conn.execute(SQL_USAGE_BY_SPECIALIST, (start_day,)).fetchall():
-        spec = specs.get(str(r["specialist"]))
+        spec = _ensure_spec(r["specialist"])
         if spec is None:
             continue
         spec["input_tokens"] += int(r["input_tokens"])
         spec["output_tokens"] += int(r["output_tokens"])
         spec["est_cost_usd"] += float(r["est_cost_usd"])
         spec["daily"][str(r["day_utc"])] = int(r["tokens"])
-    for r in conn.execute(SQL_TASK_COUNTS_BY_SPECIALIST).fetchall():
-        spec = specs.get(str(r["specialist"]))
+    task_spec_rows = conn.execute(SQL_TASK_COUNTS_BY_SPECIALIST).fetchall()
+    if extra_names:
+        marks = ", ".join("?" for _ in extra_names)
+        task_spec_rows = list(task_spec_rows) + list(
+            conn.execute(
+                "SELECT specialist, status, COUNT(*) AS n FROM tasks "
+                f"WHERE specialist IN ({marks}) AND kind != 'consult' "
+                "GROUP BY specialist, status",
+                extra_names,
+            ).fetchall()
+        )
+    for r in task_spec_rows:
+        spec = _ensure_spec(r["specialist"])
         if spec is None:
             continue
         status = str(r["status"])
@@ -396,9 +459,16 @@ def _build_dashboard_payload(
             spec["tasks_running"] = count
         elif status == "failed":
             spec["tasks_failed"] = count
+    extra_names.sort(
+        key=lambda n: (
+            specs[n]["input_tokens"] + specs[n]["output_tokens"],
+            specs[n]["tasks_total"],
+        ),
+        reverse=True,
+    )
     day_keys = [d["day"] for d in usage_daily]
     specialists_out: list[dict[str, Any]] = []
-    for name in DASHBOARD_SPECIALISTS:
+    for name in (*DASHBOARD_SPECIALISTS, *extra_names):
         spec = specs[name]
         rows = conn.execute(SQL_RECENT_TASKS, (name,)).fetchall()
         recent = [
@@ -466,11 +536,93 @@ def _build_dashboard_payload(
         "total_tasks": sum(status_counts.values()),
         "watch_states": watch_states,
     }
+    now_utc = datetime.now(UTC)
+    bj_date = (now_utc + timedelta(hours=8)).strftime("%Y-%m-%d")
+    min_day = (now_utc - timedelta(days=2)).strftime("%Y-%m-%d")
+    bj_row = conn.execute(
+        "SELECT COALESCE(SUM(input_tokens), 0) AS inp, "
+        "COALESCE(SUM(output_tokens), 0) AS outp, "
+        "COALESCE(SUM(est_cost_usd), 0.0) AS cost "
+        "FROM usage_stats WHERE day_utc >= ? "
+        "AND date(substr(created_at, 1, 19) || 'Z', '+8 hours') = ?",
+        (min_day, bj_date),
+    ).fetchone()
+    overview["today_bj_date"] = bj_date
+    overview["today_bj_input_tokens"] = int(bj_row["inp"] or 0)
+    overview["today_bj_output_tokens"] = int(bj_row["outp"] or 0)
+    overview["today_bj_cost_usd"] = round(float(bj_row["cost"] or 0.0), 6)
+
+    groups = [
+        {"group_id": str(g["group_id"]), "name": str(g["name"])}
+        for g in conn.execute(
+            "SELECT group_id, name FROM thread_groups "
+            "ORDER BY sort_order DESC, created_at ASC LIMIT 100"
+        ).fetchall()
+    ]
+    attention_tasks = []
+    for t in conn.execute(
+        "SELECT t.task_id, t.thread_key, t.prompt, t.status, t.specialist, "
+        "t.created_at, t.updated_at, t.waiting_approval_json, "
+        "COALESCE(th.custom_title, '') AS thread_title "
+        "FROM tasks t JOIN threads th ON th.thread_key = t.thread_key "
+        "WHERE t.kind != 'consult' "
+        "AND t.status IN ('need_decision', 'running', 'queued') "
+        "AND th.archived_at IS NULL AND th.purged_at IS NULL "
+        "ORDER BY t.created_at DESC, t.rowid DESC LIMIT 8"
+    ).fetchall():
+        waiting_brief = ""
+        raw_wait = str(t["waiting_approval_json"] or "")
+        if raw_wait:
+            try:
+                snap = json.loads(raw_wait)
+                items = snap.get("items") if isinstance(snap, dict) else None
+                if isinstance(items, list) and items:
+                    waiting_brief = truncate_thread_title(
+                        redact_secrets(str(items[0])), limit=80
+                    )
+            except ValueError:
+                waiting_brief = ""
+        attention_tasks.append(
+            {
+                "task_id": str(t["task_id"]),
+                "thread_key": str(t["thread_key"]),
+                "title": truncate_thread_title(
+                    redact_secrets(str(t["prompt"] or "")), limit=80
+                ),
+                "thread_title": redact_secrets(str(t["thread_title"] or "")),
+                "status": str(t["status"]),
+                "specialist": str(t["specialist"]),
+                "created_at": str(t["created_at"]),
+                "updated_at": str(t["updated_at"] or t["created_at"]),
+                "waiting_brief": waiting_brief,
+            }
+        )
+    upcoming = [
+        {
+            "watch_id": str(w["watch_id"]),
+            "owner_thread_key": str(w["owner_thread_key"]),
+            "name": redact_secrets(str(w["name"])),
+            "kind": "schedule" if w["schedule_id"] else "watch",
+            "state": str(w["state"]),
+            "next_check_at": str(w["next_check_at"]),
+            "target_source": str(w["target_source"] or "web"),
+        }
+        for w in conn.execute(
+            "SELECT watch_id, owner_thread_key, name, schedule_id, state, "
+            "next_check_at, target_source FROM watches "
+            "WHERE next_check_at IS NOT NULL "
+            "AND state IN ('sleeping', 'active', 'waiting_event', 'planning') "
+            "ORDER BY next_check_at ASC LIMIT 5"
+        ).fetchall()
+    ]
+    overview["attention_tasks"] = attention_tasks
+    overview["upcoming_wakes"] = upcoming
     return {
         "days": days,
         "overview": overview,
         "usage_daily": usage_daily,
         "specialists": specialists_out,
+        "groups": groups,
     }
 
 
@@ -500,19 +652,28 @@ class DashboardApi:
         payload = await ledger._read_fast(
             lambda conn: _build_dashboard_payload(conn, days, today, start_day)
         )
-        root = _resolve_memory_root(self._deps)
-        memory_files = (
-            await asyncio.to_thread(_read_memory_files, root)
-            if root is not None
-            else _read_memory_files(Path("__nonexistent_memory_root__"))
-        )
-        commits = (
-            await _read_memory_commits(root) if root is not None else []
-        )
-        payload["memory"] = {**memory_files, "commits": commits}
+        include_memory = request.query_params.get(
+            "include_memory", "1"
+        ) not in ("0", "false")
+        if include_memory:
+            payload["memory"] = await _load_memory_payload(self._deps)
         return JSONResponse(
             payload, headers={"Cache-Control": CACHE_NO_CACHE}
         )
 
+    async def get_memory(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        return JSONResponse(
+            {"memory": await _load_memory_payload(self._deps)},
+            headers={"Cache-Control": CACHE_NO_CACHE},
+        )
+
     def routes(self) -> list[Route]:
-        return [Route("/api/dashboard", self.get_dashboard, methods=["GET"])]
+        return [
+            Route("/api/dashboard", self.get_dashboard, methods=["GET"]),
+            Route(
+                "/api/dashboard/memory", self.get_memory, methods=["GET"]
+            ),
+        ]

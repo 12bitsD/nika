@@ -195,23 +195,6 @@ export class ComposerController {
     }
   }
 
-  applyStarter(starter) {
-    this.mention?.resetForThread();
-    this.hooks.closePalette();
-    const hasDraft = Boolean(this.input.value.trim());
-    if (this.hooks.hasTurns() || hasDraft) {
-      this.drafts.primeNext(this.input.value);
-      this.hooks.newSession();
-    }
-    this.setSpecialist(starter.tag || 'main');
-    this.setWorkspace(starter.ws || '');
-    this.hooks.setMobilePage('chat');
-    this.setInputValue(starter.prompt);
-    this.focus();
-    const end = this.input.value.length;
-    this.input.setSelectionRange(end, end);
-  }
-
   attachmentsFor(threadKey) {
     return this.pendingByThread.get(threadKey) || [];
   }

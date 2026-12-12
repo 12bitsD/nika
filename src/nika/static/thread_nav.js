@@ -1064,6 +1064,13 @@ export class ThreadNavigator {
     return {
       onHistory: (data) => {
         this.deps.onHistory?.(data);
+        if (data?.thread?.thread_key) {
+          threadStore.bindRows([data.thread]);
+          this.deps.model.applyHistoryThread?.(data.thread);
+          if (data.thread.thread_key === this.curThread) {
+            this.syncTitlebar();
+          }
+        }
         const epChanged = Boolean(
           data?.epoch
           && threadStore.epoch

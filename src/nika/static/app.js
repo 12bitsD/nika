@@ -35,16 +35,13 @@ import { ThreadSession } from './session.js';
 import {
   SidebarView,
   ThreadListModel,
-  buildStarterButton,
   renderAgentOptions,
   renderSourceTabs,
-  renderStarterLists,
   renderThemeControls,
   syncThemeControls,
 } from './sidebar.js';
 import {
   IDS,
-  STARTERS,
   STORAGE_KEYS,
   THEMES,
   applyThemeName,
@@ -83,7 +80,6 @@ class NikaApp {
       eventSourceFactory: (url) => new EventSource(url),
     });
     this.feed = new FeedView(doc, byId(doc, 'feed'), {
-      bootStarters: () => this.bootStarters(),
       onUserPrompt: (text) => {
         this.model.rememberTitle(this.nav.curThread, text);
         this.nav.syncTitlebar();
@@ -492,8 +488,6 @@ class NikaApp {
     renderAgentOptions(this.doc);
     renderSourceTabs(this.doc);
     renderThemeControls(this.doc, (id) => this.applyTheme(id));
-    const onStarter = (s) => this.composer.applyStarter(s);
-    renderStarterLists(this.doc, STARTERS, onStarter);
     if (readText(STORAGE_KEYS.sidebar, '0') === '1') {
       this.doc.querySelector('.workbench')?.classList.add('side-collapsed');
     }
@@ -651,14 +645,6 @@ class NikaApp {
     setIconText(byId(this.doc, IDS.themeBtn), 'palette', found.id);
     syncThemeControls(this.doc, found.id);
     writeText(STORAGE_KEYS.theme, found.id);
-  }
-
-  bootStarters() {
-    return STARTERS.slice(0, 3).map((s) => {
-      return buildStarterButton(this.doc, s, 'boot-starter', (starter) => {
-        this.composer.applyStarter(starter);
-      });
-    });
   }
 
   async loadStatus() {
