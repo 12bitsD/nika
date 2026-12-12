@@ -8,6 +8,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from .contracts import TASK_OPEN_STATUSES
 from .http_auth import _require_web_auth
 from .http_errors import CACHE_NO_CACHE, ERR_INVALID_JSON
 from .watches import WatchRunner, watch_wire_dict
@@ -41,12 +42,9 @@ class WatchApi:
             live = w.state
             if w.lease_task_id:
                 task = await self._deps.ledger.get_task(w.lease_task_id)
-                if task is not None and task.status.value in (
-                    "queued",
-                    "running",
-                    "need_decision",
-                    "blocked",
-                ):
+                # Active lease: only open statuses; a blocked run releases
+                # the lease while still suspending the Watch in WatchRunner.
+                if task is not None and task.status in TASK_OPEN_STATUSES:
                     live = task.status.value
                     active_id = task.task_id
             items.append(

@@ -952,10 +952,7 @@ class ClientThreadApi:
             )
             open_tasks = ledger._read_tasks_sync(
                 conn,
-                "SELECT * FROM tasks WHERE thread_key = ? "
-                "AND kind != 'consult' AND status IN "
-                "('queued', 'running', 'need_decision', 'blocked') "
-                "ORDER BY created_at ASC, rowid ASC",
+                ledger._OPEN_CARD_TASKS_SQL,
                 (tk,),
             )
             board_specs = sorted(

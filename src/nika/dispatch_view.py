@@ -10,6 +10,7 @@ from typing import Any
 from nextloop import EventType
 
 from .contracts import (
+    TASK_EXECUTABLE_STATUSES,
     PeerMessageRequest,
     SpecialistId,
     TaskKind,
@@ -398,7 +399,7 @@ def format_cross_card_inflight(
     foreign = [
         t for t in tasks
         if t.kind != TaskKind.CONSULT
-        and t.status in (TaskStatus.RUNNING, TaskStatus.QUEUED)
+        and t.status in TASK_EXECUTABLE_STATUSES
         and t.thread_key != thread_key
     ]
     if not foreign:
