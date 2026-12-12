@@ -1656,3 +1656,57 @@ def test_concurrent_specialists_delta_does_not_flicker_running_hook() -> None:
         [True, "coder · running"],
         [False, ""],
     ]
+
+
+def test_projected_dispatch_events_never_steal_main_scroller_follow() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const rafs = mockAnimationFrames();\n"
+        "const feed = makeFeedView(FeedView, { activeAgent: () => 'main' });\n"
+        "let follows = 0;\n"
+        "feed.scroller.follow = () => { follows += 1; };\n"
+        "const flushRafs = () => {\n"
+        "  for (const [, fn] of [...rafs]) fn();\n"
+        "  rafs.clear();\n"
+        "};\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'd1', session_id: 's_c', specialist: 'coder',\n"
+        "  payload: {\n"
+        "    kind: 'dispatch', status: 'running', sender_specialist: 'main',\n"
+        "    dispatch: { goal: '后台修单测', files: [], mode: 'async' },\n"
+        "  },\n"
+        "});\n"
+        "flushRafs();\n"
+        "const afterStart = follows;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 'd1', session_id: 's_c', specialist: 'coder',\n"
+        "  payload: { step: 1, status: 'running', tools: [{ index: 0, name: 'bash', args_summary: 'pytest' }] },\n"
+        "});\n"
+        "flushRafs();\n"
+        "const afterProjStep = follows;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'agent_report', task_id: 'd1', session_id: 's_c', specialist: 'coder',\n"
+        "  payload: { status: 'done', text: 'patched' },\n"
+        "});\n"
+        "const afterProjDone = follows;\n"
+        "// Foreground main turn still follows on batched step and synchronously on final.\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 't_main', session_id: 's_m', specialist: 'main',\n"
+        "  payload: { step: 1, status: 'running' },\n"
+        "});\n"
+        "flushRafs();\n"
+        "const afterMainStep = follows;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'final', task_id: 't_main', session_id: 's_m', specialist: 'main',\n"
+        "  payload: { text: 'done' },\n"
+        "});\n"
+        "const afterMainFinalSync = follows;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterStart, afterProjStep, afterProjDone, afterMainStep, afterMainFinalSync,\n"
+        "}));"
+    )
+    assert out["afterStart"] == 0
+    assert out["afterProjStep"] == 0
+    assert out["afterProjDone"] == 0
+    assert out["afterMainStep"] == 1
+    assert out["afterMainFinalSync"] == 2

@@ -18,11 +18,11 @@ export class StreamingFrameScheduler {
     this.followPending = false;
   }
 
-  schedule(view) {
+  schedule(view, { follow = true } = {}) {
     if (view) {
       this.pending.add(view);
     }
-    this.followPending = true;
+    this.followPending = this.followPending || Boolean(follow);
     if (this.raf) {
       return;
     }
@@ -47,12 +47,12 @@ export class StreamingFrameScheduler {
     }
   }
 
-  flushNow() {
+  flushNow({ follow = true } = {}) {
     if (this.raf) {
       rafCancel(this.raf);
       this.raf = 0;
     }
-    this.followPending = true;
+    this.followPending = this.followPending || Boolean(follow);
     this.flush();
   }
 
