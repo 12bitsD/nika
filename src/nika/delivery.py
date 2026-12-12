@@ -117,6 +117,7 @@ def _reply_dest(target: ReplyTarget) -> str:
 
 
 def failure_or_pending(task: TaskRecord) -> bool:
+    # BLOCKED is intentionally excluded: blocked alerts still need outbound delivery.
     return task.status in (
         TaskStatus.FAILED,
         TaskStatus.NEED_DECISION,
