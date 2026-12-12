@@ -227,7 +227,9 @@ async def test_legacy_stage4_db_migration_preserves_rows_and_lifts_checks(
         ("feishu:om_old", "feishu:dm:oc_old", "task_old"),
     )
     conn.execute(
-        "INSERT INTO threads VALUES (?, NULL, 'sess_old', NULL, 'task_old', '2026-11-24T00:01:00Z')",
+        "INSERT INTO threads (thread_key, active_task_id, last_session_id, "
+            "last_specialist, last_task_id, updated_at) "
+            "VALUES (?, NULL, 'sess_old', NULL, 'task_old', '2026-11-24T00:01:00Z')",
         ("feishu:dm:oc_old",),
     )
     for thread_key in (
@@ -237,7 +239,9 @@ async def test_legacy_stage4_db_migration_preserves_rows_and_lifts_checks(
         "feishu:other:old",
     ):
         conn.execute(
-            "INSERT INTO threads VALUES (?, NULL, NULL, NULL, NULL, '2026-11-24T00:01:00Z')",
+            "INSERT INTO threads (thread_key, active_task_id, last_session_id, "
+                "last_specialist, last_task_id, updated_at) "
+                "VALUES (?, NULL, NULL, NULL, NULL, '2026-11-24T00:01:00Z')",
             (thread_key,),
         )
     conn.commit()
