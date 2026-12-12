@@ -76,6 +76,7 @@ from .dispatch_view import (
     build_dispatch_board,
     dispatch_brief_from_request,
     dispatch_preview,
+    format_cross_card_inflight,
 )
 from .error_view import redact_display_text
 from .events import UnifiedPreviewBridge
@@ -129,6 +130,7 @@ from .wish_mode import (
 
 _COMPLETED_PREFIX_LIMIT = 256
 _SYNC_DISPATCH_QUEUE_GRACE_S = 8.0
+_SYNC_DISPATCH_TOTAL_BUDGET_S = 35.0
 
 SKILL_VIEW_SPEC = ToolSpec(
     name="skill_view",
@@ -649,24 +651,34 @@ class NikaScheduler:
         """Register async watcher, emit queued(mode=async), return ticket."""
         self._track_async_watcher(parent, child)
         spec = str(child.specialist)
+        is_running = child.status == TaskStatus.RUNNING
         await self._emit_state_sync(
             thread_key=parent.thread_key,
             task=child,
-            state=StateSyncState.QUEUED,
+            state=(
+                StateSyncState.RUNNING if is_running else StateSyncState.QUEUED
+            ),
             source="dispatch_async",
             detail={
                 "specialist": spec,
-                "queue_position": position,
+                "queue_position": 0 if is_running else position,
                 "mode": "async",
                 "reason": reason,
             },
         )
+        stage = "running_async" if is_running else "queued_async"
+        how = (
+            "本派单已超过同步等待预算，自动转为后台异步执行"
+            if is_running
+            else f"本派单已自动转为后台异步排队（全局排位 #{position}）"
+        )
         return Completed(
             f"[execution_receipt: task_id={child.task_id} | specialist={spec} "
-            f"| status=queued_async | queue_position={position} "
+            f"| status={stage} "
+            f"| queue_position={0 if is_running else position} "
             f"| async_wait=true | async_fallback=true]\n"
             f"分身 {spec} 当前在忙或受同卡审批/异步回包门禁约束（{reason}），"
-            f"本派单已自动转为后台异步排队（全局排位 #{position}），"
+            f"{how}，"
             f"完成后会通过 peer_reply_{child.task_id} 自动唤醒你（同 wait=False）。\n"
             "请勿空转轮询或重复派单；可先继续本卡其他工作，若本棒仅等此结果，"
             "先向牢大简报排队进度后正常结束本轮（/wish 下勿调 report_task done）。"
@@ -681,14 +693,17 @@ class NikaScheduler:
         call_key: str,
     ) -> Completed:
         spec_id = req.specialist
-        active_queue = await self._deps.ledger.list_specialist_active_prompts(
-            spec_id.value
+        active_queue = await self._deps.ledger.list_specialist_queue(
+            spec_id.value, limit=6
         )
-        overlap_notice = format_cross_card_overlap(
-            req, active_queue, thread_key=parent.thread_key
+        overlap_notice = format_cross_card_inflight(
+            active_queue,
+            specialist=spec_id.value,
+            thread_key=parent.thread_key,
         )
         foreign_ahead = any(
-            t.thread_key != parent.thread_key for t in active_queue
+            t.thread_key != parent.thread_key and t.kind != TaskKind.CONSULT
+            for t in active_queue
         )
         detach_reason = ""
         if req.wait:
@@ -765,11 +780,15 @@ class NikaScheduler:
             if waiter in done:
                 settled = waiter.result()
             else:
-                promoted = await self._deps.ledger.promote_dispatch_async(
-                    child.task_id
-                )
+                fresh = await self._deps.ledger.get_task(child.task_id)
+                promoted = False
+                if fresh is not None and fresh.status == TaskStatus.QUEUED:
+                    promoted = await self._deps.ledger.promote_dispatch_async(
+                        child.task_id
+                    )
                 if promoted:
                     detached = True
+                    current = await self._deps.ledger.get_task(child.task_id)
                     reason = (
                         "foreign_ahead"
                         if foreign_ahead or position > 1
@@ -780,12 +799,38 @@ class NikaScheduler:
                         position = current_pos
                     return await self._detach_queued_dispatch(
                         parent,
-                        replace(child, async_wait=True),
+                        current or replace(child, async_wait=True),
                         position=position,
                         reason=reason,
                         overlap_notice=overlap_notice,
                     )
-                settled = await waiter
+                # Child started running inside grace; bound synchronous wait
+                # by a total budget so long TTFT also detaches asynchronously.
+                remain = max(
+                    0.0,
+                    _SYNC_DISPATCH_TOTAL_BUDGET_S
+                    - _SYNC_DISPATCH_QUEUE_GRACE_S,
+                )
+                done2, _ = await asyncio.wait({waiter}, timeout=remain)
+                if waiter in done2:
+                    settled = waiter.result()
+                else:
+                    promoted = await self._deps.ledger.promote_dispatch_async(
+                        child.task_id
+                    )
+                    if promoted:
+                        detached = True
+                        current = await self._deps.ledger.get_task(
+                            child.task_id
+                        )
+                        return await self._detach_queued_dispatch(
+                            parent,
+                            current or replace(child, async_wait=True),
+                            position=0,
+                            reason="running_budget_timeout",
+                            overlap_notice=overlap_notice,
+                        )
+                    settled = await waiter
         finally:
             if not waiter.done():
                 waiter.cancel()

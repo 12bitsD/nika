@@ -2224,25 +2224,6 @@ class NikaLedger:
             (specialist,),
         )
 
-    async def list_specialist_active_prompts(
-        self, specialist: str, *, limit: int = 32
-    ) -> tuple[TaskRecord, ...]:
-        """Return full-prompt active non-consult tasks in queue order."""
-        sql = (
-            "SELECT * FROM tasks WHERE specialist = ? AND kind != 'consult' "
-            "AND status IN ('running', 'queued') "
-            "ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, "
-            "CASE WHEN origin_event_id LIKE 'decide:%' THEN 0 ELSE 1 END, "
-            "CASE WHEN kind = 'ingress' THEN 0 ELSE 1 END, "
-            "created_at ASC, rowid ASC LIMIT ?"
-        )
-
-        def _read(conn: sqlite3.Connection) -> tuple[TaskRecord, ...]:
-            rows = conn.execute(sql, (specialist, max(1, limit))).fetchall()
-            return tuple(_row_to_task(r) for r in rows)
-
-        return await self._read_fast(_read)
-
     async def list_specialist_queue(
         self, specialist: str, *, limit: int = 6
     ) -> tuple[TaskRecord, ...]:
@@ -4973,7 +4954,7 @@ class NikaLedger:
         return await self._run_write(
             lambda conn: conn.execute(
                 "UPDATE tasks SET async_wait = 1, updated_at = ? "
-                "WHERE task_id = ? AND status = 'queued' "
+                "WHERE task_id = ? AND status IN ('queued', 'running') "
                 "AND kind = 'dispatch' AND async_wait = 0",
                 (utc_now(), task_id),
             ).rowcount

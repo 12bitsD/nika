@@ -127,8 +127,8 @@ export class FeedView {
       }
       if (this.filterDirty) {
         this.applyFilter();
-        this.syncRunning();
       }
+      this.syncRunning();
       if (follow) {
         this.scroller.follow();
       }
@@ -1086,10 +1086,23 @@ export class FeedView {
       return;
     }
     const focused = this.hooks.activeAgent ? this.hooks.activeAgent() : '';
-    const running = this.visibleTaskIds(this.activeTasks);
+    const visibleRunning = this.visibleTaskIds(this.activeTasks);
     const waiting = this.visibleTaskIds(this.waitingTasks).filter(
       (id) => !this.activeTasks.has(id),
     );
+    const executing = visibleRunning.filter(
+      (id) => this.taskProgress.get(id)?.phase !== 'queued',
+    );
+    const focusedWaiting = focused && visibleRunning.find(
+      (id) =>
+        (this.turns.get(id)?.spec || 'main') === focused &&
+        WAITING_PHASES.has(this.taskProgress.get(id)?.phase),
+    );
+    const running = focusedWaiting
+      ? [focusedWaiting, ...executing.filter((id) => id !== focusedWaiting)]
+      : executing.length
+        ? executing
+        : visibleRunning;
     const ids = running.length ? running : waiting;
     if (!ids.length) {
       this.stopStopwatch();
@@ -1115,11 +1128,13 @@ export class FeedView {
       this.activeSpec && specs.includes(this.activeSpec)
         ? this.activeSpec
         : '';
-    const spec = sticky || preferred;
+    const spec = focusedWaiting ? focused : sticky || preferred;
     const primaryId =
       ids.find((id) => this.turns.get(id)?.spec === spec) || ids[0];
-    const waitingId = running.find((id) =>
-      WAITING_PHASES.has(this.taskProgress.get(id)?.phase),
+    const waitingId = running.find(
+      (id) =>
+        (this.turns.get(id)?.spec || 'main') === spec &&
+        WAITING_PHASES.has(this.taskProgress.get(id)?.phase),
     );
     const stageId = waitingId || primaryId;
     const view = this.turns.get(stageId);
@@ -1291,72 +1306,6 @@ export class FeedView {
     this.syncRunning();
   }
 
-  syncRunning({ force = false } = {}) {
-    this.syncRegenGate();
-    const running = [...this.activeTasks];
-    const visibleRunning = this.visibleTaskIds(this.activeTasks);
-    const waiting = [...this.waitingTasks];
-    const visibleWaiting = this.visibleTaskIds(this.waitingTasks);
-    const ids = visibleRunning.length
-      ? visibleRunning
-      : running.length
-        ? running
-        : visibleWaiting.length
-          ? visibleWaiting
-          : waiting;
-    if (!ids.length) {
-      this.stopStopwatch();
-      if (force || this.lastRunningSig !== 'idle') {
-        this.lastRunningSig = 'idle';
-        this.hooks.onRunning(false, '');
-      }
-      return;
-    }
-    let primaryId = ids[0];
-    for (const id of ids) {
-      if (WAITING_PHASES.has(this.taskProgress.get(id)?.phase)) {
-        primaryId = id;
-        break;
-      }
-    }
-    const view = this.turns.get(primaryId);
-    const prog = this.taskProgress.get(primaryId);
-    const spec = prog?.specialist || view?.spec || 'main';
-    const phase = running.length ? prog?.phase || 'running' : 'approval';
-    const pos =
-      prog?.queuePosition ||
-      Number(view?.dispatchCard?.state?.queuePosition) ||
-      0;
-    const now = this.clock();
-    const elapsed = prog?.waitSince
-      ? (Math.max(0, now - prog.waitSince) / 1000).toFixed(1)
-      : '';
-    let stateText = 'running';
-    if (!running.length || waiting.includes(primaryId)) {
-      stateText = 'waiting approval';
-    } else if (phase === 'queued') {
-      stateText = pos > 1
-        ? `全局排队 #${pos} ${elapsed}s…`
-        : `queued ${elapsed}s…`;
-    } else if (phase === 'ttft') {
-      const retry = (prog?.attempts || 0) > 1
-        ? `（第 ${prog.attempts} 次重试）`
-        : '';
-      stateText = `等待首字${retry} ${elapsed}s…`;
-    } else if (phase === 'tool') {
-      stateText = `执行工具 ${prog?.tool || 'tool'} ${elapsed}s…`;
-    }
-    const label = spec + ' · ' + stateText;
-    const sig = JSON.stringify([
-      visibleRunning, running, visibleWaiting, waiting, spec, stateText,
-    ]);
-    this.syncStopwatch(running);
-    if (force || sig !== this.lastRunningSig) {
-      this.lastRunningSig = sig;
-      this.hooks.onRunning(true, label);
-    }
-  }
-
   markActive(taskId, specialist) {
     if (taskId) {
       this.activeTasks.add(taskId);
@@ -1365,7 +1314,11 @@ export class FeedView {
     if (this.replaying) {
       return;
     }
-    this.frames.schedule(null, { follow: false, ui: true });
+    if (!this.activeSig || this.activeSig === 'idle') {
+      this.syncRunning();
+    } else {
+      this.frames.schedule(null, { follow: false, ui: true });
+    }
   }
 
   markInactive(taskId) {
@@ -1539,8 +1492,12 @@ export class FeedView {
     }
     view.isBlocked = ev.payload?.alert_reason === 'blocked';
     if (view.isBlocked) {
+      this.advancePhase(ev.task_id, 'running', { specialist: ev.specialist });
       this.markActive(ev.task_id, ev.specialist);
     } else {
+      this.advancePhase(ev.task_id, 'terminal', {
+        specialist: ev.specialist,
+      });
       this.markInactive(ev.task_id);
     }
     this.hooks.onTurnSettled?.();
@@ -1660,9 +1617,11 @@ export class FeedView {
     }
     if (view?.dispatchCard) {
       if (p.state === 'queued' || p.state === 'running') {
+        const queued = p.state === 'queued';
         view.updateDispatch({
           status: p.state,
-          queuePosition: Number(p.queue_position) || 0,
+          queuePosition: queued ? Number(p.queue_position) || 0 : 0,
+          aheadCount: queued ? view.dispatchCard.state.aheadCount : 0,
         });
       } else if (p.state === 'waiting') {
         view.updateDispatch({
@@ -1802,9 +1761,14 @@ export class FeedView {
         view.updateDispatch({
           status: 'running',
           startedAt: p.started_at || ev.created_at,
+          queuePosition: 0,
+          aheadCount: 0,
         });
         this.board?.upsertFromCard(view.dispatchCard);
       }
+      this.applyLifecycleSync(
+        p, ev.task_id || '', ev.specialist, ev.created_at,
+      );
       return;
     }
     if (p.state === 'queue_updated') {

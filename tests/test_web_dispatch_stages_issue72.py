@@ -136,14 +136,14 @@ def test_stopwatch_retry_stale_tool_and_cleanup() -> None:
     )
     assert "全局排位 #2" in out["note"]
     assert out["timerStarted"] is True
-    assert "全局排队 #2 1.4s…" in out["queuedTick"]
+    assert "全局排队 #2 1s…" in out["queuedTick"]
     assert "queued" not in out["afterLateQueued"]
-    assert "等待首字 2.0s…" in out["ttftTick"]
+    assert "等待首字 2s…" in out["ttftTick"]
     assert "等待首字" in out["stepTick"] and "s…" in out["stepTick"]
     assert "第 2 次重试" in out["retryLabel"]
     assert "等待首字（第 2 次重试）" in out["retryPreserved"]
     assert "running" not in out["retryPreserved"]
-    assert "执行工具 bash 3.3s…" in out["toolTick"]
+    assert "执行工具 bash 3s…" in out["toolTick"]
     assert "执行工具 bash" in out["afterOldSettled"]
     assert out["timerAfterFinal"] is False
     assert out["idleText"] == ""
@@ -304,7 +304,7 @@ def test_slow_history_aba_and_stale_sse_do_not_clobber_live_stage() -> None:
         "process.stdout.write(JSON.stringify({ hist, label, waitSince }));"
     )
     assert out["hist"] == ["web:a_new"]
-    assert "等待首字 2.5s…" in out["label"]
+    assert "等待首字 2s…" in out["label"]
     assert out["waitSince"] == 1000
 
 
@@ -613,7 +613,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
             assert "—" in queued_dur
             assert "0.1s" not in queued_dur
             q1 = await cdp.eval("document.getElementById('runState').textContent")
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(1.1)
             q2 = await cdp.eval("document.getElementById('runState').textContent")
             assert _elapsed(q2) > _elapsed(q1), (q1, q2)
 
@@ -721,7 +721,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 ".observe(document.getElementById('sendBtn'), { attributes: true });"
                 "true"
             )
-            await asyncio.sleep(0.45)
+            await asyncio.sleep(1.1)
             reconn_lbl = await cdp.eval(
                 "document.getElementById('runState').textContent"
             )
@@ -820,7 +820,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
 def _elapsed(label: str) -> float:
     import re
 
-    m = re.search(r"(\d+\.\d+)s", label)
+    m = re.search(r"(\d+(?:\.\d+)?)s", label)
     return float(m.group(1)) if m else -1.0
 
 
@@ -904,3 +904,112 @@ def test_late_delta_after_terminal_or_approval_never_resurrects_active() -> None
     assert out["ndActive"] is False
     assert out["ndWaiting"] is True
     assert out["ndPhase"] == "approval"
+
+
+def test_r3_non_queued_states_clear_queue_position() -> None:
+    out = run_web_module(
+        f"import {{ FeedView }} from '{STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.applyEvent({ kind: 'task_started', task_id: 'd1', specialist: 'coder', payload: {\n"
+        "  kind: 'dispatch', status: 'queued', sender_specialist: 'main',\n"
+        "  dispatch: { goal: 'fix', mode: 'async' },\n"
+        "} });\n"
+        "feed.applyEvent({ kind: 'state_sync', task_id: 'd1', specialist: 'coder',\n"
+        "  payload: { state: 'queued', queue_position: 3, mode: 'async' } });\n"
+        "const qProg = feed.taskProgress.get('d1').queuePosition;\n"
+        "const qCard = feed.turns.get('d1').dispatchCard.state.queuePosition;\n"
+        "feed.applyEvent({ kind: 'state_sync', task_id: 'd1', specialist: 'coder',\n"
+        "  payload: { state: 'running' } });\n"
+        "const rProg = feed.taskProgress.get('d1').queuePosition;\n"
+        "const rCard = feed.turns.get('d1').dispatchCard.state.queuePosition;\n"
+        "feed.applyEvent({ kind: 'need_decision', task_id: 'd1', specialist: 'coder',\n"
+        "  payload: { approval_id: 'a1', text: 'ok?' } });\n"
+        "const wProg = feed.taskProgress.get('d1').queuePosition;\n"
+        "const wCard = feed.turns.get('d1').dispatchCard.state.queuePosition;\n"
+        "feed.applyEvent({ kind: 'final', task_id: 'd1', specialist: 'coder',\n"
+        "  payload: { text: 'done' } });\n"
+        "const tProg = feed.taskProgress.get('d1')?.queuePosition || 0;\n"
+        "const tCard = feed.turns.get('d1').dispatchCard.state.queuePosition;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  qProg, qCard, rProg, rCard, wProg, wCard, tProg, tCard,\n"
+        "}));"
+    )
+    assert out["qProg"] == 3
+    assert out["qCard"] == 3
+    assert out["rProg"] == 0
+    assert out["rCard"] == 0
+    assert out["wProg"] == 0
+    assert out["wCard"] == 0
+    assert out["tProg"] == 0
+    assert out["tCard"] == 0
+
+
+def test_r4_projected_dispatch_events_never_follow_scroller() -> None:
+    out = run_web_module(
+        f"import {{ FeedView }} from '{STATIC}turns.js';\n"
+        "const rafs = mockAnimationFrames();\n"
+        "const flush = () => { for (const fn of [...rafs.values()]) fn(); rafs.clear(); };\n"
+        "const feed = makeFeedView(FeedView, { activeAgent: () => 'main' });\n"
+        "let follows = 0;\n"
+        "feed.scroller.follow = () => { follows += 1; };\n"
+        "feed.applyEvent({ kind: 'task_started', task_id: 'd_bg', session_id: 's_c', specialist: 'coder',\n"
+        "  payload: { kind: 'dispatch', status: 'running', sender_specialist: 'main',\n"
+        "    dispatch: { goal: 'bg', mode: 'async' } } });\n"
+        "flush();\n"
+        "const afterStart = follows;\n"
+        "for (let i = 0; i < 20; i++) {\n"
+        "  feed.applyEvent({ kind: 'text_delta', task_id: 'd_bg', session_id: 's_c', specialist: 'coder',\n"
+        "    payload: { delta: 'x' } });\n"
+        "  feed.applyEvent({ kind: 'step', task_id: 'd_bg', session_id: 's_c', specialist: 'coder',\n"
+        "    payload: { step: i + 1, status: 'running' } });\n"
+        "}\n"
+        "flush();\n"
+        "const afterStream = follows;\n"
+        "feed.applyEvent({ kind: 'final', task_id: 'd_bg', session_id: 's_c', specialist: 'coder',\n"
+        "  payload: { text: 'done' } });\n"
+        "flush();\n"
+        "const afterFinal = follows;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  afterStart, afterStream, afterFinal,\n"
+        "}));"
+    )
+    assert out["afterStart"] == 0
+    assert out["afterStream"] == 0
+    assert out["afterFinal"] == 0
+
+
+def test_r5_stopwatch_subsecond_ticks_do_not_rewrite_running_ui() -> None:
+    out = run_web_module(
+        f"import {{ FeedView }} from '{STATIC}turns.js';\n"
+        "const rafs = mockAnimationFrames();\n"
+        "const flush = () => { for (const fn of [...rafs.values()]) fn(); rafs.clear(); };\n"
+        "const labels = [];\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  onRunning: (r, l) => labels.push(l),\n"
+        "});\n"
+        "let now = 1000;\n"
+        "feed.clock = () => now;\n"
+        "feed.applyEvent({ kind: 'state_sync', task_id: 'c1', specialist: 'coder',\n"
+        "  payload: { state: 'running' } });\n"
+        "feed.applyEvent({ kind: 'step', task_id: 'c1', specialist: 'coder',\n"
+        "  payload: { step: 1, status: 'running' } });\n"
+        "flush();\n"
+        "feed.syncRunning();\n"
+        "const initialCalls = labels.length;\n"
+        "for (let i = 1; i <= 8; i++) {\n"
+        "  now = 1000 + i * 100;\n"
+        "  feed.tickStopwatch();\n"
+        "}\n"
+        "const subSecondCalls = labels.length - initialCalls;\n"
+        "const subSecondLabel = labels[labels.length - 1];\n"
+        "now = 2100;\n"
+        "feed.tickStopwatch();\n"
+        "const nextSecondCalls = labels.length - initialCalls - subSecondCalls;\n"
+        "feed.stopStopwatch();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  initialCalls, subSecondCalls, nextSecondCalls, subSecondLabel,\n"
+        "}));"
+    )
+    assert out["initialCalls"] >= 1
+    assert out["subSecondCalls"] == 0
+    assert out["nextSecondCalls"] == 1
