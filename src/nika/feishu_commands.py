@@ -494,6 +494,15 @@ async def handle_feishu_slash_command(
         )
     if name == "/compact":
         return await _cmd_compact(thread_key, actor_id, scheduler)
+    if name == "/rewind":
+        if ledger is None:
+            return "当前环境不支持 /rewind。"
+        from .rewind_ops import handle_rewind_command
+
+        store = getattr(getattr(scheduler, "_deps", None), "store", None)
+        return await handle_rewind_command(
+            cleaned_text, ledger=ledger, thread_key=thread_key, store=store
+        )
     if name == "/agent":
         return await _cmd_agent(
             arg, thread_key, actor_id, scheduler, packs, ledger,

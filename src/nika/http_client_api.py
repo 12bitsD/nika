@@ -375,6 +375,21 @@ async def _dispatch_web_message(
             {"error": "invalid_client_request_id"}, status_code=400
         )
     text = _str_field(payload, "text")
+    stripped = text.strip()
+    if stripped == "/rewind" or stripped.startswith("/rewind "):
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "rewind_unavailable"}, status_code=503
+            )
+        from .rewind_ops import handle_rewind_command
+
+        reply = await handle_rewind_command(
+            stripped,
+            ledger=deps.ledger,
+            thread_key=tk,
+            store=deps.scheduler._deps.store,
+        )
+        return JSONResponse({"ok": True, "rewind": True, "text": reply})
     if is_btw_prompt(text):
         return JSONResponse({"error": "use_btw_endpoint"}, status_code=400)
     refs, attachment_error = _resolve_message_attachments(
@@ -1619,6 +1634,111 @@ class ClientThreadApi:
             }
         )
 
+    async def get_checkpoints(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"ok": False, "error": "ledger_unavailable"}, status_code=503
+            )
+        from .rewind_ops import list_checkpoints
+
+        raw_limit = str(request.query_params.get("limit", "20")).strip()
+        limit = int(raw_limit) if raw_limit.isdigit() else 20
+        tk = str(request.path_params["thread_key"])
+        anchors = await list_checkpoints(deps.ledger, tk, limit=limit)
+        return JSONResponse(
+            {
+                "ok": True,
+                "thread_key": tk,
+                "checkpoints": [
+                    {
+                        "task_id": a.task_id,
+                        "created_at": a.created_at,
+                        "prompt": a.prompt,
+                        "file_count": a.file_count,
+                        "kind": a.kind,
+                    }
+                    for a in anchors
+                ],
+            }
+        )
+
+    async def post_rewind(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"ok": False, "error": "ledger_unavailable"}, status_code=503
+            )
+        raw_body, within_limit = await _read_bounded_body(
+            request, _MAX_CLIENT_JSON_BYTES
+        )
+        if not within_limit:
+            return JSONResponse(
+                {"ok": False, "error": "payload_too_large"}, status_code=413
+            )
+        payload, ok = (
+            _parse_json_object(raw_body) if raw_body.strip() else ({}, True)
+        )
+        if not ok:
+            return JSONResponse(
+                {"ok": False, "error": "invalid_rewind_request"},
+                status_code=400,
+            )
+        from .rewind_ops import (
+            RewindBoundaryError,
+            RewindBusyError,
+            RewindNotFoundError,
+            RewindValidationError,
+            rewind,
+        )
+
+        store = (
+            deps.scheduler._deps.store if deps.scheduler is not None else None
+        )
+        tk = str(request.path_params["thread_key"])
+        try:
+            result = await rewind(
+                deps.ledger,
+                store,
+                thread_key=tk,
+                anchor_task_id=_str_field(payload, "anchor_task_id"),
+                mode=_str_field(payload, "mode") or "both",
+            )
+        except RewindValidationError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400
+            )
+        except RewindNotFoundError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=404
+            )
+        except RewindBusyError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=409
+            )
+        except RewindBoundaryError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=422
+            )
+        return JSONResponse(
+            {
+                "ok": True,
+                "thread_key": result.thread_key,
+                "anchor_task_id": result.anchor_task_id,
+                "mode": result.mode,
+                "restored": list(result.restored),
+                "conflicts": list(result.conflicts),
+                "removed_tasks": result.removed_tasks,
+                "backup_id": result.backup_id,
+            }
+        )
+
     async def post_regenerate(self, request: Request) -> Response:
         from .attachments import format_attachments_block
 
@@ -2153,6 +2273,16 @@ class ClientThreadApi:
             Route(
                 "/api/threads/{thread_key:path}/regenerate",
                 self.post_regenerate,
+                methods=["POST"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/checkpoints",
+                self.get_checkpoints,
+                methods=["GET"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/rewind",
+                self.post_rewind,
                 methods=["POST"],
             ),
             Route(

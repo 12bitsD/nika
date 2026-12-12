@@ -239,6 +239,7 @@ _RESERVED_SLASH_NAMES = frozenset({
     "rename",
     "set-home",
     "plan",
+    "rewind",
     "files",
     "search",
     "archive",
