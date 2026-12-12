@@ -134,6 +134,9 @@ class NikaApp {
       onRestoreUnreadScroll: () =>
         this.unread?.restoreScrollIfNeeded(this.feed),
       onHistoryPinned: () => this.unread?.maybeAutoRead(this.feed),
+      hasUnreadHistory: () =>
+        this.unread?.hasUnreadInFeed(this.nav?.curThread || '', this.feed)
+        ?? false,
       onFilterChanged: () => this.unread?.syncDivider(this.feed),
       onUserSent: () =>
         this.unread?.onUserSent(this.nav?.curThread || '', this.feed),

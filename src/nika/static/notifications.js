@@ -17,6 +17,8 @@ const NOTIFY_LAST_TS_KEY = 'nika.notify.last_ts';
 const NOTIFY_ENABLED_KEY = 'nika-notify-enabled';
 const WARM_TAKEOVER_MS = 15000;
 const FOCUS_GRACE_MS = 1000;
+const PEER_FOCUS_TTL_MS = 3000;
+const PEER_FOCUS_HEARTBEAT_MS = 1000;
 const DEFAULT_TITLE = 'Nika — Agent Studio';
 const DEFAULT_FAVICON = '/static/icon.svg';
 
@@ -87,7 +89,7 @@ export function applyActivitySnapshot(state, snapshot) {
     }
     const card = cards.get(tk) || emptyCard();
     const status = String(t.status || '');
-    if (status === 'need_decision' || status === 'blocked') {
+    if (status === 'need_decision') {
       card.waiting.set(tid, {
         taskId: tid,
         approvalId: tid,
@@ -158,7 +160,7 @@ export function reduceNotifyEvent(state, ev) {
   } else if (kind === 'final') {
     const reason = String(p.alert_reason || 'done');
     card.running.delete(tid);
-    if (reason === 'blocked' || reason === 'need_decision') {
+    if (reason === 'need_decision') {
       const aid = String(p.approval_id || tid || 'default');
       const hadWaiting = card.waiting.size > 0;
       card.waiting.set(aid, { taskId: tid, approvalId: aid, specialist: spec });
@@ -166,6 +168,12 @@ export function reduceNotifyEvent(state, ev) {
         intents.push({
           seq, threadKey: tk, taskId: tid, kind: 'decision', specialist: spec,
         });
+      }
+    } else if (reason === 'blocked') {
+      for (const [key, info] of card.waiting) {
+        if (info.taskId === tid) {
+          card.waiting.delete(key);
+        }
       }
     } else {
       if (spec === 'main' || !spec) {
@@ -355,6 +363,8 @@ export class NotificationController {
     this.lockRole = 'NONE';
     this.es = null;
     this.bc = null;
+    this.peerFocusedThreads = new Map();
+    this.focusHeartbeat = 0;
     this.releaseLeader = null;
     this.started = false;
     this.lastFocusInteractionAt = 0;
@@ -417,19 +427,7 @@ export class NotificationController {
     this.bindFocusTracking();
     if (typeof this.win.BroadcastChannel === 'function') {
       this.bc = new this.win.BroadcastChannel(NOTIFY_CHANNEL_NAME);
-      this.bc.onmessage = (msg) => {
-        const data = msg?.data;
-        if (!data) {
-          return;
-        }
-        if (data.type === 'snapshot') {
-          this.applySnapshot(data);
-          return;
-        }
-        if (data.type === 'event') {
-          this.ingest(eventFromWire(data), false);
-        }
-      };
+      this.bc.onmessage = (msg) => this.handleBroadcast(msg?.data);
     }
     this.acquireLeader();
     this.renderChrome();
@@ -475,6 +473,64 @@ export class NotificationController {
     syncBtn();
   }
 
+  handleBroadcast(data) {
+    if (!data) {
+      return;
+    }
+    if (data.type === 'snapshot') {
+      this.applySnapshot(data);
+      return;
+    }
+    if (data.type === 'event') {
+      this.ingest(eventFromWire(data), false);
+      return;
+    }
+    const tk = String(data.threadKey || '');
+    if (!tk) {
+      return;
+    }
+    if (data.type === 'focus') {
+      const ts = Number(data.ts) || Date.now();
+      this.peerFocusedThreads.set(tk, ts);
+      this.hasPeerFocus('', Date.now());
+    } else if (data.type === 'blur') {
+      this.peerFocusedThreads.delete(tk);
+    }
+  }
+
+  isTabActive() {
+    return this.doc.visibilityState === 'visible' && this.isFocused();
+  }
+
+  broadcastFocus() {
+    const tk = this.getCurrentThread();
+    if (!tk || !this.isTabActive()) {
+      return;
+    }
+    this.bc?.postMessage({
+      type: 'focus',
+      threadKey: tk,
+      ts: Date.now(),
+    });
+  }
+
+  broadcastBlur() {
+    const tk = this.getCurrentThread();
+    if (!tk) {
+      return;
+    }
+    this.bc?.postMessage({ type: 'blur', threadKey: tk });
+  }
+
+  hasPeerFocus(threadKey, now = Date.now()) {
+    for (const [tk, ts] of this.peerFocusedThreads) {
+      if (now - ts >= PEER_FOCUS_TTL_MS || ts - now > PEER_FOCUS_TTL_MS) {
+        this.peerFocusedThreads.delete(tk);
+      }
+    }
+    return Boolean(threadKey && this.peerFocusedThreads.has(threadKey));
+  }
+
   bindFocusTracking() {
     const markInteraction = () => {
       this.lastFocusInteractionAt = Date.now();
@@ -487,15 +543,36 @@ export class NotificationController {
     this.win.addEventListener?.('focus', markInteraction);
     this.win.addEventListener?.('pointerdown', markInteraction, true);
     this.win.addEventListener?.('keydown', markInteraction, true);
+    this.win.addEventListener?.('focus', () => this.broadcastFocus());
+    this.win.addEventListener?.(
+      'pointerdown', () => this.broadcastFocus(), true,
+    );
+    this.win.addEventListener?.(
+      'keydown', () => this.broadcastFocus(), true,
+    );
+    this.win.addEventListener?.('blur', () => this.broadcastBlur());
     this.doc.addEventListener?.('visibilitychange', () => {
       if (this.doc.visibilityState === 'visible') {
         markInteraction();
+        this.broadcastFocus();
+      } else {
+        this.broadcastBlur();
       }
     });
-    this.win.addEventListener?.('pagehide', () => this.releaseLock());
+    if (!this.focusHeartbeat && this.win.setInterval) {
+      this.focusHeartbeat = this.win.setInterval(
+        () => this.broadcastFocus(),
+        PEER_FOCUS_HEARTBEAT_MS,
+      );
+    }
+    this.win.addEventListener?.('pagehide', () => {
+      this.broadcastBlur();
+      this.releaseLock();
+    });
   }
 
   notifyThreadSeen(tk) {
+    this.broadcastFocus();
     this.state = clearCardSeen(this.state, tk);
     this.renderChrome();
   }
@@ -644,7 +721,7 @@ export class NotificationController {
       eventThread: intent.threadKey,
       lastFocusInteractionAt: this.lastFocusInteractionAt,
       now: Date.now(),
-    });
+    }) || this.hasPeerFocus(intent.threadKey);
     if (suppressed) {
       return;
     }

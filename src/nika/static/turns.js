@@ -161,7 +161,10 @@ export class FeedView {
     const saved = resolveRestoredScroll(this.scrollCache.get(this.viewKey));
     if (saved.mode === READING) {
       this.scroller.restore(saved.top);
-    } else if (!hasSaved && this.hooks.onRestoreUnreadScroll?.()) {
+    } else if (
+      (!hasSaved || this.hooks.hasUnreadHistory?.())
+      && this.hooks.onRestoreUnreadScroll?.()
+    ) {
       return;
     } else {
       this.scroller.scrollToBottom();

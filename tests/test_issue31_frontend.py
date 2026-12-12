@@ -490,10 +490,10 @@ def test_eval_regressions_blocked_waiting_camel_meta_and_debounce() -> None:
         import {{ UnreadController, ReadReportDebouncer }} from '{_STATIC}unread.js';
 
         const feed = (s, ev) => reduceNotifyEvent(s, ev).state;
-        // N1: blocked -> user replies (ingress start + normal final) clears waiting.
+        // N1: blocked is settled (plan mode), never counted as approval waiting.
         let st = feed(createNotifyState(), {{ seq: 1, thread_key: 'web:p', task_id: 't1', specialist: 'main', kind: 'task_started' }});
         st = feed(st, {{ seq: 2, thread_key: 'web:p', task_id: 't1', specialist: 'main', kind: 'final', payload: {{ alert_reason: 'blocked' }} }});
-        if (st.cards.get('web:p').waiting.size !== 1) throw new Error('blocked should wait');
+        if (st.cards.has('web:p')) throw new Error('blocked is settled, not waiting');
         st = feed(st, {{ seq: 3, thread_key: 'web:p', task_id: 't2', specialist: 'main', kind: 'task_started', payload: {{ kind: 'ingress' }} }});
         if (st.cards.get('web:p')?.waiting.size) throw new Error('ingress start must clear main waiting');
         st = feed(st, {{ seq: 4, thread_key: 'web:p', task_id: 't2', specialist: 'main', kind: 'final', payload: {{ alert_reason: 'done' }} }});
@@ -668,3 +668,338 @@ def test_blind_review_sibling_privacy_epoch_snapshot_and_raf() -> None:
         """
     )
     assert out == "ok"
+
+
+
+def test_r1_filtered_hidden_unread_clamps_auto_read_seq() -> None:
+    out = _run_node(
+        f"""
+        import {{ FeedView }} from '{_STATIC}turns.js';
+        import {{ UnreadController }} from '{_STATIC}unread.js';
+
+        const setup = (readSeq) => {{
+          let agent = 'coder';
+          const feedEl = new FakeEl('main');
+          feedEl.scrollHeight = 2000;
+          feedEl.clientHeight = 400;
+          feedEl.scrollTop = 1600;
+          const feed = makeFeedView(FeedView, {{ activeAgent: () => agent }}, feedEl);
+          const posts = [];
+          const doc = {{
+            visibilityState: 'visible',
+            hasFocus: () => true,
+            createElement: (t) => new FakeEl(t),
+            addEventListener: () => {{}},
+          }};
+          const win = {{ localStorage: null, addEventListener: () => {{}} }};
+          const unread = new UnreadController({{
+            doc, win,
+            getCurrentThread: () => 'web:flt',
+            apiFetch: async (url, opt) => {{ posts.push([url, opt.body]); return {{ ok: false }}; }},
+          }});
+          unread.bindFeed(feed);
+          const meta = {{ lastReadSeq: readSeq, hasMoreTurns: false }};
+          feed.historyMeta = meta;
+          feed.applyHistory([
+            {{ task_id: 't_main', session_id: 's_m', specialist: 'main', kind: 'ingress', prompt: 'hi main', status: 'done', first_seq: 450, last_seq: 500 }},
+            {{ task_id: 't_coder', session_id: 's_c', specialist: 'coder', kind: 'ingress', prompt: 'hi coder', status: 'done', first_seq: 750, last_seq: 800 }},
+          ], [
+            {{ seq: 500, task_id: 't_main', session_id: 's_m', specialist: 'main', kind: 'final', payload: {{ text: 'main unread' }} }},
+            {{ seq: 800, task_id: 't_coder', session_id: 's_c', specialist: 'coder', kind: 'final', payload: {{ text: 'coder done' }} }},
+          ]);
+          for (const [tid, a, b] of [['t_main', 450, 500], ['t_coder', 750, 800]]) {{
+            const v = feed.turns.get(tid);
+            v.firstSeq = a; v.lastSeq = b;
+          }}
+          unread.syncFromHistory('web:flt', meta, feed);
+          feed.applyFilter();
+          return {{ feed, unread, posts }};
+        }};
+
+        // Hidden main unread [450..500] while coder [750..800] is visible:
+        // auto-read must clamp to 449 instead of 800.
+        const a = setup(400);
+        a.feed.feedEl.scrollTop = 1600;
+        const reported = a.unread.maybeAutoRead(a.feed);
+        const floorFiltered = a.unread.getFloor('web:flt');
+
+        const out = await (async () => {{
+
+        // Once main [450..500] is already read (readSeq=500), coder view can report 800.
+        const b = setup(500);
+        b.feed.feedEl.scrollTop = 1600;
+        b.unread.maybeAutoRead(b.feed);
+        const floorAfterMainRead = b.unread.getFloor('web:flt');
+        return {{ reported, floorFiltered, floorAfterMainRead }};
+        }})();
+        console.log(JSON.stringify(out));
+        """
+    )
+    assert out["reported"] is True
+    assert out["floorFiltered"] == 449
+    assert out["floorAfterMainRead"] == 800
+
+
+def test_r2_blocked_is_settled_not_waiting() -> None:
+    out = _run_node(
+        f"""
+        import {{
+          createNotifyState, applyActivitySnapshot,
+          reduceNotifyEvent, deriveBadgeState,
+        }} from '{_STATIC}notifications.js';
+
+        const snap = applyActivitySnapshot(createNotifyState(), {{
+          cursor: 10,
+          tasks: [
+            {{ thread_key: 'web:b', task_id: 't_blk', specialist: 'main', status: 'blocked' }},
+            {{ thread_key: 'web:d', task_id: 't_dec', specialist: 'main', status: 'need_decision' }},
+          ],
+        }});
+        const blkWaiting = snap.cards.get('web:b')?.waiting.size || 0;
+        const decWaiting = snap.cards.get('web:d')?.waiting.size || 0;
+
+        const out = await (async () => {{
+
+        const r = reduceNotifyEvent(createNotifyState(), {{
+          seq: 11, thread_key: 'web:b', task_id: 't_blk', specialist: 'main',
+          kind: 'final', payload: {{ alert_reason: 'blocked' }},
+        }});
+        const finalWaiting = r.state.cards.get('web:b')?.waiting.size || 0;
+        const decisionIntents = r.intents.filter((i) => i.kind === 'decision').length;
+        const badge = deriveBadgeState(r.state).kind;
+        return {{ blkWaiting, decWaiting, finalWaiting, decisionIntents, badge }};
+        }})();
+        console.log(JSON.stringify(out));
+        """
+    )
+    assert out["blkWaiting"] == 0
+    assert out["decWaiting"] == 1
+    assert out["finalWaiting"] == 0
+    assert out["decisionIntents"] == 0
+    assert out["badge"] == "idle"
+
+
+def test_r3_return_to_bottom_pinned_thread_preserves_unread_divider() -> None:
+    out = _run_node(
+        f"""
+        import {{ FeedView }} from '{_STATIC}turns.js';
+        import {{ UnreadController }} from '{_STATIC}unread.js';
+
+        const feedEl = new FakeEl('main');
+        feedEl.clientHeight = 400;
+        feedEl.scrollHeight = 1200;
+        feedEl.scrollTop = 800;
+        feedEl.getBoundingClientRect = () => ({{ top: 0, height: 400 }});
+        let cur = 'web:S';
+        const doc = {{
+          visibilityState: 'visible',
+          hasFocus: () => true,
+          createElement: (t) => {{
+            const el = new FakeEl(t);
+            el.getBoundingClientRect = () => ({{ top: 600, height: 24 }});
+            return el;
+          }},
+          addEventListener: () => {{}},
+        }};
+        const win = {{ localStorage: null, addEventListener: () => {{}} }};
+        const unread = new UnreadController({{
+          doc, win,
+          getCurrentThread: () => cur,
+          apiFetch: async () => ({{ ok: false }}),
+        }});
+        const feed = makeFeedView(FeedView, {{
+          activeAgent: () => 'main',
+          onHistoryRendered: () => unread.syncFromHistory(cur, feed.historyMeta || {{}}, feed),
+          onRestoreUnreadScroll: () => unread.restoreScrollIfNeeded(feed),
+          onHistoryPinned: () => unread.maybeAutoRead(feed),
+          hasUnreadHistory: () => unread.hasUnreadInFeed?.(cur, feed) ?? false,
+        }}, feedEl);
+        unread.bindFeed(feed);
+
+        const openS = (turns, events, readSeq) => {{
+          cur = 'web:S';
+          feed.setViewKey('web:S');
+          feed.historyMeta = {{ lastReadSeq: readSeq, hasMoreTurns: false }};
+          feed.applyHistory(turns, events);
+        }};
+        // 1) Initially at bottom of web:S, fully read up to seq=100.
+        openS(
+          [{{ task_id: 't1', session_id: 's1', specialist: 'main', kind: 'ingress', prompt: 'q1', status: 'done', first_seq: 1, last_seq: 100 }}],
+          [{{ seq: 100, task_id: 't1', session_id: 's1', specialist: 'main', kind: 'final', payload: {{ text: 'a1' }} }}],
+          100,
+        );
+        // 2) Switch away while pinned at bottom.
+        cur = 'web:other';
+        feed.setViewKey('web:other');
+        // 3) Switch back after background reply seq=140..160 arrived.
+        openS(
+          [
+            {{ task_id: 't1', session_id: 's1', specialist: 'main', kind: 'ingress', prompt: 'q1', status: 'done', first_seq: 1, last_seq: 100 }},
+            {{ task_id: 't2', session_id: 's1', specialist: 'main', kind: 'ingress', prompt: 'q2', status: 'done', first_seq: 140, last_seq: 160 }},
+          ],
+          [
+            {{ seq: 100, task_id: 't1', session_id: 's1', specialist: 'main', kind: 'final', payload: {{ text: 'a1' }} }},
+            {{ seq: 160, task_id: 't2', session_id: 's1', specialist: 'main', kind: 'final', payload: {{ text: 'a2 unread' }} }},
+          ],
+          100,
+        );
+        const floorAfterReturn = unread.getFloor('web:S');
+        const dividerAfterReturn = unread.placedKey;
+        const pinnedAfterReturn = feed.scroller.pinned;
+
+        const out = await (async () => {{
+
+        // 4) User scrolls down to bottom -> now it marks read and clears divider.
+        feed.scroller.applyAction({{ type: 'wheel-down', dist: 0 }});
+        feedEl.scrollTop = feedEl.scrollHeight;
+        unread.maybeAutoRead(feed);
+        const floorAfterScroll = unread.getFloor('web:S');
+        const dividerAfterScroll = unread.placedKey;
+        return {{
+          floorAfterReturn, dividerAfterReturn, pinnedAfterReturn,
+          floorAfterScroll, dividerAfterScroll,
+        }};
+        }})();
+        console.log(JSON.stringify(out));
+        """
+    )
+    assert out["floorAfterReturn"] == 100
+    assert out["dividerAfterReturn"] != ""
+    assert out["pinnedAfterReturn"] is False
+    assert out["floorAfterScroll"] == 160
+    assert out["dividerAfterScroll"] == ""
+
+
+def test_r4_multitab_localstorage_floor_monotonic_merge() -> None:
+    out = _run_node(
+        f"""
+        import {{ UnreadController }} from '{_STATIC}unread.js';
+
+        const backing = new Map([['nika-read-floor', JSON.stringify({{ 'web:T': 100 }})]]);
+        const mkWin = () => {{
+          const listeners = {{}};
+          return {{
+            listeners,
+            localStorage: {{
+              getItem: (k) => backing.get(k) ?? null,
+              setItem: (k, v) => backing.set(k, String(v)),
+            }},
+            addEventListener: (t, fn) => {{ listeners[t] = fn; }},
+          }};
+        }};
+        const mkDoc = () => ({{
+          visibilityState: 'visible', hasFocus: () => true,
+          createElement: (t) => new FakeEl(t), addEventListener: () => {{}},
+        }});
+        const winA = mkWin();
+        const winB = mkWin();
+        const tabA = new UnreadController({{ doc: mkDoc(), win: winA, getCurrentThread: () => 'web:T', apiFetch: async () => ({{ ok: false }}) }});
+        const tabB = new UnreadController({{ doc: mkDoc(), win: winB, getCurrentThread: () => 'web:T', apiFetch: async () => ({{ ok: false }}) }});
+
+        tabA.bumpFloor('web:T', 500);
+        const storedAfterA = JSON.parse(backing.get('nika-read-floor'))['web:T'];
+        // Tab B had stale in-memory floor=100 and now reads up to 200.
+        tabB.bumpFloor('web:T', 200);
+        const storedAfterB = JSON.parse(backing.get('nika-read-floor'))['web:T'];
+        const floorB = tabB.getFloor('web:T');
+
+        const out = await (async () => {{
+
+        // Cross-tab storage event syncs Tab B memory floor upward.
+        backing.set('nika-read-floor', JSON.stringify({{ 'web:T': 900 }}));
+        winB.listeners.storage?.({{ key: 'nika-read-floor', newValue: backing.get('nika-read-floor') }});
+        const floorBAfterEvent = tabB.getFloor('web:T');
+        return {{ storedAfterA, storedAfterB, floorB, floorBAfterEvent }};
+        }})();
+        console.log(JSON.stringify(out));
+        """
+    )
+    assert out["storedAfterA"] == 500
+    assert out["storedAfterB"] == 500
+    assert out["floorB"] == 500
+    assert out["floorBAfterEvent"] == 900
+
+
+def test_r5_peer_tab_focus_suppresses_leader_notification() -> None:
+    out = _run_node(
+        f"""
+        import {{ NotificationController }} from '{_STATIC}notifications.js';
+
+        const realNow = Date.now;
+        let fakeNow = 1_700_000_000_000;
+        Date.now = () => fakeNow;
+        const out = await (async () => {{
+          try {{
+          const channels = [];
+          class BusBC {{
+            constructor() {{ this.onmessage = null; channels.push(this); }}
+            postMessage(data) {{
+              for (const ch of channels) {{
+                if (ch !== this) ch.onmessage?.({{ data }});
+              }}
+            }}
+            close() {{}}
+          }}
+          let popCount = 0;
+          class FakeNotification {{
+            static permission = 'granted';
+            constructor(title, opt) {{ popCount += 1; }}
+          }}
+          const mkTab = (vis, focused, thread) => {{
+            const win = {{
+              BroadcastChannel: BusBC,
+              Notification: FakeNotification,
+              localStorage: null,
+              addEventListener: () => {{}},
+              setInterval: () => 1,
+              clearInterval: () => {{}},
+            }};
+            const doc = {{
+              title: '',
+              visibilityState: vis,
+              hasFocus: () => focused,
+              getElementById: () => null,
+              querySelector: () => null,
+              addEventListener: () => {{}},
+            }};
+            const ctrl = new NotificationController({{
+              doc, win, getCurrentThread: () => thread, onOpenThread: () => {{}},
+            }});
+            // Skip leader election SSE; only bring up BroadcastChannel + focus tracking.
+            ctrl.started = true;
+            ctrl.bindToggleButton();
+            ctrl.bindFocusTracking();
+            ctrl.bc = new BusBC();
+            ctrl.bc.onmessage = (msg) => ctrl.handleBroadcast?.(msg?.data);
+            return ctrl;
+          }};
+          const leader = mkTab('hidden', false, 'web:X');
+          leader.lockRole = 'LEADER';
+          const peer = mkTab('visible', true, 'web:X');
+          peer.broadcastFocus?.();
+
+          leader.maybeNotify({{ kind: 'done', threadKey: 'web:X', specialist: 'coder' }});
+          const whilePeerFocused = popCount;
+
+          // Peer blurs web:X and focuses a DIFFERENT thread: must not suppress web:X.
+          peer.broadcastBlur?.();
+          const otherPeer = mkTab('visible', true, 'web:Y');
+          otherPeer.broadcastFocus?.();
+          leader.maybeNotify({{ kind: 'done', threadKey: 'web:X', specialist: 'coder' }});
+          const withOtherThreadPeer = popCount;
+
+          // Once heartbeats go stale beyond TTL, leader notifies again.
+          fakeNow += 10_000;
+          leader.maybeNotify({{ kind: 'done', threadKey: 'web:X', specialist: 'coder' }});
+          const afterTtlExpiry = popCount;
+          return {{ whilePeerFocused, withOtherThreadPeer, afterTtlExpiry }};
+          }} finally {{
+            Date.now = realNow;
+          }}
+        }})();
+        console.log(JSON.stringify(out));
+        """
+    )
+    assert out["whilePeerFocused"] == 0
+    assert out["withOtherThreadPeer"] == 1
+    assert out["afterTtlExpiry"] == 2

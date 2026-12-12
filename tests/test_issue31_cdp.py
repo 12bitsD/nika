@@ -974,7 +974,10 @@ async def _run_cdp_suite() -> None:
                     f"\"{task_info['task_id']}\"]'))",
                     desc="streaming turn created",
                 )
-                await asyncio.sleep(0.25)
+                await tab.eval(
+                    "new Promise(r => requestAnimationFrame("
+                    "() => requestAnimationFrame(() => setTimeout(r, 50))))"
+                )
                 await tab.eval("window.__dividerMutations = 0")
                 m1 = (await tab.call("Performance.getMetrics"))["metrics"]
                 layout1 = _metric(m1, "LayoutCount")
@@ -1028,9 +1031,116 @@ async def _run_cdp_suite() -> None:
                 f"P22 layouts: unread={unread_layouts} base={base_layouts} "
                 f"divider_mutations={unread_mut}"
             )
+            # P23 R1 regressions: return-to-pinned keeps unread divider,
+            # blocked final stays settled (no red approval badge).
+            rseed = await _ctl(
+                port, {"op": "seed_turns", "tk": "web:ret31", "count": 2}
+            )
+            await _ctl(
+                port,
+                {
+                    "op": "mark_read",
+                    "tk": "web:ret31",
+                    "seq": rseed["turns"][1]["last_seq"],
+                },
+            )
+            tab4 = await _open_tab(cdp, base + "#web%3Aret31")
+            await tab4.wait_for(
+                "document.querySelectorAll('.turn').length >= 2",
+                desc="P23 initial ret31 history",
+            )
+            await asyncio.sleep(0.35)
+            await tab4.eval("location.hash = '#web%3Aunread31'")
+            await asyncio.sleep(0.3)
+            rnew = await _ctl(
+                port,
+                {
+                    "op": "new_task",
+                    "tk": "web:ret31",
+                    "event_id": "web:ret31:bg1",
+                },
+            )
+            await _ctl(
+                port,
+                {
+                    "op": "emit",
+                    "tk": "web:ret31",
+                    "task_id": rnew["task_id"],
+                    "session_id": rnew["session_id"],
+                    "kind": "final",
+                    "payload": {
+                        "text": "background unread reply\n" * 20,
+                        "alert_reason": "done",
+                    },
+                },
+            )
+            await tab4.eval("location.hash = '#web%3Aret31'")
+            await tab4.wait_for(
+                f"Boolean(document.querySelector('.unread-divider')) && "
+                f"Boolean(document.querySelector('.turn[data-task-id="
+                f"\"{rnew['task_id']}\"]'))",
+                desc="P23 unread divider survives return to pinned card",
+            )
+            await tab4.eval(
+                "new Promise(r => requestAnimationFrame("
+                "() => requestAnimationFrame(() => setTimeout(r, 350))))"
+            )
+            ret_state_before = await _ctl(
+                port, {"op": "state", "tk": "web:ret31"}
+            )
+            assert ret_state_before["last_read_seq"] < rnew["seq"], (
+                ret_state_before,
+                rnew,
+            )
+            # Real scroll down to bottom marks read and clears divider.
+            await tab4.eval(
+                """
+                (() => {
+                  const feed = document.getElementById('feed');
+                  feed.dispatchEvent(new WheelEvent('wheel', { deltaY: 5000 }));
+                  feed.scrollTop = feed.scrollHeight;
+                  feed.dispatchEvent(new Event('scroll'));
+                })()
+                """
+            )
+            await tab4.wait_for(
+                "window.__readPosts.some("
+                "  p => p.url.includes('ret31') && p.body !== '{\"seq\":"
+                f"{ret_state_before['last_read_seq']}"
+                "}'"
+                ") && !document.querySelector('.unread-divider')",
+                timeout_sec=10,
+                desc="P23 scroll to bottom posts new read watermark",
+            )
+            # blocked final is settled plan-mode output, never red approval.
+            bnew = await _ctl(
+                port,
+                {
+                    "op": "new_task",
+                    "tk": "web:unread31",
+                    "event_id": "web:unread31:blk1",
+                },
+            )
+            await _ctl(
+                port,
+                {
+                    "op": "emit",
+                    "tk": "web:unread31",
+                    "task_id": bnew["task_id"],
+                    "session_id": bnew["session_id"],
+                    "kind": "final",
+                    "payload": {
+                        "text": "plan ready", "alert_reason": "blocked",
+                    },
+                },
+            )
+            await asyncio.sleep(0.3)
+            title_after_blocked = await tab4.eval("document.title")
+            assert "待拍板" not in title_after_blocked, title_after_blocked
+            print("P23 R1 CDP regressions ALL PASSED")
             assert not cdp.page_errors, cdp.page_errors[:2]
             await cdp.close()
-        print("CDP P18..P22 ALL PASSED")
+        print("CDP P18..P23 ALL PASSED")
     finally:
         for proc in (chrome_proc, server_proc):
             if proc is not None and proc.poll() is None:

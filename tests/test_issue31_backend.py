@@ -828,9 +828,9 @@ def test_blocked_ingress_superseded_by_user_reply(tmp_path: Path) -> None:
             await ledger.mark_task_running(t1)
             await ledger.set_task_status(t1, TaskStatus.BLOCKED)
             attn_before = await ledger.list_attention_tasks()
-            assert any(t.task_id == t1 for t in attn_before)
+            assert not any(t.task_id == t1 for t in attn_before)
 
-            # User replies on the same card: old top-level blocked turn is done.
+            # User replies on same card: historical blocked turn stays blocked.
             e2 = IngressEnvelope(
                 event_id="blk-e2",
                 thread_key="web:blk31",
@@ -844,7 +844,7 @@ def test_blocked_ingress_superseded_by_user_reply(tmp_path: Path) -> None:
             assert t2 != t1
             old = await ledger.get_task(t1)
             assert old is not None
-            assert old.status == TaskStatus.DONE
+            assert old.status == TaskStatus.BLOCKED
             await ledger.mark_task_running(t2)
             await ledger.set_task_status(t2, TaskStatus.DONE)
             attn_after = await ledger.list_attention_tasks()
@@ -919,5 +919,48 @@ def test_read_preserves_history_cache_and_sse_epoch_reset(
             assert '"task_id": "ep-live-1"' in text
             assert '"task_id": "ep-live-2"' in text
             store.close()
+
+    asyncio.run(_run())
+
+
+
+def test_r2_backend_blocked_ingress_preserved_on_new_reply(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        storage = build_ledger_store(tmp_path / "blk_fix.db")
+        ledger = storage.ledger
+        try:
+            e1 = IngressEnvelope(
+                event_id="blk-fix-e1",
+                thread_key="web:blkfix",
+                source=IngressSource.WEB,
+                prompt="plan first",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+            d1 = await ledger.accept_ingress(e1)
+            assert d1.task is not None
+            t1 = d1.task.task_id
+            await ledger.mark_task_running(t1)
+            await ledger.set_task_status(t1, TaskStatus.BLOCKED)
+            # Settled blocked tasks are not pending approvals in SSE snapshot.
+            attn_before = await ledger.list_attention_tasks()
+            assert not any(t.task_id == t1 for t in attn_before)
+
+            e2 = IngressEnvelope(
+                event_id="blk-fix-e2",
+                thread_key="web:blkfix",
+                source=IngressSource.WEB,
+                prompt="continue",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+            d2 = await ledger.accept_ingress(e2)
+            assert d2.task is not None
+            old = await ledger.get_task(t1)
+            assert old is not None
+            assert old.status == TaskStatus.BLOCKED
+        finally:
+            storage.store.close()
+            await ledger.close()
 
     asyncio.run(_run())
