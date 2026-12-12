@@ -1156,13 +1156,24 @@ export class DashboardController {
     const items = [
       { kind: 'global', key: 'MEMORY.md', title: '全局记忆', sub: 'MEMORY.md · 所有分身共享', content: mem.global_memory || '' },
     ];
+    (mem.domains || []).forEach((d) => {
+      items.push({
+        kind: 'domain',
+        key: d.slug,
+        title: d.title || d.slug,
+        sub: `domains/${d.slug}.md`,
+        content: d.content || '',
+        redirect: '',
+      });
+    });
     (mem.topics || []).forEach((t) => {
       items.push({
         kind: 'topic',
         key: t.slug,
         title: t.title || t.slug,
-        sub: `topics/${t.slug}.md`,
+        sub: t.redirect ? `topics/${t.slug}.md → ${t.redirect}` : `topics/${t.slug}.md`,
         content: t.content || '',
+        redirect: t.redirect || '',
       });
     });
     if (mem.activity_log) {
@@ -1189,7 +1200,23 @@ export class DashboardController {
     }
     const layout = this.el('div', 'dash-memory-layout');
     const nav = this.el('aside', 'dash-memory-nav');
-    nav.appendChild(this.el('div', 'dash-mem-sec', '共享记忆库（非分身隔离）'));
+    nav.appendChild(this.el('div', 'dash-mem-sec', '共享记忆库（domains + 旧 topics）'));
+    const proposals = Array.isArray(mem.skill_proposals) ? mem.skill_proposals : [];
+    if (proposals.length) {
+      nav.appendChild(
+        this.el(
+          'button',
+          'dash-mem-item' + (this.memorySel.kind === 'skills' ? ' active' : ''),
+          `技能提案 (${proposals.length})`,
+        ),
+      );
+      const sBtn = nav.lastChild;
+      sBtn.type = 'button';
+      sBtn.onclick = () => {
+        this.memorySel = { kind: 'skills', key: 'skills' };
+        this.renderBody();
+      };
+    }
     items.forEach((item) => {
       const active =
         this.memorySel.kind === item.kind && this.memorySel.key === item.key;
@@ -1236,12 +1263,37 @@ export class DashboardController {
       });
       tl.append(graph, rows);
       pane.appendChild(tl);
+    } else if (this.memorySel.kind === 'skills' && proposals.length) {
+      pane.appendChild(this.el('div', 'dash-mem-pane-title', `技能提案 (${proposals.length})`));
+      proposals.forEach((p) => {
+        const card = this.el('div', 'dash-card');
+        card.appendChild(this.el('div', 'dash-mem-item-title', p.title || '未命名提案'));
+        card.appendChild(this.el('div', 'dash-mem-item-sub', `触发：${p.trigger || '-'}`));
+        card.appendChild(this.el('div', '', `建议：${p.do_instead || '-'}`));
+        if (p.target) {
+          card.appendChild(this.el('div', 'dash-mem-item-sub', `目标：${p.target}`));
+        }
+        pane.appendChild(card);
+      });
     } else {
       const sel =
         items.find(
           (i) => i.kind === this.memorySel.kind && i.key === this.memorySel.key,
         ) || items[0];
       pane.appendChild(this.el('div', 'dash-mem-pane-title', sel.title));
+      if (sel.redirect) {
+        const targetSlug = sel.redirect.split('/').pop().replace(/\.md$/, '');
+        const banner = this.el('div', 'dash-mem-item-sub', `已迁移至 ${sel.redirect}（点击跳转）`);
+        banner.style.cursor = 'pointer';
+        banner.onclick = () => {
+          const target = items.find((i) => i.kind === 'domain' && i.key === targetSlug);
+          if (target) {
+            this.memorySel = { kind: target.kind, key: target.key };
+            this.renderBody();
+          }
+        };
+        pane.appendChild(banner);
+      }
       const article = this.el('article', 'dash-mem-markdown md-body');
       const text = sel.content || '_（暂无内容）_';
       article.innerHTML = this.mdRenderer(text);

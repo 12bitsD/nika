@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -102,49 +103,179 @@ def _resolve_memory_root(deps: HttpDaemonDeps) -> Path | None:
     return Path.home() / ".nika" / "memory"
 
 
-def _read_memory_files(root: Path) -> dict[str, Any]:
-    if root.is_symlink() or not root.is_dir():
-        return {"global_memory": "", "activity_log": "", "topics": []}
-    global_md = _read_capped(_resolve_contained_file(root, root / "MEMORY.md"))
-    log_md = _read_capped(_resolve_contained_file(root, root / "log.md"))
-    topics_dir = root / "topics"
-    entries: list[tuple[float, str, Path]] = []
-    if not topics_dir.is_symlink() and topics_dir.is_dir():
-        try:
-            candidates = sorted(topics_dir.iterdir())
-        except OSError:
-            candidates = []
-        for cand in candidates:
-            if cand.suffix.lower() != ".md" or cand.name.startswith("."):
-                continue
-            resolved = _resolve_contained_file(root, cand)
-            if resolved is None or not resolved.is_file():
-                continue
-            try:
-                st = resolved.stat()
-            except OSError:
-                continue
-            if st.st_nlink > 1:
-                continue
-            mtime = st.st_mtime
-            entries.append((mtime, cand.stem, resolved))
-    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    topics: list[dict[str, Any]] = []
-    for mtime, slug, resolved in entries[:_TOPICS_CAP]:
-        content = _read_capped(resolved)
-        updated = datetime.fromtimestamp(mtime, tz=UTC).isoformat()
-        topics.append(
+def _read_skill_proposals(root: Path) -> list[dict[str, str]]:
+    import json
+
+    path = _resolve_contained_file(root, root / "proposals" / "skills.json")
+    if path is None:
+        return []
+    raw = _read_capped(path)
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(items, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in items[:100]:
+        if not isinstance(item, dict):
+            continue
+        out.append(
             {
-                "slug": slug,
-                "title": _topic_title(slug, content),
-                "content": content,
-                "updated_at": updated,
+                "title": str(item.get("title", ""))[:120],
+                "trigger": str(item.get("trigger", ""))[:240],
+                "do_instead": str(item.get("do_instead", ""))[:400],
+                "evidence": str(item.get("evidence", ""))[:240],
+                "target": str(item.get("target", ""))[:120],
             }
         )
+    return out
+
+
+def _collect_memory_dir(
+    root: Path, subdir: str, kind: str
+) -> list[dict[str, Any]]:
+    folder = root / subdir
+    entries: list[tuple[float, str, Path]] = []
+    if folder.is_symlink() or not folder.is_dir():
+        return []
+    try:
+        candidates = sorted(folder.iterdir())
+    except OSError:
+        return []
+    for cand in candidates:
+        if cand.suffix.lower() != ".md" or cand.name.startswith("."):
+            continue
+        resolved = _resolve_contained_file(root, cand)
+        if resolved is None or not resolved.is_file():
+            continue
+        try:
+            st = resolved.stat()
+        except OSError:
+            continue
+        if st.st_nlink > 1:
+            continue
+        entries.append((st.st_mtime, cand.stem, resolved))
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    items: list[dict[str, Any]] = []
+    for mtime, slug, resolved in entries[:_TOPICS_CAP]:
+        content = _read_capped(resolved)
+        stripped_lines = content.strip().splitlines()
+        first = stripped_lines[0].strip() if stripped_lines else ""
+        redirect = (
+            first.split(":", 1)[1].strip()
+            if first.lower().startswith("redirect:")
+            else ""
+        )
+        items.append(
+            {
+                "slug": slug,
+                "kind": kind,
+                "title": _topic_title(slug, content),
+                "content": content,
+                "redirect": redirect,
+                "updated_at": datetime.fromtimestamp(
+                    mtime, tz=UTC
+                ).isoformat(),
+            }
+        )
+    return items
+
+
+_MEMORY_CACHE_MAX = 8
+_MEMORY_FILES_CACHE: dict[str, tuple[Any, dict[str, Any]]] = {}
+_MEMORY_CACHE_LOCK = threading.Lock()
+
+
+def _stat_sig(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_mode)
+
+
+def _dir_md_sig(folder: Path) -> tuple[Any, ...]:
+    folder_sig = _stat_sig(folder)
+    if folder_sig is None or folder.is_symlink() or not folder.is_dir():
+        return (folder_sig, ())
+    items: list[tuple[Any, ...]] = []
+    try:
+        with os.scandir(folder) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith(".") or not name.lower().endswith(".md"):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                items.append(
+                    (
+                        entry.name,
+                        st.st_mtime_ns,
+                        st.st_size,
+                        st.st_ino,
+                        st.st_mode,
+                    )
+                )
+    except OSError:
+        return (folder_sig, ())
+    return (folder_sig, tuple(sorted(items)))
+
+
+def _memory_signature(root: Path) -> Any:
+    if root.is_symlink() or not root.is_dir():
+        return None
+    return (
+        _stat_sig(root),
+        _stat_sig(root / "MEMORY.md"),
+        _stat_sig(root / "log.md"),
+        _stat_sig(root / "proposals" / "skills.json"),
+        _dir_md_sig(root / "domains"),
+        _dir_md_sig(root / "topics"),
+    )
+
+
+def _read_memory_files(root: Path) -> dict[str, Any]:
+    signature = _memory_signature(root)
+    if signature is None:
+        return {
+            "global_memory": "",
+            "activity_log": "",
+            "topics": [],
+            "domains": [],
+            "skill_proposals": [],
+            "skill_proposal_count": 0,
+        }
+    cache_key = str(root)
+    with _MEMORY_CACHE_LOCK:
+        cached = _MEMORY_FILES_CACHE.get(cache_key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+    payload = _read_memory_files_uncached(root)
+    with _MEMORY_CACHE_LOCK:
+        if len(_MEMORY_FILES_CACHE) >= _MEMORY_CACHE_MAX:
+            _MEMORY_FILES_CACHE.pop(next(iter(_MEMORY_FILES_CACHE)))
+        _MEMORY_FILES_CACHE[cache_key] = (signature, payload)
+    return payload
+
+
+def _read_memory_files_uncached(root: Path) -> dict[str, Any]:
+    global_md = _read_capped(_resolve_contained_file(root, root / "MEMORY.md"))
+    log_md = _read_capped(_resolve_contained_file(root, root / "log.md"))
+    domains = _collect_memory_dir(root, "domains", "domain")
+    topics = _collect_memory_dir(root, "topics", "topic")
+    proposals = _read_skill_proposals(root)
     return {
         "global_memory": global_md,
         "activity_log": log_md,
         "topics": topics,
+        "domains": domains,
+        "skill_proposals": proposals,
+        "skill_proposal_count": len(proposals),
     }
 
 
@@ -373,7 +504,7 @@ class DashboardApi:
         memory_files = (
             await asyncio.to_thread(_read_memory_files, root)
             if root is not None
-            else {"global_memory": "", "activity_log": "", "topics": []}
+            else _read_memory_files(Path("__nonexistent_memory_root__"))
         )
         commits = (
             await _read_memory_commits(root) if root is not None else []

@@ -246,6 +246,7 @@ class _GraphState:
     remote_fetcher: RemoteModelFetcher = _default_remote_fetcher
     default_alias: str = DEFAULT_MODEL_ALIAS
     base_default: str = DEFAULT_MODEL_ALIAS
+    configured_aliases: dict[str, str] = field(default_factory=dict)
     learned_output_limits: dict[tuple[str, str, str], tuple[str, int]] = (
         field(default_factory=dict)
     )
@@ -698,7 +699,17 @@ class RoutingModelProvider:
                 remote_fetcher=remote_fetcher,
                 default_alias=main_alias,
                 base_default=main_alias,
+                configured_aliases={
+                    role: configured_model_alias(config, role)
+                    for role in {*config.specialists, "main", "dreaming"}
+                },
             ),
+        )
+
+    def configured_alias(self, specialist: str) -> str:
+        """Resolve config-level model alias for a specialist role."""
+        return self._graph.configured_aliases.get(
+            specialist, self._graph.base_default
         )
 
     def for_specialist(
