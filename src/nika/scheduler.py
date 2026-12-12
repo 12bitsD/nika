@@ -108,7 +108,6 @@ from .memory_prefix import (
 from .message_context import (
     USER_STEER_PREFIX,
     build_turn_envelope,
-    load_specialist_queue,
     sender_kind,
 )
 from .orchestration import (
@@ -629,19 +628,15 @@ class NikaScheduler:
         )
 
     async def _queue_position(self, task: TaskRecord) -> int:
-        if (
-            str(task.specialist)
-            in (SpecialistId.MAIN.value, WISH_SPECIALIST)
-            or task.kind == TaskKind.CONSULT
-        ):
+        if task.kind == TaskKind.CONSULT:
             return 1
-        queue = await load_specialist_queue(
-            self._deps.ledger, str(task.specialist), limit=25
+        rows = await self._deps.ledger.list_session_queue(
+            task.session_id, limit=64
         )
-        for item in queue:
-            if item.task.task_id == task.task_id:
-                return item.position
-        return len(queue) + 1
+        for idx, row in enumerate(rows, start=1):
+            if row.task_id == task.task_id:
+                return idx
+        return len(rows) + 1
 
     async def _emit_queued_if_waiting(
         self, task: TaskRecord, *, source: str
@@ -720,7 +715,7 @@ class NikaScheduler:
         how = (
             "本派单已超过同步等待预算，自动转为后台异步执行"
             if is_running
-            else f"本派单已自动转为后台异步排队（全局排位 #{position}）"
+            else f"本派单已自动转为后台异步排队（本卡会话排位 #{position}）"
         )
         return Completed(
             f"[execution_receipt: task_id={child.task_id} | specialist={spec} "
@@ -751,9 +746,8 @@ class NikaScheduler:
             specialist=spec_id.value,
             thread_key=parent.thread_key,
         )
-        foreign_ahead = any(
-            t.thread_key != parent.thread_key and t.kind != TaskKind.CONSULT
-            for t in active_queue
+        session_busy = await self._session_busy(
+            parent.thread_key, spec_id.value
         )
         detach_reason = ""
         if req.wait:
@@ -840,8 +834,8 @@ class NikaScheduler:
                     detached = True
                     current = await self._deps.ledger.get_task(child.task_id)
                     reason = (
-                        "foreign_ahead"
-                        if foreign_ahead or position > 1
+                        "session_busy"
+                        if session_busy or position > 1
                         else "grace_timeout"
                     )
                     current_pos = await self._queue_position(child)
@@ -1850,7 +1844,31 @@ class NikaScheduler:
                     ),
                 )
             skills_block = self._skills_prompt_block(pack)
+            wt_header = ""
+            wt_manager = getattr(self._deps, "worktrees", None)
+            if (
+                wt_manager is not None
+                and str(task.specialist) == SpecialistId.CODER.value
+                and task.kind != TaskKind.CONSULT
+            ):
+                thread = await self._deps.ledger.get_thread(task.thread_key)
+                try:
+                    wt_info = await wt_manager.ensure_for_turn(task, thread)
+                except Exception:
+                    logger.exception("Worktree setup failed for %s", task.task_id)
+                    wt_info = None
+                if wt_info is not None:
+                    from .worktrees import format_worktree_context
+
+                    wt_header = f"{format_worktree_context(wt_info)}\n\n"
+                elif thread is not None and thread.workspace:
+                    wt_header = (
+                        "[WorktreeContext] 当前绑定工作区不是可用的非裸 Git 仓库，"
+                        "未启用独立 worktree（直接在工作区读写）。\n\n"
+                    )
             initial_input = await self._drain_initial_prompt(task)
+            if wt_header:
+                initial_input = f"{wt_header}{initial_input}"
             ctx = TurnContext(
                 session_id=task.session_id,
                 initial_input=f"{skills_block}{initial_input}",
@@ -3577,29 +3595,24 @@ class NikaScheduler:
             active.task_id, input_id=input_id, text=tagged
         )
 
-    async def _specialist_busy_elsewhere(
-        self, thread_key: str, spec: str
-    ) -> bool:
+    async def _session_busy(self, thread_key: str, spec: str) -> bool:
         if spec in (SpecialistId.MAIN.value, WISH_SPECIALIST):
-            return False
-        rows = await self._deps.ledger.list_specialist_queue(spec, limit=1)
-        return bool(
-            rows
-            and rows[0].status == TaskStatus.RUNNING
-            and rows[0].thread_key != thread_key
+            active = await self._deps.ledger.get_active_task(thread_key)
+            return active is not None and active.status == TaskStatus.RUNNING
+        running = await self._deps.ledger.get_running_specialist_task(
+            thread_key, spec
         )
+        return running is not None
 
     async def _promote_queued_now(
         self, action: ControlAction, queued: TaskRecord
     ) -> dict[str, Any]:
         spec = str(queued.specialist)
-        busy_elsewhere = await self._specialist_busy_elsewhere(
-            action.thread_key, spec
-        )
+        session_busy = await self._session_busy(action.thread_key, spec)
         position = await self._queue_position(queued)
         self._runs.ensure_task(queued)
         self._runs.wake_all()
-        waiting = busy_elsewhere or position > 1
+        waiting = session_busy or position > 1
         await self._emit_queue_updated(
             action,
             spec,
@@ -3612,7 +3625,7 @@ class NikaScheduler:
                 "action": "queue_steer",
                 "task_id": queued.task_id,
                 "promoted": False,
-                "reason": "specialist_busy" if busy_elsewhere else "queued",
+                "reason": "session_busy" if session_busy else "queued",
             }
             if position > 1:
                 res["position"] = position

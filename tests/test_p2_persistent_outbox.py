@@ -748,7 +748,7 @@ def test_v16_to_v17_migration_creates_outbox_and_peer_reply_idx(
                 ver = upgraded._conn.execute(
                     "PRAGMA user_version"
                 ).fetchone()[0]
-                assert SCHEMA_VERSION == 17 and ver == 17
+                assert SCHEMA_VERSION == 18 and ver == 18
                 names = {
                     r[0]
                     for r in upgraded._conn.execute(

@@ -644,7 +644,7 @@ async def test_queue_steer_awaiting_decision_does_not_hijack_approval(
         await storage.close()
 
 
-async def test_queue_steer_cross_thread_busy_reports_not_promoted(
+async def test_queue_steer_cross_thread_runs_independently(
     tmp_path: Path,
 ) -> None:
     storage = build_ledger_store(tmp_path / "busy_other.db")
@@ -671,6 +671,29 @@ async def test_queue_steer_cross_thread_busy_reports_not_promoted(
             )
         )
         assert q.task is not None
+        q2 = await storage.ledger.accept_ingress(
+            _env(
+                "ev_mine_2",
+                "MY_CODER_MSG_2",
+                tk="web:my_room",
+                mode="queue",
+                specialist="coder",
+            )
+        )
+        assert q2.task is not None
+        # Same session: #2 waits behind #1.
+        res_behind = await sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.QUEUE_STEER,
+                thread_key="web:my_room",
+                source="web",
+                target=q2.task.task_id,
+                specialist="coder",
+            )
+        )
+        assert res_behind["promoted"] is False
+        assert res_behind["position"] == 2
+        # Another card's running coder does NOT block this card's session.
         res = await sched.apply_control(
             ControlAction(
                 action=ControlActionKind.QUEUE_STEER,
@@ -684,26 +707,16 @@ async def test_queue_steer_cross_thread_busy_reports_not_promoted(
             "ok": True,
             "action": "queue_steer",
             "task_id": q.task.task_id,
-            "promoted": False,
-            "reason": "specialist_busy",
-            "position": 2,
+            "promoted": True,
         }
-        reply = await handle_feishu_slash_command(
-            "/queue steer 1",
-            thread_key="web:my_room",
-            actor_id="ou_owner",
-            scheduler=sched,
-            ledger=storage.ledger,
-        )
-        assert reply is not None
-        assert "正忙其他会话" in reply and "已置顶" not in reply
-        after = await storage.ledger.get_task(q.task.task_id)
-        assert after is not None and after.status == TaskStatus.QUEUED
         provider.gate.set()
         await sched.drain()
         settled = await storage.ledger.get_task(q.task.task_id)
+        settled2 = await storage.ledger.get_task(q2.task.task_id)
         assert settled is not None and settled.status == TaskStatus.DONE
+        assert settled2 is not None and settled2.status == TaskStatus.DONE
     finally:
+        provider.gate.set()
         await sched.close()
         await storage.close()
 
@@ -799,7 +812,8 @@ async def test_queue_mode_on_need_decision_never_auto_approves_or_runs(
         assert q1_row is not None and q1_row.status == TaskStatus.QUEUED
         assert provider.calls == 1
         assert (
-            await storage.ledger.get_next_queued_specialist_task("coder") is None
+            await storage.ledger.get_next_queued_session_task(q1_row.session_id)
+            is None
         )
 
         # Path A: latest task is need_decision; queue mode must not auto-approve.
@@ -1058,7 +1072,8 @@ async def test_queue_endpoint_reports_specialist_busy_elsewhere(
             assert r.status_code == 200
             data = r.json()
             assert data["running_task_id"] == ""
-            assert data["specialist_busy"] is True
+            assert data["specialist_busy"] is False
+            assert data["parallel_elsewhere"] is True
             assert data["items"][0]["prompt"] == "WAIT_HERE"
     finally:
         provider.gate.set()
