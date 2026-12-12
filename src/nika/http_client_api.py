@@ -1644,15 +1644,26 @@ class ClientThreadApi:
                 {"ok": False, "error": "ledger_unavailable"}, status_code=503
             )
         from .rewind_ops import list_checkpoints
+        from .rewind_restore import list_rewind_backups
 
         raw_limit = str(request.query_params.get("limit", "20")).strip()
         limit = int(raw_limit) if raw_limit.isdigit() else 20
         tk = str(request.path_params["thread_key"])
         anchors = await list_checkpoints(deps.ledger, tk, limit=limit)
+        backups = await list_rewind_backups(deps.ledger, tk, limit=limit)
         return JSONResponse(
             {
                 "ok": True,
                 "thread_key": tk,
+                "backups": [
+                    {
+                        "backup_id": b.backup_id,
+                        "anchor_task_id": b.anchor_task_id,
+                        "mode": b.mode,
+                        "created_at": b.created_at,
+                    }
+                    for b in backups
+                ],
                 "checkpoints": [
                     {
                         "task_id": a.task_id,
@@ -1695,6 +1706,7 @@ class ClientThreadApi:
             RewindBusyError,
             RewindNotFoundError,
             RewindValidationError,
+            restore_backup,
             rewind,
         )
 
@@ -1703,13 +1715,19 @@ class ClientThreadApi:
         )
         tk = str(request.path_params["thread_key"])
         try:
-            result = await rewind(
-                deps.ledger,
-                store,
-                thread_key=tk,
-                anchor_task_id=_str_field(payload, "anchor_task_id"),
-                mode=_str_field(payload, "mode") or "both",
-            )
+            backup_id = _str_field(payload, "backup_id")
+            if backup_id or payload.get("undo") is True:
+                result = await restore_backup(
+                    deps.ledger, store, thread_key=tk, backup_id=backup_id
+                )
+            else:
+                result = await rewind(
+                    deps.ledger,
+                    store,
+                    thread_key=tk,
+                    anchor_task_id=_str_field(payload, "anchor_task_id"),
+                    mode=_str_field(payload, "mode") or "both",
+                )
         except RewindValidationError as exc:
             return JSONResponse(
                 {"ok": False, "error": str(exc)}, status_code=400
