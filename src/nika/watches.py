@@ -267,6 +267,27 @@ _CI_SUCCESS_UNTIL = 'conclusion == "success"'
 _CI_DEFAULT_MAX_WAKES = 10
 
 
+def _aggregate_check_runs(runs: Sequence[Mapping[str, Any]]) -> str:
+    """Aggregate latest run per check name: any failure > all green > pending."""
+    latest: dict[str, Mapping[str, Any]] = {}
+    for run in runs:
+        name = str(run.get("name") or run.get("id") or "")
+        prev = latest.get(name)
+        if prev is None or int(run.get("id") or 0) >= int(prev.get("id") or 0):
+            latest[name] = run
+    if not latest:
+        return ""
+    conclusions = [str(r.get("conclusion") or "") for r in latest.values()]
+    if any(c in _CI_FAILURES for c in conclusions):
+        return "failure"
+    green = all(
+        str(r.get("status") or "") == "completed"
+        and str(r.get("conclusion") or "") in ("success", "skipped", "neutral")
+        for r in latest.values()
+    )
+    return "success" if green else "in_progress"
+
+
 def _check_run_data(
     repo: str, ref: str, run: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -974,9 +995,10 @@ class WatchRunner:
             runs = body.get("check_runs") if isinstance(body, Mapping) else None
             if not isinstance(runs, list):
                 continue
-            for run in runs:
-                if not isinstance(run, Mapping) or "id" not in run:
-                    continue
+            valid_runs = [
+                r for r in runs if isinstance(r, Mapping) and "id" in r
+            ]
+            for run in valid_runs:
                 data = _check_run_data(repo, ref, run)
                 dedup = f"{data['head_sha']}:{run['id']}:{data['conclusion']}"
                 inserted = await self._ledger.insert_watch_event(
@@ -987,15 +1009,14 @@ class WatchRunner:
                     watch_id=watch.watch_id,
                 )
                 inserted_any = inserted_any or inserted
-                if data["conclusion"]:
-                    await self._ledger.merge_watch_cursor(
-                        watch.watch_id,
-                        {
-                            "conclusion": data["conclusion"],
-                            "head_sha": data["head_sha"],
-                        },
-                        allow_poller=True,
-                    )
+            aggregate = _aggregate_check_runs(valid_runs)
+            if aggregate:
+                head_sha = str(valid_runs[-1].get("head_sha") or ref)
+                await self._ledger.merge_watch_cursor(
+                    watch.watch_id,
+                    {"conclusion": aggregate, "head_sha": head_sha},
+                    allow_poller=True,
+                )
         return inserted_any
 
     async def _poll_github_kind(

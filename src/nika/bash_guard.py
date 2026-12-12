@@ -84,11 +84,14 @@ def _git_clean_reason(flags: list[str]) -> str:
     return ""
 
 
+def _is_force_push_flag(arg: str) -> bool:
+    if arg.startswith("--"):
+        return arg.split("=", 1)[0] in ("--force", "--force-with-lease")
+    return arg.startswith("-") and "f" in arg[1:]
+
+
 def _git_push_or_reset(sub: str, flags: list[str]) -> str:
-    force_flags = {"--force", "-f", "--force-with-lease"}
-    if sub == "push" and any(
-        a in force_flags or a.startswith("--force-with-lease=") for a in flags
-    ):
+    if sub == "push" and any(_is_force_push_flag(a) for a in flags):
         return "git push --force rewrites remote history"
     if sub == "reset" and "--hard" in flags:
         return "git reset --hard discards uncommitted changes"

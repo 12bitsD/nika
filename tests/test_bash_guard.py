@@ -23,6 +23,7 @@ from nika.tools import NikaToolRuntime
         "rm -rf ..",
         "git push --force",
         "git push -f origin main",
+        "git push -uf origin main",
         "git push --force-with-lease",
         "git reset --hard",
         "git clean -fdx",
