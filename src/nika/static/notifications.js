@@ -17,7 +17,7 @@ const NOTIFY_LAST_TS_KEY = 'nika.notify.last_ts';
 const NOTIFY_ENABLED_KEY = 'nika-notify-enabled';
 const WARM_TAKEOVER_MS = 15000;
 const FOCUS_GRACE_MS = 1000;
-const PEER_FOCUS_TTL_MS = 3000;
+const PEER_FOCUS_TTL_MS = 5000;
 const PEER_FOCUS_HEARTBEAT_MS = 1000;
 const DEFAULT_TITLE = 'Nika — Agent Studio';
 const DEFAULT_FAVICON = '/static/icon.svg';
@@ -234,8 +234,13 @@ export function reduceNotifyEvent(state, ev) {
       if (decision === 'reject') {
         card.running.clear();
       }
-    } else if (st === 'resumed' && ptid) {
+    } else if ((st === 'resumed' || st === 'running') && ptid) {
       card.running.add(ptid);
+      for (const [key, info] of card.waiting) {
+        if (key === ptid || info.taskId === ptid) {
+          card.waiting.delete(key);
+        }
+      }
     }
   }
 
@@ -364,6 +369,7 @@ export class NotificationController {
     this.es = null;
     this.bc = null;
     this.peerFocusedThreads = new Map();
+    this.tabId = 'tab_' + Math.random().toString(36).slice(2, 10);
     this.focusHeartbeat = 0;
     this.releaseLeader = null;
     this.started = false;
@@ -489,12 +495,26 @@ export class NotificationController {
     if (!tk) {
       return;
     }
+    if (data.type === 'focus-ping') {
+      this.broadcastFocus();
+      return;
+    }
+    const sender = String(data.tabId || '');
+    if (sender && sender === this.tabId) {
+      return;
+    }
     if (data.type === 'focus') {
       const ts = Number(data.ts) || Date.now();
-      this.peerFocusedThreads.set(tk, ts);
+      this.peerFocusedThreads.set(sender || `tk:${tk}`, { tk, ts });
       this.hasPeerFocus('', Date.now());
     } else if (data.type === 'blur') {
-      this.peerFocusedThreads.delete(tk);
+      if (sender) {
+        this.peerFocusedThreads.delete(sender);
+      } else {
+        for (const [k, v] of this.peerFocusedThreads) {
+          if (v.tk === tk) this.peerFocusedThreads.delete(k);
+        }
+      }
     }
   }
 
@@ -507,8 +527,9 @@ export class NotificationController {
     if (!tk || !this.isTabActive()) {
       return;
     }
-    this.bc?.postMessage({
+    this.bc?.postMessage?.({
       type: 'focus',
+      tabId: this.tabId,
       threadKey: tk,
       ts: Date.now(),
     });
@@ -519,16 +540,20 @@ export class NotificationController {
     if (!tk) {
       return;
     }
-    this.bc?.postMessage({ type: 'blur', threadKey: tk });
+    this.bc?.postMessage?.({ type: 'blur', tabId: this.tabId, threadKey: tk });
   }
 
   hasPeerFocus(threadKey, now = Date.now()) {
-    for (const [tk, ts] of this.peerFocusedThreads) {
+    let found = false;
+    for (const [key, entry] of this.peerFocusedThreads) {
+      const ts = Number(entry?.ts) || 0;
       if (now - ts >= PEER_FOCUS_TTL_MS || ts - now > PEER_FOCUS_TTL_MS) {
-        this.peerFocusedThreads.delete(tk);
+        this.peerFocusedThreads.delete(key);
+      } else if (threadKey && entry.tk === threadKey) {
+        found = true;
       }
     }
-    return Boolean(threadKey && this.peerFocusedThreads.has(threadKey));
+    return found;
   }
 
   bindFocusTracking() {
@@ -587,6 +612,7 @@ export class NotificationController {
   }
 
   runLeader() {
+    this.bc?.postMessage?.({ type: 'focus-ping', tabId: this.tabId });
     this.closeStream();
     const epoch = ++this.epoch;
     this.lockRole = 'LEADER';
@@ -630,7 +656,7 @@ export class NotificationController {
         }
         const wire = sanitizeNotifyEvent(ev);
         this.ingest(ev, true);
-        this.bc?.postMessage(wire);
+        this.bc?.postMessage?.(wire);
       };
     }
     return new Promise((resolve) => {
@@ -656,7 +682,7 @@ export class NotificationController {
         specialist: String(t?.specialist || '').slice(0, 32),
         status: String(t?.status || '').slice(0, 24),
       }));
-      this.bc?.postMessage({
+      this.bc?.postMessage?.({
         type: 'snapshot',
         cursor: snapCursor,
         tasks,
