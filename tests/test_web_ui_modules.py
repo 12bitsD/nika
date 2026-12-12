@@ -3005,3 +3005,43 @@ def test_slash_definitions_keep_files_and_search_distinct() -> None:
     assert out["files"] == 1
     assert out["search"] == 1
     assert out["calls"] == ["files", "search"]
+
+
+def test_composer_retry_reuses_request_id_until_edit_or_success() -> None:
+    """PR #94 R1 P2: unchanged failed draft retry must reuse request UUID."""
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const posted = [];\n"
+        "let failNext = true;\n"
+        "const composer = makeComposer(ComposerController, {\n"
+        "  currentThread: () => 'web:retry',\n"
+        "});\n"
+        "composer.postMessage = async (_tk, body) => {\n"
+        "  posted.push(body.client_request_id);\n"
+        "  if (failNext) {\n"
+        "    failNext = false;\n"
+        "    throw new Error('network timeout after commit');\n"
+        "  }\n"
+        "  return { accepted: true, data: {\n"
+        "    task_id: 't1', text: body.text,\n"
+        "  } };\n"
+        "};\n"
+        "composer.input.value = 'same draft';\n"
+        "await composer.submit('web:retry', () => true);\n"
+        "await composer.submit('web:retry', () => true);\n"
+        "const sameRetry = [posted[0], posted[1]];\n"
+        "composer.input.value = 'edited draft';\n"
+        "failNext = true;\n"
+        "await composer.submit('web:retry', () => true);\n"
+        "await composer.submit('web:retry', () => true);\n"
+        "const editedRetry = [posted[2], posted[3]];\n"
+        "composer.input.value = 'next message';\n"
+        "await composer.submit('web:retry', () => true);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  posted, sameRetry, editedRetry, afterSuccess: posted[4],\n"
+        "}));"
+    )
+    assert out["sameRetry"][0] == out["sameRetry"][1]
+    assert out["editedRetry"][0] == out["editedRetry"][1]
+    assert out["editedRetry"][0] != out["sameRetry"][0]
+    assert out["afterSuccess"] != out["editedRetry"][0]

@@ -90,7 +90,10 @@ def _feishu_dedupe_ids(payload: Mapping[str, Any]) -> tuple[str, str]:
         else ""
     )
     msg_id = str(
-        message.get("message_id") or event.get("comment_id") or ""
+        message.get("message_id")
+        or event.get("message_id")
+        or event.get("comment_id")
+        or ""
     ).strip()
     return header_id, msg_id
 
@@ -158,8 +161,11 @@ def _build_feishu_route(deps: HttpDaemonDeps) -> Any:
             raise
         if not accepted and claimed_mid and deps.ledger is not None:
             await deps.ledger.release_ingress_claim(mid_key)
-        if accepted and deps.ledger is not None and header_event_id:
-            await deps.ledger.alias_ingress_event(evt_key, canonical_key)
+        if accepted and deps.ledger is not None:
+            if claimed_mid and mid_key != canonical_key:
+                await deps.ledger.alias_ingress_event(mid_key, canonical_key)
+            if header_event_id:
+                await deps.ledger.alias_ingress_event(evt_key, canonical_key)
         return JSONResponse({"accepted": accepted})
 
     return handle_feishu

@@ -242,6 +242,7 @@ class NikaToolRuntime:
         self._wiki_receipts: dict[str, list[str]] = {}
         self._cloud_locked: set[str] = set()
         self._approvals: dict[str, dict[str, int]] = {}
+        self._unconsumed_task_grants: dict[str, list[str]] = {}
         self._roles: dict[str, frozenset[str]] = {}
         self._revoked: dict[str, set[str]] = {}
         self._pinned: dict[str, set[str]] = {}
@@ -527,6 +528,7 @@ class NikaToolRuntime:
             else set(
                 previous._sessions.keys()
                 | previous._approvals.keys()
+                | previous._unconsumed_task_grants.keys()
                 | previous._wiki_receipts.keys()
                 | previous._cloud_locked
                 | previous._session_scopes.keys()
@@ -553,6 +555,11 @@ class NikaToolRuntime:
                 target = self._approvals.setdefault(session_id, {})
                 for scope, uses in grants.items():
                     target[scope] = target.get(scope, 0) + uses
+            pending = previous._unconsumed_task_grants.pop(session_id, [])
+            if pending:
+                self._unconsumed_task_grants.setdefault(
+                    session_id, []
+                ).extend(pending)
             previous._session_successors[session_id] = self
 
     def bind_session(self, identity: SessionIdentity) -> None:
@@ -619,6 +626,30 @@ class NikaToolRuntime:
         grants = self._target_for(session_id)._approvals.get(session_id, {})
         return grants.get(normalized_scope, 0) > 0 or grants.get("*", 0) > 0
 
+    def bind_task_grant(self, session_id: str, scope: str) -> None:
+        """Track one task-scoped grant as unconsumed until tool use/close."""
+        normalized_scope = scope.strip()
+        if not normalized_scope:
+            return
+        target = self._target_for(session_id)
+        target._unconsumed_task_grants.setdefault(session_id, []).append(
+            normalized_scope
+        )
+
+    def revoke_task_grant(self, session_id: str, scope: str) -> None:
+        """Revoke a task grant only when it has not already been consumed."""
+        normalized_scope = scope.strip()
+        if not normalized_scope:
+            return
+        target = self._target_for(session_id)
+        pending = target._unconsumed_task_grants.get(session_id)
+        if not pending or normalized_scope not in pending:
+            return
+        pending.remove(normalized_scope)
+        if not pending:
+            target._unconsumed_task_grants.pop(session_id, None)
+        self.revoke_approval(session_id, normalized_scope)
+
     def revoke_approval(
         self, session_id: str, scope: str, *, uses: int = 1
     ) -> None:
@@ -658,6 +689,11 @@ class NikaToolRuntime:
                 grants[candidate] = remaining - 1
             if not grants:
                 target._approvals.pop(session_id, None)
+            pending = target._unconsumed_task_grants.get(session_id)
+            if pending and candidate in pending:
+                pending.remove(candidate)
+                if not pending:
+                    target._unconsumed_task_grants.pop(session_id, None)
             return True
         return False
 
@@ -666,6 +702,7 @@ class NikaToolRuntime:
         target = self._target_for(session_id)
         target._sessions.pop(session_id, None)
         target._approvals.pop(session_id, None)
+        target._unconsumed_task_grants.pop(session_id, None)
 
     def cleanup_session(self, session_id: str) -> None:
         """Release all per-session state after a terminal outcome."""

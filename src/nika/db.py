@@ -1709,20 +1709,28 @@ class NikaLedger:
         )
 
     async def get_control_receipt(
-        self, event_id: str
+        self,
+        event_id: str,
+        *,
+        thread_key: str = "",
+        action: str = "",
     ) -> dict[str, Any] | None:
-        """Return a previously committed idempotent control result."""
+        """Return a committed control receipt scoped to thread and action."""
         cleaned = event_id.strip()
         if not cleaned:
             return None
 
         def _read(conn: sqlite3.Connection) -> dict[str, Any] | None:
             row = conn.execute(
-                "SELECT result_json FROM control_receipts "
-                "WHERE event_id = ?",
+                "SELECT thread_key, action, result_json "
+                "FROM control_receipts WHERE event_id = ?",
                 (cleaned,),
             ).fetchone()
             if row is None:
+                return None
+            if thread_key and str(row["thread_key"]) != thread_key:
+                return None
+            if action and str(row["action"]) != action:
                 return None
             data = json.loads(str(row["result_json"] or "{}"))
             return dict(data) if isinstance(data, Mapping) else None
@@ -1804,11 +1812,15 @@ class NikaLedger:
                 if not key:
                     continue
                 prior = conn.execute(
-                    "SELECT result_json FROM control_receipts "
-                    "WHERE event_id = ?",
+                    "SELECT thread_key, action, result_json "
+                    "FROM control_receipts WHERE event_id = ?",
                     (key,),
                 ).fetchone()
-                if prior is not None:
+                if (
+                    prior is not None
+                    and str(prior["thread_key"]) == thread_key
+                    and str(prior["action"]) == action
+                ):
                     return (
                         dict(json.loads(str(prior["result_json"]))),
                         None,
@@ -2468,8 +2480,18 @@ class NikaLedger:
         """Atomically retire a queued ingress row once (edit/delete/steer)."""
 
         def _update(conn: sqlite3.Connection) -> TaskRecord | None:
+            before = self._get_task_locked(task_id)
+            if (
+                before is None
+                or before.thread_key != thread_key
+                or str(before.specialist) != specialist
+                or before.status != TaskStatus.QUEUED
+                or before.kind != TaskKind.INGRESS
+            ):
+                return None
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, summary = ?, updated_at = ? "
+                "UPDATE tasks SET status = ?, summary = ?, "
+                "granted_approval_scope = '', updated_at = ? "
                 "WHERE task_id = ? AND thread_key = ? AND specialist = ? "
                 "AND status = 'queued' AND kind = 'ingress'",
                 (
@@ -2483,7 +2505,14 @@ class NikaLedger:
             )
             if cur.rowcount == 0:
                 return None
-            return self._get_task_locked(task_id)
+            retired = self._get_task_locked(task_id)
+            if retired is None:
+                return None
+            # Surface the pre-tombstone scope so the caller can revoke it.
+            return replace(
+                retired,
+                granted_approval_scope=before.granted_approval_scope,
+            )
 
         return await self._run_write(_update)
 
@@ -2494,16 +2523,19 @@ class NikaLedger:
         thread_key: str,
         specialist: str,
         marker: str,
+        granted_approval_scope: str = "",
     ) -> TaskRecord | None:
         """CAS-roll back a claimed queue tombstone to QUEUED on steer miss."""
 
         def _update(conn: sqlite3.Connection) -> TaskRecord | None:
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, summary = '', updated_at = ? "
+                "UPDATE tasks SET status = ?, summary = '', "
+                "granted_approval_scope = ?, updated_at = ? "
                 "WHERE task_id = ? AND thread_key = ? AND specialist = ? "
                 "AND status = ? AND kind = 'ingress' AND summary = ?",
                 (
                     TaskStatus.QUEUED.value,
+                    granted_approval_scope,
                     utc_now(),
                     task_id,
                     thread_key,

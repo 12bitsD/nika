@@ -1388,3 +1388,288 @@ async def test_card_cancel_dedupes_rows_and_async_wake_stop_race(
             )
         )
         assert blocked_wake is None
+
+
+async def test_card_actions_scoped_by_nonce_and_action_never_share_receipt(
+    tmp_path: Path,
+) -> None:
+    """PR #94 R1 P1: card message_id must never alias distinct actions."""
+    from nika.feishu import build_cardkit2_payload
+    from nika.feishu_live import (
+        _normalize_lark_cli_card_action,
+        parse_lark_card_action,
+    )
+
+    tk = "feishu:dm:oc_card_scope"
+    c1 = build_cardkit2_payload("work", thread_key=tk, state="running")
+    c2 = build_cardkit2_payload("work", thread_key=tk, state="running")
+    v1 = c1["body"]["elements"][-1]["actions"][0]["value"]
+    v2 = c2["body"]["elements"][-1]["actions"][0]["value"]
+    assert v1["action_id"] and v1["action_id"] != v2["action_id"]
+
+    # Legacy callbacks without action_id/event_id must not use card mid.
+    legacy = parse_lark_card_action({
+        "open_message_id": "om_same_card",
+        "operator": {"open_id": "ou_owner"},
+        "action": {"value": {"action": "stop", "thread_key": tk}},
+    })
+    assert legacy is not None and legacy.event_id == ""
+    cli = parse_lark_card_action(
+        _normalize_lark_cli_card_action({
+            "operator_id": "ou_owner",
+            "message_id": "om_same_card",
+            "action_value": json.dumps({"action": "stop", "thread_key": tk}),
+        })
+    )
+    assert cli is not None and cli.event_id == ""
+    with_action = parse_lark_card_action({
+        "event": {
+            "message_id": "om_same_card",
+            "operator": {"open_id": "ou_owner"},
+            "action": {"value": v1},
+        }
+    })
+    assert with_action is not None
+    assert with_action.event_id == v1["action_id"]
+
+    async with scheduler_stack(tmp_path) as st:
+        stop_res = await st.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.STOP,
+                thread_key=tk,
+                source="feishu_card",
+                event_id="shared_key",
+            )
+        )
+        assert stop_res["ok"] is False  # idle card: no receipt written
+        dec = await st.ledger.accept_ingress(
+            IngressEnvelope(
+                "cs_1",
+                "feishu_dm",
+                tk,
+                "hold",
+                ReplyTarget(ReplyKind.FEISHU_CARD, "oc_card_scope"),
+            )
+        )
+        assert dec.task is not None
+        await st.ledger.mark_task_running(dec.task.task_id)
+        stopped = await st.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.STOP,
+                thread_key=tk,
+                source="feishu_card",
+                event_id="shared_key",
+            )
+        )
+        assert stopped["ok"] is True
+        # Same event_id on another action or another thread must not replay.
+        retry_res = await st.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.RETRY,
+                thread_key=tk,
+                source="feishu_card",
+                event_id="shared_key",
+            )
+        )
+        assert retry_res.get("action") == "retry"
+        assert not retry_res.get("duplicate")
+        other_stop = await st.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.STOP,
+                thread_key="feishu:dm:oc_other",
+                source="feishu_card",
+                event_id="shared_key",
+            )
+        )
+        assert other_stop.get("action") == "stop"
+        assert not other_stop.get("duplicate")
+        await st.sched.stop(tk)
+        await st.sched.drain()
+
+
+async def test_queue_delete_and_steer_rollback_handle_queued_grant(
+    tmp_path: Path,
+) -> None:
+    """PR #94 R1 P1: queue_delete revokes queued grant; steer miss restores."""
+    async with scheduler_stack(tmp_path) as st:
+        tk = "web:qdel_grant"
+        dec = await st.ledger.accept_ingress(
+            IngressEnvelope(
+                "qd_1", "web", tk, "need push", ReplyTarget(ReplyKind.WEB_ONLY)
+            )
+        )
+        assert dec.task is not None
+        await st.sched.drain()
+        sid = dec.task.session_id
+        await st.ledger.record_report(
+            dec.task.task_id,
+            ReportStatus.NEED_DECISION,
+            "[NEED_DECISION] push",
+            approval_scope="git_host_push",
+        )
+        await st.ledger.set_task_status(
+            dec.task.task_id, TaskStatus.NEED_DECISION
+        )
+        hold = await st.ledger.accept_ingress(
+            IngressEnvelope(
+                "qd_hold",
+                "web",
+                tk,
+                "hold",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+                send_mode="queue",
+            )
+        )
+        assert hold.task is not None
+        await st.ledger.mark_task_running(hold.task.task_id)
+
+        approved = await st.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key=tk,
+                source="web",
+                decision="approve",
+                approval_id=dec.task.task_id,
+            )
+        )
+        cont_id = str(approved["task_id"])
+        assert st.runtime.has_approval(sid, "git_host_push")
+
+        # Steer-miss rollback must restore granted_approval_scope in DB.
+        from nika.contracts import QUEUE_STEERED_MARKER
+
+        claimed = await st.ledger.supersede_queued_ingress(
+            cont_id,
+            thread_key=tk,
+            specialist="main",
+            marker=QUEUE_STEERED_MARKER,
+        )
+        assert claimed is not None
+        assert claimed.granted_approval_scope == "git_host_push"
+        restored = await st.ledger.restore_queued_ingress(
+            cont_id,
+            thread_key=tk,
+            specialist="main",
+            marker=QUEUE_STEERED_MARKER,
+            granted_approval_scope=claimed.granted_approval_scope,
+        )
+        assert restored is not None
+        assert restored.granted_approval_scope == "git_host_push"
+
+        deleted = await st.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.QUEUE_DELETE,
+                thread_key=tk,
+                source="web",
+                target=cont_id,
+            )
+        )
+        assert deleted["ok"] is True
+        after = await st.ledger.get_task(cont_id)
+        assert after is not None and after.granted_approval_scope == ""
+        assert not st.runtime.has_approval(sid, "git_host_push")
+        await st.sched.stop(tk)
+        await st.sched.drain()
+
+
+async def test_doc_comment_multiple_replies_have_independent_idempotency(
+    tmp_path: Path,
+) -> None:
+    """PR #94 R1 P1: replies on one doc comment are distinct; replay dedupes."""
+    async with scheduler_stack(tmp_path) as st:
+        feishu = FeishuAdapter(
+            scheduler=st.sched,
+            allowlist=frozenset({"ou_owner"}),
+            transport=st.tx,
+        )
+        auth = SingleUserAuth.from_plaintext("pw")
+        deps = HttpDaemonDeps(
+            feishu_adapter=feishu,
+            feishu_verification_token="fs_v_tok",
+            auth=auth,
+            ledger=st.ledger,
+            scheduler=st.sched,
+            event_bus=st.sched._deps.event_bus,
+        )
+        async with _authed_client(deps) as client:
+            def _reply(evt: str, mid: str, text: str) -> dict[str, Any]:
+                return {
+                    "header": {"token": "fs_v_tok", "event_id": evt},
+                    "event": {
+                        "comment_id": "cmt_shared",
+                        "message_id": mid,
+                        "doc_token": "doc_tok_1",
+                        "actor_id": "ou_owner",
+                        "text": text,
+                    },
+                }
+
+            p1 = _reply("evt_r1", "om_reply_1", "first reply")
+            p2 = _reply("evt_r2", "om_reply_2", "second reply")
+            r1 = await client.post("/webhooks/feishu", json=p1)
+            r2 = await client.post("/webhooks/feishu", json=p2)
+            dup1 = await client.post("/webhooks/feishu", json=p1)
+            dup2 = await client.post("/webhooks/feishu", json=p2)
+            assert r1.status_code == 200 and r1.json()["accepted"] is True
+            assert r2.status_code == 200 and r2.json()["accepted"] is True
+            assert not r2.json().get("duplicate")
+            assert dup1.status_code == 200 and dup1.json()["duplicate"] is True
+            assert dup2.status_code == 200 and dup2.json()["duplicate"] is True
+            await st.sched.drain()
+            tasks = await st.ledger.list_tasks_for_thread(
+                "feishu:comment:doc_tok_1:cmt_shared"
+            )
+            prompts = [t.prompt for t in tasks if t.kind == TaskKind.INGRESS]
+            assert sum("first reply" in p for p in prompts) == 1
+            assert await st.ledger.has_ingress_event("feishu:om_reply_1")
+            assert await st.ledger.has_ingress_event("feishu:om_reply_2")
+
+
+async def test_consumed_task_grant_not_revoked_on_stop_or_close(
+    tmp_path: Path,
+) -> None:
+    """PR #94 R1 P2: stop/close only revokes unconsumed task grants."""
+    async with scheduler_stack(tmp_path) as st:
+        tk = "web:grant_consumed"
+        dec = await st.ledger.accept_ingress(
+            IngressEnvelope(
+                "gc_1", "web", tk, "push", ReplyTarget(ReplyKind.WEB_ONLY)
+            )
+        )
+        assert dec.task is not None
+        await st.sched.drain()
+        sid = dec.task.session_id
+        await st.ledger.record_report(
+            dec.task.task_id,
+            ReportStatus.NEED_DECISION,
+            "[NEED_DECISION] push",
+            approval_scope="git_host_push",
+        )
+        await st.ledger.set_task_status(
+            dec.task.task_id, TaskStatus.NEED_DECISION
+        )
+        approved = await st.sched.apply_control(
+            ControlAction(
+                action=ControlActionKind.DECIDE,
+                thread_key=tk,
+                source="web",
+                decision="approve",
+                approval_id=dec.task.task_id,
+            )
+        )
+        cont_id = str(approved["task_id"])
+        await st.ledger.mark_task_running(cont_id)
+        assert st.runtime.consume_approval(sid, "git_host_push") is True
+        assert not st.runtime.has_approval(sid, "git_host_push")
+
+        # A fresh grant arrives on the same session before close/stop.
+        st.runtime.grant_approval(sid, "git_host_push", uses=1)
+        leftover = await st.ledger.consume_task_grant_on_close(cont_id)
+        assert leftover == "git_host_push"
+        st.runtime.revoke_task_grant(sid, leftover)
+        assert st.runtime.has_approval(sid, "git_host_push")
+        await st.sched.stop(tk)
+        assert st.runtime.has_approval(sid, "git_host_push")
+        await st.sched.drain()
+        settled = await st.ledger.get_task(cont_id)
+        assert settled is not None and settled.status == TaskStatus.FAILED

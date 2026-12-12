@@ -17,6 +17,7 @@ import json
 import logging
 import mimetypes
 import re
+import secrets
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -162,6 +163,11 @@ def strip_bot_mention_prefix(text: str) -> str:
     return re.sub(r"^\s*@_user_\d+\s*", "", text, count=1).strip()
 
 
+def _with_action_id(value: dict[str, Any]) -> dict[str, Any]:
+    """Attach a per-render nonce so card clicks never collide on message_id."""
+    return {**value, "action_id": secrets.token_hex(8)}
+
+
 def _switch_button(
     thread_key: str,
     spec: str,
@@ -175,11 +181,11 @@ def _switch_button(
             "tag": "plain_text",
             "content": agent_button_label(spec, status),
         },
-        "value": {
+        "value": _with_action_id({
             "action": "switch",
             "thread_key": thread_key,
             "target": spec,
-        },
+        }),
     }
 
 
@@ -205,12 +211,12 @@ def _card_model_switch_buttons(
                 "tag": "plain_text",
                 "content": f"{'● ' if active else ''}{alias}",
             },
-            "value": {
+            "value": _with_action_id({
                 "action": "switch_model",
                 "thread_key": thread_key,
                 "target": alias,
                 "specialist": role,
-            },
+            }),
         }
         for alias, _model_id, active in choices
     ]
@@ -375,7 +381,9 @@ def _card_action_buttons(
                 "tag": "button",
                 "type": "danger",
                 "text": {"tag": "plain_text", "content": "停止"},
-                "value": {"action": "stop", "thread_key": thread_key},
+                "value": _with_action_id(
+                    {"action": "stop", "thread_key": thread_key}
+                ),
             }
         ]
     if state in (CardState.ERROR, CardState.INTERRUPTED):
@@ -388,10 +396,10 @@ def _card_action_buttons(
                     "tag": "plain_text",
                     "content": "一键续跑" if is_resume else "重试",
                 },
-                "value": {
+                "value": _with_action_id({
                     "action": "resume" if is_resume else "retry",
                     "thread_key": thread_key,
-                },
+                }),
             }
         ]
     if state == CardState.NEED_DECISION:
@@ -400,23 +408,23 @@ def _card_action_buttons(
                 "tag": "button",
                 "type": "primary",
                 "text": {"tag": "plain_text", "content": "批准继续"},
-                "value": {
+                "value": _with_action_id({
                     "action": "decide",
                     "decision": "approve",
                     "approval_id": approval_id,
                     "thread_key": thread_key,
-                },
+                }),
             },
             {
                 "tag": "button",
                 "type": "danger",
                 "text": {"tag": "plain_text", "content": "拒绝"},
-                "value": {
+                "value": _with_action_id({
                     "action": "decide",
                     "decision": "reject",
                     "approval_id": approval_id,
                     "thread_key": thread_key,
-                },
+                }),
             },
         ]
     return []
