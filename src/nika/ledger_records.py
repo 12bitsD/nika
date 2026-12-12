@@ -22,7 +22,10 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
+STOP_REASON_USER = "user_stop"
+STOP_REASON_REJECT = "approval_reject"
+STOP_REASON_PARENT_CANCEL = "parent_cancel"
 THREAD_TITLE_MAX = 20
 THREAD_GROUP_NAME_MAX = 20
 APPROVAL_SCOPES = frozenset(ApprovalScope)
@@ -108,6 +111,8 @@ class TaskRecord:
     watch_id: str | None = None
     plan_taint: bool = False
     plan_json: str = ""
+    stop_reason: str = ""
+    granted_approval_scope: str = ""
 
 
 _CONSULT_Q_PREFIX = "[Peer Review Question]\n"
@@ -435,6 +440,7 @@ def _approval_scope_from_text(text: str) -> str:
 
 
 def _row_to_task(row: sqlite3.Row) -> TaskRecord:
+    keys = set(row.keys())
     rep = row["report_status"]
     return TaskRecord(
         task_id=str(row["task_id"]),
@@ -462,6 +468,14 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
         watch_id=str(row["watch_id"]) if row["watch_id"] else None,
         plan_taint=bool(row["plan_taint"] or 0),
         plan_json=str(row["plan_json"] or ""),
+        stop_reason=(
+            str(row["stop_reason"] or "") if "stop_reason" in keys else ""
+        ),
+        granted_approval_scope=(
+            str(row["granted_approval_scope"] or "")
+            if "granted_approval_scope" in keys
+            else ""
+        ),
     )
 
 

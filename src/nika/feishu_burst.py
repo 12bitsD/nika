@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -33,11 +33,20 @@ def _merge_event(
     extra_atts = tuple(
         a for a in nxt.attachments if a.attachment_id not in seen
     )
+    latest_mid = nxt.message_id or prev.message_id
+    merged_ids = tuple(
+        dict.fromkeys(
+            m.strip()
+            for m in (prev.message_id, *prev.merged_message_ids)
+            if m.strip() and m.strip() != latest_mid.strip()
+        )
+    )
     return replace(
         prev,
-        message_id=nxt.message_id or prev.message_id,
+        message_id=latest_mid,
         text=text,
         attachments=(*prev.attachments, *extra_atts),
+        merged_message_ids=(*merged_ids, *nxt.merged_message_ids),
     )
 
 
@@ -51,8 +60,12 @@ class FeishuBurstBatcher:
         window_ms: int = 800,
         max_messages: int = 8,
         max_chars: int = 4000,
+        has_event: Callable[[str], Awaitable[bool]] | None = None,
+        claim_event: Callable[[str], Awaitable[bool]] | None = None,
     ) -> None:
         self._handler = handler
+        self._has_event = has_event
+        self._claim_event = claim_event
         self._window_s = max(0, window_ms) / 1000.0
         self._max_messages = max(1, max_messages)
         self._max_chars = max(1, max_chars)
@@ -102,10 +115,49 @@ class FeishuBurstBatcher:
             if flushed is not None:
                 await self._handler(flushed)
 
-    async def submit(self, event: FeishuInboundEvent) -> None:
+    def _in_buckets(self, mid: str) -> bool:
+        return any(
+            b.event.message_id == mid or mid in b.event.merged_message_ids
+            for b in self._buckets.values()
+        )
+
+    async def _already_seen(self, event: FeishuInboundEvent) -> bool:
+        mid = event.message_id.strip()
+        if not mid:
+            return False
+        if self._in_buckets(mid):
+            return True
+        return (
+            await self._has_event(mid)
+            if self._has_event is not None
+            else False
+        )
+
+    async def _dedupe_or_claim(
+        self, event: FeishuInboundEvent, *, preclaimed: bool
+    ) -> bool:
+        """Return True when event should be dropped as a duplicate."""
+        mid = event.message_id.strip()
+        if not mid:
+            return False
+        if self._in_buckets(mid):
+            return True
+        if preclaimed:
+            return False
+        if self._claim_event is not None:
+            return not await self._claim_event(mid)
+        return await self._already_seen(event)
+
+    async def submit(
+        self, event: FeishuInboundEvent, *, preclaimed: bool = False
+    ) -> None:
         if self._window_s <= 0 or _should_bypass(event):
             await self._flush_all()
+            if await self._dedupe_or_claim(event, preclaimed=preclaimed):
+                return
             await self._handler(event)
+            return
+        if await self._dedupe_or_claim(event, preclaimed=preclaimed):
             return
         key = _session_key(event)
         existing = self._buckets.get(key)

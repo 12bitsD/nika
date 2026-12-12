@@ -57,6 +57,9 @@ class RunQueue:
         self._pending_steers: dict[str, list[tuple[str, str]]] = {}
         self._prompt_drained: set[str] = set()
         self._drained_order: deque[str] = deque()
+        self._executing: dict[str, tuple[str, asyncio.Task[None]]] = {}
+        self._cancelled_ids: set[str] = set()
+        self._cancelled_order: deque[str] = deque()
 
     def _on_runner_done(self, key: str, done: asyncio.Task[None]) -> None:
         self._bg_tasks.discard(done)
@@ -143,15 +146,31 @@ class RunQueue:
 
     async def _run_one(self, task: TaskRecord, errors: list[Exception]) -> None:
         input_id = task.origin_call_id or task.origin_event_id or task.task_id
+        current = asyncio.current_task()
+        if task.task_id in self._cancelled_ids:
+            self._cancelled_ids.discard(task.task_id)
+            self._settle_journal(task.task_id)
+            self.notify_settled(task.task_id)
+            return
+        exec_task = asyncio.create_task(self._execute(task, input_id))
+        self._executing[task.task_id] = (task.session_id, exec_task)
         try:
-            await self._execute(task, input_id)
+            await exec_task
+        except asyncio.CancelledError:
+            if current is not None and current.cancelling() > 0:
+                raise
+            if task.task_id not in self._cancelled_ids:
+                await self._ledger.set_task_status(
+                    task.task_id, TaskStatus.FAILED
+                )
         except Exception as exc:
             await self._ledger.set_task_status(task.task_id, TaskStatus.FAILED)
-            self.notify_settled(task.task_id)
             errors.append(exc)
-            return
         finally:
+            self._executing.pop(task.task_id, None)
+            self._cancelled_ids.discard(task.task_id)
             self._settle_journal(task.task_id)
+            self.notify_settled(task.task_id)
         after = await self._ledger.get_task(task.task_id)
         if after is not None and after.status == TaskStatus.QUEUED:
             await asyncio.sleep(0.001)
@@ -231,14 +250,50 @@ class RunQueue:
                 if not bucket:
                     self._settled_events.pop(task_id, None)
 
+    def _mark_cancelled(self, task_id: str) -> None:
+        if task_id in self._cancelled_ids:
+            return
+        self._cancelled_ids.add(task_id)
+        self._cancelled_order.append(task_id)
+        while len(self._cancelled_order) > 512:
+            self._cancelled_ids.discard(self._cancelled_order.popleft())
+
+    async def cancel_task(
+        self, task_id: str, *, session_id: str = ""
+    ) -> None:
+        """Cancel one task without killing a shared specialist runner."""
+        self._mark_cancelled(task_id)
+        entry = self._executing.get(task_id)
+        if (
+            entry is not None
+            and not entry[1].done()
+            and (not session_id or entry[0] == session_id)
+        ):
+            await self._loop.cancel(entry[0], USER_STOP_REASON)
+            entry[1].cancel()
+        self.notify_settled(task_id)
+
     async def cancel_session(
         self, session_id: str, *, supersede_task_id: str = ""
     ) -> None:
         if supersede_task_id:
             self._superseded.add(supersede_task_id)
         cancelled = await self._loop.cancel(session_id, USER_STOP_REASON)
+        matched = False
+        for tid, (sid, exec_task) in tuple(self._executing.items()):
+            if sid == session_id:
+                matched = True
+                self._mark_cancelled(tid)
+                if not exec_task.done():
+                    exec_task.cancel()
+                self.notify_settled(tid)
         runner = self._runners.get(f"sess:{session_id}")
-        if not cancelled and runner is not None and not runner.done():
+        if (
+            not matched
+            and not cancelled
+            and runner is not None
+            and not runner.done()
+        ):
             runner.cancel()
 
     async def drain(self) -> None:

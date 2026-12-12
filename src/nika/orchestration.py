@@ -174,8 +174,13 @@ async def _execute_or_replay_consult(
         return Completed(child.summary or "(empty review)")
     if child.status == TaskStatus.RUNNING:
         raise RuntimeError("Concurrent duplicate consult_peer rejected")
+    if child.stop_reason:
+        raise RuntimeError("consult_peer task was cancelled")
     if child.status == TaskStatus.FAILED:
-        await ledger.set_task_status(child.task_id, TaskStatus.QUEUED)
+        if not await ledger.set_task_status(
+            child.task_id, TaskStatus.QUEUED
+        ):
+            raise RuntimeError("consult_peer task was cancelled")
     out = await run_consult(child)
     if not out:
         raise RuntimeError("consult_peer failed or produced no output")
@@ -219,9 +224,13 @@ class _OrchestrationHandlers:
                     raise ValueError(
                         f"Handoff target '{handoff_target}' is hidden"
                     )
-        await self.ledger.record_report(
+        recorded = await self.ledger.record_report(
             task.task_id, rep, summary, handoff_target=handoff_target
         )
+        if not recorded:
+            raise RuntimeError(
+                "Task was stopped or settled; ignoring late report_task"
+            )
         return Completed(summary, concludes_turn=True)
 
     async def consult(

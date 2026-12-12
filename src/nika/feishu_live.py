@@ -187,7 +187,9 @@ def parse_lark_card_action(
     val = action.get("value")
     if not isinstance(val, Mapping):
         return None
-    raw_kind = str(val.get("action", "")).strip().lower()
+    raw_kind = str(
+        val.get("action") or val.get("nika_action") or ""
+    ).strip().lower()
     thread_key = str(val.get("thread_key", "")).strip()
     known = ("stop", "decide", "switch", "switch_model", "resume", "retry")
     if raw_kind not in known or not thread_key:
@@ -201,8 +203,19 @@ def parse_lark_card_action(
         if raw_kind == "switch_model"
         else _card_action_note(val, action)
     )
+    header = payload.get("header")
+    # Never fall back to the live card's message_id: the same card message
+    # is patched across stop -> retry/decide states and would collide.
+    event_id = _first_str(
+        val.get("action_id"),
+        val.get("event_id"),
+        header.get("event_id") if isinstance(header, Mapping) else "",
+        payload.get("event_id"),
+        payload.get("callback_id"),
+    )
     return ControlAction(
         action=ControlActionKind(raw_kind),
+        event_id=event_id,
         thread_key=thread_key,
         source="feishu_card",
         actor_id=actor_id,
@@ -885,7 +898,13 @@ def _normalize_lark_cli_card_action(
     if not actor_id or not raw_value:
         return None
     form_value = _decode_json_mapping(payload.get("form_value"))
+    event_id = _first_str(
+        raw_value.get("action_id"),
+        payload.get("event_id"),
+        payload.get("callback_id"),
+    )
     return {
+        "header": {"event_id": event_id},
         "event": {
             "operator": {"open_id": actor_id},
             "action": {
@@ -893,7 +912,7 @@ def _normalize_lark_cli_card_action(
                 "form_value": dict(form_value),
                 "name": str(payload.get("action_name", "")),
             },
-        }
+        },
     }
 
 

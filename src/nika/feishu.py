@@ -17,6 +17,7 @@ import json
 import logging
 import mimetypes
 import re
+import secrets
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -76,6 +77,7 @@ class FeishuInboundEvent:
     root_message_id: str = ""
     attachments: tuple[AttachmentRef, ...] = ()
     group_context: tuple[GroupContextMessage, ...] = ()
+    merged_message_ids: tuple[str, ...] = ()
 
 
 class FeishuTransport(Protocol):
@@ -161,6 +163,11 @@ def strip_bot_mention_prefix(text: str) -> str:
     return re.sub(r"^\s*@_user_\d+\s*", "", text, count=1).strip()
 
 
+def _with_action_id(value: dict[str, Any]) -> dict[str, Any]:
+    """Attach a per-render nonce so card clicks never collide on message_id."""
+    return {**value, "action_id": secrets.token_hex(8)}
+
+
 def _switch_button(
     thread_key: str,
     spec: str,
@@ -174,11 +181,11 @@ def _switch_button(
             "tag": "plain_text",
             "content": agent_button_label(spec, status),
         },
-        "value": {
+        "value": _with_action_id({
             "action": "switch",
             "thread_key": thread_key,
             "target": spec,
-        },
+        }),
     }
 
 
@@ -204,12 +211,12 @@ def _card_model_switch_buttons(
                 "tag": "plain_text",
                 "content": f"{'● ' if active else ''}{alias}",
             },
-            "value": {
+            "value": _with_action_id({
                 "action": "switch_model",
                 "thread_key": thread_key,
                 "target": alias,
                 "specialist": role,
-            },
+            }),
         }
         for alias, _model_id, active in choices
     ]
@@ -374,7 +381,9 @@ def _card_action_buttons(
                 "tag": "button",
                 "type": "danger",
                 "text": {"tag": "plain_text", "content": "停止"},
-                "value": {"action": "stop", "thread_key": thread_key},
+                "value": _with_action_id(
+                    {"action": "stop", "thread_key": thread_key}
+                ),
             }
         ]
     if state in (CardState.ERROR, CardState.INTERRUPTED):
@@ -387,10 +396,10 @@ def _card_action_buttons(
                     "tag": "plain_text",
                     "content": "一键续跑" if is_resume else "重试",
                 },
-                "value": {
+                "value": _with_action_id({
                     "action": "resume" if is_resume else "retry",
                     "thread_key": thread_key,
-                },
+                }),
             }
         ]
     if state == CardState.NEED_DECISION:
@@ -399,23 +408,23 @@ def _card_action_buttons(
                 "tag": "button",
                 "type": "primary",
                 "text": {"tag": "plain_text", "content": "批准继续"},
-                "value": {
+                "value": _with_action_id({
                     "action": "decide",
                     "decision": "approve",
                     "approval_id": approval_id,
                     "thread_key": thread_key,
-                },
+                }),
             },
             {
                 "tag": "button",
                 "type": "danger",
                 "text": {"tag": "plain_text", "content": "拒绝"},
-                "value": {
+                "value": _with_action_id({
                     "action": "decide",
                     "decision": "reject",
                     "approval_id": approval_id,
                     "thread_key": thread_key,
-                },
+                }),
             },
         ]
     return []
@@ -1418,7 +1427,12 @@ class FeishuAdapter:
                 logger.debug("Feishu /btw card delivery skipped", exc_info=True)
 
     async def _try_slash_command(
-        self, text: str, thread_key: str, actor: str, chat_id: str
+        self,
+        text: str,
+        thread_key: str,
+        actor: str,
+        chat_id: str,
+        event_id: str = "",
     ) -> bool:
         if not text.startswith("/"):
             return False
@@ -1455,6 +1469,7 @@ class FeishuAdapter:
             ledger=deps.ledger if deps is not None else None,
             im_settings_store=self._im_settings_store,
             chat_id=chat_id,
+            event_id=event_id,
             skill_admin=getattr(deps, "skill_admin", None),
         )
         if reply is None:
@@ -1531,41 +1546,105 @@ class FeishuAdapter:
         await self._transport.send_action_card(chat_id, reply, meta=meta)
         return True
 
-    async def handle_event(self, event: FeishuInboundEvent) -> bool:
+    async def handle_event(
+        self, event: FeishuInboundEvent, *, preclaimed: bool = False
+    ) -> bool:
         actor = event.actor_id.strip()
         if not self._allowlist or actor not in self._allowlist:
             return False
-        cleaned_text = strip_bot_mention_prefix(event.text)
-        thread_key = await self._resolve_thread_key(
-            event, derive_feishu_thread_key(event)
+        ledger = getattr(
+            getattr(self._scheduler, "_deps", None), "ledger", None
         )
-        if await self._try_slash_command(
-            cleaned_text, thread_key, actor, event.chat_id
-        ):
-            return True
-        cleaned_event = replace(event, text=cleaned_text)
-        prompt = format_feishu_prompt(cleaned_event)
-        if not prompt:
-            return False
-        target = self._build_reply_target(cleaned_event)
-        envelope = IngressEnvelope(
-            event_id=f"feishu:{event.message_id.strip()}",
-            source=derive_feishu_source(cleaned_event),
-            thread_key=thread_key,
-            prompt=prompt,
-            reply_target=target,
-            actor_id=actor,
-            speaker=SpeakerContext(actor_id=actor, is_owner=True),
-            attachments=event.attachments,
+        source = derive_feishu_source(event)
+        mid = event.message_id.strip()
+        event_key = f"feishu:{mid}"
+        extra_mids = tuple(
+            dict.fromkeys(
+                m.strip()
+                for m in event.merged_message_ids
+                if m.strip() and m.strip() != mid
+            )
         )
-        ingest_outcome = getattr(self._scheduler, "ingest_with_outcome", None)
-        if callable(ingest_outcome):
-            outcome: IngestOutcome = await ingest_outcome(envelope)
-            if outcome.duplicate:
+        claimed = False
+        if ledger is not None and mid:
+            if preclaimed:
+                claimed = True
+            else:
+                if await ledger.has_ingress_event(event_key):
+                    return True
+                claimed = await ledger.try_claim_ingress_event(
+                    event_key,
+                    source=source,
+                    thread_key=(
+                        event.thread_id or event.chat_id or event.doc_token
+                    ),
+                )
+                if not claimed:
+                    return True
+        try:
+            cleaned_text = strip_bot_mention_prefix(event.text)
+            thread_key = await self._resolve_thread_key(
+                event, derive_feishu_thread_key(event)
+            )
+            if await self._try_slash_command(
+                cleaned_text,
+                thread_key,
+                actor,
+                event.chat_id,
+                event_id=event_key if mid else "",
+            ):
+                if claimed and ledger is not None:
+                    await ledger.finalize_ingress_claim(
+                        event_key,
+                        source=source,
+                        thread_key=thread_key,
+                        task_id=f"slash:{mid}",
+                    )
+                    for extra in extra_mids:
+                        await ledger.alias_ingress_event(
+                            f"feishu:{extra}", event_key
+                        )
                 return True
-        else:
-            await self._scheduler.ingest(envelope)
-        await self._ack_receipt(event.message_id.strip())
+            cleaned_event = replace(event, text=cleaned_text)
+            prompt = format_feishu_prompt(cleaned_event)
+            if not prompt:
+                if claimed and ledger is not None:
+                    await ledger.release_ingress_claim(event_key)
+                    for extra in extra_mids:
+                        await ledger.release_ingress_claim(f"feishu:{extra}")
+                return False
+            target = self._build_reply_target(cleaned_event)
+            envelope = IngressEnvelope(
+                event_id=event_key,
+                source=source,
+                thread_key=thread_key,
+                prompt=prompt,
+                reply_target=target,
+                actor_id=actor,
+                speaker=SpeakerContext(actor_id=actor, is_owner=True),
+                attachments=event.attachments,
+            )
+            ingest_outcome = getattr(
+                self._scheduler, "ingest_with_outcome", None
+            )
+            if callable(ingest_outcome):
+                outcome: IngestOutcome = await ingest_outcome(envelope)
+                if outcome.duplicate:
+                    return True
+            else:
+                await self._scheduler.ingest(envelope)
+            if claimed and ledger is not None:
+                for extra in extra_mids:
+                    await ledger.alias_ingress_event(
+                        f"feishu:{extra}", event_key
+                    )
+        except BaseException:
+            if claimed and ledger is not None:
+                await ledger.release_ingress_claim(event_key)
+                for extra in extra_mids:
+                    await ledger.release_ingress_claim(f"feishu:{extra}")
+            raise
+        await self._ack_receipt(mid)
         return True
 
     @staticmethod

@@ -849,15 +849,42 @@ async def test_regenerate_invalid_model_and_anchor_guards(
                 url, json={"task_id": "task_nope", "idempotency_key": "nf"}
             )
             assert r_404.status_code == 404
-            # need_decision / running -> 409.
-            await stack.ledger.set_task_status(t1, TaskStatus.NEED_DECISION)
+            # need_decision / running -> 409 (seed open tasks legally).
+            nd_dec = await stack.ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id="ev_g_nd",
+                    source=IngressSource.WEB,
+                    thread_key=tk,
+                    prompt="待确认任务",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            assert nd_dec.task is not None
+            assert await stack.ledger.set_task_status(
+                nd_dec.task.task_id, TaskStatus.NEED_DECISION
+            )
             r_nd = await client.post(
-                url, json={"task_id": t1, "idempotency_key": "nd"}
+                url,
+                json={"task_id": nd_dec.task.task_id, "idempotency_key": "nd"},
             )
             assert r_nd.status_code == 409
-            await stack.ledger.set_task_status(t1, TaskStatus.RUNNING)
+            run_dec = await stack.ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id="ev_g_run",
+                    source=IngressSource.WEB,
+                    thread_key=tk,
+                    prompt="运行中任务",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            assert run_dec.task is not None
+            assert await stack.ledger.mark_task_running(run_dec.task.task_id)
             r_run = await client.post(
-                url, json={"task_id": t1, "idempotency_key": "run"}
+                url,
+                json={
+                    "task_id": run_dec.task.task_id,
+                    "idempotency_key": "run",
+                },
             )
             assert r_run.status_code == 409
         assert _count_threads(stack.db_path) == before
@@ -1679,8 +1706,18 @@ async def test_regenerate_earlier_turn_rejected_while_later_turn_running(
                 if t.parent_task_id is None
             ]
             assert len(top) == 2
-            await stack.ledger.set_task_status(
-                top[1].task_id, TaskStatus.NEED_DECISION
+            busy_dec = await stack.ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id="ev_busy_g1",
+                    source=IngressSource.WEB,
+                    thread_key=tk,
+                    prompt="后续待确认",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            assert busy_dec.task is not None
+            assert await stack.ledger.set_task_status(
+                busy_dec.task.task_id, TaskStatus.NEED_DECISION
             )
             resp = await client.post(
                 f"/api/threads/{tk}/regenerate",
@@ -1781,9 +1818,21 @@ async def test_regenerate_idempotent_replay_allowed_when_source_later_busy(
                 for t in await stack.ledger.list_tasks_for_thread(tk)
                 if t.parent_task_id is None and t.task_id != top[0].task_id
             ]
-            await stack.ledger.set_task_status(
-                later[0].task_id, TaskStatus.NEED_DECISION
+            src_tk = str(first.json()["thread_key"])
+            busy_src = await stack.ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id="ev_src_busy",
+                    source=IngressSource.WEB,
+                    thread_key=src_tk,
+                    prompt="源话题待确认",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
             )
+            assert busy_src.task is not None
+            assert await stack.ledger.set_task_status(
+                busy_src.task.task_id, TaskStatus.NEED_DECISION
+            )
+            assert later
             replay = await client.post(
                 f"/api/threads/{tk}/regenerate",
                 json={"task_id": top[0].task_id, "idempotency_key": "replay-b1"},

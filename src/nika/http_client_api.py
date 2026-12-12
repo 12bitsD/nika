@@ -311,8 +311,14 @@ def _web_envelope(
     mode = _str_field(payload, "send_mode").lower() or "auto"
     if mode not in ("auto", "steer", "queue"):
         mode = "auto"
+    client_req = _str_field(payload, "client_request_id")
+    event_id = (
+        f"web:{tk}:{client_req}"
+        if client_req
+        else f"web:{tk}:{time.time_ns()}"
+    )
     return IngressEnvelope(
-        event_id=f"web:{tk}:{time.time_ns()}",
+        event_id=event_id,
         source=IngressSource.WEB,
         thread_key=tk,
         prompt=prompt,
@@ -349,6 +355,19 @@ async def _dispatch_web_message(
     deps: HttpDaemonDeps, tk: str, payload: Mapping[str, Any]
 ) -> Response:
     assert deps.scheduler is not None
+    raw_req = payload.get("client_request_id")
+    if raw_req is not None and not isinstance(raw_req, str):
+        return JSONResponse(
+            {"error": "invalid_client_request_id"}, status_code=400
+        )
+    client_req = _str_field(payload, "client_request_id")
+    if client_req and (
+        len(client_req) > _MAX_IDEMPOTENCY_KEY_CHARS
+        or any(ch.isspace() for ch in client_req)
+    ):
+        return JSONResponse(
+            {"error": "invalid_client_request_id"}, status_code=400
+        )
     text = _str_field(payload, "text")
     if is_btw_prompt(text):
         return JSONResponse({"error": "use_btw_endpoint"}, status_code=400)
@@ -365,6 +384,7 @@ async def _dispatch_web_message(
             "task_id": outcome.task_id,
             "steered": outcome.steered,
             "queued": outcome.queued,
+            "duplicate": outcome.duplicate,
             "text": redact_display_text(envelope.prompt),
         }
     )
@@ -1511,6 +1531,11 @@ class ClientThreadApi:
                 thread_key=str(request.path_params["thread_key"]),
                 source="web",
                 actor_id="web_owner",
+                event_id=_str_field(payload, "event_id"),
+                idempotency_key=(
+                    _str_field(payload, "idempotency_key")
+                    or _str_field(payload, "client_request_id")
+                ),
                 text=_str_field(payload, "text"),
                 approval_id=_str_field(payload, "approval_id"),
                 decision=_str_field(payload, "decision"),
