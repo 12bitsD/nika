@@ -464,11 +464,11 @@ def _has_marker_at(anchor: Path, parts: Sequence[str]) -> bool:
         with _open_dir(anchor, parts) as fd:
             for marker in _FOLLOW_MARKERS:
                 try:
-                    os.stat(marker, dir_fd=fd, follow_symlinks=False)
+                    _stat_no_follow(marker, fd)
                     return True
-                except OSError:
+                except (OSError, WorkspaceFsError):
                     continue
-    except OSError:
+    except (OSError, WorkspaceFsError):
         return False
     return False
 
@@ -508,8 +508,8 @@ def _regular_file_under(anchor: Path, rel: str) -> bool:
     parts = clean.split("/")
     try:
         with _open_dir(anchor, parts[:-1]) as pfd:
-            st = os.stat(parts[-1], dir_fd=pfd, follow_symlinks=False)
-    except OSError:
+            st = _stat_no_follow(parts[-1], pfd)
+    except (OSError, WorkspaceFsError):
         return False
     return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
 
@@ -523,24 +523,22 @@ def _candidate_bases(anchor: Path) -> list[tuple[str, ...]]:
         for prefix in frontier:
             try:
                 with _open_dir(anchor, prefix) as fd:
-                    names = sorted(os.listdir(fd))[:64]
+                    names = sorted(_list_dir(fd))[:64]
                     for name in names:
                         if len(out) >= 48:
                             return out
                         if is_denied_segment(name) or name.startswith("."):
                             continue
                         try:
-                            st = os.stat(
-                                name, dir_fd=fd, follow_symlinks=False
-                            )
-                        except OSError:
+                            st = _stat_no_follow(name, fd)
+                        except (OSError, WorkspaceFsError):
                             continue
                         if not stat.S_ISDIR(st.st_mode):
                             continue
                         parts = (*prefix, name)
                         out.append(parts)
                         nxt.append(parts)
-            except OSError:
+            except (OSError, WorkspaceFsError):
                 continue
         frontier = nxt
         if not frontier or len(out) >= 48:
@@ -1022,7 +1020,7 @@ class WorkspaceActivityTracker:
         self._max_threads = max_threads
         self._max_events = max_events
         self._threads: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
-        self._latest_seq: dict[str, int] = {}
+        self._latest_seq: OrderedDict[str, int] = OrderedDict()
         self._lock = threading.Lock()
 
     def record(
@@ -1042,6 +1040,10 @@ class WorkspaceActivityTracker:
             self._latest_seq[thread_key] = max(
                 int(seq), self._latest_seq.get(thread_key, 0)
             )
+            self._latest_seq.move_to_end(thread_key)
+            while len(self._latest_seq) > self._max_threads:
+                old_tk, _ = self._latest_seq.popitem(last=False)
+                self._threads.pop(old_tk, None)
         if not isinstance(tools, list) or not tools:
             return
         spec = str(specialist or "main")
@@ -1094,7 +1096,7 @@ class WorkspaceActivityTracker:
         self, thread_key: str, after_seq: int
     ) -> tuple[list[dict[str, Any]], int]:
         with self._lock:
-            latest = self._latest_seq.get(thread_key, 0)
+            latest = max(int(after_seq), self._latest_seq.get(thread_key, 0))
             buf = self._threads.get(thread_key)
             if not buf:
                 return [], latest
@@ -1253,6 +1255,17 @@ def collect_touched_files(
         "AND seq > ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
         (thread_key, min_seq, step_cap),
     ).fetchall()
+    if after_seq == 0 and not rows and not mem_records and min_seq > 0:
+        fallback_floor = max(0, max_seq_val - 20000)
+        if fallback_floor < min_seq:
+            rows = conn.execute(
+                "SELECT seq, session_id, specialist, payload_json, created_at "
+                "FROM (SELECT seq, session_id, specialist, payload_json, "
+                "created_at FROM output_events WHERE thread_key = ? "
+                "AND kind = 'step' AND seq > ? "
+                "ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
+                (thread_key, fallback_floor, step_cap),
+            ).fetchall()
     sql_latest = int(rows[-1]["seq"]) if rows else after_seq
     latest_seq = max(after_seq, mem_latest, sql_latest)
 
@@ -1355,16 +1368,34 @@ def collect_touched_files(
         is not None
     )
     if has_sessions:
+        card_task_rows = conn.execute(
+            "SELECT session_id, origin_event_id, task_id FROM tasks "
+            "WHERE thread_key = ? AND session_id IS NOT NULL "
+            "ORDER BY rowid DESC LIMIT 64",
+            (thread_key,),
+        ).fetchall()
+        card_sids = {
+            str(r["session_id"]) for r in card_task_rows if r["session_id"]
+        }
+        card_input_ids = {
+            str(r[col])
+            for r in card_task_rows
+            for col in ("origin_event_id", "task_id")
+            if r[col]
+        }
         if active_sessions:
-            scan_sids = active_sessions[-8:]
+            scan_sids = [
+                s for s in active_sessions if not card_sids or s in card_sids
+            ][-8:]
             per_sid = 100
-        elif not rows:
-            task_rows = conn.execute(
-                "SELECT DISTINCT session_id FROM tasks "
-                "WHERE thread_key = ? AND session_id IS NOT NULL LIMIT 4",
-                (thread_key,),
-            ).fetchall()
-            scan_sids = [str(r["session_id"]) for r in task_rows]
+        elif not rows and card_sids:
+            scan_sids = list(
+                dict.fromkeys(
+                    str(r["session_id"])
+                    for r in card_task_rows
+                    if r["session_id"]
+                )
+            )[:4]
             per_sid = 50
         else:
             scan_sids = []
@@ -1373,9 +1404,10 @@ def collect_touched_files(
             if not per_sid:
                 break
             srows = conn.execute(
-                "SELECT payload_json FROM session_events "
-                "WHERE session_id = ? AND event_type IN ('tool/call', "
-                "'TOOL_CALL', 'assistant/message') ORDER BY seq DESC LIMIT ?",
+                "SELECT turn, event_type, payload_json FROM session_events "
+                "WHERE session_id = ? AND event_type IN ('input/accepted', "
+                "'tool/call', 'TOOL_CALL', 'assistant/message') "
+                "ORDER BY seq DESC LIMIT ?",
                 (sid, per_sid),
             ).fetchall()
             meta = session_meta.get(sid, {})
@@ -1383,12 +1415,24 @@ def collect_touched_files(
             spec_label = specs[-1] if specs else ""
             seq_rank = int(meta.get("seq") or latest_seq or 0)
             tool_label = str(meta.get("tool") or "edit")
+            parsed: list[tuple[int, dict[str, Any]]] = []
+            foreign_turns: set[int] = set()
             for srow in srows:
                 try:
                     sp = json.loads(str(srow["payload_json"]))
                 except ValueError:
                     continue
                 if not isinstance(sp, dict):
+                    continue
+                turn_no = int(srow["turn"] or 0)
+                if str(srow["event_type"] or "") == "input/accepted":
+                    input_id = str(sp.get("input_id") or "")
+                    if input_id and input_id not in card_input_ids:
+                        foreign_turns.add(turn_no)
+                    continue
+                parsed.append((turn_no, sp))
+            for turn_no, sp in parsed:
+                if turn_no in foreign_turns:
                     continue
                 for path in _paths_from_session_payload(sp):
                     records.append((seq_rank, sid, spec_label, tool_label, path))

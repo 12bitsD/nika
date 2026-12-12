@@ -16,6 +16,7 @@ export class FileTreeController {
     this.recentItems = [];
     this.activeDir = '';
     this.heatFor = null;
+    this._sessionSig = null;
     this._gen = 0;
     this._bind();
   }
@@ -28,6 +29,7 @@ export class FileTreeController {
     this.activeDir = '';
     this.recentItems = [];
     this.meta = null;
+    this._sessionSig = null;
     this.treeEl?.replaceChildren();
     this.recentEl?.replaceChildren();
   }
@@ -45,6 +47,17 @@ export class FileTreeController {
     if (onPreviewFile !== undefined) {
       this.onPreviewFile = onPreviewFile;
     }
+    const sig = JSON.stringify([
+      this.activeDir,
+      this.activePath,
+      this.recentItems.map((r) => [
+        r.path, r.op, r.exists !== false, r.line || 0,
+      ]),
+    ]);
+    if (sig === this._sessionSig) {
+      return;
+    }
+    this._sessionSig = sig;
     if (this.meta?.available) {
       this._renderHead();
       this._renderRecent();
@@ -144,6 +157,7 @@ export class FileTreeController {
         this.cache.set('', data.entries);
       }
     }
+    this._sessionSig = null;
     this._renderAll();
   }
 
@@ -201,6 +215,7 @@ export class FileTreeController {
       }
     }));
     if (gen === this._gen) {
+      this._sessionSig = null;
       this._renderHead();
       this._renderRecent();
       this._renderTree();

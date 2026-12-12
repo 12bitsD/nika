@@ -163,7 +163,6 @@ class WorkspaceApi:
         ] = OrderedDict()
         self._index_locks: dict[str, asyncio.Lock] = {}
         self._status_inflight: dict[str, asyncio.Task[dict[str, Any]]] = {}
-        self._fallback_tracker = WorkspaceActivityTracker()
 
     def routes(self) -> list[Route]:
         base = "/api/threads/{thread_key:path}/workspace"
@@ -179,12 +178,12 @@ class WorkspaceApi:
             Route(base, self.meta, methods=["GET"]),
         ]
 
-    def _tracker(self) -> WorkspaceActivityTracker:
+    def _tracker(self) -> WorkspaceActivityTracker | None:
         bus = getattr(self._deps, "event_bus", None)
         tracker = getattr(bus, "workspace_activity", None)
         if isinstance(tracker, WorkspaceActivityTracker):
             return tracker
-        return self._fallback_tracker
+        return None
 
     async def _root_info(
         self, request: Request
@@ -201,8 +200,11 @@ class WorkspaceApi:
         )
         roots = tuple(live_roots) if live_roots else self._deps.workspace_roots
         explicit = bool((thread.workspace or "").strip())
+        tracker = self._tracker()
         acts = (
-            () if explicit else self._tracker().activities(tk)
+            ()
+            if explicit or tracker is None
+            else tracker.activities(tk)
         )
         eff = await asyncio.to_thread(
             resolve_followed_root,
@@ -240,7 +242,8 @@ class WorkspaceApi:
     async def _active_dir_for(
         self, tk: str, eff: EffectiveRoot
     ) -> str:
-        acts = self._tracker().activities(tk, limit=40)
+        tracker = self._tracker()
+        acts = tracker.activities(tk, limit=40) if tracker else ()
         cwd = ""
         writes: list[dict[str, Any]] = []
         reads: list[dict[str, Any]] = []
