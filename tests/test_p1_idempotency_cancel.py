@@ -97,7 +97,7 @@ def test_schema_v15_columns_receipts_and_record_defaults(
             assert ledger._conn.execute("PRAGMA user_version").fetchone()[
                 0
             ] == (SCHEMA_VERSION)
-            assert SCHEMA_VERSION == 16
+            assert SCHEMA_VERSION == 17
             cols = {
                 r[1] for r in ledger._conn.execute("PRAGMA table_info(tasks)")
             }
@@ -794,7 +794,7 @@ async def test_v14_to_v15_additive_migration_backfills_defaults(
     reopened = NikaLedger(db_file)
     try:
         ver = reopened._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == 16
+        assert ver == 17
         task = await reopened.get_task(dec.task.task_id)
         assert task is not None
         assert task.stop_reason == ""

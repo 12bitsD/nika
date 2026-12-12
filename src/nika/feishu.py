@@ -11,6 +11,7 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import io
 import json
@@ -120,6 +121,18 @@ class ActionCardTransport(Protocol):
         *,
         meta: CardMeta | None = None,
     ) -> None: ...
+
+
+@runtime_checkable
+class IdempotentCardTransport(Protocol):
+    async def send_card_idempotent(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        idempotency_key: str,
+        meta: CardMeta | None = None,
+    ) -> str: ...
 
 
 @runtime_checkable
@@ -460,35 +473,44 @@ def _lark_message_id(operation: str, response: Any) -> str:
 
 
 def _send_lark_message(
-    messages: Any, *, channel_id: str, msg_type: str, content: str
+    messages: Any,
+    *,
+    channel_id: str,
+    msg_type: str,
+    content: str,
+    uuid: str | None = None,
 ) -> Any:
     import lark_oapi.api.im.v1 as im_v1  # type: ignore[import-untyped]
 
     if channel_id.startswith("oc_"):
+        body = (
+            im_v1.CreateMessageRequestBody.builder()
+            .receive_id(channel_id)
+            .msg_type(msg_type)
+            .content(content)
+        )
+        if uuid:
+            body.uuid(uuid)
         request = (
             im_v1.CreateMessageRequest.builder()
             .receive_id_type("chat_id")
-            .request_body(
-                im_v1.CreateMessageRequestBody.builder()
-                .receive_id(channel_id)
-                .msg_type(msg_type)
-                .content(content)
-                .build()
-            )
+            .request_body(body.build())
             .build()
         )
         response = messages.create(request)
     elif channel_id.startswith(("om_", "omt_")):
+        body = (
+            im_v1.ReplyMessageRequestBody.builder()
+            .msg_type(msg_type)
+            .content(content)
+            .reply_in_thread(channel_id.startswith("omt_"))
+        )
+        if uuid:
+            body.uuid(uuid)
         request = (
             im_v1.ReplyMessageRequest.builder()
             .message_id(channel_id)
-            .request_body(
-                im_v1.ReplyMessageRequestBody.builder()
-                .msg_type(msg_type)
-                .content(content)
-                .reply_in_thread(channel_id.startswith("omt_"))
-                .build()
-            )
+            .request_body(body.build())
             .build()
         )
         response = messages.reply(request)
@@ -498,11 +520,22 @@ def _send_lark_message(
 
 
 def _send_lark_card_request(
-    messages: Any, *, channel_id: str, card: str
+    messages: Any, *, channel_id: str, card: str, uuid: str | None = None
 ) -> Any:
     return _send_lark_message(
-        messages, channel_id=channel_id, msg_type="interactive", content=card
+        messages,
+        channel_id=channel_id,
+        msg_type="interactive",
+        content=card,
+        uuid=uuid,
     )
+
+
+def _feishu_uuid(idempotency_key: str) -> str:
+    """Feishu uuid body field is capped at 50 chars."""
+    if len(idempotency_key) <= 50:
+        return idempotency_key
+    return hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:50]
 
 
 def _encode_action_card(text: str, meta: CardMeta | None) -> str:
@@ -546,6 +579,28 @@ class LarkApiFeishuTransport:
 
     async def send_card(self, channel_id: str, text: str) -> str:
         return await self.send_action_card(channel_id, text)
+
+    async def send_card_idempotent(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        idempotency_key: str,
+        meta: CardMeta | None = None,
+    ) -> str:
+        card = _encode_action_card(text, meta)
+        key = _feishu_uuid(idempotency_key)
+
+        def _send() -> Any:
+            return _send_lark_card_request(
+                self._client.im.v1.message,
+                channel_id=channel_id,
+                card=card,
+                uuid=key,
+            )
+
+        response = await asyncio.to_thread(_send)
+        return _lark_message_id("Feishu card send", response)
 
     async def send_action_card(
         self,
@@ -967,6 +1022,7 @@ class LiveStatusCardSession:
     card_sync: CardSyncPort | None = None
     steps_board: CardStepsBoard = field(default_factory=CardStepsBoard)
     footer_provider: Callable[[], str] | None = None
+    finalize_idempotency_key: str | None = None
     _finalized: bool = field(default=False, init=False)
     _pending_progress: str | None = field(default=None, init=False, repr=False)
     _lock: asyncio.Lock = field(
@@ -1015,7 +1071,17 @@ class LiveStatusCardSession:
     async def _send_card(self, text: str, state: str, approval_id: str) -> str:
         meta = await self._card_meta(state, approval_id)
         rendered = self._render(text)
-        if isinstance(self.transport, ActionCardTransport):
+        if (
+            self.finalize_idempotency_key
+            and isinstance(self.transport, IdempotentCardTransport)
+        ):
+            card_id = await self.transport.send_card_idempotent(
+                self.channel_id,
+                rendered,
+                idempotency_key=self.finalize_idempotency_key,
+                meta=meta,
+            )
+        elif isinstance(self.transport, ActionCardTransport):
             card_id = await self.transport.send_action_card(
                 self.channel_id, rendered, meta=meta
             )

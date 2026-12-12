@@ -22,7 +22,7 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 STOP_REASON_USER = "user_stop"
 STOP_REASON_REJECT = "approval_reject"
 STOP_REASON_PARENT_CANCEL = "parent_cancel"
@@ -641,4 +641,51 @@ def _row_to_watch_event(row: sqlite3.Row) -> WatchEventRecord:
         payload=json.loads(str(row["payload_json"] or "{}")),
         created_at=str(row["created_at"]),
         row_id=int(row["row_id"] or 0),
+    )
+
+
+@dataclass(frozen=True)
+class OutboxRecord:
+    """Durable outbound delivery intent for crash-safe retry and dedupe."""
+
+    outbox_id: str
+    thread_key: str
+    task_id: str | None
+    kind: str
+    idempotency_key: str
+    reply_target: ReplyTarget | None
+    chunk_index: int
+    text: str
+    footer: str
+    approval_brief_json: str
+    alert_reason: str
+    status: str
+    attempts: int
+    last_error: str
+    external_id: str
+    sent_at: str
+    created_at: str
+    updated_at: str
+
+
+def _row_to_outbox(row: sqlite3.Row) -> OutboxRecord:
+    return OutboxRecord(
+        outbox_id=str(row["outbox_id"]),
+        thread_key=str(row["thread_key"]),
+        task_id=str(row["task_id"]) if row["task_id"] else None,
+        kind=str(row["kind"]),
+        idempotency_key=str(row["idempotency_key"]),
+        reply_target=_decode_target(row["reply_target_json"]),
+        chunk_index=int(row["chunk_index"]),
+        text=str(row["text"]),
+        footer=str(row["footer"] or ""),
+        approval_brief_json=str(row["approval_brief_json"] or ""),
+        alert_reason=str(row["alert_reason"] or ""),
+        status=str(row["status"]),
+        attempts=int(row["attempts"]),
+        last_error=str(row["last_error"] or ""),
+        external_id=str(row["external_id"] or ""),
+        sent_at=str(row["sent_at"] or ""),
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
     )

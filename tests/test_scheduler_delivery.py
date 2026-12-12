@@ -679,8 +679,9 @@ def _round10b_real_wiki_denial(
     return str(caught.value)
 
 
-async def test_final_card_failure_is_raised_and_delivery_remains_recoverable(
-    tmp_path: Path,
+@pytest.mark.parametrize("live_card_id", [None, "card_live_1"])
+async def test_final_card_failure_defers_and_delivery_remains_recoverable(
+    tmp_path: Path, live_card_id: str | None
 ) -> None:
     tx = _round10b_FailingCardTransport()
     for existing_card in (None, "card_stale"):
@@ -693,6 +694,10 @@ async def test_final_card_failure_is_raised_and_delivery_remains_recoverable(
     async with _round10b_stack(tmp_path, tx=tx) as st:
         task = await _round10b_ingress(st.ledger)
         await st.ledger.set_task_status(task.task_id, TaskStatus.RUNNING)
+        if live_card_id is not None:
+            await st.ledger.set_live_card_id(task.task_id, live_card_id)
+            task = await st.ledger.get_task(task.task_id)
+            assert task is not None
         card = LiveStatusCardSession(
             transport=tx,
             channel_id="oc_task",
@@ -702,20 +707,35 @@ async def test_final_card_failure_is_raised_and_delivery_remains_recoverable(
         owner = TaskDeliveryOwner(
             task, st.sched._deps, PreviewProgressBridge(card)
         )
-        with pytest.raises(RuntimeError, match="unavailable"):
-            await owner.deliver(
-                FinalMessage(
-                    final_message_id="fm_failed",
-                    session_id=task.session_id,
-                    turn=1,
-                    step=1,
-                    content="must not settle",
-                )
+        await owner.deliver(
+            FinalMessage(
+                final_message_id="fm_failed",
+                session_id=task.session_id,
+                turn=1,
+                step=1,
+                content="must not settle",
             )
+        )
         latest = await st.ledger.get_task(task.task_id)
         assert latest is not None
-        assert latest.status == TaskStatus.RUNNING
-        assert latest.final_message_id is None
+        assert latest.status == TaskStatus.DONE
+        assert latest.final_message_id == "fm_failed"
+        assert await st.ledger.has_output_event(task.task_id, "final")
+        pending = await st.ledger.list_pending_outbox()
+        assert len(pending) == 1 and pending[0].attempts == 1
+        recovery_tx = RecordedFeishuTransport()
+        st.sched._deps.feishu_transport = recovery_tx
+        await st.sched.recover()
+        assert await st.ledger.list_pending_outbox() == ()
+        assert any("must not settle" in t for t in recovery_tx.final_card_texts)
+        if live_card_id is not None:
+            assert any(
+                cid == live_card_id and "must not settle" in text
+                for cid, text in recovery_tx.patched_cards
+            )
+            assert recovery_tx.created_cards == []
+        else:
+            assert len(recovery_tx.created_cards) == 1
 
 
 @pytest.mark.parametrize("failure_mode", ["failed", "cancelled", "exception"])
