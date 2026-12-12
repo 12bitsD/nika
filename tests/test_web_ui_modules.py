@@ -2901,3 +2901,71 @@ def test_styles_css_braces_are_balanced_outside_comments_and_strings() -> None:
             depth -= 1
             assert depth >= 0, "styles.css has an unmatched closing brace"
     assert depth == 0, f"styles.css has {depth} unclosed '{{' block(s)"
+
+def test_set_running_ui_skips_redundant_dom_attribute_writes() -> None:
+    out = _run_node(
+        f"import {{ setRunningUi }} from '{_STATIC}controls.js';\n"
+        "const send = fakeDoc.getElementById('sendBtn');\n"
+        "const stop = fakeDoc.getElementById('stopBtn');\n"
+        "const state = fakeDoc.getElementById('runState');\n"
+        "let writes = 0;\n"
+        "for (const el of [send, stop, state]) {\n"
+        "  for (const m of ['add', 'remove', 'toggle']) {\n"
+        "    const orig = el.classList[m].bind(el.classList);\n"
+        "    el.classList[m] = (...a) => { writes++; return orig(...a); };\n"
+        "  }\n"
+        "}\n"
+        "const origSetAttr = send.setAttribute.bind(send);\n"
+        "send.setAttribute = (...a) => { writes++; return origSetAttr(...a); };\n"
+        "let title = '';\n"
+        "Object.defineProperty(send, 'title', {\n"
+        "  get: () => title,\n"
+        "  set: (v) => { writes++; title = v; },\n"
+        "});\n"
+        "setRunningUi(fakeDoc, true, 'main · running');\n"
+        "const initialWrites = writes;\n"
+        "writes = 0;\n"
+        "for (let i = 0; i < 600; i++) {\n"
+        "  setRunningUi(fakeDoc, true, 'main · running');\n"
+        "}\n"
+        "const steadyWrites = writes;\n"
+        "writes = 0;\n"
+        "setRunningUi(fakeDoc, false, '');\n"
+        "const settleWrites = writes;\n"
+        "writes = 0;\n"
+        "for (let i = 0; i < 100; i++) {\n"
+        "  setRunningUi(fakeDoc, false, '');\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  initialWrites, steadyWrites, settleWrites, idleWrites: writes,\n"
+        "  title: send.title, aria: send.getAttribute('aria-label'),\n"
+        "  stopHidden: stop.classList.contains('hidden'),\n"
+        "}));"
+    )
+    assert out["initialWrites"] > 0
+    assert out["steadyWrites"] == 0
+    assert out["settleWrites"] > 0
+    assert out["idleWrites"] == 0
+    assert out["title"] == "发送 (Enter)"
+    assert out["aria"] == "发送消息"
+    assert out["stopHidden"] is True
+
+
+def test_slash_definitions_keep_files_and_search_distinct() -> None:
+    out = _run_node(
+        f"import {{ buildSlashDefinitions }} from '{_STATIC}palette_items.js';\n"
+        "const calls = [];\n"
+        "const cmds = buildSlashDefinitions({\n"
+        "  openPalette: (mode) => calls.push(mode),\n"
+        "});\n"
+        "const files = cmds.filter((c) => c.cmd === '/files');\n"
+        "const search = cmds.filter((c) => c.cmd === '/search');\n"
+        "files[0]?.run();\n"
+        "search[0]?.run();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  files: files.length, search: search.length, calls,\n"
+        "}));"
+    )
+    assert out["files"] == 1
+    assert out["search"] == 1
+    assert out["calls"] == ["files", "search"]

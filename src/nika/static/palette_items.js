@@ -75,6 +75,8 @@ export function buildSlashDefinitions(actions) {
       cmd: '/files',
       desc: '搜索工作区文件 (⌘P)',
       run: () => actions.openPalette('files'),
+    },
+    {
       cmd: '/search',
       desc: '全局搜索消息与工具输出',
       run: () => actions.openPalette('search'),

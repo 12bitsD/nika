@@ -142,7 +142,7 @@ export class DispatchBoard {
       return;
     }
     const prior = this.items.get(s.taskId);
-    this.items.set(s.taskId, {
+    const next = {
       task_id: s.taskId,
       specialist: s.specialist,
       sender_specialist: s.sender || 'main',
@@ -162,7 +162,11 @@ export class DispatchBoard {
       busy_elsewhere: Boolean(s.busyElsewhere),
       running_preview: s.runningPreview || prior?.runningPreview || '',
       activity: s.activity || prior?.activity || '',
-    });
+    };
+    if (prior && Object.keys(next).every((k) => prior[k] === next[k])) {
+      return;
+    }
+    this.items.set(s.taskId, next);
     this.render();
   }
 
@@ -170,11 +174,15 @@ export class DispatchBoard {
     this.epoch += 1;
     const item = this.items.get(taskId);
     if (!item) return;
+    const nextActivity = String(text || '').slice(0, 120);
+    if (item.status !== 'queued' && item.activity === nextActivity) {
+      return;
+    }
     if (item.status === 'queued') {
       item.status = 'running';
       item.started_at = nowIso || item.started_at || new Date().toISOString();
     }
-    item.activity = String(text || '').slice(0, 120);
+    item.activity = nextActivity;
     this.render();
   }
 
