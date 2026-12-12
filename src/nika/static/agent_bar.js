@@ -576,7 +576,7 @@ export class AgentBar {
       } else if (status === 'waiting') {
         hints.push('等待拍板');
       } else if (status === 'busy') {
-        hints.push('正在其他会话执行');
+        hints.push('本卡可并行 · 其他卡执行中');
         if (presence?.runningPreview) {
           hints.push(presence.runningPreview);
         }

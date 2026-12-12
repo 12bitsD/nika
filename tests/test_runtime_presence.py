@@ -208,8 +208,8 @@ async def test_card_agents_cross_card_busy_and_etag_changes(
     assert coder_b["busy_elsewhere"] is True
     assert coder_b["global_status"] == "running"
     assert coder_b["running_thread_key"] == "web:cardA"
-    assert coder_b["queue_position"] == 2
-    assert coder_b["ahead_count"] == 1
+    assert coder_b["queue_position"] == 1
+    assert coder_b["ahead_count"] == 0
 
     # Same-card running + newer queued must surface running, not busy_elsewhere.
     local2 = await _add_dispatch(
@@ -285,10 +285,11 @@ async def test_roster_shows_global_busy_receipt_over_local_queued(
         store, "coder", local, queue, thread_key="web:rB"
     )
     text = "\n".join(lines)
-    assert "status=busy (正在其他会话处理消息)" in text
-    assert "status=queued |" not in text
+    assert "status=queued （本卡第 1 位" in text
     assert "local_queued:" in text
-    assert "working_on:" in text
+    assert "other_cards_running:" in text
+    assert "不阻塞本卡" in text
+    assert "[execution_receipt:" in text
 
 
 async def test_history_etag_stable_across_remote_queue_and_agents_only_fresh(

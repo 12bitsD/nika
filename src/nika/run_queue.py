@@ -1,4 +1,4 @@
-"""Background runners, per-specialist serial queues, and steer buffering."""
+"""Background runners, per-session serial queues, and steer buffering."""
 
 from __future__ import annotations
 
@@ -11,13 +11,11 @@ from nextloop import AgentLoop
 
 from .contracts import (
     TASK_EXECUTABLE_STATUSES,
-    SpecialistId,
     TaskKind,
     TaskStatus,
 )
 from .db import NikaLedger
 from .ledger_records import TaskRecord
-from .wish_mode import WISH_SPECIALIST
 from .write_journal import FileWriteJournal
 
 logger = logging.getLogger(__name__)
@@ -26,20 +24,16 @@ TurnRunner = Callable[[TaskRecord, str | None], Awaitable[None]]
 NextTask = Callable[[], Awaitable[TaskRecord | None]]
 USER_STOP_REASON = "user_stop"
 _OPEN_STATUSES = TASK_EXECUTABLE_STATUSES
-_SESSION_ROLES = (SpecialistId.MAIN.value, WISH_SPECIALIST)
 
 
 def _queue_key(task: TaskRecord) -> str:
-    if (
-        task.kind == TaskKind.CONSULT
-        or str(task.specialist) in _SESSION_ROLES
-    ):
-        return f"sess:{task.session_id}"
-    return f"spec:{task.specialist}"
+    if task.kind == TaskKind.CONSULT:
+        return f"consult:{task.task_id}"
+    return f"sess:{task.session_id}"
 
 
 class RunQueue:
-    """Serializes each worker specialist globally and main per session."""
+    """Serializes non-consult tasks per resident session across all roles."""
 
     def __init__(
         self,
@@ -86,22 +80,12 @@ class RunQueue:
         bg.add_done_callback(self._bg_tasks.discard)
 
     def _make_fetcher(self, task: TaskRecord) -> NextTask:
-        if (
-            str(task.specialist) in _SESSION_ROLES
-            or task.kind == TaskKind.CONSULT
-        ):
-            sid = task.session_id
+        sid = task.session_id
 
-            async def fetch_session() -> TaskRecord | None:
-                return await self._ledger.get_next_queued_session_task(sid)
+        async def fetch_session() -> TaskRecord | None:
+            return await self._ledger.get_next_queued_session_task(sid)
 
-            return fetch_session
-        spec = str(task.specialist)
-
-        async def fetch_specialist() -> TaskRecord | None:
-            return await self._ledger.get_next_queued_specialist_task(spec)
-
-        return fetch_specialist
+        return fetch_session
 
     def ensure_task(self, task: TaskRecord) -> asyncio.Task[None]:
         key = _queue_key(task)

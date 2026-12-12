@@ -914,7 +914,7 @@ class ClientThreadApi:
                 conn,
                 ledger._team_queue_sql(specs),
                 specs,
-                _AGENT_QUEUE_LIMIT,
+                (*specs, _AGENT_QUEUE_LIMIT),
             )
             if specs
             else {}
@@ -969,7 +969,7 @@ class ClientThreadApi:
                     conn,
                     ledger._team_queue_sql(board_specs),
                     board_specs,
-                    _BOARD_QUEUE_LIMIT,
+                    (*board_specs, _BOARD_QUEUE_LIMIT),
                 )
                 if board_specs
                 else {}
@@ -1878,20 +1878,22 @@ class ClientThreadApi:
             spec = (await deps.ledger.get_focus_specialist(tk)) or "main"
         rows = await deps.ledger.list_thread_queue(tk, spec)
         running = await deps.ledger.get_running_specialist_task(tk, spec)
-        busy_elsewhere = False
+        parallel_elsewhere = False
         if spec not in ("main", WISH_SPECIALIST):
-            head = await deps.ledger.list_specialist_queue(spec, limit=1)
-            busy_elsewhere = bool(
-                head
-                and head[0].status == TaskStatus.RUNNING
-                and (running is None or head[0].task_id != running.task_id)
+            inflight = await deps.ledger.list_specialist_queue(spec, limit=8)
+            parallel_elsewhere = any(
+                t.thread_key != tk
+                and t.status == TaskStatus.RUNNING
+                and (running is None or t.task_id != running.task_id)
+                for t in inflight
             )
         return JSONResponse(
             {
                 "ok": True,
                 "specialist": spec,
                 "running_task_id": running.task_id if running else "",
-                "specialist_busy": busy_elsewhere,
+                "specialist_busy": running is not None,
+                "parallel_elsewhere": parallel_elsewhere,
                 # Authenticated single-user owner view: return the exact raw
                 # prompt so queue_edit never overwrites secrets with "***".
                 "items": [
