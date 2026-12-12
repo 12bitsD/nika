@@ -1342,6 +1342,7 @@ class PreviewProgressBridge:
 class StopAndIngestTarget(Protocol):
     async def stop(self, thread_key: str) -> bool: ...
     async def ingest(self, envelope: IngressEnvelope) -> str: ...
+    async def run_btw_once(self, *, thread_key: str, question: str) -> str: ...
 
 
 class FeishuAdapter:
@@ -1357,6 +1358,7 @@ class FeishuAdapter:
         self._allowlist = frozenset(x.strip() for x in allowlist if x.strip())
         self._transport = transport
         self._im_settings_store = im_settings_store
+        self._btw_tasks: set[asyncio.Task[None]] = set()
 
     def configure(
         self,
@@ -1390,12 +1392,57 @@ class FeishuAdapter:
             return resolved
         return base_key
 
+    async def _run_btw_card(
+        self, thread_key: str, chat_id: str, question: str
+    ) -> None:
+        from .btw_mode import BtwBusyError, BtwClosedError
+
+        try:
+            answer = await self._scheduler.run_btw_once(
+                thread_key=thread_key, question=question
+            )
+            card = f"⚡ 旁路快问（只读）\n\n{answer or '(空回复)'}"
+        except BtwBusyError:
+            card = "⚡ 旁路快问并发已满（每会话最多 2 个），请稍后再试。"
+        except BtwClosedError:
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Feishu /btw failed: %s", exc)
+            card = f"⚡ 旁路快问失败：{exc}"
+        if self._transport is not None:
+            try:
+                await self._transport.send_card(chat_id, card)
+            except Exception:  # noqa: BLE001
+                logger.debug("Feishu /btw card delivery skipped", exc_info=True)
+
     async def _try_slash_command(
         self, text: str, thread_key: str, actor: str, chat_id: str
     ) -> bool:
         if not text.startswith("/"):
             return False
+        from .btw_mode import BTW_USAGE_TEXT, extract_btw_body, is_btw_prompt
         from .feishu_commands import handle_feishu_slash_command
+
+        if is_btw_prompt(text):
+            question = extract_btw_body(text)
+            if not question:
+                btw_reply = BTW_USAGE_TEXT
+            else:
+                run_btw = getattr(self._scheduler, "run_btw_once", None)
+                if not callable(run_btw):
+                    btw_reply = "⚡ 当前调度器不支持 /btw 旁路快问。"
+                else:
+                    task = asyncio.create_task(
+                        self._run_btw_card(thread_key, chat_id, question)
+                    )
+                    self._btw_tasks.add(task)
+                    task.add_done_callback(self._btw_tasks.discard)
+                    btw_reply = "⚡ 已发起只读旁路快问，不打断主任务，稍候单独回卡…"
+            if self._transport is not None:
+                await self._transport.send_card(chat_id, btw_reply)
+            return True
 
         sched_any = cast(Any, self._scheduler)
         deps = getattr(sched_any, "_deps", None)

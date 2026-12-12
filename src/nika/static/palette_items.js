@@ -67,6 +67,11 @@ export function buildSlashDefinitions(actions) {
       run: actions.startWish,
     },
     {
+      cmd: '/btw',
+      desc: '只读旁路快问 (/btw 问题，不打断主任务)',
+      run: actions.startBtw,
+    },
+    {
       cmd: '/sessions',
       desc: '浏览并切换会话',
       run: actions.openSessions,

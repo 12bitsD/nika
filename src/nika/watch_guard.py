@@ -13,7 +13,7 @@ from nextloop import ToolCall as NextToolCall
 from nextloop import ToolEffect, ValidatedCall
 
 from .contracts import ApprovalScope
-from .plan_mode import classify_plan_bash
+from .plan_mode import check_readonly_bash
 from .tools import NikaToolRuntime, PreToolHook
 
 if TYPE_CHECKING:
@@ -320,7 +320,7 @@ def make_watch_guard(
             return True, ""
         if autonomy == "read_only":
             if tool_name == "bash":
-                return classify_plan_bash(str(arguments.get("command") or ""))
+                return await check_readonly_bash(runtime, arguments, session_id)
             if tool_name in WATCH_SELF_TOOLS:
                 return True, ""
             spec = next(

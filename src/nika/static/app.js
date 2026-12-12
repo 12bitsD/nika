@@ -4,6 +4,7 @@ import {
   bindConfigEvents,
   bindNavEvents,
 } from './bindings.js';
+import { BtwPanel } from './btw_panel.js';
 import { ComposerController } from './composer.js';
 import { ContextHudController } from './context_hud.js';
 import {
@@ -342,10 +343,18 @@ class NikaApp {
       refreshThreads: () => this.nav.refresh(),
       showLogin: () => this.showLogin(),
     });
+    this.btwPanel = new BtwPanel(this.doc, {
+      api: (url, opt) => this.api(url, opt),
+      currentThread: () => this.nav.curThread,
+    });
     this.slashDefs = buildSlashDefinitions({
       newSession: () => this.nav.newSession(),
       startWish: () => {
         this.composer.setInputValue('/wish ');
+        this.composer.focus();
+      },
+      startBtw: () => {
+        this.composer.setInputValue('/btw ');
         this.composer.focus();
       },
       openSessions: () => this.openSessions(),

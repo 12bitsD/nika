@@ -61,6 +61,10 @@ export function createComposerHooks(app) {
     slashSkillsReady: () => app.slashSkills?.ready(),
     slashSkillsEnsure: (name) => app.slashSkills?.ensureSkill(name),
     slashSkillsUnavailable: () => app.slashSkills?.isUnavailable() || false,
+    onBtw: (question) => app.btwPanel?.ask(
+      question,
+      app.nav.curThread || 'web:draft',
+    ),
     switchModel: (alias) => app.switchModel(alias),
     switchAgent: (spec) => {
       app.composer.setSpecialist(spec);
