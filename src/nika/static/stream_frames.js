@@ -16,13 +16,15 @@ export class StreamingFrameScheduler {
     this.raf = 0;
     this.pending = new Set();
     this.followPending = false;
+    this.uiDirty = false;
   }
 
-  schedule(view, { follow = true } = {}) {
+  schedule(view, { follow = true, ui = false } = {}) {
     if (view) {
       this.pending.add(view);
     }
     this.followPending = this.followPending || Boolean(follow);
+    this.uiDirty = this.uiDirty || Boolean(ui);
     if (this.raf) {
       return;
     }
@@ -39,10 +41,12 @@ export class StreamingFrameScheduler {
 
   flush() {
     const views = [...this.pending];
-    const follow = this.followPending || views.length > 0;
+    const follow = this.followPending;
+    const ui = this.uiDirty;
     this.pending.clear();
     this.followPending = false;
-    if (views.length || follow) {
+    this.uiDirty = false;
+    if (views.length || follow || ui) {
       this.onFlush(views, follow);
     }
   }
@@ -58,7 +62,12 @@ export class StreamingFrameScheduler {
 
   cancel(view) {
     this.pending.delete(view);
-    if (this.raf && this.pending.size === 0 && !this.followPending) {
+    if (
+      this.raf
+      && this.pending.size === 0
+      && !this.followPending
+      && !this.uiDirty
+    ) {
       rafCancel(this.raf);
       this.raf = 0;
     }
@@ -67,6 +76,7 @@ export class StreamingFrameScheduler {
   clear() {
     this.pending.clear();
     this.followPending = false;
+    this.uiDirty = false;
     if (this.raf) {
       rafCancel(this.raf);
       this.raf = 0;
