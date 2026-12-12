@@ -438,3 +438,30 @@ def test_refresh_agents_not_dropped_by_streaming_text_deltas() -> None:
     )
     assert out["posAfterDeltas"] == 1
     assert out["afterLifecycle"] == "running"
+
+
+
+def test_refresh_agents_last_write_wins_and_board_sse_invalidates_inflight() -> None:
+    out = run_web_module(
+        f"import {{ AgentBar }} from '{_STATIC}agent_bar.js';\n"
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
+        f"import {{ ThreadListModel }} from '{_STATIC}sidebar.js';\n"
+        "const bar = new AgentBar(fakeDoc, new FakeEl(), { onFocus() {} });\n"
+        "bar.reset('web:a');\n"
+        "const nav = new ThreadNavigator('web:a', { doc: fakeDoc, model: new ThreadListModel(), api: () => new Promise((res) => pending.push(res)), agentBar: bar });\n"
+        "const pending = [];\n"
+        "const p1 = nav.refreshAgents('web:a');\n"
+        "bar.applyEvent({ kind: 'state_sync', task_id: '', specialist: 'coder', payload: { op: 'dispatch_board', agents: [{ specialist: 'coder', session_id: '', task_id: '', status: 'idle' }] } });\n"
+        "pending[0]({ ok: true, json: async () => ({ agents: [{ specialist: 'coder', session_id: 's1', task_id: 't1', status: 'running', busy_elsewhere: true }] }) });\n"
+        "await p1;\n"
+        "const afterBoard = bar.agents.get('coder') || 'idle';\n"
+        "const p2 = nav.refreshAgents('web:a');\n"
+        "const p3 = nav.refreshAgents('web:a');\n"
+        "pending[2]({ ok: true, json: async () => ({ agents: [{ specialist: 'coder', session_id: '', task_id: '', status: 'queued', queue_position: 1, ahead_count: 0 }] }) });\n"
+        "await p3;\n"
+        "pending[1]({ ok: true, json: async () => ({ agents: [{ specialist: 'coder', session_id: '', task_id: '', status: 'queued', queue_position: 9, ahead_count: 8 }] }) });\n"
+        "await p2;\n"
+        "process.stdout.write(JSON.stringify({ afterBoard, finalPos: bar.presence.get('coder').queuePosition }));"
+    )
+    assert out["afterBoard"] == "idle"
+    assert out["finalPos"] == 1

@@ -221,6 +221,7 @@ export class ThreadNavigator {
       return;
     }
     const stamp = baseLifecycleSeq ?? (agentBar.lifecycleSeq || 0);
+    const reqSeq = (agentBar.agentsReqSeq = (agentBar.agentsReqSeq || 0) + 1);
     try {
       const r = await api(
         threadApiUrl(tk, '/history?agents_only=1'),
@@ -232,6 +233,7 @@ export class ThreadNavigator {
       const d = await r.json();
       if (
         tk === this.curThread &&
+        (agentBar.agentsReqSeq || 0) === reqSeq &&
         (agentBar.lifecycleSeq || 0) === stamp &&
         Array.isArray(d?.agents)
       ) {
