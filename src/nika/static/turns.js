@@ -212,6 +212,7 @@ export class FeedView {
     this.activeSig = '';
     this.activeIdsKey = '';
     this.activeSpec = '';
+    this._regenGateSig = '';
     this.scroller.reset();
     this.emptyHint = null;
     this.loadMoreBtn = null;
@@ -944,11 +945,11 @@ export class FeedView {
     if (view) {
       this.placeTurn(view, ev.seq);
     }
-    const projected = Boolean(
-      view?.root?.classList?.contains?.('is-dispatch-projection'),
-    );
+    const activeAgent = this.hooks.activeAgent ? this.hooks.activeAgent() : '';
+    const projected = Boolean(view?.syncDispatchProjection?.(activeAgent));
     const syncState = ev.kind === 'state_sync' ? ev.payload?.state : '';
     const settleNow =
+      ev.kind === 'task_started' ||
       ev.kind === 'final' ||
       ev.kind === 'error' ||
       ev.kind === 'need_decision' ||
@@ -959,13 +960,10 @@ export class FeedView {
       syncState === 'archived';
     if (!this.replaying && ev.kind !== 'text_delta') {
       if (settleNow) {
-        if (!projected) {
-          this.frames.flushNow();
-        } else {
-          this.applyFilter();
-        }
+        this.applyFilter();
+        this.frames.flushNow({ follow: !projected });
       } else {
-        this.frames.schedule(null);
+        this.frames.schedule(null, { follow: !projected });
       }
     }
   }
@@ -998,12 +996,18 @@ export class FeedView {
     } else if (this.waitingTasks.size > 0 || this.approvalId) {
       reason = '有待拍板的审批，处理后可重新生成';
     }
+    const sig = reason + '|' + this.turns.size;
+    if (sig === this._regenGateSig) {
+      return;
+    }
+    this._regenGateSig = sig;
     for (const view of new Set(this.turns.values())) {
       view.setRegenBlocked(reason);
     }
   }
 
   syncRunning(specialist) {
+    this.syncRegenGate();
     if (this.replaying) {
       return;
     }
@@ -1019,7 +1023,6 @@ export class FeedView {
       }
       this.activeSig = 'idle';
       this.activeSpec = '';
-      this.syncRegenGate();
       this.hooks.onRunning(false, '');
       return;
     }
@@ -1050,7 +1053,6 @@ export class FeedView {
     this.activeIdsKey = idsKey;
     this.activeSpec = spec;
     this.activeSig = sig;
-    this.syncRegenGate();
     this.hooks.onRunning(true, label);
   }
 

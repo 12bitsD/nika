@@ -791,3 +791,38 @@ async def test_sse_board_push_skips_started_at_sql_and_caches_queues(
     finally:
         await sched.close()
         await storage.close()
+
+
+def test_board_upsert_skips_unchanged_render_while_bumping_epoch() -> None:
+    out = _run_node(
+        f"import {{ DispatchCard }} from '{_STATIC}dispatch_card.js';\n"
+        f"import {{ DispatchBoard }} from '{_STATIC}dispatch_board.js';\n"
+        "const card = new DispatchCard(fakeDoc, {});\n"
+        "card.update({\n"
+        "  taskId: 'd1', sender: 'main', specialist: 'coder', status: 'running',\n"
+        "  mode: 'async', goal: 'fix tests', startedAt: '2026-12-11T00:00:00Z',\n"
+        "});\n"
+        "card.setActivity('Step 1 · bash pytest');\n"
+        "const board = new DispatchBoard(fakeDoc, {});\n"
+        "board.upsertFromCard(card);\n"
+        "let renders = 0;\n"
+        "const origRender = board.render.bind(board);\n"
+        "board.render = () => { renders += 1; return origRender(); };\n"
+        "const epochBefore = board.epoch;\n"
+        "for (let i = 0; i < 20; i++) {\n"
+        "  board.upsertFromCard(card);\n"
+        "  board.setActivity('d1', 'Step 1 · bash pytest');\n"
+        "}\n"
+        "const unchangedRenders = renders;\n"
+        "const epochDelta = board.epoch - epochBefore;\n"
+        "card.setActivity('Step 2 · read file');\n"
+        "board.upsertFromCard(card);\n"
+        "const changedRenders = renders - unchangedRenders;\n"
+        "board.dispose();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  unchangedRenders, epochDelta, changedRenders,\n"
+        "}));"
+    )
+    assert out["unchangedRenders"] == 0
+    assert out["epochDelta"] >= 20
+    assert out["changedRenders"] == 1

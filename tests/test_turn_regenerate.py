@@ -1812,3 +1812,41 @@ def test_ui_blocked_final_does_not_lock_regenerate_button() -> None:
         "process.stdout.write(JSON.stringify({ disabled: Boolean(btn.disabled), title: btn.title || '' }));"
     )
     assert out["disabled"] is False
+
+
+def test_sync_regen_gate_runs_before_replaying_and_sig_return() -> None:
+    out = run_web_module(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView, { onRegenerate: async () => {} });\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 't1', session_id: 's1', kind: 'ingress', specialist: 'main', prompt: 'Q1', status: 'done' },\n"
+        "], [\n"
+        "  { seq: 1, task_id: 't1', session_id: 's1', specialist: 'main', kind: 'final', payload: { text: 'A1' } },\n"
+        "]);\n"
+        "const btn1 = feed.turns.get('t1').root.querySelector('.turn-regen-btn');\n"
+        "// During replay, syncRunning must still gate regen buttons even though\n"
+        "// running-hook emission is suppressed while replaying.\n"
+        "feed.replaying = true;\n"
+        "feed.syncRunning();\n"
+        "const duringReplay = btn1.disabled;\n"
+        "feed.replaying = false;\n"
+        "feed.syncRunning();\n"
+        "const afterReplay = btn1.disabled;\n"
+        "// Start t2 running so activeSig is primed, then add a new settled turn\n"
+        "// without changing activeSig; syncRunning must still sync the new card.\n"
+        "feed.appendUserMessage('Q2', 't2', { specialist: 'main' });\n"
+        "const tLate = feed.ensureTurn('t_late', 'main', 's1');\n"
+        "tLate.isTopLevel = true;\n"
+        "feed.settleTurn(tLate, { text: 'earlier', terminal: true });\n"
+        "const btnLate = tLate.root.querySelector('.turn-regen-btn');\n"
+        "feed.syncRunning();\n"
+        "const lateDisabled = btnLate.disabled;\n"
+        "const lateTitle = btnLate.title;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  duringReplay, afterReplay, lateDisabled, lateTitle,\n"
+        "}));"
+    )
+    assert out["duringReplay"] is True
+    assert out["afterReplay"] is False
+    assert out["lateDisabled"] is True
+    assert "运行" in out["lateTitle"]
