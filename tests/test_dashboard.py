@@ -645,7 +645,9 @@ class _CdpClient:
         await asyncio.to_thread(path.write_bytes, png)
 
 
-async def _seed_visual_stack(root: Path) -> tuple[str, str, Any, Any, NikaLedger]:
+async def _seed_visual_stack(
+    root: Path, im_store: Any = None
+) -> tuple[str, str, Any, Any, NikaLedger]:
     import uvicorn
 
     db_path = root / "visual.db"
@@ -817,6 +819,16 @@ async def _seed_visual_stack(root: Path) -> tuple[str, str, Any, Any, NikaLedger
             auth=auth,
             ledger=ledger,
             memory_dir=mem,
+            im_settings_store=im_store,
+            im_bridge_status=(
+                lambda: {
+                    'connected': True,
+                    'mode': 'lark_cli_event',
+                    'card_actions_ready': True,
+                }
+                if im_store is not None
+                else None
+            ),
         )
     )
     sock = socket.socket()
@@ -1338,3 +1350,395 @@ def test_dashboard_skips_hidden_poll_and_aborts_inflight_on_close() -> None:
     assert out["sawSignal"] is True
     assert out["aborted"] is True
     assert out["hiddenCalls"] == 0
+
+
+def test_dashboard_watch_notify_card_target_switch_and_focus_guard() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "const calls = [];\n"
+        "const dashData = {\n"
+        "  overview: { pending_decisions: 0, watches: { total: 2 },\n"
+        "    tasks: {}, recent_tasks: [], tokens_total: 0 },\n"
+        "  watches: { active: [], attention: [] },\n"
+        "  specialists: [], usage_daily: [], memory: { global: '' },\n"
+        "};\n"
+        "const watches = [\n"
+        "  { watch_id: 'w1', name: 'Issue sweep', kind: 'watch', state: 'active',\n"
+        "    target_source: 'web', wake_count: 1, tokens_used: 100 },\n"
+        "  { watch_id: 'w2', name: 'Daily recap', kind: 'schedule', state: 'sleeping',\n"
+        "    target_source: 'feishu_dm', wake_count: 3, tokens_used: 200 },\n"
+        "];\n"
+        "const imPayload = {\n"
+        "  ok: true,\n"
+        "  settings: { enabled: true, ws_transport: 'lark_cli_event',\n"
+        "    owner_open_id: 'ou_owner', allowlist: [], burst_window_ms: 1200,\n"
+        "    home_channel_id: 'oc_home' },\n"
+        "  bridge: { connected: true, mode: 'lark_cli_event', action_card_ready: true },\n"
+        "  checks: [],\n"
+        "};\n"
+        "const api = async (url, opt = {}) => {\n"
+        "  calls.push({ url, method: opt.method || 'GET', body: opt.body || '' });\n"
+        "  if (url.startsWith('/api/im/status')) return { ok: true, json: async () => imPayload };\n"
+        "  if (url.startsWith('/api/dashboard')) return { ok: true, json: async () => dashData };\n"
+        "  if (url === '/api/watches') return { ok: true, json: async () => ({ watches }) };\n"
+        "  if (opt.method === 'PATCH') {\n"
+        "    const b = JSON.parse(opt.body);\n"
+        "    return { ok: true, json: async () => ({ ok: true, watch: { ...watches[0], ...b } }) };\n"
+        "  }\n"
+        "  return { ok: true, json: async () => ({ ok: true }) };\n"
+        "};\n"
+        "const dash = new DashboardController(fakeDoc, { api });\n"
+        "dash.opened = true;\n"
+        "dash.tab = 'watches';\n"
+        "await dash.refresh();\n"
+        "const body = fakeDoc.getElementById('dashboardBody');\n"
+        "const notifyCard = body.querySelector('.dash-notify-card');\n"
+        "const summaryText = notifyCard.querySelector('.dash-notify-summary').textContent;\n"
+        "const countsText = notifyCard.querySelector('.dash-kind-tag').textContent;\n"
+        "dash.notifyToggleBtn.onclick();\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const ownerInput = dash.imSettings.els.owner;\n"
+        "ownerInput.value = 'ou_editing_unsaved';\n"
+        "ownerInput.dispatchEvent?.('input', { target: ownerInput });\n"
+        "dash.imSettings.dirty = true;\n"
+        "ownerInput.focus();\n"
+        "await dash.refresh(true);\n"
+        "const quietKeptFocus = fakeDoc.activeElement === ownerInput;\n"
+        "const quietKeptDraft = ownerInput.value === 'ou_editing_unsaved';\n"
+        "const quietKeptExpanded = dash.imExpanded === true;\n"
+        "// Manual re-render detaches and reattaches the live card, restoring focus\n"
+        "dash.renderBody();\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const manualKeptFocus = fakeDoc.activeElement === ownerInput;\n"
+        "const manualKeptDraft = ownerInput.value === 'ou_editing_unsaved';\n"
+        "const sel = body.querySelector('.dash-watch-target');\n"
+        "sel.value = 'feishu_dm';\n"
+        "await sel.onchange();\n"
+        "const countsAfter = dash.notifyCountsEl.textContent;\n"
+        "// Android-style tap (no focus, clean form): poll still keeps panel expanded\n"
+        "fakeDoc.activeElement = null;\n"
+        "dash.imSettings.dirty = false;\n"
+        "await dash.refresh(true);\n"
+        "const unfocusedKeptExpanded = dash.imExpanded && !dash.notifyBodyEl.classList.contains('hidden');\n"
+        "// Focus on a watch action button must NOT freeze watch-list polling\n"
+        "const runBtn = body.querySelector('.dash-watch-actions').querySelector('button');\n"
+        "runBtn.focus();\n"
+        "watches[0].wake_count = 99;\n"
+        "await dash.refresh(true);\n"
+        "const watchListUpdated = body.textContent.includes('99 次');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  unfocusedKeptExpanded, watchListUpdated,\n"
+        "  hasCard: Boolean(notifyCard), summaryText, countsText,\n"
+        "  quietKeptFocus, quietKeptDraft, quietKeptExpanded,\n"
+        "  manualKeptFocus, manualKeptDraft, countsAfter, calls,\n"
+        "}));"
+    )
+    assert out["hasCard"] is True
+    assert "oc_home" in out["summaryText"]
+    assert out["countsText"] == "飞书 1 · Web 1"
+    assert out["quietKeptFocus"] is True
+    assert out["quietKeptDraft"] is True
+    assert out["quietKeptExpanded"] is True
+    assert out["manualKeptFocus"] is True
+    assert out["manualKeptDraft"] is True
+    assert out["countsAfter"] == "飞书 2 · Web 0"
+    assert out["unfocusedKeptExpanded"] is True
+    assert out["watchListUpdated"] is True
+    patch = next(c for c in out["calls"] if c["method"] == "PATCH")
+    assert patch["url"] == "/api/watches/w1"
+    assert json.loads(patch["body"]) == {"target_source": "feishu_dm"}
+
+
+@pytest.mark.skipif(not Path("/usr/bin/chromium").exists(), reason="chromium missing")
+async def test_dashboard_watch_notify_real_chromium_focus_and_mobile(
+    tmp_path: Path,
+) -> None:
+    import websockets
+
+    from nika.im_settings import ImSettings, ImSettingsStore
+
+    im_store = ImSettingsStore(tmp_path / "im_settings.toml")
+    im_store.save(
+        ImSettings(
+            enabled=True,
+            home_channel_id="oc_home_chromium",
+            owner_open_id="ou_initial",
+        )
+    )
+    base, token, serve_task, server, ledger = await _seed_visual_stack(
+        tmp_path / "vis_notify", im_store=im_store
+    )
+    chromium = None
+    try:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            dbg_port = s.getsockname()[1]
+        chromium = _spawn_chromium(tmp_path / "chrome_notify", dbg_port)
+        ws_url = ""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                async with httpx.AsyncClient() as c:
+                    tabs = (
+                        await c.get(f"http://127.0.0.1:{dbg_port}/json/list")
+                    ).json()
+                pages = [t for t in tabs if t.get("type") == "page"]
+                if pages:
+                    ws_url = pages[0]["webSocketDebuggerUrl"]
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.1)
+        assert ws_url
+        async with websockets.connect(ws_url, max_size=20 * 1024 * 1024) as ws:
+            cdp = _CdpClient(ws)
+            await cdp.cmd("Page.enable")
+            await cdp.cmd("Runtime.enable")
+            await cdp.cmd("Network.enable")
+            host, _ = base.split("://", 1)[1].split(":")
+            await cdp.cmd(
+                "Network.setCookie",
+                {
+                    "name": "nika_session",
+                    "value": token,
+                    "domain": host,
+                    "path": "/",
+                },
+            )
+            await cdp.cmd(
+                "Page.addScriptToEvaluateOnNewDocument",
+                {
+                    "source": (
+                        "window.__dashReqs = 0; window.__httpLog = [];"
+                        "const origFetch = window.fetch;"
+                        "window.fetch = function(...a) {"
+                        "  if (String(a[0]).startsWith('/api/dashboard')) window.__dashReqs++;"
+                        "  return origFetch.apply(this, a).then((r) => { window.__httpLog.push({u: String(a[0]), m: a[1]?.method || 'GET', s: r.status}); return r; });"
+                        "};"
+                        "const origInterval = window.setInterval;"
+                        "window.setInterval = function(fn, ms, ...rest) {"
+                        "  if (ms === 30000) window.__dashPoll = fn;"
+                        "  return origInterval.call(this, fn, ms, ...rest);"
+                        "};"
+                    )
+                },
+            )
+            await cdp.cmd(
+                "Emulation.setDeviceMetricsOverride",
+                {
+                    "width": 1280,
+                    "height": 900,
+                    "deviceScaleFactor": 1,
+                    "mobile": False,
+                },
+            )
+            await cdp.cmd("Page.navigate", {"url": base + "/"})
+            await cdp.wait_for(
+                "!document.getElementById('appView').classList.contains('hidden')"
+            )
+            await cdp.eval("document.getElementById('dashboardBtn').click()")
+            await cdp.wait_for(
+                "Boolean(document.querySelector('#dashboardBody .dash-trend-svg'))"
+            )
+            await cdp.eval(
+                "(() => { const b = [...document.querySelectorAll('#dashTabs .dash-tab')]"
+                ".find((x) => x.textContent.trim() === '盯盘'); b.click(); })()"
+            )
+            await cdp.wait_for(
+                "Boolean(document.querySelector('#dashboardBody .dash-notify-card'))"
+            )
+            res = await cdp.eval(
+                """(async () => {
+                  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+                  const toggle = document.querySelector('#dashboardBody .dash-notify-head button');
+                  toggle.click();
+                  let input = null;
+                  for (let i = 0; i < 60; i++) {
+                    input = document.querySelector('#dashboardBody [data-im-field="owner"]');
+                    if (input) break;
+                    await sleep(50);
+                  }
+                  input.focus();
+                  input.value = 'ou_chromium_draft';
+                  input.dispatchEvent(new Event('input', { bubbles: true }));
+                  input.setSelectionRange(4, 4);
+                  window.__dashPoll();
+                  await sleep(350);
+                  const cur = document.querySelector('#dashboardBody [data-im-field="owner"]');
+                  const quiet = {
+                    focused: document.activeElement === cur,
+                    value: cur.value,
+                    sel: cur.selectionStart,
+                    expanded: toggle.getAttribute('aria-expanded') === 'true',
+                    bodyVisible: !document.querySelector('#dashboardBody .dash-notify-body').classList.contains('hidden'),
+                  };
+                  const dupIds = () => {
+                    const seen = new Set();
+                    const dups = [];
+                    for (const el of document.querySelectorAll('[id]')) {
+                      if (seen.has(el.id)) dups.push(el.id);
+                      seen.add(el.id);
+                    }
+                    return dups;
+                  };
+                  const allSels = [...document.querySelectorAll('#dashboardBody .dash-watch-target')];
+                  window.__allSelVals = allSels.map((el) => el.value);
+                  const select = allSels.find((el) => el.value === 'web');
+                  const prevVal = select.value;
+                  select.value = 'feishu_dm';
+                  select.dispatchEvent(new Event('change', { bubbles: true }));
+                  await sleep(300);
+                  window.__dbgSelect = { prevVal, afterVal: select.value, hasOnchange: typeof select.onchange };
+                  const counts = document.querySelector('#dashboardBody .dash-notify-controls .dash-kind-tag').textContent;
+                  const fresh = await (await fetch('/api/watches')).json();
+                  window.__freshTargets = fresh.watches.map((w) => [w.name, w.target_source]);
+                  window.__cardCount = document.querySelectorAll('.dash-notify-controls .dash-kind-tag').length;
+                  return {
+                    quiet, dups: dupIds(), counts, 
+                    noTopImBtn: !document.getElementById('imBtn'),
+                    noSettingsImTab: !document.getElementById('settingsTabIm'),
+                    summary: document.querySelector('#dashboardBody .dash-notify-summary').textContent,
+                  };
+                })()"""
+            )
+            assert res["quiet"] == {
+                "focused": True,
+                "value": "ou_chromium_draft",
+                "sel": 4,
+                "expanded": True,
+                "bodyVisible": True,
+            }, res
+            assert res["dups"] == [], res
+            assert res["noTopImBtn"] and res["noSettingsImTab"], res
+            assert "oc_home_chromium" in res["summary"], res
+            assert "飞书 3 · Web 3" in res["counts"], res
+
+            manual = await cdp.eval(
+                """(async () => {
+                  const input = document.querySelector('#dashboardBody [data-im-field="owner"]');
+                  input.focus();
+                  input.setSelectionRange(6, 6);
+                  document.getElementById('dashRefreshBtn').click();
+                  await new Promise((r) => setTimeout(r, 300));
+                  const cur = document.querySelector('#dashboardBody [data-im-field="owner"]');
+                  return {
+                    focused: document.activeElement === cur,
+                    value: cur.value,
+                    sel: cur.selectionStart,
+                  };
+                })()"""
+            )
+            assert manual == {
+                "focused": True,
+                "value": "ou_chromium_draft",
+                "sel": 6,
+            }, manual
+
+            await cdp.cmd(
+                "Emulation.setDeviceMetricsOverride",
+                {
+                    "width": 390,
+                    "height": 844,
+                    "deviceScaleFactor": 2,
+                    "mobile": True,
+                },
+            )
+            mob = await cdp.eval(
+                """(async () => {
+                  window.dispatchEvent(new Event('resize'));
+                  document.getElementById('mdashRefreshBtn')?.click();
+                  await new Promise((r) => setTimeout(r, 300));
+                  const seen = new Set();
+                  const dups = [];
+                  for (const el of document.querySelectorAll('[id]')) {
+                    if (seen.has(el.id)) dups.push(el.id);
+                    seen.add(el.id);
+                  }
+                  const mBody = document.getElementById('mDashboardBody');
+                  const panel = mBody.querySelector('[data-im-panel]');
+                  const owner = mBody.querySelector('[data-im-field="owner"]');
+                  return {
+                    dups,
+                    mobileHasPanel: Boolean(panel),
+                    mobileOwnerValue: owner?.value || '',
+                    mobileSummary: mBody.querySelector('.dash-notify-summary')?.textContent || '',
+                    overflowX: document.documentElement.scrollWidth > window.innerWidth,
+                  };
+                })()"""
+            )
+            assert mob["dups"] == [], mob
+            assert mob["mobileHasPanel"] is True, mob
+            assert mob["mobileOwnerValue"] == "ou_chromium_draft", mob
+            assert "oc_home_chromium" in mob["mobileSummary"], mob
+            assert mob["overflowX"] is False, mob
+            assert not cdp.exceptions, cdp.exceptions
+            watches = await ledger.list_watches()
+            assert sum(
+                1 for w in watches if w.target_source == "feishu_dm"
+            ) >= 3
+    finally:
+        if chromium is not None:
+            with suppress(ProcessLookupError):
+                os.killpg(chromium.pid, signal.SIGKILL)
+            chromium.wait(timeout=5)
+        server.should_exit = True
+        await asyncio.wait_for(serve_task, timeout=5)
+
+
+def test_dashboard_inflight_target_patch_stays_locked_across_rerender() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "let patchCalls = 0;\n"
+        "let releasePatch;\n"
+        "const api = (url, opt = {}) => {\n"
+        "  if (opt.method === 'PATCH') {\n"
+        "    patchCalls += 1;\n"
+        "    return new Promise((res) => {\n"
+        "      releasePatch = () => res({\n"
+        "        ok: true,\n"
+        "        json: async () => ({ ok: true, watch: { target_source: 'feishu_dm' } }),\n"
+        "      });\n"
+        "    });\n"
+        "  }\n"
+        "  return Promise.resolve({ ok: true, json: async () => ({}) });\n"
+        "};\n"
+        "const dash = new DashboardController(fakeDoc, { api });\n"
+        "dash.opened = true;\n"
+        "dash.tab = 'watches';\n"
+        "dash.imStatus = { enabled: true, connected: true, home: 'oc_home' };\n"
+        "dash.watches = [{\n"
+        "  watch_id: 'w_lock', name: '盯盘A', kind: 'watch', state: 'active',\n"
+        "  target_source: 'web', wake_spec: {}, match_expr: '', until_expr: '',\n"
+        "  cursor: {}, work_keys: {}, standing_notes: [],\n"
+        "}];\n"
+        "dash.data = { overview: {}, tasks: [], usage: {}, watches: [] };\n"
+        "dash.renderBody();\n"
+        "const findSel = () => dash.watchListEl.querySelectorAll('.dash-watch-target')[0];\n"
+        "const sel1 = findSel();\n"
+        "sel1.value = 'feishu_dm';\n"
+        "const p = dash.changeWatchTarget(\n"
+        "  dash.watches[0], sel1, fakeDoc.createElement('div'),\n"
+        ");\n"
+        "const disabledBefore = sel1.disabled;\n"
+        "// 30s poll re-render while PATCH is still in flight.\n"
+        "dash.renderBody();\n"
+        "const sel2 = findSel();\n"
+        "const rebuilt = sel2 !== sel1;\n"
+        "const disabledDuringPoll = sel2.disabled;\n"
+        "sel2.value = 'web';\n"
+        "void dash.changeWatchTarget(dash.watches[0], sel2, fakeDoc.createElement('div'));\n"
+        "const callsWhilePending = patchCalls;\n"
+        "releasePatch();\n"
+        "await p;\n"
+        "const disabledAfter = sel2.disabled;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  disabledBefore: Boolean(disabledBefore), rebuilt,\n"
+        "  disabledDuringPoll: Boolean(disabledDuringPoll), callsWhilePending,\n"
+        "  disabledAfter: Boolean(disabledAfter),\n"
+        "}));"
+    )
+    assert out["disabledBefore"] is True
+    assert out["rebuilt"] is True
+    assert out["disabledDuringPoll"] is True
+    assert out["callsWhilePending"] == 1
+    assert out["disabledAfter"] is False

@@ -266,6 +266,22 @@ WATCH_STATES = frozenset(
 )
 
 
+WATCH_TARGET_SOURCES = frozenset({"web", "feishu_dm", "cron_notify"})
+
+
+def normalize_watch_target_source(
+    value: object, *, default: str = "web"
+) -> str:
+    """Normalize a watch/schedule delivery target, rejecting unknown names."""
+    raw = str(default if value is None else value).strip()
+    if raw == "":
+        raw = default
+    if raw not in WATCH_TARGET_SOURCES:
+        allowed = ", ".join(sorted(WATCH_TARGET_SOURCES))
+        raise ValueError(f"invalid watch target_source: {raw} (allowed: {allowed})")
+    return raw
+
+
 @dataclass(frozen=True)
 class WatchRecord:
     """Immutable snapshot of one row in the watches table."""

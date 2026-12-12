@@ -393,7 +393,14 @@ class WatchRunner:
         reasons = [*(watch.wake_reasons or []), reason]
         events = await self._ledger.list_watch_events(watch_id, limit=10)
         prompt = build_wake_prompt(watch, reasons, events)
-        task = await self._ledger.try_wake_watch(watch_id, reason, prompt)
+        target: ReplyTarget | None = None
+        if str(watch.target_source or "").startswith("feishu"):
+            resolved = self.reply_target_resolver(watch)
+            if resolved.kind != ReplyKind.CRON_NOTIFY:
+                target = resolved
+        task = await self._ledger.try_wake_watch(
+            watch_id, reason, prompt, reply_target=target
+        )
         if task is None:
             after = await self._ledger.get_watch(watch_id)
             if after is not None and after.state == "need_decision":
@@ -1029,9 +1036,11 @@ class WatchRunner:
 
 def watch_wire_dict(watch: WatchRecord) -> dict[str, Any]:
     """Serialize WatchRecord with decoded JSON fields for HTTP/UI."""
+    default_target = "feishu_dm" if watch.schedule_id else "web"
     return {
         **asdict(watch),
         "kind": "schedule" if watch.schedule_id else "watch",
+        "target_source": watch.target_source or default_target,
     }
 
 
@@ -1055,6 +1064,11 @@ WATCH_CTL_ACTION_SCHEMA = ActionSchema(
                 "plan_first": {"type": "boolean"},
                 "max_wakes": {"type": "integer"},
                 "token_budget": {"type": "integer"},
+                "target_source": {
+                    "type": "string",
+                    "enum": ["web", "feishu_dm", "cron_notify"],
+                    "description": "结果投递渠道，默认 web",
+                },
             },
         ),
         "list": ActionSpec(),
@@ -1225,6 +1239,7 @@ def register_watch_tools(
                 next_check_at=next_at,
                 max_wakes=int(args.get("max_wakes") or 0),
                 token_budget=int(args.get("token_budget") or 0),
+                target_source=str(args.get("target_source") or "web"),
             )
         except ValueError as exc:
             return Completed(f"Invalid watch spec: {exc}", is_error=True)

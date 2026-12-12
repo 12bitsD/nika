@@ -164,6 +164,12 @@ def _decision_validation_error(
     return None
 
 
+def _is_watch_delivery(task: TaskRecord) -> bool:
+    return task.thread_key.startswith(("cron:", "watch:")) or bool(
+        task.watch_id
+    )
+
+
 class TaskDeliveryOwner:
     """Single-flight delivery sink bridging nextloop FinalMessage to channels."""
 
@@ -384,21 +390,21 @@ class TaskDeliveryOwner:
         text: str,
         alert_reason: str,
         orchestrated_child: bool,
-    ) -> None:
+    ) -> str:
         if orchestrated_child:
             await self._emit_child_report(task, text)
             if task.report_status == ReportStatus.NEED_DECISION:
                 await self._emit_final_event(
                     task, message, text=text, alert_reason=alert_reason
                 )
-            return
+            return text
         handed_over = task.report_status in (
             ReportStatus.HANDOFF,
             ReportStatus.DISPATCHED,
         )
         if task.kind == TaskKind.CONSULT:
             await self._emit_child_report(task, text)
-            return
+            return text
         if (
             task.specialist == SpecialistId.MAIN
             and task.report_status == ReportStatus.HANDOFF
@@ -408,10 +414,24 @@ class TaskDeliveryOwner:
                 task, f"↪ 转交 `{task.handoff_target}`：{text}", alert_reason
             )
         elif not handed_over:
-            await self._send_external(task, text, alert_reason)
+            web_text = text
+            try:
+                await self._send_external(task, text, alert_reason)
+            except Exception as exc:  # noqa: BLE001
+                if not _is_watch_delivery(task):
+                    raise
+                logger.warning(
+                    "Watch Feishu delivery failed for %s, "
+                    "falling back to Web: %s",
+                    task.task_id,
+                    exc,
+                )
+                web_text = f"{text}\n\n（飞书推送暂时失败，请在此查看）"
             await self._emit_final_event(
-                task, message, text=text, alert_reason=alert_reason
+                task, message, text=web_text, alert_reason=alert_reason
             )
+            return web_text
+        return text
 
     def _settle_policy(
         self, task: TaskRecord, *, orchestrated_child: bool
@@ -448,7 +468,7 @@ class TaskDeliveryOwner:
         )
         if not child and latest.kind != TaskKind.CONSULT:
             text = await self._publish_outbound(latest, text)
-        await self._deliver_output(
+        text = await self._deliver_output(
             latest,
             message,
             text=text,

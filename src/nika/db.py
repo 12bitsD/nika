@@ -109,6 +109,7 @@ from .ledger_records import (
     display_thread_title,
     normalize_custom_title,
     normalize_group_name,
+    normalize_watch_target_source,
     truncate_thread_title,
 )
 from .models import UsageEvent
@@ -1608,8 +1609,9 @@ class NikaLedger:
         status = str(agent_row["status"])
         if status == "need_decision":
             self._conn.execute(
-                "UPDATE tasks SET status = ?, pending_approval_scope = '', "
-                "updated_at = ? WHERE task_id = ? AND status = 'need_decision'",
+                "UPDATE tasks SET status = ?, report_status = NULL, "
+                "pending_approval_scope = '', updated_at = ? "
+                "WHERE task_id = ? AND status = 'need_decision'",
                 (TaskStatus.DONE.value, now, str(agent_row["task_id"])),
             )
         created = self._insert_ingress_locked(
@@ -2528,6 +2530,12 @@ class NikaLedger:
         now = utc_now()
         with self._write_tx() as conn:
             task = self._require_task_locked(task_id)
+            if task.status not in (
+                TaskStatus.RUNNING,
+                TaskStatus.QUEUED,
+                TaskStatus.NEED_DECISION,
+            ):
+                return task
             next_status = _SETTLE_STATUS.get(
                 task.report_status, TaskStatus.DONE
             )
@@ -3787,6 +3795,7 @@ class NikaLedger:
         next_check_at: str | None = None,
         max_wakes: int = 0,
         token_budget: int = 0,
+        target_source: str = "web",
     ) -> WatchRecord:
         """Validate and insert a durable Watch definition."""
         cleaned_name = name.strip()
@@ -3795,6 +3804,9 @@ class NikaLedger:
             raise ValueError("watch name and goal must be non-empty")
         if autonomy not in WATCH_AUTONOMIES:
             raise ValueError(f"invalid watch autonomy: {autonomy}")
+        cleaned_target = normalize_watch_target_source(
+            target_source, default="web"
+        )
         if state not in WATCH_STATES:
             raise ValueError(f"invalid watch state: {state}")
         if max_wakes < 0 or token_budget < 0:
@@ -3813,8 +3825,8 @@ class NikaLedger:
                 "watch_id, owner_thread_key, name, goal, step_prompt, "
                 "wake_spec_json, match_expr, until_expr, check_spec_json, "
                 "autonomy, state, next_check_at, max_wakes, token_budget, "
-                "created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "target_source, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     wid,
                     owner_thread_key.strip(),
@@ -3830,6 +3842,7 @@ class NikaLedger:
                     next_check_at,
                     max_wakes,
                     token_budget,
+                    cleaned_target,
                     now,
                     now,
                 ),
@@ -4306,10 +4319,16 @@ class NikaLedger:
         check_spec: Mapping[str, Any] | None = None,
         autonomy: str | None = None,
         step_prompt: str | None = None,
+        target_source: str | None = None,
     ) -> WatchRecord | None:
         """Update validated watch spec fields (e.g. from an approved plan)."""
         if autonomy is not None and autonomy not in WATCH_AUTONOMIES:
             raise ValueError(f"invalid watch autonomy: {autonomy}")
+        cleaned_target = (
+            normalize_watch_target_source(target_source, default="web")
+            if target_source is not None
+            else None
+        )
         if match_expr is not None:
             validate_expr(match_expr)
         if until_expr is not None:
@@ -4335,6 +4354,7 @@ class NikaLedger:
                 ),
                 ("autonomy", autonomy),
                 ("step_prompt", step_prompt),
+                ("target_source", cleaned_target),
             )
             for col, val in fields:
                 if val is not None:
