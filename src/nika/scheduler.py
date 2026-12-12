@@ -385,6 +385,9 @@ def _message_peer_spec(specialists: Sequence[str]) -> ToolSpec:
 
 
 def _parse_peer_message_request(args: Mapping[str, Any]) -> PeerMessageRequest:
+    raw_spec = str(args["specialist"]).strip()
+    if raw_spec in (SpecialistId.MAIN.value, WISH_SPECIALIST):
+        raise ValueError(f"Cannot message '{raw_spec}' via message_peer")
     raw_files = args.get("files") or ()
     files = (
         tuple(str(item) for item in raw_files)
@@ -1124,6 +1127,11 @@ class NikaScheduler:
         if identity is None or identity.specialist != SpecialistId.MAIN:
             raise ValueError("Only 'main' may call message_peer")
         req = _parse_peer_message_request(args)
+        if is_hidden_specialist(self._deps.packs, str(req.specialist)):
+            raise ValueError(
+                f"Specialist '{str(req.specialist)}' is hidden and cannot "
+                "receive message_peer"
+            )
         if req.specialist not in self._deps.packs and len(self._deps.packs) > 1:
             raise ValueError(
                 f"Specialist '{str(req.specialist)}' is not configured"
