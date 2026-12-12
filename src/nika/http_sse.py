@@ -341,6 +341,7 @@ async def _global_activity_snapshot(
 ) -> dict[str, Any]:
     tasks = await ledger.list_attention_tasks()
     return {
+        "epoch": ledger.get_db_epoch(),
         "seq": cursor,
         "kind": "activity_snapshot",
         "cursor": cursor,

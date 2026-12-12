@@ -24,6 +24,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
+from uuid import uuid4
 
 from nextloop import new_id, utc_now
 
@@ -802,6 +803,14 @@ class NikaLedger:
             max_workers=1, thread_name_prefix="nika-ledger"
         )
         self._read_conn: sqlite3.Connection | None = None
+        self._snapshot_conn: sqlite3.Connection | None = None
+        self._snapshot_lock = threading.Lock()
+        epoch_token = uuid4().hex[:16]
+        if str(path) != ":memory:":
+            with suppress(OSError):
+                st = Path(path).stat()
+                epoch_token = f"{epoch_token}:{st.st_dev:x}:{st.st_ino:x}"
+        self._epoch = epoch_token
         self._close_task: asyncio.Task[None] | None = None
         try:
             with self._lock:
@@ -812,6 +821,11 @@ class NikaLedger:
                 self._init_or_migrate_locked()
                 self._secure_db_files()
                 self._read_conn = self._open_fast_reader()
+                self._snapshot_conn = (
+                    self._open_fast_reader()
+                    if self._read_conn is not None
+                    else None
+                )
         except BaseException:
             self._conn.close()
             self._executor.shutdown(wait=False)
@@ -1348,6 +1362,71 @@ class NikaLedger:
                     raise
         return await self._locked(lambda: fn(self._conn))
 
+    def get_db_epoch(self) -> str:
+        """Process + DB file identity; changes on daemon restart or DB swap."""
+        return self._epoch
+
+    @staticmethod
+    def _pin_snapshot(
+        conn: sqlite3.Connection,
+        fn: Callable[[sqlite3.Connection, int], _T],
+    ) -> tuple[int, _T]:
+        if conn.in_transaction:
+            seq = int(
+                conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) FROM output_events"
+                ).fetchone()[0]
+            )
+            return seq, fn(conn, seq)
+        conn.execute("BEGIN")
+        try:
+            # First read inside BEGIN pins the WAL snapshot before any
+            # business query runs, so MAX(seq) can never outrun the data.
+            seq = int(
+                conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) FROM output_events"
+                ).fetchone()[0]
+            )
+            result = fn(conn, seq)
+            conn.execute("COMMIT")
+            return seq, result
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    async def read_snapshot(
+        self,
+        fn: Callable[[sqlite3.Connection, int], _T],
+    ) -> tuple[int, _T]:
+        """Run fn(conn, activity_seq) on one pinned WAL read snapshot."""
+        return await self._read_fast(
+            lambda conn: self._pin_snapshot(conn, fn)
+        )
+
+    async def read_snapshot_locked(
+        self,
+        fn: Callable[[sqlite3.Connection, int], _T],
+    ) -> tuple[int, _T]:
+        """Pin a WAL snapshot off-loop without blocking the writer lock."""
+        if self._is_closed_for_caller():
+            raise RuntimeError("NikaLedger is closed")
+        if self._snapshot_conn is not None:
+            conn = self._snapshot_conn
+
+            def _run() -> tuple[int, _T]:
+                with self._snapshot_lock:
+                    return self._pin_snapshot(conn, fn)
+
+            try:
+                return await asyncio.to_thread(_run)
+            except sqlite3.OperationalError as exc:
+                if not self._is_busy_error(exc):
+                    raise
+        return await self._locked(
+            lambda: self._pin_snapshot(self._conn, fn)
+        )
+
     def _insert_task_locked(
         self,
         spec: ChildTaskSpec,
@@ -1519,14 +1598,19 @@ class NikaLedger:
 
         return await self._read_fast(_fetch)
 
+    @staticmethod
+    def _read_tasks_sync(
+        conn: sqlite3.Connection, sql: str, params: Sequence[Any] = ()
+    ) -> tuple[TaskRecord, ...]:
+        return tuple(
+            _row_to_task(r) for r in conn.execute(sql, params).fetchall()
+        )
+
     async def _query_tasks(
         self, sql: str, params: Sequence[Any] = ()
     ) -> tuple[TaskRecord, ...]:
         return await self._locked(
-            lambda: tuple(
-                _row_to_task(r)
-                for r in self._conn.execute(sql, params).fetchall()
-            )
+            lambda: self._read_tasks_sync(self._conn, sql, params)
         )
 
     async def close(self) -> None:
@@ -1550,6 +1634,15 @@ class NikaLedger:
             if self._read_conn is not None:
                 self._read_conn.close()
                 self._read_conn = None
+            if self._snapshot_conn is not None:
+                snap_conn = self._snapshot_conn
+                self._snapshot_conn = None
+
+                def _close_snap() -> None:
+                    with self._snapshot_lock:
+                        snap_conn.close()
+
+                await asyncio.to_thread(_close_snap)
             await asyncio.to_thread(self._executor.shutdown, wait=True)
 
     async def has_ingress_event(self, event_id: str) -> bool:
@@ -2561,56 +2654,56 @@ class NikaLedger:
             (thread_key,),
         )
 
+    def _read_open_activity_sync(
+        self,
+        conn: sqlite3.Connection,
+    ) -> tuple[dict[str, ThreadActivity], dict[str, int]]:
+        rows = conn.execute(
+            "SELECT t.thread_key, t.specialist, t.status, "
+            "th.group_id, th.archived_at "
+            "FROM tasks t JOIN threads th ON th.thread_key = t.thread_key "
+            "WHERE t.status IN "
+            "('running', 'need_decision', 'queued') "
+            "AND t.kind != 'consult' AND th.purged_at IS NULL"
+        ).fetchall()
+        running: dict[str, int] = {}
+        queued: dict[str, int] = {}
+        waiting: dict[str, int] = {}
+        specs: dict[str, set[str]] = {}
+        seen_threads: set[str] = set()
+        group_active: dict[str, int] = {}
+        for row in rows:
+            tk = str(row["thread_key"])
+            status = str(row["status"])
+            if tk not in seen_threads:
+                seen_threads.add(tk)
+                gid = row["group_id"]
+                if gid and row["archived_at"] is None:
+                    key = str(gid)
+                    group_active[key] = group_active.get(key, 0) + 1
+            if status == "running":
+                running[tk] = running.get(tk, 0) + 1
+                specs.setdefault(tk, set()).add(str(row["specialist"]))
+            elif status == "queued":
+                queued[tk] = queued.get(tk, 0) + 1
+            else:
+                waiting[tk] = waiting.get(tk, 0) + 1
+        by_thread = {
+            tk: ThreadActivity(
+                running=running.get(tk, 0),
+                queued=queued.get(tk, 0),
+                waiting=waiting.get(tk, 0),
+                running_specs=tuple(sorted(specs.get(tk, ()))),
+            )
+            for tk in seen_threads
+        }
+        return by_thread, group_active
+
     async def get_open_activity(
         self,
     ) -> tuple[dict[str, ThreadActivity], dict[str, int]]:
         """Scan only open non-consult tasks via status index; derive card/group activity."""
-
-        def _read(
-            conn: sqlite3.Connection,
-        ) -> tuple[dict[str, ThreadActivity], dict[str, int]]:
-            rows = conn.execute(
-                "SELECT t.thread_key, t.specialist, t.status, "
-                "th.group_id, th.archived_at "
-                "FROM tasks t JOIN threads th ON th.thread_key = t.thread_key "
-                "WHERE t.status IN "
-                "('running', 'need_decision', 'queued') "
-                "AND t.kind != 'consult' AND th.purged_at IS NULL"
-            ).fetchall()
-            running: dict[str, int] = {}
-            queued: dict[str, int] = {}
-            waiting: dict[str, int] = {}
-            specs: dict[str, set[str]] = {}
-            seen_threads: set[str] = set()
-            group_active: dict[str, int] = {}
-            for row in rows:
-                tk = str(row["thread_key"])
-                status = str(row["status"])
-                if tk not in seen_threads:
-                    seen_threads.add(tk)
-                    gid = row["group_id"]
-                    if gid and row["archived_at"] is None:
-                        key = str(gid)
-                        group_active[key] = group_active.get(key, 0) + 1
-                if status == "running":
-                    running[tk] = running.get(tk, 0) + 1
-                    specs.setdefault(tk, set()).add(str(row["specialist"]))
-                elif status == "queued":
-                    queued[tk] = queued.get(tk, 0) + 1
-                else:
-                    waiting[tk] = waiting.get(tk, 0) + 1
-            by_thread = {
-                tk: ThreadActivity(
-                    running=running.get(tk, 0),
-                    queued=queued.get(tk, 0),
-                    waiting=waiting.get(tk, 0),
-                    running_specs=tuple(sorted(specs.get(tk, ()))),
-                )
-                for tk in seen_threads
-            }
-            return by_thread, group_active
-
-        return await self._read_fast(_read)
+        return await self._read_fast(self._read_open_activity_sync)
 
     async def list_open_card_tasks(
         self, thread_key: str
@@ -2879,8 +2972,16 @@ class NikaLedger:
         specs = list(dict.fromkeys(specialists))
         if not specs:
             return {}
+        sql = self._team_queue_sql(specs)
+        return await self._read_fast(
+            lambda conn: self._read_team_queue_sync(
+                conn, sql, specs, max(1, limit)
+            )
+        )
+
+    def _team_queue_sql(self, specs: Sequence[str]) -> str:
         marks = ",".join("?" for _ in specs)
-        sql = (
+        return (
             "WITH ranked AS ("
             "SELECT t.rowid AS rid, t.specialist AS rk_spec, "
             "ROW_NUMBER() OVER (PARTITION BY t.specialist ORDER BY "
@@ -2901,16 +3002,18 @@ class NikaLedger:
             "WHERE r.rn <= ? ORDER BY r.rk_spec, r.rn"
         )
 
-        def _read(
-            conn: sqlite3.Connection,
-        ) -> dict[str, tuple[QueueRowSnapshot, ...]]:
-            out: dict[str, list[QueueRowSnapshot]] = {s: [] for s in specs}
-            rows = conn.execute(sql, (*specs, max(1, limit))).fetchall()
-            for row in rows:
-                out[str(row["rk_spec"])].append(_row_to_queue_snapshot(row))
-            return {k: tuple(v) for k, v in out.items()}
-
-        return await self._read_fast(_read)
+    @staticmethod
+    def _read_team_queue_sync(
+        conn: sqlite3.Connection,
+        sql: str,
+        specs: Sequence[str],
+        limit: int,
+    ) -> dict[str, tuple[QueueRowSnapshot, ...]]:
+        out: dict[str, list[QueueRowSnapshot]] = {s: [] for s in specs}
+        rows = conn.execute(sql, (*specs, limit)).fetchall()
+        for row in rows:
+            out[str(row["rk_spec"])].append(_row_to_queue_snapshot(row))
+        return {k: tuple(v) for k, v in out.items()}
 
     async def load_envelope_snapshot(
         self,
@@ -3038,22 +3141,25 @@ class NikaLedger:
             > 0
         )
 
+    def _read_card_agents_sync(
+        self, conn: sqlite3.Connection, thread_key: str
+    ) -> list[TaskRecord]:
+        rows = conn.execute(
+            "SELECT t.* FROM tasks t JOIN ("
+            "  SELECT specialist, MAX(rowid) AS max_rowid FROM tasks "
+            "  WHERE thread_key = ? AND kind != 'consult' "
+            "  GROUP BY specialist"
+            ") latest ON t.rowid = latest.max_rowid "
+            "ORDER BY t.created_at ASC, t.rowid ASC",
+            (thread_key,),
+        ).fetchall()
+        return [_row_to_task(r) for r in rows]
+
     async def get_card_agents(self, thread_key: str) -> list[TaskRecord]:
         """List the latest resident task per specialist on one card/thread."""
-
-        def _list() -> list[TaskRecord]:
-            rows = self._conn.execute(
-                "SELECT t.* FROM tasks t JOIN ("
-                "  SELECT specialist, MAX(rowid) AS max_rowid FROM tasks "
-                "  WHERE thread_key = ? AND kind != 'consult' "
-                "  GROUP BY specialist"
-                ") latest ON t.rowid = latest.max_rowid "
-                "ORDER BY t.created_at ASC, t.rowid ASC",
-                (thread_key,),
-            ).fetchall()
-            return [_row_to_task(r) for r in rows]
-
-        return await self._locked(_list)
+        return await self._locked(
+            lambda: self._read_card_agents_sync(self._conn, thread_key)
+        )
 
     async def _run_write(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
         def _call() -> _T:
@@ -3534,40 +3640,48 @@ class NikaLedger:
 
         return await self._read_fast(_read)
 
+    @staticmethod
+    def _read_task_started_map_sync(
+        conn: sqlite3.Connection,
+        thread_key: str,
+        task_ids: Sequence[str] = (),
+    ) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        if task_ids:
+            keys = list(dict.fromkeys(k for k in task_ids if k))
+            marks = ",".join("?" for _ in keys)
+            if not keys:
+                return out
+            rows = conn.execute(
+                "SELECT task_id, payload_json FROM output_events "
+                f"WHERE thread_key = ? AND kind = 'task_started' "
+                f"AND task_id IN ({marks}) ORDER BY seq ASC",
+                (thread_key, *keys),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT task_id, payload_json FROM output_events "
+                "WHERE thread_key = ? AND kind = 'task_started' "
+                "ORDER BY seq ASC",
+                (thread_key,),
+            ).fetchall()
+        for r in rows:
+            tid = str(r["task_id"])
+            if tid not in out:
+                data = json.loads(str(r["payload_json"]))
+                if isinstance(data, dict):
+                    out[tid] = data
+        return out
+
     async def get_task_started_map(
         self, thread_key: str, task_ids: Sequence[str] = ()
     ) -> dict[str, dict[str, Any]]:
         """Read persisted task_started payloads via (thread_key, task_id, seq)."""
-
-        def _read(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
-            out: dict[str, dict[str, Any]] = {}
-            if task_ids:
-                keys = list(dict.fromkeys(k for k in task_ids if k))
-                marks = ",".join("?" for _ in keys)
-                if not keys:
-                    return out
-                rows = conn.execute(
-                    "SELECT task_id, payload_json FROM output_events "
-                    f"WHERE thread_key = ? AND kind = 'task_started' "
-                    f"AND task_id IN ({marks}) ORDER BY seq ASC",
-                    (thread_key, *keys),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT task_id, payload_json FROM output_events "
-                    "WHERE thread_key = ? AND kind = 'task_started' "
-                    "ORDER BY seq ASC",
-                    (thread_key,),
-                ).fetchall()
-            for r in rows:
-                tid = str(r["task_id"])
-                if tid not in out:
-                    data = json.loads(str(r["payload_json"]))
-                    if isinstance(data, dict):
-                        out[tid] = data
-            return out
-
-        return await self._read_fast(_read)
+        return await self._read_fast(
+            lambda conn: self._read_task_started_map_sync(
+                conn, thread_key, task_ids
+            )
+        )
 
     async def list_output_events_for_tasks(
         self,
@@ -3578,23 +3692,37 @@ class NikaLedger:
     ) -> list[OutputEvent]:
         """Read events for selected tasks via (thread_key, task_id, seq) index."""
 
-        def _read() -> list[OutputEvent]:
-            keys = list(dict.fromkeys(k for k in task_ids if k))
-            if include_thread_events:
-                keys.insert(0, "")
-            rows: list[sqlite3.Row] = []
-            for key in keys:
-                rows.extend(
-                    self._conn.execute(
-                        "SELECT * FROM output_events "
-                        "WHERE thread_key = ? AND task_id = ? ORDER BY seq ASC",
-                        (thread_key, key),
-                    ).fetchall()
-                )
-            rows.sort(key=lambda r: int(r["seq"]))
-            return [_row_to_output(r) for r in rows]
+        return await self._locked(
+            lambda: self._read_events_for_tasks_sync(
+                self._conn,
+                thread_key,
+                task_ids,
+                include_thread_events=include_thread_events,
+            )
+        )
 
-        return await self._locked(_read)
+    @staticmethod
+    def _read_events_for_tasks_sync(
+        conn: sqlite3.Connection,
+        thread_key: str,
+        task_ids: Sequence[str],
+        *,
+        include_thread_events: bool = True,
+    ) -> list[OutputEvent]:
+        keys = list(dict.fromkeys(k for k in task_ids if k))
+        if include_thread_events:
+            keys.insert(0, "")
+        rows: list[sqlite3.Row] = []
+        for key in keys:
+            rows.extend(
+                conn.execute(
+                    "SELECT * FROM output_events "
+                    "WHERE thread_key = ? AND task_id = ? ORDER BY seq ASC",
+                    (thread_key, key),
+                ).fetchall()
+            )
+        rows.sort(key=lambda r: int(r["seq"]))
+        return [_row_to_output(r) for r in rows]
 
     async def record_usage(self, event: UsageEvent) -> float:
         """Insert one usage_stats row and return cumulative daily USD total."""
@@ -3968,6 +4096,136 @@ class NikaLedger:
             )
         )
 
+    def _read_sidebar_sync(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        source: str | None = None,
+        include_archived: bool = False,
+        query: str | None = None,
+        group_id: str | None = None,
+        limit: int = 50,
+        ungrouped_after: str | None = None,
+    ) -> tuple[tuple[ThreadRecord, ...], tuple[ThreadGroupRecord, ...]]:
+        bounded = max(1, min(int(limit), 200))
+        clauses, base_params = _thread_filter_clauses(
+            source, include_archived, None
+        )
+        where_sql = " AND ".join(clauses)
+        term = (query or "").strip()
+
+        join_cond = "t.group_id = g.group_id AND t.purged_at IS NULL"
+        join_params: list[Any] = []
+        if source:
+            norm = normalize_source(source)
+            if norm == "feishu":
+                join_cond += (
+                    " AND (t.source = 'feishu' OR "
+                    "t.source LIKE 'feishu\\_%' ESCAPE '\\')"
+                )
+            else:
+                join_cond += " AND t.source = ?"
+                join_params.append(norm)
+        visible_cond = (
+            "1 = 1" if include_archived else "t.archived_at IS NULL"
+        )
+        group_rows = conn.execute(
+            "SELECT g.group_id, g.name, g.sort_order, g.collapsed, "
+            "g.created_at, "
+            "COUNT(t.thread_key) AS total_count, "
+            "COUNT(CASE WHEN " + visible_cond
+            + " THEN t.thread_key END) AS thread_count, "
+            "COALESCE(SUM(CASE WHEN " + visible_cond
+            + " AND t.active_task_id IS NOT NULL "
+            "THEN 1 ELSE 0 END), 0) AS active_count "
+            "FROM thread_groups g LEFT JOIN threads t ON "
+            + join_cond
+            + " GROUP BY g.group_id "
+            "ORDER BY g.sort_order ASC, g.created_at ASC",
+            join_params,
+        ).fetchall()
+        groups = tuple(_row_to_thread_group(r) for r in group_rows)
+        if term:
+            q_clauses, q_params = _thread_filter_clauses(
+                source, include_archived, term
+            )
+            q_params.append(bounded)
+            rows = conn.execute(
+                f"SELECT * FROM threads WHERE {' AND '.join(q_clauses)} "
+                "ORDER BY updated_at DESC LIMIT ?",
+                q_params,
+            ).fetchall()
+        elif group_id:
+            rows = conn.execute(
+                f"SELECT * FROM threads WHERE {where_sql} "
+                "AND group_id = ? "
+                "ORDER BY sort_order DESC, updated_at DESC LIMIT ?",
+                [*base_params, group_id, bounded],
+            ).fetchall()
+        elif ungrouped_after:
+            if "|" in ungrouped_after:
+                after_ts, _, after_key = ungrouped_after.partition("|")
+                rows = conn.execute(
+                    f"SELECT * FROM threads WHERE {where_sql} "
+                    "AND group_id IS NULL "
+                    "AND (updated_at < ? "
+                    "OR (updated_at = ? AND thread_key < ?)) "
+                    "ORDER BY updated_at DESC, thread_key DESC LIMIT ?",
+                    [*base_params, after_ts, after_ts, after_key, bounded],
+                ).fetchall()
+            else:
+                # Legacy bare-timestamp cursor: include boundary ties in a
+                # deterministic thread_key DESC order so equal-timestamp
+                # sessions at the page edge are never skipped; callers
+                # deduplicate by thread_key.
+                rows = conn.execute(
+                    f"SELECT * FROM threads WHERE {where_sql} "
+                    "AND group_id IS NULL AND updated_at <= ? "
+                    "ORDER BY updated_at DESC, thread_key DESC LIMIT ?",
+                    [*base_params, ungrouped_after, bounded],
+                ).fetchall()
+        elif not groups:
+            rows = conn.execute(
+                f"SELECT * FROM threads WHERE {where_sql} "
+                "ORDER BY updated_at DESC, thread_key DESC LIMIT ?",
+                [*base_params, bounded],
+            ).fetchall()
+        else:
+            expanded = [g.group_id for g in groups if not g.collapsed][
+                :25
+            ]
+            branch_sql = (
+                "SELECT rowid AS _rid, thread_key, updated_at, sort_order "
+                f"FROM threads WHERE {where_sql} "
+                "AND {gid_cond} "
+                "ORDER BY sort_order DESC, updated_at DESC, "
+                "thread_key DESC LIMIT ?"
+            )
+            parts = [
+                "SELECT * FROM ("
+                + branch_sql.format(gid_cond="group_id IS NULL")
+                + ")"
+            ]
+            params: list[Any] = [*base_params, bounded]
+            for gid in expanded:
+                parts.append(
+                    "SELECT * FROM ("
+                    + branch_sql.format(gid_cond="group_id = ?")
+                    + ")"
+                )
+                params.extend([*base_params, gid, bounded])
+            params.append(200)
+            rows = conn.execute(
+                "SELECT th.* FROM threads th JOIN (SELECT * FROM ("
+                + " UNION ALL ".join(parts)
+                + ") ORDER BY updated_at DESC, thread_key DESC LIMIT ?) u "
+                "ON th.rowid = u._rid "
+                "ORDER BY u.updated_at DESC, u.thread_key DESC",
+                params,
+            ).fetchall()
+        threads = tuple(_row_to_thread(r) for r in rows)
+        return threads, groups
+
     async def list_sidebar_payload(
         self,
         *,
@@ -3979,131 +4237,70 @@ class NikaLedger:
         ungrouped_after: str | None = None,
     ) -> tuple[tuple[ThreadRecord, ...], tuple[ThreadGroupRecord, ...]]:
         """Load sidebar threads and group metadata under a single lock."""
-        bounded = max(1, min(int(limit), 200))
-        clauses, base_params = _thread_filter_clauses(
-            source, include_archived, None
-        )
-        where_sql = " AND ".join(clauses)
-        term = (query or "").strip()
-
-        def _load(
-            conn: sqlite3.Connection,
-        ) -> tuple[
-            tuple[ThreadRecord, ...], tuple[ThreadGroupRecord, ...]
-        ]:
-            join_cond = "t.group_id = g.group_id AND t.purged_at IS NULL"
-            join_params: list[Any] = []
-            if source:
-                norm = normalize_source(source)
-                if norm == "feishu":
-                    join_cond += (
-                        " AND (t.source = 'feishu' OR "
-                        "t.source LIKE 'feishu\\_%' ESCAPE '\\')"
-                    )
-                else:
-                    join_cond += " AND t.source = ?"
-                    join_params.append(norm)
-            visible_cond = (
-                "1 = 1" if include_archived else "t.archived_at IS NULL"
+        return await self._read_fast(
+            lambda conn: self._read_sidebar_sync(
+                conn,
+                source=source,
+                include_archived=include_archived,
+                query=query,
+                group_id=group_id,
+                limit=limit,
+                ungrouped_after=ungrouped_after,
             )
-            group_rows = conn.execute(
-                "SELECT g.group_id, g.name, g.sort_order, g.collapsed, "
-                "g.created_at, "
-                "COUNT(t.thread_key) AS total_count, "
-                "COUNT(CASE WHEN " + visible_cond
-                + " THEN t.thread_key END) AS thread_count, "
-                "COALESCE(SUM(CASE WHEN " + visible_cond
-                + " AND t.active_task_id IS NOT NULL "
-                "THEN 1 ELSE 0 END), 0) AS active_count "
-                "FROM thread_groups g LEFT JOIN threads t ON "
-                + join_cond
-                + " GROUP BY g.group_id "
-                "ORDER BY g.sort_order ASC, g.created_at ASC",
-                join_params,
-            ).fetchall()
-            groups = tuple(_row_to_thread_group(r) for r in group_rows)
-            if term:
-                q_clauses, q_params = _thread_filter_clauses(
-                    source, include_archived, term
-                )
-                q_params.append(bounded)
-                rows = conn.execute(
-                    f"SELECT * FROM threads WHERE {' AND '.join(q_clauses)} "
-                    "ORDER BY updated_at DESC LIMIT ?",
-                    q_params,
-                ).fetchall()
-            elif group_id:
-                rows = conn.execute(
-                    f"SELECT * FROM threads WHERE {where_sql} "
-                    "AND group_id = ? "
-                    "ORDER BY sort_order DESC, updated_at DESC LIMIT ?",
-                    [*base_params, group_id, bounded],
-                ).fetchall()
-            elif ungrouped_after:
-                if "|" in ungrouped_after:
-                    after_ts, _, after_key = ungrouped_after.partition("|")
-                    rows = conn.execute(
-                        f"SELECT * FROM threads WHERE {where_sql} "
-                        "AND group_id IS NULL "
-                        "AND (updated_at < ? "
-                        "OR (updated_at = ? AND thread_key < ?)) "
-                        "ORDER BY updated_at DESC, thread_key DESC LIMIT ?",
-                        [*base_params, after_ts, after_ts, after_key, bounded],
-                    ).fetchall()
-                else:
-                    # Legacy bare-timestamp cursor: include boundary ties in a
-                    # deterministic thread_key DESC order so equal-timestamp
-                    # sessions at the page edge are never skipped; callers
-                    # deduplicate by thread_key.
-                    rows = conn.execute(
-                        f"SELECT * FROM threads WHERE {where_sql} "
-                        "AND group_id IS NULL AND updated_at <= ? "
-                        "ORDER BY updated_at DESC, thread_key DESC LIMIT ?",
-                        [*base_params, ungrouped_after, bounded],
-                    ).fetchall()
-            elif not groups:
-                rows = conn.execute(
-                    f"SELECT * FROM threads WHERE {where_sql} "
-                    "ORDER BY updated_at DESC, thread_key DESC LIMIT ?",
-                    [*base_params, bounded],
-                ).fetchall()
-            else:
-                expanded = [g.group_id for g in groups if not g.collapsed][
-                    :25
-                ]
-                branch_sql = (
-                    "SELECT rowid AS _rid, thread_key, updated_at, sort_order "
-                    f"FROM threads WHERE {where_sql} "
-                    "AND {gid_cond} "
-                    "ORDER BY sort_order DESC, updated_at DESC, "
-                    "thread_key DESC LIMIT ?"
-                )
-                parts = [
-                    "SELECT * FROM ("
-                    + branch_sql.format(gid_cond="group_id IS NULL")
-                    + ")"
-                ]
-                params: list[Any] = [*base_params, bounded]
-                for gid in expanded:
-                    parts.append(
-                        "SELECT * FROM ("
-                        + branch_sql.format(gid_cond="group_id = ?")
-                        + ")"
-                    )
-                    params.extend([*base_params, gid, bounded])
-                params.append(200)
-                rows = conn.execute(
-                    "SELECT th.* FROM threads th JOIN (SELECT * FROM ("
-                    + " UNION ALL ".join(parts)
-                    + ") ORDER BY updated_at DESC, thread_key DESC LIMIT ?) u "
-                    "ON th.rowid = u._rid "
-                    "ORDER BY u.updated_at DESC, u.thread_key DESC",
-                    params,
-                ).fetchall()
-            threads = tuple(_row_to_thread(r) for r in rows)
-            return threads, groups
+        )
 
-        return await self._read_fast(_load)
+    async def list_threads_snapshot(
+        self,
+        *,
+        source: str | None = None,
+        include_archived: bool = False,
+        query: str | None = None,
+        group_id: str | None = None,
+        limit: int = 50,
+        ungrouped_after: str | None = None,
+        include_prompts: bool = True,
+    ) -> tuple[
+        int,
+        tuple[ThreadRecord, ...],
+        tuple[ThreadGroupRecord, ...],
+        dict[str, ThreadActivity],
+        dict[str, int],
+        dict[str, str],
+    ]:
+        """Pin sidebar rows, open activity, and titles on one WAL snapshot."""
+
+        def _read(
+            conn: sqlite3.Connection, activity_seq: int
+        ) -> tuple[
+            tuple[ThreadRecord, ...],
+            tuple[ThreadGroupRecord, ...],
+            dict[str, ThreadActivity],
+            dict[str, int],
+            dict[str, str],
+        ]:
+            threads, groups = self._read_sidebar_sync(
+                conn,
+                source=source,
+                include_archived=include_archived,
+                query=query,
+                group_id=group_id,
+                limit=limit,
+                ungrouped_after=ungrouped_after,
+            )
+            open_activity, group_active = self._read_open_activity_sync(
+                conn
+            )
+            prompts: dict[str, str] = {}
+            if include_prompts:
+                keys = [t.thread_key for t in threads if not t.custom_title]
+                if keys:
+                    prompts = self._read_first_prompts_sync(
+                        conn, keys, ",".join("?" for _ in keys)
+                    )
+            return threads, groups, open_activity, group_active, prompts
+
+        activity_seq, bundle = await self.read_snapshot(_read)
+        return (activity_seq, *bundle)
 
     async def create_thread_group(self, name: str) -> ThreadGroupRecord:
         """Create a sidebar session group appended after existing groups."""
@@ -4317,20 +4514,30 @@ class NikaLedger:
         placeholders = ",".join("?" for _ in keys)
 
         def _query() -> dict[str, str]:
-            rows = self._conn.execute(
-                "SELECT thread_key, prompt FROM tasks "
-                f"WHERE kind = 'ingress' AND thread_key IN ({placeholders}) "
-                "ORDER BY created_at ASC",
-                keys,
-            ).fetchall()
-            titles: dict[str, str] = {}
-            for row in rows:
-                tk = str(row["thread_key"])
-                if tk not in titles:
-                    titles[tk] = auto_title_from_prompt(str(row["prompt"]))
-            return titles
+            return self._read_first_prompts_sync(
+                self._conn, keys, placeholders
+            )
 
         return await self._locked(_query)
+
+    @staticmethod
+    def _read_first_prompts_sync(
+        conn: sqlite3.Connection,
+        keys: list[str],
+        placeholders: str,
+    ) -> dict[str, str]:
+        rows = conn.execute(
+            "SELECT thread_key, prompt FROM tasks "
+            f"WHERE kind = 'ingress' AND thread_key IN ({placeholders}) "
+            "ORDER BY created_at ASC",
+            keys,
+        ).fetchall()
+        titles: dict[str, str] = {}
+        for row in rows:
+            tk = str(row["thread_key"])
+            if tk not in titles:
+                titles[tk] = auto_title_from_prompt(str(row["prompt"]))
+        return titles
 
     async def set_thread_title(self, thread_key: str, title: str) -> bool:
         """Persist a user-defined title (<=20 chars; empty clears override)."""
@@ -4390,16 +4597,18 @@ class NikaLedger:
         )
         return int(row[0] or 0) if row else 0
 
+    _ATTENTION_TASKS_SQL = (
+        "SELECT t.* FROM tasks t "
+        "JOIN threads th ON th.thread_key = t.thread_key "
+        "WHERE t.kind != 'consult' AND t.status IN "
+        "('queued', 'running', 'need_decision') "
+        "AND th.archived_at IS NULL "
+        "ORDER BY t.created_at ASC, t.rowid ASC"
+    )
+
     async def list_attention_tasks(self) -> tuple[TaskRecord, ...]:
         """Unfinished non-consult tasks on non-archived cards for SSE."""
-        return await self._query_tasks(
-            "SELECT t.* FROM tasks t "
-            "JOIN threads th ON th.thread_key = t.thread_key "
-            "WHERE t.kind != 'consult' AND t.status IN "
-            "('queued', 'running', 'need_decision') "
-            "AND th.archived_at IS NULL "
-            "ORDER BY t.created_at ASC, t.rowid ASC"
-        )
+        return await self._query_tasks(self._ATTENTION_TASKS_SQL)
 
     async def task_output_seq_ranges(
         self, thread_key: str, task_ids: Sequence[str]
@@ -4411,27 +4620,36 @@ class NikaLedger:
         out: dict[str, tuple[int, int]] = {}
         for start in range(0, len(ids), 200):
             chunk = ids[start : start + 200]
-            placeholders = ", ".join("?" for _ in chunk)
-
-            def _query(
-                conn: sqlite3.Connection, ph: str = placeholders,
-                batch: list[str] = chunk,
-            ) -> list[sqlite3.Row]:
-                return conn.execute(
-                    "SELECT task_id, MIN(seq) AS first_seq, "
-                    "MAX(seq) AS last_seq FROM output_events "
-                    f"WHERE thread_key = ? AND task_id IN ({ph}) "
-                    "GROUP BY task_id",
-                    (thread_key, *batch),
-                ).fetchall()
-
-            rows = await self._read_fast(_query)
-            for row in rows:
-                out[str(row["task_id"])] = (
-                    int(row["first_seq"]),
-                    int(row["last_seq"]),
+            rows = await self._read_fast(
+                lambda conn, batch=chunk: self._read_seq_ranges_chunk_sync(
+                    conn, thread_key, batch
                 )
+            )
+            self._collect_seq_ranges(rows, out)
         return out
+
+    @staticmethod
+    def _read_seq_ranges_chunk_sync(
+        conn: sqlite3.Connection, thread_key: str, batch: Sequence[str]
+    ) -> list[sqlite3.Row]:
+        placeholders = ", ".join("?" for _ in batch)
+        return conn.execute(
+            "SELECT task_id, MIN(seq) AS first_seq, "
+            "MAX(seq) AS last_seq FROM output_events "
+            f"WHERE thread_key = ? AND task_id IN ({placeholders}) "
+            "GROUP BY task_id",
+            (thread_key, *batch),
+        ).fetchall()
+
+    @staticmethod
+    def _collect_seq_ranges(
+        rows: Sequence[sqlite3.Row], out: dict[str, tuple[int, int]]
+    ) -> None:
+        for row in rows:
+            out[str(row["task_id"])] = (
+                int(row["first_seq"]),
+                int(row["last_seq"]),
+            )
 
     async def search_threads_by_title(
         self, query: str, *, limit: int = 10
