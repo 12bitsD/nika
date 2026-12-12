@@ -78,20 +78,40 @@ export class MarkdownStreamView {
         return;
       }
       const apply = () => {
+        this.stream?.refreshLoadedLangs?.();
+        const snap = this.snapshotInteraction();
         let patchedAny = false;
+        let deferredAny = false;
         for (const slot of this.slots) {
-          const block = slot.el?.querySelector?.('.code-block');
-          if (block && block.getAttribute('data-lang') === lang) {
-            const codeEl = block.querySelector('code');
-            if (codeEl && !this.hasBusyNode(codeEl)) {
-              codeEl.innerHTML = highlightCode(codeEl.textContent, lang);
-              slot.key = slot.key.replace(':pending-hl', '');
-              slot.state = transitionBlock(slot.state, { type: 'hljs-loaded' });
-              patchedAny = true;
+          const blocks = slot.el?.querySelectorAll?.('.code-block') || [];
+          for (const block of blocks) {
+            if (block.getAttribute('data-lang') !== lang) {
+              continue;
             }
+            const codeEl = block.querySelector('code');
+            if (!codeEl) {
+              continue;
+            }
+            if (this.hasBusyNode(codeEl, snap)) {
+              slot.dirty = true;
+              slot.state = transitionBlock(slot.state, {
+                type: this.lastStreaming ? 'delta' : 'seal',
+                busy: true,
+                inPlace: false,
+              });
+              deferredAny = true;
+              continue;
+            }
+            codeEl.innerHTML = highlightCode(codeEl.textContent, lang);
+            slot.key = slot.key.replace(':pending-hl', '');
+            slot.state = transitionBlock(slot.state, { type: 'hljs-loaded' });
+            patchedAny = true;
           }
         }
-        if (!patchedAny) {
+        if (deferredAny) {
+          this.armReleaseListener();
+        }
+        if (!patchedAny && !deferredAny) {
           this.update(this.lastText, this.lastStreaming);
         }
       };
@@ -103,24 +123,30 @@ export class MarkdownStreamView {
     });
   }
 
-  hasSelectionIn(el) {
+  snapshotInteraction() {
     const sel = this.doc.getSelection?.();
-    return Boolean(
-      sel &&
-        !sel.isCollapsed &&
-        sel.rangeCount > 0 &&
-        (containsNode(el, sel.anchorNode) || containsNode(el, sel.focusNode)),
-    );
+    return {
+      activeElement: this.doc.activeElement || null,
+      collapsed: !sel || sel.isCollapsed || !(sel.rangeCount > 0),
+      anchorNode: sel?.anchorNode || null,
+      focusNode: sel?.focusNode || null,
+    };
   }
 
-  hasBusyNode(el) {
+  hasBusyNode(el, snap = null) {
+    const s = snap || this.snapshotInteraction();
+    const hasSelection = Boolean(
+      !s.collapsed &&
+        (containsNode(el, s.anchorNode) || containsNode(el, s.focusNode)),
+    );
     return isBlockBusy({
-      hasSelection: this.hasSelectionIn(el),
-      hasFocus: containsNode(el, this.doc.activeElement),
+      hasSelection,
+      hasFocus: containsNode(el, s.activeElement),
     });
   }
 
-  tryPatchCodeBlock(prevEl, html, busy) {
+  tryPatchCodeBlock(prevEl, html, busy, snap = null) {
+    const s = snap || this.snapshotInteraction();
     const prevBlock = prevEl?.querySelector?.('.code-block');
     if (!prevBlock) {
       return false;
@@ -145,7 +171,7 @@ export class MarkdownStreamView {
     if (busy) {
       if (!sameText) {
         const prevText = prevCode.textContent;
-        const codeBusy = this.hasBusyNode(prevCode);
+        const codeBusy = this.hasBusyNode(prevCode, s);
         if (!codeBusy) {
           // Focus is on a toolbar button, not inside <code>; safe to update text.
           prevCode.textContent = nextText;
@@ -163,8 +189,8 @@ export class MarkdownStreamView {
         if (
           last &&
           last.nodeType === 3 &&
-          !containsNode(last, this.doc.getSelection?.()?.anchorNode) &&
-          !containsNode(last, this.doc.getSelection?.()?.focusNode)
+          !containsNode(last, s.anchorNode) &&
+          !containsNode(last, s.focusNode)
         ) {
           last.data += suffix;
         } else if (suffix) {
@@ -219,24 +245,26 @@ export class MarkdownStreamView {
   }
 
   flushDeferred() {
-    if (!this.slots.some((s) => s.dirty && !this.hasBusyNode(s.el))) {
+    const snap = this.snapshotInteraction();
+    if (!this.slots.some((s) => s.dirty && !this.hasBusyNode(s.el, snap))) {
       if (!this.slots.some((s) => s.dirty)) {
         this.disarmReleaseListener();
       }
       return;
     }
     for (const slot of this.slots) {
-      if (slot.dirty && !this.hasBusyNode(slot.el)) {
+      if (slot.dirty && !this.hasBusyNode(slot.el, snap)) {
         slot.state = transitionBlock(slot.state, { type: 'release' });
       }
     }
-    this.sync(this.computeBlocks(this.lastText, this.lastStreaming));
+    this.sync(this.computeBlocks(this.lastText, this.lastStreaming), snap);
     if (!this.slots.some((s) => s.dirty)) {
       this.disarmReleaseListener();
     }
   }
 
-  sync(blocks) {
+  sync(blocks, snap = null) {
+    const interaction = snap || this.snapshotInteraction();
     const next = [];
     this.pendingLangs.clear();
     blocks.forEach((block, index) => {
@@ -244,7 +272,7 @@ export class MarkdownStreamView {
         this.pendingLangs.add(lang);
       }
       const prev = this.slots[index];
-      const busy = prev ? this.hasBusyNode(prev.el) : false;
+      const busy = prev ? this.hasBusyNode(prev.el, interaction) : false;
       if (
         prev &&
         prev.key === block.key &&
@@ -279,7 +307,12 @@ export class MarkdownStreamView {
           return;
         }
         if (canPatchCode) {
-          const patched = this.tryPatchCodeBlock(prev.el, block.html, busy);
+          const patched = this.tryPatchCodeBlock(
+            prev.el,
+            block.html,
+            busy,
+            interaction,
+          );
           if (patched === 'patched' || patched === 'patched-dirty') {
             prev.key = block.key;
             prev.dirty = patched === 'patched-dirty';
@@ -356,24 +389,26 @@ export class MarkdownStreamView {
     return this.render.blocks(source);
   }
 
-  update(text, streaming = true) {
+  update(text, streaming = true, { selection = null } = {}) {
     this.lastText = text;
     this.lastStreaming = streaming;
-    this.sync(this.computeBlocks(text, streaming));
+    const snap = selection || this.snapshotInteraction();
+    this.sync(this.computeBlocks(text, streaming), snap);
   }
 
   refresh() {
     this.update(this.lastText, this.lastStreaming);
   }
 
-  finish(text) {
+  finish(text, { selection = null } = {}) {
+    const snap = selection || this.snapshotInteraction();
     for (const slot of this.slots) {
       slot.state = transitionBlock(slot.state, {
         type: 'seal',
-        busy: this.hasBusyNode(slot.el),
+        busy: this.hasBusyNode(slot.el, snap),
       });
     }
-    this.update(text, false);
+    this.update(text, false, { selection: snap });
   }
 
   dispose() {

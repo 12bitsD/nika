@@ -726,11 +726,21 @@ function matchesSource(row, src) {
   return row.source === src;
 }
 
+let _pointerMediaFn = null;
+let _pointerFineMql = null;
+let _anyPointerFineMql = null;
+
 function finePointer() {
   const mm = globalThis.matchMedia;
-  return Boolean(
-    mm?.('(pointer: fine)')?.matches || mm?.('(any-pointer: fine)')?.matches,
-  );
+  if (typeof mm !== 'function') {
+    return false;
+  }
+  if (_pointerMediaFn !== mm || !_pointerFineMql || !_anyPointerFineMql) {
+    _pointerMediaFn = mm;
+    _pointerFineMql = mm('(pointer: fine)') || null;
+    _anyPointerFineMql = mm('(any-pointer: fine)') || null;
+  }
+  return Boolean(_pointerFineMql?.matches || _anyPointerFineMql?.matches);
 }
 
 function isThreadDrag(event, dragTk) {
@@ -811,6 +821,9 @@ function startInlineRename(doc, model, item, titleEl, row, onRename) {
 
 function buildThreadRow(doc, model, row, hooks = {}) {
   const item = doc.createElement('div');
+  item.setAttribute('role', 'button');
+  item.tabIndex = 0;
+  item.dataset.threadKey = row.thread_key;
   item._row = row;
   item._hooks = hooks;
   const title = doc.createElement('div');
@@ -868,22 +881,32 @@ function syncThreadRow(doc, model, item, row, hooks = {}) {
   item._row = row;
   item._hooks = hooks;
   const active = row.thread_key === model.curThread;
-  item.className = 'thread-item' + (active ? ' active' : '');
+  const nextClass = 'thread-item' + (active ? ' active' : '');
+  if (item.className !== nextClass) {
+    item.className = nextClass;
+  }
   const state = row.activity_state || (row.active_task_id ? 'running' : 'idle');
-  item.dataset.activity = state;
-  if (row.has_waiting || row.activity_state === 'waiting') {
+  if (item.dataset.activity !== state) {
+    item.dataset.activity = state;
+  }
+  const waiting = Boolean(row.has_waiting || row.activity_state === 'waiting');
+  if (waiting && item.dataset.waiting !== '1') {
     item.dataset.waiting = '1';
-  } else {
+  } else if (!waiting && item.dataset.waiting) {
     delete item.dataset.waiting;
   }
   const actLabel = threadActivityLabel(row);
-  item.title = actLabel;
-  item.setAttribute('role', 'button');
-  item.tabIndex = 0;
-  item.dataset.threadKey = row.thread_key;
+  if (item.title !== actLabel) {
+    item.title = actLabel;
+  }
   const drag = finePointer() && item.dataset.renaming !== '1';
-  item.setAttribute('draggable', drag ? 'true' : 'false');
-  item.draggable = drag;
+  const dragAttr = drag ? 'true' : 'false';
+  if (item.getAttribute('draggable') !== dragAttr) {
+    item.setAttribute('draggable', dragAttr);
+  }
+  if (item.draggable !== drag) {
+    item.draggable = drag;
+  }
   const title = item.children[0];
   if (item.dataset.renaming !== '1') {
     const dot = threadStatusDot(row);
@@ -1001,16 +1024,18 @@ function buildGroupBody(doc, gid, bodyId) {
 }
 
 function placeChild(parent, el, index, pinned) {
-  if (parent.children[index] === el) {
+  const kids = parent.children;
+  if (kids[index] === el) {
     return;
   }
   if (pinned && el.parentNode === parent) {
     return;
   }
+  const ref = kids[index] || null;
   if (el.parentNode) {
     el.parentNode.removeChild(el);
   }
-  parent.insertBefore(el, parent.children[index] || null);
+  parent.insertBefore(el, ref);
 }
 
 function reconcileChildren(parent, desired, protectedEls) {

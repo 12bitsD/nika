@@ -11,8 +11,10 @@ function rafCancel(id) {
 }
 
 export class StreamingFrameScheduler {
-  constructor(onFlush) {
+  constructor(onFlush, { onMeasure = null, onFollow = null } = {}) {
     this.onFlush = onFlush;
+    this.onMeasure = onMeasure;
+    this.onFollow = onFollow;
     this.raf = 0;
     this.pending = new Set();
     this.followPending = false;
@@ -46,9 +48,12 @@ export class StreamingFrameScheduler {
     this.pending.clear();
     this.followPending = false;
     this.uiDirty = false;
-    if (views.length || follow || ui) {
-      this.onFlush(views, follow);
+    if (!views.length && !follow && !ui) {
+      return;
     }
+    this.onMeasure?.(views, { follow, ui });
+    this.onFlush(views, follow, ui);
+    this.onFollow?.({ follow, ui });
   }
 
   flushNow({ follow = true } = {}) {
