@@ -363,6 +363,7 @@ try {
     <div class="settings-tabs" role="tablist" aria-label="设置分类">
       <button type="button" id="settingsTabModel" class="settings-tab active" role="tab" aria-selected="true">模型配置</button>
       <button type="button" id="settingsTabSkills" class="settings-tab" role="tab" aria-selected="false">技能</button>
+      <button type="button" id="settingsTabPlugins" class="settings-tab" role="tab" aria-selected="false">插件市场</button>
     </div>
     <div id="modelCfgBody" class="model-cfg-body">
     <div class="model-cfg-form">
@@ -414,6 +415,20 @@ try {
         </div>
         <div id="skillsCfgStatus" class="muted model-cfg-status" role="status"></div>
         <div id="skillsCfgList" class="im-checks" aria-label="技能列表"></div>
+      </div>
+    </div>
+    <div id="pluginsCfgPanel" class="model-cfg-body hidden">
+      <div class="model-cfg-form">
+        <div class="model-cfg-row-head">
+          <span class="field-label">DSH format-1 插件市场</span>
+          <select id="pluginsSourceList" class="text-input" aria-label="已保存的市场来源"></select>
+        </div>
+        <div class="model-cfg-row-head">
+          <input id="pluginsSource" class="text-input" placeholder="https://…/index.json 或本地绝对路径" autocomplete="off" />
+          <button type="button" id="pluginsAddBtn" class="btn primary sm">添加并加载</button>
+        </div>
+        <div id="pluginsStatus" class="muted model-cfg-status" role="status"></div>
+        <div id="pluginsList" class="im-checks" aria-label="插件列表"></div>
       </div>
     </div>
   </div>

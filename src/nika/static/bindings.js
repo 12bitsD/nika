@@ -248,6 +248,9 @@ export function bindConfigEvents(composer, palette, actions) {
     doc.getElementById('settingsTabSkills').onclick = () => {
       actions.openSettingsTab('skills');
     };
+    doc.getElementById('settingsTabPlugins').onclick = () => {
+      actions.openSettingsTab('plugins');
+    };
   }
   doc.getElementById(IDS.threadTitleBtn).onclick = actions.openSessions;
   doc.getElementById(IDS.themeBtn).onclick = () => palette.open('theme');

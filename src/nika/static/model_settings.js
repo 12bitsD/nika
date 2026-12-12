@@ -63,10 +63,12 @@ export function switchSettingsTab(doc, tab) {
   const panels = {
     model: 'modelCfgBody',
     skills: 'skillsCfgPanel',
+    plugins: 'pluginsCfgPanel',
   };
   const tabs = {
     model: 'settingsTabModel',
     skills: 'settingsTabSkills',
+    plugins: 'settingsTabPlugins',
   };
   const active = panels[tab] ? tab : 'model';
   for (const [key, panelId] of Object.entries(panels)) {
