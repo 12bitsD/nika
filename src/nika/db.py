@@ -1535,17 +1535,6 @@ class NikaLedger:
             else str(specialist)
         )
         if bind_active:
-            self._conn.execute(
-                "UPDATE tasks SET status = ?, updated_at = ? "
-                "WHERE thread_key = ? AND specialist = ? "
-                "AND kind = 'ingress' AND status = 'blocked'",
-                (
-                    TaskStatus.DONE.value,
-                    now,
-                    envelope.thread_key,
-                    str(specialist),
-                ),
-            )
             self._bind_active_thread_locked(
                 envelope.thread_key,
                 created.task_id,
@@ -3620,7 +3609,7 @@ class NikaLedger:
             "SELECT t.* FROM tasks t "
             "JOIN threads th ON th.thread_key = t.thread_key "
             "WHERE t.kind != 'consult' AND t.status IN "
-            "('queued', 'running', 'need_decision', 'blocked') "
+            "('queued', 'running', 'need_decision') "
             "AND th.archived_at IS NULL "
             "ORDER BY t.created_at ASC, t.rowid ASC"
         )

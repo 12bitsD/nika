@@ -8,6 +8,21 @@ const NEAR_BOTTOM_PX = 24;
 const READ_DEBOUNCE_MS = 250;
 const MAX_FLOOR_ENTRIES = 128;
 
+function parseFloorMap(raw) {
+  if (!raw) {
+    return {};
+  }
+  try {
+    const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      return {};
+    }
+    return obj;
+  } catch {
+    return {};
+  }
+}
+
 export function advanceReadFloor(current, candidate) {
   return Math.max(0, Number(current) || 0, Number(candidate) || 0);
 }
@@ -123,6 +138,14 @@ export class UnreadController {
     this.apiFetch = apiFetch;
     this.floors = this.loadFloors();
     this.threads = new Map();
+    this.win.addEventListener?.('storage', (ev) => {
+      if (!ev || ev.key === READ_FLOOR_KEY || ev.key === null) {
+        const incoming = ev?.key === null
+          ? this.loadFloors()
+          : parseFloorMap(ev.newValue);
+        this.mergeStoredFloors(incoming);
+      }
+    });
     this.placedKey = '';
     this.dividerEl = null;
     this.bannerEl = null;
@@ -137,16 +160,50 @@ export class UnreadController {
 
   loadFloors() {
     try {
-      const raw = this.win.localStorage?.getItem(READ_FLOOR_KEY);
-      const parsed = raw ? JSON.parse(raw) : {};
-      return parsed && typeof parsed === 'object' ? parsed : {};
+      const parsed = parseFloorMap(
+        this.win.localStorage?.getItem(READ_FLOOR_KEY),
+      );
+      const out = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        const n = Math.max(0, Number(v) || 0);
+        if (n > 0) {
+          out[k] = n;
+        }
+      }
+      return out;
     } catch {
       return {};
     }
   }
 
+  mergeStoredFloors(incoming) {
+    if (!incoming || typeof incoming !== 'object') {
+      return;
+    }
+    let currentChanged = false;
+    const cur = this.getCurrentThread();
+    for (const [k, v] of Object.entries(incoming)) {
+      const n = Math.max(0, Number(v) || 0);
+      if (n <= this.getFloor(k)) {
+        continue;
+      }
+      this.floors[k] = n;
+      const st = this.threads.get(k);
+      if (st) {
+        st.readSeq = advanceReadFloor(st.readSeq, n);
+      }
+      if (k === cur) {
+        currentChanged = true;
+      }
+    }
+    if (currentChanged && this.boundFeed) {
+      this.syncDivider(this.boundFeed);
+    }
+  }
+
   saveFloors() {
     try {
+      this.mergeStoredFloors(this.loadFloors());
       const keys = Object.keys(this.floors);
       if (keys.length > MAX_FLOOR_ENTRIES) {
         for (const k of keys.slice(0, keys.length - MAX_FLOOR_ENTRIES)) {
@@ -377,19 +434,36 @@ export class UnreadController {
     });
   }
 
-  latestVisibleSeq(feed) {
+  latestVisibleSeq(feed, readSeq = 0) {
     let maxSeq = 0;
-    for (const view of feed.turns.values()) {
+    let hiddenClamp = Number.POSITIVE_INFINITY;
+    const floor = Math.max(0, Number(readSeq) || 0);
+    for (const view of new Set(feed.turns.values())) {
+      const lastSeq = Math.max(0, Number(view.lastSeq) || 0);
+      if (!lastSeq) {
+        continue;
+      }
       if (feed.isTurnVisible(view)) {
-        maxSeq = Math.max(maxSeq, Number(view.lastSeq) || 0);
+        maxSeq = Math.max(maxSeq, lastSeq);
+      } else if (lastSeq > floor) {
+        const firstSeq = Number.isFinite(view.firstSeq)
+          ? view.firstSeq
+          : lastSeq;
+        hiddenClamp = Math.min(hiddenClamp, firstSeq - 1);
       }
     }
     for (const el of feed.sysLines || []) {
+      const seq = Math.max(0, Number(el._seq) || 0);
+      if (!seq) {
+        continue;
+      }
       if (!el.classList.contains('hidden')) {
-        maxSeq = Math.max(maxSeq, Number(el._seq) || 0);
+        maxSeq = Math.max(maxSeq, seq);
+      } else if (seq > floor) {
+        hiddenClamp = Math.min(hiddenClamp, seq - 1);
       }
     }
-    return maxSeq;
+    return Math.min(maxSeq, hiddenClamp);
   }
 
   maybeAutoRead(feed) {
@@ -397,8 +471,9 @@ export class UnreadController {
     if (!tk || !feed || !this.canReport(tk, feed)) {
       return false;
     }
-    const seq = this.latestVisibleSeq(feed);
     const st = this.threads.get(tk);
+    const floor = advanceReadFloor(st?.readSeq || 0, this.getFloor(tk));
+    const seq = this.latestVisibleSeq(feed, floor);
     if (seq <= 0) {
       return false;
     }
@@ -423,11 +498,24 @@ export class UnreadController {
     }
   }
 
+  hasUnreadInFeed(tk, feed) {
+    const st = tk ? this.threads.get(tk) : null;
+    if (!st || !feed) {
+      return false;
+    }
+    const readSeq = advanceReadFloor(st.readSeq, this.getFloor(tk));
+    return this.latestVisibleSeq(feed) > readSeq;
+  }
+
   onUserSent(tk, feed) {
     if (!tk || !feed) {
       return;
     }
-    const seq = this.latestVisibleSeq(feed);
+    const readSeq = advanceReadFloor(
+      this.threads.get(tk)?.readSeq || 0,
+      this.getFloor(tk),
+    );
+    const seq = this.latestVisibleSeq(feed, readSeq);
     if (seq > 0) {
       this.scheduleRead(tk, seq, feed);
     } else {
