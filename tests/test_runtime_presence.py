@@ -491,9 +491,11 @@ async def test_history_304_short_circuits_before_cross_card_queue_sql(
             assert first.status_code == 200
             etag = first.headers["etag"]
 
-            calls = {"snaps": 0, "agents": 0}
+            calls = {"snaps": 0, "agents": 0, "sync_snaps": 0, "sync_agents": 0}
             orig_snaps = ledger.list_team_queue_snapshots
             orig_agents = ledger.get_card_agents
+            orig_sync_snaps = ledger._read_team_queue_sync
+            orig_sync_agents = ledger._read_card_agents_sync
 
             async def _spy_snaps(*a: Any, **k: Any) -> Any:
                 calls["snaps"] += 1
@@ -503,20 +505,33 @@ async def test_history_304_short_circuits_before_cross_card_queue_sql(
                 calls["agents"] += 1
                 return await orig_agents(*a, **k)
 
+            def _spy_sync_snaps(*a: Any, **k: Any) -> Any:
+                calls["sync_snaps"] += 1
+                return orig_sync_snaps(*a, **k)
+
+            def _spy_sync_agents(*a: Any, **k: Any) -> Any:
+                calls["sync_agents"] += 1
+                return orig_sync_agents(*a, **k)
+
             spied: Any = ledger
             spied.list_team_queue_snapshots = _spy_snaps
             spied.get_card_agents = _spy_agents
+            spied._read_team_queue_sync = _spy_sync_snaps
+            spied._read_card_agents_sync = _spy_sync_agents
             r304 = await client.get(
                 "/api/threads/web:etag_card/history",
                 headers={"If-None-Match": etag},
             )
             assert r304.status_code == 304
-            assert calls == {"snaps": 0, "agents": 0}
+            assert calls == {
+                "snaps": 0, "agents": 0, "sync_snaps": 0, "sync_agents": 0,
+            }
 
             r_agents = await client.get(
                 "/api/threads/web:etag_card/history?agents_only=1"
             )
             assert r_agents.status_code == 200
-            assert calls["snaps"] == 1
+            assert calls["snaps"] + calls["sync_snaps"] == 1
+            assert calls["agents"] + calls["sync_agents"] == 1
     finally:
         await storage.close()

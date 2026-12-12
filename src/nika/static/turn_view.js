@@ -88,6 +88,7 @@ export class TurnView {
 
   reopenForRun() {
     this.isBlocked = false;
+    this.isHistorical = false;
     this.approval = null;
     this.terminal = false;
     this.finalized = false;

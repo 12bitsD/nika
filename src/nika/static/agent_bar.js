@@ -1,8 +1,14 @@
 import { postControl } from './controls.js';
+import {
+  TERMINAL_RUN_STATUSES,
+  isResumePayload,
+  terminalEventStatus,
+  threadStore,
+} from './thread_store.js';
 
 const HIDDEN_AGENTS = new Set(['wish']);
 
-const CLOSED_STATES = new Set(['stopped', 'interrupted', 'archived']);
+const CLOSED_STATES = new Set(['stopped', 'interrupted', 'archived', 'blocked']);
 const SETTLED_KINDS = new Set(['final', 'agent_report', 'error']);
 const LIFECYCLE_KINDS = new Set([
   'task_started', 'final', 'error', 'agent_report', 'need_decision', 'state_sync',
@@ -63,6 +69,7 @@ export class AgentBar {
     this.sessions = new Map();
     this.consultSessions = new Set();
     this.presence = new Map();
+    this.settledTaskBySpec = new Map();
     this.focus = 'main';
     this.switchSeq = 0;
     this.lifecycleSeq = 0;
@@ -86,9 +93,17 @@ export class AgentBar {
         this.consultSessions.add(t.session_id);
       }
     }
+    this.settledTaskBySpec = new Map();
     for (const a of data.agents || []) {
       if (HIDDEN_AGENTS.has(a.specialist)) {
         continue;
+      }
+      if (a.task_id && TERMINAL_RUN_STATUSES.has(a.status)) {
+        this.settledTaskBySpec.set(a.specialist, a.task_id);
+        threadStore.latchRun(this.threadKey, a.task_id, {
+          status: a.status,
+          specialist: a.specialist,
+        });
       }
       this.agents.set(a.specialist, a.status || 'idle');
       this.presence.set(a.specialist, presenceOf(a));
@@ -129,7 +144,96 @@ export class AgentBar {
     if (!SETTLED_KINDS.has(ev.kind)) {
       return 'running';
     }
-    return ev.kind === 'error' ? 'failed' : 'done';
+    if (ev.kind === 'error') {
+      return 'failed';
+    }
+    const p = ev.payload || {};
+    if (
+      p.alert_reason === 'blocked'
+      || p.report_status === 'blocked'
+      || p.status === 'blocked'
+    ) {
+      return 'blocked';
+    }
+    return 'done';
+  }
+
+  eventThreadKey(ev = null) {
+    return ev?.thread_key || this.threadKey || '';
+  }
+
+  allowsLiveStatus(spec, ev) {
+    const tk = this.eventThreadKey(ev);
+    const p = ev?.payload || {};
+    const tid = ev?.task_id || p.task_id || '';
+    if (threadStore.isStaleRunEvent(tk, ev)) {
+      return false;
+    }
+    const cur = this.agents.get(spec) || '';
+    const latch = threadStore.runLatch(tk, tid);
+    const terminalNow = TERMINAL_RUN_STATUSES.has(cur);
+    if (
+      latch
+      || (terminalNow && tid && this.settledTaskBySpec?.get(spec) === tid)
+    ) {
+      const ok = threadStore.shouldReopenTerminal(tk, ev, {
+        terminal: true,
+        isBlocked: cur === 'blocked' || latch?.status === 'blocked',
+        settledAt: latch?.settledAt || '',
+      });
+      if (ok && tid && isResumePayload(p)) {
+        threadStore.clearRunLatch(tk, tid);
+      }
+      return ok;
+    }
+    return true;
+  }
+
+  noteTerminal(spec, ev) {
+    const tk = this.eventThreadKey(ev);
+    const p = ev?.payload || {};
+    const term = terminalEventStatus(ev);
+    const tid = ev?.task_id || p.task_id || '';
+    if (term) {
+      if (tid) {
+        if (spec) this.settledTaskBySpec?.set(spec, tid);
+        threadStore.latchRun(tk, tid, {
+          status: term,
+          seq: ev.seq,
+          settledAt: ev.created_at || '',
+          startedAt: p.started_at || '',
+          specialist: spec || p.specialist || '',
+        });
+      } else if (tk) {
+        const entry = threadStore._entry(tk);
+        for (const [sp, activeTid] of entry.activeBySpec) {
+          if (!spec || sp === spec) {
+            this.settledTaskBySpec?.set(sp, activeTid);
+            threadStore.latchRun(tk, activeTid, {
+              status: term,
+              seq: ev.seq,
+              settledAt: ev.created_at || '',
+              specialist: sp,
+            });
+          }
+        }
+        if (spec) {
+          threadStore.latchSpecialistFloor(tk, spec, {
+            seq: ev.seq,
+            settledAt: ev.created_at || '',
+          });
+        }
+      }
+    } else if (
+      tid
+      && (ev?.kind === 'task_started' || p.state === 'running' || p.state === 'queued')
+      && !threadStore.isStaleRunEvent(tk, ev)
+    ) {
+      threadStore._entry(tk).activeBySpec.set(spec, tid);
+      if (this.settledTaskBySpec?.get(spec) !== tid) {
+        this.settledTaskBySpec?.delete(spec);
+      }
+    }
   }
 
   applyEvent(ev) {
@@ -140,14 +244,27 @@ export class AgentBar {
     if (HIDDEN_AGENTS.has(ev?.specialist)) {
       return;
     }
+    const syncSpec = ev?.specialist || ev?.payload?.specialist || '';
+    this.noteTerminal(
+      ev.kind === 'state_sync' ? syncSpec : ev.specialist,
+      ev,
+    );
     this.trackSession(ev);
     if (ev.kind === 'state_sync') {
       this.applySync(ev.payload || {}, ev);
     } else if (ev.specialist) {
       const known = this.agents.has(ev.specialist);
-      if (ev.kind !== 'text_delta' || !known) {
-        this.agents.set(ev.specialist, this.statusForEvent(ev));
-        if (this.statusForEvent(ev) === 'running') {
+      const status = this.statusForEvent(ev);
+      const keepWaiting = this.agents.get(ev.specialist) === 'waiting'
+        && (ev.kind === 'step' || ev.kind === 'text_delta');
+      if (
+        !keepWaiting
+        && (ev.kind !== 'text_delta' || !known)
+        && ((status !== 'running' && status !== 'queued' && status !== 'waiting')
+          || this.allowsLiveStatus(ev.specialist, ev))
+      ) {
+        this.agents.set(ev.specialist, status);
+        if (status === 'running') {
           const prev = this.presence.get(ev.specialist) || {};
           this.presence.set(ev.specialist, { ...prev, busyElsewhere: false });
         }
@@ -179,9 +296,22 @@ export class AgentBar {
     this.hooks.onFocus(this.focus);
   }
 
-  applyDispatchTasks(tasks) {
+  applyDispatchTasks(tasks, seq = 0) {
     if (!Array.isArray(tasks)) {
       return;
+    }
+    for (const t of tasks) {
+      const spec = String(t?.specialist || '');
+      if (t?.task_id && TERMINAL_RUN_STATUSES.has(t.status)) {
+        this.settledTaskBySpec?.set(spec, t.task_id);
+        threadStore.latchRun(this.threadKey, t.task_id, {
+          status: t.status,
+          seq,
+          settledAt: t.completed_at || t.updated_at || '',
+          startedAt: t.started_at || '',
+          specialist: spec,
+        });
+      }
     }
     for (const spec of this.presence.keys()) {
       this.presence.set(spec, {
@@ -206,9 +336,20 @@ export class AgentBar {
         localQueuedCount: 0,
       };
       if (t.status === 'running') {
-        this.agents.set(spec, 'running');
+        if (
+          this.allowsLiveStatus(spec, {
+            kind: 'state_sync',
+            task_id: t.task_id || '',
+            specialist: spec,
+            seq,
+            created_at: t.updated_at || '',
+            payload: { state: 'running', started_at: t.started_at || '' },
+          })
+        ) {
+          this.agents.set(spec, 'running');
+          cur.busyElsewhere = false;
+        }
         this.sessions.set(spec, t.session_id || this.sessions.get(spec) || '');
-        cur.busyElsewhere = false;
       } else {
         if (t.busy_elsewhere) {
           cur.busyElsewhere = true;
@@ -242,13 +383,37 @@ export class AgentBar {
     }
   }
 
-  applyAgentsSnapshot(list) {
+  applyAgentsSnapshot(list, seq = 0) {
     for (const a of list) {
       const spec = String(a?.specialist || '');
       if (!spec || HIDDEN_AGENTS.has(spec)) {
         continue;
       }
-      this.agents.set(spec, a.status || this.agents.get(spec) || 'idle');
+      if (a.task_id && TERMINAL_RUN_STATUSES.has(a.status)) {
+        this.settledTaskBySpec?.set(spec, a.task_id);
+        threadStore.latchRun(this.threadKey, a.task_id, {
+          status: a.status,
+          seq,
+          settledAt: a.completed_at || a.updated_at || '',
+          startedAt: a.started_at || '',
+          specialist: spec,
+        });
+      }
+      let status = a.status || this.agents.get(spec) || 'idle';
+      if (
+        (status === 'running' || status === 'queued')
+        && !this.allowsLiveStatus(spec, {
+          kind: 'state_sync',
+          task_id: a.task_id || '',
+          specialist: spec,
+          seq,
+          created_at: a.updated_at || '',
+          payload: { state: status, started_at: a.started_at || '' },
+        })
+      ) {
+        status = this.agents.get(spec) || 'done';
+      }
+      this.agents.set(spec, status);
       this.presence.set(spec, presenceOf(a));
       if (a.session_id) {
         this.sessions.set(spec, a.session_id);
@@ -260,32 +425,40 @@ export class AgentBar {
     this.applySwitchSync(payload);
     if (payload.op === 'dispatch_board') {
       if (Array.isArray(payload.agents)) {
-        this.applyAgentsSnapshot(payload.agents);
+        this.applyAgentsSnapshot(payload.agents, ev.seq || 0);
       } else if (Array.isArray(payload.dispatch_tasks)) {
-        this.applyDispatchTasks(payload.dispatch_tasks);
+        this.applyDispatchTasks(payload.dispatch_tasks, ev.seq || 0);
       }
       this.render();
       return;
     }
     const spec = ev.specialist || payload.specialist || '';
     if (spec && !HIDDEN_AGENTS.has(spec)) {
-      if (payload.state === 'running') {
-        this.agents.set(spec, 'running');
-        const prev = this.presence.get(spec) || {};
-        this.presence.set(spec, { ...prev, busyElsewhere: false });
+      if (payload.state === 'running' || isResumePayload(payload)) {
+        if (this.allowsLiveStatus(spec, ev)) {
+          this.agents.set(spec, 'running');
+          const prev = this.presence.get(spec) || {};
+          this.presence.set(spec, { ...prev, busyElsewhere: false });
+        }
       } else if (
         payload.state === 'queued' &&
         this.agents.get(spec) !== 'running' &&
-        this.agents.get(spec) !== 'waiting'
+        this.agents.get(spec) !== 'waiting' &&
+        this.allowsLiveStatus(spec, ev)
       ) {
         this.agents.set(spec, 'queued');
       }
     }
     if (CLOSED_STATES.has(payload.state)) {
+      const closedStatus = payload.state === 'blocked'
+        ? 'blocked'
+        : payload.state === 'interrupted'
+          ? 'interrupted'
+          : 'done';
       const settle = (k) => {
         const cur = this.agents.get(k);
         if (cur === 'running' || cur === 'queued' || cur === 'waiting') {
-          this.agents.set(k, 'done');
+          this.agents.set(k, closedStatus);
         }
         const prev = this.presence.get(k);
         if (prev) {

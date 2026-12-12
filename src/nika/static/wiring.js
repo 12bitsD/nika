@@ -1,4 +1,5 @@
 import { setRunningUi } from './controls.js';
+import { threadStore } from './thread_store.js';
 import {
   buildRootCommands,
   buildSessionPaletteItems,
@@ -6,6 +7,7 @@ import {
 } from './palette_items.js';
 
 function handleSent(app, label, steered, taskId, meta = {}) {
+  threadStore.bumpLocal(app.nav?.curThread || '');
   const id = taskId || app.feed.lastTaskId;
   const resumed = steered && Boolean(app.feed.approvalId);
   const agent = app.composer.specialist || app.agentBar?.focus || 'main';

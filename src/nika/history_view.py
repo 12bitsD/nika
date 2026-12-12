@@ -12,6 +12,7 @@ overwritten or ignored by FeedView during history replay:
 
 from __future__ import annotations
 
+import threading
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import replace
@@ -45,35 +46,40 @@ class CompactedTaskCache:
         self._items: OrderedDict[tuple[str, str], list[dict[str, Any]]] = (
             OrderedDict()
         )
+        self._lock = threading.RLock()
         self.hits = 0
         self.misses = 0
 
     def clear(self) -> None:
-        self._items.clear()
-        self.hits = 0
-        self.misses = 0
+        with self._lock:
+            self._items.clear()
+            self.hits = 0
+            self.misses = 0
 
     def get(
         self, task_id: str, updated_at: str
     ) -> list[dict[str, Any]] | None:
         key = (task_id, updated_at)
-        found = self._items.get(key)
-        if found is None:
-            self.misses += 1
-            return None
-        self.hits += 1
-        self._items.move_to_end(key)
-        return found
+        with self._lock:
+            found = self._items.get(key)
+            if found is None:
+                self.misses += 1
+                return None
+            self.hits += 1
+            self._items.move_to_end(key)
+            return found
 
     def put(
         self, task_id: str, updated_at: str, events: list[OutputEvent]
     ) -> None:
         key = (task_id, updated_at)
-        if key in self._items:
-            self._items.move_to_end(key)
-        elif len(self._items) >= self._maxsize:
-            self._items.popitem(last=False)
-        self._items[key] = [_event_wire_dict(e) for e in events]
+        wire = [_event_wire_dict(e) for e in events]
+        with self._lock:
+            if key in self._items:
+                self._items.move_to_end(key)
+            elif len(self._items) >= self._maxsize:
+                self._items.popitem(last=False)
+            self._items[key] = wire
 
 
 HISTORY_CACHE = CompactedTaskCache()
@@ -232,17 +238,25 @@ def compact_history_events(
     return compactor.finish()
 
 
-async def load_windowed_events(
-    ledger: Any,
-    thread_key: str,
+def uncached_window_task_ids(kept_tasks: Sequence[Any]) -> list[str]:
+    """Windowed task IDs not yet served from HISTORY_CACHE."""
+    return [
+        t.task_id
+        for t in kept_tasks
+        if not (
+            t.status in _TERMINAL_STATUSES
+            and HISTORY_CACHE.get(t.task_id, t.updated_at) is not None
+        )
+    ]
+
+
+def merge_windowed_events(
     kept_tasks: Sequence[Any],
-    *,
-    include_thread_events: bool = True,
+    raw: Sequence[OutputEvent],
 ) -> list[dict[str, Any]]:
-    """Read only uncached/active tasks and merge with cached terminal turns."""
+    """Compact uncached/active tasks and merge with cached terminal turns."""
     by_id = {t.task_id: t for t in kept_tasks}
     cached: list[dict[str, Any]] = []
-    need_ids: list[str] = []
     for t in kept_tasks:
         hit = (
             HISTORY_CACHE.get(t.task_id, t.updated_at)
@@ -251,11 +265,6 @@ async def load_windowed_events(
         )
         if hit is not None:
             cached.extend(hit)
-        else:
-            need_ids.append(t.task_id)
-    raw = await ledger.list_output_events_for_tasks(
-        thread_key, need_ids, include_thread_events=include_thread_events
-    )
     grouped: dict[str, list[OutputEvent]] = {}
     live: list[OutputEvent] = []
     for e in raw:
@@ -274,6 +283,21 @@ async def load_windowed_events(
     merged = [*cached, *live_wire]
     merged.sort(key=lambda e: int(e["seq"]))
     return merged
+
+
+async def load_windowed_events(
+    ledger: Any,
+    thread_key: str,
+    kept_tasks: Sequence[Any],
+    *,
+    include_thread_events: bool = True,
+) -> list[dict[str, Any]]:
+    """Read only uncached/active tasks and merge with cached terminal turns."""
+    need_ids = uncached_window_task_ids(kept_tasks)
+    raw = await ledger.list_output_events_for_tasks(
+        thread_key, need_ids, include_thread_events=include_thread_events
+    )
+    return merge_windowed_events(kept_tasks, raw)
 
 
 class TaskReplayCompactor:
