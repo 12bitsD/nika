@@ -58,121 +58,202 @@ export function buildFilePaletteItems(files, query, { onOpen, onQuote } = {}) {
   });
 }
 
+export const COMMAND_CATALOG = Object.freeze({
+  new: {
+    cmd: '/new',
+    slashDesc: '新建 Web 会话',
+    rootLabel: '新建会话',
+    rootHint: '/new',
+    rootSection: '命令',
+    action: 'newSession',
+  },
+  wish: {
+    cmd: '/wish',
+    slashDesc: '破界许愿模式 (/wish 愿望或目标文件)',
+    rootLabel: '许愿模式',
+    rootHint: '/wish',
+    action: 'startWish',
+  },
+  btw: {
+    cmd: '/btw',
+    slashDesc: '只读旁路快问 (/btw 问题，不打断主任务)',
+    action: 'startBtw',
+  },
+  sessions: {
+    cmd: '/sessions',
+    slashDesc: '浏览并切换会话',
+    rootLabel: '浏览全部会话',
+    rootHint: '/sessions',
+    palette: 'sessions',
+    slashAction: 'openSessions',
+  },
+  files: {
+    cmd: '/files',
+    slashDesc: '搜索工作区文件 (⌘P)',
+    rootLabel: '查找工作区文件',
+    rootHint: '⌘P',
+    palette: 'files',
+  },
+  search: {
+    cmd: '/search',
+    slashDesc: '全局搜索消息与工具输出',
+    rootLabel: '全局搜索消息内容…',
+    rootHint: '全文 / 工具输出',
+    rootSection: '命令',
+    palette: 'search',
+  },
+  plan: {
+    cmd: '/plan',
+    rootLabel: '切换计划模式',
+    rootHint: '/plan',
+    action: 'togglePlanMode',
+    directHook: true,
+  },
+  theme: {
+    cmd: '/theme',
+    slashDesc: '切换主题 (/theme amber)',
+    rootLabel: '切换界面主题',
+    rootHint: (ctx) => ctx.theme,
+    palette: 'theme',
+    argHandler: 'theme',
+  },
+  agent: {
+    cmd: '/agent',
+    slashDesc: '指定分身 (/agent coder)',
+    rootLabel: '指定执行分身',
+    rootHint: (ctx) => ctx.specialist,
+    palette: 'agent',
+    argHandler: 'agent',
+  },
+  ws: {
+    cmd: '/ws',
+    slashDesc: '设置目标仓库 (/ws nika-bot)',
+    rootLabel: '设置目标代码仓',
+    rootHint: (ctx) => ctx.workspace || '本地',
+    action: 'focusWorkspace',
+    argHandler: 'workspace',
+  },
+  model: {
+    cmd: '/model',
+    slashDesc: '切换当前分身模型 (/model k28)',
+    rootLabel: '切换当前分身模型',
+    rootHint: '/model',
+    palette: 'model',
+    argHandler: 'model',
+  },
+  source: {
+    rootLabel: '按来源筛选会话',
+    rootHint: (ctx) => ctx.sourceFilter || '全部',
+    palette: 'source',
+  },
+  toggleArchived: {
+    rootLabel: (ctx) => (ctx.showArchived ? '隐藏已归档会话' : '显示已归档会话'),
+    rootHint: '归档',
+    action: 'toggleArchived',
+  },
+  archive: {
+    cmd: '/archive',
+    slashDesc: '归档当前会话',
+    rootLabel: '归档当前会话',
+    rootHint: '/archive',
+    action: 'archiveCurrent',
+  },
+  stop: {
+    cmd: '/stop',
+    slashDesc: '停止当前运行任务',
+    action: 'stopCurrent',
+  },
+  compact: {
+    cmd: '/compact',
+    slashDesc: '整理当前分身上下文（释放窗口）',
+    rootLabel: '整理当前分身上下文',
+    rootHint: '/compact',
+    action: 'compactContext',
+    directHook: true,
+  },
+  dashboard: {
+    cmd: '/dashboard',
+    slashDesc: '打开看板 (盯盘 · 分身 · 记忆)',
+    rootLabel: '打开看板',
+    rootHint: '/dashboard',
+    action: 'openDashboard',
+    directHook: true,
+  },
+  help: {
+    cmd: '/help',
+    slashDesc: '查看可用命令',
+    action: 'showHelp',
+  },
+  logout: {
+    rootLabel: '退出登录',
+    rootHint: '',
+    action: 'doLogout',
+  },
+});
+
+const SLASH_COMMAND_IDS = [
+  'new', 'wish', 'btw', 'sessions', 'files', 'search', 'theme', 'agent',
+  'ws', 'model', 'archive', 'stop', 'compact', 'dashboard', 'help',
+];
+
+const ROOT_COMMAND_IDS = [
+  'new', 'search', 'plan', 'dashboard', 'compact', 'wish', 'sessions',
+  'files', 'theme', 'agent', 'ws', 'model', 'source', 'toggleArchived',
+  'archive', 'logout',
+];
+
+const COMMAND_BY_NAME = new Map(
+  Object.values(COMMAND_CATALOG)
+    .filter((spec) => spec.cmd)
+    .map((spec) => [spec.cmd, spec]),
+);
+
+export function getCommandSpec(cmd) {
+  return COMMAND_BY_NAME.get(cmd) || null;
+}
+
+function bindCommandAction(spec, actions, { slash = false } = {}) {
+  if (slash && spec.slashAction && actions[spec.slashAction]) {
+    return () => actions[spec.slashAction]?.();
+  }
+  if (spec.palette) {
+    return () => actions.openPalette?.(spec.palette);
+  }
+  const fn = actions[spec.action];
+  return typeof fn === 'function' ? () => fn() : () => {};
+}
+
 export function buildSlashDefinitions(actions) {
-  return [
-    { cmd: '/new', desc: '新建 Web 会话', run: actions.newSession },
-    {
-      cmd: '/wish',
-      desc: '破界许愿模式 (/wish 愿望或目标文件)',
-      run: actions.startWish,
-    },
-    {
-      cmd: '/btw',
-      desc: '只读旁路快问 (/btw 问题，不打断主任务)',
-      run: actions.startBtw,
-    },
-    {
-      cmd: '/sessions',
-      desc: '浏览并切换会话',
-      run: actions.openSessions,
-    },
-    {
-      cmd: '/files',
-      desc: '搜索工作区文件 (⌘P)',
-      run: () => actions.openPalette('files'),
-    },
-    {
-      cmd: '/search',
-      desc: '全局搜索消息与工具输出',
-      run: () => actions.openPalette('search'),
-    },
-    {
-      cmd: '/theme',
-      desc: '切换主题 (/theme amber)',
-      run: () => actions.openPalette('theme'),
-    },
-    {
-      cmd: '/agent',
-      desc: '指定分身 (/agent coder)',
-      run: () => actions.openPalette('agent'),
-    },
-    {
-      cmd: '/ws',
-      desc: '设置目标仓库 (/ws nika-bot)',
-      run: actions.focusWorkspace,
-    },
-    {
-      cmd: '/model',
-      desc: '切换当前分身模型 (/model k28)',
-      run: () => actions.openPalette('model'),
-    },
-    {
-      cmd: '/archive',
-      desc: '归档当前会话',
-      run: actions.archiveCurrent,
-    },
-    { cmd: '/stop', desc: '停止当前运行任务', run: actions.stopCurrent },
-    {
-      cmd: '/compact',
-      desc: '整理当前分身上下文（释放窗口）',
-      run: actions.compactContext,
-    },
-    { cmd: '/dashboard', desc: '打开看板 (盯盘 · 分身 · 记忆)', run: actions.openDashboard },
-    { cmd: '/help', desc: '查看可用命令', run: actions.showHelp },
-  ];
+  return SLASH_COMMAND_IDS.map((id) => {
+    const spec = COMMAND_CATALOG[id];
+    return {
+      cmd: spec.cmd,
+      desc: spec.slashDesc,
+      run: bindCommandAction(spec, actions, { slash: true }),
+    };
+  });
 }
 
 export function buildRootCommands(getContext, actions) {
   const ctx = getContext();
-  const archLabel = ctx.showArchived ? '隐藏已归档会话' : '显示已归档会话';
-  return [
-    { section: '命令', label: '新建会话', hint: '/new', run: actions.newSession },
-    {
-      section: '命令',
-      label: '全局搜索消息内容…',
-      hint: '全文 / 工具输出',
-      run: () => actions.openPalette('search'),
-    },
-    { label: '切换计划模式', hint: '/plan', run: actions.togglePlanMode },
-    { label: '打开看板', hint: '/dashboard', run: actions.openDashboard },
-    {
-      label: '整理当前分身上下文',
-      hint: '/compact',
-      run: actions.compactContext,
-    },
-    { label: '许愿模式', hint: '/wish', run: actions.startWish },
-    {
-      label: '浏览全部会话', hint: '/sessions',
-      run: () => actions.openPalette('sessions'),
-    },
-    {
-      label: '查找工作区文件', hint: '⌘P',
-      run: () => actions.openPalette('files'),
-    },
-    {
-      label: '切换界面主题', hint: ctx.theme,
-      run: () => actions.openPalette('theme'),
-    },
-    {
-      label: '指定执行分身', hint: ctx.specialist,
-      run: () => actions.openPalette('agent'),
-    },
-    {
-      label: '设置目标代码仓', hint: ctx.workspace || '本地',
-      run: actions.focusWorkspace,
-    },
-    {
-      label: '切换当前分身模型', hint: '/model',
-      run: () => actions.openPalette('model'),
-    },
-    {
-      label: '按来源筛选会话', hint: ctx.sourceFilter || '全部',
-      run: () => actions.openPalette('source'),
-    },
-    { label: archLabel, hint: '归档', run: actions.toggleArchived },
-    { label: '归档当前会话', hint: '/archive', run: actions.archiveCurrent },
-    { label: '退出登录', hint: '', run: actions.doLogout },
-  ];
+  return ROOT_COMMAND_IDS.map((id) => {
+    const spec = COMMAND_CATALOG[id];
+    const item = {
+      label:
+        typeof spec.rootLabel === 'function'
+          ? spec.rootLabel(ctx)
+          : spec.rootLabel,
+      hint:
+        typeof spec.rootHint === 'function'
+          ? spec.rootHint(ctx)
+          : spec.rootHint,
+      run: bindCommandAction(spec, actions),
+    };
+    if (spec.rootSection) {
+      item.section = spec.rootSection;
+    }
+    return item;
+  });
 }
 
 export function buildModelPaletteItems(
