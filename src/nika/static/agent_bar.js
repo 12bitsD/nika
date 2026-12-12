@@ -52,6 +52,7 @@ export class AgentBar {
     this.switchSeq = 0;
     this.eventSeq = 0;
     this.lifecycleSeq = 0;
+    this.agentsReqSeq = 0;
     this.renderedSig = null;
     this.buttons = new Map();
   }
@@ -65,6 +66,7 @@ export class AgentBar {
     this.focus = 'main';
     this.switchSeq = 0;
     this.lifecycleSeq = 0;
+    this.agentsReqSeq += 1;
     this.buttons.clear();
     this.render();
   }
