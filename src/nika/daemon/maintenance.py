@@ -102,6 +102,7 @@ class _ServeMaintenance:
                     self._attachments,
                     retention_days=cfg.runtime.archive_purge_retention_days,
                 )
+                await self._ledger.cleanup_outbox_history()
                 self._last_housekeeping_at = current
             if self._dreaming is not None:
                 await self._poll_dreaming(current)

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -44,11 +46,13 @@ from .feishu import (
     CardState,
     CardSyncPort,
     FeishuTransport,
+    IdempotentCardTransport,
     OutboundMediaTransport,
     PreviewProgressBridge,
 )
 from .ledger_records import (
     APPROVAL_SCOPES,
+    OutboxRecord,
     SettlePolicy,
     TaskRecord,
 )
@@ -89,6 +93,7 @@ class SchedulerDeps:
     clock: Callable[[], float] = time.monotonic
     provider_resolver: Callable[[str], ModelProvider] | None = None
     on_feishu_card_created: Callable[[str, str], None] | None = None
+    on_outbox_retry: Callable[[], None] | None = None
     feishu_card_sync: CardSyncPort | None = None
     attachments: AttachmentStore | None = None
     outbound_roots: Sequence[Path] = ()
@@ -194,10 +199,15 @@ class TaskDeliveryOwner:
         task: TaskRecord,
         deps: SchedulerDeps,
         bridge: PreviewProgressBridge | UnifiedPreviewBridge | None = None,
+        *,
+        offline: bool = False,
     ) -> None:
         self._task = task
         self._deps = deps
         self._bridge = bridge
+        self._offline = offline
+        self._final_message_id = ""
+        self._outbox_kind = "final"
         self._attachment_labels: list[str] = []
 
     async def _trace_assets(self, session_id: str) -> tuple[str, ...]:
@@ -220,16 +230,45 @@ class TaskDeliveryOwner:
         )
 
     async def _send_feishu_media(
-        self, target: ReplyTarget, path: Path, data: bytes, mime: str
+        self,
+        target: ReplyTarget,
+        path: Path,
+        data: bytes,
+        mime: str,
+        *,
+        attachment_id: str = "",
     ) -> None:
+        if self._offline:
+            return
         tx = self._deps.feishu_transport
         if not isinstance(tx, OutboundMediaTransport):
             return
         dest = _reply_dest(target)
-        if is_native_feishu_image(path.name, mime):
-            await tx.send_image(dest, data, path.name)
-        else:
-            await tx.send_file(dest, data, path.name, mime)
+        digest = hashlib.sha256(data).hexdigest()[:16]
+        msg_id = self._final_message_id or "pending"
+        meta_json = json.dumps(
+            {
+                "attachment_id": attachment_id,
+                "filename": path.name,
+                "mime": mime,
+            },
+            ensure_ascii=False,
+        )
+
+        async def _send_one(_key: str) -> str:
+            if is_native_feishu_image(path.name, mime):
+                return await tx.send_image(dest, data, path.name)
+            return await tx.send_file(dest, data, path.name, mime)
+
+        media_key = f"feishu_media:{self._task.task_id}:{msg_id}:{digest}"
+        await self._send_via_outbox(
+            self._task,
+            idempotency_key=media_key,
+            target=target,
+            chunk_index=-1,
+            text=meta_json,
+            send_fn=_send_one,
+        )
 
     async def _publish_outbound(self, task: TaskRecord, text: str) -> str:
         store = self._deps.attachments
@@ -281,7 +320,13 @@ class TaskDeliveryOwner:
             )
             if is_card and target is not None:
                 try:
-                    await self._send_feishu_media(target, path, data, mime)
+                    await self._send_feishu_media(
+                        target,
+                        path,
+                        data,
+                        mime,
+                        attachment_id=ref.attachment_id,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Outbound Feishu media failed for %s: %s", path, exc
@@ -318,6 +363,8 @@ class TaskDeliveryOwner:
             if task.report_status == ReportStatus.NEED_DECISION
             else "final"
         )
+        if await self._deps.ledger.has_output_event(task.task_id, ev_kind):
+            return
         brief = ApprovalBrief()
         if ev_kind == "need_decision":
             brief = live_approval or await build_approval_brief(
@@ -432,25 +479,37 @@ class TaskDeliveryOwner:
             and task.report_status == ReportStatus.HANDOFF
             and task.handoff_target
         ):
-            await self._send_external(
-                task, f"↪ 转交 `{task.handoff_target}`：{text}", alert_reason
-            )
+            try:
+                await self._send_external(
+                    task,
+                    f"↪ 转交 `{task.handoff_target}`：{text}",
+                    alert_reason,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Handoff external delivery deferred for %s: %s",
+                    task.task_id,
+                    exc,
+                )
         elif not handed_over:
             web_text = text
             external_ok = True
             try:
                 await self._send_external(task, text, alert_reason)
             except Exception as exc:  # noqa: BLE001
-                if not _is_watch_delivery(task):
+                if (
+                    task.reply_target is not None
+                    and task.reply_target.kind == ReplyKind.POCKET_CALLBACK
+                ):
                     raise
                 external_ok = False
                 logger.warning(
-                    "Watch Feishu delivery failed for %s, "
-                    "falling back to Web: %s",
+                    "External delivery deferred to outbox for %s: %s",
                     task.task_id,
                     exc,
                 )
-                web_text = f"{text}\n\n（飞书推送暂时失败，请在此查看）"
+                if _is_watch_delivery(task):
+                    web_text = f"{text}\n\n（飞书推送暂时失败，请在此查看）"
             await self._emit_final_event(
                 task,
                 message,
@@ -485,8 +544,29 @@ class TaskDeliveryOwner:
         latest = await self._deps.ledger.get_task(self._task.task_id)
         if latest is None:
             raise LookupError(f"Task missing on delivery: {self._task.task_id}")
-        if latest.stop_reason or latest.status in TASK_TERMINAL_STATUSES:
+        if latest.final_message_id == message.final_message_id:
             return
+        settled_owner = (
+            await self._deps.ledger.find_task_by_final_message(
+                latest.session_id, message.final_message_id
+            )
+        )
+        if (
+            settled_owner is not None
+            and settled_owner.task_id != latest.task_id
+        ):
+            return
+        if latest.stop_reason:
+            await self._deps.ledger.supersede_outbox_for_task(latest.task_id)
+            return
+        if latest.status in TASK_TERMINAL_STATUSES:
+            return
+        self._final_message_id = message.final_message_id
+        self._outbox_kind = (
+            "need_decision"
+            if latest.report_status == ReportStatus.NEED_DECISION
+            else "final"
+        )
         waiting_approval_json = ""
         live_approval: ApprovalBrief | None = None
         if latest.report_status == ReportStatus.NEED_DECISION:
@@ -537,6 +617,33 @@ class TaskDeliveryOwner:
         self._deps.runtime.pop_wiki_receipts(latest.session_id)
         self._deps.runtime.pop_cloud_locked(latest.session_id)
 
+    async def notify_native_approval(self, brief: ApprovalBrief) -> None:
+        """Emit and send recovered native approval without settling."""
+        self._outbox_kind = "need_decision"
+        self._final_message_id = f"approval:{self._task.task_id}"
+        text = f"{brief.render_markdown()}\n\n请选择批准或拒绝后继续。"
+        if self._deps.event_bus is not None and not (
+            await self._deps.ledger.has_output_event(
+                self._task.task_id, "need_decision"
+            )
+        ):
+            await self._deps.event_bus.emit(
+                thread_key=self._task.thread_key,
+                task_id=self._task.task_id,
+                session_id=self._task.session_id,
+                specialist=str(self._task.specialist),
+                kind="need_decision",
+                payload={
+                    "text": text,
+                    "final_message_id": "",
+                    "alert_reason": "need_decision",
+                    "approval_id": self._task.task_id,
+                    "approval_brief": brief.as_payload(),
+                },
+            )
+        if self._task.kind != TaskKind.CONSULT:
+            await self._send_external(self._task, text, "need_decision")
+
     async def notify_failure(self, error: str) -> None:
         """Emit and deliver a terminal failure without settling the task."""
         from .error_view import humanize_error, is_cancellation
@@ -549,7 +656,14 @@ class TaskDeliveryOwner:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Flush before error notice failed: %s", exc)
         text, safe_detail = humanize_error(error)
-        if self._deps.event_bus is not None:
+        self._outbox_kind = "error"
+        err_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+        self._final_message_id = f"error:{err_hash}"
+        if self._deps.event_bus is not None and not (
+            await self._deps.ledger.has_output_event(
+                self._task.task_id, "error"
+            )
+        ):
             try:
                 await self._deps.event_bus.emit(
                     thread_key=self._task.thread_key,
@@ -567,7 +681,7 @@ class TaskDeliveryOwner:
                 logger.warning("Failed to emit task error event: %s", exc)
         if self._task.kind != TaskKind.CONSULT:
             await self._send_external(self._task, text, "failed", failure=True)
-            if _is_feishu_target(self._task.reply_target):
+            if not self._offline and _is_feishu_target(self._task.reply_target):
                 await self._deps.ledger.mark_thread_read_current(
                     self._task.thread_key
                 )
@@ -631,6 +745,116 @@ class TaskDeliveryOwner:
         )
         return "\n".join(kept).strip(), footer
 
+    async def _ensure_chunk_intents(
+        self,
+        task: TaskRecord,
+        target: ReplyTarget,
+        chunks: Sequence[str],
+        msg_id: str,
+        *,
+        footer: str = "",
+    ) -> list[OutboxRecord]:
+        """Persist every chunk intent before the first network send."""
+        return [
+            await self._deps.ledger.ensure_outbox_intent(
+                thread_key=task.thread_key,
+                task_id=task.task_id,
+                kind=self._outbox_kind,
+                idempotency_key=f"feishu:{task.task_id}:{msg_id}:{idx}",
+                reply_target=target,
+                chunk_index=idx,
+                text=chunk,
+                footer=footer if idx == 0 else "",
+            )
+            for idx, chunk in enumerate(chunks)
+        ]
+
+    async def _send_via_outbox(
+        self,
+        task: TaskRecord,
+        *,
+        idempotency_key: str,
+        target: ReplyTarget | None,
+        chunk_index: int,
+        text: str,
+        alert_reason: str = "",
+        send_fn: Callable[[str], Awaitable[str]],
+        intent: OutboxRecord | None = None,
+    ) -> str:
+        """Persist outbound intent first, send once, and record transport id."""
+        if target is None or target.kind == ReplyKind.WEB_ONLY:
+            return ""
+        rec = intent or await self._deps.ledger.ensure_outbox_intent(
+            thread_key=task.thread_key,
+            task_id=task.task_id,
+            kind=self._outbox_kind,
+            idempotency_key=idempotency_key,
+            reply_target=target,
+            chunk_index=chunk_index,
+            text=text,
+            alert_reason=alert_reason,
+        )
+        if rec.status == "superseded":
+            return rec.external_id
+        if rec.status in ("sent", "acked"):
+            if (
+                chunk_index == 0
+                and rec.external_id
+                and target.kind == ReplyKind.FEISHU_CARD
+            ):
+                await self._deps.ledger.set_live_card_id(
+                    task.task_id, rec.external_id
+                )
+            return rec.external_id
+        if self._offline:
+            return ""
+        claim = await self._deps.ledger.claim_outbox_intent(rec.outbox_id)
+        if not claim:
+            fresh = await self._deps.ledger.get_outbox_intent(
+                rec.idempotency_key
+            )
+            if fresh is not None and fresh.status in (
+                "sent",
+                "acked",
+                "superseded",
+            ):
+                if (
+                    chunk_index == 0
+                    and fresh.external_id
+                    and target.kind == ReplyKind.FEISHU_CARD
+                ):
+                    await self._deps.ledger.set_live_card_id(
+                        task.task_id, fresh.external_id
+                    )
+                return fresh.external_id
+            return ""
+        try:
+            ext_id = await send_fn(rec.idempotency_key)
+        except Exception as exc:
+            await self._deps.ledger.mark_outbox_attempt_failed(
+                rec.outbox_id, str(exc), claim=claim
+            )
+            if self._deps.on_outbox_retry is not None:
+                self._deps.on_outbox_retry()
+            raise
+        except BaseException:
+            await asyncio.shield(
+                self._deps.ledger.release_outbox_claim(
+                    rec.outbox_id, claim=claim
+                )
+            )
+            raise
+        await self._deps.ledger.mark_outbox_sent(
+            rec.outbox_id, external_id=ext_id or "", claim=claim
+        )
+        if (
+            chunk_index == 0
+            and ext_id
+            and target.kind == ReplyKind.FEISHU_CARD
+        ):
+            await self._deps.ledger.set_live_card_id(task.task_id, ext_id)
+        return ext_id
+
     async def _send_card_dest(
         self,
         dest: str,
@@ -639,10 +863,40 @@ class TaskDeliveryOwner:
         state: str,
         approval_id: str,
         footer: str,
-    ) -> None:
-        if isinstance(self._deps.feishu_transport, ActionCardTransport):
-            await self._deps.feishu_transport.send_action_card(
+        *,
+        idempotency_key: str = "",
+    ) -> str:
+        tx = self._deps.feishu_transport
+        meta = CardMeta(
+            thread_key=task.thread_key,
+            state=state,
+            approval_id=approval_id,
+            footer=footer,
+        )
+        if idempotency_key and isinstance(tx, IdempotentCardTransport):
+            return await tx.send_card_idempotent(
                 dest,
+                chunk,
+                idempotency_key=idempotency_key,
+                meta=meta,
+            )
+        if isinstance(tx, ActionCardTransport):
+            return await tx.send_action_card(dest, chunk, meta=meta)
+        return await tx.send_card(dest, chunk)
+
+    async def _patch_card_dest(
+        self,
+        card_id: str,
+        chunk: str,
+        task: TaskRecord,
+        state: str,
+        approval_id: str,
+        footer: str,
+    ) -> str:
+        tx = self._deps.feishu_transport
+        if isinstance(tx, ActionCardTransport):
+            await tx.patch_action_card(
+                card_id,
                 chunk,
                 meta=CardMeta(
                     thread_key=task.thread_key,
@@ -652,7 +906,8 @@ class TaskDeliveryOwner:
                 ),
             )
         else:
-            await self._deps.feishu_transport.send_card(dest, chunk)
+            await tx.patch_card(card_id, chunk)
+        return card_id
 
     async def _deliver_via_bridge(
         self,
@@ -668,12 +923,56 @@ class TaskDeliveryOwner:
         if not bridge.can_finalize():
             await bridge.card.emit_progress(f"✓ [{task.specialist}] {state}")
             return
-        await bridge.card.finalize(
-            chunks[0], state=state, approval_id=approval_id, footer=footer
+        msg_id = self._final_message_id or "error"
+
+        async def _finalize_first(_key: str) -> str:
+            await bridge.card.finalize(
+                chunks[0],
+                state=state,
+                approval_id=approval_id,
+                footer=head_footer,
+            )
+            return str(bridge.card.card_id or "")
+
+        intents = await self._ensure_chunk_intents(
+            task, target, chunks, msg_id, footer=footer
         )
-        for extra in chunks[1:]:
-            await self._deps.feishu_transport.send_card(
-                target.channel_id, extra
+        head_footer = intents[0].footer or footer
+        first_key = intents[0].idempotency_key
+        if hasattr(bridge.card, "finalize_idempotency_key"):
+            bridge.card.finalize_idempotency_key = first_key
+        await self._send_via_outbox(
+            task,
+            idempotency_key=first_key,
+            target=target,
+            chunk_index=0,
+            text=chunks[0],
+            send_fn=_finalize_first,
+            intent=intents[0],
+        )
+        dest = _reply_dest(target)
+        for idx, extra in enumerate(chunks[1:], 1):
+            async def _send_extra(
+                key: str, chunk: str = extra
+            ) -> str:
+                return await self._send_card_dest(
+                    dest,
+                    chunk,
+                    task,
+                    CardState.FINAL,
+                    "",
+                    "",
+                    idempotency_key=key,
+                )
+
+            await self._send_via_outbox(
+                task,
+                idempotency_key=intents[idx].idempotency_key,
+                target=target,
+                chunk_index=idx,
+                text=extra,
+                send_fn=_send_extra,
+                intent=intents[idx],
             )
 
     async def _send_chunked_cards(
@@ -681,20 +980,60 @@ class TaskDeliveryOwner:
         dest: str,
         chunks: Sequence[str],
         task: TaskRecord,
+        target: ReplyTarget,
         *,
         state: str,
         approval_id: str,
         footer: str,
     ) -> None:
+        msg_id = self._final_message_id or "error"
+        intents = await self._ensure_chunk_intents(
+            task, target, chunks, msg_id, footer=footer
+        )
+        head_footer = intents[0].footer or footer
         for idx, chunk in enumerate(chunks):
             first = idx == 0
-            await self._send_card_dest(
-                dest,
-                chunk,
+            chunk_state = state if first else CardState.FINAL
+            chunk_approval = approval_id if first else ""
+            chunk_footer = head_footer if first else ""
+            card_id = (task.live_card_id or "") if first else ""
+
+            async def _send_one(
+                key: str,
+                *,
+                chunk: str = chunk,
+                c_state: str = chunk_state,
+                c_approval: str = chunk_approval,
+                c_footer: str = chunk_footer,
+                patch_id: str = card_id,
+            ) -> str:
+                if patch_id:
+                    return await self._patch_card_dest(
+                        patch_id,
+                        chunk,
+                        task,
+                        c_state,
+                        c_approval,
+                        c_footer,
+                    )
+                return await self._send_card_dest(
+                    dest,
+                    chunk,
+                    task,
+                    c_state,
+                    c_approval,
+                    c_footer,
+                    idempotency_key=key,
+                )
+
+            await self._send_via_outbox(
                 task,
-                state if first else CardState.FINAL,
-                approval_id if first else "",
-                footer if first else "",
+                idempotency_key=intents[idx].idempotency_key,
+                target=target,
+                chunk_index=idx,
+                text=chunk,
+                send_fn=_send_one,
+                intent=intents[idx],
             )
 
     async def _send_feishu_card(
@@ -735,6 +1074,7 @@ class TaskDeliveryOwner:
             _reply_dest(target),
             chunks,
             task,
+            target,
             state=state,
             approval_id=approval_id,
             footer=footer,
@@ -759,6 +1099,7 @@ class TaskDeliveryOwner:
         target = task.reply_target
         if target is None:
             return
+        msg_id = self._final_message_id or "error"
         if target.kind == ReplyKind.FEISHU_CARD:
             await self._send_feishu_card(task, target, text, failure=failure)
         elif target.kind == ReplyKind.FEISHU_COMMENT:
@@ -767,8 +1108,16 @@ class TaskDeliveryOwner:
                 raise ValueError(
                     f"Missing comment_id on FEISHU_COMMENT task {task.task_id}"
                 )
-            await self._deps.feishu_transport.reply_comment(
-                target.channel_id, cid, text
+            await self._send_via_outbox(
+                task,
+                idempotency_key=f"comment:{task.task_id}:{msg_id}",
+                target=target,
+                chunk_index=0,
+                text=text,
+                alert_reason=alert_reason,
+                send_fn=lambda _key: self._deps.feishu_transport.reply_comment(
+                    target.channel_id, cid, text
+                ),
             )
         elif target.kind == ReplyKind.POCKET_CALLBACK:
             if self._deps.pocket_callback_sender is None:
@@ -777,6 +1126,19 @@ class TaskDeliveryOwner:
                     task.task_id,
                 )
                 return
-            await self._deps.pocket_callback_sender(
-                PocketCallbackNotice(target, text, alert_reason)
+            async def _send_pocket(_key: str) -> str:
+                assert self._deps.pocket_callback_sender is not None
+                await self._deps.pocket_callback_sender(
+                    PocketCallbackNotice(target, text, alert_reason)
+                )
+                return ""
+
+            await self._send_via_outbox(
+                task,
+                idempotency_key=f"pocket:{task.task_id}:{msg_id}",
+                target=target,
+                chunk_index=0,
+                text=text,
+                alert_reason=alert_reason,
+                send_fn=_send_pocket,
             )
