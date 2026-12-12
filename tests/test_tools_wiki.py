@@ -1397,22 +1397,23 @@ async def test_deliver_retry_preserves_receipts_and_lock(
             dec.task.session_id, "📝 Wiki: work:a.md · rev 1"
         )
         rt.record_cloud_locked(dec.task.session_id)
-        owner = TaskDeliveryOwner(
-            dec.task,
-            SchedulerDeps(ledger, store, _EchoProvider(), rt, {}, tx),
-        )
-        with pytest.raises(RuntimeError, match="transient"):
-            await owner.deliver(
-                FinalMessage("fm_1", dec.task.session_id, 1, 1, "done")
-            )
-        assert rt.get_wiki_receipts(dec.task.session_id)
-        assert rt.is_cloud_locked(dec.task.session_id) is True
+        deps = SchedulerDeps(ledger, store, _EchoProvider(), rt, {}, tx)
+        owner = TaskDeliveryOwner(dec.task, deps)
         await owner.deliver(
             FinalMessage("fm_1", dec.task.session_id, 1, 1, "done")
         )
-        assert "rev 1" in tx.last_footer
+        pending = await ledger.list_pending_outbox()
+        assert len(pending) == 1 and pending[0].attempts == 1
+        assert "rev 1" in pending[0].footer
         assert rt.get_wiki_receipts(dec.task.session_id) == ()
         assert rt.is_cloud_locked(dec.task.session_id) is False
+        sched = NikaScheduler(deps)
+        try:
+            await sched.recover()
+        finally:
+            await sched.close()
+        assert await ledger.list_pending_outbox() == ()
+        assert "rev 1" in tx.last_footer
     finally:
         store.close()
         await ledger.close()

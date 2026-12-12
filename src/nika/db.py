@@ -78,6 +78,9 @@ from .ledger_records import (
     IngressDecision as IngressDecision,
 )
 from .ledger_records import (
+    OutboxRecord as OutboxRecord,
+)
+from .ledger_records import (
     ScheduleRecord as ScheduleRecord,
 )
 from .ledger_records import (
@@ -111,6 +114,7 @@ from .ledger_records import (
     _approval_scope_from_text,
     _decode_target,
     _encode_target,
+    _row_to_outbox,
     _row_to_output,
     _row_to_task,
     _row_to_thread,
@@ -182,9 +186,15 @@ _ROUTE_DECISION_OR_BLOCKED = TASK_WAITING_APPROVAL_STATUSES | {
     TaskStatus.BLOCKED
 }
 _ROUTE_DECISION_OR_BLOCKED_IN = _task_status_in(_ROUTE_DECISION_OR_BLOCKED)
-# 3. Detached children still wake main on done / need_decision / blocked.
+# 3. Detached children still wake main on terminal / interrupted outcomes.
 _DETACHED_WAKE_STATUSES = frozenset(
-    {TaskStatus.DONE, TaskStatus.NEED_DECISION, TaskStatus.BLOCKED}
+    {
+        TaskStatus.DONE,
+        TaskStatus.NEED_DECISION,
+        TaskStatus.BLOCKED,
+        TaskStatus.INTERRUPTED,
+        TaskStatus.FAILED,
+    }
 )
 _DETACHED_WAKE_STATUS_IN = _task_status_in(_DETACHED_WAKE_STATUSES)
 
@@ -238,6 +248,7 @@ _TASKS_TABLE_BODY = """(
     handoff_target    TEXT NOT NULL DEFAULT '',
     async_wait        INTEGER NOT NULL DEFAULT 0,
     reply_delivered_at TEXT,
+    reply_claimed_at TEXT,
     watch_id        TEXT,
     plan_taint      INTEGER NOT NULL DEFAULT 0,
     plan_json       TEXT NOT NULL DEFAULT '',
@@ -265,6 +276,37 @@ _THREAD_GROUP_INDEXES_SQL = (
     "CREATE INDEX IF NOT EXISTS threads_active_updated_idx "
     "ON threads(updated_at DESC) WHERE purged_at IS NULL",
 )
+
+_OUTBOX_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS delivery_outbox (
+    outbox_id           TEXT PRIMARY KEY,
+    thread_key          TEXT NOT NULL,
+    task_id             TEXT,
+    kind                TEXT NOT NULL CHECK (
+                        kind IN ('final', 'need_decision', 'error')),
+    idempotency_key     TEXT NOT NULL UNIQUE,
+    reply_target_json   TEXT,
+    chunk_index         INTEGER NOT NULL DEFAULT 0,
+    text                TEXT NOT NULL,
+    footer              TEXT NOT NULL DEFAULT '',
+    approval_brief_json TEXT NOT NULL DEFAULT '',
+    alert_reason        TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'pending' CHECK (
+                        status IN (
+                            'pending', 'sent', 'acked', 'superseded'
+                        )),
+    attempts            INTEGER NOT NULL DEFAULT 0,
+    last_error          TEXT NOT NULL DEFAULT '',
+    external_id         TEXT NOT NULL DEFAULT '',
+    sent_at             TEXT NOT NULL DEFAULT '',
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_outbox_status
+    ON delivery_outbox (status, created_at);
+CREATE INDEX IF NOT EXISTS idx_delivery_outbox_task
+    ON delivery_outbox (task_id, status);
+"""
 
 SCHEMA_SQL = f"""
 {_THREAD_GROUPS_TABLE_SQL}
@@ -344,6 +386,11 @@ CREATE INDEX IF NOT EXISTS tasks_async_unwoken_idx
     ON tasks(updated_at DESC)
     WHERE async_wait = 1 AND kind = 'dispatch'
     AND reply_delivered_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_peer_reply_call_idx
+    ON tasks (parent_task_id, origin_call_id)
+    WHERE origin_call_id LIKE 'peer_reply_%';
+
+{_OUTBOX_TABLE_SQL}
 
 {SEARCH_SCHEMA_SQL}
 
@@ -1273,6 +1320,63 @@ class NikaLedger:
                 "waiting_approval_json TEXT NOT NULL DEFAULT ''"
             )
 
+    def _migrate_v17_locked(self) -> None:
+        task_cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(tasks)")
+        }
+        if "reply_claimed_at" not in task_cols:
+            self._conn.execute(
+                "ALTER TABLE tasks ADD COLUMN reply_claimed_at TEXT"
+            )
+        outbox_cols = {
+            str(row["name"])
+            for row in self._conn.execute(
+                "PRAGMA table_info(delivery_outbox)"
+            )
+        }
+        if outbox_cols and "external_id" not in outbox_cols:
+            self._conn.execute(
+                "ALTER TABLE delivery_outbox ADD COLUMN "
+                "external_id TEXT NOT NULL DEFAULT ''"
+            )
+        if outbox_cols and "footer" not in outbox_cols:
+            self._conn.execute(
+                "ALTER TABLE delivery_outbox ADD COLUMN "
+                "footer TEXT NOT NULL DEFAULT ''"
+            )
+        for stmt in _OUTBOX_TABLE_SQL.strip().split(";"):
+            if stmt.strip():
+                self._conn.execute(stmt)
+        self._dedupe_peer_reply_wakes_locked()
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS tasks_peer_reply_call_idx "
+            "ON tasks (parent_task_id, origin_call_id) "
+            "WHERE origin_call_id LIKE 'peer_reply_%'"
+        )
+
+    def _dedupe_peer_reply_wakes_locked(self) -> None:
+        dupes = self._conn.execute(
+            "SELECT parent_task_id, origin_call_id FROM tasks "
+            "WHERE origin_call_id LIKE 'peer_reply_%' "
+            "GROUP BY parent_task_id, origin_call_id HAVING COUNT(*) > 1"
+        ).fetchall()
+        for row in dupes:
+            pid = row["parent_task_id"]
+            cid = row["origin_call_id"]
+            self._conn.execute(
+                "UPDATE tasks SET origin_call_id = '' "
+                "WHERE parent_task_id IS ? AND origin_call_id = ? "
+                "AND rowid NOT IN ("
+                "  SELECT rowid FROM tasks "
+                "  WHERE parent_task_id IS ? AND origin_call_id = ? "
+                "  ORDER BY CASE WHEN status IN "
+                "  ('queued', 'running', 'need_decision') THEN 0 ELSE 1 END, "
+                "  rowid DESC LIMIT 1"
+                ")",
+                (pid, cid, pid, cid),
+            )
+
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
@@ -1319,6 +1423,8 @@ class NikaLedger:
             self._migrate_v15_locked()
         if version < 16:
             self._migrate_v16_locked()
+        if version < 17:
+            self._migrate_v17_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -1342,6 +1448,8 @@ class NikaLedger:
             self._migrate_v15_locked()
         if version < 16:
             self._migrate_v16_locked()
+        if version < 17:
+            self._migrate_v17_locked()
         if version < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -2061,6 +2169,12 @@ class NikaLedger:
                 if decision == "revise":
                     result["decision"] = "revise"
                 result["task_id"] = created.task_id
+            conn.execute(
+                "UPDATE delivery_outbox SET status = 'superseded', "
+                "updated_at = ? WHERE task_id = ? "
+                "AND kind = 'need_decision' AND status = 'pending'",
+                (now, approval_task_id),
+            )
             receipt_tid = (
                 created.task_id if created is not None else approval_task_id
             )
@@ -2447,6 +2561,90 @@ class NikaLedger:
                 specialist=str(spec.specialist),
             )
             return self._insert_task_locked(spec, now, session_id=sid)
+
+        return await self._run_write(_create)
+
+    async def create_async_reply_wake(
+        self, spec: ChildTaskSpec
+    ) -> TaskRecord | None:
+        """Create or requeue peer_reply wake and mark child delivered."""
+
+        def _create(conn: sqlite3.Connection) -> TaskRecord | None:
+            child = conn.execute(
+                "SELECT * FROM tasks WHERE task_id = ?",
+                (spec.parent_task_id,),
+            ).fetchone()
+            if child is None or str(child["stop_reason"] or ""):
+                return None
+            latest_main = conn.execute(
+                "SELECT stop_reason FROM tasks WHERE thread_key = ? "
+                "AND kind != 'consult' AND specialist = ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (spec.thread_key, str(SpecialistId.MAIN.value)),
+            ).fetchone()
+            if latest_main is not None and str(
+                latest_main["stop_reason"] or ""
+            ):
+                return None
+            now = utc_now()
+            stale_claim = (
+                datetime.now(UTC) - timedelta(seconds=60)
+            ).isoformat()
+            claimed = str(child["reply_claimed_at"] or "")
+            if child["reply_delivered_at"] is not None or (
+                claimed and claimed >= stale_claim
+            ):
+                return None
+            found = conn.execute(
+                "SELECT * FROM tasks WHERE parent_task_id = ? "
+                "AND origin_call_id = ?",
+                (spec.parent_task_id, spec.origin_call_id),
+            ).fetchone()
+            if found is not None:
+                status = str(found["status"])
+                if str(found["stop_reason"] or "") or status in (
+                    "running",
+                    "done",
+                    "need_decision",
+                    "blocked",
+                ):
+                    return None
+                if status == "queued":
+                    conn.execute(
+                        "UPDATE tasks SET reply_delivered_at = ?, "
+                        "reply_claimed_at = NULL WHERE task_id = ? "
+                        "AND reply_delivered_at IS NULL",
+                        (now, spec.parent_task_id),
+                    )
+                    return None
+                if status in ("interrupted", "failed"):
+                    conn.execute(
+                        "UPDATE tasks SET status = 'queued', "
+                        "waiting_approval_json = '', updated_at = ? "
+                        "WHERE task_id = ?",
+                        (now, str(found["task_id"])),
+                    )
+                    conn.execute(
+                        "UPDATE tasks SET reply_delivered_at = ?, "
+                        "reply_claimed_at = NULL WHERE task_id = ? "
+                        "AND reply_delivered_at IS NULL",
+                        (now, spec.parent_task_id),
+                    )
+                    return self._require_task_locked(str(found["task_id"]))
+                return None
+            sid = self._resident_session_id_locked(
+                conn,
+                thread_key=spec.thread_key,
+                specialist=str(spec.specialist),
+            )
+            created = self._insert_task_locked(spec, now, session_id=sid)
+            conn.execute(
+                "UPDATE tasks SET reply_delivered_at = ?, "
+                "reply_claimed_at = NULL WHERE task_id = ? "
+                "AND reply_delivered_at IS NULL",
+                (now, spec.parent_task_id),
+            )
+            return created
 
         return await self._run_write(_create)
 
@@ -3364,6 +3562,12 @@ class NikaLedger:
                     "WHERE active_task_id = ?",
                     (task_id, task_id, now, task_id),
                 )
+                if str(task.origin_call_id or "").startswith("peer_reply_"):
+                    conn.execute(
+                        "UPDATE tasks SET reply_delivered_at = NULL "
+                        "WHERE task_id = ? AND async_wait = 1",
+                        (task.parent_task_id,),
+                    )
             elif status in (
                 TaskStatus.DONE,
                 TaskStatus.FAILED,
@@ -3595,6 +3799,11 @@ class NikaLedger:
                 self._update_thread_on_settle_locked(task, next_status, now)
             if updated is None:
                 raise LookupError(f"Task not found: {task_id}")
+            conn.execute(
+                "UPDATE delivery_outbox SET status = 'acked', "
+                "updated_at = ? WHERE task_id = ? AND status = 'sent'",
+                (now, task_id),
+            )
             return _row_to_task(updated)
 
     def _settle_handoff_thread_locked(
@@ -6036,11 +6245,47 @@ class NikaLedger:
         """Record that an async child result was steered or queued to main."""
         return await self._run_write(
             lambda conn: conn.execute(
-                "UPDATE tasks SET reply_delivered_at = ? "
+                "UPDATE tasks SET reply_delivered_at = ?, "
+                "reply_claimed_at = NULL "
                 "WHERE task_id = ? AND reply_delivered_at IS NULL",
                 (utc_now(), task_id),
             ).rowcount
             > 0
+        )
+
+    async def claim_async_reply_delivery(self, task_id: str) -> bool:
+        """Atomically claim in-flight steer without marking delivered."""
+        stale_before = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET reply_claimed_at = ? "
+                "WHERE task_id = ? AND reply_delivered_at IS NULL "
+                "AND (reply_claimed_at IS NULL OR reply_claimed_at < ?) "
+                "AND stop_reason = '' AND async_wait = 1",
+                (utc_now(), task_id, stale_before),
+            ).rowcount
+            == 1
+        )
+
+    async def release_async_reply_claim(self, task_id: str) -> bool:
+        """Release an unconsumed steer claim so wake task can be queued."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET reply_claimed_at = NULL "
+                "WHERE task_id = ? AND reply_delivered_at IS NULL",
+                (task_id,),
+            ).rowcount
+            > 0
+        )
+
+    async def clear_stale_async_reply_claims(self) -> int:
+        """Clear in-flight steer claims left behind by a daemon crash."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET reply_claimed_at = NULL "
+                "WHERE reply_claimed_at IS NOT NULL "
+                "AND reply_delivered_at IS NULL"
+            ).rowcount
         )
 
     async def promote_dispatch_async(self, task_id: str) -> bool:
@@ -6066,11 +6311,14 @@ class NikaLedger:
             "WHERE c.async_wait = 1 AND c.kind = 'dispatch' "
             "AND c.reply_delivered_at IS NULL "
             "AND c.stop_reason = '' AND p.stop_reason = '' "
-            "AND p.specialist = 'main' AND p.status = 'done' "
+            "AND p.specialist = 'main' "
+            "AND p.status IN ('done', 'interrupted', 'need_decision') "
             f"AND c.status IN ({_DETACHED_WAKE_STATUS_IN}) "
             "AND NOT EXISTS ("
             "  SELECT 1 FROM tasks r WHERE r.parent_task_id = c.task_id "
             "  AND r.origin_call_id = 'peer_reply_' || c.task_id"
+            "  AND (r.status IN ('queued', 'running', 'done', "
+            "       'need_decision', 'blocked') OR r.stop_reason != '')"
             ") ORDER BY c.updated_at DESC LIMIT ?"
         )
 
@@ -6138,3 +6386,239 @@ class NikaLedger:
             f"({_TERMINAL_STATUS_IN}) "
             "ORDER BY created_at ASC"
         )
+
+    async def has_output_event(
+        self, task_id: str, kind: OutputEventKind
+    ) -> bool:
+        """Check whether an output event of kind was already emitted."""
+        row = await self._read_fast(
+            lambda conn: conn.execute(
+                "SELECT 1 FROM output_events "
+                "WHERE task_id = ? AND kind = ? LIMIT 1",
+                (task_id, kind),
+            ).fetchone()
+        )
+        return row is not None
+
+    async def find_task_by_final_message(
+        self, session_id: str, final_message_id: str
+    ) -> TaskRecord | None:
+        """Find the task that already settled final_message_id in session."""
+        if not final_message_id:
+            return None
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE session_id = ? "
+            "AND final_message_id = ? ORDER BY created_at ASC LIMIT 1",
+            (session_id, final_message_id),
+        )
+
+    async def has_accepted_input(
+        self, session_id: str, input_id: str
+    ) -> bool:
+        """Read-only check for nextloop INPUT_ACCEPTED(input_id)."""
+
+        def _query(conn: sqlite3.Connection) -> bool:
+            try:
+                row = conn.execute(
+                    "SELECT 1 FROM session_events "
+                    "WHERE session_id = ? "
+                    "AND event_type = 'input/accepted' "
+                    "AND json_extract(payload_json, '$.input_id') = ? "
+                    "LIMIT 1",
+                    (session_id, input_id),
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if "no such table: session_events" in str(exc):
+                    return False
+                raise
+            return row is not None
+
+        return await self._read_fast(_query)
+
+    async def has_pending_native_approval(self, session_id: str) -> bool:
+        """Fast read-only probe for unresolved nextloop APPROVAL_REQUESTED."""
+
+        def _query(conn: sqlite3.Connection) -> bool:
+            try:
+                row = conn.execute(
+                    "SELECT event_type FROM session_events "
+                    "WHERE session_id = ? AND event_type IN ("
+                    "'approval/requested', 'approval/granted', "
+                    "'approval/rejected', 'approval/cancelled') "
+                    "ORDER BY seq DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if "no such table: session_events" in str(exc):
+                    return False
+                raise
+            return (
+                row is not None
+                and str(row["event_type"]) == "approval/requested"
+            )
+
+        return await self._read_fast(_query)
+
+    async def ensure_outbox_intent(
+        self,
+        *,
+        thread_key: str,
+        task_id: str | None,
+        kind: str,
+        idempotency_key: str,
+        reply_target: ReplyTarget | None,
+        chunk_index: int = 0,
+        text: str,
+        footer: str = "",
+        approval_brief_json: str = "",
+        alert_reason: str = "",
+    ) -> OutboxRecord:
+        """Idempotently persist a pending outbound delivery intent."""
+
+        def _insert(conn: sqlite3.Connection) -> OutboxRecord:
+            now = utc_now()
+            conn.execute(
+                "INSERT INTO delivery_outbox ("
+                "outbox_id, thread_key, task_id, kind, idempotency_key, "
+                "reply_target_json, chunk_index, text, footer, "
+                "approval_brief_json, alert_reason, status, attempts, "
+                "last_error, external_id, sent_at, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "'pending', 0, '', '', '', ?, ?) "
+                "ON CONFLICT(idempotency_key) DO NOTHING",
+                (
+                    new_id("outbox"),
+                    thread_key,
+                    task_id,
+                    kind,
+                    idempotency_key,
+                    _encode_target(reply_target),
+                    chunk_index,
+                    text,
+                    footer,
+                    approval_brief_json,
+                    alert_reason,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM delivery_outbox WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if row is None:
+                raise LookupError(
+                    f"Outbox intent missing: {idempotency_key}"
+                )
+            return _row_to_outbox(row)
+
+        return await self._run_write(_insert)
+
+    async def mark_outbox_sent(
+        self,
+        outbox_id: str,
+        *,
+        external_id: str = "",
+        sent_at: str = "",
+    ) -> bool:
+        """Transition a pending outbox row to sent after transport ack."""
+
+        def _update(conn: sqlite3.Connection) -> bool:
+            now = utc_now()
+            return (
+                conn.execute(
+                    "UPDATE delivery_outbox SET status = 'sent', "
+                    "attempts = attempts + 1, last_error = '', "
+                    "external_id = CASE WHEN ? != '' THEN ? "
+                    "ELSE external_id END, "
+                    "sent_at = ?, updated_at = ? "
+                    "WHERE outbox_id = ? AND status = 'pending'",
+                    (
+                        external_id,
+                        external_id,
+                        sent_at or now,
+                        now,
+                        outbox_id,
+                    ),
+                ).rowcount
+                == 1
+            )
+
+        return await self._run_write(_update)
+
+    async def mark_outbox_attempt_failed(
+        self, outbox_id: str, error: str
+    ) -> bool:
+        """Record a failed send attempt while keeping the row pending."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE delivery_outbox SET attempts = attempts + 1, "
+                "last_error = ?, updated_at = ? "
+                "WHERE outbox_id = ? AND status = 'pending'",
+                (error[:1000], utc_now(), outbox_id),
+            ).rowcount
+            == 1
+        )
+
+    async def ack_sent_outbox_for_task(self, task_id: str) -> int:
+        """Mark sent outbox rows acked once their task is settled."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE delivery_outbox SET status = 'acked', "
+                "updated_at = ? WHERE task_id = ? AND status = 'sent'",
+                (utc_now(), task_id),
+            ).rowcount
+        )
+
+    async def supersede_outbox_for_task(
+        self, task_id: str, *, kind: str | None = None
+    ) -> int:
+        """Cancel pending outbox rows for a stopped or decided task."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE delivery_outbox SET status = 'superseded', "
+                "updated_at = ? WHERE task_id = ? AND status = 'pending' "
+                "AND (? IS NULL OR kind = ?)",
+                (utc_now(), task_id, kind, kind),
+            ).rowcount
+        )
+
+    async def supersede_outbox_row(self, outbox_id: str) -> bool:
+        """Cancel a single pending outbox row (e.g. orphaned task)."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE delivery_outbox SET status = 'superseded', "
+                "updated_at = ? WHERE outbox_id = ? AND status = 'pending'",
+                (utc_now(), outbox_id),
+            ).rowcount
+            == 1
+        )
+
+    async def has_outbox_intent(
+        self, task_id: str, *, kind: str | None = None
+    ) -> bool:
+        """Check whether an active outbox intent already exists for task."""
+        row = await self._read_fast(
+            lambda conn: conn.execute(
+                "SELECT 1 FROM delivery_outbox WHERE task_id = ? "
+                "AND (? IS NULL OR kind = ?) "
+                "AND status != 'superseded' LIMIT 1",
+                (task_id, kind, kind),
+            ).fetchone()
+        )
+        return row is not None
+
+    async def list_pending_outbox(
+        self, *, limit: int = 200
+    ) -> tuple[OutboxRecord, ...]:
+        """List pending outbound intents in creation order."""
+
+        def _read(conn: sqlite3.Connection) -> tuple[OutboxRecord, ...]:
+            rows = conn.execute(
+                "SELECT * FROM delivery_outbox WHERE status = 'pending' "
+                "ORDER BY created_at ASC, rowid ASC LIMIT ?",
+                (max(1, limit),),
+            ).fetchall()
+            return tuple(_row_to_outbox(row) for row in rows)
+
+        return await self._read_fast(_read)

@@ -956,7 +956,13 @@ def prepare_fork(
                         parent_task_id=(
                             task_map[str(parent_id)] if parent_id else None
                         ),
-                        origin_call_id=t["origin_call_id"],
+                        origin_call_id=(
+                            ""
+                            if str(t["origin_call_id"] or "").startswith(
+                                "peer_reply_"
+                            )
+                            else t["origin_call_id"]
+                        ),
                         kind=str(t["kind"]),
                         specialist=str(t["specialist"]),
                         depth=int(t["depth"]),

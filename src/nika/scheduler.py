@@ -67,9 +67,11 @@ from .contracts import (
     verify_nextloop_version,
 )
 from .delivery import (
+    PocketCallbackNotice,
     RecoverySummary,
     TaskDeliveryOwner,
     _decision_validation_error,
+    _reply_dest,
 )
 from .delivery import (
     SchedulerDeps as SchedulerDeps,
@@ -82,11 +84,19 @@ from .dispatch_view import (
 )
 from .error_view import redact_display_text
 from .events import UnifiedPreviewBridge
-from .feishu import LiveStatusCardSession, PreviewProgressBridge
+from .feishu import (
+    ActionCardTransport,
+    CardMeta,
+    CardState,
+    IdempotentCardTransport,
+    LiveStatusCardSession,
+    PreviewProgressBridge,
+)
 from .ledger_records import (
     STOP_REASON_USER,
     ChildTaskSpec,
     IngressAction,
+    OutboxRecord,
     TaskRecord,
     task_prompt_preview,
 )
@@ -415,6 +425,11 @@ class NikaScheduler:
         self._active_dispatches: dict[str, set[str]] = {}
         self._async_watchers: set[str] = set()
         self._search_index_task: asyncio.Task[None] | None = None
+        self._outbox_retry_task: asyncio.Task[None] | None = None
+        self._outbox_drain_lock = asyncio.Lock()
+        self._outbox_retry_initial_delay: float = 5.0
+        if self._deps.on_outbox_retry is None:
+            self._deps.on_outbox_retry = self._kick_outbox_retry
         self._register_orchestration_tools()
 
     def _kick_search_index(self) -> None:
@@ -434,6 +449,31 @@ class NikaScheduler:
                 await asyncio.sleep(0)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Turn-end search indexing failed: %s", exc)
+
+    def _kick_outbox_retry(self) -> None:
+        existing = self._outbox_retry_task
+        if existing is not None and not existing.done():
+            return
+        self._outbox_retry_task = asyncio.create_task(
+            self._outbox_retry_loop()
+        )
+
+    async def _outbox_retry_loop(self) -> None:
+        """Backoff-drain deferred outbound rows until empty, then exit."""
+        delay = self._outbox_retry_initial_delay
+        while True:
+            await asyncio.sleep(delay)
+            try:
+                await self._drain_pending_outbox()
+                pending = await self._deps.ledger.list_pending_outbox(limit=1)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Outbox retry tick failed: %s", exc)
+                pending = (None,)
+            if not pending:
+                return
+            delay = min(max(delay * 2, 0.05), 120.0)
 
     @property
     def active_tasks(self) -> tuple[asyncio.Task[None], ...]:
@@ -873,33 +913,47 @@ class NikaScheduler:
                 if isinstance(child.specialist, SpecialistId)
                 else SpecialistId(str(child.specialist))
             )
-            await self._restore_focus_after_dispatch(
-                parent, spec_id, settled=settled
-            )
-            if settled is None or settled.stop_reason or settled.status in (
+            if settled is None or settled.stop_reason:
+                return
+            if not settled.async_wait and settled.status in (
                 TaskStatus.FAILED,
                 TaskStatus.INTERRUPTED,
             ):
+                await self._restore_focus_after_dispatch(
+                    parent, spec_id, settled=settled
+                )
                 return
             fresh_parent = await self._deps.ledger.get_task(parent.task_id)
             if (
                 fresh_parent is None
                 or fresh_parent.stop_reason
-                or fresh_parent.status
-                in (TaskStatus.FAILED, TaskStatus.INTERRUPTED)
+                or fresh_parent.status == TaskStatus.FAILED
             ):
                 return
-            report = await format_child_report_with_receipt(
-                self._deps.store, spec_id, settled
-            )
-            prompt = (
-                f"[异步回包 | peer_reply_{child.task_id}]\n"
-                f"你之前通过 message_peer 发给 {spec_id.value} 的异步排队任务"
-                f"（task_id={child.task_id}，含 wait=False 或忙时自动降级）"
-                f"已完成：\n"
-                f"{report.content}\n"
-                "请验收后直接向牢大交付/汇总，或推进下一棒。"
-            )
+            if settled.status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
+                prompt = (
+                    f"[异步回包 | peer_reply_{child.task_id}]\n"
+                    f"你之前通过 message_peer 发给 {spec_id.value} "
+                    f"的异步子任务（task_id={child.task_id}）"
+                    f"因进程重启或执行异常中断（状态：{settled.status.value}），"
+                    "未产出最终结果。请按需重发该子任务，"
+                    "或直接向牢大说明当前进度与受阻原因。"
+                )
+            else:
+                await self._restore_focus_after_dispatch(
+                    parent, spec_id, settled=settled
+                )
+                report = await format_child_report_with_receipt(
+                    self._deps.store, spec_id, settled
+                )
+                prompt = (
+                    f"[异步回包 | peer_reply_{child.task_id}]\n"
+                    f"你之前通过 message_peer 发给 {spec_id.value} 的异步排队任务"
+                    f"（task_id={child.task_id}，含 wait=False 或忙时自动降级）"
+                    f"已完成：\n"
+                    f"{report.content}\n"
+                    "请验收后直接向牢大交付/汇总，或推进下一棒。"
+                )
             await self._deliver_async_reply(parent, child, prompt)
         finally:
             self._async_watchers.discard(child.task_id)
@@ -915,8 +969,7 @@ class NikaScheduler:
         if (
             fresh_parent is None
             or fresh_parent.stop_reason
-            or fresh_parent.status
-            in (TaskStatus.FAILED, TaskStatus.INTERRUPTED)
+            or fresh_parent.status == TaskStatus.FAILED
             or (fresh_child is not None and fresh_child.stop_reason)
         ):
             await self._deps.ledger.mark_async_reply_delivered(
@@ -931,7 +984,26 @@ class NikaScheduler:
                 child.task_id
             )
             return
-        if main_agent is not None:
+        existing_wake = await self._deps.ledger.get_child_by_call_id(
+            child.task_id, reply_id
+        )
+        requeue_wake = (
+            existing_wake is not None
+            and not existing_wake.stop_reason
+            and existing_wake.status
+            in (TaskStatus.INTERRUPTED, TaskStatus.FAILED)
+        )
+        if not requeue_wake:
+            candidate_sids = {fresh_parent.session_id}
+            if main_agent is not None:
+                candidate_sids.add(main_agent.session_id)
+            for sid in candidate_sids:
+                if await self._deps.ledger.has_accepted_input(sid, reply_id):
+                    await self._deps.ledger.mark_async_reply_delivered(
+                        child.task_id
+                    )
+                    return
+        if main_agent is not None and not requeue_wake:
             active = await self._deps.ledger.get_active_session_task(
                 main_agent.session_id
             )
@@ -940,15 +1012,34 @@ class NikaScheduler:
                 and not active.stop_reason
                 and active.status == TaskStatus.RUNNING
             ):
-                steered = await self._loop.steer(
-                    main_agent.session_id, prompt, input_id=reply_id
-                )
-                if steered:
-                    await self._deps.ledger.mark_async_reply_delivered(
+                claimed = (
+                    await self._deps.ledger.claim_async_reply_delivery(
                         child.task_id
                     )
+                )
+                if not claimed:
                     return
-        wake = await self._deps.ledger.create_card_agent_task_unstopped(
+                delivered = False
+                try:
+                    steered = await self._loop.steer(
+                        main_agent.session_id, prompt, input_id=reply_id
+                    )
+                    if steered:
+                        await asyncio.shield(
+                            self._deps.ledger.mark_async_reply_delivered(
+                                child.task_id
+                            )
+                        )
+                        delivered = True
+                        return
+                finally:
+                    if not delivered:
+                        await asyncio.shield(
+                            self._deps.ledger.release_async_reply_claim(
+                                child.task_id
+                            )
+                        )
+        wake = await self._deps.ledger.create_async_reply_wake(
             ChildTaskSpec(
                 parent_task_id=child.task_id,
                 origin_event_id=parent.origin_event_id or parent.task_id,
@@ -966,7 +1057,6 @@ class NikaScheduler:
                 ),
             )
         )
-        await self._deps.ledger.mark_async_reply_delivered(child.task_id)
         if wake is None:
             return
         await self._emit_task_started(wake)
@@ -1669,8 +1759,12 @@ class NikaScheduler:
         )
         if not started:
             return
-        if granted_scope and not self._deps.runtime.has_approval(
-            task.session_id, granted_scope
+        if (
+            granted_scope
+            and not granted_scope.startswith("native:")
+            and not self._deps.runtime.has_approval(
+                task.session_id, granted_scope
+            )
         ):
             self._deps.runtime.grant_approval(
                 task.session_id, granted_scope, uses=1
@@ -1818,6 +1912,30 @@ class NikaScheduler:
                 await start_fn()
             if await self._stopped_before_loop(task_id):
                 return self._pre_loop_cancelled(ctx.session_id)
+            latest = await self._deps.ledger.get_task(task_id)
+            grant = (latest.granted_approval_scope if latest else "") or ""
+            if grant.startswith("native:") or (
+                await self._deps.ledger.has_pending_native_approval(
+                    ctx.session_id
+                )
+            ):
+                from nextloop.events.approval import pending_approval
+
+                history = await self._deps.store.load_recovery(ctx.session_id)
+                request = pending_approval(history)
+                if request is not None:
+                    if grant == f"native:{request.approval_id}":
+                        return await self._loop.resume(
+                            replace(ctx, initial_input=""),
+                            decisions={
+                                item.operation_id: True
+                                for item in request.items
+                            },
+                            reject_all=False,
+                        )
+                    return await self._loop.resume(
+                        ctx, decisions=None, reject_all=True
+                    )
             return await self._loop.run(ctx)
         except asyncio.CancelledError:
             latest = await self._deps.ledger.get_task(task_id)
@@ -1948,7 +2066,9 @@ class NikaScheduler:
             )
         return None
 
-    async def _recover_running_task(self, task: TaskRecord) -> str:
+    async def _recover_running_task(
+        self, task: TaskRecord, *, online: bool = True
+    ) -> str:
         """Attempt nextloop redelivery for one interrupted RUNNING task."""
         card_bridge = (
             self._new_card_bridge(task, card_id=task.live_card_id)
@@ -1957,7 +2077,9 @@ class NikaScheduler:
         )
         bridge = self._with_event_bridge(task, card_bridge)
         try:
-            return await self._redeliver_running_task(task, bridge)
+            return await self._redeliver_running_task(
+                task, bridge, online=online
+            )
         finally:
             if bridge is not None:
                 await bridge.flush()
@@ -1967,15 +2089,20 @@ class NikaScheduler:
         self,
         task: TaskRecord,
         bridge: PreviewProgressBridge | UnifiedPreviewBridge | None,
+        *,
+        online: bool = True,
     ) -> str:
         if task.stop_reason:
             return "failed"
+        owner = TaskDeliveryOwner(
+            task, self._deps, bridge, offline=not online
+        )
         try:
             await self._await_compact_idle(task.session_id)
             outcome = await self._loop.recover(
                 task.session_id,
                 self._deps.store,
-                TaskDeliveryOwner(task, self._deps, bridge),
+                owner,
                 force=True,
             )
         except Exception:
@@ -1989,16 +2116,50 @@ class NikaScheduler:
             )
             return "failed"
         if outcome.delivered_final_ids:
-            return "redelivered"
+            return "redelivered" if online else "offline_deferred"
         if outcome.delivery_unknown_final_ids:
             await self._deps.ledger.set_task_status(
                 task.task_id, TaskStatus.BLOCKED
             )
             return "blocked"
-        await self._deps.ledger.set_task_status(
+        from nextloop.events.approval import pending_approval
+
+        history = await self._deps.store.load_recovery(task.session_id)
+        if pending_approval(history) is not None:
+            latest = await self._deps.ledger.get_task(task.task_id)
+            brief = await build_approval_brief(
+                latest or task, self._deps.store
+            )
+            snap = encode_waiting_approval(brief, requested_at=utc_now())
+            changed = await self._deps.ledger.set_task_status(
+                task.task_id,
+                TaskStatus.NEED_DECISION,
+                waiting_approval_json=snap,
+            )
+            if changed and online:
+                try:
+                    await owner.notify_native_approval(brief)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Native approval card deferred for %s: %s",
+                        task.task_id,
+                        exc,
+                    )
+            return "need_decision"
+        changed = await self._deps.ledger.set_task_status(
             task.task_id, TaskStatus.INTERRUPTED
         )
         self._release_prefix(task.session_id)
+        if (
+            changed
+            and online
+            and task.report_status == ReportStatus.NEED_DECISION
+        ):
+            await self._notify_task_failure(
+                task.task_id,
+                "审批请求在生成最终回复前被进程重启中断，请回复继续或重新发起。",
+                bridge,
+            )
         await self._emit_state_sync(
             thread_key=task.thread_key,
             task=task,
@@ -2007,6 +2168,233 @@ class NikaScheduler:
             detail={"resumable": True},
         )
         return "failed"
+
+    async def _recover_waiting_approval_task(
+        self, task: TaskRecord, *, online: bool
+    ) -> str:
+        """Redeliver pending FinalMessage or interrupt pre-final approval."""
+        from nextloop.events.approval import pending_approval
+        from nextloop.events.repair import pending_final_messages
+
+        if task.stop_reason:
+            return "failed"
+        events = await self._deps.store.load_recovery(task.session_id)
+        pending = pending_final_messages(events)
+        native_req = None if pending else pending_approval(events)
+        card_bridge = (
+            self._new_card_bridge(task, card_id=task.live_card_id)
+            if task.live_card_id
+            else None
+        )
+        bridge = self._with_event_bridge(task, card_bridge)
+        try:
+            if pending:
+                await self._await_compact_idle(task.session_id)
+                outcome = await self._loop.recover(
+                    task.session_id,
+                    self._deps.store,
+                    TaskDeliveryOwner(
+                        task, self._deps, bridge, offline=not online
+                    ),
+                    force=True,
+                )
+                if outcome.delivered_final_ids:
+                    return "redelivered" if online else "offline_deferred"
+                if outcome.delivery_unknown_final_ids:
+                    await self._deps.ledger.set_task_status(
+                        task.task_id, TaskStatus.BLOCKED
+                    )
+                    return "blocked"
+            has_nd_event = await self._deps.ledger.has_output_event(
+                task.task_id, "need_decision"
+            )
+            if native_req is not None:
+                has_outbox = await self._deps.ledger.has_outbox_intent(
+                    task.task_id, kind="need_decision"
+                )
+                if online and not (has_nd_event and has_outbox):
+                    brief = await build_approval_brief(task, self._deps.store)
+                    try:
+                        await TaskDeliveryOwner(
+                            task, self._deps, bridge
+                        ).notify_native_approval(brief)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Native approval card deferred for %s: %s",
+                            task.task_id,
+                            exc,
+                        )
+                return "need_decision"
+            if task.final_message_id or has_nd_event:
+                # Final message was already delivered/settled (e.g. by an
+                # earlier recover_offline run); leave approval intact and let
+                # _drain_pending_outbox flush any unsent outbound rows.
+                return "waiting"
+            changed = await self._deps.ledger.set_task_status(
+                task.task_id, TaskStatus.INTERRUPTED
+            )
+            if changed:
+                self._release_prefix(task.session_id)
+                if online:
+                    await self._notify_task_failure(
+                        task.task_id,
+                        "审批请求在生成最终回复前被进程重启中断，"
+                        "请回复继续或重新发起。",
+                        bridge,
+                    )
+                await self._emit_state_sync(
+                    thread_key=task.thread_key,
+                    task=task,
+                    state=StateSyncState.INTERRUPTED,
+                    source="system",
+                    detail={
+                        "resumable": True,
+                        "reason": "approval_before_final",
+                    },
+                )
+            return "failed"
+        except Exception:
+            logger.exception(
+                "Failed to recover waiting approval task %s",
+                task.task_id,
+            )
+            return "failed"
+        finally:
+            if bridge is not None:
+                await bridge.flush()
+            self._evict_owned_card(task.thread_key, task.task_id)
+
+    async def _send_outbox_row(
+        self, row: OutboxRecord, task: TaskRecord | None
+    ) -> str:
+        target = row.reply_target
+        if target is None or target.kind == ReplyKind.WEB_ONLY:
+            return ""
+        if target.kind == ReplyKind.FEISHU_CARD:
+            tx = self._deps.feishu_transport
+            if row.kind == "error":
+                state = CardState.ERROR
+            elif (
+                task is not None
+                and task.status == TaskStatus.NEED_DECISION
+            ):
+                state = CardState.NEED_DECISION
+            else:
+                state = CardState.FINAL
+            approval_id = (
+                task.task_id
+                if (
+                    state == CardState.NEED_DECISION
+                    and row.chunk_index == 0
+                    and task is not None
+                )
+                else ""
+            )
+            meta = CardMeta(
+                thread_key=row.thread_key,
+                state=state if row.chunk_index == 0 else CardState.FINAL,
+                approval_id=approval_id,
+                footer=row.footer if row.chunk_index == 0 else "",
+            )
+            card_id = task.live_card_id if task is not None else ""
+            if row.chunk_index == 0 and card_id:
+                if isinstance(tx, ActionCardTransport):
+                    await tx.patch_action_card(card_id, row.text, meta=meta)
+                else:
+                    await tx.patch_card(card_id, row.text)
+                return card_id
+            dest = _reply_dest(target)
+            if isinstance(tx, IdempotentCardTransport):
+                return await tx.send_card_idempotent(
+                    dest,
+                    row.text,
+                    idempotency_key=row.idempotency_key,
+                    meta=meta,
+                )
+            if isinstance(tx, ActionCardTransport):
+                return await tx.send_action_card(dest, row.text, meta=meta)
+            return await tx.send_card(dest, row.text)
+        if target.kind == ReplyKind.FEISHU_COMMENT:
+            cid = str(target.metadata.get("comment_id", "")).strip()
+            return await self._deps.feishu_transport.reply_comment(
+                target.channel_id, cid, row.text
+            )
+        if target.kind == ReplyKind.POCKET_CALLBACK:
+            if self._deps.pocket_callback_sender is None:
+                return ""
+            await self._deps.pocket_callback_sender(
+                PocketCallbackNotice(target, row.text, row.alert_reason)
+            )
+        return ""
+
+    async def _drain_pending_outbox(self) -> int:
+        """Flush pending outbound intents from crashes or send errors."""
+        async with self._outbox_drain_lock:
+            rows = await self._deps.ledger.list_pending_outbox()
+            sent = 0
+            for row in rows:
+                task = (
+                    await self._deps.ledger.get_task(row.task_id)
+                    if row.task_id
+                    else None
+                )
+                if task is not None and task.stop_reason:
+                    await self._deps.ledger.supersede_outbox_for_task(
+                        task.task_id
+                    )
+                    continue
+                if task is None:
+                    await self._deps.ledger.supersede_outbox_row(
+                        row.outbox_id
+                    )
+                    continue
+                if (
+                    row.kind == "need_decision"
+                    and task.status != TaskStatus.NEED_DECISION
+                ):
+                    await self._deps.ledger.supersede_outbox_for_task(
+                        task.task_id, kind="need_decision"
+                    )
+                    continue
+                if (
+                    row.kind != "error"
+                    and task is not None
+                    and task.status == TaskStatus.INTERRUPTED
+                ):
+                    await self._deps.ledger.supersede_outbox_for_task(
+                        task.task_id, kind=row.kind
+                    )
+                    continue
+                try:
+                    ext_id = await self._send_outbox_row(row, task)
+                except Exception as exc:  # noqa: BLE001
+                    await self._deps.ledger.mark_outbox_attempt_failed(
+                        row.outbox_id, str(exc)
+                    )
+                    logger.warning(
+                        "Outbox drain deferred %s: %s", row.outbox_id, exc
+                    )
+                    continue
+                await self._deps.ledger.mark_outbox_sent(
+                    row.outbox_id, external_id=ext_id
+                )
+                if (
+                    task is not None
+                    and row.chunk_index == 0
+                    and ext_id
+                    and row.reply_target is not None
+                    and row.reply_target.kind == ReplyKind.FEISHU_CARD
+                    and not task.live_card_id
+                ):
+                    await self._deps.ledger.set_live_card_id(
+                        task.task_id, ext_id
+                    )
+                if task is not None and task.final_message_id:
+                    await self._deps.ledger.ack_sent_outbox_for_task(
+                        task.task_id
+                    )
+                sent += 1
+            return sent
 
     async def _resume_queued_online(self, task: TaskRecord) -> bool:
         if (
@@ -2035,7 +2423,7 @@ class NikaScheduler:
             if t.kind == TaskKind.DISPATCH and t.parent_task_id in open_ids:
                 outcomes.append(
                     await self._recover_and_watch_running(
-                        t, attach_watchers=online
+                        t, attach_watchers=online, online=online
                     )
                 )
             else:
@@ -2083,10 +2471,12 @@ class NikaScheduler:
         if is_wish_mission_call(task.origin_call_id):
             return parent.status != TaskStatus.DONE
         if str(task.origin_call_id or "").startswith("peer_reply_"):
-            return parent.status not in (
+            return bool(parent.stop_reason) or parent.status not in (
                 TaskStatus.DONE,
                 TaskStatus.NEED_DECISION,
                 TaskStatus.BLOCKED,
+                TaskStatus.INTERRUPTED,
+                TaskStatus.FAILED,
             )
         if self._is_detached_async_child(task, parent):
             return False
@@ -2124,9 +2514,13 @@ class NikaScheduler:
         return 0, orphans + failed
 
     async def _recover_and_watch_running(
-        self, task: TaskRecord, *, attach_watchers: bool
+        self,
+        task: TaskRecord,
+        *,
+        attach_watchers: bool,
+        online: bool = True,
     ) -> str:
-        outcome = await self._recover_running_task(task)
+        outcome = await self._recover_running_task(task, online=online)
         if attach_watchers and task.parent_task_id:
             parent = await self._deps.ledger.get_task(task.parent_task_id)
             latest = await self._deps.ledger.get_task(task.task_id)
@@ -2139,28 +2533,43 @@ class NikaScheduler:
         for child, parent in pending:
             self._track_async_watcher(parent, child)
 
+
+
     async def _recover_wish_followups(self) -> None:
         pending = await self._deps.ledger.list_unfollowed_done_wish_tasks()
         for settled in pending:
             await self._spawn_wish_main_followup(settled, start=False)
 
     async def _recover(self, *, resume_queued: bool) -> RecoverySummary:
-        """Two-phase recovery: settle RUNNING tasks, then handle QUEUED."""
+        """Two-phase recovery: settle RUNNING/NEED_DECISION, then QUEUED."""
         await self._deps.ledger.reap_unfinalized_ingress_claims()
+        await self._deps.ledger.clear_stale_async_reply_claims()
         initial = await self._deps.ledger.list_unfinished_tasks()
+        initial_ids = {t.task_id for t in initial}
         running = [t for t in initial if t.status == TaskStatus.RUNNING]
         running, child_outcomes = await self._defer_orchestrated_children(
-            running, {t.task_id for t in initial}, online=resume_queued
+            running, initial_ids, online=resume_queued
         )
         outcomes = child_outcomes + [
             await self._recover_and_watch_running(
-                t, attach_watchers=resume_queued
+                t, attach_watchers=resume_queued, online=resume_queued
             )
             for t in running
         ]
+        waiting = await self._deps.ledger.list_waiting_approval_tasks()
+        outcomes.extend(
+            [
+                await self._recover_waiting_approval_task(
+                    t, online=resume_queued
+                )
+                for t in waiting
+                if t.task_id not in initial_ids
+            ]
+        )
         await self._deps.ledger.clear_terminal_task_grants()
         if resume_queued:
             await self._recover_unwoken_async_replies()
+            await self._drain_pending_outbox()
         await self._recover_wish_followups()
         redelivered = outcomes.count("redelivered")
         failed = outcomes.count("failed")
@@ -2506,6 +2915,30 @@ class NikaScheduler:
     def _caller_key(action: ControlAction) -> str:
         return action.event_id or action.idempotency_key
 
+    async def _close_rejected_native_approval(self, task: TaskRecord) -> None:
+        """Cancel pending native approval without re-running the LLM turn."""
+        try:
+            from nextloop.events.approval import pending_approval
+
+            history = await self._deps.store.load_recovery(task.session_id)
+            if pending_approval(history) is None:
+                return
+            # nextloop 1.3.1 AgentLoop.cancel only looks up self._stores,
+            # which is empty after restart until run/resume/recover runs.
+            had_store = task.session_id in self._loop._stores
+            self._loop._stores[task.session_id] = self._deps.store
+            try:
+                await self._loop.cancel(task.session_id, "rejected")
+            finally:
+                if not had_store:
+                    self._loop._stores.pop(task.session_id, None)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "Failed to close native approval for %s",
+                task.task_id,
+                exc_info=True,
+            )
+
     async def _reject_decision(self, ctx: DecisionContext) -> dict[str, Any]:
         result, _, duplicate = await self._deps.ledger.decide_approval_task(
             thread_key=ctx.action.thread_key,
@@ -2519,6 +2952,7 @@ class NikaScheduler:
         if not result.get("ok"):
             return result
         if not duplicate:
+            await self._close_rejected_native_approval(ctx.task)
             self._runs.notify_settled(ctx.task.task_id)
             self._runs.wake_all()
             if str(ctx.task.specialist) != SpecialistId.MAIN.value:
@@ -2538,6 +2972,15 @@ class NikaScheduler:
     async def _approve_decision(self, ctx: DecisionContext) -> dict[str, Any]:
         task, action = ctx.task, ctx.action
         scope = task.pending_approval_scope
+        from nextloop.events.approval import pending_approval
+
+        history = await self._deps.store.load_recovery(task.session_id)
+        native_req = pending_approval(history)
+        granted_scope = (
+            f"native:{native_req.approval_id}"
+            if native_req is not None
+            else scope
+        )
         result, created, duplicate = (
             await self._deps.ledger.decide_approval_task(
                 thread_key=action.thread_key,
@@ -2548,7 +2991,7 @@ class NikaScheduler:
                 source=action.source,
                 caller_event_id=self._caller_key(action),
                 prompt=f"[Decision from {action.source}: {ctx.note}]",
-                granted_scope=scope,
+                granted_scope=granted_scope,
             )
         )
         if not result.get("ok"):
@@ -3331,6 +3774,12 @@ class NikaScheduler:
             self._search_index_task.cancel()
             await asyncio.gather(self._search_index_task, return_exceptions=True)
             self._search_index_task = None
+        if self._outbox_retry_task is not None:
+            self._outbox_retry_task.cancel()
+            await asyncio.gather(
+                self._outbox_retry_task, return_exceptions=True
+            )
+            self._outbox_retry_task = None
         await self._btw_runner.close()
         await self._runs.close()
         old_wish = self._wish_provider
