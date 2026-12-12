@@ -76,6 +76,9 @@ from .ledger_records import (
     TaskRecord as TaskRecord,
 )
 from .ledger_records import (
+    ThreadActivity as ThreadActivity,
+)
+from .ledger_records import (
     ThreadGroupRecord as ThreadGroupRecord,
 )
 from .ledger_records import (
@@ -1905,6 +1908,57 @@ class NikaLedger:
             "ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (thread_key,),
         )
+
+    async def get_open_activity(
+        self,
+    ) -> tuple[dict[str, ThreadActivity], dict[str, int]]:
+        """Scan only open non-consult tasks via status index; derive card/group activity."""
+
+        def _read(
+            conn: sqlite3.Connection,
+        ) -> tuple[dict[str, ThreadActivity], dict[str, int]]:
+            rows = conn.execute(
+                "SELECT t.thread_key, t.specialist, t.status, "
+                "th.group_id, th.archived_at "
+                "FROM tasks t JOIN threads th ON th.thread_key = t.thread_key "
+                "WHERE t.status IN "
+                "('running', 'need_decision', 'queued') "
+                "AND t.kind != 'consult' AND th.purged_at IS NULL"
+            ).fetchall()
+            running: dict[str, int] = {}
+            queued: dict[str, int] = {}
+            waiting: dict[str, int] = {}
+            specs: dict[str, set[str]] = {}
+            seen_threads: set[str] = set()
+            group_active: dict[str, int] = {}
+            for row in rows:
+                tk = str(row["thread_key"])
+                status = str(row["status"])
+                if tk not in seen_threads:
+                    seen_threads.add(tk)
+                    gid = row["group_id"]
+                    if gid and row["archived_at"] is None:
+                        key = str(gid)
+                        group_active[key] = group_active.get(key, 0) + 1
+                if status == "running":
+                    running[tk] = running.get(tk, 0) + 1
+                    specs.setdefault(tk, set()).add(str(row["specialist"]))
+                elif status == "queued":
+                    queued[tk] = queued.get(tk, 0) + 1
+                else:
+                    waiting[tk] = waiting.get(tk, 0) + 1
+            by_thread = {
+                tk: ThreadActivity(
+                    running=running.get(tk, 0),
+                    queued=queued.get(tk, 0),
+                    waiting=waiting.get(tk, 0),
+                    running_specs=tuple(sorted(specs.get(tk, ()))),
+                )
+                for tk in seen_threads
+            }
+            return by_thread, group_active
+
+        return await self._read_fast(_read)
 
     async def list_open_card_tasks(
         self, thread_key: str

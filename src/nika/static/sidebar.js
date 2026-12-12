@@ -17,6 +17,8 @@ import {
   THEMES,
   formatTime,
   promptTitle,
+  threadActivityLabel,
+  threadStatusDot,
   readJson,
   sourceLabel,
   truncateTitle,
@@ -751,7 +753,7 @@ function startInlineRename(doc, model, item, titleEl, row, onRename) {
   if (item.querySelector('.th-rename-input')) {
     return;
   }
-  const dot = row.active_task_id ? '● ' : '○ ';
+  const dot = threadStatusDot(row);
   const current = model.titleFor(row.thread_key);
   const input = doc.createElement('input');
   input.type = 'text';
@@ -867,6 +869,15 @@ function syncThreadRow(doc, model, item, row, hooks = {}) {
   item._hooks = hooks;
   const active = row.thread_key === model.curThread;
   item.className = 'thread-item' + (active ? ' active' : '');
+  const state = row.activity_state || (row.active_task_id ? 'running' : 'idle');
+  item.dataset.activity = state;
+  if (row.has_waiting || row.activity_state === 'waiting') {
+    item.dataset.waiting = '1';
+  } else {
+    delete item.dataset.waiting;
+  }
+  const actLabel = threadActivityLabel(row);
+  item.title = actLabel;
   item.setAttribute('role', 'button');
   item.tabIndex = 0;
   item.dataset.threadKey = row.thread_key;
@@ -875,7 +886,7 @@ function syncThreadRow(doc, model, item, row, hooks = {}) {
   item.draggable = drag;
   const title = item.children[0];
   if (item.dataset.renaming !== '1') {
-    const dot = row.active_task_id ? '● ' : '○ ';
+    const dot = threadStatusDot(row);
     const text = dot + model.titleFor(row.thread_key);
     if (title.textContent !== text) {
       title.textContent = text;
@@ -884,7 +895,8 @@ function syncThreadRow(doc, model, item, row, hooks = {}) {
   const meta = item.children[1];
   const arch = row.archived_at ? ' · 已归档' : '';
   const ws = row.workspace ? ' · ' + row.workspace : '';
-  const srcText = sourceLabel(row.source) + arch + ws;
+  const actSuffix = actLabel ? ' · ' + actLabel : '';
+  const srcText = sourceLabel(row.source) + arch + ws + actSuffix;
   const timeText = formatTime(row.updated_at);
   if (meta.children[0].textContent !== srcText) {
     meta.children[0].textContent = srcText;
