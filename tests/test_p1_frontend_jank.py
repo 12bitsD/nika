@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from typing import Any
+
 from support import STATIC_URI as _STATIC
 from support import run_web_module as _run_node
 
@@ -483,3 +486,245 @@ def test_stale_running_sync_does_not_resurrect_settled_turns() -> None:
     assert out["staleBlkActive"] is False
     assert out["freshBlkActive"] is True
     assert out["freshBlkFlag"] is False
+
+
+def test_format_time_midnight_bucket_expires_immediately() -> None:
+    """PR #93 R1: day-bucket memo must expire at local midnight, not +15s."""
+    out = _run_node(
+        f"import {{ formatTime }} from '{_STATIC}store.js';\n"
+        "const RealDate = globalThis.Date;\n"
+        "let fakeMs = new RealDate(2026, 11, 11, 23, 59, 59).getTime();\n"
+        "class FakeDate extends RealDate {\n"
+        "  constructor(...args) {\n"
+        "    if (!args.length) super(fakeMs);\n"
+        "    else super(...args);\n"
+        "  }\n"
+        "  static now() { return fakeMs; }\n"
+        "}\n"
+        "globalThis.Date = FakeDate;\n"
+        "const before = formatTime(\n"
+        "  new RealDate(2026, 11, 11, 23, 58, 0).toISOString(),\n"
+        ");\n"
+        "fakeMs = new RealDate(2026, 11, 12, 0, 0, 5).getTime();\n"
+        "const justAfter = formatTime(\n"
+        "  new RealDate(2026, 11, 12, 0, 0, 1).toISOString(),\n"
+        ");\n"
+        "globalThis.Date = RealDate;\n"
+        "process.stdout.write(JSON.stringify({ before, justAfter }));"
+    )
+    assert out["before"] == "23:58"
+    assert out["justAfter"] == "00:00"
+
+
+def test_nested_code_blocks_register_pending_highlight_langs() -> None:
+    """PR #93 R1: code fences nested in lists/blockquotes must register
+    pendingLangs and carry :pending-hl in their block key."""
+    out = _run_node(
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        "const r = createMarkdownRenderer({ sanitize: (h) => h });\n"
+        "const md = [\n"
+        "  '- Example:\\n\\n  ```python\\n  x = 1\\n  ```\\n',\n"
+        "  '> ```rust\\n> let y = 2;\\n> ```\\n',\n"
+        "].join('\\n');\n"
+        "const blocks = r.blocks(md);\n"
+        "process.stdout.write(JSON.stringify(\n"
+        "  blocks.map((b) => ({ langs: b.pendingLangs, key: b.key })),\n"
+        "));"
+    )
+    assert "python" in out[0]["langs"]
+    assert ":pending-hl" in out[0]["key"]
+    assert "rust" in out[1]["langs"]
+    assert ":pending-hl" in out[1]["key"]
+
+
+def test_chromium_cdp_lazy_highlight_nested_and_busy_selection() -> None:
+    """Real Chromium CDP regression for PR #93 lazy highlight races."""
+    import asyncio
+    import functools
+    import http.server
+    import subprocess
+    import tempfile
+    import threading
+    import urllib.request
+    from pathlib import Path
+
+    import pytest
+    import websockets
+
+    chromium = Path("/usr/bin/chromium")
+    if not chromium.exists():
+        pytest.skip("chromium unavailable")
+    static_dir = Path(_STATIC.replace("file://", "").rstrip("/"))
+    gate = threading.Event()
+    harness = r"""<!doctype html><html><head><meta charset="utf-8"></head>
+<body><div id="host"></div><script type="module">
+import { MarkdownStreamView } from '/stream_markdown.js';
+import { loadLanguage } from '/highlight.js';
+let blocks;
+let busyView;
+window.setupProbe = () => {
+  const host = document.getElementById('host');
+  const nested = new MarkdownStreamView(document, host);
+  const listMd =
+    '- Item:\n\n  ```python\n  x = 1\n  ```\n\n' +
+    '  ```python\n  y = 2\n  ```\n';
+  nested.update(listMd, false);
+  busyView = new MarkdownStreamView(document, host);
+  const twoMd =
+    '```python\na = 1\n```\n\n```python\nb = 2\n```\n';
+  busyView.update(twoMd, true);
+  busyView.finish(twoMd);
+  blocks = host.querySelectorAll('.code-block');
+  const sel = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(blocks[2].querySelector('code'));
+  sel.removeAllRanges();
+  sel.addRange(range);
+  return {
+    count: blocks.length,
+    pending: busyView.slots.every((s) => s.key.includes(':pending-hl')),
+  };
+};
+window.finishProbe = async () => {
+  await loadLanguage('python');
+  await new Promise((r) => setTimeout(r, 30));
+  const listHl = [blocks[0], blocks[1]].map(
+    (b) => b.querySelector('code').innerHTML.includes('hljs-'),
+  );
+  const busyDuring = blocks[2]
+    .querySelector('code').innerHTML.includes('hljs-');
+  const freeHl = blocks[3]
+    .querySelector('code').innerHTML.includes('hljs-');
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  document.dispatchEvent(new Event('selectionchange'));
+  await new Promise((r) => setTimeout(r, 30));
+  const busyAfter = blocks[2]
+    .querySelector('code').innerHTML.includes('hljs-');
+  return { listHl, busyDuring, freeHl, busyAfter };
+};
+</script></body></html>"""
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if "hljs-python.js" in self.path:
+                gate.wait(timeout=15)
+            if self.path in ("/", "/index.html"):
+                body = harness.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            super().do_GET()
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    def _launch_chromium(prof: str) -> tuple[
+        subprocess.Popen[str], str
+    ]:
+        proc = subprocess.Popen(
+            [
+                str(chromium), "--headless=new", "--no-sandbox",
+                "--disable-gpu", "--disable-dev-shm-usage",
+                "--remote-debugging-port=0", f"--user-data-dir={prof}",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stderr is not None
+        while True:
+            line = proc.stderr.readline()
+            if "DevTools listening on " in line:
+                ws_url = line.split("DevTools listening on ", 1)[1].strip()
+                return proc, ws_url
+        raise RuntimeError("chromium exited before DevTools banner")
+
+    def _page_ws_url(dbg: str) -> str:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{dbg}/json/list", timeout=10
+        ) as resp:
+            targets = json.loads(resp.read())
+        return str(next(
+            t["webSocketDebuggerUrl"]
+            for t in targets
+            if t["type"] == "page"
+        ))
+
+    async def _run() -> tuple[dict[str, object], dict[str, object]]:
+        handler = functools.partial(Handler, directory=str(static_dir))
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory(prefix="pr93-hl-") as prof:
+            proc, ws_url = await asyncio.to_thread(_launch_chromium, prof)
+            try:
+                dbg = ws_url.rsplit(":", 1)[1].split("/")[0]
+                page_ws = await asyncio.to_thread(_page_ws_url, dbg)
+                async with websockets.connect(page_ws) as ws:
+                    mid = 0
+
+                    async def cmd(
+                        method: str, params: dict[str, Any] | None = None
+                    ) -> dict[str, Any]:
+                        nonlocal mid
+                        mid += 1
+                        await ws.send(json.dumps({
+                            "id": mid, "method": method, "params": params or {},
+                        }))
+                        while True:
+                            msg = json.loads(await ws.recv())
+                            if msg.get("method") == "Runtime.exceptionThrown":
+                                raise RuntimeError(str(msg["params"]))
+                            if msg.get("id") == mid:
+                                if "exceptionDetails" in msg.get("result", {}):
+                                    raise RuntimeError(str(msg))
+                                return msg.get("result", {})
+
+                    await cmd("Page.enable")
+                    await cmd("Runtime.enable")
+                    await cmd("Page.navigate", {
+                        "url": f"http://127.0.0.1:{port}/index.html",
+                    })
+                    for _ in range(100):
+                        ready = await cmd("Runtime.evaluate", {
+                            "expression":
+                                "typeof window.setupProbe === 'function'",
+                            "returnByValue": True,
+                        })
+                        if ready.get("result", {}).get("value"):
+                            break
+                        await asyncio.sleep(0.05)
+                    setup = await cmd("Runtime.evaluate", {
+                        "expression": "window.setupProbe()",
+                        "returnByValue": True,
+                    })
+                    gate.set()
+                    res = await cmd("Runtime.evaluate", {
+                        "expression": "window.finishProbe()",
+                        "awaitPromise": True,
+                        "returnByValue": True,
+                    })
+                    return dict(setup["result"]["value"]), dict(
+                        res["result"]["value"]
+                    )
+            finally:
+                gate.set()
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                srv.shutdown()
+
+    setup, out = asyncio.run(_run())
+    assert setup == {"count": 4, "pending": True}
+    assert out["listHl"] == [True, True]
+    assert out["busyDuring"] is False
+    assert out["freeHl"] is True
+    assert out["busyAfter"] is True

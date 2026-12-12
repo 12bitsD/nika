@@ -821,6 +821,9 @@ function startInlineRename(doc, model, item, titleEl, row, onRename) {
 
 function buildThreadRow(doc, model, row, hooks = {}) {
   const item = doc.createElement('div');
+  item.setAttribute('role', 'button');
+  item.tabIndex = 0;
+  item.dataset.threadKey = row.thread_key;
   item._row = row;
   item._hooks = hooks;
   const title = doc.createElement('div');
@@ -895,15 +898,6 @@ function syncThreadRow(doc, model, item, row, hooks = {}) {
   const actLabel = threadActivityLabel(row);
   if (item.title !== actLabel) {
     item.title = actLabel;
-  }
-  if (item.getAttribute('role') !== 'button') {
-    item.setAttribute('role', 'button');
-  }
-  if (item.tabIndex !== 0) {
-    item.tabIndex = 0;
-  }
-  if (item.dataset.threadKey !== row.thread_key) {
-    item.dataset.threadKey = row.thread_key;
   }
   const drag = finePointer() && item.dataset.renaming !== '1';
   const dragAttr = drag ? 'true' : 'false';

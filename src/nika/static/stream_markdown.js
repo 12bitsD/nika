@@ -78,21 +78,40 @@ export class MarkdownStreamView {
         return;
       }
       const apply = () => {
+        this.stream?.refreshLoadedLangs?.();
         const snap = this.snapshotInteraction();
         let patchedAny = false;
+        let deferredAny = false;
         for (const slot of this.slots) {
-          const block = slot.el?.querySelector?.('.code-block');
-          if (block && block.getAttribute('data-lang') === lang) {
-            const codeEl = block.querySelector('code');
-            if (codeEl && !this.hasBusyNode(codeEl, snap)) {
-              codeEl.innerHTML = highlightCode(codeEl.textContent, lang);
-              slot.key = slot.key.replace(':pending-hl', '');
-              slot.state = transitionBlock(slot.state, { type: 'hljs-loaded' });
-              patchedAny = true;
+          const blocks = slot.el?.querySelectorAll?.('.code-block') || [];
+          for (const block of blocks) {
+            if (block.getAttribute('data-lang') !== lang) {
+              continue;
             }
+            const codeEl = block.querySelector('code');
+            if (!codeEl) {
+              continue;
+            }
+            if (this.hasBusyNode(codeEl, snap)) {
+              slot.dirty = true;
+              slot.state = transitionBlock(slot.state, {
+                type: this.lastStreaming ? 'delta' : 'seal',
+                busy: true,
+                inPlace: false,
+              });
+              deferredAny = true;
+              continue;
+            }
+            codeEl.innerHTML = highlightCode(codeEl.textContent, lang);
+            slot.key = slot.key.replace(':pending-hl', '');
+            slot.state = transitionBlock(slot.state, { type: 'hljs-loaded' });
+            patchedAny = true;
           }
         }
-        if (!patchedAny) {
+        if (deferredAny) {
+          this.armReleaseListener();
+        }
+        if (!patchedAny && !deferredAny) {
           this.update(this.lastText, this.lastStreaming);
         }
       };

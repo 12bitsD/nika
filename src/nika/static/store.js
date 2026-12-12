@@ -333,9 +333,9 @@ export function promptTitle(prompt) {
 let _timeFormatter = null;
 const _timeMemo = new Map();
 const TIME_MEMO_MAX = 2048;
-const DAY_BUCKET_REFRESH_MS = 15000;
 let _dayBucket = '';
 let _dayBucketAt = -Infinity;
+let _dayBucketEnd = -Infinity;
 
 function getTimeFormatter() {
   if (!_timeFormatter) {
@@ -356,13 +356,15 @@ function dayKeyOf(d) {
 }
 
 function currentDayBucket(nowMs) {
-  if (
-    !_dayBucket ||
-    nowMs < _dayBucketAt ||
-    nowMs - _dayBucketAt >= DAY_BUCKET_REFRESH_MS
-  ) {
-    _dayBucket = dayKeyOf(new Date(nowMs));
+  if (!_dayBucket || nowMs < _dayBucketAt || nowMs >= _dayBucketEnd) {
+    const now = new Date(nowMs);
+    _dayBucket = dayKeyOf(now);
     _dayBucketAt = nowMs;
+    _dayBucketEnd = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() + 1,
+    ).getTime();
   }
   return _dayBucket;
 }
