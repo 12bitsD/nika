@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -10,11 +11,14 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .contracts import normalize_source
 from .ledger_records import SearchHit
 from .redaction import redact_secrets
+
+if TYPE_CHECKING:
+    from .db import NikaLedger
 
 logger = logging.getLogger(__name__)
 
@@ -228,11 +232,23 @@ def _load_session_tasks(
     return grouped
 
 
-def _resolve_turn_owners(
+def _load_accepted_inputs(
     conn: sqlite3.Connection,
     sid: str,
-    tasks: list[_TaskOwner],
     max_turn: int,
+) -> list[tuple[int, str]]:
+    rows = conn.execute(
+        "SELECT turn, payload_json FROM session_events "
+        "WHERE session_id = ? AND event_type = 'input/accepted' "
+        "AND turn <= ? ORDER BY seq ASC",
+        (sid, max_turn),
+    ).fetchall()
+    return [(int(row["turn"]), str(row["payload_json"])) for row in rows]
+
+
+def _resolve_turn_owners(
+    accepted: Sequence[tuple[int, str]],
+    tasks: list[_TaskOwner],
 ) -> dict[int, _TaskOwner]:
     by_input: dict[str, _TaskOwner] = {}
     for owner in tasks:
@@ -253,19 +269,12 @@ def _resolve_turn_owners(
         ):
             if key:
                 by_input.setdefault(key, owner)
-    accepted = conn.execute(
-        "SELECT turn, payload_json FROM session_events "
-        "WHERE session_id = ? AND event_type = 'input/accepted' "
-        "AND turn <= ? ORDER BY seq ASC",
-        (sid, max_turn),
-    ).fetchall()
     first_input: dict[int, tuple[str, str]] = {}
-    for row in accepted:
-        turn = int(row["turn"])
+    for turn, payload_json in accepted:
         if turn in first_input:
             continue
         try:
-            data = json.loads(str(row["payload_json"]))
+            data = json.loads(payload_json)
         except ValueError:
             continue
         if not isinstance(data, Mapping):
@@ -343,17 +352,43 @@ def search_backlog_size(conn: sqlite3.Connection) -> int:
     return max(0, int(row[0] or 0) - (int(wm[0]) if wm else 0))
 
 
-def index_search_backlog_locked_conn(
+@dataclass(frozen=True)
+class _SearchSnapshot:
+    watermark: int
+    bounded: tuple[tuple[Any, ...], ...]
+    last_rowid: int
+    tasks_by_sid: dict[str, list[_TaskOwner]]
+    accepted_by_sid: dict[str, list[tuple[int, str]]]
+
+
+def _snapshot_search_backlog(
     conn: sqlite3.Connection,
-    write_tx: Callable[[], AbstractContextManager[sqlite3.Connection]],
     *,
-    max_rows: int = 100,
-    max_bytes: int = 300_000,
-    tx_budget_ms: float = 100.0,
-) -> int:
-    """Index one bounded batch of session_events; runs on the ledger thread."""
-    if max_rows <= 0 or not _has_session_events(conn):
-        return 0
+    max_rows: int,
+    max_bytes: int,
+) -> _SearchSnapshot | None:
+    if max_rows <= 0:
+        return None
+    started_tx = not conn.in_transaction
+    if started_tx:
+        conn.execute("BEGIN")
+    try:
+        return _snapshot_search_backlog_tx(
+            conn, max_rows=max_rows, max_bytes=max_bytes
+        )
+    finally:
+        if started_tx and conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
+def _snapshot_search_backlog_tx(
+    conn: sqlite3.Connection,
+    *,
+    max_rows: int,
+    max_bytes: int,
+) -> _SearchSnapshot | None:
+    if not _has_session_events(conn):
+        return None
     wm_row = conn.execute(
         "SELECT v FROM search_index_state WHERE k = 'session_events_rowid'"
     ).fetchone()
@@ -367,59 +402,95 @@ def index_search_backlog_locked_conn(
         (watermark, *_SEARCH_EVENT_TYPES, max_rows),
     ).fetchall()
     if not rows:
-        # No searchable events past the watermark: advance past any trailing
-        # framework/stream events so backlog polling does not rescan them.
+        # No searchable events past the watermark: advance past trailing
+        # framework/stream events so polling does not rescan them.
         tail = conn.execute(
             "SELECT COALESCE(MAX(rowid), 0) FROM session_events"
         ).fetchone()
         tail_rowid = int(tail[0] or 0)
-        if tail_rowid > watermark:
-            with write_tx() as tx:
-                tx.execute(
-                    "INSERT OR REPLACE INTO search_index_state(k, v) "
-                    "VALUES ('session_events_rowid', ?)",
-                    (tail_rowid,),
-                )
-        return 0
-    bounded: list[sqlite3.Row] = []
+        if tail_rowid <= watermark:
+            return None
+        return _SearchSnapshot(
+            watermark=watermark,
+            bounded=(),
+            last_rowid=tail_rowid,
+            tasks_by_sid={},
+            accepted_by_sid={},
+        )
+    bounded: list[tuple[Any, ...]] = []
     total_bytes = 0
+    max_turns: dict[str, int] = {}
     for row in rows:
-        bounded.append(row)
-        total_bytes += len(str(row["payload_json"]))
+        item = tuple(row)
+        bounded.append(item)
+        total_bytes += len(str(item[6]))
+        sid = str(item[1])
+        max_turns[sid] = max(max_turns.get(sid, 0), int(item[3]))
         if total_bytes >= max_bytes:
             break
-    sids = list(dict.fromkeys(str(r["session_id"]) for r in bounded))
-    max_turns: dict[str, int] = {}
-    for r in bounded:
-        sid = str(r["session_id"])
-        max_turns[sid] = max(max_turns.get(sid, 0), int(r["turn"]))
+    sids = list(dict.fromkeys(str(item[1]) for item in bounded))
     tasks_by_sid = _load_session_tasks(conn, sids)
-    owners_by_sid = {
-        sid: _resolve_turn_owners(conn, sid, tasks, max_turns[sid])
+    accepted_by_sid = {
+        sid: _load_accepted_inputs(conn, sid, max_turns[sid])
         for sid, tasks in tasks_by_sid.items()
+        if tasks
+    }
+    last_rowid = int(bounded[-1][0])
+    if len(rows) < max_rows and total_bytes < max_bytes:
+        # Short batch: advance past trailing non-searchable events too.
+        tail = conn.execute(
+            "SELECT COALESCE(MAX(rowid), 0) FROM session_events"
+        ).fetchone()
+        last_rowid = max(last_rowid, int(tail[0] or 0))
+    return _SearchSnapshot(
+        watermark=watermark,
+        bounded=tuple(bounded),
+        last_rowid=last_rowid,
+        tasks_by_sid=tasks_by_sid,
+        accepted_by_sid=accepted_by_sid,
+    )
+
+
+def _prepare_search_batch(
+    snapshot: _SearchSnapshot,
+) -> list[tuple[Any, ...]]:
+    owners_by_sid = {
+        sid: _resolve_turn_owners(
+            snapshot.accepted_by_sid.get(sid, ()), tasks
+        )
+        for sid, tasks in snapshot.tasks_by_sid.items()
         if tasks
     }
     call_names: dict[tuple[str, str], str] = {}
     prepared: list[tuple[Any, ...]] = []
-    for r in bounded:
-        sid = str(r["session_id"])
-        tasks = tasks_by_sid.get(sid)
+    for (
+        rowid,
+        sid_raw,
+        seq,
+        turn_raw,
+        step,
+        event_type,
+        payload_json,
+        occurred_at_raw,
+    ) in snapshot.bounded:
+        sid = str(sid_raw)
+        tasks = snapshot.tasks_by_sid.get(sid)
         if not tasks:
             continue
         kind, raw_text = _extract_event_text(
-            str(r["event_type"]), str(r["payload_json"]), call_names, sid
+            str(event_type), str(payload_json), call_names, sid
         )
         content, truncated = _prepare_doc_text(raw_text)
         if not content:
             continue
-        turn = int(r["turn"])
-        occurred_at = str(r["occurred_at"])
+        turn = int(turn_raw)
+        occurred_at = str(occurred_at_raw)
         owner = owners_by_sid.get(sid, {}).get(turn) or _fallback_owner(
             tasks, occurred_at
         )
         prepared.append(
             (
-                int(r["rowid"]),
+                int(rowid),
                 owner.thread_key,
                 owner.task_id,
                 sid,
@@ -427,64 +498,159 @@ def index_search_backlog_locked_conn(
                 owner.specialist,
                 kind,
                 turn,
-                int(r["step"]),
-                int(r["seq"]),
+                int(step),
+                int(seq),
                 occurred_at,
                 truncated,
                 content,
             )
         )
-    last_rowid = int(bounded[-1]["rowid"])
-    if len(rows) < max_rows and total_bytes < max_bytes:
-        # Short batch means no more searchable events exist past last_rowid
-        # right now; advance past trailing framework/stream events as well.
-        tail = conn.execute(
-            "SELECT COALESCE(MAX(rowid), 0) FROM session_events"
-        ).fetchone()
-        last_rowid = max(last_rowid, int(tail[0] or 0))
-    deadline = 0.0
+    return prepared
+
+
+def _load_prior_assistant_docs(
+    tx: sqlite3.Connection,
+    prepared: Sequence[tuple[Any, ...]],
+) -> dict[tuple[str, int], str]:
+    pairs = list(
+        dict.fromkeys(
+            (str(doc[3]), int(doc[7]))
+            for doc in prepared
+            if doc[6] == "final"
+        )
+    )
+    prior_by_turn: dict[tuple[str, int], str] = {}
+    for start in range(0, len(pairs), 200):
+        chunk = pairs[start : start + 200]
+        values_sql = ", ".join("(?, ?)" for _ in chunk)
+        params = [value for pair in chunk for value in pair]
+        rows = tx.execute(
+            "SELECT session_id, turn, content FROM search_docs "
+            "WHERE kind = 'assistant' "
+            f"AND (session_id, turn) IN ({values_sql}) "
+            "ORDER BY doc_id DESC",
+            params,
+        ).fetchall()
+        for sid, turn, content in rows:
+            prior_by_turn.setdefault((str(sid), int(turn)), str(content))
+    return prior_by_turn
+
+
+def _commit_search_batch(
+    tx: sqlite3.Connection,
+    snapshot: _SearchSnapshot,
+    prepared: Sequence[tuple[Any, ...]],
+    tx_budget_ms: float,
+) -> bool:
+    wm_row = tx.execute(
+        "SELECT v FROM search_index_state WHERE k = 'session_events_rowid'"
+    ).fetchone()
+    current_wm = int(wm_row[0]) if wm_row else 0
+    if current_wm != snapshot.watermark:
+        return False
+    deadline = time.monotonic() + tx_budget_ms / 1000.0
 
     def _budget_check() -> int:
         return 1 if time.monotonic() > deadline else 0
 
+    tx.set_progress_handler(_budget_check, 2000)
     try:
-        with write_tx() as tx:
-            deadline = time.monotonic() + tx_budget_ms / 1000.0
-            tx.set_progress_handler(_budget_check, 2000)
-            try:
-                for doc in prepared:
-                    if doc[6] == "final":
-                        prior = tx.execute(
-                            "SELECT content FROM search_docs "
-                            "WHERE session_id = ? AND turn = ? "
-                            "AND kind = 'assistant' "
-                            "ORDER BY doc_id DESC LIMIT 1",
-                            (doc[3], doc[7]),
-                        ).fetchone()
-                        if prior is not None and str(prior[0]).strip() == str(
-                            doc[12]
-                        ).strip():
-                            continue
-                    tx.execute(
-                        "INSERT OR IGNORE INTO search_docs("
-                        "source_rowid, thread_key, task_id, session_id, "
-                        "source, specialist, kind, turn, step, event_seq, "
-                        "occurred_at, truncated, content"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        doc,
-                    )
-                tx.execute(
-                    "INSERT OR REPLACE INTO search_index_state(k, v) "
-                    "VALUES ('session_events_rowid', ?)",
-                    (last_rowid,),
+        if prepared:
+            prior_by_turn = _load_prior_assistant_docs(tx, prepared)
+            to_insert: list[tuple[Any, ...]] = []
+            for doc in sorted(prepared, key=lambda d: int(d[0])):
+                key = (str(doc[3]), int(doc[7]))
+                if doc[6] == "assistant":
+                    prior_by_turn[key] = str(doc[12])
+                elif doc[6] == "final":
+                    prior = prior_by_turn.get(key)
+                    if (
+                        prior is not None
+                        and prior.strip() == str(doc[12]).strip()
+                    ):
+                        continue
+                to_insert.append(doc)
+            if to_insert:
+                tx.executemany(
+                    "INSERT OR IGNORE INTO search_docs("
+                    "source_rowid, thread_key, task_id, session_id, "
+                    "source, specialist, kind, turn, step, event_seq, "
+                    "occurred_at, truncated, content"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    to_insert,
                 )
-            finally:
-                tx.set_progress_handler(None, 0)
+        tx.execute(
+            "INSERT OR REPLACE INTO search_index_state(k, v) "
+            "VALUES ('session_events_rowid', ?)",
+            (snapshot.last_rowid,),
+        )
+    finally:
+        tx.set_progress_handler(None, 0)
+    return True
+
+
+async def index_search_backlog(
+    ledger: NikaLedger,
+    *,
+    max_rows: int = 100,
+    max_bytes: int = 300_000,
+    tx_budget_ms: float = 30.0,
+) -> int:
+    """Snapshot on ledger thread, clean off-loop, commit in a short write tx."""
+
+    def _read_snapshot() -> _SearchSnapshot | None:
+        with ledger._lock:
+            return _snapshot_search_backlog(
+                ledger._conn, max_rows=max_rows, max_bytes=max_bytes
+            )
+
+    snapshot = await ledger._submit(_read_snapshot)
+    if snapshot is None:
+        return 0
+    prepared = (
+        await asyncio.to_thread(_prepare_search_batch, snapshot)
+        if snapshot.bounded
+        else []
+    )
+
+    def _write() -> bool:
+        with ledger._write_tx() as tx:
+            return _commit_search_batch(tx, snapshot, prepared, tx_budget_ms)
+
+    try:
+        committed = await ledger._submit(_write)
     except sqlite3.OperationalError as exc:
         logger.warning("Search index batch deferred: %s", exc)
         return 0
-    return len(bounded)
+    return len(snapshot.bounded) if committed else 0
 
+
+def index_search_backlog_locked_conn(
+    conn: sqlite3.Connection,
+    write_tx: Callable[[], AbstractContextManager[sqlite3.Connection]],
+    *,
+    max_rows: int = 100,
+    max_bytes: int = 300_000,
+    tx_budget_ms: float = 100.0,
+) -> int:
+    """Synchronous wrapper used on the ledger thread."""
+    snapshot = _snapshot_search_backlog(
+        conn, max_rows=max_rows, max_bytes=max_bytes
+    )
+    if snapshot is None:
+        return 0
+    prepared = (
+        _prepare_search_batch(snapshot) if snapshot.bounded else []
+    )
+    try:
+        with write_tx() as tx:
+            committed = _commit_search_batch(
+                tx, snapshot, prepared, tx_budget_ms
+            )
+    except sqlite3.OperationalError as exc:
+        logger.warning("Search index batch deferred: %s", exc)
+        return 0
+    return len(snapshot.bounded) if committed else 0
 
 def _escape_like(text: str) -> str:
     return (

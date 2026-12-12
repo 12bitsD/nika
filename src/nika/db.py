@@ -116,7 +116,7 @@ from .models import UsageEvent
 from .search_index import (
     SEARCH_SCHEMA_SQL,
     clean_query,
-    index_search_backlog_locked_conn,
+    index_search_backlog,
     query_search_docs,
     search_backlog_size,
 )
@@ -2721,6 +2721,7 @@ class NikaLedger:
         session_id: str,
         specialist: str,
         items: Sequence[tuple[OutputEventKind, Mapping[str, Any]]],
+        touch_updated_at: bool = True,
     ) -> tuple[OutputEvent, ...]:
         """Persist multiple OutputEvents in one SQLite transaction."""
         if not items:
@@ -2760,11 +2761,18 @@ class NikaLedger:
                         created_at=now,
                     )
                 )
-            conn.execute(
-                "UPDATE threads SET last_output_seq = ?, updated_at = ? "
-                "WHERE thread_key = ?",
-                (last_seq, now, thread_key),
-            )
+            if touch_updated_at:
+                conn.execute(
+                    "UPDATE threads SET last_output_seq = ?, updated_at = ? "
+                    "WHERE thread_key = ?",
+                    (last_seq, now, thread_key),
+                )
+            else:
+                conn.execute(
+                    "UPDATE threads SET last_output_seq = ? "
+                    "WHERE thread_key = ?",
+                    (last_seq, thread_key),
+                )
             return tuple(out)
 
         return await self._run_write(_insert)
@@ -3759,13 +3767,8 @@ class NikaLedger:
         self, *, max_rows: int = 150, max_bytes: int = 750_000
     ) -> int:
         """Index one bounded batch of session_events into search_docs/FTS."""
-        return await self._submit(
-            lambda: index_search_backlog_locked_conn(
-                self._conn,
-                self._write_tx,
-                max_rows=max_rows,
-                max_bytes=max_bytes,
-            )
+        return await index_search_backlog(
+            self, max_rows=max_rows, max_bytes=max_bytes
         )
 
     async def search_backlog_size(self) -> int:
