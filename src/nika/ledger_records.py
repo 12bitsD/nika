@@ -22,7 +22,7 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 STOP_REASON_USER = "user_stop"
 STOP_REASON_REJECT = "approval_reject"
 STOP_REASON_PARENT_CANCEL = "parent_cancel"
@@ -113,6 +113,7 @@ class TaskRecord:
     plan_json: str = ""
     stop_reason: str = ""
     granted_approval_scope: str = ""
+    waiting_approval_json: str = ""
 
 
 _CONSULT_Q_PREFIX = "[Peer Review Question]\n"
@@ -474,6 +475,11 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
         granted_approval_scope=(
             str(row["granted_approval_scope"] or "")
             if "granted_approval_scope" in keys
+            else ""
+        ),
+        waiting_approval_json=(
+            str(row["waiting_approval_json"] or "")
+            if "waiting_approval_json" in keys
             else ""
         ),
     )

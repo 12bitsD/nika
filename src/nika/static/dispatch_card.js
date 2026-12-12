@@ -1,8 +1,14 @@
 import { copyText } from './controls.js';
+import { TERMINAL_TASK_STATUS_SET } from './task_status.js';
 
 const GOAL_COLLAPSE_CHARS = 360;
 const DETAIL_CACHE_MAX = 100;
-const TERMINAL = new Set(['done', 'failed', 'interrupted', 'stopped', 'handoff']);
+// Card-local display pseudo-states ('stopped', 'handoff') are not TaskStatus.
+const TERMINAL = new Set([
+  ...TERMINAL_TASK_STATUS_SET,
+  'stopped',
+  'handoff',
+]);
 const detailCache = new Map();
 
 // Shared 1s ticker for running cards/boards (unref'd in Node, cleared when idle).

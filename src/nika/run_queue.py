@@ -9,7 +9,12 @@ from collections.abc import Awaitable, Callable
 
 from nextloop import AgentLoop
 
-from .contracts import SpecialistId, TaskKind, TaskStatus
+from .contracts import (
+    TASK_EXECUTABLE_STATUSES,
+    SpecialistId,
+    TaskKind,
+    TaskStatus,
+)
 from .db import NikaLedger
 from .ledger_records import TaskRecord
 from .wish_mode import WISH_SPECIALIST
@@ -20,7 +25,7 @@ logger = logging.getLogger(__name__)
 TurnRunner = Callable[[TaskRecord, str | None], Awaitable[None]]
 NextTask = Callable[[], Awaitable[TaskRecord | None]]
 USER_STOP_REASON = "user_stop"
-_OPEN_STATUSES = (TaskStatus.QUEUED, TaskStatus.RUNNING)
+_OPEN_STATUSES = TASK_EXECUTABLE_STATUSES
 _SESSION_ROLES = (SpecialistId.MAIN.value, WISH_SPECIALIST)
 
 

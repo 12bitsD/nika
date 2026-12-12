@@ -25,6 +25,7 @@ from nextloop import (
     ToolEffect,
     ToolSpec,
     ValidatedCall,
+    utc_now,
 )
 from nextloop import ToolCall as NextToolCall
 
@@ -1774,8 +1775,16 @@ async def _submit_plan_impl(
             "match": str(watch.get("match") or "true"),
             "until": str(watch.get("until") or "false"),
         }
+    from .progress import encode_waiting_approval, plan_approval_brief
+
+    snapshot = encode_waiting_approval(
+        plan_approval_brief(plan, scope="plan_approval"),
+        requested_at=utc_now(),
+    )
     ok = await ledger.mark_task_plan_pending(
-        identity.task_id, json.dumps(plan, ensure_ascii=False)
+        identity.task_id,
+        json.dumps(plan, ensure_ascii=False),
+        waiting_approval_json=snapshot,
     )
     if not ok:
         return Completed("No active task found for submit_plan", is_error=True)

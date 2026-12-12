@@ -207,6 +207,28 @@ class TaskStatus(StrEnum):
     FAILED = "failed"
 
 
+TASK_EXECUTABLE_STATUSES: frozenset[TaskStatus] = frozenset(
+    {TaskStatus.QUEUED, TaskStatus.RUNNING}
+)
+TASK_WAITING_APPROVAL_STATUSES: frozenset[TaskStatus] = frozenset(
+    {TaskStatus.NEED_DECISION}
+)
+TASK_OPEN_STATUSES: frozenset[TaskStatus] = (
+    TASK_EXECUTABLE_STATUSES | TASK_WAITING_APPROVAL_STATUSES
+)
+TASK_TERMINAL_STATUSES: frozenset[TaskStatus] = frozenset(
+    {
+        TaskStatus.DONE,
+        TaskStatus.FAILED,
+        TaskStatus.INTERRUPTED,
+        TaskStatus.BLOCKED,
+    }
+)
+
+assert TASK_OPEN_STATUSES.isdisjoint(TASK_TERMINAL_STATUSES)
+assert frozenset(TaskStatus) == TASK_OPEN_STATUSES | TASK_TERMINAL_STATUSES
+
+
 class ReportStatus(StrEnum):
     DONE = "done"
     NEED_DECISION = "need_decision"

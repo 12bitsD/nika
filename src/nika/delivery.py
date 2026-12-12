@@ -10,7 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from nextloop import EventStore, FinalMessage, ModelProvider, ToolConfig
+from nextloop import (
+    EventStore,
+    FinalMessage,
+    ModelProvider,
+    ToolConfig,
+    utc_now,
+)
 
 from .attachments import (
     MAX_ATTACHMENT_BYTES,
@@ -19,6 +25,7 @@ from .attachments import (
 )
 from .context_meter import CONTEXT_METERS
 from .contracts import (
+    TASK_TERMINAL_STATUSES,
     ApprovalScope,
     ControlAction,
     OutputEventKind,
@@ -56,6 +63,7 @@ from .pocket import PocketCallbackNotice
 from .progress import (
     ApprovalBrief,
     build_approval_brief,
+    encode_waiting_approval,
     latest_turn_telemetry,
     specialist_label,
     telemetry_from_traces,
@@ -300,6 +308,7 @@ class TaskDeliveryOwner:
         *,
         text: str,
         alert_reason: str,
+        live_approval: ApprovalBrief | None = None,
     ) -> None:
         if self._deps.event_bus is None:
             return
@@ -308,11 +317,11 @@ class TaskDeliveryOwner:
             if task.report_status == ReportStatus.NEED_DECISION
             else "final"
         )
-        brief = (
-            await build_approval_brief(task, self._deps.store)
-            if ev_kind == "need_decision"
-            else ApprovalBrief()
-        )
+        brief = ApprovalBrief()
+        if ev_kind == "need_decision":
+            brief = live_approval or await build_approval_brief(
+                task, self._deps.store
+            )
         telemetry, ttft_ms = await self._final_telemetry(task)
         context_snap = CONTEXT_METERS.snapshot_cached(
             task.session_id, specialist=str(task.specialist)
@@ -397,12 +406,17 @@ class TaskDeliveryOwner:
         text: str,
         alert_reason: str,
         orchestrated_child: bool,
+        live_approval: ApprovalBrief | None = None,
     ) -> str:
         if orchestrated_child:
             await self._emit_child_report(task, text)
             if task.report_status == ReportStatus.NEED_DECISION:
                 await self._emit_final_event(
-                    task, message, text=text, alert_reason=alert_reason
+                    task,
+                    message,
+                    text=text,
+                    alert_reason=alert_reason,
+                    live_approval=live_approval,
                 )
             return text
         handed_over = task.report_status in (
@@ -437,7 +451,11 @@ class TaskDeliveryOwner:
                 )
                 web_text = f"{text}\n\n（飞书推送暂时失败，请在此查看）"
             await self._emit_final_event(
-                task, message, text=web_text, alert_reason=alert_reason
+                task,
+                message,
+                text=web_text,
+                alert_reason=alert_reason,
+                live_approval=live_approval,
             )
             if external_ok and _is_feishu_target(task.reply_target):
                 await self._deps.ledger.mark_thread_read_current(
@@ -466,12 +484,20 @@ class TaskDeliveryOwner:
         latest = await self._deps.ledger.get_task(self._task.task_id)
         if latest is None:
             raise LookupError(f"Task missing on delivery: {self._task.task_id}")
-        if latest.stop_reason or latest.status in (
-            TaskStatus.FAILED,
-            TaskStatus.INTERRUPTED,
-            TaskStatus.DONE,
-        ):
+        if latest.stop_reason or latest.status in TASK_TERMINAL_STATUSES:
             return
+        waiting_approval_json = ""
+        live_approval: ApprovalBrief | None = None
+        if latest.report_status == ReportStatus.NEED_DECISION:
+            live_approval = await build_approval_brief(
+                latest, self._deps.store
+            )
+            waiting_approval_json = (
+                latest.waiting_approval_json
+                or encode_waiting_approval(
+                    live_approval, requested_at=utc_now()
+                )
+            )
         receipts = self._deps.runtime.get_wiki_receipts(latest.session_id)
         alert_reason = self._alert_reason(
             latest.session_id, latest.report_status
@@ -493,12 +519,14 @@ class TaskDeliveryOwner:
             text=text,
             alert_reason=alert_reason,
             orchestrated_child=child,
+            live_approval=live_approval,
         )
         settled = await self._deps.ledger.settle_delivered(
             latest.task_id,
             message.final_message_id,
             text,
             policy=self._settle_policy(latest, orchestrated_child=child),
+            waiting_approval_json=waiting_approval_json,
         )
         if settled.stop_reason or settled.status in (
             TaskStatus.FAILED,

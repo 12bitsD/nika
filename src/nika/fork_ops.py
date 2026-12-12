@@ -44,7 +44,13 @@ from nextloop.events.pending import pending_inputs
 from nextloop.events.project import _require_paired_tool_intents
 
 from .attachments import AttachmentStore
-from .contracts import AttachmentRef, OutputEvent, TaskKind, TaskStatus
+from .contracts import (
+    TASK_TERMINAL_STATUSES,
+    AttachmentRef,
+    OutputEvent,
+    TaskKind,
+    TaskStatus,
+)
 from .db import NikaLedger
 from .history_view import (
     HISTORY_CACHE,
@@ -65,9 +71,7 @@ logger = logging.getLogger(__name__)
 _VISIBLE_KINDS = frozenset(
     {TaskKind.INGRESS, TaskKind.DISPATCH, TaskKind.CONSULT}
 )
-_TERMINAL_STATUSES = frozenset(
-    {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.INTERRUPTED}
-)
+_TERMINAL_STATUSES = TASK_TERMINAL_STATUSES
 _MAX_IDEMPOTENCY_KEY_CHARS = 200
 _PAGE_EVENT_ID_RE = re.compile(
     r"(\[(?:Tool result (?:page|preview)|Folded tool result): event_id=)"
