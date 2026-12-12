@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
 from typing import Any
 
-from nextloop import CandidateRequest, FinishReason, ModelResponse
+import pytest
+from nextloop import CandidateRequest, FinishReason, ModelResponse, ToolContext
 from support import REPO_ROOT, build_ledger_store, make_scheduler_deps
 
 from nika.config import load_nika_config
@@ -427,3 +429,55 @@ async def test_custom_specialist_cannot_invoke_tool_manage_end_to_end(
         )
         assert denied.is_error
     await storage.close()
+
+
+async def test_message_peer_rejects_hidden_specialist_pack(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    hidden_toml = _FRONTEND_TOML.replace(
+        'name = "frontend"', 'name = "ghost"\nhidden = true'
+    )
+    _make_user_pack(home, "ghost", toml_text=hidden_toml)
+    storage = build_ledger_store(tmp_path / "hidden.db")
+    runtime = NikaToolRuntime()
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage,
+            _RecordingProvider(),
+            runtime,
+            packs=_packs_with_frontend(home),
+        )
+    )
+    try:
+        from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+
+        dec = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_h1", "web", "web:hidden", "hi",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        runtime.bind_session(
+            SessionIdentity(
+                session_id="direct",
+                task_id=dec.task.task_id,
+                specialist=SpecialistId.MAIN,
+                kind=TaskKind.INGRESS,
+            )
+        )
+        res = await runtime.invoke_direct(
+            "message_peer", {"specialist": "ghost", "message": "hi"}
+        )
+        assert res.is_error
+        with pytest.raises(ValueError, match="hidden"):
+            await sched._handle_message_peer_tool(
+                {"specialist": "ghost", "message": "hi"},
+                ToolContext(
+                    session_id="direct", turn=1, step=1, cancel=asyncio.Event()
+                ),
+            )
+    finally:
+        await sched.close()
+        await storage.close()
