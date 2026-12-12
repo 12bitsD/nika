@@ -26,6 +26,7 @@ import httpx
 from nextloop import (
     AnthropicProvider,
     CandidateRequest,
+    FinishReason,
     ModelProvider,
     ModelResponse,
     ModelUsage,
@@ -1428,13 +1429,27 @@ def _read_image_data(mime: str, raw_path: str) -> tuple[str, str] | None:
 
     path = Path(raw_path.strip())
     try:
-        if not path.is_file() or path.stat().st_size > _VISION_MAX_IMAGE_BYTES:
+        if (
+            path.stat().st_size > _VISION_MAX_IMAGE_BYTES
+            or not path.is_file()
+        ):
             return None
         encoded = base64.b64encode(path.read_bytes()).decode("ascii")
     except OSError:
         return None
     media = mime.strip() or "image/png"
     return media, encoded
+
+
+def _load_image_candidates(
+    candidates: Sequence[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    images: list[tuple[str, str]] = []
+    for mime, raw_path in candidates[:4]:
+        loaded = _read_image_data(mime, raw_path)
+        if loaded is not None:
+            images.append(loaded)
+    return images
 
 
 def _openai_tools(request: CandidateRequest) -> list[dict[str, Any]]:
@@ -1754,21 +1769,23 @@ class VisionModelProvider:
         self.default_parameters: dict[str, Any] = params
 
     @staticmethod
-    def _extract_images(
+    async def _extract_images(
         request: CandidateRequest,
     ) -> tuple[int, list[tuple[str, str]]]:
         for idx in range(len(request.messages) - 1, -1, -1):
             msg = request.messages[idx]
             if msg.role != "user" or not msg.content:
                 continue
-            images: list[tuple[str, str]] = []
-            for match in _IMAGE_ATT_RE.finditer(msg.content):
-                loaded = _read_image_data(match.group(1), match.group(2))
-                if loaded is not None:
-                    images.append(loaded)
-            if images:
-                return idx, images[:4]
-            return -1, []
+            candidates = [
+                (match.group(1), match.group(2))
+                for match in _IMAGE_ATT_RE.finditer(msg.content)
+            ]
+            if not candidates:
+                return -1, []
+            images = await asyncio.to_thread(
+                _load_image_candidates, candidates[:4]
+            )
+            return (idx, images) if images else (-1, [])
         return -1, []
 
     def _payload(
@@ -1872,9 +1889,17 @@ class VisionModelProvider:
         cancel: asyncio.Event,
         emit: Callable[[Mapping[str, Any]], None] | None,
     ) -> ModelResponse:
+        if cancel.is_set():
+            return ModelResponse(
+                content="", finish_reason=FinishReason.CANCELLED
+            )
         idx, images = (
-            self._extract_images(request) if self._vision else (-1, [])
+            await self._extract_images(request) if self._vision else (-1, [])
         )
+        if cancel.is_set():
+            return ModelResponse(
+                content="", finish_reason=FinishReason.CANCELLED
+            )
         if idx < 0 or not self._base_url or not self._model_id:
             return await self._delegate(
                 request, attempt=attempt, cancel=cancel, emit=emit

@@ -17,7 +17,7 @@ import re
 import threading
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 from nextloop import EventType, PreviewEvent, PreviewKind, ToolCallTrace
@@ -35,6 +35,10 @@ from .workspace_browser import (
 _SUBSCRIBER_QUEUE_MAX = 256
 _SSE_REPLAY_PAGE_SIZE = 200
 _BRIDGE_BATCH_MAX = 128
+_BRIDGE_QUEUE_MAX = 4096
+_DELTA_FLUSH_INTERVAL_S = 0.05
+_DELTA_BATCH_MAX = 64
+_DELTA_BYTES_MAX = 32 * 1024
 
 _PRE_SLICE_THRESHOLD = 32 * 1024
 _PRE_SLICE_CHARS = 12 * 1024
@@ -257,13 +261,13 @@ class OutputEventBus:
         payload: Mapping[str, Any],
     ) -> OutputEvent:
         """Persist event first, then notify thread and global subscribers."""
-        event = await self._ledger.append_output_event(
+        (event,) = await self._ledger.append_output_events_batch(
             thread_key=thread_key,
             task_id=task_id,
             session_id=session_id,
             specialist=specialist,
-            kind=kind,
-            payload=payload,
+            items=((kind, payload),),
+            touch_updated_at=(kind != "text_delta"),
         )
         if event.kind == "step":
             self.workspace_activity.record(
@@ -295,6 +299,7 @@ class OutputEventBus:
             session_id=session_id,
             specialist=specialist,
             items=items,
+            touch_updated_at=any(kind != "text_delta" for kind, _ in items),
         )
         for event in events:
             if event.kind == "step":
@@ -383,8 +388,10 @@ class UnifiedPreviewBridge:
         self._close_signalled = asyncio.Event()
         self._queue: asyncio.Queue[
             tuple[OutputEventKind, dict[str, Any]] | None
-        ] = asyncio.Queue()
+        ] = asyncio.Queue(maxsize=_BRIDGE_QUEUE_MAX)
         self._drainer: asyncio.Task[None] | None = None
+        self._closing = False
+        self._close_sentinel_queued = False
 
     def set_context_config(
         self,
@@ -458,30 +465,105 @@ class UnifiedPreviewBridge:
             payload["context"] = self._context_snapshot()
 
     def _enqueue(self, kind: OutputEventKind, payload: dict[str, Any]) -> None:
+        if self._drainer is not None and self._drainer.done():
+            logger.warning("Dropping bridged %s: drainer stopped", kind)
+            return
         if self._drainer is None:
             self._drainer = asyncio.create_task(self._drain())
-        self._queue.put_nowait((kind, payload))
+        if self._queue.full():
+            self._coalesce_into_full_queue(kind, payload)
+        else:
+            self._queue.put_nowait((kind, payload))
+        self._arm_close_sentinel()
+
+    async def _put_when_drained(
+        self, kind: OutputEventKind, payload: dict[str, Any]
+    ) -> None:
+        await self._queue.put((kind, payload))
+        self._arm_close_sentinel()
+
+    @staticmethod
+    def _merge_delta_payload(
+        prev: Mapping[str, Any], nxt: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        merged = dict(prev)
+        merged["delta"] = str(prev.get("delta", "")) + str(
+            nxt.get("delta", "")
+        )
+        if "ttft_ms" in nxt and "ttft_ms" not in merged:
+            merged["ttft_ms"] = nxt["ttft_ms"]
+        return merged
+
+    def _coalesce_into_full_queue(
+        self, kind: OutputEventKind, payload: dict[str, Any]
+    ) -> None:
+        """Bound memory under SQLite stalls by merging adjacent text deltas."""
+        drained: list[tuple[OutputEventKind, dict[str, Any]] | None] = []
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            # Paired with the re-enqueue of each surviving item below.
+            self._queue.task_done()
+            drained.append(item)
+        merged_any = False
+        out: list[tuple[OutputEventKind, dict[str, Any]] | None] = []
+        for item in drained:
+            prev = out[-1] if out else None
+            if (
+                prev is not None
+                and item is not None
+                and prev[0] == "text_delta"
+                and item[0] == "text_delta"
+                and prev[1].get("step") == item[1].get("step")
+            ):
+                out[-1] = (
+                    "text_delta",
+                    self._merge_delta_payload(prev[1], item[1]),
+                )
+                merged_any = True
+            else:
+                out.append(item)
+        for item in out:
+            self._queue.put_nowait(item)
+        if merged_any or not self._queue.full():
+            self._queue.put_nowait((kind, payload))
+        else:
+            # Pathological all-barrier burst: FIFO async backpressure.
+            self._loop.create_task(self._put_when_drained(kind, payload))
+
+    def _arm_close_sentinel(self) -> None:
+        if (
+            not self._closing
+            or self._close_sentinel_queued
+            or self._drainer is None
+            or self._drainer.done()
+        ):
+            return
+        try:
+            self._queue.put_nowait(None)
+            self._close_sentinel_queued = True
+        except asyncio.QueueFull:
+            pass
 
     def _signal_close(self) -> None:
-        if self._drainer is not None:
-            self._queue.put_nowait(None)
+        self._closing = True
+        self._arm_close_sentinel()
         self._close_signalled.set()
 
     def _pop_ready_batch(
-        self, first: tuple[OutputEventKind, dict[str, Any]]
-    ) -> tuple[list[tuple[OutputEventKind, Mapping[str, Any]]], int, bool]:
-        batch: list[tuple[OutputEventKind, Mapping[str, Any]]] = [first]
-        consumed = 1
-        while consumed < _BRIDGE_BATCH_MAX:
+        self, batch: list[tuple[OutputEventKind, Mapping[str, Any]]]
+    ) -> bool:
+        while len(batch) < _BRIDGE_BATCH_MAX:
             try:
                 nxt = self._queue.get_nowait()
             except asyncio.QueueEmpty:
-                break
-            consumed += 1
+                return False
             if nxt is None:
-                return batch, consumed, True
+                return True
             batch.append(nxt)
-        return batch, consumed, False
+        return False
 
     async def _emit_batch_safely(
         self, batch: list[tuple[OutputEventKind, Mapping[str, Any]]]
@@ -511,20 +593,121 @@ class UnifiedPreviewBridge:
         except Exception:
             logger.exception("Failed to emit bridged OutputEvent")
 
-    async def _drain(self) -> None:
-        while True:
-            first = await self._queue.get()
-            if first is None:
-                self._queue.task_done()
-                return
-            batch, consumed, stop = self._pop_ready_batch(first)
+    @staticmethod
+    def _delta_nbytes(payload: Mapping[str, Any]) -> int:
+        return len(str(payload.get("delta", "")).encode("utf-8"))
+
+    async def _collect_batch(
+        self,
+        batch: list[tuple[OutputEventKind, Mapping[str, Any]]],
+        last_delta_at: float,
+    ) -> bool:
+        stop = self._pop_ready_batch(batch)
+        if stop or any(kind != "text_delta" for kind, _ in batch):
+            return stop
+        now = self._loop.time()
+        if (
+            now - last_delta_at >= _DELTA_FLUSH_INTERVAL_S
+            or self._queue.full()
+        ):
+            # Idle fast path (or full-queue relief): persist immediately.
+            return False
+        nbytes = sum(self._delta_nbytes(payload) for _, payload in batch)
+        deadline = now + _DELTA_FLUSH_INTERVAL_S
+        while len(batch) < _DELTA_BATCH_MAX and nbytes < _DELTA_BYTES_MAX:
+            remaining = deadline - self._loop.time()
+            if remaining <= 0:
+                break
             try:
-                await self._emit_batch_safely(batch)
-            finally:
-                for _ in range(consumed):
-                    self._queue.task_done()
-            if stop:
-                return
+                nxt = await asyncio.wait_for(
+                    self._queue.get(), timeout=remaining
+                )
+            except TimeoutError:
+                break
+            if nxt is None:
+                return True
+            batch.append(nxt)
+            if nxt[0] != "text_delta":
+                # Barrier preemption: flush accumulated deltas + barrier now.
+                break
+            nbytes += self._delta_nbytes(nxt[1])
+        return False
+
+    async def _flush_unconsumed(self) -> None:
+        pending: list[tuple[OutputEventKind, Mapping[str, Any]]] = []
+        popped = 0
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            popped += 1
+            if item is not None:
+                pending.append(item)
+        try:
+            if pending:
+                await asyncio.shield(self._emit_batch_safely(pending))
+        finally:
+            for _ in range(popped):
+                self._queue.task_done()
+
+    async def _drain(self) -> None:
+        last_delta_at = 0.0
+        try:
+            while True:
+                batch: list[tuple[OutputEventKind, Mapping[str, Any]]] = []
+                stop = False
+                try:
+                    first = await self._queue.get()
+                    if first is None:
+                        self._queue.task_done()
+                        return
+                    batch.append(first)
+                    try:
+                        stop = await self._collect_batch(batch, last_delta_at)
+                    except asyncio.CancelledError:
+                        # Hard cancel during the coalesce window: persist the
+                        # dequeued tail best-effort before unwinding.
+                        await asyncio.shield(self._emit_batch_safely(batch))
+                        raise
+                    if any(kind != "text_delta" for kind, _ in batch):
+                        last_delta_at = 0.0
+                    else:
+                        last_delta_at = self._loop.time()
+                    await self._emit_batch_safely(batch)
+                finally:
+                    # +1 balances the None stop sentinel popped by
+                    # _collect_batch/_pop_ready_batch but not added to batch.
+                    for _ in range(len(batch) + (1 if stop else 0)):
+                        self._queue.task_done()
+                    self._arm_close_sentinel()
+                if stop:
+                    return
+        finally:
+            await self._flush_unconsumed()
+
+    async def _wait_pending_deltas(self) -> None:
+        drainer = self._drainer
+        if drainer is None:
+            return
+        join_task = asyncio.create_task(self._queue.join())
+        try:
+            if not drainer.done():
+                await asyncio.wait(
+                    (join_task, drainer),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            if drainer.done():
+                if drainer.cancelled():
+                    raise RuntimeError("Preview bridge drainer was cancelled")
+                exc = drainer.exception()
+                if exc is not None:
+                    raise RuntimeError("Preview bridge drainer failed") from exc
+        finally:
+            if not join_task.done():
+                join_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await join_task
 
     async def _emit_settled_tools(self, upto_step: int) -> None:
         if self._store is None or upto_step <= self._last_emitted_tool_step:
@@ -573,6 +756,7 @@ class UnifiedPreviewBridge:
                 tools = await asyncio.to_thread(_format_step_tools, items)
             else:
                 tools = _format_step_tools(items)
+            await self._wait_pending_deltas()
             await self._bus.emit(
                 thread_key=self._thread_key,
                 task_id=self._task_id,
@@ -730,10 +914,43 @@ class UnifiedPreviewBridge:
                 if not self._closed:
                     self._closed = True
                     self._loop.call_soon_threadsafe(self._signal_close)
-            await self._close_signalled.wait()
+            try:
+                await self._close_signalled.wait()
+            except asyncio.CancelledError:
+                drainer = self._drainer
+                if drainer is not None and not drainer.done():
+                    drainer.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await drainer
+                raise
             drainer = self._drainer
             if drainer is not None:
-                await drainer
+                if drainer.done():
+                    if drainer.cancelled():
+                        raise RuntimeError(
+                            "Preview bridge drainer was cancelled"
+                        )
+                    exc = drainer.exception()
+                    if exc is not None:
+                        raise RuntimeError(
+                            "Preview bridge drainer failed"
+                        ) from exc
+                else:
+                    try:
+                        await drainer
+                    except asyncio.CancelledError:
+                        current = asyncio.current_task()
+                        if drainer.cancelled() and (
+                            current is None or not current.cancelling()
+                        ):
+                            raise RuntimeError(
+                                "Preview bridge drainer was cancelled"
+                            ) from None
+                        if not drainer.done():
+                            drainer.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await drainer
+                        raise
                 self._drainer = None
             if self.card_bridge is not None:
                 await self.card_bridge.flush()

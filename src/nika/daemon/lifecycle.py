@@ -147,6 +147,7 @@ class _ServeResources:
     ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
     extension_engine: FilesystemExtensionEngine | None = None
     poll_task: asyncio.Task[None] | None = None
+    maintenance_task: asyncio.Task[None] | None = None
     search_index_task: asyncio.Task[None] | None = None
     watch_settle_task: asyncio.Task[None] | None = None
     hup_registered: bool = False
@@ -238,6 +239,7 @@ async def _stop_serve_background(
         loop.remove_signal_handler(sighup)
     bg_all = (
         resources.poll_task,
+        resources.maintenance_task,
         resources.watch_settle_task,
         resources.search_index_task,
     )
@@ -414,7 +416,9 @@ async def serve_async(
         ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
         extension_engine: FilesystemExtensionEngine | None = None
         poll_task: asyncio.Task[None] | None = None
+        maintenance_task: asyncio.Task[None] | None = None
         search_index_task: asyncio.Task[None] | None = None
+        watch_settle_task: asyncio.Task[None] | None = None
         hup_registered = False
         try:
             store = SQLiteEventStore(str(spec.db_path))
@@ -610,6 +614,8 @@ async def serve_async(
                 return status
 
             async def _poll_schedules() -> None:
+                interval = 30.0
+                next_tick = loop.time()
                 while True:
                     try:
                         await watch_runner.poll_due()
@@ -619,13 +625,33 @@ async def serve_async(
                             ledger,
                             memory_head=runtime_hooks.memory_head,
                         )
-                        async with reload_lock:
-                            await maintenance.poll()
                     except asyncio.CancelledError:
                         raise
                     except Exception:
                         logger.exception("Schedule polling failed")
-                    await asyncio.sleep(30.0)
+                    next_tick += interval
+                    delay = next_tick - loop.time()
+                    if delay <= 0:
+                        next_tick = loop.time()
+                        delay = interval
+                    await asyncio.sleep(delay)
+
+            async def _maintenance_loop() -> None:
+                interval = 30.0
+                next_tick = loop.time()
+                while True:
+                    try:
+                        await maintenance.poll()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("Maintenance polling failed")
+                    next_tick += interval
+                    delay = next_tick - loop.time()
+                    if delay <= 0:
+                        next_tick = loop.time()
+                        delay = interval
+                    await asyncio.sleep(delay)
 
             def _status_provider() -> dict[str, Any]:
                 return {
@@ -815,10 +841,15 @@ async def serve_async(
             bound = await server.start(spec.host, spec.port)
             if ws_bridge is not None:
                 ws_bridge.start(loop)
-            watch_settle_task = asyncio.create_task(
-                watch_runner.run_fast_settle()
+            watch_settle_task = resources.watch_settle_task = (
+                asyncio.create_task(watch_runner.run_fast_settle())
             )
-            poll_task = asyncio.create_task(_poll_schedules())
+            poll_task = resources.poll_task = asyncio.create_task(
+                _poll_schedules()
+            )
+            maintenance_task = resources.maintenance_task = (
+                asyncio.create_task(_maintenance_loop())
+            )
 
             async def _index_search_loop() -> None:
                 while True:
@@ -836,7 +867,9 @@ async def serve_async(
                         n = 0
                     await asyncio.sleep(0.05 if n >= 150 else 2.0)
 
-            search_index_task = asyncio.create_task(_index_search_loop())
+            search_index_task = resources.search_index_task = (
+                asyncio.create_task(_index_search_loop())
+            )
             print(json.dumps({"status": "serving", "port": bound}), flush=True)
             await runtime_hooks.wait_stop()
         finally:
@@ -848,6 +881,7 @@ async def serve_async(
             resources.ws_bridge = ws_bridge
             resources.extension_engine = extension_engine
             resources.poll_task = poll_task
+            resources.maintenance_task = maintenance_task
             resources.search_index_task = search_index_task
             resources.watch_settle_task = watch_settle_task
             resources.hup_registered = hup_registered
