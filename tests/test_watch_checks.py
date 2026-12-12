@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import httpx
 from support import StaticModelProvider, build_ledger_store, make_scheduler_deps
@@ -233,6 +234,95 @@ async def test_ci_watch_completes_when_check_turns_green(
         await runner._settle_watch(fresh, task, datetime.now(UTC))
         done = await storage.ledger.get_watch(w.watch_id)
         assert done is not None and done.state == "done"
+    finally:
+        await http.aclose()
+        await sched.close()
+        await storage.close()
+
+
+def _multi_check_http(runs: list[dict[str, Any]]) -> httpx.AsyncClient:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"check_runs": runs})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+
+
+async def test_watch_checks_aggregates_latest_runs_not_last_item(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+
+    storage = build_ledger_store(tmp_path / "agg.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage,
+            StaticModelProvider("ci failed", "ci fixed"),
+            NikaToolRuntime(),
+        )
+    )
+    mixed_runs = [
+        {
+            "id": 1,
+            "name": "pytest",
+            "status": "completed",
+            "conclusion": "failure",
+            "html_url": "https://example.com/1",
+            "head_sha": "abc123",
+            "output": {"summary": "fail"},
+        },
+        {
+            "id": 2,
+            "name": "lint",
+            "status": "completed",
+            "conclusion": "success",
+            "html_url": "https://example.com/2",
+            "head_sha": "abc123",
+            "output": {"summary": "ok"},
+        },
+    ]
+    http = _multi_check_http(mixed_runs)
+    runner = WatchRunner(storage.ledger, sched, http_client=http, env={})
+    try:
+        w = await storage.ledger.create_watch(
+            owner_thread_key="web:owner",
+            name="CI",
+            goal="Watch CI",
+            wake_spec={
+                "github": {
+                    "repo": "acme/demo", "kinds": ["checks"], "ref": "abc123"
+                }
+            },
+            match_expr='conclusion == "failure"',
+            until_expr='conclusion == "success"',
+            max_wakes=10,
+        )
+        await runner._poll_events(w)
+        await sched.drain()
+        fresh = await storage.ledger.get_watch(w.watch_id)
+        assert fresh is not None and fresh.cursor.get("conclusion") == "failure"
+        task = await storage.ledger.get_task(fresh.lease_task_id)
+        await runner._settle_watch(fresh, task, datetime.now(UTC))
+        after_fail = await storage.ledger.get_watch(w.watch_id)
+        assert after_fail is not None and after_fail.state != "done"
+
+        green_runs = [
+            {
+                "id": 3,
+                "name": "pytest",
+                "status": "completed",
+                "conclusion": "success",
+                "html_url": "https://example.com/3",
+                "head_sha": "abc123",
+                "output": {"summary": "pass"},
+            },
+            mixed_runs[1],
+        ]
+        await http.aclose()
+        http = _multi_check_http(green_runs)
+        runner._http = http
+        await runner._poll_github(after_fail)
+        green = await storage.ledger.get_watch(w.watch_id)
+        assert green is not None and green.cursor.get("conclusion") == "success"
     finally:
         await http.aclose()
         await sched.close()
