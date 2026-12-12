@@ -503,6 +503,11 @@ class TaskDeliveryOwner:
 
         if is_cancellation(error):
             return
+        if self._bridge is not None:
+            try:
+                await self._bridge.flush()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Flush before error notice failed: %s", exc)
         text, safe_detail = humanize_error(error)
         if self._deps.event_bus is not None:
             try:
