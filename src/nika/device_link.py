@@ -11,8 +11,10 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -29,11 +31,13 @@ from nextloop import (
 )
 
 from .config import DeviceLinkConfig
+from .contracts import DEVICE_NAME_RE
 from .proc import BoundedProcessResult, run_bounded_process
 from .tool_actions import ActionSchema, ActionSpec
 from .tools import NikaToolRuntime, read_only_refiner
 
-DEVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+DEVICE_CATALOG_CACHE_SECONDS = 3.0
+DEVICE_LS_TIMEOUT_SECONDS = 2.5
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 DEFAULT_TRANSFER_WAIT_SECONDS = 120.0
 MAX_TRANSFER_WAIT_SECONDS = 600.0
@@ -553,3 +557,126 @@ def register_device_transfer_tools(
         refiner=_read_only_refiner(_TRANSFER_READ_ACTIONS),
         actions=DEVICE_TRANSFER_ACTION_SCHEMA,
     )
+
+
+class DeviceDirectory:
+    """Singleflight, short-TTL Device Link catalog for HTTP and ingress."""
+
+    def __init__(self, runner: DeviceLinkRunner | None) -> None:
+        self._runner = runner
+        self._lock = asyncio.Lock()
+        self._cached: dict[str, Any] | None = None
+        self._cached_at = 0.0
+
+    async def list_devices(self) -> dict[str, Any]:
+        now = time.monotonic()
+        if self._cached is not None and (
+            now - self._cached_at < DEVICE_CATALOG_CACHE_SECONDS
+        ):
+            return self._cached
+        async with self._lock:
+            now = time.monotonic()
+            if self._cached is not None and (
+                now - self._cached_at < DEVICE_CATALOG_CACHE_SECONDS
+            ):
+                return self._cached
+            payload = await self._fetch()
+            self._cached = payload
+            self._cached_at = now
+            return payload
+
+    async def _fetch(self) -> dict[str, Any]:
+        local: dict[str, Any] = {
+            "name": "local",
+            "label": "本机",
+            "online": True,
+            "status": "alive",
+        }
+        if self._runner is None:
+            return {
+                "available": False,
+                "degraded": True,
+                "error": "device_link_not_configured",
+                "devices": [local],
+            }
+        try:
+            res = await asyncio.wait_for(
+                self._runner.run(
+                    ("ls",), ("--json",), max_seconds=DEVICE_LS_TIMEOUT_SECONDS
+                ),
+                timeout=DEVICE_LS_TIMEOUT_SECONDS + 0.2,
+            )
+        except Exception as exc:
+            return {
+                "available": False,
+                "degraded": True,
+                "error": f"{type(exc).__name__}: {exc}"[:200],
+                "devices": [local],
+            }
+        if res.timed_out or res.cancelled or res.returncode != 0:
+            reason = (
+                "dl ls timed out"
+                if res.timed_out
+                else (res.stderr.strip() or f"dl ls exited {res.returncode}")
+            )
+            return {
+                "available": False,
+                "degraded": True,
+                "error": reason[:200],
+                "devices": [local],
+            }
+        try:
+            parsed: Any = json.loads(res.stdout)
+        except (json.JSONDecodeError, ValueError):
+            return {
+                "available": False,
+                "degraded": True,
+                "error": "dl ls returned invalid JSON",
+                "devices": [local],
+            }
+        if isinstance(parsed, Mapping):
+            parsed = parsed.get("devices")
+        if not isinstance(parsed, list):
+            return {
+                "available": False,
+                "degraded": True,
+                "error": "dl ls returned unexpected payload",
+                "devices": [local],
+            }
+        devices: list[dict[str, Any]] = [local]
+        seen = {"local"}
+        for item in parsed:
+            if not isinstance(item, Mapping):
+                continue
+            name = str(item.get("name") or "").strip()
+            if (
+                name in seen
+                or not DEVICE_NAME_RE.fullmatch(name)
+                or name.startswith("-")
+            ):
+                continue
+            seen.add(name)
+            status = str(item.get("status") or "unknown")
+            entry: dict[str, Any] = {
+                "name": name,
+                "label": str(item.get("label") or name),
+                "online": status == "alive",
+                "status": status,
+            }
+            for key in ("os", "arch", "last_seen"):
+                if item.get(key) is not None:
+                    entry[key] = item[key]
+            devices.append(entry)
+        return {"available": True, "degraded": False, "devices": devices}
+
+    async def check_remote(self, device: str) -> str | None:
+        """Return an error code when a remote device cannot accept work."""
+        if device == "local":
+            return None
+        payload = await self.list_devices()
+        if not payload.get("available"):
+            return "device_unavailable"
+        for entry in payload.get("devices", ()):
+            if entry.get("name") == device:
+                return None if entry.get("online") else "device_offline"
+        return "unknown_device"

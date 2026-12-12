@@ -251,7 +251,52 @@ export function bindConfigEvents(composer, palette, actions) {
   }
   doc.getElementById(IDS.threadTitleBtn).onclick = actions.openSessions;
   doc.getElementById(IDS.themeBtn).onclick = () => palette.open('theme');
-  doc.getElementById('wsBtn').onclick = actions.focusWorkspace;
+  doc.getElementById('wsBtn').onclick = (e) => {
+    e?.stopPropagation?.();
+    if (typeof composer.toggleWsMenu === 'function') {
+      composer.toggleWsMenu();
+    } else {
+      actions.focusWorkspace?.();
+    }
+  };
+  if (composer.wsMenu) {
+    composer.wsMenu.onclick = (e) => {
+      const item = e?.target?.closest?.('[data-ws-value], [data-ws-custom]');
+      if (!item) return;
+      e.stopPropagation?.();
+      if (item.dataset.wsCustom) {
+        composer.focusCustomWorkspace(false);
+      } else {
+        composer.setWorkspace(item.dataset.wsValue || '');
+        composer.closeWsMenu();
+      }
+    };
+  }
+  doc.addEventListener?.('click', (e) => {
+    if (!composer.wsMenu || composer.wsMenu.classList.contains('hidden')) return;
+    if (!e?.target?.closest?.('.ws-picker-wrap')) composer.closeWsMenu();
+  });
+  doc.getElementById('mOpenGuide')?.addEventListener('click', () => {
+    void composer.ensureCatalogs?.(false);
+  });
+  for (const sel of [composer.deviceSel, composer.mDeviceSel, composer.mWsSelect]) {
+    sel?.addEventListener('focus', () => { void composer.ensureCatalogs?.(false); });
+    sel?.addEventListener('pointerdown', () => { void composer.ensureCatalogs?.(false); });
+  }
+  composer.deviceSel?.addEventListener('change', () => {
+    composer.setDevice(composer.deviceSel.value);
+  });
+  composer.mDeviceSel?.addEventListener('change', () => {
+    composer.setDevice(composer.mDeviceSel.value);
+  });
+  composer.mWsSelect?.addEventListener('change', () => {
+    const val = composer.mWsSelect.value;
+    if (val === '__custom__') {
+      composer.focusCustomWorkspace(true);
+      return;
+    }
+    composer.setWorkspace(val);
+  });
   composer.wsInput.addEventListener('keydown', (e) => {
     if (isImeComposing(e)) return;
     if (e.key === 'Enter') {

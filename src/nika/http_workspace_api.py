@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import sqlite3
 import time
@@ -15,7 +16,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from .contracts import normalize_requested_device
+from .device_link import DeviceDirectory
 from .http_auth import _require_web_auth
+from .http_client_api import _MAX_CLIENT_JSON_BYTES, _workspace_syntax_error
+from .http_errors import ERR_INVALID_JSON
+from .webhook_ingress import _parse_json_object, _read_bounded_body
 from .workspace_browser import (
     EffectiveRoot,
     FileIndex,
@@ -27,11 +33,13 @@ from .workspace_browser import (
     build_file_index,
     collect_touched_files,
     compute_active_dir,
+    is_denied_segment,
     lightweight_git_info,
     list_directory,
     normalize_rel_path,
     read_file_window,
     read_raw_file,
+    resolve_effective_root,
     resolve_followed_root,
 )
 
@@ -53,6 +61,11 @@ _INLINE_RAW_MIME = frozenset(
 _INT_RE = re.compile(r"[+-]?\d+")
 _INDEX_TTL_SECONDS = 15.0
 _INDEX_CACHE_MAX = 8
+_WORKSPACES_CACHE_TTL_SECONDS = 5.0
+_WORKSPACES_MAX_CHILDREN = 200
+_WORKSPACES_MAX_RESULTS = 100
+_WORKSPACES_MAX_DIRTY_PROBES = 8
+_WORKSPACES_BUDGET_SECONDS = 2.8
 
 _EXT_LANG = {
     ".py": "python",
@@ -153,20 +166,36 @@ def _etag_matches(header: str, etag: str) -> bool:
 
 
 class WorkspaceApi:
-    """GET-only workspace inspection routes behind single-user cookie auth."""
+    """Workspace inspection, selection, and Device Link catalog routes."""
 
-    def __init__(self, deps: HttpDaemonDeps) -> None:
+    def __init__(
+        self,
+        deps: HttpDaemonDeps,
+        *,
+        devices: DeviceDirectory | None = None,
+    ) -> None:
         self._deps = deps
+        self._devices = devices or DeviceDirectory(deps.device_link)
         self._git = WorkspaceGitReader(asyncio.Semaphore(2))
         self._index_cache: OrderedDict[
             str, tuple[float, FileIndex]
         ] = OrderedDict()
         self._index_locks: dict[str, asyncio.Lock] = {}
         self._status_inflight: dict[str, asyncio.Task[dict[str, Any]]] = {}
+        self._workspaces_cache: tuple[float, dict[str, Any]] | None = None
+        self._workspaces_lock = asyncio.Lock()
 
     def routes(self) -> list[Route]:
         base = "/api/threads/{thread_key:path}/workspace"
         return [
+            Route("/api/workspaces", self.list_workspaces, methods=["GET"]),
+            Route("/api/devices", self.list_devices, methods=["GET"]),
+            Route(base, self.put_workspace, methods=["PUT"]),
+            Route(
+                "/api/threads/{thread_key:path}/device",
+                self.put_device,
+                methods=["PUT"],
+            ),
             Route(f"{base}/tree", self.tree, methods=["GET"]),
             Route(f"{base}/index", self.index, methods=["GET"]),
             Route(f"{base}/file", self.file, methods=["GET"]),
@@ -177,6 +206,234 @@ class WorkspaceApi:
             Route(f"{base}/git/log", self.git_log, methods=["GET"]),
             Route(base, self.meta, methods=["GET"]),
         ]
+
+    def _configured_roots(self) -> tuple[Path, ...]:
+        sched_deps = getattr(self._deps.scheduler, "_deps", None)
+        live_roots = (
+            getattr(sched_deps, "workspace_roots", None) if sched_deps else None
+        )
+        raw_roots = (
+            live_roots if live_roots is not None else self._deps.workspace_roots
+        )
+        return tuple(raw_roots or ())
+
+    async def _read_json(
+        self, request: Request
+    ) -> tuple[dict[str, Any] | None, Response | None]:
+        raw_body, within_limit = await _read_bounded_body(
+            request, _MAX_CLIENT_JSON_BYTES
+        )
+        if not within_limit:
+            return None, _json({"error": "payload_too_large"}, status_code=413)
+        payload, ok = _parse_json_object(raw_body)
+        if not ok:
+            return None, _json({"error": ERR_INVALID_JSON}, status_code=400)
+        return payload, None
+
+    async def list_devices(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        return _json(await self._devices.list_devices())
+
+    async def put_device(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        if self._deps.ledger is None:
+            return _json({"error": "ledger_unavailable"}, status_code=503)
+        payload, err = await self._read_json(request)
+        if err is not None:
+            return err
+        assert payload is not None
+        try:
+            device = (
+                normalize_requested_device(payload.get("device")) or "local"
+            )
+        except ValueError:
+            return _json({"error": "invalid_device"}, status_code=400)
+        tk = str(request.path_params["thread_key"])
+        thread = await self._deps.ledger.get_thread(tk)
+        if thread is None or thread.purged_at is not None:
+            return _json({"error": "thread_not_found"}, status_code=404)
+        err_code = await self._devices.check_remote(device)
+        if err_code is not None:
+            return _json(
+                {"error": err_code, "device": device}, status_code=409
+            )
+        await self._deps.ledger.set_thread_device(tk, device)
+        return _json({"ok": True, "thread_key": tk, "device": device})
+
+    async def put_workspace(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        if self._deps.ledger is None:
+            return _json({"error": "ledger_unavailable"}, status_code=503)
+        payload, err = await self._read_json(request)
+        if err is not None:
+            return err
+        assert payload is not None
+        raw_ws = payload.get("workspace")
+        if _workspace_syntax_error(raw_ws) is not None:
+            return _json({"error": "invalid_workspace"}, status_code=400)
+        cleaned = raw_ws.strip() if isinstance(raw_ws, str) else ""
+        if cleaned:
+            eff = await asyncio.to_thread(
+                resolve_effective_root, self._configured_roots(), cleaned
+            )
+            if isinstance(eff, WorkspaceUnavailable):
+                status = 403 if eff.reason == "workspace_outside_roots" else 400
+                return _json(
+                    {"error": "invalid_workspace", "reason": eff.reason},
+                    status_code=status,
+                )
+        tk = str(request.path_params["thread_key"])
+        thread = await self._deps.ledger.get_thread(tk)
+        if thread is None or thread.purged_at is not None:
+            return _json({"error": "thread_not_found"}, status_code=404)
+        await self._deps.ledger.set_thread_workspace(tk, cleaned or None)
+        return _json(
+            {"ok": True, "thread_key": tk, "workspace": cleaned or None}
+        )
+
+    async def list_workspaces(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        now = time.monotonic()
+        if self._workspaces_cache is not None:
+            cached_at, cached = self._workspaces_cache
+            if now - cached_at < _WORKSPACES_CACHE_TTL_SECONDS:
+                return _json(cached)
+        async with self._workspaces_lock:
+            now = time.monotonic()
+            if self._workspaces_cache is not None:
+                cached_at, cached = self._workspaces_cache
+                if now - cached_at < _WORKSPACES_CACHE_TTL_SECONDS:
+                    return _json(cached)
+            payload = await self._scan_workspaces()
+            self._workspaces_cache = (now, payload)
+            return _json(payload)
+
+    def _scan_candidates_sync(
+        self, roots: tuple[Path, ...], recent: list[tuple[str, str]]
+    ) -> list[tuple[EffectiveRoot, str | None]]:
+        if not roots:
+            return []
+        recent_map = {ws: ts for ws, ts in recent}
+        by_path: dict[str, tuple[EffectiveRoot, str | None]] = {}
+
+        def _add(raw: str, last_used: str | None) -> None:
+            if len(by_path) >= _WORKSPACES_MAX_RESULTS:
+                return
+            eff = resolve_effective_root(roots, raw)
+            if isinstance(eff, WorkspaceUnavailable):
+                return
+            key = str(eff.root_path)
+            prev = by_path.get(key)
+            if prev is None or (last_used and not prev[1]):
+                by_path[key] = (eff, last_used or (prev[1] if prev else None))
+
+        for ws, ts in recent:
+            _add(ws, ts)
+
+        children_seen = 0
+        for raw_root in roots:
+            try:
+                anchor = raw_root.expanduser().resolve()
+                if not anchor.is_dir():
+                    continue
+            except OSError:
+                continue
+            _add(str(anchor), recent_map.get(str(anchor)))
+            try:
+                with os.scandir(anchor) as it:
+                    names = sorted(entry.name for entry in it)
+            except OSError:
+                continue
+            for name in names:
+                if children_seen >= _WORKSPACES_MAX_CHILDREN:
+                    break
+                if len(by_path) >= _WORKSPACES_MAX_RESULTS:
+                    break
+                if is_denied_segment(name):
+                    continue
+                child = anchor / name
+                try:
+                    if child.is_symlink() or not child.is_dir():
+                        continue
+                except OSError:
+                    continue
+                children_seen += 1
+                _add(str(child), recent_map.get(str(child)))
+        items = list(by_path.values())
+        # Alphabetical tie-break first, then most-recently-used (ISO strings).
+        items.sort(key=lambda pair: pair[0].root_path.name.lower())
+        items.sort(key=lambda pair: pair[1] or "", reverse=True)
+        return items[:_WORKSPACES_MAX_RESULTS]
+
+    async def _probe_dirty(self, eff: EffectiveRoot) -> bool | None:
+        try:
+            status = await self._git.status(eff, include_untracked=True)
+        except Exception:
+            return None
+        if not status.get("is_repo") or status.get("degraded"):
+            return None
+        return bool(status.get("files"))
+
+    async def _scan_workspaces(self) -> dict[str, Any]:
+        roots = self._configured_roots()
+        if not roots:
+            return {"available": False, "workspaces": [], "degraded": False}
+        recent: list[tuple[str, str]] = []
+        if self._deps.ledger is not None:
+            recent = await self._deps.ledger.list_recent_thread_workspaces(
+                limit=20
+            )
+        candidates = await asyncio.to_thread(
+            self._scan_candidates_sync, roots, recent
+        )
+        entries: list[dict[str, Any]] = []
+        probe_map: dict[asyncio.Task[bool | None], dict[str, Any]] = {}
+        probes = 0
+        for eff, last_used in candidates:
+            info = await asyncio.to_thread(lightweight_git_info, eff)
+            is_repo = bool(info and info.get("is_repo"))
+            item: dict[str, Any] = {
+                "name": eff.root_path.name or eff.display_name,
+                "path": str(eff.root_path),
+                "display_name": eff.display_name,
+                "root_name": eff.anchor_root.name,
+                "is_repo": is_repo,
+                "branch": str(info.get("branch") or "") if info else "",
+                "dirty": None,
+                "last_used_at": last_used,
+            }
+            entries.append(item)
+            if is_repo and probes < _WORKSPACES_MAX_DIRTY_PROBES:
+                probes += 1
+                probe_map[asyncio.create_task(self._probe_dirty(eff))] = item
+        timed_out = False
+        if probe_map:
+            _, pending = await asyncio.wait(
+                list(probe_map), timeout=_WORKSPACES_BUDGET_SECONDS
+            )
+            if pending:
+                timed_out = True
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            for task, item in probe_map.items():
+                if task.done() and not task.cancelled():
+                    exc = task.exception()
+                    if exc is None:
+                        item["dirty"] = task.result()
+        return {
+            "available": True,
+            "workspaces": entries,
+            "degraded": timed_out,
+        }
 
     def _tracker(self) -> WorkspaceActivityTracker | None:
         bus = getattr(self._deps, "event_bus", None)
@@ -300,6 +557,11 @@ class WorkspaceApi:
             }
         tk = str(request.path_params.get("thread_key", ""))
         active_dir = await self._active_dir_for(tk, eff)
+        device = "local"
+        if self._deps.ledger is not None:
+            thread = await self._deps.ledger.get_thread(tk)
+            if thread is not None:
+                device = thread.device or "local"
         return _json(
             {
                 "available": True,
@@ -307,6 +569,7 @@ class WorkspaceApi:
                 "root_name": eff.root_path.name or eff.display_name,
                 "followed": followed,
                 "active_dir": active_dir,
+                "device": device,
                 "git": git_info,
             }
         )

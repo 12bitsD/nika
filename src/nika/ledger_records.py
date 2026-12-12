@@ -22,7 +22,7 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 THREAD_TITLE_MAX = 20
 THREAD_GROUP_NAME_MAX = 20
 APPROVAL_SCOPES = frozenset(ApprovalScope)
@@ -149,6 +149,7 @@ class ThreadRecord:
     forked_from_thread_key: str | None = None
     forked_from_task_id: str | None = None
     execution_mode: str = "normal"
+    device: str = "local"
 
 
 @dataclass(frozen=True)
@@ -483,6 +484,7 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
         focus_specialist=str(row["focus_specialist"]),
         custom_title=str(row["custom_title"] or ""),
         execution_mode=str(row["execution_mode"] or "normal"),
+        device=str(row["device"] or "local") if "device" in keys else "local",
         group_id=(
             str(row["group_id"])
             if "group_id" in keys and row["group_id"]
