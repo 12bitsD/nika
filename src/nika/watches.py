@@ -28,6 +28,8 @@ from nextloop import (
 
 from .contracts import (
     TASK_EXECUTABLE_STATUSES,
+    IngressEnvelope,
+    IngressSource,
     OutputEventKind,
     ReplyKind,
     ReplyTarget,
@@ -259,6 +261,33 @@ def _self_triggered(watch: WatchRecord, payload: Mapping[str, Any]) -> bool:
     return False
 
 
+_CI_FAILURES = frozenset({"failure", "timed_out", "cancelled"})
+_CI_FAILURE_MATCH = 'conclusion in ["failure", "timed_out", "cancelled"]'
+_CI_SUCCESS_UNTIL = 'conclusion == "success"'
+_CI_DEFAULT_MAX_WAKES = 10
+
+
+def _check_run_data(
+    repo: str, ref: str, run: Mapping[str, Any]
+) -> dict[str, Any]:
+    output = run.get("output")
+    summary = (
+        str(output.get("summary") or "")
+        if isinstance(output, Mapping)
+        else ""
+    )
+    return {
+        "repo": repo,
+        "id": run["id"],
+        "name": str(run.get("name") or ""),
+        "status": str(run.get("status") or ""),
+        "conclusion": str(run.get("conclusion") or ""),
+        "html_url": str(run.get("html_url") or ""),
+        "head_sha": str(run.get("head_sha") or ref),
+        "summary": summary[:1000],
+    }
+
+
 def _event_matches(watch: WatchRecord, ev: WatchEventRecord) -> bool:
     data = ev.payload.get("data", ev.payload)
     facts: dict[str, Any] = {
@@ -429,8 +458,49 @@ class WatchRunner:
                     )
             return None
         self._last_event_wake[watch_id] = asyncio.get_running_loop().time()
+        if reason.startswith("event:") and watch.owner_thread_key:
+            await self._notify_owner(watch, events)
         await self._sched.launch_watch_task(task)
         return task
+
+    async def _notify_owner(
+        self, watch: WatchRecord, events: Sequence[WatchEventRecord]
+    ) -> None:
+        owner = watch.owner_thread_key
+        if not owner or owner.startswith(("watch:", "cron:")):
+            return
+        failures = [
+            ev.payload.get("data", {})
+            for ev in events
+            if ev.kind == "github.check_run"
+            and str(ev.payload.get("data", {}).get("conclusion") or "")
+            in _CI_FAILURES
+        ]
+        lines = [f"[Watch 通知 | {watch.name}]"]
+        if failures:
+            lines.append("GitHub CI Check 失败，请安排修复：")
+            for item in failures[:5]:
+                name = item.get("name") or "check"
+                concl = item.get("conclusion") or "failure"
+                url = item.get("html_url") or ""
+                lines.append(f"- {name} ({concl}) · {url}")
+                summary = str(item.get("summary") or "").strip()
+                if summary:
+                    lines.append(f"  {summary[:400]}")
+        else:
+            lines.append(f"Watch 触发（{', '.join(watch.wake_reasons[-3:])}）。")
+        envelope = IngressEnvelope(
+            event_id=f"watch_notify:{watch.watch_id}:{watch.wake_count}",
+            source=IngressSource.WEB,
+            thread_key=owner,
+            prompt="\n".join(lines),
+            reply_target=(
+                await self._ledger.get_thread_reply_target(owner)
+                or ReplyTarget(ReplyKind.WEB_ONLY)
+            ),
+            send_mode="queue",
+        )
+        await self._sched.ingest(envelope)
 
     async def reconcile_watches(self, *, now: datetime | None = None) -> None:
         """Sync watch state from SQLite task truth; settle finished wakes."""
@@ -555,7 +625,9 @@ class WatchRunner:
         ):
             nxt = watch.next_check_at
         current = await self._ledger.get_watch(watch.watch_id)
-        live_tokens = current.tokens_used if current is not None else watch.tokens_used
+        live_tokens = (
+            current.tokens_used if current is not None else watch.tokens_used
+        )
         receipt = {
             "wake": watch.wake_count,
             "trigger_reasons": watch.wake_reasons,
@@ -784,7 +856,7 @@ class WatchRunner:
         if not _REPO_RE.fullmatch(repo):
             return
         kinds = [str(k) for k in (spec.get("kinds") or ("issues", "pulls"))]
-        kinds = [k for k in kinds if k in ("issues", "pulls")]
+        kinds = [k for k in kinds if k in ("issues", "pulls", "checks")]
         bookmarks = _poller_bookmarks(watch)
         etags = dict(bookmarks.get("gh_etag") or {})
         sinces = dict(bookmarks.get("gh_since") or {})
@@ -805,6 +877,12 @@ class WatchRunner:
         client = self._http or httpx.AsyncClient(timeout=10.0)
         try:
             for kind in kinds:
+                if kind == "checks":
+                    inserted = await self._poll_github_checks(
+                        watch, client, headers, repo, spec, etags
+                    )
+                    inserted_any = inserted_any or inserted
+                    continue
                 cursor_key = f"{repo}:{kind}"
                 inserted = await self._poll_github_kind(
                     watch,
@@ -836,6 +914,89 @@ class WatchRunner:
         finally:
             if owns_client:
                 await client.aclose()
+
+    async def _resolve_check_refs(
+        self,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        repo: str,
+        spec: Mapping[str, Any],
+    ) -> list[str]:
+        explicit = str(
+            spec.get("sha") or spec.get("branch") or spec.get("ref") or ""
+        ).strip()
+        if explicit:
+            return [explicit]
+        resp = await client.get(
+            f"https://api.github.com/repos/{repo}/pulls",
+            params={"state": "open", "per_page": 5},
+            headers=dict(headers),
+        )
+        items = resp.json() if resp.status_code == 200 else []
+        refs: list[str] = []
+        if isinstance(items, list):
+            for pr in items:
+                head = pr.get("head") if isinstance(pr, Mapping) else None
+                sha = (
+                    str(head.get("sha") or "")
+                    if isinstance(head, Mapping)
+                    else ""
+                )
+                if sha and sha not in refs:
+                    refs.append(sha)
+        return refs[:5]
+
+    async def _poll_github_checks(
+        self,
+        watch: WatchRecord,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        repo: str,
+        spec: Mapping[str, Any],
+        etags: dict[str, Any],
+    ) -> bool:
+        inserted_any = False
+        for ref in await self._resolve_check_refs(client, headers, repo, spec):
+            key = f"{repo}:checks:{ref}"
+            req_headers = dict(headers)
+            if etags.get(key):
+                req_headers["If-None-Match"] = str(etags[key])
+            resp = await client.get(
+                f"https://api.github.com/repos/{repo}/commits/{ref}/check-runs",
+                params={"per_page": 50},
+                headers=req_headers,
+            )
+            if resp.status_code != 200:
+                continue
+            if resp.headers.get("etag"):
+                etags[key] = resp.headers["etag"]
+            body = resp.json()
+            runs = body.get("check_runs") if isinstance(body, Mapping) else None
+            if not isinstance(runs, list):
+                continue
+            for run in runs:
+                if not isinstance(run, Mapping) or "id" not in run:
+                    continue
+                data = _check_run_data(repo, ref, run)
+                dedup = f"{data['head_sha']}:{run['id']}:{data['conclusion']}"
+                inserted = await self._ledger.insert_watch_event(
+                    source="github",
+                    kind="github.check_run",
+                    payload={"repo": repo, "data": data},
+                    dedup_key=dedup,
+                    watch_id=watch.watch_id,
+                )
+                inserted_any = inserted_any or inserted
+                if data["conclusion"]:
+                    await self._ledger.merge_watch_cursor(
+                        watch.watch_id,
+                        {
+                            "conclusion": data["conclusion"],
+                            "head_sha": data["head_sha"],
+                        },
+                        allow_poller=True,
+                    )
+        return inserted_any
 
     async def _poll_github_kind(
         self,
@@ -1154,6 +1315,7 @@ WATCH_CTL_SPEC = ToolSpec(
             "until": {"type": "string"},
             "check_argv": {"type": "array", "items": {"type": "string"}},
             "github_repo": {"type": "string"},
+            "github_checks": {"type": "string"},
             "autonomy": {"type": "string"},
             "plan_first": {"type": "boolean"},
             "max_wakes": {"type": "integer"},
@@ -1212,6 +1374,8 @@ def register_watch_tools(
             wake_spec["interval_sec"] = max(5, int(args["interval_sec"]))
         if args.get("cron"):
             wake_spec["cron"] = str(args["cron"]).strip()
+        ci_checks = args.get("github_checks")
+        default_match, default_until, default_wakes = "true", "false", 0
         if args.get("github_repo"):
             repo = str(args["github_repo"]).strip()
             if not _REPO_RE.fullmatch(repo):
@@ -1220,6 +1384,21 @@ def register_watch_tools(
                     is_error=True,
                 )
             wake_spec["github"] = {"repo": repo, "kinds": ["issues", "pulls"]}
+        if ci_checks is not None:
+            repo = str(args.get("github_repo") or "").strip()
+            if not _REPO_RE.fullmatch(repo):
+                return Completed(
+                    "github_checks requires a valid github_repo",
+                    is_error=True,
+                )
+            gh_spec: dict[str, Any] = {"repo": repo, "kinds": ["checks"]}
+            ref = str(ci_checks).strip()
+            if ref and ref.lower() != "true":
+                gh_spec["ref"] = ref
+            wake_spec["github"] = gh_spec
+            default_match = _CI_FAILURE_MATCH
+            default_until = _CI_SUCCESS_UNTIL
+            default_wakes = _CI_DEFAULT_MAX_WAKES
         check_argv = [str(a) for a in (args.get("check_argv") or [])]
         if any("\x00" in a for a in check_argv):
             return Completed("check_argv contains NUL byte", is_error=True)
@@ -1238,13 +1417,13 @@ def register_watch_tools(
                 goal=str(args["goal"]),
                 step_prompt=str(args.get("step_prompt") or ""),
                 wake_spec=wake_spec,
-                match_expr=str(args.get("match") or "true"),
-                until_expr=str(args.get("until") or "false"),
+                match_expr=str(args.get("match") or default_match),
+                until_expr=str(args.get("until") or default_until),
                 check_spec=check_spec,
                 autonomy=autonomy,
                 state="planning" if plan_first else "sleeping",
                 next_check_at=next_at,
-                max_wakes=int(args.get("max_wakes") or 0),
+                max_wakes=int(args.get("max_wakes") or default_wakes),
                 token_budget=int(args.get("token_budget") or 0),
                 target_source=str(args.get("target_source") or "web"),
             )
