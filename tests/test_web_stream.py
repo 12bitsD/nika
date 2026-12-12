@@ -1710,3 +1710,52 @@ def test_projected_dispatch_events_never_steal_main_scroller_follow() -> None:
     assert out["afterProjDone"] == 0
     assert out["afterMainStep"] == 1
     assert out["afterMainFinalSync"] == 2
+
+
+def test_standalone_non_delta_frames_flush_ui_without_delta_and_no_projected_follow() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const rafs = [];\n"
+        "globalThis.requestAnimationFrame = (cb) => { rafs.push(cb); return rafs.length; };\n"
+        "globalThis.cancelAnimationFrame = () => {};\n"
+        "const flushRafs = () => { const q = rafs.splice(0); for (const cb of q) cb(16); };\n"
+        "let follows = 0;\n"
+        "const runningLabels = [];\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.scroller.follow = () => { follows += 1; };\n"
+        "feed.hooks.activeAgent = () => 'main';\n"
+        "feed.hooks.onRunning = (on, label) => runningLabels.push((on ? '1:' : '0:') + label);\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 'u0', session_id: 's_m', specialist: 'main', kind: 'ingress', prompt: 'hi', status: 'done' },\n"
+        "], []);\n"
+        "// Standalone running state_sync with no text_delta must update running UI on rAF.\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'm1', session_id: 's_m', specialist: 'main',\n"
+        "  payload: { kind: 'ingress', prompt: 'run', status: 'running' },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 'm1', session_id: 's_m', specialist: 'main',\n"
+        "  payload: { state: 'running' },\n"
+        "});\n"
+        "flushRafs();\n"
+        "// Projected delta + step on non-focused specialist must never force scroll follow.\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'c1', session_id: 's_c', specialist: 'coder',\n"
+        "  payload: { kind: 'dispatch', sender: 'main', prompt: 'sub', status: 'running', dispatch: { specialist: 'coder', goal: 'sub' } },\n"
+        "});\n"
+        "const beforeProj = follows;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'text_delta', task_id: 'c1', session_id: 's_c', specialist: 'coder',\n"
+        "  payload: { step: 1, delta: 'chunk' },\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 'c1', session_id: 's_c', specialist: 'coder',\n"
+        "  payload: { step: 1, status: 'running' },\n"
+        "});\n"
+        "flushRafs();\n"
+        "const afterProjDelta = follows;\n"
+        "const projHidden = feed.turns.get('c1').root.classList.contains('hidden');\n"
+        "process.stdout.write(JSON.stringify({ runningLabels, beforeProj, afterProjDelta, projHidden }));"
+    )
+    assert any(lbl.startswith("1:") for lbl in out["runningLabels"])
+    assert out["beforeProj"] == out["afterProjDelta"]

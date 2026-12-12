@@ -104,6 +104,7 @@ export class FeedView {
       }
       if (this.filterDirty) {
         this.applyFilter();
+        this.syncRunning();
       }
       if (follow) {
         this.scroller.follow();
@@ -879,7 +880,7 @@ export class FeedView {
     this.inner.appendChild(el);
     this.filterDirty = true;
     if (!this.replaying) {
-      this.frames.schedule(null);
+      this.frames.schedule(null, { ui: true });
     }
   }
 
@@ -959,11 +960,10 @@ export class FeedView {
       syncState === 'queue_updated' ||
       syncState === 'archived';
     if (!this.replaying && ev.kind !== 'text_delta') {
+      this.frames.schedule(null, { follow: !projected, ui: true });
       if (settleNow) {
         this.applyFilter();
         this.frames.flushNow({ follow: !projected });
-      } else {
-        this.frames.schedule(null, { follow: !projected });
       }
     }
   }
