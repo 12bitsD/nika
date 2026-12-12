@@ -627,7 +627,7 @@ class NikaToolRuntime:
         return grants.get(normalized_scope, 0) > 0 or grants.get("*", 0) > 0
 
     def bind_task_grant(self, session_id: str, scope: str) -> None:
-        """Track one task-scoped grant as unconsumed until tool use/close."""
+        """Track one per-task grant as unconsumed until tool use/close."""
         normalized_scope = scope.strip()
         if not normalized_scope:
             return
