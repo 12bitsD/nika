@@ -22,6 +22,21 @@ export class SlashCommandRouter {
     }
     const [name, ...rest] = text.split(/\s+/);
     const arg = rest.join(' ').trim();
+    if (name.toLowerCase() === '/btw') {
+      if (arg) {
+        if (!this.hooks.onBtw) {
+          this.hooks.notify('/btw 暂不可用');
+          return 'handled';
+        }
+        return Promise.resolve(this.hooks.onBtw(arg));
+      }
+      if (canPrefill) {
+        this.composer?.setInputValue?.('/btw ');
+        this.composer?.focus?.();
+      }
+      this.hooks.notify('用法: /btw <问题>（只读旁路快问，不打断当前主任务）');
+      return 'prefill';
+    }
     if (name.toLowerCase() === '/wish') {
       if (arg) {
         return false;

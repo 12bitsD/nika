@@ -518,7 +518,8 @@ export class ComposerController {
     this.activeSnaps.set(threadKey, snap);
     try {
       if (text.startsWith('/')) {
-        if (this.hooks.slashSkillsReady) {
+        const isBtw = /^\/btw(?:\s|$)/i.test(text);
+        if (!isBtw && this.hooks.slashSkillsReady) {
           await this.hooks.slashSkillsReady();
           const m = /^\/([a-z0-9][a-z0-9_-]*)(?:\s|$)/i.exec(text);
           if (m && this.hooks.slashSkillsEnsure) {
@@ -529,7 +530,25 @@ export class ComposerController {
         const slash = this.slash.execute(text, { canPrefill: canApply });
         const action = planSlashOutcome(slash, canApply);
         if (slash) {
-          if (action === 'clear' && !snap.fromQueue) {
+          if (action === 'async') {
+            let result = false;
+            try {
+              result = await slash;
+            } catch {
+              result = false;
+            }
+            if (result === 'cancelled' || result) {
+              if (canApply && !snap.fromQueue) {
+                this.clearDraftIfUnchanged(text, isCurrent);
+              }
+            } else {
+              this.failDraft({
+                threadKey,
+                text,
+                message: '旁路快问发送失败；草稿已保留',
+              });
+            }
+          } else if (action === 'clear' && !snap.fromQueue) {
             this.clearDraftIfUnchanged(text, isCurrent);
           }
           return;
