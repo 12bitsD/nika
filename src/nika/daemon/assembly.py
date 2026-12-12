@@ -734,6 +734,7 @@ def _assemble_serve_tool_runtime(
     feishu_doc_transport: FeishuDocTransport | None = None,
     skill_admin: SkillAdmin | None = None,
     local_jobs: LocalJobManager | None = None,
+    specialist_dirs: Sequence[Path] = (),
 ) -> NikaToolRuntime:
     runtime = NikaToolRuntime()
     register_session_tools(
@@ -747,7 +748,8 @@ def _assemble_serve_tool_runtime(
 
     register_plan_tools(runtime, ledger)
     register_btw_guard(runtime)
-    register_bash_guard(runtime)
+    spec_dirs = specialist_dirs or (cfg.runtime.home_dir / "specialists",)
+    register_bash_guard(runtime, specialist_dirs=spec_dirs)
     register_watch_tools(runtime, ledger)
     register_lark_cli_tools(runtime)
     register_host_git_tools(
@@ -766,6 +768,7 @@ def _assemble_serve_tool_runtime(
         WorkspaceMount(
             roots=cfg.workspace.roots,
             scratch_roots=scratch_roots,
+            denied_write_roots=(cfg.runtime.home_dir / "specialists",),
         ),
         base_env=env,
         device_link=dl_runner,
@@ -976,6 +979,10 @@ def build_configured_serve_runtime(
         feishu_doc_transport=feishu_doc_transport,
         skill_admin=admin,
         local_jobs=local_jobs,
+        specialist_dirs=(
+            cfg.runtime.home_dir / "specialists",
+            repo_root / "specialists",
+        ),
     )
     packs = _load_serve_packs(
         repo_root, runtime, cfg, skill_admin=staging_admin
