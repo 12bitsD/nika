@@ -295,6 +295,7 @@ CREATE TABLE IF NOT EXISTS delivery_outbox (
                         status IN (
                             'pending', 'sent', 'acked', 'superseded'
                         )),
+    claimed_at          TEXT NOT NULL DEFAULT '',
     attempts            INTEGER NOT NULL DEFAULT 0,
     last_error          TEXT NOT NULL DEFAULT '',
     external_id         TEXT NOT NULL DEFAULT '',
@@ -306,6 +307,8 @@ CREATE INDEX IF NOT EXISTS idx_delivery_outbox_status
     ON delivery_outbox (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_delivery_outbox_task
     ON delivery_outbox (task_id, status);
+CREATE INDEX IF NOT EXISTS idx_delivery_outbox_gc
+    ON delivery_outbox (status, updated_at);
 """
 
 SCHEMA_SQL = f"""
@@ -1344,6 +1347,11 @@ class NikaLedger:
             self._conn.execute(
                 "ALTER TABLE delivery_outbox ADD COLUMN "
                 "footer TEXT NOT NULL DEFAULT ''"
+            )
+        if outbox_cols and "claimed_at" not in outbox_cols:
+            self._conn.execute(
+                "ALTER TABLE delivery_outbox ADD COLUMN "
+                "claimed_at TEXT NOT NULL DEFAULT ''"
             )
         for stmt in _OUTBOX_TABLE_SQL.strip().split(";"):
             if stmt.strip():
@@ -3752,7 +3760,13 @@ class NikaLedger:
         now = utc_now()
         with self._write_tx() as conn:
             task = self._require_task_locked(task_id)
-            if task.stop_reason or task.status not in TASK_OPEN_STATUSES:
+            blocked_retry = (
+                task.status == TaskStatus.BLOCKED
+                and not task.final_message_id
+            )
+            if task.stop_reason or (
+                task.status not in TASK_OPEN_STATUSES and not blocked_retry
+            ):
                 return task
             next_status = _SETTLE_STATUS.get(
                 task.report_status, TaskStatus.DONE
@@ -4363,6 +4377,10 @@ class NikaLedger:
                     (thread_key,),
                 )
                 conn.execute(
+                    "DELETE FROM delivery_outbox WHERE thread_key = ?",
+                    (thread_key,),
+                )
+                conn.execute(
                     "DELETE FROM search_docs WHERE thread_key = ?",
                     (thread_key,),
                 )
@@ -4968,11 +4986,14 @@ class NikaLedger:
         out: dict[str, tuple[int, int]] = {}
         for start in range(0, len(ids), 200):
             chunk = ids[start : start + 200]
-            rows = await self._read_fast(
-                lambda conn, batch=chunk: self._read_seq_ranges_chunk_sync(
+            def _read_chunk(
+                conn: sqlite3.Connection, batch: Sequence[str] = chunk
+            ) -> list[sqlite3.Row]:
+                return self._read_seq_ranges_chunk_sync(
                     conn, thread_key, batch
                 )
-            )
+
+            rows = await self._read_fast(_read_chunk)
             self._collect_seq_ranges(rows, out)
         return out
 
@@ -6514,12 +6535,90 @@ class NikaLedger:
 
         return await self._run_write(_insert)
 
+    async def get_outbox_intent(
+        self, idempotency_key: str
+    ) -> OutboxRecord | None:
+        """Read one outbox row by idempotency key."""
+        cleaned = idempotency_key.strip()
+        if not cleaned:
+            return None
+
+        def _read(conn: sqlite3.Connection) -> OutboxRecord | None:
+            row = conn.execute(
+                "SELECT * FROM delivery_outbox WHERE idempotency_key = ?",
+                (cleaned,),
+            ).fetchone()
+            return _row_to_outbox(row) if row is not None else None
+
+        return await self._read_fast(_read)
+
+    async def claim_outbox_intent(
+        self, outbox_id: str, *, stale_seconds: float = 120.0
+    ) -> str:
+        """Atomically claim a pending row; return fencing token or ''."""
+        stale = (
+            datetime.now(UTC) - timedelta(seconds=stale_seconds)
+        ).isoformat()
+        now = utc_now()
+        claimed = await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE delivery_outbox SET claimed_at = ? "
+                "WHERE outbox_id = ? AND status = 'pending' "
+                "AND (claimed_at = '' OR claimed_at < ?)",
+                (now, outbox_id, stale),
+            ).rowcount
+            == 1
+        )
+        return now if claimed else ""
+
+    async def release_outbox_claim(
+        self, outbox_id: str, *, claim: str = ""
+    ) -> bool:
+        """Release an in-flight claim without recording a failure."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE delivery_outbox SET claimed_at = '' "
+                "WHERE outbox_id = ? AND status = 'pending' "
+                "AND (? = '' OR claimed_at = ?)",
+                (outbox_id, claim, claim),
+            ).rowcount
+            == 1
+        )
+
+    async def clear_stale_outbox_claims(self) -> int:
+        """Reclaim in-flight outbox rows left behind by a daemon crash."""
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE delivery_outbox SET claimed_at = '' "
+                "WHERE status = 'pending' AND claimed_at != ''"
+            ).rowcount
+        )
+
+    async def cleanup_outbox_history(
+        self, *, retention_days: int = 7, limit: int = 1000
+    ) -> int:
+        """Bounded GC of acked/superseded outbox rows older than retention."""
+        cutoff = (
+            datetime.now(UTC) - timedelta(days=max(0, retention_days))
+        ).isoformat()
+        return await self._run_write(
+            lambda conn: conn.execute(
+                "DELETE FROM delivery_outbox WHERE rowid IN ("
+                "  SELECT rowid FROM delivery_outbox "
+                "  WHERE status IN ('acked', 'superseded') "
+                "  AND updated_at < ? ORDER BY updated_at ASC LIMIT ?"
+                ")",
+                (cutoff, max(1, limit)),
+            ).rowcount
+        )
+
     async def mark_outbox_sent(
         self,
         outbox_id: str,
         *,
         external_id: str = "",
         sent_at: str = "",
+        claim: str = "",
     ) -> bool:
         """Transition a pending outbox row to sent after transport ack."""
 
@@ -6528,17 +6627,21 @@ class NikaLedger:
             return (
                 conn.execute(
                     "UPDATE delivery_outbox SET status = 'sent', "
+                    "claimed_at = '', "
                     "attempts = attempts + 1, last_error = '', "
                     "external_id = CASE WHEN ? != '' THEN ? "
                     "ELSE external_id END, "
                     "sent_at = ?, updated_at = ? "
-                    "WHERE outbox_id = ? AND status = 'pending'",
+                    "WHERE outbox_id = ? AND status = 'pending' "
+                    "AND (? = '' OR claimed_at = ?)",
                     (
                         external_id,
                         external_id,
                         sent_at or now,
                         now,
                         outbox_id,
+                        claim,
+                        claim,
                     ),
                 ).rowcount
                 == 1
@@ -6547,15 +6650,16 @@ class NikaLedger:
         return await self._run_write(_update)
 
     async def mark_outbox_attempt_failed(
-        self, outbox_id: str, error: str
+        self, outbox_id: str, error: str, *, claim: str = ""
     ) -> bool:
         """Record a failed send attempt while keeping the row pending."""
         return await self._run_write(
             lambda conn: conn.execute(
                 "UPDATE delivery_outbox SET attempts = attempts + 1, "
-                "last_error = ?, updated_at = ? "
-                "WHERE outbox_id = ? AND status = 'pending'",
-                (error[:1000], utc_now(), outbox_id),
+                "last_error = ?, claimed_at = '', updated_at = ? "
+                "WHERE outbox_id = ? AND status = 'pending' "
+                "AND (? = '' OR claimed_at = ?)",
+                (error[:1000], utc_now(), outbox_id, claim, claim),
             ).rowcount
             == 1
         )
@@ -6577,7 +6681,8 @@ class NikaLedger:
         return await self._run_write(
             lambda conn: conn.execute(
                 "UPDATE delivery_outbox SET status = 'superseded', "
-                "updated_at = ? WHERE task_id = ? AND status = 'pending' "
+                "claimed_at = '', updated_at = ? "
+                "WHERE task_id = ? AND status = 'pending' "
                 "AND (? IS NULL OR kind = ?)",
                 (utc_now(), task_id, kind, kind),
             ).rowcount
@@ -6588,7 +6693,8 @@ class NikaLedger:
         return await self._run_write(
             lambda conn: conn.execute(
                 "UPDATE delivery_outbox SET status = 'superseded', "
-                "updated_at = ? WHERE outbox_id = ? AND status = 'pending'",
+                "claimed_at = '', updated_at = ? "
+                "WHERE outbox_id = ? AND status = 'pending'",
                 (utc_now(), outbox_id),
             ).rowcount
             == 1
@@ -6613,11 +6719,16 @@ class NikaLedger:
     ) -> tuple[OutboxRecord, ...]:
         """List pending outbound intents in creation order."""
 
+        stale = (
+            datetime.now(UTC) - timedelta(seconds=120)
+        ).isoformat()
+
         def _read(conn: sqlite3.Connection) -> tuple[OutboxRecord, ...]:
             rows = conn.execute(
                 "SELECT * FROM delivery_outbox WHERE status = 'pending' "
+                "AND (claimed_at = '' OR claimed_at < ?) "
                 "ORDER BY created_at ASC, rowid ASC LIMIT ?",
-                (max(1, limit),),
+                (stale, max(1, limit)),
             ).fetchall()
             return tuple(_row_to_outbox(row) for row in rows)
 

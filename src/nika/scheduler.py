@@ -67,7 +67,6 @@ from .contracts import (
     verify_nextloop_version,
 )
 from .delivery import (
-    PocketCallbackNotice,
     RecoverySummary,
     TaskDeliveryOwner,
     _decision_validation_error,
@@ -97,6 +96,7 @@ from .ledger_records import (
     ChildTaskSpec,
     IngressAction,
     OutboxRecord,
+    SettlePolicy,
     TaskRecord,
     task_prompt_preview,
 )
@@ -121,6 +121,7 @@ from .plan_mode import (
     invalidate_plan_cache,
     record_task_plan_taint,
 )
+from .pocket import PocketCallbackNotice
 from .progress import (
     build_approval_brief,
     encode_waiting_approval,
@@ -461,6 +462,7 @@ class NikaScheduler:
     async def _outbox_retry_loop(self) -> None:
         """Backoff-drain deferred outbound rows until empty, then exit."""
         delay = self._outbox_retry_initial_delay
+        pending: tuple[OutboxRecord | None, ...] = (None,)
         while True:
             await asyncio.sleep(delay)
             try:
@@ -2270,12 +2272,39 @@ class NikaScheduler:
         target = row.reply_target
         if target is None or target.kind == ReplyKind.WEB_ONLY:
             return ""
+        if row.chunk_index < 0:
+            from .feishu import OutboundMediaTransport
+            from .outbound import is_native_feishu_image
+
+            tx = self._deps.feishu_transport
+            store = self._deps.attachments
+            if store is None or not isinstance(tx, OutboundMediaTransport):
+                return ""
+            try:
+                meta = json.loads(row.text)
+            except ValueError:
+                return ""
+            if not isinstance(meta, dict):
+                return ""
+            ref = store.get_ref(str(meta.get("attachment_id") or ""))
+            if ref is None:
+                return ""
+            data = await asyncio.to_thread(
+                store.resolve_path(ref).read_bytes
+            )
+            filename = str(meta.get("filename") or ref.filename)
+            mime = str(meta.get("mime") or ref.mime_type)
+            dest = _reply_dest(target)
+            if is_native_feishu_image(filename, mime):
+                return await tx.send_image(dest, data, filename)
+            return await tx.send_file(dest, data, filename, mime)
         if target.kind == ReplyKind.FEISHU_CARD:
             tx = self._deps.feishu_transport
             if row.kind == "error":
                 state = CardState.ERROR
             elif (
-                task is not None
+                row.kind == "need_decision"
+                and task is not None
                 and task.status == TaskStatus.NEED_DECISION
             ):
                 state = CardState.NEED_DECISION
@@ -2356,27 +2385,39 @@ class NikaScheduler:
                         task.task_id, kind="need_decision"
                     )
                     continue
-                if (
-                    row.kind != "error"
-                    and task is not None
-                    and task.status == TaskStatus.INTERRUPTED
+                if row.kind != "error" and task.status in (
+                    TaskStatus.FAILED,
+                    TaskStatus.INTERRUPTED,
+                    TaskStatus.QUEUED,
                 ):
                     await self._deps.ledger.supersede_outbox_for_task(
                         task.task_id, kind=row.kind
                     )
                     continue
+                claim = await self._deps.ledger.claim_outbox_intent(
+                    row.outbox_id
+                )
+                if not claim:
+                    continue
                 try:
                     ext_id = await self._send_outbox_row(row, task)
                 except Exception as exc:  # noqa: BLE001
                     await self._deps.ledger.mark_outbox_attempt_failed(
-                        row.outbox_id, str(exc)
+                        row.outbox_id, str(exc), claim=claim
                     )
                     logger.warning(
                         "Outbox drain deferred %s: %s", row.outbox_id, exc
                     )
                     continue
+                except BaseException:
+                    await asyncio.shield(
+                        self._deps.ledger.release_outbox_claim(
+                            row.outbox_id, claim=claim
+                        )
+                    )
+                    raise
                 await self._deps.ledger.mark_outbox_sent(
-                    row.outbox_id, external_id=ext_id
+                    row.outbox_id, external_id=ext_id or "", claim=claim
                 )
                 if (
                     task is not None
@@ -2389,10 +2430,32 @@ class NikaScheduler:
                     await self._deps.ledger.set_live_card_id(
                         task.task_id, ext_id
                     )
-                if task is not None and task.final_message_id:
+                if task.final_message_id:
                     await self._deps.ledger.ack_sent_outbox_for_task(
                         task.task_id
                     )
+                elif (
+                    task.status == TaskStatus.BLOCKED
+                    and row.kind == "final"
+                    and row.chunk_index == 0
+                ):
+                    from nextloop.events.repair import pending_final_messages
+
+                    history = await self._deps.store.load_recovery(
+                        task.session_id
+                    )
+                    pending = pending_final_messages(history)
+                    if pending:
+                        await self._deps.ledger.settle_delivered(
+                            task.task_id,
+                            pending[-1].final_message_id,
+                            row.text,
+                            policy=SettlePolicy(
+                                release_thread=False,
+                                promote_handoff=False,
+                            ),
+                        )
+                        self._deps.runtime.cleanup_session(task.session_id)
                 sent += 1
             return sent
 
@@ -2544,6 +2607,7 @@ class NikaScheduler:
         """Two-phase recovery: settle RUNNING/NEED_DECISION, then QUEUED."""
         await self._deps.ledger.reap_unfinalized_ingress_claims()
         await self._deps.ledger.clear_stale_async_reply_claims()
+        await self._deps.ledger.clear_stale_outbox_claims()
         initial = await self._deps.ledger.list_unfinished_tasks()
         initial_ids = {t.task_id for t in initial}
         running = [t for t in initial if t.status == TaskStatus.RUNNING]
