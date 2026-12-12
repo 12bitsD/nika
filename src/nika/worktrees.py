@@ -253,6 +253,22 @@ def _tracked_paths(repo: Path) -> set[str]:
     return {p for p in raw.split("\0") if p}
 
 
+def _glob_repo_files(repo: Path, pat: str) -> list[Path]:
+    matches: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [
+            d for d in dirnames if d not in (".git", ".venv", "node_modules")
+        ]
+        rel_dir = Path(dirpath).relative_to(repo)
+        for name in filenames:
+            rel_file = (rel_dir / name).as_posix()
+            if fnmatch.fnmatch(rel_file, pat):
+                matches.append(Path(rel_file))
+                if len(matches) >= _MAX_INCLUDE_FILES:
+                    return sorted(matches)
+    return sorted(matches)
+
+
 def _expand_include_pattern(
     repo: Path, pattern: str, tracked: set[str]
 ) -> list[Path]:
@@ -265,24 +281,11 @@ def _expand_include_pattern(
         or ".git" in Path(pat).parts
     ):
         return []
-    if any(ch in pat for ch in "*?[") :
-        matches: list[Path] = []
-        for dirpath, dirnames, filenames in os.walk(repo):
-            dirnames[:] = [
-                d for d in dirnames if d not in (".git", ".venv", "node_modules")
-            ]
-            rel_dir = Path(dirpath).relative_to(repo)
-            for name in filenames:
-                rel_file = (rel_dir / name).as_posix()
-                if fnmatch.fnmatch(rel_file, pat):
-                    matches.append(Path(rel_file))
-                    if len(matches) >= _MAX_INCLUDE_FILES:
-                        break
-            if len(matches) >= _MAX_INCLUDE_FILES:
-                break
-        matches.sort()
-    else:
-        matches = [Path(pat)]
+    matches = (
+        _glob_repo_files(repo, pat)
+        if any(ch in pat for ch in "*?[")
+        else [Path(pat)]
+    )
     out: list[Path] = []
     for cand in matches:
         rel_str = cand.as_posix()
@@ -403,9 +406,9 @@ def format_worktree_context(info: WorktreeInfo) -> str:
         f"main_repo: {info.main_repo}\n"
         "本卡 coder 在独立 git worktree 中隔离工作：write/edit 请写 worktree 内"
         "文件（相对路径默认落在 worktree），bash 空 cwd 默认在 worktree 执行。"
-        "主仓目录对 write/edit 只读拦截；改动不会自动合入主仓，交付时给主分身"
-        "报告 worktree 路径，必要时用 worktree_ctl（status/apply/discard）"
-        "查看、合入或清理。"
+        "主仓目录对 write/edit 只读拦截；改动不会自动合入主仓，可用 "
+        "worktree_ctl(status) 查看状态，交付时报告 worktree 路径与分支；"
+        "apply 合回主仓或 discard 清理由 main/用户在任务结束后执行。"
     )
 
 
@@ -525,6 +528,8 @@ class WorktreeManager:
             try:
                 info = await asyncio.to_thread(self._ensure_sync, thread_key, thread)
             except (WorktreeError, OSError, subprocess.TimeoutExpired):
+                if session_id:
+                    self._by_session.pop(session_id, None)
                 return None
             if session_id:
                 if info is not None:
@@ -794,6 +799,24 @@ class WorktreeManager:
         raise ValueError(f"Unsupported worktree_ctl action '{action}'")
 
 
+def _fallback_thread(info: WorktreeInfo) -> ThreadRecord:
+    return ThreadRecord(
+        thread_key=info.thread_key,
+        source="web",
+        workspace=str(info.main_repo),
+        active_task_id=None,
+        last_session_id=None,
+        last_specialist=None,
+        last_task_id=None,
+        archived_at=None,
+        dreamed_at=None,
+        exported_at=None,
+        purged_at=None,
+        last_output_seq=0,
+        updated_at="",
+    )
+
+
 def register_worktree_tools(
     runtime: NikaToolRuntime,
     manager: WorktreeManager,
@@ -807,13 +830,22 @@ def register_worktree_tools(
         return
     runtime.session_worktree = manager.session_info
 
-    async def _handle(args: Mapping[str, Any], ctx: ToolContext) -> Completed:
-        info = manager.session_info(ctx.session_id)
-        caller_tk = await session_thread_key(ctx.session_id) if session_thread_key else ""
-        thread_key = (
-            str(args.get("thread_key") or "").strip()
-            or (info.thread_key if info is not None else "")
-            or caller_tk
+    async def _resolve_target(
+        session_id: str, raw_thread_key: str
+    ) -> tuple[str, ThreadRecord | None] | Completed:
+        ident = runtime.get_identity(session_id)
+        is_main = ident is not None and ident.specialist == SpecialistId.MAIN
+        info = manager.session_info(session_id)
+        caller_tk = (
+            await session_thread_key(session_id) if session_thread_key else ""
+        )
+        own_tk = caller_tk or (info.thread_key if info is not None else "")
+        if raw_thread_key and not is_main and own_tk and raw_thread_key != own_tk:
+            return Completed(
+                "coder 只能操作本卡片的 worktree，禁止跨卡片操作。", is_error=True
+            )
+        thread_key = raw_thread_key if (is_main and raw_thread_key) else (
+            own_tk or raw_thread_key
         )
         if not thread_key:
             return Completed(
@@ -825,21 +857,16 @@ def register_worktree_tools(
             and info is not None
             and thread_key == info.thread_key
         ):
-            thread = ThreadRecord(
-                thread_key=info.thread_key,
-                source="web",
-                workspace=str(info.main_repo),
-                active_task_id=None,
-                last_session_id=None,
-                last_specialist=None,
-                last_task_id=None,
-                archived_at=None,
-                dreamed_at=None,
-                exported_at=None,
-                purged_at=None,
-                last_output_seq=0,
-                updated_at="",
-            )
+            thread = _fallback_thread(info)
+        return thread_key, thread
+
+    async def _handle(args: Mapping[str, Any], ctx: ToolContext) -> Completed:
+        target = await _resolve_target(
+            ctx.session_id, str(args.get("thread_key") or "").strip()
+        )
+        if isinstance(target, Completed):
+            return target
+        thread_key, thread = target
         try:
             result = await manager.control(
                 str(args["action"]),

@@ -551,3 +551,60 @@ async def test_review_fixes_main_tool_entry_and_running_guard(
         assert not marker.exists()
     finally:
         await storage.close()
+
+
+async def test_coder_cannot_operate_other_cards_worktree(
+    tmp_path: Path,
+) -> None:
+    """Round-2 review: coder on Card A must not discard/apply Card B's worktree."""
+    repo = _make_repo(tmp_path)
+    mgr = WorktreeManager(tmp_path / "home", workspace_roots=(tmp_path,))
+    runtime = NikaToolRuntime()
+    tk_a, tk_b = "web:card_a", "web:card_b"
+    threads = {tk_a: _thread(tk_a, repo), tk_b: _thread(tk_b, repo)}
+
+    async def _by_key(key: str) -> ThreadRecord | None:
+        return threads.get(key)
+
+    async def _session_tk(sid: str) -> str:
+        return tk_a if sid == "sess_a" else tk_b
+
+    register_worktree_tools(
+        runtime, mgr, thread_by_key=_by_key, session_thread_key=_session_tk
+    )
+    runtime.bind_session(
+        SessionIdentity(
+            session_id="sess_a",
+            task_id="t_a",
+            specialist=SpecialistId.CODER,
+            kind=TaskKind.INGRESS,
+        )
+    )
+    runtime.bind_session(
+        SessionIdentity(
+            session_id="sess_main",
+            task_id="t_m",
+            specialist=SpecialistId.MAIN,
+            kind=TaskKind.INGRESS,
+        )
+    )
+    info_b = await mgr.ensure(tk_b, threads[tk_b])
+    assert info_b is not None
+    (info_b.path / "app.py").write_text("B = 1\n", encoding="utf-8")
+
+    denied = await runtime.invoke_direct(
+        "worktree_ctl",
+        {"action": "discard", "thread_key": tk_b, "force": True},
+        session_id="sess_a",
+    )
+    assert denied.is_error and "禁止跨卡片" in (denied.content or "")
+    assert info_b.path.exists()
+
+    # main may inspect and force-discard Card B explicitly.
+    ok = await runtime.invoke_direct(
+        "worktree_ctl",
+        {"action": "discard", "thread_key": tk_b, "force": True},
+        session_id="sess_main",
+    )
+    assert not ok.is_error, ok.content
+    assert not info_b.path.exists()
