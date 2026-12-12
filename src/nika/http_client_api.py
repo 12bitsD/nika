@@ -889,6 +889,42 @@ class ClientThreadApi:
         )
         return await self._format_turn_window(tk, tasks, win)
 
+    @staticmethod
+    def _read_agents_sync(
+        ledger: NikaLedger,
+        conn: Any,
+        tk: str,
+        hidden: frozenset[str],
+    ) -> dict[str, Any]:
+        row = conn.execute(
+            "SELECT * FROM threads WHERE thread_key = ?", (tk,)
+        ).fetchone()
+        card_agents = ledger._read_card_agents_sync(conn, tk)
+        specs = sorted(
+            {
+                str(t.specialist)
+                for t in card_agents
+                if str(t.specialist) != "main"
+                and not _is_hidden_spec(str(t.specialist), hidden)
+            }
+        )
+        queues = (
+            ledger._read_team_queue_sync(
+                conn,
+                ledger._team_queue_sql(specs),
+                specs,
+                _AGENT_QUEUE_LIMIT,
+            )
+            if specs
+            else {}
+        )
+        return {
+            "t_row": row,
+            "thread": _row_to_thread(row) if row is not None else None,
+            "card_agents": card_agents,
+            "agent_queues": queues,
+        }
+
     async def _read_history_bundle(
         self,
         tk: str,
@@ -903,29 +939,11 @@ class ClientThreadApi:
         ledger = self._deps.ledger
 
         def _read(conn: Any, _seq: int) -> dict[str, Any]:
-            t_row = conn.execute(
-                "SELECT * FROM threads WHERE thread_key = ?", (tk,)
-            ).fetchone()
-            thread = _row_to_thread(t_row) if t_row is not None else None
-            card_agents = ledger._read_card_agents_sync(conn, tk)
-            agent_specs = sorted(
-                {
-                    str(t.specialist)
-                    for t in card_agents
-                    if str(t.specialist) != "main"
-                    and not _is_hidden_spec(str(t.specialist), hidden)
-                }
-            )
-            agent_queues = (
-                ledger._read_team_queue_sync(
-                    conn,
-                    ledger._team_queue_sql(agent_specs),
-                    agent_specs,
-                    _AGENT_QUEUE_LIMIT,
-                )
-                if agent_specs
-                else {}
-            )
+            snap_agents = self._read_agents_sync(ledger, conn, tk, hidden)
+            t_row = snap_agents["t_row"]
+            thread = snap_agents["thread"]
+            card_agents = snap_agents["card_agents"]
+            agent_queues = snap_agents["agent_queues"]
             tasks = ledger._read_tasks_sync(
                 conn,
                 "SELECT * FROM tasks WHERE thread_key = ? "
@@ -1014,34 +1032,7 @@ class ClientThreadApi:
             ledger = deps.ledger
 
             def _read_agents(conn: Any, _seq: int) -> dict[str, Any]:
-                row = conn.execute(
-                    "SELECT * FROM threads WHERE thread_key = ?", (tk,)
-                ).fetchone()
-                thread = _row_to_thread(row) if row is not None else None
-                card_agents = ledger._read_card_agents_sync(conn, tk)
-                specs = sorted(
-                    {
-                        str(t.specialist)
-                        for t in card_agents
-                        if str(t.specialist) != "main"
-                        and not _is_hidden_spec(str(t.specialist), hidden)
-                    }
-                )
-                queues = (
-                    ledger._read_team_queue_sync(
-                        conn,
-                        ledger._team_queue_sql(specs),
-                        specs,
-                        _AGENT_QUEUE_LIMIT,
-                    )
-                    if specs
-                    else {}
-                )
-                return {
-                    "thread": thread,
-                    "card_agents": card_agents,
-                    "agent_queues": queues,
-                }
+                return self._read_agents_sync(ledger, conn, tk, hidden)
 
             activity_seq, snap = await ledger.read_snapshot(_read_agents)
             thread = snap["thread"]
