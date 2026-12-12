@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from nextloop import FinishReason, LoopConfig, ModelResponse, ToolCall
 from support import (
     ScriptedModelProvider,
@@ -225,7 +227,7 @@ async def _assert_http_rewind(env: _RewindEnv, t1: str) -> None:
             "/api/threads/web:rw/messages", json={"text": "/rewind"}
         )
         assert r_web.status_code == 200
-        assert "可回退锚点" in r_web.json()["text"]
+        assert "任务锚点" in r_web.json()["text"]
 
 
 async def test_rewind_both_and_http_and_slash_entrypoints(
@@ -401,3 +403,204 @@ async def test_rewind_both_with_dispatch_child_sessions(tmp_path: Path) -> None:
         assert len(await env.ledger.list_tasks_for_thread("web:rw")) == 3
     finally:
         await env.close()
+
+
+async def test_rewind_backup_restore_recovers_code_chat_and_fts(
+    tmp_path: Path,
+) -> None:
+    from nika import rewind_ops as rw_mod
+
+    assert pytest is not None and rw_mod is not None
+    a = tmp_path / "ws" / "a.py"
+    env = _RewindEnv(
+        tmp_path,
+        [
+            _write_call("c1", a, "v1\n"),
+            "turn 1 done",
+            _edit_call("c2", a, "v1", "v2"),
+            "unique_zebra_reply_token",
+        ],
+    )
+    try:
+        t1 = await env.turn(1)
+        t2 = await env.turn(2)
+        await env.ledger.index_search_backlog(max_rows=500)
+        hits_before, _ = await env.ledger.search_messages(
+            "unique_zebra_reply_token", thread_key="web:rw"
+        )
+        assert hits_before
+
+        res = await rewind(
+            env.ledger, env.store, thread_key="web:rw", anchor_task_id=t1
+        )
+        assert res.backup_id
+        assert a.read_text(encoding="utf-8") == "v1\n"
+        hits_cut, _ = await env.ledger.search_messages(
+            "unique_zebra_reply_token", thread_key="web:rw"
+        )
+        assert not hits_cut
+
+        restored = await rw_mod.restore_backup(
+            env.ledger,
+            env.store,
+            thread_key="web:rw",
+            backup_id=res.backup_id,
+        )
+        assert restored.backup_id == res.backup_id
+        assert a.read_text(encoding="utf-8") == "v2\n"
+        tasks = await env.ledger.list_tasks_for_thread("web:rw")
+        tids = [t.task_id for t in tasks]
+        assert tids == [t1, t2]
+        thread = await env.ledger.get_thread("web:rw")
+        assert thread is not None and thread.last_task_id == t2
+        hits_after, _ = await env.ledger.search_messages(
+            "unique_zebra_reply_token", thread_key="web:rw"
+        )
+        assert hits_after
+        listed = await rw_mod.handle_rewind_command(
+            "/rewind", ledger=env.ledger, thread_key="web:rw"
+        )
+        assert "任务锚点" in listed and "备份锚点" in listed
+        await env.turn(3)
+        assert len(await env.ledger.list_tasks_for_thread("web:rw")) == 3
+        undo_msg = await rw_mod.handle_rewind_command(
+            "/rewind undo", ledger=env.ledger, thread_key="web:rw"
+        )
+        assert "已恢复备份" in undo_msg
+        assert len(await env.ledger.list_tasks_for_thread("web:rw")) == 3
+    finally:
+        await env.close()
+
+
+async def test_rewind_rejects_when_dispatch_child_is_running(
+    tmp_path: Path,
+) -> None:
+    from nika.contracts import TaskKind
+    from nika.ledger_records import ChildTaskSpec
+    from nika.rewind_ops import RewindBusyError
+
+    a = tmp_path / "ws" / "a.py"
+    env = _RewindEnv(
+        tmp_path,
+        [
+            _write_call("c1", a, "v1\n"), "t1",
+            _edit_call("c2", a, "v1", "v2"), "t2",
+        ],
+    )
+    try:
+        t1 = await env.turn(1)
+        await env.turn(2)
+        child = await env.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=t1,
+                origin_event_id="ev_rw_1",
+                origin_call_id="call_busy",
+                thread_key="web:rw",
+                kind=TaskKind.DISPATCH,
+                specialist=SpecialistId.CODER,
+                depth=1,
+                prompt="async child",
+                async_wait=True,
+            )
+        )
+        await env.ledger.mark_task_running(child.task_id)
+        with pytest.raises(RewindBusyError):
+            await rewind(
+                env.ledger, env.store, thread_key="web:rw", anchor_task_id=t1
+            )
+        assert a.read_text(encoding="utf-8") == "v2\n"
+        assert await env.ledger.get_task(child.task_id) is not None
+    finally:
+        await env.close()
+
+
+async def test_rewind_both_invalid_chat_boundary_leaves_files_untouched(
+    tmp_path: Path,
+) -> None:
+    from nika.rewind_ops import RewindError
+
+    a = tmp_path / "ws" / "a.py"
+    env = _RewindEnv(
+        tmp_path,
+        [
+            _write_call("c1", a, "v1\n"), "t1",
+            _edit_call("c2", a, "v1", "v2"), "t2",
+        ],
+    )
+    try:
+        t1 = await env.turn(1)
+        await env.turn(2)
+        await env.ledger._run_write(
+            lambda conn: conn.execute(
+                "DELETE FROM tasks WHERE task_id = ?", (t1,)
+            )
+        )
+        with pytest.raises(RewindError):
+            await rewind(
+                env.ledger, env.store, thread_key="web:rw", anchor_task_id=t1
+            )
+        assert a.read_text(encoding="utf-8") == "v2\n"
+    finally:
+        await env.close()
+
+
+async def test_rewind_both_rolls_back_files_when_db_commit_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nika import rewind_ops as rw_mod
+
+    a = tmp_path / "ws" / "a.py"
+    env = _RewindEnv(
+        tmp_path,
+        [
+            _write_call("c1", a, "v1\n"), "t1",
+            _edit_call("c2", a, "v1", "v2"), "t2",
+        ],
+    )
+    try:
+        t1 = await env.turn(1)
+        await env.turn(2)
+
+        def _boom(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("simulated db failure")
+
+        monkeypatch.setattr(rw_mod, "_delete_removed_tasks", _boom)
+        with pytest.raises(RuntimeError, match="simulated db failure"):
+            await rewind(
+                env.ledger, env.store, thread_key="web:rw", anchor_task_id=t1
+            )
+        assert a.read_text(encoding="utf-8") == "v2\n"
+        assert len(await env.ledger.list_tasks_for_thread("web:rw")) == 2
+    finally:
+        await env.close()
+
+
+async def test_rewind_backups_pruned_to_twenty_per_thread(
+    tmp_path: Path,
+) -> None:
+    from nextloop import utc_now
+
+    from nika.rewind_restore import list_rewind_backups, prune_rewind_backups
+
+    storage = build_ledger_store(tmp_path / "bk_prune.db")
+    ledger = storage.ledger
+    try:
+        await ledger.ensure_thread("web:bk", "web")
+
+        def _seed(conn: sqlite3.Connection) -> None:
+            for i in range(25):
+                conn.execute(
+                    "INSERT INTO rewind_backups(backup_id, thread_key, "
+                    "anchor_task_id, snapshot_json, created_at) "
+                    "VALUES (?, 'web:bk', 't1', '{\"mode\":\"both\"}', ?)",
+                    (f"bk_{i:02d}", utc_now()),
+                )
+            prune_rewind_backups(conn, "web:bk")
+
+        await ledger._run_write(_seed)
+        backups = await list_rewind_backups(ledger, "web:bk", limit=50)
+        assert len(backups) == 20
+        assert backups[0].backup_id == "bk_24"
+        assert backups[-1].backup_id == "bk_05"
+    finally:
+        await storage.close()
