@@ -142,6 +142,65 @@ class ModelCatalogApi:
             {"ok": True, "saved": info, **router.catalog_info()}
         )
 
+    @staticmethod
+    def _dreaming_payload(router: Any) -> dict[str, Any]:
+        base_alias = (
+            router.configured_alias("dreaming")
+            if hasattr(router, "configured_alias")
+            else router._graph.base_default
+        )
+        role_router = router.for_specialist("dreaming", base_alias)
+        info = role_router.describe_models()
+        store = getattr(role_router, "_route_store", None)
+        configured = (store.get("dreaming") if store is not None else "") or (
+            "default"
+        )
+        return {
+            "ok": True,
+            "specialist": "dreaming",
+            "alias": info["model"],
+            "configured_alias": configured,
+            "override": bool(info.get("override")),
+            "model_id": info.get("model_id", info["model"]),
+            "default": base_alias,
+            "available": info.get("available", []),
+        }
+
+    async def get_dreaming_model(self, request: Request) -> Response:
+        router, err = self._guard(request)
+        if err is not None or router is None:
+            return err or _unavailable()
+        return JSONResponse(self._dreaming_payload(router))
+
+    async def set_dreaming_model(self, request: Request) -> Response:
+        router, err = self._guard(request)
+        if err is not None or router is None:
+            return err or _unavailable()
+        payload, bad = await _json_payload(request)
+        if bad is not None:
+            return bad
+        if "alias" not in payload or not isinstance(
+            payload["alias"], str
+        ):
+            return JSONResponse(
+                {"ok": False, "error": "alias must be a string"},
+                status_code=400,
+            )
+        alias = payload["alias"].strip() or "default"
+        base_alias = (
+            router.configured_alias("dreaming")
+            if hasattr(router, "configured_alias")
+            else router._graph.base_default
+        )
+        role_router = router.for_specialist("dreaming", base_alias)
+        try:
+            role_router.switch_model(alias)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400
+            )
+        return JSONResponse(self._dreaming_payload(router))
+
     async def remove_model(self, request: Request) -> Response:
         router, err = self._guard(request)
         if err is not None or router is None:
@@ -181,6 +240,16 @@ class ModelCatalogApi:
             Route(
                 "/api/models/default",
                 self.set_default_model,
+                methods=["POST"],
+            ),
+            Route(
+                "/api/models/dreaming",
+                self.get_dreaming_model,
+                methods=["GET"],
+            ),
+            Route(
+                "/api/models/dreaming",
+                self.set_dreaming_model,
                 methods=["POST"],
             ),
             Route(

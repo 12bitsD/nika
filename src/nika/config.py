@@ -168,7 +168,7 @@ class BudgetConfig:
 
 @dataclass(frozen=True)
 class DreamingConfig:
-    idle_trigger_seconds: int = 300
+    idle_trigger_seconds: int = 1800
     nightly_time: str = "03:00"
     catchup_max_age_hours: int = DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS
 
