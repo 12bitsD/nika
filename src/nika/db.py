@@ -223,7 +223,8 @@ _LOCAL_JOBS_TABLE_BODY = (
     "(job_id TEXT PRIMARY KEY, pgid INTEGER NOT NULL, "
     "status TEXT NOT NULL, command TEXT NOT NULL, cwd TEXT NOT NULL, "
     "created_at TEXT NOT NULL, exited_at TEXT, exit_code INTEGER, "
-    "log_path TEXT NOT NULL)"
+    "log_path TEXT NOT NULL, started_token TEXT NOT NULL DEFAULT '', "
+    "timeout_seconds REAL)"
 )
 _TASKS_TABLE_BODY = """(
     task_id           TEXT PRIMARY KEY,
@@ -1492,6 +1493,19 @@ class NikaLedger:
         if self._has_legacy_tasks_locked():
             self._run_legacy_migrations_locked(version)
         self._conn.executescript(SCHEMA_SQL)
+        job_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(local_jobs)")
+        }
+        if "started_token" not in job_cols:
+            self._conn.execute(
+                "ALTER TABLE local_jobs ADD COLUMN "
+                "started_token TEXT NOT NULL DEFAULT ''"
+            )
+        if "timeout_seconds" not in job_cols:
+            self._conn.execute(
+                "ALTER TABLE local_jobs ADD COLUMN timeout_seconds REAL"
+            )
         if version < 9:
             self._migrate_v9_locked()
         if version < 10:
@@ -1807,7 +1821,8 @@ class NikaLedger:
         await self._run_write(
             lambda conn: conn.execute(
                 "INSERT INTO local_jobs (job_id, pgid, status, command, cwd, "
-                "created_at, log_path) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "created_at, log_path, started_token, timeout_seconds) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     record["job_id"],
                     record["pgid"],
@@ -1816,6 +1831,8 @@ class NikaLedger:
                     record["cwd"],
                     record["created_at"],
                     record["log_path"],
+                    record.get("started_token", ""),
+                    record.get("timeout_seconds"),
                 ),
             )
         )
@@ -1838,8 +1855,8 @@ class NikaLedger:
         def _read(conn: sqlite3.Connection) -> dict[str, Any] | None:
             row = conn.execute(
                 "SELECT job_id, pgid, status, command, cwd, created_at, "
-                "exited_at, exit_code, log_path FROM local_jobs "
-                "WHERE job_id = ?",
+                "exited_at, exit_code, log_path, started_token, "
+                "timeout_seconds FROM local_jobs WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
             return dict(row) if row is not None else None
@@ -1852,7 +1869,8 @@ class NikaLedger:
         def _read(conn: sqlite3.Connection) -> tuple[dict[str, Any], ...]:
             rows = conn.execute(
                 "SELECT job_id, pgid, status, command, cwd, created_at, "
-                "exited_at, exit_code, log_path FROM local_jobs "
+                "exited_at, exit_code, log_path, started_token, "
+                "timeout_seconds FROM local_jobs "
                 "WHERE status = 'running' ORDER BY created_at ASC"
             ).fetchall()
             return tuple(dict(row) for row in rows)
