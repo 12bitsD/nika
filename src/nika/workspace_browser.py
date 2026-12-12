@@ -1267,7 +1267,8 @@ def collect_touched_files(
                 (thread_key, fallback_floor, step_cap),
             ).fetchall()
     sql_latest = int(rows[-1]["seq"]) if rows else after_seq
-    latest_seq = max(after_seq, mem_latest, sql_latest)
+    tail_seq = max_seq_val if after_seq == 0 else 0
+    latest_seq = max(after_seq, mem_latest, sql_latest, tail_seq)
 
     records: list[tuple[int, str, str, str, str]] = list(
         (
@@ -1369,8 +1370,8 @@ def collect_touched_files(
     )
     if has_sessions:
         card_task_rows = conn.execute(
-            "SELECT session_id, origin_event_id, task_id FROM tasks "
-            "WHERE thread_key = ? AND session_id IS NOT NULL "
+            "SELECT session_id, origin_event_id, origin_call_id, task_id "
+            "FROM tasks WHERE thread_key = ? AND session_id IS NOT NULL "
             "ORDER BY rowid DESC LIMIT 64",
             (thread_key,),
         ).fetchall()
@@ -1380,7 +1381,7 @@ def collect_touched_files(
         card_input_ids = {
             str(r[col])
             for r in card_task_rows
-            for col in ("origin_event_id", "task_id")
+            for col in ("origin_event_id", "origin_call_id", "task_id")
             if r[col]
         }
         if active_sessions:
@@ -1416,6 +1417,31 @@ def collect_touched_files(
             seq_rank = int(meta.get("seq") or latest_seq or 0)
             tool_label = str(meta.get("tool") or "edit")
             parsed: list[tuple[int, dict[str, Any]]] = []
+            shared_sid = (
+                conn.execute(
+                    "SELECT 1 FROM tasks WHERE session_id = ? "
+                    "AND thread_key != ? LIMIT 1",
+                    (sid, thread_key),
+                ).fetchone()
+                is not None
+            )
+            owned_turns: set[int] = set()
+            if shared_sid:
+                for irow in conn.execute(
+                    "SELECT turn, payload_json FROM session_events "
+                    "WHERE session_id = ? AND event_type = 'input/accepted' "
+                    "ORDER BY seq DESC LIMIT 64",
+                    (sid,),
+                ).fetchall():
+                    try:
+                        ip = json.loads(str(irow["payload_json"]))
+                    except ValueError:
+                        continue
+                    if (
+                        isinstance(ip, dict)
+                        and str(ip.get("input_id") or "") in card_input_ids
+                    ):
+                        owned_turns.add(int(irow["turn"] or 0))
             foreign_turns: set[int] = set()
             for srow in srows:
                 try:
@@ -1432,7 +1458,9 @@ def collect_touched_files(
                     continue
                 parsed.append((turn_no, sp))
             for turn_no, sp in parsed:
-                if turn_no in foreign_turns:
+                if turn_no in foreign_turns or (
+                    shared_sid and turn_no not in owned_turns
+                ):
                     continue
                 for path in _paths_from_session_payload(sp):
                     records.append((seq_rank, sid, spec_label, tool_label, path))
