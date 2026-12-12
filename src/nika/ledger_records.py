@@ -22,7 +22,7 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 THREAD_TITLE_MAX = 20
 THREAD_GROUP_NAME_MAX = 20
 APPROVAL_SCOPES = frozenset(ApprovalScope)
@@ -149,6 +149,7 @@ class ThreadRecord:
     forked_from_thread_key: str | None = None
     forked_from_task_id: str | None = None
     execution_mode: str = "normal"
+    last_read_seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -500,6 +501,11 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
             row["forked_from_task_id"]
             if "forked_from_task_id" in keys
             else None
+        ),
+        last_read_seq=(
+            max(0, int(row["last_read_seq"] or 0))
+            if "last_read_seq" in keys
+            else 0
         ),
     )
 

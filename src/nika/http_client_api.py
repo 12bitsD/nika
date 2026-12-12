@@ -68,6 +68,7 @@ from .http_errors import (
 from .http_model_api import _resolve_model_router
 from .http_sse import (
     _event_wire_dict,
+    _global_sse_event_stream,
     _parse_after_seq,
     _read_history_events,
     _sse_event_stream,
@@ -126,6 +127,8 @@ def _turn_wire_dict(
     started: Mapping[str, Any] | None = None,
     parent_specialist: str = "",
     started_at: str = "",
+    first_seq: int | None = None,
+    last_seq: int | None = None,
 ) -> dict[str, Any]:
     limit = 2000 if task.kind == TaskKind.INGRESS else 800
     prompt_truncated = _prompt_is_truncated(task, limit)
@@ -156,6 +159,8 @@ def _turn_wire_dict(
             task.report_status.value if task.report_status else ""
         ),
         "summary_preview": summary,
+        "first_seq": first_seq,
+        "last_seq": last_seq,
     }
     if started_at:
         out["started_at"] = started_at
@@ -569,9 +574,10 @@ class ClientThreadApi:
         before_turn = qp.get("before_turn", "").strip()
         latest_seq = thread.last_output_seq if thread is not None else 0
         stamp = thread.updated_at if thread is not None else ""
+        read_seq = thread.last_read_seq if thread is not None else 0
         etag_src = (
-            f"v1|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
-            f"|{turn_limit}|{before_turn}"
+            f"v2|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
+            f"|{turn_limit}|{before_turn}|lr:{read_seq}"
         )
         etag = '"' + hashlib.sha256(etag_src.encode()).hexdigest()[:20] + '"'
         headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
@@ -585,6 +591,9 @@ class ClientThreadApi:
         evs: Sequence[Any],
     ) -> list[dict[str, Any]]:
         assert self._deps.ledger is not None
+        seq_ranges = await self._deps.ledger.task_output_seq_ranges(
+            tk, [t.task_id for t in selected]
+        )
         by_id = {t.task_id: t for t in all_tasks}
         started_map = {
             str(e.task_id): e.payload
@@ -625,6 +634,16 @@ class ClientThreadApi:
                     else ""
                 ),
                 started_at=running_at.get(t.task_id, ""),
+                first_seq=(
+                    seq_ranges[t.task_id][0]
+                    if t.task_id in seq_ranges
+                    else None
+                ),
+                last_seq=(
+                    seq_ranges[t.task_id][1]
+                    if t.task_id in seq_ranges
+                    else None
+                ),
             )
             for t in selected
         ]
@@ -683,6 +702,7 @@ class ClientThreadApi:
                     "turns": [],
                     "agents": [],
                     "focus_specialist": "main",
+                    "last_read_seq": 0,
                 }
             )
         tk = str(request.path_params["thread_key"])
@@ -737,6 +757,9 @@ class ClientThreadApi:
                 "latest_seq": latest_seq,
                 "total_turns": total_turns,
                 "has_more_turns": has_more,
+                "last_read_seq": (
+                    thread.last_read_seq if thread is not None else 0
+                ),
                 "execution_mode": execution_mode,
                 "queue_counts": _queue_counts(tasks),
                 "dispatch_tasks": board["dispatch_tasks"],
@@ -1620,8 +1643,67 @@ class ClientThreadApi:
             },
         )
 
+    async def post_thread_read(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse(
+                {"error": "scheduler_unavailable"}, status_code=503
+            )
+        tk = str(request.path_params["thread_key"])
+        thread = await deps.ledger.get_thread(tk)
+        if thread is None:
+            return JSONResponse(
+                {"error": "thread_not_found"}, status_code=404
+            )
+        raw_body, within_limit = await _read_bounded_body(request, 4096)
+        if not within_limit:
+            return JSONResponse(
+                {"error": "payload_too_large"}, status_code=413
+            )
+        payload, ok = _parse_json_object(raw_body)
+        raw_seq = payload.get("seq") if ok else None
+        if isinstance(raw_seq, bool) or not isinstance(raw_seq, int):
+            return JSONResponse({"error": "invalid_seq"}, status_code=400)
+        if raw_seq < 0:
+            return JSONResponse({"error": "invalid_seq"}, status_code=400)
+        read_seq = await deps.ledger.mark_thread_read(tk, raw_seq)
+        return JSONResponse(
+            {"ok": True, "thread_key": tk, "last_read_seq": read_seq}
+        )
+
+    async def stream_global_events(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.event_bus is None or deps.ledger is None:
+            return JSONResponse(
+                {"error": "event_bus_not_configured"}, status_code=503
+            )
+        after = _parse_after_seq(request)
+        raw_lim = request.query_params.get("limit", "")
+        lim = _parse_ascii_uint(raw_lim) or 0
+        return StreamingResponse(
+            _global_sse_event_stream(
+                deps.event_bus,
+                deps.ledger,
+                request,
+                after_seq=after,
+                max_events=lim,
+            ),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": CACHE_NO_CACHE,
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     def routes(self) -> list[Route]:
         return [
+            Route("/api/events", self.stream_global_events, methods=["GET"]),
             Route("/api/search", self.get_search, methods=["GET"]),
             Route("/api/threads", self.list_threads, methods=["GET"]),
             Route(
@@ -1663,6 +1745,11 @@ class ClientThreadApi:
                 "/api/threads/{thread_key:path}/title",
                 self.put_thread_title,
                 methods=["PUT"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/read",
+                self.post_thread_read,
+                methods=["POST"],
             ),
             Route(
                 "/api/threads/{thread_key:path}/group",
