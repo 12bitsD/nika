@@ -1112,7 +1112,11 @@ export class ThreadNavigator {
             hasMoreTurns: Boolean(data.has_more_turns),
             lastReadSeq: Number(data.last_read_seq) || 0,
             onLoadEarlier: (tid) => this.loadEarlier(tid),
-            preserveScroll: true,
+            // Only preserve scroll on an already-rendered view; a fresh open
+            // (domReady=false) must still run restoreViewScroll/domReady so
+            // unread-divider anchoring is not skipped when global SSE bumped
+            // this thread's stamp while /history was in flight.
+            preserveScroll: Boolean(feed.domReady),
             historicalOnly: true,
             backfillOpen: true,
           });
