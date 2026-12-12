@@ -54,9 +54,7 @@ from .tools import NikaToolRuntime
 PROTECTED_LOWER = frozenset(
     {"agents.md", "claude.md", ".agents", "skills", "specialists", ".git"}
 )
-PROTECTED_ANYWHERE = frozenset(
-    {"agents.md", "claude.md", ".git", ".nika", "specialists"}
-)
+PROTECTED_ANYWHERE = frozenset({"agents.md", "claude.md", ".git", ".nika"})
 
 SECRET_PREFIXES = (
     "NIKA_",
@@ -1317,6 +1315,16 @@ class _WorkspaceToolSet:
         cwd = await asyncio.to_thread(_resolve_bash_cwd, raw_cwd)
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
+        command_text = str(args["command"])
+        spec_dirs = tuple(
+            d for d in self._mount.denied_write_roots if d.name == "specialists"
+        )
+        if spec_dirs:
+            from .bash_guard import protected_specialists_reason
+
+            denied = protected_specialists_reason(command_text, spec_dirs)
+            if denied:
+                return Completed(denied, is_error=True)
         if args.get("detach"):
             if self._local_jobs is None:
                 return Completed(

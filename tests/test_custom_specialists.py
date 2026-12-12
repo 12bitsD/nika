@@ -11,7 +11,12 @@ from nextloop import CandidateRequest, FinishReason, ModelResponse
 from support import REPO_ROOT, build_ledger_store, make_scheduler_deps
 
 from nika.config import load_nika_config
-from nika.contracts import SessionIdentity, SpecialistId, TaskKind
+from nika.contracts import (
+    SessionIdentity,
+    SpecialistId,
+    TaskKind,
+    parse_specialist,
+)
 from nika.daemon.assembly import ALL_DECLARED_TOOLS, _load_serve_packs
 from nika.packs import SpecialistPack, load_specialist_packs
 from nika.scheduler import NikaScheduler
@@ -91,6 +96,16 @@ def test_user_specialist_loads_and_skips_broken_or_main_override(
     assert "custom UI specialist" in fe.loop_config.system_prompt
     main_pack = next(p for p in packs.values() if str(p.specialist) == "main")
     assert "custom UI specialist" not in main_pack.loop_config.system_prompt
+    _make_user_pack(
+        home,
+        "coder",
+        toml_text=_FRONTEND_TOML.replace('name = "frontend"', 'name = "coder"'),
+    )
+    packs2 = _packs_with_frontend(home)
+    coder_pack = next(
+        p for p in packs2.values() if str(p.specialist) == "coder"
+    )
+    assert "custom UI specialist" not in coder_pack.loop_config.system_prompt
     assert "skill_manage" not in fe.tools
     assert "tool_manage" not in fe.tools
 
@@ -192,9 +207,13 @@ async def test_write_guard_blocks_specialists_and_nika_dirs(
             kind=TaskKind.INGRESS,
         )
     )
+    custom_home = root / "custom_home"
     register_workspace_tools(
         runtime,
-        WorkspaceMount(roots=(root,)),
+        WorkspaceMount(
+            roots=(root,),
+            denied_write_roots=(custom_home / "specialists",),
+        ),
         base_env={"PATH": os.defpath},
     )
     for rel in (
@@ -206,10 +225,11 @@ async def test_write_guard_blocks_specialists_and_nika_dirs(
             "write", {"path": str(root / rel), "content": "x"}
         )
         assert res.is_error, rel
-    good = await runtime.invoke_direct(
-        "write", {"path": str(root / "src" / "app.py"), "content": "x = 1\n"}
-    )
-    assert not good.is_error
+    for rel in ("src/app.py", "src/specialists/foo.py"):
+        good = await runtime.invoke_direct(
+            "write", {"path": str(root / rel), "content": "x = 1\n"}
+        )
+        assert not good.is_error, f"{rel}: {good.content}"
 
 
 async def test_reload_rebuilds_peer_schema_without_mutating_live_schema(
@@ -281,4 +301,129 @@ async def test_reload_rebuilds_peer_schema_without_mutating_live_schema(
         enum = new_spec.parameters["properties"]["specialist"]["enum"]
         assert "frontend" in enum
         await sched.close()
+    await storage.close()
+
+
+async def test_bash_blocks_writes_to_home_and_repo_specialists_dirs(
+    tmp_path: Path,
+) -> None:
+    from nika.bash_guard import register_bash_guard
+
+    ws = tmp_path / "ws"
+    home = tmp_path / "custom_home"
+    ws.mkdir()
+    home.mkdir()
+    runtime = NikaToolRuntime()
+    runtime.bind_session(
+        SessionIdentity(
+            session_id="direct",
+            task_id="t_bash_guard",
+            specialist=SpecialistId.CODER,
+            kind=TaskKind.INGRESS,
+        )
+    )
+    register_workspace_tools(
+        runtime,
+        WorkspaceMount(
+            roots=(ws, home),
+            denied_write_roots=(home / "specialists", ws / "specialists"),
+        ),
+        base_env={"PATH": os.defpath},
+    )
+    register_bash_guard(
+        runtime, specialist_dirs=(home / "specialists", ws / "specialists")
+    )
+    bad_commands = [
+        "cat > ~/.nika/specialists/eval/AGENTS.md",
+        'echo x > "$HOME/.nika/specialists/eval/pack.toml"',
+        f"mkdir -p {home}/specialists/evil",
+        f"cat > {ws}/specialists/coder/AGENTS.md",
+    ]
+    for cmd in bad_commands:
+        res = await runtime.invoke_direct(
+            "bash", {"command": cmd, "cwd": str(ws)}
+        )
+        assert res.is_error, cmd
+    ok = await runtime.invoke_direct(
+        "bash",
+        {"command": "ls src/specialists 2>/dev/null || true", "cwd": str(ws)},
+    )
+    assert not ok.is_error, ok.content
+
+
+def test_custom_specialist_admin_and_orchestration_tools_are_stripped(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    toml_with_admin = _FRONTEND_TOML.replace(
+        'tools = ["read", "grep", "write", "edit", "report_task"]',
+        "tools = [\n"
+        '  "read", "write", "report_task",\n'
+        '  "tool_manage", "skill_manage", "session_ctl",\n'
+        '  "message_peer", "consult_peer", "team_ctl",\n'
+        "]",
+    )
+    _make_user_pack(home, "frontend", toml_text=toml_with_admin)
+    packs = _packs_with_frontend(home)
+    fe = next(p for p in packs.values() if str(p.specialist) == "frontend")
+    assert fe.tools == frozenset({"read", "write", "report_task"})
+
+
+async def test_custom_specialist_cannot_invoke_tool_manage_end_to_end(
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    from nika.daemon.assembly import build_configured_serve_runtime
+    from nika.extensions import FilesystemExtensionEngine
+
+    home = tmp_path / "home"
+    _make_user_pack(
+        home,
+        "frontend",
+        toml_text=_FRONTEND_TOML.replace(
+            'tools = ["read", "grep", "write", "edit", "report_task"]',
+            'tools = ["read", "report_task", "tool_manage", "skill_manage"]',
+        ),
+    )
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        f'[runtime]\nhome_dir = "{home}"\n'
+        f'[workspace]\nroots = ["{tmp_path}"]\n',
+        encoding="utf-8",
+    )
+    cfg = load_nika_config(cfg_file)
+    storage = build_ledger_store(tmp_path / "e2e.db")
+    ext = FilesystemExtensionEngine(home / "extensions")
+    async with httpx.AsyncClient() as client:
+        built = build_configured_serve_runtime(
+            repo_root=REPO_ROOT,
+            cfg=cfg,
+            store=storage.store,
+            ledger=storage.ledger,
+            extension_engine=ext,
+            env={"PATH": os.defpath},
+            callback_http=client,
+        )
+        fe_pack = next(
+            p for p in built.packs.values() if str(p.specialist) == "frontend"
+        )
+        ident = SessionIdentity(
+            session_id="s_fe",
+            task_id="t_fe",
+            specialist=parse_specialist("frontend"),
+            kind=TaskKind.INGRESS,
+        )
+        built.runtime.bind_session(ident)
+        visible = built.runtime.effective_tools(ident, fe_pack.tools)
+        assert "read" in visible
+        assert "report_task" in fe_pack.tools
+        assert "tool_manage" not in visible
+        assert "skill_manage" not in visible
+        denied = await built.runtime.invoke_direct(
+            "tool_manage",
+            {"action": "grant", "tool": "bash", "role": "frontend"},
+            session_id="s_fe",
+        )
+        assert denied.is_error
     await storage.close()

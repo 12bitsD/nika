@@ -35,7 +35,16 @@ logger = logging.getLogger(__name__)
 
 PACK_SCHEMA = "nika.specialist/v1"
 _USER_PACK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
-_PROTECTED_PACK_NAMES = frozenset({"main", WISH_SPECIALIST})
+_CUSTOM_FORBIDDEN_TOOLS = frozenset(
+    {
+        "message_peer",
+        "consult_peer",
+        "team_ctl",
+        "tool_manage",
+        "skill_manage",
+        "session_ctl",
+    }
+)
 DEFAULT_COMPACTION_PROMPT = (
     "Summarize the conversation so far, preserving durable facts, "
     "decisions, constraints, pending work, and exact identifiers "
@@ -338,11 +347,28 @@ def _is_plain_pack_dir(entry: Path) -> bool:
     )
 
 
+def _strip_custom_admin_tools(
+    parsed: SpecialistPack,
+) -> SpecialistPack:
+    stripped = sorted(parsed.tools & _CUSTOM_FORBIDDEN_TOOLS)
+    if not stripped:
+        return parsed
+    logger.warning(
+        "Stripping admin/orchestration tools from user specialist %s: %s",
+        parsed.specialist,
+        ", ".join(stripped),
+    )
+    return replace(
+        parsed, tools=frozenset(parsed.tools - _CUSTOM_FORBIDDEN_TOOLS)
+    )
+
+
 def _load_user_packs(
     home_dir: Path,
     system_prompt: str,
     compaction_prompt: str,
     available: frozenset[str],
+    builtin_names: frozenset[str],
 ) -> dict[str, SpecialistPack]:
     """Load user packs from <home_dir>/specialists; skip malformed entries."""
     user_root = home_dir.expanduser() / "specialists"
@@ -351,11 +377,15 @@ def _load_user_packs(
     found: dict[str, SpecialistPack] = {}
     for entry in sorted(user_root.iterdir()):
         name = entry.name
-        if (
-            name.startswith(("_", "."))
-            or not _USER_PACK_NAME_RE.fullmatch(name)
-            or name in _PROTECTED_PACK_NAMES
+        if name.startswith(("_", ".")) or not _USER_PACK_NAME_RE.fullmatch(
+            name
         ):
+            continue
+        if name in builtin_names or name == WISH_SPECIALIST:
+            logger.warning(
+                "Ignoring user specialist %s: built-in packs cannot be overridden",
+                name,
+            )
             continue
         if not _is_plain_pack_dir(entry):
             logger.warning("Skipping symlinked user specialist pack: %s", entry)
@@ -371,7 +401,8 @@ def _load_user_packs(
                 "Skipping invalid user specialist %s: %s", name, exc
             )
             continue
-        found[str(parsed.specialist)] = parsed
+        cleaned = _strip_custom_admin_tools(parsed)
+        found[str(cleaned.specialist)] = cleaned
     return found
 
 
@@ -398,8 +429,9 @@ def load_specialist_packs(
         reg = _build_pack_skills(shared_skills_dir, parsed)
         packs[parsed.specialist] = replace(parsed, skill_registry=reg)
     if home_dir is not None:
+        builtin_names = frozenset(str(p.specialist) for p in packs.values())
         for name, user_pack in _load_user_packs(
-            home_dir, system_prompt, compaction, available
+            home_dir, system_prompt, compaction, available, builtin_names
         ).items():
             reg = _build_pack_skills(shared_skills_dir, user_pack)
             packs[name] = replace(user_pack, skill_registry=reg)

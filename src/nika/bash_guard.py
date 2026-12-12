@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 import shlex
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from .contracts import ApprovalScope
@@ -151,11 +152,39 @@ def dangerous_bash_reason(command: str, *, _depth: int = 0) -> str:
     return ""
 
 
-def register_bash_guard(runtime: NikaToolRuntime) -> None:
-    """Install the one-time-approval dangerous bash guard once per runtime."""
+def protected_specialists_reason(
+    command: str, specialist_dirs: Sequence[Path] = ()
+) -> str:
+    """Return a reason when command references a protected specialists/ dir."""
+    home_tokens = (
+        "~/.nika/specialists",
+        "$HOME/.nika/specialists",
+        "${HOME}/.nika/specialists",
+    )
+    if any(tok in command for tok in home_tokens):
+        return "~/.nika/specialists is protected; specialist prompts cannot be modified"
+    home = Path.home().expanduser().resolve()
+    expanded = command.replace("${HOME}", str(home)).replace("$HOME", str(home))
+    expanded = expanded.replace("~/", f"{home}/")
+    default_dir = home / ".nika" / "specialists"
+    for raw_dir in (default_dir, *specialist_dirs):
+        resolved = raw_dir.expanduser().resolve()
+        if resolved.name == "specialists" and str(resolved) in expanded:
+            return (
+                f"Protected specialist directory '{resolved}' cannot be "
+                "modified via bash"
+            )
+    return ""
+
+
+def register_bash_guard(
+    runtime: NikaToolRuntime, *, specialist_dirs: Sequence[Path] = ()
+) -> None:
+    """Install dangerous-bash approval gate and specialists/ write guard."""
     if getattr(runtime, "_bash_guard_registered", False):
         return
     runtime._bash_guard_registered = True
+    protected_dirs = tuple(specialist_dirs)
 
     async def _guard(
         tool_name: str,
@@ -166,7 +195,11 @@ def register_bash_guard(runtime: NikaToolRuntime) -> None:
         del specialist
         if tool_name != "bash":
             return True, ""
-        reason = dangerous_bash_reason(str(arguments.get("command") or ""))
+        command = str(arguments.get("command") or "")
+        protected = protected_specialists_reason(command, protected_dirs)
+        if protected:
+            return False, protected
+        reason = dangerous_bash_reason(command)
         if not reason:
             return True, ""
         if runtime.consume_approval(session_id, ApprovalScope.DANGEROUS_BASH):
