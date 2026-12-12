@@ -1,13 +1,16 @@
 import {
   ArtifactPreviewController,
   isImagePath,
+  isPreviewablePath,
 } from './artifact_preview.js';
 import { ChangesPanelController } from './changes_panel.js';
 import { CodeViewerController } from './code_viewer.js';
 import { FileTreeController } from './file_tree.js';
 import { STORAGE_KEYS, readText, writeText } from './store.js';
+import { SessionActivityTracker } from './workspace_activity.js';
 
 const WIDE_MIN_WIDTH = 1680;
+const SPLIT_MIN_WIDTH = 1280;
 const DRAWER_MIN_WIDTH = 320;
 const DRAWER_MAX_WIDTH = 960;
 const DRAWER_FEED_MIN = 480;
@@ -33,12 +36,17 @@ function defaultDrawerWidth(viewportWidth) {
 }
 
 export class WorkspaceDrawerController {
-  constructor(doc, win, { api, composer, onNotify, onOpenSearch } = {}) {
+  constructor(
+    doc,
+    win,
+    { api, composer, onNotify, onOpenSearch, onFocusWorkspace } = {},
+  ) {
     this.doc = doc;
     this.win = win;
     this.api = api;
     this.composer = composer;
     this.onNotify = onNotify;
+    this.onFocusWorkspace = onFocusWorkspace;
     this.activeTab = 'prompts';
     this.mainEl = doc.querySelector?.('.studio-main') || null;
     this.bottomEl = doc.querySelector?.('.studio-bottom') || null;
@@ -50,6 +58,18 @@ export class WorkspaceDrawerController {
     this.backdrop = doc.getElementById?.('wsDrawerBackdrop') || null;
     this.feedEl = doc.getElementById?.('feed') || null;
     this.toggleBtn = doc.getElementById?.('promptNavBtn') || null;
+    this.toggleDot = doc.getElementById?.('wsToggleDot') || null;
+    this.pinBtn = doc.getElementById?.('wsDrawerPinBtn') || null;
+    this.changesBadge = doc.getElementById?.('wsChangesBadge') || null;
+    this.previewDot = doc.getElementById?.('wsPreviewDot') || null;
+    this.mobileBar = doc.getElementById?.('mWsBar') || null;
+    this.mobileBarText = doc.getElementById?.('mWsBarText') || null;
+    this.tracker = new SessionActivityTracker();
+    this._splitPinned = false;
+    this._userPinnedFile = false;
+    this._lastRefreshAt = 0;
+    this._changeCount = 0;
+    this._dirty = { changes: false, files: false, preview: false, paths: new Set() };
     this.rollbackOverlay = doc.getElementById?.('wsRollbackOverlay') || null;
     this.rollbackPathEl = doc.getElementById?.('wsRollbackPath') || null;
     this._rollbackPath = '';
@@ -59,6 +79,8 @@ export class WorkspaceDrawerController {
     this._loadedKey = '';
     this._wsAvailable = null;
     this._activityTimer = null;
+    this._activityRaf = 0;
+    this._lastNotifiedPath = null;
     this._resizeState = null;
     this._resizeRaf = 0;
     this._resizePending = false;
@@ -74,6 +96,7 @@ export class WorkspaceDrawerController {
       api,
       onOpenFile: (path) => this.openFile(path),
       onOpenSearch: () => onOpenSearch?.(),
+      onPreviewFile: (path) => this.openPreviewPath(path),
     });
     this.codeViewer = new CodeViewerController(
       doc,
@@ -83,6 +106,8 @@ export class WorkspaceDrawerController {
         onQuote: (ref) => insertPrompt(ref),
         onSendToAgent: (text) => insertPrompt(text),
         onPreviewPath: (path) => this.openPreviewPath(path),
+        onBindWorkspace: () => this.onFocusWorkspace?.(),
+        onOpenDiff: (path) => this.openDiffInChanges(path),
       },
     );
     this.preview = new ArtifactPreviewController(
@@ -107,6 +132,8 @@ export class WorkspaceDrawerController {
         onPreviewFile: (path) => this.openPreviewPath(path),
         onPromptAgent: (text) => insertPrompt(text),
         onConfirmRollback: (path) => this.openRollbackConfirm(path),
+        onSummary: (sum) => this._syncBadges(sum),
+        checkPaths: () => this.tracker.knownPaths(100),
       },
     );
     this._applyInitialDockState();
@@ -125,6 +152,32 @@ export class WorkspaceDrawerController {
     return Boolean(
       !this.isWide() && this.body?.classList.contains('ws-drawer-open'),
     );
+  }
+
+  canSplit() {
+    const width = Number(this.win?.innerWidth || 0);
+    return !this.isWide() && width >= SPLIT_MIN_WIDTH;
+  }
+
+  isSplitOpen() {
+    return Boolean(
+      this.canSplit() &&
+        this._splitPinned &&
+        this.body?.classList.contains('ws-drawer-open'),
+    );
+  }
+
+  toggleSplit(force) {
+    if (!this.canSplit() || !this.isOverlayOpen()) {
+      return;
+    }
+    this._splitPinned =
+      typeof force === 'boolean' ? force : !this._splitPinned;
+    this.body?.classList.toggle('ws-drawer-split', this._splitPinned);
+    this._syncChrome();
+    if (this._splitPinned) {
+      this._applySavedWidth();
+    }
   }
 
   isDockedOpen() {
@@ -293,27 +346,142 @@ export class WorkspaceDrawerController {
     const expanded = wide
       ? !this.body?.classList.contains('ws-drawer-closed')
       : Boolean(this.body?.classList.contains('ws-drawer-open'));
+    const split = this.isSplitOpen();
+    if (!wide && !this.canSplit() && this._splitPinned) {
+      this._splitPinned = false;
+    }
+    this.body?.classList.toggle('ws-drawer-split', split);
     this.toggleBtn?.classList.toggle('active', expanded);
     this.toggleBtn?.setAttribute('aria-expanded', String(expanded));
     const navBtn = this.doc.getElementById?.('promptNavBtn');
     navBtn?.classList.toggle('active', expanded && this.activeTab === 'prompts');
     navBtn?.setAttribute('aria-expanded', String(expanded));
     this.drawer?.classList.toggle('is-open', !wide && expanded);
-    if (this.backdrop) {
-      this.backdrop.classList.toggle('hidden', !(!wide && expanded));
+    if (this.pinBtn) {
+      this.pinBtn.classList.toggle('hidden', wide || !this.canSplit());
+      this.pinBtn.classList.toggle('active', split);
+      this.pinBtn.setAttribute('aria-pressed', String(split));
     }
-    const modalPreview = (!wide && expanded) || this._previewMax;
+    const modalOverlay = !wide && expanded && !split;
+    if (this.backdrop) {
+      this.backdrop.classList.toggle('hidden', !modalOverlay);
+    }
+    const modalPreview = modalOverlay || this._previewMax;
     if (this.feedEl) {
       this.feedEl.inert = modalPreview;
     }
+    const chromeInert = modalOverlay || this._previewMax;
     if (this.bottomEl) {
-      this.bottomEl.inert = this._previewMax;
+      this.bottomEl.inert = chromeInert;
     }
     if (this.sidebarEl) {
-      this.sidebarEl.inert = this._previewMax;
+      this.sidebarEl.inert = chromeInert;
     }
     if (this.topbarEl) {
-      this.topbarEl.inert = this._previewMax;
+      this.topbarEl.inert = chromeInert;
+    }
+    this._syncToggleIndicator(expanded);
+  }
+
+  _syncBadges(sum = null) {
+    if (sum) {
+      this._changeCount = Number(sum.changeCount) || 0;
+    }
+    if (this.changesBadge) {
+      const n = this._changeCount;
+      this.changesBadge.textContent = n > 99 ? '99+' : String(n);
+      this.changesBadge.classList.toggle('hidden', n <= 0);
+    }
+    this._syncToggleIndicator(this.isOpen());
+  }
+
+  _syncToggleIndicator(expanded) {
+    const unread = this.tracker.unread();
+    const show = !expanded && (unread.writes > 0 || this._changeCount > 0);
+    if (this.toggleDot) {
+      this.toggleDot.classList.toggle('hidden', !show);
+      this.toggleDot.classList.toggle('is-write', unread.writes > 0);
+    }
+    if (this.mobileBar) {
+      const dir = this.tracker.activeDirectory();
+      const recent = this.tracker.recentFiles(1);
+      const has = Boolean(dir || recent.length || this._changeCount > 0);
+      this.mobileBar.classList.toggle('hidden', !has || expanded);
+      if (has && this.mobileBarText) {
+        const parts = [];
+        if (dir) {
+          parts.push(dir);
+        }
+        if (this._changeCount > 0) {
+          parts.push('改动 ' + String(this._changeCount));
+        } else if (recent.length) {
+          parts.push(recent[0].name);
+        }
+        this.mobileBarText.textContent = parts.join(' · ');
+      }
+    }
+  }
+
+  _syncActivityUi() {
+    const recent = this.tracker.recentFiles(8);
+    const activeDir = this.tracker.activeDirectory();
+    this.fileTree.setSessionState({
+      recent,
+      activeDir,
+      heatFor: (p) => this.tracker.heatFor(p),
+    });
+    this._syncToggleIndicator(this.isOpen());
+    if (this.activeTab === 'files' && this.isOpen()) {
+      this.tracker.markSeen();
+      if (!this._userPinnedFile && !this.codeViewer.state) {
+        const latestWrite = recent.find(
+          (r) => r.op === 'write' && r.exists !== false && !isImagePath(r.path),
+        );
+        if (latestWrite) {
+          this._userPinnedFile = true;
+          this.fileTree.setActivePath(latestWrite.path, { scroll: true });
+          void this.codeViewer.openPath(latestWrite.path, {
+            line: latestWrite.line || 1,
+          });
+          this._notifyActiveFile(latestWrite.path);
+        }
+      }
+    }
+  }
+
+  _scheduleActivitySync() {
+    if (this._activityRaf) {
+      return;
+    }
+    const raf =
+      globalThis.requestAnimationFrame || ((fn) => setTimeout(fn, 16));
+    this._activityRaf = raf(() => {
+      this._activityRaf = 0;
+      this._syncActivityUi();
+    });
+  }
+
+  _cancelActivitySync() {
+    if (!this._activityRaf) {
+      return;
+    }
+    const cancel = globalThis.cancelAnimationFrame || ((id) => clearTimeout(id));
+    cancel(this._activityRaf);
+    this._activityRaf = 0;
+  }
+
+  _notifyActiveFile(path) {
+    const next = String(path || '');
+    if (this._lastNotifiedPath === next) {
+      return;
+    }
+    this._lastNotifiedPath = next;
+    const cards = this.feedEl?.querySelectorAll?.('.tool-card') || [];
+    for (const card of cards) {
+      const hit = Boolean(path) && card.getAttribute?.('data-tool-path') === path;
+      if (card.classList.contains('is-ws-active') !== hit) {
+        card.classList.toggle('is-ws-active', hit);
+      }
     }
   }
 
@@ -332,6 +500,7 @@ export class WorkspaceDrawerController {
       const on = btn.getAttribute('data-ws-tab') === next;
       btn.classList.toggle('active', on);
       btn.setAttribute('aria-selected', on ? 'true' : 'false');
+      btn.setAttribute('tabindex', on ? '0' : '-1');
     }
     const panes = {
       prompts: this.doc.getElementById?.('wsPanePrompts'),
@@ -342,7 +511,11 @@ export class WorkspaceDrawerController {
     for (const [name, pane] of Object.entries(panes)) {
       pane?.classList.toggle('hidden', name !== next);
     }
+    if (next === 'files' || next === 'changes') {
+      this.tracker.markSeen();
+    }
     if (next === 'preview') {
+      this.previewDot?.classList.add('hidden');
       this.preview.resume();
       this._ensureMeta();
     } else if (next === 'changes') {
@@ -364,7 +537,12 @@ export class WorkspaceDrawerController {
           }
         });
       }
+      this._syncActivityUi();
+      if (this._dirty.files || this._dirty.changes) {
+        this._scheduleFlush(0);
+      }
     }
+    this._syncChrome();
   }
 
   openTab(tab = 'prompts', { focus = false } = {}) {
@@ -431,7 +609,10 @@ export class WorkspaceDrawerController {
     if (!this.body?.classList.contains('ws-drawer-open')) {
       return;
     }
-    this.body.classList.remove('ws-drawer-open', 'prompt-nav-open');
+    this._splitPinned = false;
+    this.body.classList.remove(
+      'ws-drawer-open', 'prompt-nav-open', 'ws-drawer-split',
+    );
     this.drawer?.classList.remove('is-open');
     this.preview.suspend();
     this._syncChrome();
@@ -447,6 +628,8 @@ export class WorkspaceDrawerController {
   }
 
   setThread(tk) {
+    this._cancelActivitySync();
+    this._lastNotifiedPath = null;
     if (this._activityTimer) {
       clearTimeout(this._activityTimer);
       this._activityTimer = null;
@@ -455,12 +638,20 @@ export class WorkspaceDrawerController {
       this.setPreviewMax(false, { restoreFocus: false });
     }
     this.api?.setThread(tk);
+    this.tracker.setThread(tk);
+    this._userPinnedFile = false;
+    this._changeCount = 0;
+    this._dirty = { changes: false, files: false, preview: false, paths: new Set() };
     this._loadedKey = '';
     this._wsAvailable = null;
     this.fileTree.reset();
     this.changes.clear();
     this.codeViewer.clear();
     this.preview.clear();
+    this.previewDot?.classList.add('hidden');
+    this._syncBadges({ changeCount: 0 });
+    this._notifyActiveFile('');
+    this._syncActivityUi();
     const open = this.isWide() ? this.isDockedOpen() : this.isOverlayOpen();
     if (open && this.activeTab === 'changes') {
       void this.changes.refresh();
@@ -475,6 +666,8 @@ export class WorkspaceDrawerController {
   }
 
   resetForLogout() {
+    this._cancelActivitySync();
+    this._lastNotifiedPath = null;
     this._endResize({ persist: false });
     if (this._previewMax) {
       this.setPreviewMax(false, { restoreFocus: false });
@@ -486,7 +679,14 @@ export class WorkspaceDrawerController {
       clearTimeout(this._activityTimer);
       this._activityTimer = null;
     }
-    this.body?.classList.remove('ws-drawer-open', 'prompt-nav-open');
+    this._splitPinned = false;
+    this.tracker.clear();
+    this._userPinnedFile = false;
+    this._changeCount = 0;
+    this._dirty = { changes: false, files: false, preview: false, paths: new Set() };
+    this.body?.classList.remove(
+      'ws-drawer-open', 'prompt-nav-open', 'ws-drawer-split',
+    );
     this.body?.classList.add('ws-drawer-closed');
     this.drawer?.classList.remove('is-open');
     this.api?.setThread('');
@@ -496,6 +696,9 @@ export class WorkspaceDrawerController {
     this.changes.clear();
     this.codeViewer.clear();
     this.preview.clear();
+    this._syncBadges({ changeCount: 0 });
+    this.previewDot?.classList.add('hidden');
+    this._notifyActiveFile('');
     this._activateTab('prompts');
     this._syncChrome();
   }
@@ -504,13 +707,31 @@ export class WorkspaceDrawerController {
     if (!path) {
       return;
     }
+    this._userPinnedFile = true;
     if (isImagePath(path)) {
-      this.openPreviewPath(path);
+      this._openWithOptionalSplit('preview');
+      void this.preview.openPath(path);
       return;
     }
-    this.openTab('files');
-    this.fileTree.setActivePath(path);
+    this._openWithOptionalSplit('files');
+    this.fileTree.setActivePath(path, { scroll: true });
     void this.codeViewer.openPath(path, { line, endLine });
+    this._notifyActiveFile(path);
+  }
+
+  _openWithOptionalSplit(tab) {
+    if (!this.isWide() && this.canSplit() && !this.isOverlayOpen()) {
+      this._splitPinned = true;
+      this.openTab(tab);
+      this._applySavedWidth();
+      return;
+    }
+    this.openTab(tab);
+  }
+
+  openDiffInChanges(path) {
+    this.openTab('changes');
+    void this.changes.refresh().then(() => this.changes.openDiff(path));
   }
 
   openPreviewPath(path) {
@@ -534,23 +755,159 @@ export class WorkspaceDrawerController {
     this.preview.openAttachment(att);
   }
 
+  onStepTools(payload, meta = {}) {
+    const { wrote, refs } = this.tracker.recordStep(payload, {
+      specialist: meta.specialist || 'main',
+    });
+    if (!refs.length && !wrote) {
+      return;
+    }
+    const mutating = wrote || refs.some((r) => r.op === 'bash');
+    let previewWrite = false;
+    for (const ref of refs) {
+      if (!ref.path) {
+        continue;
+      }
+      if (mutating) {
+        this._dirty.paths.add(ref.path);
+      }
+      if (ref.op === 'write') {
+        this.codeViewer.markExternalChange(ref.path);
+        if (isPreviewablePath(ref.path)) {
+          previewWrite = true;
+        }
+      }
+    }
+    if (mutating) {
+      this._dirty.changes = true;
+      this._dirty.files = true;
+    }
+    if (previewWrite) {
+      this._dirty.preview = true;
+      if (this.activeTab !== 'preview') {
+        this.previewDot?.classList.remove('hidden');
+      }
+    }
+    this._scheduleActivitySync();
+    if (mutating) {
+      const idleMs = Date.now() - this._lastRefreshAt;
+      this._scheduleFlush(idleMs > 2000 ? 0 : 400);
+    }
+  }
+
+  onTurnSettled() {
+    this._cancelActivitySync();
+    this._syncActivityUi();
+    this.api?.invalidate();
+    if (
+      this._dirty.changes ||
+      this._dirty.files ||
+      this._dirty.preview ||
+      this.tracker.recentFiles(1).length
+    ) {
+      this._scheduleFlush(150, { settled: true });
+    }
+  }
+
+  onWorkspaceChanged() {
+    this.api?.invalidate();
+    this._loadedKey = '';
+    this._wsAvailable = null;
+    this._changeCount = 0;
+    this._dirty = { changes: false, files: false, preview: false, paths: new Set() };
+    this.fileTree.reset();
+    this.changes.clear();
+    this.codeViewer.clear();
+    if (this.isOpen()) {
+      if (this.activeTab === 'files') {
+        this._loadedKey = String(this.api?.threadKey || '');
+        void this.fileTree.loadRoot({ refresh: true }).then(() => {
+          this._wsAvailable = Boolean(this.fileTree.meta?.available);
+          this._syncActivityUi();
+        });
+      } else if (this.activeTab === 'changes') {
+        void this.changes.refresh({ force: true });
+      } else {
+        this._ensureMeta();
+      }
+    }
+  }
+
   onTurnActivity() {
+    this._dirty.changes = true;
+    this._dirty.preview = true;
+    this._scheduleFlush(3000);
+  }
+
+  _scheduleFlush(delayMs = 400, { settled = false } = {}) {
     if (this._activityTimer) {
+      if (!settled || delayMs >= 150) {
+        return;
+      }
       clearTimeout(this._activityTimer);
     }
     this._activityTimer = setTimeout(() => {
       this._activityTimer = null;
-      const open = this.isWide() ? this.isDockedOpen() : this.isOverlayOpen();
-      if (!open || this.doc.visibilityState === 'hidden') {
-        return;
+      this._flushActivity({ settled });
+    }, delayMs);
+  }
+
+  _flushActivity({ settled = false } = {}) {
+    const open = this.isOpen();
+    if (!open || this.doc.visibilityState === 'hidden') {
+      return;
+    }
+    this._lastRefreshAt = Date.now();
+    const wantChanges = this._dirty.changes;
+    const wantFiles = this._dirty.files;
+    const wantPreview = this._dirty.preview;
+    const paths = [...this._dirty.paths];
+    this._dirty.changes = false;
+    this._dirty.files = false;
+    this._dirty.preview = false;
+    this._dirty.paths.clear();
+    if (this._wsAvailable !== true) {
+      const tk = this.api?.threadKey || '';
+      void Promise.resolve(this.api?.meta?.({ refresh: true })).then((m) => {
+        if (m && (this.api?.threadKey || '') === tk) {
+          const was = this._wsAvailable;
+          this._wsAvailable = Boolean(m.available);
+          if (!was && this._wsAvailable) {
+            this._dirty.changes = true;
+            this._dirty.files = true;
+            this._scheduleFlush(0);
+          }
+        }
+      }).catch(() => {});
+    }
+    if (this.activeTab === 'changes' && (wantChanges || settled)) {
+      this.api?.invalidate();
+      void this.changes.refresh().then(() => {
+        this._syncActivityUi();
+      });
+    } else if (this.activeTab === 'files') {
+      if (wantFiles || settled || this.fileTree.meta?.available !== true) {
+        if (this.fileTree.meta?.available === true) {
+          void this.fileTree.invalidatePaths(paths);
+        } else {
+          this._loadedKey = String(this.api?.threadKey || '');
+          void this.fileTree.loadRoot({ refresh: true }).then(() => {
+            this._wsAvailable = Boolean(this.fileTree.meta?.available);
+            this._syncActivityUi();
+          });
+        }
       }
-      if (this.activeTab === 'changes') {
-        this.api?.invalidate();
-        void this.changes.refresh();
-      } else if (this.activeTab === 'preview') {
-        void this.preview.refreshActive({ fromWrite: true });
+      if (wantChanges || settled) {
+        void this.changes.refresh().then((data) => {
+          if (data !== null) {
+            this.tracker.mergeTouched(this.changes._lastTouched);
+          }
+          this._syncActivityUi();
+        });
       }
-    }, 3000);
+    } else if (this.activeTab === 'preview' && wantPreview) {
+      void this.preview.refreshActive({ fromWrite: true });
+    }
   }
 
   _setAppInert(on) {
@@ -619,8 +976,7 @@ export class WorkspaceDrawerController {
   _onResizeStart(ev) {
     if (
       (ev.button !== undefined && ev.button !== 0) ||
-      !this.isWide() ||
-      !this.isDockedOpen() ||
+      (!this.isDockedOpen() && !this.isSplitOpen()) ||
       this._previewMax
     ) {
       return;
@@ -702,7 +1058,7 @@ export class WorkspaceDrawerController {
   }
 
   _onResizeKey(ev) {
-    if (!this.isWide() || !this.isDockedOpen() || this._previewMax) {
+    if ((!this.isDockedOpen() && !this.isSplitOpen()) || this._previewMax) {
       return;
     }
     const step = ev.shiftKey ? 64 : 16;
@@ -726,6 +1082,13 @@ export class WorkspaceDrawerController {
 
   _onWindowResize() {
     const wide = this.isWide();
+    if (!this.canSplit() && this._splitPinned) {
+      this._splitPinned = false;
+      this.body?.classList.remove('ws-drawer-split');
+      if (!wide) {
+        this._syncChrome();
+      }
+    }
     if (wide !== this._wasWide) {
       this._wasWide = wide;
       this._endResize({ persist: false });
@@ -747,7 +1110,9 @@ export class WorkspaceDrawerController {
   }
 
   _trapMaxFocus(ev) {
-    if (!this._previewMax || ev.key !== 'Tab' || !this.drawer) {
+    const trapOverlay =
+      !this.isWide() && this.isOverlayOpen() && !this.isSplitOpen();
+    if ((!this._previewMax && !trapOverlay) || ev.key !== 'Tab' || !this.drawer) {
       return;
     }
     const isHidden = (el) => {
@@ -819,9 +1184,51 @@ export class WorkspaceDrawerController {
         }
       }
     });
-    this.drawer?.addEventListener?.('keydown', (ev) => this._trapMaxFocus(ev));
-    this.backdrop?.addEventListener?.('mousedown', () => {
+    this.drawer?.addEventListener?.('keydown', (ev) => {
+      const tabBtn = ev.target?.closest?.('[data-ws-tab]');
+      if (
+        tabBtn &&
+        ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(ev.key)
+      ) {
+        ev.preventDefault?.();
+        const order = ['prompts', 'changes', 'files', 'preview'];
+        const ids = {
+          prompts: 'wsTabPrompts',
+          changes: 'wsTabChanges',
+          files: 'wsTabFiles',
+          preview: 'wsTabPreview',
+        };
+        const cur = order.indexOf(tabBtn.getAttribute('data-ws-tab'));
+        let next = cur;
+        if (ev.key === 'Home') {
+          next = 0;
+        } else if (ev.key === 'End') {
+          next = order.length - 1;
+        } else {
+          const step = ev.key === 'ArrowRight' ? 1 : -1;
+          next = (cur + step + order.length) % order.length;
+        }
+        const name = order[Math.max(0, next)];
+        this._activateTab(name);
+        this.doc.getElementById?.(ids[name])?.focus?.();
+        return;
+      }
+      this._trapMaxFocus(ev);
+    });
+    this.pinBtn?.addEventListener?.('click', () => this.toggleSplit());
+    this.mobileBar?.addEventListener?.('click', () => {
+      this.openTab(this._changeCount > 0 ? 'changes' : 'files');
+    });
+    this.backdrop?.addEventListener?.('click', () => {
       this.closeOverlay();
+    });
+    this.doc.addEventListener?.('visibilitychange', () => {
+      if (
+        this.doc.visibilityState !== 'hidden' &&
+        (this._dirty.changes || this._dirty.files || this._dirty.preview)
+      ) {
+        this._scheduleFlush(0);
+      }
     });
     this.resizer?.addEventListener?.('pointerdown', (ev) => this._onResizeStart(ev));
     this.resizer?.addEventListener?.('lostpointercapture', () => this._endResize());
