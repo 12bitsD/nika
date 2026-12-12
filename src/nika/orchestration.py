@@ -13,8 +13,8 @@ Spec / Ownership:
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 from nextloop import (
@@ -34,6 +34,7 @@ from .contracts import (
     SpecialistId,
     TaskKind,
     TaskStatus,
+    parse_specialist,
 )
 from .db import ChildTaskSpec, NikaLedger, TaskRecord
 from .packs import SpecialistPack, is_hidden_specialist
@@ -140,7 +141,7 @@ def _require_consult_args(
     ident: SessionIdentity | None,
     args: Mapping[str, Any],
     packs: Mapping[SpecialistId, SpecialistPack] | Mapping[str, SpecialistPack],
-) -> tuple[SessionIdentity, SpecialistId, str]:
+) -> tuple[SessionIdentity, SpecialistId | str, str]:
     """Validate depth=0 caller, non-empty artifact/question, and peer pack."""
     if ident is None:
         raise ValueError("Unbound session identity")
@@ -152,9 +153,9 @@ def _require_consult_args(
     question = str(args["question"]).strip()
     if not artifact or not question:
         raise ValueError("artifact and question must be non-empty")
-    target = SpecialistId(str(args["specialist"]))
-    if target not in packs and target.value not in packs:
-        raise ValueError(f"Peer specialist '{target.value}' unavailable")
+    target = parse_specialist(str(args["specialist"]).strip())
+    if target not in packs and str(target) not in packs:
+        raise ValueError(f"Peer specialist '{target}' unavailable")
     if target == ident.specialist:
         raise ValueError(f"{ident.specialist} may not consult itself")
     prompt = (
@@ -266,6 +267,8 @@ def register_specialist_orchestration(
     ledger: NikaLedger,
     packs: Mapping[SpecialistId, SpecialistPack] | Mapping[str, SpecialistPack],
     run_consult: Callable[[TaskRecord], Awaitable[str | None]],
+    *,
+    specialists: Sequence[str] | None = None,
 ) -> None:
     """Register report_task and consult_peer once onto the shared runtime."""
     existing = {spec.name for spec in runtime.catalog()}
@@ -277,8 +280,20 @@ def register_specialist_orchestration(
             roles=["main", "coder", "doc_research", "eval", "top_talent"],
         )
     if "consult_peer" not in existing:
+        names = (
+            list(specialists)
+            if specialists
+            else [t.value for t in CONSULT_TARGETS]
+        )
+        params = dict(CONSULT_PEER_SPEC.parameters)
+        props = dict(params["properties"])
+        props["specialist"] = {
+            **props["specialist"],
+            "enum": names,
+        }
+        params["properties"] = props
         runtime.register(
-            CONSULT_PEER_SPEC,
+            replace(CONSULT_PEER_SPEC, parameters=params),
             handlers.consult,
             roles=["main", "coder", "doc_research"],
         )
