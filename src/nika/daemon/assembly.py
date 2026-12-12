@@ -741,11 +741,13 @@ def _assemble_serve_tool_runtime(
     )
     register_trace_tools(runtime, ledger)
     register_schedule_tools(runtime, ledger)
+    from ..bash_guard import register_bash_guard
     from ..btw_mode import register_btw_guard
     from ..plan_mode import register_plan_tools
 
     register_plan_tools(runtime, ledger)
     register_btw_guard(runtime)
+    register_bash_guard(runtime)
     register_watch_tools(runtime, ledger)
     register_lark_cli_tools(runtime)
     register_host_git_tools(

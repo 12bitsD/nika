@@ -119,6 +119,7 @@ class ApprovalScope(StrEnum):
     GIT_HOST_PUSH = "git_host_push"
     LARK_HIGH_RISK = "lark_high_risk"
     WIKI_CURATE = "wiki_curate"
+    DANGEROUS_BASH = "dangerous_bash"
 
 
 class StateSyncState(StrEnum):

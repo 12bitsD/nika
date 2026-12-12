@@ -294,7 +294,7 @@ _AGENT_STATUS_BADGES: Mapping[str, str] = MappingProxyType(
     }
 )
 _HIGH_RISK_TOOLS = frozenset(
-    {"git_host_push", "lark_full", "wiki_propose_or_write"}
+    {"git_host_push", "lark_full", "wiki_propose_or_write", "bash"}
 )
 
 
