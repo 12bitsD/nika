@@ -104,7 +104,7 @@ try {
           <button id="mobileNewBtn" class="icon-btn mobile-only" data-icon="plus" title="新对话" aria-label="新对话"></button>
           <button id="forkBtn" class="btn subtle sm" data-icon="fork" title="分叉当前会话">分叉</button>
           <button id="archBtn" class="btn subtle sm" data-icon="archive" title="归档当前会话">归档</button>
-          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="工作区侧栏（输入 · 改动 · 文件 · 预览，⌘P 搜索文件）" aria-label="工作区侧栏" aria-controls="wsDrawer" aria-expanded="false"></button>
+          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="工作区侧栏（输入 · 改动 · 文件 · 预览，⌘P 搜索文件）" aria-label="工作区侧栏" aria-controls="wsDrawer" aria-expanded="false"><span id="wsToggleDot" class="ws-live-dot hidden" aria-hidden="true"></span></button>
           <button id="paletteBtn" class="btn subtle sm desktop-only" title="命令面板 (Cmd/Ctrl+K)"><span data-icon="command"></span><kbd>⌘K</kbd></button>
           <button id="dashboardBtn" class="health-badge desktop-only" type="button" title="看板 (盯盘 · 分身 · 记忆)" aria-label="打开看板"><span data-icon="dashboard"></span><span class="dash-live-dot dot-ok" aria-hidden="true">●</span><span id="healthDot">就绪</span><span id="dashboardBadge" class="dash-count-pill hidden"></span></button>
         </div>
@@ -128,10 +128,11 @@ try {
         <aside id="wsDrawer" class="ws-drawer" aria-label="工作区侧栏">
           <div id="wsDrawerResizer" class="ws-drawer-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整侧栏宽度" aria-valuemin="320" aria-valuemax="960" aria-valuenow="320"></div>
           <div class="ws-drawer-tabs" role="tablist" aria-label="工作区面板">
-            <button type="button" id="wsTabPrompts" class="ws-drawer-tab active" role="tab" aria-selected="true" aria-controls="wsPanePrompts" data-ws-tab="prompts">输入</button>
-            <button type="button" id="wsTabChanges" class="ws-drawer-tab" role="tab" aria-selected="false" aria-controls="wsPaneChanges" data-ws-tab="changes">改动 <span id="wsChangesBadge" class="ws-tab-badge hidden"></span></button>
-            <button type="button" id="wsTabFiles" class="ws-drawer-tab" role="tab" aria-selected="false" aria-controls="wsPaneFiles" data-ws-tab="files">文件</button>
-            <button type="button" id="wsTabPreview" class="ws-drawer-tab" role="tab" aria-selected="false" aria-controls="wsPanePreview" data-ws-tab="preview">预览</button>
+            <button type="button" id="wsTabPrompts" class="ws-drawer-tab active" role="tab" tabindex="0" aria-selected="true" aria-controls="wsPanePrompts" data-ws-tab="prompts">输入</button>
+            <button type="button" id="wsTabChanges" class="ws-drawer-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="wsPaneChanges" data-ws-tab="changes">改动 <span id="wsChangesBadge" class="ws-tab-badge hidden"></span></button>
+            <button type="button" id="wsTabFiles" class="ws-drawer-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="wsPaneFiles" data-ws-tab="files">文件</button>
+            <button type="button" id="wsTabPreview" class="ws-drawer-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="wsPanePreview" data-ws-tab="preview">预览 <span id="wsPreviewDot" class="ws-tab-dot hidden" aria-hidden="true"></span></button>
+            <button type="button" id="wsDrawerPinBtn" class="icon-btn ws-drawer-pin hidden" aria-pressed="false" aria-label="并排停靠侧栏" title="并排停靠分屏">⇤</button>
             <button type="button" id="wsDrawerCloseBtn" class="icon-btn ws-drawer-close" data-icon="close" aria-label="收起侧栏" title="收起侧栏 (Esc)"></button>
           </div>
           <div id="wsPanePrompts" class="ws-drawer-pane" role="tabpanel" aria-labelledby="wsTabPrompts">
@@ -168,6 +169,7 @@ try {
         </div>
 
         <div id="queueBar" class="queue-bar hidden" aria-label="待发消息队列"></div>
+        <button type="button" id="mWsBar" class="m-ws-bar hidden"><span id="mWsBarText">工作区</span><span class="m-ws-bar-act">查看 ›</span></button>
         <form id="composeForm" class="studio-compose tty-compose">
           <div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="斜杠命令"></div>
           <div id="mentionMenu" class="slash-menu mention-menu hidden" role="listbox" aria-label="引用上下文"></div>

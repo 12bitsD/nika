@@ -109,6 +109,8 @@ class NikaApp {
         this.nav.refresh();
         this.wsDrawer?.onTurnActivity();
       },
+      onTurnSettled: () => this.wsDrawer?.onTurnSettled?.(),
+      onStepTools: (payload, meta) => this.wsDrawer?.onStepTools?.(payload, meta),
       onToolActivity: () => this.wsDrawer?.onTurnActivity(),
       codeActions: {
         onOpenInDrawer: (target) => this.openCodeInDrawer(target),
@@ -144,6 +146,7 @@ class NikaApp {
       composer: this.composer,
       onNotify: (msg) => this.feed.appendSystem(msg),
       onOpenSearch: () => this.openFiles(),
+      onFocusWorkspace: () => this.focusWorkspace(),
     });
     this.wsApi.setThread(threadFromHash());
     bindWorkspacePathLinks(byId(doc, 'feed'), {

@@ -37,8 +37,14 @@ function clampInt(val, lo, hi) {
 }
 
 export class CodeViewerController {
-  constructor(doc, root, { api, onQuote, onSendToAgent, onPreviewPath } = {}) {
+  constructor(
+    doc,
+    root,
+    { api, onQuote, onSendToAgent, onPreviewPath, onBindWorkspace, onOpenDiff } = {},
+  ) {
     this.onPreviewPath = onPreviewPath;
+    this.onBindWorkspace = onBindWorkspace;
+    this.onOpenDiff = onOpenDiff;
     this.doc = doc;
     this.root = root;
     this.api = api;
@@ -49,12 +55,15 @@ export class CodeViewerController {
     this._winStart = 0;
     this._dragging = false;
     this._loadingMore = false;
+    this._stale = false;
+    this._lastInteractAt = 0;
     this._bindEvents();
   }
 
   clear() {
     this._gen += 1;
     this.state = null;
+    this._stale = false;
     if (this.root) {
       this.root.replaceChildren();
     }
@@ -63,6 +72,7 @@ export class CodeViewerController {
   async openPath(path, { line = 1, endLine = 0 } = {}) {
     const gen = ++this._gen;
     this._winStart = 0;
+    this._stale = false;
     this._renderStatus('正在打开 ' + path + '…');
     const wanted = Math.max(1, Math.trunc(Number(line) || 1));
     const fetchOffset = wanted > 500 ? Math.max(1, wanted - 100) : 1;
@@ -77,6 +87,10 @@ export class CodeViewerController {
       return;
     }
     if (!data || data.available === false || data.error) {
+      if (!data?.available && !data?.error) {
+        this._renderUnbound();
+        return;
+      }
       const msg = !data?.available && data?.reason && !data?.error
         ? '当前会话未绑定可浏览的工作区。'
         : '无法读取该文件（可能不存在、为二进制文件、超过 2 MiB 或属于受保护路径）。';
@@ -137,6 +151,108 @@ export class CodeViewerController {
     this.root.replaceChildren(box);
   }
 
+  _renderUnbound() {
+    if (!this.root) {
+      return;
+    }
+    const box = this.doc.createElement('div');
+    box.className = 'ws-empty cv-status';
+    box.textContent = '当前会话未绑定可浏览的工作区。';
+    if (this.onBindWorkspace) {
+      const btn = this._makeButton(
+        'btn subtle sm cv-bind-btn', '选择工作区', 'data-cv-bind-ws',
+      );
+      box.appendChild(btn);
+    }
+    this.root.replaceChildren(box);
+  }
+
+  isUserReading() {
+    return this._dragging || Date.now() - this._lastInteractAt < 5000;
+  }
+
+  markExternalChange(path) {
+    if (!this.state || this.state.isSnippet || this.state.path !== path) {
+      return false;
+    }
+    this._stale = true;
+    if (!this.isUserReading()) {
+      void this.reloadActive({ preserveView: true });
+      return true;
+    }
+    this._syncStaleBar();
+    return false;
+  }
+
+  _syncStaleBar() {
+    let bar = this.root?.querySelector?.('.cv-update-bar') || null;
+    if (!this._stale) {
+      bar?.remove?.();
+      return;
+    }
+    if (!bar && this.root) {
+      bar = this.doc.createElement('div');
+      bar.className = 'cv-update-bar';
+      const label = this.doc.createElement('span');
+      label.textContent = '文件已被分身更新';
+      bar.append(
+        label,
+        this._makeButton('btn subtle sm', '重新加载', 'data-cv-reload'),
+      );
+      if (this.onOpenDiff) {
+        bar.appendChild(
+          this._makeButton('btn subtle sm', '看 diff', 'data-cv-diff'),
+        );
+      }
+      const head = this.root.querySelector?.('.cv-head');
+      if (head?.nextSibling) {
+        this.root.insertBefore(bar, head.nextSibling);
+      } else if (this.root.children?.length) {
+        this.root.insertBefore(bar, this.root.children[1] || null);
+      } else {
+        this.root.appendChild(bar);
+      }
+    }
+  }
+
+  async reloadActive({ preserveView = true } = {}) {
+    const st = this.state;
+    if (!st || st.isSnippet || !this.api?.file) {
+      return;
+    }
+    const gen = ++this._gen;
+    const path = st.path;
+    const prevWin = this._winStart;
+    const anchorLine = preserveView ? st.selStart || st.firstLine || 1 : 1;
+    const fetchOffset = st.firstLine > 0 ? st.firstLine : 1;
+    const data = await this.api.file(path, {
+      offset: fetchOffset,
+      limit: Math.max(500, st.lines.length || 500),
+      refresh: true,
+    });
+    if (gen !== this._gen || !data || data.available === false || data.error) {
+      return;
+    }
+    const total = Number(data.total_lines) || 0;
+    const target = clampInt(anchorLine, 1, Math.max(1, total));
+    const endLine = st.selEnd > st.selStart
+      ? clampInt(st.selEnd, target, Math.max(target, total))
+      : target;
+    this.state = {
+      ...st,
+      firstLine: Number(data.offset) || fetchOffset,
+      lines: data.lines || [],
+      totalLines: total,
+      nextOffset: data.next_offset || null,
+      truncated: Boolean(data.truncated),
+      selStart: target,
+      selEnd: endLine,
+    };
+    this._winStart = prevWin;
+    this._stale = false;
+    this._render(gen, 0);
+  }
+
   _makeButton(cls, label, attr, iconName = '') {
     const btn = this.doc.createElement('button');
     btn.type = 'button';
@@ -181,6 +297,22 @@ export class CodeViewerController {
     }
     head.appendChild(quoteTop);
     frag.appendChild(head);
+    if (this._stale) {
+      const ubar = this.doc.createElement('div');
+      ubar.className = 'cv-update-bar';
+      const lbl = this.doc.createElement('span');
+      lbl.textContent = '文件已被分身更新';
+      ubar.append(
+        lbl,
+        this._makeButton('btn subtle sm', '重新加载', 'data-cv-reload'),
+      );
+      if (this.onOpenDiff) {
+        ubar.appendChild(
+          this._makeButton('btn subtle sm', '看 diff', 'data-cv-diff'),
+        );
+      }
+      frag.appendChild(ubar);
+    }
 
     const bar = this.doc.createElement('div');
     bar.className = 'cv-sel-bar';
@@ -302,7 +434,7 @@ export class CodeViewerController {
       }
       const stop = Math.min(endIdx, base + HIGHLIGHT_CHUNK);
       for (let i = base; i < stop; i++) {
-        const row = this._rowAt(i + 1);
+        const row = this._rowAt((st.firstLine || 1) + i);
         const code = row?.querySelector?.('.cv-code');
         if (code) {
           code.innerHTML = highlightCode(st.lines[i], lang);
@@ -380,8 +512,27 @@ export class CodeViewerController {
     if (!this.root?.addEventListener) {
       return;
     }
+    this.root.addEventListener('scroll', (ev) => {
+      if (ev.target?.classList?.contains?.('cv-body')) {
+        this._lastInteractAt = Date.now();
+      }
+    }, true);
     this.root.addEventListener('click', (ev) => {
       const target = ev.target;
+      if (target?.closest?.('[data-cv-bind-ws]')) {
+        this.onBindWorkspace?.();
+        return;
+      }
+      if (target?.closest?.('[data-cv-reload]')) {
+        void this.reloadActive({ preserveView: true });
+        return;
+      }
+      if (target?.closest?.('[data-cv-diff]')) {
+        if (this.state?.path) {
+          this.onOpenDiff?.(this.state.path);
+        }
+        return;
+      }
       if (target?.closest?.('[data-cv-preview]')) {
         if (this.state?.path) {
           this.onPreviewPath?.(this.state.path);
@@ -423,6 +574,7 @@ export class CodeViewerController {
       const row = target?.closest?.('.cv-line');
       const ln = Number(row?.getAttribute?.('data-line') || 0);
       if (ln && this.state) {
+        this._lastInteractAt = Date.now();
         if (ev.shiftKey) {
           this._setSelection(this.state.selStart, ln);
         } else {
