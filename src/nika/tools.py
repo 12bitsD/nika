@@ -17,6 +17,7 @@ import os
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol
 
@@ -66,6 +67,7 @@ _POST_TOOL_HOOK_ACTIVE: ContextVar[bool] = ContextVar(
     "nika_post_tool_hook_active", default=False
 )
 _POST_TOOL_DEFAULT_TOOLS = frozenset({"write", "edit", "bash"})
+_POST_TOOL_OUTPUT_LIMIT = 2000
 WIKI_GIT_LOCK = "wiki_git_lock"
 _CONSULT_ORCHESTRATION_TOOLS = frozenset({"consult_peer", "report_task"})
 _CHECKED_SCHEMAS_BY_ID: dict[int, Mapping[str, Any]] = {}
@@ -503,6 +505,32 @@ class NikaToolRuntime:
             )
         return outcome
 
+    def _hook_roots(self) -> tuple[Path, ...]:
+        mount = self.workspace_mount
+        roots = tuple(getattr(mount, "roots", ()) or ())
+        scratch = tuple(getattr(mount, "scratch_roots", ()) or ())
+        return tuple(r.expanduser().resolve() for r in (*roots, *scratch))
+
+    def _resolve_hook_cwd(
+        self, tool_name: str, arguments: Mapping[str, Any]
+    ) -> str:
+        raw_cwd = str(arguments.get("cwd") or "").strip()
+        roots = self._hook_roots()
+        if tool_name == "bash":
+            if raw_cwd:
+                return raw_cwd
+            return str(roots[0]) if roots else os.getcwd()
+        raw_path = str(arguments.get("path") or "").strip()
+        if not raw_path:
+            return raw_cwd or (str(roots[0]) if roots else os.getcwd())
+        target = Path(raw_path).expanduser()
+        base = roots[0] if roots else Path(os.getcwd())
+        resolved = target.resolve() if target.is_absolute() else (base / target).resolve()
+        matching = [r for r in roots if resolved == r or r in resolved.parents]
+        if matching:
+            return str(max(matching, key=lambda r: len(r.parts)))
+        return str(resolved.parent)
+
     async def _apply_post_tool_hook(
         self, tool_name: str, arguments: Mapping[str, Any], outcome: Completed
     ) -> Completed:
@@ -516,7 +544,8 @@ class NikaToolRuntime:
             "tool": tool_name,
             "arguments": dict(arguments),
             "is_error": outcome.is_error,
-            "cwd": str(arguments.get("cwd") or "") or os.getcwd(),
+            "cwd": self._resolve_hook_cwd(tool_name, arguments),
+            "output": outcome.content[:_POST_TOOL_OUTPUT_LIMIT],
         }
         token = _POST_TOOL_HOOK_ACTIVE.set(True)
         try:

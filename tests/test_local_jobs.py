@@ -249,6 +249,7 @@ async def test_local_jobs_reconcile_marks_dead_pgid_and_kills_survivor(
         with suppress(ProcessLookupError):
             os.killpg(live.pid, signal.SIGKILL)
         await live.wait()
+        await manager.close()
         await ledger.close()
 
 
@@ -278,3 +279,135 @@ def test_local_job_timeout_defaults_and_caps() -> None:
     assert _clamp_timeout(0) is None
     assert _clamp_timeout(999_999) == 86400.0
     assert _clamp_timeout(-5) == 0.1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+async def test_reconcile_keeps_orphan_group_alive_after_leader_exits(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "orphan.db")
+    home = tmp_path / "home"
+    manager = LocalJobManager(home, ledger, base_env=_job_env())
+    rec = await manager.start("sleep 60 &", timeout_seconds=300)
+    pgid = rec.pgid
+    try:
+        proc = manager._procs[rec.job_id]
+        await asyncio.wait_for(proc.wait(), 3)
+        await manager.close()
+        os.killpg(pgid, 0)
+
+        restarted = LocalJobManager(home, ledger, base_env=_job_env())
+        await restarted.reconcile()
+        after = await restarted.get(rec.job_id)
+        assert after is not None and after.status == "running"
+        killed = await restarted.kill(rec.job_id)
+        assert killed is not None and killed.status == "killed"
+        await assert_process_died(pgid)
+        await restarted.close()
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(pgid, signal.SIGKILL)
+        await ledger.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+async def test_close_preserves_job_and_reconcile_reattaches_exit_waiter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nika import local_jobs as lj_mod
+
+    monkeypatch.setattr(lj_mod, "_ADOPTED_POLL_SECONDS", 0.05)
+    ledger = NikaLedger(tmp_path / "survive.db")
+    home = tmp_path / "home"
+    manager = LocalJobManager(home, ledger, base_env=_job_env())
+    rec = await manager.start("sleep 0.3", timeout_seconds=60)
+    try:
+        await manager.close()
+        os.killpg(rec.pgid, 0)
+        still = await manager.get(rec.job_id)
+        assert still is not None and still.status == "running"
+
+        restarted = LocalJobManager(home, ledger, base_env=_job_env())
+        await restarted.reconcile()
+        info = await asyncio.wait_for(
+            _wait_terminal(restarted, rec.job_id), 5
+        )
+        assert info["status"] == "exited"
+        await restarted.close()
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(rec.pgid, signal.SIGKILL)
+        await ledger.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+async def test_reconcile_timeout_and_kill_guards_recycled_pgid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nika import local_jobs as lj_mod
+
+    monkeypatch.setattr(lj_mod, "_ADOPTED_POLL_SECONDS", 0.05)
+    ledger = NikaLedger(tmp_path / "guard.db")
+    home = tmp_path / "home"
+    home.mkdir()
+    manager = LocalJobManager(home, ledger, base_env=_job_env())
+    rec = await manager.start("sleep 30", timeout_seconds=0.4)
+    bystander = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; time.sleep(30)",
+        start_new_session=True,
+    )
+    try:
+        await manager.close()
+        await ledger._run_write(
+            lambda conn: conn.execute(
+                "INSERT INTO local_jobs (job_id, pgid, status, command, cwd, "
+                "created_at, log_path, started_token) "
+                "VALUES ('job_recycled', ?, 'running', 'x', '', ?, ?, ?)",
+                (
+                    bystander.pid,
+                    utc_now(),
+                    str(home / "job_recycled.log"),
+                    "Thu Jan  1 00:00:00 1970",
+                ),
+            )
+        )
+        restarted = LocalJobManager(home, ledger, base_env=_job_env())
+        await restarted.reconcile()
+        recycled = await restarted.get("job_recycled")
+        assert recycled is not None and recycled.status != "running"
+        await restarted.kill("job_recycled")
+        os.killpg(bystander.pid, 0)
+
+        info = await asyncio.wait_for(_wait_terminal(restarted, rec.job_id), 5)
+        assert info["status"] == "timeout"
+        await assert_process_died(rec.pgid)
+        await restarted.close()
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(rec.pgid, signal.SIGKILL)
+        with suppress(ProcessLookupError):
+            os.killpg(bystander.pid, signal.SIGKILL)
+        await bystander.wait()
+        await ledger.close()
+
+
+async def test_running_log_is_capped_when_reading_tail(tmp_path: Path) -> None:
+    ledger = NikaLedger(tmp_path / "logcap.db")
+    manager = LocalJobManager(tmp_path / "home", ledger, base_env=_job_env())
+    rec = await manager.start("sleep 5", timeout_seconds=30)
+    try:
+        log_path = Path(rec.log_path)
+        await asyncio.to_thread(
+            log_path.write_bytes,
+            b"x" * (3 * MAX_LOCAL_JOB_LOG_BYTES) + b"\nEND\n",
+        )
+        tail = await manager.tail_log(rec.job_id, 5)
+        assert tail is not None and "END" in tail
+        size = (await asyncio.to_thread(log_path.stat)).st_size
+        assert size <= MAX_LOCAL_JOB_LOG_BYTES
+    finally:
+        await manager.kill(rec.job_id)
+        await manager.close()
+        await ledger.close()

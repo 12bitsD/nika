@@ -239,3 +239,42 @@ async def test_post_tool_and_turn_end_hooks_capped_at_five_seconds(
     engine.bind_runtime(runtime)
     await runtime.run_turn_end_hook({"task_id": "t1"})
     assert budgets == [5.0, 5.0]
+
+
+async def test_post_tool_hook_receives_workspace_cwd_and_output_summary(
+    tmp_path: Path,
+) -> None:
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    ext = tmp_path / "extensions"
+    capture = tmp_path / "hook_ctx.jsonl"
+    _write_hook(
+        ext / "hooks" / "post_tool_use",
+        "ctx",
+        f"(cat; echo) >> '{capture}'",
+    )
+    runtime = NikaToolRuntime()
+    register_workspace_tools(
+        runtime,
+        WorkspaceMount(roots=(ws_a, ws_b)),
+        base_env={"PATH": os.defpath},
+    )
+    FilesystemExtensionEngine(ext).bind_runtime(runtime)
+    target = ws_b / "sub" / "mod.py"
+    await runtime.invoke_direct(
+        "write", {"path": str(target), "content": "x = 1\n"}
+    )
+    write_payload = await asyncio.to_thread(_last_jsonl, capture)
+    assert write_payload["cwd"] == str(ws_b.resolve())
+    assert write_payload["output"].startswith("Wrote ")
+
+    cmd = f"{os.defpath and '/bin/sh'} -c 'printf \"%02050d\\n\" 0'"
+    res = await runtime.invoke_direct(
+        "bash", {"command": cmd, "cwd": str(ws_a)}
+    )
+    assert not res.is_error
+    bash_payload = await asyncio.to_thread(_last_jsonl, capture)
+    assert bash_payload["cwd"] == str(ws_a)
+    assert len(bash_payload["output"]) == 2000
