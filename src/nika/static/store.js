@@ -72,8 +72,6 @@ export const SOURCES = [
   { id: '', label: '全部' },
   { id: 'web', label: 'Web' },
   { id: 'feishu', label: '飞书' },
-  { id: 'cron', label: '定时' },
-  { id: 'pocket', label: 'Pocket' },
 ];
 
 const SOURCE_LABELS = {
@@ -82,35 +80,6 @@ const SOURCE_LABELS = {
   feishu_comment: '文档评论',
   cron: '定时',
 };
-
-export const STARTERS = [
-  {
-    tag: 'main',
-    label: '巡检 WorkWiki 与今日待办',
-    prompt: '帮我巡检一下 WorkWiki 和今天的日程待办，挑最重要的 3 件事给我。',
-  },
-  {
-    tag: 'main',
-    label: '汇总 nika 最新 Issue 与进展',
-    prompt: '看下 nika 仓库最新的 GitHub Issue 和最近提交，给我一个简明进展摘要。',
-  },
-  {
-    tag: 'coder',
-    label: '检查当前仓库改动并跑测试',
-    prompt: '检查当前工作区的未提交改动，跑一遍相关测试并指出潜在回归风险。',
-    ws: 'nika-bot',
-  },
-  {
-    tag: 'doc_research',
-    label: '整理飞书文档与会议纪要',
-    prompt: '帮我查找今天相关的飞书文档或会议纪要，整理关键结论与待跟进项。',
-  },
-  {
-    tag: 'top_talent',
-    label: '挑战并审查我的技术方案',
-    prompt: '请从反例、边界条件和长期维护成本角度挑战我的方案假设：\n\n方案草案：',
-  },
-];
 
 export function threadActivity(row) {
   if (!row) {

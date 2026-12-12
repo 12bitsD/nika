@@ -961,7 +961,8 @@ async def test_dashboard_real_chromium_visual_and_layout_pass(
                 )
                 await cdp.eval(
                     "(() => { const btns = [...document.querySelectorAll('#dashTabs .dash-tab, #mdashTabs .dash-tab')];"
-                    "const labels = {overview:'总览', watches:'盯盘', specialists:'分身与用量', memory:'记忆'};"
+                    "const labels = {overview:'总览', watches:'自动化', "
+                    "specialists:'分身与用量', memory:'记忆'};"
                     "const b = btns.find((x) => x.textContent.trim() === labels['" + tab + "']); b?.click(); return true; })()"
                 )
                 await asyncio.sleep(0.15)
@@ -1542,7 +1543,7 @@ async def test_dashboard_watch_notify_real_chromium_focus_and_mobile(
             )
             await cdp.eval(
                 "(() => { const b = [...document.querySelectorAll('#dashTabs .dash-tab')]"
-                ".find((x) => x.textContent.trim() === '盯盘'); b.click(); })()"
+                ".find((x) => x.textContent.trim() === '自动化'); b.click(); })()"
             )
             await cdp.wait_for(
                 "Boolean(document.querySelector('#dashboardBody .dash-notify-card'))"

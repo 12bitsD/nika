@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from .contracts import TASK_OPEN_STATUSES
 from .http_auth import _require_web_auth
 from .http_errors import CACHE_NO_CACHE, ERR_INVALID_JSON
 from .watches import WatchRunner, watch_wire_dict
@@ -35,26 +35,46 @@ class WatchApi:
             return JSONResponse(
                 {"error": "ledger_unavailable"}, status_code=503
             )
-        rows = await self._deps.ledger.list_watches()
-        active_id = ""
+        from .schedules import compute_next_cron_run
+
+        enriched = await self._deps.ledger.list_watches_enriched()
+        now = datetime.now(UTC)
         items: list[dict[str, object]] = []
-        for w in rows:
-            live = w.state
-            if w.lease_task_id:
-                task = await self._deps.ledger.get_task(w.lease_task_id)
-                # Active lease: only open statuses; a blocked run releases
-                # the lease while still suspending the Watch in WatchRunner.
-                if task is not None and task.status in TASK_OPEN_STATUSES:
-                    live = task.status.value
-                    active_id = task.task_id
+        for entry in enriched:
+            w = entry["watch"]
+            live = entry["lease_status"] or w.state
+            schedule_kind = ""
+            cron_expr = ""
+            display_next_at = w.next_check_at
+            if w.schedule_id and isinstance(w.wake_spec, dict):
+                schedule_kind = str(w.wake_spec.get("kind") or "")
+                cron_expr = str(w.wake_spec.get("expr") or "")
+                if (
+                    not display_next_at
+                    and w.state != "done"
+                    and schedule_kind == "cron"
+                    and cron_expr
+                ):
+                    try:
+                        nxt = compute_next_cron_run(cron_expr, now)
+                    except ValueError:
+                        nxt = None
+                    if nxt is not None:
+                        display_next_at = nxt.isoformat()
             items.append(
                 {
                     **watch_wire_dict(w),
                     "live_status": live,
-                    "active_task_id": active_id if live != w.state else "",
+                    "active_task_id": entry["active_task_id"],
+                    "owner_thread_key": w.owner_thread_key,
+                    "schedule_kind": schedule_kind,
+                    "cron_expr": cron_expr,
+                    "display_next_at": display_next_at,
+                    "group_id": entry["group_id"],
+                    "group_name": entry["group_name"],
+                    "recent_runs": entry["recent_runs"],
                 }
             )
-            active_id = ""
         return JSONResponse(
             {"watches": items}, headers={"Cache-Control": CACHE_NO_CACHE}
         )
@@ -171,12 +191,39 @@ class WatchApi:
             return JSONResponse({"error": "not_found"}, status_code=404)
         return JSONResponse({"ok": True, "watch": watch_wire_dict(updated)})
 
+    async def delete_watch(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        if self._deps.ledger is None:
+            return JSONResponse(
+                {"error": "ledger_unavailable"}, status_code=503
+            )
+        key = str(request.path_params["watch_id"])
+        outcome = await self._deps.ledger.delete_watch_safe(key)
+        if outcome == "not_found":
+            return JSONResponse({"error": "watch_not_found"}, status_code=404)
+        if outcome == "active":
+            return JSONResponse(
+                {"error": "watch_active_end_first"}, status_code=409
+            )
+        if outcome == "lease_active":
+            return JSONResponse(
+                {"error": "watch_lease_active"}, status_code=409
+            )
+        return JSONResponse({"ok": True, "watch_id": key})
+
     def routes(self) -> list[Route]:
         return [
             Route(
                 "/api/watches",
                 self.list_watches,
                 methods=["GET"],
+            ),
+            Route(
+                "/api/watches/{watch_id}",
+                self.delete_watch,
+                methods=["DELETE"],
             ),
             Route(
                 "/api/watches",
