@@ -60,7 +60,7 @@ def _seed_v10_db(path: Path) -> None:
 async def test_v10_to_v11_migrates_legacy_schedules_into_watches(
     tmp_path: Path,
 ) -> None:
-    assert SCHEMA_VERSION == 14
+    assert SCHEMA_VERSION == 15
     db_path = tmp_path / "v10.db"
     await asyncio.to_thread(_seed_v10_db, db_path)
     storage = build_ledger_store(db_path)
@@ -70,7 +70,7 @@ async def test_v10_to_v11_migrates_legacy_schedules_into_watches(
     runner = WatchRunner(storage.ledger, sched)
     try:
         ver = storage.ledger._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == SCHEMA_VERSION == 14
+        assert ver == SCHEMA_VERSION == 15
         enabled = await storage.ledger.list_schedules()
         assert {s.schedule_id for s in enabled} == {"sch_cron1", "sch_once1"}
         all_scheds = await storage.ledger.list_schedules(include_disabled=True)

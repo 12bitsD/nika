@@ -407,6 +407,8 @@ class ControlAction:
     decision: str = ""
     target: str = ""
     specialist: str = ""
+    event_id: str = ""
+    idempotency_key: str = ""
 
     def __post_init__(self) -> None:
         _normalize_required(self, "thread_key")
@@ -417,6 +419,8 @@ class ControlAction:
         _normalize_optional(self, "decision")
         _normalize_optional(self, "target")
         _normalize_optional(self, "specialist")
+        _normalize_optional(self, "event_id")
+        _normalize_optional(self, "idempotency_key")
 
 
 @dataclass(frozen=True)

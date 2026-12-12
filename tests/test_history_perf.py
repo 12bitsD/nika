@@ -343,13 +343,22 @@ async def test_terminal_task_compaction_cache_hits_and_invalidates_on_update(
             assert first["events"] == second["events"]
             assert HISTORY_CACHE.hits > hits_before
 
-            tasks = await ledger.list_tasks_for_thread("web:perf")
-            tid = tasks[0].task_id
-            await ledger.set_task_status(tid, TaskStatus.RUNNING)
+            fresh = await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id="ev_cache_update",
+                    source="web",
+                    thread_key="web:perf",
+                    prompt="cache update",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            assert fresh.task is not None
+            tid = fresh.task.task_id
+            assert await ledger.mark_task_running(tid)
             await bus.emit(
                 thread_key="web:perf",
                 task_id=tid,
-                session_id=tasks[0].session_id,
+                session_id=fresh.task.session_id,
                 specialist="main",
                 kind="step",
                 payload={"step": 99, "status": "running"},

@@ -31,6 +31,7 @@ from ..events import OutputEventBus
 from ..extensions import FilesystemExtensionEngine
 from ..feishu import (
     FeishuAdapter,
+    FeishuInboundEvent,
     FeishuTransport,
     LarkApiFeishuTransport,
     RecordedFeishuTransport,
@@ -344,8 +345,30 @@ def _build_feishu_ws_bridge(
         transport=transport,
         im_settings_store=im_settings_store,
     )
+    ledger = getattr(getattr(scheduler, "_deps", None), "ledger", None)
+    has_event = (
+        (lambda mid: ledger.has_ingress_event(f"feishu:{mid}"))
+        if ledger is not None
+        else None
+    )
+    claim_event = (
+        (
+            lambda mid: ledger.try_claim_ingress_event(
+                f"feishu:{mid}", source="feishu", thread_key="feishu:pending"
+            )
+        )
+        if ledger is not None
+        else None
+    )
+
+    async def _handle_preclaimed(event: FeishuInboundEvent) -> bool:
+        return await adapter.handle_event(event, preclaimed=True)
+
     batcher = FeishuBurstBatcher(
-        adapter.handle_event, window_ms=burst_window_ms
+        _handle_preclaimed,
+        window_ms=burst_window_ms,
+        has_event=has_event,
+        claim_event=claim_event,
     )
 
     is_cli = ws_transport.strip().lower() == "lark_cli_event"
@@ -356,30 +379,48 @@ def _build_feishu_ws_bridge(
         actor_id, message = _feishu_sender_and_message(payload)
         if not actor_id or actor_id not in allowlist or message is None:
             return
-        if is_cli:
-            inbound = await parse_cli_inbound_with_transport(
-                message,
-                actor_id=actor_id,
-                transport=transport,
-                attachments=attachments,
-                asr=asr,
+        mid = str(message.get("message_id") or "").strip()
+        claimed_mid = False
+        if ledger is not None and mid:
+            claimed_mid = await ledger.try_claim_ingress_event(
+                f"feishu:{mid}",
+                source="feishu",
+                thread_key=str(message.get("chat_id") or "feishu:pending"),
             )
-        else:
-            inbound = await parse_feishu_multimodal_message(
-                message,
-                actor_id=actor_id,
-                attachments=attachments,
-                fetcher=transport.fetch_resource,
-                asr=asr,
-            )
-        if inbound is not None:
+            if not claimed_mid:
+                return
+        try:
+            if is_cli:
+                inbound = await parse_cli_inbound_with_transport(
+                    message,
+                    actor_id=actor_id,
+                    transport=transport,
+                    attachments=attachments,
+                    asr=asr,
+                )
+            else:
+                inbound = await parse_feishu_multimodal_message(
+                    message,
+                    actor_id=actor_id,
+                    attachments=attachments,
+                    fetcher=transport.fetch_resource,
+                    asr=asr,
+                )
+            if inbound is None:
+                if claimed_mid and ledger is not None:
+                    await ledger.release_ingress_claim(f"feishu:{mid}")
+                return
             enriched = await enrich_feishu_inbound_context(
                 inbound,
                 message,
                 transport=transport,
                 allowlist=allowlist,
             )
-            await batcher.submit(enriched)
+            await batcher.submit(enriched, preclaimed=claimed_mid)
+        except BaseException:
+            if claimed_mid and ledger is not None:
+                await ledger.release_ingress_claim(f"feishu:{mid}")
+            raise
 
     owner_id = owner_open_id.strip() or credentials.owner_open_id.strip()
     on_card_action = _make_card_action_handler(scheduler, allowlist, owner_id)
