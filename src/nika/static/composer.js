@@ -47,6 +47,7 @@ export class ComposerController {
     this.tailSnaps = new Map();
     this.uploads = new Map();
     this.uploadErrors = new Map();
+    this.failedRequestIds = new Map();
     this.slash = new SlashCommandRouter(this, this.hooks);
     this._mentionPrevSpec = null;
     this._mentionAgent = null;
@@ -357,13 +358,13 @@ export class ComposerController {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
   }
 
-  messageBody(text, atts, sendMode = '', route = null) {
+  messageBody(text, atts, sendMode = '', route = null, clientRequestId = '') {
     const mode = sendMode === 'queue' || sendMode === 'steer'
       ? sendMode
       : this.sendMode;
     return {
       text,
-      client_request_id: this.newClientRequestId(),
+      client_request_id: clientRequestId || this.newClientRequestId(),
       specialist: route ? route.specialist : this.specialist,
       workspace: route ? (route.workspace || null) : (this.workspace || null),
       attachment_ids: atts.map((a) => a.attachment_id),
@@ -531,6 +532,7 @@ export class ComposerController {
     const { threadKey, text, isCurrent } = snap;
     this.submitting.add(threadKey);
     this.activeSnaps.set(threadKey, snap);
+    let inflightReq = null;
     try {
       if (text.startsWith('/')) {
         const isBtw = /^\/btw(?:\s|$)/i.test(text);
@@ -602,10 +604,21 @@ export class ComposerController {
       if (!text && !atts.length) {
         return;
       }
+      const attKey = atts.map((a) => a.attachment_id).join(',');
+      const failedReq = this.failedRequestIds?.get(threadKey);
+      const routeKey = `${snap.specialist || ''}|${snap.workspace || ''}`;
+      const clientRequestId =
+        failedReq
+        && failedReq.text === text
+        && failedReq.attKey === attKey
+        && failedReq.routeKey === routeKey
+          ? failedReq.requestId
+          : this.newClientRequestId();
+      inflightReq = { text, attKey, routeKey, requestId: clientRequestId };
       const body = this.messageBody(text, atts, snap.sendMode, {
         specialist: snap.specialist,
         workspace: snap.workspace,
-      });
+      }, clientRequestId);
       this._mentionSending += 1;
       let res;
       try {
@@ -619,6 +632,7 @@ export class ComposerController {
         this._mentionSending -= 1;
       }
       if (!res.accepted) {
+        this.failedRequestIds?.delete(threadKey);
         this.handleRejectedSend(res, threadKey, text, isCurrent);
         this.mention?.restoreFailedRouting(snap.mentionAgent, snap.mentionPrevSpec);
         return;
@@ -628,6 +642,9 @@ export class ComposerController {
       });
       this.hooks.onSettled(threadKey);
     } catch (err) {
+      if (inflightReq) {
+        (this.failedRequestIds ??= new Map()).set(threadKey, inflightReq);
+      }
       const msg = '发送失败: 网络错误；草稿和附件已保留';
       this.failDraft({ threadKey, text, message: msg });
       this.mention?.restoreFailedRouting(snap.mentionAgent, snap.mentionPrevSpec);
@@ -639,6 +656,7 @@ export class ComposerController {
   }
 
   afterSend({ threadKey, isCurrent, text, atts, data, sendMode = '' }) {
+    this.failedRequestIds?.delete(threadKey);
     const sentIds = new Set(atts.map((a) => a.attachment_id));
     const rest = this.attachmentsFor(threadKey).filter((a) => {
       return !sentIds.has(a.attachment_id);

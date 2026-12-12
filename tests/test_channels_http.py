@@ -1896,7 +1896,16 @@ def test_card_actions_require_thread_and_follow_session_state() -> None:
         "working", thread_key="feishu:dm:oc_1", state="running"
     )
     stop = running["body"]["elements"][-1]["actions"][0]
-    assert stop["value"] == {"action": "stop", "thread_key": "feishu:dm:oc_1"}
+    stop_val = dict(stop["value"])
+    first_nonce = str(stop_val.pop("action_id", ""))
+    assert stop_val == {"action": "stop", "thread_key": "feishu:dm:oc_1"}
+    assert first_nonce
+    again = build_cardkit2_payload(
+        "working", thread_key="feishu:dm:oc_1", state="running"
+    )
+    assert again["body"]["elements"][-1]["actions"][0]["value"][
+        "action_id"
+    ] != first_nonce
     decision = build_cardkit2_payload(
         "approve",
         thread_key="feishu:dm:oc_1",
@@ -2153,7 +2162,9 @@ async def test_cardkit2_agent_switch_buttons_and_callback() -> None:
         if any(a["value"].get("action") == "switch" for a in r["actions"])
     )
     main_btn, coder_btn = switch_row["actions"]
-    assert main_btn["value"] == {
+    main_val = dict(main_btn["value"])
+    assert main_val.pop("action_id", "")
+    assert main_val == {
         "action": "switch",
         "thread_key": "feishu:thread:omt_sw",
         "target": "main",

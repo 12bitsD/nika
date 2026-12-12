@@ -204,12 +204,14 @@ def parse_lark_card_action(
         else _card_action_note(val, action)
     )
     header = payload.get("header")
+    # Never fall back to the live card's message_id: the same card message
+    # is patched across stop -> retry/decide states and would collide.
     event_id = _first_str(
+        val.get("action_id"),
+        val.get("event_id"),
         header.get("event_id") if isinstance(header, Mapping) else "",
         payload.get("event_id"),
         payload.get("callback_id"),
-        event.get("message_id") if isinstance(event, Mapping) else "",
-        payload.get("open_message_id"),
     )
     return ControlAction(
         action=ControlActionKind(raw_kind),
@@ -897,9 +899,9 @@ def _normalize_lark_cli_card_action(
         return None
     form_value = _decode_json_mapping(payload.get("form_value"))
     event_id = _first_str(
+        raw_value.get("action_id"),
         payload.get("event_id"),
         payload.get("callback_id"),
-        payload.get("message_id"),
     )
     return {
         "header": {"event_id": event_id},

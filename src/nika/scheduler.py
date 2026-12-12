@@ -976,7 +976,7 @@ class NikaScheduler:
         was_running = any(t.status == TaskStatus.RUNNING for t in tree)
         for cancelled in tree:
             if cancelled.granted_approval_scope:
-                self._deps.runtime.revoke_approval(
+                self._deps.runtime.revoke_task_grant(
                     cancelled.session_id, cancelled.granted_approval_scope
                 )
             await self._runs.cancel_task(
@@ -1668,6 +1668,9 @@ class NikaScheduler:
             self._deps.runtime.grant_approval(
                 task.session_id, granted_scope, uses=1
             )
+            self._deps.runtime.bind_task_grant(
+                task.session_id, granted_scope
+            )
         ui_visible = (
             task.kind != TaskKind.CONSULT
             and str(task.specialist) != SpecialistId.MAIN.value
@@ -1854,7 +1857,7 @@ class NikaScheduler:
     ) -> None:
         leftover = await self._deps.ledger.consume_task_grant_on_close(task_id)
         if leftover:
-            self._deps.runtime.revoke_approval(session_id, leftover)
+            self._deps.runtime.revoke_task_grant(session_id, leftover)
         latest = await self._deps.ledger.get_task(task_id)
         if latest is None or latest.status in (
             TaskStatus.FAILED,
@@ -2131,7 +2134,6 @@ class NikaScheduler:
     async def _recover(self, *, resume_queued: bool) -> RecoverySummary:
         """Two-phase recovery: settle RUNNING tasks, then handle QUEUED."""
         await self._deps.ledger.reap_unfinalized_ingress_claims()
-        await self._deps.ledger.clear_terminal_task_grants()
         initial = await self._deps.ledger.list_unfinished_tasks()
         running = [t for t in initial if t.status == TaskStatus.RUNNING]
         running, child_outcomes = await self._defer_orchestrated_children(
@@ -2143,6 +2145,7 @@ class NikaScheduler:
             )
             for t in running
         ]
+        await self._deps.ledger.clear_terminal_task_grants()
         if resume_queued:
             await self._recover_unwoken_async_replies()
         await self._recover_wish_followups()
@@ -2546,6 +2549,7 @@ class NikaScheduler:
             self._deps.runtime.grant_approval(
                 created.session_id, scope, uses=1
             )
+            self._deps.runtime.bind_task_grant(created.session_id, scope)
         if self.watch_runner is not None:
             await self.watch_runner.notify_human_decision(
                 action.thread_key, created.task_id
@@ -2600,14 +2604,18 @@ class NikaScheduler:
     async def _control_decide(self, action: ControlAction) -> dict[str, Any]:
         caller_key = self._caller_key(action)
         if caller_key:
-            receipt = await self._deps.ledger.get_control_receipt(caller_key)
+            receipt = await self._deps.ledger.get_control_receipt(
+                caller_key, thread_key=action.thread_key, action="decide"
+            )
             if receipt is not None:
                 return {**receipt, "duplicate": True}
         active = await self._resolve_decision_task(action)
         if active is not None and caller_key:
             probe = DecisionContext(task=active, action=action, note="")
             latch = self._decide_latch(probe)
-            receipt = await self._deps.ledger.get_control_receipt(latch)
+            receipt = await self._deps.ledger.get_control_receipt(
+                latch, thread_key=action.thread_key, action="decide"
+            )
             if receipt is not None:
                 return {**receipt, "duplicate": True}
         expired_res = await self._expired_decision_result(action, active)
@@ -2670,6 +2678,7 @@ class NikaScheduler:
         self._deps.runtime.grant_approval(
             created.session_id, scope, uses=1
         )
+        self._deps.runtime.bind_task_grant(created.session_id, scope)
         invalidate_plan_cache()
         invalidate_watch_cache()
         self._deps.runtime.release_session_state(created.session_id)
@@ -3012,6 +3021,10 @@ class NikaScheduler:
                 "action": "queue_delete",
                 "error": "already_started",
             }
+        if retired.granted_approval_scope:
+            self._deps.runtime.revoke_task_grant(
+                retired.session_id, retired.granted_approval_scope
+            )
         self._runs.notify_settled(retired.task_id)
         await self._emit_queue_updated(
             action, spec, op="deleted", task_id=retired.task_id
@@ -3092,6 +3105,7 @@ class NikaScheduler:
             thread_key=action.thread_key,
             specialist=str(claimed.specialist),
             marker=QUEUE_STEERED_MARKER,
+            granted_approval_scope=claimed.granted_approval_scope,
         )
         if restored is not None:
             await self._emit_queue_updated(
@@ -3170,6 +3184,10 @@ class NikaScheduler:
                 "action": "queue_steer",
                 "error": "turn_busy",
             }
+        if claimed.granted_approval_scope:
+            self._deps.runtime.revoke_task_grant(
+                claimed.session_id, claimed.granted_approval_scope
+            )
         self._runs.notify_settled(claimed.task_id)
         await self._emit_state_sync(
             thread_key=action.thread_key,
@@ -3196,7 +3214,11 @@ class NikaScheduler:
         """Execute a unified ControlAction and broadcast state_sync."""
         caller_key = self._caller_key(action)
         if caller_key and action.action != ControlActionKind.DECIDE:
-            receipt = await self._deps.ledger.get_control_receipt(caller_key)
+            receipt = await self._deps.ledger.get_control_receipt(
+                caller_key,
+                thread_key=action.thread_key,
+                action=action.action.value,
+            )
             if receipt is not None:
                 return {**receipt, "duplicate": True}
         if action.action == ControlActionKind.COMPACT:
@@ -3224,7 +3246,9 @@ class NikaScheduler:
             async with lock:
                 if caller_key and action.action != ControlActionKind.DECIDE:
                     receipt = await self._deps.ledger.get_control_receipt(
-                        caller_key
+                        caller_key,
+                        thread_key=action.thread_key,
+                        action=action.action.value,
                     )
                     if receipt is not None:
                         return {**receipt, "duplicate": True}
@@ -3265,7 +3289,7 @@ class NikaScheduler:
             return cancelled_compact
         for task in cancelled:
             if task.granted_approval_scope:
-                self._deps.runtime.revoke_approval(
+                self._deps.runtime.revoke_task_grant(
                     task.session_id, task.granted_approval_scope
                 )
             await self._runs.cancel_task(
