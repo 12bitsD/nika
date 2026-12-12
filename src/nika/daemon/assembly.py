@@ -54,6 +54,11 @@ from ..feishu_live import (
 from ..host_git import GIT_HOST_PUSH_SPEC, register_host_git_tools
 from ..http_app import HttpDaemonDeps, NikaHttpServer
 from ..lark_tools import LARK_FULL_SPEC, LARK_READ_SPEC, register_lark_cli_tools
+from ..local_jobs import (
+    JOB_CTL_SPEC,
+    LocalJobManager,
+    register_local_job_tools,
+)
 from ..mcp_bridge import build_nextloop_mcp_configs
 from ..models import RoutingModelProvider, configured_model_alias
 from ..orchestration import CONSULT_PEER_SPEC, REPORT_TASK_SPEC
@@ -143,6 +148,7 @@ _DECLARED_TOOL_SPECS = (
     DEVICE_LINK_SPEC,
     DEVICE_TRANSFER_SPEC,
     WORKTREE_CTL_SPEC,
+    JOB_CTL_SPEC,
 )
 ALL_DECLARED_TOOLS = tuple(spec.name for spec in _DECLARED_TOOL_SPECS)
 
@@ -727,6 +733,7 @@ def _assemble_serve_tool_runtime(
     lark_cli_available: bool | None = None,
     feishu_doc_transport: FeishuDocTransport | None = None,
     skill_admin: SkillAdmin | None = None,
+    local_jobs: LocalJobManager | None = None,
 ) -> NikaToolRuntime:
     runtime = NikaToolRuntime()
     register_session_tools(
@@ -749,6 +756,9 @@ def _assemble_serve_tool_runtime(
     dl_runner = _configured_device_link_runner(cfg, env)
     worktrees_root = cfg.runtime.home_dir / "worktrees"
     scratch_roots = (cfg.workspace.scratch_root, worktrees_root)
+    jobs = local_jobs or LocalJobManager(
+        cfg.runtime.home_dir, ledger, base_env=env
+    )
     register_workspace_tools(
         runtime,
         WorkspaceMount(
@@ -757,6 +767,7 @@ def _assemble_serve_tool_runtime(
         ),
         base_env=env,
         device_link=dl_runner,
+        local_jobs=jobs,
     )
     wt_manager = WorktreeManager(
         cfg.runtime.home_dir, workspace_roots=cfg.workspace.roots
@@ -782,6 +793,7 @@ def _assemble_serve_tool_runtime(
         session_thread_key=_worktree_session_thread,
         busy_check=_worktree_thread_busy,
     )
+    register_local_job_tools(runtime, jobs)
     register_read_tool(
         runtime,
         read_roots=(*cfg.workspace.roots, *scratch_roots),
@@ -935,6 +947,7 @@ def build_configured_serve_runtime(
     lark_cli_available: bool | None = None,
     feishu_doc_transport: FeishuDocTransport | None = None,
     skill_admin: SkillAdmin | None = None,
+    local_jobs: LocalJobManager | None = None,
 ) -> ConfiguredServeRuntime:
     wiki_registry = WikiRegistry(cfg.wikis) if cfg.wikis else None
     # Stage pack/skill scanning in an isolated SkillAdmin so a failed reload
@@ -959,6 +972,7 @@ def build_configured_serve_runtime(
         lark_cli_available=lark_cli_available,
         feishu_doc_transport=feishu_doc_transport,
         skill_admin=admin,
+        local_jobs=local_jobs,
     )
     packs = _load_serve_packs(
         repo_root, runtime, cfg, skill_admin=staging_admin

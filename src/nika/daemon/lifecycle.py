@@ -44,6 +44,7 @@ from ..feishu_live import (
 )
 from ..http_app import HttpDaemonDeps, NikaHttpServer
 from ..im_runtime import FeishuBridgeSupervisor, stop_bridge_safely
+from ..local_jobs import LocalJobManager
 from ..models import RoutingModelProvider
 from ..pocket import PocketAdapter
 from ..scheduler import NikaScheduler
@@ -146,6 +147,7 @@ class _ServeResources:
     listener: FeishuStateSyncListener | None = None
     ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
     extension_engine: FilesystemExtensionEngine | None = None
+    local_jobs: LocalJobManager | None = None
     poll_task: asyncio.Task[None] | None = None
     maintenance_task: asyncio.Task[None] | None = None
     search_index_task: asyncio.Task[None] | None = None
@@ -257,6 +259,8 @@ async def _stop_serve_background(
         await stop_bridge_safely(resources.ws_bridge)
     if resources.listener is not None:
         await resources.listener.stop()
+    if resources.local_jobs is not None:
+        await resources.local_jobs.close()
     for task in tuple(resources.config_reload_tasks):
         task.cancel()
     if resources.config_reload_tasks:
@@ -437,6 +441,10 @@ async def serve_async(
             extension_engine = FilesystemExtensionEngine(
                 spec.extensions_dir
             )
+            local_jobs = LocalJobManager(
+                spec.home_dir, ledger, base_env=merged_env
+            )
+            await local_jobs.reconcile()
             status_state: dict[str, Any] = {
                 "latest_dreamed_at": None,
                 "memory_head": "",
@@ -452,6 +460,7 @@ async def serve_async(
                 env=merged_env,
                 callback_http=cb_http,
                 lark_cli_available=runtime_hooks.lark_cli_available(),
+                local_jobs=local_jobs,
             )
             wiki_reg = configured.wiki_registry
             runtime = configured.runtime
@@ -693,6 +702,7 @@ async def serve_async(
                                 runtime_hooks.lark_cli_available()
                             ),
                             skill_admin=configured.skill_admin,
+                            local_jobs=local_jobs,
                         )
                         next_resolver: Callable[[str], ModelProvider] | None = (
                             None
@@ -881,6 +891,7 @@ async def serve_async(
             resources.listener = listener
             resources.ws_bridge = ws_bridge
             resources.extension_engine = extension_engine
+            resources.local_jobs = local_jobs
             resources.poll_task = poll_task
             resources.maintenance_task = maintenance_task
             resources.search_index_task = search_index_task

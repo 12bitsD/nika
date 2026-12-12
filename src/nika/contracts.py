@@ -33,6 +33,7 @@ CONSULT_FORBIDDEN_TOOLS = frozenset(
         "write",
         "edit",
         "bash",
+        "job_ctl",
         "git_host_push",
         "device_link",
         "device_transfer",
