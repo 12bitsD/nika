@@ -15,7 +15,7 @@ from nextloop import (
 )
 
 from nika.contracts import ReplyKind, ReplyTarget, TaskKind
-from nika.db import NikaLedger
+from nika.db import NikaLedger, OutboxRecord
 from nika.events import OutputEventBus
 from nika.feishu import FeishuTransport
 from nika.ledger_records import ChildTaskSpec

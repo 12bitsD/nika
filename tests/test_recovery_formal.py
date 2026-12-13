@@ -470,3 +470,64 @@ def test_formal_consecutive_crashes_must_consume_persistent_budget() -> None:
     assert any(s.retries > MAX_ASYNC_WAKE_RETRIES for s in states), (
         "consecutive crashes/interrupts never hit the retry cap"
     )
+
+
+async def test_outbox_model_paths_match_sqlite_terminal_states(
+    tmp_path: Path,
+) -> None:
+    """Replay representative model traces through NikaLedger on real SQLite."""
+    from nika.contracts import ReplyKind, ReplyTarget
+    from nika.outbox_policy import classify_outbox_failure
+
+    scenarios: list[tuple[list[str], str, int]] = [
+        (["remote_400"], "failed", 1),
+        (["remote_429"] * MAX_OUTBOX_ATTEMPTS, "failed", MAX_OUTBOX_ATTEMPTS),
+        (["remote_lose_ack"] * MAX_OUTBOX_ATTEMPTS, "failed", MAX_OUTBOX_ATTEMPTS),
+        (["remote_429", "remote_ack"], "sent", 2),
+        (["remote_429", "remote_400"], "failed", 2),
+    ]
+    for idx, (actions, expected_row, expected_attempts) in enumerate(scenarios):
+        ledger = NikaLedger(tmp_path / f"ob_{idx}.db")
+        try:
+            rec = await ledger.ensure_outbox_intent(
+                thread_key=f"web:ob_{idx}",
+                task_id=None,
+                kind="final",
+                idempotency_key=f"k_{idx}",
+                reply_target=ReplyTarget(
+                    kind=ReplyKind.FEISHU_CARD, channel_id="oc_test"
+                ),
+                text="payload",
+            )
+            st = _OutboxState(row="pending", dedup=True)
+            current = rec
+            for act in actions:
+                step_map = dict(_outbox_transitions(st))
+                assert act in step_map
+                st = step_map[act]
+                if st.row == "sent":
+                    await ledger.mark_outbox_sent(current.outbox_id, external_id="om_1")
+                else:
+                    exc = (
+                        RuntimeError("400 Bad Request: invalid chat_id")
+                        if act == "remote_400"
+                        else TimeoutError("ack lost")
+                        if act == "remote_lose_ack"
+                        else RuntimeError("429 Too Many Requests")
+                    )
+                    failure = classify_outbox_failure(
+                        exc, attempts=current.attempts + 1, remote_dedup=True
+                    )
+                    await ledger.mark_outbox_attempt_failed(
+                        current.outbox_id,
+                        failure.detail,
+                        terminal=failure.terminal,
+                    )
+                got = await ledger.get_outbox_intent(rec.idempotency_key)
+                assert got is not None
+                assert got.status == st.row
+                assert got.attempts == st.attempts
+                current = got
+            assert st.row == expected_row and st.attempts == expected_attempts
+        finally:
+            await ledger.close()
