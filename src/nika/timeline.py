@@ -230,24 +230,37 @@ def _termination(task: TaskRecord) -> str:
         return "failed"
     if task.status in TASK_TERMINAL_STATUSES:
         return "completed"
+    if task.status == TaskStatus.NEED_DECISION:
+        return "waiting_approval"
     if task.status == TaskStatus.QUEUED:
         return "queued"
     return "in_progress"
 
 
+def _retry_pairs(models: Sequence[_ModelSpan]) -> list[tuple[float, float]]:
+    by_step: dict[int, list[_ModelSpan]] = {}
+    for m in models:
+        by_step.setdefault(m.step, []).append(m)
+    pairs: list[tuple[float, float]] = []
+    for attempts in by_step.values():
+        ordered = sorted(attempts, key=lambda m: m.attempt)
+        for prev, nxt in zip(ordered, ordered[1:], strict=False):
+            pairs.append((prev.end, nxt.start))
+    return pairs
+
+
 def _gap_reason(
     start: float,
     end: float,
-    models: Sequence[_ModelSpan],
+    retry_pairs: Sequence[tuple[float, float]],
     approval_spans: Sequence[tuple[float, float]],
     termination: str,
 ) -> str:
-    for m in models:
-        if m.status == "error" and abs(start - m.end) < 2.0:
-            return "retry_backoff"
-    if any(s < end and start < e for s, e in approval_spans):
+    if any(abs(start - prev_end) < 2.0 for prev_end, _nxt in retry_pairs):
+        return "retry_backoff"
+    if any(s < end and start < e for s, e in approval_spans if e > s):
         return "approval_wait"
-    if termination == "process_interrupted":
+    if termination in ("process_interrupted", "waiting_approval"):
         return "restart_or_uninstrumented"
     return "driver_or_scheduling"
 
@@ -275,17 +288,22 @@ def _partition_phases(
 
 
 def _output_window(
-    output_events: Sequence[OutputEvent],
+    output_events: Sequence[OutputEvent], span_end: float
 ) -> tuple[float | None, list[tuple[float, float]]]:
     started: list[float] = []
     approvals: list[tuple[float, float]] = []
+    open_at: float | None = None
     for ev in output_events:
+        ts = parse_ts_ms(ev.created_at)
         if ev.kind == "task_started":
-            started.append(parse_ts_ms(ev.created_at))
-        elif ev.kind == "need_decision":
-            approvals.append(
-                (parse_ts_ms(ev.created_at), parse_ts_ms(ev.created_at))
-            )
+            started.append(ts)
+            if open_at is not None:
+                approvals.append((open_at, ts))
+                open_at = None
+        elif ev.kind == "need_decision" and open_at is None:
+            open_at = ts
+    if open_at is not None:
+        approvals.append((open_at, span_end))
     return (min(started) if started else None), approvals
 
 
@@ -342,12 +360,25 @@ def _collect_phase_intervals(
 ) -> tuple[dict[str, list[tuple[float, float]]], int]:
     ttft_ivs, gen_ivs, observed = _split_model_intervals(models, output_events)
     tool_ivs: list[tuple[float, float]] = []
-    peer_ivs: list[tuple[float, float]] = [
-        _child_active_span(c) for c in children
-    ]
+    peer_ivs: list[tuple[float, float]] = []
     for tool in tools:
         bucket = peer_ivs if tool.name in _PEER_TOOL_NAMES else tool_ivs
         bucket.append((tool.start, tool.end))
+    busy = merge_intervals([*ttft_ivs, *gen_ivs, *tool_ivs, *peer_ivs])
+    idle = subtract_intervals([(span_start, span_end)], busy)
+    awaited = [_child_active_span(c) for c in children if c.async_wait]
+    if awaited:
+        from .timeline import clip_intervals as _clip
+
+        parent_idle_waiting = _clip(idle, span_start, span_end)
+        peer_ivs.extend(
+            iv
+            for a in awaited
+            for iv in merge_intervals(
+                (max(a[0], i[0]), min(a[1], i[1])) for i in parent_idle_waiting
+            )
+            if iv[1] > iv[0]
+        )
     queued_end = max(span_start, min(run_start, span_end))
     return {
         "queued": [(span_start, queued_end)],
@@ -429,7 +460,7 @@ def build_task_timeline(
     end_raw = parse_ts_ms(task.updated_at) if terminal else now
     span_end = max(span_start, end_raw)
     models, tools, turns = _extract_spans(traces)
-    oe_start, approval_spans = _output_window(output_events)
+    oe_start, approval_spans = _output_window(output_events, span_end)
     candidates = [s for s, _e, _st in turns if s > 0]
     if oe_start:
         candidates.append(oe_start)
@@ -437,6 +468,7 @@ def build_task_timeline(
     if not candidates and task.status == TaskStatus.QUEUED:
         run_start = span_end
 
+    retry_pairs = _retry_pairs(models)
     raw, ttft_observed = _collect_phase_intervals(
         models, tools, children, output_events, span_start, span_end, run_start
     )
@@ -453,7 +485,11 @@ def build_task_timeline(
         "share": _share(parts["unobserved"], wall_ms),
         "segment_count": len(parts["unobserved"]),
         "segments": [
-            _seg(s, e, reason=_gap_reason(s, e, models, approval_spans, term))
+            _seg(
+                s,
+                e,
+                reason=_gap_reason(s, e, retry_pairs, approval_spans, term),
+            )
             for s, e in parts["unobserved"][-_MAX_TIMELINE_SEGMENTS:]
         ],
     }
@@ -587,14 +623,23 @@ def build_thread_timeline(
 def find_turn_range_for_task(
     conn: sqlite3.Connection, session_id: str, lo_ms: float, hi_ms: float
 ) -> tuple[int, int] | None:
-    """Find session turn numbers overlapping [lo_ms, hi_ms] using turn bounds."""
+    """Find session turns overlapping [lo_ms, hi_ms], anchored at latest turn."""
+    hi_iso = format_ts_ms(hi_ms + 2000.0)
     try:
+        anchor_row = conn.execute(
+            "SELECT MAX(turn) AS t FROM session_events WHERE session_id = ? "
+            "AND event_type IN ('turn/start', 'turn/end') AND occurred_at <= ?",
+            (session_id, hi_iso),
+        ).fetchone()
+        if anchor_row is None or anchor_row["t"] is None:
+            return None
+        anchor = int(anchor_row["t"])
         rows = conn.execute(
             "SELECT turn, MIN(occurred_at) AS t0, MAX(occurred_at) AS t1 "
-            "FROM session_events WHERE session_id = ? "
+            "FROM session_events WHERE session_id = ? AND turn BETWEEN ? AND ? "
             "AND event_type IN ('turn/start', 'turn/end') GROUP BY turn "
-            "ORDER BY turn ASC LIMIT 500",
-            (session_id,),
+            "ORDER BY turn DESC LIMIT 64",
+            (session_id, max(1, anchor - 49), anchor + 1),
         ).fetchall()
     except sqlite3.OperationalError as exc:
         if "no such table: session_events" in str(exc):
@@ -603,9 +648,8 @@ def find_turn_range_for_task(
     matched = [
         int(r["turn"])
         for r in rows
-        if parse_ts_ms(str(r["t1"])) >= lo_ms - 2000
-        and parse_ts_ms(str(r["t0"])) <= hi_ms + 2000
+        if lo_ms - 50.0 <= parse_ts_ms(str(r["t0"])) <= hi_ms + 50.0
     ]
     if not matched:
-        return None
-    return (min(matched), min(max(matched), min(matched) + 50))
+        return (anchor, anchor)
+    return (min(matched), max(matched))
