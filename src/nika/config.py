@@ -213,6 +213,8 @@ class DeviceLinkConfig:
 class McpServerConfig:
     name: str
     command: tuple[str, ...] = ()
+    url: str | None = None
+    headers_env: str | None = None
     target: str | None = None
     timeout_seconds: float = 30.0
 
@@ -456,6 +458,8 @@ def _parse_mcp_servers(
         str(name): McpServerConfig(
             name=str(name),
             command=_str_tuple(cfg.get("command", list(d.command))),
+            url=_s(cfg, "url") or None,
+            headers_env=_s(cfg, "headers_env") or None,
             target=_s(cfg, "target") if cfg.get("target", d.target) else None,
             timeout_seconds=float(
                 cfg.get("timeout_seconds", d.timeout_seconds)
@@ -600,7 +604,9 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
             _section(raw, "workspace"), runtime.home_dir
         ),
         specialists=_parse_specialists(_section(raw, "specialists")),
-        mcp_servers=_parse_mcp_servers(_section(raw, "mcp")),
+        mcp_servers=_parse_mcp_servers(
+            _section(raw, "mcp") or _section(raw, "mcp_servers")
+        ),
         device_link=_parse_device_link(
             _section(raw, "device_link") if "device_link" in raw else None
         ),

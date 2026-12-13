@@ -991,7 +991,10 @@ def build_configured_serve_runtime(
     specialist_tools = _serve_specialist_tools(cfg, runtime)
     specialist_mcp_configs = {
         name: build_nextloop_mcp_configs(
-            cfg.mcp_servers, allowed_names=route.mcp
+            cfg.mcp_servers,
+            allowed_names=route.mcp,
+            env=env,
+            artifact_dir=cfg.runtime.attachments_dir / "mcp",
         )
         for name, route in cfg.specialists.items()
         if route.mcp
