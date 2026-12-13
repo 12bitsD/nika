@@ -856,3 +856,18 @@ __all__ = [
     "wait_for_condition",
     "write_minimal_config",
 ]
+
+
+def require_rg() -> str:
+    """Fail fast with an actionable message when ripgrep is not installed."""
+    import shutil
+
+    import pytest
+
+    found = shutil.which("rg")
+    if not found:
+        pytest.fail(
+            "ripgrep (rg) executable not found on PATH; "
+            "install ripgrep (e.g. apt-get install ripgrep / brew install ripgrep)"
+        )
+    return found

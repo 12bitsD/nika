@@ -39,7 +39,7 @@ from nika.tools import NikaToolRuntime
 from tests.support import STATIC_URI as _STATIC
 from tests.support import build_ledger_store, init_git_repo, make_scheduler_deps
 from tests.support import run_web_module as _run_node
-from tests.support.browser import chromium_bin
+from tests.support.browser import chromium_bin, spawn_chromium
 
 SPECS = ("main", "coder", "top_talent", "doc_research", "eval")
 
@@ -849,24 +849,6 @@ async def _seed_visual_stack(
     return f"http://127.0.0.1:{port}", auth.login("127.0.0.1", "dash-pass").token, task, server, ledger
 
 
-def _spawn_chromium(profile: Path, port: int) -> subprocess.Popen[bytes]:
-    return subprocess.Popen(
-        [
-            chromium_bin() or "chromium",
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            f"--user-data-dir={profile}",
-            f"--remote-debugging-port={port}",
-            "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-
-
 def _compact_audit_js(body_id: str, *, overview: bool) -> str:
     return (
         "(() => {"
@@ -914,30 +896,19 @@ async def test_dashboard_real_chromium_visual_and_layout_pass(
     import websockets
 
     base, token, serve_task, server, ledger = await _seed_visual_stack(tmp_path / "vis")
-    chrome_port = 0
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        chrome_port = s.getsockname()[1]
     profile = tmp_path / "chrome-profile"
-    chrome = await asyncio.to_thread(
-        _spawn_chromium, profile, chrome_port
-    )
+    chrome, browser_ws = await asyncio.to_thread(spawn_chromium, profile)
+    dbg_http = "http://" + browser_ws.split("://", 1)[1].split("/", 1)[0]
     shots: list[str] = []
     metrics: dict[str, Any] = {}
     try:
         ws_url = ""
         async with httpx.AsyncClient(trust_env=False) as hc:
-            for _ in range(100):
-                try:
-                    targets = (await hc.get(f"http://127.0.0.1:{chrome_port}/json")).json()
-                    page = next((t for t in targets if t.get("type") == "page"), None)
-                    if page:
-                        ws_url = page["webSocketDebuggerUrl"]
-                        break
-                except Exception:
-                    pass
-                await asyncio.sleep(0.05)
-        assert ws_url, "Chromium DevTools endpoint did not come up"
+            targets = (await hc.get(f"{dbg_http}/json/list")).json()
+            page = next((t for t in targets if t.get("type") == "page"), None)
+            if page:
+                ws_url = page["webSocketDebuggerUrl"]
+        assert ws_url, f"Chromium page target missing from {dbg_http}/json/list"
 
         async with websockets.connect(ws_url, max_size=32 * 1024 * 1024) as ws:
             cdp = _CdpClient(ws)
@@ -1465,26 +1436,15 @@ async def test_dashboard_watch_notify_real_chromium_focus_and_mobile(
     )
     chromium = None
     try:
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            dbg_port = s.getsockname()[1]
-        chromium = _spawn_chromium(tmp_path / "chrome_notify", dbg_port)
-        ws_url = ""
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            try:
-                async with httpx.AsyncClient() as c:
-                    tabs = (
-                        await c.get(f"http://127.0.0.1:{dbg_port}/json/list")
-                    ).json()
-                pages = [t for t in tabs if t.get("type") == "page"]
-                if pages:
-                    ws_url = pages[0]["webSocketDebuggerUrl"]
-                    break
-            except Exception:
-                pass
-            await asyncio.sleep(0.1)
-        assert ws_url
+        chromium, browser_ws = await asyncio.to_thread(
+            spawn_chromium, tmp_path / "chrome_notify", window_size="1440,900"
+        )
+        dbg_http = "http://" + browser_ws.split("://", 1)[1].split("/", 1)[0]
+        async with httpx.AsyncClient(trust_env=False) as c:
+            tabs = (await c.get(f"{dbg_http}/json/list")).json()
+        pages = [t for t in tabs if t.get("type") == "page"]
+        ws_url = pages[0]["webSocketDebuggerUrl"] if pages else ""
+        assert ws_url, f"Chromium page target missing from {dbg_http}/json/list"
         async with websockets.connect(ws_url, max_size=20 * 1024 * 1024) as ws:
             cdp = _CdpClient(ws)
             await cdp.cmd("Page.enable")

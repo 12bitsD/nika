@@ -31,6 +31,7 @@ from tests.support import (
     build_ledger_store,
     init_git_repo,
     make_scheduler_deps,
+    require_rg,
 )
 
 
@@ -196,6 +197,7 @@ def test_pr_only_bash_global_flag_bypasses_denied(cmd: str) -> None:
 async def test_watch_bash_isolates_credentials_but_allows_local_git(
     tmp_path: Path,
 ) -> None:
+    require_rg()
     repo = tmp_path / "repo"
     init_git_repo(repo, {"a.txt": "hello\n"})
     storage = build_ledger_store(tmp_path / "env.db")

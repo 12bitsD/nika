@@ -21,7 +21,7 @@ from typing import Any, cast
 import pytest
 import websockets
 
-from tests.support.browser import chromium_bin
+from tests.support.browser import chromium_bin, spawn_chromium
 
 CHROMIUM = chromium_bin()
 REPO_SRC = str(Path(__file__).resolve().parents[1] / "src")
@@ -293,26 +293,6 @@ def _start_server(db_path: Path, port_file: Path, env: dict[str, str]) -> Any:
     )
 
 
-def _start_chromium(profile: Path) -> subprocess.Popen[str]:
-    return subprocess.Popen(
-        [
-            str(CHROMIUM),
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            "--remote-debugging-port=0",
-            f"--user-data-dir={profile}",
-            "--window-size=1280,900",
-            "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-
-
 def _login_cookie(base: str) -> str:
     login_req = urllib.request.Request(
         f"{base}auth/login",
@@ -532,16 +512,9 @@ async def _run_cdp_suite() -> None:
         cookie_name, cookie_val = cookie.split("=", 1)
 
         prof = tmp / "chrome-profile"
-        chrome_proc = await asyncio.to_thread(_start_chromium, prof)
-        ws_url = ""
-        deadline = time.monotonic() + 15
-        assert chrome_proc.stderr is not None
-        while time.monotonic() < deadline:
-            line = chrome_proc.stderr.readline()
-            if "DevTools listening on " in line:
-                ws_url = line.split("DevTools listening on ", 1)[1].strip()
-                break
-        assert ws_url, "Chromium DevTools ws URL missing"
+        chrome_proc, ws_url = await asyncio.to_thread(
+            spawn_chromium, prof, window_size="1280,900"
+        )
 
         async with websockets.connect(ws_url, max_size=64 * 1024 * 1024) as ws:
             cdp = CDPClient(ws)
@@ -559,6 +532,7 @@ async def _run_cdp_suite() -> None:
                             "name": cookie_name,
                             "value": cookie_val,
                             "url": base,
+                            "expires": int(time.time()) + 3600,
                         }
                     ]
                 },
@@ -915,12 +889,7 @@ async def _run_cdp_suite() -> None:
             ) is False
 
             # ---------------- P22: 600 text_delta zero divider DOM / extra layout
-            # Close earlier leader/probe tabs so background SSE fanout and other
-            # tabs' rendering cannot perturb the paired layout measurements.
-            for aux in (tab2, tab3):
-                await cdp.call(
-                    "Target.closeTarget", {"targetId": aux.target_id}
-                )
+
             perf_turns = (await _ctl(
                 port, {"op": "seed_turns", "tk": "web:perf31", "count": 6}
             ))["turns"]
@@ -952,7 +921,14 @@ async def _run_cdp_suite() -> None:
                 },
             )
 
+            # Open the measurement tab BEFORE closing earlier leader/probe tabs:
+            # closing the last open tab lets Chromium tear down the in-memory
+            # session storage partition on Linux.
             perf_tab = await _open_tab(cdp, base + "#web%3Aperfbase")
+            for aux in (tab2, tab3):
+                await cdp.call(
+                    "Target.closeTarget", {"targetId": aux.target_id}
+                )
             await perf_tab.call("Page.bringToFront")
             await perf_tab.call("Performance.enable")
             await perf_tab.eval(
