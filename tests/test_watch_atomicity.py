@@ -14,7 +14,9 @@ def _table_write(sql: str) -> str | None:
     import re
 
     m = re.match(
-        r"\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+([A-Za-z_][A-Za-z0-9_]*)",
+        r"\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO"
+        r"|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)"
+        r"\s+([A-Za-z_][A-Za-z0-9_]*)",
         sql,
         re.IGNORECASE,
     )

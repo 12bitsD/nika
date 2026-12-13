@@ -1,5 +1,22 @@
 import { CodeViewerController } from './code_viewer.js';
 import { renderMarkdown } from './markdown.js';
+import {
+  buildHeadingToc,
+  extractMathSegments,
+  hydrateMath,
+  hydrateMermaidBlocks,
+  renderMermaidDiagram,
+  resolveHeadingAnchor,
+} from './md_courseware.js';
+import {
+  MAX_PREVIEW_ERRORS,
+  buildPreviewBridgeCsp,
+  buildPreviewBridgeHead,
+  formatElementPickDraft,
+  formatPreviewErrorsDraft,
+  newPreviewChannel,
+  parsePreviewBridgeMessage,
+} from './preview_feedback.js';
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
 const DOC_EXTS = new Set([
@@ -33,7 +50,7 @@ const SNAPSHOT_LIMITS = Object.freeze({
 
 const ERROR_TEXT = Object.freeze({
   file_not_found: '文件不存在或已被移动。',
-  file_too_large: '文件超过 2 MiB 预览上限，请用系统工具查看。',
+  file_too_large: '文件超过 10 MiB 预览上限，请用系统工具查看。',
   unsupported_media_type: '该格式不支持预览，或文件内容与扩展名不符。',
   path_denied: '该路径属于受保护位置，已拒绝读取。',
   symlink_denied: '符号链接不可预览。',
@@ -117,9 +134,15 @@ function cspMetaTags(csp) {
   );
 }
 
-export function buildSandboxedHtml(raw, { allowScripts = false } = {}) {
+export function buildSandboxedHtml(raw, { allowScripts = false, bridge = null } = {}) {
   const source = String(raw ?? '');
-  const csp = allowScripts ? SCRIPT_CSP : BASE_CSP;
+  const bridgeHead = bridge?.channel ? buildPreviewBridgeHead(bridge) : '';
+  let csp = allowScripts ? SCRIPT_CSP : BASE_CSP;
+  if (!allowScripts && bridgeHead) {
+    // Document scripts stay blocked (no unsafe-inline); only the hash-pinned
+    // Nika bridge may run while the user explicitly activates element picking.
+    csp = buildPreviewBridgeCsp(BASE_CSP);
+  }
   if (typeof DOMParser === 'function') {
     const parsed = new DOMParser().parseFromString(source, 'text/html');
     const metas = Array.from(parsed.querySelectorAll('meta'));
@@ -130,12 +153,12 @@ export function buildSandboxedHtml(raw, { allowScripts = false } = {}) {
     }
     const head = parsed.head || parsed.documentElement;
     const tpl = parsed.createElement('template');
-    tpl.innerHTML = cspMetaTags(csp);
+    tpl.innerHTML = cspMetaTags(csp) + bridgeHead;
     head.insertBefore(tpl.content, head.firstChild);
     return '<!doctype html>' + parsed.documentElement.outerHTML;
   }
   const stripped = source.replace(HTTP_EQUIV_META_RE, '').replace(DOCTYPE_RE, '');
-  return '<!doctype html>' + cspMetaTags(csp) + stripped;
+  return '<!doctype html>' + cspMetaTags(csp) + bridgeHead + stripped;
 }
 
 export function buildPopoutShellHtml({
@@ -144,10 +167,13 @@ export function buildPopoutShellHtml({
   title = 'Nika Preview',
 } = {}) {
   const sandbox = allowScripts ? 'allow-scripts' : '';
+  const outerCsp = allowScripts
+    ? POPOUT_CSP
+    : POPOUT_CSP.replace("script-src 'unsafe-inline'; ", '');
   return (
     '<!doctype html><html><head>' +
     '<meta http-equiv="Content-Security-Policy" content="' +
-    escapeAttr(POPOUT_CSP) +
+    escapeAttr(outerCsp) +
     '"><meta name="referrer" content="no-referrer">' +
     '<meta charset="utf-8"><title>' +
     escapeText(title || 'Nika Preview') +
@@ -377,6 +403,7 @@ export class ArtifactPreviewController {
     this.placeholder = doc.getElementById?.('wsPreviewPlaceholder') || null;
     this.api = api;
     this.drawer = drawer;
+    this.onSendToAgent = onSendToAgent;
     this.onOpenFile = onOpenFile;
     this.onOpenPreviewPath = onOpenPreviewPath;
     this.onNotify = onNotify;
@@ -388,6 +415,12 @@ export class ArtifactPreviewController {
     this._suspended = false;
     this._shellBuilt = false;
     this._frame = null;
+    this._channel = '';
+    this._frameGen = 0;
+    this._bridgeBound = false;
+    this._bridgeReady = false;
+    this._pickerAck = false;
+    this._pickNote = '';
     this._imgEl = null;
     this._imgBlobUrl = '';
     this._blobUrls = new Set();
@@ -444,6 +477,9 @@ export class ArtifactPreviewController {
     this.renderBtn = actionBtn(doc, '渲染', 'data-ap-render');
     this.sourceBtn = actionBtn(doc, '源码', 'data-ap-source');
     this.modeSeg.append(this.renderBtn, this.sourceBtn);
+    this.tocBtn = actionBtn(doc, '目录', 'data-ap-toc', '章节目录 (H1–H4)');
+    this.tocBtn.classList.add('hidden');
+    this._tocCount = 0;
 
     this.scriptsLabel = el(doc, 'label', 'ap-scripts');
     this.scriptsInput = doc.createElement('input');
@@ -465,6 +501,15 @@ export class ArtifactPreviewController {
       this.fitBtn, this.zoomOutBtn, this.zoomLabel, this.zoomInBtn,
     );
 
+    this.pickBtn = actionBtn(
+      doc,
+      '点选',
+      'data-ap-pick',
+      '点选页面元素，将标签、可见文字与来源路径带入草稿（不自动发送）',
+    );
+    this.pickBtn.setAttribute('aria-pressed', 'false');
+    this.pickBtn.classList.add('hidden');
+
     this.refreshBtn = actionBtn(doc, '刷新', 'data-ap-refresh', '从磁盘重新读取');
     this.copyBtn = actionBtn(doc, '复制', 'data-ap-copy', '复制内容');
     this.downloadBtn = actionBtn(doc, '下载', 'data-ap-download', '下载文件');
@@ -472,7 +517,9 @@ export class ArtifactPreviewController {
     this.openFileBtn = actionBtn(doc, '代码', 'data-ap-open-file', '在文件阅读器中查看');
     ctlRow.append(
       this.modeSeg,
+      this.tocBtn,
       this.scriptsLabel,
+      this.pickBtn,
       this.zoomBox,
       this.refreshBtn,
       this.copyBtn,
@@ -487,11 +534,22 @@ export class ArtifactPreviewController {
     this.latestBtn = actionBtn(doc, '回到最新', 'data-ap-latest');
     this.banner.append(this.bannerText, this.latestBtn);
 
+    this.feedbackBar = el(doc, 'div', 'ap-feedback hidden');
+    this.feedbackText = el(doc, 'span', 'ap-feedback-text');
+    this.feedbackActions = el(doc, 'div', 'ap-feedback-actions');
+    this.feedbackBar.append(this.feedbackText, this.feedbackActions);
+
     this.stage = el(doc, 'div', 'ap-stage');
     this.sourceBox = el(doc, 'div', 'ws-code-viewer ap-source hidden');
     this.sourceViewer.root = this.sourceBox;
     this.sourceViewer._bindEvents();
-    this.root.replaceChildren(bar, this.banner, this.stage, this.sourceBox);
+    this.root.replaceChildren(
+      bar,
+      this.banner,
+      this.feedbackBar,
+      this.stage,
+      this.sourceBox,
+    );
     this._bind();
   }
 
@@ -515,6 +573,7 @@ export class ArtifactPreviewController {
   }
 
   _unmountFrame() {
+    this._channel = '';
     if (this._frame) {
       this._frame.removeAttribute?.('srcdoc');
       this._frame.remove?.();
@@ -530,16 +589,18 @@ export class ArtifactPreviewController {
   }
 
   suspend() {
+    // Keep the iframe/DOM mounted while hidden so page state and scroll
+    // offsets survive tab switches and drawer collapse.
     this._suspended = true;
-    this._unmountFrame();
   }
 
   resume() {
     const wasSuspended = this._suspended;
     this._suspended = false;
     this._syncVisibility();
-    if (wasSuspended && this.state) {
-      this._renderStage();
+    if (wasSuspended && this.state && this._staleWhileSuspended) {
+      this._staleWhileSuspended = false;
+      void this.refreshActive({ force: false });
     }
   }
 
@@ -581,6 +642,7 @@ export class ArtifactPreviewController {
   clear() {
     this._gen += 1;
     this.state = null;
+    this._staleWhileSuspended = false;
     this.snapshots.clear();
     this._versionSig = '';
     this._closeAllPopouts();
@@ -588,6 +650,7 @@ export class ArtifactPreviewController {
     this._releaseImgBlob();
     this._imgEl = null;
     this._revokeAllBlobs();
+    this._pickNote = '';
     this.sourceViewer.clear();
     if (this._shellBuilt) {
       this._shellBuilt = false;
@@ -616,14 +679,19 @@ export class ArtifactPreviewController {
       etag: '',
       url: '',
       mime: '',
-      view: kind === 'mermaid' ? 'source' : 'rendered',
+      view: 'rendered',
       allowScripts: false,
+      tocOpen: false,
       snapshotId: 'latest',
       zoom: 100,
       fit: true,
       unsafeSvg: false,
       error: '',
+      picker: false,
+      errors: [],
+      errorsDismissed: false,
     };
+    this._pickNote = '';
     this._syncVisibility();
     if (kind === 'image') {
       this._renderAll();
@@ -667,6 +735,11 @@ export class ArtifactPreviewController {
     }
     const nextText = String(res.text ?? '');
     const changed = nextText !== st.text || Boolean(st.error);
+    if (changed) {
+      st.errors = [];
+      st.errorsDismissed = false;
+      this._pickNote = '';
+    }
     this.snapshots.push(st.path, nextText, { etag: res.etag || '' });
     if (st.snapshotId !== 'latest' && !this.snapshots.get(st.path, st.snapshotId)) {
       st.snapshotId = 'latest';
@@ -684,7 +757,11 @@ export class ArtifactPreviewController {
 
   refreshActive({ force = false, fromWrite = false } = {}) {
     const st = this.state;
-    if (!st || !st.isFile || this._suspended) {
+    if (!st || !st.isFile) {
+      return Promise.resolve();
+    }
+    if (this._suspended) {
+      this._staleWhileSuspended = true;
       return Promise.resolve();
     }
     if (!force && st.snapshotId !== 'latest') {
@@ -753,7 +830,11 @@ export class ArtifactPreviewController {
       fit: true,
       unsafeSvg: kind === 'svg' && hasXmlEntity(value),
       error: '',
+      picker: false,
+      errors: [],
+      errorsDismissed: false,
     };
+    this._pickNote = '';
     this._syncVisibility();
     this._renderAll();
   }
@@ -782,19 +863,25 @@ export class ArtifactPreviewController {
       fit: true,
       unsafeSvg: false,
       error: '',
+      picker: false,
+      errors: [],
+      errorsDismissed: false,
     };
+    this._pickNote = '';
     this._syncVisibility();
     this._renderAll();
   }
 
   setView(view) {
     const st = this.state;
-    if (!st || st.kind === 'mermaid' || st.kind === 'snippet') {
+    if (!st || st.kind === 'snippet') {
       return;
     }
     if (view !== 'rendered' && view !== 'source') {
       return;
     }
+    st.picker = false;
+    this._pickNote = '';
     st.view = view;
     this._renderAll();
   }
@@ -812,10 +899,65 @@ export class ArtifactPreviewController {
       return;
     }
     st.allowScripts = !st.allowScripts;
+    st.errors = [];
+    st.errorsDismissed = false;
     this._gen += 1;
     this._renderToolbar();
     if (!this._suspended && st.view === 'rendered') {
       this._renderStage();
+    }
+  }
+
+  togglePicker() {
+    const st = this.state;
+    const tk = this.api?.threadKey || '';
+    if (
+      !st ||
+      st.kind !== 'html' ||
+      st.error ||
+      st.view !== 'rendered' ||
+      st.ownerThread !== tk ||
+      this.drawer?.activeTab !== 'preview'
+    ) {
+      return;
+    }
+    this.setPicker(!st.picker);
+  }
+
+  setPicker(active) {
+    const st = this.state;
+    const next = Boolean(active);
+    if (!st || st.kind !== 'html' || st.error || st.view !== 'rendered') {
+      return;
+    }
+    if (Boolean(st.picker) === next) {
+      return;
+    }
+    st.picker = next;
+    this._pickerAck = false;
+    this._pickNote = '';
+    this._renderToolbar();
+    if (!next) {
+      this._postToBridge({ type: 'picker', active: false });
+    }
+    if (this._suspended) {
+      return;
+    }
+    if (!st.allowScripts) {
+      // Without document scripts, mount/unmount the hash-pinned bridge frame.
+      this._renderStage();
+    } else if (next) {
+      this._postToBridge({ type: 'picker', active: true });
+    }
+    if (next) {
+      const timer = setTimeout(() => {
+        if (this.state === st && st.picker && !this._pickerAck) {
+          this._pickNote =
+            '无法与沙箱预览建立点选连接（可能受浏览器策略限制），可切换到「源码」视图选中代码引用。';
+          this._renderFeedbackBar();
+        }
+      }, 2000);
+      timer?.unref?.();
     }
   }
 
@@ -838,6 +980,10 @@ export class ArtifactPreviewController {
     st.text = snap.text;
     st.etag = snap.etag;
     st.error = '';
+    st.picker = false;
+    st.errors = [];
+    st.errorsDismissed = false;
+    this._pickNote = '';
     st.unsafeSvg = st.kind === 'svg' && hasXmlEntity(snap.text);
     this._renderAll();
   }
@@ -891,7 +1037,17 @@ export class ArtifactPreviewController {
 
     const canToggleView =
       !st.error &&
-      (st.kind === 'html' || st.kind === 'markdown' || st.kind === 'svg');
+      (st.kind === 'html' || st.kind === 'markdown' || st.kind === 'svg' || st.kind === 'mermaid');
+    const showToc =
+      !st.error &&
+      st.kind === 'markdown' &&
+      st.view === 'rendered' &&
+      this._tocCount >= 2;
+    this.tocBtn?.classList.toggle('hidden', !showToc);
+    if (showToc && this.tocBtn) {
+      this.tocBtn.textContent = '目录 (' + String(this._tocCount) + ')';
+      this.tocBtn.classList.toggle('active', Boolean(st.tocOpen));
+    }
     this.modeSeg.classList.toggle('hidden', !canToggleView);
     const inSource = st.view === 'source';
     this.renderBtn.classList.toggle('active', !inSource);
@@ -903,6 +1059,15 @@ export class ArtifactPreviewController {
       !st.error && st.kind === 'html' && st.view === 'rendered';
     this.scriptsLabel.classList.toggle('hidden', !showScripts);
     this.scriptsInput.checked = Boolean(showScripts && st.allowScripts);
+    if (this.pickBtn) {
+      this.pickBtn.classList.toggle('hidden', !showScripts);
+      this.pickBtn.classList.toggle('active', Boolean(showScripts && st.picker));
+      this.pickBtn.textContent = st.picker ? '退出点选' : '点选';
+      this.pickBtn.setAttribute(
+        'aria-pressed',
+        String(Boolean(showScripts && st.picker)),
+      );
+    }
 
     const showZoom = !st.error && st.kind === 'image' && !inSource;
     this.zoomBox.classList.toggle('hidden', !showZoom);
@@ -934,6 +1099,192 @@ export class ArtifactPreviewController {
     this.banner.classList.toggle('hidden', !bannerMsg);
     this.bannerText.textContent = bannerMsg;
     this.latestBtn.classList.toggle('hidden', !showLatest);
+    this._renderFeedbackBar();
+  }
+
+  _renderFeedbackBar() {
+    const st = this.state;
+    if (!st || !this.feedbackBar) {
+      return;
+    }
+    this.feedbackActions.replaceChildren();
+    const runtimeErrors =
+      !st.errorsDismissed && Array.isArray(st.errors) ? st.errors : [];
+    if (runtimeErrors.length > 0) {
+      const last = runtimeErrors[runtimeErrors.length - 1];
+      const suffix = runtimeErrors.length > 1
+        ? '（共 ' + String(runtimeErrors.length) + ' 条）'
+        : '';
+      this.feedbackBar.className = 'ap-feedback is-error';
+      this.feedbackText.textContent =
+        '预览报错：' + last.message +
+        (last.line ? '（第 ' + String(last.line) + ' 行）' : '') + suffix;
+      this.feedbackText.title = last.message;
+      this.feedbackActions.append(
+        actionBtn(this.doc, '附入草稿', 'data-ap-send-errors', '将报错附入当前草稿，不自动发送'),
+        actionBtn(this.doc, '忽略', 'data-ap-dismiss-errors', '关闭本次报错提示'),
+      );
+    } else if (st.error && st.isFile) {
+      this.feedbackBar.className = 'ap-feedback is-error';
+      this.feedbackText.textContent = st.error;
+      this.feedbackActions.append(
+        actionBtn(this.doc, '附入草稿', 'data-ap-send-errors', '将报错附入当前草稿，不自动发送'),
+      );
+    } else if (st.picker && st.kind === 'html' && st.view === 'rendered') {
+      this.feedbackBar.className = 'ap-feedback is-picking';
+      this.feedbackText.textContent =
+        this._pickNote ||
+        '点选模式：点击预览中的元素带入草稿（仅记录标签、可见文字与路径，不自动发送）';
+      this.feedbackActions.append(
+        actionBtn(this.doc, '退出 (Esc)', 'data-ap-pick', '退出点选模式'),
+      );
+    } else {
+      this.feedbackBar.className = 'ap-feedback hidden';
+      this.feedbackText.textContent = '';
+      return;
+    }
+    this.feedbackBar.classList.remove('hidden');
+  }
+
+  _ensureBridgeListener() {
+    if (this._bridgeBound) {
+      return;
+    }
+    const win = this.doc?.defaultView || globalThis.window;
+    if (!win?.addEventListener) {
+      return;
+    }
+    this._bridgeBound = true;
+    win.addEventListener('message', (ev) => this._onBridgeMessage(ev));
+    this.doc?.addEventListener?.(
+      'keydown',
+      (ev) => {
+        if (
+          ev.defaultPrevented ||
+          ev.key !== 'Escape' ||
+          !this.state?.picker ||
+          this._suspended ||
+          this.drawer?.activeTab !== 'preview'
+        ) {
+          return;
+        }
+        if (ev.target?.closest?.('[role="dialog"]')) {
+          return;
+        }
+        ev.preventDefault();
+        ev.stopPropagation?.();
+        this.setPicker(false);
+      },
+      true,
+    );
+  }
+
+  _postToBridge(payload) {
+    if (!this._frame?.contentWindow || !this._channel) {
+      return;
+    }
+    this._frame.contentWindow.postMessage(
+      Object.assign({ source: 'nika-preview-host', channel: this._channel }, payload),
+      '*',
+    );
+  }
+
+  _onBridgeMessage(ev) {
+    const st = this.state;
+    if (
+      !st ||
+      !this._frame ||
+      !this._channel ||
+      !this._isCurrent(this._frameGen, st.ownerThread)
+    ) {
+      return;
+    }
+    const msg = parsePreviewBridgeMessage(ev?.data, {
+      expectedSource: this._frame.contentWindow,
+      actualSource: ev?.source,
+      channel: this._channel,
+    });
+    if (!msg) {
+      return;
+    }
+    if (msg.type === 'ready') {
+      this._bridgeReady = true;
+      this._pickerAck = Boolean(msg.active);
+      if (st.picker && st.allowScripts && !msg.active) {
+        this._postToBridge({ type: 'picker', active: true });
+      }
+      return;
+    }
+    if (msg.type === 'picker-state') {
+      this._pickerAck = Boolean(msg.active);
+      return;
+    }
+    if (msg.type === 'picker-off') {
+      this.setPicker(false);
+      return;
+    }
+    if (msg.type === 'pick-empty') {
+      if (st.picker) {
+        this._pickNote = '未定位到可修改的页面元素（点中了空白处或输入控件），请点击具体的文字、按钮或卡片。';
+        this._renderFeedbackBar();
+      }
+      return;
+    }
+    if (msg.type === 'pick') {
+      if (!st.picker) {
+        return;
+      }
+      const snippet = formatElementPickDraft(msg, {
+        path: st.path,
+        name: st.name,
+        isFile: st.isFile,
+        sourceText: st.isFile ? st.text : '',
+      });
+      this.onSendToAgent?.(snippet);
+      this._pickNote =
+        '已带入草稿：' + msg.selector +
+        (this.drawer?.isOverlayOpen?.() || this.drawer?.isPreviewMaximized?.()
+          ? '（退出全屏或浮层后可在输入框继续补充）'
+          : '（请在输入框补充修改意见后发送）');
+      this._renderFeedbackBar();
+      return;
+    }
+    if (msg.type === 'error') {
+      if (!Array.isArray(st.errors)) {
+        st.errors = [];
+      }
+      const dup = st.errors.some(
+        (e) => e.message === msg.message && e.line === msg.line && e.col === msg.col,
+      );
+      if (!dup && st.errors.length < MAX_PREVIEW_ERRORS) {
+        st.errors.push(msg);
+        st.errorsDismissed = false;
+        this._renderFeedbackBar();
+      }
+    }
+  }
+
+  attachErrorsToDraft() {
+    const st = this.state;
+    const tk = this.api?.threadKey || '';
+    if (!st || !tk || st.ownerThread !== tk) {
+      return;
+    }
+    const items = !st.errorsDismissed && st.errors?.length
+      ? st.errors
+      : st.error
+        ? [st.error]
+        : [];
+    const text = formatPreviewErrorsDraft(items, {
+      path: st.path,
+      name: st.name,
+      isFile: st.isFile,
+    });
+    if (!text) {
+      return;
+    }
+    this.onSendToAgent?.(text);
+    this.onNotify?.('预览报错已附入草稿，确认后发送。');
   }
 
   _showStatus(text) {
@@ -949,6 +1300,8 @@ export class ArtifactPreviewController {
   _showError(text) {
     if (this.state) {
       this.state.error = text;
+      this.state.picker = false;
+      this._pickNote = '';
     }
     this._renderToolbar();
     this._showStatus(text);
@@ -956,7 +1309,7 @@ export class ArtifactPreviewController {
 
   _renderStage() {
     const st = this.state;
-    if (!st || !this.stage) {
+    if (!st || !this.stage || this._suspended) {
       return;
     }
     this._unmountFrame();
@@ -964,14 +1317,8 @@ export class ArtifactPreviewController {
       this._showStatus(st.error);
       return;
     }
-    if (this._suspended) {
-      this.stage.replaceChildren();
-      this.sourceBox.classList.add('hidden');
-      return;
-    }
     if (
       st.view === 'source' ||
-      st.kind === 'mermaid' ||
       st.kind === 'snippet' ||
       (st.kind === 'svg' && st.unsafeSvg)
     ) {
@@ -981,22 +1328,81 @@ export class ArtifactPreviewController {
     this.sourceBox.classList.add('hidden');
     this.stage.classList.remove('hidden');
     if (st.kind === 'html') {
+      const scrollTop = this.stage.scrollTop || 0;
+      const withBridge = Boolean(st.allowScripts || st.picker);
+      const channel = withBridge ? newPreviewChannel() : '';
+      if (withBridge) {
+        this._ensureBridgeListener();
+      }
+      this._channel = channel;
+      this._frameGen = this._gen;
+      this._bridgeReady = false;
+      this._pickerAck = false;
       const frame = this.doc.createElement('iframe');
       frame.className = 'ap-frame';
-      frame.setAttribute('sandbox', st.allowScripts ? 'allow-scripts' : '');
+      frame.setAttribute('sandbox', withBridge ? 'allow-scripts' : '');
       frame.setAttribute('referrerpolicy', 'no-referrer');
       frame.setAttribute('title', st.name || 'HTML 预览');
       frame.setAttribute(
         'srcdoc',
-        buildSandboxedHtml(st.text, { allowScripts: st.allowScripts }),
+        buildSandboxedHtml(st.text, {
+          allowScripts: Boolean(st.allowScripts),
+          bridge: channel ? { channel, picker: Boolean(st.picker) } : null,
+        }),
       );
+      frame.addEventListener?.('load', () => {
+        if (this._frame !== frame || this.state !== st) {
+          return;
+        }
+        if (st.picker && st.allowScripts) {
+          this._postToBridge({ type: 'picker', active: true });
+        }
+        if (scrollTop > 0 && this.stage) {
+          this.stage.scrollTop = scrollTop;
+        }
+      });
       this.stage.replaceChildren(frame);
       this._frame = frame;
+      if (scrollTop > 0) {
+        this.stage.scrollTop = scrollTop;
+      }
     } else if (st.kind === 'markdown') {
+      const gen = this._gen;
+      const ownerTk = st.ownerThread;
+      const isLive = () => this._isCurrent(gen, ownerTk) && this.state === st;
+      const { masked, items } = extractMathSegments(st.text);
       const box = el(this.doc, 'div', 'ap-md agent-body');
-      box.innerHTML = renderMarkdown(st.text);
+      box.innerHTML = renderMarkdown(masked);
       this._hardenMarkdown(box);
-      this.stage.replaceChildren(box);
+      const { headings, nav } = buildHeadingToc(box, { doc: this.doc });
+      this._tocCount = headings.length;
+      this._renderToolbar();
+      if (nav && headings.length >= 2) {
+        const layout = el(
+          this.doc,
+          'div',
+          'ap-md-layout' + (st.tocOpen ? ' toc-open' : ''),
+        );
+        const tocPane = el(this.doc, 'aside', 'ap-toc-pane');
+        tocPane.appendChild(nav);
+        const content = el(this.doc, 'div', 'ap-md-content');
+        content.appendChild(box);
+        layout.append(tocPane, content);
+        this.stage.replaceChildren(layout);
+      } else {
+        this.stage.replaceChildren(box);
+      }
+      void hydrateMath(box, items, { doc: this.doc, isCurrent: isLive });
+      void hydrateMermaidBlocks(box, { doc: this.doc, isCurrent: isLive });
+    } else if (st.kind === 'mermaid') {
+      const gen = this._gen;
+      const ownerTk = st.ownerThread;
+      const host = el(this.doc, 'div', 'md-mermaid-host ap-mermaid-page');
+      this.stage.replaceChildren(host);
+      void renderMermaidDiagram(host, st.text, {
+        doc: this.doc,
+        isCurrent: () => this._isCurrent(gen, ownerTk) && this.state === st,
+      });
     } else if (st.kind === 'svg') {
       const wrap = el(this.doc, 'div', 'ap-svg-wrap');
       const img = el(this.doc, 'img', 'ap-svg');
@@ -1154,10 +1560,26 @@ export class ArtifactPreviewController {
         img.removeAttribute('src');
       } else {
         const resolved = this._resolveRelative(src);
-        if (resolved && isImagePath(resolved) && this.api?.rawUrl) {
+        const isLocalImg =
+          resolved && (isImagePath(resolved) || /\.svg$/i.test(resolved));
+        if (isLocalImg && this.api?.rawUrl) {
           const raw = this.api.rawUrl(resolved);
           const bust = this._assetRev > 0 ? '&_v=' + String(this._assetRev) : '';
           img.setAttribute('src', raw + bust);
+          img.setAttribute('data-ap-local-src', resolved);
+          img.addEventListener?.(
+            'error',
+            () => {
+              img.classList.add('hidden');
+              if (!img.parentNode) return;
+              const note = this.doc.createElement('span');
+              note.className = 'ap-missing-res';
+              note.setAttribute('role', 'note');
+              note.textContent = '图片缺失或无法读取：' + resolved;
+              img.parentNode.insertBefore(note, img);
+            },
+            { once: true },
+          );
         } else {
           img.removeAttribute('src');
         }
@@ -1317,6 +1739,99 @@ export class ArtifactPreviewController {
     return 'data:' + mime + ';base64,' + b64;
   }
 
+  async openPopoutPath(path, { allowScripts = false } = {}) {
+    const clean = String(path || '').trim();
+    if (!clean || typeof this.api?.fetchRaw !== 'function') {
+      return;
+    }
+    const kind = kindForPath(clean);
+    let text = '';
+    let mime = '';
+    if (kind === 'image') {
+      const res = await this.api.fetchRaw(clean, { as: 'blob' });
+      if (!res?.ok || !res.blob) {
+        this.onNotify?.('无法读取该图片。');
+        return;
+      }
+      mime = res.blob.type || 'image/png';
+      const b64 = await blobToBase64(res.blob);
+      const dataUri = 'data:' + mime + ';base64,' + b64;
+      const inner = buildSandboxedHtml(
+        '<body style="margin:0;display:grid;place-items:center;min-height:100vh;background:#12100d">' +
+          '<img referrerpolicy="no-referrer" alt="" style="max-width:100%;max-height:100vh" src="' +
+          escapeAttr(dataUri) +
+          '"></body>',
+        { allowScripts: false },
+      );
+      this._openPopoutWindow(inner, false, clean.split('/').pop() || clean);
+      return;
+    }
+    const res = await this.api.fetchRaw(clean, { as: 'text' });
+    if (!res?.ok) {
+      this.onNotify?.('无法读取该文件。');
+      return;
+    }
+    text = String(res.text ?? '');
+    let inner = '';
+    const scriptsOn = kind === 'html' && Boolean(allowScripts);
+    if (kind === 'html') {
+      inner = buildSandboxedHtml(text, { allowScripts: scriptsOn });
+    } else if (kind === 'svg' && !hasXmlEntity(text)) {
+      inner = buildSandboxedHtml(
+        '<body style="margin:0;display:grid;place-items:center;min-height:100vh">' +
+          '<img referrerpolicy="no-referrer" alt="" style="max-width:100%;max-height:100vh" src="data:image/svg+xml;base64,' +
+          utf8ToBase64(text) +
+          '"></body>',
+        { allowScripts: false },
+      );
+    } else if (kind === 'markdown') {
+      inner = buildSandboxedHtml(
+        '<body style="margin:24px;font:15px/1.7 system-ui,sans-serif;color:#1f1c18">' +
+          renderMarkdown(text) +
+          '</body>',
+        { allowScripts: false },
+      );
+    } else {
+      inner = buildSandboxedHtml(
+        '<body style="margin:16px"><pre style="white-space:pre-wrap;font:13px/1.6 monospace">' +
+          escapeText(text) +
+          '</pre></body>',
+        { allowScripts: false },
+      );
+    }
+    this._openPopoutWindow(inner, scriptsOn, clean.split('/').pop() || clean);
+  }
+
+  _openPopoutWindow(inner, allowScripts, title) {
+    if (typeof Blob !== 'function') {
+      return;
+    }
+    const shell = buildPopoutShellHtml({
+      srcdoc: inner,
+      allowScripts,
+      title: title || 'Nika Preview',
+    });
+    this._prunePopouts();
+    const url = this._createBlob(
+      new Blob([shell], { type: 'text/html' }),
+      0,
+    );
+    if (!url) {
+      return;
+    }
+    const win = globalThis.window?.open?.(
+      url,
+      '_blank',
+      'noopener,noreferrer',
+    );
+    if (!win) {
+      this._revokeBlob(url);
+      this.onNotify?.('浏览器拦截了新窗口，请允许弹出窗口后重试。');
+      return;
+    }
+    this._popouts.set(url, win);
+  }
+
   async openPopout() {
     const st = this.state;
     if (!st || st.error || typeof Blob !== 'function') {
@@ -1393,6 +1908,17 @@ export class ArtifactPreviewController {
     this._popouts.set(url, win);
   }
 
+  _scrollToHeading(target) {
+    if (!target) {
+      return;
+    }
+    target.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+    const id = target.getAttribute?.('id') || target.id || '';
+    for (const b of this.root?.querySelectorAll?.('.ap-toc-item') || []) {
+      b.classList.toggle('active', Boolean(id) && b.getAttribute('data-toc-target') === id);
+    }
+  }
+
   _bind() {
     this.root?.addEventListener?.('click', (ev) => {
       const t = ev.target;
@@ -1416,16 +1942,33 @@ export class ArtifactPreviewController {
         this.onOpenPreviewPath?.(mdLink.getAttribute('data-ap-md-link'));
         return;
       }
+      const tocHit = t?.closest?.('[data-toc-target]');
+      if (tocHit) {
+        ev.preventDefault();
+        const id = tocHit.getAttribute('data-toc-target') || '';
+        this._scrollToHeading(resolveHeadingAnchor(this.stage, '#' + id));
+        return;
+      }
       if (t?.closest?.('.ap-md')) {
         const a = t?.closest?.('a');
         if (a) {
           const href = a.getAttribute('href') || '';
-          if (!/^(?:https?:|mailto:)/i.test(href)) {
+          if (href.startsWith('#')) {
+            ev.preventDefault();
+            this._scrollToHeading(resolveHeadingAnchor(this.stage, href));
+          } else if (!/^(?:https?:|mailto:)/i.test(href)) {
             ev.preventDefault();
           }
         }
       }
-      if (hit('data-ap-max')) {
+      if (hit('data-ap-toc')) {
+        if (this.state?.kind === 'markdown') {
+          this.state.tocOpen = !this.state.tocOpen;
+          const layout = this.stage?.querySelector?.('.ap-md-layout');
+          layout?.classList.toggle('toc-open', Boolean(this.state.tocOpen));
+          this._renderToolbar();
+        }
+      } else if (hit('data-ap-max')) {
         this.drawer?.setPreviewMax?.(!this.drawer.isPreviewMaximized?.());
       } else if (hit('data-ap-render')) {
         this.setView('rendered');
@@ -1451,6 +1994,15 @@ export class ArtifactPreviewController {
         this.setZoom(25);
       } else if (hit('data-ap-zoom-out')) {
         this.setZoom(-25);
+      } else if (hit('data-ap-pick')) {
+        this.togglePicker();
+      } else if (hit('data-ap-send-errors')) {
+        this.attachErrorsToDraft();
+      } else if (hit('data-ap-dismiss-errors')) {
+        if (this.state) {
+          this.state.errorsDismissed = true;
+          this._renderFeedbackBar();
+        }
       }
     });
     this.scriptsInput?.addEventListener?.('change', () => {

@@ -74,6 +74,8 @@ class HttpDaemonDeps:
     status_provider: Callable[[], dict[str, Any]] | None = None
     skill_admin: Any | None = None
     workspace_roots: tuple[Path, ...] = ()
+    worktree_root: Path | None = None
+    scratch_root: Path | None = None
     trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 
 

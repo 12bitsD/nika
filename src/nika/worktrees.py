@@ -456,7 +456,18 @@ class WorktreeManager:
         raw_ws = (thread.workspace or "").strip() if thread is not None else ""
         if not raw_ws:
             return None
-        ws = Path(raw_ws).expanduser().resolve()
+        if not Path(raw_ws).expanduser().is_absolute() and self._workspace_roots:
+            from .workspace_browser import (
+                WorkspaceUnavailable,
+                resolve_effective_root,
+            )
+
+            eff = resolve_effective_root(self._workspace_roots, raw_ws)
+            if isinstance(eff, WorkspaceUnavailable):
+                return None
+            ws = eff.root_path
+        else:
+            ws = Path(raw_ws).expanduser().resolve()
         if self._workspace_roots and not any(
             _is_within(ws, r) for r in self._workspace_roots
         ):
@@ -548,6 +559,43 @@ class WorktreeManager:
                 else:
                     self._by_session.pop(session_id, None)
             return info
+
+    def _peek_sync(
+        self, thread_key: str, thread: ThreadRecord | None
+    ) -> WorktreeInfo | None:
+        repo = self._resolve_repo(thread)
+        if repo is None:
+            return None
+        slug, digest = _slug_hash(thread_key, repo.name)
+        wt_path = self._root / f"{slug}-{digest}"
+        if not (wt_path / ".git").exists():
+            return None
+        branch = f"nika/{slug}-{digest}"
+        try:
+            git_dir = Path(_git(wt_path, "rev-parse", "--git-dir")).resolve()
+            base = (git_dir / "nika-base").read_text(encoding="utf-8").strip()
+        except (OSError, WorktreeError, subprocess.TimeoutExpired):
+            base = ""
+        if not base:
+            try:
+                base = _git(wt_path, "rev-parse", "HEAD")
+            except (WorktreeError, subprocess.TimeoutExpired):
+                base = ""
+        return WorktreeInfo(
+            thread_key=thread_key,
+            main_repo=repo,
+            path=wt_path,
+            branch=branch,
+            base_commit=base,
+        )
+
+    async def info_for_thread(
+        self, thread_key: str, thread: ThreadRecord | None
+    ) -> WorktreeInfo | None:
+        """Return existing worktree info without creating or mutating anything."""
+        if not thread_key:
+            return None
+        return await asyncio.to_thread(self._peek_sync, thread_key, thread)
 
     async def ensure_for_turn(
         self, task: TaskRecord, thread: ThreadRecord | None

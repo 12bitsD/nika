@@ -134,6 +134,37 @@ def _allowed_roots_for(
     return tuple(r.expanduser().resolve() for r in combined)
 
 
+async def _session_explicit_workspace(
+    runtime: NikaToolRuntime, session_id: str, roots: Sequence[Path]
+) -> Path | None:
+    """Resolve a valid explicit /ws binding when no worktree owns this session.
+
+    Invalid, missing, or out-of-roots bindings return None so callers keep
+    their original safe fallback.
+    """
+    if not session_id or not roots:
+        return None
+    if _session_worktree(runtime, session_id) is not None:
+        return None
+    ident = runtime.get_identity(session_id)
+    if ident is None or ident.specialist == SpecialistId.TOP_TALENT:
+        return None
+    ledger = runtime.watch_ledger or runtime.plan_ledger
+    if ledger is None or not ident.task_id:
+        return None
+    task = await ledger.get_task(ident.task_id)
+    if task is None:
+        return None
+    thread = await ledger.get_thread(task.thread_key)
+    raw = (thread.workspace or "").strip() if thread is not None else ""
+    if not raw:
+        return None
+    from .workspace_browser import EffectiveRoot, resolve_effective_root
+
+    eff = await asyncio.to_thread(resolve_effective_root, tuple(roots), raw)
+    return eff.root_path if isinstance(eff, EffectiveRoot) else None
+
+
 def _guard_main_checkout_write(
     runtime: NikaToolRuntime, session_id: str, raw_path: str
 ) -> Completed | None:
@@ -1134,6 +1165,17 @@ class _WorkspaceToolSet:
         ident = self._runtime.get_identity(session_id)
         return ident.task_id if ident is not None else ""
 
+    async def _tool_roots(self, session_id: str) -> tuple[Path, ...]:
+        roots = _allowed_roots_for(self._runtime, session_id, self._mount)
+        if _session_worktree(self._runtime, session_id) is not None:
+            return roots
+        ws = await _session_explicit_workspace(
+            self._runtime, session_id, self._mount.roots
+        )
+        if ws is None or ws in roots:
+            return roots
+        return (ws, *roots)
+
     async def write(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
@@ -1142,7 +1184,7 @@ class _WorkspaceToolSet:
         )
         if blocked is not None:
             return blocked
-        roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
+        roots = await self._tool_roots(ctx.session_id)
         target = resolve_write_path(
             str(args["path"]), roots, self._mount.denied_write_roots
         )
@@ -1166,7 +1208,7 @@ class _WorkspaceToolSet:
         )
         if blocked is not None:
             return blocked
-        roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
+        roots = await self._tool_roots(ctx.session_id)
         target = resolve_write_path(
             str(args["path"]), roots, self._mount.denied_write_roots
         )
@@ -1189,7 +1231,7 @@ class _WorkspaceToolSet:
     async def grep(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
-        roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
+        roots = await self._tool_roots(ctx.session_id)
         raw_p = str(args.get("path") or "") or (str(roots[0]) if roots else "")
         target = resolve_read_path(raw_p, roots)
         return await asyncio.to_thread(
@@ -1237,6 +1279,14 @@ class _WorkspaceToolSet:
         if not ok:
             return Completed(reason, is_error=True)
         roots = readonly_bash_roots(self._runtime, ctx.session_id)
+        if not raw_cwd and _session_worktree(self._runtime, ctx.session_id) is None:
+            ws = await _session_explicit_workspace(
+                self._runtime, ctx.session_id, self._mount.roots
+            )
+            if ws is not None and ws.is_dir():
+                raw_cwd = str(ws)
+                if ws not in roots:
+                    roots = (ws, *roots)
         cwd = resolve_readonly_bash_cwd(raw_cwd, roots)
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
@@ -1321,6 +1371,12 @@ class _WorkspaceToolSet:
             wt = _session_worktree(self._runtime, ctx.session_id)
             if wt is not None and wt.path.is_dir():
                 raw_cwd = str(wt.path)
+            else:
+                ws = await _session_explicit_workspace(
+                    self._runtime, ctx.session_id, self._mount.roots
+                )
+                if ws is not None and ws.is_dir():
+                    raw_cwd = str(ws)
         cwd = await asyncio.to_thread(_resolve_bash_cwd, raw_cwd)
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)

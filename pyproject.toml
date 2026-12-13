@@ -37,7 +37,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-nika = ["py.typed", "static/*", "static/vendor/*"]
+nika = ["py.typed", "static/*", "static/vendor/*", "static/vendor/fonts/*"]
 
 [tool.pytest.ini_options]
 addopts = "-ra"
@@ -49,6 +49,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 target-version = "py311"
+src = ["src", "."]
 line-length = 80
 cache-dir = ".local/cache/ruff"
 

@@ -967,7 +967,7 @@ def test_formal_bfs_dispatch_card_real_js_invariants() -> None:
         "await dc.toggleGoal();\n"
         "await dc.toggleGoal();\n"
         "const afterRetry = { fetches, loaded: dc.detailLoaded,\n"
-        "  goal: dc.goalEl.textContent };\n"
+        "  goalHtml: dc.goalEl.innerHTML };\n"
         "const states = [];\n"
         "for (const st of ['running', 'need_decision', 'blocked', 'failed', 'done']) {\n"
         "  dc.update({ status: st, reportStatus: st === 'done' ? 'done' : st });\n"
@@ -981,11 +981,9 @@ def test_formal_bfs_dispatch_card_real_js_invariants() -> None:
         "detailLoaded": False,
         "canRetry": True,
     }
-    assert out["afterRetry"] == {
-        "fetches": 2,
-        "loaded": True,
-        "goal": "full-goal",
-    }
+    assert out["afterRetry"]["fetches"] == 2
+    assert out["afterRetry"]["loaded"] is True
+    assert "<p>full-goal</p>" in out["afterRetry"]["goalHtml"]
     assert "执行中" in out["states"][0]
     assert "待拍板" in out["states"][1]
     assert "受阻" in out["states"][2]

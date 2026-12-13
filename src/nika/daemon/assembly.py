@@ -513,6 +513,8 @@ def _build_serve_http(
     skill_admin: SkillAdmin | None = None,
     memory_dir: Path | None = None,
     workspace_roots: Sequence[Path] = (),
+    worktree_root: Path | None = None,
+    scratch_root: Path | None = None,
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
@@ -547,6 +549,8 @@ def _build_serve_http(
             status_provider=status_provider,
             skill_admin=skill_admin,
             workspace_roots=tuple(workspace_roots),
+            worktree_root=worktree_root,
+            scratch_root=scratch_root,
         )
     )
 

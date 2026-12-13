@@ -176,6 +176,45 @@ def _is_reasoning_param_400(exc: ProviderError) -> bool:
     return any(hint in lowered for hint in _REASONING_400_HINTS)
 
 
+_CHAT_ROUTE_TOKEN = r"route[\s:'\"]*chat_completions\b"
+_CHAT_ROUTE_UNSUPPORTED_RE = re.compile(
+    rf"(?:not\s+support(?:\s+the)?\s+{_CHAT_ROUTE_TOKEN}"
+    rf"|unsupported\s+{_CHAT_ROUTE_TOKEN}"
+    rf"|{_CHAT_ROUTE_TOKEN}['\"]?\s*(?::\s*|\s+is\s+|\s+)"
+    rf"(?:not\s+supported|unsupported)\b"
+    rf"|chat_completions['\"]?\s+route\s+(?:is\s+)?"
+    rf"(?:not\s+supported|unsupported)\b)",
+    re.IGNORECASE,
+)
+_HTTP_STATUS_RE = re.compile(r"\bhttp\s+(\d{3})\b", re.IGNORECASE)
+
+
+def _is_chat_completions_route_unsupported(exc: ProviderError) -> bool:
+    return _CHAT_ROUTE_UNSUPPORTED_RE.search(str(exc)) is not None
+
+
+def _http_status_code(exc: ProviderError) -> str:
+    code = (exc.code or "").strip()
+    if code:
+        return code
+    match = _HTTP_STATUS_RE.search(str(exc))
+    return match.group(1) if match else ""
+
+
+def _is_responses_endpoint_unusable(exc: ProviderError) -> bool:
+    """Gateway lacks /responses or requires a native Codex harness."""
+    if exc.partial_output:
+        return False
+    status = _http_status_code(exc)
+    if status in ("404", "501"):
+        return True
+    lowered = str(exc).lower()
+    return status == "403" and (
+        "codex_harness_needed" in lowered
+        or "native codex clients only" in lowered
+    )
+
+
 def _default_provider_factory(
     entry: ProviderEntry, model: ModelEntry, api_key: str
 ) -> ModelProvider:
@@ -308,6 +347,10 @@ class _GraphState:
     learned_output_limit_expiry: dict[tuple[str, str, str], float] = field(
         default_factory=dict
     )
+    responses_routes: set[tuple[str, str]] = field(default_factory=set)
+    upgraded_backends: dict[str, ModelProvider] = field(
+        default_factory=dict
+    )
 
 
 def estimate_cost_usd(model: ModelEntry, usage: ModelUsage | None) -> float:
@@ -352,6 +395,57 @@ class _SharedClientOwner:
 def _share_overlay_client(base: Any, clone: Any) -> None:
     if base.http_client is None and hasattr(base, "_clients"):
         clone._clients = _SharedClientOwner(base._clients)
+
+
+def _responses_base_url(url: str) -> str:
+    return url.rstrip("/").removesuffix("/chat/completions")
+
+
+def _responses_default_params(
+    raw: Mapping[str, Any], model: ModelEntry
+) -> dict[str, Any]:
+    params = _normalize_responses_params(raw)
+    if any(k in params for k in _TOKEN_PARAM_KEYS):
+        return params
+    cap = model.max_output_tokens or default_max_output_tokens(
+        model.context_window
+    )
+    return {"max_output_tokens": cap, **params}
+
+
+def _build_responses_backend(
+    backend: ModelProvider, model: ModelEntry
+) -> ModelProvider | None:
+    """Upgrade an OpenAI chat backend (or vision wrapper) to Responses."""
+    vision = backend if isinstance(backend, VisionModelProvider) else None
+    inner = vision._inner if vision is not None else backend
+    if not isinstance(inner, OpenAIProvider):
+        return None
+    upgraded_inner = OpenAIResponsesProvider(
+        model_id=inner.model_id,
+        base_url=_responses_base_url(inner.base_url),
+        api_key=inner.api_key,
+        default_parameters=_responses_default_params(
+            inner.default_parameters, model
+        ),
+        timeout_seconds=inner.timeout_seconds,
+        http_client=inner.http_client,
+    )
+    _share_overlay_client(inner, upgraded_inner)
+    if vision is None:
+        return upgraded_inner
+    return VisionModelProvider(
+        upgraded_inner,
+        vision=vision._vision,
+        protocol="openai-responses",
+        base_url=_responses_base_url(vision._base_url),
+        api_key=vision._api_key,
+        model_id=vision._model_id,
+        http=vision._http,
+        default_parameters=_responses_default_params(
+            vision.default_parameters, model
+        ),
+    )
 
 
 def _sync_injected_client(backend: ModelProvider) -> None:
@@ -989,6 +1083,7 @@ class RoutingModelProvider:
             p_entry, entry, api_key, self._graph.factory
         )
         old = self._backends.get(clean.alias)
+        self._graph.upgraded_backends.pop(clean.alias, None)
         self._models[clean.alias] = entry
         self._backends[clean.alias] = backend
         if self._graph.catalog_store is not None:
@@ -1009,6 +1104,7 @@ class RoutingModelProvider:
             raise ValueError("cannot remove the last usable model")
         self._models.pop(cleaned, None)
         old = self._backends.pop(cleaned, None)
+        self._graph.upgraded_backends.pop(cleaned, None)
         if self._graph.default_alias == cleaned:
             self._graph.default_alias = next(iter(self._backends), "")
         if self._graph.catalog_store is not None:
@@ -1044,18 +1140,15 @@ class RoutingModelProvider:
         """Close each distinct backend and overlay client in this graph."""
         await self.close_overlays()
         seen: set[int] = set()
-        for backend in self._backends.values():
+        backends = (
+            *self._backends.values(),
+            *self._graph.upgraded_backends.values(),
+        )
+        for backend in backends:
             if id(backend) in seen:
                 continue
             seen.add(id(backend))
-            close_fn = getattr(backend, "close", None)
-            if close_fn is None:
-                close_fn = getattr(backend, "aclose", None)
-            if close_fn is None:
-                continue
-            result = close_fn()
-            if inspect.isawaitable(result):
-                await result
+            await _close_one_backend(backend)
 
     def _fallback_chain(self) -> list[tuple[str, ModelEntry, ModelProvider]]:
         chain: list[tuple[str, ModelEntry, ModelProvider]] = []
@@ -1108,6 +1201,89 @@ class RoutingModelProvider:
         if isinstance(backend, VisionModelProvider):
             return backend._base_url
         return str(getattr(backend, "base_url", ""))
+
+    def _route_cache_key(
+        self, backend: ModelProvider, model: ModelEntry
+    ) -> tuple[str, str]:
+        return (
+            self._backend_base_url(backend) or model.provider,
+            model.model_id,
+        )
+
+    def _responses_backend_for(
+        self, alias: str, model: ModelEntry, backend: ModelProvider
+    ) -> ModelProvider:
+        if self._backend_protocol(backend) != "openai":
+            return backend
+        key = self._route_cache_key(backend, model)
+        if key not in self._graph.responses_routes:
+            return backend
+        upgraded = self._graph.upgraded_backends.get(alias)
+        if upgraded is not None:
+            return upgraded
+        return self._upgrade_backend(alias, model, backend) or backend
+
+    def _upgrade_backend(
+        self, alias: str, model: ModelEntry, backend: ModelProvider
+    ) -> ModelProvider | None:
+        _sync_injected_client(backend)
+        upgraded = _build_responses_backend(backend, model)
+        if upgraded is None:
+            return None
+        self._graph.responses_routes.add(self._route_cache_key(backend, model))
+        self._graph.upgraded_backends[alias] = upgraded
+        logger.info(
+            "model %r on %s rejected chat_completions; using Responses API",
+            model.model_id,
+            self._backend_base_url(backend),
+        )
+        return upgraded
+
+    def _discard_upgraded_backend(
+        self, alias: str, model: ModelEntry, backend: ModelProvider
+    ) -> None:
+        self._graph.responses_routes.discard(
+            self._route_cache_key(backend, model)
+        )
+        self._graph.upgraded_backends.pop(alias, None)
+
+    async def _retry_with_responses(
+        self,
+        alias: str,
+        model: ModelEntry,
+        backend: ModelProvider,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+        emit: Callable[[Mapping[str, Any]], None] | None,
+        cause: ProviderError,
+    ) -> ModelResponse:
+        upgraded = self._upgrade_backend(alias, model, backend)
+        if upgraded is None:
+            raise cause
+        try:
+            return await self._invoke(
+                model,
+                upgraded,
+                request,
+                attempt=attempt,
+                cancel=cancel,
+                emit=emit,
+                alias=alias,
+            )
+        except ProviderError as retry_exc:
+            if not _is_responses_endpoint_unusable(retry_exc):
+                raise
+            self._discard_upgraded_backend(alias, model, backend)
+            raise ProviderError(
+                f"chat_completions route unsupported for "
+                f"'{model.model_id}', and Responses fallback failed: "
+                f"{retry_exc}",
+                retryable=cause.retryable or retry_exc.retryable,
+                code=retry_exc.code,
+                retry_after_seconds=retry_exc.retry_after_seconds,
+            ) from retry_exc
 
     def _limit_cache_key(
         self, backend: ModelProvider, model: ModelEntry
@@ -1372,6 +1548,7 @@ class RoutingModelProvider:
         attempt: int,
         cancel: asyncio.Event,
         emit: Callable[[Mapping[str, Any]], None] | None,
+        alias: str = "",
     ) -> ModelResponse:
         _sync_injected_client(backend)
         protocol = self._backend_protocol(backend)
@@ -1393,61 +1570,122 @@ class RoutingModelProvider:
         except ProviderError as exc:
             if exc.partial_output:
                 raise
-            if _is_reasoning_param_400(exc):
-                stripped = {
-                    k: v
-                    for k, v in request.parameters.items()
-                    if k not in _REASONING_PARAM_KEYS
-                }
-                fallback_target = self._target_with_params(
+            if (
+                protocol == "openai"
+                and not cancel.is_set()
+                and _is_chat_completions_route_unsupported(exc)
+            ):
+                return await self._retry_with_responses(
+                    alias or model.alias,
+                    model,
                     backend,
-                    budget,
-                    drop=(*drop, *_REASONING_PARAM_KEYS),
-                )
-                return await self._call_target(
-                    fallback_target,
-                    replace(request, parameters=stripped),
+                    request,
                     attempt=attempt,
                     cancel=cancel,
                     emit=emit,
+                    cause=exc,
                 )
-            if len(budget) != 1:
-                raise
-            key, cap = next(iter(budget.items()))
-            adjusted = _parse_400_output_adjustment(
-                str(exc), key, cap, protocol=protocol
-            )
-            if adjusted is None:
-                raise
-            drop = _output_drop_keys(
-                protocol,
-                self._extra_parameters,
-                switched_to_completion=adjusted.key != key,
-            )
-            retry_target = self._target_with_params(
-                backend, {adjusted.key: adjusted.cap}, drop=drop
-            )
-            try:
-                res = await self._call_target(
-                    retry_target,
+            if _is_reasoning_param_400(exc):
+                return await self._retry_without_reasoning(
+                    backend,
+                    budget,
+                    drop,
                     request,
                     attempt=attempt,
                     cancel=cancel,
                     emit=emit,
                 )
-            except ProviderError as retry_exc:
-                self._record_retry_output_limit(
-                    backend, model, retry_exc, adjusted, protocol
-                )
-                raise
-            if adjusted.cacheable:
-                cache_key = self._limit_cache_key(backend, model)
-                self._graph.learned_output_limits[cache_key] = (
-                    adjusted.key,
-                    adjusted.cap,
-                )
-                self._graph.learned_output_limit_expiry.pop(cache_key, None)
-            return res
+            return await self._retry_with_adjusted_budget(
+                model,
+                backend,
+                request,
+                budget,
+                protocol=protocol,
+                exc=exc,
+                attempt=attempt,
+                cancel=cancel,
+                emit=emit,
+            )
+
+    async def _retry_without_reasoning(
+        self,
+        backend: ModelProvider,
+        budget: Mapping[str, Any],
+        drop: tuple[str, ...],
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+        emit: Callable[[Mapping[str, Any]], None] | None,
+    ) -> ModelResponse:
+        stripped = {
+            k: v
+            for k, v in request.parameters.items()
+            if k not in _REASONING_PARAM_KEYS
+        }
+        fallback_target = self._target_with_params(
+            backend,
+            budget,
+            drop=(*drop, *_REASONING_PARAM_KEYS),
+        )
+        return await self._call_target(
+            fallback_target,
+            replace(request, parameters=stripped),
+            attempt=attempt,
+            cancel=cancel,
+            emit=emit,
+        )
+
+    async def _retry_with_adjusted_budget(
+        self,
+        model: ModelEntry,
+        backend: ModelProvider,
+        request: CandidateRequest,
+        budget: Mapping[str, Any],
+        *,
+        protocol: str,
+        exc: ProviderError,
+        attempt: int,
+        cancel: asyncio.Event,
+        emit: Callable[[Mapping[str, Any]], None] | None,
+    ) -> ModelResponse:
+        if len(budget) != 1:
+            raise exc
+        key, cap = next(iter(budget.items()))
+        adjusted = _parse_400_output_adjustment(
+            str(exc), key, cap, protocol=protocol
+        )
+        if adjusted is None:
+            raise exc
+        drop = _output_drop_keys(
+            protocol,
+            self._extra_parameters,
+            switched_to_completion=adjusted.key != key,
+        )
+        retry_target = self._target_with_params(
+            backend, {adjusted.key: adjusted.cap}, drop=drop
+        )
+        try:
+            res = await self._call_target(
+                retry_target,
+                request,
+                attempt=attempt,
+                cancel=cancel,
+                emit=emit,
+            )
+        except ProviderError as retry_exc:
+            self._record_retry_output_limit(
+                backend, model, retry_exc, adjusted, protocol
+            )
+            raise
+        if adjusted.cacheable:
+            cache_key = self._limit_cache_key(backend, model)
+            self._graph.learned_output_limits[cache_key] = (
+                adjusted.key,
+                adjusted.cap,
+            )
+            self._graph.learned_output_limit_expiry.pop(cache_key, None)
+        return res
 
     async def _run_with_fallback(
         self,
@@ -1463,15 +1701,17 @@ class RoutingModelProvider:
                 f"No configured provider for model alias '{self.current_alias()}'"
             )
         last_err: ProviderError | None = None
-        for idx, (_, model, backend) in enumerate(chain):
+        for idx, (alias, model, backend) in enumerate(chain):
             try:
+                effective = self._responses_backend_for(alias, model, backend)
                 resp = await self._invoke(
                     model,
-                    backend,
+                    effective,
                     request,
                     attempt=attempt,
                     cancel=cancel,
                     emit=emit,
+                    alias=alias,
                 )
                 await self._record_usage(model, resp)
                 return resp

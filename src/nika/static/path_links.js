@@ -191,6 +191,7 @@ export function bindWorkspacePathLinks(feedEl, { onOpenPath } = {}) {
     const endLine = Number(
       btn.getAttribute?.('data-ws-end-line') || btn.dataset?.wsEndLine || 0,
     );
-    onOpenPath?.(path, { line, endLine });
+    const expect = btn.getAttribute?.('data-ws-expect') || '';
+    onOpenPath?.(path, expect ? { line, endLine, expect } : { line, endLine });
   });
 }

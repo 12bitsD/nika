@@ -115,6 +115,56 @@ export class TurnView {
     this.dispatchCard?.update({ specialist });
   }
 
+  renderArtifacts(paths, { onPreview, onPopout } = {}) {
+    const list = Array.isArray(paths) ? paths.filter(Boolean) : [];
+    if (!list.length || !this.slot) {
+      return;
+    }
+    const doc = this.doc;
+    const mount = () => {
+      let card = this.artifactsEl;
+      if (!card) {
+        card = doc.createElement('div');
+        card.className = 'turn-artifacts';
+        this.artifactsEl = card;
+        if (this.actionsEl?.parentNode === this.slot) {
+          this.slot.insertBefore(card, this.actionsEl);
+        } else {
+          this.slot.appendChild(card);
+        }
+      }
+      card.replaceChildren();
+      const head = doc.createElement('div');
+      head.className = 'turn-artifacts-head';
+      head.textContent = '本轮产物 (' + String(list.length) + ')';
+      card.appendChild(head);
+      for (const p of list) {
+        const row = doc.createElement('div');
+        row.className = 'turn-artifact-row';
+        const open = doc.createElement('button');
+        open.type = 'button';
+        open.className = 'turn-artifact-open';
+        open.setAttribute('data-artifact-path', p);
+        open.title = '在预览面板打开 ' + p;
+        open.textContent = p;
+        open.onclick = () => onPreview?.(p);
+        const pop = doc.createElement('button');
+        pop.type = 'button';
+        pop.className = 'btn subtle sm turn-artifact-pop';
+        pop.setAttribute('data-artifact-popout', p);
+        pop.textContent = '新窗口打开';
+        pop.onclick = () => onPopout?.(p);
+        row.append(open, pop);
+        card.appendChild(row);
+      }
+    };
+    if (this.onPreserveAnchor) {
+      this.onPreserveAnchor(mount);
+    } else {
+      mount();
+    }
+  }
+
   updateDispatch(meta, hooks) {
     if (!this.dispatchCard) {
       this.dispatchCard = new DispatchCard(this.doc, hooks || {});
@@ -843,6 +893,7 @@ export class TurnView {
     this.stopWaiting();
     this.closeModelMenu();
     this.md?.dispose();
+    this.dispatchCard?.dispose();
   }
 
   attach(payload) {
