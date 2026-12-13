@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Protocol
 
 from nextloop import new_id, utc_now
 
@@ -40,6 +40,35 @@ from .ledger_records import (
 from .watch_expr import validate_expr
 from .watch_fsm import TERMINAL_WATCH_STATES as _WATCH_TERMINAL_STATES
 from .watch_fsm import WatchSnapshot, step_watch
+
+
+class _WakeTaskWriter(Protocol):
+    """Locked task/thread writers supplied by NikaLedger on the same connection."""
+
+    def _insert_task_locked(
+        self,
+        spec: ChildTaskSpec,
+        now: str,
+        *,
+        session_id: str | None = None,
+        granted_approval_scope: str = "",
+    ) -> TaskRecord: ...
+
+    def _resident_session_id_locked(
+        self, conn: sqlite3.Connection, *, thread_key: str, specialist: str
+    ) -> str | None: ...
+
+    def _bind_active_thread_locked(
+        self,
+        thread_key: str,
+        task_id: str | None,
+        now: str,
+        *,
+        source: str | None = None,
+        workspace: str | None = None,
+        focus_specialist: str | None = None,
+        bind_active: bool = True,
+    ) -> None: ...
 
 
 def _task_status_in(statuses: frozenset[TaskStatus]) -> str:
@@ -845,9 +874,7 @@ def try_wake_watch(
     *,
     lease_seconds: int = _WATCH_LEASE_SECONDS,
     reply_target: ReplyTarget | None = None,
-    insert_task: Callable[..., TaskRecord],
-    resident_session_id: Callable[..., str | None],
-    bind_active_thread: Callable[..., None],
+    task_writer: _WakeTaskWriter,
 ) -> TaskRecord | None:
     """Atomically claim single-flight lease and enqueue a watch turn."""
     row = conn.execute(
@@ -948,7 +975,7 @@ def try_wake_watch(
             now,
         ),
     )
-    sid = resident_session_id(
+    sid = task_writer._resident_session_id_locked(
         conn, thread_key=thread_key, specialist="main"
     )
     next_wake = wake_count + 1
@@ -960,7 +987,7 @@ def try_wake_watch(
         event_id = f"watch:{watch_id}:wake:{next_wake}"
         prompt = ingest_prompt
         target = reply_target or ReplyTarget(kind=ReplyKind.WEB_ONLY)
-    task = insert_task(
+    task = task_writer._insert_task_locked(
         ChildTaskSpec(
             parent_task_id=None,
             origin_event_id=event_id,
@@ -986,7 +1013,7 @@ def try_wake_watch(
         ") VALUES (?, 'cron', ?, ?, ?)",
         (event_id, thread_key, task.task_id, now),
     )
-    bind_active_thread(
+    task_writer._bind_active_thread_locked(
         thread_key,
         task.task_id,
         now,
