@@ -77,6 +77,10 @@ export function transitionScroll(state, action) {
       return state.lastGesture === 'DOWN' && deltaTop > 0 && dist <= REPIN_PX
         ? { ...state, mode: PINNED, pillVisible: false }
         : { ...state, pillVisible: true };
+    case 'catch-up-hold':
+      return state.mode === PINNED
+        ? { ...state, mode: READING, pillVisible: false }
+        : state;
     case 'pin':
       return { ...state, mode: PINNED, pillVisible: false };
     case 'restore':

@@ -271,6 +271,43 @@ export class FeedView {
     this.viewKey = key;
   }
 
+  beginCacheCatchUp() {
+    if (this.scroller.pinned) {
+      this.pendingCacheCatchUp = true;
+      this.catchUpTargetSeq = 0;
+      if (typeof this.scroller.beginCatchUpHold === 'function') {
+        this.scroller.beginCatchUpHold();
+      } else {
+        this.scroller.pinned = false;
+      }
+    }
+  }
+
+  cancelCacheCatchUp() {
+    this.pendingCacheCatchUp = false;
+    this.catchUpTargetSeq = 0;
+  }
+
+  finishCacheCatchUp() {
+    if (!this.pendingCacheCatchUp) {
+      return;
+    }
+    this.cancelCacheCatchUp();
+    if (this.scroller.state?.lastGesture !== 'NONE') {
+      return;
+    }
+    if (this.hooks.hasUnreadHistory?.()) {
+      this.restoreViewScroll();
+      return;
+    }
+    if (this.scroller.distanceFromBottom?.() > 24) {
+      this.scroller.scrollToBottom();
+    } else {
+      this.scroller.applyAction?.({ type: 'pin' });
+      this.scroller.hidePill?.();
+    }
+  }
+
   restoreViewScroll() {
     const hasSaved = this.scrollCache.has(this.viewKey);
     const saved = resolveRestoredScroll(this.scrollCache.get(this.viewKey));
@@ -322,6 +359,7 @@ export class FeedView {
   }
 
   reset() {
+    this.pendingCacheCatchUp = false;
     this.domReady = false;
     this.historyMeta = {};
     const disposed = new Set(this.turns.values());
@@ -1165,6 +1203,7 @@ export class FeedView {
   }
 
   appendUserMessage(text, taskId, opts) {
+    this.cancelCacheCatchUp();
     const isSteer = Boolean(opts?.isSteer);
     const id = taskId || 'pending:' + String(Date.now());
     const spec = opts?.specialist || 'main';

@@ -44,7 +44,16 @@ from .http_webhooks import _build_feishu_route, _build_pocket_route
 from .http_workspace_api import WorkspaceApi
 from .pocket import PocketAdapter
 from .scheduler import NikaScheduler
-from .web_ui import create_static_app, load_web_asset
+from .web_ui import (
+    _accepts_gzip,
+    _has_accept_encoding,
+    create_static_app,
+    create_versioned_static_endpoint,
+    load_web_asset,
+    render_index_html,
+    render_manifest,
+    web_asset_etag,
+)
 from .webhook_ingress import _parse_ascii_uint as _parse_ascii_uint
 
 logger = logging.getLogger(__name__)
@@ -77,6 +86,39 @@ class HttpDaemonDeps:
     trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 
 
+def _if_none_match_hit(request: Request, etag: str) -> bool:
+    inm = request.headers.get("if-none-match", "")
+    if not inm:
+        return False
+    if inm.strip() == "*":
+        return True
+    return any(
+        token.strip().removeprefix("W/") == etag for token in inm.split(",")
+    )
+
+
+def _asset_response(
+    request: Request,
+    filename: str,
+    content: str,
+    response_cls: type[Response],
+    media_type: str | None = None,
+) -> Response:
+    etag = web_asset_etag(filename, content)
+    headers = {
+        "Cache-Control": CACHE_NO_CACHE,
+        "ETag": etag,
+        "Vary": "Accept-Encoding",
+    }
+    if _if_none_match_hit(request, etag):
+        return Response(status_code=304, headers=headers)
+    if _has_accept_encoding(request.scope) and not _accepts_gzip(
+        request.scope
+    ):
+        headers["Content-Encoding"] = "identity"
+    return response_cls(content, media_type=media_type, headers=headers)
+
+
 def create_http_app(deps: HttpDaemonDeps) -> Starlette:
     """Build Starlette ASGI app for webhooks, Web/PWA UI, auth, and APIs."""
 
@@ -85,30 +127,35 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
         return JSONResponse({"status": "ok", "service": "nika"})
 
     async def handle_index(request: Request) -> Response:
-        del request
-        return HTMLResponse(
-            load_web_asset("index.html"),
-            headers={"Cache-Control": CACHE_NO_CACHE},
+        return _asset_response(
+            request, "index.html", render_index_html(), HTMLResponse
         )
 
     async def handle_manifest(request: Request) -> Response:
-        del request
-        return Response(
-            load_web_asset("manifest.webmanifest"),
+        return _asset_response(
+            request,
+            "manifest.webmanifest",
+            render_manifest(),
+            Response,
             media_type="application/manifest+json",
-            headers={"Cache-Control": CACHE_NO_CACHE},
         )
 
     async def handle_sw(request: Request) -> Response:
-        del request
-        return Response(
+        return _asset_response(
+            request,
+            "sw.js",
             load_web_asset("sw.js"),
+            Response,
             media_type="application/javascript",
-            headers={"Cache-Control": CACHE_NO_CACHE},
         )
 
     routes: list[BaseRoute] = [
         Route("/", handle_index, methods=["GET"]),
+        Route(
+            "/static/_v/{rev}/{path:path}",
+            create_versioned_static_endpoint(),
+            methods=["GET", "HEAD"],
+        ),
         Mount("/static", app=create_static_app(), name="static"),
         Route("/manifest.webmanifest", handle_manifest, methods=["GET"]),
         Route("/sw.js", handle_sw, methods=["GET"]),

@@ -182,6 +182,10 @@ export class SmartScrollController {
     }
   }
 
+  beginCatchUpHold() {
+    this.applyAction({ type: 'catch-up-hold' });
+  }
+
   syncPill() {
     this.pill.className = this.state.pillVisible
       ? PILL_BASE_CLASS

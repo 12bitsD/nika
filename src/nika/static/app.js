@@ -509,7 +509,11 @@ class NikaApp {
   }
 
   showLogin() {
-    this.session.close();
+    if (this.session.clearCache) {
+      this.session.clearCache();
+    } else {
+      this.session.close();
+    }
     if (this.wsDrawer?.resetForLogout) {
       this.wsDrawer.resetForLogout();
     } else {

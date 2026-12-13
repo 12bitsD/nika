@@ -380,6 +380,10 @@ export class NotificationController {
     this.lastFocusInteractionAt = 0;
     this.appliedTitle = '';
     this.appliedFavicon = '';
+    this.defaultFavicon = (
+      this.doc.querySelector?.('link[rel="icon"]')?.getAttribute?.('href')
+      || DEFAULT_FAVICON
+    );
     this.epoch = 0;
     this.enabled = this.readEnabled();
   }
@@ -765,7 +769,7 @@ export class NotificationController {
     const notice = new this.win.Notification(copy.title, {
       body: copy.body,
       tag: `nika-${intent.kind}-${intent.threadKey}`,
-      icon: DEFAULT_FAVICON,
+      icon: this.defaultFavicon || DEFAULT_FAVICON,
     });
     notice.onclick = () => {
       this.win.focus?.();
@@ -787,11 +791,14 @@ export class NotificationController {
       this.doc.title = badge.title;
       this.appliedTitle = badge.title;
     }
-    if (this.appliedFavicon !== badge.favicon) {
+    const nextFavicon = badge.kind === 'idle'
+      ? (this.defaultFavicon || DEFAULT_FAVICON)
+      : badge.favicon;
+    if (this.appliedFavicon !== nextFavicon) {
       const link = this.doc.querySelector?.('link[rel="icon"]');
       if (link) {
-        link.setAttribute('href', badge.favicon);
-        this.appliedFavicon = badge.favicon;
+        link.setAttribute('href', nextFavicon);
+        this.appliedFavicon = nextFavicon;
       }
     }
   }
