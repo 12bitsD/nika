@@ -116,10 +116,32 @@ export class SlashCommandRouter {
 
   workspace(arg) {
     if (!arg) {
-      this.composer.focusWorkspace(this.hooks.isMobile());
+      if (this.hooks.openPalette) {
+        this.hooks.openPalette('workspace');
+      } else {
+        this.composer?.focusWorkspace?.(this.hooks.isMobile());
+      }
       return;
     }
-    this.composer.setWorkspace(arg);
-    this.hooks.notify('ws → ' + arg);
+    if (arg === 'auto' || arg === 'follow') {
+      void this.hooks.bindWorkspace?.('');
+      this.hooks.notify('ws → 自动跟随');
+      return;
+    }
+    if (!this.hooks.tryBindWorkspace) {
+      this.hooks.openPalette?.('workspace', { query: arg });
+      return;
+    }
+    Promise.resolve(this.hooks.tryBindWorkspace(arg))
+      .then((bound) => {
+        if (bound) {
+          this.hooks.notify('ws → ' + arg);
+        } else {
+          this.hooks.openPalette?.('workspace', { query: arg });
+        }
+      })
+      .catch(() => {
+        this.hooks.openPalette?.('workspace', { query: arg });
+      });
   }
 }

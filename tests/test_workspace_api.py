@@ -1638,3 +1638,140 @@ async def test_attachment_download_has_nosniff_and_sandbox_csp(
             == "sandbox; default-src 'none'"
         )
         assert r.headers["content-disposition"].startswith("attachment")
+
+
+# ------------------------------------------------- SEARCH & BIND
+
+
+async def test_search_workspaces_matches_and_skips_hidden_deps(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    (ws / "alpha-app" / "node_modules" / "alpha-dep").mkdir(parents=True)
+    (ws / "alpha-app" / ".git").mkdir()
+    (ws / "alpha-app" / "pyproject.toml").write_text("[project]\n")
+    (ws / "beta-service").mkdir()
+    (ws / "beta-service" / "package.json").write_text("{}\n")
+    (ws / "notes").mkdir()
+    (ws / "groups" / "team" / "alpha-lib").mkdir(parents=True)
+    (ws / ".hidden" / "alpha-secret").mkdir(parents=True)
+    (ws / ".ssh").mkdir()
+    (ws / ".venv" / "alpha-venv").mkdir(parents=True)
+    outside = tmp_path / "outside_alpha"
+    outside.mkdir()
+    (ws / "alpha-link").symlink_to(outside, target_is_directory=True)
+
+    async with _ws_env(tmp_path, roots=(ws,)) as (anon, authed, _, _):
+        assert (
+            await anon.get("/api/workspaces/search?q=alpha")
+        ).status_code == 401
+
+        r = await authed.get("/api/workspaces/search?q=ALPHA")
+        assert r.status_code == 200
+        data = r.json()
+        paths = [it["path"] for it in data["results"]]
+        assert paths[0] == "alpha-app"
+        assert "groups/team/alpha-lib" in paths
+        assert all(
+            "node_modules" not in p
+            and ".hidden" not in p
+            and ".git" not in p
+            and ".venv" not in p
+            and ".ssh" not in p
+            and "alpha-link" not in p
+            for p in paths
+        )
+        first = data["results"][0]
+        assert first == {
+            "path": "alpha-app",
+            "name": "alpha-app",
+            "is_project": True,
+        }
+
+        r0 = await authed.get("/api/workspaces/search")
+        assert r0.status_code == 200
+        top = {it["path"]: it["is_project"] for it in r0.json()["results"]}
+        assert top["alpha-app"] is True
+        assert top["beta-service"] is True
+        assert top["notes"] is False
+        assert "groups" in top
+
+
+async def test_search_workspaces_respects_scan_and_result_limits(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for i in range(40):
+        (ws / f"proj-{i:02d}").mkdir()
+    async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, _, _):
+        r = await authed.get("/api/workspaces/search?q=proj")
+        assert r.status_code == 200
+        data = r.json()
+        assert len(data["results"]) == 30
+        assert data["truncated"] is True
+
+
+async def test_put_workspace_bind_clear_and_reject_escape(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    (ws / "alpha-app").mkdir(parents=True)
+    _init_repo(ws / "alpha-app")
+    (ws / "beta-service").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (ws / "evil-link").symlink_to(outside, target_is_directory=True)
+
+    async with _ws_env(tmp_path, roots=(ws,)) as (anon, authed, ledger, _):
+        url = "/api/threads/web:bind/workspace"
+        assert (
+            await anon.put(url, json={"workspace": "alpha-app"})
+        ).status_code == 401
+
+        r = await authed.put(url, json={"workspace": "alpha-app"})
+        assert r.status_code == 200
+        meta = r.json()
+        assert meta["available"] is True
+        assert meta["workspace"] == "alpha-app"
+        assert meta["followed"] is False
+        assert meta["git"]["is_repo"] is True
+        th = await ledger.get_thread("web:bind")
+        assert th is not None
+        assert th.workspace == "alpha-app"
+        assert th.source == "web"
+
+        r_abs = await authed.put(
+            url, json={"workspace": str(ws / "beta-service")}
+        )
+        assert r_abs.status_code == 200
+        assert r_abs.json()["workspace"] == "beta-service"
+        th = await ledger.get_thread("web:bind")
+        assert th is not None and th.workspace == "beta-service"
+
+        for bad, reason in (
+            ("../outside", "workspace_outside_roots"),
+            (str(outside), "workspace_outside_roots"),
+            ("evil-link", "workspace_missing"),
+            ("missing-repo", "workspace_missing"),
+        ):
+            rb = await authed.put(url, json={"workspace": bad})
+            assert rb.status_code == 400, bad
+            assert rb.json()["reason"] == reason
+        th = await ledger.get_thread("web:bind")
+        assert th is not None and th.workspace == "beta-service"
+
+        assert (
+            await authed.put(url, json={"workspace": 123})
+        ).status_code == 400
+        assert (
+            await authed.put(url, content="{bad json")
+        ).status_code == 400
+
+        rc = await authed.put(url, json={"workspace": ""})
+        assert rc.status_code == 200
+        cleared = rc.json()
+        assert cleared["available"] is False
+        assert cleared["reason"] == "workspace_not_set"
+        th = await ledger.get_thread("web:bind")
+        assert th is not None and not th.workspace

@@ -4552,19 +4552,23 @@ class NikaLedger:
     async def set_thread_workspace(
         self, thread_key: str, workspace: str
     ) -> None:
-        """Persist the active workspace label for one thread."""
+        """Persist (or clear with ``""``) the workspace label for one thread."""
         cleaned = workspace.strip()
-        if not cleaned:
-            raise ValueError("workspace must be non-empty")
+        prefix = thread_key.split(":", 1)[0].strip()
+        source = (
+            normalize_source(prefix)
+            if prefix and prefix != thread_key
+            else "feishu"
+        )
 
         def _upd(conn: sqlite3.Connection) -> None:
             now = utc_now()
             conn.execute(
                 "INSERT INTO threads(thread_key, source, workspace, updated_at) "
-                "VALUES (?, 'feishu', ?, ?) "
+                "VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(thread_key) DO UPDATE SET "
                 "workspace = excluded.workspace, updated_at = excluded.updated_at",
-                (thread_key, cleaned, now),
+                (thread_key, source, cleaned or None, now),
             )
 
         await self._run_write(_upd)

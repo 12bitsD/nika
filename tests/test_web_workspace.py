@@ -753,3 +753,161 @@ def test_app_escape_layering_cmd_p_gate_and_mobile_drawer_cleanup() -> None:
     assert out["cmdPOnMobilePage"] is False, out
     assert out["feedInertAfterMobileSwitch"] is False, out
     assert out["mobileClosedDrawer"] is True, out
+
+
+def test_palette_workspace_mode_search_bind_and_auto_follow() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        "const overlay = new FakeEl();\n"
+        "const input = new FakeEl();\n"
+        "const list = new FakeEl();\n"
+        "overlay.classList.add('hidden');\n"
+        "const queries = [];\n"
+        "const binds = [];\n"
+        "const pal = new CommandPalette(fakeDoc, { overlay, input, list }, {\n"
+        "  searchWorkspaces: async (q) => {\n"
+        "    queries.push(q);\n"
+        "    const all = [\n"
+        "      { path: 'demo', name: 'demo', is_project: true },\n"
+        "      { path: 'notes/sub', name: 'sub', is_project: false },\n"
+        "    ];\n"
+        "    return { available: true, results: q ? all.filter((r) => r.path.includes(q)) : all };\n"
+        "  },\n"
+        "  bindWorkspace: (p) => { binds.push(p); },\n"
+        "  commands: () => [], sessionItems: () => [], refreshThreads: () => {},\n"
+        "});\n"
+        "pal.open('workspace');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const initialLabels = pal.items.map((i) => i.label);\n"
+        "const initialIndex = pal.index;\n"
+        "await pal.searchWorkspaces('demo');\n"
+        "const filtered = pal.items.map((i) => i.label);\n"
+        "pal.handleKey({ key: 'Enter', preventDefault() {}, stopPropagation() {} });\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const closedAfterPick = !pal.isOpen();\n"
+        "pal.open('workspace', { query: 'notes' });\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const seeded = { value: input.value, labels: pal.items.map((i) => i.label) };\n"
+        "pal.items[0].run();\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "process.stdout.write(JSON.stringify({ queries, initialLabels, initialIndex, filtered, binds, closedAfterPick, seeded }));"
+    )
+    assert out["queries"][0] == ""
+    assert "notes" in out["queries"]
+    assert out["initialLabels"][0] == "自动跟随（清除显式绑定）"
+    assert out["initialLabels"][1] == "demo"
+    assert out["initialIndex"] == 1
+    assert out["filtered"] == ["自动跟随（清除显式绑定）", "demo"]
+    assert out["binds"] == ["demo", ""]
+    assert out["closedAfterPick"] is True
+    assert out["seeded"]["value"] == "notes"
+    assert "notes/sub" in out["seeded"]["labels"]
+
+
+def test_slash_ws_opens_palette_and_binds_via_backend() -> None:
+    out = _run_node(
+        f"import {{ SlashCommandRouter }} from '{_STATIC}slash_commands.js';\n"
+        "const events = [];\n"
+        "const composer = {\n"
+        "  setWorkspace: (v) => events.push('local:' + v),\n"
+        "  focusWorkspace: () => events.push('focusWs'),\n"
+        "};\n"
+        "const router = new SlashCommandRouter(composer, {\n"
+        "  openPalette: (mode, opts) => events.push({ mode, query: opts?.query ?? null }),\n"
+        "  tryBindWorkspace: async (arg) => { events.push('try:' + arg); return arg === 'demo'; },\n"
+        "  bindWorkspace: async (arg) => { events.push('bind:' + arg); },\n"
+        "  notify: (m) => events.push('notify:' + m),\n"
+        "  slashCommands: () => [],\n"
+        "});\n"
+        "const r1 = router.execute('/ws');\n"
+        "const r2 = router.execute('/ws demo');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const r3 = router.execute('/ws schoolwiki');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const r4 = router.execute('/ws auto');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "process.stdout.write(JSON.stringify({ r1, r2, r3, r4, events }));"
+    )
+    assert [out["r1"], out["r2"], out["r3"], out["r4"]] == ["handled"] * 4
+    ev = out["events"]
+    assert not any(isinstance(e, str) and e.startswith("local:") for e in ev)
+    assert {"mode": "workspace", "query": None} in ev
+    assert "try:demo" in ev
+    assert "notify:ws → demo" in ev
+    assert {"mode": "workspace", "query": "schoolwiki"} in ev
+    assert "bind:" in ev
+
+
+def test_workspace_drawer_probes_meta_when_unbound_and_recovers() -> None:
+    out = _run_node(
+        f"import {{ WorkspaceDrawerController }} from '{_STATIC}workspace_drawer.js';\n"
+        "fakeDoc.getElementById('wsDrawer');\n"
+        "fakeDoc.getElementById('wsRollbackOverlay').classList.add('hidden');\n"
+        "let bound = false;\n"
+        "const metaCalls = [];\n"
+        "const api = {\n"
+        "  threadKey: 'web:t1', setThread() {}, invalidate() { metaCalls.push('invalidate'); },\n"
+        "  meta: async (opt = {}) => {\n"
+        "    metaCalls.push(Boolean(opt.refresh));\n"
+        "    return bound\n"
+        "      ? { available: true, followed: true, workspace: 'demo', root_name: 'demo', active_dir: '', git: { is_repo: true } }\n"
+        "      : { available: false, reason: 'workspace_not_set' };\n"
+        "  },\n"
+        "  tree: async () => ({ entries: [{ name: 'a.py', path: 'a.py', kind: 'file' }] }),\n"
+        "  gitStatus: async () => ({ available: true, is_repo: true, files: [] }),\n"
+        "  touched: async () => ({ files: [] }),\n"
+        "  gitLog: async () => ({ commits: [] }),\n"
+        "};\n"
+        "const followed = [];\n"
+        "const composer = { workspace: '', setWorkspace() {}, setFollowedWorkspace: (n) => followed.push(n) };\n"
+        "const drawer = new WorkspaceDrawerController(fakeDoc, { innerWidth: 1280 }, { api, composer });\n"
+        "drawer.setThread('web:t1');\n"
+        "drawer._ensureMeta();\n"
+        "await new Promise((r) => setTimeout(r, 10));\n"
+        "const before = { avail: drawer._wsAvailable, previewBtnHidden: fakeDoc.getElementById('wsPreviewBindBtn').classList.contains('hidden') };\n"
+        "bound = true;\n"
+        "drawer.onStepTools({ step: 1, tools: [{ name: 'write', done: true, ws: { op: 'write', path: 'demo/a.py' } }] }, {});\n"
+        "drawer.onTurnSettled();\n"
+        "await new Promise((r) => setTimeout(r, 30));\n"
+        "const after = { avail: drawer._wsAvailable, hasWorkspace: drawer.hasWorkspace(), previewBtnHidden: fakeDoc.getElementById('wsPreviewBindBtn').classList.contains('hidden') };\n"
+        "drawer.resetForLogout();\n"
+        "process.stdout.write(JSON.stringify({ before, after, metaCalls, followed }));"
+    )
+    assert out["before"] == {"avail": False, "previewBtnHidden": False}
+    assert out["after"] == {"avail": True, "hasWorkspace": True, "previewBtnHidden": True}
+    assert True in out["metaCalls"]
+    assert out["followed"] == ["", "demo"]
+
+
+def test_file_tree_and_changes_empty_state_offer_workspace_picker() -> None:
+    out = _run_node(
+        _TREE_SHIM +
+        f"import {{ FileTreeController }} from '{_STATIC}file_tree.js';\n"
+        f"import {{ ChangesPanelController }} from '{_STATIC}changes_panel.js';\n"
+        "let clicks = 0;\n"
+        "const onBindWorkspace = () => { clicks += 1; };\n"
+        "const api = {\n"
+        "  meta: async () => ({ available: false, reason: 'workspace_not_set' }),\n"
+        "  gitStatus: async () => ({ available: false, reason: 'workspace_not_set' }),\n"
+        "  touched: async () => ({ files: [] }),\n"
+        "  gitLog: async () => ({ commits: [] }),\n"
+        "};\n"
+        "const ftRoot = new FakeEl();\n"
+        "const ft = new FileTreeController(fakeDoc, ftRoot, { api, onBindWorkspace });\n"
+        "await ft.loadRoot();\n"
+        "const chgRoot = new FakeEl();\n"
+        "const chg = new ChangesPanelController(fakeDoc, chgRoot, { api, onBindWorkspace });\n"
+        "await chg.refresh();\n"
+        "const ftBtns = collectByAttr(ftRoot, 'data-ft-bind-ws');\n"
+        "const chgBtns = collectByAttr(chgRoot, 'data-chg-bind-ws');\n"
+        "const ftText = ftRoot.textContent;\n"
+        "const chgText = chgRoot.textContent;\n"
+        "ftRoot.listeners.click({ target: { closest: (s) => s === '[data-ft-bind-ws]' ? ftBtns[0] : null } });\n"
+        "chgRoot.listeners.click({ target: { closest: (s) => s === '[data-chg-bind-ws]' ? chgBtns[0] : null } });\n"
+        "process.stdout.write(JSON.stringify({ ftBtns: ftBtns.length, chgBtns: chgBtns.length, ftText, chgText, clicks }));"
+    )
+    assert out["ftBtns"] == 1
+    assert out["chgBtns"] == 1
+    assert "搜索文件夹" in out["ftText"]
+    assert "搜索文件夹" in out["chgText"]
+    assert out["clicks"] == 2

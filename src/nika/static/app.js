@@ -275,7 +275,15 @@ class NikaApp {
         this.executionMode = mode;
         this.syncModeChip();
       },
-      onThreadChanged: (tk) => this.wsDrawer?.setThread(tk),
+      onThreadChanged: (tk) => {
+        const row = this.model?.byKey?.get?.(tk);
+        const bound = typeof row?.workspace === 'string' ? row.workspace : '';
+        if (this.composer?.workspace !== bound) {
+          this.composer?.setWorkspace?.(bound);
+        }
+        this.composer?.setFollowedWorkspace?.('');
+        this.wsDrawer?.setThread(tk);
+      },
       onHistory: (data) => this.queueBar?.applyHistory(data),
       onEvent: (ev) => this.queueBar?.onEvent(ev),
       onThreadWillOpen: (tk) => this.findBar?.onThreadChange(tk),
@@ -664,8 +672,54 @@ class NikaApp {
     }
   }
 
-  focusWorkspace() {
-    this.composer.focusWorkspace(this.isMobile());
+  focusWorkspace(query = '') {
+    if (this.isMobile()) {
+      this.setMobilePage('chat');
+    }
+    this.composer?.mention?.hide();
+    this.palette?.open('workspace', { query });
+    this.syncInert?.();
+  }
+
+  async bindWorkspace(path, { silent = false } = {}) {
+    const tk = this.nav?.curThread || '';
+    if (!tk) {
+      if (!silent) {
+        this.feed?.appendSystem?.('请先选择或创建一个会话');
+      }
+      return false;
+    }
+    this.wsApi.setThread(tk);
+    const res = await this.wsApi.setWorkspace(path, { threadKey: tk });
+    if (!res.ok) {
+      if (!silent) {
+        const reason = res.data?.reason || res.data?.error || String(res.status);
+        this.feed?.appendSystem?.('工作区不可用: ' + reason);
+      }
+      return false;
+    }
+    const meta = res.data || {};
+    const followed = Boolean(meta.followed);
+    const bound = followed ? '' : String(meta.workspace ?? path ?? '');
+    const changed = this.composer.workspace !== bound;
+    this.composer.setWorkspace(bound);
+    this.composer.setFollowedWorkspace?.(followed ? meta.workspace || '' : '');
+    const row = this.model?.byKey?.get?.(tk);
+    if (row) {
+      row.workspace = bound || null;
+    }
+    this.wsDrawer?.applyWorkspaceMeta?.(meta, { reload: !changed });
+    if (!changed) {
+      this.wsDrawer?.onWorkspaceChanged?.();
+    }
+    if (!silent) {
+      this.feed?.appendSystem?.(bound ? 'ws → ' + bound : 'ws → 自动跟随');
+    }
+    return true;
+  }
+
+  async tryBindWorkspace(arg) {
+    return this.bindWorkspace(arg, { silent: true });
   }
 
   showHelp() {
