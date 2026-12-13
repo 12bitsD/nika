@@ -185,6 +185,7 @@ async def test_dynamic_peer_enums_and_custom_specialist_dispatch(
             {"specialist": "frontend", "message": "build a button"},
         )
         assert not ok.is_error, ok.content
+        await asyncio.wait_for(sched.drain(), timeout=10)
         assert any(
             "custom UI specialist" in sp for sp in provider.system_prompts
         )

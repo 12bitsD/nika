@@ -21,6 +21,7 @@ from nextloop import (
     SurfaceOp,
 )
 from support import build_ledger_store
+from support.wait import wait_until
 
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
 from nika.db import NikaLedger
@@ -182,7 +183,7 @@ async def test_t3_barrier_preemption_and_seq_ordering(
                     step=2,
                 )
             )
-            received = []
+            received: list[Any] = []
             t0 = loop.time()
             while len(received) < 11:
                 remaining = 0.05 - (loop.time() - t0)
@@ -580,6 +581,20 @@ async def test_t4b_flush_cancel_drainer_zero_unfinished_and_no_deadlock(
         tmp_path, with_store=True, db_name="cancel_drain.db"
     )
     try:
+        gate = asyncio.Event()
+        entered = asyncio.Event()
+        orig_emit = bridge._emit_batch_safely
+        emits = 0
+
+        async def _gated_emit(batch: Any) -> None:
+            nonlocal emits
+            emits += 1
+            if emits == 2:
+                entered.set()
+                await gate.wait()
+            await orig_emit(batch)
+
+        bridge._emit_batch_safely = _gated_emit  # type: ignore[method-assign]
         async with bus.subscribe(task.thread_key) as sub:
             bridge.publish(
                 _preview(
@@ -599,13 +614,13 @@ async def test_t4b_flush_cancel_drainer_zero_unfinished_and_no_deadlock(
                         delta={"channel": "content", "delta": f"tail-{i} "},
                     )
                 )
-            # Let drainer pop the 5 deltas and park inside the 50ms window.
-            await asyncio.sleep(0.01)
+            # Let drainer pop the 5 deltas and park inside bus.emit.
+            await asyncio.wait_for(entered.wait(), timeout=1.0)
             assert bridge._drainer is not None
             assert not bridge._drainer.done()
 
             flush_task = asyncio.create_task(bridge.flush())
-            await asyncio.sleep(0)
+            await wait_until(lambda: bridge._closed, timeout_sec=2.0)
             flush_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.wait_for(flush_task, timeout=0.5)

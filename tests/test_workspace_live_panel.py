@@ -61,7 +61,7 @@ async def _live_client(
         write_auth_hash(tmp_path / "auth_live.json", "pass-123")
     )
     deps = HttpDaemonDeps(
-        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),
+        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),  # type: ignore[arg-type]
         auth=auth,
         ledger=ledger,
         workspace_roots=roots,
@@ -495,7 +495,7 @@ async def test_ws_hint_redacts_secret_paths_and_drops_redacted(
         )
         for i, p in enumerate(secret_paths)
     ]
-    formatted = _format_step_tools(items)
+    formatted = _format_step_tools(items)  # type: ignore[arg-type]
     for entry in formatted:
         assert "ws" not in entry, entry
 
@@ -763,7 +763,7 @@ async def test_session_events_scan_scoped_to_card_turns(
                 )
             )
             await ls.ledger._run_write(
-                lambda conn, task_id=t.task_id: conn.execute(
+                lambda conn, task_id=t.task_id: conn.execute(  # type: ignore[misc]
                     "UPDATE tasks SET session_id = ? WHERE task_id = ?",
                     ("sess_shared", task_id),
                 )
@@ -927,7 +927,7 @@ async def test_shared_session_origin_call_id_and_unowned_turn_isolation(
                 )
             )
             await ls.ledger._run_write(
-                lambda conn, task_id=t.task_id: conn.execute(
+                lambda conn, task_id=t.task_id: conn.execute(  # type: ignore[misc]
                     "UPDATE tasks SET session_id = ? WHERE task_id = ?",
                     ("sess_shared_c", task_id),
                 )

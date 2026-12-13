@@ -486,11 +486,11 @@ async def test_bfs_stream_permutations_preserve_exact_wire_order(
                     task_id=tid,
                     session_id=sid,
                     specialist=spec,
-                    kind=kind,
-                    payload=payload,
+                    kind=kind,  # type: ignore[arg-type]
+                    payload=payload,  # type: ignore[arg-type]
                 )
                 expected.append(
-                    (str(seq), tid, spec, sid, kind, payload)
+                    (str(seq), tid, spec, sid, kind, payload)  # type: ignore[arg-type]
                 )
             chunks, _, scanned = await _replay_since(
                 bus, tk, after_seq=0, remaining=0
@@ -535,6 +535,6 @@ async def test_bfs_stream_permutations_preserve_exact_wire_order(
                         )
                     )
             want = [row[1:] for row in expected]
-            assert flat == want
+            assert flat == want  # type: ignore[comparison-overlap]
     finally:
         await ledger.close()

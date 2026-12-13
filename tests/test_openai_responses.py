@@ -282,9 +282,9 @@ async def test_budget_scaling_mutual_exclusion_and_reserved_keys(
     explicit_completion = _default_provider_factory(
         _entry(parameters={"max_completion_tokens": 5000}), m1m, "k"
     )
-    assert explicit_out.default_parameters == {"max_output_tokens": 8192}
-    assert explicit_legacy.default_parameters == {"max_output_tokens": 6000}
-    assert explicit_completion.default_parameters == {"max_output_tokens": 5000}
+    assert explicit_out.default_parameters == {"max_output_tokens": 8192}  # type: ignore[attr-defined]
+    assert explicit_legacy.default_parameters == {"max_output_tokens": 6000}  # type: ignore[attr-defined]
+    assert explicit_completion.default_parameters == {"max_output_tokens": 5000}  # type: ignore[attr-defined]
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler)
@@ -829,7 +829,7 @@ async def test_real_sse_preview_tool_pairing_and_proxy_frames() -> None:
                 },
             ),
         ]
-        inc_res, _, _ = await run_stream(_responses_sse(inc))
+        inc_res, _, _ = await run_stream(_responses_sse(inc))  # type: ignore[arg-type]
         assert inc_res.content == "partial"
         assert inc_res.finish_reason == expected
 

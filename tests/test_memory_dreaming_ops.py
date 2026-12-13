@@ -1572,7 +1572,7 @@ def test_memory_index_normalizes_multiline_facts(tmp_path: Path) -> None:
     assert "- line1 line2" in lines
     assert "- cr1 cr2" in lines
     dreaming_module._update_memory_index(
-        tmp_path, (f"extra {index}" for index in range(260)), rejected
+        tmp_path, [f"extra {index}" for index in range(260)], rejected
     )
     capped = tmp_path.joinpath("MEMORY.md").read_text(encoding="utf-8")
     assert len(capped.splitlines()) <= 200
@@ -1765,7 +1765,7 @@ async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
         assert deps.specialist_mcp_configs is not None
         assert deps.specialist_mcp_configs["main"][0].namespace == "demo"
         async with httpx.AsyncClient(
-            base_url=f"http://127.0.0.1:{ports[0]}", timeout=5.0
+            base_url=f"http://127.0.0.1:{ports[0]}", timeout=5.0, trust_env=False
         ) as http:
             login = await http.post(
                 "/auth/login", json={"password": "serve-pass-123"}

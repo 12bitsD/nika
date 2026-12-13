@@ -19,6 +19,9 @@ dependencies = [
   "uvicorn[standard]>=0.32,<1",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff", "mypy"]
+
 [project.urls]
 Homepage = "https://github.com/12bitsD/nika"
 Repository = "https://github.com/12bitsD/nika"
@@ -58,5 +61,35 @@ ignore = ["E501", "SIM102", "SIM114"]
 [tool.mypy]
 python_version = "3.11"
 strict = true
-mypy_path = "src"
+mypy_path = ["src", "tests"]
+explicit_package_bases = true
 cache_dir = ".local/cache/mypy"
+
+[[tool.mypy.overrides]]
+module = ["lark_oapi.*"]
+ignore_missing_imports = true
+
+# Test suites use duck-typed doubles (SimpleNamespace, monkeypatched methods)
+# and partial helper annotations; production src/ and scripts/ stay fully strict.
+[[tool.mypy.overrides]]
+module = ["*.*"]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_any_generics = false
+warn_unused_ignores = false
+no_implicit_reexport = false
+
+[[tool.mypy.overrides]]
+module = [
+    "nika",
+    "nika.*",
+    "scripts",
+    "scripts.*",
+    "bench_fork",
+    "check_hygiene",
+    "eval",
+    "eval_rsi",
+    "eval_tool_disclosure",
+    "migrate_memory",
+]
+strict = true

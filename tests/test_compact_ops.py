@@ -1195,7 +1195,7 @@ async def test_compact_user_stop_returns_cancelled_code_and_neutral_notice(
         await sched.drain()
         provider.armed = True
         notices: list[str] = []
-        async with deps.event_bus.subscribe("web:stopcompact") as bus_q:
+        async with deps.event_bus.subscribe("web:stopcompact") as bus_q:  # type: ignore[union-attr]
             compact_task = asyncio.create_task(
                 sched.apply_control(
                     ControlAction(

@@ -172,6 +172,10 @@ class _m1_RecordingHttpScheduler:
         self.envelopes.append(envelope)
         return "task-recorded"
 
+    async def run_btw_once(self, *, thread_key: str, question: str) -> str:
+        del thread_key, question
+        return ""
+
     async def ingest_with_outcome(
         self, envelope: IngressEnvelope
     ) -> IngestOutcome:

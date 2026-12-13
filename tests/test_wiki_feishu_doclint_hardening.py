@@ -132,7 +132,9 @@ def test_wiki_revert_blocks_symlink_and_preserves_active_revert(
     _init_git_repo(repo)
 
     # Commit adding a git symlink (mode 120000)
-    (repo / "link.md").symlink_to("/etc/hosts")
+    outside = tmp_path / "outside_hosts.txt"
+    outside.write_text("outside\n", encoding="utf-8")
+    (repo / "link.md").symlink_to(outside)
     subprocess.run(["git", "add", "link.md"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "add link"], cwd=repo, check=True)
     link_sha = subprocess.check_output(

@@ -43,7 +43,6 @@ from .contracts import (
     TaskKind,
     TaskStatus,
 )
-from .db import _row_to_output, _row_to_thread
 from .dispatch_view import (
     _AGENT_QUEUE_LIMIT,
     _BOARD_QUEUE_LIMIT,
@@ -54,7 +53,7 @@ from .dispatch_view import (
     recover_dispatch_brief,
 )
 from .error_view import redact_display_text
-from .events import _clip
+from .events import _SSE_REPLAY_PAGE_SIZE, _clip
 from .fork_ops import (
     _ATT_ID_RE,
     _MAX_IDEMPOTENCY_KEY_CHARS,
@@ -79,7 +78,6 @@ from .http_errors import (
 )
 from .http_model_api import _resolve_model_router
 from .http_sse import (
-    _SSE_REPLAY_PAGE_SIZE,
     _event_wire_dict,
     _global_sse_event_stream,
     _parse_after_seq,
@@ -87,6 +85,8 @@ from .http_sse import (
 )
 from .ledger_records import (
     ThreadActivity,
+    _row_to_output,
+    _row_to_thread,
     auto_title_from_prompt,
     display_thread_title,
     task_prompt_preview,
@@ -891,10 +891,11 @@ class ClientThreadApi:
         turn_limit: int,
         before_turn: str,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, bool]:
-        assert self._deps.ledger is not None
-        _, win = await self._deps.ledger.read_snapshot_locked(
+        ledger = self._deps.ledger
+        assert ledger is not None
+        _, win = await ledger.read_snapshot_locked(
             lambda conn, _seq: self._read_turn_window_sync(
-                self._deps.ledger,
+                ledger,
                 conn,
                 tk,
                 tasks,

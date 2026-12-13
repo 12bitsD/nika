@@ -9,6 +9,7 @@ import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from shlex import quote as _sh_quote
 from typing import Any
 
 import pytest
@@ -409,6 +410,14 @@ async def test_comm_harness_separates_agent_and_user_turns(
             cancel: object,
         ) -> ModelResponse:
             del attempt, cancel
+            if any(
+                m.role == "user"
+                and "[RuntimeContext: role=main " in (m.content or "")
+                for m in request.messages[:3]
+            ):
+                # Synthetic bench main caller: peer replies wake it via queue;
+                # main must end immediately instead of looping on report_task.
+                return ModelResponse(content="ok", finish_reason=FinishReason.STOP)
             last = request.messages[-1].content or ""
             if "from: 牢大" in last:
                 return ModelResponse(
@@ -523,7 +532,7 @@ def test_real_repo_bench_fail_closed_and_silent_regressions(
     repo05, _ = reports["RREAL_05"]
     host_ok = run_cmd_probe(
         "host_baseline",
-        "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_host_execution.py",
+        f"PYTHONPATH=src {_sh_quote(sys.executable)} -m pytest -q tests/test_host_execution.py",
         repo05,
     )
     assert host_ok.passed, host_ok.detail

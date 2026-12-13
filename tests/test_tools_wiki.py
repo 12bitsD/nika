@@ -1073,7 +1073,7 @@ async def test_workspace_bash_strips_secrets_and_kills_process_group(
     ws.mkdir()
     runtime = NikaToolRuntime()
     fake_env = {
-        "PATH": "/usr/bin:/bin",
+        "PATH": os.environ.get("PATH", os.defpath),
         "SAFE_KEY": "ok_visible",
         "NIKA_API_KEY": "secret_1",
         "FEISHU_APP_SECRET": "secret_2",

@@ -169,7 +169,7 @@ def _register_full_readonly_stack(
     register_workspace_tools(
         runtime,
         WorkspaceMount(roots=(ws,), scratch_roots=(scratch,)),
-        base_env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        base_env={"PATH": os.environ.get("PATH", os.defpath)},
     )
     register_wiki_tools(
         runtime,
@@ -432,7 +432,7 @@ async def test_btw_git_show_textconv_and_index_write_blocked(
         encoding="utf-8",
     )
     limit = _BashLimit(cancel=asyncio.Event(), timeout=10.0)
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path)}
+    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(tmp_path)}
 
     idx = ws / ".git" / "index"
     old_mtime = os.stat(idx).st_mtime_ns - 5_000_000_000
@@ -1008,7 +1008,7 @@ async def test_btw_readonly_recursive_symlink_follow_flags_denied(
         res = await run_plan_readonly_command(
             cmd,
             ws,
-            {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            {"PATH": os.environ.get("PATH", os.defpath)},
             _BashLimit(cancel=asyncio.Event(), timeout=5.0),
             allowed_roots=(ws,),
         )
@@ -1185,7 +1185,7 @@ async def test_btw_find_predicate_abbreviation_and_fprint0_denied(
     ):
         assert classify_plan_bash(cmd)[0] is True, cmd
 
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    env = {"PATH": os.environ.get("PATH", os.defpath)}
     for cmd in ("find . -del", "find . -fprint0 out.bin", "find . -fol"):
         out = await run_plan_readonly_command(
             cmd,
@@ -1241,7 +1241,7 @@ async def test_btw_gnu_long_option_abbreviation_and_du_symlink_denied(
     ):
         assert classify_plan_bash(cmd)[0] is True, cmd
 
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    env = {"PATH": os.environ.get("PATH", os.defpath)}
     for cmd in (
         "du -L .",
         "du --dere .",
@@ -1266,7 +1266,7 @@ async def test_btw_git_parent_repo_escape_denied(tmp_path: Path) -> None:
         {"parent_secret.txt": "TOPSECRET_PARENT\n", "sub/ok.txt": "OK\n"},
     )
     sub = parent / "sub"
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    env = {"PATH": os.environ.get("PATH", os.defpath)}
     limit = _BashLimit(cancel=asyncio.Event(), timeout=5.0)
 
     for cmd in (
@@ -1348,7 +1348,7 @@ async def test_btw_git_bare_repo_keeps_bare_semantics(
         ["git", "clone", "-q", "--bare", str(seed), str(bare)],
         check=True,
     )
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    env = {"PATH": os.environ.get("PATH", os.defpath)}
     limit = _BashLimit(cancel=asyncio.Event(), timeout=5.0)
 
     is_bare = await run_plan_readonly_command(
@@ -1398,7 +1398,7 @@ async def test_btw_minimal_plan_env_blocks_ripgrep_config_and_lazy_fetch(
     rg_conf.write_text("--follow\n", encoding="utf-8")
 
     env_in = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(tmp_path),
         "RIPGREP_CONFIG_PATH": str(rg_conf),
     }
@@ -1556,10 +1556,12 @@ async def test_btw_bare_dollar_guard_blocks_home_and_ifs(
             res = await run_plan_readonly_command(
                 cmd,
                 ws,
-                {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                {"PATH": os.environ.get("PATH", os.defpath),
                  "HOME": str(fake_home)},
                 _BashLimit(cancel=asyncio.Event(), timeout=5.0),
             )
+            assert isinstance(res, Completed)
+            assert isinstance(res, Completed)
             assert res.is_error is True, cmd
             assert "secret-npm-token" not in res.content
 
@@ -1583,10 +1585,12 @@ async def test_btw_bare_dollar_guard_blocks_home_and_ifs(
         lit_out = await run_plan_readonly_command(
             "grep '$HOME' ok.txt",
             ws,
-            {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            {"PATH": os.environ.get("PATH", os.defpath),
              "HOME": str(fake_home)},
             _BashLimit(cancel=asyncio.Event(), timeout=5.0),
         )
+        assert isinstance(lit_out, Completed)
+        assert isinstance(lit_out, Completed)
         assert not lit_out.is_error
         assert "$HOME literal" in lit_out.content
     finally:
