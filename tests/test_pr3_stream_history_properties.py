@@ -17,7 +17,7 @@ from nika.events import (
     OutputEventBus,
     _compact_tool_arg_items,
 )
-from nika.history_view import select_turn_window, select_turn_window_sql
+from nika.history_view import paginate_turn_window_sql, select_turn_window
 from nika.http_sse import _iter_replay_since, _replay_since, _ReplayCursor
 
 
@@ -190,14 +190,14 @@ async def _compare_page(
             )
         )
         return (
-            select_turn_window_sql(
+            paginate_turn_window_sql(
                 conn, tk, turn_limit=limit, before_turn=cursor
             ),
             select_turn_window(py_tasks, turn_limit=limit, before_turn=cursor),
         )
 
     _, (win, all_py) = await ledger.read_snapshot_locked(_read_pair)
-    kept, _total, has_more = win
+    kept, _total, has_more = win.kept, win.total, win.has_more
     py_kept, _pt, py_more = all_py
     ids = [t.task_id for t in kept]
     assert ids == [t.task_id for t in py_kept]

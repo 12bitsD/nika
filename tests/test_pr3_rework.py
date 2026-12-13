@@ -1,0 +1,503 @@
+"""PR3 rework regressions: paced tool-arg coalescing, 57-turn gapless paging,
+legacy non-object payload contract, and cycle-distinct Bits baseline."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import runpy
+import sqlite3
+import unittest.mock
+from collections.abc import Callable
+from functools import partial
+from pathlib import Path
+from typing import Any, cast
+
+import httpx
+from nextloop import PreviewEvent, PreviewKind
+from starlette.requests import Request
+
+from nika.auth import SingleUserAuth
+from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+from nika.db import NikaLedger
+from nika.events import OutputEventBus, UnifiedPreviewBridge
+from nika.feishu import FeishuAdapter
+from nika.http_app import HttpDaemonDeps, create_http_app
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class _FakeClock:
+    """Deterministic controllable loop clock for coalescing deadlines."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.real_loop = asyncio.get_running_loop()
+
+    def time(self) -> float:
+        return self.now
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.real_loop, name)
+
+    def advance(self, dt: float) -> None:
+        self.now += dt
+
+
+def _tool_event(task: Any, seq: int, args: str, name: str = "") -> PreviewEvent:
+    return PreviewEvent(
+        stream_id="s1",
+        seq=seq,
+        session_id=task.session_id,
+        turn=1,
+        step=1,
+        attempt=1,
+        kind=PreviewKind.DELTA,
+        delta={
+            "channel": "tool_call",
+            "index": 0,
+            "name_delta": name,
+            "arguments_delta": args,
+        },
+    )
+
+
+async def _run_clock_paced(
+    ledger: NikaLedger, bus: OutputEventBus, task: Any, pace_ms: int
+) -> tuple[list[int], list[Any]]:
+    bridge = UnifiedPreviewBridge(
+        bus=bus,
+        thread_key=task.thread_key,
+        task_id=task.task_id,
+        session_id=task.session_id,
+        specialist="coder",
+    )
+    clock = _FakeClock()
+    bridge._loop = clock  # type: ignore[assignment]
+    txs: list[int] = []
+
+    async def _spy(**kwargs: Any) -> Any:
+        txs.append(len(kwargs["items"]))
+        return []
+
+    async def _no_timer_wait(aw: Any, **_kw: Any) -> Any:
+        # _await_stream_more checks deadline - _loop.time() before each await;
+        # awaiting the queue directly lets the fake clock drive window expiry.
+        return await aw
+
+    async def _paced_publish() -> None:
+        for i in range(178):
+            bridge.publish(
+                _tool_event(task, i + 1, "x" * 12, "write" if i == 0 else "")
+            )
+            for _ in range(8):
+                await asyncio.sleep(0)
+            clock.advance(pace_ms / 1000.0)
+            await asyncio.sleep(0)
+
+    ledger.append_output_events_batch = _spy  # type: ignore[method-assign]
+    try:
+        with unittest.mock.patch("asyncio.wait_for", _no_timer_wait):
+            await asyncio.create_task(_paced_publish())
+            bridge._loop = clock.real_loop
+            await bridge.flush()
+    finally:
+        pass
+    rows = [
+        r
+        for r in await ledger.list_output_events(task.thread_key, limit=1000)
+        if r.kind == "step" and r.payload.get("channel") == "tool_call"
+    ]
+    return txs, rows
+
+
+async def test_paced_tool_arg_fragments_coalesce_under_controllable_clock(
+    tmp_path: Path,
+) -> None:
+    """178 12-byte fragments at 10ms and 25ms coalesce under a fake clock."""
+    ledger = NikaLedger(tmp_path / "paced.db")
+    bus = OutputEventBus(ledger)
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_p",
+                "web",
+                "web:paced",
+                "go",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        task = dec.task
+        for pace_ms, max_txs in ((10, 45), (25, 90)):
+            await ledger._run_write(
+                lambda c: c.execute("DELETE FROM output_events")
+            )
+            txs, _rows = await _run_clock_paced(ledger, bus, task, pace_ms)
+            assert len(txs) <= max_txs, f"pace={pace_ms}ms txs={len(txs)}"
+            assert len(txs) == sum(txs) < 178
+    finally:
+        await ledger.close()
+
+
+async def _run_real_paced(
+    ledger: NikaLedger, bus: OutputEventBus, task: Any, pace_ms: int
+) -> dict[str, int]:
+    bridge = UnifiedPreviewBridge(
+        bus=bus,
+        thread_key=task.thread_key,
+        task_id=task.task_id,
+        session_id=task.session_id,
+        specialist="coder",
+    )
+    txs: list[int] = []
+    real_rw = ledger._run_write
+
+    async def _counted(fn: Any) -> Any:
+        txs.append(1)
+        return await real_rw(fn)
+
+    ledger._run_write = _counted  # type: ignore[method-assign]
+    try:
+        for i in range(178):
+            bridge.publish(
+                _tool_event(task, i + 1, "x" * 12, "write" if i == 0 else "")
+            )
+            if pace_ms:
+                await asyncio.sleep(pace_ms / 1000.0)
+        await bridge.flush()
+    finally:
+        ledger._run_write = real_rw  # type: ignore[method-assign]
+    rows = await ledger.list_output_events(task.thread_key, limit=1000)
+    joined = "".join(
+        str(r.payload["args_delta"]) for r in rows if r.kind == "step"
+    )
+    assert joined == "x" * (12 * 178)
+    return {"txs": len(txs), "rows": len(rows)}
+
+
+async def test_paced_tool_arg_fragments_real_sqlite_10ms_and_25ms(
+    tmp_path: Path,
+) -> None:
+    """Real wall-clock paced arrival (burst / 10ms / 25ms) on real SQLite."""
+    ledger = NikaLedger(tmp_path / "paced_real.db")
+    bus = OutputEventBus(ledger)
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_pr", "web", "web:pr", "go", ReplyTarget(ReplyKind.WEB_ONLY)
+            )
+        )
+        assert dec.task is not None
+        table: dict[str, dict[str, int]] = {}
+        for pace_ms in (0, 10, 25):
+            await ledger._run_write(
+                lambda c: c.execute("DELETE FROM output_events")
+            )
+            table[f"{pace_ms}ms"] = await _run_real_paced(
+                ledger, bus, dec.task, pace_ms
+            )
+        print("PACED_TABLE " + json.dumps(table))
+        assert table["10ms"]["txs"] < 90, table
+        assert table["25ms"]["txs"] < 150, table
+        assert table["10ms"]["rows"] < 90, table
+    finally:
+        await ledger.close()
+
+
+def _app(ledger: NikaLedger, bus: OutputEventBus) -> Any:
+    sched = type("_S", (), {"_deps": type("_D", (), {"packs": {}})()})()
+    return create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(
+                scheduler=sched, allowlist=frozenset()
+            ),
+            pocket_adapter=None,
+            feishu_verification_token="",
+            auth=SingleUserAuth.from_plaintext("pw"),
+            ledger=ledger,
+            event_bus=bus,
+            model_router=None,
+        )
+    )
+
+
+async def test_57_turns_with_early_active_task_paginate_gaplessly(
+    tmp_path: Path,
+) -> None:
+    """57 turns with active turn #2 pinned at turns[0]: JS cursor must page
+    through all 57 turns without skipping any, including concurrent inserts."""
+    from support import STATIC_URI as _STATIC
+    from support import run_web_module as _run_node
+
+    ledger = NikaLedger(tmp_path / "p57.db")
+    bus = OutputEventBus(ledger)
+    tk = "web:p57"
+    try:
+        ids: list[str] = []
+        for i in range(57):
+            dec = await ledger.accept_ingress(
+                IngressEnvelope(
+                    f"ev57_{i}",
+                    "web",
+                    tk,
+                    f"q{i}",
+                    ReplyTarget(ReplyKind.WEB_ONLY),
+                    requested_specialist="coder" if i == 1 else "main",
+                )
+            )
+            assert dec.task is not None
+            ids.append(dec.task.task_id)
+            await ledger.append_output_events_batch(
+                thread_key=tk,
+                task_id=dec.task.task_id,
+                session_id=dec.task.session_id,
+                specialist="main",
+                items=[
+                    ("task_started", {"prompt": f"q{i}", "kind": "ingress"}),
+                    ("final", {"text": f"a{i}", "final_message_id": f"fm_{i}"}),
+                ],
+            )
+            if i != 1:
+                await ledger.settle_delivered(
+                    dec.task.task_id, f"fm_{i}", "done"
+                )
+            else:
+                await ledger.mark_task_running(dec.task.task_id)
+
+        app = _app(ledger, bus)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.post("/auth/login", json={"password": "pw"})
+            first = (await client.get(f"/api/threads/{tk}/history")).json()
+            first_ids = [t["task_id"] for t in first["turns"]]
+            assert first_ids[0] == ids[1], (
+                "active turn #2 stays pinned for display"
+            )
+            assert first.get("next_before_turn") == ids[17], first.get(
+                "next_before_turn"
+            )
+
+            def _js_feed_step(pages_json: str) -> dict[str, Any]:
+                return cast(
+                    dict[str, Any],
+                    _run_node(
+                        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+                        f"const feed = makeFeedView(FeedView, {{}});\n"
+                        f"const pages = {pages_json};\n"
+                        "for (let i = 0; i < pages.length; i++) {\n"
+                        "  const p = pages[i];\n"
+                        "  feed.applyHistory(p.turns, p.events, {\n"
+                        "    hasMoreTurns: p.has_more_turns,\n"
+                        "    nextBeforeTurn: p.next_before_turn ?? '',\n"
+                        "    historicalOnly: i > 0,\n"
+                        "  });\n"
+                        "}\n"
+                        "process.stdout.write(JSON.stringify({\n"
+                        "  cursor: feed.oldestTurnId(),\n"
+                        "  keys: [...new Set(feed.turns.keys())].filter((k) => k !== '__sys__'),\n"
+                        "}));"
+                    ),
+                )
+
+            pages: list[dict[str, Any]] = [first]
+            state = _js_feed_step(json.dumps(pages))
+            cursor = state["cursor"]
+            assert cursor == ids[17], f"JS cursor {cursor} != {ids[17]}"
+            has_more = first["has_more_turns"]
+            hops = 0
+            while has_more:
+                hops += 1
+                assert hops <= 5
+                await ledger.accept_ingress(
+                    IngressEnvelope(
+                        f"ev_live_{hops}",
+                        "web",
+                        tk,
+                        "live",
+                        ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+
+                def _next_main(c: sqlite3.Connection) -> Any:
+                    return c.execute(
+                        "SELECT task_id FROM tasks WHERE thread_key = ? "
+                        "AND specialist = 'main' AND status = 'queued' "
+                        "ORDER BY rowid DESC LIMIT 1",
+                        (tk,),
+                    ).fetchone()
+
+                active_main = await ledger._read_fast(_next_main)
+                await ledger.settle_delivered(
+                    active_main[0], f"fm_live_{hops}", "ok"
+                )
+                page = (
+                    await client.get(
+                        f"/api/threads/{tk}/history",
+                        params={"before_turn": cursor, "turn_limit": 40},
+                    )
+                ).json()
+                pages.append(page)
+                state = _js_feed_step(json.dumps(pages))
+                has_more = page["has_more_turns"]
+                cursor = state["cursor"]
+            assert set(state["keys"]) == set(ids), (
+                f"missing {len(set(ids) - set(state['keys']))} turns"
+            )
+            assert len(state["keys"]) == 57
+
+            missing = (
+                await client.get(
+                    f"/api/threads/{tk}/history",
+                    params={
+                        "before_turn": "task_missing",
+                        "turn_limit": 40,
+                    },
+                )
+            ).json()
+            assert missing["turns"] == []
+            assert missing["has_more_turns"] is False
+
+            # Legacy contract: turn_limit=0&compact=0 still returns all turns.
+            legacy = (
+                await client.get(
+                    f"/api/threads/{tk}/history?turn_limit=0&compact=0"
+                )
+            ).json()
+            assert len(legacy["turns"]) >= 57
+    finally:
+        await ledger.close()
+
+
+async def test_legacy_non_object_payloads_replay_via_sse_and_history(
+    tmp_path: Path,
+) -> None:
+    """Executable contract for legacy non-object output_events payloads:
+    string / list / number / null are wrapped as {'legacy': raw} without
+    crashing SSE replay or /history, preserving the original value."""
+    from nika.http_sse import _sse_event_stream
+
+    ledger = NikaLedger(tmp_path / "legacy_payloads.db")
+    bus = OutputEventBus(ledger)
+    tk = "web:legacy_pl"
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_lp", "web", tk, "old", ReplyTarget(ReplyKind.WEB_ONLY)
+            )
+        )
+        assert dec.task is not None
+        tid = dec.task.task_id
+        sid = dec.task.session_id
+        raws = ["plain string", [1, 2, 3], 42, None]
+
+        def _insert_raw(c: sqlite3.Connection, r: Any) -> None:
+            c.execute(
+                "INSERT INTO output_events (thread_key, task_id, session_id, "
+                "specialist, kind, payload_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    tk,
+                    tid,
+                    sid,
+                    "main",
+                    "state_sync",
+                    json.dumps(r),
+                    "2026-05-01T00:00:00+00:00",
+                ),
+            )
+
+        for raw in raws:
+            await ledger._run_write(partial(_insert_raw, r=raw))
+        max_seq = await ledger._read_fast(
+            lambda c: c.execute(
+                "SELECT MAX(seq) FROM output_events"
+            ).fetchone()[0]
+        )
+
+        class _Req:
+            headers: dict[str, str] = {}
+
+            async def is_disconnected(self) -> bool:
+                return False
+
+        frames = [
+            chunk
+            async for chunk in _sse_event_stream(
+                bus,
+                cast(Request, _Req()),
+                tk,
+                after_seq=0,
+                max_events=int(max_seq),
+            )
+            if chunk.startswith(b"id: ")
+        ]
+        decoded = [
+            json.loads(c.split(b"data: ", 1)[1].decode())["payload"]
+            for c in frames
+        ]
+        assert decoded == [{"legacy": r} for r in raws]
+
+        app = _app(ledger, bus)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.post("/auth/login", json={"password": "pw"})
+            hist = (
+                await client.get(
+                    f"/api/threads/{tk}/history?turn_limit=0&compact=0"
+                )
+            ).json()
+            payloads = [
+                e["payload"]
+                for e in hist["events"]
+                if e["kind"] == "state_sync"
+            ]
+            assert payloads == [{"legacy": r} for r in raws]
+    finally:
+        await ledger.close()
+
+
+def _cycle_item(src: str, dst: str) -> dict[str, str]:
+    return {
+        "rule_id": "BCS014",
+        "file": f"@ROOT@/src/nika/{src}.py",
+        "message": "dependency cycle detected",
+        "actual": f"{src}.py -> {dst}.py",
+        "severity": "violation",
+    }
+
+
+def test_bits_baseline_distinguishes_cycles_instead_of_global_count() -> None:
+    """Different dependency cycles must never cancel via a global count."""
+    mod = runpy.run_path(str(REPO_ROOT / "scripts" / "check_bits_baseline.py"))
+    filter_new = cast(Callable[..., Any], mod["filter_new_violations"])
+    base = [_cycle_item("a", "b")]
+    different_cycle = [_cycle_item("c", "d")]
+    new_v, _ = filter_new(base, different_cycle, REPO_ROOT)
+    assert len(new_v) == 1, "distinct cycle was masked by global count!"
+    # Representative edges of the SAME existing strongly connected component
+    # (delivery -> feishu vs delivery -> events) are not a new cycle.
+    same_a = [_cycle_item("delivery", "feishu")]
+    same_b = [_cycle_item("delivery", "events")]
+    new_same, _ = filter_new(same_a, same_b, REPO_ROOT)
+    assert new_same == []
+
+
+def test_feed_view_reset_clears_pagination_cursor() -> None:
+    """Switching threads must not leak nextBeforeTurn from the previous thread."""
+    from support import STATIC_URI as _STATIC
+    from support import run_web_module as _run_node
+
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView, {});\n"
+        "feed.applyHistory([], [], { hasMoreTurns: true, nextBeforeTurn: 't_old' });\n"
+        "const before = feed.oldestTurnId();\n"
+        "feed.reset();\n"
+        "const after = feed.oldestTurnId();\n"
+        "process.stdout.write(JSON.stringify({ before, after }));"
+    )
+    assert out["before"] == "t_old"
+    assert out["after"] == "", out
