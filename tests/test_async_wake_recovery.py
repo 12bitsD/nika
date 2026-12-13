@@ -395,3 +395,46 @@ async def test_consecutive_interrupted_wakes_hit_persistent_cap(
         assert provider.calls == 0
     finally:
         await ledger.close()
+
+
+async def test_concurrent_wake_retry_kicks_share_single_pump_and_wake(
+    tmp_path: Path,
+) -> None:
+    """Repeated concurrent _kick_wake_retry() calls plus startup recovery must
+    share one singleton backoff pump and never duplicate the wake row/run."""
+    db_path = tmp_path / "wake_kick_dedup.db"
+    store = SQLiteEventStore(str(db_path))
+    ledger = NikaLedger(db_path)
+    provider = _ScriptedProvider(["fail", "ok"])
+    sched = _make_scheduler(store, ledger, provider)
+    sched._wake_retry_initial_delay = 0.02
+    try:
+        tk = "web:wake_kick_dedup"
+        await _seed_settled_async_child(ledger, tk)
+        for _ in range(8):
+            sched._kick_wake_retry()
+        pump = sched._wake_retry_task
+        for _ in range(8):
+            sched._kick_wake_retry()
+        assert pump is not None and sched._wake_retry_task is pump
+        await sched.recover()
+        for _ in range(100):
+            await sched.drain()
+            wake = await _wake_row(ledger, tk)
+            if wake.status.value == "done":
+                break
+            await asyncio.sleep(0.01)
+        wake = await _wake_row(ledger, tk)
+        rows = await ledger._read_fast(
+            lambda conn: conn.execute(
+                "SELECT COUNT(*) FROM tasks "
+                "WHERE origin_call_id LIKE 'peer_reply_%'"
+            ).fetchone()[0]
+        )
+        assert provider.calls == 2
+        assert rows == 1
+        assert wake.status.value == "done"
+        assert wake.wake_retries == 1
+    finally:
+        await sched.close()
+        await ledger.close()
