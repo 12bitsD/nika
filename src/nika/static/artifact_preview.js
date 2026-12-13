@@ -651,6 +651,7 @@ export class ArtifactPreviewController {
     this._imgEl = null;
     this._revokeAllBlobs();
     this._pickNote = '';
+    this._pendingAnchor = '';
     this.sourceViewer.clear();
     if (this._shellBuilt) {
       this._shellBuilt = false;
@@ -659,11 +660,12 @@ export class ArtifactPreviewController {
     this._syncVisibility();
   }
 
-  openPath(path) {
+  openPath(path, { anchor = '' } = {}) {
     const clean = String(path || '').trim();
     if (!clean) {
       return Promise.resolve();
     }
+    this._pendingAnchor = String(anchor || '');
     this._ensureShell();
     const gen = ++this._gen;
     const tk = this.api?.threadKey || '';
@@ -1415,6 +1417,13 @@ export class ArtifactPreviewController {
       this._renderImage();
     } else {
       this._showSource();
+    }
+    if (this._pendingAnchor) {
+      const target = resolveHeadingAnchor(this.stage, this._pendingAnchor);
+      this._pendingAnchor = '';
+      if (target) {
+        this._scrollToHeading(target);
+      }
     }
   }
 
