@@ -53,7 +53,6 @@ def _same_delta_stream(prev: OutputEvent, ev: OutputEvent) -> bool:
         and prev.task_id == ev.task_id
         and prev.session_id == ev.session_id
         and prev.specialist == ev.specialist
-        and prev.payload.get("step") is not None
         and prev.payload.get("step") == ev.payload.get("step")
         and prev.payload.get("channel") == ev.payload.get("channel")
     )
