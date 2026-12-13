@@ -116,14 +116,39 @@ function goalPreview(goal) {
   return text.slice(0, GOAL_COLLAPSE_CHARS).trimEnd() + '…';
 }
 
+const AUTO_COLLAPSE_STATUSES = new Set([
+  'done',
+  'failed',
+  'interrupted',
+  'stopped',
+  'handoff',
+]);
+
 function defaultOpenForStatus(key) {
-  return !TERMINAL.has(key);
+  return !AUTO_COLLAPSE_STATUSES.has(key);
+}
+
+const FENCE_DELIMITER_RE = /^\s{0,3}(?:`{3,}|~{3,})[^\n]*$/gm;
+const TABLE_DELIMITER_RE =
+  /^\s*\|?\s*:?-{3,}:?\s*\|(?:\s*:?-{3,}:?\s*\|?)*\s*$/gm;
+const THEMATIC_BREAK_RE =
+  /^\s{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/gm;
+const LIST_PREFIX_RE =
+  /^[\s>]*(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/gm;
+const TABLE_ROW_RE = /^\s*\|(.*)\|\s*$/gm;
+
+function tableCellsToText(_, cells) {
+  return ' ' + cells.replace(/\s*\|\s*/g, ' ') + ' ';
 }
 
 function plainSnippet(text, maxChars = PREVIEW_SNIPPET_CHARS) {
   const cleaned = String(text || '')
     .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/^\s{0,3}(?:`{3,}|~{3,})[^\n]*$/gm, ' ')
+    .replace(FENCE_DELIMITER_RE, ' ')
+    .replace(TABLE_DELIMITER_RE, ' ')
+    .replace(THEMATIC_BREAK_RE, ' ')
+    .replace(TABLE_ROW_RE, tableCellsToText)
+    .replace(LIST_PREFIX_RE, '')
     .replace(/!?\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)/g, '$1')
     .replace(/<[^>\n]+>/g, ' ')
     .replace(/^\s{0,3}#{1,6}\s+/gm, '')
