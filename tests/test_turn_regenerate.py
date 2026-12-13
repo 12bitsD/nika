@@ -53,7 +53,7 @@ from nika.db import ChildTaskSpec, NikaLedger
 from nika.delivery import SchedulerDeps
 from nika.events import OutputEventBus
 from nika.feishu import RecordedFeishuTransport
-from nika.fork_ops import _is_clean_prefix
+from nika.history_boundary import _is_clean_prefix
 from nika.http_app import HttpDaemonDeps, create_http_app
 from nika.http_client_api import _web_envelope
 from nika.model_routes import ModelRouteStore
@@ -1734,7 +1734,8 @@ async def test_regenerate_earlier_turn_rejected_while_later_turn_running(
 async def test_commit_regenerate_rejects_source_events_appended_after_snapshot(
     tmp_path: Path,
 ) -> None:
-    from nika.fork_ops import ForkBusyError, commit_fork, prepare_fork
+    from nika.fork_ops import commit_fork, prepare_fork
+    from nika.history_boundary import ForkBusyError
 
     stack = await _make_stack(tmp_path)
     tk = "web:regen_fence_max_seq"
