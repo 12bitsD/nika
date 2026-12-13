@@ -14,6 +14,7 @@ from nextloop import ToolEffect, ValidatedCall
 
 from .contracts import ApprovalScope
 from .plan_mode import check_readonly_bash
+from .shell_lex import GIT_VALUE_FLAGS, strip_global_flags
 from .tools import NikaToolRuntime, PreToolHook
 
 if TYPE_CHECKING:
@@ -136,34 +137,7 @@ def _gh_api_mutates(rest: list[str]) -> bool:
     return method in {"POST", "PUT", "PATCH", "DELETE"}
 
 
-_GIT_VALUE_FLAGS = frozenset(
-    {"-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
-)
 _GH_VALUE_FLAGS = frozenset({"--repo", "-R"})
-
-
-def _strip_global_flags(
-    rest: list[str], value_flags: frozenset[str]
-) -> list[str]:
-    out: list[str] = []
-    i = 0
-    while i < len(rest):
-        arg = rest[i]
-        if arg == "--":
-            out.extend(rest[i:])
-            break
-        if arg in value_flags:
-            i += 2
-            continue
-        if arg.startswith("-") and (
-            any(arg.startswith(f + "=") for f in value_flags)
-            or (arg.startswith("-R") and "-R" in value_flags and len(arg) > 2)
-        ):
-            i += 1
-            continue
-        out.append(arg)
-        i += 1
-    return out
 
 
 def _segment_denied(argv: list[str]) -> str:
@@ -184,7 +158,7 @@ def _segment_denied(argv: list[str]) -> str:
             for a in rest
         ):
             return "Watch pr_only 模式禁止 git -c/--config-env/--exec-path 注入。"
-        cleaned = _strip_global_flags(rest, _GIT_VALUE_FLAGS)
+        cleaned = strip_global_flags(rest, GIT_VALUE_FLAGS)
         sub = next((a for a in cleaned if not a.startswith("-")), "")
         if sub == "push":
             return (
@@ -192,7 +166,7 @@ def _segment_denied(argv: list[str]) -> str:
                 "并显式指定 branch='nika/<watch_id>/<topic>'。"
             )
     if name == "gh":
-        gh_args = _strip_global_flags(rest, _GH_VALUE_FLAGS)
+        gh_args = strip_global_flags(rest, _GH_VALUE_FLAGS)
         if len(gh_args) >= 2:
             group, action = gh_args[0], gh_args[1]
             tail = gh_args[2:]
