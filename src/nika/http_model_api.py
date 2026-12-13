@@ -131,9 +131,13 @@ class ModelCatalogApi:
         try:
             if "max_output_tokens" in payload:
                 raw_cap = payload.get("max_output_tokens")
+                if isinstance(raw_cap, bool):
+                    raise ValueError(
+                        "max_output_tokens must be a positive integer or null"
+                    )
                 cap = (
                     0
-                    if raw_cap in (None, "", 0)
+                    if raw_cap is None or raw_cap == "" or raw_cap == 0
                     else normalize_max_output_tokens(raw_cap)
                 )
             info = await router.upsert_model(

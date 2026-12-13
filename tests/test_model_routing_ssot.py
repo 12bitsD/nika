@@ -80,7 +80,7 @@ def _expected_winner(
     """Reference precedence: pin > route > explicit role > catalog default."""
     if pin:
         return pin
-    explicit_pin = "" if explicit == "fast" else explicit
+    explicit_pin = explicit
     return _first_usable(
         (
             route,
@@ -108,6 +108,10 @@ def _seed_truth_case(home: Path, c: _Case) -> ModelRouteStore:
         for role, alias in (("worker", c.explicit), ("main", c.main_cfg))
         if alias
     )
+    # Emit the worker table even when model is omitted so field omission is
+    # exercised through real TOML parsing rather than an absent table.
+    if not c.explicit:
+        spec_toml = "[specialists.worker]\ntools = ['read']\n" + spec_toml
     _write_config(home, BARE_MODELS + spec_toml)
     cat = ModelCatalogStore(home / "model_catalog.toml")
     cat.upsert(CatalogEntry(alias="gone", provider="p", model_id="m-gone"))
@@ -170,8 +174,11 @@ async def test_live_transitions_and_reload_preserve_explicit_bindings(
     router.set_default_model("kimi")
     for _ in range(2):
         assert router.for_specialist("main").current_alias() == "pro"
-        assert router.for_specialist("coder").current_alias() == "kimi"
+        # coder.model = "fast" is explicit in TOML, so it stays pinned.
+        assert router.for_specialist("coder").current_alias() == "fast"
         assert router.for_specialist("eval").current_alias() == "deep"
+        # Unbound roles follow the live catalog default.
+        assert router.for_specialist("doc_research").current_alias() == "kimi"
         router = _build_router(tmp_path)
     main_view = router.for_specialist("main")
     main_view.switch_model("kimi")
@@ -184,9 +191,10 @@ async def test_live_transitions_and_reload_preserve_explicit_bindings(
     router2 = _build_router(tmp_path)
     router2.set_default_model("kimi")
     await router2.remove_model("kimi")
-    assert router2.for_specialist("coder").current_alias() == "pro"
+    assert router2.for_specialist("coder").current_alias() == "fast"
+    assert router2.for_specialist("doc_research").current_alias() == "pro"
     coder_reloaded = _build_router(tmp_path).for_specialist("coder")
-    assert coder_reloaded.current_alias() == "pro"
+    assert coder_reloaded.current_alias() == "fast"
 
 
 async def test_remove_explicit_role_model_falls_back_live(

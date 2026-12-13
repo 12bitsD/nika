@@ -19,7 +19,7 @@ from ..dreaming import (
     make_model_analyzer,
     make_session_analyzer,
 )
-from ..models import RoutingModelProvider, configured_model_alias
+from ..models import RoutingModelProvider
 from ..trace_tools import purge_eligible_threads
 from ..wiki_registry import WikiRegistry
 
@@ -45,13 +45,10 @@ def _build_dreaming_engine(
         return None
     provider = fallback_provider
     if main_routing is not None:
-        alias = (
-            "dreaming"
-            if "dreaming" in cfg.models
-            and "dreaming" not in cfg.specialists
-            else configured_model_alias(cfg, "dreaming")
-        )
-        candidate = main_routing.for_specialist("dreaming", alias)
+        # Resolve via the shared routing graph (persisted dreaming route >
+        # explicit [specialists.dreaming] > [models.dreaming] > catalog
+        # default), matching GET /api/models/dreaming rather than pinning main.
+        candidate = main_routing.for_specialist("dreaming")
         if candidate.has_usable_backend():
             provider = candidate
     use_session = bool(cfg.dreaming.session_pipeline)
