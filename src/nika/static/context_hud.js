@@ -52,8 +52,6 @@ export class ContextHudController {
     this.abortCtrl = null;
     this.debounceTimer = null;
     this.bySession = new Map();
-    this.companionEmpty = null;
-    this.companionSig = '';
     this.compacting = false;
     this.popoverOpen = false;
     this.els = {

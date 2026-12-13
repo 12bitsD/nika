@@ -81,10 +81,6 @@ LANDMARK_RE = re.compile(
     r"保留.*cron|只清理|禁止.*cron",
     re.IGNORECASE,
 )
-TRUSTED_OWNER_SOURCES = frozenset(
-    {"web", "feishu_dm", "feishu_thread", "cli", ""}
-)
-
 EXTRACTOR_PROMPT_V4 = """You are Nika Memory Extractor (Stage 1). \
 Distill ONLY durable, \
 cross-session knowledge from ONE chat trace.
@@ -278,10 +274,6 @@ def format_untrusted_trace_block(source_label: str, text: str) -> str:
         f"{safe_body.strip()}\n"
         f"</untrusted_data>"
     )
-
-
-def _is_injection_text(text: str) -> bool:
-    return is_injection_text(text)
 
 
 def should_run_catchup(

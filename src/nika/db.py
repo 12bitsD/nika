@@ -4726,10 +4726,7 @@ class NikaLedger:
 
         return await self._run_write(_insert)
 
-
-    async def list_due_watches(
-        self, now_iso: str
-    ) -> tuple[WatchRecord, ...]:
+    async def list_due_watches(self, now_iso: str) -> tuple[WatchRecord, ...]:
         """Indexed range scan for sleeping watches due at or before now_iso."""
         return await self._read_fast(
             lambda conn: watch_store.list_due_watches(conn, now_iso)
@@ -4748,7 +4745,9 @@ class NikaLedger:
     ) -> tuple[ScheduleRecord, ...]:
         """List schedule-backed watches projected as ScheduleRecords."""
         return await self._read_fast(
-            lambda conn: watch_store.list_schedules(conn, include_disabled=include_disabled)
+            lambda conn: watch_store.list_schedules(
+                conn, include_disabled=include_disabled
+            )
         )
 
     async def delete_schedule(self, schedule_id: str) -> bool:
@@ -4767,7 +4766,13 @@ class NikaLedger:
     ) -> bool:
         """Advance schedule timestamps or pause/disable it atomically."""
         return await self._run_write(
-            lambda conn: watch_store.advance_schedule(conn, schedule_id, last_run_at=last_run_at, next_run_at=next_run_at, enabled=enabled)
+            lambda conn: watch_store.advance_schedule(
+                conn,
+                schedule_id,
+                last_run_at=last_run_at,
+                next_run_at=next_run_at,
+                enabled=enabled,
+            )
         )
 
     async def create_watch(
@@ -4790,7 +4795,23 @@ class NikaLedger:
     ) -> WatchRecord:
         """Validate and insert a durable Watch definition."""
         return await self._run_write(
-            lambda conn: watch_store.create_watch(conn, owner_thread_key=owner_thread_key, name=name, goal=goal, step_prompt=step_prompt, wake_spec=wake_spec, match_expr=match_expr, until_expr=until_expr, check_spec=check_spec, autonomy=autonomy, state=state, next_check_at=next_check_at, max_wakes=max_wakes, token_budget=token_budget, target_source=target_source)
+            lambda conn: watch_store.create_watch(
+                conn,
+                owner_thread_key=owner_thread_key,
+                name=name,
+                goal=goal,
+                step_prompt=step_prompt,
+                wake_spec=wake_spec,
+                match_expr=match_expr,
+                until_expr=until_expr,
+                check_spec=check_spec,
+                autonomy=autonomy,
+                state=state,
+                next_check_at=next_check_at,
+                max_wakes=max_wakes,
+                token_budget=token_budget,
+                target_source=target_source,
+            )
         )
 
     async def get_watch(self, watch_id: str) -> WatchRecord | None:
@@ -4855,16 +4876,19 @@ class NikaLedger:
     ) -> WatchRecord | None:
         """Transition watch state and update scheduling/receipt metadata."""
         return await self._run_write(
-            lambda conn: watch_store.update_watch_state(conn, watch_id, state, next_check_at=next_check_at, release_lease=release_lease, lease_task_id=lease_task_id, lease_until=lease_until, dirty=dirty, last_receipt=last_receipt, consecutive_failures=consecutive_failures, tokens_used=tokens_used)
-        )
-
-
-    async def approve_watch_plan(
-        self, thread_key: str, plan_json: str
-    ) -> str | None:
-        """Activate a planning watch when its plan card is approved."""
-        return await self._run_write(
-            lambda conn: watch_store.approve_watch_plan(conn, thread_key, plan_json)
+            lambda conn: watch_store.update_watch_state(
+                conn,
+                watch_id,
+                state,
+                next_check_at=next_check_at,
+                release_lease=release_lease,
+                lease_task_id=lease_task_id,
+                lease_until=lease_until,
+                dirty=dirty,
+                last_receipt=last_receipt,
+                consecutive_failures=consecutive_failures,
+                tokens_used=tokens_used,
+            )
         )
 
     async def release_watch_lease(
@@ -4872,7 +4896,9 @@ class NikaLedger:
     ) -> bool:
         """Clear a finished or orphaned watch lease (optional CAS on task)."""
         return await self._run_write(
-            lambda conn: watch_store.release_watch_lease(conn, watch_id, expected_task_id=expected_task_id)
+            lambda conn: watch_store.release_watch_lease(
+                conn, watch_id, expected_task_id=expected_task_id
+            )
         )
 
     async def merge_watch_cursor(
@@ -4885,7 +4911,9 @@ class NikaLedger:
     ) -> WatchRecord | None:
         """Atomically merge cursor keys and optionally append a standing note."""
         return await self._run_write(
-            lambda conn: watch_store.merge_watch_cursor(conn, watch_id, patch, standing_note, allow_poller=allow_poller)
+            lambda conn: watch_store.merge_watch_cursor(
+                conn, watch_id, patch, standing_note, allow_poller=allow_poller
+            )
         )
 
     async def claim_watch_work(
@@ -4911,7 +4939,15 @@ class NikaLedger:
     ) -> bool:
         """Insert an external/internal event once (dedup_key UNIQUE)."""
         return await self._run_write(
-            lambda conn: watch_store.insert_watch_event(conn, source=source, kind=kind, payload=payload, dedup_key=dedup_key, watch_id=watch_id, event_id=event_id)
+            lambda conn: watch_store.insert_watch_event(
+                conn,
+                source=source,
+                kind=kind,
+                payload=payload,
+                dedup_key=dedup_key,
+                watch_id=watch_id,
+                event_id=event_id,
+            )
         )
 
     async def list_watch_events(
@@ -4924,7 +4960,13 @@ class NikaLedger:
     ) -> tuple[WatchEventRecord, ...]:
         """Return events for one watch (optionally strictly after row_id)."""
         return await self._read_fast(
-            lambda conn: watch_store.list_watch_events(conn, watch_id, after_row_id=after_row_id, limit=limit, newest_first=newest_first)
+            lambda conn: watch_store.list_watch_events(
+                conn,
+                watch_id,
+                after_row_id=after_row_id,
+                limit=limit,
+                newest_first=newest_first,
+            )
         )
 
     async def mark_watch_dirty(self, watch_id: str, reason: str) -> bool:
@@ -4938,7 +4980,9 @@ class NikaLedger:
     ) -> tuple[OutputEvent, ...]:
         """Read output events across all threads strictly after after_seq."""
         return await self._read_fast(
-            lambda conn: watch_store.list_recent_output_events(conn, after_seq=after_seq, limit=limit)
+            lambda conn: watch_store.list_recent_output_events(
+                conn, after_seq=after_seq, limit=limit
+            )
         )
 
     async def update_watch_spec(
@@ -4955,9 +4999,18 @@ class NikaLedger:
     ) -> WatchRecord | None:
         """Update validated watch spec fields (e.g. from an approved plan)."""
         return await self._run_write(
-            lambda conn: watch_store.update_watch_spec(conn, watch_id, wake_spec=wake_spec, match_expr=match_expr, until_expr=until_expr, check_spec=check_spec, autonomy=autonomy, step_prompt=step_prompt, target_source=target_source)
+            lambda conn: watch_store.update_watch_spec(
+                conn,
+                watch_id,
+                wake_spec=wake_spec,
+                match_expr=match_expr,
+                until_expr=until_expr,
+                check_spec=check_spec,
+                autonomy=autonomy,
+                step_prompt=step_prompt,
+                target_source=target_source,
+            )
         )
-
 
     async def try_wake_watch(
         self,
@@ -4991,7 +5044,13 @@ class NikaLedger:
     ) -> None:
         """Undo a claimed wake when pre-launch envelope delivery fails."""
         await self._run_write(
-            lambda conn: watch_store.rollback_watch_wake(conn, watch_id, task_id, state=state, next_check_at=next_check_at)
+            lambda conn: watch_store.rollback_watch_wake(
+                conn,
+                watch_id,
+                task_id,
+                state=state,
+                next_check_at=next_check_at,
+            )
         )
 
     async def get_latest_interrupted_task(
@@ -5016,17 +5075,6 @@ class NikaLedger:
             "SELECT * FROM tasks WHERE session_id = ? "
             "ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (session_id,),
-        )
-
-    async def get_previous_session_task(
-        self, session_id: str, *, exclude_task_id: str
-    ) -> TaskRecord | None:
-        """Fetch the prior non-consult task on session_id before exclude_task_id."""
-        return await self._query_one_task(
-            "SELECT * FROM tasks WHERE session_id = ? AND task_id != ? "
-            "AND kind != 'consult' "
-            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
-            (session_id, exclude_task_id),
         )
 
     async def get_tasks_by_ids(

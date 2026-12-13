@@ -592,13 +592,6 @@ def approve_watch_plan_locked(
     return wid
 
 
-def approve_watch_plan(
-    conn: sqlite3.Connection, thread_key: str, plan_json: str
-) -> str | None:
-    """Activate a planning watch when its plan card is approved."""
-    return approve_watch_plan_locked(conn, thread_key, plan_json)
-
-
 def release_watch_lease(
     conn: sqlite3.Connection,
     watch_id: str,

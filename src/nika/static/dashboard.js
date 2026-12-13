@@ -1,5 +1,4 @@
 import {
-  escHtml,
   formatCompactTokens,
   formatUsd,
   renderCommitGraph,
@@ -204,7 +203,6 @@ export class DashboardController {
     this.targetSeqById = new Map();
     this.targetOverrides = new Map();
     this.targetPatchSeqById = new Map();
-    this.lastError = '';
     this.memorySel = { kind: 'global', key: '' };
     this.data = null;
     this.watches = [];
@@ -440,7 +438,6 @@ export class DashboardController {
           unavailable: true,
         };
       }
-      this.lastError = '';
       if (!quiet) {
         this.renderChrome();
       }

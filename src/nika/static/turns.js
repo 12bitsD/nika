@@ -119,7 +119,6 @@ export class FeedView {
     this.backfillOpen = false;
     this.filterDirty = false;
     this.activeSig = '';
-    this.activeIdsKey = '';
     this.activeSpec = '';
     this.scrollCache = new Map();
     this.viewKey = '';
@@ -250,14 +249,6 @@ export class FeedView {
     this.waitingTasks.delete(taskId);
   }
 
-  hasTurns() {
-    return this.turns.size > 0;
-  }
-
-  scrollToEnd() {
-    this.scroller.scrollToBottom();
-  }
-
   setViewKey(key) {
     if (!key || key === this.viewKey) {
       return;
@@ -345,7 +336,6 @@ export class FeedView {
     this.retiredQueueTasks.clear();
     this.filterDirty = false;
     this.activeSig = '';
-    this.activeIdsKey = '';
     this.activeSpec = '';
     this._regenGateSig = '';
     this.scroller.reset();
@@ -1365,7 +1355,6 @@ export class FeedView {
       }
       this.activeSig = 'idle';
       this.activeSpec = '';
-      this.activeIdsKey = '';
       this.hooks.onRunning(false, '');
       return;
     }
@@ -1430,7 +1419,6 @@ export class FeedView {
     if (!force && sig === this.activeSig) {
       return;
     }
-    this.activeIdsKey = idsKey;
     this.activeSpec = spec;
     this.activeSig = sig;
     this.hooks.onRunning(true, label);
@@ -1586,7 +1574,6 @@ export class FeedView {
       this.advancePhase(taskId, 'terminal');
     }
     this.activeSig = '';
-    this.activeIdsKey = '';
     this.activeSpec = '';
     this.syncRunning();
   }
@@ -1725,24 +1712,6 @@ export class FeedView {
     if (opts?.terminal) {
       view.settledAt = evCreatedAt || view.settledAt || new Date().toISOString();
     }
-  }
-
-  canReopenBlockedSync(view, p, evCreatedAt = '', ev = null) {
-    if (!view?.isBlocked || this.replaying || this.historicalOnly) {
-      return false;
-    }
-    const wire = ev || {
-      task_id: view.key,
-      specialist: view.spec,
-      created_at: evCreatedAt,
-      payload: p,
-    };
-    return threadStore.shouldReopenTerminal(this.eventThreadKey(wire), wire, {
-      terminal: Boolean(view.terminal),
-      isBlocked: true,
-      settledAt: view.settledAt,
-      runStartedAt: view.runStartedAt || '',
-    });
   }
 
   onFinal(ev) {

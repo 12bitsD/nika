@@ -49,7 +49,6 @@ export class CommandPalette {
     this._wsSeq = 0;
     this._wsAbort = null;
     this._wsItems = [];
-    this._wsQuery = '';
   }
 
   isOpen() {
@@ -113,7 +112,6 @@ export class CommandPalette {
     this._wsAbort?.abort();
     this._wsAbort = null;
     this._wsItems = [];
-    this._wsQuery = '';
   }
 
   workspaceItems() {
@@ -127,7 +125,6 @@ export class CommandPalette {
     this._wsAbort?.abort();
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     this._wsAbort = controller;
-    this._wsQuery = q;
     const autoItem = {
       label: '自动跟随（清除显式绑定）',
       hint: 'auto',

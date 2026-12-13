@@ -51,7 +51,6 @@ export class TurnView {
     this.onRegenerate = null;
     this.onFetchPrompt = null;
     this.onFetchModels = null;
-    this.forkBtn = null;
     this.actionsEl = null;
     this.modelMenuEl = null;
     this.regenBtn = null;
@@ -97,10 +96,6 @@ export class TurnView {
     this.steps.settled = false;
     this.steps.awaitingResume = false;
     this.syncLiveFlag();
-  }
-
-  get rawText() {
-    return this._rawText;
   }
 
   setSpecialist(specialist) {
@@ -528,7 +523,6 @@ export class TurnView {
         void this.onFork?.(this.key);
       };
       bar.appendChild(btn);
-      this.forkBtn = btn;
     }
 
     this.root.appendChild(bar);

@@ -9,7 +9,7 @@ const DONUT_COLORS = [
   'var(--err)',
 ];
 
-export function escHtml(raw) {
+function escHtml(raw) {
   return String(raw ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
