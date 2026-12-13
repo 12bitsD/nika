@@ -1,20 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import multiprocessing
 import os
 import tempfile
+import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
-from nika.timing import set_timing_hook
+from nika.timing import set_timing_hook, set_turn_trace_hook
 from tests.support import REPO_ROOT
 from tests.support.chain_timing import (
     ChainTimingCollector,
     compare_baseline,
+    merge_shards,
     top_stages,
 )
 
@@ -77,6 +81,8 @@ async def _assert_no_leaked_tasks_or_children() -> AsyncIterator[None]:
 
 
 _CHAIN_COLLECTOR = ChainTimingCollector()
+_CHAIN_SESSION_ID = ""
+_CHAIN_SHARD_DIR = REPO_ROOT / ".local" / "chain_timings.d"
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -89,16 +95,39 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 def pytest_sessionstart(session: pytest.Session) -> None:
     del session
+    global _CHAIN_SESSION_ID
+    worker_id = os.environ.get("PYTEST_XDIST_WORKER", "")
+    inherited = os.environ.get("NIKA_CHAIN_TIMING_SESSION", "")
+    if worker_id and inherited:
+        _CHAIN_SESSION_ID = inherited
+    else:
+        _CHAIN_SESSION_ID = f"{int(time.time())}-{os.getpid()}"
+        os.environ["NIKA_CHAIN_TIMING_SESSION"] = _CHAIN_SESSION_ID
     set_timing_hook(_CHAIN_COLLECTOR.record)
+    set_turn_trace_hook(_CHAIN_COLLECTOR.record_turn)
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     del exitstatus
     set_timing_hook(None)
-    summary = _CHAIN_COLLECTOR.write_json(
-        REPO_ROOT / ".local" / "chain_timings.json"
-    )
-    session.config._chain_timing_summary = summary  # type: ignore[attr-defined]
+    set_turn_trace_hook(None)
+    worker_id = os.environ.get("PYTEST_XDIST_WORKER", f"main-{os.getpid()}")
+    if _CHAIN_SESSION_ID:
+        _CHAIN_COLLECTOR.write_shard(
+            _CHAIN_SHARD_DIR, f"{_CHAIN_SESSION_ID}-{worker_id}"
+        )
+        shards = list(_CHAIN_SHARD_DIR.glob(f"{_CHAIN_SESSION_ID}-*.json"))
+        summary = merge_shards(
+            shards, REPO_ROOT / ".local" / "chain_timings.json"
+        )
+        if not os.environ.get("PYTEST_XDIST_WORKER"):
+            for shard in shards:
+                shard.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                _CHAIN_SHARD_DIR.rmdir()
+    else:
+        summary = _CHAIN_COLLECTOR.summary()
+    cast(Any, session.config)._chain_timing_summary = summary
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
