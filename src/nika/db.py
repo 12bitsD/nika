@@ -146,6 +146,7 @@ from .search_index import (
     query_search_docs,
     search_backlog_size,
 )
+from .timing import observe
 from .watch_expr import validate_expr
 from .watch_fsm import (
     TERMINAL_WATCH_STATES as _WATCH_TERMINAL_STATES,
@@ -1597,15 +1598,16 @@ class NikaLedger:
         self, fn: Callable[[sqlite3.Connection], _T]
     ) -> _T:
         """Serve bounded reads on the in-loop WAL snapshot when available."""
-        if self._is_closed_for_caller():
-            raise RuntimeError("NikaLedger is closed")
-        if self._read_conn is not None:
-            try:
-                return fn(self._read_conn)
-            except sqlite3.OperationalError as exc:
-                if not self._is_busy_error(exc):
-                    raise
-        return await self._locked(lambda: fn(self._conn))
+        with observe("ledger.read"):
+            if self._is_closed_for_caller():
+                raise RuntimeError("NikaLedger is closed")
+            if self._read_conn is not None:
+                try:
+                    return fn(self._read_conn)
+                except sqlite3.OperationalError as exc:
+                    if not self._is_busy_error(exc):
+                        raise
+            return await self._locked(lambda: fn(self._conn))
 
     def get_db_epoch(self) -> str:
         """Process + DB file identity; changes on daemon restart or DB swap."""
@@ -1654,23 +1656,24 @@ class NikaLedger:
         fn: Callable[[sqlite3.Connection, int], _T],
     ) -> tuple[int, _T]:
         """Pin a WAL snapshot off-loop without blocking the writer lock."""
-        if self._is_closed_for_caller():
-            raise RuntimeError("NikaLedger is closed")
-        if self._snapshot_conn is not None:
-            conn = self._snapshot_conn
+        with observe("ledger.read"):
+            if self._is_closed_for_caller():
+                raise RuntimeError("NikaLedger is closed")
+            if self._snapshot_conn is not None:
+                conn = self._snapshot_conn
 
-            def _run() -> tuple[int, _T]:
-                with self._snapshot_lock:
-                    return self._pin_snapshot(conn, fn)
+                def _run() -> tuple[int, _T]:
+                    with self._snapshot_lock:
+                        return self._pin_snapshot(conn, fn)
 
-            try:
-                return await asyncio.to_thread(_run)
-            except sqlite3.OperationalError as exc:
-                if not self._is_busy_error(exc):
-                    raise
-        return await self._locked(
-            lambda: self._pin_snapshot(self._conn, fn)
-        )
+                try:
+                    return await asyncio.to_thread(_run)
+                except sqlite3.OperationalError as exc:
+                    if not self._is_busy_error(exc):
+                        raise
+            return await self._locked(
+                lambda: self._pin_snapshot(self._conn, fn)
+            )
 
     def _insert_task_locked(
         self,
@@ -2536,7 +2539,10 @@ class NikaLedger:
         self, envelope: IngressEnvelope
     ) -> IngressDecision:
         """Deduplicate event_id and route to the focused resident session."""
-        return await self._submit(partial(self._accept_ingress_sync, envelope))
+        with observe("ingress.accept"):
+            return await self._submit(
+                partial(self._accept_ingress_sync, envelope)
+            )
 
     def _insert_ingress_locked(
         self,
@@ -3718,7 +3724,8 @@ class NikaLedger:
             with self._write_tx() as conn:
                 return fn(conn)
 
-        return await self._submit(_call)
+        with observe("ledger.write"):
+            return await self._submit(_call)
 
     async def mark_task_running_with_grant(
         self, task_id: str

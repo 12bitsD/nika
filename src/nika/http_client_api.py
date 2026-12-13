@@ -94,6 +94,7 @@ from .ledger_records import (
 from .message_context import sender_kind
 from .packs import is_hidden_specialist
 from .search_index import MAX_QUERY_CHARS, SEARCH_KINDS, clean_query
+from .timing import observe
 from .webhook_ingress import (
     _parse_ascii_uint,
     _parse_json_object,
@@ -1031,6 +1032,10 @@ class ClientThreadApi:
         return await ledger.read_snapshot_locked(_read)
 
     async def get_history(self, request: Request) -> Response:
+        with observe("history.api"):
+            return await self._get_history(request)
+
+    async def _get_history(self, request: Request) -> Response:
         deps = self._deps
         deny = _require_web_auth(deps, request)
         if deny is not None:
