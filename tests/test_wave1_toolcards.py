@@ -1008,3 +1008,31 @@ async def test_dispatch_detail_uses_persisted_brief_without_surface_scan(
     finally:
         await sched.close()
         await storage.close()
+
+
+def test_redaction_preserves_string_prefixes_and_non_secret_patterns() -> None:
+    from nika.error_view import redact_display_text
+
+    # Synthetic-only fixtures: never real credentials.
+    assert (
+        redact_display_text('AUTH_TOKEN = "fictional-token-value-0001"')
+        == 'AUTH_TOKEN = "[REDACTED]"'
+    )
+    assert (
+        redact_display_text('AUTH_TOKEN = r"fictional-token-value-0002"')
+        == 'AUTH_TOKEN = r"[REDACTED]"'
+    )
+    assert (
+        redact_display_text('api_key: "fictional-key-value-0003"')
+        == 'api_key: "[REDACTED]"'
+    )
+    assert (
+        redact_display_text("https://example.test/cb?token=fictional-query-0004")
+        == "https://example.test/cb?token=[REDACTED]"
+    )
+
+    route_pattern = "_CHAT_ROUTE_PATTERN = r\"route[\\s:'\\\"]*chat_completions\\b\""
+    assert redact_display_text(route_pattern) == route_pattern
+    interpolated = 'WELCOME_TOKEN = f"hello-{user_id}"'
+    assert redact_display_text(interpolated) == interpolated
+    assert redact_display_text("max_tokens = 4096") == "max_tokens = 4096"
