@@ -20,7 +20,8 @@ from typing import Any, cast
 
 import pytest
 import websockets
-from support.browser import chromium_bin
+
+from tests.support.browser import chromium_bin
 
 CHROMIUM = chromium_bin()
 REPO_SRC = str(Path(__file__).resolve().parents[1] / "src")

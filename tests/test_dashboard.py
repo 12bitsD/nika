@@ -18,10 +18,6 @@ from typing import Any
 
 import httpx
 import pytest
-from support import STATIC_URI as _STATIC
-from support import build_ledger_store, init_git_repo, make_scheduler_deps
-from support import run_web_module as _run_node
-from support.browser import chromium_bin
 
 from nika.auth import SingleUserAuth
 from nika.contracts import TaskStatus
@@ -40,6 +36,10 @@ from nika.http_dashboard import (
 from nika.models import USAGE_LINEAGE, RoutingModelProvider, UsageEvent
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
+from tests.support import STATIC_URI as _STATIC
+from tests.support import build_ledger_store, init_git_repo, make_scheduler_deps
+from tests.support import run_web_module as _run_node
+from tests.support.browser import chromium_bin
 
 SPECS = ("main", "coder", "top_talent", "doc_research", "eval")
 
@@ -1160,9 +1160,8 @@ async def test_dashboard_real_chromium_visual_and_layout_pass(
 async def test_watch_settle_preserves_main_plus_child_lineage_tokens(
     tmp_path: Path,
 ) -> None:
-    from support import AckModelProvider, make_scheduler_deps
-
     from nika.watches import WatchRunner
+    from tests.support import AckModelProvider, make_scheduler_deps
 
     storage = build_ledger_store(tmp_path / "settle_tokens.db")
     sched = NikaScheduler(

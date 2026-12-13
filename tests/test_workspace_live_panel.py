@@ -454,7 +454,7 @@ async def test_cold_touched_scan_stays_fast(tmp_path: Path) -> None:
         t0 = time.perf_counter()
         out = await asyncio.to_thread(
             lambda: collect_touched_files(
-                ledger._conn,  # type: ignore[attr-defined]
+                ledger._conn,
                 thread_key="web:cold",
                 eff=eff,
                 tracker=tracker,
@@ -734,7 +734,7 @@ async def test_cold_start_after_500_deltas_recovers_recent_write(
 async def test_session_events_scan_scoped_to_card_turns(
     tmp_path: Path,
 ) -> None:
-    from support import build_ledger_store
+    from tests.support import build_ledger_store
 
     root = tmp_path / "ws_bleed"
     proj = root / "proj_a"
@@ -901,7 +901,7 @@ def test_follow_root_helpers_work_without_dir_fd(
 async def test_shared_session_origin_call_id_and_unowned_turn_isolation(
     tmp_path: Path,
 ) -> None:
-    from support import build_ledger_store
+    from tests.support import build_ledger_store
 
     root = tmp_path / "ws"
     proj = root / "proj"

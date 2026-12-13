@@ -61,7 +61,7 @@ ignore = ["E501", "SIM102", "SIM114"]
 [tool.mypy]
 python_version = "3.11"
 strict = true
-mypy_path = ["src", "tests"]
+mypy_path = ["src", "."]
 explicit_package_bases = true
 cache_dir = ".local/cache/mypy"
 
@@ -69,27 +69,12 @@ cache_dir = ".local/cache/mypy"
 module = ["lark_oapi.*"]
 ignore_missing_imports = true
 
-# Test suites use duck-typed doubles (SimpleNamespace, monkeypatched methods)
-# and partial helper annotations; production src/ and scripts/ stay fully strict.
+# Only tests/ relax duck-typed double and partial-helper rules; src/ (nika.*)
+# and scripts/ (scripts.*) inherit full strict mode with no broad glob overrides.
 [[tool.mypy.overrides]]
-module = ["*.*"]
+module = ["tests", "tests.*"]
 disallow_untyped_defs = false
 disallow_incomplete_defs = false
 disallow_any_generics = false
-warn_unused_ignores = false
 no_implicit_reexport = false
-
-[[tool.mypy.overrides]]
-module = [
-    "nika",
-    "nika.*",
-    "scripts",
-    "scripts.*",
-    "bench_fork",
-    "check_hygiene",
-    "eval",
-    "eval_rsi",
-    "eval_tool_disclosure",
-    "migrate_memory",
-]
-strict = true
+ignore_missing_imports = true

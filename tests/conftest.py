@@ -3,19 +3,20 @@ from __future__ import annotations
 import asyncio
 import json
 import multiprocessing
+import os
 import tempfile
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
-from support import REPO_ROOT
-from support.chain_timing import (
+
+from nika.timing import set_timing_hook
+from tests.support import REPO_ROOT
+from tests.support.chain_timing import (
     ChainTimingCollector,
     compare_baseline,
     top_stages,
 )
-
-from nika.timing import set_timing_hook
 
 _PROXY_VARS = (
     "HTTP_PROXY",
@@ -36,10 +37,21 @@ def _isolate_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
 
 
+def _short_tmp_base() -> Path:
+    """Prefer a short base directory for AF_UNIX socket path limits."""
+    if os.name != "nt":
+        posix_tmp = Path("/tmp")
+        return posix_tmp if posix_tmp.is_dir() else Path(tempfile.gettempdir())
+    drive_tmp = Path(os.environ.get("SYSTEMDRIVE", "C:")) / "Temp"
+    if drive_tmp.is_dir() and os.access(drive_tmp, os.W_OK):
+        return drive_tmp
+    return Path(tempfile.gettempdir())
+
+
 @pytest.fixture
 def short_tmp() -> Iterator[Path]:
-    """Short /tmp/nk-* directory for AF_UNIX socket paths (<=104 chars on macOS)."""
-    with tempfile.TemporaryDirectory(prefix="nk-", dir="/tmp") as raw:
+    """Short temp dir for AF_UNIX sockets (<=104 chars on macOS, short on Windows)."""
+    with tempfile.TemporaryDirectory(prefix="nk-", dir=_short_tmp_base()) as raw:
         yield Path(raw).resolve()
 
 

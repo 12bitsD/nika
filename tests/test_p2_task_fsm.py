@@ -21,18 +21,8 @@ from nextloop import (
     TurnStatus,
     utc_now,
 )
-from nextloop.events.approval import (
-    ApprovalItem,
-    ApprovalRequest,
-    approval_requested_event,
-)
-from support import (
-    STATIC_URI,
-    StaticModelProvider,
-    build_ledger_store,
-    make_scheduler_deps,
-    run_web_module,
-)
+from nextloop.contracts import ApprovalItem, ApprovalRequest
+from nextloop.events.approval import approval_requested_event
 
 from nika.compact_ops import _busy_code, _session_has_open_task
 from nika.contracts import (
@@ -69,6 +59,13 @@ from nika.progress import (
 )
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
+from tests.support import (
+    STATIC_URI,
+    StaticModelProvider,
+    build_ledger_store,
+    make_scheduler_deps,
+    run_web_module,
+)
 
 RT = ReplyTarget(ReplyKind.FEISHU_CARD, "oc_p2_s2")
 
@@ -1149,7 +1146,7 @@ async def test_history_wal_snapshot_board_excludes_settled_blocked(
         app = create_http_app(
             HttpDaemonDeps(
                 feishu_adapter=FeishuAdapter(
-                    scheduler=SimpleNamespace(),  # type: ignore[arg-type]
+                    scheduler=SimpleNamespace(),
                     allowlist=frozenset({"ou_owner"}),
                 ),
                 auth=SingleUserAuth.from_plaintext("pw"),
@@ -1282,7 +1279,7 @@ async def test_native_approval_expiry_without_snapshot_expiry_uses_store(
 
 
 def test_turns_terminal_keeps_stopped_sync_pseudo_state() -> None:
-    from support import STATIC_URI, run_web_module
+    from tests.support import STATIC_URI, run_web_module
 
     out = run_web_module(
         f"import {{ FeedView }} from '{STATIC_URI}turns.js';\n"

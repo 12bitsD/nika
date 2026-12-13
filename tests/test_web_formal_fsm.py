@@ -13,12 +13,12 @@ import struct
 import zlib
 
 import pytest
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
 
 from nika.attachments import probe_image_dimensions
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
 from nika.db import NikaLedger
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 BFS_HARNESS = f"""
 import {{

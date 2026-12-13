@@ -32,15 +32,6 @@ from nextloop import (
     TurnStatus,
 )
 from nextloop.events.codec import message_to_data
-from support import (
-    REPO_ROOT,
-    chat_message_payload,
-    init_git_repo,
-    record_session_turn,
-    seed_dreamed_db,
-    wait_for_condition,
-    write_minimal_config,
-)
 
 import nika.dreaming as dreaming_module
 import nika.wiki_registry as wiki_module
@@ -92,6 +83,15 @@ from nika.wiki_registry import (
     distill_to_wiki,
     lint_wiki_repos,
     register_wiki_registry_tools,
+)
+from tests.support import (
+    REPO_ROOT,
+    chat_message_payload,
+    init_git_repo,
+    record_session_turn,
+    seed_dreamed_db,
+    wait_for_condition,
+    write_minimal_config,
 )
 
 
@@ -2555,7 +2555,9 @@ async def test_serve_sighup_reload_failure_keeps_live_skill_admin_bound(
 
     monkeypatch.setattr(nika_cli, "_wait_stop_signal", _wait_for_test_stop)
     built: list[Any] = []
-    real_build = nika_cli._build_configured_serve_runtime
+    from nika.daemon.assembly import (
+        build_configured_serve_runtime as real_build,
+    )
 
     def _record_build(**kwargs: Any) -> Any:
         out = real_build(**kwargs)

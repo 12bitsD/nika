@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any, cast
 
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_p01_pending_deltas_flush_synchronously_on_final_and_decision() -> None:
@@ -550,7 +550,8 @@ def test_chromium_cdp_lazy_highlight_nested_and_busy_selection() -> None:
 
     import pytest
     import websockets
-    from support.browser import chromium_bin
+
+    from tests.support.browser import chromium_bin
 
     chromium = chromium_bin()
     if chromium is None:

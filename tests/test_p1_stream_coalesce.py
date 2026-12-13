@@ -20,12 +20,12 @@ from nextloop import (
     PreviewKind,
     SurfaceOp,
 )
-from support import build_ledger_store
-from support.wait import wait_until
 
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
 from nika.db import NikaLedger
 from nika.events import OutputEventBus, UnifiedPreviewBridge
+from tests.support import build_ledger_store
+from tests.support.wait import wait_until
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -94,7 +94,7 @@ async def test_t1_continuous_delta_coalesces_write_transactions(
         batch_calls.append(len(items) if items is not None else 1)
         return await real_batch(*args, **kwargs)
 
-    ledger.append_output_events_batch = (  # type: ignore[method-assign]
+    ledger.append_output_events_batch = (
         _spy_batch
     )
     try:
@@ -273,7 +273,7 @@ async def test_t4_settled_tool_steps_do_not_overtake_pending_deltas(
             gate.set()
         return res
 
-    storage.store.load_surface = _gated_load  # type: ignore[method-assign]
+    storage.store.load_surface = _gated_load
     try:
         bridge.publish(
             _preview(task, PreviewKind.ATTEMPT_STARTED, seq=1, step=1)
@@ -513,7 +513,7 @@ async def test_t3b_delta_batch_size_byte_cap_and_1000_stream_budget(
         batch_sizes.append(len(items) if items is not None else 1)
         return await real_batch(*args, **kwargs)
 
-    ledger.append_output_events_batch = (  # type: ignore[method-assign]
+    ledger.append_output_events_batch = (
         _spy_batch
     )
     try:
@@ -548,7 +548,7 @@ async def test_t3b_delta_batch_size_byte_cap_and_1000_stream_budget(
             batch_sizes.append(len(items) if items is not None else 1)
             return await real_batch2(*args, **kwargs)
 
-        ledger2.append_output_events_batch = (  # type: ignore[method-assign]
+        ledger2.append_output_events_batch = (
             _spy_batch2
         )
         batch_sizes.clear()
@@ -594,7 +594,7 @@ async def test_t4b_flush_cancel_drainer_zero_unfinished_and_no_deadlock(
                 await gate.wait()
             await orig_emit(batch)
 
-        bridge._emit_batch_safely = _gated_emit  # type: ignore[method-assign]
+        bridge._emit_batch_safely = _gated_emit
         async with bus.subscribe(task.thread_key) as sub:
             bridge.publish(
                 _preview(
@@ -670,7 +670,7 @@ async def test_bridge_queue_bounded_under_write_stall_lossless(
             await gate.wait()
         return await real_batch(*args, **kwargs)
 
-    ledger.append_output_events_batch = (  # type: ignore[method-assign]
+    ledger.append_output_events_batch = (
         _gated_batch
     )
     expected = "".join(f"q{i:05d}|" for i in range(6000))

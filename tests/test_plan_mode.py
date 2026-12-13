@@ -20,8 +20,6 @@ from nextloop import (
     ToolExecutionMode,
     ToolSpec,
 )
-from support import LedgerStore, build_ledger_store, init_git_repo
-from support import integration_stack as _integration_stack
 
 from nika.auth import SingleUserAuth
 from nika.contracts import (
@@ -46,6 +44,8 @@ from nika.pocket import PocketRpcClient, register_pocket_tools
 from nika.schedules import register_schedule_tools
 from nika.tools import NikaToolRuntime
 from nika.workspace import WorkspaceMount, register_workspace_tools
+from tests.support import LedgerStore, build_ledger_store, init_git_repo
+from tests.support import integration_stack as _integration_stack
 
 # ===========================================================================
 # PART 1 — Exhaustive BFS formal state-machine proof
@@ -691,9 +691,9 @@ async def test_p0_submit_plan_survives_turn_settle_as_need_decision(
     (report_status='need_decision') and emit a need_decision event kind='plan';
     approving then flips to normal and the resumed turn can write."""
     from nextloop import FinishReason, ModelResponse
-    from support import StaticModelProvider, make_scheduler_deps
 
     from nika.scheduler import NikaScheduler
+    from tests.support import StaticModelProvider, make_scheduler_deps
 
     calls_seen: list[list[str]] = []
 

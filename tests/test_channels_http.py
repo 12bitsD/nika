@@ -25,11 +25,6 @@ from nextloop import (
     ModelResponse,
     SQLiteEventStore,
 )
-from support import (
-    REPO_ROOT,
-    IntegrationStack,
-    integration_stack,
-)
 
 import nika.auth as auth_module
 import nika.http_app as http_module
@@ -92,6 +87,11 @@ from nika.pocket import (
 )
 from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
 from nika.tools import NikaToolRuntime
+from tests.support import (
+    REPO_ROOT,
+    IntegrationStack,
+    integration_stack,
+)
 
 
 class _m1_SlowOrEchoProvider:

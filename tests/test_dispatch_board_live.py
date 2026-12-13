@@ -6,14 +6,13 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
-from support import REPO_ROOT
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
-
 from nika.contracts import ReportStatus, SpecialistId, TaskKind, TaskStatus
 from nika.db import NikaLedger
 from nika.dispatch_view import build_dispatch_board
 from nika.ledger_records import ChildTaskSpec
+from tests.support import REPO_ROOT
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 async def _mk_dispatch(
@@ -260,7 +259,6 @@ async def test_scheduler_emits_running_and_dispatch_board_sse_and_http(
     tmp_path: Path,
 ) -> None:
     import httpx
-    from support import build_ledger_store, load_integration_packs
 
     from nika.auth import SingleUserAuth
     from nika.contracts import (
@@ -274,6 +272,7 @@ async def test_scheduler_emits_running_and_dispatch_board_sse_and_http(
     from nika.orchestration import register_specialist_orchestration
     from nika.scheduler import NikaScheduler, SchedulerDeps
     from nika.tools import NikaToolRuntime
+    from tests.support import build_ledger_store, load_integration_packs
 
     storage = build_ledger_store(tmp_path / "e2e.db")
     ledger = storage.ledger
@@ -294,7 +293,7 @@ async def test_scheduler_emits_running_and_dispatch_board_sse_and_http(
             event_bus=bus,
         )
     )
-    feishu._scheduler = sched  # type: ignore[assignment]
+    feishu._scheduler = sched
     tk = "web:board_e2e"
     try:
         parent = await ledger.create_card_agent_task(
@@ -723,11 +722,10 @@ async def test_legacy_started_at_fallback_and_blocked_not_waiting(
 async def test_sse_board_push_skips_started_at_sql_and_caches_queues(
     tmp_path: Path,
 ) -> None:
-    from support import build_ledger_store, make_scheduler_deps
-
     from nika.events import OutputEventBus
     from nika.scheduler import NikaScheduler
     from nika.tools import NikaToolRuntime
+    from tests.support import build_ledger_store, make_scheduler_deps
 
     storage = build_ledger_store(tmp_path / "sse_sql.db")
     ledger = storage.ledger

@@ -14,7 +14,6 @@ from nextloop import (
     FinishReason,
     ModelResponse,
 )
-from support import LedgerStore, build_ledger_store, make_scheduler_deps
 
 from nika.attachments import AttachmentStore
 from nika.auth import SingleUserAuth
@@ -35,6 +34,7 @@ from nika.http_app import HttpDaemonDeps, create_http_app
 from nika.ledger_records import ChildTaskSpec
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
+from tests.support import LedgerStore, build_ledger_store, make_scheduler_deps
 
 
 def _env(
@@ -276,7 +276,7 @@ async def test_cas_race_runner_vs_queue_mutations_200_rounds(
 async def test_queue_steer_when_buffer_refuses_never_loses_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from support import load_integration_packs
+    from tests.support import load_integration_packs
 
     storage = build_ledger_store(tmp_path / "busy.db")
     runtime = NikaToolRuntime()
@@ -726,9 +726,9 @@ async def test_queue_mode_on_need_decision_never_auto_approves_or_runs(
 ) -> None:
     """Path A + B: queue mode never clears need_decision and waits for approval."""
     from nextloop import ToolCall
-    from support import load_integration_packs, register_integration_tools
 
     from nika.contracts import ApprovalScope
+    from tests.support import load_integration_packs, register_integration_tools
 
     storage = build_ledger_store(tmp_path / "nd_queue.db")
     runtime = NikaToolRuntime()

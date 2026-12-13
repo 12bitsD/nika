@@ -8,8 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
 
 from nika.auth import SingleUserAuth
 from nika.contracts import (
@@ -22,6 +20,8 @@ from nika.events import OutputEventBus
 from nika.feishu import FeishuAdapter
 from nika.http_app import HttpDaemonDeps, create_http_app
 from nika.http_sse import _global_activity_snapshot
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 class _NoopScheduler:

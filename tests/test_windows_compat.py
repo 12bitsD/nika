@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -245,10 +246,10 @@ def test_no_dir_fd_workspace_browser_maps_symlink_to_403(
         return real_resolve(self, *a, **k)
 
     monkeypatch.setattr(Path, "lstat", _junction_dir_stat)
-    monkeypatch.setattr(wb_module.os, "lstat", _junction_dir_stat)
+    monkeypatch.setattr(os, "lstat", _junction_dir_stat)
     monkeypatch.setattr(Path, "resolve", _junction_resolve)
     monkeypatch.setattr(
-        wb_module.os.path, "isjunction", lambda *_a: False, raising=False
+        os.path, "isjunction", lambda *_a: False, raising=False
     )
     with pytest.raises(WorkspaceFsError) as junction_exc:
         read_raw_file(eff, "escape/secret.md")
@@ -261,11 +262,11 @@ async def test_windows_taskkill_failure_falls_back_to_proc_kill(
     caplog: pytest.LogCaptureFixture,
     mode: str,
 ) -> None:
-    monkeypatch.setattr(proc_module.os, "name", "nt")
+    monkeypatch.setattr(os, "name", "nt")
     calls: dict[str, Any] = {}
     killed: list[int] = []
 
-    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls["cmd"] = cmd
         calls["kwargs"] = kwargs
         if mode == "timeout":
@@ -284,7 +285,7 @@ async def test_windows_taskkill_failure_falls_back_to_proc_kill(
     async def _done_comm() -> tuple[bytes, bytes, int]:
         return b"", b"", 0
 
-    monkeypatch.setattr(proc_module.subprocess, "run", _fake_run)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
     comm = asyncio.create_task(_done_comm())
     with caplog.at_level(logging.WARNING):
         fake_proc: Any = _FakeProc()
@@ -388,9 +389,9 @@ process.exit(0);
 async def test_windows_watch_check_prefers_sys_executable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(watches_module.os, "name", "nt")
+    monkeypatch.setattr(os, "name", "nt")
     stub = "C:/Users/u/AppData/Local/Microsoft/WindowsApps/python.exe"
-    monkeypatch.setattr(watches_module.shutil, "which", lambda *a, **k: stub)
+    monkeypatch.setattr(shutil, "which", lambda *a, **k: stub)
     seen_argv: list[list[str]] = []
 
     async def _fake_run(argv: list[str], **kwargs: Any) -> BoundedProcessResult:
@@ -451,7 +452,7 @@ async def test_wait_stop_signal_falls_back_to_signal_handler(
         captured["handler"] = handler
         return prior
 
-    monkeypatch.setattr(lifecycle_module.signal, "signal", _fake_signal)
+    monkeypatch.setattr(signal, "signal", _fake_signal)
     task = asyncio.create_task(lifecycle_module._wait_stop_signal())
     try:
         await asyncio.sleep(0)

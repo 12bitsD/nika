@@ -29,12 +29,6 @@ from nextloop import (
 )
 from nextloop.events.approval import pending_approval
 from nextloop.events.repair import pending_final_messages
-from support import (
-    StaticModelProvider,
-    build_ledger_store,
-    make_minimal_packs,
-    make_scheduler_deps,
-)
 
 from nika.contracts import (
     ApprovalScope,
@@ -66,6 +60,12 @@ from nika.progress import approval_brief_from_snapshot
 from nika.scheduler import NikaScheduler
 from nika.sessions import register_session_tools
 from nika.tools import NikaToolRuntime
+from tests.support import (
+    StaticModelProvider,
+    build_ledger_store,
+    make_minimal_packs,
+    make_scheduler_deps,
+)
 
 RT_CARD = ReplyTarget(ReplyKind.FEISHU_CARD, "oc_p2_s3")
 
@@ -3320,7 +3320,7 @@ async def test_pocket_callback_outbox_retry_settles_blocked_task(
     tmp_path: Path,
 ) -> None:
     """PR #99 R1 P1: deferred Pocket retry must close BLOCKED -> DONE."""
-    from nika.delivery import PocketCallbackNotice
+    from nika.pocket import PocketCallbackNotice
 
     storage = build_ledger_store(tmp_path / "pocket_retry.db")
     fail_first = True
@@ -3377,7 +3377,7 @@ async def test_outbox_atomic_claim_prevents_concurrent_double_send(
     tmp_path: Path,
 ) -> None:
     """PR #99 R1 P1: claim_outbox_intent serializes online vs drain sends."""
-    from nika.delivery import PocketCallbackNotice
+    from nika.pocket import PocketCallbackNotice
 
     storage = build_ledger_store(tmp_path / "claim_race.db")
     sends: list[str] = []
@@ -3723,9 +3723,8 @@ async def test_outbound_feishu_media_outbox_skips_already_sent_on_redeliver(
 async def test_stale_outbox_claim_token_cannot_clobber_new_holder(
     tmp_path: Path,
 ) -> None:
-    from support import build_ledger_store
-
     from nika.contracts import ReplyKind, ReplyTarget
+    from tests.support import build_ledger_store
 
     storage = build_ledger_store(tmp_path / "fence.db")
     ledger = storage.ledger

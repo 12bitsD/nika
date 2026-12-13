@@ -157,10 +157,9 @@ async def test_bash_guard_requires_and_consumes_one_time_approval() -> None:
 async def test_bash_denial_summary_maps_to_approval_scope_on_need_decision(
     tmp_path: Path,
 ) -> None:
-    from support import build_ledger_store
-
     from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
     from nika.orchestration import register_specialist_orchestration
+    from tests.support import build_ledger_store
 
     storage = build_ledger_store(tmp_path / "approval.db")
     runtime = NikaToolRuntime()

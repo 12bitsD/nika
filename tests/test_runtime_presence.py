@@ -8,7 +8,6 @@ from typing import Any
 
 import httpx
 from nextloop import EventType, NewEvent, SurfaceOp
-from support import build_ledger_store
 
 from nika.auth import SingleUserAuth
 from nika.contracts import (
@@ -29,6 +28,7 @@ from nika.http_client_api import _card_agents_payload
 from nika.ledger_records import ChildTaskSpec
 from nika.message_context import queue_rows_to_messages
 from nika.team_ops import _format_roster_entry
+from tests.support import build_ledger_store
 
 
 class _NoopScheduler:
