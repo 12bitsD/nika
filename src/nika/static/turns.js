@@ -1781,7 +1781,7 @@ export class FeedView {
       specialist: ev.specialist,
     });
     this.markInactive(ev.task_id);
-    this.hooks.onTurnSettled?.();
+    this.hooks.onTurnSettled?.(ev.task_id || '');
     this.hooks.onSettled();
   }
 
@@ -1865,7 +1865,7 @@ export class FeedView {
     }
     this.clearApproval(ev.task_id);
     this.markInactive(ev.task_id);
-    this.hooks.onTurnSettled?.();
+    this.hooks.onTurnSettled?.(ev.task_id || '');
     this.hooks.onSettled();
   }
 
@@ -2042,7 +2042,7 @@ export class FeedView {
       }
       this.settleTurn(view, { label: p.state, terminal: true }, evCreatedAt);
       this.markInactive(id);
-      this.hooks.onTurnSettled?.();
+      this.hooks.onTurnSettled?.(id || '');
       this.hooks.onSettled();
     }
   }
@@ -2170,7 +2170,7 @@ export class FeedView {
     }
     this.renderInterruptedResume(p, id);
     if (p.state === 'archived') {
-      this.hooks.onTurnSettled?.();
+      this.hooks.onTurnSettled?.(id || '');
     this.hooks.onSettled();
       return;
     }

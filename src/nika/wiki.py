@@ -39,6 +39,7 @@ from .workspace import (
     HAS_NOFOLLOW_DIR_FD as _HAS_NOFOLLOW_DIR_FD,
 )
 from .workspace import (
+    _session_explicit_workspace,
     resolve_dir_nofollow,
     resolve_read_path,
     resolve_write_path,
@@ -721,7 +722,9 @@ def _make_read_handler(
     read_roots: Sequence[Path],
     scratch_roots: Sequence[Path],
 ) -> Any:
-    def _handle_read(args: Mapping[str, Any], ctx: ToolContext) -> Completed:
+    async def _handle_read(
+        args: Mapping[str, Any], ctx: ToolContext
+    ) -> Completed:
         raw_path = str(args["path"])
         ident = runtime.get_identity(ctx.session_id)
         if ident is not None and ident.specialist == SpecialistId.TOP_TALENT:
@@ -733,12 +736,20 @@ def _make_read_handler(
             target = resolve_read_path(raw_path, scratch_roots)
             allowed_root = _matching_read_root(target, scratch_roots)
         else:
-            target = _read_target_path(raw_path, wiki_repos, read_roots)
+            mount = getattr(runtime, "workspace_mount", None)
+            ws_roots: Sequence[Path] = getattr(mount, "roots", ()) or tuple(
+                r for r in read_roots if r not in scratch_roots
+            )
+            ws = await _session_explicit_workspace(
+                runtime, ctx.session_id, ws_roots
+            )
+            extra = (ws, *read_roots) if ws is not None else read_roots
+            target = _read_target_path(raw_path, wiki_repos, extra)
             prefix = raw_path.split(":", 1)[0] if ":" in raw_path else ""
             candidates: Sequence[Path] = (
                 (wiki_repos[prefix],)
                 if prefix in wiki_repos
-                else (*wiki_repos.values(), *read_roots)
+                else (*wiki_repos.values(), *extra)
             )
             allowed_root = _matching_read_root(target, candidates)
         return Completed(

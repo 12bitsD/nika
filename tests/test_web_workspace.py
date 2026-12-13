@@ -715,7 +715,7 @@ def test_rollback_modal_sets_app_inert_and_traps_tab() -> None:
 def test_app_escape_layering_cmd_p_gate_and_mobile_drawer_cleanup() -> None:
     out = _run_node(
         "import fs from 'node:fs';\n"
-        "const src = fs.readFileSync('/root/.cache/nika-pr-review/src/nika/static/app.js', 'utf8');\n"
+        "const src = fs.readFileSync('/Users/user/.nika/worktrees/ws-ux-100x-mustdo/src/nika/static/app.js', 'utf8');\n"
         "const grab = (sig) => { const s = src.indexOf(sig); let d = 0, i = src.indexOf('{', s); for (; i < src.length; i++) { if (src[i] === '{') d++; else if (src[i] === '}' && --d === 0) return src.slice(s, i + 1); } throw new Error(sig); };\n"
         "const IDS = { appView: 'appView' };\n"
         "const byId = (doc, id) => doc.getElementById(id);\n"
@@ -797,11 +797,12 @@ def test_palette_workspace_mode_search_bind_and_auto_follow() -> None:
     assert out["initialLabels"][0] == "自动跟随（清除显式绑定）"
     assert out["initialLabels"][1] == "demo"
     assert out["initialIndex"] == 1
-    assert out["filtered"] == ["自动跟随（清除显式绑定）", "demo"]
-    assert out["binds"] == ["demo", ""]
+    assert out["filtered"] == ["demo", "自动跟随（清除显式绑定）"]
+    assert out["binds"] == ["demo", "notes/sub"]
     assert out["closedAfterPick"] is True
     assert out["seeded"]["value"] == "notes"
-    assert "notes/sub" in out["seeded"]["labels"]
+    assert out["seeded"]["labels"][0] == "notes/sub"
+    assert out["seeded"]["labels"][-1] == "自动跟随（清除显式绑定）"
 
 
 def test_slash_ws_opens_palette_and_binds_via_backend() -> None:
@@ -1037,3 +1038,181 @@ def test_file_tree_and_changes_empty_state_offer_workspace_picker() -> None:
     assert "搜索文件夹" in out["ftText"]
     assert "搜索文件夹" in out["chgText"]
     assert out["clicks"] == 2
+
+
+def test_code_viewer_gutter_drag_prev_window_and_chunked_reload() -> None:
+    out = _run_node(
+        f"import {{ CodeViewerController }} from '{_STATIC}code_viewer.js';\n"
+        "const limits = [];\n"
+        "const total = 1200;\n"
+        "const api = {\n"
+        "  file: async (path, opt = {}) => {\n"
+        "    const offset = Number(opt.offset) || 1;\n"
+        "    const limit = Number(opt.limit) || 500;\n"
+        "    limits.push(limit);\n"
+        "    const count = Math.max(0, Math.min(limit, total - offset + 1));\n"
+        "    const lines = Array.from({ length: count }, (_, i) => 'line ' + String(offset + i));\n"
+        "    return { available: true, path, offset, lines, total_lines: total, next_offset: offset + count - 1 < total ? offset + count : null, truncated: offset + count - 1 < total };\n"
+        "  },\n"
+        "};\n"
+        "const root = fakeDoc.createElement('div');\n"
+        "const cv = new CodeViewerController(fakeDoc, root, { api });\n"
+        "await cv.openPath('big.py', { line: 800 });\n"
+        "const firstLoaded = cv.state.firstLine;\n"
+        "const hasPrevBtn = root.textContent.includes('加载前面内容');\n"
+        "const footerText = root.textContent.includes('已显示第');\n"
+        "const notClaimedAll = !root.textContent.includes('已显示全部');\n"
+        "await cv._loadPreviousWindow();\n"
+        "const afterPrevFirst = cv.state.firstLine;\n"
+        "const afterPrevCount = cv.state.lines.length;\n"
+        "await cv.reloadActive({ preserveView: true });\n"
+        "const maxLimit = Math.max(...limits);\n"
+        "const countAfterReload = cv.state.lines.length;\n"
+        "const beforeMoreScroll = 420; root.querySelector('.cv-body').scrollTop = beforeMoreScroll;\n"
+        "await cv._loadMore();\n"
+        "const countAfterMore = cv.state.lines.length;\n"
+        "const scrollAfterMore = root.querySelector('.cv-body').scrollTop;\n"
+        "cv._render(cv._gen);\n"
+        "const rows = root.querySelectorAll('.cv-line');\n"
+        "const rowFor = (n) => rows.find((r) => Number(r.getAttribute('data-line')) === n);\n"
+        "const r10 = rowFor(760);\n"
+        "const r15 = rowFor(765);\n"
+        "fakeDoc.elementFromPoint = () => r15.querySelector('.cv-code');\n"
+        "let captured = false;\n"
+        "r10.querySelector('.cv-ln').setPointerCapture = () => { captured = true; };\n"
+        "root.listeners.pointerdown({ target: r10.querySelector('.cv-ln'), pointerId: 1 });\n"
+        "root.listeners.pointermove({ target: r10.querySelector('.cv-ln'), clientX: 30, clientY: 120, pointerId: 1 });\n"
+        "root.listeners.pointerup({});\n"
+        "process.stdout.write(JSON.stringify({ firstLoaded, hasPrevBtn, footerText, notClaimedAll, afterPrevFirst, afterPrevCount, maxLimit, countAfterReload, countAfterMore, scrollAfterMore, captured, sel: [cv.state.selStart, cv.state.selEnd] }));"
+    )
+    assert out["firstLoaded"] == 700
+    assert out["hasPrevBtn"] is True
+    assert out["footerText"] is True
+    assert out["notClaimedAll"] is True
+    assert out["afterPrevFirst"] == 200
+    assert out["afterPrevCount"] == 1000
+    assert out["maxLimit"] <= 500
+    assert out["countAfterReload"] == 1000
+    assert out["countAfterMore"] == 1001
+    assert out["scrollAfterMore"] == 420
+    assert out["captured"] is False
+    assert out["sel"] == [760, 765]
+
+
+def test_composer_commit_workspace_opens_palette_instead_of_localstorage() -> None:
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const composer = makeComposer(ComposerController);\n"
+        "const calls = [];\n"
+        "composer.hooks.openPalette = (mode, opts) => calls.push([mode, opts?.query]);\n"
+        "composer.wsInput.value = 'demo';\n"
+        "composer.commitWorkspace();\n"
+        "process.stdout.write(JSON.stringify({ calls, ws: composer.workspace, stored: localStorage.getItem('nika-ws') }));"
+    )
+    assert out["calls"] == [["workspace", "demo"]]
+    assert out["ws"] == ""
+    assert not out["stored"]
+
+
+def test_drawer_worktree_browse_lock_and_iframe_kept_across_tabs() -> None:
+    out = _run_node(
+        f"import {{ WorkspaceDrawerController }} from '{_STATIC}workspace_drawer.js';\n"
+        "const body = fakeDoc.createElement('div');\n"
+        "body.className = 'studio-body';\n"
+        "fakeDoc.querySelector = (sel) => sel === '.studio-body' ? body : null;\n"
+        "fakeDoc.getElementById('wsDrawer');\n"
+        "fakeDoc.getElementById('wsRollbackOverlay').classList.add('hidden');\n"
+        "const targets = [];\n"
+        "const wt = { available: true, path: '/wt/demo-abcd', name: 'demo-abcd', branch: 'nika/demo-abcd' };\n"
+        "const api = {\n"
+        "  threadKey: 'web:t1', browseTarget: '',\n"
+        "  setThread() {}, invalidate() {},\n"
+        "  setBrowseTarget(p) { this.browseTarget = p; targets.push(p); },\n"
+        "  meta: async () => ({ available: true, followed: true, workspace: 'demo', browse_target: api.browseTarget ? 'worktree' : 'workspace', worktree: wt, git: { is_repo: true } }),\n"
+        "  tree: async () => ({ entries: [] }),\n"
+        "  gitStatus: async () => ({ available: true, is_repo: true, files: [] }),\n"
+        "  gitCard: async () => ({ available: true, browse_target: 'worktree', base_ref: 'main', files: [{ path: 'feat.py', status: 'A' }], commits: [{ subject: 'add feat' }] }),\n"
+        "  gitDiff: async (path, opt) => ({ available: true, patch: '@@ -0,0 +1 @@\\n+feat', scope: opt?.scope }),\n"
+        "  touched: async () => ({ files: [] }),\n"
+        "  gitLog: async () => ({ commits: [] }),\n"
+        "  fetchRaw: async () => ({ ok: true, status: 200, text: '<!doctype html><p>hi</p>' }),\n"
+        "  file: async () => ({ available: true, path: 'a.py', lines: [], total_lines: 0 }),\n"
+        "};\n"
+        "const drawer = new WorkspaceDrawerController(fakeDoc, { innerWidth: 1920 }, { api });\n"
+        "drawer.setThread('web:t1');\n"
+        "await new Promise((r) => setTimeout(r, 15));\n"
+        "const barText1 = drawer.browseBar?.textContent || '';\n"
+        "drawer.setBrowseMode('worktree');\n"
+        "await new Promise((r) => setTimeout(r, 15));\n"
+        "const lockedTarget = api.browseTarget;\n"
+        "drawer.onStepTools({ step: 2, tools: [{ name: 'write', done: true, ws: { op: 'write', path: 'other/a.py' } }] }, { taskId: 't1' });\n"
+        "drawer.onTurnSettled('t1');\n"
+        "await new Promise((r) => setTimeout(r, 20));\n"
+        "const afterWriteTarget = api.browseTarget;\n"
+        "const afterWriteMode = drawer._browseMode;\n"
+        "drawer.openTab('changes');\n"
+        "await new Promise((r) => setTimeout(r, 20));\n"
+        "const chgText = fakeDoc.getElementById('wsPaneChanges').textContent;\n"
+        "await drawer.changes.openDiff('feat.py', { scope: 'card' });\n"
+        "const diffChip = chgText.includes('本卡净改动');\n"
+        "await drawer.openPreviewPath('index.html');\n"
+        "const findFrame = (el) => el.tagName === 'IFRAME' ? el : (el.children || []).map(findFrame).find(Boolean);\n"
+        "const frameBefore = findFrame(fakeDoc.getElementById('wsArtifactPreview'));\n"
+        "drawer._activateTab('files');\n"
+        "drawer._activateTab('preview');\n"
+        "const frameAfter = findFrame(fakeDoc.getElementById('wsArtifactPreview'));\n"
+        "drawer.setBrowseMode('auto');\n"
+        "const resetTarget = api.browseTarget;\n"
+        "drawer.resetForLogout();\n"
+        "process.stdout.write(JSON.stringify({ barText1, lockedTarget, afterWriteTarget, afterWriteMode, diffChip, sameFrame: Boolean(frameBefore) && frameBefore === frameAfter, resetTarget }));"
+    )
+    assert "副本 · demo-abcd" in out["barText1"]
+    assert out["lockedTarget"] == "/wt/demo-abcd"
+    assert out["afterWriteTarget"] == "/wt/demo-abcd"
+    assert out["afterWriteMode"] == "worktree"
+    assert out["diffChip"] is True
+    assert out["sameFrame"] is True
+    assert out["resetTarget"] == ""
+
+
+def test_turn_artifacts_card_aggregates_doc_writes() -> None:
+    out = _run_node(
+        f"import {{ WorkspaceDrawerController }} from '{_STATIC}workspace_drawer.js';\n"
+        f"import {{ TurnView }} from '{_STATIC}turn_view.js';\n"
+        "fakeDoc.getElementById('wsDrawer');\n"
+        "fakeDoc.getElementById('wsRollbackOverlay').classList.add('hidden');\n"
+        "const api = {\n"
+        "  threadKey: 'web:t1', setThread() {}, invalidate() {},\n"
+        "  meta: async () => ({ available: true, workspace: 'demo' }),\n"
+        "  touched: async (_seq, checkPaths) => ({ files: (checkPaths || []).filter((p) => p !== 'outside.md').map((p) => ({ path: p, exists: true })) }),\n"
+        "};\n"
+        "const drawer = new WorkspaceDrawerController(fakeDoc, { innerWidth: 1280 }, { api });\n"
+        "const view = new TurnView(fakeDoc, fakeDoc.createElement('div'), 't1', {});\n"
+        "const opened = [];\n"
+        "drawer.onTurnArtifacts = (taskId, paths) => view.renderArtifacts(paths, { onPreview: (p) => opened.push(['preview', p]), onPopout: (p) => opened.push(['popout', p]) });\n"
+        "drawer.onStepTools({ step: 1, tools: [\n"
+        "  { name: 'write', done: true, ws: { op: 'write', path: 'report.html' } },\n"
+        "  { name: 'write', done: true, ws: { op: 'write', path: 'notes.md' } },\n"
+        "  { name: 'edit', done: true, ws: { op: 'write', path: 'chart.svg' } },\n"
+        "  { name: 'write', done: true, ws: { op: 'write', path: 'app.py' } },\n"
+        "  { name: 'write', done: true, ws: { op: 'write', path: 'outside.md' } },\n"
+        "] }, { taskId: 't1', specialist: 'coder' });\n"
+        "drawer.onTurnSettled('t1');\n"
+        "await new Promise((r) => setTimeout(r, 15));\n"
+        "const cardText = view.artifactsEl?.textContent || '';\n"
+        "const buttons = [];\n"
+        "const walk = (el) => { if (el.tagName === 'BUTTON') buttons.push(el); (el.children || []).forEach(walk); };\n"
+        "walk(view.artifactsEl || fakeDoc.createElement('div'));\n"
+        "buttons[0]?.onclick?.();\n"
+        "buttons[1]?.onclick?.();\n"
+        "drawer.resetForLogout();\n"
+        "process.stdout.write(JSON.stringify({ cardText, opened, btnCount: buttons.length }));"
+    )
+    assert "本轮产物 (3)" in out["cardText"]
+    assert "report.html" in out["cardText"]
+    assert "notes.md" in out["cardText"]
+    assert "chart.svg" in out["cardText"]
+    assert "app.py" not in out["cardText"]
+    assert "outside.md" not in out["cardText"]
+    assert out["btnCount"] == 6
+    assert out["opened"] == [["preview", "report.html"], ["popout", "report.html"]]

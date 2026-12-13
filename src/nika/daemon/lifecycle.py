@@ -789,6 +789,16 @@ async def serve_async(
                             "workspace_roots",
                             tuple(next_cfg.workspace.roots),
                         )
+                        object.__setattr__(
+                            server._deps,
+                            "worktree_root",
+                            next_cfg.runtime.home_dir / "worktrees",
+                        )
+                        object.__setattr__(
+                            server._deps,
+                            "scratch_root",
+                            next_cfg.workspace.scratch_root,
+                        )
                     resources.active_provider = next_provider
                     resources.provider_http = next_http
                     sched.set_provider(next_provider)
@@ -839,6 +849,8 @@ async def serve_async(
                 im_credential_probe=im_supervisor.credential_probe,
                 skill_admin=configured.skill_admin,
                 workspace_roots=cfg.workspace.roots,
+                worktree_root=cfg.runtime.home_dir / "worktrees",
+                scratch_root=cfg.workspace.scratch_root,
             )
             listener.start()
             if hasattr(signal, "SIGHUP"):

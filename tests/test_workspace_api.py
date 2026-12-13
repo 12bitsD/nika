@@ -1501,7 +1501,8 @@ async def test_raw_blocks_symlinks_hardlinks_fifo_dirs_and_large(
     os.symlink(tmp_path, ws / "dir_link", target_is_directory=True)
     os.link(outside, ws / "hard.png")
     os.mkfifo(ws / "pipe.png")
-    (ws / "big.png").write_bytes(_PNG_1X1[:8] + b"\x00" * (2 * 1024 * 1024))
+    (ws / "big.png").write_bytes(_PNG_1X1[:8] + b"\x00" * (10 * 1024 * 1024))
+    (ws / "mid.png").write_bytes(_PNG_1X1[:8] + b"\x00" * (3 * 1024 * 1024))
     (ws / "run.bin").write_bytes(b"\x7fELF")
 
     async with _ws_env(tmp_path, roots=(ws,)) as (_, authed, ledger, _):
@@ -1523,7 +1524,11 @@ async def test_raw_blocks_symlinks_hardlinks_fifo_dirs_and_large(
             )
             assert r.status_code == status, rel
             assert r.json()["error"] == code, rel
-        assert time.monotonic() - t0 < 1.5
+        mid = await authed.get(
+            "/api/threads/web:t1/workspace/raw", params={"path": "mid.png"}
+        )
+        assert mid.status_code == 200
+        assert time.monotonic() - t0 < 2.5
 
 
 @pytest.mark.parametrize(
@@ -1827,3 +1832,150 @@ async def test_search_workspaces_multi_root_same_name_and_skip_dirs(
         assert r_nm.json()["results"] == []
         r_dist = await authed.get("/api/workspaces/search?q=dist")
         assert r_dist.json()["results"] == []
+
+
+# ------------------------------------------------- WORKTREE BROWSE & CARD DIFF
+
+
+async def test_worktree_gitdir_browse_card_diff_and_anchor_clamp(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from nika.worktrees import WorktreeManager
+
+    repos = tmp_path / "repos"
+    repo = repos / "demo"
+    repo.mkdir(parents=True)
+    _init_repo(repo)
+    _git(repo, "checkout", "-qb", "main")
+    (repo / "app.py").write_text("VALUE = 1\n")
+    (repo / ".env").write_text("SECRET=1\n")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-qm", "init")
+
+    home = tmp_path / "home"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "notes").mkdir()
+    (scratch / "notes" / "todo.md").write_text("# todo\n")
+    (home / "secret.txt").parent.mkdir()
+    (home / "secret.txt").write_text("TOP_SECRET\n")
+
+    mgr = WorktreeManager(home, workspace_roots=(repos,))
+    ledger = NikaLedger(tmp_path / "nika.db")
+    await ledger.set_thread_workspace("web:wt", "demo")
+    info = await mgr.ensure("web:wt", await ledger.get_thread("web:wt"))
+    assert info is not None
+    wt_path = info.path
+    (wt_path / "app.py").write_text("VALUE = 2\n")
+    (wt_path / "feature.py").write_text("FEATURE = True\n")
+    _git(wt_path, "add", "app.py", "feature.py")
+    _git(wt_path, "commit", "-qm", "feat: card work")
+
+    auth_file = write_auth_hash(tmp_path / "auth.json", "pass-123")
+    auth = SingleUserAuth.from_file(auth_file)
+    sched = SimpleNamespace(_deps=SimpleNamespace(worktrees=mgr))
+    deps = HttpDaemonDeps(
+        feishu_adapter=FeishuAdapter(
+            scheduler=None,  # type: ignore[arg-type]
+            allowlist=frozenset(),
+        ),
+        auth=auth,
+        ledger=ledger,
+        scheduler=sched,  # type: ignore[arg-type]
+        workspace_roots=(repos,),
+        worktree_root=home / "worktrees",
+        scratch_root=scratch,
+    )
+    app = create_http_app(deps)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test.local"
+    ) as client:
+        r = await client.post("/auth/login", json={"password": "pass-123"})
+        client.cookies.set("nika_session", r.cookies["nika_session"])
+        await ledger.set_thread_workspace("web:wt", "demo")
+        try:
+            base = "/api/threads/web:wt/workspace"
+            meta = (await client.get(base)).json()
+            assert meta["worktree"]["available"] is True
+            assert meta["worktree"]["path"] == str(wt_path)
+
+            wm = (await client.get(base, params={"target": str(wt_path)})).json()
+            assert wm["available"] is True
+            assert wm["browse_target"] == "worktree"
+            assert wm["git"]["is_repo"] is True
+            assert not wm["git"].get("degraded")
+            assert wm["git"]["branch"] == info.branch
+
+            gs = (
+                await client.get(
+                    f"{base}/git/status", params={"target": str(wt_path)}
+                )
+            ).json()
+            assert gs["is_repo"] is True
+            assert not gs.get("degraded")
+
+            card = (
+                await client.get(
+                    f"{base}/git/card", params={"target": str(wt_path)}
+                )
+            ).json()
+            paths = {f["path"]: f["status"] for f in card["files"]}
+            assert paths == {"app.py": "M", "feature.py": "A"}
+            assert len(card["commits"]) == 1
+            assert card["commits"][0]["subject"] == "feat: card work"
+
+            diff = (
+                await client.get(
+                    f"{base}/git/diff",
+                    params={
+                        "target": str(wt_path),
+                        "path": "feature.py",
+                        "scope": "card",
+                    },
+                )
+            ).json()
+            assert "+FEATURE = True" in diff["patch"]
+
+            fwin = (
+                await client.get(
+                    f"{base}/file",
+                    params={"target": str(wt_path), "path": "feature.py"},
+                )
+            ).json()
+            assert fwin["available"] is True
+            assert fwin["lines"] == ["FEATURE = True"]
+
+            # Anchor root itself, ~/.nika equivalent, traversal, and .git/.env stay blocked.
+            for bad_target in (str(home), str(home / "worktrees"), str(scratch)):
+                bm = (await client.get(base, params={"target": bad_target})).json()
+                assert bm["available"] is False, bad_target
+
+            sm = (
+                await client.get(
+                    f"{base}/tree", params={"target": str(scratch / "notes")}
+                )
+            ).json()
+            assert sm["available"] is True
+            assert [e["name"] for e in sm["entries"]] == ["todo.md"]
+
+            for bad_rel in (".git", ".env", "../secret.txt"):
+                resp = await client.get(
+                    f"{base}/file",
+                    params={"target": str(wt_path), "path": bad_rel},
+                )
+                assert resp.status_code in (400, 403, 404), bad_rel
+                assert "TOP_SECRET" not in resp.text
+                assert "SECRET=1" not in resp.text
+
+            # Fake .git pointer inside a normal workspace root still degrades.
+            fake = repos / "fake_wt"
+            fake.mkdir()
+            (fake / ".git").write_text(f"gitdir: {tmp_path / 'outside_git'}\n")
+            fm = (await client.get(base, params={"target": str(fake)})).json()
+            assert fm["browse_target"] == "workspace"
+            assert fm["git"].get("degraded") is True
+        finally:
+            await ledger.close()

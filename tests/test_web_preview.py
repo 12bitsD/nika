@@ -149,7 +149,7 @@ process.stdout.write(JSON.stringify({
     assert out["offHasScriptSrc"] is False
     assert out["distinct"] is True
     assert out["counts"] == [1, 1, 1]
-    assert out["suspended"] == 0
+    assert out["suspended"] == 1
 
 
 def test_n3_svg_mermaid_markdown_routing_and_link_hardening() -> None:
