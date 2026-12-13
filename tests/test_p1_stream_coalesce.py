@@ -874,17 +874,16 @@ async def test_t4d_flush_cancel_inside_sqlite_await_persists_all_four_deltas(
     close_signalled = asyncio.Event()
     real_append = ledger.append_output_events_batch
     real_signal_close = bridge._signal_close
-    append_calls = 0
+    append_calls: list[int] = []
 
     async def _gated_sqlite_append(**kwargs: Any) -> Any:
-        nonlocal append_calls
-        append_calls += 1
-        if append_calls == 2:
-            assert len(kwargs["items"]) == 3
+        append_calls.append(len(kwargs["items"]))
+        if len(append_calls) == 2:
+            assert append_calls[-1] == 3
             sqlite_await_entered.set()
             await sqlite_await_release.wait()
         result = await real_append(**kwargs)
-        if append_calls == 1:
+        if len(append_calls) == 1:
             first_persisted.set()
         return result
 
@@ -892,7 +891,7 @@ async def test_t4d_flush_cancel_inside_sqlite_await_persists_all_four_deltas(
         close_signalled.set()
         real_signal_close()
 
-    ledger.append_output_events_batch = _gated_sqlite_append  # type: ignore[method-assign]
+    ledger.append_output_events_batch = _gated_sqlite_append
     bridge._signal_close = _spy_close
     try:
         bridge.publish(
@@ -914,7 +913,7 @@ async def test_t4d_flush_cancel_inside_sqlite_await_persists_all_four_deltas(
                 )
             )
         await asyncio.wait_for(sqlite_await_entered.wait(), timeout=2.0)
-        assert append_calls == 2
+        assert append_calls == [1, 3]
 
         flush_task = asyncio.create_task(bridge.flush())
         await asyncio.wait_for(close_signalled.wait(), timeout=1.0)
