@@ -4,6 +4,7 @@ import {
   isPreviewablePath,
 } from './artifact_preview.js';
 import { ChangesPanelController } from './changes_panel.js';
+import { DiffAnnotationStore } from './diff_annotations.js';
 import { CodeViewerController } from './code_viewer.js';
 import { FileTreeController } from './file_tree.js';
 import { STORAGE_KEYS, readText, writeText } from './store.js';
@@ -93,6 +94,7 @@ export class WorkspaceDrawerController {
     this._browseMode = 'auto';
     this._browseModeByThread = new Map();
     this._turnArtifacts = new Map();
+    this.annotations = new DiffAnnotationStore();
     this.onTurnArtifacts = null;
     this.browseBar = null;
     this._metaInflight = null;
@@ -156,6 +158,12 @@ export class WorkspaceDrawerController {
         onSummary: (sum) => this._syncBadges(sum),
         checkPaths: () => this.tracker.knownPaths(100),
         onBindWorkspace: () => this.onFocusWorkspace?.(),
+        annotations: this.annotations,
+        getScopeKey: () =>
+          String(this.api?.threadKey || '') +
+          '\0' +
+          String(this.api?.browseTarget || this._wsWorkspace || ''),
+        onSendAnnotations: (text) => insertPrompt(text),
       },
     );
     this._applyInitialDockState();
@@ -965,6 +973,7 @@ export class WorkspaceDrawerController {
     this.api?.setThread('');
     this._browseModeByThread.clear();
     this._turnArtifacts.clear();
+    this.annotations.clearAll();
     this._browseMode = 'auto';
     this._cardWorktree = null;
     this._syncBrowseBar();
@@ -983,7 +992,7 @@ export class WorkspaceDrawerController {
     this._syncChrome();
   }
 
-  openFile(path, { line = 1, endLine = 0 } = {}) {
+  openFile(path, { line = 1, endLine = 0, expect = '' } = {}) {
     if (!path) {
       return;
     }
@@ -995,7 +1004,7 @@ export class WorkspaceDrawerController {
     }
     this._openWithOptionalSplit('files');
     this.fileTree.setActivePath(path, { scroll: true });
-    void this.codeViewer.openPath(path, { line, endLine });
+    void this.codeViewer.openPath(path, { line, endLine, expect });
     this._notifyActiveFile(path);
   }
 

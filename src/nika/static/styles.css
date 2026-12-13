@@ -3737,3 +3737,37 @@ mark.find-hit.active,
   color: var(--accent, var(--fg)); cursor: pointer; font: inherit;
 }
 .turn-artifact-open:hover { text-decoration: underline; }
+
+.diff-ann-btn {
+  opacity: 0; border: 1px solid var(--line); background: var(--surface-1);
+  color: var(--fg); border-radius: 4px; width: 20px; height: 18px;
+  font-size: 11px; line-height: 1; padding: 0; margin-left: 6px; cursor: pointer;
+  flex: none;
+}
+.diff-row:hover .diff-ann-btn, .diff-cell:hover .diff-ann-btn,
+.diff-ann-btn:focus-visible, .diff-ann-btn.has-ann { opacity: 1; }
+.diff-ann-btn.has-ann { border-color: var(--accent, currentColor); }
+.diff-row, .diff-cell { align-items: center; }
+.diff-ann-editor {
+  padding: 8px 10px; margin: 4px 0; border-left: 2px solid var(--accent, #c98a2b);
+  background: var(--surface-1); font-size: 12px;
+}
+.diff-ann-editor-label { margin-bottom: 4px; font-size: 11px; }
+.diff-ann-input {
+  width: 100%; box-sizing: border-box; resize: vertical; font: inherit;
+  padding: 6px 8px; border: 1px solid var(--line); border-radius: 4px;
+  background: var(--bg, var(--surface-1)); color: var(--fg);
+}
+.diff-ann-editor-acts { display: flex; gap: 6px; margin-top: 6px; }
+.chg-ann-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 6px 10px; margin: 4px 0; border: 1px solid var(--line);
+  border-radius: 6px; background: var(--surface-1); font-size: 12px;
+}
+.chg-ann-summary { flex: 1; min-width: 0; }
+.tool-card-hunks { display: inline-flex; gap: 4px; flex-wrap: wrap; margin-left: auto; }
+.tool-card-hunk-link {
+  border: 1px solid var(--line); background: none; color: var(--accent, var(--fg));
+  border-radius: 4px; padding: 0 5px; font-size: 11px; line-height: 18px; cursor: pointer;
+}
+.tool-card-hunk-link:hover { text-decoration: underline; }

@@ -1,6 +1,29 @@
+import { parseUnifiedDiff } from './changes_panel.js';
 import { copyText } from './controls.js';
 import { highlightCode, loadLanguage } from './highlight.js';
 import { extractToolFileRefs } from './workspace_activity.js';
+
+function hunkTargets(diffText) {
+  const hunks = parseUnifiedDiff(String(diffText || ''));
+  const out = [];
+  for (const h of hunks) {
+    const line = Math.max(1, Number(h.newStart) || 1);
+    let lastNew = line;
+    let anchor = '';
+    let span = 0;
+    for (const r of h.rows || []) {
+      if (r.type === 'meta') continue;
+      if (r.newLn) lastNew = r.newLn;
+      if (!anchor && (r.type === 'add' || r.type === 'ctx') && String(r.text || '').trim()) {
+        anchor = String(r.text || '').trim().slice(0, 200);
+      }
+    }
+    const added = (h.rows || []).filter((r) => r.type === 'add').length;
+    span = Math.max(0, added - 1);
+    out.push({ line, endLine: line + span, expect: anchor, lastNew });
+  }
+  return out;
+}
 
 function stripTicks(text) {
   const s = String(text || '');
@@ -111,11 +134,26 @@ export class ToolCard {
     const ref = extractToolFileRefs(this.data).find((r) => r.path);
     this.filePath = ref ? ref.path : '';
     if (ref) {
+      const hunks = this.data.edit?.diff ? hunkTargets(this.data.edit.diff) : [];
+      const first = hunks[0] || null;
+      const line = first ? first.line : ref.line || 1;
       this.root.setAttribute('data-tool-path', ref.path);
       this.openBtn.setAttribute('data-ws-path', ref.path);
-      this.openBtn.setAttribute('data-ws-line', String(ref.line || 1));
+      this.openBtn.setAttribute('data-ws-line', String(line));
+      if (first && first.endLine > first.line) {
+        this.openBtn.setAttribute('data-ws-end-line', String(first.endLine));
+      } else {
+        this.openBtn.removeAttribute?.('data-ws-end-line');
+      }
+      if (first?.expect) {
+        this.openBtn.setAttribute('data-ws-expect', first.expect);
+      } else {
+        this.openBtn.removeAttribute?.('data-ws-expect');
+      }
       this.openBtn.classList.remove('hidden');
-      this.openBtn.title = '在侧栏查看 ' + ref.path;
+      this.openBtn.title = first
+        ? '在侧栏查看 ' + ref.path + ' 第 ' + String(line) + ' 行'
+        : '在侧栏查看 ' + ref.path;
     } else {
       this.root.removeAttribute?.('data-tool-path');
       this.openBtn.classList.add('hidden');
@@ -174,6 +212,26 @@ export class ToolCard {
       const diffText = String(d.edit.diff || '');
       btn.onclick = () => void copyText(doc, diffText, btn);
       bar.appendChild(btn);
+      const editPath = String(d.edit.path || this.filePath || '');
+      const targets = hunkTargets(diffText).slice(0, 12);
+      if (editPath && targets.length) {
+        const nav = makeEl(doc, 'span', 'tool-card-hunks');
+        for (const t of targets) {
+          const link = makeEl(doc, 'button', 'tool-card-hunk-link', 'L' + String(t.line));
+          link.type = 'button';
+          link.title = '定位到 ' + editPath + ' 第 ' + String(t.line) + ' 行';
+          link.setAttribute('data-ws-path', editPath);
+          link.setAttribute('data-ws-line', String(t.line));
+          if (t.endLine > t.line) {
+            link.setAttribute('data-ws-end-line', String(t.endLine));
+          }
+          if (t.expect) {
+            link.setAttribute('data-ws-expect', t.expect);
+          }
+          nav.appendChild(link);
+        }
+        bar.insertBefore(nav, btn);
+      }
       this.body.appendChild(bar);
       const pre = makeEl(doc, 'pre', 'tool-card-pre tool-diff');
       const code = makeEl(doc, 'code', 'language-diff');
