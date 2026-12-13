@@ -8,7 +8,7 @@ import sqlite3
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from nextloop import CandidateRequest, FinishReason, ModelResponse, ToolCall
@@ -97,7 +97,7 @@ async def _make_parent(
     )
     assert dec.task is not None
     await ledger.mark_task_running(dec.task.task_id)
-    return dec.task
+    return cast(TaskRecord, dec.task)
 
 
 async def test_db_promote_dispatch_async_and_indexed_gate(
@@ -473,6 +473,11 @@ async def test_already_running_after_grace_stays_synchronous(
     ledger = storage.ledger
     deps = make_scheduler_deps(storage, object(), NikaToolRuntime())
     sched = NikaScheduler(deps)
+
+    async def _hold_turn(*_a: Any, **_k: Any) -> None:
+        await asyncio.Future()
+
+    monkeypatch.setattr(sched, "_run_turn", _hold_turn)
 
     async def _fake_report(store: Any, spec: Any, settled: Any) -> Any:
         return scheduler_mod.Completed(f"SYNC_DONE:{settled.task_id}")
@@ -938,6 +943,11 @@ async def test_r1_running_long_ttft_exceeds_sync_budget_detaches_once(
     ledger = storage.ledger
     deps = make_scheduler_deps(storage, object(), NikaToolRuntime())
     sched = NikaScheduler(deps)
+
+    async def _hold_turn(*_a: Any, **_k: Any) -> None:
+        await asyncio.Future()
+
+    monkeypatch.setattr(sched, "_run_turn", _hold_turn)
 
     async def _fake_report(store: Any, spec: Any, settled: Any) -> Any:
         return scheduler_mod.Completed(f"ASYNC_DONE:{settled.task_id}")

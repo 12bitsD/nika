@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -162,7 +162,7 @@ async def _live_sse_event_stream(
     *,
     last_seq: int,
     max_events: int,
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes, None]:
     sent = 0
     cursor = last_seq
     pending: OutputEvent | None = None
@@ -267,7 +267,7 @@ async def _sse_event_stream(
     *,
     after_seq: int,
     max_events: int,
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes, None]:
     yield b": ping\n\n"
     async with bus.subscribe(thread_key) as queue:
         chunks, cursor, scanned = await _replay_since(
@@ -396,7 +396,7 @@ async def _global_sse_event_stream(
     *,
     after_seq: int,
     max_events: int,
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes, None]:
     yield b": ping\n\n"
     sent = 0
     async with bus.subscribe(None) as queue:

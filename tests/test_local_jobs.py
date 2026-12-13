@@ -94,7 +94,7 @@ async def test_local_detach_runs_and_job_ctl_reads_status_and_logs(
             },
         )
         assert not res.is_error, res.content
-        job_id = str(res.structured["job_id"])
+        job_id = str(res.structured["job_id"])  # type: ignore[union-attr, index]
         info = await _wait_terminal(manager, job_id)
         assert info["status"] == "exited"
         assert info["exit_code"] == 3
@@ -139,7 +139,7 @@ async def test_local_detach_large_output_trims_log_without_pipe_deadlock(
             },
         )
         assert not res.is_error, res.content
-        job_id = str(res.structured["job_id"])
+        job_id = str(res.structured["job_id"])  # type: ignore[union-attr, index]
         info = await asyncio.wait_for(_wait_terminal(manager, job_id), 15)
         assert info["status"] == "exited"
         assert info["exit_code"] == 0
@@ -168,10 +168,10 @@ async def test_local_detach_timeout_kills_entire_process_group(
             },
         )
         assert not res.is_error, res.content
-        job_id = str(res.structured["job_id"])
+        job_id = str(res.structured["job_id"])  # type: ignore[union-attr, index]
         info = await _wait_terminal(manager, job_id)
         assert info["status"] == "timeout"
-        await assert_process_died(int(info["pgid"]))
+        await assert_process_died(int(info["pgid"]))  # type: ignore[call-overload]
     finally:
         await manager.close()
         await ledger.close()
@@ -192,7 +192,7 @@ async def test_job_ctl_kill_terminates_running_local_job_group(
             },
         )
         assert not res.is_error, res.content
-        job_id = str(res.structured["job_id"])
+        job_id = str(res.structured["job_id"])  # type: ignore[union-attr, index]
         killed = await runtime.invoke_direct(
             "job_ctl", {"action": "kill", "job_id": job_id}
         )
@@ -229,7 +229,7 @@ async def test_local_jobs_reconcile_marks_dead_pgid_and_kills_survivor(
     try:
         for jid, pid in (("job_dead", dead.pid), ("job_live", live.pid)):
             await ledger._run_write(
-                lambda conn, jid=jid, pid=pid: conn.execute(
+                lambda conn, jid=jid, pid=pid: conn.execute(  # type: ignore[misc]
                     "INSERT INTO local_jobs (job_id, pgid, status, command, "
                     "cwd, created_at, log_path) "
                     "VALUES (?, ?, 'running', 'sleep', '', ?, ?)",

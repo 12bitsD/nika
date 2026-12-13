@@ -696,8 +696,9 @@ async def test_final_card_failure_defers_and_delivery_remains_recoverable(
         await st.ledger.set_task_status(task.task_id, TaskStatus.RUNNING)
         if live_card_id is not None:
             await st.ledger.set_live_card_id(task.task_id, live_card_id)
-            task = await st.ledger.get_task(task.task_id)
-            assert task is not None
+            refreshed_task = await st.ledger.get_task(task.task_id)
+            assert refreshed_task is not None
+            task = refreshed_task
         card = LiveStatusCardSession(
             transport=tx,
             channel_id="oc_task",
@@ -3594,8 +3595,8 @@ async def test_watch_feishu_push_timeout_degrades_to_web_final(
 
     provider = StaticModelProvider()
     async with _round10b_stack(tmp_path, provider=provider) as stack:
-        stack.sched._deps.feishu_transport = _TimeoutFeishuTransport()
-        ledger = stack.ledger
+        stack.sched._deps.feishu_transport = _TimeoutFeishuTransport()  # type: ignore[assignment]
+        ledger = stack.ledger  # type: ignore[assignment]
         bus = stack.sched._deps.event_bus
         assert bus is not None
         task = await ledger.create_card_agent_task(

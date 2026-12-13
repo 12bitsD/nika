@@ -279,9 +279,9 @@ async def test_scheduler_emits_running_and_dispatch_board_sse_and_http(
     ledger = storage.ledger
     runtime = NikaToolRuntime()
     packs = load_integration_packs(runtime)
-    register_specialist_orchestration(runtime, ledger, packs, lambda _t: None)
+    register_specialist_orchestration(runtime, ledger, packs, lambda _t: None)  # type: ignore[arg-type, return-value]
     provider = _BlockingWorkerProvider()
-    feishu = FeishuAdapter(scheduler=None, allowlist=frozenset())
+    feishu = FeishuAdapter(scheduler=None, allowlist=frozenset())  # type: ignore[arg-type]
     bus = OutputEventBus(ledger)
     sched = NikaScheduler(
         SchedulerDeps(
@@ -290,11 +290,11 @@ async def test_scheduler_emits_running_and_dispatch_board_sse_and_http(
             provider=provider,
             runtime=runtime,
             packs=packs,
-            feishu_transport=None,
+            feishu_transport=None,  # type: ignore[arg-type]
             event_bus=bus,
         )
     )
-    feishu.scheduler = sched
+    feishu._scheduler = sched  # type: ignore[assignment]
     tk = "web:board_e2e"
     try:
         parent = await ledger.create_card_agent_task(

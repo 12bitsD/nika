@@ -22,6 +22,7 @@ from support import (
     make_scheduler_deps,
     run_web_module,
 )
+from support.browser import chromium_bin
 
 from nika.auth import SingleUserAuth
 from nika.contracts import ReplyKind, ReplyTarget, TaskKind, TaskStatus
@@ -385,7 +386,7 @@ class _Cdp:
 
 
 @pytest.mark.skipif(
-    not Path("/usr/bin/chromium").exists(), reason="chromium missing"
+    chromium_bin() is None, reason="chromium missing"
 )
 async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -467,7 +468,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
     chrome = await asyncio.to_thread(
         subprocess.Popen,
         [
-            "/usr/bin/chromium",
+            chromium_bin() or "chromium",
             "--headless=new",
             "--no-sandbox",
             "--disable-gpu",
@@ -562,7 +563,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                     task_id=task_id or cdp_child.task_id,
                     session_id="sess_cdp",
                     specialist=specialist,
-                    kind=kind,
+                    kind=kind,  # type: ignore[arg-type]
                     payload=payload,
                 )
 
@@ -589,7 +590,10 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 "state_sync",
                 {"state": "queued", "mode": "async", "queue_position": 2},
             )
-            await asyncio.sleep(0.25)
+            await cdp.wait_for(
+                "document.getElementById('runState').textContent.includes('main · running')",
+                max_wait=3.0,
+            )
             main_view_lbl = await cdp.eval(
                 "document.getElementById('runState').textContent"
             )
@@ -613,7 +617,11 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
             assert "—" in queued_dur
             assert "0.1s" not in queued_dur
             q1 = await cdp.eval("document.getElementById('runState').textContent")
-            await asyncio.sleep(1.1)
+            await cdp.wait_for(
+                "Number(document.getElementById('runState').textContent.match('([0-9.]+)s')?.[1] || 0) > "
+                f"{_elapsed(q1)}",
+                max_wait=3.0,
+            )
             q2 = await cdp.eval("document.getElementById('runState').textContent")
             assert _elapsed(q2) > _elapsed(q1), (q1, q2)
 
@@ -622,7 +630,10 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 "state_sync",
                 {"state": "queued", "mode": "async", "queue_position": 2},
             )
-            await asyncio.sleep(0.1)
+            await cdp.wait_for(
+                "!document.getElementById('runState').textContent.includes('全局排队')",
+                max_wait=3.0,
+            )
             late_label = await cdp.eval(
                 "document.getElementById('runState').textContent"
             )
@@ -721,7 +732,11 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 ".observe(document.getElementById('sendBtn'), { attributes: true });"
                 "true"
             )
-            await asyncio.sleep(1.1)
+            await cdp.wait_for(
+                "/执行工具/.test(document.getElementById('runState').textContent) && "
+                "Number(document.getElementById('runState').textContent.match('([0-9.]+)s')?.[1] || 0) > 0",
+                max_wait=3.0,
+            )
             reconn_lbl = await cdp.eval(
                 "document.getElementById('runState').textContent"
             )
@@ -745,7 +760,10 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                     "text_delta", {"step": 1, "delta": "token "},
                     task_id=cdp_child.task_id,
                 )
-            await asyncio.sleep(0.3)
+            await cdp.wait_for(
+                "document.body.innerText.includes('token')",
+                max_wait=3.0,
+            )
             m1 = await cdp.cmd("Performance.getMetrics")
             mut1 = await cdp.eval("window.__attrMuts")
             layouts = _metric(m1, "LayoutCount") - _metric(m0, "LayoutCount")
@@ -766,7 +784,10 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                     "deviceScaleFactor": 2, "mobile": True,
                 },
             )
-            await asyncio.sleep(0.2)
+            await cdp.wait_for(
+                "document.querySelector('.dispatch-card').getBoundingClientRect().width <= window.innerWidth",
+                max_wait=3.0,
+            )
             mobile = await cdp.eval(
                 "(() => { const c = document.querySelector('.dispatch-card');"
                 "const r = c.getBoundingClientRect();"

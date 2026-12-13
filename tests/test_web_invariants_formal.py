@@ -815,7 +815,7 @@ process.stdout.write(JSON.stringify(out));
     assert len(traces_out) == len(all_traces)
     for seq, observed in zip(all_traces, traces_out, strict=True):
         st = _PREVIEW_INIT
-        for act, got in zip(seq, observed, strict=True):
+        for act, got in zip(seq, observed, strict=True):  # type: ignore[call-overload]
             st = dict(_preview_actions(st))[tuple(act)]
             expected = {
                 "shell": st.shell,

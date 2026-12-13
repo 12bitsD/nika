@@ -878,7 +878,7 @@ async def test_real_git_clone_via_pinned_connect_proxy(
         self: object, hostname: str, ip: str, port: int = 443
     ) -> None:
         orig_init(  # type: ignore[arg-type]
-            self, hostname, ip, port, dial_port=port_override[0]
+            self, hostname, ip, port, dial_port=port_override[0]  # type: ignore[arg-type]
         )
 
     monkeypatch.setattr(si.socket, "getaddrinfo", _fake_dns)
@@ -931,7 +931,10 @@ async def test_real_git_clone_via_pinned_connect_proxy(
                 session_id="s_main",
             )
             assert bad.is_error is True
-            assert "certificate" in bad.content.lower()
+            assert any(
+                tok in bad.content.lower()
+                for tok in ("certificate", "libressl", "openssl", "ssl", "tls")
+            ), bad.content
             assert ".skill-stage-" not in bad.content
         finally:
             httpd2.shutdown()
@@ -964,7 +967,10 @@ async def test_git_dns_rebinding_never_dials_second_answer(
         (_GitSmartHandler,),
         {"project_root": str(www), "paths": []},
     )
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.2", 0), handler)
+    try:
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.2", 0), handler)
+    except OSError:
+        pytest.skip("127.0.0.2 loopback alias unavailable on this host")
     httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     port = int(httpd.server_address[1])
@@ -997,7 +1003,7 @@ async def test_git_dns_rebinding_never_dials_second_answer(
             session_id="s_main",
         )
         assert res.is_error is True
-        assert handler.paths == []
+        assert handler.paths == []  # type: ignore[attr-defined]
         installed = cfg.runtime.home_dir / "skills" / "internal_secret"
         assert not installed.exists()
     finally:
@@ -1877,7 +1883,9 @@ async def test_p2_broken_user_override_keeps_builtin_active(
     _bind(runtime, "s_main")
     user_wiki = cfg.runtime.home_dir / "skills" / "wiki"
     user_wiki.parent.mkdir(parents=True, exist_ok=True)
-    user_wiki.symlink_to(Path("/etc"), target_is_directory=True)
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    user_wiki.symlink_to(outside_dir, target_is_directory=True)
     admin.refresh()
 
     entries = admin.snapshot("wiki")["skills"]
@@ -1900,7 +1908,7 @@ async def test_p2_broken_user_override_keeps_builtin_active(
     )
     assert rem.is_error is False, rem.content
     assert not user_wiki.is_symlink()
-    assert stat.S_ISDIR(os.lstat("/etc").st_mode)
+    assert stat.S_ISDIR(os.lstat(outside_dir).st_mode)
 
     user_wiki.mkdir(parents=True)
     (user_wiki / "SKILL.md").write_text("malformed frontmatter\n")
@@ -2367,6 +2375,17 @@ def test_frontend_stale_toggle_response_discarded() -> None:
     assert "OLD" not in out["text"]
 
 
+def _open_fd_count() -> int:
+    import os
+    import subprocess
+
+    proc_fd = Path("/proc/self/fd")
+    if proc_fd.is_dir():
+        return len(os.listdir(proc_fd))
+    out = subprocess.check_output(["lsof", "-p", str(os.getpid())], text=True)
+    return len(out.splitlines())
+
+
 async def test_git_clone_cancel_with_silent_upstream_no_hang_or_leak(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2410,7 +2429,7 @@ async def test_git_clone_cancel_with_silent_upstream_no_hang_or_leak(
         lambda self, h, ip, p=443: orig_init(self, h, ip, p, dial_port=port),
     )
     await asyncio.sleep(0.05)
-    fds_before = len(os.listdir("/proc/self/fd"))
+    fds_before = _open_fd_count()
     try:
         cancel = asyncio.Event()
         install_task = asyncio.create_task(
@@ -2431,7 +2450,7 @@ async def test_git_clone_cancel_with_silent_upstream_no_hang_or_leak(
         assert leftover == []
         # Only the intentionally stuck upstream server's own accepted socket
         # remains open; the proxy must hold zero tasks and zero extra fds.
-        extra_fds = len(os.listdir("/proc/self/fd")) - fds_before
+        extra_fds = _open_fd_count() - fds_before
         assert extra_fds <= len(upstream_tasks)
         assert not list(cfg.runtime.home_dir.glob(".skill-stage-*"))
     finally:
@@ -2440,7 +2459,7 @@ async def test_git_clone_cancel_with_silent_upstream_no_hang_or_leak(
         if upstream_tasks:
             await asyncio.gather(*upstream_tasks, return_exceptions=True)
         await asyncio.sleep(0.05)
-        assert len(os.listdir("/proc/self/fd")) == fds_before
+        assert _open_fd_count() == fds_before
         usrv.close()
         await usrv.wait_closed()
 
@@ -2760,14 +2779,15 @@ async def test_pinned_proxy_enforces_total_transfer_cap(
     ) -> None:
         try:
             writer.write(b"x" * (256 * 1024))
-            await writer.drain()
+            await asyncio.wait_for(writer.drain(), timeout=1.0)
             await asyncio.sleep(0.2)
-        except OSError:
+        except (OSError, TimeoutError):
             pass
         finally:
             writer.close()
 
     srv = await asyncio.start_server(_flood_upstream, "127.0.0.1", 0)
+    before_tasks = set(asyncio.all_tasks())
     port = int(srv.sockets[0].getsockname()[1])
     monkeypatch.setattr(si, "MAX_GIT_PROXY_BYTES", 64 * 1024)
     try:
@@ -2794,6 +2814,14 @@ async def test_pinned_proxy_enforces_total_transfer_cap(
     finally:
         srv.close()
         await srv.wait_closed()
+        lingering = [
+            t for t in asyncio.all_tasks()
+            if t not in before_tasks and t is not asyncio.current_task()
+        ]
+        for t in lingering:
+            t.cancel()
+        if lingering:
+            await asyncio.gather(*lingering, return_exceptions=True)
 
 
 async def test_zip_prefix_conflict_and_encrypted_or_unsupported_normalized(

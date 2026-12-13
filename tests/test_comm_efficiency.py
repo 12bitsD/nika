@@ -1098,10 +1098,10 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
 
             async def _spy_sleep(
                 delay: float = 0, *args: object, **kwargs: object
-            ) -> object:
+            ) -> None:
                 if tracking_sleep and delay >= 0.05:
                     long_sleeps.append(delay)
-                return await real_sleep(  # type: ignore[arg-type]
+                await real_sleep(
                     delay, *args, **kwargs
                 )
 

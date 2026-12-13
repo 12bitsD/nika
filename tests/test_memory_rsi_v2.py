@@ -56,7 +56,7 @@ from nika.model_routes import ModelRouteStore
 from nika.models import RoutingModelProvider, configured_model_alias
 
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
-import migrate_memory as mig  # noqa: E402
+import migrate_memory as mig  # type: ignore[import-not-found]  # noqa: E402
 
 
 class _StubProvider:
@@ -748,7 +748,7 @@ model = "fast"
     ledger = NikaLedger(tmp_path / "http.db")
     app = create_http_app(
         HttpDaemonDeps(
-            feishu_adapter=None,
+            feishu_adapter=None,  # type: ignore[arg-type]
             pocket_adapter=None,
             feishu_verification_token="vt",
             auth=auth,

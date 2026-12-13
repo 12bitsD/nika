@@ -6,11 +6,11 @@ import asyncio
 import json
 import re
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from nextloop import (
@@ -153,14 +153,14 @@ async def _make_stack(
     from nextloop import Completed, ToolContext, ToolSpec
 
     async def _dispatch_tool(
-        args: dict[str, Any], ctx: ToolContext
+        args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
         child = await ls.ledger.create_child_task(
             ChildTaskSpec(
-                parent_task_id=ctx.task_id,
-                origin_event_id=ctx.task_id,
-                origin_call_id=ctx.call_id,
-                thread_key=ctx.thread_key,
+                parent_task_id=cast(Any, ctx).task_id,
+                origin_event_id=cast(Any, ctx).task_id,
+                origin_call_id=cast(Any, ctx).call_id,
+                thread_key=cast(Any, ctx).thread_key,
                 kind=TaskKind.DISPATCH,
                 specialist=SpecialistId.CODER,
                 depth=1,
@@ -183,7 +183,7 @@ async def _make_stack(
                     turn,
                     0,
                     payload={
-                        "input_id": ctx.call_id or child.task_id,
+                        "input_id": cast(Any, ctx).call_id or child.task_id,
                         "content": child.prompt,
                     },
                 ),
@@ -200,7 +200,7 @@ async def _make_stack(
             ],
         )
         await bus.emit(
-            thread_key=ctx.thread_key,
+            thread_key=cast(Any, ctx).thread_key,
             task_id=child.task_id,
             session_id=child.session_id,
             specialist="coder",
@@ -223,11 +223,11 @@ async def _make_stack(
                 "required": ["specialist", "goal"],
             },
         ),
-        _dispatch_tool,
-        roles=["main"],
+        _dispatch_tool,  # type: ignore[attr-defined]
+        roles=["main"],  # type: ignore[attr-defined]
     )
-    sched._deps.packs.clear()
-    sched._deps.packs.update(load_integration_packs(runtime))
+    sched._deps.packs.clear()  # type: ignore[attr-defined]
+    sched._deps.packs.update(load_integration_packs(runtime))  # type: ignore[attr-defined]
     auth = SingleUserAuth.from_plaintext("pw")
     app = create_http_app(
         HttpDaemonDeps(
@@ -491,10 +491,10 @@ async def test_regenerate_turn_k_excludes_k_and_descendants_preserves_parent(
                         "status": "succeeded",
                         "final_message_id": "fm_dp",
                     },
-                ),
+                ),  # type: ignore[union-attr]
             ],
         )
-        await stack.sched._deps.event_bus.emit(
+        await stack.sched._deps.event_bus.emit(  # type: ignore[union-attr]
             thread_key=tk,
             task_id=dp_child.task_id,
             session_id=dp_child.session_id,
@@ -1636,9 +1636,11 @@ async def test_regenerate_attachment_block_matches_web_envelope_byte_for_byte(
         aud = stack.attachments.save_bytes(
             tk, "voice.opus", "audio/opus", b"OggS-parity"
         )
-        aud = stack.attachments.update_transcript(
+        aud_updated = stack.attachments.update_transcript(
             aud.attachment_id, "[语音转写] 检查 style.css | 第 2 行"
         )
+        assert aud_updated is not None
+        aud = aud_updated
         base_text = "带图和语音重跑"
         prompt = f"{base_text}\n\n" + format_attachments_block([img, aud])
         dec = await stack.ledger.accept_ingress(

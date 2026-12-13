@@ -123,7 +123,7 @@ async def test_bash_guard_requires_and_consumes_one_time_approval() -> None:
             mode=ToolExecutionMode.EXCLUSIVE,
             effect=ToolEffect.NON_IDEMPOTENT,
         ),
-        _bash,
+        _bash,  # type: ignore[arg-type]
     )
     blocked = await runtime.invoke_direct(
         "bash", {"command": "git push --force"}, session_id="s_bash"

@@ -53,7 +53,7 @@ async def _http_env(tmp_path: Path):
     bus = OutputEventBus(ledger)
     auth = _fast_auth()
     deps = HttpDaemonDeps(
-        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),
+        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),  # type: ignore[arg-type]
         event_bus=bus,
         auth=auth,
         ledger=ledger,
@@ -89,7 +89,7 @@ async def _seed_ingress(
             source=source,
             thread_key=tk,
             prompt=prompt,
-            reply_target=reply_target,
+            reply_target=reply_target,  # type: ignore[arg-type]
         )
     )
     assert dec.task is not None
@@ -108,7 +108,7 @@ async def _emit(
         task_id=task_id,
         session_id=f"sess-{task_id}",
         specialist="main",
-        kind=kind,
+        kind=kind,  # type: ignore[arg-type]
         payload=payload or {},
     )
 
@@ -557,7 +557,7 @@ async def test_p06_global_sse_cold_snapshot_filter_and_replay(
             # Use direct generator to inspect snapshot + live stream cleanly.
             req = FakeRequest()
             gen = _global_sse_event_stream(
-                bus, ledger, req, after_seq=0, max_events=3
+                bus, ledger, req, after_seq=0, max_events=3  # type: ignore[arg-type]
             )
             assert (await anext(gen)).startswith(b": ping")
             snap_raw = (await anext(gen)).decode()
@@ -592,7 +592,7 @@ async def test_p06_global_sse_cold_snapshot_filter_and_replay(
             gen2 = _global_sse_event_stream(
                 bus,
                 ledger,
-                FakeRequest(),
+                FakeRequest(),  # type: ignore[arg-type]
                 after_seq=live_final.seq,
                 max_events=3,
             )
@@ -617,7 +617,7 @@ async def _http_env_sse_client(
     tmp_path: Path, ledger: NikaLedger, bus: OutputEventBus
 ):
     deps = HttpDaemonDeps(
-        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),
+        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),  # type: ignore[arg-type]
         event_bus=bus,
         auth=_fast_auth(),
         ledger=ledger,
@@ -646,7 +646,7 @@ async def test_p07_global_sse_256_overflow_exactly_once(
         tk = "web:ov31"
         t = await _seed_ingress(ledger, tk, "web:o1")
         gen = _global_sse_event_stream(
-            bus, ledger, FakeRequest(), after_seq=0, max_events=2
+            bus, ledger, FakeRequest(), after_seq=0, max_events=2  # type: ignore[arg-type]
         )
         await anext(gen)  # ping
         await anext(gen)  # snapshot; generator now parked on queue.get()
@@ -678,7 +678,7 @@ async def test_p07b_out_of_order_publish_and_sse_secret_leak_guard(
         tk = "web:ooo31"
         t = await _seed_ingress(ledger, tk, "web:ooo1", prompt="TOP_SECRET_PROMPT")
         gen = _global_sse_event_stream(
-            bus, ledger, FakeRequest(), after_seq=0, max_events=1
+            bus, ledger, FakeRequest(), after_seq=0, max_events=1  # type: ignore[arg-type]
         )
         await anext(gen)  # ping
         await anext(gen)  # snapshot
@@ -712,7 +712,7 @@ async def test_p07b_out_of_order_publish_and_sse_secret_leak_guard(
         # Overflow triggered while only the higher delta was broadcast must
         # still recover the lower final from SQLite.
         gen2 = _global_sse_event_stream(
-            bus, ledger, FakeRequest(), after_seq=ev_fin.seq, max_events=1
+            bus, ledger, FakeRequest(), after_seq=ev_fin.seq, max_events=1  # type: ignore[arg-type]
         )
         await anext(gen2)
         await anext(gen2)  # snapshot at ev_delta.seq? cursor=max(after_seq, snap)
@@ -771,7 +771,7 @@ async def test_p08_windowed_turn_seq_bounds_and_above_window(
 
         deps = HttpDaemonDeps(
             feishu_adapter=FeishuAdapter(
-                scheduler=None, allowlist=frozenset()
+                scheduler=None, allowlist=frozenset()  # type: ignore[arg-type]
             ),
             event_bus=bus,
             auth=_fast_auth(),
@@ -874,7 +874,7 @@ def test_read_preserves_history_cache_and_sse_epoch_reset(
                 )
             )
             from types import SimpleNamespace
-            HISTORY_CACHE.put("ep-task-1", "t1", [SimpleNamespace(
+            HISTORY_CACHE.put("ep-task-1", "t1", [SimpleNamespace(  # type: ignore[list-item]
                 seq=1, thread_key="web:epoch", task_id="ep-task-1",
                 session_id="s1", specialist="main", kind="final",
                 payload={}, created_at="t1",
@@ -891,9 +891,9 @@ def test_read_preserves_history_cache_and_sse_epoch_reset(
             async def _not_disconnected() -> bool:
                 return False
 
-            req.is_disconnected = _not_disconnected  # type: ignore[method-assign]
+            req.is_disconnected = _not_disconnected  # type: ignore[method-assign, attr-defined]
             gen = _global_sse_event_stream(
-                bus, ledger, req, after_seq=max_seq + 500, max_events=2
+                bus, ledger, req, after_seq=max_seq + 500, max_events=2  # type: ignore[arg-type]
             )
             first = await anext(gen)
             assert first == b": ping\n\n"

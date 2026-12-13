@@ -2,9 +2,36 @@ from __future__ import annotations
 
 import asyncio
 import multiprocessing
-from collections.abc import AsyncIterator
+import tempfile
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 
 import pytest
+
+_PROXY_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep host proxy settings from hijacking local loopback HTTP tests."""
+    for name in _PROXY_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+
+
+@pytest.fixture
+def short_tmp() -> Iterator[Path]:
+    """Short /tmp/nk-* directory for AF_UNIX socket paths (<=104 chars on macOS)."""
+    with tempfile.TemporaryDirectory(prefix="nk-", dir="/tmp") as raw:
+        yield Path(raw).resolve()
 
 
 @pytest.fixture(autouse=True)

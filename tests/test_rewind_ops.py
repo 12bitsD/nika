@@ -29,7 +29,7 @@ from nika.workspace import WorkspaceMount, register_workspace_tools
 
 def _tool_turn(call_id: str, name: str, args: dict[str, Any]) -> ModelResponse:
     return ModelResponse(
-        tool_calls=[
+        tool_calls=[  # type: ignore[arg-type]
             ToolCall(
                 call_id=call_id,
                 name=name,

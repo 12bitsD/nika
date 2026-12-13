@@ -1058,8 +1058,8 @@ def test_check_config_allows_workspace_paths_outside_home(
 ) -> None:
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
-        '[runtime]\nattachments_dir = "/var/folders/nika-outside-att"\n'
-        '[workspace]\nscratch_root = "/var/folders/nika-outside-scratch"\n'
+        f'[runtime]\nattachments_dir = "{tmp_path / "outside-att"}"\n'
+        f'[workspace]\nscratch_root = "{tmp_path / "outside-scratch"}"\n'
         '[providers.primary]\nprotocol = "openai"\n'
         'base_url = "http://127.0.0.1:9/v1"\napi_key_env = "CHECK_CFG_KEY"\n'
         '[models.default]\nprovider = "primary"\nmodel_id = "m-default"\n'

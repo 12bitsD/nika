@@ -422,7 +422,7 @@ async def test_steer_expands_model_input_but_echoes_raw_prompt(
                 return ModelResponse(
                     content="working",
                     finish_reason=FinishReason.TOOL_CALLS,
-                    tool_calls=[
+                    tool_calls=[  # type: ignore[arg-type]
                         ToolCall(
                             call_id="c1",
                             name="read",
@@ -505,7 +505,7 @@ async def test_plan_mode_blocks_mutations_after_slash_skill(
             ModelResponse(
                 content="",
                 finish_reason=FinishReason.TOOL_CALLS,
-                tool_calls=[
+                tool_calls=[  # type: ignore[arg-type]
                     ToolCall(
                         call_id="w1",
                         name="wiki",

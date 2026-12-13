@@ -16,17 +16,18 @@ import urllib.parse
 import urllib.request
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import websockets
+from support.browser import chromium_bin
 
-CHROMIUM = "/usr/bin/chromium"
+CHROMIUM = chromium_bin()
 REPO_SRC = str(Path(__file__).resolve().parents[1] / "src")
 PASSWORD = "cdp-pass-31"
 
 pytestmark = pytest.mark.skipif(
-    not Path(CHROMIUM).exists(), reason="headless chromium unavailable"
+    CHROMIUM is None, reason="headless chromium unavailable"
 )
 
 _SERVER_SCRIPT = r"""
@@ -75,7 +76,9 @@ async def main() -> None:
     drop_now = asyncio.Event()
 
     async def app(scope, receive, send):
-        if scope["type"] == "http" and scope["path"] == "/api/events":
+        if scope["type"] == "http" and (
+            scope["path"] == "/api/events" or scope["path"].endswith("/events")
+        ):
             async def guarded_send(message):
                 if drop_now.is_set() and message["type"] == "http.response.body":
                     raise OSError("simulated network drop")
@@ -185,7 +188,7 @@ async def main() -> None:
         if op == "drop_sse":
             drop_now.set()
             await bus.emit(
-                thread_key="web:netprobe",
+                thread_key="web:default",
                 task_id="",
                 session_id="",
                 specialist="main",
@@ -292,7 +295,7 @@ def _start_server(db_path: Path, port_file: Path, env: dict[str, str]) -> Any:
 def _start_chromium(profile: Path) -> subprocess.Popen[str]:
     return subprocess.Popen(
         [
-            CHROMIUM,
+            str(CHROMIUM),
             "--headless=new",
             "--no-sandbox",
             "--disable-gpu",
@@ -317,7 +320,7 @@ def _login_cookie(base: str) -> str:
         method="POST",
     )
     with urllib.request.urlopen(login_req, timeout=10) as resp:
-        return resp.headers["Set-Cookie"].split(";", 1)[0]
+        return str(resp.headers["Set-Cookie"]).split(";", 1)[0]
 
 
 async def _ctl(port: int, payload: dict[str, Any]) -> dict[str, Any]:
@@ -339,7 +342,7 @@ def _http_ctl(port: int, payload: dict[str, Any]) -> dict[str, Any]:
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode())
+            return cast(dict[str, Any], json.loads(resp.read().decode()))
     except urllib.error.HTTPError as exc:
         raise RuntimeError(exc.read().decode()) from exc
 
@@ -387,7 +390,7 @@ class CDPClient:
         msg = await asyncio.wait_for(fut, timeout=20)
         if "error" in msg:
             raise RuntimeError(f"{method}: {msg['error']}")
-        return msg.get("result", {})
+        return cast(dict[str, Any], msg.get("result", {}))
 
     async def close(self) -> None:
         self._reader.cancel()
@@ -631,6 +634,7 @@ async def _run_cdp_suite() -> None:
                     "uploadThroughput": 0,
                 },
             )
+            es_before = await tab2.eval("window.__sseUrls.length")
             await _ctl(port, {"op": "drop_sse"})
             missed = []
             for idx, tk in enumerate(("web:off1", "web:off2", "web:off3")):
@@ -647,7 +651,11 @@ async def _run_cdp_suite() -> None:
                         },
                     ))["seq"]
                 )
-            await asyncio.sleep(5.0)
+            await tab2.wait_for(
+                f"window.__sseUrls.length > {es_before}",
+                timeout_sec=6.0,
+                desc="offline SSE reconnect attempt",
+            )
             assert await tab2.eval("window.__notifyLog.length") == baseline
             await tab2.call(
                 "Network.emulateNetworkConditions",
@@ -981,25 +989,31 @@ async def _run_cdp_suite() -> None:
                 await tab.eval("window.__dividerMutations = 0")
                 m1 = (await tab.call("Performance.getMetrics"))["metrics"]
                 layout1 = _metric(m1, "LayoutCount")
-                await _ctl(
-                    port,
-                    {
-                        "op": "emit_burst",
-                        "tk": tk,
-                        "task_id": task_info["task_id"],
-                        "session_id": task_info["session_id"],
-                        "count": 600,
-                    },
-                )
-                await tab.wait_for(
-                    f"(() => {{"
-                    f"  const el = document.querySelector('.turn[data-task-id="
-                    f"\"{task_info['task_id']}\"]');"
-                    f"  return el && el.textContent.length >= 600 * 6;"
-                    f"}})()",
-                    timeout_sec=15,
-                    desc="600 text_delta rendered",
-                )
+                # Pace 600 deltas in 12 rAF-aligned batches so TCP packet
+                # segmentation cannot skew the two runs' Blink frame counts.
+                for batch in range(1, 13):
+                    await _ctl(
+                        port,
+                        {
+                            "op": "emit_burst",
+                            "tk": tk,
+                            "task_id": task_info["task_id"],
+                            "session_id": task_info["session_id"],
+                            "count": 50,
+                        },
+                    )
+                    await tab.wait_for(
+                        f"(() => {{"
+                        f"  const el = document.querySelector('.turn[data-task-id="
+                        f"\"{task_info['task_id']}\"]');"
+                        f"  return el && el.textContent.length >= {batch * 50 * 6};"
+                        f"}})()",
+                        timeout_sec=15,
+                        desc=f"batch {batch}/12 text_delta rendered",
+                    )
+                    await tab.eval(
+                        "new Promise(r => requestAnimationFrame(() => r()))"
+                    )
                 await tab.eval(
                     "new Promise(r => requestAnimationFrame("
                     "() => requestAnimationFrame(() => setTimeout(r, 50))))"
@@ -1014,9 +1028,12 @@ async def _run_cdp_suite() -> None:
                     f"p => p.url.includes('{tk.split('%3A')[-1]}')).length"
                 )
                 assert read_cnt == 0, (tk, read_cnt)
+                await cdp.call(
+                    "Target.closeTarget", {"targetId": tab.target_id}
+                )
                 return layout2 - layout1, div_mut
 
-            base_layouts, base_mut = await run_burst(
+            base_layouts, _ = await run_burst(
                 "web%3Aperfbase", "web:perf_base_1"
             )
             unread_layouts, unread_mut = await run_burst(

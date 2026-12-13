@@ -1212,7 +1212,7 @@ async def test_r1_history_agents_share_pinned_snapshot_and_read_off_loop(
                     task_id=tid,
                     session_id="s1",
                     specialist="main",
-                    items=items,
+                    items=items,  # type: ignore[arg-type]
                 )
                 await ledger.settle_delivered(tid, f"fm_{i}", "done")
 

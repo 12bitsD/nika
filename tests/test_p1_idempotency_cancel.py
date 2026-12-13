@@ -392,9 +392,9 @@ async def test_approval_scope_survives_kill9_before_runner(
         async def complete(self, request, *, attempt, cancel):
             observed.append(
                 (
-                    runtime2.has_approval(cont.session_id, "git_host_push"),
+                    runtime2.has_approval(cont.session_id, "git_host_push"),  # type: ignore[union-attr]
                     runtime2.consume_approval(
-                        cont.session_id, "git_host_push"
+                        cont.session_id, "git_host_push"  # type: ignore[union-attr]
                     ),
                 )
             )
@@ -722,7 +722,7 @@ async def test_late_writes_and_async_wake_suppressed_done_detached_survives(
         assert det_ok.async_wait is True
         assert await st.sched._is_orphaned_dispatch(det_ok) is False
         await st.sched.recover()
-        assert (
+        assert (  # type: ignore[union-attr]
             await st.ledger.get_task(det_ok.task_id)
         ).status != TaskStatus.INTERRUPTED
 
@@ -751,7 +751,7 @@ async def test_late_writes_and_async_wake_suppressed_done_detached_survives(
             )
         )
         await st.sched.stop(tk)
-        assert (
+        assert (  # type: ignore[union-attr]
             await st.ledger.get_task(det_stop.task_id)
         ).status == TaskStatus.FAILED
         wakes_before = len(await st.ledger.list_tasks_for_thread(tk))
@@ -764,7 +764,7 @@ async def test_late_writes_and_async_wake_suppressed_done_detached_survives(
         wakes_after = [
             t
             for t in await st.ledger.list_tasks_for_thread(tk)
-            if t.origin_event_id.startswith("peer_reply_")
+            if t.origin_event_id.startswith("peer_reply_")  # type: ignore[union-attr]
         ]
         assert len(wakes_after) == 0
         assert len(await st.ledger.list_tasks_for_thread(tk)) >= wakes_before
@@ -853,7 +853,7 @@ async def test_cancel_peer_task_cascades_and_late_status_writes_blocked(
 
         msg = await st.sched._cancel_peer_task(tk, child.task_id)
         assert "ok=True" in msg
-        assert (await st.ledger.get_task(parent.task_id)).status == (
+        assert (await st.ledger.get_task(parent.task_id)).status == (  # type: ignore[union-attr]
             TaskStatus.RUNNING
         )
         for tid in (child.task_id, grand.task_id):
@@ -1306,10 +1306,10 @@ async def test_cancel_queued_task_does_not_cancel_running_same_session(
         rq = st.sched._runs
         rq._loop = _LoopSpy()  # type: ignore[assignment]
 
-        async def _pending():
+        async def _pending() -> None:  # type: ignore[no-untyped-def]
             await gate.wait()
 
-        exec_task = asyncio.create_task(_pending())
+        exec_task = asyncio.create_task(_pending())  # type: ignore[no-untyped-call]
         rq._executing[d1.task.task_id] = (sid, exec_task)
         # Cancelling a DIFFERENT queued task_id on the same session must not
         # cancel the running session loop.
@@ -1419,7 +1419,7 @@ async def test_card_actions_scoped_by_nonce_and_action_never_share_receipt(
     })
     assert legacy is not None and legacy.event_id == ""
     cli = parse_lark_card_action(
-        _normalize_lark_cli_card_action({
+        _normalize_lark_cli_card_action({  # type: ignore[arg-type]
             "operator_id": "ou_owner",
             "message_id": "om_same_card",
             "action_value": json.dumps({"action": "stop", "thread_key": tk}),

@@ -500,7 +500,7 @@ async def test_plan_entry_persists_snapshot_without_store_scan(
                 "verification": ["curl /healthz"],
                 "risks": ["brief downtime"],
             },
-            SimpleNamespace(session_id=t.session_id),
+            SimpleNamespace(session_id=t.session_id),  # type: ignore[arg-type]
         )
         assert res.is_error is False
         row = await ledger.get_task(t.task_id)
@@ -513,8 +513,8 @@ async def test_plan_entry_persists_snapshot_without_store_scan(
         async def _forbidden(*args: object, **kwargs: object) -> None:
             raise AssertionError("store IO must not run on snapshot hit")
 
-        store.load_surface = _forbidden  # type: ignore[method-assign]
-        store.load_recovery = _forbidden  # type: ignore[method-assign]
+        store.load_surface = _forbidden  # type: ignore[method-assign, method-assign, assignment]
+        store.load_recovery = _forbidden  # type: ignore[method-assign, method-assign, assignment]
         brief = await build_approval_brief(row, store)
         assert brief == snap
     finally:
@@ -711,7 +711,7 @@ async def test_delivery_entry_survives_compaction_and_zero_sql_scan(
                 scanned.append(len(rows))
             return rows
 
-        store._read_rows_locked = _spy  # type: ignore[method-assign]
+        store._read_rows_locked = _spy  # type: ignore[method-assign, method-assign, assignment]
         brief = await build_approval_brief(row, store)
         assert scanned == []
         assert brief.scope == "git_host_push"
@@ -1282,7 +1282,7 @@ async def test_native_approval_expiry_without_snapshot_expiry_uses_store(
 
 
 def test_turns_terminal_keeps_stopped_sync_pseudo_state() -> None:
-    from tests.support import STATIC_URI, run_web_module
+    from support import STATIC_URI, run_web_module
 
     out = run_web_module(
         f"import {{ FeedView }} from '{STATIC_URI}turns.js';\n"
