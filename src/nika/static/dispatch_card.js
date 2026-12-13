@@ -224,6 +224,7 @@ export class DispatchCard {
     this.hooks = hooks;
     this.detailLoaded = false;
     this.detailRequested = false;
+    this.disposed = false;
     this.open = true;
     this.userToggled = false;
     this.goalExpanded = false;
@@ -386,6 +387,7 @@ export class DispatchCard {
   }
 
   update(patch = {}, hooks = null) {
+    if (this.disposed) return;
     if (hooks) this.hooks = hooks;
     const prevStatus = normalizeDispatchStatus(
       this.state.status,
@@ -471,6 +473,7 @@ export class DispatchCard {
   }
 
   setOpen(open) {
+    if (this.disposed) return;
     this.open = Boolean(open);
     this.syncOpenState();
   }
@@ -486,6 +489,7 @@ export class DispatchCard {
   }
 
   dispose() {
+    this.disposed = true;
     unregisterDispatchTicker(this._tick);
     for (const key of Object.keys(this._mdViews)) {
       this._mdViews[key]?.dispose();
@@ -495,6 +499,7 @@ export class DispatchCard {
   }
 
   syncMarkdown(key, host, text) {
+    if (this.disposed) return;
     const source = String(text || '');
     if (this._mdSource[key] === source) return;
     this._mdSource[key] = source;
@@ -544,6 +549,7 @@ export class DispatchCard {
   }
 
   setActivity(text, nowIso = '') {
+    if (this.disposed) return;
     const next = String(text || '').slice(0, 160);
     if (this.state.status === 'queued') {
       this.update({ status: 'running', startedAt: nowIso || undefined });
@@ -554,11 +560,13 @@ export class DispatchCard {
   }
 
   setQueueInfo(info = {}) {
+    if (this.disposed) return;
     this.state = { ...this.state, ...info };
     this.renderSub();
   }
 
   async toggleGoal() {
+    if (this.disposed) return;
     const s = this.state;
     const needDetail =
       !this.goalExpanded &&
@@ -572,6 +580,7 @@ export class DispatchCard {
       this.renderGoal();
       const tk = this.hooks.threadKey?.() || s.threadKey;
       const data = await fetchDetailOnce(this.hooks.api, tk, s.taskId);
+      if (this.disposed) return;
       if (data && data.ok) {
         this.detailLoaded = true;
         if (data.dispatch) {
@@ -610,6 +619,10 @@ export class DispatchCard {
   }
 
   renderDuration(now = Date.now()) {
+    if (this.disposed) {
+      unregisterDispatchTicker(this._tick);
+      return;
+    }
     const {
       status, reportStatus, createdAt, startedAt, updatedAt, finishedAt,
     } = this.state;
