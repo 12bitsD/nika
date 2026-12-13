@@ -60,7 +60,7 @@ def _utf8_head(text: str, max_bytes: int) -> str:
     raw = text.encode("utf-8", errors="replace")
     if len(raw) <= max_bytes:
         return text
-    return raw[:max(0, max_bytes)].decode("utf-8", errors="ignore")
+    return raw[: max(0, max_bytes)].decode("utf-8", errors="ignore")
 
 
 def _utf8_tail(text: str, max_bytes: int) -> str:
@@ -70,9 +70,7 @@ def _utf8_tail(text: str, max_bytes: int) -> str:
     return raw[-max_bytes:].decode("utf-8", errors="ignore")
 
 
-def _clip(
-    text: str, cap_bytes: int = _TOOL_FIELD_CAP
-) -> tuple[str, bool, int]:
+def _clip(text: str, cap_bytes: int = _TOOL_FIELD_CAP) -> tuple[str, bool, int]:
     """Redact before clipping; bound regex work on huge outputs to head+tail."""
     total = len(text)
     omitted: int | None = None
@@ -80,9 +78,7 @@ def _clip(
         raw_head = text[:_PRE_SLICE_CHARS]
         cut_tail = _SEAM_TAIL_RE.sub("", raw_head[-1024:])
         head_src = (
-            raw_head[:-1024] + cut_tail
-            if len(raw_head) > 1024
-            else cut_tail
+            raw_head[:-1024] + cut_tail if len(raw_head) > 1024 else cut_tail
         )
         seam = _DANGLING_KV_RE.sub("", head_src[-640:])
         head_src = head_src[:-640] + seam if len(head_src) > 640 else seam
@@ -196,6 +192,115 @@ def _format_step_tools(
             if ws_hint is not None:
                 entry["ws"] = ws_hint
         out.append(entry)
+    return out
+
+
+def _is_tool_arg_step(
+    kind: OutputEventKind, payload: Mapping[str, Any]
+) -> bool:
+    return (
+        kind == "step"
+        and payload.get("channel") == "tool_call"
+        and not payload.get("tools")
+    )
+
+
+def _is_coalescable(kind: OutputEventKind, payload: Mapping[str, Any]) -> bool:
+    return kind == "text_delta" or _is_tool_arg_step(kind, payload)
+
+
+def _same_stream_item(
+    prev: tuple[OutputEventKind, Mapping[str, Any]],
+    nxt: tuple[OutputEventKind, Mapping[str, Any]],
+) -> bool:
+    pk, pp = prev
+    nk, np_ = nxt
+    if pk != nk or pp.get("step") != np_.get("step"):
+        return False
+    if pk == "text_delta":
+        return pp.get("channel") == np_.get("channel")
+    if _is_tool_arg_step(pk, pp) and _is_tool_arg_step(nk, np_):
+        return pp.get("index") == np_.get("index")
+    return False
+
+
+def _stream_item_nbytes(
+    kind: OutputEventKind, payload: Mapping[str, Any]
+) -> int:
+    if kind == "text_delta":
+        return len(str(payload.get("delta", "")).encode("utf-8"))
+    return len(str(payload.get("args_delta", "")).encode("utf-8"))
+
+
+def _merge_tool_name(prev: str, delta: str) -> str:
+    if not prev:
+        return delta
+    if not delta or prev.endswith(delta):
+        return prev
+    if delta.startswith(prev):
+        return delta
+    return prev + delta
+
+
+def _merge_tool_arg_payload(
+    prev: Mapping[str, Any], nxt: Mapping[str, Any]
+) -> dict[str, Any]:
+    from .progress import summarize_tool_args
+
+    name = _merge_tool_name(str(prev.get("name", "")), str(nxt.get("name", "")))
+    args = str(prev.get("args_delta", "")) + str(nxt.get("args_delta", ""))
+    return {
+        **prev,
+        "name": name,
+        "args_delta": args,
+        "args_summary": redact_display_text(summarize_tool_args(name, args)),
+    }
+
+
+def _can_extend_tool_run(
+    prev: tuple[OutputEventKind, Mapping[str, Any]],
+    nxt: tuple[OutputEventKind, Mapping[str, Any]],
+    run_count: int,
+    next_bytes: int,
+) -> bool:
+    return (
+        0 < run_count < _DELTA_BATCH_MAX
+        and next_bytes <= _DELTA_BYTES_MAX
+        and _same_stream_item(prev, nxt)
+    )
+
+
+def _compact_tool_arg_items(
+    items: Sequence[tuple[OutputEventKind, Mapping[str, Any]]],
+) -> list[tuple[OutputEventKind, Mapping[str, Any]]]:
+    """Coalesce adjacent same-(step, index) tool_call fragments in one batch.
+
+    Text deltas and barrier events (attempt start/end, retry, settled tools,
+    final, close) are preserved verbatim and terminate any active tool-arg
+    run, so coalescing never crosses task/step/index/retry/cancel boundaries.
+    Each merged run is capped at _DELTA_BATCH_MAX events / _DELTA_BYTES_MAX.
+    """
+    out: list[tuple[OutputEventKind, Mapping[str, Any]]] = []
+    run_count = 0
+    run_bytes = 0
+    for kind, payload in items:
+        is_tool = _is_tool_arg_step(kind, payload)
+        nbytes = _stream_item_nbytes(kind, payload) if is_tool else 0
+        if (
+            out
+            and is_tool
+            and _can_extend_tool_run(
+                out[-1], (kind, payload), run_count, run_bytes + nbytes
+            )
+        ):
+            pk, pp = out[-1]
+            run_count += 1
+            run_bytes += nbytes
+            out[-1] = (pk, _merge_tool_arg_payload(pp, payload))
+            continue
+        out.append((kind, payload if kind == "text_delta" else dict(payload)))
+        run_count = 1 if is_tool else 0
+        run_bytes = nbytes
     return out
 
 
@@ -375,6 +480,7 @@ class UnifiedPreviewBridge:
         self._store = store
         self._last_emitted_tool_step = 0
         self._requested_tool_step = 0
+        self._tool_names: dict[tuple[int, int], str] = {}
         self._trace_task: asyncio.Task[None] | None = None
         self._surface_task: asyncio.Task[None] | None = None
         self._meter = CONTEXT_METERS.meter_for(session_id)
@@ -487,12 +593,30 @@ class UnifiedPreviewBridge:
         prev: Mapping[str, Any], nxt: Mapping[str, Any]
     ) -> dict[str, Any]:
         merged = dict(prev)
-        merged["delta"] = str(prev.get("delta", "")) + str(
-            nxt.get("delta", "")
-        )
+        merged["delta"] = str(prev.get("delta", "")) + str(nxt.get("delta", ""))
         if "ttft_ms" in nxt and "ttft_ms" not in merged:
             merged["ttft_ms"] = nxt["ttft_ms"]
         return merged
+
+    @staticmethod
+    def _merge_full_queue_pair(
+        prev: tuple[OutputEventKind, dict[str, Any]],
+        item: tuple[OutputEventKind, dict[str, Any]],
+    ) -> tuple[OutputEventKind, dict[str, Any]] | None:
+        total = _stream_item_nbytes(prev[0], prev[1]) + _stream_item_nbytes(
+            item[0], item[1]
+        )
+        if total > _DELTA_BYTES_MAX or not _same_stream_item(prev, item):
+            return None
+        if prev[0] == "text_delta":
+            merged = dict(prev[1])
+            merged["delta"] = str(prev[1].get("delta", "")) + str(
+                item[1].get("delta", "")
+            )
+            if "ttft_ms" in item[1] and "ttft_ms" not in merged:
+                merged["ttft_ms"] = item[1]["ttft_ms"]
+            return ("text_delta", merged)
+        return (prev[0], _merge_tool_arg_payload(prev[1], item[1]))
 
     def _coalesce_into_full_queue(
         self, kind: OutputEventKind, payload: dict[str, Any]
@@ -509,24 +633,20 @@ class UnifiedPreviewBridge:
             drained.append(item)
         merged_any = False
         out: list[tuple[OutputEventKind, dict[str, Any]] | None] = []
-        for item in drained:
+        for drained_item in drained:
             prev = out[-1] if out else None
-            if (
-                prev is not None
-                and item is not None
-                and prev[0] == "text_delta"
-                and item[0] == "text_delta"
-                and prev[1].get("step") == item[1].get("step")
-            ):
-                out[-1] = (
-                    "text_delta",
-                    self._merge_delta_payload(prev[1], item[1]),
-                )
+            merged_pair = (
+                self._merge_full_queue_pair(prev, drained_item)
+                if prev is not None and drained_item is not None
+                else None
+            )
+            if merged_pair is not None:
+                out[-1] = merged_pair
                 merged_any = True
             else:
-                out.append(item)
-        for item in out:
-            self._queue.put_nowait(item)
+                out.append(drained_item)
+        for surviving in out:
+            self._queue.put_nowait(surviving)
         if merged_any or not self._queue.full():
             self._queue.put_nowait((kind, payload))
         else:
@@ -569,16 +689,13 @@ class UnifiedPreviewBridge:
         self, batch: list[tuple[OutputEventKind, Mapping[str, Any]]]
     ) -> None:
         try:
-            if (
-                len(batch) > 1
-                and type(self._bus).emit is OutputEventBus.emit
-            ):
+            if len(batch) > 1 and type(self._bus).emit is OutputEventBus.emit:
                 await self._bus.emit_batch(
                     thread_key=self._thread_key,
                     task_id=self._task_id,
                     session_id=self._session_id,
                     specialist=self._specialist,
-                    items=batch,
+                    items=_compact_tool_arg_items(batch),
                 )
                 return
             for kind, payload in batch:
@@ -597,23 +714,14 @@ class UnifiedPreviewBridge:
     def _delta_nbytes(payload: Mapping[str, Any]) -> int:
         return len(str(payload.get("delta", "")).encode("utf-8"))
 
-    async def _collect_batch(
+    async def _await_stream_more(
         self,
         batch: list[tuple[OutputEventKind, Mapping[str, Any]]],
-        last_delta_at: float,
+        first_kind: OutputEventKind,
+        initial_nbytes: int,
+        deadline: float,
     ) -> bool:
-        stop = self._pop_ready_batch(batch)
-        if stop or any(kind != "text_delta" for kind, _ in batch):
-            return stop
-        now = self._loop.time()
-        if (
-            now - last_delta_at >= _DELTA_FLUSH_INTERVAL_S
-            or self._queue.full()
-        ):
-            # Idle fast path (or full-queue relief): persist immediately.
-            return False
-        nbytes = sum(self._delta_nbytes(payload) for _, payload in batch)
-        deadline = now + _DELTA_FLUSH_INTERVAL_S
+        nbytes = initial_nbytes
         while len(batch) < _DELTA_BATCH_MAX and nbytes < _DELTA_BYTES_MAX:
             remaining = deadline - self._loop.time()
             if remaining <= 0:
@@ -626,12 +734,37 @@ class UnifiedPreviewBridge:
                 break
             if nxt is None:
                 return True
+            prev_item = batch[-1]
             batch.append(nxt)
-            if nxt[0] != "text_delta":
-                # Barrier preemption: flush accumulated deltas + barrier now.
+            if first_kind == "text_delta":
+                if nxt[0] != "text_delta":
+                    break
+            elif not _same_stream_item(prev_item, nxt):
                 break
-            nbytes += self._delta_nbytes(nxt[1])
+            nbytes += _stream_item_nbytes(nxt[0], nxt[1])
         return False
+
+    async def _collect_batch(
+        self,
+        batch: list[tuple[OutputEventKind, Mapping[str, Any]]],
+        last_delta_at: float,
+    ) -> bool:
+        stop = self._pop_ready_batch(batch)
+        first_kind = batch[0][0]
+        if stop or any(
+            kind != first_kind or not _is_coalescable(kind, payload)
+            for kind, payload in batch
+        ):
+            return stop
+        now = self._loop.time()
+        if now - last_delta_at >= _DELTA_FLUSH_INTERVAL_S or self._queue.full():
+            return False
+        nbytes = sum(
+            _stream_item_nbytes(kind, payload) for kind, payload in batch
+        )
+        return await self._await_stream_more(
+            batch, first_kind, nbytes, now + _DELTA_FLUSH_INTERVAL_S
+        )
 
     async def _flush_unconsumed(self) -> None:
         pending: list[tuple[OutputEventKind, Mapping[str, Any]]] = []
@@ -785,18 +918,20 @@ class UnifiedPreviewBridge:
             self._last_emitted_tool_step, upto_step
         )
 
-    def publish(self, event: PreviewEvent) -> None:
-        """Translate nextloop token deltas and step starts into OutputEvents."""
-        if self.card_bridge is not None:
-            self.card_bridge.publish(event)
+    def _record_preview_meter(self, event: PreviewEvent) -> None:
+        if event.kind in (
+            PreviewKind.ATTEMPT_STARTED,
+            PreviewKind.ATTEMPT_ENDED,
+        ):
+            # Attempt/retry boundary: never carry tool names across attempts.
+            self._tool_names.clear()
         if event.kind == PreviewKind.ATTEMPT_STARTED:
             self._meter.record_live_step_start(event.turn, event.step)
             if event.step == 1:
                 self._loop.call_soon_threadsafe(self._spawn_turn_surface)
             else:
-                prev_step = event.step - 1
                 self._loop.call_soon_threadsafe(
-                    self._spawn_settled_tools, prev_step
+                    self._spawn_settled_tools, event.step - 1
                 )
         elif (
             event.kind == PreviewKind.ATTEMPT_ENDED
@@ -809,10 +944,26 @@ class UnifiedPreviewBridge:
                 step=event.step,
                 attempt=event.attempt,
             )
+
+    def publish(self, event: PreviewEvent) -> None:
+        """Translate nextloop token deltas and step starts into OutputEvents."""
+        if self.card_bridge is not None:
+            self.card_bridge.publish(event)
+        self._record_preview_meter(event)
         mapped = self._map_preview(event)
         if mapped is None:
             return
         kind, payload = mapped
+        if _is_tool_arg_step(kind, payload):
+            key = (int(payload.get("step", 0)), int(payload.get("index", 0)))
+            resolved = _merge_tool_name(
+                self._tool_names.get(key, ""), str(payload.get("name", ""))
+            )
+            if resolved:
+                if len(self._tool_names) >= 32:
+                    self._tool_names.pop(next(iter(self._tool_names)))
+                self._tool_names[key] = resolved
+                payload["name"] = resolved
         self._enrich_preview(event, kind, payload)
         with self._lock:
             if self._closed:
@@ -893,9 +1044,8 @@ class UnifiedPreviewBridge:
             return None
         if event.kind == PreviewKind.ATTEMPT_STARTED:
             return "step", {"step": event.step, "status": "running"}
-        is_retry = (
-            event.kind == PreviewKind.ATTEMPT_ENDED
-            and event.delta.get("will_retry")
+        is_retry = event.kind == PreviewKind.ATTEMPT_ENDED and event.delta.get(
+            "will_retry"
         )
         if is_retry:
             return "step", {

@@ -62,7 +62,7 @@ async def bench_tool_args(work: Path) -> dict[str, Any]:
         write_txs += 1
         return await real_run_write(fn)
 
-    ledger._run_write = counted_write
+    ledger._run_write = counted_write  # type: ignore[method-assign]
     bus = OutputEventBus(ledger)
     sse_frames = 0
     try:
@@ -133,17 +133,12 @@ async def bench_tool_args(work: Path) -> dict[str, Any]:
                 q.get_nowait()
                 sse_frames += 1
         rows = await ledger.list_output_events(task.thread_key, limit=100000)
-        rebuilt: dict[tuple[int, int], list[str]] = {}
         names: dict[tuple[int, int], str] = {}
         for r in rows:
             if r.kind == "step" and r.payload.get("channel") == "tool_call":
                 key = (int(r.payload["step"]), int(r.payload["index"]))
-                rebuilt.setdefault(key, []).append(
-                    str(r.payload.get("args_delta", ""))
-                )
                 if r.payload.get("name") and key not in names:
                     names[key] = str(r.payload["name"])
-        reconstructed = ["".join(v) for _k, v in sorted(rebuilt.items())]
         # All 40 calls are in step 1 index 0; concatenate all args_delta in seq order
         all_args = "".join(
             str(r.payload.get("args_delta", ""))
@@ -152,9 +147,7 @@ async def bench_tool_args(work: Path) -> dict[str, Any]:
         )
         return {
             "calls": 40,
-            "input_fragments": sum(
-                (len(a) + 11) // 12 for a in expected_args
-            ),
+            "input_fragments": sum((len(a) + 11) // 12 for a in expected_args),
             "write_txs": write_txs,
             "persisted_events": len(rows),
             "sse_frames": sse_frames,
@@ -274,7 +267,9 @@ async def bench_sse_reconnect(work: Path, backlog: int) -> dict[str, Any]:
                     ("step", {"step": i // 50 + 1, "status": "running"})
                 )
             else:
-                batch.append(("text_delta", {"step": i // 50 + 1, "delta": "tok "}))
+                batch.append(
+                    ("text_delta", {"step": i // 50 + 1, "delta": "tok "})
+                )
             if len(batch) >= 500:
                 await ledger.append_output_events_batch(
                     thread_key=tk,

@@ -25,6 +25,7 @@ from .contracts import (
     TaskKind,
 )
 from .http_sse import _event_wire_dict
+from .ledger_records import TaskRecord, _row_to_task
 
 HISTORY_TURN_WINDOW = 40
 _VISIBLE_KINDS = frozenset(
@@ -52,9 +53,7 @@ class CompactedTaskCache:
             self.hits = 0
             self.misses = 0
 
-    def get(
-        self, task_id: str, updated_at: str
-    ) -> list[dict[str, Any]] | None:
+    def get(self, task_id: str, updated_at: str) -> list[dict[str, Any]] | None:
         key = (task_id, updated_at)
         with self._lock:
             found = self._items.get(key)
@@ -92,11 +91,7 @@ def select_turn_window(
     total = len(visible)
     if before_turn:
         idx = next(
-            (
-                i
-                for i, t in enumerate(visible)
-                if t.task_id == before_turn
-            ),
+            (i for i, t in enumerate(visible) if t.task_id == before_turn),
             0,
         )
         start = 0 if turn_limit <= 0 else max(0, idx - turn_limit)
@@ -110,6 +105,146 @@ def select_turn_window(
         if t.status in _ACTIVE_STATUSES:
             keep_ids.add(t.task_id)
     kept = [t for t in visible if t.task_id in keep_ids]
+    return kept, total, len(kept) < total
+
+
+_VISIBLE_KIND_VALUES = tuple(sorted(k.value for k in _VISIBLE_KINDS))
+_ACTIVE_STATUS_VALUES = tuple(sorted(s.value for s in _ACTIVE_STATUSES))
+_ACTIVE_STATUS_SQL = (
+    "status IN (" + ",".join("?" for _ in _ACTIVE_STATUS_VALUES) + ")"
+)
+_VISIBLE_KIND_SQL = (
+    "kind IN (" + ",".join("?" for _ in _VISIBLE_KIND_VALUES) + ")"
+)
+
+
+def _read_visible_tasks(conn: Any, tk: str) -> list[TaskRecord]:
+    rows = conn.execute(
+        f"SELECT * FROM tasks WHERE thread_key = ? AND {_VISIBLE_KIND_SQL} "
+        "ORDER BY created_at ASC, rowid ASC",
+        (tk, *_VISIBLE_KIND_VALUES),
+    ).fetchall()
+    return [_row_to_task(r) for r in rows]
+
+
+def _task_anchor(conn: Any, tk: str, task_id: str) -> tuple[str, int] | None:
+    row = conn.execute(
+        "SELECT created_at, rowid FROM tasks "
+        "WHERE thread_key = ? AND task_id = ?",
+        (tk, task_id),
+    ).fetchone()
+    if row is None:
+        return None
+    return str(row["created_at"]), int(row["rowid"])
+
+
+def _has_visible_before(conn: Any, tk: str, anchor: tuple[str, int]) -> bool:
+    row = conn.execute(
+        f"SELECT 1 FROM tasks WHERE thread_key = ? AND {_VISIBLE_KIND_SQL} "
+        "AND (created_at < ? OR (created_at = ? AND rowid < ?)) LIMIT 1",
+        (tk, *_VISIBLE_KIND_VALUES, anchor[0], anchor[0], anchor[1]),
+    ).fetchone()
+    return row is not None
+
+
+def _fetch_visible_before(
+    conn: Any, tk: str, anchor: tuple[str, int], limit: int
+) -> list[TaskRecord]:
+    rows = conn.execute(
+        "SELECT * FROM (SELECT rowid AS _rid, * FROM tasks "
+        f"WHERE thread_key = ? AND {_VISIBLE_KIND_SQL} "
+        "AND (created_at < ? OR (created_at = ? AND rowid < ?)) "
+        "ORDER BY created_at DESC, _rid DESC LIMIT ?) "
+        "ORDER BY created_at ASC, _rid ASC",
+        (tk, *_VISIBLE_KIND_VALUES, anchor[0], anchor[0], anchor[1], limit),
+    ).fetchall()
+    return [_row_to_task(r) for r in rows]
+
+
+def _fetch_latest_visible(conn: Any, tk: str, limit: int) -> list[TaskRecord]:
+    rows = conn.execute(
+        "SELECT * FROM (SELECT rowid AS _rid, * FROM tasks "
+        f"WHERE thread_key = ? AND {_VISIBLE_KIND_SQL} "
+        "ORDER BY created_at DESC, _rid DESC LIMIT ?) "
+        "ORDER BY created_at ASC, _rid ASC",
+        (tk, *_VISIBLE_KIND_VALUES, limit),
+    ).fetchall()
+    return [_row_to_task(r) for r in rows]
+
+
+def _fetch_active_before(
+    conn: Any, tk: str, anchor: tuple[str, int]
+) -> list[TaskRecord]:
+    active_sql = _ACTIVE_STATUS_SQL
+    rows = conn.execute(
+        f"SELECT * FROM tasks WHERE thread_key = ? AND {_VISIBLE_KIND_SQL} "
+        f"AND {active_sql} "
+        "AND (created_at < ? OR (created_at = ? AND rowid < ?)) "
+        "ORDER BY created_at ASC, rowid ASC",
+        (
+            tk,
+            *_VISIBLE_KIND_VALUES,
+            *_ACTIVE_STATUS_VALUES,
+            anchor[0],
+            anchor[0],
+            anchor[1],
+        ),
+    ).fetchall()
+    return [_row_to_task(r) for r in rows]
+
+
+def _select_before_cursor(
+    conn: Any, tk: str, before_turn: str, turn_limit: int, total: int
+) -> tuple[list[TaskRecord], int, bool]:
+    anchor = _task_anchor(conn, tk, before_turn)
+    if anchor is None:
+        return [], total, total > 0
+    kept = _fetch_visible_before(conn, tk, anchor, turn_limit)
+    if not kept:
+        return kept, total, False
+    oldest = _task_anchor(conn, tk, kept[0].task_id)
+    has_more = (
+        _has_visible_before(conn, tk, oldest) if oldest is not None else False
+    )
+    return kept, total, has_more
+
+
+def select_turn_window_sql(
+    conn: Any,
+    tk: str,
+    *,
+    turn_limit: int = HISTORY_TURN_WINDOW,
+    before_turn: str = "",
+) -> tuple[list[TaskRecord], int, bool]:
+    """Window visible turns in SQL on the caller's snapshot connection.
+
+    Cursor pagination is anchored on (created_at, rowid) of ``before_turn``,
+    so concurrent tail inserts never shift page boundaries and tasks sharing
+    identical timestamps are neither skipped nor duplicated.
+    """
+    total = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM tasks WHERE thread_key = ? "
+            f"AND {_VISIBLE_KIND_SQL}",
+            (tk, *_VISIBLE_KIND_VALUES),
+        ).fetchone()[0]
+    )
+    if turn_limit <= 0:
+        return select_turn_window(
+            _read_visible_tasks(conn, tk),
+            turn_limit=turn_limit,
+            before_turn=before_turn,
+        )
+    if before_turn:
+        return _select_before_cursor(conn, tk, before_turn, turn_limit, total)
+    tail = _fetch_latest_visible(conn, tk, turn_limit)
+    if len(tail) >= total or not tail:
+        return tail, total, False
+    oldest = _task_anchor(conn, tk, tail[0].task_id)
+    active_older = (
+        _fetch_active_before(conn, tk, oldest) if oldest is not None else []
+    )
+    kept = [*active_older, *tail]
     return kept, total, len(kept) < total
 
 
@@ -156,9 +291,7 @@ def _merged_deltas(
     by_task: dict[str, list[tuple[OutputEvent, list[str]]]] = {}
     for (tid, _step), entry in deltas.items():
         by_task.setdefault(tid, []).append(entry)
-    merged = [
-        _merged_task_deltas(entries) for entries in by_task.values()
-    ]
+    merged = [_merged_task_deltas(entries) for entries in by_task.values()]
     return [ev for ev in merged if ev.payload["delta"]]
 
 
@@ -183,9 +316,7 @@ class _EventCompactor:
                 and prev.payload.get("tools")
                 and not p.get("tools")
             ):
-                ev = replace(
-                    ev, payload={**p, "tools": prev.payload["tools"]}
-                )
+                ev = replace(ev, payload={**p, "tools": prev.payload["tools"]})
             self.state_steps[key] = ev
 
     def add_delta(self, ev: OutputEvent) -> None:
@@ -270,9 +401,7 @@ def merge_windowed_events(
         else:
             live.append(e)
     for tid, evs in grouped.items():
-        compacted = compact_history_events(
-            evs, kept_task_ids=frozenset({tid})
-        )
+        compacted = compact_history_events(evs, kept_task_ids=frozenset({tid}))
         HISTORY_CACHE.put(tid, by_id[tid].updated_at, compacted)
         cached.extend(_event_wire_dict(e) for e in compacted)
     live_wire = [_event_wire_dict(e) for e in compact_history_events(live)]
@@ -308,9 +437,10 @@ class TaskReplayCompactor:
         self._has_final_body = False
 
     def add(self, ev: OutputEvent) -> None:
-        if ev.kind in ("final", "agent_report") and str(
-            ev.payload.get("text") or ""
-        ).strip():
+        if (
+            ev.kind in ("final", "agent_report")
+            and str(ev.payload.get("text") or "").strip()
+        ):
             self._has_final_body = True
         if ev.kind in ("task_started", "title_updated"):
             return
