@@ -3,7 +3,7 @@
 Spec / Ownership:
 - Owns atomic ingress dedupe, per-thread active_task_id exclusivity, child
   task idempotency (consult_peer unique index), atomic handoff creation,
-  schema migrations (user_version=18), output_events, search_docs/FTS5,
+  schema migrations (user_version=19), output_events, search_docs/FTS5,
   schedules, and usage_stats.
 - Never mutates nextloop-owned internal tables (session_events/session_writers).
 """
@@ -139,6 +139,7 @@ from .progress import (
     fallback_waiting_approval_snapshot,
     plan_brief_from_json,
 )
+from .redaction import redact_secrets
 from .search_index import (
     SEARCH_SCHEMA_SQL,
     clean_query,
@@ -322,6 +323,80 @@ CREATE INDEX IF NOT EXISTS idx_delivery_outbox_gc
     ON delivery_outbox (status, updated_at);
 """
 
+_V19_OBSERVABILITY_TABLES_SQL = """
+CREATE TABLE IF NOT EXISTS dreaming_runs (
+    run_id          TEXT PRIMARY KEY,
+    started_at      TEXT NOT NULL,
+    finished_at     TEXT,
+    model_id        TEXT NOT NULL DEFAULT '',
+    specialist      TEXT NOT NULL DEFAULT 'dreaming',
+    input_tokens    INTEGER NOT NULL DEFAULT 0,
+    output_tokens   INTEGER NOT NULL DEFAULT 0,
+    cached_tokens   INTEGER NOT NULL DEFAULT 0,
+    est_cost_usd    REAL NOT NULL DEFAULT 0.0,
+    latency_ms      REAL NOT NULL DEFAULT 0.0,
+    threads_scanned INTEGER NOT NULL DEFAULT 0,
+    added_count     INTEGER NOT NULL DEFAULT 0,
+    updated_count   INTEGER NOT NULL DEFAULT 0,
+    superseded_count INTEGER NOT NULL DEFAULT 0,
+    archived_count  INTEGER NOT NULL DEFAULT 0,
+    gate0_skipped   INTEGER NOT NULL DEFAULT 0,
+    rejected_json   TEXT NOT NULL DEFAULT '[]',
+    conflict_count  INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'running',
+    error           TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS dreaming_runs_started_idx
+    ON dreaming_runs(started_at DESC);
+
+CREATE TABLE IF NOT EXISTS task_approvals (
+    approval_id     TEXT PRIMARY KEY,
+    task_id         TEXT NOT NULL,
+    thread_key      TEXT NOT NULL,
+    action          TEXT NOT NULL CHECK (
+                    action IN (
+                        'requested', 'granted', 'rejected', 'cancelled'
+                    )),
+    actor           TEXT NOT NULL DEFAULT '',
+    scope           TEXT NOT NULL DEFAULT '',
+    summary         TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS task_approvals_task_idx
+    ON task_approvals(task_id, created_at);
+CREATE INDEX IF NOT EXISTS task_approvals_thread_idx
+    ON task_approvals(thread_key, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS attachments_meta (
+    attachment_id   TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL DEFAULT '',
+    thread_key      TEXT NOT NULL DEFAULT '',
+    kind            TEXT NOT NULL DEFAULT '',
+    filename        TEXT NOT NULL DEFAULT '',
+    mime_type       TEXT NOT NULL DEFAULT '',
+    size_bytes      INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS attachments_meta_session_idx
+    ON attachments_meta(session_id, created_at)
+    WHERE session_id != '';
+CREATE INDEX IF NOT EXISTS attachments_meta_thread_idx
+    ON attachments_meta(thread_key, created_at)
+    WHERE thread_key != '';
+"""
+
+_V19_USAGE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("day_local", "TEXT NOT NULL DEFAULT ''"),
+    ("thread_key", "TEXT NOT NULL DEFAULT ''"),
+    ("task_id", "TEXT NOT NULL DEFAULT ''"),
+    ("session_id", "TEXT NOT NULL DEFAULT ''"),
+    ("purpose", "TEXT NOT NULL DEFAULT 'inference'"),
+    ("status", "TEXT NOT NULL DEFAULT 'success'"),
+    ("error_kind", "TEXT NOT NULL DEFAULT ''"),
+    ("ttft_ms", "REAL NOT NULL DEFAULT 0"),
+    ("latency_ms", "REAL NOT NULL DEFAULT 0"),
+)
+
 SCHEMA_SQL = f"""
 {_THREAD_GROUPS_TABLE_SQL}
 CREATE TABLE IF NOT EXISTS ingress_events (
@@ -486,7 +561,16 @@ CREATE TABLE IF NOT EXISTS usage_stats (
     cached_tokens INTEGER NOT NULL DEFAULT 0,
     est_cost_usd  REAL NOT NULL DEFAULT 0.0,
     created_at    TEXT NOT NULL,
-    watch_id      TEXT
+    watch_id      TEXT,
+    day_local     TEXT NOT NULL DEFAULT '',
+    thread_key    TEXT NOT NULL DEFAULT '',
+    task_id       TEXT NOT NULL DEFAULT '',
+    session_id    TEXT NOT NULL DEFAULT '',
+    purpose       TEXT NOT NULL DEFAULT 'inference',
+    status        TEXT NOT NULL DEFAULT 'success',
+    error_kind    TEXT NOT NULL DEFAULT '',
+    ttft_ms       REAL NOT NULL DEFAULT 0,
+    latency_ms    REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS usage_stats_day_idx
     ON usage_stats(day_utc, specialist);
@@ -944,6 +1028,7 @@ class NikaLedger:
         self._read_conn: sqlite3.Connection | None = None
         self._snapshot_conn: sqlite3.Connection | None = None
         self._snapshot_lock = threading.Lock()
+        self._daily_cost_cache: dict[str, float] = {}
         epoch_token = uuid4().hex[:16]
         if str(path) != ":memory:":
             with suppress(OSError):
@@ -1415,6 +1500,42 @@ class NikaLedger:
     def _migrate_v18_locked(self) -> None:
         self._conn.execute("DROP INDEX IF EXISTS tasks_running_specialist_idx")
 
+    def _migrate_v19_locked(self) -> None:
+        usage_cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(usage_stats)")
+        }
+        if usage_cols:
+            for col_name, col_ddl in _V19_USAGE_COLUMNS:
+                if col_name not in usage_cols:
+                    self._conn.execute(
+                        "ALTER TABLE usage_stats ADD COLUMN "
+                        f"{col_name} {col_ddl}"
+                    )
+            self._conn.execute(
+                "UPDATE usage_stats SET day_local = COALESCE("
+                "date(substr(created_at, 1, 19) || 'Z', '+8 hours'), day_utc"
+                ") WHERE day_local = ''"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS usage_stats_local_cover_idx "
+                "ON usage_stats("
+                "day_local, model_id, specialist, purpose, status)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS usage_stats_task_idx "
+                "ON usage_stats(task_id) WHERE task_id != ''"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS usage_stats_thread_idx "
+                "ON usage_stats(thread_key, created_at) WHERE thread_key != ''"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS usage_stats_created_idx "
+                "ON usage_stats(created_at)"
+            )
+        self._conn.executescript(_V19_OBSERVABILITY_TABLES_SQL)
+
     def _dedupe_peer_reply_wakes_locked(self) -> None:
         dupes = self._conn.execute(
             "SELECT parent_task_id, origin_call_id FROM tasks "
@@ -1487,6 +1608,8 @@ class NikaLedger:
             self._migrate_v17_locked()
         if version < 18:
             self._migrate_v18_locked()
+        if version < 19:
+            self._migrate_v19_locked()
 
     def _init_or_migrate_locked(self) -> None:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -1532,6 +1655,8 @@ class NikaLedger:
             self._migrate_v17_locked()
         if version < 18:
             self._migrate_v18_locked()
+        if version < 19:
+            self._migrate_v19_locked()
         if version < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -2375,6 +2500,23 @@ class NikaLedger:
                     False,
                 )
             now = utc_now()
+            audit_action = "rejected" if decision == "reject" else "granted"
+            conn.execute(
+                "INSERT OR IGNORE INTO task_approvals("
+                "approval_id, task_id, thread_key, action, actor, "
+                "scope, summary, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"appr_{uuid4().hex[:16]}",
+                    approval_task_id,
+                    thread_key,
+                    audit_action,
+                    source,
+                    granted_scope or str(row["pending_approval_scope"] or ""),
+                    str(row["summary"] or row["prompt"] or "")[:240],
+                    now,
+                ),
+            )
             if decision == "reject":
                 conn.execute(
                     "UPDATE tasks SET status = 'failed', "
@@ -3748,6 +3890,26 @@ class NikaLedger:
                 if grant_row is not None
                 else ""
             )
+            if granted:
+                tk_row = conn.execute(
+                    "SELECT thread_key, substr(prompt, 1, 240) AS title "
+                    "FROM tasks WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_approvals("
+                    "approval_id, task_id, thread_key, action, actor, "
+                    "scope, summary, created_at) "
+                    "VALUES (?, ?, ?, 'granted', '', ?, ?, ?)",
+                    (
+                        f"appr_{uuid4().hex[:16]}",
+                        task_id,
+                        str(tk_row["thread_key"]) if tk_row else "",
+                        granted,
+                        str(tk_row["title"] or "") if tk_row else "",
+                        now,
+                    ),
+                )
             conn.execute(
                 "UPDATE threads SET active_task_id = ?, updated_at = ? "
                 "WHERE thread_key = ("
@@ -3840,6 +4002,46 @@ class NikaLedger:
             )
             if cur.rowcount == 0:
                 return False
+            if status == TaskStatus.NEED_DECISION:
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_approvals("
+                    "approval_id, task_id, thread_key, action, actor, "
+                    "scope, summary, created_at) "
+                    "VALUES (?, ?, ?, 'requested', '', ?, ?, ?)",
+                    (
+                        f"appr_{uuid4().hex[:16]}",
+                        task_id,
+                        task.thread_key,
+                        scope,
+                        (task.summary or task.prompt or "")[:240],
+                        now,
+                    ),
+                )
+            elif task.status == TaskStatus.NEED_DECISION and reason in (
+                STOP_REASON_REJECT,
+                STOP_REASON_USER,
+                STOP_REASON_PARENT_CANCEL,
+            ):
+                action = (
+                    "rejected"
+                    if reason == STOP_REASON_REJECT
+                    else "cancelled"
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_approvals("
+                    "approval_id, task_id, thread_key, action, actor, "
+                    "scope, summary, created_at) "
+                    "VALUES (?, ?, ?, ?, '', ?, ?, ?)",
+                    (
+                        f"appr_{uuid4().hex[:16]}",
+                        task_id,
+                        task.thread_key,
+                        action,
+                        task.pending_approval_scope,
+                        (task.summary or task.prompt or "")[:240],
+                        now,
+                    ),
+                )
             if status == TaskStatus.INTERRUPTED:
                 conn.execute(
                     "UPDATE threads SET active_task_id = NULL, "
@@ -4350,48 +4552,96 @@ class NikaLedger:
         def _insert() -> float:
             now = utc_now()
             day = now[:10]
-            with self._write_tx() as conn:
-                wid = event.watch_id.strip() or None
-                conn.execute(
-                    "INSERT INTO usage_stats("
-                    "day_utc, specialist, provider_name, model_id, "
-                    "input_tokens, output_tokens, cached_tokens, "
-                    "est_cost_usd, created_at, watch_id"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        day,
-                        event.specialist,
-                        event.provider_name,
-                        event.model_id,
-                        event.input_tokens,
-                        event.output_tokens,
-                        event.cached_tokens,
-                        event.est_cost_usd,
-                        now,
-                        wid,
-                    ),
-                )
-                if wid:
+            try:
+                parsed = datetime.fromisoformat(now.replace("Z", "+00:00"))
+                day_local = (
+                    parsed.astimezone(UTC) + timedelta(hours=8)
+                ).strftime("%Y-%m-%d")
+            except ValueError:
+                day_local = day
+            wid = event.watch_id.strip() or None
+            inp = max(0, int(event.input_tokens))
+            outp = max(0, int(event.output_tokens))
+            cached = max(0, int(event.cached_tokens))
+            raw_cost = float(event.est_cost_usd)
+            cost = raw_cost if raw_cost == raw_cost else 0.0
+            purpose = str(event.purpose or "inference").strip() or "inference"
+            status = str(event.status or "success").strip() or "success"
+            error_kind = str(event.error_kind or "")
+            ttft_ms = max(0.0, float(event.ttft_ms or 0.0))
+            latency_ms = max(0.0, float(event.latency_ms or 0.0))
+            try:
+                with self._write_tx() as conn:
                     conn.execute(
-                        "UPDATE watches SET tokens_used = tokens_used + ? "
-                        "WHERE watch_id = ?",
-                        (event.input_tokens + event.output_tokens, wid),
+                        "INSERT INTO usage_stats("
+                        "day_utc, specialist, provider_name, model_id, "
+                        "input_tokens, output_tokens, cached_tokens, "
+                        "est_cost_usd, created_at, watch_id, "
+                        "day_local, thread_key, task_id, session_id, "
+                        "purpose, status, error_kind, ttft_ms, latency_ms"
+                        ") VALUES ("
+                        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                        "?, ?, ?, ?, ?, ?, ?, ?, ?"
+                        ")",
+                        (
+                            day,
+                            event.specialist,
+                            event.provider_name,
+                            event.model_id,
+                            inp,
+                            outp,
+                            cached,
+                            cost,
+                            now,
+                            wid,
+                            day_local,
+                            str(event.thread_key or ""),
+                            str(event.task_id or ""),
+                            str(event.session_id or ""),
+                            purpose,
+                            status,
+                            error_kind,
+                            ttft_ms,
+                            latency_ms,
+                        ),
                     )
-                row = conn.execute(
-                    "SELECT COALESCE(SUM(est_cost_usd), 0.0) AS total "
-                    "FROM usage_stats WHERE day_utc = ?",
-                    (day,),
-                ).fetchone()
-                return float(row["total"]) if row is not None else 0.0
+                    if wid and (inp or outp):
+                        conn.execute(
+                            "UPDATE watches SET tokens_used = tokens_used + ? "
+                            "WHERE watch_id = ?",
+                            (inp + outp, wid),
+                        )
+                    total = self._daily_cost_cache.get(day)
+                    if total is None:
+                        row = conn.execute(
+                            "SELECT COALESCE(SUM(est_cost_usd), 0.0) AS total "
+                            "FROM usage_stats WHERE day_utc = ?",
+                            (day,),
+                        ).fetchone()
+                        total = (
+                            float(row["total"]) if row is not None else 0.0
+                        )
+                    else:
+                        total += cost
+                    self._daily_cost_cache[day] = total
+                    if len(self._daily_cost_cache) > 8:
+                        oldest = next(iter(self._daily_cost_cache))
+                        if oldest != day:
+                            self._daily_cost_cache.pop(oldest, None)
+                    return total
+            except BaseException:
+                self._daily_cost_cache.pop(day, None)
+                raise
 
         return await self._submit(_insert)
 
     async def daily_usage_summary(self, day_utc: str) -> dict[str, Any]:
         """Return token & estimated cost totals for one UTC day."""
 
-        def _fetch() -> dict[str, Any]:
-            row = self._conn.execute(
-                "SELECT COUNT(*) AS calls, "
+        def _fetch(conn: sqlite3.Connection) -> dict[str, Any]:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN status != 'error' "
+                "THEN 1 ELSE 0 END), 0) AS calls, "
                 "COALESCE(SUM(input_tokens), 0) AS inp, "
                 "COALESCE(SUM(output_tokens), 0) AS outp, "
                 "COALESCE(SUM(cached_tokens), 0) AS cached, "
@@ -4417,7 +4667,248 @@ class NikaLedger:
                 "est_cost_usd": round(float(row["usd"]), 6),
             }
 
-        return await self._locked(_fetch)
+        return await self._read_fast(_fetch)
+
+    async def record_dreaming_run(
+        self,
+        *,
+        run_id: str,
+        started_at: str | None = None,
+        model_id: str = "",
+        specialist: str = "dreaming",
+        status: str = "running",
+    ) -> str:
+        now = started_at or utc_now()
+
+        def _tx(conn: sqlite3.Connection) -> str:
+            conn.execute(
+                "INSERT OR REPLACE INTO dreaming_runs("
+                "run_id, started_at, model_id, specialist, status"
+                ") VALUES (?, ?, ?, ?, ?)",
+                (run_id, now, model_id, specialist, status),
+            )
+            return run_id
+
+        return await self._run_write(_tx)
+
+    async def finish_dreaming_run(
+        self,
+        run_id: str,
+        *,
+        status: str = "done",
+        finished_at: str | None = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cached_tokens: int = 0,
+        est_cost_usd: float = 0.0,
+        latency_ms: float = 0.0,
+        threads_scanned: int = 0,
+        added_count: int = 0,
+        updated_count: int = 0,
+        superseded_count: int = 0,
+        archived_count: int = 0,
+        gate0_skipped: int = 0,
+        rejected_reasons: Sequence[str] = (),
+        conflict_count: int = 0,
+        error: str = "",
+    ) -> None:
+        now = finished_at or utc_now()
+        reasons_json = json.dumps(
+            [redact_secrets(str(r))[:240] for r in rejected_reasons[:100]],
+            ensure_ascii=False,
+        )
+        clean_err = redact_secrets(str(error))[:1000]
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE dreaming_runs SET finished_at = ?, status = ?, "
+                "input_tokens = ?, output_tokens = ?, cached_tokens = ?, "
+                "est_cost_usd = ?, latency_ms = ?, threads_scanned = ?, "
+                "added_count = ?, updated_count = ?, superseded_count = ?, "
+                "archived_count = ?, gate0_skipped = ?, rejected_json = ?, "
+                "conflict_count = ?, error = ? WHERE run_id = ?",
+                (
+                    now,
+                    status,
+                    max(0, int(input_tokens)),
+                    max(0, int(output_tokens)),
+                    max(0, int(cached_tokens)),
+                    float(est_cost_usd),
+                    max(0.0, float(latency_ms)),
+                    max(0, int(threads_scanned)),
+                    max(0, int(added_count)),
+                    max(0, int(updated_count)),
+                    max(0, int(superseded_count)),
+                    max(0, int(archived_count)),
+                    max(0, int(gate0_skipped)),
+                    reasons_json,
+                    max(0, int(conflict_count)),
+                    clean_err,
+                    run_id,
+                ),
+            )
+
+        await self._run_write(_tx)
+
+    async def list_dreaming_runs(
+        self, *, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        cap = min(200, max(1, int(limit)))
+
+        def _fetch(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                "SELECT * FROM dreaming_runs ORDER BY started_at DESC, "
+                "rowid DESC LIMIT ?",
+                (cap,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                try:
+                    item["rejected_reasons"] = json.loads(
+                        str(item.pop("rejected_json", "[]"))
+                    )
+                except ValueError:
+                    item["rejected_reasons"] = []
+                out.append(item)
+            return out
+
+        return await self._read_fast(_fetch)
+
+    async def record_task_approval(
+        self,
+        *,
+        approval_id: str,
+        task_id: str,
+        thread_key: str,
+        action: str,
+        actor: str = "",
+        scope: str = "",
+        summary: str = "",
+        created_at: str | None = None,
+    ) -> None:
+        if action not in ("requested", "granted", "rejected", "cancelled"):
+            raise ValueError(f"invalid approval action: {action}")
+        now = created_at or utc_now()
+        clean_summary = redact_secrets(str(summary))[:2000]
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT OR REPLACE INTO task_approvals("
+                "approval_id, task_id, thread_key, action, actor, scope, "
+                "summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    approval_id,
+                    task_id,
+                    thread_key,
+                    action,
+                    actor,
+                    scope,
+                    clean_summary,
+                    now,
+                ),
+            )
+
+        await self._run_write(_tx)
+
+    async def list_task_approvals(
+        self,
+        *,
+        task_id: str = "",
+        thread_key: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        cap = min(200, max(1, int(limit)))
+
+        def _fetch(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            if task_id:
+                rows = conn.execute(
+                    "SELECT * FROM task_approvals WHERE task_id = ? "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (task_id, cap),
+                ).fetchall()
+            elif thread_key:
+                rows = conn.execute(
+                    "SELECT * FROM task_approvals WHERE thread_key = ? "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (thread_key, cap),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM task_approvals "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (cap,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+        return await self._read_fast(_fetch)
+
+    async def upsert_attachment_meta(
+        self,
+        *,
+        attachment_id: str,
+        session_id: str = "",
+        thread_key: str = "",
+        kind: str = "",
+        filename: str = "",
+        mime_type: str = "",
+        size_bytes: int = 0,
+        created_at: str | None = None,
+    ) -> None:
+        now = created_at or utc_now()
+        clean_name = redact_secrets(str(filename))[:512]
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT OR REPLACE INTO attachments_meta("
+                "attachment_id, session_id, thread_key, kind, filename, "
+                "mime_type, size_bytes, created_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    attachment_id,
+                    session_id,
+                    thread_key,
+                    kind,
+                    clean_name,
+                    mime_type,
+                    max(0, int(size_bytes)),
+                    now,
+                ),
+            )
+
+        await self._run_write(_tx)
+
+    async def list_attachments_meta(
+        self,
+        *,
+        session_id: str = "",
+        thread_key: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        cap = min(500, max(1, int(limit)))
+
+        def _fetch(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            if session_id:
+                rows = conn.execute(
+                    "SELECT * FROM attachments_meta WHERE session_id = ? "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (session_id, cap),
+                ).fetchall()
+            elif thread_key:
+                rows = conn.execute(
+                    "SELECT * FROM attachments_meta WHERE thread_key = ? "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (thread_key, cap),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM attachments_meta "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (cap,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+        return await self._read_fast(_fetch)
 
     async def latest_dreamed_at(self) -> str | None:
         """Return the newest Dreaming timestamp across all threads."""
@@ -5388,6 +5879,8 @@ class NikaLedger:
         before_doc_id: int | None = None,
         limit: int = 50,
         with_reason: bool = False,
+        include_archived: bool = True,
+        extra_filter: tuple[str, list[Any]] | None = None,
     ) -> Any:
         """Search redacted messages/tool traces without holding the write lock."""
         hits, truncated, reason = await self._read_fast(
@@ -5403,6 +5896,8 @@ class NikaLedger:
                 match_case=match_case,
                 before_doc_id=before_doc_id,
                 limit=limit,
+                include_archived=include_archived,
+                extra_filter=extra_filter,
             )
         )
         if not hits:
@@ -5735,7 +6230,8 @@ class NikaLedger:
                     leases[str(t["task_id"])] = str(t["status"])
             recent: dict[str, list[dict[str, Any]]] = {}
             recent_sql = (
-                "SELECT task_id, thread_key, status, created_at, prompt "
+                "SELECT task_id, thread_key, status, created_at, updated_at, "
+                "prompt, summary, stop_reason "
                 "FROM tasks WHERE watch_id = ? AND kind = 'ingress' "
                 "ORDER BY created_at DESC, task_id DESC LIMIT 3"
             )
@@ -5746,13 +6242,30 @@ class NikaLedger:
                     title = auto_title_from_prompt(
                         redact_display_text(str(r["prompt"] or ""))
                     )
+                    err = ""
+                    if str(r["status"]) in (
+                        "failed",
+                        "blocked",
+                        "interrupted",
+                        "need_decision",
+                    ):
+                        err = truncate_thread_title(
+                            redact_display_text(
+                                str(r["summary"] or r["stop_reason"] or "")
+                            ),
+                            limit=120,
+                        )
                     runs.append(
                         {
                             "task_id": str(r["task_id"]),
                             "thread_key": str(r["thread_key"]),
                             "status": str(r["status"]),
                             "created_at": str(r["created_at"]),
+                            "updated_at": str(
+                                r["updated_at"] or r["created_at"]
+                            ),
                             "title": truncate_thread_title(title, limit=60),
+                            "error_summary": err,
                         }
                     )
                 if runs:
@@ -5765,6 +6278,15 @@ class NikaLedger:
                     leases.get(w.lease_task_id) if w.lease_task_id else None
                 )
                 is_open = lease_status in open_values
+                budget_exhausted = bool(
+                    (w.max_wakes > 0 and w.wake_count >= w.max_wakes)
+                    or (w.token_budget > 0 and w.tokens_used >= w.token_budget)
+                )
+                runs = recent.get(w.watch_id, [])
+                failure_summary = next(
+                    (x["error_summary"] for x in runs if x["error_summary"]),
+                    "",
+                )
                 out.append(
                     {
                         "watch": w,
@@ -5779,7 +6301,9 @@ class NikaLedger:
                         "group_name": (
                             str(r["group_name"]) if r["group_name"] else None
                         ),
-                        "recent_runs": recent.get(w.watch_id, []),
+                        "recent_runs": runs,
+                        "budget_exhausted": budget_exhausted,
+                        "failure_summary": failure_summary,
                     }
                 )
             return out
@@ -5811,13 +6335,19 @@ class NikaLedger:
                     s.value for s in TASK_OPEN_STATUSES
                 }:
                     return "lease_active"
+            keys = {w.owner_thread_key, f"watch:{w.watch_id}"}
+            if w.schedule_id:
+                keys.add(f"cron:{w.schedule_id}")
+            marks = ", ".join("?" for _ in keys)
+            params: list[Any] = sorted(keys)
             busy = conn.execute(
-                f"SELECT 1 FROM tasks WHERE thread_key = ? "
+                f"SELECT 1 FROM tasks WHERE (thread_key IN ({marks}) "
+                "OR watch_id = ?) "
                 f"AND status IN ({open_in}) LIMIT 1",
-                (w.owner_thread_key,),
+                (*params, w.watch_id),
             ).fetchone()
             if busy is not None:
-                return "lease_active"
+                return "busy"
             conn.execute(
                 "DELETE FROM watches WHERE watch_id = ?", (w.watch_id,)
             )
@@ -5832,6 +6362,47 @@ class NikaLedger:
                         (w.schedule_id,),
                     )
             return "deleted"
+
+        return await self._run_write(_tx)
+
+    async def adjust_watch_budget(
+        self,
+        watch_id: str,
+        *,
+        add_wakes: int = 0,
+        add_token_budget: int = 0,
+        reset_tokens: bool = False,
+    ) -> WatchRecord | None:
+        """Raise wake/token caps or reset usage to unblock budget holds."""
+        if add_wakes < 0 or add_token_budget < 0:
+            raise ValueError("budget increments must be non-negative")
+
+        def _tx(conn: sqlite3.Connection) -> WatchRecord | None:
+            row = conn.execute(
+                "SELECT * FROM watches WHERE watch_id = ?", (watch_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            w = _row_to_watch(row)
+            max_wakes = w.max_wakes
+            token_budget = w.token_budget
+            tokens_used = 0 if reset_tokens else w.tokens_used
+            if add_wakes > 0:
+                base = max(max_wakes, w.wake_count)
+                max_wakes = base + int(add_wakes)
+            if add_token_budget > 0:
+                base_tok = max(token_budget, tokens_used)
+                token_budget = base_tok + int(add_token_budget)
+            conn.execute(
+                "UPDATE watches SET max_wakes = ?, token_budget = ?, "
+                "tokens_used = ?, updated_at = ? WHERE watch_id = ?",
+                (max_wakes, token_budget, tokens_used, utc_now(), watch_id),
+            )
+            fresh = conn.execute(
+                "SELECT * FROM watches WHERE watch_id = ?", (watch_id,)
+            ).fetchone()
+            assert fresh is not None
+            return _row_to_watch(fresh)
 
         return await self._run_write(_tx)
 
@@ -6314,6 +6885,7 @@ class NikaLedger:
         *,
         lease_seconds: int = _WATCH_LEASE_SECONDS,
         reply_target: ReplyTarget | None = None,
+        manual: bool = False,
     ) -> TaskRecord | None:
         """Atomically claim single-flight lease and enqueue a watch turn."""
 
@@ -6432,7 +7004,12 @@ class NikaLedger:
             )
             next_wake = wake_count + 1
             if schedule_id:
-                event_id = f"cron:{schedule_id}:{row['next_check_at']}"
+                if manual:
+                    event_id = f"cron:{schedule_id}:manual:{uuid4().hex[:12]}"
+                elif row["next_check_at"]:
+                    event_id = f"cron:{schedule_id}:{row['next_check_at']}"
+                else:
+                    event_id = f"cron:{schedule_id}:wake:{next_wake}"
                 prompt = str(row["step_prompt"])
                 target = reply_target or ReplyTarget(
                     kind=ReplyKind.CRON_NOTIFY
@@ -6443,6 +7020,12 @@ class NikaLedger:
                 target = reply_target or ReplyTarget(
                     kind=ReplyKind.WEB_ONLY
                 )
+            existing = conn.execute(
+                "SELECT 1 FROM ingress_events WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+            if existing is not None:
+                return None
             task = self._insert_task_locked(
                 ChildTaskSpec(
                     parent_task_id=None,

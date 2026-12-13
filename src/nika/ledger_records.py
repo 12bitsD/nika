@@ -22,7 +22,7 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 STOP_REASON_USER = "user_stop"
 STOP_REASON_REJECT = "approval_reject"
 STOP_REASON_PARENT_CANCEL = "parent_cancel"

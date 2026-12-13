@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import re
@@ -135,12 +136,47 @@ def _prepare_doc_text(raw: str) -> tuple[str, int]:
     return clipped, 1
 
 
+def _strip_binary_blocks(value: Any, depth: int = 0) -> Any:
+    """Replace base64/image payloads with short placeholders before indexing."""
+    if depth > 12:
+        return ""
+    if isinstance(value, str):
+        if value.startswith("data:") and ";base64," in value[:96]:
+            return "[inline-binary]"
+        if len(value) > 512 and re.fullmatch(
+            r"[A-Za-z0-9+/=\s]+", value[:512]
+        ):
+            try:
+                base64.b64decode(value[:64] + "====", validate=False)
+                return "[binary-data]"
+            except Exception:  # noqa: BLE001
+                return value
+        return value
+    if isinstance(value, Mapping):
+        btype = str(value.get("type") or "")
+        if btype in ("image", "image_url", "input_image", "audio"):
+            label = str(value.get("name") or btype)
+            return f"[{label}]"
+        return {
+            str(k): _strip_binary_blocks(v, depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_strip_binary_blocks(v, depth + 1) for v in value[:64]]
+    return value
+
+
 def _as_text(value: Any) -> str:
     if isinstance(value, str):
+        if value.startswith("data:") and ";base64," in value[:96]:
+            return "[inline-binary]"
         return value
     if value is None:
         return ""
-    return json.dumps(value, ensure_ascii=False)
+    cleaned = _strip_binary_blocks(value)
+    if isinstance(cleaned, str):
+        return cleaned
+    return json.dumps(cleaned, ensure_ascii=False)
 
 
 def _extract_event_text(
@@ -169,7 +205,20 @@ def _extract_event_text(
         call_id = _as_text(payload.get("call_id"))
         if call_id and name:
             call_names[(session_id, call_id)] = name
-        return "tool_call", f"{name}\n{_as_text(payload.get('arguments'))}"
+        raw_args = payload.get("arguments")
+        parsed: Any = raw_args
+        if isinstance(raw_args, str) and raw_args.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(raw_args)
+            except ValueError:
+                parsed = raw_args
+        if isinstance(parsed, Mapping):
+            args = "\n".join(
+                f"{k}: {_as_text(v)}" for k, v in parsed.items()
+            )
+        else:
+            args = _as_text(raw_args)
+        return "tool_call", f"{name}\n{args}"
     if event_type == "tool/result":
         outcome = payload.get("outcome")
         out_map = outcome if isinstance(outcome, Mapping) else {}
@@ -358,6 +407,7 @@ class _SearchSnapshot:
     last_rowid: int
     tasks_by_sid: dict[str, list[_TaskOwner]]
     accepted_by_sid: dict[str, list[tuple[int, str]]]
+    prior_calls: dict[tuple[str, str], str]
 
 
 def _snapshot_search_backlog(
@@ -429,6 +479,26 @@ def _snapshot_search_backlog_tx(
             break
     sids = list(dict.fromkeys(str(item[1]) for item in bounded))
     tasks_by_sid = _load_session_tasks(conn, sids)
+    prior_calls: dict[tuple[str, str], str] = {}
+    for start in range(0, len(sids), 200):
+        chunk = sids[start : start + 200]
+        ph = ",".join("?" for _ in chunk)
+        crows = conn.execute(
+            f"SELECT session_id, payload_json FROM session_events "
+            f"WHERE event_type = 'tool/call' AND session_id IN ({ph}) "
+            f"ORDER BY rowid DESC LIMIT 2000",
+            chunk,
+        ).fetchall()
+        for csid, cjson in crows:
+            try:
+                cp = json.loads(str(cjson))
+            except ValueError:
+                continue
+            cid = str(cp.get("call_id") or "").strip()
+            cname = str(cp.get("name") or "").strip()
+            key = (str(csid), cid)
+            if cid and cname and key not in prior_calls:
+                prior_calls[key] = cname
     accepted_by_sid = {
         sid: _load_accepted_inputs(conn, sid, max_turns[sid])
         for sid, tasks in tasks_by_sid.items()
@@ -447,6 +517,7 @@ def _snapshot_search_backlog_tx(
         last_rowid=last_rowid,
         tasks_by_sid=tasks_by_sid,
         accepted_by_sid=accepted_by_sid,
+        prior_calls=prior_calls,
     )
 
 
@@ -460,7 +531,7 @@ def _prepare_search_batch(
         for sid, tasks in snapshot.tasks_by_sid.items()
         if tasks
     }
-    call_names: dict[tuple[str, str], str] = {}
+    call_names: dict[tuple[str, str], str] = dict(snapshot.prior_calls)
     prepared: list[tuple[Any, ...]] = []
     for (
         rowid,
@@ -574,6 +645,25 @@ def _commit_search_batch(
                     ):
                         continue
                 to_insert.append(doc)
+            if to_insert:
+                tkeys = list(
+                    {str(d[1]) for d in to_insert if str(d[1])}
+                )
+                purged: set[str] = set()
+                for start in range(0, len(tkeys), 200):
+                    chunk = tkeys[start : start + 200]
+                    ph = ",".join("?" for _ in chunk)
+                    prows = tx.execute(
+                        f"SELECT thread_key FROM threads "
+                        f"WHERE purged_at IS NOT NULL "
+                        f"AND thread_key IN ({ph})",
+                        chunk,
+                    ).fetchall()
+                    purged.update(str(r[0]) for r in prows)
+                if purged:
+                    to_insert = [
+                        d for d in to_insert if str(d[1]) not in purged
+                    ]
             if to_insert:
                 tx.executemany(
                     "INSERT OR IGNORE INTO search_docs("
@@ -754,6 +844,8 @@ def query_search_docs(
     before_doc_id: int | None = None,
     limit: int = 50,
     budget_ms: float = 150.0,
+    include_archived: bool = True,
+    extra_filter: tuple[str, list[Any]] | None = None,
 ) -> tuple[list[SearchHit], bool, str]:
     """Run bounded literal substring search on a read connection."""
     q = clean_query(query)
@@ -781,6 +873,15 @@ def query_search_docs(
     src_sql, src_params = _source_filter(source, "d")
     filters += src_sql
     params.extend(src_params)
+    if not include_archived:
+        filters += (
+            " AND NOT EXISTS (SELECT 1 FROM threads t "
+            "WHERE t.thread_key = d.thread_key "
+            "AND (t.archived_at IS NOT NULL OR t.purged_at IS NOT NULL))"
+        )
+    if extra_filter is not None:
+        filters += f" AND ({extra_filter[0]})"
+        params.extend(extra_filter[1])
 
     if thread_key and len(q) >= 3:
         # Trigram MATCH is case-insensitive; for match_case add instr() as an

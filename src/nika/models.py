@@ -13,13 +13,16 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import re
+import tempfile
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -60,11 +63,14 @@ logger = logging.getLogger(__name__)
 USAGE_LINEAGE: ContextVar[tuple[str, str, str]] = ContextVar(
     "nika_usage_lineage", default=("", "", "")
 )
+USAGE_CONTEXT: ContextVar[Mapping[str, Any] | None] = ContextVar(
+    "nika_usage_context", default=None
+)
 
 
 @dataclass(frozen=True)
 class UsageEvent:
-    """Recorded token usage and estimated USD cost for one model completion."""
+    """Recorded token usage and estimated USD cost for one model attempt."""
 
     specialist: str
     provider_name: str
@@ -76,6 +82,12 @@ class UsageEvent:
     thread_key: str = ""
     task_id: str = ""
     watch_id: str = ""
+    session_id: str = ""
+    purpose: str = "inference"
+    status: str = "success"
+    error_kind: str = ""
+    ttft_ms: float = 0.0
+    latency_ms: float = 0.0
 
 
 UsageRecorder = Callable[[UsageEvent], Awaitable[float]]
@@ -302,6 +314,9 @@ class _GraphState:
     default_alias: str = DEFAULT_MODEL_ALIAS
     base_default: str = DEFAULT_MODEL_ALIAS
     configured_aliases: dict[str, str] = field(default_factory=dict)
+    catalog_pricing: dict[str, dict[str, float | None]] = field(
+        default_factory=dict
+    )
     learned_output_limits: dict[tuple[str, str, str], tuple[str, int]] = (
         field(default_factory=dict)
     )
@@ -310,17 +325,155 @@ class _GraphState:
     )
 
 
-def estimate_cost_usd(model: ModelEntry, usage: ModelUsage | None) -> float:
-    """Estimate completion USD cost from configured per-1M token rates."""
+def _pricing_fields(m: ModelEntry | None) -> dict[str, Any]:
+    inp = float(m.input_cost_per_1m) if m is not None else 0.0
+    out = float(m.output_cost_per_1m) if m is not None else 0.0
+    cached = m.cached_input_cost_per_1m if m is not None else None
+    return {
+        "input_cost_per_1m": inp,
+        "output_cost_per_1m": out,
+        "cached_input_cost_per_1m": cached,
+        "priced": bool(inp > 0.0 or out > 0.0),
+    }
+
+
+_CATALOG_MODEL_HEADER_RE = re.compile(r'^\[models\."([^"]+)"\]\s*$')
+
+
+def _sync_catalog_pricing(
+    store: ModelCatalogStore,
+    pricing: Mapping[str, Mapping[str, float | None]],
+) -> None:
+    """Persist explicit pricing (including 0.0 and cache rate) atomically."""
+    if not pricing:
+        return
+    path = store._path
+    if path.is_symlink() or not path.is_file():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    out: list[str] = []
+    cur_alias: str | None = None
+    seen_keys: set[str] = set()
+    price_keys = (
+        "input_cost_per_1m",
+        "output_cost_per_1m",
+        "cached_input_cost_per_1m",
+    )
+
+    def _flush(alias: str | None, seen: set[str]) -> None:
+        if not alias or alias not in pricing:
+            return
+        for key in price_keys:
+            if key in seen:
+                continue
+            val = pricing[alias].get(key)
+            if val is not None:
+                out.append(f"{key} = {float(val)}")
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            _flush(cur_alias, seen_keys)
+            cur_alias = None
+            seen_keys = set()
+            match = _CATALOG_MODEL_HEADER_RE.match(stripped)
+            if match:
+                cur_alias = match.group(1)
+            out.append(line)
+            continue
+        if cur_alias in pricing:
+            key = stripped.split("=", 1)[0].strip() if "=" in stripped else ""
+            if key in price_keys:
+                if key in pricing[cur_alias]:
+                    val = pricing[cur_alias][key]
+                    if val is not None:
+                        out.append(f"{key} = {float(val)}")
+                        seen_keys.add(key)
+                    continue
+                out.append(line)
+                seen_keys.add(key)
+                continue
+        out.append(line)
+    _flush(cur_alias, seen_keys)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".model-pricing-", suffix=".tmp", dir=path.parent
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write("\n".join(out) + "\n")
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _classify_provider_error(exc: ProviderError) -> str:
+    code = str(getattr(exc, "code", "") or "").strip()
+    msg = str(exc).lower()
+    if code == "429" or "429" in msg or "rate limit" in msg:
+        return "rate_limit"
+    if isinstance(exc, TimeoutError) or "timeout" in msg or "timed out" in msg:
+        return "timeout"
+    if code.startswith("5") or "http 5" in msg:
+        return "server_error"
+    if code == "400" and "max_tokens" in msg:
+        return "output_limit"
+    if code:
+        return f"http_{code}"
+    return "provider_error"
+
+
+
+@dataclass(frozen=True)
+class _ProtocolUsage(ModelUsage):
+    """ModelUsage carrying cache-inclusion semantics across event payloads."""
+
+    input_includes_cached: bool = True
+
+
+def _tag_usage_protocol(res: ModelResponse, protocol: str) -> ModelResponse:
+    if res.usage is None or protocol != "anthropic":
+        return res
+    u = res.usage
+    tagged = _ProtocolUsage(
+        input_tokens=u.input_tokens,
+        output_tokens=u.output_tokens,
+        cached_input_tokens=u.cached_input_tokens,
+        input_includes_cached=False,
+    )
+    return replace(res, usage=tagged)
+
+
+def estimate_cost_usd(
+    model: ModelEntry,
+    usage: ModelUsage | None,
+    *,
+    protocol: str = "openai",
+) -> float:
+    """Estimate completion USD cost with protocol-aware cache accounting."""
     if usage is None:
         return 0.0
-    inp = usage.input_tokens or 0
-    out = usage.output_tokens or 0
-    cost = (
-        (inp / 1_000_000.0) * model.input_cost_per_1m
+    raw_in = max(0, int(usage.input_tokens or 0))
+    out = max(0, int(usage.output_tokens or 0))
+    cached = max(0, int(usage.cached_input_tokens or 0))
+    uncached = (
+        raw_in if protocol == "anthropic" else max(0, raw_in - cached)
+    )
+    if model.cached_input_cost_per_1m is None:
+        mult = 0.1 if protocol == "anthropic" else 1.0
+        cache_rate = model.input_cost_per_1m * mult
+    else:
+        cache_rate = model.cached_input_cost_per_1m
+    return (
+        (uncached / 1_000_000.0) * model.input_cost_per_1m
+        + (cached / 1_000_000.0) * cache_rate
         + (out / 1_000_000.0) * model.output_cost_per_1m
     )
-    return round(cost, 6)
 
 
 def configured_model_alias(config: NikaConfig, specialist: str) -> str:
@@ -877,6 +1030,7 @@ class RoutingModelProvider:
                 else DEFAULT_CONTEXT_WINDOW
             ),
             "override": overridden,
+            **_pricing_fields(entry),
             "available": [
                 {
                     "alias": alias,
@@ -884,6 +1038,7 @@ class RoutingModelProvider:
                     "vision": m.vision,
                     "fallback": m.fallback,
                     "context_window": m.context_window,
+                    **_pricing_fields(m),
                 }
                 for alias, m in self._models.items()
                 if alias in self._backends
@@ -933,6 +1088,7 @@ class RoutingModelProvider:
                     "fallback": m.fallback,
                     "context_window": m.context_window,
                     "usable": alias in self._backends,
+                    **_pricing_fields(m),
                 }
                 for alias, m in self._graph.models.items()
             ],
@@ -949,6 +1105,20 @@ class RoutingModelProvider:
             ],
         }
 
+    @staticmethod
+    def _resolve_rate(
+        incoming: float | None,
+        prior: float | None,
+        default: float | None,
+    ) -> float | None:
+        if incoming is not None:
+            if isinstance(incoming, bool) or not (
+                incoming == incoming and abs(incoming) != float("inf")
+            ):
+                raise ValueError("invalid cost_per_1m")
+            return max(0.0, float(incoming))
+        return prior if prior is not None else default
+
     async def upsert_model(
         self,
         alias: str,
@@ -957,11 +1127,28 @@ class RoutingModelProvider:
         provider: str = "",
         vision: bool = False,
         fallback: str = "",
-        input_cost_per_1m: float = 0.0,
-        output_cost_per_1m: float = 0.0,
+        input_cost_per_1m: float | None = None,
+        output_cost_per_1m: float | None = None,
+        cached_input_cost_per_1m: float | None = None,
         context_window: int = DEFAULT_CONTEXT_WINDOW,
     ) -> dict[str, Any]:
-        """Add or update a model alias live across all specialists."""
+        """Add or update a model alias live, preserving omitted pricing."""
+        prior = self._models.get(alias.strip())
+        prior_in = prior.input_cost_per_1m if prior is not None else None
+        prior_out = prior.output_cost_per_1m if prior is not None else None
+        prior_cached = (
+            prior.cached_input_cost_per_1m if prior is not None else None
+        )
+        resolved_in = self._resolve_rate(
+            input_cost_per_1m, prior_in, 0.0
+        )
+        resolved_out = self._resolve_rate(
+            output_cost_per_1m, prior_out, 0.0
+        )
+        resolved_cached = self._resolve_rate(
+            cached_input_cost_per_1m, prior_cached, None
+        )
+        assert resolved_in is not None and resolved_out is not None
         clean = validate_catalog_entry(
             CatalogEntry(
                 alias=alias,
@@ -969,8 +1156,8 @@ class RoutingModelProvider:
                 model_id=model_id,
                 fallback=fallback,
                 vision=vision,
-                input_cost_per_1m=input_cost_per_1m,
-                output_cost_per_1m=output_cost_per_1m,
+                input_cost_per_1m=resolved_in,
+                output_cost_per_1m=resolved_out,
                 context_window=context_window,
             )
         )
@@ -984,6 +1171,7 @@ class RoutingModelProvider:
             input_cost_per_1m=clean.input_cost_per_1m,
             output_cost_per_1m=clean.output_cost_per_1m,
             context_window=clean.context_window,
+            cached_input_cost_per_1m=resolved_cached,
         )
         backend = _build_backend(
             p_entry, entry, api_key, self._graph.factory
@@ -991,8 +1179,22 @@ class RoutingModelProvider:
         old = self._backends.get(clean.alias)
         self._models[clean.alias] = entry
         self._backends[clean.alias] = backend
+        pricing_patch: dict[str, float | None] = {}
+        if input_cost_per_1m is not None:
+            pricing_patch["input_cost_per_1m"] = resolved_in
+        if output_cost_per_1m is not None:
+            pricing_patch["output_cost_per_1m"] = resolved_out
+        if cached_input_cost_per_1m is not None:
+            pricing_patch["cached_input_cost_per_1m"] = resolved_cached
+        if pricing_patch:
+            merged = dict(self._graph.catalog_pricing.get(clean.alias, {}))
+            merged.update(pricing_patch)
+            self._graph.catalog_pricing[clean.alias] = merged
         if self._graph.catalog_store is not None:
             self._graph.catalog_store.upsert(clean)
+            _sync_catalog_pricing(
+                self._graph.catalog_store, self._graph.catalog_pricing
+            )
         if old is not None:
             await _close_one_backend(old)
         return self.for_specialist(
@@ -1008,11 +1210,15 @@ class RoutingModelProvider:
         if cleaned in self._backends and len(usable) <= 1:
             raise ValueError("cannot remove the last usable model")
         self._models.pop(cleaned, None)
+        self._graph.catalog_pricing.pop(cleaned, None)
         old = self._backends.pop(cleaned, None)
         if self._graph.default_alias == cleaned:
             self._graph.default_alias = next(iter(self._backends), "")
         if self._graph.catalog_store is not None:
             self._graph.catalog_store.remove(cleaned)
+            _sync_catalog_pricing(
+                self._graph.catalog_store, self._graph.catalog_pricing
+            )
         if self._route_store is not None:
             for role, mapped in self._route_store.all().items():
                 if mapped == cleaned:
@@ -1028,6 +1234,9 @@ class RoutingModelProvider:
         self._graph.default_alias = cleaned
         if self._graph.catalog_store is not None:
             self._graph.catalog_store.set_default(cleaned)
+            _sync_catalog_pricing(
+                self._graph.catalog_store, self._graph.catalog_pricing
+            )
         return self.catalog_info()
 
     async def fetch_remote_models(self, provider: str = "") -> list[str]:
@@ -1072,24 +1281,55 @@ class RoutingModelProvider:
             alias = model.fallback
         return chain
 
+    def _usage_context_fields(
+        self, session_id: str
+    ) -> tuple[str, str, str, str, str]:
+        thread_key, task_id, watch_id = USAGE_LINEAGE.get()
+        extra = USAGE_CONTEXT.get() or {}
+        sid = str(extra.get("session_id") or session_id or "")
+        purpose = str(extra.get("purpose") or "inference").strip()
+        return thread_key, task_id, watch_id, sid, purpose or "inference"
+
     async def _record_usage(
-        self, model: ModelEntry, response: ModelResponse
+        self,
+        model: ModelEntry,
+        response: ModelResponse,
+        *,
+        backend: ModelProvider | None = None,
+        session_id: str = "",
+        ttft_ms: float = 0.0,
+        latency_ms: float = 0.0,
     ) -> None:
         if self._usage_recorder is None or response.usage is None:
             return
         usage = response.usage
-        thread_key, task_id, watch_id = USAGE_LINEAGE.get()
+        thread_key, task_id, watch_id, sid, purpose = (
+            self._usage_context_fields(session_id)
+        )
+        protocol = (
+            self._backend_protocol(backend)
+            if backend is not None
+            else self._protocol_for_model(model)
+        )
+        raw_in = max(0, int(usage.input_tokens or 0))
+        cached = max(0, int(usage.cached_input_tokens or 0))
+        total_in = raw_in + cached if protocol == "anthropic" else raw_in
         ev = UsageEvent(
             specialist=self._specialist,
             provider_name=model.provider,
             model_id=model.model_id,
-            input_tokens=usage.input_tokens or 0,
-            output_tokens=usage.output_tokens or 0,
-            cached_tokens=usage.cached_input_tokens or 0,
-            est_cost_usd=estimate_cost_usd(model, usage),
+            input_tokens=total_in,
+            output_tokens=max(0, int(usage.output_tokens or 0)),
+            cached_tokens=cached,
+            est_cost_usd=estimate_cost_usd(model, usage, protocol=protocol),
             thread_key=thread_key,
             task_id=task_id,
             watch_id=watch_id,
+            session_id=sid,
+            purpose=purpose,
+            status="success",
+            ttft_ms=max(0.0, float(ttft_ms)),
+            latency_ms=max(0.0, float(latency_ms)),
         )
         daily_total = await self._usage_recorder(ev)
         today_utc = datetime.now(UTC).strftime("%Y-%m-%d")
@@ -1101,6 +1341,52 @@ class RoutingModelProvider:
         ):
             self._alerted_day[0] = today_utc
             await self._budget_alert(daily_total, self._daily_warn_usd)
+
+    def _protocol_for_model(self, model: ModelEntry) -> str:
+        backend = self._backends.get(model.alias)
+        if backend is not None:
+            return self._backend_protocol(backend)
+        entry = self._graph.providers.get(model.provider)
+        return (
+            _canonical_protocol(entry.protocol)
+            if entry is not None
+            else "openai"
+        )
+
+    async def _record_failure(
+        self,
+        model: ModelEntry,
+        *,
+        session_id: str,
+        latency_ms: float,
+        error_kind: str,
+    ) -> None:
+        if self._usage_recorder is None:
+            return
+        thread_key, task_id, watch_id, sid, purpose = (
+            self._usage_context_fields(session_id)
+        )
+        ev = UsageEvent(
+            specialist=self._specialist,
+            provider_name=model.provider,
+            model_id=model.model_id,
+            input_tokens=0,
+            output_tokens=0,
+            cached_tokens=0,
+            est_cost_usd=0.0,
+            thread_key=thread_key,
+            task_id=task_id,
+            watch_id=watch_id,
+            session_id=sid,
+            purpose=purpose,
+            status="error",
+            error_kind=error_kind,
+            latency_ms=max(0.0, float(latency_ms)),
+        )
+        try:
+            await self._usage_recorder(ev)
+        except Exception:  # noqa: BLE001
+            logger.debug("Failed to record provider error usage", exc_info=True)
 
     _backend_protocol = staticmethod(_backend_protocol)
 
@@ -1383,13 +1669,14 @@ class RoutingModelProvider:
         )
         target = self._target_with_params(backend, budget, drop=drop)
         try:
-            return await self._call_target(
+            raw_res = await self._call_target(
                 target,
                 request,
                 attempt=attempt,
                 cancel=cancel,
                 emit=emit,
             )
+            return _tag_usage_protocol(raw_res, protocol)
         except ProviderError as exc:
             if exc.partial_output:
                 raise
@@ -1447,7 +1734,7 @@ class RoutingModelProvider:
                     adjusted.cap,
                 )
                 self._graph.learned_output_limit_expiry.pop(cache_key, None)
-            return res
+            return _tag_usage_protocol(res, protocol)
 
     async def _run_with_fallback(
         self,
@@ -1464,6 +1751,7 @@ class RoutingModelProvider:
             )
         last_err: ProviderError | None = None
         for idx, (_, model, backend) in enumerate(chain):
+            t0 = time.monotonic()
             try:
                 resp = await self._invoke(
                     model,
@@ -1473,9 +1761,27 @@ class RoutingModelProvider:
                     cancel=cancel,
                     emit=emit,
                 )
-                await self._record_usage(model, resp)
+                latency_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
+                step_ttft, _turn_ttft = CONTEXT_METERS.ttft_for(
+                    request.session_id, request.turn, request.step
+                )
+                await self._record_usage(
+                    model,
+                    resp,
+                    backend=backend,
+                    session_id=request.session_id,
+                    ttft_ms=float(step_ttft or 0.0),
+                    latency_ms=latency_ms,
+                )
                 return resp
             except ProviderError as exc:
+                latency_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
+                await self._record_failure(
+                    model,
+                    session_id=request.session_id,
+                    latency_ms=latency_ms,
+                    error_kind=_classify_provider_error(exc),
+                )
                 last_err = exc
                 has_next = idx + 1 < len(chain)
                 if not exc.retryable or exc.partial_output or not has_next:

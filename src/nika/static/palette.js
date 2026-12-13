@@ -1,8 +1,14 @@
 import { isImeComposing } from './controls.js';
-import { buildFilePaletteItems } from './palette_items.js';
+import {
+  SEARCH_CATEGORIES,
+  buildFilePaletteItems,
+  filterHitsByCategory,
+} from './palette_items.js';
 import { isSlashQuery, matchSlashEntries } from './slash_skills.js';
 import { appendHighlightedText } from './find_bar.js';
 import { AGENTS, SOURCES, THEMES } from './store.js';
+
+export const SEARCH_DEBOUNCE_MS = 180;
 
 const PLACEHOLDERS = {
   files: '搜索当前工作区文件… (Enter 侧栏打开 · Tab 引用路径)',
@@ -11,7 +17,7 @@ const PLACEHOLDERS = {
   agent: '选择执行分身…',
   model: '切换当前分身模型…',
   source: '按来源筛选会话…',
-  search: '搜索全部会话与工具输出… (Esc 返回)',
+  search: '搜索消息、附件产物、审批与报错… (Tab 切分类 · Esc 返回)',
   workspace: '搜索并绑定工作区文件夹… (Enter 绑定 · Esc 关闭)',
   root: '搜索会话或命令…',
 };
@@ -50,6 +56,98 @@ export class CommandPalette {
     this._wsAbort = null;
     this._wsItems = [];
     this._wsQuery = '';
+    this.searchCategory = 'all';
+    this.includeArchived = false;
+    this._searchTimer = null;
+    this._composing = false;
+    this.els.searchTabs =
+      els.searchTabs || doc.getElementById?.('paletteSearchTabs') || null;
+    this.bindSearchInput();
+  }
+
+  bindSearchInput() {
+    const input = this.els.input;
+    if (!input?.addEventListener) {
+      return;
+    }
+    input.addEventListener('compositionstart', () => {
+      this._composing = true;
+    });
+    input.addEventListener('compositionend', () => {
+      this._composing = false;
+      if (this.mode === 'search') {
+        this.scheduleSearch(0);
+      }
+    });
+    input.addEventListener('input', (e) => {
+      this._composing = isImeComposing(e);
+      if (this.mode === 'search') {
+        this.scheduleSearch(this._composing ? -1 : SEARCH_DEBOUNCE_MS);
+      }
+    });
+  }
+
+  scheduleSearch(delay = SEARCH_DEBOUNCE_MS) {
+    if (this._searchTimer !== null) {
+      clearTimeout(this._searchTimer);
+      this._searchTimer = null;
+    }
+    if (delay < 0 || this._composing) {
+      return;
+    }
+    this._searchTimer = setTimeout(() => {
+      this._searchTimer = null;
+      if (this.isOpen() && this.mode === 'search' && !this._composing) {
+        void this.searchGlobal(this.els.input.value);
+      }
+    }, delay);
+  }
+
+  renderSearchTabs() {
+    const host = this.els.searchTabs;
+    if (!host) {
+      return;
+    }
+    if (this.mode !== 'search') {
+      host.classList.add('hidden');
+      return;
+    }
+    host.classList.remove('hidden');
+    host.textContent = '';
+    for (const cat of SEARCH_CATEGORIES) {
+      const btn = this.doc.createElement('button');
+      btn.type = 'button';
+      btn.className =
+        'palette-search-tab' +
+        (this.searchCategory === cat.id ? ' active' : '');
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute(
+        'aria-selected',
+        this.searchCategory === cat.id ? 'true' : 'false',
+      );
+      btn.dataset.category = cat.id;
+      btn.textContent = cat.label;
+      btn.onclick = () => this.setSearchCategory(cat.id);
+      host.appendChild(btn);
+    }
+  }
+
+  setSearchCategory(category) {
+    const next = SEARCH_CATEGORIES.some((c) => c.id === category)
+      ? category
+      : 'all';
+    if (next === this.searchCategory && this._searchQuery) {
+      return;
+    }
+    this.searchCategory = next;
+    this.index = 0;
+    this.renderSearchTabs();
+    if (this.els.input.value.trim()) {
+      void this.searchGlobal(this.els.input.value);
+    } else {
+      this.render();
+    }
+    this.els.input.focus?.();
   }
 
   isOpen() {
@@ -223,14 +321,22 @@ export class CommandPalette {
       this.render();
       return;
     }
+    if (this._composing) {
+      return;
+    }
     const seq = ++this._searchSeq;
+    const category = this.searchCategory || 'all';
     this._searchAbort?.abort();
     const controller = new AbortController();
     this._searchAbort = controller;
     this._searchQuery = q;
     let data = null;
     try {
-      data = await this.actions.searchMessages(q, { signal: controller.signal });
+      data = await this.actions.searchMessages(q, {
+        signal: controller.signal,
+        category,
+        include_archived: this.includeArchived,
+      });
     } catch (err) {
       if (err?.name !== 'AbortError' && seq === this._searchSeq) {
         this._searchItems = [
@@ -248,7 +354,8 @@ export class CommandPalette {
     ) {
       return;
     }
-    const hits = Array.isArray(data?.hits) ? data.hits : [];
+    const rawHits = Array.isArray(data?.hits) ? data.hits : [];
+    const hits = filterHitsByCategory(rawHits, category);
     this._searchItems = this.actions.searchItems(hits, q);
     if (!this._searchItems.length) {
       const timedOut = data?.reason === 'timeout';
@@ -256,7 +363,7 @@ export class CommandPalette {
         {
           label: timedOut
             ? '搜索超时，请输入 ≥3 个字或缩小时间/来源范围'
-            : '没有匹配的消息或工具输出',
+            : '当前分类下没有匹配结果',
           hint: timedOut ? 'timeout' : q,
           run: () => {},
         },
@@ -268,6 +375,17 @@ export class CommandPalette {
             ? '搜索超时，仅显示近期部分结果，请细化关键词'
             : '仅显示前 ' + String(hits.length || 50) + ' 条，请细化关键词',
         hint: 'partial',
+        isNotice: true,
+        run: () => {},
+      });
+    }
+    const backlog = Number(data?.backlog) || 0;
+    if (data?.lagging || backlog > 0) {
+      this._searchItems.push({
+        label: backlog > 0
+          ? `索引正在追赶（积压 ${backlog} 条），最新消息可能稍有延迟`
+          : '搜索索引滞后，部分新消息尚未入库',
+        hint: 'lagging',
         isNotice: true,
         run: () => {},
       });
@@ -285,6 +403,10 @@ export class CommandPalette {
   close() {
     if (!this.isOpen()) {
       return;
+    }
+    if (this._searchTimer !== null) {
+      clearTimeout(this._searchTimer);
+      this._searchTimer = null;
     }
     this._searchSeq += 1;
     this._searchAbort?.abort();
@@ -380,6 +502,7 @@ export class CommandPalette {
   }
 
   render() {
+    this.renderSearchTabs();
     this.items = this.collectItems();
     const maxIdx = Math.max(0, this.items.length - 1);
     this.index = Math.max(0, Math.min(this.index, maxIdx));
@@ -470,6 +593,14 @@ export class CommandPalette {
       event.preventDefault();
       if (this.mode === 'files' && this.items[this.index]?.quote) {
         this.items[this.index].quote();
+        return;
+      }
+      if (this.mode === 'search') {
+        const idx = SEARCH_CATEGORIES.findIndex(
+          (c) => c.id === this.searchCategory,
+        );
+        const next = SEARCH_CATEGORIES[(idx + 1) % SEARCH_CATEGORIES.length];
+        this.setSearchCategory(next.id);
         return;
       }
       this.els.input.focus();

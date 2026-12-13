@@ -358,9 +358,50 @@ def format_atom_line(atom: Atom) -> str:
     )
 
 
+_ATOM_START_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?<!--\s*m_[0-9a-fA-F]+\s*\|"
+)
+
+
+def _normalize_managed_lines(lines: list[str]) -> list[str]:
+    """Fold wrapped atom comments/text onto one line so none are dropped."""
+    out: list[str] = []
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        line = lines[idx]
+        if _ATOM_START_RE.match(line):
+            joined = line
+            hops = 0
+            while "-->" not in joined and idx + 1 < total and hops < 8:
+                idx += 1
+                hops += 1
+                joined = joined.rstrip() + " " + lines[idx].strip()
+            atom = parse_atom_line(joined)
+            if (
+                atom is not None
+                and not atom.text.strip()
+                and idx + 1 < total
+            ):
+                nxt = lines[idx + 1].strip()
+                if (
+                    nxt
+                    and not nxt.startswith("#")
+                    and not _ATOM_START_RE.match(nxt)
+                    and not nxt.startswith("<!--")
+                ):
+                    joined = joined.rstrip() + " " + nxt
+                    idx += 1
+            out.append(joined)
+        else:
+            out.append(line)
+        idx += 1
+    return out
+
+
 def parse_domain_bytes(path: Path, key: str, raw_bytes: bytes) -> DomainDoc:
     text = raw_bytes.decode("utf-8")
-    lines = text.splitlines()
+    lines = _normalize_managed_lines(text.splitlines())
     split_idx = len(lines)
     for idx, line in enumerate(lines):
         stripped = line.strip()

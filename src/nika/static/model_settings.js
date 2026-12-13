@@ -9,6 +9,9 @@ const DEFAULT_IDS = {
   vision: 'modelCfgVision',
   fallback: 'modelCfgFallback',
   contextWindow: 'modelCfgContextWindow',
+  inputCost: 'modelCfgInputCost',
+  outputCost: 'modelCfgOutputCost',
+  cachedCost: 'modelCfgCachedCost',
   suggest: 'modelCfgSuggest',
   remoteSection: 'modelCfgRemoteSection',
   remoteList: 'modelCfgRemoteList',
@@ -40,6 +43,29 @@ function parseContextWindow(raw) {
     return null;
   }
   return n;
+}
+
+function formatPrice(rate) {
+  if (rate === null || rate === undefined || rate === '') {
+    return '';
+  }
+  const n = Number(rate);
+  if (!Number.isFinite(n)) {
+    return '';
+  }
+  return '$' + n.toFixed(n > 0 && n < 0.01 ? 4 : 2).replace(/\.?0+$/, '');
+}
+
+function readPricingField(raw, label) {
+  const text = String(raw ?? '').trim();
+  if (!text) {
+    return { skip: true };
+  }
+  const value = Number(text);
+  if (!Number.isFinite(value) || value < 0) {
+    return { error: `${label}须为非负数字（留空不修改，填 0 清零）` };
+  }
+  return { value };
 }
 
 export function suggestAlias(modelId, existing = []) {
@@ -402,7 +428,11 @@ export class ModelSettingsController {
     sel.value = configured;
     if (this.els.dreamingCurrent) {
       const suffix = modelId && modelId !== effective ? ` (${modelId})` : '';
-      this.els.dreamingCurrent.textContent = `当前生效：${effective}${suffix}`;
+      const usable = info && 'usable' in info
+        ? (info.usable ? '可用' : '不可用')
+        : '就绪';
+      this.els.dreamingCurrent.textContent =
+        `当前生效：${effective}${suffix} · ${usable} · 保存后热生效`;
     }
   }
 
@@ -490,11 +520,25 @@ export class ModelSettingsController {
     const meta = this.doc.createElement('div');
     meta.className = 'model-cfg-meta';
     const isDef = m.alias === this.data.default;
+    const inRate = formatPrice(m.input_cost_per_1m);
+    const outRate = formatPrice(m.output_cost_per_1m);
+    const cachedRate =
+      m.cached_input_cost_per_1m !== undefined &&
+      m.cached_input_cost_per_1m !== null &&
+      Number(m.cached_input_cost_per_1m) > 0
+        ? '缓存 ' + formatPrice(m.cached_input_cost_per_1m) + '/1M'
+        : '';
+    const priced = m.priced !== false && (inRate || outRate);
+    const priceText = priced
+      ? `单价 入${inRate || '$0'} / 出${outRate || '$0'}/1M` +
+        (cachedRate ? ' · ' + cachedRate : '')
+      : '未定价（点击编辑补充单价）';
     const tags = [
       m.alias + ' · ' + m.model_id,
       isDef ? '默认' : '',
       m.vision ? '视觉' : '',
       '上下文 ' + formatContextWindow(m.context_window),
+      priceText,
       m.fallback ? '降级→' + m.fallback : '',
     ]
       .filter(Boolean)
@@ -534,6 +578,21 @@ export class ModelSettingsController {
       this.els.contextWindow.value = String(
         m.context_window || DEFAULT_CONTEXT_WINDOW,
       );
+    }
+    for (const [key, rate] of [
+      ['inputCost', m.input_cost_per_1m],
+      ['outputCost', m.output_cost_per_1m],
+      ['cachedCost', m.cached_input_cost_per_1m],
+    ]) {
+      const field = this.els[key];
+      if (!field) {
+        continue;
+      }
+      field.value = '';
+      const cur = formatPrice(rate);
+      field.placeholder = cur
+        ? `当前 ${cur} / 1M（留空保留，填 0 清零）`
+        : '未设置（留空不修改，填 0 清零）';
     }
     this.fillSelect(
       this.els.fallback,
@@ -578,18 +637,33 @@ export class ModelSettingsController {
       this.setStatus('上下文窗口需为不小于 1024 的整数（默认 970000）', true);
       return;
     }
+    const payload = {
+      model_id: modelId,
+      provider: this.els.provider.value,
+      vision: Boolean(this.els.vision.checked),
+      fallback: this.els.fallback.value,
+      context_window: contextWindow,
+    };
+    for (const [elKey, apiKey, label] of [
+      ['inputCost', 'input_cost_per_1m', '输入单价'],
+      ['outputCost', 'output_cost_per_1m', '输出单价'],
+      ['cachedCost', 'cached_input_cost_per_1m', '缓存单价'],
+    ]) {
+      const parsed = readPricingField(this.els[elKey]?.value, label);
+      if (parsed.error) {
+        this.setStatus(parsed.error, true);
+        return;
+      }
+      if (!parsed.skip) {
+        payload[apiKey] = parsed.value;
+      }
+    }
     const r = await this.hooks.api(
       '/api/models/' + encodeURIComponent(alias),
       {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model_id: modelId,
-          provider: this.els.provider.value,
-          vision: Boolean(this.els.vision.checked),
-          fallback: this.els.fallback.value,
-          context_window: contextWindow,
-        }),
+        body: JSON.stringify(payload),
       },
     );
     const data = await r.json().catch(() => ({}));

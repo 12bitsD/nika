@@ -153,6 +153,7 @@ class ModelEntry:
     output_cost_per_1m: float = 0.0
     context_window: int = DEFAULT_CONTEXT_WINDOW
     max_output_tokens: int | None = None
+    cached_input_cost_per_1m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -369,6 +370,12 @@ def _parse_providers(raw: Mapping[str, Any]) -> dict[str, ProviderEntry]:
     }
 
 
+def _optional_cost_per_1m(raw: Any) -> float | None:
+    if raw is None or raw == "":
+        return None
+    return max(0.0, float(raw))
+
+
 def _parse_models(raw: Mapping[str, Any]) -> dict[str, ModelEntry]:
     d = ModelEntry(alias="", provider="", model_id="")
     return {
@@ -383,6 +390,9 @@ def _parse_models(raw: Mapping[str, Any]) -> dict[str, ModelEntry]:
             ),
             output_cost_per_1m=float(
                 cfg.get("output_cost_per_1m", d.output_cost_per_1m)
+            ),
+            cached_input_cost_per_1m=_optional_cost_per_1m(
+                cfg.get("cached_input_cost_per_1m")
             ),
             context_window=int(
                 cfg.get(
@@ -554,6 +564,55 @@ def _reject_removed_sandbox_config(raw: Mapping[str, Any]) -> None:
             )
 
 
+_PRICING_KEYS = (
+    "input_cost_per_1m",
+    "output_cost_per_1m",
+    "cached_input_cost_per_1m",
+)
+
+
+def _read_catalog_pricing_overrides(
+    catalog_path: Path,
+) -> dict[str, Mapping[str, Any]]:
+    if catalog_path.is_symlink() or not catalog_path.is_file():
+        return {}
+    try:
+        data = tomllib.loads(catalog_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    models = data.get("models")
+    if not isinstance(models, Mapping):
+        return {}
+    return {
+        str(alias): cfg
+        for alias, cfg in models.items()
+        if isinstance(cfg, Mapping)
+    }
+
+
+def _restore_unspecified_pricing(
+    raw: dict[str, Any],
+    base_models: Mapping[str, Any],
+    catalog_models: Mapping[str, Mapping[str, Any]],
+) -> None:
+    models = raw.get("models")
+    if not isinstance(models, dict):
+        return
+    for alias, target in models.items():
+        if not isinstance(target, dict):
+            continue
+        explicit = catalog_models.get(str(alias), {})
+        base = base_models.get(str(alias))
+        base_map = base if isinstance(base, Mapping) else {}
+        for key in _PRICING_KEYS:
+            if key in explicit and explicit[key] is not None:
+                target[key] = explicit[key]
+            elif key in base_map and base_map[key] is not None:
+                target[key] = base_map[key]
+            elif key == "cached_input_cost_per_1m":
+                target.pop(key, None)
+
+
 def load_nika_config(path: Path | None = None) -> NikaConfig:
     """Load ~/.nika/config.toml or return safe defaults when absent."""
     target = (path or home_layout().config_path).expanduser()
@@ -561,11 +620,15 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
     if target.is_file():
         with target.open("rb") as fp:
             raw = tomllib.load(fp)
+    base_models = dict(_section(raw, "models"))
+    catalog_path = target.parent / "model_catalog.toml"
+    catalog_pricing = _read_catalog_pricing_overrides(catalog_path)
     from .model_catalog import ModelCatalogStore
 
-    ModelCatalogStore(target.parent / "model_catalog.toml").apply_to_raw(
+    ModelCatalogStore(catalog_path).apply_to_raw(
         raw, base_default=DEFAULT_MODEL_ALIAS
     )
+    _restore_unspecified_pricing(raw, base_models, catalog_pricing)
     from .im_settings import ImSettingsStore
 
     ImSettingsStore(target.parent / "im_settings.toml").apply_to_raw(raw)
