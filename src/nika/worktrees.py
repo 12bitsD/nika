@@ -440,11 +440,6 @@ class WorktreeManager:
         """Return the bound worktree info for a running session, if any."""
         return self._by_session.get(session_id)
 
-    def path_for_session(self, session_id: str) -> Path | None:
-        """Return the bound worktree path for a running session, if any."""
-        info = self._by_session.get(session_id)
-        return info.path if info is not None else None
-
     def _lock(self, thread_key: str) -> asyncio.Lock:
         lock = self._locks.get(thread_key)
         if lock is None:
