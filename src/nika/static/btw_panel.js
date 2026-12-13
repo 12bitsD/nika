@@ -34,7 +34,6 @@ export class BtwPanel {
     this.ctrl = null;
     this.answer = '';
     this.question = '';
-    this.activeThread = '';
   }
 
   _ensureMounted() {
@@ -120,7 +119,6 @@ export class BtwPanel {
     }
     const ctrl = new AbortController();
     this.ctrl = ctrl;
-    this.activeThread = tk;
     this.question = question;
     this.answer = '';
     this.questionEl.textContent = question;

@@ -22,21 +22,13 @@ function syncDraft({ map, key, value }) {
 export class ComposerDrafts {
   constructor() {
     this.viewThread = '';
-    this.primed = false;
     this.saved = new Map();
     this.failed = new Map();
   }
 
-  primeNext(currentValue) {
-    syncDraft({ map: this.saved, key: this.viewThread, value: currentValue });
-    this.primed = true;
-  }
-
   switchTo(threadKey, currentValue) {
     let next = currentValue;
-    if (this.primed) {
-      this.primed = false;
-    } else if (this.viewThread && this.viewThread !== threadKey) {
+    if (this.viewThread && this.viewThread !== threadKey) {
       syncDraft({ map: this.saved, key: this.viewThread, value: next });
       next = takeDraft(this.saved, threadKey);
     }
