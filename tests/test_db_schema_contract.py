@@ -54,7 +54,7 @@ async def test_fresh_db_sqlite_master_matches_pre_split_contract(
 async def test_user_version_migration_paths_reach_current_schema(
     tmp_path: Path,
 ) -> None:
-    # user_version = 0 (empty legacy file)
+    # Empty legacy database at schema version zero.
     empty_file = tmp_path / "v0.db"
     raw = sqlite3.connect(empty_file)
     raw.execute("PRAGMA user_version = 0")
@@ -76,7 +76,7 @@ async def test_user_version_migration_paths_reach_current_schema(
     finally:
         await ledger0.close()
 
-    # user_version = 14 -> 18 (pre-control_receipts / stop_reason columns)
+    # Upgrade from schema version 14 (pre-control_receipts / stop_reason).
     v14_file = tmp_path / "v14.db"
     seed = NikaLedger(v14_file)
     await seed.close()

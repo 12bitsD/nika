@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from nextloop import TraceRecord
+    from nextloop import TraceRecord, TurnTrace
 
 TimingHook = Callable[[str, float], None]
 TurnTraceHook = Callable[[str, int, list[tuple[str, float]]], None]
@@ -51,6 +51,21 @@ def observe(stage: str) -> Iterator[None]:
         observe_ms(stage, (time.perf_counter() - start) * 1000.0)
 
 
+def _turn_trace_samples(trace: TurnTrace) -> list[tuple[str, float]]:
+    samples: list[tuple[str, float]] = []
+    if trace.duration_ms is not None:
+        samples.append(("turn.total", float(trace.duration_ms)))
+    for call in trace.model_calls:
+        if call.duration_ms is not None:
+            samples.append(("model.call", float(call.duration_ms)))
+        if call.ttft_ms is not None:
+            samples.append(("model.ttft", float(call.ttft_ms)))
+    for tool in trace.tool_calls:
+        if tool.duration_ms is not None:
+            samples.append(("tool.call", float(tool.duration_ms)))
+    return samples
+
+
 def observe_turn_traces(traces: Sequence[TraceRecord]) -> None:
     """Forward durations from already-projected nextloop turn/model/tool traces."""
     if _turn_trace_hook is None:
@@ -61,18 +76,7 @@ def observe_turn_traces(traces: Sequence[TraceRecord]) -> None:
     for trace in traces:
         if isinstance(trace, TurnTrace):
             latest = trace
-    if latest is None:
-        return
-    samples: list[tuple[str, float]] = []
-    if latest.duration_ms is not None:
-        samples.append(("turn.total", float(latest.duration_ms)))
-    for call in latest.model_calls:
-        if call.duration_ms is not None:
-            samples.append(("model.call", float(call.duration_ms)))
-        if call.ttft_ms is not None:
-            samples.append(("model.ttft", float(call.ttft_ms)))
-    for tool in latest.tool_calls:
-        if tool.duration_ms is not None:
-            samples.append(("tool.call", float(tool.duration_ms)))
-    if samples:
-        _turn_trace_hook(latest.session_id, latest.turn, samples)
+    if latest is not None:
+        samples = _turn_trace_samples(latest)
+        if samples:
+            _turn_trace_hook(latest.session_id, latest.turn, samples)

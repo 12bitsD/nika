@@ -173,14 +173,13 @@ def test_dispatch_card_lazy_detail_fetch_once_switch_and_file_chips() -> None:
         "await Promise.all([p1, p2]);\n"
         "await card.toggleGoal();\n"
         "if (!card.goalExpanded) { await card.toggleGoal(); }\n"
-        "const goalAfter = card.goalEl.textContent;\n"
+        "const goalAfter = card.goalEl.innerHTML;\n"
         "const chipEls = card.filesEl.children;\n"
         "const chipTags = chipEls.map((c) => c.tagName);\n"
         "chipEls[1].onclick();\n"
         "card.switchBtn.onclick();\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  apiCalls, headerText, expandedBefore, goalLen: goalAfter.length,\n"
-        "  fullLen: fullGoal.length, goalMatches: goalAfter === fullGoal,\n"
+        "  apiCalls, headerText, expandedBefore, goalHtml: goalAfter,\n"
         "  chipTags, chips, switches,\n"
         "}));"
     )
@@ -188,7 +187,7 @@ def test_dispatch_card_lazy_detail_fetch_once_switch_and_file_chips() -> None:
     assert out["apiCalls"][0] == "/api/threads/web%3Aroom%201/tasks/d1"
     assert "main → coder" in out["headerText"]
     assert out["expandedBefore"] == "false"
-    assert out["goalMatches"] is True
+    assert full_goal.strip() in out["goalHtml"]
     assert out["chipTags"] == ["BUTTON", "BUTTON"]
     assert out["chips"] == ["src/b.py@d1"]
     assert out["switches"] == ["coder"]
@@ -333,10 +332,11 @@ def test_dispatch_detail_cache_export_clears() -> None:
         "await card.toggleGoal();\n"
         "card.goalExpanded = false;\n"
         "await card.toggleGoal();\n"
-        "const len = card.goalEl.textContent.length;\n"
-        "process.stdout.write(JSON.stringify({ calls, len }));"
+        "const goalHtml = card.goalEl.innerHTML;\n"
+        "process.stdout.write(JSON.stringify({ calls, goalHtml }));"
     )
-    assert out == {"calls": 1, "len": 1200}
+    assert out["calls"] == 1
+    assert "G" * 1200 in out["goalHtml"]
 
 
 def test_live_vs_compact_retry_step_title_parity() -> None:
@@ -496,3 +496,342 @@ def test_copy_text_exec_command_fallback_on_plain_http() -> None:
     assert out["ok"] is True
     assert out["copied"] == ["copy"]
     assert out["label"] == "已复制"
+
+
+def test_dispatch_card_collapses_terminal_to_one_line() -> None:
+    out = _run_node(
+        f"import {{ DispatchCard }} from '{_STATIC}dispatch_card.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const c = new DispatchCard(fakeDoc, {});\n"
+        "c.update({ taskId: 'a', sender: 'main', specialist: 'coder',\n"
+        "  status: 'running', mode: 'async',\n"
+        "  goal: '实现 **折叠** 卡片' });\n"
+        "const runningOpen = c.open && !c.body.classList.contains('hidden');\n"
+        "c.update({ status: 'done', reportStatus: 'done',\n"
+        "  summary: '## 结果\\n已支持 **Markdown** 与 `resolve_alias`。" +
+        " 见[文档](https://example.com/a(1))\\n\\n- 第二点' });\n"
+        "const doneCollapsed = {\n"
+        "  open: c.open,\n"
+        "  cls: c.root.classList.contains('is-collapsed'),\n"
+        "  aria: c.headToggle.getAttribute('aria-expanded'),\n"
+        "  chev: c.chevron.textContent,\n"
+        "  bodyHidden: c.body.classList.contains('hidden'),\n"
+        "  footHidden: c.foot.classList.contains('hidden'),\n"
+        "  previewHidden: c.previewEl.classList.contains('hidden'),\n"
+        "  preview: c.previewEl.textContent,\n"
+        "};\n"
+        "c.headToggle.onclick();\n"
+        "const expanded = c.open && !c.foot.classList.contains('hidden');\n"
+        "c.update({ summary: '更新后的回执' });\n"
+        "const keptOpenAfterUpdate = c.open;\n"
+        "c.headToggle.onclick();\n"
+        "c.update({ summary: '再次更新' });\n"
+        "const keptClosedAfterUpdate = !c.open;\n"
+        "const manual = new DispatchCard(fakeDoc, {});\n"
+        "manual.update({ status: 'running', goal: 'g' });\n"
+        "manual.headToggle.onclick();\n"
+        "const userCollapsedRunning = !manual.open;\n"
+        "manual.update({ status: 'done', reportStatus: 'done',\n"
+        "  summary: 's' });\n"
+        "const stayedCollapsedOnDone = !manual.open;\n"
+        "const decide = new DispatchCard(fakeDoc, {});\n"
+        "decide.update({ status: 'running', goal: 'g' });\n"
+        "decide.update({ status: 'need_decision',\n"
+        "  reportStatus: 'need_decision', summary: '是否继续？' });\n"
+        "const decisionOpen = decide.open;\n"
+        "const blk = new DispatchCard(fakeDoc, {});\n"
+        "blk.update({ status: 'running', goal: 'g' });\n"
+        "blk.update({ status: 'blocked',\n"
+        "  reportStatus: 'blocked', summary: '缺少仓库访问权限' });\n"
+        "const blockedOpen = blk.open && !blk.foot.classList.contains('hidden');\n"
+        "const blkAria = blk.headToggle.getAttribute('aria-expanded');\n"
+        "const blkManual = new DispatchCard(fakeDoc, {});\n"
+        "blkManual.update({ status: 'running', goal: 'g' });\n"
+        "blkManual.headToggle.onclick();\n"
+        "blkManual.update({ status: 'blocked',\n"
+        "  reportStatus: 'blocked', summary: '受阻原因' });\n"
+        "const blockedKeptCollapsed = !blkManual.open;\n"
+        "blkManual.update({ summary: '补充受阻细节' });\n"
+        "const blockedStillCollapsed = !blkManual.open;\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.applyHistory(\n"
+        "  [{ task_id: 'h1', kind: 'dispatch', specialist: 'main',\n"
+        "     status: 'done', report_status: 'done', summary_preview: '历史回执',\n"
+        "     dispatch: { goal: '历史目标', specialist: 'eval', files: [] } }],\n"
+        "  [],\n"
+        ");\n"
+        "const histCard = feed.turns.get('h1').dispatchCard;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  runningOpen, doneCollapsed, expanded, keptOpenAfterUpdate,\n"
+        "  keptClosedAfterUpdate, userCollapsedRunning,\n"
+        "  stayedCollapsedOnDone, decisionOpen, blockedOpen, blkAria,\n"
+        "  blockedKeptCollapsed, blockedStillCollapsed,\n"
+        "  histOpen: histCard.open, histPreview: histCard.previewEl.textContent,\n"
+        "}));"
+    )
+    assert out["runningOpen"] is True
+    assert out["doneCollapsed"] == {
+        "open": False,
+        "cls": True,
+        "aria": "false",
+        "chev": "▸",
+        "bodyHidden": True,
+        "footHidden": True,
+        "previewHidden": False,
+        "preview": "结果 已支持 Markdown 与 resolve_alias。 见文档 第二点",
+    }
+    assert out["expanded"] is True
+    assert out["keptOpenAfterUpdate"] is True
+    assert out["keptClosedAfterUpdate"] is True
+    assert out["userCollapsedRunning"] is True
+    assert out["stayedCollapsedOnDone"] is True
+    assert out["decisionOpen"] is True
+    assert out["blockedOpen"] is True
+    assert out["blkAria"] == "true"
+    assert out["blockedKeptCollapsed"] is True
+    assert out["blockedStillCollapsed"] is True
+    assert out["histOpen"] is False
+    assert out["histPreview"] == "历史回执"
+
+
+def test_dispatch_card_snippet_strips_table_and_list_markers() -> None:
+    out = _run_node(
+        f"import {{ DispatchCard }} from '{_STATIC}dispatch_card.js';\n"
+        "const c = new DispatchCard(fakeDoc, {});\n"
+        "c.update({ taskId: 'snip', specialist: 'eval', status: 'done',\n"
+        "  reportStatus: 'done',\n"
+        "  summary: '| 模块 | 结论 |\\n| :--- | ---: |\\n"
+        "| `db.py` | **正常** |\\n\\n---\\n\\n"
+        "- [x] 第一项\\n* 第二项\\n1. 第三项\\n  - 子项\\n> 备注' });\n"
+        "const tableSnippet = c.previewEl.textContent;\n"
+        "c.update({ summary: '--- | ---\\n| --- |\\n+ 唯一项' });\n"
+        "const bareDelimSnippet = c.previewEl.textContent;\n"
+        "c.dispose();\n"
+        "process.stdout.write(JSON.stringify({ tableSnippet, bareDelimSnippet }));"
+    )
+    assert out["tableSnippet"] == (
+        "模块 结论 db.py 正常 第一项 第二项 第三项 子项 备注"
+    )
+    assert out["bareDelimSnippet"] == "唯一项"
+
+
+def test_dispatch_card_renders_markdown_in_all_text_sections() -> None:
+    out = _run_node(
+        f"import {{ DispatchCard }} from '{_STATIC}dispatch_card.js';\n"
+        f"import {{ loadLanguage }} from '{_STATIC}highlight.js';\n"
+        "const c = new DispatchCard(fakeDoc, {});\n"
+        "c.update({\n"
+        "  taskId: 'md1', specialist: 'coder', status: 'done',\n"
+        "  reportStatus: 'done',\n"
+        "  dispatch: {\n"
+        "    goal: '修复 **派单卡片** 的 `Markdown`：\\n\\n- 第一项\\n- 第二项',\n"
+        "    constraints: '1. 只改前端\\n2. 保持 **XSS** 安全',\n"
+        "    acceptance: '- 单行折叠\\n- 渲染列表',\n"
+        "    files: [],\n"
+        "  },\n"
+        "  summary: '### 完成摘要\\n\\n参考 [文档](https://example.com)\\n\\n"
+        "```python\\ndef f():\\n    return 1\\n```',\n"
+        "});\n"
+        "const goalHtml = c.goalEl.innerHTML;\n"
+        "const consHtml = c.consEl.innerHTML;\n"
+        "const accHtml = c.accEl.innerHTML;\n"
+        "const sumBefore = c.summaryEl.innerHTML;\n"
+        "await loadLanguage('python');\n"
+        "await Promise.resolve();\n"
+        "const sumAfter = c.summaryEl.innerHTML;\n"
+        "c.dispose();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  goalHtml, consHtml, accHtml, sumBefore, sumAfter,\n"
+        "}));"
+    )
+    assert "<strong>派单卡片</strong>" in out["goalHtml"]
+    assert "<code>Markdown</code>" in out["goalHtml"]
+    assert "<ul>" in out["goalHtml"]
+    assert "<li>第一项</li>" in out["goalHtml"]
+    assert "<ol>" in out["consHtml"]
+    assert "<strong>XSS</strong>" in out["consHtml"]
+    assert "<ul>" in out["accHtml"]
+    assert "<li>单行折叠</li>" in out["accHtml"]
+    assert "<h3" in out["sumBefore"]
+    assert 'href="https://example.com"' in out["sumBefore"]
+    assert 'rel="noopener noreferrer"' in out["sumBefore"]
+    assert "hljs-keyword" not in out["sumBefore"]
+    assert '<span class="hljs-keyword">def</span>' in out["sumAfter"]
+
+
+def test_dispatch_card_markdown_xss_sanitized_in_all_sections() -> None:
+    payload = (
+        "<script>alert(1)</script><img src=x onerror=alert(1)>"
+        "<svg onload=alert(1)>\n\n"
+        "[bad](javascript:alert(1)) [ok](https://ok.example)"
+    )
+    out = _run_node(
+        f"import {{ DispatchCard }} from '{_STATIC}dispatch_card.js';\n"
+        "const proto = FakeEl.prototype;\n"
+        "const orig = Object.getOwnPropertyDescriptor(proto, 'innerHTML');\n"
+        "const writes = [];\n"
+        "Object.defineProperty(proto, 'innerHTML', {\n"
+        "  configurable: true,\n"
+        "  get() { return orig.get.call(this); },\n"
+        "  set(v) { writes.push(String(v)); orig.set.call(this, v); },\n"
+        "});\n"
+        f"const evil = {json.dumps(payload)};\n"
+        "const c = new DispatchCard(fakeDoc, {});\n"
+        "c.update({ taskId: 'xss', specialist: 'eval', status: 'done',\n"
+        "  reportStatus: 'done', summary: evil,\n"
+        "  dispatch: { goal: evil, constraints: evil, acceptance: evil,\n"
+        "    files: [] } });\n"
+        "c.setOpen(true);\n"
+        "const html = writes.join('\\n') + '\\n' + c.root.innerHTML;\n"
+        "const realTags = html.match(/<[a-zA-Z][^>]*>/g) || [];\n"
+        "const badRe = /\\son\\w+\\s*=|javascript:/i;\n"
+        "const badTag = realTags.some((t) => badRe.test(t));\n"
+        "c.dispose();\n"
+        "process.stdout.write(JSON.stringify({ html, badTag }));"
+    )
+    html = out["html"]
+    assert "<script" not in html
+    assert "<img" not in html
+    assert "<svg" not in html
+    assert out["badTag"] is False
+    assert 'href="https://ok.example"' in html
+
+
+def test_dispatch_card_dispose_unsubscribes_markdown_streams() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ loadLanguage }} from '{_STATIC}highlight.js';\n"
+        "let rendersAfterReset = 0;\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'd-rust', seq: 1,\n"
+        "  specialist: 'coder',\n"
+        "  payload: { kind: 'dispatch', sender_specialist: 'main',\n"
+        "    status: 'running',\n"
+        "    dispatch: { goal: 'g', specialist: 'coder', files: [] } },\n"
+        "});\n"
+        "const view = feed.turns.get('d-rust');\n"
+        "view.dispatchCard.update({\n"
+        "  taskId: 'd-rust', specialist: 'coder', status: 'done',\n"
+        "  reportStatus: 'done', summary: '```rust\\nfn main() {}\\n```',\n"
+        "});\n"
+        "const stream = view.dispatchCard._mdViews.summary;\n"
+        "const origRefresh = stream.refresh.bind(stream);\n"
+        "stream.refresh = () => { rendersAfterReset++; origRefresh(); };\n"
+        "feed.reset();\n"
+        "await loadLanguage('rust');\n"
+        "await Promise.resolve();\n"
+        "process.stdout.write(JSON.stringify({ rendersAfterReset }));"
+    )
+    assert out["rendersAfterReset"] == 0
+
+
+def test_dispatch_card_dispose_ignores_inflight_goal_detail_fetch() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ clearDispatchDetailCache }} from "
+        f"'{_STATIC}dispatch_card.js';\n"
+        f"import {{ loadLanguage }} from '{_STATIC}highlight.js';\n"
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        "clearDispatchDetailCache();\n"
+        "let finishAfterDispose = 0;\n"
+        "let updateAfterDispose = 0;\n"
+        "const origFinish = MarkdownStreamView.prototype.finish;\n"
+        "const origUpdate = MarkdownStreamView.prototype.update;\n"
+        "let disposed = false;\n"
+        "MarkdownStreamView.prototype.finish = function (...a) {\n"
+        "  if (disposed) finishAfterDispose++;\n"
+        "  return origFinish.apply(this, a);\n"
+        "};\n"
+        "MarkdownStreamView.prototype.update = function (...a) {\n"
+        "  if (disposed) updateAfterDispose++;\n"
+        "  return origUpdate.apply(this, a);\n"
+        "};\n"
+        "let resolveApi;\n"
+        "const api = () => new Promise((r) => { resolveApi = r; });\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  api, currentThread: () => 'web:t',\n"
+        "});\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'd-inflight', seq: 1,\n"
+        "  specialist: 'coder',\n"
+        "  payload: { kind: 'dispatch', sender_specialist: 'main',\n"
+        "    status: 'running', prompt_truncated: true,\n"
+        "    dispatch: { goal: 'trunc', constraints: 'c', acceptance: 'a',\n"
+        "      specialist: 'coder', files: [], truncated: true } },\n"
+        "});\n"
+        "const dc = feed.turns.get('d-inflight').dispatchCard;\n"
+        "dc.update({ summary: 'old receipt' });\n"
+        "const pending = dc.toggleGoal();\n"
+        "await Promise.resolve();\n"
+        "feed.reset();\n"
+        "disposed = true;\n"
+        "resolveApi({ ok: true, json: async () => ({\n"
+        "  ok: true, status: 'done', report_status: 'done',\n"
+        "  summary: '```rust\\nfn main() {}\\n```',\n"
+        "  dispatch: { goal: 'full goal', constraints: 'c2', acceptance: 'a2',\n"
+        "    files: [], truncated: false },\n"
+        "}) });\n"
+        "await pending;\n"
+        "await dc.toggleGoal();\n"
+        "dc.update({ summary: 'late' });\n"
+        "dc.setOpen(true);\n"
+        "await loadLanguage('rust');\n"
+        "await Promise.resolve();\n"
+        "const liveViews = Object.values(dc._mdViews).filter(Boolean).length;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  finishAfterDispose, updateAfterDispose, liveViews,\n"
+        "  goalExpanded: dc.goalExpanded, goalHtml: dc.goalEl.innerHTML,\n"
+        "}));"
+    )
+    assert out["finishAfterDispose"] == 0
+    assert out["updateAfterDispose"] == 0
+    assert out["liveViews"] == 0
+    assert out["goalExpanded"] is False
+    assert out["goalHtml"] == "<p>trunc</p>\n"
+
+
+def test_queue_delete_and_steer_dispose_dispatch_card_streams() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ loadLanguage }} from '{_STATIC}highlight.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const cards = [];\n"
+        "for (const [i, id] of ['q-del', 'q-steer'].entries()) {\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'task_started', task_id: id, seq: i + 1,\n"
+        "    specialist: 'coder',\n"
+        "    payload: { kind: 'dispatch', sender_specialist: 'main',\n"
+        "      status: 'queued',\n"
+        "      dispatch: { goal: 'g', constraints: 'c', acceptance: 'a',\n"
+        "        specialist: 'coder', files: [] } },\n"
+        "  });\n"
+        "  const dc = feed.turns.get(id).dispatchCard;\n"
+        "  dc.update({ summary: '```rust\\nfn main() {}\\n```' });\n"
+        "  const stream = dc._mdViews.summary;\n"
+        "  const origUpdate = stream.update.bind(stream);\n"
+        "  dc._updatesAfterRemove = 0;\n"
+        "  stream.update = (...a) => { dc._updatesAfterRemove++;"
+        " return origUpdate(...a); };\n"
+        "  cards.push(dc);\n"
+        "}\n"
+        "feed.applyEvent({ kind: 'state_sync', task_id: '', seq: 3,\n"
+        "  payload: { state: 'queue_updated', op: 'deleted',"
+        " task_id: 'q-del' } });\n"
+        "feed.applyEvent({ kind: 'state_sync', task_id: '', seq: 4,\n"
+        "  payload: { state: 'queue_updated', op: 'steered',"
+        " task_id: 'q-steer' } });\n"
+        "await loadLanguage('rust');\n"
+        "await Promise.resolve();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  remaining: [...feed.turns.keys()],\n"
+        "  disposed: cards.map((c) => c.disposed),\n"
+        "  liveViews: cards.map((c) =>\n"
+        "    Object.values(c._mdViews).filter(Boolean).length),\n"
+        "  updates: cards.map((c) => c._updatesAfterRemove),\n"
+        "}));"
+    )
+    assert out["remaining"] == []
+    assert out["disposed"] == [True, True]
+    assert out["liveViews"] == [0, 0]
+    assert out["updates"] == [0, 0]

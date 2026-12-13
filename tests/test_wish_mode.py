@@ -973,7 +973,6 @@ async def test_readonly_wish_chain_strips_write_tools_unless_fix_requested(
                     cancel=asyncio.Event(),
                 )
                 assert isinstance(blocked, Completed)
-                assert isinstance(blocked, Completed)
                 assert blocked.is_error is True
                 assert "Read-only /wish" in blocked.content
         assert provider.coder_tools
@@ -1149,7 +1148,6 @@ async def test_readonly_view_blocks_feishu_doc_writes_allows_read() -> None:
         step=1,
         cancel=asyncio.Event(),
     )
-    assert isinstance(out, Completed)
     assert isinstance(out, Completed)
     assert out.is_error is True
     assert "Read-only /wish" in out.content
@@ -1411,7 +1409,6 @@ async def test_recovery_sweep_excludes_25h_old_wish(tmp_path: Path) -> None:
 
         def _backdate(conn: object) -> None:
             assert task.task is not None
-            assert task.task is not None
             conn.execute(  # type: ignore[attr-defined]
                 "UPDATE tasks SET updated_at = ?, summary = 'mission' "
                 "WHERE task_id = ?",
@@ -1492,7 +1489,6 @@ async def test_readonly_catalog_and_execute_block_wiki_writes(
             step=1,
             cancel=asyncio.Event(),
         )
-        assert isinstance(out, Completed)
         assert isinstance(out, Completed)
         assert out.is_error is True
         assert "Read-only /wish" in out.content

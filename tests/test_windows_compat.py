@@ -71,7 +71,9 @@ def test_read_without_dir_fd(
     assert "L1: hello portable" in wiki_module.format_read_slice(
         tmp_path / "sample.md", None, None
     )
-    assert "sample.md" in str(wiki_module.format_read_slice(tmp_path, None, None))
+    assert "sample.md" in str(
+        wiki_module.format_read_slice(tmp_path, None, None)
+    )
 
 
 def test_wiki_upsert_without_dir_fd(
@@ -476,6 +478,7 @@ def test_runtime_spec_and_package_data_cover_static_assets() -> None:
     patterns = pyproject["tool"]["setuptools"]["package-data"]["nika"]
     assert "static/*" in patterns
     assert "static/vendor/*" in patterns
+    assert "static/vendor/fonts/*" in patterns
     for rel in (
         "index.html",
         "app.js",
@@ -483,11 +486,22 @@ def test_runtime_spec_and_package_data_cover_static_assets() -> None:
         "vendor/marked.esm.js",
         "vendor/purify.es.js",
         "vendor/hljs-core.js",
+        "vendor/katex.min.css",
+        "vendor/LICENSE-katex.txt",
+        "vendor/LICENSE-mermaid.txt",
+        "vendor/fonts/KaTeX_Main-Regular.woff2",
     ):
         asset = _STATIC_DIR / rel
         assert asset.is_file()
         # PyInstaller collect_data_files("nika") bundles all non-Python files.
         assert asset.suffix not in {".py", ".pyc", ".pyo", ".pyd", ".so"}
+    import re
+
+    css = (_STATIC_DIR / "vendor/katex.min.css").read_text(encoding="utf-8")
+    font_refs = sorted(set(re.findall(r"url\((fonts/[A-Za-z0-9_.-]+)\)", css)))
+    assert len(font_refs) >= 20
+    for rel in font_refs:
+        assert (_STATIC_DIR / "vendor" / rel).is_file(), rel
 
 
 def test_resolve_dir_nofollow_rejects_ads_and_trailing_dot_segments(

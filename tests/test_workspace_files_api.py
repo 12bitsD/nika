@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -12,7 +13,13 @@ from nika.http_app import HttpDaemonDeps, create_http_app
 from nika.scheduler import _expand_mention_prompt
 
 
-def _app(roots: tuple[Path, ...], ledger: NikaLedger, scheduler: object = None):
+def _realpath(p: Path | str) -> str:
+    import os
+
+    return os.path.realpath(p)
+
+
+def _app(roots: tuple[Path, ...], ledger: NikaLedger, scheduler: object = None) -> tuple[Any, SingleUserAuth]:
     auth = SingleUserAuth.from_plaintext("pw")
     app = create_http_app(
         HttpDaemonDeps(
@@ -90,3 +97,87 @@ def test_expand_mention_prompt_explains_files_and_threads_with_escaping() -> Non
     # Plain messages pass through untouched (byte-identical, zero overhead)
     plain = "hello @coder linhao@example.com"
     assert _expand_mention_prompt(plain) == plain
+
+
+async def test_explicit_ws_aligns_bash_read_grep_and_invalid_falls_back(
+    tmp_path: Path,
+) -> None:
+    from nika.contracts import (
+        IngressEnvelope,
+        ReplyKind,
+        ReplyTarget,
+        SessionIdentity,
+        TaskKind,
+    )
+    from nika.tools import NikaToolRuntime
+    from nika.wiki import register_read_tool
+    from nika.workspace import WorkspaceMount, register_workspace_tools
+
+    repos = tmp_path / "repos"
+    proj = repos / "proj-a"
+    proj.mkdir(parents=True)
+    (proj / "hello.txt").write_text("needle in proj-a\n")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    ledger = NikaLedger(tmp_path / "routing.db")
+    runtime = NikaToolRuntime()
+    runtime.plan_ledger = ledger
+    register_workspace_tools(
+        runtime,
+        WorkspaceMount(roots=(repos,), scratch_roots=(scratch,)),
+    )
+    register_read_tool(
+        runtime, read_roots=(repos,), scratch_roots=(scratch,)
+    )
+    try:
+        await ledger.set_thread_workspace("web:route", "proj-a")
+        ingress = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev_route_1",
+                source="web",
+                thread_key="web:route",
+                prompt="hi",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                requested_specialist="coder",
+            )
+        )
+        assert ingress.task is not None
+        task_id = ingress.task.task_id
+        runtime.bind_session(
+            SessionIdentity(
+                session_id="s_route",
+                task_id=task_id,
+                specialist="coder",
+                kind=TaskKind.INGRESS,
+            )
+        )
+        pwd = await runtime.invoke_direct(
+            "bash", {"command": "pwd"}, session_id="s_route"
+        )
+        assert not pwd.is_error
+        assert _realpath(pwd.content.strip()) == _realpath(proj)
+
+        rd = await runtime.invoke_direct(
+            "read", {"path": "hello.txt"}, session_id="s_route"
+        )
+        assert not rd.is_error
+        assert "needle in proj-a" in rd.content
+
+        gr = await runtime.invoke_direct(
+            "grep",
+            {"pattern": "needle", "path": "."},
+            session_id="s_route",
+        )
+        assert not gr.is_error
+        assert "hello.txt" in gr.content
+
+        # Invalid binding falls back safely without raising.
+        await ledger.set_thread_workspace("web:route", "missing-proj")
+        pwd2 = await runtime.invoke_direct(
+            "bash", {"command": "pwd"}, session_id="s_route"
+        )
+        assert not pwd2.is_error
+        assert _realpath(pwd2.content.strip()) == _realpath(Path.cwd())
+    finally:
+        await ledger.close()
