@@ -3,7 +3,10 @@ import { smoothStreamingText } from './fence_tracker.js';
 import { highlightCode, onLanguageLoaded } from './highlight.js';
 import { setIconText } from './icons.js';
 import { renderMarkdown } from './markdown.js';
-import { linkifyInlineCodePaths } from './path_links.js';
+import {
+  linkifyInlineCodePaths,
+  linkifyWorkspaceAnchors,
+} from './path_links.js';
 import {
   initialBlockState,
   isBlockBusy,
@@ -27,6 +30,9 @@ function buildBlockElement(doc, html) {
   }
   if (html.includes('/')) {
     linkifyInlineCodePaths(wrap, doc);
+  }
+  if (html.includes('<a ')) {
+    linkifyWorkspaceAnchors(wrap, doc);
   }
   return wrap;
 }

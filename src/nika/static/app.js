@@ -170,6 +170,7 @@ class NikaApp {
     this.wsApi.setThread(threadFromHash());
     bindWorkspacePathLinks(byId(doc, 'feed'), {
       onOpenPath: (path, opt) => this.wsDrawer.openFile(path, opt),
+      onPreviewPath: (path, opt) => this.wsDrawer.openPreviewPath(path, opt),
     });
     this.queueBar = new QueueBar(doc, {
       api: (url, opt) => this.api(url, opt),
