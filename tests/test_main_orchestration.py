@@ -16,14 +16,6 @@ from nextloop import (
     SurfaceOp,
     ToolCall,
 )
-from support import (
-    REPO_ROOT,
-    LocalPocketContractServer,
-    build_ledger_store,
-    load_integration_packs,
-    pocket_http_client,
-    register_integration_tools,
-)
 
 from nika.contracts import (
     IngressEnvelope,
@@ -43,6 +35,14 @@ from nika.team_ops import (
     format_execution_receipt,
 )
 from nika.tools import NikaToolRuntime
+from tests.support import (
+    REPO_ROOT,
+    LocalPocketContractServer,
+    build_ledger_store,
+    load_integration_packs,
+    pocket_http_client,
+    register_integration_tools,
+)
 
 
 def test_peer_message_request_renders_structured_brief() -> None:

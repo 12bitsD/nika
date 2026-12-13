@@ -12,13 +12,6 @@ from typing import Any
 import httpx
 import pytest
 from nextloop import FinishReason, ModelResponse
-from support import (
-    StaticModelProvider,
-    build_ledger_store,
-    make_minimal_packs,
-    make_scheduler_deps,
-    scheduler_stack,
-)
 
 from nika.auth import SingleUserAuth
 from nika.contracts import (
@@ -28,6 +21,7 @@ from nika.contracts import (
     ReplyKind,
     ReplyTarget,
     ReportStatus,
+    SpecialistId,
     TaskKind,
     TaskStatus,
 )
@@ -41,11 +35,17 @@ from nika.http_app import HttpDaemonDeps, create_http_app
 from nika.ledger_records import (
     SCHEMA_VERSION,
     ChildTaskSpec,
-    SpecialistId,
     TaskRecord,
 )
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
+from tests.support import (
+    StaticModelProvider,
+    build_ledger_store,
+    make_minimal_packs,
+    make_scheduler_deps,
+    scheduler_stack,
+)
 
 
 @asynccontextmanager
@@ -1027,8 +1027,8 @@ async def test_concurrent_image_webhook_and_ws_hydrate_once(
         }
         before = fetch_calls
         await asyncio.gather(
-            bridge._on_message(ws_frame),  # type: ignore[attr-defined]
-            bridge._on_message(ws_frame),  # type: ignore[attr-defined]
+            bridge._on_message(ws_frame),
+            bridge._on_message(ws_frame),
         )
         await st.sched.drain()
         assert fetch_calls - before == 1
@@ -1306,10 +1306,10 @@ async def test_cancel_queued_task_does_not_cancel_running_same_session(
         rq = st.sched._runs
         rq._loop = _LoopSpy()  # type: ignore[assignment]
 
-        async def _pending() -> None:  # type: ignore[no-untyped-def]
+        async def _pending() -> None:
             await gate.wait()
 
-        exec_task = asyncio.create_task(_pending())  # type: ignore[no-untyped-call]
+        exec_task = asyncio.create_task(_pending())
         rq._executing[d1.task.task_id] = (sid, exec_task)
         # Cancelling a DIFFERENT queued task_id on the same session must not
         # cancel the running session loop.

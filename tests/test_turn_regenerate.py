@@ -28,14 +28,6 @@ from nextloop import (
 )
 from nextloop.events.codec import message_to_data
 from nextloop.events.pending import pending_inputs
-from support import (
-    STATIC_URI as _STATIC,
-)
-from support import (
-    build_ledger_store,
-    load_integration_packs,
-    run_web_module,
-)
 
 from nika.attachments import AttachmentStore, format_attachments_block
 from nika.auth import SingleUserAuth
@@ -61,6 +53,14 @@ from nika.models import RoutingModelProvider
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
 from nika.trace_tools import purge_eligible_threads
+from tests.support import (
+    STATIC_URI as _STATIC,
+)
+from tests.support import (
+    build_ledger_store,
+    load_integration_packs,
+    run_web_module,
+)
 
 
 @dataclass
@@ -223,8 +223,8 @@ async def _make_stack(
                 "required": ["specialist", "goal"],
             },
         ),
-        _dispatch_tool,  # type: ignore[attr-defined]
-        roles=["main"],  # type: ignore[attr-defined]
+        _dispatch_tool,
+        roles=["main"],
     )
     sched._deps.packs.clear()  # type: ignore[attr-defined]
     sched._deps.packs.update(load_integration_packs(runtime))  # type: ignore[attr-defined]
@@ -491,7 +491,7 @@ async def test_regenerate_turn_k_excludes_k_and_descendants_preserves_parent(
                         "status": "succeeded",
                         "final_message_id": "fm_dp",
                     },
-                ),  # type: ignore[union-attr]
+                ),
             ],
         )
         await stack.sched._deps.event_bus.emit(  # type: ignore[union-attr]

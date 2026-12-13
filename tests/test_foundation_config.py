@@ -34,12 +34,6 @@ from nextloop import (
     ToolExecutionMode,
     ToolSpec,
 )
-from support import (
-    REPO_ROOT,
-    chat_message_payload,
-    record_session_turn,
-    seed_dreamed_db,
-)
 
 from nika.auth import SingleUserAuth
 from nika.cli import run_cli
@@ -89,6 +83,12 @@ from nika.models import RoutingModelProvider, UsageEvent
 from nika.packs import SpecialistPack, load_specialist_packs
 from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
 from nika.tools import NikaToolRuntime
+from tests.support import (
+    REPO_ROOT,
+    chat_message_payload,
+    record_session_turn,
+    seed_dreamed_db,
+)
 
 
 class _FailingProvider:

@@ -16,13 +16,6 @@ from typing import Any
 import httpx
 import pytest
 import uvicorn
-from support import (
-    build_ledger_store,
-    make_minimal_packs,
-    make_scheduler_deps,
-    run_web_module,
-)
-from support.browser import chromium_bin
 
 from nika.auth import SingleUserAuth
 from nika.contracts import ReplyKind, ReplyTarget, TaskKind, TaskStatus
@@ -31,6 +24,13 @@ from nika.http_app import HttpDaemonDeps, create_http_app
 from nika.ledger_records import ChildTaskSpec
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
+from tests.support import (
+    build_ledger_store,
+    make_minimal_packs,
+    make_scheduler_deps,
+    run_web_module,
+)
+from tests.support.browser import chromium_bin
 
 STATIC_DIR = Path(__file__).resolve().parents[1] / "src" / "nika" / "static"
 STATIC = STATIC_DIR.as_uri() + "/"

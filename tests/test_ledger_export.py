@@ -18,14 +18,6 @@ from nextloop import (
     NewEvent,
     SQLiteEventStore,
 )
-from support import (
-    REPO_ROOT,
-    IntegrationStack,
-    chat_message_payload,
-    integration_stack,
-    record_session_turn,
-    write_minimal_config,
-)
 
 from nika import cli as nika_cli
 from nika.cli import main as cli_main
@@ -45,6 +37,14 @@ from nika.db import SCHEMA_VERSION, ChildTaskSpec, NikaLedger
 from nika.export import _redact_secrets, _write_grouped_jsonl
 from nika.feishu import FeishuAdapter
 from nika.http_app import HttpDaemonDeps, NikaHttpServer
+from tests.support import (
+    REPO_ROOT,
+    IntegrationStack,
+    chat_message_payload,
+    integration_stack,
+    record_session_turn,
+    write_minimal_config,
+)
 
 _stage4_Stage4Stack = IntegrationStack
 _stage4_stack = integration_stack

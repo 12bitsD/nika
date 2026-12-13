@@ -40,7 +40,6 @@ from nextloop import (
     UncertainSettled,
     with_result_reads,
 )
-from support import REPO_ROOT, InMemoryFeishuDocStore, assert_process_died
 
 from nika import extensions as extensions_module
 from nika import host_git as host_git_module
@@ -87,6 +86,7 @@ from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
 from nika.sessions import register_session_tools
 from nika.tools import NikaToolRuntime, OutermostToolRuntime
 from nika.workspace import WorkspaceMount, register_workspace_tools
+from tests.support import REPO_ROOT, InMemoryFeishuDocStore, assert_process_died
 
 
 async def _read_background_pid(pid_file: Path) -> int:
@@ -3212,7 +3212,7 @@ async def test_lark_reads_and_non_doc_writes_skip_verification() -> None:
 
 
 async def test_assert_process_died_never_passes_live_process() -> None:
-    from support import process_is_dead
+    from tests.support import process_is_dead
 
     proc = await asyncio.create_subprocess_exec("/bin/sleep", "30")
     try:

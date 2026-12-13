@@ -23,7 +23,6 @@ from nextloop import (
     ToolExecutionMode,
     ToolSpec,
 )
-from support import chat_message_payload, record_session_turn
 
 from nika.attachments import AttachmentStore
 from nika.auth import SingleUserAuth, hash_password, verify_password_hash
@@ -76,6 +75,7 @@ from nika.wiki_registry import (
     _normalise_state,
 )
 from nika.workspace import _is_secret_env_key, _sanitize_env, resolve_write_path
+from tests.support import chat_message_payload, record_session_turn
 
 _FAST_HASH = hash_password("secret")
 

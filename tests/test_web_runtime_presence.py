@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 
-from support import REPO_ROOT, run_web_module
+from tests.support import REPO_ROOT, run_web_module
 
 _STATIC = (REPO_ROOT / "src/nika/static").as_uri() + "/"
 

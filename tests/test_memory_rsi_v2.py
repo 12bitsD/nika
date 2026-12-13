@@ -21,8 +21,6 @@ from nextloop import (
     NewEvent,
     SurfaceOp,
 )
-from support import REPO_ROOT, build_ledger_store, run_web_module
-from support import STATIC_URI as _STATIC
 
 from nika.auth import SingleUserAuth
 from nika.config import DreamingConfig, load_nika_config
@@ -54,6 +52,8 @@ from nika.memory_store import (
 )
 from nika.model_routes import ModelRouteStore
 from nika.models import RoutingModelProvider, configured_model_alias
+from tests.support import REPO_ROOT, build_ledger_store, run_web_module
+from tests.support import STATIC_URI as _STATIC
 
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import migrate_memory as mig  # type: ignore[import-not-found]  # noqa: E402
@@ -1409,7 +1409,7 @@ def test_dashboard_memory_signature_cache_and_git_failure_nonblocking(
     def _boom(*args: Any, **kwargs: Any) -> Any:
         raise subprocess.CalledProcessError(128, "git")
 
-    monkeypatch.setattr(dm.subprocess, "run", _boom)
+    monkeypatch.setattr(subprocess, "run", _boom)
     dm._update_memory_index(git_mem, ["remember durable fact"], [])
     assert "remember durable fact" in (
         git_mem / "MEMORY.md"

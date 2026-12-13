@@ -9,11 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from nextloop import FinishReason, ModelResponse
-from support import (
-    StaticModelProvider,
-    build_ledger_store,
-    make_scheduler_deps,
-)
 
 from nika.contracts import (
     ControlAction,
@@ -36,6 +31,11 @@ from nika.feishu import (
 from nika.feishu_live import FeishuStateSyncListener, parse_lark_card_action
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
+from tests.support import (
+    StaticModelProvider,
+    build_ledger_store,
+    make_scheduler_deps,
+)
 
 
 def _sync_event(
@@ -3539,7 +3539,7 @@ def test_select_feishu_transport_reads_env_credentials(tmp_path: Path) -> None:
 
 
 def test_builtin_packs_have_no_max_steps_and_default_970k_context() -> None:
-    from support import load_integration_packs
+    from tests.support import load_integration_packs
 
     packs = load_integration_packs(NikaToolRuntime())
     assert len(packs) == 6
@@ -3553,9 +3553,9 @@ async def test_control_switch_state_sync_does_not_bind_foreign_task(
     tmp_path: Path,
 ) -> None:
     from nextloop import CandidateRequest
-    from support import make_minimal_packs
 
     from nika.contracts import SpecialistId
+    from tests.support import make_minimal_packs
 
     bundle = build_ledger_store(tmp_path / "switch_iso.db")
     started = asyncio.Event()
@@ -3627,8 +3627,6 @@ async def test_control_switch_state_sync_does_not_bind_foreign_task(
 async def test_model_context_window_roundtrip_and_loop_config_passthrough(
     tmp_path: Path,
 ) -> None:
-    from support import load_integration_packs, make_scheduler_deps
-
     from nika.config import ModelEntry, ProviderEntry
     from nika.contracts import SpecialistId
     from nika.model_catalog import (
@@ -3637,6 +3635,7 @@ async def test_model_context_window_roundtrip_and_loop_config_passthrough(
         validate_catalog_entry,
     )
     from nika.models import RoutingModelProvider
+    from tests.support import load_integration_packs, make_scheduler_deps
 
     store = ModelCatalogStore(tmp_path / "model_catalog.toml")
     default_entry = validate_catalog_entry(
@@ -3782,7 +3781,7 @@ async def test_dreaming_digests_memory_without_archiving_idle_threads(
 async def test_unarchive_control_restores_thread_to_default_list(
     tmp_path: Path,
 ) -> None:
-    from support import make_minimal_packs
+    from tests.support import make_minimal_packs
 
     bundle = build_ledger_store(tmp_path / "unarchive.db")
     sched = NikaScheduler(
@@ -3837,10 +3836,10 @@ async def test_consult_and_ingress_emit_live_prompt_and_report_events(
     from dataclasses import replace
 
     from nextloop import ToolCall
-    from support import ScriptedModelProvider, make_minimal_packs
 
     from nika.contracts import SpecialistId, TaskKind
     from nika.http_client_api import _visible_turn_dicts
+    from tests.support import ScriptedModelProvider, make_minimal_packs
 
     bundle = build_ledger_store(tmp_path / "consult_feed.db")
     provider = ScriptedModelProvider(
@@ -3951,9 +3950,9 @@ async def test_dispatch_emits_task_started_with_goal(tmp_path: Path) -> None:
     from dataclasses import replace
 
     from nextloop import ToolCall
-    from support import ScriptedModelProvider, make_minimal_packs
 
     from nika.contracts import SpecialistId
+    from tests.support import ScriptedModelProvider, make_minimal_packs
 
     bundle = build_ledger_store(tmp_path / "dispatch_feed.db")
     provider = ScriptedModelProvider(
@@ -4175,9 +4174,8 @@ async def test_session_ctl_find_inspect_and_rename_by_title(
 
 
 async def test_feishu_rename_slash_command(tmp_path: Path) -> None:
-    from support import make_minimal_packs
-
     from nika.feishu_commands import handle_feishu_slash_command
+    from tests.support import make_minimal_packs
 
     bundle = build_ledger_store(tmp_path / "feishu_rename.db")
     sched = NikaScheduler(

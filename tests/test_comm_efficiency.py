@@ -16,14 +16,6 @@ from nextloop import (
     ModelResponse,
     ToolCall,
 )
-from support import (
-    LocalPocketContractServer,
-    build_ledger_store,
-    load_integration_packs,
-    pocket_http_client,
-    register_integration_tools,
-    wait_for_condition,
-)
 
 from nika.contracts import (
     ControlAction,
@@ -42,6 +34,14 @@ from nika.ledger_records import ChildTaskSpec, TaskRecord
 from nika.run_queue import RunQueue
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
+from tests.support import (
+    LocalPocketContractServer,
+    build_ledger_store,
+    load_integration_packs,
+    pocket_http_client,
+    register_integration_tools,
+    wait_for_condition,
+)
 
 
 def _child_spec(

@@ -21,13 +21,6 @@ from nextloop import (
     SQLiteEventStore,
     SurfaceOp,
 )
-from support import (
-    STATIC_URI,
-    chat_message_payload,
-    make_minimal_packs,
-    record_session_turn,
-    run_web_module,
-)
 
 from nika.attachments import AttachmentStore
 from nika.auth import SingleUserAuth
@@ -49,6 +42,13 @@ from nika.redaction import redact_secrets
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
 from nika.trace_tools import purge_eligible_threads, register_trace_tools
+from tests.support import (
+    STATIC_URI,
+    chat_message_payload,
+    make_minimal_packs,
+    record_session_turn,
+    run_web_module,
+)
 
 
 def _tool_call_payload(name: str, arguments: str, call_id: str) -> dict[str, Any]:

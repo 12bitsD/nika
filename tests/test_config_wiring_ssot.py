@@ -15,7 +15,6 @@ from typing import Any, cast
 import httpx
 import pytest
 from nextloop import Completed, SQLiteEventStore, ToolCall
-from support import wait_for_condition
 
 from nika import cli as nika_cli
 from nika import ops
@@ -86,6 +85,7 @@ from nika.tools import WIKI_GIT_LOCK
 from nika.trace_tools import purge_eligible_threads
 from nika.wiki import WIKI_TOOL_SPEC
 from nika.wiki_registry import WIKI_PROPOSE_SPEC
+from tests.support import wait_for_condition
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 

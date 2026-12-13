@@ -6,13 +6,12 @@ import asyncio
 import json
 from pathlib import Path
 
-from support.chain_timing import (
+from nika.timing import observe, observe_ms, set_timing_hook
+from tests.support.chain_timing import (
     ChainTimingCollector,
     compare_baseline,
     top_stages,
 )
-
-from nika.timing import observe, observe_ms, set_timing_hook
 
 
 async def test_timing_hook_observes_sync_and_async_blocks() -> None:
@@ -67,9 +66,8 @@ def test_chain_timing_summary_and_baseline_comparison(tmp_path: Path) -> None:
 
 
 async def test_ledger_emits_chain_timing_stages(tmp_path: Path) -> None:
-    from support import build_ledger_store
-
     from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+    from tests.support import build_ledger_store
 
     seen: list[str] = []
     previous = set_timing_hook(lambda stage, _ms: seen.append(stage))

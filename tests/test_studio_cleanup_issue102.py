@@ -16,14 +16,14 @@ import httpx
 import pytest
 import uvicorn
 import websockets
-from support import STATIC_URI as _STATIC
-from support import init_git_repo
-from support.browser import chromium_bin
 
 from nika.auth import SingleUserAuth
 from nika.db import NikaLedger
 from nika.feishu import FeishuAdapter
 from nika.http_app import HttpDaemonDeps, create_http_app
+from tests.support import STATIC_URI as _STATIC
+from tests.support import init_git_repo
+from tests.support.browser import chromium_bin
 
 
 class _NoopSched:
@@ -271,7 +271,7 @@ async def test_history_returns_thread_metadata_for_archived_cron_thread(
 
 
 def test_dashboard_automation_filters_live_status_runs_and_delete() -> None:
-    from support import run_web_module
+    from tests.support import run_web_module
 
     out = run_web_module(
         f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
@@ -364,7 +364,7 @@ def test_dashboard_automation_filters_live_status_runs_and_delete() -> None:
 
 
 def test_dashboard_target_patch_refresh_race_and_memory_lazy() -> None:
-    from support import run_web_module
+    from tests.support import run_web_module
 
     out = run_web_module(
         f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
@@ -429,7 +429,7 @@ def test_dashboard_target_patch_refresh_race_and_memory_lazy() -> None:
 
 
 def test_history_thread_metadata_binds_title_for_offpage_cron_thread() -> None:
-    from support import run_web_module
+    from tests.support import run_web_module
 
     out = run_web_module(
         f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
@@ -530,7 +530,7 @@ async def test_watches_recent_runs_redacted_and_atomic_delete_guards(
 
 
 def test_dashboard_once_status_buckets_and_patch_rollback_latest_ref() -> None:
-    from support import run_web_module
+    from tests.support import run_web_module
 
     out = run_web_module(
         f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
@@ -637,7 +637,7 @@ def _spawn_cdp_chromium(profile: Path) -> tuple[subprocess.Popen[bytes], str]:
 async def test_studio_automation_real_chromium_filter_delete_and_new_watch(
     tmp_path: Path,
 ) -> None:
-    from test_dashboard import _CdpClient
+    from tests.test_dashboard import _CdpClient
 
     ledger = NikaLedger(tmp_path / "cdp.db")
     await ledger.create_schedule(

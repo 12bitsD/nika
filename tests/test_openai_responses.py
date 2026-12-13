@@ -941,7 +941,7 @@ async def test_vision_responses_multimodal_payload_and_parsing(
         transport=httpx.MockTransport(handler)
     ) as client:
         backend._http = client
-        backend._inner._clients._external = client  # type: ignore[attr-defined]
+        backend._inner._clients._external = client
         router = RoutingModelProvider(
             models={"vis": model},
             backends={"vis": backend},

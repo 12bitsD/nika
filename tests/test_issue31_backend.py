@@ -18,7 +18,6 @@ from nextloop import (
     SQLiteEventStore,
     SurfaceOp,
 )
-from support import build_ledger_store
 
 from nika.auth import SingleUserAuth
 from nika.contracts import (
@@ -26,6 +25,7 @@ from nika.contracts import (
     IngressSource,
     ReplyKind,
     ReplyTarget,
+    TaskStatus,
 )
 from nika.db import SCHEMA_SQL, NikaLedger
 from nika.delivery import TaskDeliveryOwner
@@ -34,7 +34,8 @@ from nika.feishu import FeishuAdapter
 from nika.fork_ops import fork_thread
 from nika.http_app import HttpDaemonDeps, create_http_app
 from nika.http_sse import _global_sse_event_stream
-from nika.ledger_records import SCHEMA_VERSION, TaskRecord, TaskStatus
+from nika.ledger_records import SCHEMA_VERSION, TaskRecord
+from tests.support import build_ledger_store
 
 
 def _fast_auth() -> SingleUserAuth:
@@ -466,7 +467,7 @@ async def test_p05_feishu_ingress_and_delivery_watermark(
                 channel_id="oc_31",
             ),
         )
-        before_fail = (await ledger.get_thread(tk)).last_read_seq  # type: ignore[union-attr]
+        before_fail = (await ledger.get_thread(tk)).last_read_seq
         transport.fail = True
         t3_rec = await ledger.get_task(t3.task_id)
         assert t3_rec is not None
@@ -891,7 +892,7 @@ def test_read_preserves_history_cache_and_sse_epoch_reset(
             async def _not_disconnected() -> bool:
                 return False
 
-            req.is_disconnected = _not_disconnected  # type: ignore[method-assign, attr-defined]
+            req.is_disconnected = _not_disconnected  # type: ignore[attr-defined]
             gen = _global_sse_event_stream(
                 bus, ledger, req, after_seq=max_seq + 500, max_events=2  # type: ignore[arg-type]
             )

@@ -4,12 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from support import REPO_ROOT
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
-
 from nika.contracts import OutputEvent
 from nika.history_view import compact_history_events
+from tests.support import REPO_ROOT
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def _ev(step: int, delta: str, seq: int) -> OutputEvent:

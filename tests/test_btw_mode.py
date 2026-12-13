@@ -21,22 +21,6 @@ from nextloop import (
     SurfaceOp,
     ToolCall,
 )
-from support import (
-    REPO_ROOT,
-    build_ledger_store,
-    chat_message_payload,
-    init_git_repo,
-    load_integration_packs,
-    make_scheduler_deps,
-    record_session_turn,
-    wait_for_condition,
-)
-from support import (
-    STATIC_URI as _STATIC,
-)
-from support import (
-    run_web_module as _run_node,
-)
 
 from nika.auth import SingleUserAuth
 from nika.btw_mode import (
@@ -76,6 +60,22 @@ from nika.workspace import (
     _BashLimit,
     register_workspace_tools,
     run_plan_readonly_command,
+)
+from tests.support import (
+    REPO_ROOT,
+    build_ledger_store,
+    chat_message_payload,
+    init_git_repo,
+    load_integration_packs,
+    make_scheduler_deps,
+    record_session_turn,
+    wait_for_condition,
+)
+from tests.support import (
+    STATIC_URI as _STATIC,
+)
+from tests.support import (
+    run_web_module as _run_node,
 )
 
 

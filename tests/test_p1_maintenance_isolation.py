@@ -12,11 +12,6 @@ from typing import Any
 
 import pytest
 from nextloop import SQLiteEventStore
-from support import (
-    RecordedFeishuTransport,
-    StaticModelProvider,
-    wait_for_condition,
-)
 
 from nika.attachments import AttachmentStore
 from nika.config import load_nika_config
@@ -26,6 +21,11 @@ from nika.daemon.maintenance import _ServeMaintenance
 from nika.db import NikaLedger
 from nika.http_app import NikaHttpServer
 from nika.watches import WatchRunner
+from tests.support import (
+    RecordedFeishuTransport,
+    StaticModelProvider,
+    wait_for_condition,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 

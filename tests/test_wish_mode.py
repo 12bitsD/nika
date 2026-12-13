@@ -21,11 +21,6 @@ from nextloop import (
     ToolCall,
 )
 from nextloop.events.codec import message_to_data
-from support import (
-    build_ledger_store,
-    load_integration_packs,
-    register_integration_tools,
-)
 
 from nika.contracts import (
     ControlAction,
@@ -63,6 +58,11 @@ from nika.wish_mode import (
     seed_wish_session,
     wish_mission_call_id,
     wish_requests_fix,
+)
+from tests.support import (
+    build_ledger_store,
+    load_integration_packs,
+    register_integration_tools,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -294,7 +294,7 @@ async def test_feishu_picker_and_agent_switch_hide_wish(
             store=storage.store,
             provider=_WishFlowProvider(),
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -481,7 +481,7 @@ async def test_wish_inherits_context_streams_tools_and_hands_to_main(
             store=storage.store,
             provider=provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=tx,
             event_bus=OutputEventBus(storage.ledger),
         )
@@ -596,7 +596,7 @@ async def test_concurrent_wish_on_two_cards_not_blocked_by_worker_index(
             store=storage.store,
             provider=provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -647,7 +647,7 @@ async def test_bare_wish_does_not_spawn_main_followup(
             store=storage.store,
             provider=provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
             event_bus=OutputEventBus(storage.ledger),
         )
@@ -748,7 +748,7 @@ async def test_recovery_resumes_queued_wish_followup_after_crash(
             store=storage.store,
             provider=provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -791,7 +791,7 @@ async def test_recovery_resumes_queued_wish_followup_after_crash(
             store=storage.store,
             provider=live_provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -823,7 +823,7 @@ async def test_recovery_sweep_creates_missing_wish_followup_idempotently(
             store=storage.store,
             provider=provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -934,7 +934,7 @@ async def test_readonly_wish_chain_strips_write_tools_unless_fix_requested(
             store=storage.store,
             provider=provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -998,7 +998,7 @@ async def test_wish_followup_message_context_tells_main_to_deliver_to_user(
             store=storage.store,
             provider=provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -1232,7 +1232,7 @@ async def test_plan_mode_does_not_taint_or_strip_wish_specialist(
             store=storage.store,
             provider=_WishFlowProvider(),
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -1335,7 +1335,7 @@ def test_wish_provider_uses_low_reasoning_overlay() -> None:
             store=storage.store,
             provider=param_provider,  # type: ignore[arg-type]
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -1437,7 +1437,7 @@ async def test_wish_provider_invalidated_on_hot_swap(tmp_path: Path) -> None:
             store=storage.store,
             provider=p1,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -1556,7 +1556,7 @@ async def test_wish_followup_preserves_running_main_card_and_binds_thread(
             store=storage.store,
             provider=_RaceProvider(),
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=tx,
         )
     )
@@ -1618,12 +1618,11 @@ async def test_wish_followup_preserves_running_main_card_and_binds_thread(
 async def test_hidden_wish_excluded_from_rosters_handoff_and_plain_routing(
     tmp_path: Path,
 ) -> None:
-    from support import STATIC_URI as _STATIC
-    from support import run_web_module
-
     from nika.feishu_live import FeishuStateSyncListener
     from nika.http_client_api import _card_agents_payload
     from nika.orchestration import _OrchestrationHandlers
+    from tests.support import STATIC_URI as _STATIC
+    from tests.support import run_web_module
 
     storage = build_ledger_store(tmp_path / "hidden_roster.db")
     runtime = NikaToolRuntime()
@@ -1636,7 +1635,7 @@ async def test_hidden_wish_excluded_from_rosters_handoff_and_plain_routing(
             store=storage.store,
             provider=_WishFlowProvider(),
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
             event_bus=bus,
         )

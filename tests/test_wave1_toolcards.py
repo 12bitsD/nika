@@ -21,11 +21,6 @@ from nextloop import (
     ToolCall,
     ToolContext,
 )
-from support import (
-    build_ledger_store,
-    make_minimal_packs,
-    make_scheduler_deps,
-)
 
 import nika.export as export_mod
 from nika.auth import SingleUserAuth
@@ -51,6 +46,11 @@ from nika.workspace import (
     WorkspaceMount,
     _edit_metadata,
     register_workspace_tools,
+)
+from tests.support import (
+    build_ledger_store,
+    make_minimal_packs,
+    make_scheduler_deps,
 )
 
 _FAKE_SK = "sk-" + "wave1_" + "a" * 32
@@ -933,11 +933,11 @@ async def test_dispatch_detail_uses_persisted_brief_without_surface_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import httpx
-    from support import build_ledger_store, make_scheduler_deps
 
     from nika.auth import SingleUserAuth
     from nika.feishu import FeishuAdapter, RecordedFeishuTransport
     from nika.http_app import HttpDaemonDeps, create_http_app
+    from tests.support import build_ledger_store, make_scheduler_deps
 
     storage = build_ledger_store(tmp_path / "persist.db")
     provider = _DispatchFlowProvider("审计 src/nika/events.py")

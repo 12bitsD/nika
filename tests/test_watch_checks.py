@@ -6,12 +6,16 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from support import StaticModelProvider, build_ledger_store, make_scheduler_deps
 
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
 from nika.watch_expr import evaluate
 from nika.watches import WatchRunner, _event_matches, collect_watch_facts
+from tests.support import (
+    StaticModelProvider,
+    build_ledger_store,
+    make_scheduler_deps,
+)
 
 
 def _ci_http(

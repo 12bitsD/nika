@@ -12,7 +12,6 @@ from pathlib import Path
 
 import pytest
 from nextloop import utc_now
-from support import assert_process_died, wait_for_condition
 
 from nika.contracts import (
     CONSULT_FORBIDDEN_TOOLS,
@@ -30,6 +29,7 @@ from nika.local_jobs import (
 )
 from nika.tools import NikaToolRuntime
 from nika.workspace import WorkspaceMount, register_workspace_tools
+from tests.support import assert_process_died, wait_for_condition
 
 
 def _job_env() -> dict[str, str]:
@@ -94,7 +94,7 @@ async def test_local_detach_runs_and_job_ctl_reads_status_and_logs(
             },
         )
         assert not res.is_error, res.content
-        job_id = str(res.structured["job_id"])  # type: ignore[union-attr, index]
+        job_id = str(res.structured["job_id"])  # type: ignore[index]
         info = await _wait_terminal(manager, job_id)
         assert info["status"] == "exited"
         assert info["exit_code"] == 3
@@ -139,7 +139,7 @@ async def test_local_detach_large_output_trims_log_without_pipe_deadlock(
             },
         )
         assert not res.is_error, res.content
-        job_id = str(res.structured["job_id"])  # type: ignore[union-attr, index]
+        job_id = str(res.structured["job_id"])  # type: ignore[index]
         info = await asyncio.wait_for(_wait_terminal(manager, job_id), 15)
         assert info["status"] == "exited"
         assert info["exit_code"] == 0
@@ -168,7 +168,7 @@ async def test_local_detach_timeout_kills_entire_process_group(
             },
         )
         assert not res.is_error, res.content
-        job_id = str(res.structured["job_id"])  # type: ignore[union-attr, index]
+        job_id = str(res.structured["job_id"])  # type: ignore[index]
         info = await _wait_terminal(manager, job_id)
         assert info["status"] == "timeout"
         await assert_process_died(int(info["pgid"]))  # type: ignore[call-overload]
@@ -192,7 +192,7 @@ async def test_job_ctl_kill_terminates_running_local_job_group(
             },
         )
         assert not res.is_error, res.content
-        job_id = str(res.structured["job_id"])  # type: ignore[union-attr, index]
+        job_id = str(res.structured["job_id"])  # type: ignore[index]
         killed = await runtime.invoke_direct(
             "job_ctl", {"action": "kill", "job_id": job_id}
         )

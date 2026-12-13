@@ -32,17 +32,6 @@ from nextloop import (
     ToolExecutionMode,
     UncertainSettled,
 )
-from support import (
-    REPO_ROOT,
-    InMemoryFeishuDocStore,
-    LocalPocketContractServer,
-    ScriptedModelProvider,
-    assert_process_died,
-    build_ledger_store,
-    init_git_repo,
-    load_integration_packs,
-    register_integration_tools,
-)
 
 from nika import wiki as wiki_module
 from nika.config import (
@@ -99,6 +88,17 @@ from nika.tools import NikaToolRuntime
 from nika.wiki import WikiMount, format_read_slice, register_wiki_tools
 from nika.wiki_registry import WikiRegistry
 from nika.workspace import WorkspaceMount, register_workspace_tools
+from tests.support import (
+    REPO_ROOT,
+    InMemoryFeishuDocStore,
+    LocalPocketContractServer,
+    ScriptedModelProvider,
+    assert_process_died,
+    build_ledger_store,
+    init_git_repo,
+    load_integration_packs,
+    register_integration_tools,
+)
 
 
 class _SlowProvider:

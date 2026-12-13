@@ -22,9 +22,6 @@ from nextloop import (
     ToolExecutionMode,
     ToolSpec,
 )
-from support import REPO_ROOT, ScriptedModelProvider
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
 
 from nika.auth import SingleUserAuth
 from nika.config import NikaConfig, RuntimePathsConfig, WorkspaceConfig
@@ -49,6 +46,9 @@ from nika.plan_mode import register_plan_tools
 from nika.scheduler import NikaScheduler, _expand_skill_slash_prompt
 from nika.skill_admin import SkillAdmin
 from nika.tools import NikaToolRuntime
+from tests.support import REPO_ROOT, ScriptedModelProvider
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 _STUB_TOOLS = (
     "wiki",

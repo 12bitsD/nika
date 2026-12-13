@@ -18,12 +18,12 @@ from typing import Any
 import httpx
 import pytest
 from nextloop import EventType, NewEvent, SQLiteEventStore
-from support import assert_process_died
 
 from nika.auth import SingleUserAuth, write_auth_hash
 from nika.db import NikaLedger
 from nika.feishu import FeishuAdapter
 from nika.http_app import HttpDaemonDeps, create_http_app
+from tests.support import assert_process_died
 
 ROUTES = (
     "/workspace",
