@@ -1,8 +1,12 @@
 import { copyText } from './controls.js';
+import { smoothStreamingText } from './fence_tracker.js';
+import { MarkdownStreamView } from './stream_markdown.js';
 import { TERMINAL_TASK_STATUS_SET } from './task_status.js';
 
 const GOAL_COLLAPSE_CHARS = 360;
+const PREVIEW_SNIPPET_CHARS = 160;
 const DETAIL_CACHE_MAX = 100;
+let dispatchCardSeq = 0;
 // Card-local display pseudo-states ('stopped', 'handoff') are not TaskStatus.
 const TERMINAL = new Set([
   ...TERMINAL_TASK_STATUS_SET,
@@ -112,6 +116,29 @@ function goalPreview(goal) {
   return text.slice(0, GOAL_COLLAPSE_CHARS).trimEnd() + '…';
 }
 
+function defaultOpenForStatus(key) {
+  return !TERMINAL.has(key);
+}
+
+function plainSnippet(text, maxChars = PREVIEW_SNIPPET_CHARS) {
+  const cleaned = String(text || '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/^\s{0,3}(?:`{3,}|~{3,})[^\n]*$/gm, ' ')
+    .replace(/!?\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)/g, '$1')
+    .replace(/<[^>\n]+>/g, ' ')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s{0,3}>\s?/gm, '')
+    .replace(/(\*\*|__|~~)(?=\S)([\s\S]*?\S)\1/g, '$2')
+    .replace(/(^|\W)_(?=\S)([^_\n]*?\S)_(?=\W|$)/g, '$1$2')
+    .replace(/\*(?=\S)([^*\n]*?\S)\*/g, '$1')
+    .replace(/[`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > maxChars
+    ? cleaned.slice(0, maxChars).trimEnd() + '…'
+    : cleaned;
+}
+
 function fetchDetailOnce(api, threadKey, taskId) {
   const cached = detailCache.get(taskId);
   if (cached) {
@@ -172,8 +199,12 @@ export class DispatchCard {
     this.hooks = hooks;
     this.detailLoaded = false;
     this.detailRequested = false;
+    this.open = true;
+    this.userToggled = false;
     this.goalExpanded = false;
     this.extraExpanded = false;
+    this._mdViews = {};
+    this._mdSource = {};
     this._tick = (now) => this.renderDuration(now);
     this.state = {
       taskId: '',
@@ -207,14 +238,40 @@ export class DispatchCard {
     this.root.dataset.status = 'queued';
     this.root.setAttribute('aria-label', '分身派单卡片');
 
+    const cardId = ++dispatchCardSeq;
     this.head = makeEl(doc, 'div', 'dispatch-head');
+    this.headToggle = makeEl(doc, 'button', 'dispatch-head-toggle');
+    this.headToggle.type = 'button';
+    this.headToggle.setAttribute('aria-expanded', 'true');
+    this.headToggle.title = '折叠或展开派单卡片';
+    this.chevron = makeEl(doc, 'span', 'dispatch-chevron', '▾');
+    this.chevron.setAttribute('aria-hidden', 'true');
     this.avatarEl = makeEl(doc, 'span', 'dispatch-avatar', '·');
     this.avatarEl.setAttribute('aria-hidden', 'true');
     this.routeEl = makeEl(doc, 'span', 'dispatch-route');
     this.modeEl = makeEl(doc, 'span', 'dispatch-mode');
     this.statusEl = makeEl(doc, 'span', 'dispatch-status badge');
     this.statusEl.setAttribute('role', 'status');
+    this.previewEl = makeEl(doc, 'span', 'dispatch-preview hidden');
     this.durationEl = makeEl(doc, 'span', 'dispatch-duration muted', '—');
+    this.headToggle.append(
+      this.chevron,
+      this.avatarEl,
+      this.routeEl,
+      this.modeEl,
+      this.statusEl,
+      this.previewEl,
+      this.durationEl,
+    );
+    this.headToggle.onclick = () => {
+      this.userToggled = true;
+      const apply = () => this.setOpen(!this.open);
+      if (this.hooks.onPreserveAnchor) {
+        this.hooks.onPreserveAnchor(apply);
+      } else {
+        apply();
+      }
+    };
     this.switchBtn = makeEl(doc, 'button', 'btn ghost sm dispatch-switch-btn');
     this.switchBtn.type = 'button';
     this.switchBtn.setAttribute('aria-label', '切换到该分身');
@@ -226,14 +283,7 @@ export class DispatchCard {
     this.switchBtn.onclick = () => {
       this.hooks.onSwitch?.(this.state.specialist);
     };
-    this.head.append(
-      this.avatarEl,
-      this.routeEl,
-      this.modeEl,
-      this.statusEl,
-      this.durationEl,
-      this.switchBtn,
-    );
+    this.head.append(this.headToggle, this.switchBtn);
 
     this.subEl = makeEl(doc, 'div', 'dispatch-sub hidden');
     this.subDot = makeEl(doc, 'span', 'dispatch-sub-dot');
@@ -242,9 +292,10 @@ export class DispatchCard {
     this.subEl.append(this.subDot, this.subText);
 
     this.body = makeEl(doc, 'div', 'dispatch-body');
+    this.body.setAttribute('id', `dispatch-body-${cardId}`);
     this.goalSec = makeEl(doc, 'div', 'dispatch-sec dispatch-goal-sec');
     this.goalSec.append(makeEl(doc, 'div', 'dispatch-label', '目标'));
-    this.goalEl = makeEl(doc, 'div', 'dispatch-text dispatch-goal');
+    this.goalEl = makeEl(doc, 'div', 'dispatch-text dispatch-goal dispatch-md');
     this.goalToggle = makeEl(
       doc,
       'button',
@@ -284,11 +335,11 @@ export class DispatchCard {
     this.extraPanel = makeEl(doc, 'div', 'dispatch-extra-panel hidden');
     this.consSec = makeEl(doc, 'div', 'dispatch-sec');
     this.consSec.append(makeEl(doc, 'div', 'dispatch-label', '约束'));
-    this.consEl = makeEl(doc, 'div', 'dispatch-text');
+    this.consEl = makeEl(doc, 'div', 'dispatch-text dispatch-md');
     this.consSec.append(this.consEl);
     this.accSec = makeEl(doc, 'div', 'dispatch-sec');
     this.accSec.append(makeEl(doc, 'div', 'dispatch-label', '验收标准'));
-    this.accEl = makeEl(doc, 'div', 'dispatch-text');
+    this.accEl = makeEl(doc, 'div', 'dispatch-text dispatch-md');
     this.accSec.append(this.accEl);
     this.extraPanel.append(this.consSec, this.accSec);
     this.extraSec.append(this.extraToggle, this.extraPanel);
@@ -296,8 +347,13 @@ export class DispatchCard {
     this.body.append(this.goalSec, this.filesSec, this.extraSec);
 
     this.foot = makeEl(doc, 'div', 'dispatch-foot hidden');
+    this.foot.setAttribute('id', `dispatch-foot-${cardId}`);
+    this.headToggle.setAttribute(
+      'aria-controls',
+      `dispatch-body-${cardId} dispatch-foot-${cardId}`,
+    );
     this.footLabel = makeEl(doc, 'span', 'dispatch-foot-label', '回执');
-    this.summaryEl = makeEl(doc, 'div', 'dispatch-summary');
+    this.summaryEl = makeEl(doc, 'div', 'dispatch-summary dispatch-md');
     this.foot.append(this.footLabel, this.summaryEl);
 
     this.root.append(this.head, this.subEl, this.body, this.foot);
@@ -381,9 +437,58 @@ export class DispatchCard {
       next.queuePosition = 0;
       next.aheadCount = 0;
     }
+    if (nextStatus !== prevStatus && !this.userToggled) {
+      this.open = defaultOpenForStatus(nextStatus);
+    }
     next.status = nextStatus;
     this.state = next;
     this.render();
+  }
+
+  setOpen(open) {
+    this.open = Boolean(open);
+    this.syncOpenState();
+  }
+
+  syncOpenState() {
+    this.headToggle.setAttribute('aria-expanded', String(this.open));
+    this.chevron.textContent = this.open ? '▾' : '▸';
+    this.root.classList.toggle('is-collapsed', !this.open);
+    this.previewEl.classList.toggle('hidden', this.open);
+    this.renderSub();
+    this.renderBody();
+    this.renderFoot();
+  }
+
+  dispose() {
+    unregisterDispatchTicker(this._tick);
+    for (const key of Object.keys(this._mdViews)) {
+      this._mdViews[key]?.dispose();
+      this._mdViews[key] = null;
+    }
+    this._mdSource = {};
+  }
+
+  syncMarkdown(key, host, text) {
+    const source = String(text || '');
+    if (this._mdSource[key] === source) return;
+    this._mdSource[key] = source;
+    const prev = this._mdViews[key] || null;
+    if (!source.trim()) {
+      if (prev) {
+        prev.dispose();
+        this._mdViews[key] = null;
+      }
+      host.replaceChildren();
+      return;
+    }
+    const view = prev || new MarkdownStreamView(this.doc, host, {
+      onPreserveAnchor: (fn) => (
+        this.hooks.onPreserveAnchor ? this.hooks.onPreserveAnchor(fn) : fn()
+      ),
+    });
+    this._mdViews[key] = view;
+    view.finish(source);
   }
 
   durationText(now = Date.now()) {
@@ -553,7 +658,7 @@ export class DispatchCard {
     } else if (key === 'running') {
       text = activity || '正在执行…';
     }
-    this.subEl.classList.toggle('hidden', !text);
+    this.subEl.classList.toggle('hidden', !this.open || !text);
     this.subText.textContent = text;
   }
 
@@ -563,8 +668,13 @@ export class DispatchCard {
       truncated ||
       this.state.promptTruncated ||
       String(goal || '').length > GOAL_COLLAPSE_CHARS;
-    this.goalEl.textContent =
-      this.goalExpanded || !collapsible ? goal : goalPreview(goal);
+    const clipped = collapsible && !this.goalExpanded;
+    const shown = clipped ? goalPreview(goal) : goal;
+    this.syncMarkdown(
+      'goal',
+      this.goalEl,
+      clipped ? smoothStreamingText(shown) : shown,
+    );
     this.goalToggle.classList.toggle('hidden', !collapsible);
     this.goalToggle.textContent = this.goalExpanded
       ? '收起目标'
@@ -616,13 +726,21 @@ export class DispatchCard {
       });
       this.filesEl.replaceChildren(...chips);
     }
-    this.consEl.textContent = constraints || '';
-    this.accEl.textContent = acceptance || '';
+    this.syncMarkdown('constraints', this.consEl, constraints);
+    this.syncMarkdown('acceptance', this.accEl, acceptance);
     this.renderExtra();
     this.body.classList.toggle(
       'hidden',
-      !hasGoal && fileList.length === 0 && !hasCons && !hasAcc,
+      !this.open ||
+        (!hasGoal && fileList.length === 0 && !hasCons && !hasAcc),
     );
+  }
+
+  renderFoot() {
+    const { summary } = this.state;
+    const hasSummary = Boolean(String(summary || '').trim());
+    this.syncMarkdown('summary', this.summaryEl, summary);
+    this.foot.classList.toggle('hidden', !this.open || !hasSummary);
   }
 
   render() {
@@ -633,6 +751,7 @@ export class DispatchCard {
       status,
       reportStatus,
       summary,
+      goal,
     } = this.state;
     const key = normalizeDispatchStatus(status, reportStatus);
     const from = sender || 'main';
@@ -649,11 +768,12 @@ export class DispatchCard {
     this.statusEl.classList.add(`status-${key}`);
     this.statusEl.textContent = statusText(status, reportStatus);
     this.switchBtn.classList.toggle('hidden', !specialist);
-    const hasSummary = Boolean(String(summary || '').trim());
-    this.foot.classList.toggle('hidden', !hasSummary);
-    this.summaryEl.textContent = summary || '';
-    this.renderSub();
-    this.renderBody();
+    const snippet = plainSnippet(
+      String(summary || '').trim() ? summary : goal,
+    );
+    this.previewEl.textContent = snippet;
+    this.previewEl.title = snippet;
+    this.syncOpenState();
     this.renderDuration();
   }
 }

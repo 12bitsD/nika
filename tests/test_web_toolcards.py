@@ -173,14 +173,13 @@ def test_dispatch_card_lazy_detail_fetch_once_switch_and_file_chips() -> None:
         "await Promise.all([p1, p2]);\n"
         "await card.toggleGoal();\n"
         "if (!card.goalExpanded) { await card.toggleGoal(); }\n"
-        "const goalAfter = card.goalEl.textContent;\n"
+        "const goalAfter = card.goalEl.innerHTML;\n"
         "const chipEls = card.filesEl.children;\n"
         "const chipTags = chipEls.map((c) => c.tagName);\n"
         "chipEls[1].onclick();\n"
         "card.switchBtn.onclick();\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  apiCalls, headerText, expandedBefore, goalLen: goalAfter.length,\n"
-        "  fullLen: fullGoal.length, goalMatches: goalAfter === fullGoal,\n"
+        "  apiCalls, headerText, expandedBefore, goalHtml: goalAfter,\n"
         "  chipTags, chips, switches,\n"
         "}));"
     )
@@ -188,7 +187,7 @@ def test_dispatch_card_lazy_detail_fetch_once_switch_and_file_chips() -> None:
     assert out["apiCalls"][0] == "/api/threads/web%3Aroom%201/tasks/d1"
     assert "main → coder" in out["headerText"]
     assert out["expandedBefore"] == "false"
-    assert out["goalMatches"] is True
+    assert full_goal.strip() in out["goalHtml"]
     assert out["chipTags"] == ["BUTTON", "BUTTON"]
     assert out["chips"] == ["src/b.py@d1"]
     assert out["switches"] == ["coder"]
@@ -333,10 +332,11 @@ def test_dispatch_detail_cache_export_clears() -> None:
         "await card.toggleGoal();\n"
         "card.goalExpanded = false;\n"
         "await card.toggleGoal();\n"
-        "const len = card.goalEl.textContent.length;\n"
-        "process.stdout.write(JSON.stringify({ calls, len }));"
+        "const goalHtml = card.goalEl.innerHTML;\n"
+        "process.stdout.write(JSON.stringify({ calls, goalHtml }));"
     )
-    assert out == {"calls": 1, "len": 1200}
+    assert out["calls"] == 1
+    assert "G" * 1200 in out["goalHtml"]
 
 
 def test_live_vs_compact_retry_step_title_parity() -> None:
@@ -496,3 +496,191 @@ def test_copy_text_exec_command_fallback_on_plain_http() -> None:
     assert out["ok"] is True
     assert out["copied"] == ["copy"]
     assert out["label"] == "已复制"
+
+
+def test_dispatch_card_collapses_terminal_to_one_line() -> None:
+    out = _run_node(
+        f"import {{ DispatchCard }} from '{_STATIC}dispatch_card.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const c = new DispatchCard(fakeDoc, {});\n"
+        "c.update({ taskId: 'a', sender: 'main', specialist: 'coder',\n"
+        "  status: 'running', mode: 'async',\n"
+        "  goal: '实现 **折叠** 卡片' });\n"
+        "const runningOpen = c.open && !c.body.classList.contains('hidden');\n"
+        "c.update({ status: 'done', reportStatus: 'done',\n"
+        "  summary: '## 结果\\n已支持 **Markdown** 与 `resolve_alias`。" +
+        " 见[文档](https://example.com/a(1))\\n\\n- 第二点' });\n"
+        "const doneCollapsed = {\n"
+        "  open: c.open,\n"
+        "  cls: c.root.classList.contains('is-collapsed'),\n"
+        "  aria: c.headToggle.getAttribute('aria-expanded'),\n"
+        "  chev: c.chevron.textContent,\n"
+        "  bodyHidden: c.body.classList.contains('hidden'),\n"
+        "  footHidden: c.foot.classList.contains('hidden'),\n"
+        "  previewHidden: c.previewEl.classList.contains('hidden'),\n"
+        "  preview: c.previewEl.textContent,\n"
+        "};\n"
+        "c.headToggle.onclick();\n"
+        "const expanded = c.open && !c.foot.classList.contains('hidden');\n"
+        "c.update({ summary: '更新后的回执' });\n"
+        "const keptOpenAfterUpdate = c.open;\n"
+        "c.headToggle.onclick();\n"
+        "c.update({ summary: '再次更新' });\n"
+        "const keptClosedAfterUpdate = !c.open;\n"
+        "const manual = new DispatchCard(fakeDoc, {});\n"
+        "manual.update({ status: 'running', goal: 'g' });\n"
+        "manual.headToggle.onclick();\n"
+        "const userCollapsedRunning = !manual.open;\n"
+        "manual.update({ status: 'done', reportStatus: 'done',\n"
+        "  summary: 's' });\n"
+        "const stayedCollapsedOnDone = !manual.open;\n"
+        "const decide = new DispatchCard(fakeDoc, {});\n"
+        "decide.update({ status: 'running', goal: 'g' });\n"
+        "decide.update({ status: 'need_decision',\n"
+        "  reportStatus: 'need_decision', summary: '是否继续？' });\n"
+        "const decisionOpen = decide.open;\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.applyHistory(\n"
+        "  [{ task_id: 'h1', kind: 'dispatch', specialist: 'main',\n"
+        "     status: 'done', report_status: 'done', summary_preview: '历史回执',\n"
+        "     dispatch: { goal: '历史目标', specialist: 'eval', files: [] } }],\n"
+        "  [],\n"
+        ");\n"
+        "const histCard = feed.turns.get('h1').dispatchCard;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  runningOpen, doneCollapsed, expanded, keptOpenAfterUpdate,\n"
+        "  keptClosedAfterUpdate, userCollapsedRunning,\n"
+        "  stayedCollapsedOnDone, decisionOpen,\n"
+        "  histOpen: histCard.open, histPreview: histCard.previewEl.textContent,\n"
+        "}));"
+    )
+    assert out["runningOpen"] is True
+    assert out["doneCollapsed"] == {
+        "open": False,
+        "cls": True,
+        "aria": "false",
+        "chev": "▸",
+        "bodyHidden": True,
+        "footHidden": True,
+        "previewHidden": False,
+        "preview": "结果 已支持 Markdown 与 resolve_alias。 见文档 - 第二点",
+    }
+    assert out["expanded"] is True
+    assert out["keptOpenAfterUpdate"] is True
+    assert out["keptClosedAfterUpdate"] is True
+    assert out["userCollapsedRunning"] is True
+    assert out["stayedCollapsedOnDone"] is True
+    assert out["decisionOpen"] is True
+    assert out["histOpen"] is False
+    assert out["histPreview"] == "历史回执"
+
+
+def test_dispatch_card_renders_markdown_in_all_text_sections() -> None:
+    out = _run_node(
+        f"import {{ DispatchCard }} from '{_STATIC}dispatch_card.js';\n"
+        f"import {{ loadLanguage }} from '{_STATIC}highlight.js';\n"
+        "const c = new DispatchCard(fakeDoc, {});\n"
+        "c.update({\n"
+        "  taskId: 'md1', specialist: 'coder', status: 'done',\n"
+        "  reportStatus: 'done',\n"
+        "  dispatch: {\n"
+        "    goal: '修复 **派单卡片** 的 `Markdown`：\\n\\n- 第一项\\n- 第二项',\n"
+        "    constraints: '1. 只改前端\\n2. 保持 **XSS** 安全',\n"
+        "    acceptance: '- 单行折叠\\n- 渲染列表',\n"
+        "    files: [],\n"
+        "  },\n"
+        "  summary: '### 完成摘要\\n\\n参考 [文档](https://example.com)\\n\\n"
+        "```python\\ndef f():\\n    return 1\\n```',\n"
+        "});\n"
+        "const goalHtml = c.goalEl.innerHTML;\n"
+        "const consHtml = c.consEl.innerHTML;\n"
+        "const accHtml = c.accEl.innerHTML;\n"
+        "const sumBefore = c.summaryEl.innerHTML;\n"
+        "await loadLanguage('python');\n"
+        "await Promise.resolve();\n"
+        "const sumAfter = c.summaryEl.innerHTML;\n"
+        "c.dispose();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  goalHtml, consHtml, accHtml, sumBefore, sumAfter,\n"
+        "}));"
+    )
+    assert "<strong>派单卡片</strong>" in out["goalHtml"]
+    assert "<code>Markdown</code>" in out["goalHtml"]
+    assert "<ul>" in out["goalHtml"]
+    assert "<li>第一项</li>" in out["goalHtml"]
+    assert "<ol>" in out["consHtml"]
+    assert "<strong>XSS</strong>" in out["consHtml"]
+    assert "<ul>" in out["accHtml"]
+    assert "<li>单行折叠</li>" in out["accHtml"]
+    assert "<h3" in out["sumBefore"]
+    assert 'href="https://example.com"' in out["sumBefore"]
+    assert 'rel="noopener noreferrer"' in out["sumBefore"]
+    assert "hljs-keyword" not in out["sumBefore"]
+    assert '<span class="hljs-keyword">def</span>' in out["sumAfter"]
+
+
+def test_dispatch_card_markdown_xss_sanitized_in_all_sections() -> None:
+    payload = (
+        "<script>alert(1)</script><img src=x onerror=alert(1)>"
+        "<svg onload=alert(1)>\n\n"
+        "[bad](javascript:alert(1)) [ok](https://ok.example)"
+    )
+    out = _run_node(
+        f"import {{ DispatchCard }} from '{_STATIC}dispatch_card.js';\n"
+        "const proto = FakeEl.prototype;\n"
+        "const orig = Object.getOwnPropertyDescriptor(proto, 'innerHTML');\n"
+        "const writes = [];\n"
+        "Object.defineProperty(proto, 'innerHTML', {\n"
+        "  configurable: true,\n"
+        "  get() { return orig.get.call(this); },\n"
+        "  set(v) { writes.push(String(v)); orig.set.call(this, v); },\n"
+        "});\n"
+        f"const evil = {json.dumps(payload)};\n"
+        "const c = new DispatchCard(fakeDoc, {});\n"
+        "c.update({ taskId: 'xss', specialist: 'eval', status: 'done',\n"
+        "  reportStatus: 'done', summary: evil,\n"
+        "  dispatch: { goal: evil, constraints: evil, acceptance: evil,\n"
+        "    files: [] } });\n"
+        "c.setOpen(true);\n"
+        "const html = writes.join('\\n') + '\\n' + c.root.innerHTML;\n"
+        "const realTags = html.match(/<[a-zA-Z][^>]*>/g) || [];\n"
+        "const badRe = /\\son\\w+\\s*=|javascript:/i;\n"
+        "const badTag = realTags.some((t) => badRe.test(t));\n"
+        "c.dispose();\n"
+        "process.stdout.write(JSON.stringify({ html, badTag }));"
+    )
+    html = out["html"]
+    assert "<script" not in html
+    assert "<img" not in html
+    assert "<svg" not in html
+    assert out["badTag"] is False
+    assert 'href="https://ok.example"' in html
+
+
+def test_dispatch_card_dispose_unsubscribes_markdown_streams() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ loadLanguage }} from '{_STATIC}highlight.js';\n"
+        "let rendersAfterReset = 0;\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'd-rust', seq: 1,\n"
+        "  specialist: 'coder',\n"
+        "  payload: { kind: 'dispatch', sender_specialist: 'main',\n"
+        "    status: 'running',\n"
+        "    dispatch: { goal: 'g', specialist: 'coder', files: [] } },\n"
+        "});\n"
+        "const view = feed.turns.get('d-rust');\n"
+        "view.dispatchCard.update({\n"
+        "  taskId: 'd-rust', specialist: 'coder', status: 'done',\n"
+        "  reportStatus: 'done', summary: '```rust\\nfn main() {}\\n```',\n"
+        "});\n"
+        "const stream = view.dispatchCard._mdViews.summary;\n"
+        "const origRefresh = stream.refresh.bind(stream);\n"
+        "stream.refresh = () => { rendersAfterReset++; origRefresh(); };\n"
+        "feed.reset();\n"
+        "await loadLanguage('rust');\n"
+        "await Promise.resolve();\n"
+        "process.stdout.write(JSON.stringify({ rendersAfterReset }));"
+    )
+    assert out["rendersAfterReset"] == 0

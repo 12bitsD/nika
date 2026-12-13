@@ -843,6 +843,7 @@ export class TurnView {
     this.stopWaiting();
     this.closeModelMenu();
     this.md?.dispose();
+    this.dispatchCard?.dispose();
   }
 
   attach(payload) {
