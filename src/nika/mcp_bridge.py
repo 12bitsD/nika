@@ -91,6 +91,7 @@ def build_nextloop_mcp_configs(
                 driver="mcp",
                 target=srv.target,
                 command=srv.command,
+                artifact_dir=artifacts,
                 namespace=srv.name,
                 timeout_seconds=srv.timeout_seconds,
             )
