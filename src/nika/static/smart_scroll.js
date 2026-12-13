@@ -7,15 +7,13 @@ import {
   transitionScroll,
 } from './scroll_state.js';
 
-const DEFAULT_THRESHOLD = 80;
 const PILL_BASE_CLASS = 'scroll-pill';
 const SCROLLBAR_TRACK_PX = 18;
 
 export class SmartScrollController {
-  constructor(doc, feedEl, { threshold = DEFAULT_THRESHOLD } = {}) {
+  constructor(doc, feedEl) {
     this.doc = doc;
     this.feedEl = feedEl;
-    this.threshold = threshold;
     this.state = initialScrollState();
     this.lastTop = 0;
     this._programmatic = false;

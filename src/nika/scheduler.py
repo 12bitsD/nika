@@ -1616,10 +1616,6 @@ class NikaScheduler:
             thread_key=thread_key, question=question
         )
 
-    def stop_btw(self, thread_key: str) -> None:
-        """Cancel active `/btw` runs for one card without touching main tasks."""
-        self._btw_runner.stop_thread(thread_key)
-
     def _provider_for(self, task: TaskRecord) -> ModelProvider:
         base = (
             self._deps.provider_resolver(str(task.specialist))

@@ -289,21 +289,6 @@ async def _sse_event_stream(
             yield chunk
 
 
-async def _read_history_events(
-    ledger: NikaLedger, thread_key: str, *, after_seq: int
-) -> list[Any]:
-    events: list[Any] = []
-    cursor = after_seq
-    while True:
-        page = await ledger.list_output_events(
-            thread_key, after_seq=cursor, limit=_SSE_REPLAY_PAGE_SIZE
-        )
-        events.extend(page)
-        if len(page) < _SSE_REPLAY_PAGE_SIZE:
-            return events
-        cursor = page[-1].seq
-
-
 _GLOBAL_LIFECYCLE_KINDS = frozenset(
     {"task_started", "final", "need_decision", "error", "state_sync"}
 )

@@ -909,9 +909,6 @@ _JQ_DENY = (
 )
 _RG_DENY_PREFIX = ("--pre", "--pre-glob", "--hostname-bin")
 
-_FORBIDDEN_SHELL = ("|", "&", ";", "<", ">", "`", "$(", "${", "\n", "\r")
-
-
 def _scan_shell(command: str) -> tuple[bool, bool]:
     """Return (has_operator, has_expansion) with POSIX quote-state tracking.
 
@@ -966,10 +963,6 @@ def _deny(command: str) -> tuple[bool, str]:
 
 def _basename(argv0: str) -> str:
     return argv0.rsplit("/", 1)[-1]
-
-
-def _has_any(args: list[str], needles: tuple[str, ...]) -> bool:
-    return any(arg in needles for arg in args)
 
 
 def _has_prefix(args: list[str], prefixes: tuple[str, ...]) -> bool:

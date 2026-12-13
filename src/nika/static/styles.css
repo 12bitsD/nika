@@ -2254,21 +2254,6 @@ button.health-badge {
 }
 button.health-badge:hover { background: var(--surface-2); border-color: var(--line-strong); color: var(--fg); }
 .dash-live-dot { font-size: 10px; line-height: 1; }
-.dash-count-pill {
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--warn-soft);
-  color: var(--warn);
-  border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--line));
-  font-size: 10.5px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-variant-numeric: tabular-nums;
-}
 .dash-overlay {
   align-items: center;
   padding: 24px 20px;
@@ -2572,7 +2557,6 @@ button.health-badge:hover { background: var(--surface-2); border-color: var(--li
   color: var(--fg-dim);
 }
 .dash-watch-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: auto; padding-top: 4px; min-width: 0; }
-.dash-watch-id { margin-left: auto; font-family: var(--font-mono); font-size: 10.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .dash-spec-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
 .dash-spec-card {
@@ -3310,7 +3294,6 @@ mark.find-hit.active,
   border-radius: 4px;
   background: var(--dispatch-soft);
 }
-.dispatch-report-status { color: var(--muted); font-family: var(--font-mono); }
 .dispatch-summary {
   min-width: 0;
   font-size: 12.5px;

@@ -1275,6 +1275,7 @@ async def test_touched_off_loop_recent_window_and_no_ledger_lock(
     (ws / "src" / "ancient.py").write_text("old = 1\n")
     lock_violations: list[bool] = []
     orig_probe = wb.probe_path
+    orig_stat_many = wb._stat_paths_by_parent
 
     async with _ws_env(tmp_path, roots=(ws,), init_store=False) as (
         _,
@@ -1282,11 +1283,17 @@ async def test_touched_off_loop_recent_window_and_no_ledger_lock(
         ledger,
         _,
     ):
+
         def _checked_probe(eff: Any, rel: str) -> Any:
             lock_violations.append(ledger._lock.locked())
             return orig_probe(eff, rel)
 
+        def _checked_stat_many(eff: Any, rels: Any) -> Any:
+            lock_violations.append(ledger._lock.locked())
+            return orig_stat_many(eff, rels)
+
         monkeypatch.setattr(wb, "probe_path", _checked_probe)
+        monkeypatch.setattr(wb, "_stat_paths_by_parent", _checked_stat_many)
         await ledger.set_thread_workspace("web:busy", str(ws))
         db_file = Path(ledger.path)
         raw = sqlite3.connect(db_file)
