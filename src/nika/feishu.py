@@ -1623,7 +1623,7 @@ class FeishuAdapter:
         router = getattr(deps, "provider", None) if deps is not None else None
         if router is None or not hasattr(router, "describe_models"):
             return None
-        info = router.for_specialist(role, "fast").describe_models()
+        info = router.for_specialist(role).describe_models()
         choices = [
             (m["alias"], m["model_id"], m["alias"] == info["model"])
             for m in info["available"]
