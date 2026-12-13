@@ -1,5 +1,12 @@
 import { CodeViewerController } from './code_viewer.js';
 import { renderMarkdown } from './markdown.js';
+import {
+  buildHeadingToc,
+  extractMathSegments,
+  hydrateMath,
+  hydrateMermaidBlocks,
+  renderMermaidDiagram,
+} from './md_courseware.js';
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
 const DOC_EXTS = new Set([
@@ -447,6 +454,9 @@ export class ArtifactPreviewController {
     this.renderBtn = actionBtn(doc, '渲染', 'data-ap-render');
     this.sourceBtn = actionBtn(doc, '源码', 'data-ap-source');
     this.modeSeg.append(this.renderBtn, this.sourceBtn);
+    this.tocBtn = actionBtn(doc, '目录', 'data-ap-toc', '章节目录 (H1–H4)');
+    this.tocBtn.classList.add('hidden');
+    this._tocCount = 0;
 
     this.scriptsLabel = el(doc, 'label', 'ap-scripts');
     this.scriptsInput = doc.createElement('input');
@@ -475,6 +485,7 @@ export class ArtifactPreviewController {
     this.openFileBtn = actionBtn(doc, '代码', 'data-ap-open-file', '在文件阅读器中查看');
     ctlRow.append(
       this.modeSeg,
+      this.tocBtn,
       this.scriptsLabel,
       this.zoomBox,
       this.refreshBtn,
@@ -622,8 +633,9 @@ export class ArtifactPreviewController {
       etag: '',
       url: '',
       mime: '',
-      view: kind === 'mermaid' ? 'source' : 'rendered',
+      view: 'rendered',
       allowScripts: false,
+      tocOpen: false,
       snapshotId: 'latest',
       zoom: 100,
       fit: true,
@@ -799,7 +811,7 @@ export class ArtifactPreviewController {
 
   setView(view) {
     const st = this.state;
-    if (!st || st.kind === 'mermaid' || st.kind === 'snippet') {
+    if (!st || st.kind === 'snippet') {
       return;
     }
     if (view !== 'rendered' && view !== 'source') {
@@ -901,7 +913,17 @@ export class ArtifactPreviewController {
 
     const canToggleView =
       !st.error &&
-      (st.kind === 'html' || st.kind === 'markdown' || st.kind === 'svg');
+      (st.kind === 'html' || st.kind === 'markdown' || st.kind === 'svg' || st.kind === 'mermaid');
+    const showToc =
+      !st.error &&
+      st.kind === 'markdown' &&
+      st.view === 'rendered' &&
+      this._tocCount >= 2;
+    this.tocBtn?.classList.toggle('hidden', !showToc);
+    if (showToc && this.tocBtn) {
+      this.tocBtn.textContent = '目录 (' + String(this._tocCount) + ')';
+      this.tocBtn.classList.toggle('active', Boolean(st.tocOpen));
+    }
     this.modeSeg.classList.toggle('hidden', !canToggleView);
     const inSource = st.view === 'source';
     this.renderBtn.classList.toggle('active', !inSource);
@@ -976,7 +998,6 @@ export class ArtifactPreviewController {
     }
     if (
       st.view === 'source' ||
-      st.kind === 'mermaid' ||
       st.kind === 'snippet' ||
       (st.kind === 'svg' && st.unsafeSvg)
     ) {
@@ -998,10 +1019,42 @@ export class ArtifactPreviewController {
       this.stage.replaceChildren(frame);
       this._frame = frame;
     } else if (st.kind === 'markdown') {
+      const gen = this._gen;
+      const ownerTk = st.ownerThread;
+      const isLive = () => this._isCurrent(gen, ownerTk) && this.state === st;
+      const { masked, items } = extractMathSegments(st.text);
       const box = el(this.doc, 'div', 'ap-md agent-body');
-      box.innerHTML = renderMarkdown(st.text);
+      box.innerHTML = renderMarkdown(masked);
       this._hardenMarkdown(box);
-      this.stage.replaceChildren(box);
+      const { headings, nav } = buildHeadingToc(box, { doc: this.doc });
+      this._tocCount = headings.length;
+      this._renderToolbar();
+      if (nav && headings.length >= 2) {
+        const layout = el(
+          this.doc,
+          'div',
+          'ap-md-layout' + (st.tocOpen ? ' toc-open' : ''),
+        );
+        const tocPane = el(this.doc, 'aside', 'ap-toc-pane');
+        tocPane.appendChild(nav);
+        const content = el(this.doc, 'div', 'ap-md-content');
+        content.appendChild(box);
+        layout.append(tocPane, content);
+        this.stage.replaceChildren(layout);
+      } else {
+        this.stage.replaceChildren(box);
+      }
+      void hydrateMath(box, items, { doc: this.doc, isCurrent: isLive });
+      void hydrateMermaidBlocks(box, { doc: this.doc, isCurrent: isLive });
+    } else if (st.kind === 'mermaid') {
+      const gen = this._gen;
+      const ownerTk = st.ownerThread;
+      const host = el(this.doc, 'div', 'md-mermaid-host ap-mermaid-page');
+      this.stage.replaceChildren(host);
+      void renderMermaidDiagram(host, st.text, {
+        doc: this.doc,
+        isCurrent: () => this._isCurrent(gen, ownerTk) && this.state === st,
+      });
     } else if (st.kind === 'svg') {
       const wrap = el(this.doc, 'div', 'ap-svg-wrap');
       const img = el(this.doc, 'img', 'ap-svg');
@@ -1159,10 +1212,26 @@ export class ArtifactPreviewController {
         img.removeAttribute('src');
       } else {
         const resolved = this._resolveRelative(src);
-        if (resolved && isImagePath(resolved) && this.api?.rawUrl) {
+        const isLocalImg =
+          resolved && (isImagePath(resolved) || /\.svg$/i.test(resolved));
+        if (isLocalImg && this.api?.rawUrl) {
           const raw = this.api.rawUrl(resolved);
           const bust = this._assetRev > 0 ? '&_v=' + String(this._assetRev) : '';
           img.setAttribute('src', raw + bust);
+          img.setAttribute('data-ap-local-src', resolved);
+          img.addEventListener?.(
+            'error',
+            () => {
+              img.classList.add('hidden');
+              if (!img.parentNode) return;
+              const note = this.doc.createElement('span');
+              note.className = 'ap-missing-res';
+              note.setAttribute('role', 'note');
+              note.textContent = '图片缺失或无法读取：' + resolved;
+              img.parentNode.insertBefore(note, img);
+            },
+            { once: true },
+          );
         } else {
           img.removeAttribute('src');
         }
@@ -1514,16 +1583,41 @@ export class ArtifactPreviewController {
         this.onOpenPreviewPath?.(mdLink.getAttribute('data-ap-md-link'));
         return;
       }
+      const tocHit = t?.closest?.('[data-toc-target]');
+      if (tocHit) {
+        ev.preventDefault();
+        const id = tocHit.getAttribute('data-toc-target') || '';
+        const target =
+          this.stage?.querySelector?.('#' + id) || this.doc.getElementById?.(id);
+        target?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+        for (const b of this.root?.querySelectorAll?.('.ap-toc-item') || []) {
+          b.classList.toggle('active', b === tocHit);
+        }
+        return;
+      }
       if (t?.closest?.('.ap-md')) {
         const a = t?.closest?.('a');
         if (a) {
           const href = a.getAttribute('href') || '';
-          if (!/^(?:https?:|mailto:)/i.test(href)) {
+          if (href.startsWith('#')) {
+            ev.preventDefault();
+            const id = href.slice(1);
+            const target =
+              this.stage?.querySelector?.('#' + id) || this.doc.getElementById?.(id);
+            target?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+          } else if (!/^(?:https?:|mailto:)/i.test(href)) {
             ev.preventDefault();
           }
         }
       }
-      if (hit('data-ap-max')) {
+      if (hit('data-ap-toc')) {
+        if (this.state?.kind === 'markdown') {
+          this.state.tocOpen = !this.state.tocOpen;
+          const layout = this.stage?.querySelector?.('.ap-md-layout');
+          layout?.classList.toggle('toc-open', Boolean(this.state.tocOpen));
+          this._renderToolbar();
+        }
+      } else if (hit('data-ap-max')) {
         this.drawer?.setPreviewMax?.(!this.drawer.isPreviewMaximized?.());
       } else if (hit('data-ap-render')) {
         this.setView('rendered');
