@@ -135,6 +135,15 @@ class IdempotentCardTransport(Protocol):
     ) -> str: ...
 
 
+def supports_remote_dedup(transport: object, target: object) -> bool:
+    """True only for Feishu card sends through an idempotent transport."""
+    return bool(
+        target is not None
+        and getattr(target, "kind", None) == ReplyKind.FEISHU_CARD
+        and isinstance(transport, IdempotentCardTransport)
+    )
+
+
 @runtime_checkable
 class OutboundMediaTransport(Protocol):
     async def send_image(
@@ -197,11 +206,13 @@ def _switch_button(
         "behaviors": [
             {
                 "type": "callback",
-                "value": _with_action_id({
-                    "action": "switch",
-                    "thread_key": thread_key,
-                    "target": spec,
-                }),
+                "value": _with_action_id(
+                    {
+                        "action": "switch",
+                        "thread_key": thread_key,
+                        "target": spec,
+                    }
+                ),
             }
         ],
     }
@@ -232,12 +243,14 @@ def _card_model_switch_buttons(
             "behaviors": [
                 {
                     "type": "callback",
-                    "value": _with_action_id({
-                        "action": "switch_model",
-                        "thread_key": thread_key,
-                        "target": alias,
-                        "specialist": role,
-                    }),
+                    "value": _with_action_id(
+                        {
+                            "action": "switch_model",
+                            "thread_key": thread_key,
+                            "target": alias,
+                            "specialist": role,
+                        }
+                    ),
                 }
             ],
         }
@@ -335,13 +348,13 @@ def _card_interactive_elements(
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     if agents and thread_key.strip():
-        out.append(
-            _button_row(_card_agent_switch_buttons(thread_key, agents))
-        )
+        out.append(_button_row(_card_agent_switch_buttons(thread_key, agents)))
     if model_choices and thread_key.strip():
         out.append(
             _button_row(
-                _card_model_switch_buttons(thread_key, model_role, model_choices)
+                _card_model_switch_buttons(
+                    thread_key, model_role, model_choices
+                )
             )
         )
     actions = _card_action_buttons(state, thread_key, approval_id)
@@ -440,10 +453,12 @@ def _card_action_buttons(
                 "behaviors": [
                     {
                         "type": "callback",
-                        "value": _with_action_id({
-                            "action": "resume" if is_resume else "retry",
-                            "thread_key": thread_key,
-                        }),
+                        "value": _with_action_id(
+                            {
+                                "action": "resume" if is_resume else "retry",
+                                "thread_key": thread_key,
+                            }
+                        ),
                     }
                 ],
             }
@@ -454,23 +469,27 @@ def _card_action_buttons(
                 "tag": "button",
                 "type": "primary",
                 "text": {"tag": "plain_text", "content": "批准继续"},
-                "value": _with_action_id({
-                    "action": "decide",
-                    "decision": "approve",
-                    "approval_id": approval_id,
-                    "thread_key": thread_key,
-                }),
+                "value": _with_action_id(
+                    {
+                        "action": "decide",
+                        "decision": "approve",
+                        "approval_id": approval_id,
+                        "thread_key": thread_key,
+                    }
+                ),
             },
             {
                 "tag": "button",
                 "type": "danger",
                 "text": {"tag": "plain_text", "content": "拒绝"},
-                "value": _with_action_id({
-                    "action": "decide",
-                    "decision": "reject",
-                    "approval_id": approval_id,
-                    "thread_key": thread_key,
-                }),
+                "value": _with_action_id(
+                    {
+                        "action": "decide",
+                        "decision": "reject",
+                        "approval_id": approval_id,
+                        "thread_key": thread_key,
+                    }
+                ),
             },
         ]
     return []
@@ -604,10 +623,7 @@ class LarkApiFeishuTransport:
         import lark_oapi as lark
 
         self._client = (
-            lark.Client.builder()
-            .app_id(app_id)
-            .app_secret(app_secret)
-            .build()
+            lark.Client.builder().app_id(app_id).app_secret(app_secret).build()
         )
 
     async def send_card(self, channel_id: str, text: str) -> str:
@@ -694,9 +710,7 @@ class LarkApiFeishuTransport:
                 drive_v1.ReplyElement.builder()
                 .type("text_run")
                 .text_run(
-                    drive_v1.TextRun.builder()
-                    .text(cleaned[:3000])
-                    .build()
+                    drive_v1.TextRun.builder().text(cleaned[:3000]).build()
                 )
                 .build()
             ]
@@ -713,9 +727,7 @@ class LarkApiFeishuTransport:
                 )
                 .build()
             )
-            response = self._client.drive.v1.file_comment_reply.create(
-                request
-            )
+            response = self._client.drive.v1.file_comment_reply.create(request)
             return _lark_response("Feishu comment reply", response)
 
         response = await asyncio.to_thread(_reply)
@@ -817,9 +829,7 @@ class LarkApiFeishuTransport:
             import lark_oapi.api.im.v1 as im_v1
 
             request = (
-                im_v1.GetMessageRequest.builder()
-                .message_id(message_id)
-                .build()
+                im_v1.GetMessageRequest.builder().message_id(message_id).build()
             )
             response = self._client.im.v1.message.get(request)
             return _lark_response("Feishu message get", response)
@@ -1083,9 +1093,7 @@ class LiveStatusCardSession:
 
     async def _card_meta(self, state: str, approval_id: str) -> CardMeta:
         agents = (
-            await self.agent_roster()
-            if self.agent_roster is not None
-            else []
+            await self.agent_roster() if self.agent_roster is not None else []
         )
         steps = self.steps_board.lines()
         return CardMeta(
@@ -1104,9 +1112,8 @@ class LiveStatusCardSession:
     async def _send_card(self, text: str, state: str, approval_id: str) -> str:
         meta = await self._card_meta(state, approval_id)
         rendered = self._render(text)
-        if (
-            self.finalize_idempotency_key
-            and isinstance(self.transport, IdempotentCardTransport)
+        if self.finalize_idempotency_key and isinstance(
+            self.transport, IdempotentCardTransport
         ):
             card_id = await self.transport.send_card_idempotent(
                 self.channel_id,
@@ -1552,7 +1559,9 @@ class FeishuAdapter:
                     )
                     self._btw_tasks.add(task)
                     task.add_done_callback(self._btw_tasks.discard)
-                    btw_reply = "⚡ 已发起只读旁路快问，不打断主任务，稍候单独回卡…"
+                    btw_reply = (
+                        "⚡ 已发起只读旁路快问，不打断主任务，稍候单独回卡…"
+                    )
             if self._transport is not None:
                 await self._transport.send_card(chat_id, btw_reply)
             return True

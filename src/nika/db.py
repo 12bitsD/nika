@@ -53,7 +53,6 @@ from .contracts import (
 )
 from .error_view import redact_display_text
 from .file_snapshot import put_blob
-from .outbox_policy import MAX_OUTBOX_ATTEMPTS
 from .ledger_records import (
     APPROVAL_SCOPES as APPROVAL_SCOPES,
 )
@@ -141,6 +140,7 @@ from .ledger_records import (
     truncate_thread_title,
 )
 from .models import UsageEvent
+from .outbox_policy import MAX_OUTBOX_ATTEMPTS
 from .progress import (
     encode_waiting_approval,
     fallback_waiting_approval_snapshot,

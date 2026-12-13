@@ -190,9 +190,7 @@ async def test_t3_barrier_preemption_and_seq_ordering(
                 received.append(
                     await asyncio.wait_for(sub.get(), timeout=remaining)
                 )
-            assert [r.kind for r in received] == ["text_delta"] * 10 + [
-                "step"
-            ]
+            assert [r.kind for r in received] == ["text_delta"] * 10 + ["step"]
         await bridge.flush()
         final = await bus.emit(
             thread_key=task.thread_key,
@@ -217,9 +215,7 @@ async def test_t3_barrier_preemption_and_seq_ordering(
 async def test_t4_settled_tool_steps_do_not_overtake_pending_deltas(
     tmp_path: Path,
 ) -> None:
-    storage, task, bus, bridge = await _seed_bridge(
-        tmp_path, with_store=True
-    )
+    storage, task, bus, bridge = await _seed_bridge(tmp_path, with_store=True)
     epoch, seq, _ = await storage.store.attach_writer(
         task.session_id, force=True
     )
@@ -366,7 +362,8 @@ async def test_t5_overflow_replay_lossless_and_read_watermark_clamp(
             e.seq for e in all_events if e.seq > split_seq
         ]
         rebuilt = "".join(
-            str(e.payload["delta"]) if e.kind == "text_delta"
+            str(e.payload["delta"])
+            if e.kind == "text_delta"
             else str(e.payload["text"])
             for e in replayed
         )
@@ -469,6 +466,7 @@ asyncio.run(main())
 
     ledger = NikaLedger(db_path)
     try:
+
         def _integrity(conn: sqlite3.Connection) -> tuple[str, list[int], int]:
             ok = conn.execute("PRAGMA integrity_check").fetchone()[0]
             seqs = [
@@ -725,9 +723,7 @@ async def test_t4c_flush_cancel_mid_emit_persists_popped_batch(
             persisted = await storage.ledger.list_output_events(
                 task.thread_key, limit=100
             )
-            text = "".join(
-                str(e.payload.get("delta", "")) for e in persisted
-            )
+            text = "".join(str(e.payload.get("delta", "")) for e in persisted)
             assert "warmup " in text
             for i in range(5):
                 assert f"tail-{i} " in text, f"lost tail-{i}: {text!r}"
@@ -856,5 +852,84 @@ async def test_flush_hard_cancel_persists_coalesced_tail(
             expected_tail = "".join(f"t{i:02d}|" for i in range(50))
             assert "".join(deltas) == "warmup|" + expected_tail
             assert bridge._queue._unfinished_tasks == 0
+    finally:
+        await storage.close()
+
+
+async def test_t4d_flush_cancel_inside_sqlite_await_persists_all_four_deltas(
+    tmp_path: Path,
+) -> None:
+    """Gates the REAL SQLite persistence await (append_output_events_batch),
+    not _collect_batch or pre-persistence emit_batch entry: cancelling flush()
+    while the drainer is suspended inside the SQLite write of a coalesced
+    3-delta tail must persist all 4/4 deltas (pre-shield code persisted 1/4).
+    """
+    storage, task, bus, bridge = await _seed_bridge(
+        tmp_path, db_name="cancel_sqlite_await.db"
+    )
+    ledger = storage.ledger
+    first_persisted = asyncio.Event()
+    sqlite_await_entered = asyncio.Event()
+    sqlite_await_release = asyncio.Event()
+    close_signalled = asyncio.Event()
+    real_append = ledger.append_output_events_batch
+    real_signal_close = bridge._signal_close
+    append_calls = 0
+
+    async def _gated_sqlite_append(**kwargs: Any) -> Any:
+        nonlocal append_calls
+        append_calls += 1
+        if append_calls == 2:
+            assert len(kwargs["items"]) == 3
+            sqlite_await_entered.set()
+            await sqlite_await_release.wait()
+        result = await real_append(**kwargs)
+        if append_calls == 1:
+            first_persisted.set()
+        return result
+
+    def _spy_close() -> None:
+        close_signalled.set()
+        real_signal_close()
+
+    ledger.append_output_events_batch = _gated_sqlite_append  # type: ignore[method-assign]
+    bridge._signal_close = _spy_close
+    try:
+        bridge.publish(
+            _preview(
+                task,
+                PreviewKind.DELTA,
+                seq=1,
+                delta={"channel": "content", "delta": "d0 "},
+            )
+        )
+        await asyncio.wait_for(first_persisted.wait(), timeout=2.0)
+        for i in range(1, 4):
+            bridge.publish(
+                _preview(
+                    task,
+                    PreviewKind.DELTA,
+                    seq=1 + i,
+                    delta={"channel": "content", "delta": f"d{i} "},
+                )
+            )
+        await asyncio.wait_for(sqlite_await_entered.wait(), timeout=2.0)
+        assert append_calls == 2
+
+        flush_task = asyncio.create_task(bridge.flush())
+        await asyncio.wait_for(close_signalled.wait(), timeout=1.0)
+        await asyncio.sleep(0)
+        flush_task.cancel()
+        await asyncio.sleep(0)
+        sqlite_await_release.set()
+        with contextlib.suppress(asyncio.CancelledError, RuntimeError):
+            await asyncio.wait_for(flush_task, timeout=1.0)
+
+        stored = await ledger.list_output_events(task.thread_key, limit=50)
+        deltas = "".join(
+            str(e.payload["delta"]) for e in stored if e.kind == "text_delta"
+        )
+        assert deltas == "d0 d1 d2 d3 ", deltas
+        assert bridge._queue._unfinished_tasks == 0
     finally:
         await storage.close()

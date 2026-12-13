@@ -54,42 +54,45 @@ if ! NEXTLOOP_SRC="$("$VENV_BIN/python" -c "import nextloop, pathlib; print(path
 fi
 export PYTHONPATH="$ROOT/src:$NEXTLOOP_SRC${PYTHONPATH:+:$PYTHONPATH}"
 
-BITS_ARGS=(style check --config "$ROOT/bits.toml")
-if [[ -f "$ROOT/bits-baseline.json" ]]; then
-  mkdir -p "$ROOT/.local/cache"
-  LOCAL_BITS_BASELINE="$ROOT/.local/cache/bits-baseline.json"
-  sed "s|@ROOT@|$ROOT|g" "$ROOT/bits-baseline.json" > "$LOCAL_BITS_BASELINE"
-  BITS_ARGS+=(--baseline "$LOCAL_BITS_BASELINE")
-fi
-TYPED_TESTS=(
-  tests/test_verify_preflight.py
-  tests/test_async_wake_recovery.py
-  tests/test_startup_outbox_retry.py
-  tests/test_recovery_formal.py
-)
-EXISTING_TYPED_TESTS=()
-for _t in "${TYPED_TESTS[@]}"; do
-  [[ -f "$ROOT/$_t" ]] && EXISTING_TYPED_TESTS+=("$_t")
-done
+LEGACY_BASELINES=0
 
 echo "==> [1/5] bits style check"
-"$BITS_BIN" "${BITS_ARGS[@]}" src tests scripts/check_hygiene.py scripts/eval.py scripts/eval_tool_disclosure.py
+"$VENV_BIN/python" "$ROOT/scripts/check_bits_baseline.py" \
+  --root "$ROOT" --bits-bin "$BITS_BIN" \
+  --baseline "$ROOT/bits-baseline.json" -- \
+  src tests scripts/check_hygiene.py scripts/eval.py scripts/eval_tool_disclosure.py
 
 echo "==> [2/5] ruff check"
 "$VENV_BIN/ruff" check src tests scripts
 
-echo "==> [3/5] mypy --strict"
-"$VENV_BIN/mypy" src scripts "${EXISTING_TYPED_TESTS[@]}"
+echo "==> [3/5] mypy --strict (full src tests scripts)"
+MYPY_LOG="$(mktemp "${TMPDIR:-/tmp}/nika-mypy.XXXXXX")"
+trap 'rm -f "$MYPY_LOG"' EXIT
+"$VENV_BIN/python" "$ROOT/scripts/check_mypy_baseline.py" \
+  --root "$ROOT" --mypy-bin "$VENV_BIN/mypy" \
+  --baseline "$ROOT/scripts/mypy-baseline.json" -- \
+  src tests scripts | tee "$MYPY_LOG"
+if grep -q "strict full-tree mypy is NOT clean yet" "$MYPY_LOG"; then
+  LEGACY_BASELINES=1
+fi
 
 echo "==> [4/5] pytest"
 "$VENV_BIN/pytest" "$@"
 
 if [[ "${VERIFY_FAST:-0}" == "1" ]]; then
-  echo "VERIFY_FAST_GREEN"
+  if [[ "$LEGACY_BASELINES" == "1" ]]; then
+    echo "VERIFY_FAST_DONE (0 new diagnostics; known legacy mypy baseline remains)"
+  else
+    echo "VERIFY_FAST_GREEN"
+  fi
   exit 0
 fi
 
 echo "==> [5/5] dead-code & hygiene check"
 "$VENV_BIN/python" scripts/check_hygiene.py
 
-echo "VERIFY_ALL_GREEN"
+if [[ "$LEGACY_BASELINES" == "1" ]]; then
+  echo "VERIFY_COMPLETE (0 new diagnostics; known legacy mypy baseline remains — not strict-clean)"
+else
+  echo "VERIFY_ALL_GREEN"
+fi

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -23,19 +24,22 @@ def _fake_venv(tmp_path: Path, missing: frozenset[str]) -> Path:
     venv_bin.mkdir(parents=True)
     probe = (
         'if [[ "$1" == "-c" && "$2" == *"import pytest_asyncio"* ]]; then\n'
-        '  exit 1\n'
+        "  exit 1\n"
         "fi\n"
         if "pytest-asyncio" in missing
         else ""
     )
     _write_executable(
         venv_bin / "python",
-        probe
-        + 'if [[ "$1" == "-c" ]]; then\n'
+        probe + 'if [[ "$1" == "-c" ]]; then\n'
         '  if [[ "$2" == *"nextloop"* ]]; then\n'
         f'    echo "{tmp_path}"\n'
         "  fi\n"
         "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == */check_mypy_baseline.py || "$1" == */check_bits_baseline.py ]]; then\n'
+        '  printf "gate %s\\n" "$*" >> "$CALL_LOG"\n'
+        f'  exec "{sys.executable}" "$@"\n'
         "fi\n"
         'printf "python %s\\n" "$*" >> "$CALL_LOG"\n',
     )
@@ -90,8 +94,15 @@ def test_pyproject_declares_dev_optional_dependencies() -> None:
         (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     )
     dev = raw.get("project", {}).get("optional-dependencies", {}).get("dev", [])
-    names = {item.split("[")[0].split(">")[0].split("<")[0].split("=")[0]
-             .strip().lower() for item in dev}
+    names = {
+        item.split("[")[0]
+        .split(">")[0]
+        .split("<")[0]
+        .split("=")[0]
+        .strip()
+        .lower()
+        for item in dev
+    }
     assert {
         "pytest",
         "pytest-asyncio",
@@ -138,11 +149,14 @@ def test_verify_fast_runs_static_gates_and_selected_pytest(
     calls = log_path.read_text(encoding="utf-8").splitlines()
     assert bits_log.is_file()
     assert any(line.startswith("ruff check") for line in calls)
-    assert any(line.startswith("mypy") for line in calls)
-    assert (
-        "pytest tests/test_verify_preflight.py -k fast" in calls
+    assert any(
+        "check_mypy_baseline.py" in line and "src tests scripts" in line
+        for line in calls
     )
-    assert not any("check_hygiene.py" in line for line in calls)
+    assert "pytest tests/test_verify_preflight.py -k fast" in calls
+    assert not any(
+        line.startswith("python scripts/check_hygiene.py") for line in calls
+    )
 
 
 def test_verify_renders_localized_bits_baseline_when_present(
@@ -152,32 +166,206 @@ def test_verify_renders_localized_bits_baseline_when_present(
     venv_bin = _fake_venv(tmp_path, frozenset())
     log_path = tmp_path / "calls.log"
     bits_stub = tmp_path / "bits-stub"
-    _write_executable(
-        bits_stub,
-        'while [[ $# -gt 0 ]]; do\n'
-        '  if [[ "$1" == "--baseline" ]]; then\n'
-        '    grep -q "$PWD/src" "$2" || grep -q "^\\{" "$2"\n'
-        '    if grep -q "@ROOT@" "$2"; then exit 9; fi\n'
-        "  fi\n"
-        "  shift\n"
-        "done\n",
-    )
+    # Emit one known baseline violation located at this repo root; the gate
+    # must match @ROOT@ entries without sed and suppress it (exit 0).
+    import json
+
+    known = {
+        "rule_id": "BCS002",
+        "file": f"{REPO_ROOT}/tests/test_bash_guard.py",
+        "range": {"start": {"line": 55, "column": 81}},
+        "message": "line exceeds 80 columns",
+        "actual": 80,
+        "severity": "violation",
+    }
+    scan_file = tmp_path / "scan.json"
+    scan_file.write_text(json.dumps({"results": [known]}), encoding="utf-8")
+    _write_executable(bits_stub, f'cat "{scan_file}"\nexit 1\n')
     proc = _run_verify(
         venv_bin,
         log_path,
         extra_env={"VERIFY_FAST": "1", "BITS_BIN": str(bits_stub)},
     )
     assert proc.returncode == 0, proc.stderr
+    assert "new_violations=0" in proc.stdout
 
 
 def test_verify_full_mode_runs_hygiene_after_pytest(tmp_path: Path) -> None:
     venv_bin = _fake_venv(tmp_path, frozenset())
     log_path = tmp_path / "calls.log"
-    proc = _run_verify(
-        venv_bin, log_path, extra_env={"BITS_BIN": "true"}
-    )
+    proc = _run_verify(venv_bin, log_path, extra_env={"BITS_BIN": "true"})
     assert proc.returncode == 0, proc.stderr
     calls = log_path.read_text(encoding="utf-8").splitlines()
     assert "pytest" in calls
     assert "python scripts/check_hygiene.py" in calls
     assert "VERIFY_ALL_GREEN" in proc.stdout
+
+
+def _fake_mypy_venv(
+    venv_root: Path, mypy_stdout: str, mypy_rc: int = 1
+) -> Path:
+    venv_bin = _fake_venv(venv_root, frozenset())
+    _write_executable(
+        venv_bin / "mypy",
+        f'printf "mypy %s\\n" "$*" >> "$CALL_LOG"\n'
+        f"cat <<'MYPY_EOF'\n{mypy_stdout}\nMYPY_EOF\n"
+        f"exit {mypy_rc}\n",
+    )
+    return venv_bin
+
+
+def test_verify_mypy_runs_full_tree_and_fails_on_new_diagnostics(
+    tmp_path: Path,
+) -> None:
+    known = (
+        f"{REPO_ROOT}/tests/test_legacy.py:12: error: "
+        "Incompatible types [assignment]"
+    )
+    new = (
+        f"{REPO_ROOT}/tests/test_new_bug.py:5: error: "
+        'Name "oops" is not defined  [name-defined]'
+    )
+    venv_bin = _fake_mypy_venv(
+        tmp_path, f"{known}\n{new}\nFound 2 errors in 2 files", mypy_rc=1
+    )
+    log_path = tmp_path / "calls.log"
+    proc = _run_verify(
+        venv_bin,
+        log_path,
+        extra_env={"VERIFY_FAST": "1", "BITS_BIN": "true"},
+    )
+    calls = log_path.read_text(encoding="utf-8").splitlines()
+    assert any(
+        "check_mypy_baseline.py" in line
+        and line.endswith("-- src tests scripts")
+        for line in calls
+    ), calls
+    assert proc.returncode != 0, proc.stdout
+    assert known in proc.stdout and new in proc.stdout
+    assert "test_new_bug.py" in proc.stderr or "test_new_bug.py" in proc.stdout
+
+
+def test_verify_mypy_tolerates_known_baseline_with_line_drift_honestly(
+    tmp_path: Path,
+) -> None:
+    baseline = REPO_ROOT / "scripts" / "mypy-baseline.json"
+    if not baseline.is_file():
+        pytest.fail("scripts/mypy-baseline.json must exist")
+    import json
+
+    entries = json.loads(baseline.read_text(encoding="utf-8"))["entries"]
+    first = entries[0]
+    shifted = (
+        f"{REPO_ROOT}/{first['file']}:9999: error: "
+        f"{first['message']}  [{first['code']}]"
+    )
+    venv_bin = _fake_mypy_venv(
+        tmp_path, f"{shifted}\nFound 1 error in 1 file", mypy_rc=1
+    )
+    log_path = tmp_path / "calls.log"
+    proc = _run_verify(
+        venv_bin,
+        log_path,
+        extra_env={"VERIFY_FAST": "1", "BITS_BIN": "true"},
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert shifted in proc.stdout
+    assert "new mypy errors: 0" in proc.stdout.lower()
+    assert "VERIFY_ALL_GREEN" not in proc.stdout
+
+
+def test_verify_bits_baseline_handles_ampersand_root_and_line_drift(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    amp_root = tmp_path / "repo&worktree"
+    (amp_root / "scripts").mkdir(parents=True)
+    (amp_root / ".venv" / "bin").mkdir(parents=True)
+    (amp_root / "src").mkdir()
+    (amp_root / "bits.toml").write_text(
+        'min_version = "0.7.1"\n', encoding="utf-8"
+    )
+    (amp_root / "scripts" / "verify.sh").write_text(
+        VERIFY_SH.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    for helper in ("check_bits_baseline.py", "check_mypy_baseline.py"):
+        src_helper = REPO_ROOT / "scripts" / helper
+        if src_helper.is_file():
+            (amp_root / "scripts" / helper).write_text(
+                src_helper.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+    (amp_root / "scripts" / "mypy-baseline.json").write_text(
+        json.dumps({"entries": []}), encoding="utf-8"
+    )
+    baseline_violation = {
+        "rule_id": "BCS002",
+        "file": "@ROOT@/src/a.py",
+        "range": {"start": {"line": 10, "column": 81}},
+        "message": "line exceeds 80 columns",
+        "actual": 85,
+        "severity": "violation",
+    }
+    (amp_root / "bits-baseline.json").write_text(
+        json.dumps({"results": [baseline_violation]}), encoding="utf-8"
+    )
+    _write_executable(
+        amp_root / ".venv" / "bin" / "python", "/usr/bin/env true"
+    )
+    venv_bin = _fake_mypy_venv(amp_root, "", mypy_rc=0)
+    bits_out = tmp_path / "bits_scan.json"
+    shifted = {
+        **baseline_violation,
+        "file": f"{amp_root}/src/a.py",
+        "range": {"start": {"line": 42, "column": 81}},
+    }
+    bits_out.write_text(json.dumps({"results": [shifted]}), encoding="utf-8")
+    bits_stub = tmp_path / "bits-stub"
+    _write_executable(
+        bits_stub,
+        f'if [[ "$*" == *"--format json"* ]]; then cat "{bits_out}"; exit 1; fi\n'
+        "exit 0\n",
+    )
+    clean_env = {k: v for k, v in os.environ.items() if k != "VERIFY_FAST"}
+    proc = subprocess.run(
+        ["bash", str(amp_root / "scripts" / "verify.sh")],
+        cwd=amp_root,
+        env={
+            **clean_env,
+            "NIKA_VENV_BIN": str(venv_bin),
+            "BITS_BIN": str(bits_stub),
+            "CALL_LOG": str(tmp_path / "calls.log"),
+            "VERIFY_FAST": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    # Now introduce a genuinely new violation -> must fail.
+    new_violation = {
+        **shifted,
+        "file": f"{amp_root}/src/b.py",
+        "range": {"start": {"line": 3, "column": 81}},
+    }
+    bits_out.write_text(
+        json.dumps({"results": [shifted, new_violation]}), encoding="utf-8"
+    )
+    proc2 = subprocess.run(
+        ["bash", str(amp_root / "scripts" / "verify.sh")],
+        cwd=amp_root,
+        env={
+            **clean_env,
+            "NIKA_VENV_BIN": str(venv_bin),
+            "BITS_BIN": str(bits_stub),
+            "CALL_LOG": str(tmp_path / "calls2.log"),
+            "VERIFY_FAST": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc2.returncode != 0
+    assert "src/b.py" in (proc2.stdout + proc2.stderr)

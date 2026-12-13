@@ -93,6 +93,7 @@ from .feishu import (
     IdempotentCardTransport,
     LiveStatusCardSession,
     PreviewProgressBridge,
+    supports_remote_dedup,
 )
 from .ledger_records import (
     STOP_REASON_USER,
@@ -229,29 +230,29 @@ def _lookup_pack(
     return found if found is not None else by_str.get(str(specialist))
 
 
-_SKILL_SLASH_RE = re.compile(
-    r"^/([a-z0-9][a-z0-9_-]{0,62})(?:\s([\s\S]*))?$"
+_SKILL_SLASH_RE = re.compile(r"^/([a-z0-9][a-z0-9_-]{0,62})(?:\s([\s\S]*))?$")
+_RESERVED_SLASH_NAMES = frozenset(
+    {
+        "new",
+        "stop",
+        "wish",
+        "btw",
+        "agent",
+        "model",
+        "ws",
+        "rename",
+        "set-home",
+        "plan",
+        "rewind",
+        "files",
+        "search",
+        "archive",
+        "help",
+        "theme",
+        "sessions",
+        "dashboard",
+    }
 )
-_RESERVED_SLASH_NAMES = frozenset({
-    "new",
-    "stop",
-    "wish",
-    "btw",
-    "agent",
-    "model",
-    "ws",
-    "rename",
-    "set-home",
-    "plan",
-    "rewind",
-    "files",
-    "search",
-    "archive",
-    "help",
-    "theme",
-    "sessions",
-    "dashboard",
-})
 _SKILL_EMPTY_ARGS = (
     "（未提供额外参数，请按技能默认流程处理，缺少必要信息时先向用户确认。）"
 )
@@ -288,14 +289,13 @@ def _expand_mention_prompt(text: str) -> str:
             "- 历史会话（可用 session_ctl(action='find'|'inspect') 或 search_trace 检索）："
         )
         lines.extend(
-            "  - " + _clean_mention_text(title.strip(), 80) for _, title in threads
+            "  - " + _clean_mention_text(title.strip(), 80)
+            for _, title in threads
         )
     return "\n".join(lines) + "\n\n" + text
 
 
-def _expand_skill_slash_prompt(
-    text: str, pack: SpecialistPack | None
-) -> str:
+def _expand_skill_slash_prompt(text: str, pack: SpecialistPack | None) -> str:
     """Expand ``/<active_skill> <args>`` at the model input boundary only."""
     if pack is None or pack.skill_registry is None:
         return text
@@ -350,8 +350,7 @@ def _with_provider_context_window(
 def _runtime_overhead_bytes(loop_cfg: LoopConfig, tools: ToolRuntime) -> int:
     size = len(loop_cfg.system_prompt.encode("utf-8"))
     size += sum(
-        96 + len(m.content.encode("utf-8"))
-        for m in loop_cfg.bootstrap_messages
+        96 + len(m.content.encode("utf-8")) for m in loop_cfg.bootstrap_messages
     )
     for spec in tools.catalog():
         desc = spec.description or ""
@@ -468,9 +467,7 @@ class NikaScheduler:
         existing = self._search_index_task
         if existing is not None and not existing.done():
             return
-        self._search_index_task = asyncio.create_task(
-            self._index_recent_turn()
-        )
+        self._search_index_task = asyncio.create_task(self._index_recent_turn())
 
     async def _index_recent_turn(self) -> None:
         try:
@@ -486,9 +483,7 @@ class NikaScheduler:
         existing = self._outbox_retry_task
         if existing is not None and not existing.done():
             return
-        self._outbox_retry_task = asyncio.create_task(
-            self._outbox_retry_loop()
-        )
+        self._outbox_retry_task = asyncio.create_task(self._outbox_retry_loop())
 
     def _kick_wake_retry(self) -> None:
         """Start the singleton in-process async-wake backoff rescanner."""
@@ -811,9 +806,7 @@ class NikaScheduler:
             specialist=str(spec_id),
             thread_key=parent.thread_key,
         )
-        session_busy = await self._session_busy(
-            parent.thread_key, str(spec_id)
-        )
+        session_busy = await self._session_busy(parent.thread_key, str(spec_id))
         detach_reason = ""
         if req.wait:
             gate = await self._deps.ledger.get_dispatch_detach_gate(
@@ -1029,17 +1022,13 @@ class NikaScheduler:
             or fresh_parent.status == TaskStatus.FAILED
             or (fresh_child is not None and fresh_child.stop_reason)
         ):
-            await self._deps.ledger.mark_async_reply_delivered(
-                child.task_id
-            )
+            await self._deps.ledger.mark_async_reply_delivered(child.task_id)
             return
         main_agent = await self._deps.ledger.get_latest_card_agent(
             parent.thread_key, SpecialistId.MAIN.value
         )
         if main_agent is not None and main_agent.stop_reason:
-            await self._deps.ledger.mark_async_reply_delivered(
-                child.task_id
-            )
+            await self._deps.ledger.mark_async_reply_delivered(child.task_id)
             return
         existing_wake = await self._deps.ledger.get_child_by_call_id(
             child.task_id, reply_id
@@ -1069,10 +1058,8 @@ class NikaScheduler:
                 and not active.stop_reason
                 and active.status == TaskStatus.RUNNING
             ):
-                claimed = (
-                    await self._deps.ledger.claim_async_reply_delivery(
-                        child.task_id
-                    )
+                claimed = await self._deps.ledger.claim_async_reply_delivery(
+                    child.task_id
                 )
                 if not claimed:
                     return
@@ -1458,7 +1445,9 @@ class NikaScheduler:
             latest = await self._deps.ledger.get_task(task.task_id)
             if latest is not None:
                 raw_prompt = latest.prompt
-        base = _expand_mention_prompt(_expand_skill_slash_prompt(raw_prompt, pack))
+        base = _expand_mention_prompt(
+            _expand_skill_slash_prompt(raw_prompt, pack)
+        )
         queued = self._runs.pop_steers(task.task_id)
         body = (
             "\n\n".join([base, *(text for _, text in queued)])
@@ -1515,9 +1504,7 @@ class NikaScheduler:
             return [
                 (str(t.specialist), t.status.value, str(t.specialist) == focus)
                 for t in agents
-                if not is_hidden_specialist(
-                    self._deps.packs, str(t.specialist)
-                )
+                if not is_hidden_specialist(self._deps.packs, str(t.specialist))
             ]
 
         reply_to = (
@@ -1679,9 +1666,7 @@ class NikaScheduler:
                 return cast(ModelProvider, with_model(override))
         return resolved
 
-    async def _run_task(
-        self, task: TaskRecord, input_id: str | None
-    ) -> None:
+    async def _run_task(self, task: TaskRecord, input_id: str | None) -> None:
         """Execute one task turn end-to-end and trigger post-settle handoff."""
         try:
             await self._run_turn(task, input_id)
@@ -1796,9 +1781,7 @@ class NikaScheduler:
         if not mission:
             return
         reply_target = settled.reply_target or (
-            await self._deps.ledger.get_thread_reply_target(
-                settled.thread_key
-            )
+            await self._deps.ledger.get_thread_reply_target(settled.thread_key)
         )
         followup = await self._deps.ledger.enqueue_wish_main_followup(
             ChildTaskSpec(
@@ -1833,9 +1816,7 @@ class NikaScheduler:
         await self._emit_task_started(followup)
         self._runs.ensure_task(followup)
 
-    async def _run_turn(
-        self, task: TaskRecord, input_id: str | None
-    ) -> None:
+    async def _run_turn(self, task: TaskRecord, input_id: str | None) -> None:
         pack = await self._require_task_pack(task)
         if pack is None:
             return
@@ -1847,11 +1828,10 @@ class NikaScheduler:
             )
         ):
             return
-        started, granted_scope = (
-            await self._deps.ledger.mark_task_running_with_grant(
-                task.task_id
-            )
-        )
+        (
+            started,
+            granted_scope,
+        ) = await self._deps.ledger.mark_task_running_with_grant(task.task_id)
         if not started:
             return
         if (
@@ -1864,9 +1844,7 @@ class NikaScheduler:
             self._deps.runtime.grant_approval(
                 task.session_id, granted_scope, uses=1
             )
-            self._deps.runtime.bind_task_grant(
-                task.session_id, granted_scope
-            )
+            self._deps.runtime.bind_task_grant(task.session_id, granted_scope)
         ui_visible = (
             task.kind != TaskKind.CONSULT
             and str(task.specialist) != SpecialistId.MAIN.value
@@ -1953,7 +1931,9 @@ class NikaScheduler:
                 try:
                     wt_info = await wt_manager.ensure_for_turn(task, thread)
                 except Exception:
-                    logger.exception("Worktree setup failed for %s", task.task_id)
+                    logger.exception(
+                        "Worktree setup failed for %s", task.task_id
+                    )
                     wt_info = None
                 if wt_info is not None:
                     from .worktrees import format_worktree_context
@@ -1978,9 +1958,7 @@ class NikaScheduler:
                 input_id=input_id or task.origin_event_id or task.task_id,
                 preview=bridge,
             )
-            outcome = await self._execute_turn_safely(
-                task.task_id, ctx, bridge
-            )
+            outcome = await self._execute_turn_safely(task.task_id, ctx, bridge)
             await self._deps.runtime.run_turn_end_hook(
                 {
                     "task_id": task.task_id,
@@ -2270,9 +2248,7 @@ class NikaScheduler:
     ) -> str:
         if task.stop_reason:
             return "failed"
-        owner = TaskDeliveryOwner(
-            task, self._deps, bridge, offline=not online
-        )
+        owner = TaskDeliveryOwner(task, self._deps, bridge, offline=not online)
         try:
             await self._await_compact_idle(task.session_id)
             outcome = await self._loop.recover(
@@ -2303,9 +2279,7 @@ class NikaScheduler:
         history = await self._deps.store.load_recovery(task.session_id)
         if pending_approval(history) is not None:
             latest = await self._deps.ledger.get_task(task.task_id)
-            brief = await build_approval_brief(
-                latest or task, self._deps.store
-            )
+            brief = await build_approval_brief(latest or task, self._deps.store)
             snap = encode_waiting_approval(brief, requested_at=utc_now())
             changed = await self._deps.ledger.set_task_status(
                 task.task_id,
@@ -2463,9 +2437,7 @@ class NikaScheduler:
             ref = store.get_ref(str(meta.get("attachment_id") or ""))
             if ref is None:
                 return ""
-            data = await asyncio.to_thread(
-                store.resolve_path(ref).read_bytes
-            )
+            data = await asyncio.to_thread(store.resolve_path(ref).read_bytes)
             filename = str(meta.get("filename") or ref.filename)
             mime = str(meta.get("mime") or ref.mime_type)
             dest = _reply_dest(target)
@@ -2530,6 +2502,33 @@ class NikaScheduler:
             )
         return ""
 
+    async def _record_outbox_drain_failure(
+        self, row: OutboxRecord, exc: Exception, claim: str
+    ) -> None:
+        failure = classify_outbox_failure(
+            exc,
+            attempts=row.attempts + 1,
+            remote_dedup=supports_remote_dedup(
+                self._deps.feishu_transport, row.reply_target
+            ),
+        )
+        await self._deps.ledger.mark_outbox_attempt_failed(
+            row.outbox_id,
+            failure.detail,
+            claim=claim,
+            terminal=failure.terminal,
+        )
+        if failure.terminal:
+            logger.error(
+                "Outbox row %s reached terminal failed state: %s",
+                row.outbox_id,
+                failure.detail,
+            )
+        else:
+            logger.warning(
+                "Outbox drain deferred %s: %s", row.outbox_id, failure.detail
+            )
+
     async def _drain_pending_outbox(self) -> int:
         """Flush pending outbound intents from crashes or send errors."""
         async with self._outbox_drain_lock:
@@ -2547,9 +2546,7 @@ class NikaScheduler:
                     )
                     continue
                 if task is None:
-                    await self._deps.ledger.supersede_outbox_row(
-                        row.outbox_id
-                    )
+                    await self._deps.ledger.supersede_outbox_row(row.outbox_id)
                     continue
                 if (
                     row.kind == "need_decision"
@@ -2576,34 +2573,7 @@ class NikaScheduler:
                 try:
                     ext_id = await self._send_outbox_row(row, task)
                 except Exception as exc:  # noqa: BLE001
-                    remote_dedup = (
-                        row.reply_target is not None
-                        and row.reply_target.kind == ReplyKind.FEISHU_CARD
-                        and isinstance(
-                            self._deps.feishu_transport, IdempotentCardTransport
-                        )
-                    )
-                    failure = classify_outbox_failure(
-                        exc, attempts=row.attempts + 1, remote_dedup=remote_dedup
-                    )
-                    await self._deps.ledger.mark_outbox_attempt_failed(
-                        row.outbox_id,
-                        failure.detail,
-                        claim=claim,
-                        terminal=failure.terminal,
-                    )
-                    if failure.terminal:
-                        logger.error(
-                            "Outbox row %s reached terminal failed state: %s",
-                            row.outbox_id,
-                            failure.detail,
-                        )
-                    else:
-                        logger.warning(
-                            "Outbox drain deferred %s: %s",
-                            row.outbox_id,
-                            failure.detail,
-                        )
+                    await self._record_outbox_drain_failure(row, exc, claim)
                     continue
                 except BaseException:
                     await asyncio.shield(
@@ -2792,8 +2762,6 @@ class NikaScheduler:
         for child, parent in pending:
             self._track_async_watcher(parent, child)
 
-
-
     async def _recover_wish_followups(self) -> None:
         pending = await self._deps.ledger.list_unfollowed_done_wish_tasks()
         for settled in pending:
@@ -2854,9 +2822,7 @@ class NikaScheduler:
         """One-click atomic resume for the latest INTERRUPTED task."""
         thread = await self._deps.ledger.get_thread(thread_key)
         source = (
-            thread.source
-            if thread is not None
-            else thread_key.split(":", 1)[0]
+            thread.source if thread is not None else thread_key.split(":", 1)[0]
         )
         task = await self._deps.ledger.resume_interrupted_task(
             thread_key, note=note, source=source
@@ -3243,18 +3209,20 @@ class NikaScheduler:
             if native_req is not None
             else scope
         )
-        result, created, duplicate = (
-            await self._deps.ledger.decide_approval_task(
-                thread_key=action.thread_key,
-                approval_task_id=task.task_id,
-                latch_event_id=self._decide_latch(ctx),
-                action="decide",
-                decision=action.decision.lower(),
-                source=action.source,
-                caller_event_id=self._caller_key(action),
-                prompt=f"[Decision from {action.source}: {ctx.note}]",
-                granted_scope=granted_scope,
-            )
+        (
+            result,
+            created,
+            duplicate,
+        ) = await self._deps.ledger.decide_approval_task(
+            thread_key=action.thread_key,
+            approval_task_id=task.task_id,
+            latch_event_id=self._decide_latch(ctx),
+            action="decide",
+            decision=action.decision.lower(),
+            source=action.source,
+            caller_event_id=self._caller_key(action),
+            prompt=f"[Decision from {action.source}: {ctx.note}]",
+            granted_scope=granted_scope,
         )
         if not result.get("ok"):
             return result
@@ -3264,9 +3232,7 @@ class NikaScheduler:
             return result
         assert created is not None
         if scope:
-            self._deps.runtime.grant_approval(
-                created.session_id, scope, uses=1
-            )
+            self._deps.runtime.grant_approval(created.session_id, scope, uses=1)
             self._deps.runtime.bind_task_grant(created.session_id, scope)
         if self.watch_runner is not None:
             await self.watch_runner.notify_human_decision(
@@ -3358,9 +3324,7 @@ class NikaScheduler:
         assert active is not None
         decision = action.decision.lower()
         default_note = (
-            "已批准，继续执行"
-            if decision == "approve"
-            else "已拒绝，停止执行"
+            "已批准，继续执行" if decision == "approve" else "已拒绝，停止执行"
         )
         note = action.text or default_note
         ctx = DecisionContext(task=active, action=action, note=note)
@@ -3377,20 +3341,22 @@ class NikaScheduler:
         from .watch_guard import invalidate_watch_cache
 
         scope = ApprovalScope.PLAN_APPROVAL.value
-        result, created, duplicate = (
-            await self._deps.ledger.decide_approval_task(
-                thread_key=ctx.action.thread_key,
-                approval_task_id=ctx.task.task_id,
-                latch_event_id=self._decide_latch(ctx),
-                action="decide",
-                decision="approve",
-                source=ctx.action.source,
-                caller_event_id=self._caller_key(ctx.action),
-                prompt=f"[Decision from {ctx.action.source}: {ctx.note}]",
-                granted_scope=scope,
-                plan_json=ctx.task.plan_json,
-                switch_normal=True,
-            )
+        (
+            result,
+            created,
+            duplicate,
+        ) = await self._deps.ledger.decide_approval_task(
+            thread_key=ctx.action.thread_key,
+            approval_task_id=ctx.task.task_id,
+            latch_event_id=self._decide_latch(ctx),
+            action="decide",
+            decision="approve",
+            source=ctx.action.source,
+            caller_event_id=self._caller_key(ctx.action),
+            prompt=f"[Decision from {ctx.action.source}: {ctx.note}]",
+            granted_scope=scope,
+            plan_json=ctx.task.plan_json,
+            switch_normal=True,
         )
         if not result.get("ok"):
             return result
@@ -3399,9 +3365,7 @@ class NikaScheduler:
                 return {**result, "duplicate": True}
             return result
         assert created is not None
-        self._deps.runtime.grant_approval(
-            created.session_id, scope, uses=1
-        )
+        self._deps.runtime.grant_approval(created.session_id, scope, uses=1)
         self._deps.runtime.bind_task_grant(created.session_id, scope)
         invalidate_plan_cache()
         invalidate_watch_cache()
@@ -3430,17 +3394,19 @@ class NikaScheduler:
                 "action": "decide",
                 "error": "revision_note_required",
             }
-        result, created, duplicate = (
-            await self._deps.ledger.decide_approval_task(
-                thread_key=ctx.action.thread_key,
-                approval_task_id=ctx.task.task_id,
-                latch_event_id=self._decide_latch(ctx),
-                action="decide",
-                decision="revise",
-                source=ctx.action.source,
-                caller_event_id=self._caller_key(ctx.action),
-                prompt=f"[Plan revision requested: {note}]",
-            )
+        (
+            result,
+            created,
+            duplicate,
+        ) = await self._deps.ledger.decide_approval_task(
+            thread_key=ctx.action.thread_key,
+            approval_task_id=ctx.task.task_id,
+            latch_event_id=self._decide_latch(ctx),
+            action="decide",
+            decision="revise",
+            source=ctx.action.source,
+            caller_event_id=self._caller_key(ctx.action),
+            prompt=f"[Plan revision requested: {note}]",
         )
         if not result.get("ok"):
             return result
@@ -3473,9 +3439,7 @@ class NikaScheduler:
             action.thread_key, "main"
         )
         if active is None:
-            active = await self._deps.ledger.get_active_task(
-                action.thread_key
-            )
+            active = await self._deps.ledger.get_active_task(action.thread_key)
         if active is not None:
             self._deps.runtime.release_session_state(active.session_id)
             record_task_plan_taint(active.task_id, mode == "plan")
@@ -3604,9 +3568,7 @@ class NikaScheduler:
         return res
 
     async def _control_resume(self, action: ControlAction) -> dict[str, Any]:
-        tid = await self.resume_interrupted(
-            action.thread_key, note=action.text
-        )
+        tid = await self.resume_interrupted(action.thread_key, note=action.text)
         if tid is None:
             await self._emit_state_sync(
                 thread_key=action.thread_key,
@@ -3764,9 +3726,7 @@ class NikaScheduler:
     ) -> bool:
         tagged = f"{USER_STEER_PREFIX}\n{queued.prompt}"
         input_id = f"queue_steer:{queued.task_id}"
-        if await self._loop.steer(
-            active.session_id, tagged, input_id=input_id
-        ):
+        if await self._loop.steer(active.session_id, tagged, input_id=input_id):
             return True
         if await self._await_loop_activation_steer(active, tagged, input_id):
             return True
@@ -4029,7 +3989,9 @@ class NikaScheduler:
         """Cancel and await all background runners during shutdown."""
         if self._search_index_task is not None:
             self._search_index_task.cancel()
-            await asyncio.gather(self._search_index_task, return_exceptions=True)
+            await asyncio.gather(
+                self._search_index_task, return_exceptions=True
+            )
             self._search_index_task = None
         if self._outbox_retry_task is not None:
             self._outbox_retry_task.cancel()
@@ -4039,9 +4001,7 @@ class NikaScheduler:
             self._outbox_retry_task = None
         if self._wake_retry_task is not None:
             self._wake_retry_task.cancel()
-            await asyncio.gather(
-                self._wake_retry_task, return_exceptions=True
-            )
+            await asyncio.gather(self._wake_retry_task, return_exceptions=True)
             self._wake_retry_task = None
         await self._btw_runner.close()
         await self._runs.close()
