@@ -900,6 +900,12 @@ async def _run_cdp_suite() -> None:
             ) is False
 
             # ---------------- P22: 600 text_delta zero divider DOM / extra layout
+            # Close earlier leader/probe tabs so background SSE fanout and other
+            # tabs' rendering cannot perturb the paired layout measurements.
+            for aux in (tab2, tab3):
+                await cdp.call(
+                    "Target.closeTarget", {"targetId": aux.target_id}
+                )
             perf_turns = (await _ctl(
                 port, {"op": "seed_turns", "tk": "web:perf31", "count": 6}
             ))["turns"]
@@ -914,20 +920,124 @@ async def _run_cdp_suite() -> None:
                     "seq": perf_turns[2]["last_seq"],
                 },
             )
+            await _ctl(
+                port,
+                {
+                    "op": "seed_turns",
+                    "tk": "web:perfcontrol",
+                    "count": 6,
+                },
+            )
+            await _ctl(
+                port,
+                {
+                    "op": "mark_read",
+                    "tk": "web:perfcontrol",
+                    "seq": 10**9,
+                },
+            )
 
-            async def run_burst(tk_hash: str, eid: str) -> tuple[float, int]:
-                tk = urllib.parse.unquote(tk_hash)
-                tab = await _open_tab(cdp, base + "#" + tk_hash)
-                if tk == "web%3Aperf31":
-                    await tab.wait_for(
+            perf_tab = await _open_tab(cdp, base + "#web%3Aperfbase")
+            await perf_tab.call("Page.bringToFront")
+            await perf_tab.call("Performance.enable")
+            await perf_tab.eval(
+                """(async () => {
+                  const { UnreadController } = await import('/static/unread.js');
+                  if (!UnreadController.prototype.__cdpWrapped) {
+                    UnreadController.prototype.__cdpWrapped = true;
+                    const origSync = UnreadController.prototype.syncDivider;
+                    const origLive = UnreadController.prototype.onLiveEvent;
+                    window.__syncDuringDelta = 0;
+                    UnreadController.prototype.syncDivider = function(...a) {
+                      if (window.__inDelta) window.__syncDuringDelta++;
+                      return origSync.apply(this, a);
+                    };
+                    UnreadController.prototype.onLiveEvent = function(tk, ev, feed) {
+                      if (ev && ev.kind === 'text_delta') {
+                        window.__inDelta = true;
+                        try { return origLive.call(this, tk, ev, feed); }
+                        finally { window.__inDelta = false; }
+                      }
+                      return origLive.call(this, tk, ev, feed);
+                    };
+                  }
+                  window.__forceLayoutProbe = false;
+                  return true;
+                })()"""
+            )
+
+            def _metric(metrics: list[dict[str, Any]], name: str) -> float:
+                return next(
+                    (m["value"] for m in metrics if m["name"] == name),
+                    0.0,
+                )
+
+            async def _settle_frames(ms: int = 50) -> None:
+                await perf_tab.eval(
+                    "new Promise(r => requestAnimationFrame("
+                    f"() => requestAnimationFrame(() => setTimeout(r, {ms}))))"
+                )
+
+            async def run_burst(
+                tk: str, eid: str, *, force_layout: bool = False
+            ) -> tuple[float, int]:
+                await perf_tab.eval(
+                    f"location.hash = {('#' + urllib.parse.quote(tk, safe=''))!r}"
+                )
+                await perf_tab.wait_for(
+                    "document.querySelectorAll('#feed .turn').length >= 6",
+                    desc=f"{tk} seeded turns rendered",
+                )
+                if tk == "web:perf31":
+                    await perf_tab.wait_for(
                         "Boolean(document.querySelector('.unread-divider'))",
                         desc="perf31 divider shown",
                     )
-                await tab.eval(
+                # Warm up streaming markdown pipeline and font caches so both
+                # paired runs start from the same steady rendering state.
+                warm = await _ctl(
+                    port,
+                    {"op": "new_task", "tk": tk, "event_id": eid + "_warm"},
+                )
+                await perf_tab.wait_for(
+                    f"Boolean(document.querySelector('.turn[data-task-id="
+                    f"\"{warm['task_id']}\"]'))",
+                    desc="warmup turn created",
+                )
+                await _ctl(
+                    port,
+                    {
+                        "op": "emit_burst",
+                        "tk": tk,
+                        "task_id": warm["task_id"],
+                        "session_id": warm["session_id"],
+                        "count": 50,
+                    },
+                )
+                await perf_tab.wait_for(
+                    f"document.querySelector('.turn[data-task-id="
+                    f"\"{warm['task_id']}\"]').textContent.length >= 300",
+                    desc="warmup burst rendered",
+                )
+                await perf_tab.eval(
+                    "document.fonts && document.fonts.ready ? document.fonts.ready : null"
+                )
+                await _settle_frames(80)
+
+                task_info = await _ctl(
+                    port, {"op": "new_task", "tk": tk, "event_id": eid}
+                )
+                await perf_tab.wait_for(
+                    f"Boolean(document.querySelector('.turn[data-task-id="
+                    f"\"{task_info['task_id']}\"]'))",
+                    desc="streaming turn created",
+                )
+                await perf_tab.eval(
                     """(() => {
                       const feed = document.getElementById('feed');
                       feed.dispatchEvent(new WheelEvent('wheel', { deltaY: -200 }));
-                      feed.scrollTop = Math.max(0, feed.scrollTop - 120);
+                      feed.scrollTop = 0;
+                      window.__dividerObserver?.disconnect();
                       window.__dividerMutations = 0;
                       const mo = new MutationObserver((list) => {
                         for (const m of list) {
@@ -939,59 +1049,40 @@ async def _run_cdp_suite() -> None:
                         }
                       });
                       mo.observe(feed, { childList: true, subtree: true, attributes: true });
-                      return true;
-                    })()"""
-                )
-                await tab.eval(
-                    """(async () => {
-                      const { UnreadController } = await import('/static/unread.js');
-                      if (!UnreadController.prototype.__cdpWrapped) {
-                        UnreadController.prototype.__cdpWrapped = true;
-                        const origSync = UnreadController.prototype.syncDivider;
-                        const origLive = UnreadController.prototype.onLiveEvent;
-                        window.__syncDuringDelta = 0;
-                        UnreadController.prototype.syncDivider = function(...a) {
-                          if (window.__inDelta) window.__syncDuringDelta++;
-                          return origSync.apply(this, a);
-                        };
-                        UnreadController.prototype.onLiveEvent = function(tk, ev, feed) {
-                          if (ev && ev.kind === 'text_delta') {
-                            window.__inDelta = true;
-                            try { return origLive.call(this, tk, ev, feed); }
-                            finally { window.__inDelta = false; }
-                          }
-                          return origLive.call(this, tk, ev, feed);
-                        };
-                      }
+                      window.__dividerObserver = mo;
                       window.__syncDuringDelta = 0;
                       return true;
                     })()"""
                 )
-                await tab.call("Performance.enable")
-
-                def _metric(metrics: list[dict[str, Any]], name: str) -> float:
-                    return next(
-                        (m["value"] for m in metrics if m["name"] == name),
-                        0.0,
-                    )
-
-                task_info = await _ctl(
-                    port, {"op": "new_task", "tk": tk, "event_id": eid}
+                # Emit one pre-measurement delta while scrolled up so the
+                # floating scroll-pill reaches its steady visible state before
+                # the measurement window starts (identical across all runs).
+                await _ctl(
+                    port,
+                    {
+                        "op": "emit",
+                        "tk": tk,
+                        "task_id": task_info["task_id"],
+                        "session_id": task_info["session_id"],
+                        "kind": "text_delta",
+                        "payload": {"delta": "token ", "step": 1},
+                    },
                 )
-                await tab.wait_for(
-                    f"Boolean(document.querySelector('.turn[data-task-id="
-                    f"\"{task_info['task_id']}\"]'))",
-                    desc="streaming turn created",
+                await perf_tab.wait_for(
+                    f"document.querySelector('.turn[data-task-id="
+                    f"\"{task_info['task_id']}\"]').textContent.length >= 6",
+                    desc="pre-measurement delta rendered",
                 )
-                await tab.eval(
-                    "new Promise(r => requestAnimationFrame("
-                    "() => requestAnimationFrame(() => setTimeout(r, 50))))"
+                await _settle_frames(80)
+                reads_before = await perf_tab.eval("window.__readPosts.length")
+                await perf_tab.eval(
+                    f"window.__forceLayoutProbe = {'true' if force_layout else 'false'}"
                 )
-                await tab.eval("window.__dividerMutations = 0")
-                m1 = (await tab.call("Performance.getMetrics"))["metrics"]
+                m1 = (await perf_tab.call("Performance.getMetrics"))["metrics"]
                 layout1 = _metric(m1, "LayoutCount")
-                # Pace 600 deltas in 12 rAF-aligned batches so TCP packet
-                # segmentation cannot skew the two runs' Blink frame counts.
+                # Real SSE bursts (600 text_delta events total) paced in 12
+                # frame-aligned chunks of 50 so TCP segmentation cannot skew
+                # the two runs' frame counts; identical input for every run.
                 for batch in range(1, 13):
                     await _ctl(
                         port,
@@ -1003,52 +1094,64 @@ async def _run_cdp_suite() -> None:
                             "count": 50,
                         },
                     )
-                    await tab.wait_for(
+                    await perf_tab.wait_for(
                         f"(() => {{"
                         f"  const el = document.querySelector('.turn[data-task-id="
                         f"\"{task_info['task_id']}\"]');"
-                        f"  return el && el.textContent.length >= {batch * 50 * 6};"
+                        f"  return el && el.textContent.length >= {6 + batch * 50 * 6};"
                         f"}})()",
                         timeout_sec=15,
                         desc=f"batch {batch}/12 text_delta rendered",
                     )
-                    await tab.eval(
+                    await perf_tab.eval(
                         "new Promise(r => requestAnimationFrame("
                         "() => requestAnimationFrame(() => r())))"
                     )
-                await tab.eval(
-                    "new Promise(r => requestAnimationFrame("
-                    "() => requestAnimationFrame(() => setTimeout(r, 50))))"
-                )
-                m2 = (await tab.call("Performance.getMetrics"))["metrics"]
+                    if force_layout:
+                        await perf_tab.eval(
+                            "(() => { const f = document.getElementById('feed');"
+                            f" f.style.paddingRight = '{batch % 2}px';"
+                            " return f.offsetHeight; })()"
+                        )
+                await _settle_frames(80)
+                m2 = (await perf_tab.call("Performance.getMetrics"))["metrics"]
                 layout2 = _metric(m2, "LayoutCount")
-                div_mut = await tab.eval("window.__dividerMutations")
-                sync_during = await tab.eval("window.__syncDuringDelta")
+                await perf_tab.eval("window.__forceLayoutProbe = false")
+                div_mut = await perf_tab.eval("window.__dividerMutations")
+                sync_during = await perf_tab.eval("window.__syncDuringDelta")
                 assert sync_during == 0, (tk, sync_during)
-                read_cnt = await tab.eval(
-                    "window.__readPosts.filter("
-                    f"p => p.url.includes('{tk.split('%3A')[-1]}')).length"
-                )
-                assert read_cnt == 0, (tk, read_cnt)
-                await cdp.call(
-                    "Target.closeTarget", {"targetId": tab.target_id}
+                reads_after = await perf_tab.eval("window.__readPosts.length")
+                assert reads_after == reads_before, (
+                    tk,
+                    reads_after - reads_before,
                 )
                 return layout2 - layout1, div_mut
 
-            base_layouts, _ = await run_burst(
-                "web%3Aperfbase", "web:perf_base_1"
-            )
+            base_layouts, _ = await run_burst("web:perfbase", "web:perf_base_1")
             unread_layouts, unread_mut = await run_burst(
-                "web%3Aperf31", "web:perf_stream_1"
+                "web:perf31", "web:perf_stream_1"
+            )
+            control_layouts, _ = await run_burst(
+                "web:perfcontrol", "web:perf_control_1", force_layout=True
+            )
+            await cdp.call(
+                "Target.closeTarget", {"targetId": perf_tab.target_id}
             )
             assert unread_mut == 0, unread_mut
+            # Sensitivity control: injected per-mutation reflows must register
+            # strictly more layouts than the identical no-divider baseline.
+            assert control_layouts > base_layouts, (
+                base_layouts,
+                control_layouts,
+            )
             # Unread hot path must add zero extra Blink layouts vs no-divider baseline.
             assert unread_layouts <= base_layouts, (
-                base_layouts, unread_layouts,
+                base_layouts,
+                unread_layouts,
             )
             print(
                 f"P22 layouts: unread={unread_layouts} base={base_layouts} "
-                f"divider_mutations={unread_mut}"
+                f"control={control_layouts} divider_mutations={unread_mut}"
             )
             # P23 R1 regressions: return-to-pinned keeps unread divider,
             # blocked final stays settled (no red approval badge).
