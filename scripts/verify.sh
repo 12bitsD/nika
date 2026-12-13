@@ -34,6 +34,11 @@ if command -v bits >/dev/null 2>&1 || [[ -n "${BITS_BIN:-}" ]]; then
   echo "==> note: bits detected; architectural style lint is optional (not gating)"
 fi
 
+if ! command -v rg >/dev/null 2>&1; then
+  echo "error: ripgrep (rg) executable not found on PATH; install ripgrep" >&2
+  exit 1
+fi
+
 echo "==> [4/4] pytest"
 "$VENV_BIN/python" -m pytest -q "$@"
 

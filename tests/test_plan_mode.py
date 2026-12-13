@@ -44,7 +44,12 @@ from nika.pocket import PocketRpcClient, register_pocket_tools
 from nika.schedules import register_schedule_tools
 from nika.tools import NikaToolRuntime
 from nika.workspace import WorkspaceMount, register_workspace_tools
-from tests.support import LedgerStore, build_ledger_store, init_git_repo
+from tests.support import (
+    LedgerStore,
+    build_ledger_store,
+    init_git_repo,
+    require_rg,
+)
 from tests.support import integration_stack as _integration_stack
 
 # ===========================================================================
@@ -273,6 +278,7 @@ async def _call(scoped: Any, name: str, args: dict[str, Any], session_id: str) -
 
 
 async def test_plan_mode_bypass_matrix_blocks_all_mutations(tmp_path: Path) -> None:
+    require_rg()
     ws = tmp_path / "ws"
     init_git_repo(ws, {"README.md": "hello world\nfoo bar\n", "f.txt": "a\n"})
     storage = build_ledger_store(tmp_path / "plan.db")
@@ -897,6 +903,7 @@ def test_p4_nul_tail_follow_du_files0_file_f_denied() -> None:
 async def test_p4_env_and_repo_config_rce_neutralized(tmp_path: Path) -> None:
     """BLOCKER: hostile RIPGREP_CONFIG_PATH, GIT_CONFIG_PARAMETERS / COUNT env,
     and repo .git/config core.fsmonitor must never execute commands in plan bash."""
+    require_rg()
     import asyncio
 
     from nika.workspace import _BashLimit

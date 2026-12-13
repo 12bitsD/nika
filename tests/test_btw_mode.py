@@ -69,6 +69,7 @@ from tests.support import (
     load_integration_packs,
     make_scheduler_deps,
     record_session_turn,
+    require_rg,
     wait_for_condition,
 )
 from tests.support import (
@@ -309,6 +310,7 @@ async def test_btw_readonly_tool_veto_matrix_dynamic_refiner(
     tmp_path: Path,
 ) -> None:
     """Adversarial #2 / INV-26-2: catalog + validate + execute + guard."""
+    require_rg()
     ws = tmp_path / "ws"
     init_git_repo(ws, {"a.txt": "hello foo\n"})
     storage = build_ledger_store(tmp_path / "btw2.db")
@@ -1386,6 +1388,7 @@ async def test_btw_minimal_plan_env_blocks_ripgrep_config_and_lazy_fetch(
     tmp_path: Path,
 ) -> None:
     """R3: strip RIPGREP_CONFIG_PATH and set GIT_NO_LAZY_FETCH=1."""
+    require_rg()
     from nika.workspace import _minimal_plan_env
 
     ws = tmp_path / "ws"
