@@ -289,8 +289,5 @@ export function bindConfigEvents(composer, palette, actions) {
     composer.mWsInput.blur?.();
     actions.focusWorkspace?.();
   });
-  composer.mWsInput.addEventListener('change', () => {
-    composer.setWorkspace(composer.mWsInput.value.trim());
-  });
   bindPaletteInput(palette, actions);
 }

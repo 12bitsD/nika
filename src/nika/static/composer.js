@@ -97,14 +97,14 @@ export class ComposerController {
     this.mSpecSel.value = role;
   }
 
-  setWorkspace(repo) {
+  setWorkspace(repo, { notify = true } = {}) {
     const next = repo || '';
     const changed = next !== this.workspace;
     this.workspace = next;
     writeText(STORAGE_KEYS.workspace, this.workspace);
     this.updateWsUi();
     this.mention?.onWorkspaceChange();
-    if (changed) {
+    if (changed && notify) {
       this.hooks.onWorkspaceChange?.(this.workspace);
     }
   }

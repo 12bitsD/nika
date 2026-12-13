@@ -7,7 +7,7 @@ import re
 import sqlite3
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -216,16 +216,9 @@ class WorkspaceApi:
         raw_ws = (thread.workspace or "").strip()
         tracker = self._tracker()
         acts = () if tracker is None else tracker.activities(tk)
-        eff = await asyncio.to_thread(
-            resolve_followed_root,
-            roots,
-            thread.workspace,
-            acts,
+        return await asyncio.to_thread(
+            _resolve_root_and_follow, roots, raw_ws, acts
         )
-        followed = not isinstance(eff, WorkspaceUnavailable) and (
-            not raw_ws or eff.display_name != raw_ws
-        )
-        return eff, followed
 
     async def _root(
         self, request: Request
@@ -623,6 +616,20 @@ class WorkspaceApi:
             )
         data = await self._git.log(eff, limit=limit, rel=rel)
         return _json({"available": True, **data})
+
+
+def _resolve_root_and_follow(
+    roots: Sequence[Path],
+    raw_ws: str,
+    activities: Sequence[Mapping[str, Any]],
+) -> tuple[EffectiveRoot | WorkspaceUnavailable, bool]:
+    eff = resolve_followed_root(roots, raw_ws, activities)
+    if isinstance(eff, WorkspaceUnavailable):
+        return eff, False
+    if not raw_ws:
+        return eff, True
+    explicit = resolve_effective_root(roots, raw_ws)
+    return eff, isinstance(explicit, WorkspaceUnavailable)
 
 
 def _read_touched_off_loop(

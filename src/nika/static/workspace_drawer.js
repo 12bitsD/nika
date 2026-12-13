@@ -78,6 +78,8 @@ export class WorkspaceDrawerController {
     this._previewMax = false;
     this._loadedKey = '';
     this._wsAvailable = null;
+    this._wsFollowed = false;
+    this._wsWorkspace = '';
     this._metaInflight = null;
     this._metaProbeTimer = null;
     this._metaFetchedAt = 0;
@@ -260,7 +262,7 @@ export class WorkspaceDrawerController {
     return true;
   }
 
-  _ensureMeta({ force = false } = {}) {
+  _ensureMeta({ force = false, reload = true } = {}) {
     if (!this.api?.meta) {
       return;
     }
@@ -276,24 +278,24 @@ export class WorkspaceDrawerController {
       return;
     }
     this._metaFetchedAt = now;
-    void this._refreshMeta({ force });
+    void this._refreshMeta({ force, reload });
   }
 
-  _refreshMeta({ force = false } = {}) {
-    if (!this.api?.meta) {
+  _refreshMeta({ force = false, reload = true } = {}) {
+    const tk = this.api?.threadKey || '';
+    if (!tk || !this.api?.meta) {
       return Promise.resolve(null);
     }
     if (this._metaInflight) {
       return this._metaInflight;
     }
-    const tk = this.api.threadKey || '';
     if (force) {
       this.api.invalidate?.();
     }
     const req = Promise.resolve(this.api.meta({ refresh: force }))
       .then((m) => {
         if (m && (this.api?.threadKey || '') === tk) {
-          this.applyWorkspaceMeta(m);
+          this.applyWorkspaceMeta(m, { reload });
         }
         return m;
       })
@@ -307,8 +309,12 @@ export class WorkspaceDrawerController {
     return req;
   }
 
+  _shouldProbeMeta() {
+    return this._wsAvailable !== true || Boolean(this._wsFollowed);
+  }
+
   _scheduleMetaProbe(delayMs = 300, { immediate = false } = {}) {
-    if (this._wsAvailable === true) {
+    if (!this._shouldProbeMeta()) {
       return;
     }
     if (this._metaProbeTimer) {
@@ -319,7 +325,7 @@ export class WorkspaceDrawerController {
     }
     this._metaProbeTimer = setTimeout(() => {
       this._metaProbeTimer = null;
-      if (this._wsAvailable !== true) {
+      if (this._shouldProbeMeta()) {
         this._metaFetchedAt = Date.now();
         void this._refreshMeta({ force: true });
       }
@@ -339,41 +345,33 @@ export class WorkspaceDrawerController {
     if (!m) {
       return;
     }
-    const was = this._wsAvailable;
-    const becameAvailable = !was && Boolean(m.available);
-    this._wsAvailable = Boolean(m.available);
-    if (m.available && m.followed) {
-      if (this.composer?.workspace) {
-        this.composer.setWorkspace?.('');
-      }
-      this.composer?.setFollowedWorkspace?.(m.workspace || '');
-    } else if (m.available && m.workspace) {
-      this.composer?.setFollowedWorkspace?.('');
-      if (this.composer && this.composer.workspace !== m.workspace) {
-        this.composer.setWorkspace?.(m.workspace);
-      }
-    } else if (!m.available) {
-      this.composer?.setFollowedWorkspace?.('');
-    }
+    const available = Boolean(m.available);
+    const nextWs = available ? String(m.workspace || '') : '';
+    const becameAvailable = !this._wsAvailable && available;
+    const rootChanged = available && nextWs !== this._wsWorkspace;
+    this._wsAvailable = available;
+    this._wsFollowed = available && Boolean(m.followed);
+    this._wsWorkspace = nextWs;
+    this.composer?.setFollowedWorkspace?.(this._wsFollowed ? nextWs : '');
     this._syncPreviewEmpty();
-    if (becameAvailable && reload) {
+    if (reload && (becameAvailable || rootChanged)) {
       this._loadedKey = '';
-      this._dirty.changes = true;
-      this._dirty.files = true;
-      this._dirty.preview = true;
-      if (this.isOpen()) {
-        if (this.activeTab === 'files') {
-          this._loadedKey = String(this.api?.threadKey || '');
-          void this.fileTree.loadRoot({ refresh: true }).then(() => {
-            this._syncActivityUi();
-          });
-        } else if (this.activeTab === 'changes') {
-          void this.changes.refresh({ force: true }).then(() => {
-            this._syncActivityUi();
-          });
-        }
+      if (!this.isOpen()) {
+        return;
       }
-      this._scheduleFlush(0);
+      if (this.activeTab === 'files') {
+        this._loadedKey = String(this.api?.threadKey || '');
+        void this.fileTree.loadRoot({ refresh: true }).then(() => {
+          this._syncActivityUi();
+        });
+      } else if (this.activeTab === 'changes') {
+        void this.changes.refresh({ force: true }).then(() => {
+          this._syncActivityUi();
+        });
+      } else if (this.activeTab === 'preview' && this.preview?.state) {
+        this._dirty.preview = true;
+        this._scheduleFlush(0);
+      }
     }
   }
 
@@ -629,9 +627,9 @@ export class WorkspaceDrawerController {
       this.preview.resume();
       this._ensureMeta();
     } else if (next === 'changes') {
-      this._wsAvailable = Boolean(this.changes.status?.available ?? this._wsAvailable);
+      this._ensureMeta({ reload: false });
       void this.changes.refresh().then(() => {
-        if (this.changes.status) {
+        if (this.changes.status && this._wsAvailable === null) {
           this._wsAvailable = this.changes.status.available !== false;
           this._syncPreviewEmpty();
         }
@@ -761,6 +759,8 @@ export class WorkspaceDrawerController {
     this._dirty = { changes: false, files: false, preview: false, paths: new Set() };
     this._loadedKey = '';
     this._wsAvailable = null;
+    this._wsFollowed = false;
+    this._wsWorkspace = '';
     this.fileTree.reset();
     this.changes.clear();
     this.codeViewer.clear();
@@ -771,6 +771,9 @@ export class WorkspaceDrawerController {
     this._syncActivityUi();
     const open = this.isWide() ? this.isDockedOpen() : this.isOverlayOpen();
     this._syncPreviewEmpty();
+    const tabLoadsSelf =
+      open && (this.activeTab === 'files' || this.activeTab === 'changes');
+    this._ensureMeta({ reload: !tabLoadsSelf });
     if (open && this.activeTab === 'changes') {
       void this.changes.refresh();
     } else if (open && this.activeTab === 'files') {
@@ -816,6 +819,8 @@ export class WorkspaceDrawerController {
     this.api?.setThread('');
     this._loadedKey = '';
     this._wsAvailable = null;
+    this._wsFollowed = false;
+    this._wsWorkspace = '';
     this.fileTree.reset();
     this.changes.clear();
     this.codeViewer.clear();
@@ -886,7 +891,7 @@ export class WorkspaceDrawerController {
     if (!refs.length && !wrote) {
       return;
     }
-    if (this._wsAvailable !== true) {
+    if (this._wsAvailable !== true || (this._wsFollowed && wrote)) {
       this._scheduleMetaProbe(300);
     }
     const mutating = wrote || refs.some((r) => r.op === 'bash');
@@ -926,7 +931,10 @@ export class WorkspaceDrawerController {
     this._cancelActivitySync();
     this._syncActivityUi();
     this.api?.invalidate();
-    if (this._wsAvailable !== true) {
+    if (
+      this._wsAvailable !== true ||
+      (this._wsFollowed && (this._dirty.changes || this._dirty.files))
+    ) {
       this._scheduleMetaProbe(0, { immediate: true });
     }
     if (
@@ -948,23 +956,24 @@ export class WorkspaceDrawerController {
     this.api?.invalidate();
     this._loadedKey = '';
     this._wsAvailable = null;
+    this._wsFollowed = false;
+    this._wsWorkspace = '';
     this._changeCount = 0;
     this._dirty = { changes: false, files: false, preview: false, paths: new Set() };
     this.fileTree.reset();
     this.changes.clear();
     this.codeViewer.clear();
-    if (this.isOpen()) {
-      if (this.activeTab === 'files') {
-        this._loadedKey = String(this.api?.threadKey || '');
-        void this.fileTree.loadRoot({ refresh: true }).then(() => {
-          this.applyWorkspaceMeta(this.fileTree.meta, { reload: false });
-          this._syncActivityUi();
-        });
-      } else if (this.activeTab === 'changes') {
+    if (this.isOpen() && this.activeTab === 'files') {
+      this._loadedKey = String(this.api?.threadKey || '');
+      void this.fileTree.loadRoot({ refresh: true }).then(() => {
+        this.applyWorkspaceMeta(this.fileTree.meta, { reload: false });
+        this._syncActivityUi();
+      });
+    } else {
+      if (this.isOpen() && this.activeTab === 'changes') {
         void this.changes.refresh({ force: true });
-      } else {
-        this._ensureMeta();
       }
+      this._ensureMeta({ force: true });
     }
   }
 

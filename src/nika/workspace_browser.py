@@ -795,12 +795,12 @@ def _score_workspace_dir(
 def _scan_workspace_dirs(
     anchor: Path,
     term: str,
-    seen: set[tuple[str, ...]],
     *,
     budget: int,
     max_depth: int,
 ) -> tuple[list[_WorkspaceHit], int, bool]:
     scored: list[_WorkspaceHit] = []
+    seen: set[tuple[str, ...]] = set()
     queue: deque[tuple[str, ...]] = deque([()])
     scanned = 0
     while queue and scanned < budget:
@@ -812,6 +812,8 @@ def _scan_workspace_dirs(
             continue
         scanned += 1
         for name in entries:
+            if name.lower() in _SEARCH_SKIP_DIRS:
+                continue
             parts = (*parent, name)
             if parts in seen:
                 continue
@@ -820,11 +822,7 @@ def _scan_workspace_dirs(
                 hit = _score_workspace_dir(anchor, parts, term)
                 if hit is not None:
                     scored.append(hit)
-            if (
-                term
-                and name.lower() not in _SEARCH_SKIP_DIRS
-                and len(parts) < max_depth
-            ):
+            if term and len(parts) < max_depth:
                 queue.append(parts)
     return scored, scanned, scanned >= budget and bool(queue)
 
@@ -848,18 +846,21 @@ def search_workspaces(
         }
     term = (query or "").strip().lower()[:200]
     scored: list[_WorkspaceHit] = []
-    seen: set[tuple[str, ...]] = set()
     remaining = scan_limit
     truncated = False
+    per_root = max(120, scan_limit // len(roots))
     for anchor in roots:
+        if remaining <= 0:
+            truncated = True
+            break
+        budget = min(remaining, per_root)
         hits, used, hit_limit = _scan_workspace_dirs(
-            anchor, term, seen, budget=remaining, max_depth=max_depth
+            anchor, term, budget=budget, max_depth=max_depth
         )
         scored.extend(hits)
         remaining -= used
         if hit_limit:
             truncated = True
-            break
     scored.sort(key=lambda item: item[0])
     if len(scored) > limit:
         truncated = True

@@ -123,19 +123,16 @@ export class SlashCommandRouter {
       }
       return;
     }
-    if (arg === 'auto' || arg === 'follow') {
-      void this.hooks.bindWorkspace?.('');
-      this.hooks.notify('ws → 自动跟随');
-      return;
-    }
     if (!this.hooks.tryBindWorkspace) {
       this.hooks.openPalette?.('workspace', { query: arg });
       return;
     }
     Promise.resolve(this.hooks.tryBindWorkspace(arg))
-      .then((bound) => {
-        if (bound) {
-          this.hooks.notify('ws → ' + arg);
+      .then((res) => {
+        if (res?.ok) {
+          this.hooks.notify(
+            res.followed ? 'ws → 自动跟随' : 'ws → ' + (res.workspace || arg),
+          );
         } else {
           this.hooks.openPalette?.('workspace', { query: arg });
         }

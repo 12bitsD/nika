@@ -1775,3 +1775,55 @@ async def test_put_workspace_bind_clear_and_reject_escape(
         assert cleared["reason"] == "workspace_not_set"
         th = await ledger.get_thread("web:bind")
         assert th is not None and not th.workspace
+
+
+async def test_put_workspace_absolute_and_anchor_root_not_marked_followed(
+    tmp_path: Path,
+) -> None:
+    anchor = tmp_path / "repos"
+    repo = anchor / "demo"
+    repo.mkdir(parents=True)
+    (repo / "a.py").write_text("x = 1\n")
+    async with _ws_env(tmp_path, roots=(anchor,)) as (_, authed, ledger, _):
+        r = await authed.put(
+            "/api/threads/web:abs/workspace",
+            json={"workspace": str(repo)},
+        )
+        assert r.status_code == 200
+        meta = r.json()
+        assert meta["available"] is True
+        assert meta["workspace"] == "demo"
+        assert meta["followed"] is False
+
+        await ledger.set_thread_workspace("web:anchor", str(anchor))
+        m_anchor = (
+            await authed.get("/api/threads/web:anchor/workspace")
+        ).json()
+        assert m_anchor["available"] is True
+        assert m_anchor["followed"] is False
+
+
+async def test_search_workspaces_multi_root_same_name_and_skip_dirs(
+    tmp_path: Path,
+) -> None:
+    root_a = tmp_path / "root_a"
+    root_b = tmp_path / "root_b"
+    (root_a / "demo" / "node_modules").mkdir(parents=True)
+    (root_a / "demo" / "dist").mkdir()
+    (root_a / "demo" / "package.json").write_text("{}\n")
+    (root_b / "demo").mkdir(parents=True)
+    (root_b / "demo" / "pyproject.toml").write_text("[project]\n")
+
+    async with _ws_env(
+        tmp_path, roots=(root_a, root_b)
+    ) as (_, authed, _, _):
+        r = await authed.get("/api/workspaces/search?q=demo")
+        assert r.status_code == 200
+        paths = [it["path"] for it in r.json()["results"]]
+        assert paths.count("demo") == 2
+        assert not any("node_modules" in p or "dist" in p for p in paths)
+
+        r_nm = await authed.get("/api/workspaces/search?q=node_modules")
+        assert r_nm.json()["results"] == []
+        r_dist = await authed.get("/api/workspaces/search?q=dist")
+        assert r_dist.json()["results"] == []
