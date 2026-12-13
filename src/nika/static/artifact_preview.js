@@ -144,10 +144,13 @@ export function buildPopoutShellHtml({
   title = 'Nika Preview',
 } = {}) {
   const sandbox = allowScripts ? 'allow-scripts' : '';
+  const outerCsp = allowScripts
+    ? POPOUT_CSP
+    : POPOUT_CSP.replace("script-src 'unsafe-inline'; ", '');
   return (
     '<!doctype html><html><head>' +
     '<meta http-equiv="Content-Security-Policy" content="' +
-    escapeAttr(POPOUT_CSP) +
+    escapeAttr(outerCsp) +
     '"><meta name="referrer" content="no-referrer">' +
     '<meta charset="utf-8"><title>' +
     escapeText(title || 'Nika Preview') +
@@ -1319,7 +1322,7 @@ export class ArtifactPreviewController {
     return 'data:' + mime + ';base64,' + b64;
   }
 
-  async openPopoutPath(path) {
+  async openPopoutPath(path, { allowScripts = false } = {}) {
     const clean = String(path || '').trim();
     if (!clean || typeof this.api?.fetchRaw !== 'function') {
       return;
@@ -1353,10 +1356,9 @@ export class ArtifactPreviewController {
     }
     text = String(res.text ?? '');
     let inner = '';
-    let allowScripts = false;
+    const scriptsOn = kind === 'html' && Boolean(allowScripts);
     if (kind === 'html') {
-      allowScripts = true;
-      inner = buildSandboxedHtml(text, { allowScripts: true });
+      inner = buildSandboxedHtml(text, { allowScripts: scriptsOn });
     } else if (kind === 'svg' && !hasXmlEntity(text)) {
       inner = buildSandboxedHtml(
         '<body style="margin:0;display:grid;place-items:center;min-height:100vh">' +
@@ -1380,7 +1382,7 @@ export class ArtifactPreviewController {
         { allowScripts: false },
       );
     }
-    this._openPopoutWindow(inner, allowScripts, clean.split('/').pop() || clean);
+    this._openPopoutWindow(inner, scriptsOn, clean.split('/').pop() || clean);
   }
 
   _openPopoutWindow(inner, allowScripts, title) {
