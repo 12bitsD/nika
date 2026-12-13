@@ -20,13 +20,14 @@ import logging
 import re
 import subprocess
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from nextloop import (
     CandidateRequest,
+    Event,
     EventStore,
     EventType,
     FinishReason,
@@ -36,7 +37,7 @@ from nextloop import (
 )
 
 from .config import DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS
-from .db import NikaLedger
+from .db import DreamingSessionRef, NikaLedger
 from .memory_store import (
     CANONICAL_DOMAINS,
     VALID_KINDS,
@@ -294,6 +295,24 @@ def should_run_catchup(
     return (now - parsed) >= timedelta(hours=max_age_hours)
 
 
+def _tool_trace_lines(events: Sequence[Event]) -> list[str]:
+    lines: list[str] = []
+    for ev in events:
+        if ev.event_type != EventType.TOOL_RESULT:
+            continue
+        raw_msg = ev.payload.get("message")
+        if isinstance(raw_msg, Mapping):
+            tool_name = str(
+                raw_msg.get("name") or ev.payload.get("name") or "tool"
+            )
+            raw = str(raw_msg.get("content", ""))[:_TOOL_TRACE_CONTENT_CAP]
+        else:
+            tool_name = str(ev.payload.get("name", "tool"))
+            raw = str(ev.payload.get("content", ""))[:_TOOL_TRACE_CONTENT_CAP]
+        lines.append(format_untrusted_trace_block(f"tool:{tool_name}", raw))
+    return lines
+
+
 async def export_session_trace_for_dreaming(
     store: EventStore, session_id: str
 ) -> str:
@@ -301,24 +320,9 @@ async def export_session_trace_for_dreaming(
     events = await store.load_surface(session_id)
     lines: list[str] = []
     for _, _, role, content in iter_surface_messages(events):
-        if role == "user":
-            lines.append(f"USER: {content.strip()}")
-        else:
-            lines.append(f"AGENT: {content.strip()}")
-    for ev in events:
-        if ev.event_type == EventType.TOOL_RESULT:
-            raw_msg = ev.payload.get("message")
-            if isinstance(raw_msg, Mapping):
-                tool_name = str(
-                    raw_msg.get("name") or ev.payload.get("name") or "tool"
-                )
-                raw = str(raw_msg.get("content", ""))[:_TOOL_TRACE_CONTENT_CAP]
-            else:
-                tool_name = str(ev.payload.get("name", "tool"))
-                raw = str(ev.payload.get("content", ""))[
-                    :_TOOL_TRACE_CONTENT_CAP
-                ]
-            lines.append(format_untrusted_trace_block(f"tool:{tool_name}", raw))
+        prefix = "USER" if role == "user" else "AGENT"
+        lines.append(f"{prefix}: {content.strip()}")
+    lines.extend(_tool_trace_lines(events))
     return "\n".join(lines)
 
 
@@ -713,6 +717,76 @@ def make_model_analyzer(
     return _analyze
 
 
+SESSION_EXTRACTOR_ADDENDUM = """
+Additional per-session output contract:
+- Include a non-empty "summary" (one concise Chinese sentence of what was digested).
+- Project decisions, environment troubleshooting, and course material indexes
+  belong in Wiki originals, NOT preferences: emit "wiki_candidates": [
+    {"repo": "<configured_repo>", "rel_path": "inbox/<slug>.md",
+     "content": "---\\ntitle: ...\\nstate: draft\\n---\\n## Agent Context\\n...\\n\\n## Sources\\n- session",
+     "message": "dream: distill draft"}] and keep at most a one-line pointer
+  atom (kind="fact", text="<topic>详见 wiki:<repo>:inbox/<slug>.md").
+- For each preference atom, include "evidence": "<verbatim quote from a USER: line>".
+- Watch wake progress, CI status, and transient polling are NOT durable memory.
+"""
+
+
+def _attach_atom_evidence(
+    data: Mapping[str, Any], atoms: Sequence[CandidateAtom]
+) -> tuple[CandidateAtom, ...]:
+    raw = data.get("atoms")
+    if not isinstance(raw, list):
+        return tuple(atoms)
+    out: list[CandidateAtom] = []
+    for idx, atom in enumerate(atoms):
+        item = raw[idx] if idx < len(raw) else None
+        quote = (
+            str(item.get("evidence") or "").strip()
+            if isinstance(item, Mapping)
+            else ""
+        )
+        out.append(replace(atom, source=quote))
+    return tuple(out)
+
+
+def make_session_analyzer(
+    provider: ModelProvider,
+    *,
+    max_tokens: int = DEFAULT_DREAMING_MAX_TOKENS,
+    trusted_owner: bool = True,
+) -> Callable[[str], Awaitable[DreamingProposal]]:
+    """Stage-1 analyzer for SessionDreamingEngine with Wiki draft backflow."""
+    sys_prompt = EXTRACTOR_PROMPT_V4.replace(
+        "{domains}", ", ".join(CANONICAL_DOMAINS)
+    ) + SESSION_EXTRACTOR_ADDENDUM
+
+    async def _analyze(trace_bundle: str) -> DreamingProposal:
+        slimmed = slim_trace(trace_bundle)
+        if not slimmed or not slimmed.strip():
+            return DreamingProposal()
+        data = await complete_json_with_retry(
+            provider,
+            sys_prompt,
+            slimmed,
+            session_id="dreaming-session-extract",
+            max_tokens=max_tokens,
+        )
+        proposal = _parse_proposal(data)
+        if proposal.atoms:
+            proposal = replace(
+                proposal,
+                atoms=_attach_atom_evidence(data, proposal.atoms),
+            )
+        filtered, _rejected = filter_extracted_proposal(
+            proposal, slimmed, trusted_owner=trusted_owner
+        )
+        return filtered
+
+    _analyze.provider = provider  # type: ignore[attr-defined]
+    _analyze.max_tokens = max_tokens  # type: ignore[attr-defined]
+    return _analyze
+
+
 def _candidate_to_dict(cand: CandidateAtom) -> dict[str, str]:
     return {
         "candidate_id": cand.candidate_id,
@@ -731,6 +805,7 @@ async def consolidate_domain_candidates(
     *,
     provider: ModelProvider | None = None,
     max_tokens: int = DEFAULT_DREAMING_MAX_TOKENS,
+    preference_authorizer: Callable[[str], bool] | None = None,
 ) -> list[str]:
     """Run Stage-2 RMW per domain in small batches (<= 10 candidates)."""
     rejected: list[str] = []
@@ -769,7 +844,13 @@ async def consolidate_domain_candidates(
                 ops = [dict(op) for op in raw_ops if isinstance(op, Mapping)]
         else:
             ops = [{"op": "ADD", "candidate_id": c.candidate_id} for c in batch]
-        result = apply_ops(memory_dir, domain, ops, candidates=batch)
+        result = apply_ops(
+            memory_dir,
+            domain,
+            ops,
+            candidates=batch,
+            preference_authorizer=preference_authorizer,
+        )
         rejected.extend(result.rejected)
     return rejected
 
@@ -1274,6 +1355,9 @@ class DreamingEngine:
         proposal: DreamingProposal,
         digested: Sequence[str],
         now_iso: str,
+        *,
+        preference_authorizer: Callable[[str], bool] | None = None,
+        log_context: str = "",
     ) -> tuple[str, list[str]]:
         memory_dir = self._memory_dir
         memory_dir.mkdir(parents=True, exist_ok=True)
@@ -1293,6 +1377,7 @@ class DreamingEngine:
                     cands,
                     provider=self._consolidator_provider,
                     max_tokens=self._max_tokens,
+                    preference_authorizer=preference_authorizer,
                 )
             )
         skills_path = await asyncio.to_thread(
@@ -1311,10 +1396,12 @@ class DreamingEngine:
             log_path.read_text(encoding="utf-8") if log_path.is_file() else ""
         )
         summary = proposal.summary or f"digested {len(digested)} thread(s)"
+        ctx = f"{log_context.strip()} " if log_context.strip() else ""
         await asyncio.to_thread(
             atomic_write_text,
             log_path,
-            prior_log + f"- {now_iso} | threads={len(digested)} | {summary}\n",
+            prior_log
+            + f"- {now_iso} | threads={len(digested)} | {ctx}{summary}\n",
         )
         touched: list[Path] = [memory_dir / "MEMORY.md", log_path]
         for domain in by_domain:
@@ -1364,6 +1451,319 @@ class DreamingEngine:
             return DreamingRunResult(
                 digested_threads=keys,
                 memory_commit_sha=sha,
+                wiki_receipts=tuple(receipts),
+                rejected_items=tuple(rejected),
+            )
+
+
+DEFAULT_SESSION_CHUNK_CHARS = 12_000
+_TRACE_BLOCK_START_RE = re.compile(r"(?m)^(?=USER\b|AGENT:|<untrusted_data\b)")
+
+
+@dataclass(frozen=True)
+class AuthenticatedTurn:
+    """A user turn verified against an ingress_events.is_owner=1 record."""
+
+    input_id: str
+    turn: int
+    text: str
+
+
+@dataclass(frozen=True)
+class SessionTraceProvenance:
+    """One session's exported trace plus ledger-authenticated speaker turns."""
+
+    trace: str
+    owner_turns: tuple[AuthenticatedTurn, ...] = ()
+    has_unverified_user: bool = False
+
+
+def _surface_user_text(ev: Event) -> str:
+    if ev.event_type != EventType.USER_MESSAGE:
+        return ""
+    raw = ev.payload.get("message")
+    text = str(raw.get("content") or "") if isinstance(raw, Mapping) else ""
+    if not text.strip() or text.startswith("[WorkingContext"):
+        return ""
+    return text
+
+
+def _ordered_user_input_ids(events: Sequence[Event]) -> list[str]:
+    """Map each surface USER_MESSAGE to its own input_id (not turn number)."""
+    last_input = ""
+    out: list[str] = []
+    for ev in events:
+        if ev.event_type == EventType.INPUT_ACCEPTED:
+            last_input = str(ev.payload.get("input_id") or "").strip()
+        elif _surface_user_text(ev):
+            iid = str(ev.payload.get("input_id") or "").strip() or last_input
+            out.append(iid)
+    return out
+
+
+async def export_session_trace_with_provenance(
+    store: EventStore,
+    session_id: str,
+    owner_inputs: Mapping[str, bool],
+) -> SessionTraceProvenance:
+    """Export one session, fencing any user turn lacking verified owner auth."""
+    events = await store.load_surface(session_id)
+    user_inputs = _ordered_user_input_ids(events)
+    user_idx = 0
+    lines: list[str] = []
+    owner_turns: list[AuthenticatedTurn] = []
+    unverified = False
+    for turn, _, role, content in iter_surface_messages(events):
+        body = content.strip()
+        if role != "user":
+            lines.append(f"AGENT: {body}")
+            continue
+        iid = user_inputs[user_idx] if user_idx < len(user_inputs) else ""
+        user_idx += 1
+        if iid and owner_inputs.get(iid) is True:
+            safe_iid = re.sub(r"[^a-zA-Z0-9_.:-]", "_", iid)[:48]
+            lines.append(f"USER: [verified_owner input_id={safe_iid}] {body}")
+            owner_turns.append(AuthenticatedTurn(iid, turn, body))
+        else:
+            unverified = True
+            lines.append(format_untrusted_trace_block("unverified_user", body))
+    lines.extend(_tool_trace_lines(events))
+    return SessionTraceProvenance(
+        trace="\n".join(lines),
+        owner_turns=tuple(owner_turns),
+        has_unverified_user=unverified,
+    )
+
+
+def _split_oversized_block(block: str, max_chars: int) -> list[str]:
+    if block.startswith("<untrusted_data"):
+        first_nl = block.find("\n")
+        header = block[: first_nl + 1] if first_nl > 0 else "<untrusted_data>\n"
+        inner = block[first_nl + 1 :]
+        inner = inner.removesuffix("</untrusted_data>")
+        budget = max(256, max_chars - len(header) - 40)
+        return [
+            f"{header}{inner[i : i + budget]}\n</untrusted_data>"
+            for i in range(0, len(inner), budget)
+        ]
+    return [block[i : i + max_chars] for i in range(0, len(block), max_chars)]
+
+
+def chunk_session_trace(
+    trace: str, *, max_chars: int = DEFAULT_SESSION_CHUNK_CHARS
+) -> list[str]:
+    """Split one session at message boundaries so no turn is middle-trimmed."""
+    if not trace.strip():
+        return []
+    blocks = [b for b in _TRACE_BLOCK_START_RE.split(trace) if b.strip()]
+    chunks: list[str] = []
+    current: list[str] = []
+    used = 0
+    for block in blocks:
+        pieces = (
+            _split_oversized_block(block, max_chars)
+            if len(block) > max_chars
+            else [block]
+        )
+        for piece in pieces:
+            if current and used + len(piece) + 1 > max_chars:
+                chunks.append("\n".join(current))
+                current, used = [], 0
+            current.append(piece.strip("\n"))
+            used += len(piece) + 1
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
+
+def _quote_matches_owner_turns(
+    quote: str, owner_turns: Sequence[AuthenticatedTurn]
+) -> bool:
+    cleaned = quote.removeprefix("USER:").strip()
+    segments = [
+        re.sub(r"\s+", " ", seg).strip()
+        for seg in re.split(r"\.\.\.|…", cleaned)
+        if len(seg.strip()) >= 4
+    ]
+    if not segments:
+        return False
+    turns = [re.sub(r"\s+", " ", t.text) for t in owner_turns]
+    return any(all(seg in turn for seg in segments) for turn in turns)
+
+
+def _verify_preference_atom(
+    atom: CandidateAtom, provenance: SessionTraceProvenance
+) -> str:
+    """Return empty string if verified, else rejection reason."""
+    if not provenance.owner_turns:
+        return f"preference_unverified_source:{atom.text[:48]}"
+    quote = atom.source.strip()
+    if quote:
+        if _quote_matches_owner_turns(quote, provenance.owner_turns):
+            return ""
+        return f"preference_quote_not_owner:{atom.text[:48]}"
+    if provenance.has_unverified_user:
+        return f"preference_unattributed_speaker:{atom.text[:48]}"
+    return ""
+
+
+def enforce_authenticated_preferences(
+    proposal: DreamingProposal, provenance: SessionTraceProvenance
+) -> tuple[DreamingProposal, list[str]]:
+    """Strip any preference/skill lacking authenticated owner provenance."""
+    rejected: list[str] = []
+    kept: list[CandidateAtom] = []
+    for atom in proposal.atoms:
+        if atom.kind != "preference":
+            kept.append(atom)
+            continue
+        reason = _verify_preference_atom(atom, provenance)
+        if reason:
+            rejected.append(reason)
+        else:
+            kept.append(atom)
+    skills = proposal.skill_proposals
+    if skills and not provenance.owner_turns:
+        rejected.append("skills_unverified_source")
+        skills = ()
+    gated = DreamingProposal(
+        facts=proposal.facts,
+        topic_updates=proposal.topic_updates,
+        wiki_candidates=proposal.wiki_candidates,
+        summary=proposal.summary,
+        atoms=tuple(kept),
+        skill_proposals=skills,
+    )
+    return gated, rejected
+
+
+def make_preference_authorizer(
+    provenance: SessionTraceProvenance,
+    verified_atoms: Sequence[CandidateAtom],
+) -> Callable[[str], bool]:
+    """Build the storage write-point gate for preference atoms."""
+    if not provenance.owner_turns:
+        return lambda _text: False
+    if not provenance.has_unverified_user:
+        return lambda _text: True
+    allowed = {
+        normalize_atom_text(a.text).lower()
+        for a in verified_atoms
+        if a.kind == "preference"
+    }
+    return lambda text: normalize_atom_text(text).lower() in allowed
+
+
+class SessionDreamingEngine(DreamingEngine):
+    """Per-session Dreaming pipeline with authenticated preference write gate.
+
+    Differences from baseline ``DreamingEngine``:
+    - Enumerates every undreamed (thread, session) unit from ``NikaLedger``
+      instead of reading only ``threads.last_session_id``.
+    - Splits long sessions into message-aligned chunks (<= chunk_chars) and
+      runs extraction per chunk, never concatenating multiple threads into one
+      truncation window.
+    - Verifies speaker identity via ``ingress_events.is_owner`` joined through
+      ``tasks.origin_event_id`` == ``user/message.input_id``; preferences from
+      unverified turns are rejected both before consolidation and inside
+      ``memory_store.apply_ops``.
+    - Records each session in ``dreamed_sessions`` only after its chunks are
+      organized; a thread's ``dreamed_at`` is set only once all of its
+      sessions have been digested.
+    """
+
+    def __init__(
+        self,
+        *,
+        ledger: NikaLedger,
+        store: EventStore,
+        memory_dir: Path,
+        analyzer: Callable[[str], Awaitable[DreamingProposal]],
+        wiki_registry: WikiRegistry | None = None,
+        consolidator_provider: ModelProvider | None = None,
+        chunk_chars: int = DEFAULT_SESSION_CHUNK_CHARS,
+    ) -> None:
+        super().__init__(
+            ledger=ledger,
+            store=store,
+            memory_dir=memory_dir,
+            analyzer=analyzer,
+            wiki_registry=wiki_registry,
+            consolidator_provider=consolidator_provider,
+        )
+        self._chunk_chars = max(1000, int(chunk_chars))
+
+    async def _digest_session(
+        self,
+        target: DreamingSessionRef,
+        stamp: str,
+        rejected: list[str],
+        receipts: list[str],
+    ) -> str:
+        owner_inputs = await self._ledger.session_input_owner_map(
+            target.session_id
+        )
+        prov = await export_session_trace_with_provenance(
+            self._store, target.session_id, owner_inputs
+        )
+        last_sha = ""
+        for chunk in chunk_session_trace(
+            prov.trace, max_chars=self._chunk_chars
+        ):
+            slimmed = slim_trace(chunk, target.source)
+            if not slimmed or not slimmed.strip():
+                continue
+            proposal = await self._analyzer(slimmed)
+            gated, gate_rejected = enforce_authenticated_preferences(
+                proposal, prov
+            )
+            rejected.extend(gate_rejected)
+            authorizer = make_preference_authorizer(prov, gated.atoms)
+            sha, org_rejected = await self._organize(
+                gated,
+                (target.thread_key,),
+                stamp,
+                preference_authorizer=authorizer,
+                log_context=(
+                    f"session={target.session_id} thread={target.thread_key}"
+                ),
+            )
+            rejected.extend(org_rejected)
+            last_sha = sha or last_sha
+            receipts.extend(
+                await self._apply_wiki_candidates(
+                    gated.wiki_candidates, rejected
+                )
+            )
+        return last_sha
+
+    async def run_once(
+        self, *, now_iso: str | None = None, limit: int = 20
+    ) -> DreamingRunResult:
+        """Digest undreamed sessions one by one and checkpoint per session."""
+        async with self._lock:
+            targets = await self._ledger.list_undreamed_sessions(limit=limit)
+            if not targets:
+                return DreamingRunResult((), "", (), ())
+            stamp = now_iso or utc_now()
+            keys: list[str] = []
+            rejected: list[str] = []
+            receipts: list[str] = []
+            last_sha = ""
+            for target in targets:
+                sha = await self._digest_session(
+                    target, stamp, rejected, receipts
+                )
+                last_sha = sha or last_sha
+                await self._ledger.mark_session_dreamed(
+                    target.thread_key, target.session_id
+                )
+                if target.thread_key not in keys:
+                    keys.append(target.thread_key)
+            self._last_run_at = stamp
+            return DreamingRunResult(
+                digested_threads=tuple(keys),
+                memory_commit_sha=last_sha,
                 wiki_receipts=tuple(receipts),
                 rejected_items=tuple(rejected),
             )

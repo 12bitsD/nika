@@ -171,6 +171,8 @@ class DreamingConfig:
     idle_trigger_seconds: int = 1800
     nightly_time: str = "03:00"
     catchup_max_age_hours: int = DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS
+    session_pipeline: bool = False
+    runtime_ops: bool = False
 
 
 @dataclass(frozen=True)
@@ -530,6 +532,10 @@ def _parse_dreaming(raw: Mapping[str, Any]) -> DreamingConfig:
         catchup_max_age_hours=int(
             raw.get("catchup_max_age_hours", d.catchup_max_age_hours)
         ),
+        session_pipeline=bool(
+            raw.get("session_pipeline", d.session_pipeline)
+        ),
+        runtime_ops=bool(raw.get("runtime_ops", d.runtime_ops)),
     )
 
 

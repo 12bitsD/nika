@@ -730,6 +730,8 @@ class WatchRunner:
                 last_receipt={"cancelled": True, "at": utc_now()},
             )
             return await self._ledger.get_watch(watch_id)
+        if action == "pause":
+            await self._sched.stop(watch_thread_key(watch))
         tr = step_watch(snap, event)
         nxt = (
             next_watch_check(watch.wake_spec, datetime.now(UTC))
@@ -1136,6 +1138,14 @@ WATCH_CTL_SPEC = ToolSpec(
 )
 
 
+def _watch_progress_denied(watch: WatchRecord | None) -> str:
+    if watch is None:
+        return "Watch not found."
+    if watch.state in TERMINAL_WATCH_STATES:
+        return f"Watch is {watch.state}; late progress update rejected."
+    return ""
+
+
 async def _current_watch_id(
     runtime: NikaToolRuntime,
     ledger: NikaLedger,
@@ -1275,6 +1285,9 @@ def register_watch_tools(
                 return Completed(
                     "watch_id is required outside a watch turn", is_error=True
                 )
+            denied = _watch_progress_denied(await ledger.get_watch(wid))
+            if denied:
+                return Completed(denied, is_error=True)
             cursor = args.get("cursor")
             patch = (
                 {k: v for k, v in cursor.items() if not str(k).startswith("_")}
@@ -1293,6 +1306,9 @@ def register_watch_tools(
                 return Completed(
                     "watch_id is required outside a watch turn", is_error=True
                 )
+            denied = _watch_progress_denied(await ledger.get_watch(wid))
+            if denied:
+                return Completed(denied, is_error=True)
             meta = dict(args.get("meta") or {})
             if args.get("status"):
                 meta["status"] = str(args["status"])
