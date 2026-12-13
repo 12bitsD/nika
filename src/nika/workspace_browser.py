@@ -52,7 +52,30 @@ _MUTATING_TOOLS = frozenset({"write", "edit", "batch_edit"})
 _READ_TOOLS = frozenset({"read", "grep"})
 _STREAM_PATH_RE = re.compile(r'"path"\s*:\s*"((?:\\.|[^"\\])*)"')
 _STREAM_CWD_RE = re.compile(r'"cwd"\s*:\s*"((?:\\.|[^"\\])*)"')
-_FOLLOW_MARKERS = (".git", "pyproject.toml", "package.json")
+_FOLLOW_MARKERS = (
+    ".git",
+    "pyproject.toml",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "Gemfile",
+    "composer.json",
+)
+_SEARCH_SKIP_DIRS = frozenset(
+    {
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "venv",
+        ".next",
+        ".nuxt",
+        ".tox",
+    }
+)
 _FOLLOW_SOURCE_EXTS = frozenset(
     {
         ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go",
@@ -489,11 +512,9 @@ def _follow_root_allowed(anchor: Path, parts: Sequence[str]) -> bool:
 def _nearest_project_root(
     anchor: Path, parts: tuple[str, ...]
 ) -> tuple[str, ...] | None:
-    """Climb at most 3 levels for a project marker; never return anchor."""
+    """Climb to the nearest allowed project root; never return anchor."""
     cur = parts
-    for _ in range(4):
-        if not cur:
-            return None
+    while cur:
         if _follow_root_allowed(anchor, cur) and _has_marker_at(anchor, cur):
             return cur
         cur = cur[:-1]
@@ -546,119 +567,309 @@ def _candidate_bases(anchor: Path) -> list[tuple[str, ...]]:
     return out
 
 
-def resolve_followed_root(
-    workspace_roots: Sequence[Path],
-    thread_workspace: str | None,
-    activities: Sequence[Mapping[str, Any]] = (),
-) -> EffectiveRoot | WorkspaceUnavailable:
-    """Explicit /ws wins; otherwise infer only on strong in-root evidence."""
-    if (thread_workspace or "").strip():
-        return resolve_effective_root(workspace_roots, thread_workspace)
-    roots = _resolved_roots(workspace_roots)
-    if not roots:
-        return WorkspaceUnavailable("roots_not_configured")
-
-    def _match_anchor(raw: str) -> tuple[Path, tuple[str, ...]] | None:
-        if not raw or _has_control_or_bad_sep(raw):
-            return None
-        if raw.startswith(("~", "/")):
-            if raw.startswith("~"):
-                return None
-            norm = Path(os.path.normpath(raw))
-            matching = [r for r in roots if _contained(r, norm)]
-            if not matching:
-                return None
-            anchor = max(matching, key=lambda p: len(p.parts))
-            return anchor, norm.relative_to(anchor).parts
-        parts = raw.split("/")
-        if any(p in ("", ".", "..") for p in parts):
-            return None
-        for anchor in roots:
-            if _can_walk(anchor, parts):
-                return anchor, tuple(parts)
-            for base in _candidate_bases(anchor):
-                if _can_walk(anchor, (*base, *parts)):
-                    return anchor, (*base, *parts)
+def _locate_file_under_roots(
+    roots: Sequence[Path], raw_path: str
+) -> tuple[Path, tuple[str, ...]] | None:
+    """Resolve a touched file path to (anchor, rel_parts) with nofollow checks."""
+    if not raw_path or _has_control_or_bad_sep(raw_path):
         return None
+    if raw_path.startswith(("~", "/")):
+        if raw_path.startswith("~"):
+            return None
+        norm = Path(os.path.normpath(raw_path))
+        matching = [r for r in roots if _contained(r, norm)]
+        if not matching:
+            return None
+        anchor = max(matching, key=lambda r: len(r.parts))
+        parts = norm.relative_to(anchor).parts
+        if len(parts) < 2:
+            return None
+        if not _regular_file_under(anchor, "/".join(parts)):
+            return None
+        return anchor, parts
+    parts = tuple(p for p in raw_path.split("/") if p and p != ".")
+    if not parts or ".." in parts or any(":" in p for p in parts):
+        return None
+    rel = "/".join(parts)
+    for anchor in roots:
+        if _regular_file_under(anchor, rel):
+            return anchor, parts
+        for base in _candidate_bases(anchor):
+            if _regular_file_under(anchor, "/".join((*base, *parts))):
+                return anchor, (*base, *parts)
+    return None
 
-    # 1. Explicit absolute bash cwd inside a configured root.
+
+def _project_or_dir_root(
+    anchor: Path, parts: tuple[str, ...]
+) -> EffectiveRoot | None:
+    if not _follow_root_allowed(anchor, parts):
+        return None
+    proj = _nearest_project_root(anchor, parts)
+    chosen = proj if proj is not None else parts
+    if not _follow_root_allowed(anchor, chosen):
+        return None
+    return EffectiveRoot(
+        anchor_root=anchor,
+        root_rel_parts=chosen,
+        root_path=anchor.joinpath(*chosen),
+        display_name="/".join(chosen),
+    )
+
+
+def _match_dir_anchor(
+    roots: Sequence[Path], raw: str
+) -> tuple[Path, tuple[str, ...]] | None:
+    if not raw or _has_control_or_bad_sep(raw) or raw.startswith("~"):
+        return None
+    if raw.startswith("/"):
+        norm = Path(os.path.normpath(raw))
+        matching = [r for r in roots if _contained(r, norm)]
+        if not matching:
+            return None
+        anchor = max(matching, key=lambda p: len(p.parts))
+        return anchor, norm.relative_to(anchor).parts
+    parts = raw.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return None
+    for anchor in roots:
+        if _can_walk(anchor, parts):
+            return anchor, tuple(parts)
+        for base in _candidate_bases(anchor):
+            if _can_walk(anchor, (*base, *parts)):
+                return anchor, (*base, *parts)
+    return None
+
+
+def _follow_from_write(
+    roots: Sequence[Path], activities: Sequence[Mapping[str, Any]]
+) -> EffectiveRoot | None:
+    """Bind the latest written file's project root (or parent dir if unmarked)."""
+    for act in reversed(activities):
+        if act.get("op") != "write" or not act.get("path"):
+            continue
+        hit = _locate_file_under_roots(roots, str(act["path"]))
+        if hit is None:
+            continue
+        anchor, fparts = hit
+        eff = _project_or_dir_root(anchor, fparts[:-1])
+        if eff is not None:
+            return eff
+    return None
+
+
+def _follow_from_bash_cwd(
+    roots: Sequence[Path], activities: Sequence[Mapping[str, Any]]
+) -> EffectiveRoot | None:
     for act in reversed(activities):
         cwd_raw = str(act.get("cwd") or "")
         if act.get("op") != "bash" or not cwd_raw.startswith("/"):
             continue
-        hit = _match_anchor(cwd_raw)
+        hit = _match_dir_anchor(roots, cwd_raw)
         if hit is None:
             continue
-        anchor, parts = hit
-        proj = _nearest_project_root(anchor, parts)
-        chosen = proj if proj is not None else parts
-        if _follow_root_allowed(anchor, chosen):
-            return EffectiveRoot(
-                anchor_root=anchor,
-                root_rel_parts=chosen,
-                root_path=anchor.joinpath(*chosen),
-                display_name="/".join(chosen),
-            )
+        eff = _project_or_dir_root(hit[0], hit[1])
+        if eff is not None:
+            return eff
+    return None
 
-    # 2. >=2 distinct source files under one candidate project root.
-    counts: dict[tuple[Path, tuple[str, ...]], set[str]] = {}
+
+def _follow_from_reads(
+    roots: Sequence[Path], activities: Sequence[Mapping[str, Any]]
+) -> EffectiveRoot | None:
+    """Bind a project root backed by >=2 distinct touched source files."""
+    by_anchor: dict[Path, dict[tuple[str, ...], set[str]]] = {}
     order: list[tuple[Path, tuple[str, ...]]] = []
     for act in activities:
         if act.get("op") not in ("read", "write") or not act.get("path"):
             continue
         raw_path = str(act["path"])
-        ext = Path(raw_path).suffix.lower()
-        if ext not in _FOLLOW_SOURCE_EXTS:
+        if Path(raw_path).suffix.lower() not in _FOLLOW_SOURCE_EXTS:
             continue
-        if raw_path.startswith(("/", "~")):
-            hit = _match_anchor(raw_path)
-        else:
-            hit = None
-            for anchor in roots:
-                if _regular_file_under(anchor, raw_path):
-                    hit = (anchor, tuple(raw_path.split("/")))
-                    break
-                for base in _candidate_bases(anchor):
-                    if _regular_file_under(
-                        anchor, "/".join((*base, raw_path))
-                    ):
-                        hit = (anchor, (*base, *raw_path.split("/")))
-                        break
-                if hit is not None:
-                    break
+        hit = _locate_file_under_roots(roots, raw_path)
         if hit is None:
             continue
         anchor, fparts = hit
         parent = fparts[:-1]
-        for depth in range(min(4, len(parent))):
-            cand = parent[: len(parent) - depth]
-            if not cand or not _follow_root_allowed(anchor, cand):
-                continue
-            key = (anchor, cand)
-            if key not in counts:
-                counts[key] = set()
-                order.append(key)
-            counts[key].add("/".join(fparts))
-    for key in reversed(order):
-        anchor, cand = key
-        proj = _nearest_project_root(anchor, cand)
+        proj = _nearest_project_root(anchor, parent)
         if proj is None:
             continue
-        proj_files = {
-            f
-            for (a, _c), files in counts.items()
-            if a == anchor
-            for f in files
-            if f.startswith("/".join(proj) + "/")
-        }
-        if len(proj_files) >= 2:
+        key = (anchor, proj)
+        buckets = by_anchor.setdefault(anchor, {})
+        if proj not in buckets:
+            buckets[proj] = set()
+            order.append(key)
+        buckets[proj].add("/".join(fparts))
+    for anchor, proj in reversed(order):
+        if len(by_anchor[anchor][proj]) >= 2:
             return EffectiveRoot(
                 anchor_root=anchor,
                 root_rel_parts=proj,
                 root_path=anchor.joinpath(*proj),
                 display_name="/".join(proj),
             )
-    return WorkspaceUnavailable("workspace_not_set")
+    return None
+
+
+def resolve_followed_root(
+    workspace_roots: Sequence[Path],
+    thread_workspace: str | None,
+    activities: Sequence[Mapping[str, Any]] = (),
+) -> EffectiveRoot | WorkspaceUnavailable:
+    """Explicit /ws wins when usable; otherwise auto-follow from activity.
+
+    A stale explicit binding (missing or outside configured roots) degrades
+    to activity-based follow instead of deadlocking; the original explicit
+    error is returned only when no safe activity root can be found either.
+    """
+    explicit_err: WorkspaceUnavailable | None = None
+    if (thread_workspace or "").strip():
+        explicit = resolve_effective_root(workspace_roots, thread_workspace)
+        if not isinstance(explicit, WorkspaceUnavailable):
+            return explicit
+        if explicit.reason not in (
+            "workspace_missing",
+            "workspace_outside_roots",
+        ):
+            return explicit
+        explicit_err = explicit
+    roots = _resolved_roots(workspace_roots)
+    if not roots:
+        return explicit_err or WorkspaceUnavailable("roots_not_configured")
+    for probe in (_follow_from_write, _follow_from_bash_cwd, _follow_from_reads):
+        eff = probe(roots, activities)
+        if eff is not None:
+            return eff
+    return explicit_err or WorkspaceUnavailable("workspace_not_set")
+
+
+def _child_dirs_no_follow(anchor: Path, parts: tuple[str, ...]) -> list[str]:
+    try:
+        with _open_dir(anchor, parts) as fd:
+            out: list[str] = []
+            for name in sorted(_list_dir(fd)):
+                if name.startswith(".") or is_denied_segment(name):
+                    continue
+                try:
+                    st = _stat_no_follow(name, fd)
+                except (OSError, WorkspaceFsError):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    out.append(name)
+            return out
+    except (OSError, WorkspaceFsError):
+        return []
+
+
+_WorkspaceHit = tuple[tuple[int, int, int, str], dict[str, Any]]
+
+
+def _dir_match_rank(name: str, rel: str, term: str) -> int | None:
+    if not term or name == term or rel == term:
+        return 0
+    if name.startswith(term):
+        return 1
+    if term in name:
+        return 2
+    if term in rel:
+        return 3
+    return None
+
+
+def _score_workspace_dir(
+    anchor: Path, parts: tuple[str, ...], term: str
+) -> _WorkspaceHit | None:
+    rel = "/".join(parts)
+    hay_name = parts[-1].lower()
+    hay_rel = rel.lower()
+    rank = _dir_match_rank(hay_name, hay_rel, term)
+    if rank is None:
+        return None
+    is_proj = _has_marker_at(anchor, parts)
+    return (
+        (rank, 0 if is_proj else 1, len(hay_rel), hay_rel),
+        {"path": rel, "name": parts[-1], "is_project": is_proj},
+    )
+
+
+def _scan_workspace_dirs(
+    anchor: Path,
+    term: str,
+    *,
+    budget: int,
+    max_depth: int,
+) -> tuple[list[_WorkspaceHit], int, bool]:
+    scored: list[_WorkspaceHit] = []
+    seen: set[tuple[str, ...]] = set()
+    queue: deque[tuple[str, ...]] = deque([()])
+    scanned = 0
+    while queue and scanned < budget:
+        parent = queue.popleft()
+        if len(parent) >= max_depth:
+            continue
+        entries = _child_dirs_no_follow(anchor, parent)
+        if not entries:
+            continue
+        scanned += 1
+        for name in entries:
+            if name.lower() in _SEARCH_SKIP_DIRS:
+                continue
+            parts = (*parent, name)
+            if parts in seen:
+                continue
+            seen.add(parts)
+            if term or len(parts) == 1:
+                hit = _score_workspace_dir(anchor, parts, term)
+                if hit is not None:
+                    scored.append(hit)
+            if term and len(parts) < max_depth:
+                queue.append(parts)
+    return scored, scanned, scanned >= budget and bool(queue)
+
+
+def search_workspaces(
+    workspace_roots: Sequence[Path],
+    query: str = "",
+    *,
+    max_depth: int = 4,
+    scan_limit: int = 600,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Bounded, nofollow directory search under the configured roots."""
+    roots = _resolved_roots(workspace_roots)
+    if not roots:
+        return {
+            "available": True,
+            "roots_configured": False,
+            "results": [],
+            "truncated": False,
+        }
+    term = (query or "").strip().lower()[:200]
+    scored: list[_WorkspaceHit] = []
+    remaining = scan_limit
+    truncated = False
+    per_root = max(120, scan_limit // len(roots))
+    for anchor in roots:
+        if remaining <= 0:
+            truncated = True
+            break
+        budget = min(remaining, per_root)
+        hits, used, hit_limit = _scan_workspace_dirs(
+            anchor, term, budget=budget, max_depth=max_depth
+        )
+        scored.extend(hits)
+        remaining -= used
+        if hit_limit:
+            truncated = True
+    scored.sort(key=lambda item: item[0])
+    if len(scored) > limit:
+        truncated = True
+    return {
+        "available": True,
+        "roots_configured": True,
+        "results": [item for _, item in scored[:limit]],
+        "truncated": truncated,
+    }
 
 
 def _read_regular_file(

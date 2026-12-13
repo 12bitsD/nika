@@ -30,6 +30,44 @@ export class WorkspaceApiClient {
     this._cache.clear();
   }
 
+  async searchWorkspaces(q = '', { signal } = {}) {
+    const qs = new URLSearchParams();
+    if (q) {
+      qs.set('q', String(q));
+    }
+    const url = '/api/workspaces/search' + (qs.toString() ? '?' + qs.toString() : '');
+    try {
+      const resp = await this.fetch(url, signal ? { signal } : {});
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        return { available: false, results: [], error: data.error || String(resp.status) };
+      }
+      return data;
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        throw err;
+      }
+      return { available: false, results: [], error: String(err || 'network') };
+    }
+  }
+
+  async setWorkspace(workspace, { threadKey } = {}) {
+    const tk = String(threadKey ?? this.threadKey ?? '');
+    if (!tk) {
+      return { ok: false, status: 400, data: { error: 'no_thread' } };
+    }
+    const resp = await this.fetch(threadApiUrl(tk, '/workspace'), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace: String(workspace ?? '') }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok) {
+      this.invalidate();
+    }
+    return { ok: resp.ok, status: resp.status, data };
+  }
+
   async _get(suffix, params = {}, { ttl = 0, refresh = false } = {}) {
     if (!this.threadKey) {
       return null;

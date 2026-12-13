@@ -753,3 +753,287 @@ def test_app_escape_layering_cmd_p_gate_and_mobile_drawer_cleanup() -> None:
     assert out["cmdPOnMobilePage"] is False, out
     assert out["feedInertAfterMobileSwitch"] is False, out
     assert out["mobileClosedDrawer"] is True, out
+
+
+def test_palette_workspace_mode_search_bind_and_auto_follow() -> None:
+    out = _run_node(
+        f"import {{ CommandPalette }} from '{_STATIC}palette.js';\n"
+        "const overlay = new FakeEl();\n"
+        "const input = new FakeEl();\n"
+        "const list = new FakeEl();\n"
+        "overlay.classList.add('hidden');\n"
+        "const queries = [];\n"
+        "const binds = [];\n"
+        "const pal = new CommandPalette(fakeDoc, { overlay, input, list }, {\n"
+        "  searchWorkspaces: async (q) => {\n"
+        "    queries.push(q);\n"
+        "    const all = [\n"
+        "      { path: 'demo', name: 'demo', is_project: true },\n"
+        "      { path: 'notes/sub', name: 'sub', is_project: false },\n"
+        "    ];\n"
+        "    return { available: true, results: q ? all.filter((r) => r.path.includes(q)) : all };\n"
+        "  },\n"
+        "  bindWorkspace: (p) => { binds.push(p); },\n"
+        "  commands: () => [], sessionItems: () => [], refreshThreads: () => {},\n"
+        "});\n"
+        "pal.open('workspace');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const initialLabels = pal.items.map((i) => i.label);\n"
+        "const initialIndex = pal.index;\n"
+        "await pal.searchWorkspaces('demo');\n"
+        "const filtered = pal.items.map((i) => i.label);\n"
+        "pal.handleKey({ key: 'Enter', preventDefault() {}, stopPropagation() {} });\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const closedAfterPick = !pal.isOpen();\n"
+        "pal.open('workspace', { query: 'notes' });\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const seeded = { value: input.value, labels: pal.items.map((i) => i.label) };\n"
+        "pal.items[0].run();\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "process.stdout.write(JSON.stringify({ queries, initialLabels, initialIndex, filtered, binds, closedAfterPick, seeded }));"
+    )
+    assert out["queries"][0] == ""
+    assert "notes" in out["queries"]
+    assert out["initialLabels"][0] == "自动跟随（清除显式绑定）"
+    assert out["initialLabels"][1] == "demo"
+    assert out["initialIndex"] == 1
+    assert out["filtered"] == ["自动跟随（清除显式绑定）", "demo"]
+    assert out["binds"] == ["demo", ""]
+    assert out["closedAfterPick"] is True
+    assert out["seeded"]["value"] == "notes"
+    assert "notes/sub" in out["seeded"]["labels"]
+
+
+def test_slash_ws_opens_palette_and_binds_via_backend() -> None:
+    out = _run_node(
+        f"import {{ SlashCommandRouter }} from '{_STATIC}slash_commands.js';\n"
+        "const events = [];\n"
+        "const composer = {\n"
+        "  setWorkspace: (v) => events.push('local:' + v),\n"
+        "  focusWorkspace: () => events.push('focusWs'),\n"
+        "};\n"
+        "const router = new SlashCommandRouter(composer, {\n"
+        "  openPalette: (mode, opts) => events.push({ mode, query: opts?.query ?? null }),\n"
+        "  tryBindWorkspace: async (arg) => {\n"
+        "    events.push('try:' + arg);\n"
+        "    if (arg === '/abs/path/demo') return { ok: true, workspace: 'demo', followed: false };\n"
+        "    if (arg === 'auto') return { ok: true, workspace: 'auto', followed: false };\n"
+        "    return null;\n"
+        "  },\n"
+        "  notify: (m) => events.push('notify:' + m),\n"
+        "  slashCommands: () => [],\n"
+        "});\n"
+        "const r1 = router.execute('/ws');\n"
+        "const r2 = router.execute('/ws /abs/path/demo');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const r3 = router.execute('/ws schoolwiki');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "const r4 = router.execute('/ws auto');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "process.stdout.write(JSON.stringify({ r1, r2, r3, r4, events }));"
+    )
+    assert [out["r1"], out["r2"], out["r3"], out["r4"]] == ["handled"] * 4
+    ev = out["events"]
+    assert not any(isinstance(e, str) and e.startswith("local:") for e in ev)
+    assert {"mode": "workspace", "query": None} in ev
+    assert "notify:ws → demo" in ev
+    assert {"mode": "workspace", "query": "schoolwiki"} in ev
+    assert "notify:ws → schoolwiki" not in ev
+    assert "notify:ws → auto" in ev
+    assert "notify:ws → 自动跟随" not in ev
+
+
+def test_workspace_drawer_probes_meta_when_unbound_and_recovers() -> None:
+    out = _run_node(
+        f"import {{ WorkspaceDrawerController }} from '{_STATIC}workspace_drawer.js';\n"
+        "const body = fakeDoc.createElement('div');\n"
+        "body.className = 'studio-body';\n"
+        "fakeDoc.querySelector = (sel) => sel === '.studio-body' ? body : null;\n"
+        "fakeDoc.getElementById('wsDrawer');\n"
+        "fakeDoc.getElementById('wsRollbackOverlay').classList.add('hidden');\n"
+        "let currentWs = '';\n"
+        "const metaCalls = [];\n"
+        "let treeLoads = 0;\n"
+        "const api = {\n"
+        "  threadKey: 'web:t1', setThread() {}, invalidate() { metaCalls.push('invalidate'); },\n"
+        "  meta: async (opt = {}) => {\n"
+        "    metaCalls.push(Boolean(opt.refresh));\n"
+        "    return currentWs\n"
+        "      ? { available: true, followed: true, workspace: currentWs, root_name: currentWs, active_dir: '', git: { is_repo: true } }\n"
+        "      : { available: false, reason: 'workspace_not_set' };\n"
+        "  },\n"
+        "  tree: async () => { treeLoads += 1; return { entries: [] }; },\n"
+        "  file: async () => ({ available: true, path: 'a.py', lines: [], total_lines: 0 }),\n"
+        "  gitStatus: async () => ({ available: true, is_repo: true, files: [] }),\n"
+        "  touched: async () => ({ files: [] }),\n"
+        "  gitLog: async () => ({ commits: [] }),\n"
+        "};\n"
+        "const followed = [];\n"
+        "let explicitSets = 0;\n"
+        "const composer = {\n"
+        "  workspace: '',\n"
+        "  setWorkspace() { explicitSets += 1; },\n"
+        "  followedWorkspace: '',\n"
+        "  setFollowedWorkspace(n) { if (n !== this.followedWorkspace) { this.followedWorkspace = n; followed.push(n); } },\n"
+        "};\n"
+        "const drawer = new WorkspaceDrawerController(fakeDoc, { innerWidth: 1920 }, { api, composer });\n"
+        "drawer.setThread('web:t1');\n"
+        "await new Promise((r) => setTimeout(r, 10));\n"
+        "const before = { avail: drawer._wsAvailable, previewBtnHidden: fakeDoc.getElementById('wsPreviewBindBtn').classList.contains('hidden') };\n"
+        "currentWs = 'demo';\n"
+        "drawer.onStepTools({ step: 1, tools: [{ name: 'write', done: true, ws: { op: 'write', path: 'demo/a.py' } }] }, {});\n"
+        "drawer.onTurnSettled();\n"
+        "await new Promise((r) => setTimeout(r, 30));\n"
+        "const after = { avail: drawer._wsAvailable, followed: drawer._wsFollowed, ws: drawer._wsWorkspace };\n"
+        "drawer.openTab('files');\n"
+        "await new Promise((r) => setTimeout(r, 20));\n"
+        "const loadsAfterDemo = treeLoads;\n"
+        "currentWs = 'demo';\n"
+        "drawer.onStepTools({ step: 2, tools: [{ name: 'write', done: true, ws: { op: 'write', path: 'demo/b.py' } }] }, {});\n"
+        "drawer.onTurnSettled();\n"
+        "await new Promise((r) => setTimeout(r, 30));\n"
+        "const loadsSameRoot = treeLoads;\n"
+        "currentWs = 'other';\n"
+        "drawer.onStepTools({ step: 3, tools: [{ name: 'write', done: true, ws: { op: 'write', path: 'other/c.py' } }] }, {});\n"
+        "drawer.onTurnSettled();\n"
+        "await new Promise((r) => setTimeout(r, 30));\n"
+        "const afterSwitchProj = { ws: drawer._wsWorkspace, loads: treeLoads };\n"
+        "drawer.resetForLogout();\n"
+        "process.stdout.write(JSON.stringify({ before, after, loadsAfterDemo, loadsSameRoot, afterSwitchProj, metaCalls, followed, explicitSets }));"
+    )
+    assert out["before"] == {"avail": False, "previewBtnHidden": False}
+    assert out["after"] == {"avail": True, "followed": True, "ws": "demo"}
+    assert out["loadsSameRoot"] == out["loadsAfterDemo"]
+    assert out["afterSwitchProj"]["ws"] == "other"
+    assert out["afterSwitchProj"]["loads"] > out["loadsSameRoot"]
+    assert out["explicitSets"] == 0
+    assert out["followed"] == ["demo", "other"]
+
+
+def _extract_app_methods(*signatures: str) -> str:
+    from pathlib import Path as _P
+
+    src = (_P(__file__).resolve().parents[1] / "src/nika/static/app.js").read_text(
+        encoding="utf-8"
+    )
+    chunks = []
+    for sig in signatures:
+        start = src.index(sig)
+        i = src.index(") {", start) + 1
+        depth = 0
+        for j in range(i, len(src)):
+            if src[j] == "{":
+                depth += 1
+            elif src[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    chunks.append(src[start : j + 1])
+                    break
+    return "\n".join(chunks)
+
+
+def test_app_bind_workspace_single_refresh_and_thread_switch_race() -> None:
+    import json
+
+    methods = _extract_app_methods(
+        "async bindWorkspace(", "async tryBindWorkspace("
+    )
+    out = _run_node(
+        "const methods = " + json.dumps(methods) + ";\n"
+        "const Ctor = new Function('return class T {\\n' + methods + '\\n}')();\n"
+        "let cur = 'web:t1';\n"
+        "let release; const gate = new Promise((r) => { release = r; });\n"
+        "const events = [];\n"
+        "const app = new Ctor();\n"
+        "app.nav = { get curThread() { return cur; } };\n"
+        "app.wsApi = { setThread() {}, setWorkspace: async () => { await gate; return { ok: true, status: 200, data: { available: true, followed: false, workspace: 'demo' } }; } };\n"
+        "app.composer = { workspace: '', followedWorkspace: '', setWorkspace(v, opt) { this.workspace = v; events.push(['setWorkspace', v, opt?.notify]); }, setFollowedWorkspace(v) { this.followedWorkspace = v; } };\n"
+        "app.model = { byKey: new Map([['web:t1', { workspace: null }], ['web:t2', { workspace: null }]]) };\n"
+        "app.wsDrawer = { applyWorkspaceMeta() { events.push(['applyMeta']); }, onWorkspaceChanged() { events.push(['onWsChanged']); } };\n"
+        "app.feed = { appendSystem(m) { events.push(['sys', m]); } };\n"
+        "const p1 = app.bindWorkspace('demo');\n"
+        "release();\n"
+        "const r1 = await p1;\n"
+        "const afterNormal = { r1, events: [...events], t1ws: app.model.byKey.get('web:t1').workspace };\n"
+        "events.length = 0;\n"
+        "let release2; const gate2 = new Promise((r) => { release2 = r; });\n"
+        "app.wsApi.setWorkspace = async () => { await gate2; return { ok: true, status: 200, data: { available: true, followed: false, workspace: 'other' } }; };\n"
+        "const p2 = app.bindWorkspace('other');\n"
+        "cur = 'web:t2';\n"
+        "release2();\n"
+        "const r2 = await p2;\n"
+        "process.stdout.write(JSON.stringify({ afterNormal, r2, eventsAfterRace: events, composerWs: app.composer.workspace, t2ws: app.model.byKey.get('web:t2').workspace }));"
+    )
+    assert out["afterNormal"]["r1"] == {
+        "ok": True,
+        "workspace": "demo",
+        "followed": False,
+    }
+    assert out["afterNormal"]["events"] == [
+        ["setWorkspace", "demo", False],
+        ["applyMeta"],
+        ["onWsChanged"],
+        ["sys", "ws → demo"],
+    ]
+    assert out["afterNormal"]["t1ws"] == "demo"
+    assert out["r2"] is None
+    assert out["eventsAfterRace"] == []
+    assert out["composerWs"] == "demo"
+    assert out["t2ws"] is None
+
+
+def test_drawer_set_thread_syncs_meta_on_closed_drawer() -> None:
+    out = _run_node(
+        f"import {{ WorkspaceDrawerController }} from '{_STATIC}workspace_drawer.js';\n"
+        "fakeDoc.getElementById('wsDrawer');\n"
+        "fakeDoc.getElementById('wsRollbackOverlay').classList.add('hidden');\n"
+        "let metaCalls = 0;\n"
+        "const api = {\n"
+        "  threadKey: '', setThread(tk) { this.threadKey = tk; }, invalidate() {},\n"
+        "  meta: async () => { metaCalls += 1; return { available: true, followed: true, workspace: 'demo', root_name: 'demo' }; },\n"
+        "};\n"
+        "const followed = [];\n"
+        "const composer = { workspace: '', setWorkspace() { throw new Error('must not write explicit ws'); }, setFollowedWorkspace: (n) => followed.push(n) };\n"
+        "const drawer = new WorkspaceDrawerController(fakeDoc, { innerWidth: 1280 }, { api, composer });\n"
+        "drawer.setThread('web:closed');\n"
+        "await new Promise((r) => setTimeout(r, 10));\n"
+        "drawer.resetForLogout();\n"
+        "process.stdout.write(JSON.stringify({ metaCalls, followed, isOpen: drawer.isOpen() }));"
+    )
+    assert out["isOpen"] is False
+    assert out["metaCalls"] == 1
+    assert out["followed"] == ["demo"]
+
+
+def test_file_tree_and_changes_empty_state_offer_workspace_picker() -> None:
+    out = _run_node(
+        _TREE_SHIM +
+        f"import {{ FileTreeController }} from '{_STATIC}file_tree.js';\n"
+        f"import {{ ChangesPanelController }} from '{_STATIC}changes_panel.js';\n"
+        "let clicks = 0;\n"
+        "const onBindWorkspace = () => { clicks += 1; };\n"
+        "const api = {\n"
+        "  meta: async () => ({ available: false, reason: 'workspace_not_set' }),\n"
+        "  gitStatus: async () => ({ available: false, reason: 'workspace_not_set' }),\n"
+        "  touched: async () => ({ files: [] }),\n"
+        "  gitLog: async () => ({ commits: [] }),\n"
+        "};\n"
+        "const ftRoot = new FakeEl();\n"
+        "const ft = new FileTreeController(fakeDoc, ftRoot, { api, onBindWorkspace });\n"
+        "await ft.loadRoot();\n"
+        "const chgRoot = new FakeEl();\n"
+        "const chg = new ChangesPanelController(fakeDoc, chgRoot, { api, onBindWorkspace });\n"
+        "await chg.refresh();\n"
+        "const ftBtns = collectByAttr(ftRoot, 'data-ft-bind-ws');\n"
+        "const chgBtns = collectByAttr(chgRoot, 'data-chg-bind-ws');\n"
+        "const ftText = ftRoot.textContent;\n"
+        "const chgText = chgRoot.textContent;\n"
+        "ftRoot.listeners.click({ target: { closest: (s) => s === '[data-ft-bind-ws]' ? ftBtns[0] : null } });\n"
+        "chgRoot.listeners.click({ target: { closest: (s) => s === '[data-chg-bind-ws]' ? chgBtns[0] : null } });\n"
+        "process.stdout.write(JSON.stringify({ ftBtns: ftBtns.length, chgBtns: chgBtns.length, ftText, chgText, clicks }));"
+    )
+    assert out["ftBtns"] == 1
+    assert out["chgBtns"] == 1
+    assert "搜索文件夹" in out["ftText"]
+    assert "搜索文件夹" in out["chgText"]
+    assert out["clicks"] == 2

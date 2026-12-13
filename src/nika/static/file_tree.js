@@ -1,12 +1,13 @@
 import { isPreviewablePath } from './artifact_preview.js';
 
 export class FileTreeController {
-  constructor(doc, root, { api, onOpenFile, onOpenSearch, onRefresh, onPreviewFile } = {}) {
+  constructor(doc, root, { api, onOpenFile, onOpenSearch, onRefresh, onPreviewFile, onBindWorkspace } = {}) {
     this.doc = doc;
     this.root = root;
     this.api = api;
     this.onOpenFile = onOpenFile;
     this.onOpenSearch = onOpenSearch;
+    this.onBindWorkspace = onBindWorkspace;
     this.onRefresh = onRefresh;
     this.onPreviewFile = onPreviewFile;
     this.cache = new Map();
@@ -396,7 +397,15 @@ export class FileTreeController {
       const hint = this.doc.createElement('div');
       hint.className = 'ws-empty';
       hint.textContent =
-        '当前会话未绑定工作区，可在输入框用 /ws <仓库名> 指定，或随分身读写自动定位项目。';
+        '当前会话未绑定工作区，可搜索文件夹绑定（/ws），或随分身读写自动定位项目。';
+      if (this.onBindWorkspace) {
+        const btn = this.doc.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn subtle sm ft-bind-btn';
+        btn.setAttribute('data-ft-bind-ws', '');
+        btn.textContent = '选择工作区';
+        hint.appendChild(btn);
+      }
       this.treeEl.appendChild(hint);
       return;
     }
@@ -478,6 +487,10 @@ export class FileTreeController {
       return;
     }
     this.root.addEventListener('click', (ev) => {
+      if (ev.target?.closest?.('[data-ft-bind-ws]')) {
+        this.onBindWorkspace?.();
+        return;
+      }
       if (ev.target?.closest?.('[data-ft-search]')) {
         this.onOpenSearch?.();
         return;

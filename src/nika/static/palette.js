@@ -12,6 +12,7 @@ const PLACEHOLDERS = {
   model: '切换当前分身模型…',
   source: '按来源筛选会话…',
   search: '搜索全部会话与工具输出… (Esc 返回)',
+  workspace: '搜索并绑定工作区文件夹… (Enter 绑定 · Esc 关闭)',
   root: '搜索会话或命令…',
 };
 
@@ -33,6 +34,7 @@ export class CommandPalette {
       source: () => this.sourceItems(),
       sessions: () => this.actions.sessionItems(),
       search: () => this.searchItems(),
+      workspace: () => this.workspaceItems(),
       root: () => this.rootItems(),
     };
     this._modelCache = [];
@@ -44,27 +46,44 @@ export class CommandPalette {
     this._searchAbort = null;
     this._searchItems = [];
     this._searchQuery = '';
+    this._wsSeq = 0;
+    this._wsAbort = null;
+    this._wsItems = [];
+    this._wsQuery = '';
   }
 
   isOpen() {
     return !this.els.overlay.classList.contains('hidden');
   }
 
-  open(mode = 'root') {
+  open(mode = 'root', opts = {}) {
     if (!this.isOpen() || !this.previousFocus) {
       this.previousFocus = this.doc.activeElement || null;
     }
     if (mode === 'search') {
       this.resetSearch();
     }
+    if (mode === 'workspace') {
+      this.resetWorkspaceSearch();
+    }
+    const initialQuery =
+      mode === 'workspace'
+        ? String(typeof opts === 'string' ? opts : opts?.query || '')
+        : '';
     this.mode = mode;
     this.index = 0;
     this.els.overlay.classList.remove('hidden');
-    this.els.input.value = '';
+    this.els.input.value = initialQuery;
     this.els.input.placeholder = PLACEHOLDERS[mode] || PLACEHOLDERS.root;
     this.render();
     this.els.input.focus();
+    if (initialQuery && this.els.input.setSelectionRange) {
+      this.els.input.setSelectionRange(initialQuery.length, initialQuery.length);
+    }
     this.actions.onVisibilityChange?.();
+    if (mode === 'workspace') {
+      void this.searchWorkspaces(initialQuery);
+    }
     if (mode === 'root' || mode === 'sessions') {
       this.actions.refreshThreads();
     }
@@ -87,6 +106,93 @@ export class CommandPalette {
         }
       });
     }
+  }
+
+  resetWorkspaceSearch() {
+    this._wsSeq += 1;
+    this._wsAbort?.abort();
+    this._wsAbort = null;
+    this._wsItems = [];
+    this._wsQuery = '';
+  }
+
+  workspaceItems() {
+    return this._wsItems;
+  }
+
+  async searchWorkspaces(value) {
+    const q = String(value || '').trim();
+    const qLower = q.toLowerCase();
+    const seq = ++this._wsSeq;
+    this._wsAbort?.abort();
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    this._wsAbort = controller;
+    this._wsQuery = q;
+    const autoItem = {
+      label: '自动跟随（清除显式绑定）',
+      hint: 'auto',
+      serverQuery: qLower,
+      run: () => {
+        this.close();
+        void this.actions.bindWorkspace?.('');
+      },
+    };
+    this._wsItems = [
+      autoItem,
+      { label: q ? '正在搜索文件夹…' : '正在加载工作区目录…', hint: '', serverQuery: qLower, run: () => {} },
+    ];
+    this.render();
+    let data = null;
+    try {
+      data = await this.actions.searchWorkspaces?.(q, {
+        signal: controller?.signal,
+      });
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        return;
+      }
+      data = null;
+    }
+    if (seq !== this._wsSeq || this.mode !== 'workspace' || !this.isOpen()) {
+      return;
+    }
+    const rows = Array.isArray(data?.results) ? data.results : [];
+    const items = [autoItem];
+    for (const r of rows) {
+      if (!r || typeof r.path !== 'string' || !r.path) {
+        continue;
+      }
+      const target = r.path;
+      const name = r.name || target.split('/').pop() || target;
+      items.push({
+        label: target,
+        hint: (r.is_project ? '项目目录' : '文件夹') + (name !== target ? ' · ' + name : ''),
+        serverQuery: qLower,
+        run: () => {
+          this.close();
+          void this.actions.bindWorkspace?.(target);
+        },
+      });
+    }
+    if (rows.length === 0) {
+      items.push({
+        label: data?.available === false ? '工作区搜索不可用' : (q ? '未找到匹配的文件夹' : '配置的工作区根目录下暂无文件夹'),
+        hint: q,
+        serverQuery: qLower,
+        run: () => {},
+      });
+    } else if (data?.truncated) {
+      items.push({
+        label: '仅显示部分匹配目录，请细化关键词',
+        hint: 'partial',
+        serverQuery: qLower,
+        isNotice: true,
+        run: () => {},
+      });
+    }
+    this._wsItems = items;
+    this.index = rows.length ? 1 : 0;
+    this.render();
   }
 
   resetSearch() {
@@ -182,6 +288,8 @@ export class CommandPalette {
     }
     this._searchSeq += 1;
     this._searchAbort?.abort();
+    this._wsSeq += 1;
+    this._wsAbort?.abort();
     this.els.overlay.classList.add('hidden');
     this.actions.onVisibilityChange?.();
     const prev = this.previousFocus;

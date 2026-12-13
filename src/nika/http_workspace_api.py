@@ -1,4 +1,4 @@
-"""Read-only workspace HTTP API: tree, file windows, touched files, and Git."""
+"""Workspace HTTP API: tree, files, Git, folder search, and binding."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 import sqlite3
 import time
 from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -16,6 +17,8 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from .http_auth import _require_web_auth
+from .http_errors import ERR_INVALID_JSON
+from .webhook_ingress import _parse_json_object, _read_bounded_body
 from .workspace_browser import (
     EffectiveRoot,
     FileIndex,
@@ -32,7 +35,9 @@ from .workspace_browser import (
     normalize_rel_path,
     read_file_window,
     read_raw_file,
+    resolve_effective_root,
     resolve_followed_root,
+    search_workspaces,
 )
 
 if TYPE_CHECKING:
@@ -153,7 +158,7 @@ def _etag_matches(header: str, etag: str) -> bool:
 
 
 class WorkspaceApi:
-    """GET-only workspace inspection routes behind single-user cookie auth."""
+    """Workspace inspection, search, and binding routes behind cookie auth."""
 
     def __init__(self, deps: HttpDaemonDeps) -> None:
         self._deps = deps
@@ -176,6 +181,12 @@ class WorkspaceApi:
             Route(f"{base}/git/diff", self.git_diff, methods=["GET"]),
             Route(f"{base}/git/log", self.git_log, methods=["GET"]),
             Route(base, self.meta, methods=["GET"]),
+            Route(base, self.bind_workspace, methods=["PUT"]),
+            Route(
+                "/api/workspaces/search",
+                self.search_workspaces,
+                methods=["GET"],
+            ),
         ]
 
     def _tracker(self) -> WorkspaceActivityTracker | None:
@@ -184,6 +195,13 @@ class WorkspaceApi:
         if isinstance(tracker, WorkspaceActivityTracker):
             return tracker
         return None
+
+    def _roots(self) -> Sequence[Path]:
+        sched_deps = getattr(self._deps.scheduler, "_deps", None)
+        live_roots = (
+            getattr(sched_deps, "workspace_roots", None) if sched_deps else None
+        )
+        return tuple(live_roots) if live_roots else self._deps.workspace_roots
 
     async def _root_info(
         self, request: Request
@@ -194,25 +212,13 @@ class WorkspaceApi:
         thread = await self._deps.ledger.get_thread(tk)
         if thread is None:
             return WorkspaceUnavailable("thread_not_found"), False
-        sched_deps = getattr(self._deps.scheduler, "_deps", None)
-        live_roots = (
-            getattr(sched_deps, "workspace_roots", None) if sched_deps else None
-        )
-        roots = tuple(live_roots) if live_roots else self._deps.workspace_roots
-        explicit = bool((thread.workspace or "").strip())
+        roots = self._roots()
+        raw_ws = (thread.workspace or "").strip()
         tracker = self._tracker()
-        acts = (
-            ()
-            if explicit or tracker is None
-            else tracker.activities(tk)
+        acts = () if tracker is None else tracker.activities(tk)
+        return await asyncio.to_thread(
+            _resolve_root_and_follow, roots, raw_ws, acts
         )
-        eff = await asyncio.to_thread(
-            resolve_followed_root,
-            roots,
-            thread.workspace,
-            acts,
-        )
-        return eff, not explicit and not isinstance(eff, WorkspaceUnavailable)
 
     async def _root(
         self, request: Request
@@ -310,6 +316,61 @@ class WorkspaceApi:
                 "git": git_info,
             }
         )
+
+    async def search_workspaces(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        q = request.query_params.get("q", "")
+        out = await asyncio.to_thread(search_workspaces, self._roots(), q)
+        return _json(out)
+
+    async def bind_workspace(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        ledger = self._deps.ledger
+        if ledger is None:
+            return _json({"error": "ledger_unavailable"}, status_code=503)
+        raw_body, within_limit = await _read_bounded_body(request, 16_384)
+        if not within_limit:
+            return _json({"error": "payload_too_large"}, status_code=413)
+        payload, ok = _parse_json_object(raw_body)
+        if not ok:
+            return _json({"error": ERR_INVALID_JSON}, status_code=400)
+        raw_ws = payload.get("workspace")
+        if not isinstance(raw_ws, str):
+            return _json(
+                {"error": "invalid_workspace", "reason": "invalid_type"},
+                status_code=400,
+            )
+        cleaned = raw_ws.strip()
+        if cleaned:
+            eff = await asyncio.to_thread(
+                resolve_effective_root, self._roots(), cleaned
+            )
+            if isinstance(eff, WorkspaceUnavailable):
+                return _json(
+                    {
+                        "error": "invalid_workspace",
+                        "reason": eff.reason,
+                        "available": False,
+                    },
+                    status_code=400,
+                )
+            stored = (
+                "/".join(eff.root_rel_parts)
+                if eff.root_rel_parts
+                else str(eff.root_path)
+            )
+        else:
+            stored = ""
+        tk = str(request.path_params.get("thread_key", ""))
+        try:
+            await ledger.set_thread_workspace(tk, stored)
+        except (ValueError, sqlite3.Error):
+            return _json({"error": "invalid_thread"}, status_code=400)
+        return await self.meta(request)
 
     async def tree(self, request: Request) -> Response:
         denied = _require_web_auth(self._deps, request)
@@ -555,6 +616,20 @@ class WorkspaceApi:
             )
         data = await self._git.log(eff, limit=limit, rel=rel)
         return _json({"available": True, **data})
+
+
+def _resolve_root_and_follow(
+    roots: Sequence[Path],
+    raw_ws: str,
+    activities: Sequence[Mapping[str, Any]],
+) -> tuple[EffectiveRoot | WorkspaceUnavailable, bool]:
+    eff = resolve_followed_root(roots, raw_ws, activities)
+    if isinstance(eff, WorkspaceUnavailable):
+        return eff, False
+    if not raw_ws:
+        return eff, True
+    explicit = resolve_effective_root(roots, raw_ws)
+    return eff, isinstance(explicit, WorkspaceUnavailable)
 
 
 def _read_touched_off_loop(
