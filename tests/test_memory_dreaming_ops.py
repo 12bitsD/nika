@@ -2177,7 +2177,9 @@ class _WikiReloadProvider:
             content="Wiki saved", finish_reason=FinishReason.STOP
         )
 
-    def for_specialist(self, _specialist: str, _alias: str) -> Any:
+    def for_specialist(
+        self, _specialist: str, _alias: str | None = None
+    ) -> Any:
         return self
 
     def has_usable_backend(self) -> bool:

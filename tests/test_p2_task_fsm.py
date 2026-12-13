@@ -483,6 +483,7 @@ async def test_plan_entry_persists_snapshot_without_store_scan(
     storage = build_ledger_store(tmp_path / "plan.db")
     ledger, store = storage.ledger, storage.store
     try:
+        await ledger.set_thread_execution_mode("feishu:dm:oc_plan", "plan")
         t = await _new_task(ledger, "feishu:dm:oc_plan", "ev_plan")
         await ledger.mark_task_running(t.task_id)
         runtime = NikaToolRuntime()

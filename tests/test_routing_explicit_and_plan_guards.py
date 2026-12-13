@@ -218,6 +218,11 @@ async def test_dreaming_background_provider_matches_web_api_not_main(
             assert page["alias"] == "deep"
             _capture_dreaming_provider(home, tmp_path, router, (ledger, seen))
             assert seen[-1].current_alias() == page["alias"]
+            # dreaming._call_llm wraps with_parameters(max_tokens) per call.
+            assert (
+                seen[-1].with_parameters({"max_tokens": 256}).current_alias()
+                == page["alias"]
+            )
 
             # Switch Dreaming via Web API -> background provider follows live.
             sw = await client.post(
