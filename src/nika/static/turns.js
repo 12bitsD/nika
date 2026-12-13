@@ -2136,6 +2136,7 @@ export class FeedView {
         if (view && !view.body && !view.steps.byNum.size) {
           this.turns.delete(p.task_id);
           view.root.remove();
+          view.dispose();
           this.filterDirty = true;
           this.applyFilter();
         }
