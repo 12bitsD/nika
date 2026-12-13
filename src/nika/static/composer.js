@@ -145,8 +145,15 @@ export class ComposerController {
   }
 
   commitWorkspace() {
-    this.setWorkspace(this.wsInput.value.trim());
+    const val = this.wsInput.value.trim();
     this.wsInput.classList.add('hidden');
+    if (this.hooks.openPalette) {
+      this.hooks.openPalette('workspace', { query: val });
+      return;
+    }
+    if (this.hooks.tryBindWorkspace) {
+      void Promise.resolve(this.hooks.tryBindWorkspace(val)).catch(() => {});
+    }
   }
 
   cancelWorkspace() {

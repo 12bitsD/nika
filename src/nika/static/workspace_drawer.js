@@ -7,7 +7,10 @@ import { ChangesPanelController } from './changes_panel.js';
 import { CodeViewerController } from './code_viewer.js';
 import { FileTreeController } from './file_tree.js';
 import { STORAGE_KEYS, readText, writeText } from './store.js';
-import { SessionActivityTracker } from './workspace_activity.js';
+import {
+  SessionActivityTracker,
+  extractToolFileRefs,
+} from './workspace_activity.js';
 
 const WIDE_MIN_WIDTH = 1680;
 const SPLIT_MIN_WIDTH = 1280;
@@ -15,6 +18,12 @@ const DRAWER_MIN_WIDTH = 320;
 const DRAWER_MAX_WIDTH = 960;
 const DRAWER_FEED_MIN = 480;
 const VALID_TABS = new Set(['prompts', 'changes', 'files', 'preview']);
+const DOC_ARTIFACT_RE = /\.(?:html?|md|markdown|svg)$/i;
+
+
+function isDocArtifactPath(path) {
+  return DOC_ARTIFACT_RE.test(String(path || ''));
+}
 
 function clampDrawerWidth(raw, viewportWidth) {
   const vw = Number(viewportWidth) || 0;
@@ -80,6 +89,12 @@ export class WorkspaceDrawerController {
     this._wsAvailable = null;
     this._wsFollowed = false;
     this._wsWorkspace = '';
+    this._cardWorktree = null;
+    this._browseMode = 'auto';
+    this._browseModeByThread = new Map();
+    this._turnArtifacts = new Map();
+    this.onTurnArtifacts = null;
+    this.browseBar = null;
     this._metaInflight = null;
     this._metaProbeTimer = null;
     this._metaFetchedAt = 0;
@@ -341,18 +356,139 @@ export class WorkspaceDrawerController {
     btn.classList.toggle('hidden', !show);
   }
 
+  _ensureBrowseBar() {
+    if (this.browseBar || !this.drawer || !this.doc?.createElement) {
+      return this.browseBar;
+    }
+    const bar = this.doc.createElement('div');
+    bar.id = 'wsBrowseBar';
+    bar.className = 'ws-browse-bar hidden';
+    const anchor = this.doc.getElementById?.('wsPanePrompts');
+    if (anchor?.parentNode === this.drawer) {
+      this.drawer.insertBefore(bar, anchor);
+    } else {
+      this.drawer.appendChild?.(bar);
+    }
+    this.browseBar = bar;
+    return bar;
+  }
+
+  _syncBrowseBar() {
+    const wt = this._cardWorktree;
+    const bar = this._ensureBrowseBar();
+    if (!bar) {
+      return;
+    }
+    if (!wt && this._browseMode === 'auto') {
+      bar.classList.add('hidden');
+      bar.replaceChildren();
+      return;
+    }
+    bar.classList.remove('hidden');
+    bar.replaceChildren();
+    const label = this.doc.createElement('span');
+    label.className = 'muted ws-browse-label';
+    label.textContent = '浏览目标';
+    const mkBtn = (mode, text, active) => {
+      const b = this.doc.createElement('button');
+      b.type = 'button';
+      b.className = 'btn subtle sm ws-browse-btn' + (active ? ' active' : '');
+      b.setAttribute('data-ws-browse', mode);
+      b.setAttribute('aria-pressed', active ? 'true' : 'false');
+      b.textContent = text;
+      return b;
+    };
+    const inWorktree = this._browseMode === 'worktree' && Boolean(wt);
+    bar.append(
+      label,
+      mkBtn('main', '主仓', !inWorktree),
+      mkBtn(
+        'worktree',
+        wt ? '副本 · ' + (wt.name || 'worktree') : '副本（未创建）',
+        inWorktree,
+      ),
+    );
+    if (inWorktree) {
+      const note = this.doc.createElement('span');
+      note.className = 'chg-chip ws-browse-badge';
+      note.textContent = '只读副本视图';
+      const reset = mkBtn('auto', '恢复自动跟随', false);
+      bar.append(note, reset);
+    }
+  }
+
+  setBrowseMode(mode) {
+    const tk = this.api?.threadKey || '';
+    if (mode === 'worktree' && !this._cardWorktree?.path) {
+      return;
+    }
+    const next = mode === 'worktree' ? 'worktree' : mode === 'main' ? 'main' : 'auto';
+    this._browseMode = next;
+    if (next === 'auto') {
+      this._browseModeByThread.delete(tk);
+      this.api?.setBrowseTarget?.('');
+    } else if (next === 'worktree') {
+      this._browseModeByThread.set(tk, 'worktree');
+      this.api?.setBrowseTarget?.(this._cardWorktree.path);
+    } else {
+      this._browseModeByThread.set(tk, 'main');
+      this.api?.setBrowseTarget?.('');
+    }
+    this._reloadBrowseTarget();
+  }
+
+  _reloadBrowseTarget() {
+    if (this._metaProbeTimer) {
+      clearTimeout(this._metaProbeTimer);
+      this._metaProbeTimer = null;
+    }
+    this._metaFetchedAt = 0;
+    this.api?.invalidate();
+    this._loadedKey = '';
+    this._wsAvailable = null;
+    this._wsFollowed = false;
+    this._wsWorkspace = '';
+    this.fileTree.reset();
+    this.changes.clear();
+    this.codeViewer.clear();
+    this.preview.clear();
+    this._syncBrowseBar();
+    if (this.isOpen() && this.activeTab === 'files') {
+      this._loadedKey = String(this.api?.threadKey || '');
+      void this.fileTree.loadRoot({ refresh: true }).then(() => {
+        this.applyWorkspaceMeta(this.fileTree.meta, { reload: false });
+        this._syncActivityUi();
+      });
+      return;
+    }
+    if (this.isOpen() && this.activeTab === 'changes') {
+      void this.changes.refresh({ force: true });
+    }
+    this._ensureMeta({ force: true, reload: false });
+  }
+
   applyWorkspaceMeta(m, { reload = true } = {}) {
     if (!m) {
       return;
     }
+    if (m.worktree && typeof m.worktree === 'object') {
+      this._cardWorktree = m.worktree.available ? m.worktree : null;
+    }
+    const browsingWorktree =
+      m.browse_target === 'worktree' ||
+      (this._browseMode === 'worktree' && Boolean(this._cardWorktree));
+    this._syncBrowseBar();
     const available = Boolean(m.available);
     const nextWs = available ? String(m.workspace || '') : '';
     const becameAvailable = !this._wsAvailable && available;
     const rootChanged = available && nextWs !== this._wsWorkspace;
     this._wsAvailable = available;
-    this._wsFollowed = available && Boolean(m.followed);
+    this._wsFollowed =
+      available && Boolean(m.followed) && !browsingWorktree;
     this._wsWorkspace = nextWs;
-    this.composer?.setFollowedWorkspace?.(this._wsFollowed ? nextWs : '');
+    if (!browsingWorktree) {
+      this.composer?.setFollowedWorkspace?.(this._wsFollowed ? nextWs : '');
+    }
     this._syncPreviewEmpty();
     if (reload && (becameAvailable || rootChanged)) {
       this._loadedKey = '';
@@ -752,6 +888,15 @@ export class WorkspaceDrawerController {
     if (this._previewMax) {
       this.setPreviewMax(false, { restoreFocus: false });
     }
+    const key = String(tk || '');
+    this._browseMode = this._browseModeByThread.get(key) || 'auto';
+    if (this._browseMode === 'worktree') {
+      this._browseMode = 'auto';
+    }
+    this.api?.setBrowseTarget?.('');
+    this._cardWorktree = null;
+    this._syncBrowseBar();
+    this._turnArtifacts.clear();
     this.api?.setThread(tk);
     this.tracker.setThread(tk);
     this._userPinnedFile = false;
@@ -816,7 +961,13 @@ export class WorkspaceDrawerController {
     );
     this.body?.classList.add('ws-drawer-closed');
     this.drawer?.classList.remove('is-open');
+    this.api?.setBrowseTarget?.('');
     this.api?.setThread('');
+    this._browseModeByThread.clear();
+    this._turnArtifacts.clear();
+    this._browseMode = 'auto';
+    this._cardWorktree = null;
+    this._syncBrowseBar();
     this._loadedKey = '';
     this._wsAvailable = null;
     this._wsFollowed = false;
@@ -895,6 +1046,7 @@ export class WorkspaceDrawerController {
       this._scheduleMetaProbe(300);
     }
     const mutating = wrote || refs.some((r) => r.op === 'bash');
+    const taskId = String(meta.taskId || '');
     let previewWrite = false;
     for (const ref of refs) {
       if (!ref.path) {
@@ -907,6 +1059,35 @@ export class WorkspaceDrawerController {
         this.codeViewer.markExternalChange(ref.path);
         if (isPreviewablePath(ref.path)) {
           previewWrite = true;
+        }
+
+      }
+    }
+    const seq = Math.max(0, Number(meta.seq) || 0);
+    if (taskId && seq > 0) {
+      for (const tool of payload.tools || []) {
+        if (
+          !tool ||
+          tool.done !== true ||
+          tool.is_error ||
+          !['write', 'edit', 'batch_edit'].includes(String(tool.name || ''))
+        ) {
+          continue;
+        }
+        for (const ref of extractToolFileRefs(tool)) {
+          if (ref.op !== 'write' || !ref.path || !isDocArtifactPath(ref.path)) {
+            continue;
+          }
+          let bucket = this._turnArtifacts.get(taskId);
+          if (!bucket) {
+            bucket = { paths: new Set(), minSeq: seq };
+            this._turnArtifacts.set(taskId, bucket);
+            while (this._turnArtifacts.size > 32) {
+              this._turnArtifacts.delete(this._turnArtifacts.keys().next().value);
+            }
+          }
+          bucket.minSeq = Math.min(bucket.minSeq, seq);
+          bucket.paths.add(ref.path);
         }
       }
     }
@@ -927,8 +1108,59 @@ export class WorkspaceDrawerController {
     }
   }
 
-  onTurnSettled() {
+  async _emitTurnArtifacts(taskId) {
+    const bucket = taskId ? this._turnArtifacts.get(taskId) : null;
+    if (
+      !bucket ||
+      !bucket.paths?.size ||
+      !bucket.minSeq ||
+      !this.api?.touched
+    ) {
+      return;
+    }
+    this._turnArtifacts.delete(taskId);
+    const tk = this.api.threadKey || '';
+    if (this._metaInflight) {
+      await this._metaInflight;
+    }
+    let data = null;
+    try {
+      data = await this.api.touched(
+        Math.max(0, bucket.minSeq - 1),
+        [...bucket.paths].slice(0, 20),
+      );
+    } catch {
+      return;
+    }
+    if ((this.api?.threadKey || '') !== tk) {
+      return;
+    }
+    const seen = new Set();
+    const paths = [];
+    for (const f of data?.files || []) {
+      const p = String(f?.path || '');
+      const wrote =
+        Number(f?.ops?.write || 0) + Number(f?.ops?.edit || 0);
+      const inTurn = Number(f?.last_seq || 0) >= bucket.minSeq;
+      if (
+        f?.exists !== false &&
+        isDocArtifactPath(p) &&
+        wrote > 0 &&
+        inTurn &&
+        !seen.has(p)
+      ) {
+        seen.add(p);
+        paths.push(p);
+      }
+    }
+    if (paths.length) {
+      this.onTurnArtifacts?.(taskId, paths);
+    }
+  }
+
+  onTurnSettled(taskId = '') {
     this._cancelActivitySync();
+    void this._emitTurnArtifacts(String(taskId || ''));
     this._syncActivityUi();
     this.api?.invalidate();
     if (
@@ -948,6 +1180,10 @@ export class WorkspaceDrawerController {
   }
 
   onWorkspaceChanged() {
+    if (this._browseMode === 'worktree' && this._cardWorktree?.path) {
+      this._reloadBrowseTarget();
+      return;
+    }
     if (this._metaProbeTimer) {
       clearTimeout(this._metaProbeTimer);
       this._metaProbeTimer = null;
@@ -1308,6 +1544,11 @@ export class WorkspaceDrawerController {
       const tabBtn = ev.target?.closest?.('[data-ws-tab]');
       if (tabBtn) {
         this._activateTab(tabBtn.getAttribute('data-ws-tab'));
+        return;
+      }
+      const browseBtn = ev.target?.closest?.('[data-ws-browse]');
+      if (browseBtn) {
+        this.setBrowseMode(browseBtn.getAttribute('data-ws-browse') || 'auto');
         return;
       }
       if (ev.target?.closest?.('[data-ws-bind-ws]')) {

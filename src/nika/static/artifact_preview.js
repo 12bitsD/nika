@@ -33,7 +33,7 @@ const SNAPSHOT_LIMITS = Object.freeze({
 
 const ERROR_TEXT = Object.freeze({
   file_not_found: '文件不存在或已被移动。',
-  file_too_large: '文件超过 2 MiB 预览上限，请用系统工具查看。',
+  file_too_large: '文件超过 10 MiB 预览上限，请用系统工具查看。',
   unsupported_media_type: '该格式不支持预览，或文件内容与扩展名不符。',
   path_denied: '该路径属于受保护位置，已拒绝读取。',
   symlink_denied: '符号链接不可预览。',
@@ -144,10 +144,13 @@ export function buildPopoutShellHtml({
   title = 'Nika Preview',
 } = {}) {
   const sandbox = allowScripts ? 'allow-scripts' : '';
+  const outerCsp = allowScripts
+    ? POPOUT_CSP
+    : POPOUT_CSP.replace("script-src 'unsafe-inline'; ", '');
   return (
     '<!doctype html><html><head>' +
     '<meta http-equiv="Content-Security-Policy" content="' +
-    escapeAttr(POPOUT_CSP) +
+    escapeAttr(outerCsp) +
     '"><meta name="referrer" content="no-referrer">' +
     '<meta charset="utf-8"><title>' +
     escapeText(title || 'Nika Preview') +
@@ -530,16 +533,18 @@ export class ArtifactPreviewController {
   }
 
   suspend() {
+    // Keep the iframe/DOM mounted while hidden so page state and scroll
+    // offsets survive tab switches and drawer collapse.
     this._suspended = true;
-    this._unmountFrame();
   }
 
   resume() {
     const wasSuspended = this._suspended;
     this._suspended = false;
     this._syncVisibility();
-    if (wasSuspended && this.state) {
-      this._renderStage();
+    if (wasSuspended && this.state && this._staleWhileSuspended) {
+      this._staleWhileSuspended = false;
+      void this.refreshActive({ force: false });
     }
   }
 
@@ -581,6 +586,7 @@ export class ArtifactPreviewController {
   clear() {
     this._gen += 1;
     this.state = null;
+    this._staleWhileSuspended = false;
     this.snapshots.clear();
     this._versionSig = '';
     this._closeAllPopouts();
@@ -684,7 +690,11 @@ export class ArtifactPreviewController {
 
   refreshActive({ force = false, fromWrite = false } = {}) {
     const st = this.state;
-    if (!st || !st.isFile || this._suspended) {
+    if (!st || !st.isFile) {
+      return Promise.resolve();
+    }
+    if (this._suspended) {
+      this._staleWhileSuspended = true;
       return Promise.resolve();
     }
     if (!force && st.snapshotId !== 'latest') {
@@ -956,17 +966,12 @@ export class ArtifactPreviewController {
 
   _renderStage() {
     const st = this.state;
-    if (!st || !this.stage) {
+    if (!st || !this.stage || this._suspended) {
       return;
     }
     this._unmountFrame();
     if (st.error) {
       this._showStatus(st.error);
-      return;
-    }
-    if (this._suspended) {
-      this.stage.replaceChildren();
-      this.sourceBox.classList.add('hidden');
       return;
     }
     if (
@@ -1315,6 +1320,99 @@ export class ArtifactPreviewController {
     }
     const b64 = await blobToBase64(blob);
     return 'data:' + mime + ';base64,' + b64;
+  }
+
+  async openPopoutPath(path, { allowScripts = false } = {}) {
+    const clean = String(path || '').trim();
+    if (!clean || typeof this.api?.fetchRaw !== 'function') {
+      return;
+    }
+    const kind = kindForPath(clean);
+    let text = '';
+    let mime = '';
+    if (kind === 'image') {
+      const res = await this.api.fetchRaw(clean, { as: 'blob' });
+      if (!res?.ok || !res.blob) {
+        this.onNotify?.('无法读取该图片。');
+        return;
+      }
+      mime = res.blob.type || 'image/png';
+      const b64 = await blobToBase64(res.blob);
+      const dataUri = 'data:' + mime + ';base64,' + b64;
+      const inner = buildSandboxedHtml(
+        '<body style="margin:0;display:grid;place-items:center;min-height:100vh;background:#12100d">' +
+          '<img referrerpolicy="no-referrer" alt="" style="max-width:100%;max-height:100vh" src="' +
+          escapeAttr(dataUri) +
+          '"></body>',
+        { allowScripts: false },
+      );
+      this._openPopoutWindow(inner, false, clean.split('/').pop() || clean);
+      return;
+    }
+    const res = await this.api.fetchRaw(clean, { as: 'text' });
+    if (!res?.ok) {
+      this.onNotify?.('无法读取该文件。');
+      return;
+    }
+    text = String(res.text ?? '');
+    let inner = '';
+    const scriptsOn = kind === 'html' && Boolean(allowScripts);
+    if (kind === 'html') {
+      inner = buildSandboxedHtml(text, { allowScripts: scriptsOn });
+    } else if (kind === 'svg' && !hasXmlEntity(text)) {
+      inner = buildSandboxedHtml(
+        '<body style="margin:0;display:grid;place-items:center;min-height:100vh">' +
+          '<img referrerpolicy="no-referrer" alt="" style="max-width:100%;max-height:100vh" src="data:image/svg+xml;base64,' +
+          utf8ToBase64(text) +
+          '"></body>',
+        { allowScripts: false },
+      );
+    } else if (kind === 'markdown') {
+      inner = buildSandboxedHtml(
+        '<body style="margin:24px;font:15px/1.7 system-ui,sans-serif;color:#1f1c18">' +
+          renderMarkdown(text) +
+          '</body>',
+        { allowScripts: false },
+      );
+    } else {
+      inner = buildSandboxedHtml(
+        '<body style="margin:16px"><pre style="white-space:pre-wrap;font:13px/1.6 monospace">' +
+          escapeText(text) +
+          '</pre></body>',
+        { allowScripts: false },
+      );
+    }
+    this._openPopoutWindow(inner, scriptsOn, clean.split('/').pop() || clean);
+  }
+
+  _openPopoutWindow(inner, allowScripts, title) {
+    if (typeof Blob !== 'function') {
+      return;
+    }
+    const shell = buildPopoutShellHtml({
+      srcdoc: inner,
+      allowScripts,
+      title: title || 'Nika Preview',
+    });
+    this._prunePopouts();
+    const url = this._createBlob(
+      new Blob([shell], { type: 'text/html' }),
+      0,
+    );
+    if (!url) {
+      return;
+    }
+    const win = globalThis.window?.open?.(
+      url,
+      '_blank',
+      'noopener,noreferrer',
+    );
+    if (!win) {
+      this._revokeBlob(url);
+      this.onNotify?.('浏览器拦截了新窗口，请允许弹出窗口后重试。');
+      return;
+    }
+    this._popouts.set(url, win);
   }
 
   async openPopout() {

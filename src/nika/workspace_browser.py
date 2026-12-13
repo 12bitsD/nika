@@ -33,6 +33,7 @@ from .workspace import HAS_NOFOLLOW_DIR_FD as _HAS_NOFOLLOW_DIR_FD
 from .workspace import resolve_dir_nofollow
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_RAW_BYTES = 10 * 1024 * 1024
 MAX_WINDOW_BYTES = 128 * 1024
 MAX_LINE_CHARS = 4000
 MAX_TREE_ENTRIES = 500
@@ -237,6 +238,8 @@ class EffectiveRoot:
     root_rel_parts: tuple[str, ...]
     root_path: Path
     display_name: str
+    browse_kind: str = "workspace"
+    git_roots: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -468,6 +471,124 @@ def resolve_effective_root(
         root_path=root_path,
         display_name=raw,
     )
+
+
+def authorized_scratch_dirs(
+    scratch_root: Path | None, thread_paths: Sequence[str]
+) -> list[Path]:
+    """Derive scratch subdirectories this thread has touched (server hints)."""
+    if scratch_root is None:
+        return []
+    try:
+        root = scratch_root.expanduser().resolve()
+    except OSError:
+        return []
+    out: list[Path] = []
+    for raw in thread_paths:
+        if not raw or not Path(raw).is_absolute():
+            continue
+        norm = Path(os.path.normpath(raw))
+        if not _contained(root, norm) or norm == root:
+            continue
+        rel = norm.relative_to(root).parts
+        if any(is_denied_segment(seg) for seg in rel):
+            continue
+        for depth in range(1, len(rel) + 1):
+            cand = root.joinpath(*rel[:depth])
+            if cand not in out:
+                out.append(cand)
+    return out
+
+
+def resolve_thread_browse_target(
+    target: str,
+    *,
+    workspace_roots: Sequence[Path],
+    card_worktree: Path | None = None,
+    worktree_root: Path | None = None,
+    scratch_root: Path | None = None,
+    thread_scratch_paths: Sequence[str] = (),
+) -> EffectiveRoot | WorkspaceUnavailable:
+    """Authorize an explicit browse target from server-derived thread state.
+
+    Allowed targets are limited to configured workspace roots, this card's
+    registered worktree (never sibling cards' worktrees), and scratch
+    subdirectories this thread itself touched. Unregistered scratch dirs,
+    anchor roots, and ``~/.nika`` are never opened.
+    """
+    raw = (target or "").strip()
+    if not raw:
+        return WorkspaceUnavailable("workspace_not_set")
+    roots = _resolved_roots(workspace_roots)
+    wt_root: Path | None = None
+    if worktree_root is not None:
+        try:
+            wt_root = worktree_root.expanduser().resolve()
+        except OSError:
+            wt_root = None
+    sc_root: Path | None = None
+    if scratch_root is not None:
+        try:
+            sc_root = scratch_root.expanduser().resolve()
+        except OSError:
+            sc_root = None
+    try:
+        norm_cand = Path(os.path.normpath(os.path.expanduser(raw)))
+        cand = norm_cand.resolve() if norm_cand.is_absolute() else None
+    except OSError:
+        cand = None
+
+    if wt_root is not None and cand is not None and _contained(wt_root, cand):
+        wt_allowed: Path | None = None
+        if card_worktree is not None:
+            try:
+                resolved_wt = card_worktree.expanduser().resolve()
+            except OSError:
+                resolved_wt = None
+            if (
+                resolved_wt is not None
+                and resolved_wt != wt_root
+                and _contained(wt_root, resolved_wt)
+            ):
+                wt_allowed = resolved_wt
+        if wt_allowed is None or not _contained(wt_allowed, cand):
+            return WorkspaceUnavailable("workspace_outside_roots")
+        eff = resolve_effective_root((wt_root,), raw)
+        if (
+            isinstance(eff, WorkspaceUnavailable)
+            or not _follow_root_allowed(wt_root, eff.root_rel_parts)
+        ):
+            return WorkspaceUnavailable("workspace_outside_roots")
+        return EffectiveRoot(
+            anchor_root=eff.anchor_root,
+            root_rel_parts=eff.root_rel_parts,
+            root_path=eff.root_path,
+            display_name=eff.display_name,
+            browse_kind="worktree",
+            git_roots=tuple(roots),
+        )
+
+    if sc_root is not None and cand is not None and _contained(sc_root, cand):
+        if cand == sc_root:
+            return WorkspaceUnavailable("workspace_outside_roots")
+        allowed = authorized_scratch_dirs(sc_root, thread_scratch_paths)
+        if not any(_contained(d, cand) for d in allowed):
+            return WorkspaceUnavailable("workspace_outside_roots")
+        eff = resolve_effective_root((sc_root,), raw)
+        if (
+            isinstance(eff, WorkspaceUnavailable)
+            or not _follow_root_allowed(sc_root, eff.root_rel_parts)
+        ):
+            return WorkspaceUnavailable("workspace_outside_roots")
+        return EffectiveRoot(
+            anchor_root=eff.anchor_root,
+            root_rel_parts=eff.root_rel_parts,
+            root_path=eff.root_path,
+            display_name=eff.display_name,
+            browse_kind="scratch",
+        )
+
+    return resolve_effective_root(roots, raw)
 
 
 def _resolved_roots(workspace_roots: Sequence[Path]) -> list[Path]:
@@ -873,7 +994,11 @@ def search_workspaces(
 
 
 def _read_regular_file(
-    eff: EffectiveRoot, rel: str, *, byte_cap: int = MAX_FILE_BYTES
+    eff: EffectiveRoot,
+    rel: str,
+    *,
+    byte_cap: int = MAX_FILE_BYTES,
+    max_bytes: int = MAX_FILE_BYTES,
 ) -> tuple[bytes, os.stat_result]:
     parts = rel.split("/")
     try:
@@ -894,7 +1019,7 @@ def _read_regular_file(
             raise WorkspaceFsError(403, "not_regular_file")
         if st.st_nlink != 1:
             raise WorkspaceFsError(403, "hardlink_denied")
-        if st.st_size > MAX_FILE_BYTES:
+        if st.st_size > max_bytes:
             raise WorkspaceFsError(413, "file_too_large")
         chunks: list[bytes] = []
         total = 0
@@ -918,7 +1043,9 @@ def read_raw_file(
     mime = _RAW_MIME.get(ext)
     if mime is None:
         raise WorkspaceFsError(415, "unsupported_media_type")
-    data, st = _read_regular_file(eff, clean)
+    data, st = _read_regular_file(
+        eff, clean, byte_cap=MAX_RAW_BYTES, max_bytes=MAX_RAW_BYTES
+    )
     if ext in _RASTER_MIME and not _matches_raster_magic(ext, data):
         raise WorkspaceFsError(415, "unsupported_media_type")
     return data, mime, st
@@ -1854,6 +1981,35 @@ def _resolve_below_anchor(anchor: Path, target: Path) -> Path | None:
     return resolved
 
 
+def _resolve_git_location(eff: EffectiveRoot, target: Path) -> Path | None:
+    """Allow in-anchor git dirs, or linked worktree gitdirs of allowed repos."""
+    below = _resolve_below_anchor(eff.anchor_root, target)
+    if below is not None:
+        return below
+    if eff.browse_kind != "worktree" or not eff.git_roots:
+        return None
+    try:
+        lexical = Path(os.path.abspath(os.path.normpath(str(target))))
+        resolved = target.resolve(strict=True)
+    except OSError:
+        return None
+    if resolved != lexical or not resolved.is_dir():
+        return None
+    for root in eff.git_roots:
+        if resolved.name == ".git" and _contained(root, resolved.parent):
+            return resolved
+        if (
+            resolved.parent.name == "worktrees"
+            and resolved.parent.parent.name == ".git"
+            and _contained(root, resolved.parent.parent.parent)
+        ):
+            base = resolved.parent.parent.parent
+            rel = resolved.relative_to(base).parts
+            if _can_walk(base, rel):
+                return resolved
+    return None
+
+
 def _preflight_dot_git(eff: EffectiveRoot) -> str:
     """Inspect E/.git before spawning git; return '' or degradation code."""
     try:
@@ -1877,7 +2033,7 @@ def _preflight_dot_git(eff: EffectiveRoot) -> str:
         target = Path(text[len("gitdir:") :].strip())
         if not target.is_absolute():
             target = eff.root_path / target
-        resolved = _resolve_below_anchor(eff.anchor_root, target)
+        resolved = _resolve_git_location(eff, target)
         if resolved is None:
             return "gitdir_outside_root"
         common_raw = _read_small_regular(resolved / "commondir", 4096)
@@ -1886,7 +2042,7 @@ def _preflight_dot_git(eff: EffectiveRoot) -> str:
             cpath = Path(ctext)
             if not cpath.is_absolute():
                 cpath = resolved / cpath
-            if _resolve_below_anchor(eff.anchor_root, cpath) is None:
+            if _resolve_git_location(eff, cpath) is None:
                 return "gitdir_outside_root"
     elif not stat.S_ISDIR(st.st_mode):
         return "gitdir_outside_root"
@@ -2021,8 +2177,8 @@ class WorkspaceGitReader:
 
         def _check() -> GitContext:
             wt = _resolve_below_anchor(eff.anchor_root, _abs(lines[1]))
-            gd = _resolve_below_anchor(eff.anchor_root, _abs(lines[2]))
-            cd = _resolve_below_anchor(eff.anchor_root, _abs(lines[3]))
+            gd = _resolve_git_location(eff, _abs(lines[2]))
+            cd = _resolve_git_location(eff, _abs(lines[3]))
             if (
                 wt is None
                 or gd is None
@@ -2176,8 +2332,232 @@ class WorkspaceGitReader:
             "truncated": len(files) > 1000,
         }
 
+    async def _find_merge_base(
+        self, eff: EffectiveRoot, base_commit: str = ""
+    ) -> tuple[str, str]:
+        candidates = []
+        if re.fullmatch(r"[0-9a-fA-F]{7,40}", base_commit):
+            candidates.append(base_commit)
+        candidates.extend(["origin/main", "main", "origin/master", "master"])
+        head_rc, _head_out, _e, head_to = await self._run(
+            eff, ["rev-parse", "--verify", "HEAD"]
+        )
+        if head_to or head_rc != 0:
+            return "", ""
+        for cand in candidates:
+            rc, out, _err, timed_out = await self._run(
+                eff, ["merge-base", "HEAD", cand]
+            )
+            mb = out.strip()
+            if (
+                not timed_out
+                and rc == 0
+                and re.fullmatch(r"[0-9a-f]{40}", mb)
+            ):
+                return cand, mb
+        return "", ""
+
+    async def card_changes(
+        self, eff: EffectiveRoot, *, base_commit: str = ""
+    ) -> dict[str, Any]:
+        """Net changes on this branch vs base: committed, staged, unstaged, untracked.
+
+        Files whose content matches the base are excluded even if touched by
+        intermediate commits (reverted changes are not net changes).
+        """
+        ctx = await self.discover(eff)
+        base: dict[str, Any] = {
+            **_git_envelope(ctx),
+            "base_ref": "",
+            "merge_base": "",
+            "commits": [],
+            "files": [],
+            "truncated": False,
+        }
+        if not ctx.is_repo or ctx.degraded or ctx.work_tree is None:
+            return base
+        if await self._recheck_attrs(ctx):
+            return {
+                **base,
+                "degraded": True,
+                "degraded_reason": "custom_git_attributes",
+            }
+        ref, mb = await self._find_merge_base(eff, base_commit)
+        if not mb:
+            return base
+        base["base_ref"] = ref
+        base["merge_base"] = mb
+        prefix = eff.root_path.relative_to(ctx.work_tree).as_posix()
+        prefix = "" if prefix == "." else prefix + "/"
+
+        def _clean_rel(raw_path: str) -> str | None:
+            rel = _strip_prefix(raw_path, prefix)
+            if rel is None:
+                return None
+            try:
+                return normalize_rel_path(rel)
+            except PathValidationError:
+                return None
+
+        diff_fut = self._run(
+            eff,
+            [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-status",
+                "-z",
+                mb,
+                "--",
+                ".",
+            ],
+        )
+        head_fut = self._run(
+            eff,
+            [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-only",
+                "-z",
+                f"{mb}..HEAD",
+                "--",
+                ".",
+            ],
+        )
+        stat_fut = self._run(
+            eff,
+            ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."],
+        )
+        log_fut = self._run(
+            eff,
+            [
+                "log",
+                "-n",
+                "30",
+                "--date=iso-strict",
+                "--pretty=format:%H%x00%h%x00%an%x00%ad%x00%s",
+                f"{mb}..HEAD",
+                "--",
+            ],
+        )
+        (rc_d, out_d, _ed, to_d), (rc_h, out_h, _eh, to_h), (
+            rc_s,
+            out_s,
+            _es,
+            to_s,
+        ), (rc_l, out_l, _el, to_l) = await asyncio.gather(
+            diff_fut, head_fut, stat_fut, log_fut
+        )
+
+        committed_set: set[str] = set()
+        if not to_h and rc_h == 0:
+            for tok in out_h.split("\x00"):
+                clean = _clean_rel(tok) if tok else None
+                if clean:
+                    committed_set.add(clean)
+
+        work_state: dict[str, tuple[bool, bool, bool]] = {}
+        untracked: list[str] = []
+        if not to_s and rc_s == 0:
+            tokens = out_s.split("\x00")
+            i = 0
+            while i < len(tokens):
+                rec = tokens[i]
+                i += 1
+                if len(rec) < 4:
+                    continue
+                xy, raw_path = rec[:2], rec[3:]
+                if xy[0] in ("R", "C") and i < len(tokens):
+                    i += 1
+                clean = _clean_rel(raw_path)
+                if not clean:
+                    continue
+                is_untracked = xy == "??"
+                staged = not is_untracked and xy[0] != " "
+                unstaged = not is_untracked and xy[1] != " "
+                work_state[clean] = (staged, unstaged, is_untracked)
+                if is_untracked:
+                    untracked.append(clean)
+
+        by_path: dict[str, dict[str, Any]] = {}
+        if not to_d and rc_d == 0:
+            tokens = out_d.split("\x00")
+            i = 0
+            while i + 1 < len(tokens):
+                code = tokens[i]
+                raw_path = tokens[i + 1]
+                i += 2
+                if not code:
+                    continue
+                status = code[0]
+                orig = ""
+                if status in ("R", "C") and i < len(tokens):
+                    orig = raw_path
+                    raw_path = tokens[i]
+                    i += 1
+                clean = _clean_rel(raw_path)
+                if not clean:
+                    continue
+                orig_clean = _clean_rel(orig) if orig else ""
+                by_path[clean] = {
+                    "path": clean,
+                    "status": status,
+                    "orig_path": orig_clean or "",
+                }
+        for clean in untracked:
+            if clean not in by_path:
+                by_path[clean] = {
+                    "path": clean,
+                    "status": "A",
+                    "orig_path": "",
+                }
+
+        files: list[dict[str, Any]] = []
+        for clean in sorted(by_path):
+            staged, unstaged, is_untracked = work_state.get(
+                clean, (False, False, False)
+            )
+            files.append(
+                {
+                    **by_path[clean],
+                    "committed": clean in committed_set,
+                    "staged": staged,
+                    "unstaged": unstaged,
+                    "untracked": is_untracked,
+                }
+            )
+        commits: list[dict[str, Any]] = []
+        if not to_l and rc_l == 0:
+            for line in out_l.splitlines():
+                fields = line.split("\x00")
+                if len(fields) != 5:
+                    continue
+                sha, short_sha, author, date, subject = fields
+                commits.append(
+                    {
+                        "sha": sha,
+                        "short_sha": short_sha,
+                        "author": author,
+                        "date": date,
+                        "subject": subject,
+                    }
+                )
+        return {
+            **base,
+            "commits": commits,
+            "files": files[:500],
+            "truncated": len(files) > 500,
+        }
+
     async def diff(
-        self, eff: EffectiveRoot, rel: str, *, staged: bool
+        self,
+        eff: EffectiveRoot,
+        rel: str,
+        *,
+        staged: bool,
+        card: bool = False,
+        base_commit: str = "",
     ) -> dict[str, Any]:
         clean = normalize_rel_path(rel)
         ctx = await self.discover(eff)
@@ -2200,6 +2580,9 @@ class WorkspaceGitReader:
                 "degraded_reason": "custom_git_attributes",
             }
         exists = await asyncio.to_thread(_check_worktree_file, eff, clean)
+        mb = ""
+        if card:
+            _ref, mb = await self._find_merge_base(eff, base_commit)
         rc_ls, out_ls, _e, to_ls = await self._run(
             eff, ["ls-files", "--cached", "-z", "--", clean]
         )
@@ -2207,6 +2590,11 @@ class WorkspaceGitReader:
             reason = "git_timeout" if to_ls else "git_unavailable"
             return {**base, "degraded": True, "degraded_reason": reason}
         tracked = bool(out_ls.strip("\x00"))
+        if mb and not tracked:
+            rc_b, out_b, _eb, to_b = await self._run(
+                eff, ["ls-tree", "--name-only", mb, "--", clean]
+            )
+            tracked = not to_b and rc_b == 0 and bool(out_b.strip())
         if not tracked and exists and not staged:
             return await asyncio.to_thread(
                 self._untracked_diff, eff, clean, base
@@ -2218,6 +2606,8 @@ class WorkspaceGitReader:
         if staged:
             args.append("--cached")
         args.extend(["--no-ext-diff", "--no-textconv", "--relative", "-U3"])
+        if mb:
+            args.append(mb)
         _rc, out, _err, timed_out = await self._run(eff, [*args, "--", clean])
         if timed_out or _rc is None:
             reason = "git_timeout" if timed_out else "git_unavailable"
