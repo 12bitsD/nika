@@ -1164,7 +1164,7 @@ class ClientThreadApi:
                     snap_thread.last_read_seq if snap_thread is not None else 0
                 ),
                 "execution_mode": snap["execution_mode"],
-                "queue_counts": _queue_counts(tasks),
+                "queue_counts": _queue_counts(snap["open_tasks"]),
                 "dispatch_tasks": board["dispatch_tasks"],
                 "thread_activity": board["thread_activity"],
             },
