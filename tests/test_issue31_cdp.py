@@ -1013,7 +1013,8 @@ async def _run_cdp_suite() -> None:
                         desc=f"batch {batch}/12 text_delta rendered",
                     )
                     await tab.eval(
-                        "new Promise(r => requestAnimationFrame(() => r()))"
+                        "new Promise(r => requestAnimationFrame("
+                        "() => requestAnimationFrame(() => r())))"
                     )
                 await tab.eval(
                     "new Promise(r => requestAnimationFrame("
