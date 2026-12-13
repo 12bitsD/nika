@@ -176,9 +176,7 @@ async def test_tool_projection_redacts_sqlite_sse_and_both_history_modes(
     target = ws / "demo.txt"
     target.write_text("old line\nkeep\n", encoding="utf-8")
     secret_block = _secret_payload()
-    split_output = (
-        "A" * 8170 + "\n" + _FAKE_SK + "\n" + secret_block + "\nB" * 300
-    )
+    split_output = "A" * 8170 + _FAKE_SK + "\n" + secret_block + "\nB" * 300
     runtime = NikaToolRuntime()
     register_workspace_tools(runtime, WorkspaceMount(roots=(ws,)))
 
@@ -871,30 +869,32 @@ def test_nika_own_python_sources_are_not_mangled_by_redaction() -> None:
     assert corrupted == [], corrupted[:10]
 
 
-def test_token_redaction_respects_word_and_hyphen_left_boundary() -> None:
+def test_sk_redaction_tiers_spare_hyphenated_prose_and_mask_embedded_keys() -> None:
     from nika import redaction as search_redaction
 
     prose = (
         "Render a <=2KB task-scoped snapshot from authorized active atoms.",
         "session-scoped and repo-scoped caches stay disk-backed",
-        "risk-based desk-check mask-scoped",
-        "task-scoped-snapshot keeps hyphenated prose intact",
-        "my_github_pat_placeholder_name = 1",
-        "anti-xoxb-marker-label-1234567890",
-        "non-AKIABCDEFGHIJKLMNOPQ identifier",
-        "prefix_sk-abcdef123456 tail",
+        "risk-based desk-check mask-scoped flask-based whisk-away",
+        "ta" + "sk-" + "scoped-snapshot keeps hyphenated prose intact",
+                "ri" + "sk-" + "based-model-v2 and "
+        "di" + "sk-" + "backed-store-v1 stay readable",
     )
     for sample in prose:
         assert redact_secrets(sample) == sample, sample
         assert search_redaction.redact_secrets(sample) == sample, sample
 
-    fake_sk = "sk-" + "fakesecret" + "1" * 20
+    fake_sk = "sk-" + "fakesecret1_" + "a" * 24
     fake_ghp = "ghp_" + "FakeToken" + "2" * 24
     fake_pat = "github_pat_" + "FakePat" + "3" * 20
     fake_xox = "xoxb-" + "1234567890-" + "4" * 20
-    delimited = (
-        f"{fake_sk}",
-        f"key: {fake_sk}",
+    positives = (
+        # High-confidence key embedded directly in text without a delimiter.
+        "A" * 8170 + fake_sk,
+        "logprefix" + fake_sk + "logsuffix",
+        # Lowercase-only sk- body >=12 chars at a real token boundary.
+        "key: " + "sk-" + "shortlowervalue",
+        # Delimited credentials across other token families.
         f'OPENAI_API_KEY="{fake_sk}"',
         f"--token={fake_ghp}",
         f"({fake_pat})",
@@ -904,7 +904,7 @@ def test_token_redaction_respects_word_and_hyphen_left_boundary() -> None:
         f"https://api.example.invalid/v1?api_key={fake_sk}&ok=1",
         f"Authorization: Bearer {fake_sk}",
     )
-    for sample in delimited:
+    for sample in positives:
         red = redact_secrets(sample)
         sred = search_redaction.redact_secrets(sample)
         assert "[REDACTED]" in red, sample
@@ -913,6 +913,9 @@ def test_token_redaction_respects_word_and_hyphen_left_boundary() -> None:
             if fake in sample:
                 assert fake not in red, sample
                 assert fake not in sred, sample
+    # error_view's shorter {6,} sk- tier still masks short standalone tokens.
+    short_fake = "sk-" + "1234567890"
+    assert short_fake not in redact_secrets("key: " + short_fake)
 
 
 def test_clip_preview_redacts_before_slicing_at_cut_boundary() -> None:
