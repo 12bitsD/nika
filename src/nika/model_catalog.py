@@ -290,13 +290,20 @@ class ModelCatalogStore:
                     entry.max_output_tokens
                 )
         raw["models"] = models
-        if cat.default and cat.default in models:
+        if "specialists" in raw:
             self._apply_default(raw, cat, base_default)
 
     @staticmethod
     def _apply_default(
         raw: dict[str, Any], cat: ModelCatalog, base_default: str
     ) -> None:
+        """Drop tombstoned role bindings without guessing explicitness.
+
+        Explicit role bindings (even when equal to ``base_default`` or
+        ``cat.default``) stay intact; roles without a ``model`` key follow the
+        catalog default dynamically via RoutingModelProvider.
+        """
+        del base_default
         base_specs = raw.get("specialists") or {}
         items = (
             base_specs.items() if isinstance(base_specs, Mapping) else ()
@@ -306,7 +313,6 @@ class ModelCatalogStore:
         }
         for cfg in specs.values():
             cur = str(cfg.get("model", "")).strip()
-            if not cur or cur == base_default or cur in cat.removed:
-                cfg["model"] = cat.default
-        specs.setdefault("main", {"model": cat.default})
+            if cur and cur in cat.removed:
+                cfg.pop("model", None)
         raw["specialists"] = specs

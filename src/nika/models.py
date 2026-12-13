@@ -366,46 +366,43 @@ def estimate_cost_usd(model: ModelEntry, usage: ModelUsage | None) -> float:
     return round(cost, 6)
 
 
-def configured_model_alias(config: NikaConfig, specialist: str) -> str:
-    route = config.specialists.get(specialist)
-    if route is not None and route.model in config.models:
-        return route.model
-    main_route = config.specialists.get("main")
-    if main_route is not None and main_route.model in config.models:
-        return main_route.model
-    if DEFAULT_MODEL_ALIAS in config.models:
-        return DEFAULT_MODEL_ALIAS
-    return next(iter(config.models), DEFAULT_MODEL_ALIAS)
+def _explicit_role_alias(config: NikaConfig, specialist: str) -> str:
+    """Return a role's hard binding from config.toml, or '' if unbound.
 
-
-def _explicit_role_alias(
-    config: NikaConfig, specialist: str, catalog_default: str
-) -> str:
-    """Explicit per-role binding in config.toml.
-
-    DEFAULT_MODEL_ALIAS ("fast") and bindings rewritten from the catalog
-    default by ModelCatalogStore.apply_to_raw are default-following, not hard
-    pins: changing the global default must not override explicit bindings,
-    while default-following roles track the catalog default.
+    Explicitness comes from TOML field presence (``has_explicit_model``),
+    never from comparing alias values against DEFAULT_MODEL_ALIAS or the
+    catalog default.
     """
+    route = config.specialists.get(specialist)
+    explicit = bool(
+        route is not None
+        and route.has_explicit_model
+        and route.model.strip() in config.models
+    )
     if (
         specialist == "dreaming"
         and "dreaming" in config.models
-        and "dreaming" not in config.specialists
+        and not explicit
     ):
         return "dreaming"
-    route = config.specialists.get(specialist)
-    if route is None:
+    if not explicit or route is None:
         return ""
-    alias = route.model.strip()
-    if (
-        not alias
-        or alias not in config.models
-        or alias == DEFAULT_MODEL_ALIAS
-        or (catalog_default and alias == catalog_default)
-    ):
-        return ""
-    return alias
+    return route.model.strip()
+
+
+def configured_model_alias(config: NikaConfig, specialist: str) -> str:
+    """Resolve a role's configured model alias from config plus catalog."""
+    explicit = _explicit_role_alias(config, specialist)
+    if explicit:
+        return explicit
+    if config.catalog_default and config.catalog_default in config.models:
+        return config.catalog_default
+    main_explicit = _explicit_role_alias(config, "main")
+    if main_explicit:
+        return main_explicit
+    if DEFAULT_MODEL_ALIAS in config.models:
+        return DEFAULT_MODEL_ALIAS
+    return next(iter(config.models), DEFAULT_MODEL_ALIAS)
 
 
 def _catalog_default_alias(catalog_store: ModelCatalogStore | None) -> str:
@@ -788,6 +785,23 @@ def _output_drop_keys(
     return ()
 
 
+def _default_graph_alias(
+    config: NikaConfig, catalog_store: ModelCatalogStore | None
+) -> str:
+    """Catalog default > explicit main > 'fast' > first configured model."""
+    cat_default = (
+        config.catalog_default or _catalog_default_alias(catalog_store)
+    )
+    if cat_default in config.models and cat_default:
+        return cat_default
+    main_explicit = _explicit_role_alias(config, "main")
+    if main_explicit:
+        return main_explicit
+    if DEFAULT_MODEL_ALIAS in config.models:
+        return DEFAULT_MODEL_ALIAS
+    return next(iter(config.models), DEFAULT_MODEL_ALIAS)
+
+
 class RoutingModelProvider:
     """Role-aware ModelProvider with cycle-safe fallback and usage accounting."""
 
@@ -868,10 +882,7 @@ class RoutingModelProvider:
             )
         alias = configured_model_alias(config, specialist)
         main_alias = configured_model_alias(config, "main")
-        cat_default = _catalog_default_alias(catalog_store)
-        if cat_default not in config.models:
-            cat_default = ""
-        default_alias = cat_default or main_alias
+        default_alias = _default_graph_alias(config, catalog_store)
         roles = {*config.specialists, "main", "dreaming"}
         graph = _GraphState(
             models=dict(config.models),
@@ -884,8 +895,7 @@ class RoutingModelProvider:
             default_alias=default_alias,
             base_default=main_alias,
             configured_aliases={
-                role: _explicit_role_alias(config, role, cat_default)
-                for role in roles
+                role: _explicit_role_alias(config, role) for role in roles
             },
         )
         return cls(
@@ -946,8 +956,9 @@ class RoutingModelProvider:
             explicit = self._graph.configured_aliases.get(specialist, "")
             fallback = explicit or self._graph.default_alias
         else:
+            # Explicit programmatic view override (e.g. describe an alias).
             cleaned = model_alias.strip()
-            explicit = "" if cleaned == DEFAULT_MODEL_ALIAS else cleaned
+            explicit = cleaned
             fallback = cleaned or self._graph.default_alias
         return self._clone(
             specialist=specialist,

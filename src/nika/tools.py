@@ -939,6 +939,8 @@ class OutermostToolRuntime:
         managed = () if plan_tainted else self._managed
         for runtime in (self._inner, *managed):
             for spec in runtime.catalog():
+                if spec.name == "submit_plan" and not plan_tainted:
+                    continue
                 if (
                     plan_tainted
                     and spec.effect != ToolEffect.READ_ONLY

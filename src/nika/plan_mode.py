@@ -1744,11 +1744,19 @@ async def _submit_plan_impl(
 ) -> Completed:
     identity = runtime.get_identity(ctx.session_id)
     if identity is None or not identity.task_id:
-        return Completed("submit_plan requires an active task session", is_error=True)
+        return Completed(
+            "submit_plan requires an active task session", is_error=True
+        )
+    if not await is_session_in_plan(ledger, runtime, ctx.session_id):
+        return Completed(
+            "submit_plan is only available in plan mode", is_error=True
+        )
     goal = str(args.get("goal") or "").strip()
     steps = args.get("steps") or []
     if not goal or not isinstance(steps, list) or not steps:
-        return Completed("submit_plan requires non-empty goal and steps[]", is_error=True)
+        return Completed(
+            "submit_plan requires non-empty goal and steps[]", is_error=True
+        )
     plan: dict[str, Any] = {
         "title": str(args.get("title") or "")[:120],
         "background": str(args.get("background") or "")[:4000],
