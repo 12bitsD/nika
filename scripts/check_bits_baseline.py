@@ -35,6 +35,19 @@ def _not_worsened(current: Any, baseline: Any) -> bool:
     return bool(current == baseline)
 
 
+def _baseline_key(
+    item: dict[str, Any], root: Path
+) -> tuple[str, str, str, str]:
+    rule = str(item.get("rule_id", ""))
+    # BCS014 reports one representative edge per strongly-connected component;
+    # the chosen edge shifts when import order changes even with no new cycle.
+    # Match cycle findings by rule/message and count, so new cycles still fail.
+    rel = "" if rule == "BCS014" else _rel_file(str(item.get("file", "")), root)
+    actual = None if rule == "BCS014" else item.get("actual")
+    item["_norm_actual"] = actual
+    return (rel, rule, str(item.get("message", "")), "violation")
+
+
 def filter_new_violations(
     baseline_results: list[dict[str, Any]],
     current_results: list[dict[str, Any]],
@@ -44,31 +57,21 @@ def filter_new_violations(
     for item in baseline_results:
         if item.get("severity") != "violation":
             continue
-        key = (
-            _rel_file(str(item.get("file", "")), root),
-            str(item.get("rule_id", "")),
-            str(item.get("message", "")),
-            "violation",
-        )
-        buckets[key].append(item.get("actual"))
+        key = _baseline_key(item, root)
+        buckets[key].append(item["_norm_actual"])
 
     new_violations: list[dict[str, Any]] = []
     suppressed = 0
     for item in current_results:
         if item.get("severity") != "violation":
             continue
-        key = (
-            _rel_file(str(item.get("file", "")), root),
-            str(item.get("rule_id", "")),
-            str(item.get("message", "")),
-            "violation",
-        )
+        key = _baseline_key(item, root)
         candidates = buckets.get(key, [])
         match_idx = next(
             (
                 idx
                 for idx, base_actual in enumerate(candidates)
-                if _not_worsened(item.get("actual"), base_actual)
+                if _not_worsened(item.get("_norm_actual"), base_actual)
             ),
             None,
         )

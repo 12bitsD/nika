@@ -1021,7 +1021,7 @@ export class ThreadNavigator {
     const { api, feed } = this.deps;
     const tk = this.curThread;
     const url =
-      threadApiUrl(tk, '/history?turn_limit=0&before_turn=') +
+      threadApiUrl(tk, '/history?turn_limit=40&before_turn=') +
       encodeURIComponent(beforeTurn);
     const r = await api(url);
     if (!r.ok || tk !== this.curThread) {
