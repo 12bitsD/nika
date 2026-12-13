@@ -2039,6 +2039,43 @@ body.ws-resizing iframe { pointer-events: none; }
   font-size: 11.5px;
   flex-shrink: 0;
 }
+.ap-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.ap-feedback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--fg-dim);
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+.ap-feedback.is-error {
+  background: var(--err-soft);
+  color: var(--err);
+}
+.ap-feedback.is-picking {
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+.ap-feedback-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-feedback-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
 .ap-stage {
   flex: 1;
   min-height: 0;
