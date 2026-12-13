@@ -15,7 +15,7 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .contracts import (
@@ -193,34 +193,50 @@ def _fetch_active_before(
     return [_row_to_task(r) for r in rows]
 
 
+@dataclass(frozen=True)
+class TurnPage:
+    """One window of visible turns plus a chronological pagination cursor.
+
+    ``next_before_turn`` is anchored on the regular chronological window
+    (never on older active turns prepended for display), so paging backwards
+    from a thread with pinned active turns cannot skip completed turns in
+    between.
+    """
+
+    kept: list[TaskRecord]
+    total: int
+    has_more: bool
+    next_before_turn: str = ""
+
+
 def _select_before_cursor(
     conn: Any, tk: str, before_turn: str, turn_limit: int, total: int
-) -> tuple[list[TaskRecord], int, bool]:
+) -> TurnPage:
     anchor = _task_anchor(conn, tk, before_turn)
     if anchor is None:
-        return [], total, total > 0
+        return TurnPage([], total, False, "")
     kept = _fetch_visible_before(conn, tk, anchor, turn_limit)
     if not kept:
-        return kept, total, False
+        return TurnPage([], total, False, "")
     oldest = _task_anchor(conn, tk, kept[0].task_id)
     has_more = (
         _has_visible_before(conn, tk, oldest) if oldest is not None else False
     )
-    return kept, total, has_more
+    return TurnPage(kept, total, has_more, kept[0].task_id if has_more else "")
 
 
-def select_turn_window_sql(
+def paginate_turn_window_sql(
     conn: Any,
     tk: str,
     *,
     turn_limit: int = HISTORY_TURN_WINDOW,
     before_turn: str = "",
-) -> tuple[list[TaskRecord], int, bool]:
+) -> TurnPage:
     """Window visible turns in SQL on the caller's snapshot connection.
 
-    Cursor pagination is anchored on (created_at, rowid) of ``before_turn``,
-    so concurrent tail inserts never shift page boundaries and tasks sharing
-    identical timestamps are neither skipped nor duplicated.
+    Cursor pagination is anchored on (created_at, rowid) of ``before_turn``;
+    older active turns are prepended for display only and never used as the
+    pagination cursor.
     """
     total = int(
         conn.execute(
@@ -230,22 +246,22 @@ def select_turn_window_sql(
         ).fetchone()[0]
     )
     if turn_limit <= 0:
-        return select_turn_window(
+        kept, tot, has_more = select_turn_window(
             _read_visible_tasks(conn, tk),
             turn_limit=turn_limit,
             before_turn=before_turn,
         )
+        return TurnPage(kept, tot, has_more, "")
     if before_turn:
         return _select_before_cursor(conn, tk, before_turn, turn_limit, total)
     tail = _fetch_latest_visible(conn, tk, turn_limit)
     if len(tail) >= total or not tail:
-        return tail, total, False
+        return TurnPage(tail, total, False, "")
     oldest = _task_anchor(conn, tk, tail[0].task_id)
     active_older = (
         _fetch_active_before(conn, tk, oldest) if oldest is not None else []
     )
-    kept = [*active_older, *tail]
-    return kept, total, len(kept) < total
+    return TurnPage([*active_older, *tail], total, True, tail[0].task_id)
 
 
 def _final_body_task_ids(events: Sequence[OutputEvent]) -> set[str]:

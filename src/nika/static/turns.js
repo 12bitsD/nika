@@ -315,6 +315,7 @@ export class FeedView {
   reset() {
     this.domReady = false;
     this.historyMeta = {};
+    this.nextBeforeTurn = '';
     const disposed = new Set(this.turns.values());
     for (const view of disposed) {
       view.dispose();
@@ -740,7 +741,16 @@ export class FeedView {
     view.placed = true;
   }
 
+  _updatePaginationCursor(meta) {
+    if (typeof meta.nextBeforeTurn === 'string') {
+      this.nextBeforeTurn = meta.nextBeforeTurn;
+    }
+  }
+
   oldestTurnId() {
+    if (this.nextBeforeTurn) {
+      return this.nextBeforeTurn;
+    }
     let oldest = null;
     for (const view of new Set(this.turns.values())) {
       if (view.key === SYS_TURN) {
@@ -829,6 +839,7 @@ export class FeedView {
       this.historicalOnly = prevHistorical;
       this.backfillOpen = prevBackfillOpen;
       this._preHistoryKeys = prevPreKeys;
+      this._updatePaginationCursor(meta);
       this.syncLoadMore(meta.hasMoreTurns, meta.onLoadEarlier);
       this.finishHistory(
         meta.preserveScroll, meta.dispatchTasks, historicalOnly,

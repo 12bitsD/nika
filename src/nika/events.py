@@ -481,6 +481,7 @@ class UnifiedPreviewBridge:
         self._last_emitted_tool_step = 0
         self._requested_tool_step = 0
         self._tool_names: dict[tuple[int, int], str] = {}
+        self._tool_run_started_at: float | None = None
         self._trace_task: asyncio.Task[None] | None = None
         self._surface_task: asyncio.Task[None] | None = None
         self._meter = CONTEXT_METERS.meter_for(session_id)
@@ -757,13 +758,24 @@ class UnifiedPreviewBridge:
         ):
             return stop
         now = self._loop.time()
-        if now - last_delta_at >= _DELTA_FLUSH_INTERVAL_S or self._queue.full():
+        if self._queue.full():
             return False
+        if first_kind == "text_delta":
+            if now - last_delta_at >= _DELTA_FLUSH_INTERVAL_S:
+                return False
+            deadline = now + _DELTA_FLUSH_INTERVAL_S
+        else:
+            run_start = self._tool_run_started_at
+            deadline = (run_start if run_start is not None else now) + (
+                _DELTA_FLUSH_INTERVAL_S
+            )
+            if deadline <= now:
+                return False
         nbytes = sum(
             _stream_item_nbytes(kind, payload) for kind, payload in batch
         )
         return await self._await_stream_more(
-            batch, first_kind, nbytes, now + _DELTA_FLUSH_INTERVAL_S
+            batch, first_kind, nbytes, deadline
         )
 
     async def _flush_unconsumed(self) -> None:
@@ -803,6 +815,7 @@ class UnifiedPreviewBridge:
                         # dequeued tail best-effort before unwinding.
                         await asyncio.shield(self._emit_batch_safely(batch))
                         raise
+                    self._tool_run_started_at = None
                     if any(kind != "text_delta" for kind, _ in batch):
                         last_delta_at = 0.0
                     else:
@@ -955,6 +968,8 @@ class UnifiedPreviewBridge:
             return
         kind, payload = mapped
         if _is_tool_arg_step(kind, payload):
+            if self._queue.empty() and self._tool_run_started_at is None:
+                self._tool_run_started_at = self._loop.time()
             key = (int(payload.get("step", 0)), int(payload.get("index", 0)))
             resolved = _merge_tool_name(
                 self._tool_names.get(key, ""), str(payload.get("name", ""))
