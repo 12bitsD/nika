@@ -237,7 +237,8 @@ async def test_dreaming_background_provider_matches_web_api_not_main(
 
 
 def _saved_cap(home: Path) -> int | None:
-    return load_nika_config(home / "config.toml").models["pro"].max_output_tokens
+    cfg = load_nika_config(home / "config.toml")
+    return cfg.models["pro"].max_output_tokens
 
 
 async def test_http_max_output_tokens_rejects_booleans_and_preserves_cap(
