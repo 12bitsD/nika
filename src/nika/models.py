@@ -378,6 +378,45 @@ def configured_model_alias(config: NikaConfig, specialist: str) -> str:
     return next(iter(config.models), DEFAULT_MODEL_ALIAS)
 
 
+def _explicit_role_alias(
+    config: NikaConfig, specialist: str, catalog_default: str
+) -> str:
+    """Explicit per-role binding in config.toml.
+
+    DEFAULT_MODEL_ALIAS ("fast") and bindings rewritten from the catalog
+    default by ModelCatalogStore.apply_to_raw are default-following, not hard
+    pins: changing the global default must not override explicit bindings,
+    while default-following roles track the catalog default.
+    """
+    if (
+        specialist == "dreaming"
+        and "dreaming" in config.models
+        and "dreaming" not in config.specialists
+    ):
+        return "dreaming"
+    route = config.specialists.get(specialist)
+    if route is None:
+        return ""
+    alias = route.model.strip()
+    if (
+        not alias
+        or alias not in config.models
+        or alias == DEFAULT_MODEL_ALIAS
+        or (catalog_default and alias == catalog_default)
+    ):
+        return ""
+    return alias
+
+
+def _catalog_default_alias(catalog_store: ModelCatalogStore | None) -> str:
+    if catalog_store is None:
+        return ""
+    try:
+        return catalog_store.load().default
+    except (OSError, ValueError):
+        return ""
+
+
 class _SharedClientOwner:
     """Borrow the base backend's HTTP pool; only the base backend closes it."""
 
@@ -786,6 +825,11 @@ class RoutingModelProvider:
         self._backends = self._graph.backends
         self._specialist = specialist
         self._model_alias = model_alias
+        self._role_explicit = (
+            self._graph.configured_aliases.get(specialist, "")
+            if _graph is not None
+            else ("" if model_alias == DEFAULT_MODEL_ALIAS else model_alias)
+        )
         self._route_store = route_store
         self._usage_recorder = usage_recorder
         self._daily_warn_usd = daily_warn_usd
@@ -824,6 +868,26 @@ class RoutingModelProvider:
             )
         alias = configured_model_alias(config, specialist)
         main_alias = configured_model_alias(config, "main")
+        cat_default = _catalog_default_alias(catalog_store)
+        if cat_default not in config.models:
+            cat_default = ""
+        default_alias = cat_default or main_alias
+        roles = {*config.specialists, "main", "dreaming"}
+        graph = _GraphState(
+            models=dict(config.models),
+            backends=backends,
+            providers=dict(config.providers),
+            env=env,
+            factory=factory,
+            catalog_store=catalog_store,
+            remote_fetcher=remote_fetcher,
+            default_alias=default_alias,
+            base_default=main_alias,
+            configured_aliases={
+                role: _explicit_role_alias(config, role, cat_default)
+                for role in roles
+            },
+        )
         return cls(
             models=config.models,
             backends=backends,
@@ -838,33 +902,25 @@ class RoutingModelProvider:
             factory=factory,
             catalog_store=catalog_store,
             remote_fetcher=remote_fetcher,
-            _graph=_GraphState(
-                models=dict(config.models),
-                backends=backends,
-                providers=dict(config.providers),
-                env=env,
-                factory=factory,
-                catalog_store=catalog_store,
-                remote_fetcher=remote_fetcher,
-                default_alias=main_alias,
-                base_default=main_alias,
-                configured_aliases={
-                    role: configured_model_alias(config, role)
-                    for role in {*config.specialists, "main", "dreaming"}
-                },
-            ),
+            _graph=graph,
         )
 
     def configured_alias(self, specialist: str) -> str:
         """Resolve config-level model alias for a specialist role."""
-        return self._graph.configured_aliases.get(
-            specialist, self._graph.base_default
+        return self._configured_binding() if specialist == self._specialist else (
+            self._graph.configured_aliases.get(specialist, "")
+            or self._graph.default_alias
         )
 
-    def for_specialist(
-        self, specialist: str, model_alias: str
+    def _clone(
+        self,
+        *,
+        specialist: str,
+        model_alias: str,
+        role_explicit: str,
+        route_store: ModelRouteStore | None,
+        extra_parameters: Mapping[str, Any],
     ) -> RoutingModelProvider:
-        """Reuse this provider graph with another specialist's model route."""
         cloned = RoutingModelProvider(
             models=self._models,
             backends=self._backends,
@@ -873,32 +929,46 @@ class RoutingModelProvider:
             usage_recorder=self._usage_recorder,
             daily_warn_usd=self._daily_warn_usd,
             budget_alert=self._budget_alert,
-            route_store=self._route_store,
-            extra_parameters=self._extra_parameters,
+            route_store=route_store,
+            extra_parameters=extra_parameters,
             _graph=self._graph,
         )
+        cloned._role_explicit = role_explicit
         cloned._alerted_day = self._alerted_day
         cloned._model_pinned = self._model_pinned
         return cloned
+
+    def for_specialist(
+        self, specialist: str, model_alias: str | None = None
+    ) -> RoutingModelProvider:
+        """Reuse this provider graph with another specialist's model route."""
+        if model_alias is None:
+            explicit = self._graph.configured_aliases.get(specialist, "")
+            fallback = explicit or self._graph.default_alias
+        else:
+            cleaned = model_alias.strip()
+            explicit = "" if cleaned == DEFAULT_MODEL_ALIAS else cleaned
+            fallback = cleaned or self._graph.default_alias
+        return self._clone(
+            specialist=specialist,
+            model_alias=fallback,
+            role_explicit=explicit,
+            route_store=self._route_store,
+            extra_parameters=self._extra_parameters,
+        )
 
     def with_model(self, alias: str) -> RoutingModelProvider:
         """Pin one turn to alias without touching persisted route overrides."""
         cleaned = alias.strip()
         if cleaned not in self._backends:
             raise ValueError(f"unknown or unconfigured model alias '{alias}'")
-        cloned = RoutingModelProvider(
-            models=self._models,
-            backends=self._backends,
+        cloned = self._clone(
             specialist=self._specialist,
             model_alias=cleaned,
-            usage_recorder=self._usage_recorder,
-            daily_warn_usd=self._daily_warn_usd,
-            budget_alert=self._budget_alert,
+            role_explicit=self._role_explicit,
             route_store=None,
             extra_parameters=self._extra_parameters,
-            _graph=self._graph,
         )
-        cloned._alerted_day = self._alerted_day
         cloned._model_pinned = True
         return cloned
 
@@ -907,21 +977,13 @@ class RoutingModelProvider:
     ) -> RoutingModelProvider:
         """Clone route with merged OpenAI default_parameters (e.g. reasoning tier)."""
         merged = {**self._extra_parameters, **extra_parameters}
-        cloned = RoutingModelProvider(
-            models=self._models,
-            backends=self._backends,
+        return self._clone(
             specialist=self._specialist,
             model_alias=self._model_alias,
-            usage_recorder=self._usage_recorder,
-            daily_warn_usd=self._daily_warn_usd,
-            budget_alert=self._budget_alert,
+            role_explicit=self._role_explicit,
             route_store=self._route_store,
             extra_parameters=merged,
-            _graph=self._graph,
         )
-        cloned._alerted_day = self._alerted_day
-        cloned._model_pinned = self._model_pinned
-        return cloned
 
     async def close_overlays(self) -> None:
         """Close only ephemeral parameter-overlay clients owned by this view."""
@@ -931,20 +993,31 @@ class RoutingModelProvider:
         self._param_overlays.clear()
         self._param_overlay_sources.clear()
 
+    def _configured_binding(self) -> str:
+        return self._role_explicit
+
     def current_alias(self) -> str:
-        """Resolve the effective alias, honoring live /model overrides."""
+        """Resolve effective alias.
+
+        Precedence: turn pin > persisted role route (model_routes.toml) >
+        explicit role binding (config.toml) > catalog default. Global default
+        changes never override explicit role bindings; deleted aliases fall
+        through to the next usable layer immediately.
+        """
         if self._model_pinned:
             return self._model_alias
         if self._route_store is not None:
             override = self._route_store.get(self._specialist)
             if override in self._backends:
                 return override
-        explicit = self._model_alias != self._graph.base_default
-        if explicit:
-            return self._model_alias
+        explicit = self._configured_binding()
+        if explicit in self._models:
+            return explicit
         if self._graph.default_alias in self._backends:
             return self._graph.default_alias
-        return self._model_alias
+        if self._model_alias in self._models:
+            return self._model_alias
+        return next(iter(self._backends), self._model_alias)
 
     @property
     def model_id(self) -> str | None:
@@ -971,6 +1044,8 @@ class RoutingModelProvider:
                 else DEFAULT_CONTEXT_WINDOW
             ),
             "override": overridden,
+            "configured_alias": self._configured_binding() or "default",
+            "default_alias": self._graph.default_alias,
             "available": [
                 {
                     "alias": alias,
@@ -978,6 +1053,7 @@ class RoutingModelProvider:
                     "vision": m.vision,
                     "fallback": m.fallback,
                     "context_window": m.context_window,
+                    "max_output_tokens": m.max_output_tokens,
                 }
                 for alias, m in self._models.items()
                 if alias in self._backends
@@ -1026,6 +1102,7 @@ class RoutingModelProvider:
                     "vision": m.vision,
                     "fallback": m.fallback,
                     "context_window": m.context_window,
+                    "max_output_tokens": m.max_output_tokens,
                     "usable": alias in self._backends,
                 }
                 for alias, m in self._graph.models.items()
@@ -1043,6 +1120,15 @@ class RoutingModelProvider:
             ],
         }
 
+    def _resolve_output_cap(
+        self, alias: str, max_output_tokens: int | None
+    ) -> int | None:
+        """Preserve an existing cap when omitted on edit; <=0 clears it."""
+        if max_output_tokens is None:
+            existing = self._models.get(alias)
+            return existing.max_output_tokens if existing is not None else None
+        return max_output_tokens if max_output_tokens > 0 else None
+
     async def upsert_model(
         self,
         alias: str,
@@ -1054,8 +1140,10 @@ class RoutingModelProvider:
         input_cost_per_1m: float = 0.0,
         output_cost_per_1m: float = 0.0,
         context_window: int = DEFAULT_CONTEXT_WINDOW,
+        max_output_tokens: int | None = None,
     ) -> dict[str, Any]:
         """Add or update a model alias live across all specialists."""
+        cap = self._resolve_output_cap(alias.strip(), max_output_tokens)
         clean = validate_catalog_entry(
             CatalogEntry(
                 alias=alias,
@@ -1066,6 +1154,7 @@ class RoutingModelProvider:
                 input_cost_per_1m=input_cost_per_1m,
                 output_cost_per_1m=output_cost_per_1m,
                 context_window=context_window,
+                max_output_tokens=cap,
             )
         )
         p_entry, api_key = self._provider_and_key(clean.provider)
@@ -1078,6 +1167,7 @@ class RoutingModelProvider:
             input_cost_per_1m=clean.input_cost_per_1m,
             output_cost_per_1m=clean.output_cost_per_1m,
             context_window=clean.context_window,
+            max_output_tokens=clean.max_output_tokens,
         )
         backend = _build_backend(
             p_entry, entry, api_key, self._graph.factory
@@ -1106,7 +1196,13 @@ class RoutingModelProvider:
         old = self._backends.pop(cleaned, None)
         self._graph.upgraded_backends.pop(cleaned, None)
         if self._graph.default_alias == cleaned:
-            self._graph.default_alias = next(iter(self._backends), "")
+            main_pin = self._graph.configured_aliases.get("main", "")
+            if main_pin in self._backends:
+                self._graph.default_alias = main_pin
+            elif DEFAULT_MODEL_ALIAS in self._backends:
+                self._graph.default_alias = DEFAULT_MODEL_ALIAS
+            else:
+                self._graph.default_alias = next(iter(self._backends), "")
         if self._graph.catalog_store is not None:
             self._graph.catalog_store.remove(cleaned)
         if self._route_store is not None:

@@ -614,7 +614,7 @@ export class ModelSettingsController {
       this.setStatus('设置默认失败: ' + (data.error || String(r.status)), true);
       return;
     }
-    this.hooks.notify?.('默认模型 → ' + alias);
+    this.hooks.notify?.('默认模型 → ' + alias + '（显式绑定模型的角色保持原绑定）');
     this.hooks.onChanged?.(alias);
     await this.refresh();
   }
