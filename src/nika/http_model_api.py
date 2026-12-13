@@ -10,7 +10,11 @@ from starlette.routing import Route
 
 from .http_auth import _require_web_auth
 from .http_errors import ERR_INVALID_JSON
-from .model_catalog import DEFAULT_CONTEXT_WINDOW, normalize_context_window
+from .model_catalog import (
+    DEFAULT_CONTEXT_WINDOW,
+    normalize_context_window,
+    normalize_max_output_tokens,
+)
 from .webhook_ingress import (
     _parse_json_object,
     _read_bounded_body,
@@ -93,7 +97,7 @@ class ModelCatalogApi:
         if err is not None or router is None:
             return err or _unavailable()
         role = request.query_params.get("specialist", "main").strip() or "main"
-        current = router.for_specialist(role, "fast").describe_models()
+        current = router.for_specialist(role).describe_models()
         return JSONResponse(
             {"ok": True, **router.catalog_info(), "current": current}
         )
@@ -123,7 +127,15 @@ class ModelCatalogApi:
         if bad is not None:
             return bad
         alias = str(request.path_params["alias"])
+        cap: int | None = None
         try:
+            if "max_output_tokens" in payload:
+                raw_cap = payload.get("max_output_tokens")
+                cap = (
+                    0
+                    if raw_cap in (None, "", 0)
+                    else normalize_max_output_tokens(raw_cap)
+                )
             info = await router.upsert_model(
                 alias,
                 model_id=_str_field(payload, "model_id"),
@@ -133,6 +145,7 @@ class ModelCatalogApi:
                 input_cost_per_1m=_float_field(payload, "input_cost_per_1m"),
                 output_cost_per_1m=_float_field(payload, "output_cost_per_1m"),
                 context_window=_context_window_field(payload),
+                max_output_tokens=cap,
             )
         except ValueError as exc:
             return JSONResponse(
@@ -149,7 +162,7 @@ class ModelCatalogApi:
             if hasattr(router, "configured_alias")
             else router._graph.base_default
         )
-        role_router = router.for_specialist("dreaming", base_alias)
+        role_router = router.for_specialist("dreaming")
         info = role_router.describe_models()
         store = getattr(role_router, "_route_store", None)
         configured = (store.get("dreaming") if store is not None else "") or (
@@ -187,12 +200,7 @@ class ModelCatalogApi:
                 status_code=400,
             )
         alias = payload["alias"].strip() or "default"
-        base_alias = (
-            router.configured_alias("dreaming")
-            if hasattr(router, "configured_alias")
-            else router._graph.base_default
-        )
-        role_router = router.for_specialist("dreaming", base_alias)
+        role_router = router.for_specialist("dreaming")
         try:
             role_router.switch_model(alias)
         except ValueError as exc:
