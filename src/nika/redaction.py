@@ -47,7 +47,7 @@ _METADATA_KEY_RE = re.compile(
 _BARE_VALUE_CHARS = r"A-Za-z0-9!#$%&*+\-./=?@^_~:"
 _BARE_SYMBOL_CHARS = frozenset("!#$%&*+/=?@^~-")
 _BASIC_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])Basic\s+(?=[A-Za-z0-9+/=]{12,})"
+    r"\bBasic\s+(?=[A-Za-z0-9+/=]{12,})"
     r"(?=[A-Za-z0-9+/=]*(?:[0-9+/=]|.[A-Z]))[A-Za-z0-9+/=]+"
 )
 _PEM_BLOCK_RE = re.compile(
@@ -98,23 +98,23 @@ _URI_CREDENTIAL_RE = re.compile(
     r"([a-zA-Z](?>[a-zA-Z0-9+.-]{0,31})://)[^/\s:@'\"<>]*:[^@\s/'\"<>]{1,256}@"
 )
 
-# Exclude word chars and '-' on the left so hyphenated prose (task-scoped)
-# and identifiers (my_github_pat_...) never trigger token redaction.
-_TOKEN_LEFT = r"(?<![A-Za-z0-9_-])"
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(_TOKEN_LEFT + r"sk-[A-Za-z0-9_-]{12,}"),
-    re.compile(_TOKEN_LEFT + r"sk[-_](?:live|test)[_:][A-Za-z0-9]{8,}"),
-    re.compile(_TOKEN_LEFT + r"gh[pousr]?_[A-Za-z0-9_]{16,}"),
-    re.compile(_TOKEN_LEFT + r"github_pat_[A-Za-z0-9_]{16,}"),
-    re.compile(_TOKEN_LEFT + r"glpat-[A-Za-z0-9_-]{16,}"),
-    re.compile(_TOKEN_LEFT + r"xox[baprs]-[A-Za-z0-9-]{10,}"),
-    re.compile(_TOKEN_LEFT + r"AKIA[0-9A-Z]{16}\b"),
-    re.compile(_TOKEN_LEFT + r"AIza[0-9A-Za-z_-]{24,}"),
     re.compile(
-        _TOKEN_LEFT
-        + r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+        r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}"
+        r"|sk-(?=[A-Za-z0-9_-]{12,})(?=[A-Za-z0-9_-]{0,11}[A-Z0-9_])"
+        r"[A-Za-z0-9_-]{12,}"
     ),
-    re.compile(_TOKEN_LEFT + r"Bearer\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"\bsk[-_](?:live|test)[_:][A-Za-z0-9]{8,}"),
+    re.compile(r"gh[pousr]?_[A-Za-z0-9_]{16,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{16,}"),
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{24,}"),
+    re.compile(
+        r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    ),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"),
     _BASIC_TOKEN_RE,
 )
 
