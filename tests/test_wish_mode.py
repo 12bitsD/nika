@@ -350,6 +350,7 @@ class _WishFlowProvider:
         self.main_requests: list[CandidateRequest] = []
         self.peer_calls: list[str] = []
         self.hold_wish = False
+        self.wait = False
         self.wish_running = 0
         self.both_wish_running = asyncio.Event()
         self.release_wish = asyncio.Event()
@@ -438,7 +439,11 @@ class _WishFlowProvider:
                     f"mp_{idx}_{len(self.main_requests)}",
                     "message_peer",
                     json.dumps(
-                        {"specialist": role, "message": "审计 src/demo.py"}
+                        {
+                            "specialist": role,
+                            "message": "审计 src/demo.py",
+                            "wait": self.wait,
+                        }
                     ),
                 )
             )
@@ -1499,6 +1504,10 @@ async def test_wish_followup_preserves_running_main_card_and_binds_thread(
     release_mission = asyncio.Event()
 
     class _RaceProvider(_WishFlowProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.wait = True
+
         async def complete(
             self,
             request: CandidateRequest,

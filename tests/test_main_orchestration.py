@@ -242,6 +242,7 @@ class _ParallelDispatchProvider:
                                 "files": ["app.py"],
                                 "constraints": "Do not change API",
                                 "acceptance": "pytest rc=0",
+                                "wait": True,
                             }
                         ),
                     ),
@@ -252,6 +253,7 @@ class _ParallelDispatchProvider:
                             {
                                 "specialist": "doc_research",
                                 "message": "Check spec",
+                                "wait": True,
                             }
                         ),
                     ),
@@ -385,7 +387,11 @@ class _TeamCtlAndReceiptProvider:
                         "m_disp",
                         "message_peer",
                         json.dumps(
-                            {"specialist": "coder", "message": "bump VALUE"}
+                            {
+                                "specialist": "coder",
+                                "message": "bump VALUE",
+                                "wait": True,
+                            }
                         ),
                     ),
                 ),

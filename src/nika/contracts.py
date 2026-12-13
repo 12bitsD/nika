@@ -165,7 +165,7 @@ class PeerMessageRequest:
     files: tuple[str, ...] = ()
     constraints: str = ""
     acceptance: str = ""
-    wait: bool = True
+    wait: bool = False
     cancel_task_id: str = ""
 
     def __post_init__(self) -> None:

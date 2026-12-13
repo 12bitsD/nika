@@ -4212,3 +4212,121 @@ async def test_feishu_rename_slash_command(tmp_path: Path) -> None:
         await sched.close()
         bundle.store.close()
         await bundle.ledger.close()
+
+
+def test_cardkit2_payload_avoids_v1_action_containers() -> None:
+    """Card 2.0 rejects `"tag": "action"` (Feishu 230099); use column_set."""
+    from nika.feishu import build_cardkit2_payload
+
+    def _walk(node: Any) -> list[dict[str, Any]]:
+        if isinstance(node, dict):
+            return [node] + [
+                item for v in node.values() for item in _walk(v)
+            ]
+        if isinstance(node, list):
+            return [item for v in node for item in _walk(v)]
+        return []
+
+    switch_pair = ["switch", "switch"]
+    expected_by_state = {
+        CardState.RUNNING: [*switch_pair, "switch_model", "stop"],
+        CardState.ERROR: [*switch_pair, "switch_model", "retry"],
+        CardState.INTERRUPTED: [*switch_pair, "switch_model", "resume"],
+        CardState.NEED_DECISION: [
+            *switch_pair,
+            "switch_model",
+            "decide",
+            "decide",
+        ],
+    }
+    for state, expected_actions in expected_by_state.items():
+        card = build_cardkit2_payload(
+            "状态正文",
+            steps=["✓ read src/nika/feishu.py"],
+            thread_key="feishu:dm:oc_v2",
+            state=state,
+            approval_id="appr_1",
+            agents=[("main", "running", True), ("coder", "idle", False)],
+            model_choices=[("kimi-k3.1-pro", "kimi-k3.1-pro", True)],
+        )
+        assert card["schema"] == "2.0"
+        nodes = _walk(card)
+        assert not any(n.get("tag") == "action" for n in nodes)
+        assert not any("actions" in n for n in nodes)
+        assert any(n.get("tag") == "column_set" for n in nodes)
+
+        seen: list[str] = []
+        for btn in (n for n in nodes if n.get("tag") == "button"):
+            if btn.get("form_action_type") == "submit":
+                val = btn["value"]
+            else:
+                behavior = btn["behaviors"][0]
+                assert behavior["type"] == "callback"
+                val = behavior["value"]
+                assert "value" not in btn
+            seen.append(val["action"])
+            parsed = parse_lark_card_action(
+                {
+                    "operator": {"open_id": "ou_owner"},
+                    "action": {"value": val, "form_value": {}},
+                }
+            )
+            assert isinstance(parsed, ControlAction)
+        assert seen == expected_actions
+
+
+async def test_feishu_card_streams_only_final_reply_not_step_narration() -> None:
+    """Intermediate assistant deltas between tools must never hit Feishu."""
+    from nextloop import PreviewKind
+
+    from nika.feishu import PreviewProgressBridge
+
+    now = [20.0]
+    tx = RecordedFeishuTransport()
+    card = LiveStatusCardSession(
+        transport=tx,
+        channel_id="oc_final_only",
+        thread_key="feishu:dm:oc_final_only",
+        clock=lambda: now[0],
+    )
+    bridge = PreviewProgressBridge(card, label="main")
+    for step, narration, tool_name in (
+        (1, "先看一下配置文件", "read"),
+        (2, "准备修改调度器参数", "edit"),
+    ):
+        bridge.publish(
+            _preview(
+                PreviewKind.ATTEMPT_STARTED,
+                step=step,
+                delta={"mode": "provider_delta"},
+            )
+        )
+        bridge.publish(
+            _preview(
+                PreviewKind.DELTA,
+                step=step,
+                delta={"channel": "content", "delta": narration},
+            )
+        )
+        bridge.publish(
+            _preview(
+                PreviewKind.DELTA,
+                step=step,
+                delta={
+                    "channel": "tool_call",
+                    "index": 0,
+                    "call_id": f"c_{step}",
+                    "name_delta": tool_name,
+                    "arguments_delta": '{"path":"src/nika/scheduler.py"}',
+                },
+            )
+        )
+        now[0] += 3.0
+        await bridge.flush()
+
+    await card.finalize("改完了，单测全绿。", state=CardState.FINAL)
+    assert len(tx.created_cards) == 1
+    all_card_texts = [t for *_, t in tx.created_cards + tx.patched_cards]
+    assert all("先看一下配置文件" not in t for t in all_card_texts)
+    assert all("准备修改调度器参数" not in t for t in all_card_texts)
+    assert "改完了，单测全绿。" in tx.patched_cards[-1][-1]
