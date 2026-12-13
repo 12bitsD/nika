@@ -6,6 +6,7 @@ import {
   hydrateMath,
   hydrateMermaidBlocks,
   renderMermaidDiagram,
+  resolveHeadingAnchor,
 } from './md_courseware.js';
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
@@ -1560,6 +1561,17 @@ export class ArtifactPreviewController {
     this._popouts.set(url, win);
   }
 
+  _scrollToHeading(target) {
+    if (!target) {
+      return;
+    }
+    target.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+    const id = target.getAttribute?.('id') || target.id || '';
+    for (const b of this.root?.querySelectorAll?.('.ap-toc-item') || []) {
+      b.classList.toggle('active', Boolean(id) && b.getAttribute('data-toc-target') === id);
+    }
+  }
+
   _bind() {
     this.root?.addEventListener?.('click', (ev) => {
       const t = ev.target;
@@ -1587,12 +1599,7 @@ export class ArtifactPreviewController {
       if (tocHit) {
         ev.preventDefault();
         const id = tocHit.getAttribute('data-toc-target') || '';
-        const target =
-          this.stage?.querySelector?.('#' + id) || this.doc.getElementById?.(id);
-        target?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
-        for (const b of this.root?.querySelectorAll?.('.ap-toc-item') || []) {
-          b.classList.toggle('active', b === tocHit);
-        }
+        this._scrollToHeading(resolveHeadingAnchor(this.stage, '#' + id));
         return;
       }
       if (t?.closest?.('.ap-md')) {
@@ -1601,10 +1608,7 @@ export class ArtifactPreviewController {
           const href = a.getAttribute('href') || '';
           if (href.startsWith('#')) {
             ev.preventDefault();
-            const id = href.slice(1);
-            const target =
-              this.stage?.querySelector?.('#' + id) || this.doc.getElementById?.(id);
-            target?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+            this._scrollToHeading(resolveHeadingAnchor(this.stage, href));
           } else if (!/^(?:https?:|mailto:)/i.test(href)) {
             ev.preventDefault();
           }
