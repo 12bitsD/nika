@@ -3,6 +3,7 @@ import { DispatchCard } from './dispatch_card.js';
 import { TurnSteps } from './steps.js';
 import { MarkdownStreamView } from './stream_markdown.js';
 import { shouldAutoCollapse } from './scroll_state.js';
+import { renderTimelinePanel } from './timeline_view.js';
 
 const LONG_REPLY_CHARS = 1500;
 const LONG_REPLY_BLOCKS = 16;
@@ -51,6 +52,9 @@ export class TurnView {
     this.onRegenerate = null;
     this.onFetchPrompt = null;
     this.onFetchModels = null;
+    this.onFetchTimeline = null;
+    this.onFetchThreadTimeline = null;
+    this.timelinePanel = null;
     this.actionsEl = null;
     this.modelMenuEl = null;
     this.regenBtn = null;
@@ -444,7 +448,69 @@ export class TurnView {
         this.slot.appendChild(this.telemetryEl);
       }
       this.telemetryEl.textContent = telemetry;
+      this._attachTelemetryTrigger();
     }
+  }
+
+  _attachTelemetryTrigger() {
+    if (!this.onFetchTimeline || !this.isTopLevel || this.key === '__sys__') {
+      return;
+    }
+    this.telemetryEl.classList.add('tl-trigger');
+    this.telemetryEl.setAttribute('role', 'button');
+    this.telemetryEl.setAttribute('tabindex', '0');
+    this.telemetryEl.title = '点击查看阶段时间线';
+    this.telemetryEl.onclick = () => { void this.toggleTimeline(); };
+  }
+
+  async toggleTimeline() {
+    if (this.timelinePanel) {
+      this.timelinePanel.remove();
+      this.timelinePanel = null;
+      return;
+    }
+    if (!this.onFetchTimeline || !this.telemetryEl) {
+      return;
+    }
+    const holder = this.doc.createElement('div');
+    holder.className = 'tl-panel tl-loading';
+    holder.textContent = '加载时间线…';
+    this.slot.insertBefore(holder, this.telemetryEl.nextSibling || null);
+    this.timelinePanel = holder;
+    try {
+      const data = await this.onFetchTimeline(this.key);
+      this._mountTimeline(holder, data);
+    } catch (_err) {
+      holder.textContent = '时间线暂不可用';
+    }
+  }
+
+  _mountTimeline(holder, data) {
+    if (this.timelinePanel !== holder || !data) {
+      return;
+    }
+    const panel = renderTimelinePanel(this.doc, data, {
+      onOpenThread: (host) => { void this._openThreadTimeline(host); },
+    });
+    if (holder.parentNode) {
+      holder.parentNode.replaceChild(panel, holder);
+    }
+    this.timelinePanel = panel;
+  }
+
+  async _openThreadTimeline(host) {
+    if (!this.onFetchThreadTimeline) {
+      return;
+    }
+    const threadData = await this.onFetchThreadTimeline();
+    if (!threadData || !this.timelinePanel) {
+      return;
+    }
+    const next = renderTimelinePanel(this.doc, threadData, {});
+    if (host.parentNode) {
+      host.parentNode.replaceChild(next, host);
+    }
+    this.timelinePanel = next;
   }
 
   markSettled() {

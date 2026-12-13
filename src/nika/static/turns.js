@@ -515,6 +515,8 @@ export class FeedView {
     view.onRegenerate = (taskId, model) =>
       this.hooks.onRegenerate?.(taskId, model);
     view.onFetchPrompt = (taskId) => this.hooks.onFetchTaskPrompt?.(taskId);
+    view.onFetchTimeline = (taskId) => this.hooks.onFetchTimeline?.(taskId);
+    view.onFetchThreadTimeline = () => this.hooks.onFetchThreadTimeline?.();
     view.onFetchModels = (spec) => this.hooks.onFetchModels?.(spec);
     view.onOpenAttachment = (att) =>
       this.hooks.codeActions?.onOpenAttachment?.(att);
