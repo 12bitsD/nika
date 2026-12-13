@@ -78,6 +78,11 @@ export class WorkspaceDrawerController {
     this._previewMax = false;
     this._loadedKey = '';
     this._wsAvailable = null;
+    this._wsFollowed = false;
+    this._wsWorkspace = '';
+    this._metaInflight = null;
+    this._metaProbeTimer = null;
+    this._metaFetchedAt = 0;
     this._activityTimer = null;
     this._activityRaf = 0;
     this._lastNotifiedPath = null;
@@ -97,6 +102,7 @@ export class WorkspaceDrawerController {
       onOpenFile: (path) => this.openFile(path),
       onOpenSearch: () => onOpenSearch?.(),
       onPreviewFile: (path) => this.openPreviewPath(path),
+      onBindWorkspace: () => this.onFocusWorkspace?.(),
     });
     this.codeViewer = new CodeViewerController(
       doc,
@@ -134,6 +140,7 @@ export class WorkspaceDrawerController {
         onConfirmRollback: (path) => this.openRollbackConfirm(path),
         onSummary: (sum) => this._syncBadges(sum),
         checkPaths: () => this.tracker.knownPaths(100),
+        onBindWorkspace: () => this.onFocusWorkspace?.(),
       },
     );
     this._applyInitialDockState();
@@ -255,16 +262,117 @@ export class WorkspaceDrawerController {
     return true;
   }
 
-  _ensureMeta() {
-    if (this._wsAvailable !== null || !this.api?.meta) {
+  _ensureMeta({ force = false, reload = true } = {}) {
+    if (!this.api?.meta) {
       return;
     }
-    const tk = this.api.threadKey || '';
-    void Promise.resolve(this.api.meta()).then((m) => {
-      if (m && (this.api.threadKey || '') === tk) {
-        this._wsAvailable = Boolean(m.available);
+    if (!force && this._wsAvailable === true) {
+      return;
+    }
+    const now = Date.now();
+    if (
+      !force &&
+      this._wsAvailable !== null &&
+      now - this._metaFetchedAt < 2000
+    ) {
+      return;
+    }
+    this._metaFetchedAt = now;
+    void this._refreshMeta({ force, reload });
+  }
+
+  _refreshMeta({ force = false, reload = true } = {}) {
+    const tk = this.api?.threadKey || '';
+    if (!tk || !this.api?.meta) {
+      return Promise.resolve(null);
+    }
+    if (this._metaInflight) {
+      return this._metaInflight;
+    }
+    if (force) {
+      this.api.invalidate?.();
+    }
+    const req = Promise.resolve(this.api.meta({ refresh: force }))
+      .then((m) => {
+        if (m && (this.api?.threadKey || '') === tk) {
+          this.applyWorkspaceMeta(m, { reload });
+        }
+        return m;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (this._metaInflight === req) {
+          this._metaInflight = null;
+        }
+      });
+    this._metaInflight = req;
+    return req;
+  }
+
+  _shouldProbeMeta() {
+    return this._wsAvailable !== true || Boolean(this._wsFollowed);
+  }
+
+  _scheduleMetaProbe(delayMs = 300, { immediate = false } = {}) {
+    if (!this._shouldProbeMeta()) {
+      return;
+    }
+    if (this._metaProbeTimer) {
+      if (!immediate) {
+        return;
       }
-    }).catch(() => {});
+      clearTimeout(this._metaProbeTimer);
+    }
+    this._metaProbeTimer = setTimeout(() => {
+      this._metaProbeTimer = null;
+      if (this._shouldProbeMeta()) {
+        this._metaFetchedAt = Date.now();
+        void this._refreshMeta({ force: true });
+      }
+    }, delayMs);
+  }
+
+  _syncPreviewEmpty() {
+    const btn = this.doc.getElementById?.('wsPreviewBindBtn');
+    if (!btn) {
+      return;
+    }
+    const show = this._wsAvailable === false && !this.preview?.state;
+    btn.classList.toggle('hidden', !show);
+  }
+
+  applyWorkspaceMeta(m, { reload = true } = {}) {
+    if (!m) {
+      return;
+    }
+    const available = Boolean(m.available);
+    const nextWs = available ? String(m.workspace || '') : '';
+    const becameAvailable = !this._wsAvailable && available;
+    const rootChanged = available && nextWs !== this._wsWorkspace;
+    this._wsAvailable = available;
+    this._wsFollowed = available && Boolean(m.followed);
+    this._wsWorkspace = nextWs;
+    this.composer?.setFollowedWorkspace?.(this._wsFollowed ? nextWs : '');
+    this._syncPreviewEmpty();
+    if (reload && (becameAvailable || rootChanged)) {
+      this._loadedKey = '';
+      if (!this.isOpen()) {
+        return;
+      }
+      if (this.activeTab === 'files') {
+        this._loadedKey = String(this.api?.threadKey || '');
+        void this.fileTree.loadRoot({ refresh: true }).then(() => {
+          this._syncActivityUi();
+        });
+      } else if (this.activeTab === 'changes') {
+        void this.changes.refresh({ force: true }).then(() => {
+          this._syncActivityUi();
+        });
+      } else if (this.activeTab === 'preview' && this.preview?.state) {
+        this._dirty.preview = true;
+        this._scheduleFlush(0);
+      }
+    }
   }
 
   isRollbackOpen() {
@@ -519,10 +627,11 @@ export class WorkspaceDrawerController {
       this.preview.resume();
       this._ensureMeta();
     } else if (next === 'changes') {
-      this._wsAvailable = Boolean(this.changes.status?.available ?? this._wsAvailable);
+      this._ensureMeta({ reload: false });
       void this.changes.refresh().then(() => {
-        if (this.changes.status) {
+        if (this.changes.status && this._wsAvailable === null) {
           this._wsAvailable = this.changes.status.available !== false;
+          this._syncPreviewEmpty();
         }
       });
     } else if (next === 'prompts') {
@@ -533,7 +642,7 @@ export class WorkspaceDrawerController {
         this._loadedKey = key;
         void this.fileTree.loadRoot().then(() => {
           if (this.fileTree.meta) {
-            this._wsAvailable = Boolean(this.fileTree.meta.available);
+            this.applyWorkspaceMeta(this.fileTree.meta, { reload: false });
           }
         });
       }
@@ -630,6 +739,12 @@ export class WorkspaceDrawerController {
   setThread(tk) {
     this._cancelActivitySync();
     this._lastNotifiedPath = null;
+    if (this._metaProbeTimer) {
+      clearTimeout(this._metaProbeTimer);
+      this._metaProbeTimer = null;
+    }
+    this._metaInflight = null;
+    this._metaFetchedAt = 0;
     if (this._activityTimer) {
       clearTimeout(this._activityTimer);
       this._activityTimer = null;
@@ -644,6 +759,8 @@ export class WorkspaceDrawerController {
     this._dirty = { changes: false, files: false, preview: false, paths: new Set() };
     this._loadedKey = '';
     this._wsAvailable = null;
+    this._wsFollowed = false;
+    this._wsWorkspace = '';
     this.fileTree.reset();
     this.changes.clear();
     this.codeViewer.clear();
@@ -653,13 +770,17 @@ export class WorkspaceDrawerController {
     this._notifyActiveFile('');
     this._syncActivityUi();
     const open = this.isWide() ? this.isDockedOpen() : this.isOverlayOpen();
+    this._syncPreviewEmpty();
+    const tabLoadsSelf =
+      open && (this.activeTab === 'files' || this.activeTab === 'changes');
+    this._ensureMeta({ reload: !tabLoadsSelf });
     if (open && this.activeTab === 'changes') {
       void this.changes.refresh();
     } else if (open && this.activeTab === 'files') {
       this._loadedKey = String(tk || '');
       void this.fileTree.loadRoot().then(() => {
         if (this.fileTree.meta) {
-          this._wsAvailable = Boolean(this.fileTree.meta.available);
+          this.applyWorkspaceMeta(this.fileTree.meta, { reload: false });
         }
       });
     }
@@ -668,6 +789,12 @@ export class WorkspaceDrawerController {
   resetForLogout() {
     this._cancelActivitySync();
     this._lastNotifiedPath = null;
+    if (this._metaProbeTimer) {
+      clearTimeout(this._metaProbeTimer);
+      this._metaProbeTimer = null;
+    }
+    this._metaInflight = null;
+    this._metaFetchedAt = 0;
     this._endResize({ persist: false });
     if (this._previewMax) {
       this.setPreviewMax(false, { restoreFocus: false });
@@ -692,6 +819,8 @@ export class WorkspaceDrawerController {
     this.api?.setThread('');
     this._loadedKey = '';
     this._wsAvailable = null;
+    this._wsFollowed = false;
+    this._wsWorkspace = '';
     this.fileTree.reset();
     this.changes.clear();
     this.codeViewer.clear();
@@ -762,6 +891,9 @@ export class WorkspaceDrawerController {
     if (!refs.length && !wrote) {
       return;
     }
+    if (this._wsAvailable !== true || (this._wsFollowed && wrote)) {
+      this._scheduleMetaProbe(300);
+    }
     const mutating = wrote || refs.some((r) => r.op === 'bash');
     let previewWrite = false;
     for (const ref of refs) {
@@ -800,6 +932,12 @@ export class WorkspaceDrawerController {
     this._syncActivityUi();
     this.api?.invalidate();
     if (
+      this._wsAvailable !== true ||
+      (this._wsFollowed && (this._dirty.changes || this._dirty.files))
+    ) {
+      this._scheduleMetaProbe(0, { immediate: true });
+    }
+    if (
       this._dirty.changes ||
       this._dirty.files ||
       this._dirty.preview ||
@@ -810,26 +948,32 @@ export class WorkspaceDrawerController {
   }
 
   onWorkspaceChanged() {
+    if (this._metaProbeTimer) {
+      clearTimeout(this._metaProbeTimer);
+      this._metaProbeTimer = null;
+    }
+    this._metaFetchedAt = 0;
     this.api?.invalidate();
     this._loadedKey = '';
     this._wsAvailable = null;
+    this._wsFollowed = false;
+    this._wsWorkspace = '';
     this._changeCount = 0;
     this._dirty = { changes: false, files: false, preview: false, paths: new Set() };
     this.fileTree.reset();
     this.changes.clear();
     this.codeViewer.clear();
-    if (this.isOpen()) {
-      if (this.activeTab === 'files') {
-        this._loadedKey = String(this.api?.threadKey || '');
-        void this.fileTree.loadRoot({ refresh: true }).then(() => {
-          this._wsAvailable = Boolean(this.fileTree.meta?.available);
-          this._syncActivityUi();
-        });
-      } else if (this.activeTab === 'changes') {
+    if (this.isOpen() && this.activeTab === 'files') {
+      this._loadedKey = String(this.api?.threadKey || '');
+      void this.fileTree.loadRoot({ refresh: true }).then(() => {
+        this.applyWorkspaceMeta(this.fileTree.meta, { reload: false });
+        this._syncActivityUi();
+      });
+    } else {
+      if (this.isOpen() && this.activeTab === 'changes') {
         void this.changes.refresh({ force: true });
-      } else {
-        this._ensureMeta();
       }
+      this._ensureMeta({ force: true });
     }
   }
 
@@ -867,18 +1011,8 @@ export class WorkspaceDrawerController {
     this._dirty.preview = false;
     this._dirty.paths.clear();
     if (this._wsAvailable !== true) {
-      const tk = this.api?.threadKey || '';
-      void Promise.resolve(this.api?.meta?.({ refresh: true })).then((m) => {
-        if (m && (this.api?.threadKey || '') === tk) {
-          const was = this._wsAvailable;
-          this._wsAvailable = Boolean(m.available);
-          if (!was && this._wsAvailable) {
-            this._dirty.changes = true;
-            this._dirty.files = true;
-            this._scheduleFlush(0);
-          }
-        }
-      }).catch(() => {});
+      this._metaFetchedAt = Date.now();
+      void this._refreshMeta({ force: true });
     }
     if (this.activeTab === 'changes' && (wantChanges || settled)) {
       this.api?.invalidate();
@@ -892,7 +1026,7 @@ export class WorkspaceDrawerController {
         } else {
           this._loadedKey = String(this.api?.threadKey || '');
           void this.fileTree.loadRoot({ refresh: true }).then(() => {
-            this._wsAvailable = Boolean(this.fileTree.meta?.available);
+            this.applyWorkspaceMeta(this.fileTree.meta, { reload: false });
             this._syncActivityUi();
           });
         }
@@ -1174,6 +1308,10 @@ export class WorkspaceDrawerController {
       const tabBtn = ev.target?.closest?.('[data-ws-tab]');
       if (tabBtn) {
         this._activateTab(tabBtn.getAttribute('data-ws-tab'));
+        return;
+      }
+      if (ev.target?.closest?.('[data-ws-bind-ws]')) {
+        this.onFocusWorkspace?.();
         return;
       }
       if (ev.target?.closest?.('#wsDrawerCloseBtn')) {

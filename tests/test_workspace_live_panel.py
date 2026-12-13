@@ -1006,3 +1006,125 @@ async def test_shared_session_origin_call_id_and_unowned_turn_isolation(
         assert res["latest_seq"] == max_seq
     finally:
         await ls.close()
+
+
+def test_single_file_write_follows_project_root_even_deep(tmp_path: Path) -> None:
+    anchor = tmp_path / "repos"
+    proj = anchor / "demo"
+    deep = proj / "src" / "pkg" / "sub" / "mod"
+    deep.mkdir(parents=True)
+    (proj / "pyproject.toml").write_text("[project]\nname = 'demo'\n")
+    target = deep / "worker.py"
+    target.write_text("x = 1\n")
+    rust = anchor / "rustsvc"
+    (rust / "src").mkdir(parents=True)
+    (rust / "Cargo.toml").write_text("[package]\nname = 'rustsvc'\n")
+    (rust / "src" / "main.rs").write_text("fn main() {}\n")
+
+    eff = resolve_followed_root(
+        (anchor,), "", [{"op": "write", "path": str(target)}]
+    )
+    assert not isinstance(eff, WorkspaceUnavailable)
+    assert eff.root_path == proj.resolve()
+    assert eff.display_name == "demo"
+
+    eff_rel = resolve_followed_root(
+        (anchor,), None, [{"op": "write", "path": "src/main.rs"}]
+    )
+    assert not isinstance(eff_rel, WorkspaceUnavailable)
+    assert eff_rel.root_path == rust.resolve()
+
+
+def test_single_file_write_without_marker_follows_parent_dir(
+    tmp_path: Path,
+) -> None:
+    anchor = tmp_path / "repos"
+    plain = anchor / "notes" / "ideas"
+    plain.mkdir(parents=True)
+    (plain / "todo.txt").write_text("hello\n")
+    (anchor / "notes" / "top.md").write_text("top\n")
+
+    eff = resolve_followed_root(
+        (anchor,), "", [{"op": "write", "path": str(plain / "todo.txt")}]
+    )
+    assert not isinstance(eff, WorkspaceUnavailable)
+    assert eff.root_path == plain.resolve()
+    assert eff.display_name == "notes/ideas"
+
+    eff2 = resolve_followed_root(
+        (anchor,), "", [{"op": "write", "path": "notes/top.md"}]
+    )
+    assert not isinstance(eff2, WorkspaceUnavailable)
+    assert eff2.root_path == (anchor / "notes").resolve()
+
+
+def test_stale_thread_workspace_degrades_to_activity_follow(
+    tmp_path: Path,
+) -> None:
+    anchor = tmp_path / "repos"
+    proj = anchor / "demo"
+    (proj / "src").mkdir(parents=True)
+    (proj / ".git").mkdir()
+    (proj / "src" / "app.py").write_text("x = 1\n")
+    other = anchor / "other"
+    other.mkdir()
+    acts = [{"op": "write", "path": str(proj / "src" / "app.py")}]
+
+    missing = resolve_followed_root((anchor,), "schoolwiki", acts)
+    assert not isinstance(missing, WorkspaceUnavailable)
+    assert missing.root_path == proj.resolve()
+
+    outside = resolve_followed_root((anchor,), "/etc", acts)
+    assert not isinstance(outside, WorkspaceUnavailable)
+    assert outside.root_path == proj.resolve()
+
+    no_acts = resolve_followed_root((anchor,), "schoolwiki", [])
+    assert isinstance(no_acts, WorkspaceUnavailable)
+    assert no_acts.reason == "workspace_missing"
+
+    valid_explicit = resolve_followed_root((anchor,), "other", acts)
+    assert not isinstance(valid_explicit, WorkspaceUnavailable)
+    assert valid_explicit.root_path == other.resolve()
+
+
+async def test_meta_degrades_stale_explicit_workspace_to_followed(
+    tmp_path: Path,
+) -> None:
+    anchor = tmp_path / "repos"
+    proj = anchor / "demo"
+    (proj / "src").mkdir(parents=True)
+    _init_repo(proj)
+    (proj / "src" / "app.py").write_text("x = 1\n")
+    client, ledger, bus = await _live_client(tmp_path, (anchor,))
+    try:
+        await ledger.set_thread_workspace("web:stale", "schoolwiki")
+        await bus.emit(
+            thread_key="web:stale",
+            task_id="t1",
+            session_id="s1",
+            specialist="coder",
+            kind="step",
+            payload={
+                "step": 1,
+                "tools": [
+                    {
+                        "name": "write",
+                        "done": True,
+                        "ws": {
+                            "op": "write",
+                            "path": str(proj / "src" / "app.py"),
+                        },
+                    }
+                ],
+            },
+        )
+        r = await client.get("/api/threads/web:stale/workspace")
+        assert r.status_code == 200
+        meta = r.json()
+        assert meta["available"] is True
+        assert meta["followed"] is True
+        assert meta["workspace"] == "demo"
+        assert meta["git"]["is_repo"] is True
+    finally:
+        await client.aclose()
+        await ledger.close()

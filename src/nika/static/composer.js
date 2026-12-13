@@ -54,6 +54,7 @@ export class ComposerController {
     this._mentionSending = 0;
     this.mention = new MentionController(doc, this, this.hooks);
     this.workspace = readText(STORAGE_KEYS.workspace, '');
+    this.followedWorkspace = '';
     this.updateWsUi();
   }
 
@@ -96,22 +97,35 @@ export class ComposerController {
     this.mSpecSel.value = role;
   }
 
-  setWorkspace(repo) {
+  setWorkspace(repo, { notify = true } = {}) {
     const next = repo || '';
     const changed = next !== this.workspace;
     this.workspace = next;
     writeText(STORAGE_KEYS.workspace, this.workspace);
     this.updateWsUi();
     this.mention?.onWorkspaceChange();
-    if (changed) {
+    if (changed && notify) {
       this.hooks.onWorkspaceChange?.(this.workspace);
     }
   }
 
+  setFollowedWorkspace(name) {
+    const next = String(name || '');
+    if (next === this.followedWorkspace) {
+      return;
+    }
+    this.followedWorkspace = next;
+    this.updateWsUi();
+  }
+
   updateWsUi() {
-    const label = this.workspace || '本地';
+    const followed = !this.workspace && Boolean(this.followedWorkspace);
+    const base = this.workspace || this.followedWorkspace || '本地';
+    const label = followed ? base + ' (自动)' : base;
     setIconText(this.wsBtn, 'folder', label);
-    this.wsBtn.title = '目标代码仓: ' + label + ' (/ws)';
+    this.wsBtn.title = followed
+      ? '自动跟随工作区: ' + base + ' (/ws 绑定)'
+      : '目标代码仓: ' + label + ' (/ws)';
     this.wsInput.value = this.workspace;
     if (this.doc.activeElement !== this.mWsInput) {
       this.mWsInput.value = this.workspace;

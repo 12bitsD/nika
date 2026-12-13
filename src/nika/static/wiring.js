@@ -46,10 +46,12 @@ export function createComposerHooks(app) {
       app.agentBar?.activeSessionId() || '',
     ),
     closePalette: () => app.palette.close(),
-    openPalette: (mode) => {
+    openPalette: (mode, opts) => {
       app.composer.mention?.hide();
-      app.palette.open(mode);
+      app.palette.open(mode, opts);
     },
+    bindWorkspace: (path) => app.bindWorkspace(path),
+    tryBindWorkspace: (arg) => app.tryBindWorkspace(arg),
     setMobilePage: (page) => app.setMobilePage(page),
     isMobile: () => app.isMobile(),
     hasTurns: () => app.feed.turns.size > 0,
@@ -157,6 +159,8 @@ export function createPaletteActions(app) {
     },
     refreshThreads: (q) => app.nav.refreshPalette(q),
     searchMessages: (q, opt) => app.searchMessagesGlobal(q, opt),
+    searchWorkspaces: (q, opt) => app.wsApi.searchWorkspaces(q, opt),
+    bindWorkspace: (path) => app.bindWorkspace(path),
     searchItems: (hits, q) => app.buildGlobalSearchItems(hits, q),
     focusComposer: () => app.composer.focus(),
     onVisibilityChange: () => app.syncInert?.(),

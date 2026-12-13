@@ -126,6 +126,7 @@ export class ChangesPanelController {
       onConfirmRollback,
       onSummary,
       checkPaths,
+      onBindWorkspace,
     } = {},
   ) {
     this.onPreviewFile = onPreviewFile;
@@ -135,6 +136,7 @@ export class ChangesPanelController {
     this.onOpenFile = onOpenFile;
     this.onPromptAgent = onPromptAgent;
     this.onConfirmRollback = onConfirmRollback;
+    this.onBindWorkspace = onBindWorkspace;
     this.onSummary = onSummary;
     this.checkPaths = checkPaths;
     this._secOpen = { touched: true, git: true, log: false };
@@ -359,9 +361,14 @@ export class ChangesPanelController {
     frag.appendChild(head);
 
     if (st.available === false) {
-      frag.appendChild(
-        el(this.doc, 'div', 'ws-empty', '当前会话未绑定工作区，可在输入框用 /ws <仓库名> 指定。'),
+      const empty = el(
+        this.doc, 'div', 'ws-empty',
+        '当前会话未绑定工作区，可搜索文件夹绑定（/ws），或随分身读写自动定位项目。',
       );
+      if (this.onBindWorkspace) {
+        empty.appendChild(actionBtn(this.doc, '选择工作区', 'data-chg-bind-ws'));
+      }
+      frag.appendChild(empty);
       this.root.replaceChildren(frag);
       return;
     }
@@ -471,7 +478,9 @@ export class ChangesPanelController {
       const t = ev.target;
       const hit = (attr) => t?.closest?.('[' + attr + ']');
       let btn;
-      if ((btn = hit('data-chg-refresh'))) {
+      if ((btn = hit('data-chg-bind-ws'))) {
+        this.onBindWorkspace?.();
+      } else if ((btn = hit('data-chg-refresh'))) {
         void this.refresh({ force: true });
       } else if ((btn = hit('data-chg-mode'))) {
         this.mode = this.mode === 'side' ? 'unified' : 'side';
