@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -576,6 +577,12 @@ def _row_to_thread_group(row: sqlite3.Row) -> ThreadGroupRecord:
 
 def _row_to_output(row: sqlite3.Row) -> OutputEvent:
     kind: OutputEventKind = row["kind"]
+    raw_payload = json.loads(str(row["payload_json"]))
+    payload = (
+        dict(raw_payload)
+        if isinstance(raw_payload, Mapping)
+        else {"legacy": raw_payload}
+    )
     return OutputEvent(
         seq=int(row["seq"]),
         thread_key=str(row["thread_key"]),
@@ -583,7 +590,7 @@ def _row_to_output(row: sqlite3.Row) -> OutputEvent:
         session_id=str(row["session_id"]),
         specialist=str(row["specialist"]),
         kind=kind,
-        payload=json.loads(str(row["payload_json"])),
+        payload=payload,
         created_at=str(row["created_at"]),
     )
 
