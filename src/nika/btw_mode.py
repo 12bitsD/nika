@@ -41,7 +41,7 @@ from nextloop.execute.result_read import with_result_reads
 
 from .contracts import SessionIdentity, TaskKind
 from .error_view import redact_display_text
-from .models import USAGE_LINEAGE
+from .models import USAGE_CONTEXT, USAGE_LINEAGE
 from .plan_mode import check_readonly_bash, classify_plan_bash
 from .redaction import redact_secrets
 from .tools import NikaToolRuntime, PreToolHook
@@ -539,7 +539,12 @@ class BtwRunner:
         return BtwToolView(outer, self._runtime), loop_cfg
 
     async def _run(self, handle: BtwHandle) -> None:
-        lineage_token = USAGE_LINEAGE.set(("", "", ""))
+        lineage_token = USAGE_LINEAGE.set(
+            (handle.thread_key, handle.btw_id, "")
+        )
+        context_token = USAGE_CONTEXT.set(
+            {"session_id": handle.session_id, "purpose": "btw"}
+        )
         mem_store = InMemoryEventStore()
         delivery = _QueueDelivery(handle.events)
         try:
@@ -611,6 +616,7 @@ class BtwRunner:
                 }
             )
         finally:
+            USAGE_CONTEXT.reset(context_token)
             USAGE_LINEAGE.reset(lineage_token)
             _BTW_SESSIONS.discard(handle.session_id)
             self._runtime.cleanup_session(handle.session_id)

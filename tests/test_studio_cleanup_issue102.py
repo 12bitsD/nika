@@ -29,16 +29,28 @@ class _NoopSched:
     _deps = type("D", (), {"memory_dir": None})()
 
 
+class _PlanControlSched(_NoopSched):
+    def __init__(self, ledger: NikaLedger) -> None:
+        self._ledger = ledger
+
+    async def apply_control(self, action: Any) -> dict[str, Any]:
+        mode = "plan" if action.target == "plan" else "normal"
+        await self._ledger.set_thread_execution_mode(action.thread_key, mode)
+        return {"ok": True, "action": "plan", "execution_mode": mode}
+
+
 def _make_app(ledger: NikaLedger, mem: Path | None = None) -> Any:
     auth = SingleUserAuth.from_plaintext("pw")
+    sched = _PlanControlSched(ledger)
     return create_http_app(
         HttpDaemonDeps(
             feishu_adapter=FeishuAdapter(
-                scheduler=_NoopSched(),  # type: ignore[arg-type]
+                scheduler=sched,  # type: ignore[arg-type]
                 allowlist=frozenset({"ou_owner"}),
             ),
             auth=auth,
             ledger=ledger,
+            scheduler=sched,  # type: ignore[arg-type]
             memory_dir=mem,
         )
     )
@@ -764,6 +776,13 @@ async def test_studio_automation_real_chromium_filter_delete_and_new_watch(
             composer_val = await seval(
                 "document.getElementById('msgInput').value"
             )
+            for _ in range(100):
+                plan_mode_label = await seval(
+                    "document.getElementById('modeBtn')?.textContent || ''"
+                )
+                if plan_mode_label == "计划模式":
+                    break
+                await asyncio.sleep(0.05)
             await seval("document.getElementById('dashboardBtn').click()")
             for _ in range(100):
                 ready = await seval(
@@ -814,7 +833,12 @@ async def test_studio_automation_real_chromium_filter_delete_and_new_watch(
                 ".map((n) => n.textContent)"
             )
             assert sched_names == ["每日复盘"]
-            assert composer_val == "/plan "
+            # #112 M3: avoid '/plan ' prefix (SlashCommandRouter swallows
+            # '/plan <goal>' and only toggles mode). Prefill plain goal
+            # text while switching the session into Plan mode.
+            assert composer_val.startswith("帮我新建一个盯盘")
+            assert not composer_val.startswith("/plan")
+            assert plan_mode_label == "计划模式"
             assert "旧换卡任务" not in after_delete
             assert cdp.exceptions == [], cdp.exceptions
     finally:

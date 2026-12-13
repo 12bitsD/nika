@@ -319,6 +319,205 @@ export function renderCompletionRing(done, total) {
   );
 }
 
+const STACK_COLORS = [
+  'var(--accent)',
+  'var(--accent-2)',
+  'var(--ok)',
+  '#8b5cf6',
+  '#06b6d4',
+  'var(--warn)',
+  '#ec4899',
+  '#14b8a6',
+  'var(--err)',
+  '#64748b',
+];
+
+export const USAGE_METRICS = [
+  { id: 'cost', label: '花费', unit: 'USD' },
+  { id: 'tokens', label: 'Tokens', unit: 'tok' },
+  { id: 'calls', label: '调用', unit: '次' },
+  { id: 'latency', label: '延迟 P50', unit: 'ms' },
+  { id: 'errors', label: '错误率', unit: '%' },
+];
+
+function usageMetricValue(bucket, metric = 'cost') {
+  if (!bucket) {
+    return 0;
+  }
+  if (metric === 'tokens') {
+    return (
+      num(bucket.total_tokens) ||
+      num(bucket.input_tokens) + num(bucket.output_tokens)
+    );
+  }
+  if (metric === 'calls') {
+    return num(bucket.total_calls) || num(bucket.calls) + num(bucket.error_calls);
+  }
+  if (metric === 'latency') {
+    return num(bucket.latency_p50);
+  }
+  if (metric === 'errors') {
+    const rate = bucket.error_rate !== undefined
+      ? num(bucket.error_rate)
+      : num(bucket.error_calls) /
+        Math.max(1, num(bucket.calls) + num(bucket.error_calls));
+    return rate * 100;
+  }
+  return num(bucket.est_cost_usd);
+}
+
+export function formatMetricValue(value, metric = 'cost') {
+  const v = num(value);
+  if (metric === 'tokens') {
+    return formatCompactTokens(v);
+  }
+  if (metric === 'latency') {
+    return v >= 1000 ? `${(v / 1000).toFixed(1)}s` : `${Math.round(v)}ms`;
+  }
+  if (metric === 'errors') {
+    return `${(Math.round(v * 10) / 10).toFixed(1)}%`;
+  }
+  if (metric === 'calls') {
+    return String(Math.round(v));
+  }
+  return formatUsd(v);
+}
+
+export function stackedBreakdown(dayRow, metric = 'cost', stackBy = 'model') {
+  const map = stackBy === 'specialist'
+    ? (dayRow?.by_specialist || {})
+    : (dayRow?.by_model || {});
+  const entries = Object.entries(map)
+    .map(([key, bucket]) => ({
+      key,
+      value: usageMetricValue(bucket, metric),
+      bucket,
+    }))
+    .sort((a, b) => b.value - a.value);
+  if (entries.length) {
+    return entries;
+  }
+  const v = usageMetricValue(dayRow, metric);
+  return v > 0 ? [{ key: '历史未关联明细', value: v, bucket: dayRow }] : [];
+}
+
+export function renderStackedUsageChart(
+  daysData,
+  { metric = 'cost', stackBy = 'model', selectedDay = '' } = {},
+) {
+  const rows = Array.isArray(daysData) ? daysData : [];
+  const W = 760;
+  const H = 260;
+  const pad = { top: 16, right: 14, bottom: 30, left: 52 };
+  const pw = W - pad.left - pad.right;
+  const ph = H - pad.top - pad.bottom;
+  const baseY = pad.top + ph;
+  const additive = metric === 'cost' || metric === 'tokens' || metric === 'calls';
+
+  const perDay = rows.map((r) => {
+    const items = stackedBreakdown(r, metric, stackBy);
+    const top = additive
+      ? items.reduce((s, x) => s + x.value, 0)
+      : Math.max(0, ...items.map((x) => x.value));
+    return { day: String(r?.day || ''), items, top };
+  });
+  const maxVal = niceCeil(Math.max(0, ...perDay.map((d) => d.top)) * 1.08);
+  const allKeys = [];
+  for (const d of perDay) {
+    for (const item of d.items) {
+      if (!allKeys.includes(item.key)) {
+        allKeys.push(item.key);
+      }
+    }
+  }
+  const colorOf = (key) =>
+    STACK_COLORS[Math.max(0, allKeys.indexOf(key)) % STACK_COLORS.length];
+
+  const grid = [];
+  for (let t = 0; t <= 4; t++) {
+    const val = (maxVal / 4) * t;
+    const y = baseY - (val / maxVal) * ph;
+    grid.push(
+      `<line x1="${pad.left}" y1="${fmt(y)}" x2="${W - pad.right}" y2="${fmt(y)}" ` +
+        'stroke="var(--line)" stroke-width="1" stroke-dasharray="3 4"/>',
+      `<text x="${pad.left - 8}" y="${fmt(y + 3.5)}" text-anchor="end" ` +
+        'fill="var(--muted)" font-size="10.5" style="font-variant-numeric:tabular-nums">' +
+        `${escHtml(formatMetricValue(val, metric))}</text>`,
+    );
+  }
+
+  const n = rows.length;
+  const slot = n > 0 ? pw / n : pw;
+  const barW = Math.max(6, Math.min(34, slot * 0.62));
+  const bars = [];
+  const labels = [];
+  const hits = [];
+  perDay.forEach((d, i) => {
+    const cx = pad.left + slot * i + slot / 2;
+    const isSel = d.day && d.day === selectedDay;
+    if (isSel) {
+      bars.push(
+        `<rect x="${fmt(pad.left + slot * i + 1)}" y="${pad.top - 4}" ` +
+          `width="${fmt(Math.max(2, slot - 2))}" height="${ph + 8}" rx="4" ` +
+          'fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1"/>',
+      );
+    }
+    if (additive) {
+      let acc = 0;
+      for (const item of d.items) {
+        const h = (item.value / maxVal) * ph;
+        const y = baseY - ((acc + item.value) / maxVal) * ph;
+        acc += item.value;
+        if (h <= 0.15) {
+          continue;
+        }
+        bars.push(
+          `<rect class="dash-stack-seg" data-day="${escHtml(d.day)}" ` +
+            `data-key="${escHtml(item.key)}" x="${fmt(cx - barW / 2)}" y="${fmt(y)}" ` +
+            `width="${fmt(barW)}" height="${fmt(h)}" rx="1.5" fill="${colorOf(item.key)}"/>`,
+        );
+      }
+    } else {
+      const gw = Math.max(2, barW / Math.max(1, d.items.length));
+      d.items.forEach((item, j) => {
+        const h = (item.value / maxVal) * ph;
+        if (h <= 0.15) {
+          return;
+        }
+        bars.push(
+          `<rect class="dash-stack-seg" data-day="${escHtml(d.day)}" ` +
+            `data-key="${escHtml(item.key)}" x="${fmt(cx - barW / 2 + j * gw)}" ` +
+            `y="${fmt(baseY - h)}" width="${fmt(Math.max(1, gw - 1))}" height="${fmt(h)}" ` +
+            `rx="1.5" fill="${colorOf(item.key)}"/>`,
+        );
+      });
+    }
+    hits.push(
+      `<rect class="dash-hit dash-stack-hit" data-idx="${i}" data-day="${escHtml(d.day)}" ` +
+        `x="${fmt(pad.left + slot * i)}" y="${pad.top}" width="${fmt(slot)}" height="${ph}" ` +
+        'fill="transparent" tabindex="0" role="button" aria-label="' +
+        `${escHtml(d.day)} 查看当日任务明细"/>`,
+    );
+    const tickEvery = Math.max(1, Math.ceil(n / 8));
+    if (i % tickEvery === 0 || i === n - 1 || isSel) {
+      labels.push(
+        `<text x="${fmt(cx)}" y="${H - 8}" text-anchor="middle" fill="var(--muted)" ` +
+          `font-size="10.5">${escHtml(d.day.slice(5).replace('-', '/'))}</text>`,
+      );
+    }
+  });
+
+  return (
+    `<svg class="dash-trend-svg dash-stack-svg" viewBox="0 0 ${W} ${H}" width="100%" ` +
+    `height="${H}" role="img" aria-label="按日${stackBy === 'specialist' ? '分身' : '模型'}用量堆叠图">` +
+    grid.join('') +
+    bars.join('') +
+    labels.join('') +
+    hits.join('') +
+    '</svg>'
+  );
+}
+
 const WATCH_STATE_PATHS = {
   active:
     '<circle cx="8" cy="8" r="3" fill="currentColor"/>' +

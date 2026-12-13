@@ -246,12 +246,21 @@ class NikaApp {
       isMobile: () => this.isMobile(),
       isPaletteOpen: () => this.palette.isOpen(),
       setMobilePage: (page) => this.setMobilePage(page),
-      onNavigateThread: (tk) => {
-        this.nav.select(tk);
+      onNavigateThread: (tk, anchor = null) => {
+        void this.navigateToThreadAnchor(tk, anchor);
+      },
+      onOpenSearch: () => {
+        this.dashboard.close();
+        this.palette.open('search');
+        this.syncInert();
       },
       onNewWatch: () => {
-        this.composer.setInputValue('/plan ');
-        this.composer.focus();
+        void this.startNewWatchPlan();
+      },
+      onOpenModelSettings: () => {
+        this.dashboard.close();
+        void this.modelSettings.open('model');
+        this.syncInert();
       },
     });
     this.initActions();
@@ -988,13 +997,80 @@ class NikaApp {
     return true;
   }
 
-  async searchMessagesGlobal(query, opt = {}) {
-    const params = new URLSearchParams({ q: query, limit: '50' });
-    const r = await this.api('/api/search?' + params.toString(), opt);
-    if (!r.ok) {
-      return { hits: [], partial: false };
+  async startNewWatchPlan() {
+    this.dashboard?.close();
+    this.setMobilePage('chat');
+    this.syncInert();
+    this.composer.setInputValue('帮我新建一个盯盘，目标：');
+    this.composer.focus();
+    const input = this.doc.getElementById('msgInput');
+    const len = input?.value?.length || 0;
+    input?.setSelectionRange?.(len, len);
+    if (this.executionMode !== 'plan' && this._planPendingTarget !== 'plan') {
+      await this.togglePlanMode();
     }
-    return r.json();
+  }
+
+  async navigateToThreadAnchor(tk, anchor = null, query = '') {
+    if (!tk) {
+      return;
+    }
+    this.dashboard?.close();
+    this.setMobilePage('chat');
+    this.syncInert();
+    const spec = anchor?.specialist || 'main';
+    if (spec && this.agentBar?.focus && this.agentBar.focus !== spec) {
+      await this.agentBar.switchTo(spec);
+    }
+    if (tk !== this.nav.curThread) {
+      await this.nav.open(tk);
+    } else {
+      this.nav.select(tk);
+    }
+    if (anchor && (anchor.task_id || anchor.event_seq || anchor.turn)) {
+      await this.findBar.revealAnchor({ thread_key: tk, ...anchor }, query);
+    }
+  }
+
+  async searchMessagesGlobal(query, opt = {}) {
+    const category = opt.category || 'all';
+    const base = new URLSearchParams({ q: query, limit: '50' });
+    if (opt.include_archived) {
+      base.set('include_archived', '1');
+    }
+    const fetchKind = async (kind) => {
+      const params = new URLSearchParams(base);
+      if (kind) {
+        params.set('kind', kind);
+      }
+      const r = await this.api('/api/search?' + params.toString(), {
+        signal: opt.signal,
+      });
+      if (!r.ok) {
+        return { hits: [], partial: false };
+      }
+      return r.json();
+    };
+    if (category === 'approval' || category === 'error') {
+      return fetchKind(category);
+    }
+    if (category === 'attachment') {
+      const [atts, arts] = await Promise.all([
+        fetchKind('attachment'),
+        fetchKind('artifact'),
+      ]);
+      const hits = [...(atts.hits || []), ...(arts.hits || [])].sort(
+        (a, b) => String(b.occurred_at || '').localeCompare(String(a.occurred_at || '')),
+      );
+      return {
+        hits: hits.slice(0, 50),
+        partial: Boolean(atts.partial || arts.partial),
+        reason: arts.reason || atts.reason || '',
+        backlog: Math.max(Number(atts.backlog) || 0, Number(arts.backlog) || 0),
+        lagging: Boolean(atts.lagging || arts.lagging),
+      };
+    }
+    return fetchKind('');
   }
 
   buildGlobalSearchItems(hits, query) {
@@ -1006,14 +1082,21 @@ class NikaApp {
   async openGlobalSearchHit(hit, query) {
     this.palette.close();
     this.syncInert();
-    if (hit.thread_key && hit.thread_key !== this.nav.curThread) {
-      await this.nav.open(hit.thread_key);
+    if (
+      hit.kind === 'attachment' &&
+      hit.url &&
+      !hit.task_id &&
+      this.workspaceDrawer?.openAttachment
+    ) {
+      this.workspaceDrawer.openAttachment({
+        url: hit.url,
+        name: hit.title || hit.thread_title || 'attachment',
+        mime: hit.mime_type || '',
+      });
+      this.syncInert();
+      return;
     }
-    const spec = hit.specialist || 'main';
-    if (this.agentBar.focus && this.agentBar.focus !== spec) {
-      await this.agentBar.switchTo(spec);
-    }
-    await this.findBar.reveal(hit, query);
+    await this.navigateToThreadAnchor(hit.thread_key, hit, query);
   }
 
   togglePalette() {

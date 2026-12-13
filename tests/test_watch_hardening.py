@@ -632,13 +632,20 @@ async def test_owner_http_create_allows_privileged_autonomy_and_check(
                 },
             )
             assert res.status_code == 201, res.text
+            assert res.json()["requires_approval"] is True
             wid = res.json()["watch"]["watch_id"]
             w = await storage.ledger.get_watch(wid)
             assert w is not None
-            assert w.autonomy == "pr_only" and w.state == "active"
-            assert w.check_spec.get("approved") is True
+            assert w.autonomy == "pr_only"
+            assert w.state in ("planning", "active")
+            assert w.next_check_at is None
+            assert w.check_spec.get("approved") is False
             t0 = await storage.ledger.get_active_task(f"watch:{wid}")
-            assert t0 is not None and t0.plan_taint is False
+            assert t0 is not None and t0.plan_taint is True
+            mode = await storage.ledger.get_thread_execution_mode(
+                f"watch:{wid}"
+            )
+            assert mode == "plan"
             await asyncio.wait_for(
                 sched._runs.wait_settled(t0.task_id), timeout=5
             )

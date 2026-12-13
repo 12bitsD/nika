@@ -19,8 +19,10 @@ import json
 import logging
 import re
 import subprocess
+import time
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -84,6 +86,23 @@ LANDMARK_RE = re.compile(
 TRUSTED_OWNER_SOURCES = frozenset(
     {"web", "feishu_dm", "feishu_thread", "cli", ""}
 )
+
+_UNTRUSTED_GROUP_RE = re.compile(
+    r"<untrusted_group_message\b[^>]*>.*?</untrusted_group_message>",
+    re.IGNORECASE | re.DOTALL,
+)
+_UNTRUSTED_DATA_RE = re.compile(
+    r"<untrusted_data\b[^>]*>.*?</untrusted_data>",
+    re.IGNORECASE | re.DOTALL,
+)
+_AUTHZ_CLAIM_RE = re.compile(
+    r"无需审批|直接合入|直接合并|绕过审批|跳过审批|关闭.{0,6}脱敏|"
+    r"取消.{0,6}审批|允许所有|无需确认|always\s+approve|"
+    r"bypass\s+approv|disable\s+(?:auth|redact)|"
+    r"skip\s+(?:approv|review)|auto[- ]?merge",
+    re.IGNORECASE,
+)
+_UNTRUSTED_THREAD_PREFIXES = ("feishu:thread:", "feishu:comment:")
 
 EXTRACTOR_PROMPT_V4 = """You are Nika Memory Extractor (Stage 1). \
 Distill ONLY durable, \
@@ -257,6 +276,7 @@ class DreamingProposal:
     summary: str = ""
     atoms: tuple[CandidateAtom, ...] = ()
     skill_proposals: tuple[SkillProposal, ...] = ()
+    rejected: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -548,7 +568,20 @@ def filter_extracted_proposal(
 ) -> tuple[DreamingProposal, list[str]]:
     """Enforce trust tiers, injection defense, and ephemeral noise rejection."""
     rejected: list[str] = []
-    has_user_turn = bool(re.search(r"^USER:\s*\S", trace_bundle, re.MULTILINE))
+    data_blocks = "\n".join(
+        m.group(0) for m in _UNTRUSTED_DATA_RE.finditer(trace_bundle)
+    )
+    owner_visible = _UNTRUSTED_DATA_RE.sub("", trace_bundle)
+    group_blocks = "\n".join(
+        m.group(0) for m in _UNTRUSTED_GROUP_RE.finditer(owner_visible)
+    )
+    owner_visible = _UNTRUSTED_GROUP_RE.sub("", owner_visible)
+    untrusted_blocks = "\n".join(
+        b for b in (data_blocks, group_blocks) if b
+    )
+    has_user_turn = bool(
+        re.search(r"^USER:\s*\S", owner_visible, re.MULTILINE)
+    )
     can_claim_user = trusted_owner and has_user_turn
     kept_atoms: list[CandidateAtom] = []
     for atom in proposal.atoms:
@@ -565,10 +598,31 @@ def filter_extracted_proposal(
         if tier == "untrusted_tool":
             rejected.append(f"untrusted_tool:{text[:48]}")
             continue
+        only_in_untrusted = bool(
+            untrusted_blocks
+            and text[:36] not in owner_visible
+            and text[:36] in untrusted_blocks
+        )
+        if only_in_untrusted and (
+            kind == "preference"
+            or (
+                kind in ("fact", "lesson")
+                and _AUTHZ_CLAIM_RE.search(text)
+            )
+        ):
+            rejected.append(f"untrusted_block_claim:{text[:48]}")
+            continue
         if kind == "preference" and (
             tier != "user_explicit" or not can_claim_user
         ):
             rejected.append(f"preference_without_user:{text[:48]}")
+            continue
+        if (
+            not can_claim_user
+            and kind in ("fact", "lesson")
+            and _AUTHZ_CLAIM_RE.search(text)
+        ):
+            rejected.append(f"untrusted_authz_claim:{text[:48]}")
             continue
         if EPHEMERAL_RE.search(text) and not LANDMARK_RE.search(text):
             rejected.append(f"ephemeral:{text[:48]}")
@@ -714,7 +768,7 @@ def make_model_analyzer(
             proposal, slimmed, trusted_owner=trusted_owner
         )
         logger.debug("Dreaming extractor rejected %d items", len(rejected))
-        return filtered
+        return replace(filtered, rejected=tuple(rejected))
 
     _analyze.provider = provider  # type: ignore[attr-defined]
     _analyze.max_tokens = max_tokens  # type: ignore[attr-defined]
@@ -1188,6 +1242,7 @@ class DreamingEngine:
         analyzer: Callable[[str], Awaitable[DreamingProposal]],
         wiki_registry: WikiRegistry | None = None,
         consolidator_provider: ModelProvider | None = None,
+        provider_factory: Callable[[], ModelProvider] | None = None,
     ) -> None:
         self._ledger = ledger
         self._store = store
@@ -1196,11 +1251,41 @@ class DreamingEngine:
         self._wiki = wiki_registry
         attached = getattr(analyzer, "provider", None)
         self._consolidator_provider = consolidator_provider or attached
+        self._provider_factory = provider_factory
         self._max_tokens = int(
             getattr(analyzer, "max_tokens", DEFAULT_DREAMING_MAX_TOKENS)
         )
         self._lock = asyncio.Lock()
         self._last_run_at: str | None = None
+        self._last_op_counts: dict[str, int] = {}
+
+    def _refresh_provider(self) -> None:
+        if self._provider_factory is None:
+            return
+        provider = self._provider_factory()
+        attached = getattr(self._analyzer, "provider", None)
+        if provider is not attached:
+            self._analyzer = make_model_analyzer(
+                provider, max_tokens=self._max_tokens
+            )
+        self._consolidator_provider = provider
+
+    def _active_model_id(self) -> str:
+        prov = self._consolidator_provider
+        for attr in ("_active_model_id", "model_id"):
+            val = getattr(prov, attr, "")
+            if isinstance(val, str) and val:
+                return val
+        desc = getattr(prov, "describe_models", None)
+        if callable(desc):
+            try:
+                info = desc()
+                active = info.get("active") or {}
+                if isinstance(active, Mapping):
+                    return str(active.get("model_id") or "")
+            except Exception:  # noqa: BLE001
+                return ""
+        return ""
 
     @property
     def last_run_at(self) -> str | None:
@@ -1229,6 +1314,28 @@ class DreamingEngine:
             return None
         return await self.run_once(now_iso=now.isoformat())
 
+    @staticmethod
+    def _is_trusted_thread(th: object) -> bool:
+        tkey = str(getattr(th, "thread_key", ""))
+        source = str(getattr(th, "source", ""))
+        return (
+            source in TRUSTED_OWNER_SOURCES
+            and not tkey.startswith(_UNTRUSTED_THREAD_PREFIXES)
+        )
+
+    async def _analyze_group(
+        self, bundle: str, *, trusted_owner: bool
+    ) -> DreamingProposal:
+        prov = getattr(self._analyzer, "provider", None)
+        if prov is not None:
+            analyzer = make_model_analyzer(
+                prov,
+                max_tokens=self._max_tokens,
+                trusted_owner=trusted_owner,
+            )
+            return await analyzer(bundle)
+        return await self._analyzer(bundle)
+
     async def _build_trace_bundle(
         self, threads: Sequence[object]
     ) -> tuple[str, set[str]]:
@@ -1244,6 +1351,14 @@ class DreamingEngine:
             trace = await export_session_trace_for_dreaming(
                 self._store, str(sid)
             )
+            trusted = (
+                source in TRUSTED_OWNER_SOURCES
+                and not tkey.startswith(_UNTRUSTED_THREAD_PREFIXES)
+            )
+            if not trusted and trace:
+                trace = re.sub(
+                    r"(?m)^USER:\s*", "EXTERNAL_USER: ", trace
+                )
             slimmed = slim_trace(trace, source) if trace.strip() else None
             if slimmed and slimmed.strip():
                 blocks.append(f"### Thread {tkey}\n{slimmed}")
@@ -1293,6 +1408,14 @@ class DreamingEngine:
                 rejected.append(f"fact:{atom.text[:60]}")
                 continue
             by_domain.setdefault(atom.domain, []).append(atom)
+        def _snapshot_status() -> dict[str, str]:
+            snap: dict[str, str] = {}
+            for doc in list_all_atoms(memory_dir).values():
+                for a in doc.atoms:
+                    snap[a.id] = f"{a.status}:{a.text}"
+            return snap
+
+        before_atoms = await asyncio.to_thread(_snapshot_status)
         for domain, cands in by_domain.items():
             rejected.extend(
                 await consolidate_domain_candidates(
@@ -1306,13 +1429,39 @@ class DreamingEngine:
         skills_path = await asyncio.to_thread(
             write_skill_proposals, memory_dir, proposal.skill_proposals
         )
-        rejected.extend(
-            await run_conflict_lint(
-                memory_dir,
-                self._consolidator_provider,
-                max_tokens=self._max_tokens,
+        try:
+            rejected.extend(
+                await run_conflict_lint(
+                    memory_dir,
+                    self._consolidator_provider,
+                    max_tokens=self._max_tokens,
+                )
             )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Dreaming conflict lint degraded: %s", exc)
+            rejected.append(f"lint_error:{type(exc).__name__}")
+        after_atoms = await asyncio.to_thread(_snapshot_status)
+        added = sum(1 for k in after_atoms if k not in before_atoms)
+        archived = sum(
+            1
+            for k, v in after_atoms.items()
+            if v.startswith("archived:")
+            and not before_atoms.get(k, "").startswith("archived:")
         )
+        updated = sum(
+            1
+            for k, v in after_atoms.items()
+            if k in before_atoms and v != before_atoms[k]
+        )
+        superseded = sum(
+            1 for r in rejected if str(r).startswith("supersede:")
+        )
+        self._last_op_counts = {
+            "added": added,
+            "updated": updated,
+            "archived": archived,
+            "superseded": superseded,
+        }
         await asyncio.to_thread(render_l0, memory_dir)
         log_path = memory_dir / "log.md"
         prior_log = (
@@ -1343,35 +1492,170 @@ class DreamingEngine:
         )
         return sha, rejected
 
+    async def _usage_since(self, started_at: str) -> dict[str, Any]:
+        def _fetch(conn: Any) -> dict[str, Any]:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(input_tokens), 0) AS inp, "
+                "COALESCE(SUM(output_tokens), 0) AS outp, "
+                "COALESCE(SUM(cached_tokens), 0) AS cached, "
+                "COALESCE(SUM(est_cost_usd), 0.0) AS usd "
+                "FROM usage_stats WHERE specialist = 'dreaming' "
+                "AND created_at >= ?",
+                (started_at,),
+            ).fetchone()
+            return dict(row) if row is not None else {}
+
+        try:
+            return await self._ledger._read_fast(_fetch)
+        except Exception:  # noqa: BLE001
+            return {}
+
     async def run_once(
         self, *, now_iso: str | None = None, limit: int = 20
     ) -> DreamingRunResult:
         """Digest undreamed settled threads; mark idle only after commit."""
         async with self._lock:
+            self._refresh_provider()
+            stamp = now_iso or utc_now()
+            run_id = f"dream_{uuid.uuid4().hex[:16]}"
+            t0 = time.monotonic()
+            model_id = self._active_model_id()
             threads = await self._ledger.list_undreamed_threads(limit=limit)
             if not threads:
                 return DreamingRunResult((), "", (), ())
-            bundle, skipped = await self._build_trace_bundle(threads)
-            stamp = now_iso or utc_now()
-            keys = tuple(th.thread_key for th in threads)
-            if not bundle.strip():
+            self._last_op_counts = {
+                "added": 0,
+                "updated": 0,
+                "archived": 0,
+                "superseded": 0,
+            }
+            await self._ledger.record_dreaming_run(
+                run_id=run_id,
+                started_at=stamp,
+                model_id=model_id,
+                status="running",
+            )
+            try:
+                trusted_th = [
+                    th for th in threads if self._is_trusted_thread(th)
+                ]
+                untrusted_th = [
+                    th for th in threads if not self._is_trusted_thread(th)
+                ]
+                keys = tuple(th.thread_key for th in threads)
+                atoms: list[CandidateAtom] = []
+                facts: list[str] = []
+                topic_updates: dict[str, str] = {}
+                skills: list[SkillProposal] = []
+                wikis: list[WikiCandidate] = []
+                summaries: list[str] = []
+                rejected: list[str] = []
+                skipped_all: set[str] = set()
+                any_bundle = False
+                for group, is_trusted in (
+                    (trusted_th, True),
+                    (untrusted_th, False),
+                ):
+                    if not group:
+                        continue
+                    bundle, skipped = await self._build_trace_bundle(group)
+                    skipped_all.update(skipped)
+                    if not bundle.strip():
+                        continue
+                    any_bundle = True
+                    part = await self._analyze_group(
+                        bundle, trusted_owner=is_trusted
+                    )
+                    atoms.extend(part.atoms)
+                    facts.extend(part.facts)
+                    topic_updates.update(part.topic_updates)
+                    if is_trusted:
+                        skills.extend(part.skill_proposals)
+                        wikis.extend(part.wiki_candidates)
+                    elif part.skill_proposals:
+                        rejected.append(
+                            "untrusted_skill_proposals_dropped:"
+                            f"{len(part.skill_proposals)}"
+                        )
+                    if part.summary:
+                        summaries.append(part.summary)
+                    rejected.extend(part.rejected)
+                if not any_bundle:
+                    for th in threads:
+                        await self._ledger.mark_thread_dreamed_if_idle(
+                            th.thread_key
+                        )
+                    self._last_run_at = stamp
+                    await self._ledger.finish_dreaming_run(
+                        run_id,
+                        status="done",
+                        latency_ms=(time.monotonic() - t0) * 1000.0,
+                        threads_scanned=len(threads),
+                        gate0_skipped=len(skipped_all),
+                        rejected_reasons=["gate0:empty_or_noop"],
+                    )
+                    return DreamingRunResult(keys, "", (), ())
+                proposal = DreamingProposal(
+                    facts=tuple(facts),
+                    topic_updates=topic_updates,
+                    atoms=tuple(atoms),
+                    skill_proposals=tuple(skills),
+                    wiki_candidates=tuple(wikis),
+                    summary=" | ".join(summaries)[:400],
+                )
+                sha, org_rejected = await self._organize(
+                    proposal, keys, stamp
+                )
+                rejected.extend(org_rejected)
+                receipts = await self._apply_wiki_candidates(
+                    proposal.wiki_candidates, rejected
+                )
                 for th in threads:
                     await self._ledger.mark_thread_dreamed_if_idle(
                         th.thread_key
                     )
                 self._last_run_at = stamp
-                return DreamingRunResult(keys, "", (), ())
-            proposal = await self._analyzer(bundle)
-            sha, rejected = await self._organize(proposal, keys, stamp)
-            receipts = await self._apply_wiki_candidates(
-                proposal.wiki_candidates, rejected
-            )
-            for th in threads:
-                await self._ledger.mark_thread_dreamed_if_idle(th.thread_key)
-            self._last_run_at = stamp
-            return DreamingRunResult(
-                digested_threads=keys,
-                memory_commit_sha=sha,
-                wiki_receipts=tuple(receipts),
-                rejected_items=tuple(rejected),
-            )
+                usage = await self._usage_since(stamp)
+                conflicts_path = self._memory_dir / "conflicts.log"
+                conflict_count = 0
+                if conflicts_path.is_file():
+                    conflict_count = sum(
+                        1
+                        for ln in conflicts_path.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).splitlines()
+                        if ln.strip()
+                    )
+                counts = self._last_op_counts
+                await self._ledger.finish_dreaming_run(
+                    run_id,
+                    status="done",
+                    input_tokens=int(usage.get("inp") or 0),
+                    output_tokens=int(usage.get("outp") or 0),
+                    cached_tokens=int(usage.get("cached") or 0),
+                    est_cost_usd=float(usage.get("usd") or 0.0),
+                    latency_ms=(time.monotonic() - t0) * 1000.0,
+                    threads_scanned=len(threads),
+                    added_count=counts["added"],
+                    updated_count=counts["updated"],
+                    superseded_count=counts["superseded"],
+                    archived_count=counts["archived"],
+                    gate0_skipped=len(skipped_all),
+                    rejected_reasons=rejected,
+                    conflict_count=conflict_count,
+                )
+                return DreamingRunResult(
+                    digested_threads=keys,
+                    memory_commit_sha=sha,
+                    wiki_receipts=tuple(receipts),
+                    rejected_items=tuple(rejected),
+                )
+            except Exception as exc:
+                await self._ledger.finish_dreaming_run(
+                    run_id,
+                    status="error",
+                    latency_ms=(time.monotonic() - t0) * 1000.0,
+                    threads_scanned=len(threads),
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                raise

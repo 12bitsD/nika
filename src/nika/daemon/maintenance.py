@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from nextloop import ModelProvider, SQLiteEventStore
 
@@ -38,8 +39,9 @@ def _build_dreaming_engine(
 ) -> DreamingEngine | None:
     if memory_dir is None:
         return None
-    provider = fallback_provider
-    if main_routing is not None:
+    def _resolve_provider() -> ModelProvider:
+        if main_routing is None:
+            return fallback_provider
         alias = (
             "dreaming"
             if "dreaming" in cfg.models
@@ -48,14 +50,20 @@ def _build_dreaming_engine(
         )
         candidate = main_routing.for_specialist("dreaming", alias)
         if candidate.has_usable_backend():
-            provider = candidate
-    return engine_factory(
-        ledger=ledger,
-        store=store,
-        memory_dir=memory_dir,
-        analyzer=analyzer_factory(provider),
-        wiki_registry=wiki_registry,
-    )
+            return candidate
+        return fallback_provider
+
+    provider = _resolve_provider()
+    kwargs: dict[str, Any] = {
+        "ledger": ledger,
+        "store": store,
+        "memory_dir": memory_dir,
+        "analyzer": analyzer_factory(provider),
+        "wiki_registry": wiki_registry,
+    }
+    if engine_factory is DreamingEngine:
+        kwargs["provider_factory"] = _resolve_provider
+    return engine_factory(**kwargs)
 
 
 class _ServeMaintenance:
