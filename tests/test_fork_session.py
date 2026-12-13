@@ -55,13 +55,11 @@ from nika.contracts import (
 )
 from nika.db import ChildTaskSpec, NikaLedger
 from nika.events import OutputEventBus
-from nika.fork_ops import (
+from nika.fork_ops import commit_fork, fork_thread, prepare_fork
+from nika.history_boundary import (
     ForkBoundaryError,
     ForkBusyError,
     ForkNotFoundError,
-    commit_fork,
-    fork_thread,
-    prepare_fork,
 )
 from nika.history_view import HISTORY_CACHE, compact_history_events
 from nika.http_app import HttpDaemonDeps, create_http_app

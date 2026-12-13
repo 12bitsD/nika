@@ -20,7 +20,7 @@ from .file_snapshot import (
     read_file_bytes,
     sha256_bytes,
 )
-from .fork_ops import (
+from .history_boundary import (
     DbTarget,
     ForkBoundaryError,
     ForkNotFoundError,

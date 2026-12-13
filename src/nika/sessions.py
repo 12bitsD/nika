@@ -34,7 +34,8 @@ from nextloop.events.project import (
 from .attachments import AttachmentStore
 from .contracts import TaskKind, TaskStatus
 from .db import NikaLedger
-from .fork_ops import ForkError, fork_thread
+from .fork_ops import fork_thread
+from .history_boundary import ForkError
 from .ledger_records import (
     ThreadTitleMatch,
     display_thread_title,
