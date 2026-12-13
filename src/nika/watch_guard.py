@@ -285,7 +285,25 @@ def make_watch_guard(
     ) -> tuple[bool, str]:
         del specialist
         wid, autonomy = await resolve_session_watch(ledger, runtime, session_id)
-        if not wid or autonomy == "full":
+        if not wid:
+            return True, ""
+        watch = await ledger.get_watch(wid)
+        if watch is not None and watch.state in (
+            "paused",
+            "done",
+            "failed",
+        ):
+            if tool_name in ("report_task", "submit_plan"):
+                return True, ""
+            if tool_name == "watch_ctl" and str(
+                arguments.get("action") or ""
+            ) in ("status", "list"):
+                return True, ""
+            return (
+                False,
+                f"Watch is {watch.state}; late side effects are rejected.",
+            )
+        if autonomy == "full":
             return True, ""
         if tool_name == "watch_ctl":
             action = str(arguments.get("action") or "")
