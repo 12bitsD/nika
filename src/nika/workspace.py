@@ -24,7 +24,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nextloop import (
     Cancelled,
@@ -37,6 +37,10 @@ from nextloop import (
 )
 
 from .contracts import SpecialistId
+
+if TYPE_CHECKING:
+    from .local_jobs import LocalJobManager
+
 from .device_link import (
     DEFAULT_REMOTE_DETACH_TIMEOUT,
     DEFAULT_REMOTE_SYNC_TIMEOUT,
@@ -50,7 +54,7 @@ from .tools import NikaToolRuntime
 PROTECTED_LOWER = frozenset(
     {"agents.md", "claude.md", ".agents", "skills", "specialists", ".git"}
 )
-PROTECTED_ANYWHERE = frozenset({"agents.md", "claude.md", ".git"})
+PROTECTED_ANYWHERE = frozenset({"agents.md", "claude.md", ".git", ".nika"})
 
 SECRET_PREFIXES = (
     "NIKA_",
@@ -1096,8 +1100,8 @@ BASH_SPEC = ToolSpec(
             "detach": {
                 "type": "boolean",
                 "description": (
-                    "仅配合 device 使用：true 立即返回 job_id 后台运行，"
-                    "用 device_link 的 job_status/job_logs/job_kill 跟踪"
+                    "true 立即返回 job_id 后台运行，本机用 job_ctl 跟踪；"
+                    "配合 device 时用 device_link 的 job_status/job_logs/job_kill 跟踪"
                 ),
             },
         },
@@ -1118,11 +1122,13 @@ class _WorkspaceToolSet:
         mount: WorkspaceMount,
         clean_env: Mapping[str, str],
         device_link: DeviceLinkRunner | None = None,
+        local_jobs: LocalJobManager | None = None,
     ) -> None:
         self._runtime = runtime
         self._mount = mount
         self._env = clean_env
         self._device_link = device_link
+        self._local_jobs = local_jobs
 
     def _journal_task_id(self, session_id: str) -> str:
         ident = self._runtime.get_identity(session_id)
@@ -1274,6 +1280,15 @@ class _WorkspaceToolSet:
             scratch_roots=scratch,
         )
 
+    async def _session_thread_key(self, ledger: Any, session_id: str) -> str:
+        if ledger is None:
+            return ""
+        identity = self._runtime.get_identity(session_id)
+        if identity is None or not identity.task_id:
+            return ""
+        task = await ledger.get_task(identity.task_id)
+        return task.thread_key if task is not None else ""
+
     async def bash(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> ToolOutcome:
@@ -1302,13 +1317,6 @@ class _WorkspaceToolSet:
         device = str(args.get("device") or "").strip()
         if device and device != "local":
             return await self._bash_remote(device, args, ctx)
-        if args.get("detach"):
-            return Completed(
-                "detach=true requires a Device Link node name in 'device'; "
-                "use `nohup ... &` for untracked local background commands.",
-                is_error=True,
-            )
-        timeout = _local_bash_timeout(args.get("timeout_seconds"))
         if not raw_cwd:
             wt = _session_worktree(self._runtime, ctx.session_id)
             if wt is not None and wt.path.is_dir():
@@ -1316,6 +1324,34 @@ class _WorkspaceToolSet:
         cwd = await asyncio.to_thread(_resolve_bash_cwd, raw_cwd)
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
+        if args.get("detach"):
+            if self._local_jobs is None:
+                return Completed(
+                    "detach=true requires a Device Link node name in 'device'; "
+                    "use `nohup ... &` for untracked local background commands.",
+                    is_error=True,
+                )
+            raw_timeout = args.get("timeout_seconds")
+            thread_key = await self._session_thread_key(ledger, ctx.session_id)
+            job = await self._local_jobs.start(
+                str(args["command"]),
+                cwd=str(cwd),
+                timeout_seconds=(
+                    float(raw_timeout) if raw_timeout is not None else None
+                ),
+                thread_key=thread_key,
+            )
+            return Completed(
+                f"job_id={job.job_id}\nstatus={job.status}\n"
+                f"log_path={job.log_path}\n"
+                "Use job_ctl(action='status'|'logs'|'kill', job_id=...).",
+                structured={
+                    "job_id": job.job_id,
+                    "status": job.status,
+                    "log_path": job.log_path,
+                },
+            )
+        timeout = _local_bash_timeout(args.get("timeout_seconds"))
         limit = _BashLimit(cancel=ctx.cancel, timeout=timeout)
         if watch_autonomy == "pr_only":
             import tempfile
@@ -1340,13 +1376,16 @@ def register_workspace_tools(
     *,
     base_env: Mapping[str, str] | None = None,
     device_link: DeviceLinkRunner | None = None,
+    local_jobs: LocalJobManager | None = None,
 ) -> None:
     """Register write/edit/grep/bash with sanitized subprocess environment."""
     clean_env = _sanitize_env(
         base_env if base_env is not None else {"PATH": "/usr/bin:/bin"}
     )
     runtime.workspace_mount = mount
-    toolset = _WorkspaceToolSet(runtime, mount, clean_env, device_link)
+    toolset = _WorkspaceToolSet(
+        runtime, mount, clean_env, device_link, local_jobs
+    )
     fs_roles = ["coder", "top_talent"]
     read_roles = ["main", "coder", "doc_research", "eval", "top_talent"]
     runtime.register(WRITE_SPEC, toolset.write, roles=fs_roles)

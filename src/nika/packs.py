@@ -10,7 +10,9 @@ Spec / Ownership:
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -29,7 +31,22 @@ from .contracts import (
 from .model_catalog import DEFAULT_CONTEXT_WINDOW
 from .wish_mode import WISH_SPECIALIST
 
+logger = logging.getLogger(__name__)
+
 PACK_SCHEMA = "nika.specialist/v1"
+_USER_PACK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+_CUSTOM_FORBIDDEN_TOOLS = frozenset(
+    {
+        "message_peer",
+        "consult_peer",
+        "team_ctl",
+        "tool_manage",
+        "skill_manage",
+        "session_ctl",
+        "tool_admin",
+        "skill_admin",
+    }
+)
 DEFAULT_COMPACTION_PROMPT = (
     "Summarize the conversation so far, preserving durable facts, "
     "decisions, constraints, pending work, and exact identifiers "
@@ -331,11 +348,86 @@ def _build_pack_skills(
     return SkillRegistry(skill_dirs, available_tools=allowed)
 
 
+def _is_plain_pack_dir(entry: Path) -> bool:
+    return (
+        not entry.is_symlink()
+        and entry.is_dir()
+        and not (entry / "pack.toml").is_symlink()
+        and not (entry / "AGENTS.md").is_symlink()
+    )
+
+
+def strip_custom_specialist_tools(
+    specialist: SpecialistId | str, tools: frozenset[str]
+) -> frozenset[str]:
+    """Remove orchestration/admin tools from non-main custom user roles."""
+    if isinstance(specialist, SpecialistId) or (
+        str(specialist) in {s.value for s in SpecialistId}
+    ):
+        return tools
+    stripped = sorted(tools & _CUSTOM_FORBIDDEN_TOOLS)
+    if not stripped:
+        return tools
+    logger.warning(
+        "Stripping admin/orchestration tools from user specialist %s: %s",
+        specialist,
+        ", ".join(stripped),
+    )
+    return frozenset(tools - _CUSTOM_FORBIDDEN_TOOLS)
+
+
+def _load_user_packs(
+    home_dir: Path,
+    system_prompt: str,
+    compaction_prompt: str,
+    available: frozenset[str],
+    builtin_names: frozenset[str],
+) -> dict[str, SpecialistPack]:
+    """Load user packs from <home_dir>/specialists; skip malformed entries."""
+    user_root = home_dir.expanduser() / "specialists"
+    if user_root.is_symlink() or not user_root.is_dir():
+        return {}
+    found: dict[str, SpecialistPack] = {}
+    for entry in sorted(user_root.iterdir()):
+        name = entry.name
+        if name.startswith(("_", ".")) or not _USER_PACK_NAME_RE.fullmatch(
+            name
+        ):
+            continue
+        if name in builtin_names or name == WISH_SPECIALIST:
+            logger.warning(
+                "Ignoring user specialist %s: built-in packs cannot be overridden",
+                name,
+            )
+            continue
+        if not _is_plain_pack_dir(entry):
+            logger.warning("Skipping symlinked user specialist pack: %s", entry)
+            continue
+        if not (entry / "pack.toml").is_file():
+            continue
+        try:
+            parsed = _parse_single_pack(
+                entry, system_prompt, compaction_prompt, available
+            )
+        except (HarnessError, OSError, ValueError) as exc:
+            logger.warning(
+                "Skipping invalid user specialist %s: %s", name, exc
+            )
+            continue
+        cleaned = replace(
+            parsed,
+            tools=strip_custom_specialist_tools(parsed.specialist, parsed.tools),
+        )
+        found[str(cleaned.specialist)] = cleaned
+    return found
+
+
 def load_specialist_packs(
     specialists_root: Path,
     *,
     available_tools: Sequence[str],
     shared_skills_dir: Path | None = None,
+    home_dir: Path | None = None,
 ) -> dict[Any, SpecialistPack]:
     root = specialists_root.expanduser().resolve()
     system_prompt, compaction = _load_shared_texts(root)
@@ -352,6 +444,13 @@ def load_specialist_packs(
         )
         reg = _build_pack_skills(shared_skills_dir, parsed)
         packs[parsed.specialist] = replace(parsed, skill_registry=reg)
+    if home_dir is not None:
+        builtin_names = frozenset(str(p.specialist) for p in packs.values())
+        for name, user_pack in _load_user_packs(
+            home_dir, system_prompt, compaction, available, builtin_names
+        ).items():
+            reg = _build_pack_skills(shared_skills_dir, user_pack)
+            packs[name] = replace(user_pack, skill_registry=reg)
     if not packs:
         raise HarnessError(f"No specialist packs found in {root}")
     return packs

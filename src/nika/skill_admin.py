@@ -1268,6 +1268,14 @@ def _authorize_skill_action(
         return "", Completed("Consult peer review is read-only", is_error=True)
     caller = str(ident.specialist) if ident is not None else ""
     role = str(args.get("role") or caller).strip()
+    if (
+        caller
+        and caller != SpecialistId.MAIN
+        and caller not in runtime._roles.get("skill_manage", frozenset())
+    ):
+        return "", Completed(
+            "Only 'main' may manage specialist skills", is_error=True
+        )
     if action in ("install", "remove") and caller != SpecialistId.MAIN:
         return "", Completed(
             f"Only 'main' may {action} skills", is_error=True

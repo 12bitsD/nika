@@ -162,7 +162,7 @@ async def _check_serve_assembly(
             store=store,
             ledger=ledger,
             extension_engine=FilesystemExtensionEngine(
-                cfg.runtime.extensions_dir
+                cfg.runtime.extensions_dir, env=merged_env
             ),
             env=merged_env,
             callback_http=callback_http,
