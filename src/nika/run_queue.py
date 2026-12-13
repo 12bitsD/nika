@@ -279,29 +279,6 @@ class RunQueue:
             entry[1].cancel()
         self.notify_settled(task_id)
 
-    async def cancel_session(
-        self, session_id: str, *, supersede_task_id: str = ""
-    ) -> None:
-        if supersede_task_id:
-            self._superseded.add(supersede_task_id)
-        cancelled = await self._loop.cancel(session_id, USER_STOP_REASON)
-        matched = False
-        for tid, (sid, exec_task) in tuple(self._executing.items()):
-            if sid == session_id:
-                matched = True
-                self._mark_cancelled(tid)
-                if not exec_task.done():
-                    exec_task.cancel()
-                self.notify_settled(tid)
-        runner = self._runners.get(f"sess:{session_id}")
-        if (
-            not matched
-            and not cancelled
-            and runner is not None
-            and not runner.done()
-        ):
-            runner.cancel()
-
     async def drain(self) -> None:
         while self._bg_tasks:
             pending = tuple(self._bg_tasks)

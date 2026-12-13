@@ -595,9 +595,6 @@ class NikaToolRuntime:
             is_error=True,
         )
 
-    def _session_successor(self, session_id: str) -> NikaToolRuntime | None:
-        return self._session_successors.get(session_id)
-
     def _inherit_presentation_state(
         self, previous: NikaToolRuntime, session_id: str
     ) -> None:

@@ -412,16 +412,6 @@ async def _dispatch_web_message(
     )
 
 
-def _agent_wire_dict(task: TaskRecord, focus: str) -> dict[str, Any]:
-    return {
-        "specialist": str(task.specialist),
-        "session_id": task.session_id,
-        "task_id": task.task_id,
-        "status": task.status.value,
-        "focused": str(task.specialist) == focus,
-    }
-
-
 def _hidden_specs(packs: Mapping[Any, Any] | None) -> frozenset[str]:
     return frozenset(
         str(k) for k in (packs or {}) if is_hidden_specialist(packs, str(k))
@@ -880,31 +870,6 @@ class ClientThreadApi:
             prefetched_started_map=win["started_map"],
         )
         return evs, turns, win["total_turns"], win["has_more"]
-
-    async def _history_events_and_turns(
-        self,
-        tk: str,
-        tasks: Sequence[TaskRecord],
-        *,
-        after: int,
-        compact: bool,
-        turn_limit: int,
-        before_turn: str,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, bool]:
-        assert self._deps.ledger is not None
-        _, win = await self._deps.ledger.read_snapshot_locked(
-            lambda conn, _seq: self._read_turn_window_sync(
-                self._deps.ledger,
-                conn,
-                tk,
-                tasks,
-                after=after,
-                compact=compact,
-                turn_limit=turn_limit,
-                before_turn=before_turn,
-            )
-        )
-        return await self._format_turn_window(tk, tasks, win)
 
     @staticmethod
     def _read_agents_sync(

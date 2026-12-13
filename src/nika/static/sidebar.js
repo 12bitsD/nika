@@ -1193,7 +1193,6 @@ export class SidebarView {
     this.springGid = '';
     this.springTimer = null;
     this.touch = null;
-    this.deferredRender = null;
     this.dragRenderPass = false;
     this.newGroupBound = false;
     this.suppressClickUntil = 0;
@@ -1275,7 +1274,6 @@ export class SidebarView {
     this.dragTk = '';
     this.dragContainer = null;
     this.mouseDownRow = null;
-    this.deferredRender = null;
     if (!completed) {
       this.clearClickSuppressor();
     }
@@ -2025,7 +2023,6 @@ export class SidebarView {
     }
     this.lastRender.set(container, { query, onSelect, hooks });
     if (this.dragTk && !this.dragRenderPass) {
-      this.deferredRender = container;
       return;
     }
     this.bindContainer(container, onSelect, hooks);

@@ -33,7 +33,6 @@ export class QueueBar {
     this.items = [];
     this.runningTaskId = '';
     this.specialistBusy = false;
-    this.counts = {};
     this.expanded = new Set();
     this.editing = new Set();
     this.drafts = new Map();
@@ -63,8 +62,7 @@ export class QueueBar {
     void this.refresh();
   }
 
-  applyHistory(data) {
-    this.counts = data?.queue_counts || {};
+  applyHistory() {
     void this.refresh();
   }
 

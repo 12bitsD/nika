@@ -18,7 +18,6 @@ export const IDS = {
   decisionPrompt: 'decisionPrompt',
   decisionBrief: 'decisionBrief',
   decisionNote: 'decisionNote',
-  queueBar: 'queueBar',
   sideSearch: 'sideSearch',
   mSearch: 'mSearch',
   threadList: 'threadList',
