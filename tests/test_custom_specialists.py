@@ -27,7 +27,7 @@ from nika.workspace import WorkspaceMount, register_workspace_tools
 
 _FRONTEND_TOML = """schema = "nika.specialist/v1"
 name = "frontend"
-min_nextloop = "1.3.1"
+min_nextloop = "1.3.2"
 event_schema = "1.1"
 tools = ["read", "grep", "write", "edit", "report_task"]
 skills = []
