@@ -20,6 +20,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any, assert_never, cast
 
 from nextloop import (
@@ -138,6 +139,7 @@ from .team_ops import (
     format_child_report_with_receipt,
     register_team_ops,
 )
+from .timing import observe_ms
 from .tool_compact import normalize_disclosure_mode
 from .wish_mode import (
     WISH_SPECIALIST,
@@ -1792,6 +1794,15 @@ class NikaScheduler:
         )
         if not started:
             return
+        created = datetime.fromisoformat(
+            task.created_at.replace("Z", "+00:00")
+        )
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        observe_ms(
+            "turn.queue_wait",
+            max(0.0, (datetime.now(UTC) - created).total_seconds() * 1000.0),
+        )
         if (
             granted_scope
             and not granted_scope.startswith("native:")
