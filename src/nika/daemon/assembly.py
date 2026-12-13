@@ -54,10 +54,19 @@ from ..feishu_live import (
 from ..host_git import GIT_HOST_PUSH_SPEC, register_host_git_tools
 from ..http_app import HttpDaemonDeps, NikaHttpServer
 from ..lark_tools import LARK_FULL_SPEC, LARK_READ_SPEC, register_lark_cli_tools
+from ..local_jobs import (
+    JOB_CTL_SPEC,
+    LocalJobManager,
+    register_local_job_tools,
+)
 from ..mcp_bridge import build_nextloop_mcp_configs
 from ..models import RoutingModelProvider, configured_model_alias
 from ..orchestration import CONSULT_PEER_SPEC, REPORT_TASK_SPEC
-from ..packs import SpecialistPack, load_specialist_packs
+from ..packs import (
+    SpecialistPack,
+    load_specialist_packs,
+    strip_custom_specialist_tools,
+)
 from ..pocket import (
     POCKET_TOOL_SPEC,
     PocketAdapter,
@@ -143,6 +152,7 @@ _DECLARED_TOOL_SPECS = (
     DEVICE_LINK_SPEC,
     DEVICE_TRANSFER_SPEC,
     WORKTREE_CTL_SPEC,
+    JOB_CTL_SPEC,
 )
 ALL_DECLARED_TOOLS = tuple(spec.name for spec in _DECLARED_TOOL_SPECS)
 
@@ -727,6 +737,8 @@ def _assemble_serve_tool_runtime(
     lark_cli_available: bool | None = None,
     feishu_doc_transport: FeishuDocTransport | None = None,
     skill_admin: SkillAdmin | None = None,
+    local_jobs: LocalJobManager | None = None,
+    specialist_dirs: Sequence[Path] = (),
 ) -> NikaToolRuntime:
     runtime = NikaToolRuntime()
     register_session_tools(
@@ -734,11 +746,14 @@ def _assemble_serve_tool_runtime(
     )
     register_trace_tools(runtime, ledger)
     register_schedule_tools(runtime, ledger)
+    from ..bash_guard import register_bash_guard
     from ..btw_mode import register_btw_guard
     from ..plan_mode import register_plan_tools
 
     register_plan_tools(runtime, ledger)
     register_btw_guard(runtime)
+    spec_dirs = specialist_dirs or (cfg.runtime.home_dir / "specialists",)
+    register_bash_guard(runtime, specialist_dirs=spec_dirs)
     register_watch_tools(runtime, ledger)
     register_lark_cli_tools(runtime)
     register_host_git_tools(
@@ -749,14 +764,19 @@ def _assemble_serve_tool_runtime(
     dl_runner = _configured_device_link_runner(cfg, env)
     worktrees_root = cfg.runtime.home_dir / "worktrees"
     scratch_roots = (cfg.workspace.scratch_root, worktrees_root)
+    jobs = local_jobs or LocalJobManager(
+        cfg.runtime.home_dir, ledger, base_env=env
+    )
     register_workspace_tools(
         runtime,
         WorkspaceMount(
             roots=cfg.workspace.roots,
             scratch_roots=scratch_roots,
+            denied_write_roots=(cfg.runtime.home_dir / "specialists",),
         ),
         base_env=env,
         device_link=dl_runner,
+        local_jobs=jobs,
     )
     wt_manager = WorktreeManager(
         cfg.runtime.home_dir, workspace_roots=cfg.workspace.roots
@@ -782,6 +802,7 @@ def _assemble_serve_tool_runtime(
         session_thread_key=_worktree_session_thread,
         busy_check=_worktree_thread_busy,
     )
+    register_local_job_tools(runtime, jobs)
     register_read_tool(
         runtime,
         read_roots=(*cfg.workspace.roots, *scratch_roots),
@@ -839,6 +860,7 @@ def _load_serve_packs(
         repo_root / "specialists",
         available_tools=ALL_DECLARED_TOOLS,
         shared_skills_dir=shared_skills_dir,
+        home_dir=cfg.runtime.home_dir if cfg is not None else None,
     )
     default_roles: dict[str, set[str]] = {}
     narrowed: dict[Any, SpecialistPack] = {}
@@ -850,10 +872,13 @@ def _load_serve_packs(
             if cfg is not None
             else None
         )
-        effective = (
-            frozenset(route.tools)
-            if route is not None and route.tools
-            else pack.tools & available
+        effective = strip_custom_specialist_tools(
+            pack.specialist,
+            (
+                frozenset(route.tools)
+                if route is not None and route.tools
+                else pack.tools & available
+            ),
         )
         narrowed[key] = replace(pack, tools=effective)
     admin = skill_admin or SkillAdmin(
@@ -906,7 +931,9 @@ def _serve_specialist_tools(
     for name, route in cfg.specialists.items():
         if not route.tools:
             continue
-        configured = frozenset(route.tools)
+        configured = strip_custom_specialist_tools(
+            name, frozenset(route.tools)
+        )
         missing = sorted(configured - available)
         if missing:
             hints = sorted({_tool_backend_hint(tool) for tool in missing})
@@ -935,6 +962,7 @@ def build_configured_serve_runtime(
     lark_cli_available: bool | None = None,
     feishu_doc_transport: FeishuDocTransport | None = None,
     skill_admin: SkillAdmin | None = None,
+    local_jobs: LocalJobManager | None = None,
 ) -> ConfiguredServeRuntime:
     wiki_registry = WikiRegistry(cfg.wikis) if cfg.wikis else None
     # Stage pack/skill scanning in an isolated SkillAdmin so a failed reload
@@ -959,6 +987,11 @@ def build_configured_serve_runtime(
         lark_cli_available=lark_cli_available,
         feishu_doc_transport=feishu_doc_transport,
         skill_admin=admin,
+        local_jobs=local_jobs,
+        specialist_dirs=(
+            cfg.runtime.home_dir / "specialists",
+            repo_root / "specialists",
+        ),
     )
     packs = _load_serve_packs(
         repo_root, runtime, cfg, skill_admin=staging_admin
@@ -967,7 +1000,10 @@ def build_configured_serve_runtime(
     specialist_tools = _serve_specialist_tools(cfg, runtime)
     specialist_mcp_configs = {
         name: build_nextloop_mcp_configs(
-            cfg.mcp_servers, allowed_names=route.mcp
+            cfg.mcp_servers,
+            allowed_names=route.mcp,
+            env=env,
+            artifact_dir=cfg.runtime.attachments_dir / "mcp",
         )
         for name, route in cfg.specialists.items()
         if route.mcp

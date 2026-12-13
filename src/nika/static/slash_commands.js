@@ -48,6 +48,9 @@ export class SlashCommandRouter {
       this.hooks.notify('用法: /wish <愿望或目标文件>');
       return 'prefill';
     }
+    if (name.toLowerCase() === '/rewind') {
+      return false;
+    }
     const handlers = {
       '/plan': () => this.hooks.togglePlanMode?.(),
       '/dashboard': () => this.hooks.openDashboard?.(),

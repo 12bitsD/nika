@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 from nextloop import API_VERSION, EVENT_SCHEMA_VERSION, HarnessError
 
-EXPECTED_NEXTLOOP_API = "1.3.1"
+EXPECTED_NEXTLOOP_API = "1.3.2"
 EXPECTED_EVENT_SCHEMA = "1.1"
 
 QUEUE_DELETED_MARKER = "queue_deleted"
@@ -33,6 +33,7 @@ CONSULT_FORBIDDEN_TOOLS = frozenset(
         "write",
         "edit",
         "bash",
+        "job_ctl",
         "git_host_push",
         "device_link",
         "device_transfer",
@@ -118,6 +119,7 @@ class ApprovalScope(StrEnum):
     GIT_HOST_PUSH = "git_host_push"
     LARK_HIGH_RISK = "lark_high_risk"
     WIKI_CURATE = "wiki_curate"
+    DANGEROUS_BASH = "dangerous_bash"
 
 
 class StateSyncState(StrEnum):
@@ -160,7 +162,7 @@ class SpecialistId(StrEnum):
 class PeerMessageRequest:
     """Validated message_peer request queued for one specialist."""
 
-    specialist: SpecialistId
+    specialist: SpecialistId | str
     message: str = ""
     files: tuple[str, ...] = ()
     constraints: str = ""

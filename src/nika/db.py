@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -48,6 +49,7 @@ from .contracts import (
     parse_specialist,
 )
 from .error_view import redact_display_text
+from .file_snapshot import put_blob
 from .ledger_records import (
     APPROVAL_SCOPES as APPROVAL_SCOPES,
 )
@@ -158,6 +160,7 @@ from .wish_mode import (
     is_wish_prompt,
     wish_requests_fix,
 )
+from .write_journal import JournalEntry
 
 _T = TypeVar("_T")
 
@@ -217,6 +220,13 @@ _TASKS_COLUMNS = (
     "pending_approval_scope, live_card_id, handoff_target"
 )
 
+_LOCAL_JOBS_TABLE_BODY = (
+    "(job_id TEXT PRIMARY KEY, pgid INTEGER NOT NULL, "
+    "status TEXT NOT NULL, command TEXT NOT NULL, cwd TEXT NOT NULL, "
+    "created_at TEXT NOT NULL, exited_at TEXT, exit_code INTEGER, "
+    "log_path TEXT NOT NULL, started_token TEXT NOT NULL DEFAULT '', "
+    "timeout_seconds REAL, thread_key TEXT NOT NULL DEFAULT '')"
+)
 _TASKS_TABLE_BODY = """(
     task_id           TEXT PRIMARY KEY,
     session_id        TEXT NOT NULL,
@@ -335,6 +345,47 @@ CREATE INDEX IF NOT EXISTS control_receipts_thread_idx
     ON control_receipts(thread_key, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS tasks {_TASKS_TABLE_BODY};
+CREATE TABLE IF NOT EXISTS local_jobs {_LOCAL_JOBS_TABLE_BODY};
+CREATE TABLE IF NOT EXISTS file_checkpoints (
+    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    checkpoint_id TEXT NOT NULL UNIQUE,
+    thread_key    TEXT NOT NULL,
+    task_id       TEXT NOT NULL,
+    kind          TEXT NOT NULL DEFAULT 'turn',
+    prompt        TEXT NOT NULL DEFAULT '',
+    file_count    INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_file_checkpoints_thread
+    ON file_checkpoints(thread_key, seq DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_file_checkpoints_task
+    ON file_checkpoints(thread_key, task_id, kind);
+
+CREATE TABLE IF NOT EXISTS checkpoint_blobs (
+    sha256 TEXT PRIMARY KEY,
+    data   BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS checkpoint_entries (
+    checkpoint_id TEXT NOT NULL,
+    path          TEXT NOT NULL,
+    before_hash   TEXT NOT NULL,
+    after_hash    TEXT NOT NULL,
+    PRIMARY KEY (checkpoint_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_checkpoint_entries_cp
+    ON checkpoint_entries(checkpoint_id);
+
+CREATE TABLE IF NOT EXISTS rewind_backups (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    backup_id   TEXT NOT NULL UNIQUE,
+    thread_key  TEXT NOT NULL,
+    anchor_task_id TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rewind_backups_thread
+    ON rewind_backups(thread_key, seq DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_consult_call_idx
     ON tasks(parent_task_id, origin_call_id) WHERE kind = 'consult';
 CREATE INDEX IF NOT EXISTS tasks_session_idx ON tasks(session_id);
@@ -1443,6 +1494,24 @@ class NikaLedger:
         if self._has_legacy_tasks_locked():
             self._run_legacy_migrations_locked(version)
         self._conn.executescript(SCHEMA_SQL)
+        job_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(local_jobs)")
+        }
+        if "started_token" not in job_cols:
+            self._conn.execute(
+                "ALTER TABLE local_jobs ADD COLUMN "
+                "started_token TEXT NOT NULL DEFAULT ''"
+            )
+        if "timeout_seconds" not in job_cols:
+            self._conn.execute(
+                "ALTER TABLE local_jobs ADD COLUMN timeout_seconds REAL"
+            )
+        if "thread_key" not in job_cols:
+            self._conn.execute(
+                "ALTER TABLE local_jobs ADD COLUMN "
+                "thread_key TEXT NOT NULL DEFAULT ''"
+            )
         if version < 9:
             self._migrate_v9_locked()
         if version < 10:
@@ -1752,6 +1821,202 @@ class NikaLedger:
                 "COALESCE(last_read_seq, 0), ?) WHERE thread_key = ?",
                 (seen_seq, envelope.thread_key),
             )
+
+    async def insert_local_job(self, record: Mapping[str, Any]) -> None:
+        """Persist a newly spawned local background job row."""
+        await self._run_write(
+            lambda conn: conn.execute(
+                "INSERT INTO local_jobs (job_id, pgid, status, command, cwd, "
+                "created_at, log_path, started_token, timeout_seconds, "
+                "thread_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    record["job_id"],
+                    record["pgid"],
+                    record["status"],
+                    record["command"],
+                    record["cwd"],
+                    record["created_at"],
+                    record["log_path"],
+                    record.get("started_token", ""),
+                    record.get("timeout_seconds"),
+                    record.get("thread_key", ""),
+                ),
+            )
+        )
+
+    async def finish_local_job(
+        self, job_id: str, *, status: str, exited_at: str, exit_code: int | None
+    ) -> None:
+        """Record terminal state for a local background job."""
+        await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE local_jobs SET status = ?, exited_at = ?, "
+                "exit_code = ? WHERE job_id = ?",
+                (status, exited_at, exit_code, job_id),
+            )
+        )
+
+    async def get_local_job(self, job_id: str) -> dict[str, Any] | None:
+        """Fetch one local background job row by id."""
+
+        def _read(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT job_id, pgid, status, command, cwd, created_at, "
+                "exited_at, exit_code, log_path, started_token, "
+                "timeout_seconds, thread_key FROM local_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return await self._read_fast(_read)
+
+    async def list_running_local_jobs(self) -> tuple[dict[str, Any], ...]:
+        """Return all rows still marked running in local_jobs."""
+
+        def _read(conn: sqlite3.Connection) -> tuple[dict[str, Any], ...]:
+            rows = conn.execute(
+                "SELECT job_id, pgid, status, command, cwd, created_at, "
+                "exited_at, exit_code, log_path, started_token, "
+                "timeout_seconds, thread_key FROM local_jobs "
+                "WHERE status = 'running' ORDER BY created_at ASC"
+            ).fetchall()
+            return tuple(dict(row) for row in rows)
+
+        return await self._read_fast(_read)
+
+    @staticmethod
+    def _checkpoint_prompt_locked(
+        conn: sqlite3.Connection, task_id: str
+    ) -> str:
+        row = conn.execute(
+            "SELECT prompt, parent_task_id FROM tasks WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        seen: set[str] = set()
+        while (
+            row is not None
+            and row["parent_task_id"] is not None
+            and str(row["parent_task_id"]) not in seen
+        ):
+            seen.add(str(row["parent_task_id"]))
+            parent = conn.execute(
+                "SELECT prompt, parent_task_id FROM tasks WHERE task_id = ?",
+                (str(row["parent_task_id"]),),
+            ).fetchone()
+            if parent is None:
+                break
+            row = parent
+        if row is None:
+            return ""
+        first = next(
+            (
+                ln.strip()
+                for ln in str(row["prompt"] or "").splitlines()
+                if ln.strip() and not ln.strip().startswith("[")
+            ),
+            "",
+        )
+        return first[:120]
+
+    async def archive_checkpoint(
+        self,
+        *,
+        thread_key: str,
+        task_id: str,
+        entries: Sequence[JournalEntry],
+        keep: int = 50,
+    ) -> None:
+        """Persist one task file snapshot and prune old thread anchors."""
+
+        def _write(conn: sqlite3.Connection) -> None:
+            cp_id = f"cp_{task_id}"
+            prompt = self._checkpoint_prompt_locked(conn, task_id)
+            conn.execute(
+                "INSERT OR REPLACE INTO file_checkpoints("
+                "checkpoint_id, thread_key, task_id, kind, prompt, "
+                "file_count, created_at) VALUES (?, ?, ?, 'turn', ?, ?, ?)",
+                (
+                    cp_id,
+                    thread_key,
+                    task_id,
+                    prompt,
+                    len(entries),
+                    utc_now(),
+                ),
+            )
+            conn.execute(
+                "DELETE FROM checkpoint_entries WHERE checkpoint_id = ?",
+                (cp_id,),
+            )
+            for entry in entries:
+                before_hash = put_blob(conn, entry.before)
+                conn.execute(
+                    "INSERT OR REPLACE INTO checkpoint_entries("
+                    "checkpoint_id, path, before_hash, after_hash"
+                    ") VALUES (?, ?, ?, ?)",
+                    (cp_id, entry.path, before_hash, entry.after_hash),
+                )
+            stale = conn.execute(
+                "SELECT checkpoint_id FROM file_checkpoints "
+                "WHERE thread_key = ? AND kind = 'turn' AND rowid NOT IN ("
+                "SELECT rowid FROM file_checkpoints "
+                "WHERE thread_key = ? AND kind = 'turn' "
+                "ORDER BY rowid DESC LIMIT ?)",
+                (thread_key, thread_key, max(1, keep)),
+            ).fetchall()
+            if not stale:
+                return
+            ids = [str(r["checkpoint_id"]) for r in stale]
+            marks = ",".join("?" for _ in ids)
+            conn.execute(
+                "DELETE FROM checkpoint_entries "
+                f"WHERE checkpoint_id IN ({marks})",
+                ids,
+            )
+            conn.execute(
+                "DELETE FROM file_checkpoints "
+                f"WHERE checkpoint_id IN ({marks})",
+                ids,
+            )
+            self._gc_checkpoint_blobs_locked(conn)
+
+        await self._run_write(_write)
+
+    @staticmethod
+    def _gc_checkpoint_blobs_locked(conn: sqlite3.Connection) -> None:
+        """Drop blobs unreferenced by both checkpoint_entries and rewind_backups."""
+        backup_shas: set[str] = set()
+        sha_re = re.compile(r'"([0-9a-f]{64})"')
+        for (snap,) in conn.execute("SELECT snapshot_json FROM rewind_backups"):
+            backup_shas.update(sha_re.findall(str(snap)))
+        sql = (
+            "DELETE FROM checkpoint_blobs WHERE sha256 NOT IN ("
+            "SELECT DISTINCT before_hash FROM checkpoint_entries "
+            "WHERE before_hash != '')"
+        )
+        if backup_shas:
+            marks = ",".join("?" for _ in backup_shas)
+            conn.execute(
+                f"{sql} AND sha256 NOT IN ({marks})", tuple(backup_shas)
+            )
+        else:
+            conn.execute(sql)
+
+    async def list_thread_checkpoints(
+        self, thread_key: str, *, limit: int = 20
+    ) -> tuple[dict[str, Any], ...]:
+        """Return recent checkpoint anchors for one thread, newest first."""
+
+        def _read(conn: sqlite3.Connection) -> tuple[dict[str, Any], ...]:
+            rows = conn.execute(
+                "SELECT checkpoint_id, thread_key, task_id, kind, prompt, "
+                "file_count, created_at FROM file_checkpoints "
+                "WHERE thread_key = ? ORDER BY rowid DESC LIMIT ?",
+                (thread_key, max(1, min(limit, 100))),
+            ).fetchall()
+            return tuple(dict(r) for r in rows)
+
+        return await self._read_fast(_read)
 
     def _require_task_locked(self, task_id: str) -> TaskRecord:
         found = self._get_task_locked(task_id)

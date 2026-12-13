@@ -16,6 +16,7 @@ from .contracts import (
 )
 from .db import NikaLedger
 from .ledger_records import TaskRecord
+from .wish_mode import WISH_SPECIALIST
 from .write_journal import FileWriteJournal
 
 logger = logging.getLogger(__name__)
@@ -112,11 +113,27 @@ class RunQueue:
             self.pop_steers(task.task_id)
             self.notify_settled(task.task_id)
 
-    def _settle_journal(self, task_id: str) -> None:
+    async def _settle_journal(self, task: TaskRecord) -> None:
         if self._journal is None:
             return
+        task_id = task.task_id
         if task_id not in self._superseded:
-            self._journal.discard(task_id)
+            entries = self._journal.pop_entries(task_id)
+            if (
+                task.kind == TaskKind.CONSULT
+                or str(task.specialist) == WISH_SPECIALIST
+            ):
+                return
+            try:
+                await self._ledger.archive_checkpoint(
+                    thread_key=task.thread_key,
+                    task_id=task_id,
+                    entries=entries,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to archive checkpoint for %s: %s", task_id, exc
+                )
             return
         self._superseded.discard(task_id)
         result = self._journal.rollback(task_id)
@@ -138,7 +155,7 @@ class RunQueue:
         current = asyncio.current_task()
         if task.task_id in self._cancelled_ids:
             self._cancelled_ids.discard(task.task_id)
-            self._settle_journal(task.task_id)
+            await self._settle_journal(task)
             self.notify_settled(task.task_id)
             return
         exec_task = asyncio.create_task(self._execute(task, input_id))
@@ -158,7 +175,7 @@ class RunQueue:
         finally:
             self._executing.pop(task.task_id, None)
             self._cancelled_ids.discard(task.task_id)
-            self._settle_journal(task.task_id)
+            await self._settle_journal(task)
             self.notify_settled(task.task_id)
         after = await self._ledger.get_task(task.task_id)
         if after is not None and after.status == TaskStatus.QUEUED:
