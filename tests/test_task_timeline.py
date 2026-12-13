@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import json
-from collections.abc import Mapping
+import contextlib
+import functools
+import os
+import traceback
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from nextloop import (
     CandidateRequest,
     FinishReason,
@@ -29,17 +33,20 @@ from nika.contracts import (
 )
 from nika.feishu import FeishuAdapter
 from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.http_timeline import TimelineApi
 from nika.ledger_records import ChildTaskSpec
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
 
-_HOTPATH_BASELINE = json.loads(
-    (
-        Path(__file__).resolve().parents[1]
-        / "tests"
-        / "fixtures"
-        / "pr4_hotpath_baseline.json"
-    ).read_text()
+_HOTPATH_WRITE_SOURCES = frozenset(
+    {
+        ("ledger_run_write", "NikaLedger.append_output_events_batch"),
+        ("ledger_run_write", "NikaLedger.consume_task_grant_on_close"),
+        ("ledger_run_write", "NikaLedger.archive_checkpoint"),
+        ("ledger_write_tx", "NikaLedger._settle_delivered_sync"),
+        ("ledger_write_tx", "_index_one_search_batch"),
+        ("store_append", "run_queue:_execute"),
+    }
 )
 
 EXPECTED_PHASES = frozenset(
@@ -412,48 +419,224 @@ async def test_timeline_explains_stop_restart_and_legacy_missing_data(
         await storage.close()
 
 
-async def test_timeline_adds_zero_hot_path_writes(tmp_path: Path) -> None:
-    baseline = _HOTPATH_BASELINE
-    storage = build_ledger_store(tmp_path / "hp.db")
+def _outer_nika_caller() -> str:
+    marker = f"{os.sep}src{os.sep}nika{os.sep}"
+    for frame in traceback.extract_stack():
+        if marker in frame.filename:
+            return f"{Path(frame.filename).stem}:{frame.name}"
+    return "<external>"
+
+
+def _qual_owner(fn: Any) -> str:
+    target = fn
+    while isinstance(target, functools.partial):
+        target = target.func
+    return str(getattr(target, "__qualname__", type(target).__name__)).split(
+        ".<locals>"
+    )[0]
+
+
+class _StorageWriteProbe:
+    """Attribute every ledger write tx and event-store append to its origin."""
+
+    def __init__(self, storage: Any) -> None:
+        self._storage = storage
+        self._real_rw = storage.ledger._run_write
+        self._real_tx = storage.ledger._write_tx
+        self._real_submit = storage.ledger._submit
+        self._real_append = storage.store.append
+        self._submit_owner = ""
+        self._in_rw = False
+        self.events: list[tuple[str, str]] = []
+        self.counts = {
+            "ledger_run_write": 0,
+            "ledger_write_tx": 0,
+            "store_append": 0,
+        }
+
+    def install(self) -> None:
+        real_tx = self._real_tx
+
+        @contextlib.contextmanager
+        def _tx() -> Iterator[Any]:
+            if self._storage.ledger._conn.in_transaction:
+                with real_tx() as conn:
+                    yield conn
+                return
+            self.counts["ledger_write_tx"] += 1
+            if not self._in_rw:
+                self.events.append(("ledger_write_tx", self._submit_owner))
+            with real_tx() as conn:
+                yield conn
+
+        async def _submit(fn: Any) -> Any:
+            prev = self._submit_owner
+            self._submit_owner = _qual_owner(fn)
+            try:
+                return await self._real_submit(fn)
+            finally:
+                self._submit_owner = prev
+
+        async def _rw(fn: Any) -> Any:
+            self.counts["ledger_run_write"] += 1
+            self.events.append(("ledger_run_write", _qual_owner(fn)))
+            self._in_rw = True
+            try:
+                return await self._real_rw(fn)
+            finally:
+                self._in_rw = False
+
+        async def _app(*a: Any, **k: Any) -> Any:
+            self.counts["store_append"] += 1
+            self.events.append(("store_append", _outer_nika_caller()))
+            return await self._real_append(*a, **k)
+
+        self._storage.ledger._run_write = _rw
+        self._storage.ledger._write_tx = _tx
+        self._storage.ledger._submit = _submit
+        self._storage.store.append = _app
+
+    def reset(self) -> None:
+        self.events.clear()
+        for k in self.counts:
+            self.counts[k] = 0
+
+    async def snapshot(self) -> tuple[dict[str, int], int, int]:
+        ledger_changes = await self._storage.ledger._locked(
+            lambda: self._storage.ledger._conn.total_changes
+        )
+        with self._storage.store._lock:
+            store_changes = self._storage.store._connection.total_changes
+        return dict(self.counts), ledger_changes, store_changes
+
+
+async def _quiesce_turn_background(sched: NikaScheduler) -> None:
+    """Wait for turn-end search indexing kicked outside sched.drain()."""
+    idx = sched._search_index_task
+    if idx is not None:
+        await idx
+    await asyncio.sleep(0)
+
+
+async def _assert_timeline_reads_write_zero(
+    storage: Any, sched: NikaScheduler, tk: str, tid: str, probe: Any
+) -> None:
+    app = _app(storage, sched)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.post("/auth/login", json={"password": "pw"})
+        before = await probe.snapshot()
+        task_r = await client.get(f"/api/threads/{tk}/tasks/{tid}/timeline")
+        assert task_r.status_code == 200
+        body = task_r.json()
+        _assert_partition(body)
+        assert set(body["phases"]) <= EXPECTED_PHASES
+        assert body["explanation"]["termination"] == "completed"
+        thread_r = await client.get(f"/api/threads/{tk}/timeline?limit=8")
+        assert thread_r.status_code == 200
+        assert thread_r.json()["tasks"], thread_r.json()
+        after = await probe.snapshot()
+    assert after == before, (
+        f"timeline reads wrote to storage: {before} -> {after}"
+    )
+
+
+async def _run_hotpath_turn(
+    db_path: Path, tk: str, *, observe: bool
+) -> list[tuple[str, str]]:
+    storage = build_ledger_store(db_path)
     provider = _GatedStreamProvider()
-    deps = make_scheduler_deps(storage, provider, NikaToolRuntime())
-    sched = NikaScheduler(deps)
-    counts = {"ledger_run_write": 0, "store_append": 0}
-    real_rw = storage.ledger._run_write
-    real_app = storage.store.append
-
-    async def _rw(fn: Any) -> Any:
-        counts["ledger_run_write"] += 1
-        return await real_rw(fn)
-
-    async def _counted_append(*a: Any, **k: Any) -> Any:
-        counts["store_append"] += 1
-        return await real_app(*a, **k)
-
-    storage.ledger._run_write = _rw  # type: ignore[method-assign]
-    storage.store.append = _counted_append  # type: ignore[method-assign]
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, provider, NikaToolRuntime())
+    )
+    probe = _StorageWriteProbe(storage)
+    probe.install()
     try:
-        tk = "web:hp"
         tid = await sched.ingest(
             IngressEnvelope(
-                "ev_hp", "web", tk, "stream", ReplyTarget(ReplyKind.WEB_ONLY)
+                f"ev_{tk}", "web", tk, "stream", ReplyTarget(ReplyKind.WEB_ONLY)
             )
         )
         await asyncio.wait_for(provider.entered.wait(), timeout=2.0)
-        counts["ledger_run_write"] = 0
-        counts["store_append"] = 0
+        probe.reset()
         provider.release.set()
         await sched.drain()
-        assert counts == baseline, (counts, baseline)
-        app = _app(storage, sched)
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
-        ) as client:
-            await client.post("/auth/login", json={"password": "pw"})
-            before = dict(counts)
-            r = await client.get(f"/api/threads/{tk}/tasks/{tid}/timeline")
-            assert r.status_code == 200
-            assert counts == before, "timeline query must not write to DB"
+        await _quiesce_turn_background(sched)
+        task = await storage.ledger.get_task(tid)
+        assert task is not None and task.status == TaskStatus.DONE
+        finals = [
+            e
+            for e in await storage.ledger.list_output_events(tk)
+            if e.kind == "final"
+        ]
+        assert finals and "tok0" in str(finals[-1].payload.get("text", ""))
+        hot_events = list(probe.events)
+        if observe:
+            await _assert_timeline_reads_write_zero(
+                storage, sched, tk, tid, probe
+            )
+        assert probe.events == hot_events
+        return hot_events
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_timeline_adds_zero_hot_path_writes(tmp_path: Path) -> None:
+    """Execution writes come only from known non-timeline modules, are
+    identical with vs without timeline observation, and timeline reads
+    produce strictly zero ledger/event-store writes."""
+    control = await _run_hotpath_turn(
+        tmp_path / "ctl.db", "web:ctl", observe=False
+    )
+    observed = await _run_hotpath_turn(
+        tmp_path / "obs.db", "web:obs", observe=True
+    )
+    assert any(k == "store_append" for k, _ in observed), observed
+    assert observed == control, (observed, control)
+    unexpected = set(observed) - _HOTPATH_WRITE_SOURCES
+    assert not unexpected, f"unexpected hot-path write sources: {unexpected}"
+
+
+async def test_timeline_zero_write_guard_catches_single_injected_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A single extra ledger write in a timeline endpoint must trip the guard."""
+    storage = build_ledger_store(tmp_path / "mut.db")
+    provider = _GatedStreamProvider()
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, provider, NikaToolRuntime())
+    )
+    probe = _StorageWriteProbe(storage)
+    probe.install()
+    try:
+        tk = "web:mut"
+        tid = await sched.ingest(
+            IngressEnvelope(
+                "ev_mut", "web", tk, "stream", ReplyTarget(ReplyKind.WEB_ONLY)
+            )
+        )
+        await asyncio.wait_for(provider.entered.wait(), timeout=2.0)
+        provider.release.set()
+        await sched.drain()
+        await _quiesce_turn_background(sched)
+
+        orig_get = TimelineApi.get_task_timeline
+
+        async def _writing_get(self: Any, request: Any) -> Any:
+            await storage.ledger._run_write(
+                lambda c: c.execute(
+                    "UPDATE tasks SET status = status WHERE task_id = ?", (tid,)
+                )
+            )
+            return await orig_get(self, request)
+
+        monkeypatch.setattr(TimelineApi, "get_task_timeline", _writing_get)
+        with pytest.raises(AssertionError, match="timeline reads wrote"):
+            await _assert_timeline_reads_write_zero(
+                storage, sched, tk, tid, probe
+            )
     finally:
         await sched.close()
         await storage.close()
@@ -484,11 +667,11 @@ class _GatedStreamProvider(StaticModelProvider):
         self.entered.set()
         await self.release.wait()
         if emit is not None:
-            for i in range(60):
+            for i in range(6):
                 emit({"channel": "content", "delta": f"tok{i} "})
-                await asyncio.sleep(0.003)
+                await asyncio.sleep(0)
         return ModelResponse(
-            content="".join(f"tok{i} " for i in range(60)),
+            content="".join(f"tok{i} " for i in range(6)),
             finish_reason=FinishReason.STOP,
         )
 
