@@ -738,6 +738,20 @@ def init_or_migrate(
             "ALTER TABLE local_jobs ADD COLUMN "
             "thread_key TEXT NOT NULL DEFAULT ''"
         )
+    ingress_cols = {
+        str(r["name"])
+        for r in conn.execute("PRAGMA table_info(ingress_events)")
+    }
+    if "actor_id" not in ingress_cols:
+        conn.execute(
+            "ALTER TABLE ingress_events ADD COLUMN "
+            "actor_id TEXT NOT NULL DEFAULT ''"
+        )
+    if "is_owner" not in ingress_cols:
+        conn.execute(
+            "ALTER TABLE ingress_events ADD COLUMN "
+            "is_owner INTEGER NOT NULL DEFAULT 0"
+        )
     if version < 9:
         migrate_v9(conn)
     if version < 10:

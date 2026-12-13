@@ -625,12 +625,17 @@ def merge_watch_cursor(
 ) -> WatchRecord | None:
     """Atomically merge cursor keys and optionally append a standing note."""
     row = conn.execute(
-        "SELECT cursor_json, standing_notes_json FROM watches "
-        "WHERE watch_id = ?",
+        "SELECT * FROM watches WHERE watch_id = ?",
         (watch_id,),
     ).fetchone()
     if row is None:
         return None
+    if not allow_poller and str(row["state"]) in (
+        "paused",
+        "done",
+        "failed",
+    ):
+        return _row_to_watch(row)
     cursor: dict[str, Any] = json.loads(str(row["cursor_json"] or "{}"))
     poller_state = (
         dict(cursor["_poller"])
@@ -682,12 +687,14 @@ def claim_watch_work(
     if not cleaned:
         raise ValueError("work key must be non-empty")
     row = conn.execute(
-        "SELECT work_keys_json FROM watches WHERE watch_id = ?",
+        "SELECT state, work_keys_json FROM watches WHERE watch_id = ?",
         (watch_id,),
     ).fetchone()
     if row is None:
         raise LookupError(f"Watch not found: {watch_id}")
     work_keys: dict[str, Any] = json.loads(str(row["work_keys_json"] or "{}"))
+    if str(row["state"]) in ("paused", "done", "failed"):
+        return False, work_keys
     if cleaned in work_keys:
         return False, work_keys
     now = utc_now()

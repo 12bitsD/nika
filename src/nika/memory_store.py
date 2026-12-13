@@ -18,12 +18,12 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from .redaction import redact_secrets
 
@@ -197,6 +197,7 @@ class Atom:
     text: str
     raw: str
     domain: str = ""
+    topic: str = ""
 
 
 @dataclass
@@ -207,6 +208,8 @@ class DomainDoc:
     atoms: list[Atom]
     base_bytes: bytes
     base_sha256: str
+    freeform_tail: str = ""
+    freeform_sections: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -347,14 +350,18 @@ def parse_atom_line(line: str, *, domain: str = "") -> Atom | None:
         text=match.group("text"),
         raw=line,
         domain=domain,
+        topic=unquote(meta["topic"]) if meta.get("topic") else "",
     )
 
 
 def format_atom_line(atom: Atom) -> str:
     text = normalize_atom_text(atom.text)
+    topic_meta = (
+        f" | topic:{quote(atom.topic, safe='')}" if atom.topic else ""
+    )
     return (
         f"- <!-- {atom.id} | kind:{atom.kind} | scope:{atom.scope} | "
-        f"status:{atom.status} | updated:{atom.updated} --> {text}"
+        f"status:{atom.status} | updated:{atom.updated}{topic_meta} --> {text}"
     )
 
 
@@ -371,10 +378,28 @@ def parse_domain_bytes(path: Path, key: str, raw_bytes: bytes) -> DomainDoc:
     header = "\n".join(header_lines).rstrip()
     header_prefix = (header + "\n\n") if header else default_header(key)
     atoms: list[Atom] = []
+    freeform_lines: list[str] = []
+    section_freeform: dict[str, list[str]] = {}
+    current_heading = ""
     for line in lines[split_idx:]:
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            current_heading = stripped
+            section_freeform.setdefault(current_heading, [])
+            continue
         atom = parse_atom_line(line, domain=key)
         if atom is not None:
             atoms.append(atom)
+        elif current_heading:
+            section_freeform[current_heading].append(line)
+        else:
+            freeform_lines.append(line)
+    freeform_tail = "\n".join(freeform_lines).strip("\n")
+    freeform_sections = {
+        heading: "\n".join(body).strip("\n")
+        for heading, body in section_freeform.items()
+        if "\n".join(body).strip()
+    }
     return DomainDoc(
         key=key,
         path=path,
@@ -382,6 +407,8 @@ def parse_domain_bytes(path: Path, key: str, raw_bytes: bytes) -> DomainDoc:
         atoms=atoms,
         base_bytes=raw_bytes,
         base_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        freeform_tail=freeform_tail,
+        freeform_sections=freeform_sections,
     )
 
 
@@ -419,8 +446,11 @@ def render_domain_doc(doc: DomainDoc, touched_ids: set[str]) -> str:
         ("## 已归档", [a for a in doc.atoms if a.status != "active"]),
     ]
     out = [doc.header_prefix.rstrip() + "\n"]
+    canonical_headings: list[str] = []
     for heading, atoms in sections:
-        if not atoms:
+        canonical_headings.append(heading)
+        notes = doc.freeform_sections.get(heading, "")
+        if not atoms and not notes:
             continue
         out.append(f"\n{heading}\n")
         for atom in atoms:
@@ -430,6 +460,14 @@ def render_domain_doc(doc: DomainDoc, touched_ids: set[str]) -> str:
                 else format_atom_line(atom)
             )
             out.append(line + "\n")
+        if notes:
+            out.append(notes + "\n")
+    for heading, notes in doc.freeform_sections.items():
+        if heading in canonical_headings or not notes:
+            continue
+        out.append(f"\n{heading}\n{notes}\n")
+    if doc.freeform_tail.strip():
+        out.append("\n" + doc.freeform_tail.strip("\n") + "\n")
     return "".join(out)
 
 
@@ -565,23 +603,51 @@ def _execute_ops(
     *,
     today: str,
     skip_ids: set[str],
+    preference_authorizer: Callable[[str], bool] | None = None,
+    revive_archived: bool = False,
 ) -> tuple[set[str], ApplyResult]:
     result = ApplyResult(domain=doc.key, path=doc.path)
     touched: set[str] = set()
     by_id = {a.id: a for a in doc.atoms}
 
-    def _add_atom(text: str, kind: str, scope: str) -> None:
+    def _add_atom(text: str, kind: str, scope: str, topic: str = "") -> None:
         if not text or is_injection_text(text):
             result.rejected.append(f"injection_or_empty:{text[:60]}")
             return
         if kind not in VALID_KINDS:
             result.rejected.append(f"invalid_kind:{kind}")
             return
+        if (
+            kind == "preference"
+            and preference_authorizer is not None
+            and not preference_authorizer(text)
+        ):
+            result.rejected.append(f"unverified_owner_preference:{text[:60]}")
+            return
         norm = normalize_atom_text(text).lower()
         if any(
             a.status == "active" and normalize_atom_text(a.text).lower() == norm
             for a in doc.atoms
         ):
+            return
+        archived_same = next(
+            (
+                a
+                for a in doc.atoms
+                if a.status == "archived"
+                and normalize_atom_text(a.text).lower() == norm
+            ),
+            None,
+        )
+        if archived_same is not None:
+            if not revive_archived:
+                return
+            archived_same.status = "active"
+            archived_same.updated = today
+            if topic:
+                archived_same.topic = topic
+            touched.add(archived_same.id)
+            result.updated.append(archived_same.id)
             return
         aid = _unique_atom_id(doc.key, text, set(by_id))
         atom = Atom(
@@ -593,6 +659,7 @@ def _execute_ops(
             text=text,
             raw="",
             domain=doc.key,
+            topic=topic,
         )
         atom.raw = format_atom_line(atom)
         doc.atoms.append(atom)
@@ -630,7 +697,8 @@ def _execute_ops(
                 kind = str(op.get("kind") or "fact")
                 scope = str(op.get("scope") or "global")
             if text:
-                _add_atom(text, kind, scope)
+                topic = normalize_atom_text(str(op.get("topic") or ""))[:80]
+                _add_atom(text, kind, scope, topic)
             elif cid:
                 result.rejected.append(f"missing_candidate:{cid}")
             continue
@@ -656,6 +724,18 @@ def _execute_ops(
             if not new_text or is_injection_text(new_text):
                 result.rejected.append(f"injection_or_empty:{target_id}")
                 continue
+            effective_kind = (
+                new_kind if new_kind in VALID_KINDS else target.kind
+            )
+            if (
+                effective_kind == "preference"
+                and preference_authorizer is not None
+                and not preference_authorizer(new_text)
+            ):
+                result.rejected.append(
+                    f"unverified_owner_preference:{target_id}"
+                )
+                continue
             old_anchors = anchors_of(target.text)
             new_anchors = anchors_of(new_text)
             missing = old_anchors - new_anchors
@@ -676,6 +756,9 @@ def _execute_ops(
             target.text = new_text
             target.kind = new_kind if new_kind in VALID_KINDS else target.kind
             target.scope = new_scope or target.scope
+            new_topic = normalize_atom_text(str(op.get("topic") or ""))[:80]
+            if new_topic:
+                target.topic = new_topic
             target.updated = today
             touched.add(target.id)
             result.updated.append(target.id)
@@ -690,6 +773,9 @@ def apply_ops(
     candidates: Sequence[Any] = (),
     today: str | None = None,
     commit_message: str = "",
+    preference_authorizer: Callable[[str], bool] | None = None,
+    revive_archived: bool = False,
+    atomic: bool = False,
 ) -> ApplyResult:
     """Apply ID ops with anchor guard, human-edit CAS replay, atomic write."""
     if not DOMAIN_KEY_RE.match(domain):
@@ -698,8 +784,18 @@ def apply_ops(
     base_doc = load_domain(memory_dir, domain)
     cand_map = _candidate_map(candidates)
     _touched, preview = _execute_ops(
-        copy.deepcopy(base_doc), ops, cand_map, today=day, skip_ids=set()
+        copy.deepcopy(base_doc),
+        ops,
+        cand_map,
+        today=day,
+        skip_ids=set(),
+        preference_authorizer=preference_authorizer,
+        revive_archived=revive_archived,
     )
+    if atomic and (preview.rejected or preview.conflicts):
+        append_conflict_log(memory_dir, preview.conflicts)
+        preview.changed = False
+        return preview
     accepted_ops: list[Mapping[str, Any]] = []
     rejected_targets = {
         str(op.get("target_id") or op.get("id") or "")
@@ -716,7 +812,13 @@ def apply_ops(
         accepted_ops.append(op)
 
     touched, result = _execute_ops(
-        base_doc, accepted_ops, cand_map, today=day, skip_ids=set()
+        base_doc,
+        accepted_ops,
+        cand_map,
+        today=day,
+        skip_ids=set(),
+        preference_authorizer=preference_authorizer,
+        revive_archived=revive_archived,
     )
     result.conflicts = list(preview.conflicts)
     result.rejected = list(dict.fromkeys(preview.rejected))
@@ -735,8 +837,27 @@ def apply_ops(
             for a in latest.atoms
             if a.id in base_by_id and base_by_id[a.id].raw != a.raw
         }
+        if atomic and skip_ids:
+            result.conflicts = list(preview.conflicts) + [
+                {
+                    "ts": day,
+                    "domain": domain,
+                    "target_id": sid,
+                    "reason": "human_override_kept",
+                }
+                for sid in sorted(skip_ids)
+            ]
+            result.changed = False
+            append_conflict_log(memory_dir, result.conflicts)
+            return result
         touched, result = _execute_ops(
-            latest, accepted_ops, cand_map, today=day, skip_ids=skip_ids
+            latest,
+            accepted_ops,
+            cand_map,
+            today=day,
+            skip_ids=skip_ids,
+            preference_authorizer=preference_authorizer,
+            revive_archived=revive_archived,
         )
         result.conflicts = preview.conflicts + [
             c for c in result.conflicts if c not in preview.conflicts
@@ -744,6 +865,10 @@ def apply_ops(
         result.rejected = list(
             dict.fromkeys(preview.rejected + result.rejected)
         )
+        if atomic and (result.rejected or result.conflicts):
+            result.changed = False
+            append_conflict_log(memory_dir, result.conflicts)
+            return result
         doc = latest
         rendered = render_domain_doc(doc, touched)
     rendered_bytes = rendered.encode()
