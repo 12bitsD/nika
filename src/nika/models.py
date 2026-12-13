@@ -18,7 +18,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -119,6 +119,61 @@ def _normalize_responses_params(raw: Mapping[str, Any]) -> dict[str, Any]:
                 reasoning["effort"] = effort
             params["reasoning"] = reasoning
     return params
+
+
+_REASONING_PARAM_KEYS = ("thinking", "reasoning_effort", "reasoning")
+_REASONING_400_HINTS = (
+    "thinking",
+    "reasoning_effort",
+    "reasoning",
+    "unrecognized",
+    "unsupported_parameter",
+    "extra inputs",
+    "unknown field",
+    "unknown parameter",
+)
+
+
+def _normalize_request_parameters(
+    protocol: str, raw: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Adapt per-request overrides (e.g. compaction_parameters) to protocol."""
+    if not raw:
+        return {}
+    params = _strip_reserved_transport_keys(raw)
+    if protocol == "anthropic":
+        params.pop("reasoning_effort", None)
+        params.pop("reasoning", None)
+        return params
+    if protocol == "openai-responses":
+        thinking = params.pop("thinking", None)
+        normalized = _normalize_responses_params(params)
+        if (
+            isinstance(thinking, Mapping)
+            and thinking.get("type") == "disabled"
+            and "reasoning" not in normalized
+        ):
+            normalized["reasoning"] = {"effort": "low"}
+        return normalized
+    return params
+
+
+def _adapt_request_for_protocol(
+    target: ModelProvider, request: CandidateRequest
+) -> CandidateRequest:
+    params = _normalize_request_parameters(
+        _backend_protocol(target), request.parameters
+    )
+    if params == request.parameters:
+        return request
+    return replace(request, parameters=params)
+
+
+def _is_reasoning_param_400(exc: ProviderError) -> bool:
+    lowered = str(exc).lower()
+    if "400" not in lowered and "bad_request" not in lowered:
+        return False
+    return any(hint in lowered for hint in _REASONING_400_HINTS)
 
 
 def _default_provider_factory(
@@ -1258,6 +1313,7 @@ class RoutingModelProvider:
         cancel: asyncio.Event,
         emit: Callable[[Mapping[str, Any]], None] | None,
     ) -> ModelResponse:
+        request = _adapt_request_for_protocol(target, request)
         if emit is not None and hasattr(target, "complete_with_preview"):
             preview_fn = target.complete_with_preview
             timed_emit = self._wrap_ttft_emit(request, emit)
@@ -1335,7 +1391,27 @@ class RoutingModelProvider:
                 emit=emit,
             )
         except ProviderError as exc:
-            if exc.partial_output or len(budget) != 1:
+            if exc.partial_output:
+                raise
+            if _is_reasoning_param_400(exc):
+                stripped = {
+                    k: v
+                    for k, v in request.parameters.items()
+                    if k not in _REASONING_PARAM_KEYS
+                }
+                fallback_target = self._target_with_params(
+                    backend,
+                    budget,
+                    drop=(*drop, *_REASONING_PARAM_KEYS),
+                )
+                return await self._call_target(
+                    fallback_target,
+                    replace(request, parameters=stripped),
+                    attempt=attempt,
+                    cancel=cancel,
+                    emit=emit,
+                )
+            if len(budget) != 1:
                 raise
             key, cap = next(iter(budget.items()))
             adjusted = _parse_400_output_adjustment(
