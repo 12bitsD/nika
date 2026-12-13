@@ -104,9 +104,15 @@ class WatchApi:
             )
         if payload.get("cron"):
             wake_spec["cron"] = str(payload["cron"]).strip()
-        argv = [str(a) for a in (payload.get("check_argv") or [])]
+        argv = [
+            str(a)
+            for a in (payload.get("check_argv") or [])
+            if str(a).strip() and "\x00" not in str(a)
+        ]
+        autonomy = str(payload.get("autonomy") or "read_only").strip()
+        needs_approval = autonomy != "read_only" or bool(argv)
         check_spec = (
-            {"argv": argv[:64], "approved": True} if argv else {}
+            {"argv": argv[:64], "approved": False} if argv else {}
         )
         try:
             watch = await self._deps.ledger.create_watch(
@@ -118,8 +124,8 @@ class WatchApi:
                 match_expr=str(payload.get("match") or "true"),
                 until_expr=str(payload.get("until") or "false"),
                 check_spec=check_spec,
-                autonomy=str(payload.get("autonomy") or "read_only"),
-                state="sleeping",
+                autonomy=autonomy,
+                state="planning" if needs_approval else "sleeping",
                 next_check_at=None,
                 max_wakes=int(payload.get("max_wakes") or 0),
                 token_budget=int(payload.get("token_budget") or 0),
@@ -127,10 +133,15 @@ class WatchApi:
             )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        if needs_approval:
+            await self._deps.ledger.set_thread_execution_mode(
+                f"watch:{watch.watch_id}", "plan"
+            )
         runner = self._deps.scheduler.watch_runner or WatchRunner(
             self._deps.ledger, self._deps.scheduler
         )
-        await runner.wake_now(watch.watch_id, "owner:create")
+        reason = "kickoff:plan" if needs_approval else "owner:create"
+        await runner.wake_now(watch.watch_id, reason)
         return JSONResponse({"watch": watch_wire_dict(watch)}, status_code=201)
 
     async def control_watch(self, request: Request) -> Response:

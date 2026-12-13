@@ -15,7 +15,9 @@ from ..db import NikaLedger
 from ..dreaming import (
     DreamingEngine,
     DreamingProposal,
+    SessionDreamingEngine,
     make_model_analyzer,
+    make_session_analyzer,
 )
 from ..models import RoutingModelProvider, configured_model_alias
 from ..trace_tools import purge_eligible_threads
@@ -31,10 +33,13 @@ def _build_dreaming_engine(
     wiki_registry: WikiRegistry | None,
     main_routing: RoutingModelProvider | None,
     fallback_provider: ModelProvider,
-    engine_factory: Callable[..., DreamingEngine] = DreamingEngine,
-    analyzer_factory: Callable[
-        [ModelProvider], Callable[[str], Awaitable[DreamingProposal]]
-    ] = make_model_analyzer,
+    engine_factory: Callable[..., DreamingEngine] | None = None,
+    analyzer_factory: (
+        Callable[
+            [ModelProvider], Callable[[str], Awaitable[DreamingProposal]]
+        ]
+        | None
+    ) = None,
 ) -> DreamingEngine | None:
     if memory_dir is None:
         return None
@@ -49,11 +54,18 @@ def _build_dreaming_engine(
         candidate = main_routing.for_specialist("dreaming", alias)
         if candidate.has_usable_backend():
             provider = candidate
-    return engine_factory(
+    use_session = bool(cfg.dreaming.session_pipeline)
+    resolved_engine = engine_factory or (
+        SessionDreamingEngine if use_session else DreamingEngine
+    )
+    resolved_analyzer = analyzer_factory or (
+        make_session_analyzer if use_session else make_model_analyzer
+    )
+    return resolved_engine(
         ledger=ledger,
         store=store,
         memory_dir=memory_dir,
-        analyzer=analyzer_factory(provider),
+        analyzer=resolved_analyzer(provider),
         wiki_registry=wiki_registry,
     )
 

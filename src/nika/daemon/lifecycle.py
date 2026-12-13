@@ -45,6 +45,8 @@ from ..feishu_live import (
 from ..http_app import HttpDaemonDeps, NikaHttpServer
 from ..im_runtime import FeishuBridgeSupervisor, stop_bridge_safely
 from ..local_jobs import LocalJobManager
+from ..memory_ops import register_memory_ops_tool
+from ..memory_prefix import TaskMemorySnapshotter
 from ..models import RoutingModelProvider
 from ..pocket import PocketAdapter
 from ..scheduler import NikaScheduler
@@ -175,6 +177,54 @@ def _load_serve_assets(
     wiki_reg = WikiRegistry(cfg.wikis) if cfg.wikis else None
     home.pid_path.write_text(str(os.getpid()), encoding="utf-8")
     return auth, mem_dir, wiki_reg
+
+
+def _expose_wiki_registry_tools(
+    cfg: NikaConfig,
+    packs: Mapping[str, Any],
+    specialist_tools: dict[str, frozenset[str]],
+    wiki_registry: WikiRegistry | None,
+    explicit_roles: frozenset[str] = frozenset(),
+) -> None:
+    """Expose opt-in Wiki backflow without widening explicit admin overrides."""
+    if not cfg.dreaming.runtime_ops or wiki_registry is None:
+        return
+    for role, pack in packs.items():
+        if pack.hidden or role in explicit_roles:
+            continue
+        base = specialist_tools.get(role, pack.tools)
+        extra = {"wiki_locate", "wiki_read"}
+        if "wiki" in pack.tools:
+            extra.add("wiki_propose_or_write")
+        specialist_tools[role] = base | extra
+
+
+def _wire_runtime_memory_ops(
+    runtime: Any,
+    ledger: NikaLedger,
+    cfg: NikaConfig,
+    packs: Mapping[str, Any],
+    specialist_tools: dict[str, frozenset[str]],
+    existing: TaskMemorySnapshotter | None = None,
+    *,
+    explicit_roles: frozenset[str] = frozenset(),
+) -> TaskMemorySnapshotter | None:
+    if not cfg.dreaming.runtime_ops:
+        return None
+    tm = existing or TaskMemorySnapshotter(cfg.runtime.memory_dir)
+
+    def _on_update(tid: str, op: Any, res: Any) -> None:
+        if res.get("ok"):
+            tm.record_update(tid, f"[{op.scope}] {op.op}: {op.text or op.topic}")
+
+    register_memory_ops_tool(
+        runtime, ledger, cfg.runtime.memory_dir, on_update=_on_update
+    )
+    main_pack = packs.get("main")
+    if main_pack is not None and "main" not in explicit_roles:
+        base = specialist_tools.get("main", main_pack.tools)
+        specialist_tools["main"] = base | {"memory_ctl"}
+    return tm
 
 
 async def _close_model_provider(provider: ModelProvider) -> None:
@@ -465,10 +515,22 @@ async def serve_async(
             wiki_reg = configured.wiki_registry
             runtime = configured.runtime
             packs = configured.packs
+            explicit_roles = frozenset(configured.specialist_tools)
+            specialist_tools = dict(configured.specialist_tools)
+            _expose_wiki_registry_tools(
+                cfg, packs, specialist_tools, wiki_reg, explicit_roles
+            )
+            task_memory = _wire_runtime_memory_ops(
+                runtime,
+                ledger,
+                cfg,
+                packs,
+                specialist_tools,
+                explicit_roles=explicit_roles,
+            )
             listener._hidden_roles = frozenset(
                 str(k) for k, p in packs.items() if p.hidden
             ) | {WISH_SPECIALIST}
-            specialist_tools = configured.specialist_tools
             specialist_mcp_configs = configured.specialist_mcp_configs
             await extension_engine.run_lifecycle_hook(
                 "daemon_up", {"port": spec.port}
@@ -532,6 +594,7 @@ async def serve_async(
                         r.expanduser() for r in cfg.workspace.roots
                     ),
                     worktrees=getattr(runtime, "worktree_manager", None),
+                    task_memory=task_memory,
                 )
             )
             from ..watches import WatchRunner
@@ -753,11 +816,30 @@ async def serve_async(
                     next_configured.runtime.handoff_sessions_from(deps.runtime)
                     deps.runtime = next_configured.runtime
                     deps.packs = next_configured.packs
-                    deps.specialist_tools = next_configured.specialist_tools
+                    next_explicit = frozenset(next_configured.specialist_tools)
+                    deps.specialist_tools = dict(next_configured.specialist_tools)
                     deps.specialist_mcp_configs = (
                         next_configured.specialist_mcp_configs
                     )
                     sched._register_orchestration_tools()
+                    _expose_wiki_registry_tools(
+                        next_cfg,
+                        deps.packs,
+                        deps.specialist_tools,
+                        next_configured.wiki_registry,
+                        next_explicit,
+                    )
+                    next_tm = _wire_runtime_memory_ops(
+                        deps.runtime,
+                        ledger,
+                        next_cfg,
+                        deps.packs,
+                        deps.specialist_tools,
+                        deps.task_memory,
+                        explicit_roles=next_explicit,
+                    )
+                    deps.task_memory = next_tm
+                    sched._task_memory = next_tm
                     _apply_boot_grants(deps.runtime, next_cfg)
                     deps.skill_roots = (
                         spec.repo / "skills",

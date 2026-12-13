@@ -60,6 +60,7 @@ from ..local_jobs import (
     register_local_job_tools,
 )
 from ..mcp_bridge import build_nextloop_mcp_configs
+from ..memory_ops import MEMORY_CTL_SPEC
 from ..models import RoutingModelProvider, configured_model_alias
 from ..orchestration import CONSULT_PEER_SPEC, REPORT_TASK_SPEC
 from ..packs import (
@@ -153,6 +154,7 @@ _DECLARED_TOOL_SPECS = (
     DEVICE_TRANSFER_SPEC,
     WORKTREE_CTL_SPEC,
     JOB_CTL_SPEC,
+    MEMORY_CTL_SPEC,
 )
 ALL_DECLARED_TOOLS = tuple(spec.name for spec in _DECLARED_TOOL_SPECS)
 
