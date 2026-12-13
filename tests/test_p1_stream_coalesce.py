@@ -599,14 +599,38 @@ async def test_t4b_flush_cancel_drainer_zero_unfinished_and_no_deadlock(
                         delta={"channel": "content", "delta": f"tail-{i} "},
                     )
                 )
-            # Let drainer pop the 5 deltas and park inside the 50ms window.
-            await asyncio.sleep(0.01)
-            assert bridge._drainer is not None
-            assert not bridge._drainer.done()
+            # Deterministically wait until the drainer popped the 5 deltas and
+            # parked inside the coalesce window (no wall-clock sleep).
+            parked = asyncio.Event()
+            close_started = asyncio.Event()
+            real_collect = bridge._collect_batch
+            real_signal_close = bridge._signal_close
 
-            flush_task = asyncio.create_task(bridge.flush())
-            await asyncio.sleep(0)
-            flush_task.cancel()
+            async def _spy_collect(
+                batch: list[tuple[Any, Any]], last_delta_at: float
+            ) -> bool:
+                if batch:
+                    parked.set()
+                return await real_collect(batch, last_delta_at)
+
+            def _spy_signal_close() -> None:
+                close_started.set()
+                real_signal_close()
+
+            bridge._collect_batch = _spy_collect
+            bridge._signal_close = _spy_signal_close
+            try:
+                await asyncio.wait_for(parked.wait(), timeout=1.0)
+                assert bridge._drainer is not None
+                assert not bridge._drainer.done()
+
+                flush_task = asyncio.create_task(bridge.flush())
+                await asyncio.wait_for(close_started.wait(), timeout=1.0)
+                await asyncio.sleep(0)
+                flush_task.cancel()
+            finally:
+                bridge._collect_batch = real_collect
+                bridge._signal_close = real_signal_close
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.wait_for(flush_task, timeout=0.5)
 
@@ -632,6 +656,81 @@ async def test_t4b_flush_cancel_drainer_zero_unfinished_and_no_deadlock(
                 raise AssertionError(
                     "second flush must surface cancelled drainer, not hang"
                 )
+    finally:
+        await storage.close()
+
+
+async def test_t4c_flush_cancel_mid_emit_persists_popped_batch(
+    tmp_path: Path,
+) -> None:
+    """Cancelling flush() while the drainer is persisting a popped batch must
+    still persist every dequeued delta (no silent batch loss) and release
+    queue task counts."""
+    storage, task, bus, bridge = await _seed_bridge(
+        tmp_path, with_store=True, db_name="cancel_mid_emit.db"
+    )
+    try:
+        async with bus.subscribe(task.thread_key) as sub:
+            bridge.publish(
+                _preview(
+                    task,
+                    PreviewKind.DELTA,
+                    seq=1,
+                    delta={"channel": "content", "delta": "warmup "},
+                )
+            )
+            await asyncio.wait_for(sub.get(), timeout=1.0)
+            emit_entered = asyncio.Event()
+            emit_release = asyncio.Event()
+            close_started = asyncio.Event()
+            real_emit_batch = bus.emit_batch
+            real_signal_close = bridge._signal_close
+
+            async def _gated_emit_batch(**kwargs: Any) -> Any:
+                emit_entered.set()
+                await emit_release.wait()
+                return await real_emit_batch(**kwargs)
+
+            def _spy_signal_close() -> None:
+                close_started.set()
+                real_signal_close()
+
+            bus.emit_batch = _gated_emit_batch
+            bridge._signal_close = _spy_signal_close
+            try:
+                for i in range(5):
+                    bridge.publish(
+                        _preview(
+                            task,
+                            PreviewKind.DELTA,
+                            seq=2 + i,
+                            delta={"channel": "content", "delta": f"tail-{i} "},
+                        )
+                    )
+                await asyncio.wait_for(emit_entered.wait(), timeout=1.0)
+                flush_task = asyncio.create_task(bridge.flush())
+                await asyncio.wait_for(close_started.wait(), timeout=1.0)
+                await asyncio.sleep(0)
+                flush_task.cancel()
+                await asyncio.sleep(0)
+                emit_release.set()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait_for(flush_task, timeout=0.5)
+            finally:
+                emit_release.set()
+                bus.emit_batch = real_emit_batch
+                bridge._signal_close = real_signal_close
+
+            assert bridge._queue._unfinished_tasks == 0
+            persisted = await storage.ledger.list_output_events(
+                task.thread_key, limit=100
+            )
+            text = "".join(
+                str(e.payload.get("delta", "")) for e in persisted
+            )
+            assert "warmup " in text
+            for i in range(5):
+                assert f"tail-{i} " in text, f"lost tail-{i}: {text!r}"
     finally:
         await storage.close()
 

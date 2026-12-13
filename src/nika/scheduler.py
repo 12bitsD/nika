@@ -46,8 +46,8 @@ from nextloop.execute.result_read import with_result_reads
 from .btw_mode import BtwHandle as BtwHandle
 from .btw_mode import BtwRunner
 from .context_meter import CONTEXT_METERS
-from .contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from .contracts import (
+    MAX_ASYNC_WAKE_RETRIES,
     QUEUE_DELETED_MARKER,
     QUEUE_STEERED_MARKER,
     TASK_EXECUTABLE_STATUSES,
@@ -68,6 +68,7 @@ from .contracts import (
     parse_specialist,
     verify_nextloop_version,
 )
+from .contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from .delivery import (
     RecoverySummary,
     TaskDeliveryOwner,
@@ -2112,6 +2113,36 @@ class NikaScheduler:
         if card_bridge is not None and card_bridge.can_finalize():
             await card_bridge.card.finalize("⏹ 已停止执行")
 
+    async def _emit_wake_retry_exhausted(self, task_id: str) -> None:
+        latest = await self._deps.ledger.get_task(task_id)
+        if (
+            latest is None
+            or latest.wake_retries <= MAX_ASYNC_WAKE_RETRIES
+            or not str(latest.origin_call_id or "").startswith("peer_reply_")
+            or self._deps.event_bus is None
+        ):
+            return
+        try:
+            await self._deps.event_bus.emit(
+                thread_key=latest.thread_key,
+                task_id=latest.task_id,
+                session_id=latest.session_id,
+                specialist=str(latest.specialist),
+                kind="error",
+                payload={
+                    "text": (
+                        "异步回包唤醒自动重试已达上限（"
+                        f"{MAX_ASYNC_WAKE_RETRIES} 次），已停止重排。"
+                    ),
+                    "reason": "async_wake_retry_exhausted",
+                    "wake_retries": latest.wake_retries,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to emit wake retry exhaustion for %s: %s", task_id, exc
+            )
+
     async def _handle_terminal_failure(
         self,
         task_id: str,
@@ -2125,6 +2156,7 @@ class NikaScheduler:
             await self._notify_task_failure(
                 task_id, error or f"Turn {status.value}", bridge
             )
+            await self._emit_wake_retry_exhausted(task_id)
         else:
             await self._settle_cancelled_card(bridge)
 
@@ -2733,6 +2765,8 @@ class NikaScheduler:
         if resume_queued:
             await self._recover_unwoken_async_replies()
             await self._drain_pending_outbox()
+            if await self._deps.ledger.list_pending_outbox(limit=1):
+                self._kick_outbox_retry()
         await self._recover_wish_followups()
         redelivered = outcomes.count("redelivered")
         failed = outcomes.count("failed")
