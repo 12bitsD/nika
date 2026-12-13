@@ -43,6 +43,8 @@ _CUSTOM_FORBIDDEN_TOOLS = frozenset(
         "tool_manage",
         "skill_manage",
         "session_ctl",
+        "tool_admin",
+        "skill_admin",
     }
 )
 DEFAULT_COMPACTION_PROMPT = (
@@ -347,20 +349,23 @@ def _is_plain_pack_dir(entry: Path) -> bool:
     )
 
 
-def _strip_custom_admin_tools(
-    parsed: SpecialistPack,
-) -> SpecialistPack:
-    stripped = sorted(parsed.tools & _CUSTOM_FORBIDDEN_TOOLS)
+def strip_custom_specialist_tools(
+    specialist: SpecialistId | str, tools: frozenset[str]
+) -> frozenset[str]:
+    """Remove orchestration/admin tools from non-main custom user roles."""
+    if isinstance(specialist, SpecialistId) or (
+        str(specialist) in {s.value for s in SpecialistId}
+    ):
+        return tools
+    stripped = sorted(tools & _CUSTOM_FORBIDDEN_TOOLS)
     if not stripped:
-        return parsed
+        return tools
     logger.warning(
         "Stripping admin/orchestration tools from user specialist %s: %s",
-        parsed.specialist,
+        specialist,
         ", ".join(stripped),
     )
-    return replace(
-        parsed, tools=frozenset(parsed.tools - _CUSTOM_FORBIDDEN_TOOLS)
-    )
+    return frozenset(tools - _CUSTOM_FORBIDDEN_TOOLS)
 
 
 def _load_user_packs(
@@ -401,7 +406,10 @@ def _load_user_packs(
                 "Skipping invalid user specialist %s: %s", name, exc
             )
             continue
-        cleaned = _strip_custom_admin_tools(parsed)
+        cleaned = replace(
+            parsed,
+            tools=strip_custom_specialist_tools(parsed.specialist, parsed.tools),
+        )
         found[str(cleaned.specialist)] = cleaned
     return found
 

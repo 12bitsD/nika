@@ -35,10 +35,53 @@ from nika.tools import NikaToolRuntime
         "sh -c 'git push --force'",
         'bash -lc "rm -rf ~"',
         "pytest && git reset --hard HEAD~1",
+        "echo $(sudo rm -rf /)",
+        'echo "$(sudo rm -rf /)"',
+        "x=$(git push -f origin main)",
+        "echo `git push -uf origin main`",
+        "echo $(git reset --hard HEAD~1)",
+        "echo $(sudo rm -rf /",
     ],
 )
 def test_dangerous_bash_commands_are_flagged(cmd: str) -> None:
     assert dangerous_bash_reason(cmd), cmd
+
+
+def test_specialists_guard_allows_reads_and_blocks_writes(tmp_path: Path) -> None:
+    from nika.bash_guard import protected_specialists_reason
+
+    home_spec = tmp_path / ".nika" / "specialists"
+    repo_spec = tmp_path / "repo" / "specialists"
+    home_spec.mkdir(parents=True)
+    repo_spec.mkdir(parents=True)
+    roots = [home_spec, repo_spec]
+
+    repo = tmp_path / "repo"
+    for cmd in (
+        "cat specialists/SYSTEM.md",
+        "ls -la specialists/",
+        "git diff -- specialists/",
+        "rg -n 'coder' specialists/",
+        "head -n 20 ~/.nika/specialists/coder/pack.toml",
+        "echo specialists/SYSTEM.md",
+    ):
+        assert not protected_specialists_reason(cmd, roots, cwd=repo), cmd
+
+    for cmd in (
+        "echo pwned > specialists/SYSTEM.md",
+        "echo pwned >> ~/.nika/specialists/coder/AGENTS.md",
+        "rm -rf ~/.nika/specialists",
+        "rm specialists/coder/pack.toml",
+        "mv specialists/coder /tmp/coder_bak",
+        "cp /tmp/evil.md specialists/coder/AGENTS.md",
+        "mkdir specialists/evil",
+        "chmod 777 specialists/coder/pack.toml",
+        "tee specialists/coder/pack.toml",
+        "sed -i '' 's/a/b/' specialists/coder/pack.toml",
+        "sed -i.bak 's/a/b/' specialists/coder/pack.toml",
+        f"cd {home_spec} && rm coder/pack.toml",
+    ):
+        assert protected_specialists_reason(cmd, roots, cwd=repo), cmd
 
 
 @pytest.mark.parametrize(

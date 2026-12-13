@@ -604,3 +604,239 @@ async def test_rewind_backups_pruned_to_twenty_per_thread(
         assert backups[-1].backup_id == "bk_05"
     finally:
         await storage.close()
+
+async def test_rewind_undo_after_checkpoint_pruning_preserves_blobs(
+    tmp_path: Path,
+) -> None:
+    from nika import rewind_ops as rw_mod
+    from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+    from nika.write_journal import JournalEntry
+
+    a = tmp_path / "ws" / "a.py"
+    env = _RewindEnv(
+        tmp_path,
+        [
+            _write_call("c1", a, "v1\n"),
+            "turn 1 done",
+            _edit_call("c2", a, "v1", "v2"),
+            "turn 2 done",
+        ],
+    )
+    try:
+        t1 = await env.turn(1)
+        await env.turn(2)
+        res = await rewind(
+            env.ledger,
+            env.store,
+            thread_key="web:rw",
+            anchor_task_id=t1,
+            mode="code",
+        )
+        assert res.backup_id
+        assert a.read_text(encoding="utf-8") == "v1\n"
+
+        # Archive 55 newer checkpoints so default keep=50 pruning evicts the
+        # pre-rewind blob ("v2\n") from checkpoint_entries.before_hash.
+        prev = b"v1\n"
+        for i in range(55):
+            cur = f"iter-{i}\n".encode()
+            dec = await env.ledger.accept_ingress(
+                IngressEnvelope(
+                    f"ev_fill_{i}",
+                    "web",
+                    "web:rw",
+                    f"fill {i}",
+                    ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            assert dec.task is not None
+            await env.ledger.settle_delivered(
+                dec.task.task_id, f"fm_fill_{i}", "ok"
+            )
+            await env.ledger.archive_checkpoint(
+                thread_key="web:rw",
+                task_id=dec.task.task_id,
+                entries=[
+                    JournalEntry(path=str(a), before=prev, after_hash="h")
+                ],
+            )
+            prev = cur
+
+        kept = await list_checkpoints(env.ledger, "web:rw", limit=100)
+        assert len(kept) == 50
+        assert all(c.task_id != t1 for c in kept)
+        restored = await rw_mod.restore_backup(
+            env.ledger,
+            env.store,
+            thread_key="web:rw",
+            backup_id=res.backup_id,
+        )
+        assert str(a) in restored.restored
+        assert a.read_text(encoding="utf-8") == "v2\n"
+    finally:
+        await env.close()
+
+
+async def test_rewind_undo_missing_blob_aborts_instead_of_deleting(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+
+    from nika import rewind_ops as rw_mod
+    from nika.rewind_restore import RewindBackupError
+
+    a = tmp_path / "ws" / "a.py"
+    env = _RewindEnv(
+        tmp_path,
+        [
+            _write_call("c1", a, "v1\n"),
+            "turn 1 done",
+            _edit_call("c2", a, "v1", "v2"),
+            "turn 2 done",
+        ],
+    )
+    try:
+        t1 = await env.turn(1)
+        await env.turn(2)
+        res = await rewind(
+            env.ledger,
+            env.store,
+            thread_key="web:rw",
+            anchor_task_id=t1,
+            mode="code",
+        )
+        assert res.backup_id
+        sha_v2 = hashlib.sha256(b"v2\n").hexdigest()
+
+        def _drop_blob(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "DELETE FROM checkpoint_blobs WHERE sha256 = ?", (sha_v2,)
+            )
+
+        await env.ledger._run_write(_drop_blob)
+        with pytest.raises(RewindBackupError):
+            await rw_mod.restore_backup(
+                env.ledger,
+                env.store,
+                thread_key="web:rw",
+                backup_id=res.backup_id,
+            )
+        assert a.read_text(encoding="utf-8") == "v1\n"
+    finally:
+        await env.close()
+
+
+async def test_rewind_truncates_session_meta_and_invalidates_caches(
+    tmp_path: Path,
+) -> None:
+    from nika import rewind_ops as rw_mod
+    from nika.history_view import HISTORY_CACHE
+
+    a = tmp_path / "ws" / "a.py"
+    env = _RewindEnv(
+        tmp_path,
+        [
+            _write_call("c1", a, "v1\n"),
+            "turn 1 done",
+            _edit_call("c2", a, "v1", "v2"),
+            "turn 2 done",
+        ],
+    )
+    try:
+        t1 = await env.turn(1)
+        await env.turn(2)
+        task1 = await env.ledger.get_task(t1)
+        assert task1 is not None
+        sid = task1.session_id
+        HISTORY_CACHE.put(t1, "ts", [])
+        env.sched._prefixes._cache[(sid, "main")] = ((), "frozen")
+        env.sched._live_prefix_sessions.add(sid)
+
+        before_seq = int(
+            env.ledger._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM session_events "
+                "WHERE session_id = ?",
+                (sid,),
+            ).fetchone()[0]
+        )
+        reply = await rw_mod.handle_rewind_command(
+            "/rewind 2 both",
+            ledger=env.ledger,
+            thread_key="web:rw",
+            store=env.store,
+            scheduler=env.sched,
+        )
+        assert "已回退" in reply
+        kept_max = int(
+            env.ledger._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM session_events "
+                "WHERE session_id = ?",
+                (sid,),
+            ).fetchone()[0]
+        )
+        assert 0 < kept_max < before_seq
+        meta = env.ledger._conn.execute(
+            "SELECT summary_json FROM session_meta WHERE session_id = ?",
+            (sid,),
+        ).fetchone()
+        assert meta is not None
+        summary = json.loads(str(meta[0]))
+        assert int(summary["last_seq"]) == kept_max
+        assert len(summary["accepted_inputs"]) == 1
+        assert HISTORY_CACHE.get(t1, "ts") is None
+        assert (sid, "main") not in env.sched._prefixes._cache
+    finally:
+        await env.close()
+
+
+async def test_rewind_skips_missing_workspace_root_without_recreating_it(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    a = tmp_path / "ws" / "a.py"
+    env = _RewindEnv(
+        tmp_path,
+        [
+            _write_call("c1", a, "v1\n"),
+            "turn 1 done",
+            _edit_call("c2", a, "v1", "v2"),
+            "turn 2 done",
+            _edit_call("c3", a, "v2", "v3"),
+            "turn 3 done",
+            _edit_call("c4", a, "v3", "v4"),
+            "turn 4 done",
+        ],
+    )
+    try:
+        await env.ledger.set_thread_workspace("web:rw", str(env.ws))
+        await env.turn(1)
+        t2 = await env.turn(2)
+        t3 = await env.turn(3)
+        await env.turn(4)
+        await rewind(
+            env.ledger,
+            env.store,
+            thread_key="web:rw",
+            anchor_task_id=t2,
+            mode="code",
+        )
+        await rewind(
+            env.ledger,
+            env.store,
+            thread_key="web:rw",
+            anchor_task_id=t3,
+            mode="code",
+        )
+        shutil.rmtree(env.ws)
+        res = await rewind(
+            env.ledger,
+            env.store,
+            thread_key="web:rw",
+            anchor_task_id=t2,
+            mode="code",
+        )
+        assert not env.ws.exists()
+        assert any("workspace missing" in p for p in res.conflicts)
+    finally:
+        await env.close()

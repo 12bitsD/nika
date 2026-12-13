@@ -1087,8 +1087,57 @@ class WatchRunner:
             sinces[cursor_key] = newest
         return inserted_any
 
+    async def _settle_if_until_satisfied(self, watch: WatchRecord) -> bool:
+        """Finish an idle watch once until_expr holds on polled state."""
+        if watch.state not in ("sleeping", "waiting_event"):
+            return False
+        expr = watch.until_expr.strip()
+        if not expr or expr.lower() == "false":
+            return False
+        facts = await collect_watch_facts(watch, env=self._env)
+        try:
+            satisfied = bool(evaluate(expr, facts))
+        except ValueError:
+            return False
+        if not satisfied:
+            return False
+        receipt = {
+            "wake": watch.wake_count,
+            "trigger_reasons": ["until_satisfied"],
+            "until_satisfied": True,
+            "next_check_at": None,
+            "wake_count": watch.wake_count,
+            "tokens_used": watch.tokens_used,
+            "exit_code": facts.get("exit_code", 0),
+            "count": facts.get("count", 0),
+            "status": "until_satisfied",
+        }
+        updated = await self._ledger.update_watch_state(
+            watch.watch_id,
+            "done",
+            next_check_at=None,
+            release_lease=True,
+            dirty=False,
+            last_receipt=receipt,
+        )
+        if updated is not None and not updated.schedule_id:
+            await self._emit(
+                updated,
+                "final",
+                {
+                    "content": (
+                        f"✅ Watch「{updated.name}」终止条件已满足"
+                        f"（第 {updated.wake_count} 次唤醒后完成）。"
+                    ),
+                    "watch_receipt": receipt,
+                },
+            )
+        return updated is not None
+
     async def _match_watch_events(self, watch: WatchRecord) -> None:
         if watch.state in TERMINAL_WATCH_STATES:
+            return
+        if await self._settle_if_until_satisfied(watch):
             return
         bookmarks = _poller_bookmarks(watch)
         after_row = int(bookmarks.get("event_rowid") or 0)
@@ -1246,6 +1295,7 @@ WATCH_CTL_ACTION_SCHEMA = ActionSchema(
                 "until": {"type": "string"},
                 "check_argv": {"type": "array", "items": {"type": "string"}},
                 "github_repo": {"type": "string"},
+                "github_checks": {"type": "string"},
                 "autonomy": {
                     "type": "string",
                     "enum": ["read_only", "pr_only", "full"],
@@ -1412,7 +1462,10 @@ def register_watch_tools(
                     "github_checks requires a valid github_repo",
                     is_error=True,
                 )
-            gh_spec: dict[str, Any] = {"repo": repo, "kinds": ["checks"]}
+            gh_spec: dict[str, Any] = {
+                "repo": repo,
+                "kinds": ["issues", "pulls", "checks"],
+            }
             ref = str(ci_checks).strip()
             if ref and ref.lower() != "true":
                 gh_spec["ref"] = ref

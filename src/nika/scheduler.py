@@ -511,6 +511,11 @@ class NikaScheduler:
     def active_tasks(self) -> tuple[asyncio.Task[None], ...]:
         return self._runs.active_tasks
 
+    def release_session_caches(self, session_ids: Sequence[str]) -> None:
+        """Evict cached prefixes, context meters, and tool state after rewind."""
+        for sid in dict.fromkeys(session_ids):
+            self._release_prefix(sid)
+
     def _release_prefix(self, session_id: str) -> None:
         CONTEXT_METERS.evict(session_id)
         self._prefixes.release(session_id)

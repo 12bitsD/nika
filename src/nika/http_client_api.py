@@ -388,6 +388,7 @@ async def _dispatch_web_message(
             ledger=deps.ledger,
             thread_key=tk,
             store=deps.scheduler._deps.store,
+            scheduler=deps.scheduler,
         )
         return JSONResponse({"ok": True, "rewind": True, "text": reply})
     if is_btw_prompt(text):
@@ -1709,6 +1710,7 @@ class ClientThreadApi:
             restore_backup,
             rewind,
         )
+        from .rewind_restore import RewindBackupError
 
         store = (
             deps.scheduler._deps.store if deps.scheduler is not None else None
@@ -1718,7 +1720,11 @@ class ClientThreadApi:
             backup_id = _str_field(payload, "backup_id")
             if backup_id or payload.get("undo") is True:
                 result = await restore_backup(
-                    deps.ledger, store, thread_key=tk, backup_id=backup_id
+                    deps.ledger,
+                    store,
+                    thread_key=tk,
+                    backup_id=backup_id,
+                    scheduler=deps.scheduler,
                 )
             else:
                 result = await rewind(
@@ -1727,6 +1733,7 @@ class ClientThreadApi:
                     thread_key=tk,
                     anchor_task_id=_str_field(payload, "anchor_task_id"),
                     mode=_str_field(payload, "mode") or "both",
+                    scheduler=deps.scheduler,
                 )
         except RewindValidationError as exc:
             return JSONResponse(
@@ -1741,6 +1748,10 @@ class ClientThreadApi:
                 {"ok": False, "error": str(exc)}, status_code=409
             )
         except RewindBoundaryError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=422
+            )
+        except RewindBackupError as exc:
             return JSONResponse(
                 {"ok": False, "error": str(exc)}, status_code=422
             )
