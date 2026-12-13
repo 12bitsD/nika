@@ -1289,7 +1289,7 @@ class _OrchestrateReviewProvider:
                     ToolCall(
                         "d_1",
                         "message_peer",
-                        '{"specialist":"coder","message":"write fn"}',
+                        '{"specialist":"coder","message":"write fn","wait":true}',
                     ),
                 ),
                 finish_reason=FinishReason.TOOL_CALLS,
@@ -1302,7 +1302,7 @@ class _OrchestrateReviewProvider:
                     ToolCall(
                         "d_2",
                         "message_peer",
-                        '{"specialist":"coder","message":"补上边界情况"}',
+                        '{"specialist":"coder","message":"补上边界情况","wait":true}',
                     ),
                 ),
                 finish_reason=FinishReason.TOOL_CALLS,
@@ -1342,6 +1342,100 @@ async def test_orchestrate_dispatch_returns_to_main_and_reuses_session(
         assert finals[0].specialist == "main"
         assert "勉强过关" in str(finals[0].payload)
         assert await h.ledger.get_focus_specialist("web:orch_card") == "main"
+
+
+class _DefaultAsyncDispatchProvider:
+    def __init__(self) -> None:
+        self.release_coder = asyncio.Event()
+        self.main_dispatched = asyncio.Event()
+        self.immediate_receipt = ""
+        self.wake_prompts: list[str] = []
+
+    async def complete(
+        self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+    ) -> ModelResponse:
+        del attempt, cancel
+        sys_p = request.messages[0].content or ""
+        if "你是 coder" in sys_p:
+            await self.release_coder.wait()
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        "r_async",
+                        "report_task",
+                        json.dumps(
+                            {"status": "done", "summary": "async work done"}
+                        ),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        last = request.messages[-1].content or ""
+        if "[异步回包" in last:
+            self.wake_prompts.append(last)
+            return ModelResponse(
+                content="收口：async work done", finish_reason=FinishReason.STOP
+            )
+        tool_msgs = [
+            m.content or "" for m in request.messages if m.role == "tool"
+        ]
+        if tool_msgs:
+            self.immediate_receipt = tool_msgs[-1]
+            self.main_dispatched.set()
+            return ModelResponse(
+                content="已异步派单", finish_reason=FinishReason.STOP
+            )
+        return ModelResponse(
+            tool_calls=(
+                ToolCall(
+                    "d_async",
+                    "message_peer",
+                    json.dumps(
+                        {"specialist": "coder", "message": "do async work"}
+                    ),
+                ),
+            ),
+            finish_reason=FinishReason.TOOL_CALLS,
+        )
+
+
+async def test_message_peer_defaults_to_async_and_wakes_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import nika.scheduler as scheduler_mod
+    from nika.scheduler import MESSAGE_PEER_SPEC
+
+    wait_schema = MESSAGE_PEER_SPEC.parameters["properties"]["wait"]
+    assert "false（默认）" in str(wait_schema["description"])
+    monkeypatch.setattr(scheduler_mod, "_SYNC_DISPATCH_QUEUE_GRACE_S", 0.02)
+    monkeypatch.setattr(
+        scheduler_mod, "_SYNC_DISPATCH_TOTAL_BUDGET_S", 0.05, raising=False
+    )
+    provider = _DefaultAsyncDispatchProvider()
+    async with _stage3_harness(tmp_path, provider) as h:
+        await h.sched.ingest(
+            IngressEnvelope(
+                event_id="web:async_def_1",
+                source="web",
+                thread_key="web:async_def_card",
+                prompt="派单",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await asyncio.wait_for(provider.main_dispatched.wait(), timeout=2.0)
+        assert "[queued task_id=" in provider.immediate_receipt
+        assert "async_fallback=true" not in provider.immediate_receipt
+        child = await h.ledger.get_latest_card_agent(
+            "web:async_def_card", "coder"
+        )
+        assert child is not None
+        assert child.async_wait is True
+        assert provider.wake_prompts == []
+
+        provider.release_coder.set()
+        await h.sched.drain()
+        assert len(provider.wake_prompts) == 1
+        assert "async work done" in provider.wake_prompts[0]
 
 
 class _SwitchAndPeerHandoffProvider:
@@ -1747,7 +1841,7 @@ class _DirectThenMainProvider:
                 ToolCall(
                     "d_1",
                     "message_peer",
-                    '{"specialist":"coder","message":"from main goal"}',
+                    '{"specialist":"coder","message":"from main goal","wait":true}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -2114,7 +2208,7 @@ class _TwoStepCoderProvider:
                 ToolCall(
                     "d_1",
                     "message_peer",
-                    '{"specialist":"coder","message":"two steps"}',
+                    '{"specialist":"coder","message":"two steps","wait":true}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -2355,7 +2449,7 @@ class _MultiBusyProvider:
                 ToolCall(
                     "d_1",
                     "message_peer",
-                    '{"specialist":"coder","message":"work"}',
+                    '{"specialist":"coder","message":"work","wait":true}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -2621,7 +2715,7 @@ class _FeishuSharedCardProvider:
                 ToolCall(
                     "d_1",
                     "message_peer",
-                    '{"specialist":"coder","message":"work"}',
+                    '{"specialist":"coder","message":"work","wait":true}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -2892,7 +2986,7 @@ class _ChildDefaultHandoffProvider:
                 ToolCall(
                     "d_1",
                     "message_peer",
-                    '{"specialist":"coder","message":"do schedule"}',
+                    '{"specialist":"coder","message":"do schedule","wait":true}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,

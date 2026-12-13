@@ -192,6 +192,8 @@ class _ScriptedMainCoderProvider:
         }
         if self.async_mode:
             payload["wait"] = False
+        else:
+            payload["wait"] = True
         return ModelResponse(
             tool_calls=(
                 ToolCall("mp_1", "message_peer", json.dumps(payload)),
@@ -541,6 +543,7 @@ class _RollbackProvider:
                 "specialist": "coder",
                 "message": "new task",
                 "cancel_task_id": self.old_task_id,
+                "wait": True,
             }
             return ModelResponse(
                 tool_calls=(

@@ -288,3 +288,37 @@ def test_compaction_prompt_omits_ledger_heading_when_ledger_disabled() -> None:
     assert "[Constraint ledger]" not in off.compaction_prompt
     assert "[Task summary]" in off.compaction_prompt
     assert "持久约束台账" not in off.compaction_prompt
+
+
+def test_compaction_request_disables_thinking_on_wire() -> None:
+    from nextloop import CandidateRequest
+    from nextloop.adapters._parameters import build_wire_parameters
+    from nextloop.events.project import Projection, make_compaction_request
+
+    cfg = _build_loop_config({}, "sys", "compact")
+    projection = Projection(
+        request=CandidateRequest(
+            session_id="s_compact",
+            turn=3,
+            step=1,
+            messages=(),
+            tools=(),
+        ),
+        compaction_reason="soft_threshold",
+        working_context=None,
+    )
+    req = make_compaction_request(projection, cfg)
+    assert req.parameters.get("thinking") == {"type": "disabled"}
+    assert req.parameters.get("reasoning_effort") == "low"
+
+    wire = build_wire_parameters(
+        {
+            "max_tokens": 4096,
+            "thinking": {"type": "enabled", "budget_tokens": 16_000},
+            "reasoning_effort": "high",
+        },
+        req.parameters,
+    )
+    assert wire["thinking"] == {"type": "disabled"}
+    assert wire["reasoning_effort"] == "low"
+    assert wire["max_tokens"] == 4096
