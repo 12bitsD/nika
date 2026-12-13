@@ -1149,27 +1149,74 @@ def _check_worktree_file(eff: EffectiveRoot, rel: str) -> bool:
     return True
 
 
-def probe_path(eff: EffectiveRoot, rel: str) -> PathProbe:
-    """Check existence without following symlinks; unsafe paths -> absent."""
-    try:
-        clean = normalize_rel_path(rel)
-    except PathValidationError:
-        return PathProbe(False)
-    parts = clean.split("/")
-    try:
-        with _open_dir(
-            eff.anchor_root, (*eff.root_rel_parts, *parts[:-1])
-        ) as pfd:
-            st = _stat_no_follow(parts[-1], pfd)
-    except OSError:
-        return PathProbe(False)
-    if stat.S_ISLNK(st.st_mode):
+@dataclass(frozen=True)
+class _StatOutcome:
+    """Leaf stat result separating parent/stat errors from a missing leaf."""
+
+    st: os.stat_result | None = None
+    missing_leaf: bool = False
+
+
+def _probe_from_stat(outcome: _StatOutcome) -> PathProbe:
+    st = outcome.st
+    if st is None or stat.S_ISLNK(st.st_mode):
         return PathProbe(False)
     if stat.S_ISDIR(st.st_mode):
         return PathProbe(True, is_dir=True)
     if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
         return PathProbe(True, size=st.st_size)
     return PathProbe(False)
+
+
+def _stat_paths_by_parent(
+    eff: EffectiveRoot, rels: Iterable[str]
+) -> dict[str, _StatOutcome]:
+    """Stat normalized relative paths while sharing one dir_fd per parent."""
+    by_parent: dict[str, dict[str, str]] = {}
+    for rel in dict.fromkeys(rels):
+        if not rel:
+            continue
+        parent, _, leaf = rel.rpartition("/")
+        by_parent.setdefault(parent, {})[leaf] = rel
+    out: dict[str, _StatOutcome] = {}
+    for parent, leaves in by_parent.items():
+        parent_parts = (
+            *eff.root_rel_parts,
+            *(parent.split("/") if parent else ()),
+        )
+        try:
+            with _open_dir(eff.anchor_root, parent_parts) as pfd:
+                for leaf, rel in leaves.items():
+                    try:
+                        out[rel] = _StatOutcome(st=_stat_no_follow(leaf, pfd))
+                    except FileNotFoundError:
+                        out[rel] = _StatOutcome(missing_leaf=True)
+                    except OSError:
+                        out[rel] = _StatOutcome()
+        except OSError:
+            for rel in leaves.values():
+                out[rel] = _StatOutcome()
+    return out
+
+
+def _probe_paths(
+    eff: EffectiveRoot, rels: Iterable[str]
+) -> dict[str, PathProbe]:
+    clean_rels: list[str] = []
+    out: dict[str, PathProbe] = {}
+    for rel in dict.fromkeys(rels):
+        try:
+            clean_rels.append(normalize_rel_path(rel))
+        except PathValidationError:
+            out[rel] = PathProbe(False)
+    for rel, outcome in _stat_paths_by_parent(eff, clean_rels).items():
+        out[rel] = _probe_from_stat(outcome)
+    return out
+
+
+def probe_path(eff: EffectiveRoot, rel: str) -> PathProbe:
+    """Check existence without following symlinks; unsafe paths -> absent."""
+    return _probe_paths(eff, (rel,)).get(rel, PathProbe(False))
 
 
 def list_directory(eff: EffectiveRoot, rel: str) -> DirListing:
@@ -1264,7 +1311,7 @@ def build_file_index(eff: EffectiveRoot) -> FileIndex:
     return FileIndex(files=files, total=len(files), truncated=truncated)
 
 
-def _clamp_touched_path(raw_path: str, eff: EffectiveRoot) -> str | None:
+def _normalize_touched_rel(raw_path: str, eff: EffectiveRoot) -> str | None:
     if not raw_path or len(raw_path) > 4096:
         return None
     if redact_display_text(raw_path) != raw_path or "[REDACTED]" in raw_path:
@@ -1283,23 +1330,25 @@ def _clamp_touched_path(raw_path: str, eff: EffectiveRoot) -> str | None:
     else:
         rel = raw_path
     try:
-        clean = normalize_rel_path(rel)
+        return normalize_rel_path(rel)
     except PathValidationError:
         return None
-    parts = clean.split("/")
-    try:
-        with _open_dir(
-            eff.anchor_root, (*eff.root_rel_parts, *parts[:-1])
-        ) as pfd:
-            try:
-                st = _stat_no_follow(parts[-1], pfd)
-            except FileNotFoundError:
-                return clean
-    except OSError:
-        return None
+
+
+def _clamp_from_stat(clean: str, outcome: _StatOutcome) -> str | None:
+    st = outcome.st
+    if st is None:
+        return clean if outcome.missing_leaf else None
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
         return None
     return clean
+
+
+def _clamp_touched_path(raw_path: str, eff: EffectiveRoot) -> str | None:
+    clean = _normalize_touched_rel(raw_path, eff)
+    if clean is None:
+        return None
+    return _clamp_from_stat(clean, _stat_paths_by_parent(eff, (clean,))[clean])
 
 
 def extract_tool_ws_hint(name: str, arguments: Any) -> dict[str, str] | None:
@@ -1353,12 +1402,20 @@ class WorkspaceActivityTracker:
     """Bounded per-thread in-memory activity ledger updated on step emit."""
 
     def __init__(
-        self, *, max_threads: int = 64, max_events: int = 200
+        self,
+        *,
+        max_threads: int = 64,
+        max_events: int = 200,
+        max_session_paths: int = 1024,
     ) -> None:
         self._max_threads = max_threads
         self._max_events = max_events
+        self._max_session_paths = max_session_paths
         self._threads: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
         self._latest_seq: OrderedDict[str, int] = OrderedDict()
+        self._session_paths: OrderedDict[tuple[Any, ...], tuple[str, ...]] = (
+            OrderedDict()
+        )
         self._lock = threading.Lock()
 
     def record(
@@ -1439,6 +1496,23 @@ class WorkspaceActivityTracker:
             if not buf:
                 return [], latest
             return [r for r in tuple(buf) if r["seq"] > after_seq], latest
+
+    def session_paths_get(self, key: tuple[Any, ...]) -> tuple[str, ...] | None:
+        """Cached raw path strings keyed by session watermark + card scope."""
+        with self._lock:
+            hit = self._session_paths.get(key)
+            if hit is not None:
+                self._session_paths.move_to_end(key)
+            return hit
+
+    def session_paths_put(
+        self, key: tuple[Any, ...], paths: tuple[str, ...]
+    ) -> None:
+        with self._lock:
+            self._session_paths[key] = paths
+            self._session_paths.move_to_end(key)
+            while len(self._session_paths) > self._max_session_paths:
+                self._session_paths.popitem(last=False)
 
 
 def _summary_path(summary: Any) -> str:
@@ -1667,9 +1741,7 @@ def collect_touched_files(
             if buf["size"] < 4096 and delta:
                 buf["parts"].append(delta[: 4096 - buf["size"]])
                 buf["size"] += len(delta)
-            hint = extract_tool_ws_hint(
-                str(buf["name"]), "".join(buf["parts"])
-            )
+            hint = extract_tool_ws_hint(str(buf["name"]), "".join(buf["parts"]))
             if hint is not None:
                 if hint.get("path"):
                     records.append(
@@ -1694,7 +1766,13 @@ def collect_touched_files(
                     continue
                 if hint.get("path"):
                     records.append(
-                        (seq, sid, spec, tname or hint.get("op", ""), hint["path"])
+                        (
+                            seq,
+                            sid,
+                            spec,
+                            tname or hint.get("op", ""),
+                            hint["path"],
+                        )
                     )
                 if hint.get("cwd"):
                     cwd_candidates.append((seq, hint["cwd"]))
@@ -1739,22 +1817,22 @@ def collect_touched_files(
         else:
             scan_sids = []
             per_sid = 0
+        session_db_id = ""
+        card_input_ids_fs = frozenset(card_input_ids)
+        if tracker is not None and scan_sids and per_sid:
+            db_file = str(
+                conn.execute("PRAGMA database_list").fetchone()[2] or ""
+            )
+            session_db_id = db_file or f"mem:{id(conn)}"
+        root_key = str(eff.root_path)
         for sid in scan_sids:
             if not per_sid:
                 break
-            srows = conn.execute(
-                "SELECT turn, event_type, payload_json FROM session_events "
-                "WHERE session_id = ? AND event_type IN ('input/accepted', "
-                "'tool/call', 'TOOL_CALL', 'assistant/message') "
-                "ORDER BY seq DESC LIMIT ?",
-                (sid, per_sid),
-            ).fetchall()
             meta = session_meta.get(sid, {})
             specs = sorted(meta.get("specs") or ())
             spec_label = specs[-1] if specs else ""
             seq_rank = int(meta.get("seq") or latest_seq or 0)
             tool_label = str(meta.get("tool") or "edit")
-            parsed: list[tuple[int, dict[str, Any]]] = []
             shared_sid = (
                 conn.execute(
                     "SELECT 1 FROM tasks WHERE session_id = ? "
@@ -1763,45 +1841,83 @@ def collect_touched_files(
                 ).fetchone()
                 is not None
             )
-            owned_turns: set[int] = set()
-            if shared_sid:
-                for irow in conn.execute(
-                    "SELECT turn, payload_json FROM session_events "
-                    "WHERE session_id = ? AND event_type = 'input/accepted' "
-                    "ORDER BY seq DESC LIMIT 64",
+            cache_key: tuple[Any, ...] | None = None
+            paths: tuple[str, ...] | None = None
+            if tracker is not None:
+                wm_row = conn.execute(
+                    "SELECT seq, event_id FROM session_events "
+                    "WHERE session_id = ? ORDER BY seq DESC LIMIT 1",
                     (sid,),
-                ).fetchall():
+                ).fetchone()
+                watermark = (
+                    (int(wm_row["seq"]), str(wm_row["event_id"]))
+                    if wm_row is not None
+                    else (0, "")
+                )
+                cache_key = (
+                    session_db_id,
+                    thread_key,
+                    root_key,
+                    sid,
+                    per_sid,
+                    shared_sid,
+                    card_input_ids_fs,
+                    watermark,
+                )
+                paths = tracker.session_paths_get(cache_key)
+            if paths is None:
+                srows = conn.execute(
+                    "SELECT turn, event_type, payload_json FROM session_events "
+                    "WHERE session_id = ? AND event_type IN ('input/accepted', "
+                    "'tool/call', 'TOOL_CALL', 'assistant/message') "
+                    "ORDER BY seq DESC LIMIT ?",
+                    (sid, per_sid),
+                ).fetchall()
+                parsed: list[tuple[int, dict[str, Any]]] = []
+                owned_turns: set[int] = set()
+                if shared_sid:
+                    for irow in conn.execute(
+                        "SELECT turn, payload_json FROM session_events "
+                        "WHERE session_id = ? AND event_type = 'input/accepted' "
+                        "ORDER BY seq DESC LIMIT 64",
+                        (sid,),
+                    ).fetchall():
+                        try:
+                            ip = json.loads(str(irow["payload_json"]))
+                        except ValueError:
+                            continue
+                        if (
+                            isinstance(ip, dict)
+                            and str(ip.get("input_id") or "") in card_input_ids
+                        ):
+                            owned_turns.add(int(irow["turn"] or 0))
+                foreign_turns: set[int] = set()
+                for srow in srows:
                     try:
-                        ip = json.loads(str(irow["payload_json"]))
+                        sp = json.loads(str(srow["payload_json"]))
                     except ValueError:
                         continue
-                    if (
-                        isinstance(ip, dict)
-                        and str(ip.get("input_id") or "") in card_input_ids
+                    if not isinstance(sp, dict):
+                        continue
+                    turn_no = int(srow["turn"] or 0)
+                    if str(srow["event_type"] or "") == "input/accepted":
+                        input_id = str(sp.get("input_id") or "")
+                        if input_id and input_id not in card_input_ids:
+                            foreign_turns.add(turn_no)
+                        continue
+                    parsed.append((turn_no, sp))
+                extracted: list[str] = []
+                for turn_no, sp in parsed:
+                    if turn_no in foreign_turns or (
+                        shared_sid and turn_no not in owned_turns
                     ):
-                        owned_turns.add(int(irow["turn"] or 0))
-            foreign_turns: set[int] = set()
-            for srow in srows:
-                try:
-                    sp = json.loads(str(srow["payload_json"]))
-                except ValueError:
-                    continue
-                if not isinstance(sp, dict):
-                    continue
-                turn_no = int(srow["turn"] or 0)
-                if str(srow["event_type"] or "") == "input/accepted":
-                    input_id = str(sp.get("input_id") or "")
-                    if input_id and input_id not in card_input_ids:
-                        foreign_turns.add(turn_no)
-                    continue
-                parsed.append((turn_no, sp))
-            for turn_no, sp in parsed:
-                if turn_no in foreign_turns or (
-                    shared_sid and turn_no not in owned_turns
-                ):
-                    continue
-                for path in _paths_from_session_payload(sp):
-                    records.append((seq_rank, sid, spec_label, tool_label, path))
+                        continue
+                    extracted.extend(_paths_from_session_payload(sp))
+                paths = tuple(extracted)
+                if tracker is not None and cache_key is not None:
+                    tracker.session_paths_put(cache_key, paths)
+            for path in paths:
+                records.append((seq_rank, sid, spec_label, tool_label, path))
 
     check_set: set[str] = set()
     for raw_chk in check_paths:
@@ -1812,18 +1928,36 @@ def collect_touched_files(
         if len(check_set) >= 200:
             break
 
-    merged: dict[str, dict[str, Any]] = {}
-    for seq, sid, spec, tname, raw_path in sorted(
-        records, key=lambda r: r[0]
-    ):
+    norm_cache: dict[str, str | None] = {}
+    clamp_cache: dict[str, str | None] = {}
+    candidate_rels: list[str] = list(check_set)
+    for *_rest, raw_path in records:
         if not raw_path:
             continue
-        clean = _clamp_touched_path(raw_path, eff)
+        if raw_path not in norm_cache:
+            norm_cache[raw_path] = _normalize_touched_rel(raw_path, eff)
+        clean_rel = norm_cache[raw_path]
+        if clean_rel is not None:
+            candidate_rels.append(clean_rel)
+    stat_map = _stat_paths_by_parent(eff, candidate_rels)
+
+    merged: dict[str, dict[str, Any]] = {}
+    for seq, sid, spec, tname, raw_path in sorted(records, key=lambda r: r[0]):
+        if not raw_path:
+            continue
+        if raw_path not in clamp_cache:
+            clean_rel = norm_cache[raw_path]
+            clamp_cache[raw_path] = (
+                _clamp_from_stat(clean_rel, stat_map[clean_rel])
+                if clean_rel is not None
+                else None
+            )
+        clean = clamp_cache[raw_path]
         if clean is None:
             continue
         entry = merged.get(clean)
         if entry is None:
-            probe = probe_path(eff, clean)
+            probe = _probe_from_stat(stat_map[clean])
             entry = {
                 "path": clean,
                 "exists": probe.exists,
@@ -1854,7 +1988,7 @@ def collect_touched_files(
     deleted_paths: list[str] = []
     for clean in check_set:
         entry = merged.get(clean)
-        exists = probe_path(eff, clean).exists
+        exists = _probe_from_stat(stat_map[clean]).exists
         if not exists:
             deleted_paths.append(clean)
         if entry is not None:
