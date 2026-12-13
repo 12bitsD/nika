@@ -32,21 +32,23 @@ _SECRET_KEY_PATTERN = (
 )
 
 # Case-sensitive token prefixes; only Bearer/Basic scheme is case-insensitive.
+# Left boundary excludes ASCII word chars AND '-' (unlike \b, which would still
+# match the "sk-scoped" tail of hyphenated prose such as "task-scoped").
 REDACT_TOKEN_RE = re.compile(
-    r"(-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?"
+    r"(?<![A-Za-z0-9_-])(-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?"
     r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
     r"|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*$"
     r"|sk-[A-Za-z0-9_-]{6,}"
     r"|(?i:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"
-    r"|(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{16,}"
+    r"|gh[pousr]_[A-Za-z0-9]{16,}"
     r"|github_pat_[A-Za-z0-9_]{12,}"
-    r"|\bcli_[A-Za-z0-9]{20,}"
+    r"|cli_[A-Za-z0-9]{20,}"
     r"|xox[baprs]-[A-Za-z0-9-]{12,}"
-    r"|\bhf_[A-Za-z0-9]{30,}"
-    r"|\bpypi-[A-Za-z0-9_-]{30,}"
-    r"|\bnpm_[A-Za-z0-9]{30,}"
-    r"|\bAKIA[0-9A-Z]{16}"
-    r"|\bAIza[0-9A-Za-z_-]{30,})"
+    r"|hf_[A-Za-z0-9]{30,}"
+    r"|pypi-[A-Za-z0-9_-]{30,}"
+    r"|npm_[A-Za-z0-9]{30,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|AIza[0-9A-Za-z_-]{30,})"
 )
 
 REDACT_KV_RE = re.compile(
