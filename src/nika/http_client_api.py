@@ -66,9 +66,10 @@ from .fork_ops import (
 )
 from .history_view import (
     HISTORY_TURN_WINDOW,
+    TurnPage,
     merge_windowed_events,
+    paginate_turn_window_sql,
     select_turn_window,
-    select_turn_window_sql,
     uncached_window_task_ids,
 )
 from .http_auth import _require_web_auth
@@ -456,12 +457,13 @@ def _select_turns(
     tasks: Sequence[TaskRecord],
     turn_limit: int,
     before_turn: str,
-) -> tuple[list[TaskRecord], int, bool]:
+) -> TurnPage:
     if tasks:
-        return select_turn_window(
+        kept, total, has_more = select_turn_window(
             tasks, turn_limit=turn_limit, before_turn=before_turn
         )
-    return select_turn_window_sql(
+        return TurnPage(list(kept), total, has_more, "")
+    return paginate_turn_window_sql(
         conn, tk, turn_limit=turn_limit, before_turn=before_turn
     )
 
@@ -849,10 +851,11 @@ class ClientThreadApi:
             total_turns = len(selected)
             has_more = False
             wire_mode = False
+            next_before_turn = ""
         else:
-            kept, total_turns, has_more = _select_turns(
-                conn, tk, tasks, turn_limit, before_turn
-            )
+            page = _select_turns(conn, tk, tasks, turn_limit, before_turn)
+            kept, total_turns, has_more = page.kept, page.total, page.has_more
+            next_before_turn = page.next_before_turn
             need_ids = uncached_window_task_ids(kept)
             raw_evs = ledger._read_events_for_tasks_sync(
                 conn,
@@ -885,6 +888,7 @@ class ClientThreadApi:
         return {
             "raw_evs": raw_evs,
             "parent_specs": parent_specs,
+            "next_before_turn": next_before_turn,
             "selected": selected,
             "total_turns": total_turns,
             "has_more": has_more,
@@ -1160,6 +1164,7 @@ class ClientThreadApi:
                 ),
                 "total_turns": total_turns,
                 "has_more_turns": has_more,
+                "next_before_turn": snap["win"].get("next_before_turn", ""),
                 "last_read_seq": (
                     snap_thread.last_read_seq if snap_thread is not None else 0
                 ),
