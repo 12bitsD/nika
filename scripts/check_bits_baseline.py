@@ -22,8 +22,9 @@ from typing import Any
 
 def _rel_file(raw_file: str, root: Path) -> str:
     expanded = raw_file.replace("@ROOT@", str(root))
+    resolved = expanded if os.path.isabs(expanded) else str(root / expanded)
     try:
-        return Path(os.path.relpath(expanded, root)).as_posix()
+        return Path(os.path.relpath(resolved, root)).as_posix()
     except ValueError:
         return expanded
 
@@ -109,7 +110,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(proc.stderr)
         return proc.returncode if proc.returncode != 0 else 2
 
-    baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
+    baseline_path = (
+        args.baseline if args.baseline.is_absolute() else (root / args.baseline)
+    )
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
     new_violations, suppressed = filter_new_violations(
         baseline.get("results", []), results, root
     )
