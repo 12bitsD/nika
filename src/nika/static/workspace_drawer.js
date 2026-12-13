@@ -7,7 +7,10 @@ import { ChangesPanelController } from './changes_panel.js';
 import { CodeViewerController } from './code_viewer.js';
 import { FileTreeController } from './file_tree.js';
 import { STORAGE_KEYS, readText, writeText } from './store.js';
-import { SessionActivityTracker } from './workspace_activity.js';
+import {
+  SessionActivityTracker,
+  extractToolFileRefs,
+} from './workspace_activity.js';
 
 const WIDE_MIN_WIDTH = 1680;
 const SPLIT_MIN_WIDTH = 1280;
@@ -893,6 +896,7 @@ export class WorkspaceDrawerController {
     this.api?.setBrowseTarget?.('');
     this._cardWorktree = null;
     this._syncBrowseBar();
+    this._turnArtifacts.clear();
     this.api?.setThread(tk);
     this.tracker.setThread(tk);
     this._userPinnedFile = false;
@@ -1056,16 +1060,34 @@ export class WorkspaceDrawerController {
         if (isPreviewablePath(ref.path)) {
           previewWrite = true;
         }
-        if (taskId && isDocArtifactPath(ref.path)) {
+
+      }
+    }
+    const seq = Math.max(0, Number(meta.seq) || 0);
+    if (taskId && seq > 0) {
+      for (const tool of payload.tools || []) {
+        if (
+          !tool ||
+          tool.done !== true ||
+          tool.is_error ||
+          !['write', 'edit', 'batch_edit'].includes(String(tool.name || ''))
+        ) {
+          continue;
+        }
+        for (const ref of extractToolFileRefs(tool)) {
+          if (ref.op !== 'write' || !ref.path || !isDocArtifactPath(ref.path)) {
+            continue;
+          }
           let bucket = this._turnArtifacts.get(taskId);
           if (!bucket) {
-            bucket = new Set();
+            bucket = { paths: new Set(), minSeq: seq };
             this._turnArtifacts.set(taskId, bucket);
             while (this._turnArtifacts.size > 32) {
               this._turnArtifacts.delete(this._turnArtifacts.keys().next().value);
             }
           }
-          bucket.add(ref.path);
+          bucket.minSeq = Math.min(bucket.minSeq, seq);
+          bucket.paths.add(ref.path);
         }
       }
     }
@@ -1088,7 +1110,12 @@ export class WorkspaceDrawerController {
 
   async _emitTurnArtifacts(taskId) {
     const bucket = taskId ? this._turnArtifacts.get(taskId) : null;
-    if (!bucket || !bucket.size || !this.api?.touched) {
+    if (
+      !bucket ||
+      !bucket.paths?.size ||
+      !bucket.minSeq ||
+      !this.api?.touched
+    ) {
       return;
     }
     this._turnArtifacts.delete(taskId);
@@ -1098,7 +1125,10 @@ export class WorkspaceDrawerController {
     }
     let data = null;
     try {
-      data = await this.api.touched(0, [...bucket].slice(0, 20));
+      data = await this.api.touched(
+        Math.max(0, bucket.minSeq - 1),
+        [...bucket.paths].slice(0, 20),
+      );
     } catch {
       return;
     }
@@ -1109,7 +1139,16 @@ export class WorkspaceDrawerController {
     const paths = [];
     for (const f of data?.files || []) {
       const p = String(f?.path || '');
-      if (f?.exists !== false && isDocArtifactPath(p) && !seen.has(p)) {
+      const wrote =
+        Number(f?.ops?.write || 0) + Number(f?.ops?.edit || 0);
+      const inTurn = Number(f?.last_seq || 0) >= bucket.minSeq;
+      if (
+        f?.exists !== false &&
+        isDocArtifactPath(p) &&
+        wrote > 0 &&
+        inTurn &&
+        !seen.has(p)
+      ) {
         seen.add(p);
         paths.push(p);
       }

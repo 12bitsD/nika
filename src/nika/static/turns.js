@@ -1653,6 +1653,7 @@ export class FeedView {
         specialist: ev.specialist || 'main',
         sessionId: ev.session_id || '',
         taskId: ev.task_id || '',
+        seq: Number(ev.seq) || 0,
       });
     }
     if (

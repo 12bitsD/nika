@@ -473,6 +473,14 @@ export class ChangesPanelController {
         open.title = f.path;
         open.setAttribute('data-chg-card-diff', f.path);
         row.appendChild(open);
+        const tags = [];
+        if (f.untracked) tags.push('未跟踪');
+        if (f.staged) tags.push('暂存');
+        if (f.unstaged) tags.push('未暂存');
+        if (f.committed) tags.push('已提交');
+        for (const tag of tags) {
+          row.appendChild(el(this.doc, 'span', 'chg-chip', tag));
+        }
         cardSec.appendChild(row);
       }
       frag.appendChild(cardSec);

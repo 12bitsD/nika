@@ -35,9 +35,9 @@ from .workspace_browser import (
     normalize_rel_path,
     read_file_window,
     read_raw_file,
-    resolve_browse_target,
     resolve_effective_root,
     resolve_followed_root,
+    resolve_thread_browse_target,
     search_workspaces,
 )
 
@@ -264,19 +264,32 @@ class WorkspaceApi:
             )
         wt_payload, wt_base = await self._card_worktree(tk, thread)
         roots = self._roots()
+        tracker = self._tracker()
+        acts = () if tracker is None else tracker.activities(tk, limit=80)
         target = request.query_params.get("target", "").strip()
         if target:
+            wt_path = (
+                Path(str(wt_payload["path"]))
+                if wt_payload.get("available") and wt_payload.get("path")
+                else None
+            )
+            scratch_paths = [
+                str(act[key])
+                for act in acts
+                for key in ("path", "cwd")
+                if act.get(key)
+            ]
             eff = await asyncio.to_thread(
-                resolve_browse_target,
-                roots,
+                resolve_thread_browse_target,
                 target,
+                workspace_roots=roots,
+                card_worktree=wt_path,
                 worktree_root=self._worktree_root(),
                 scratch_root=self._scratch_root(),
+                thread_scratch_paths=scratch_paths,
             )
             return eff, False, wt_payload, wt_base
         raw_ws = (thread.workspace or "").strip()
-        tracker = self._tracker()
-        acts = () if tracker is None else tracker.activities(tk)
         eff, followed = await asyncio.to_thread(
             _resolve_root_and_follow, roots, raw_ws, acts
         )
