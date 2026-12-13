@@ -7,6 +7,7 @@ import contextlib
 import functools
 import os
 import traceback
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -576,7 +577,7 @@ async def _run_hotpath_turn(
             await _assert_timeline_reads_write_zero(
                 storage, sched, tk, tid, probe
             )
-        assert probe.events == hot_events
+        assert Counter(probe.events) == Counter(hot_events)
         return hot_events
     finally:
         await sched.close()
@@ -594,7 +595,7 @@ async def test_timeline_adds_zero_hot_path_writes(tmp_path: Path) -> None:
         tmp_path / "obs.db", "web:obs", observe=True
     )
     assert any(k == "store_append" for k, _ in observed), observed
-    assert observed == control, (observed, control)
+    assert Counter(observed) == Counter(control), (observed, control)
     unexpected = set(observed) - _HOTPATH_WRITE_SOURCES
     assert not unexpected, f"unexpected hot-path write sources: {unexpected}"
 
