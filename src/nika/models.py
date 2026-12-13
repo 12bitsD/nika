@@ -839,11 +839,14 @@ class RoutingModelProvider:
         self._backends = self._graph.backends
         self._specialist = specialist
         self._model_alias = model_alias
-        self._role_explicit = (
-            self._graph.configured_aliases.get(specialist, "")
-            if _graph is not None
-            else ("" if model_alias == DEFAULT_MODEL_ALIAS else model_alias)
-        )
+        if _graph is not None:
+            self._role_explicit = self._graph.configured_aliases.get(
+                specialist, ""
+            )
+        elif model_alias == DEFAULT_MODEL_ALIAS:
+            self._role_explicit = ""
+        else:
+            self._role_explicit = model_alias
         self._route_store = route_store
         self._usage_recorder = usage_recorder
         self._daily_warn_usd = daily_warn_usd
@@ -917,7 +920,9 @@ class RoutingModelProvider:
 
     def configured_alias(self, specialist: str) -> str:
         """Resolve config-level model alias for a specialist role."""
-        return self._configured_binding() if specialist == self._specialist else (
+        if specialist == self._specialist:
+            return self._configured_binding()
+        return (
             self._graph.configured_aliases.get(specialist, "")
             or self._graph.default_alias
         )
