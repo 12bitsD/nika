@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -154,7 +156,6 @@ def test_repo_packs_use_improved_defaults_and_ledger_prompt(
 
 @pytest.mark.asyncio
 async def test_loaded_pack_config_runs_partial_compaction_in_nextloop() -> None:
-    import asyncio
     from dataclasses import replace
 
     from nextloop import (
@@ -288,3 +289,269 @@ def test_compaction_prompt_omits_ledger_heading_when_ledger_disabled() -> None:
     assert "[Constraint ledger]" not in off.compaction_prompt
     assert "[Task summary]" in off.compaction_prompt
     assert "持久约束台账" not in off.compaction_prompt
+
+
+def test_compaction_request_disables_thinking_on_wire() -> None:
+    from nextloop import CandidateRequest
+    from nextloop.adapters._parameters import build_wire_parameters
+    from nextloop.events.project import Projection, make_compaction_request
+
+    cfg = _build_loop_config({}, "sys", "compact")
+    projection = Projection(
+        request=CandidateRequest(
+            session_id="s_compact",
+            turn=3,
+            step=1,
+            messages=(),
+            tools=(),
+        ),
+        compaction_reason="soft_threshold",
+        working_context=None,
+    )
+    req = make_compaction_request(projection, cfg)
+    assert req.parameters.get("thinking") == {"type": "disabled"}
+    assert req.parameters.get("reasoning_effort") == "low"
+
+    wire = build_wire_parameters(
+        {
+            "max_tokens": 4096,
+            "thinking": {"type": "enabled", "budget_tokens": 16_000},
+            "reasoning_effort": "high",
+        },
+        req.parameters,
+    )
+    assert wire["thinking"] == {"type": "disabled"}
+    assert wire["reasoning_effort"] == "low"
+    assert wire["max_tokens"] == 4096
+
+
+def _sse_response(events: list[tuple[str, dict[str, Any]]]) -> bytes:
+    return "".join(
+        f"event: {name}\ndata: {json.dumps(payload)}\n\n"
+        for name, payload in events
+    ).encode()
+
+
+def _protocol_ok_sse(protocol: str) -> bytes:
+    if protocol == "anthropic":
+        return _sse_response([
+            (
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {"usage": {"input_tokens": 10}},
+                },
+            ),
+            (
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                },
+            ),
+            (
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": "[Task summary]\nok"},
+                },
+            ),
+            (
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 5},
+                },
+            ),
+            ("message_stop", {"type": "message_stop"}),
+        ])
+    if protocol == "openai-responses":
+        return _sse_response([
+            ("response.output_text.delta", {"delta": "[Task summary]\nok"}),
+            (
+                "response.completed",
+                {
+                    "response": {
+                        "status": "completed",
+                        "output": [
+                            {
+                                "type": "message",
+                                "content": [
+                                    {
+                                        "type": "output_text",
+                                        "text": "[Task summary]\nok",
+                                    }
+                                ],
+                            }
+                        ],
+                        "usage": {"input_tokens": 10, "output_tokens": 5},
+                    }
+                },
+            ),
+        ])
+    chunk = json.dumps({
+        "choices": [
+            {"delta": {"content": "[Task summary]\nok"}, "finish_reason": "stop"}
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    })
+    return f"data: {chunk}\n\ndata: [DONE]\n\n".encode()
+
+
+def _compaction_request() -> Any:
+    from nextloop import CandidateRequest, Message
+    from nextloop.events.project import Projection, make_compaction_request
+
+    cfg = _build_loop_config({}, "sys", "compact")
+    projection = Projection(
+        request=CandidateRequest(
+            session_id="s_wire",
+            turn=1,
+            step=1,
+            messages=(
+                Message(role="system", content="sys"),
+                Message(role="user", content="hello"),
+            ),
+            tools=(),
+        ),
+        compaction_reason="soft_threshold",
+        working_context=None,
+    )
+    return make_compaction_request(projection, cfg)
+
+
+@pytest.mark.parametrize("protocol", ["openai", "openai-responses", "anthropic"])
+async def test_compaction_parameters_adapt_to_each_protocol_wire(
+    protocol: str,
+) -> None:
+    import json
+
+    import httpx
+
+    from nika.config import ModelEntry, ProviderEntry
+    from nika.models import RoutingModelProvider, _default_provider_factory
+
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_protocol_ok_sse(protocol),
+        )
+
+    entry = ProviderEntry(
+        name="p",
+        protocol=protocol,
+        base_url="https://api.example.com/v1",
+        api_key_env="K",
+    )
+    model = ModelEntry(
+        alias="m", provider="p", model_id="test-model", context_window=32_000
+    )
+    backend = _default_provider_factory(entry, model, "k")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        backend._clients._external = client  # type: ignore[attr-defined]
+        router = RoutingModelProvider(
+            models={"m": model},
+            backends={"m": backend},
+            providers={"p": entry},
+            model_alias="m",
+        )
+        try:
+            res = await router.complete(
+                _compaction_request(), attempt=1, cancel=asyncio.Event()
+            )
+            assert "ok" in res.content
+        finally:
+            await router.close()
+            await client.aclose()
+            await asyncio.sleep(0)
+
+    assert len(bodies) == 1
+    body = bodies[0]
+    if protocol == "openai-responses":
+        assert "thinking" not in body
+        assert "reasoning_effort" not in body
+        assert body["reasoning"] == {"effort": "low"}
+    elif protocol == "anthropic":
+        assert body["thinking"] == {"type": "disabled"}
+        assert "reasoning_effort" not in body
+        assert "reasoning" not in body
+    else:
+        assert body["thinking"] == {"type": "disabled"}
+        assert body["reasoning_effort"] == "low"
+        assert "reasoning" not in body
+
+
+async def test_openai_400_on_thinking_param_retries_without_reasoning_params() -> None:
+    import json
+
+    import httpx
+
+    from nika.config import ModelEntry, ProviderEntry
+    from nika.models import RoutingModelProvider, _default_provider_factory
+
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if "thinking" in body or "reasoning_effort" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "Unrecognized request argument supplied: thinking",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_protocol_ok_sse("openai"),
+        )
+
+    entry = ProviderEntry(
+        name="p",
+        protocol="openai",
+        base_url="https://api.example.com/v1",
+        api_key_env="K",
+    )
+    model = ModelEntry(
+        alias="m", provider="p", model_id="non-thinking", context_window=32_000
+    )
+    backend = _default_provider_factory(entry, model, "k")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        backend._clients._external = client  # type: ignore[attr-defined]
+        router = RoutingModelProvider(
+            models={"m": model},
+            backends={"m": backend},
+            providers={"p": entry},
+            model_alias="m",
+        )
+        try:
+            res = await router.complete(
+                _compaction_request(), attempt=1, cancel=asyncio.Event()
+            )
+            assert "ok" in res.content
+        finally:
+            await router.close()
+            await client.aclose()
+            await asyncio.sleep(0)
+
+    assert len(bodies) == 2
+    assert bodies[0]["thinking"] == {"type": "disabled"}
+    assert all(
+        key not in bodies[1]
+        for key in ("thinking", "reasoning_effort", "reasoning")
+    )

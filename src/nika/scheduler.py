@@ -199,8 +199,8 @@ MESSAGE_PEER_SPEC = ToolSpec(
             "wait": {
                 "type": "boolean",
                 "description": (
-                    "true（默认）同步等回包；false 异步入队立即返回 task_id，"
-                    "适合对方忙或牢大要求先处理别的事时"
+                    "false（默认）异步入队立即返回 task_id，回包自动唤醒收口；"
+                    "true 同步等回包（仅极短确认使用，超时或忙时自动降级为异步）"
                 ),
             },
             "cancel_task_id": {
@@ -390,14 +390,14 @@ def _parse_peer_message_request(args: Mapping[str, Any]) -> PeerMessageRequest:
         if isinstance(raw_files, (list, tuple))
         else ()
     )
-    raw_wait = args.get("wait", True)
+    raw_wait = args.get("wait", False)
     return PeerMessageRequest(
         specialist=parse_specialist(str(args["specialist"]).strip()),
         message=str(args.get("message") or ""),
         files=files,
         constraints=str(args.get("constraints") or ""),
         acceptance=str(args.get("acceptance") or ""),
-        wait=raw_wait if isinstance(raw_wait, bool) else True,
+        wait=raw_wait if isinstance(raw_wait, bool) else False,
         cancel_task_id=str(args.get("cancel_task_id") or ""),
     )
 

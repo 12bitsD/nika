@@ -1403,8 +1403,12 @@ async def test_card_actions_scoped_by_nonce_and_action_never_share_receipt(
     tk = "feishu:dm:oc_card_scope"
     c1 = build_cardkit2_payload("work", thread_key=tk, state="running")
     c2 = build_cardkit2_payload("work", thread_key=tk, state="running")
-    v1 = c1["body"]["elements"][-1]["actions"][0]["value"]
-    v2 = c2["body"]["elements"][-1]["actions"][0]["value"]
+    v1 = c1["body"]["elements"][-1]["columns"][0]["elements"][0]["behaviors"][
+        0
+    ]["value"]
+    v2 = c2["body"]["elements"][-1]["columns"][0]["elements"][0]["behaviors"][
+        0
+    ]["value"]
     assert v1["action_id"] and v1["action_id"] != v2["action_id"]
 
     # Legacy callbacks without action_id/event_id must not use card mid.
