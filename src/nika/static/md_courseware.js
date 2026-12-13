@@ -27,7 +27,7 @@ function ensureKatexCss(doc) {
   head.appendChild(link);
 }
 
-export function loadKaTeX(doc = globalThis.document) {
+function loadKaTeX(doc = globalThis.document) {
   if (!katexPromise) {
     katexPromise = import(KATEX_MODULE_URL)
       .then((mod) => {
@@ -42,9 +42,23 @@ export function loadKaTeX(doc = globalThis.document) {
   return katexPromise;
 }
 
-export function loadMermaid(doc = globalThis.document) {
+function initOfflineMermaid(m) {
+  m.initialize({
+    startOnLoad: false,
+    securityLevel: 'strict',
+    // Render node and edge labels as native SVG <text>/<tspan> instead of
+    // <foreignObject> HTML so labels survive strict SVG sanitization.
+    htmlLabels: false,
+    flowchart: { htmlLabels: false },
+    suppressErrorRendering: true,
+    theme: 'neutral',
+  });
+  return m;
+}
+
+function loadMermaid(doc = globalThis.document) {
   if (globalThis.mermaid && typeof globalThis.mermaid.render === 'function') {
-    return Promise.resolve(globalThis.mermaid);
+    return Promise.resolve(initOfflineMermaid(globalThis.mermaid));
   }
   if (!mermaidPromise) {
     mermaidPromise = new Promise((resolve, reject) => {
@@ -68,13 +82,7 @@ export function loadMermaid(doc = globalThis.document) {
           reject(new Error('Mermaid bundle unavailable'));
           return;
         }
-        m.initialize({
-          startOnLoad: false,
-          securityLevel: 'strict',
-          suppressErrorRendering: true,
-          theme: 'neutral',
-        });
-        resolve(m);
+        resolve(initOfflineMermaid(m));
       };
       script.onerror = () => {
         cleanup();
@@ -413,6 +421,44 @@ export async function hydrateMermaidBlocks(container, opts = {}) {
       return renderMermaidDiagram(host, b.code, { ...opts, doc: d });
     }),
   );
+}
+
+function findElementById(root, id) {
+  if (!root || !id) {
+    return null;
+  }
+  const stack = Array.from(root.children || []);
+  while (stack.length) {
+    const el = stack.pop();
+    if (el.getAttribute?.('id') === id || el.id === id) {
+      return el;
+    }
+    if (el.children?.length) {
+      stack.push(...el.children);
+    }
+  }
+  return null;
+}
+
+export function resolveHeadingAnchor(container, href) {
+  const raw = String(href || '');
+  if (!raw.startsWith('#') || raw.length < 2 || !container) {
+    return null;
+  }
+  let id = raw.slice(1);
+  try {
+    id = decodeURIComponent(id);
+  } catch {
+    // Keep the raw fragment if percent-encoding is malformed.
+  }
+  const candidates = id.startsWith('md-') ? [id] : [id, 'md-' + id];
+  for (const cand of candidates) {
+    const hit = findElementById(container, cand);
+    if (hit) {
+      return hit;
+    }
+  }
+  return null;
 }
 
 export function buildHeadingToc(container, { doc } = {}) {

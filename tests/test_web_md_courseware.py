@@ -6,6 +6,7 @@ import asyncio
 import subprocess
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 import pytest
 from support import STATIC_URI as _STATIC
@@ -27,7 +28,9 @@ def test_plain_note_renders_without_toc_or_rich_assets() -> None:
         "await drawer.preview.openPath('notes/plain.md');\n"
         "let mdBoxEl = null; const findMd = (e) => { if (String(e.className || '').includes('ap-md')) mdBoxEl = e; (e.children || []).forEach(findMd); }; findMd(root);\n"
         "const h1 = fakeDoc.createElement('h1'); h1.textContent = '标题'; mdBoxEl.appendChild(h1);\n"
-        "drawer.preview._tocCount = (await import('" + _STATIC + "md_courseware.js')).buildHeadingToc(mdBoxEl, { doc: fakeDoc }).headings.length;\n"
+        "drawer.preview._tocCount = (await import('"
+        + _STATIC
+        + "md_courseware.js')).buildHeadingToc(mdBoxEl, { doc: fakeDoc }).headings.length;\n"
         "drawer.preview._renderToolbar();\n"
         "const mdBox = root.textContent;\n"
         "const seg = extractMathSegments('价格 $100 与 `$x$`，以及 $a+b$。');\n"
@@ -103,7 +106,8 @@ def test_mermaid_blocks_sanitized_and_errors_reported() -> None:
     )
     assert out["hasCodeLang"] is True
     first, bad = out["rendered"]
-    # Without a DOM sanitizer (Node), raw SVG is refused explicitly rather than injected.
+    # Without a DOM sanitizer (Node), raw SVG is refused explicitly
+    # rather than injected.
     if first["cls"] == "md-mermaid":
         assert "<svg" in first["html"]
         assert "<script" not in first["html"]
@@ -115,14 +119,16 @@ def test_mermaid_blocks_sanitized_and_errors_reported() -> None:
     assert "not a valid diagram" in bad["text"]
 
 
-def test_courseware_toc_navigation_and_relative_svg_with_missing_resource() -> None:
+def test_courseware_toc_navigation_and_relative_svg_with_missing_resource() -> (
+    None
+):
     out = _run_node(
         f"import {{ WorkspaceDrawerController }} from '{_STATIC}workspace_drawer.js';\n"
         "const md = [\n"
         "  '# 第一章 绪论', '', '![示意图](./figs/flow.svg)', '', '![缺图](./figs/missing.svg)', '',\n"
         "  '![外链](https://evil.example/x.svg)', '',\n"
         "  '## 1.1 背景', '', '内容', '', '### 1.1.1 细节', '', '#### 小结', '',\n"
-        "  '# 第二章 方法', '', '[跳到背景](#md-11-背景)',\n"
+        "  '# 第二章 方法', '', '[跳到背景](#11-背景)',\n"
         "].join('\\n');\n"
         "const api = {\n"
         "  threadKey: 'web:t1', setThread() {}, invalidate() {},\n"
@@ -137,7 +143,9 @@ def test_courseware_toc_navigation_and_relative_svg_with_missing_resource() -> N
         "for (const [tag, txt] of [['h1','第一章 绪论'],['h2','1.1 背景'],['h3','1.1.1 细节'],['h4','小结'],['h1','第二章 方法']]) { const h = fakeDoc.createElement(tag); h.textContent = txt; mdBoxEl.appendChild(h); }\n"
         "for (const src of ['./figs/flow.svg', './figs/missing.svg', 'https://evil.example/x.svg']) { const im = fakeDoc.createElement('img'); im.removeAttribute = (k) => { delete im.attrs[k]; delete im[k]; }; im.setAttribute('src', src); mdBoxEl.appendChild(im); }\n"
         "drawer.preview._hardenMarkdown(mdBoxEl);\n"
-        "const tocBuilt = (await import('" + _STATIC + "md_courseware.js')).buildHeadingToc(mdBoxEl, { doc: fakeDoc });\n"
+        "const tocBuilt = (await import('"
+        + _STATIC
+        + "md_courseware.js')).buildHeadingToc(mdBoxEl, { doc: fakeDoc });\n"
         "drawer.preview._tocCount = tocBuilt.headings.length;\n"
         "root.appendChild(tocBuilt.nav);\n"
         "drawer.preview._renderToolbar();\n"
@@ -155,8 +163,23 @@ def test_courseware_toc_navigation_and_relative_svg_with_missing_resource() -> N
         "// Fire error on the missing local SVG.\n"
         "const missing = imgs.find((i) => (i.getAttribute('src') || '').includes('missing.svg'));\n"
         "missing?.listeners?.error?.();\n"
+        "const { resolveHeadingAnchor } = await import('"
+        + _STATIC
+        + "md_courseware.js');\n"
+        "const anchorTarget = resolveHeadingAnchor(drawer.preview.stage, '#11-背景');\n"
+        "const encodedTarget = resolveHeadingAnchor(drawer.preview.stage, '#%E7%AC%AC%E4%BA%8C%E7%AB%A0-%E6%96%B9%E6%B3%95');\n"
+        "const missingAnchor = resolveHeadingAnchor(drawer.preview.stage, '#不存在');\n"
+        "let scrolledTo = '';\n"
+        "if (anchorTarget) anchorTarget.scrollIntoView = () => { scrolledTo = anchorTarget.getAttribute('id'); };\n"
+        "const link = fakeDoc.createElement('a'); link.setAttribute('href', '#11-背景'); mdBoxEl.appendChild(link);\n"
+        "root.listeners.click({ target: link, preventDefault() {} });\n"
         "process.stdout.write(JSON.stringify({\n"
         "  tocHidden, tocLabel, tocOpen, tocItems,\n"
+        "  anchorId: anchorTarget?.getAttribute('id') || '',\n"
+        "  encodedId: encodedTarget?.getAttribute('id') || '',\n"
+        "  missingAnchor: missingAnchor === null,\n"
+        "  scrolledTo,\n"
+        "  activeToc: tocItems.map((_, idx) => idx),\n"
         "  imgSrcs: imgs.map((i) => i.getAttribute('src') || i.textContent),\n"
         "  missingNote: root.textContent.includes('图片缺失或无法读取：course/figs/missing.svg'),\n  extImgTags: imgs.filter((i) => i.tagName === 'IMG' && String(i.getAttribute('src') || '').startsWith('http')).length,\n"
         "}));"
@@ -177,6 +200,34 @@ def test_courseware_toc_navigation_and_relative_svg_with_missing_resource() -> N
     assert any("外链图片已拦截" in s for s in srcs)
     assert out["extImgTags"] == 0
     assert out["missingNote"] is True
+    assert out["anchorId"] == "md-11-背景"
+    assert out["encodedId"] == "md-第二章-方法"
+    assert out["missingAnchor"] is True
+    assert out["scrolledTo"] == "md-11-背景"
+
+
+def test_mermaid_strict_svg_text_config_and_foreign_object_stripping() -> None:
+    out = _run_node(
+        f"import {{ renderMermaidDiagram, sanitizeMermaidSvg }} from '{_STATIC}md_courseware.js';\n"
+        "let cfg = null;\n"
+        "globalThis.mermaid = { initialize(c) { cfg = c; }, async render() { return { svg: '<svg><text>中文</text></svg>' }; } };\n"
+        "const host = fakeDoc.createElement('div');\n"
+        "await renderMermaidDiagram(host, 'graph TD; A-->B', { doc: fakeDoc });\n"
+        'const dirty = \'<svg xmlns="http://www.w3.org/2000/svg"><g class="node"><rect width="80" height="30"/><foreignObject><div>中文节点</div></foreignObject><text x="4" y="15">中文节点</text></g><g class="edgeLabel"><text>边标签</text></g><script>alert(1)</script></svg>\';\n'
+        "const clean = sanitizeMermaidSvg(dirty);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  securityLevel: cfg.securityLevel,\n"
+        "  htmlLabels: cfg.htmlLabels,\n"
+        "  flowHtmlLabels: cfg.flowchart?.htmlLabels,\n"
+        "  clean,\n"
+        "}));"
+    )
+    assert out["securityLevel"] == "strict"
+    assert out["htmlLabels"] is False
+    assert out["flowHtmlLabels"] is False
+    # Node fallback refuses raw SVG without DOM sanitizer rather than
+    # injecting it.
+    assert out["clean"] == ""
 
 
 def _find_chrome() -> str:
@@ -193,11 +244,50 @@ def _find_chrome() -> str:
     return ""
 
 
+async def _launch_chrome_page_ws(
+    profile: Path,
+) -> tuple[subprocess.Popen[bytes], str]:
+    import httpx
+
+    proc = await asyncio.to_thread(
+        subprocess.Popen,
+        [
+            _find_chrome(),
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--remote-debugging-port=0",
+            "--user-data-dir=" + str(profile),
+            "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    ws_url = ""
+    ver_file = profile / "DevToolsActivePort"
+    for _ in range(100):
+        if ver_file.exists():
+            lines = ver_file.read_text().splitlines()
+            if len(lines) >= 2:
+                ws_url = f"ws://127.0.0.1:{lines[0]}{lines[1]}"
+                break
+        await asyncio.sleep(0.05)
+    assert ws_url, "Chrome DevTools port not ready"
+    port_line = ws_url.split("127.0.0.1:", 1)[1].split("/", 1)[0]
+    async with httpx.AsyncClient() as hc:
+        tabs = (await hc.get(f"http://127.0.0.1:{port_line}/json/list")).json()
+    page_ws = next(
+        t["webSocketDebuggerUrl"] for t in tabs if t.get("type") == "page"
+    )
+    return proc, str(page_ws)
+
+
 @pytest.mark.skipif(not _find_chrome(), reason="Chrome/Chromium not installed")
-async def test_real_browser_offline_math_mermaid_toc_and_svg(tmp_path: Path) -> None:
+async def test_real_browser_offline_math_mermaid_toc_and_svg(
+    tmp_path: Path,
+) -> None:
     """End-to-end in real Chromium: offline KaTeX, Mermaid, H1-H4 TOC, relative SVG."""
-    import os
-    import signal
     import socket
 
     import uvicorn
@@ -230,8 +320,12 @@ async def test_real_browser_offline_math_mermaid_toc_and_svg(tmp_path: Path) -> 
             "![外链](https://evil.example/x.svg)",
             "",
             "```mermaid",
-            "graph TD; Start-->Done",
+            'graph TD; Start["第一章 绪论"] -->|"推导 公式"| Done["实验 结论"]',
             "```",
+            "",
+            "[跳到背景](#11-背景)",
+            "",
+            *["补充段落，撑起滚动距离。"] * 30,
             "",
             "## 1.1 背景",
             "",
@@ -245,7 +339,10 @@ async def test_real_browser_offline_math_mermaid_toc_and_svg(tmp_path: Path) -> 
         ]
     )
     (course / "ch1.md").write_text(md, encoding="utf-8")
-    (course / "flow.mmd").write_text("graph LR; A-->B\n", encoding="utf-8")
+    (course / "flow.mmd").write_text(
+        'graph LR; A["准备 课件"] -->|"重点 复习"| B["掌握 考点"]\n',
+        encoding="utf-8",
+    )
 
     auth = SingleUserAuth.from_plaintext("pw")
     ledger = NikaLedger(tmp_path / "md.db")
@@ -265,74 +362,34 @@ async def test_real_browser_offline_math_mermaid_toc_and_svg(tmp_path: Path) -> 
         uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     )
     serve_task = asyncio.create_task(server.serve())
-    profile = tmp_path / "chrome-profile"
-    proc = await asyncio.to_thread(
-        subprocess.Popen,
-        [
-            _find_chrome(),
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--remote-debugging-port=0",
-            "--user-data-dir=" + str(profile),
-            "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
+    proc, page_ws_url = await _launch_chrome_page_ws(
+        tmp_path / "chrome-profile"
     )
-    ws_url = ""
     try:
-        ver_file = profile / "DevToolsActivePort"
-        for _ in range(100):
-            if ver_file.exists():
-                lines = ver_file.read_text().splitlines()
-                if len(lines) >= 2:
-                    ws_url = f"ws://127.0.0.1:{lines[0]}{lines[1]}"
-                    break
-            await asyncio.sleep(0.05)
-        assert ws_url, "Chrome DevTools port not ready"
-        for _ in range(100):
-            if server.started:
-                break
-            await asyncio.sleep(0.05)
-        import httpx
-
-        port_line = ws_url.split("127.0.0.1:", 1)[1].split("/", 1)[0]
-        async with httpx.AsyncClient() as hc:
-            tabs = (await hc.get(f"http://127.0.0.1:{port_line}/json/list")).json()
-        page_ws_url = next(t["webSocketDebuggerUrl"] for t in tabs if t.get("type") == "page")
-        async with websockets.connect(page_ws_url, max_size=32 * 1024 * 1024) as ws:
+        await _wait_uvicorn(server)
+        async with websockets.connect(
+            page_ws_url, max_size=32 * 1024 * 1024
+        ) as ws:
             cdp = _CdpClient(ws)
-
-            async def page_eval(expr: str) -> object:
-                res = await cdp.cmd(
-                    "Runtime.evaluate",
-                    {"expression": expr, "returnByValue": True, "awaitPromise": True},
-                )
-                if "exceptionDetails" in res:
-                    raise AssertionError(f"Browser JS error: {res['exceptionDetails']}")
-                return res.get("result", {}).get("value")
-
-            # Login to obtain session cookie, then open app shell.
             await cdp.cmd("Page.enable")
-            await cdp.cmd("Page.navigate", {"url": f"http://127.0.0.1:{port}/#web%3Amd"})
-            for _ in range(100):
-                ready = await page_eval("document.readyState")
-                if ready == "complete":
-                    break
-                await asyncio.sleep(0.05)
-            login = await page_eval(
-                "(async () => { const r = await fetch('/auth/login', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({password:'pw'}) }); return r.status; })()"
+            await cdp.cmd(
+                "Page.navigate", {"url": f"http://127.0.0.1:{port}/#web%3Amd"}
+            )
+            await cdp.wait_for("document.readyState === 'complete'")
+            login = await cdp.eval(
+                "(async () => { const r = await fetch('/auth/login', {"
+                " method: 'POST', headers: {'Content-Type':'application/json'},"
+                " body: JSON.stringify({password:'pw'}) }); return r.status; })()"
             )
             assert login == 200
             await cdp.cmd("Page.reload")
-            await asyncio.sleep(0.5)
-            result = await page_eval(
+            await cdp.wait_for("document.readyState === 'complete'")
+            result = await cdp.eval(
                 """(async () => {
                   const { ArtifactPreviewController } = await import('/static/artifact_preview.js');
                   const { WorkspaceApiClient } = await import('/static/workspace_api.js');
                   const host = document.createElement('div');
+                  host.style.cssText = 'position:fixed;left:0;top:0;width:860px;height:420px;z-index:99999;background:#fff;display:flex;flex-direction:column;';
                   document.body.appendChild(host);
                   const api = new WorkspaceApiClient(window.fetch.bind(window));
                   api.setThread('web:md');
@@ -347,14 +404,42 @@ async def test_real_browser_offline_math_mermaid_toc_and_svg(tmp_path: Path) -> 
                     if (host.querySelector('.md-mermaid svg') && host.querySelector('.md-math .katex')) break;
                     await new Promise((r) => setTimeout(r, 100));
                   }
+                  const loadedMain = await document.fonts.load('16px KaTeX_Main');
+                  const loadedMath = await document.fonts.load('16px KaTeX_Math');
                   await new Promise((r) => setTimeout(r, 200));
+                  const fontUrls = performance.getEntriesByType('resource')
+                    .map((e) => e.name)
+                    .filter((u) => u.includes('/static/vendor/fonts/KaTeX_'));
                   const katexCount = host.querySelectorAll('.katex').length;
+                  const svgTextInfo = (rootSel) => Array.from(host.querySelectorAll(rootSel + ' text')).map((t) => {
+                    const r = t.getBoundingClientRect();
+                    const cs = getComputedStyle(t);
+                    return { text: t.textContent || '', w: r.width, h: r.height, vis: cs.visibility, opacity: Number(cs.opacity || '1') };
+                  });
                   const mmdSvg = Boolean(host.querySelector('.md-mermaid svg'));
                   const mmdScripts = host.querySelectorAll('.md-mermaid script, .md-mermaid foreignObject').length;
+                  const mdTexts = svgTextInfo('.md-mermaid svg');
                   const tocCount = host.querySelectorAll('.ap-toc-item').length;
                   const tocHidden = pv.tocBtn.classList.contains('hidden');
                   pv.tocBtn.click();
                   const tocOpen = Boolean(host.querySelector('.ap-md-layout.toc-open'));
+                  const anchorLink = host.querySelector('.ap-md a[href="#11-背景"]');
+                  const bgHeading = host.querySelector('[id="md-11-背景"]');
+                  anchorLink?.click();
+                  for (let i = 0; i < 40; i++) {
+                    await new Promise((r) => setTimeout(r, 50));
+                    const hr = bgHeading?.getBoundingClientRect();
+                    const sr = pv.stage.getBoundingClientRect();
+                    if (pv.stage.scrollTop > 100 && hr && hr.top >= sr.top - 8 && hr.bottom <= sr.bottom + 8) break;
+                  }
+                  const stageRect = pv.stage.getBoundingClientRect();
+                  const headRect = bgHeading?.getBoundingClientRect();
+                  const anchorReached = Boolean(
+                    bgHeading && headRect && pv.stage.scrollTop > 100
+                    && headRect.top >= stageRect.top - 8
+                    && headRect.bottom <= stageRect.bottom + 8
+                  );
+                  const anchorTocActive = Boolean(host.querySelector('.ap-toc-item.active[data-toc-target="md-11-背景"]'));
                   const imgs = Array.from(host.querySelectorAll('img'));
                   const flowImg = imgs.find((i) => i.src.includes('flow.svg'));
                   const extBlocked = host.querySelectorAll('[data-ap-ext-load]').length;
@@ -367,9 +452,16 @@ async def test_real_browser_offline_math_mermaid_toc_and_svg(tmp_path: Path) -> 
                     await new Promise((r) => setTimeout(r, 50));
                   }
                   const mmdFileSvg = Boolean(host.querySelector('.md-mermaid svg'));
+                  const mmdFileTexts = svgTextInfo('.md-mermaid svg');
+                  const mmdFileForeign = host.querySelectorAll('.md-mermaid foreignObject, .md-mermaid script').length;
                   return {
-                    katexCount, katexCssLoaded, mmdSvg, mmdScripts, mmdFileSvg,
-                    tocCount, tocHidden, tocOpen,
+                    katexCount, katexCssLoaded, mmdSvg, mmdScripts, mmdFileSvg, mmdFileForeign,
+                    mdTexts, mmdFileTexts,
+                    mainFontLoaded: loadedMain.length > 0 && document.fonts.check('16px KaTeX_Main'),
+                    mathFontLoaded: loadedMath.length > 0 && document.fonts.check('16px KaTeX_Math'),
+                    fontUrls,
+                    tocCount, tocHidden, tocOpen, anchorReached, anchorTocActive,
+                    anchorDebug: { hasLink: Boolean(anchorLink), hasHeading: Boolean(bgHeading), scrollTop: pv.stage.scrollTop, stageH: stageRect.height, headTop: headRect?.top, stageTop: stageRect.top, headBottom: headRect?.bottom, stageBottom: stageRect.bottom },
                     flowLoaded: Boolean(flowImg && flowImg.complete && flowImg.naturalWidth > 0),
                     flowSrc: flowImg ? flowImg.getAttribute('src') : '',
                     extBlocked, missingNote, mathErr,
@@ -378,24 +470,297 @@ async def test_real_browser_offline_math_mermaid_toc_and_svg(tmp_path: Path) -> 
                 })()"""
             )
             assert isinstance(result, dict), result
-            assert result["katexCount"] >= 2, result
-            assert result["katexCssLoaded"] is True, result
-            assert result["mmdSvg"] is True, result
-            assert result["mmdFileSvg"] is True, result
-            assert result["mmdScripts"] == 0, result
-            assert result["tocCount"] == 5, result
-            assert result["tocHidden"] is False, result
-            assert result["tocOpen"] is True, result
-            assert result["flowLoaded"] is True, result
-            assert "figs%2Fflow.svg" in str(result["flowSrc"]), result
-            assert result["extBlocked"] == 1, result
-            assert result["missingNote"] is True, result
-            assert result["mathErr"] is True, result
-            assert result["externalScripts"] == [], result
+            _assert_courseware_probe(result)
     finally:
         server.should_exit = True
-        with suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=5)
+        _kill_proc_tree(proc)
         await asyncio.wait_for(serve_task, timeout=5)
         await ledger.close()
+
+
+async def _wait_uvicorn(server: object) -> None:
+    for _ in range(100):
+        if getattr(server, "started", False):
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("uvicorn did not start")
+
+
+def _visible_svg_texts(items: list[dict[str, object]]) -> str:
+    return "".join(
+        str(t["text"])
+        for t in items
+        if float(str(t["w"])) > 0
+        and float(str(t["h"])) > 0
+        and t["vis"] == "visible"
+        and float(str(t["opacity"])) > 0
+    )
+
+
+def _assert_courseware_probe(result: dict[str, Any]) -> None:
+    assert result["katexCount"] >= 2, result
+    assert result["katexCssLoaded"] is True, result
+    assert result["mmdSvg"] is True, result
+    assert result["mmdFileSvg"] is True, result
+    assert result["mmdScripts"] == 0, result
+    assert result["mmdFileForeign"] == 0, result
+    visible_md = _visible_svg_texts(result["mdTexts"])
+    for expected in ("第一章", "绪论", "推导", "公式", "实验", "结论"):
+        assert expected in visible_md, (expected, result["mdTexts"])
+    visible_file = _visible_svg_texts(result["mmdFileTexts"])
+    for expected in ("准备", "课件", "重点", "复习", "掌握", "考点"):
+        assert expected in visible_file, (expected, result["mmdFileTexts"])
+    assert result["mainFontLoaded"] is True, result
+    assert result["mathFontLoaded"] is True, result
+    assert any(str(u).endswith(".woff2") for u in result["fontUrls"]), result[
+        "fontUrls"
+    ]
+    assert result["anchorReached"] is True, result
+    assert result["anchorTocActive"] is True, result
+    assert result["tocCount"] == 5, result
+    assert result["tocHidden"] is False, result
+    assert result["tocOpen"] is True, result
+    assert result["flowLoaded"] is True, result
+    assert "figs%2Fflow.svg" in str(result["flowSrc"]), result
+    assert result["extBlocked"] == 1, result
+    assert result["missingNote"] is True, result
+    assert result["mathErr"] is True, result
+    assert result["externalScripts"] == [], result
+
+
+def _find_uv() -> str:
+    import shutil
+
+    return shutil.which("uv") or (
+        "/Users/user/.local/bin/uv"
+        if Path("/Users/user/.local/bin/uv").exists()
+        else ""
+    )
+
+
+_WHEEL_SERVER_SNIPPET = """
+import json, sys
+from pathlib import Path
+import uvicorn
+from starlette.applications import Starlette
+from starlette.routing import Mount
+import nika.web_ui as web_ui
+
+site = Path(sys.argv[1]).resolve()
+static_dir = Path(web_ui.__file__).resolve().parent / "static"
+assert str(static_dir).startswith(str(site)), f"not serving installed wheel: {static_dir}"
+css = (static_dir / "vendor" / "katex.min.css").read_text(encoding="utf-8")
+assert "fonts/KaTeX_Main-Regular.woff2" in css
+assert (static_dir / "vendor" / "fonts" / "KaTeX_Main-Regular.woff2").read_bytes()[:4] == b"wOF2"
+lic = (static_dir / "vendor" / "LICENSE-katex.txt").read_text(encoding="utf-8")
+assert "MIT License" in lic and "Khan Academy" in lic
+
+app = Starlette(routes=[Mount("/static", app=web_ui.create_static_app())])
+cfg = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+server = uvicorn.Server(cfg)
+
+async def main():
+    import asyncio
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.02)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    Path(sys.argv[2]).write_text(json.dumps({"port": port, "static": str(static_dir)}))
+    await task
+
+import asyncio
+asyncio.run(main())
+"""
+
+
+def _build_and_verify_wheel(tmp_path: Path) -> tuple[Path, Path]:
+    import re
+    import sys
+    import zipfile
+
+    repo = Path(__file__).resolve().parents[1]
+    dist = tmp_path / "dist"
+    install_dir = tmp_path / "installed"
+    uv = _find_uv()
+    build = subprocess.run(
+        [
+            uv,
+            "build",
+            "--wheel",
+            "--offline",
+            "--out-dir",
+            str(dist),
+            str(repo),
+        ],
+        capture_output=True,
+        timeout=120,
+    )
+    assert build.returncode == 0, build.stderr.decode()
+    wheel = next(dist.glob("nika-*.whl"))
+
+    css = (repo / "src/nika/static/vendor/katex.min.css").read_text(
+        encoding="utf-8"
+    )
+    font_refs = sorted(set(re.findall(r"url\((fonts/[A-Za-z0-9_.-]+)\)", css)))
+    assert len(font_refs) == 60
+    with zipfile.ZipFile(wheel) as zf:
+        names = set(zf.namelist())
+        for rel in font_refs:
+            entry = "nika/static/vendor/" + rel
+            assert entry in names, entry
+            assert len(zf.read(entry)) > 100
+        for lic in ("katex", "mermaid", "dompurify", "highlightjs", "marked"):
+            entry = f"nika/static/vendor/LICENSE-{lic}.txt"
+            assert entry in names, entry
+            assert len(zf.read(entry)) > 200
+        katex_lic = zf.read("nika/static/vendor/LICENSE-katex.txt").decode(
+            "utf-8"
+        )
+        assert "MIT License" in katex_lic and "Khan Academy" in katex_lic
+
+    install = subprocess.run(
+        [
+            uv,
+            "pip",
+            "install",
+            "--offline",
+            "--no-deps",
+            "--python",
+            sys.executable,
+            "--target",
+            str(install_dir),
+            str(wheel),
+        ],
+        capture_output=True,
+        timeout=120,
+    )
+    assert install.returncode == 0, install.stderr.decode()
+    assert (
+        install_dir / "nika/static/vendor/fonts/KaTeX_Main-Regular.woff2"
+    ).is_file()
+    assert (install_dir / "nika/static/vendor/LICENSE-katex.txt").is_file()
+    return repo, install_dir
+
+
+async def _start_installed_static_server(
+    tmp_path: Path, install_dir: Path
+) -> tuple[subprocess.Popen[bytes], str]:
+    import json
+    import os
+    import sys
+
+    ready_file = tmp_path / "wheel-server.json"
+    env = dict(os.environ)
+    # Installed wheel first; keep existing site-packages only for ASGI deps.
+    env["PYTHONPATH"] = os.pathsep.join([str(install_dir), *sys.path[1:]])
+    srv = await asyncio.to_thread(
+        subprocess.Popen,
+        [
+            sys.executable,
+            "-c",
+            _WHEEL_SERVER_SNIPPET,
+            str(install_dir),
+            str(ready_file),
+        ],
+        cwd=str(tmp_path),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    for _ in range(150):
+        if ready_file.exists():
+            info = json.loads(ready_file.read_text())
+            assert info["static"].startswith(str(install_dir))
+            return srv, f"http://127.0.0.1:{info['port']}"
+        if srv.poll() is not None:
+            err = srv.stderr.read().decode() if srv.stderr else "server exited"
+            raise AssertionError(err)
+        await asyncio.sleep(0.05)
+    _kill_proc_tree(srv)
+    raise AssertionError("installed-wheel static server did not start")
+
+
+async def _assert_browser_loads_installed_fonts(
+    tmp_path: Path, base: str
+) -> None:
+    import websockets
+    from test_dashboard import _CdpClient
+
+    proc, page_ws = await _launch_chrome_page_ws(
+        tmp_path / "chrome-wheel-profile"
+    )
+    try:
+        async with websockets.connect(page_ws, max_size=16 * 1024 * 1024) as ws:
+            cdp = _CdpClient(ws)
+            await cdp.cmd("Page.enable")
+            await cdp.cmd(
+                "Page.navigate",
+                {"url": f"{base}/static/vendor/LICENSE-katex.txt"},
+            )
+            await cdp.wait_for("document.readyState === 'complete'")
+            result = await cdp.eval(
+                """(async () => {
+                  const link = document.createElement('link');
+                  link.rel = 'stylesheet';
+                  link.href = '/static/vendor/katex.min.css';
+                  document.head.appendChild(link);
+                  await new Promise((r) => { link.onload = r; link.onerror = r; });
+                  const main = await document.fonts.load('16px KaTeX_Main');
+                  const math = await document.fonts.load('16px KaTeX_Math');
+                  const licText = document.body.textContent || '';
+                  return {
+                    mainLoaded: main.length > 0 && document.fonts.check('16px KaTeX_Main'),
+                    mathLoaded: math.length > 0 && document.fonts.check('16px KaTeX_Math'),
+                    licHasMit: licText.includes('MIT License'),
+                  };
+                })()"""
+            )
+            assert result["mainLoaded"] is True, result
+            assert result["mathLoaded"] is True, result
+            assert result["licHasMit"] is True, result
+    finally:
+        _kill_proc_tree(proc)
+
+
+def _kill_proc_tree(proc: subprocess.Popen[bytes] | None) -> None:
+    import os
+    import signal
+
+    if proc is None:
+        return
+    with suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait(timeout=5)
+
+
+@pytest.mark.skipif(
+    not _find_chrome() or not _find_uv(),
+    reason="uv and headless Chrome required for offline wheel check",
+)
+async def test_wheel_bundles_katex_fonts_and_licenses_and_loads_offline(
+    tmp_path: Path,
+) -> None:
+    """Build wheel offline, install into isolated target, verify fonts/licenses load."""
+    import shutil
+
+    import httpx
+
+    repo, install_dir = await asyncio.to_thread(
+        _build_and_verify_wheel, tmp_path
+    )
+    srv, base = await _start_installed_static_server(tmp_path, install_dir)
+    try:
+        async with httpx.AsyncClient() as hc:
+            for fname in (
+                "KaTeX_Main-Regular.woff2",
+                "KaTeX_Math-Italic.woff2",
+            ):
+                resp = await hc.get(f"{base}/static/vendor/fonts/{fname}")
+                assert resp.status_code == 200
+                assert resp.content[:4] == b"wOF2"
+        await _assert_browser_loads_installed_fonts(tmp_path, base)
+    finally:
+        _kill_proc_tree(srv)
+        shutil.rmtree(repo / "build", ignore_errors=True)
+        shutil.rmtree(repo / "src/nika.egg-info", ignore_errors=True)
