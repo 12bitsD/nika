@@ -4970,10 +4970,15 @@ class NikaLedger:
     ) -> TaskRecord | None:
         """Atomically claim single-flight lease and enqueue a watch turn."""
         return await self._run_write(
-            lambda conn: watch_store.try_wake_watch(conn, watch_id, reason, ingest_prompt, lease_seconds=lease_seconds, reply_target=reply_target,
-                insert_task=self._insert_task_locked,
-                resident_session_id=self._resident_session_id_locked,
-                bind_active_thread=self._bind_active_thread_locked,)
+            lambda conn: watch_store.try_wake_watch(
+                conn,
+                watch_id,
+                reason,
+                ingest_prompt,
+                lease_seconds=lease_seconds,
+                reply_target=reply_target,
+                task_writer=self,
+            )
         )
 
     async def rollback_watch_wake(
