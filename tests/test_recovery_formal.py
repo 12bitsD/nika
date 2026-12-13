@@ -16,55 +16,48 @@ from nika.contracts import (
 )
 from nika.db import NikaLedger
 from nika.ledger_records import ChildTaskSpec
+from nika.outbox_policy import MAX_OUTBOX_ATTEMPTS
 
 S = TypeVar("S")
 MAX_FAILURES = MAX_ASYNC_WAKE_RETRIES + 1
-MAX_CRASHES = 2
-MAX_OUTBOX_TICKS = 4
 
 
 @dataclass(frozen=True)
 class _WakeState:
-    wake: str  # none|queued|running|interrupted|failed|done
+    wake: str  # none|queued|running|failed|done
     reply_marked: bool
     retries: int = 0
     daemon_up: bool = True
     stopped: bool = False
     exhausted_logged: bool = False
-    crashes: int = 0
     requeues: int = 0
 
 
-@dataclass(frozen=True)
-class _OutboxState:
-    row: str  # pending|sent
-    pump: bool = False
-    network_ok: bool = False
-    sends: int = 0
-    dry_ticks: int = 0
-    recovered: bool = False
-
-
 def _unwoken(st: _WakeState) -> bool:
-    if st.reply_marked or st.stopped:
+    if st.reply_marked or st.stopped or st.retries > MAX_ASYNC_WAKE_RETRIES:
         return False
-    return st.wake in ("none", "interrupted", "failed")
+    return st.wake in ("none", "failed")
 
 
-def _restart_wake(st: _WakeState) -> _WakeState:
-    nxt = replace(st, daemon_up=True)
-    if not _unwoken(nxt):
-        return nxt
-    if nxt.wake == "failed" and nxt.retries > MAX_ASYNC_WAKE_RETRIES:
-        return nxt
+def _wake_nonterminal_failure(st: _WakeState) -> _WakeState:
+    """Shared FAILED / consecutive-INTERRUPTED budget transition."""
+    retries = st.retries + 1
+    within_cap = retries <= MAX_ASYNC_WAKE_RETRIES
     return replace(
-        nxt,
+        st,
+        wake="failed",
+        retries=retries,
+        reply_marked=not within_cap,
+        exhausted_logged=not within_cap,
+    )
+
+
+def _requeue_wake(st: _WakeState) -> _WakeState:
+    return replace(
+        st,
         wake="queued",
         reply_marked=True,
-        requeues=min(
-            MAX_ASYNC_WAKE_RETRIES + 1,
-            nxt.requeues + int(nxt.wake == "failed"),
-        ),
+        requeues=st.requeues + int(st.wake == "failed"),
     )
 
 
@@ -72,72 +65,143 @@ def _wake_transitions(
     st: _WakeState,
 ) -> list[tuple[str, _WakeState]]:
     out: list[tuple[str, _WakeState]] = []
-    out.append(("restart_recover", _restart_wake(st)))
     if not st.daemon_up:
+        # Process boot settles any in-flight RUNNING wake (charging the same
+        # persistent budget) and runs the startup unwoken-children scan.
+        booted = (
+            _wake_nonterminal_failure(st) if st.wake == "running" else st
+        )
+        booted = replace(booted, daemon_up=True)
+        out.append(("restart_recover", booted))
+        if _unwoken(booted):
+            out.append(("startup_scan", _requeue_wake(booted)))
         return out
-    if st.wake == "none" and not st.reply_marked:
+
+    # Unconditional crash: NO artificial cap on how many times the process dies.
+    out.append(("crash", replace(st, daemon_up=False)))
+
+    # Live-process backoff pump: requeues FAILED wakes without any restart.
+    if st.wake == "failed" and _unwoken(st):
+        out.append(("live_wake_retry", _requeue_wake(st)))
+    if st.wake == "none" and _unwoken(st):
         out.append(
             ("watch_deliver", replace(st, wake="queued", reply_marked=True))
         )
     if st.wake == "queued":
         out.append(("wake_start", replace(st, wake="running")))
     if st.wake in ("queued", "running") and not st.stopped:
-        out.append(
-            ("user_stop", replace(st, wake="interrupted", stopped=True))
-        )
+        out.append(("user_stop", replace(st, wake="failed", stopped=True)))
     if st.wake == "running":
         out.append(("wake_succeed", replace(st, wake="done")))
-        retries = st.retries + 1
-        within_cap = retries <= MAX_ASYNC_WAKE_RETRIES
-        out.append(
-            (
-                "wake_fail",
-                replace(
-                    st,
-                    wake="failed",
-                    retries=retries,
-                    reply_marked=not within_cap,
-                    exhausted_logged=not within_cap,
-                ),
-            )
-        )
-    if st.crashes < MAX_CRASHES:
-        crashed = replace(st, daemon_up=False, crashes=st.crashes + 1)
-        if st.wake == "running":
-            crashed = replace(
-                crashed, wake="interrupted", reply_marked=False
-            )
-        out.append(("crash", crashed))
+        out.append(("wake_fail", _wake_nonterminal_failure(st)))
     return out
+
+
+@dataclass(frozen=True)
+class _OutboxState:
+    """One outbox intent retried by the backoff pump with/without dedup."""
+
+    row: str  # pending|sent|failed
+    dedup: bool  # whether remote transport deduplicates idempotency_key
+    remote_seen: bool = False  # remote has accepted this idempotency_key
+    remote_msgs: int = 0  # externally visible messages created remotely
+    attempts: int = 0
+    category: str = ""  # permanent|ambiguous|retryable
+    pump: bool = True
 
 
 def _outbox_transitions(
     st: _OutboxState,
 ) -> list[tuple[str, _OutboxState]]:
-    if not st.recovered:
-        # Startup drain hits 429; seeing pending rows kicks the retry pump.
-        return [("startup_recover", replace(st, pump=True, recovered=True))]
-    out: list[tuple[str, _OutboxState]] = [
+    if st.row != "pending":
+        return []
+    out: list[tuple[str, _OutboxState]] = []
+    attempts = st.attempts + 1
+
+    # 1) Permanent 4xx rejection: immediate diagnosable terminal failure.
+    out.append(
         (
-            "network_ok" if not st.network_ok else "network_429",
-            replace(st, network_ok=not st.network_ok, dry_ticks=0),
+            "remote_400",
+            replace(
+                st, row="failed", attempts=attempts, category="permanent", pump=False
+            ),
         )
-    ]
-    if st.pump and (st.network_ok or st.dry_ticks < MAX_OUTBOX_TICKS):
-        dry = 0 if st.network_ok else st.dry_ticks + 1
-        nxt = replace(st, dry_ticks=dry)
-        if st.row == "pending" and st.network_ok:
-            nxt = replace(nxt, row="sent", sends=st.sends + 1, pump=False)
-        out.append(("pump_tick", nxt))
+    )
+
+    # 2) Transient 429 before remote acceptance: bounded retry, no remote copy.
+    if attempts >= MAX_OUTBOX_ATTEMPTS:
+        out.append(
+            (
+                "remote_429",
+                replace(
+                    st, row="failed", attempts=attempts, category="retryable", pump=False
+                ),
+            )
+        )
+    else:
+        out.append(
+            ("remote_429", replace(st, attempts=attempts, category="retryable"))
+        )
+
+    # 3) Remote accepts and ack arrives (or dedup hit returns prior ack).
+    out.append(
+        (
+            "remote_ack",
+            replace(
+                st,
+                row="sent",
+                attempts=attempts,
+                remote_seen=True,
+                remote_msgs=st.remote_msgs + (0 if st.remote_seen and st.dedup else 1),
+                pump=False,
+            ),
+        )
+    )
+
+    # 4) Remote accepts but confirmation is lost (timeout / connection drop).
+    if not st.remote_seen:
+        after_accept = replace(st, remote_seen=True, remote_msgs=st.remote_msgs + 1)
+    else:
+        # Retry hits remote dedup (no duplicate) or re-sends without dedup.
+        after_accept = (
+            replace(st) if st.dedup else replace(st, remote_msgs=st.remote_msgs + 1)
+        )
+    if attempts >= MAX_OUTBOX_ATTEMPTS:
+        out.append(
+            (
+                "remote_lose_ack",
+                replace(
+                    after_accept,
+                    row="failed",
+                    attempts=attempts,
+                    category="ambiguous",
+                    pump=False,
+                ),
+            )
+        )
+    else:
+        out.append(
+            (
+                "remote_lose_ack",
+                replace(after_accept, attempts=attempts, category="ambiguous"),
+            )
+        )
     return out
 
 
 def _explore(
-    initial: S, step: Callable[[S], list[tuple[str, S]]]
+    initial: S,
+    step: Callable[[S], list[tuple[str, S]]],
+    *,
+    max_states: int = 20_000,
 ) -> dict[S, tuple[S | None, str]]:
     parents: dict[S, tuple[S | None, str]] = {initial: (None, "init")}
     queue: deque[S] = deque([initial])
     while queue:
+        if len(parents) > max_states:
+            raise AssertionError(
+                f"state space exceeded {max_states} states (unbounded)"
+            )
         cur = queue.popleft()
         for label, nxt in step(cur):
             if nxt not in parents:
@@ -179,11 +243,13 @@ def _check_wake_invariants(
     step: Callable[[_WakeState], list[tuple[str, _WakeState]]],
 ) -> None:
     edges = {s: [n for _, n in step(s)] for s in parents}
+    # Cooperative in-process liveness: no crash, restart, or LLM failure.
     coop = {
         s: [
             n
             for lbl, n in step(s)
-            if lbl not in ("wake_fail", "user_stop")
+            if lbl
+            in ("live_wake_retry", "watch_deliver", "wake_start", "wake_succeed")
         ]
         for s in parents
     }
@@ -203,7 +269,8 @@ def _check_wake_invariants(
             )
             assert revived is None, _trace(parents, revived)
         needs_wake = (
-            not st.stopped
+            st.daemon_up
+            and not st.stopped
             and st.retries <= MAX_ASYNC_WAKE_RETRIES
             and st.wake != "done"
         )
@@ -212,40 +279,47 @@ def _check_wake_invariants(
             assert done is not None, _trace(parents, st)
 
 
-def _sent_goal(s: _OutboxState) -> bool:
-    return s.row == "sent" and s.sends == 1 and not s.pump
-
-
 def _check_outbox_invariants(
     parents: dict[_OutboxState, tuple[_OutboxState | None, str]],
     step: Callable[[_OutboxState], list[tuple[str, _OutboxState]]],
 ) -> None:
-    edges = {s: [n for _, n in step(s)] for s in parents}
     for st in parents:
-        assert st.sends <= 1, _trace(parents, st)
-        if st.recovered and st.row == "pending":
-            assert st.pump, _trace(parents, st)
-            assert _reachable(st, edges, _sent_goal) is not None, _trace(
-                parents, st
-            )
-        if st.row == "sent":
-            assert st.sends == 1 and not st.pump, _trace(parents, st)
-            resent = _reachable(st, edges, lambda s: s.sends > 1)
-            assert resent is None, _trace(parents, resent)
+        assert st.attempts <= MAX_OUTBOX_ATTEMPTS, _trace(parents, st)
+        assert st.remote_msgs <= st.attempts, _trace(parents, st)
+        if st.category == "permanent":
+            assert st.row == "failed" and st.attempts >= 1, _trace(parents, st)
+        if st.row in ("sent", "failed"):
+            assert not st.pump, _trace(parents, st)
+            assert step(st) == [], _trace(parents, st)
+        if st.dedup:
+            assert st.remote_msgs <= 1, _trace(parents, st)
 
 
 def test_formal_async_wake_recovery_exhaustive() -> None:
     parents = _explore(
         _WakeState(wake="none", reply_marked=False), _wake_transitions
     )
-    assert len(parents) == 77
+    assert len(parents) == 32
     _check_wake_invariants(parents, _wake_transitions)
 
 
 def test_formal_outbox_startup_recovery_exhaustive() -> None:
-    parents = _explore(_OutboxState(row="pending"), _outbox_transitions)
-    assert len(parents) == 9
-    _check_outbox_invariants(parents, _outbox_transitions)
+    with_dedup = _explore(_OutboxState(row="pending", dedup=True), _outbox_transitions)
+    without_dedup = _explore(
+        _OutboxState(row="pending", dedup=False), _outbox_transitions
+    )
+    assert len(with_dedup) > 10 and len(without_dedup) > 10
+    _check_outbox_invariants(with_dedup, _outbox_transitions)
+    _check_outbox_invariants(without_dedup, _outbox_transitions)
+    # Honesty check: WITHOUT remote dedup, a lost ack followed by a retry CAN
+    # create 2 external messages; claiming external exactly-once is false.
+    edges = {s: [n for _, n in _outbox_transitions(s)] for s in without_dedup}
+    dup = _reachable(
+        _OutboxState(row="pending", dedup=False),
+        edges,
+        lambda s: s.remote_msgs > 1,
+    )
+    assert dup is not None
 
 
 def test_formal_wake_model_flags_uncapped_retry() -> None:
@@ -260,28 +334,32 @@ def test_formal_wake_model_flags_uncapped_retry() -> None:
             for lbl, n in _wake_transitions(st)
         ]
 
-    parents = _explore(_WakeState(wake="none", reply_marked=False), uncapped)
     try:
+        parents = _explore(
+            _WakeState(wake="none", reply_marked=False), uncapped
+        )
         _check_wake_invariants(parents, uncapped)
     except AssertionError as exc:
-        assert "restart_recover" in str(exc)
+        assert "unbounded" in str(exc) or "wake_fail" in str(exc)
     else:
         raise AssertionError("uncapped retry must fail model checking")
 
 
-def test_formal_outbox_model_flags_missing_retry_kick() -> None:
-    def no_kick(st: _OutboxState) -> list[tuple[str, _OutboxState]]:
-        if not st.recovered:
-            return [("startup_recover", replace(st, recovered=True))]
-        return _outbox_transitions(st)
+def test_formal_outbox_model_flags_unbounded_retry() -> None:
+    def uncapped(st: _OutboxState) -> list[tuple[str, _OutboxState]]:
+        if st.row != "pending":
+            return []
+        return [
+            ("remote_429", replace(st, attempts=st.attempts + 1)),
+        ]
 
-    parents = _explore(_OutboxState(row="pending"), no_kick)
     try:
-        _check_outbox_invariants(parents, no_kick)
+        parents = _explore(_OutboxState(row="pending", dedup=True), uncapped)
+        _check_outbox_invariants(parents, uncapped)
     except AssertionError as exc:
-        assert "startup_recover" in str(exc)
+        assert "unbounded" in str(exc) or "remote_429" in str(exc)
     else:
-        raise AssertionError("missing retry kick must fail model checking")
+        raise AssertionError("unbounded outbox retry must fail model checking")
 
 
 def _apply_wake_row(
@@ -374,3 +452,21 @@ async def test_unwoken_sql_matches_model_on_reachable_states(
             assert got == _unwoken(st), st
     finally:
         await ledger.close()
+
+
+def test_formal_consecutive_crashes_must_consume_persistent_budget() -> None:
+    """Without charging crashes to wake_retries, consecutive crashes loop."""
+    def old_crash_only(st: _WakeState) -> list[tuple[str, _WakeState]]:
+        return [
+            (lbl, nxt)
+            for lbl, nxt in _wake_transitions(st)
+            if lbl != "wake_fail" and lbl != "user_stop"
+        ]
+
+    parents = _explore(
+        _WakeState(wake="none", reply_marked=False), old_crash_only
+    )
+    states = list(parents)
+    assert any(s.retries > MAX_ASYNC_WAKE_RETRIES for s in states), (
+        "consecutive crashes/interrupts never hit the retry cap"
+    )

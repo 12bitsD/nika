@@ -118,6 +118,7 @@ from .orchestration import (
     register_specialist_orchestration,
     with_specialist_enum,
 )
+from .outbox_policy import classify_outbox_failure
 from .packs import SpecialistPack, is_hidden_specialist
 from .plan_mode import (
     PLAN_BLOCKED_TOOLS,
@@ -457,6 +458,8 @@ class NikaScheduler:
         self._outbox_retry_task: asyncio.Task[None] | None = None
         self._outbox_drain_lock = asyncio.Lock()
         self._outbox_retry_initial_delay: float = 5.0
+        self._wake_retry_task: asyncio.Task[None] | None = None
+        self._wake_retry_initial_delay: float = 1.0
         if self._deps.on_outbox_retry is None:
             self._deps.on_outbox_retry = self._kick_outbox_retry
         self._register_orchestration_tools()
@@ -486,6 +489,31 @@ class NikaScheduler:
         self._outbox_retry_task = asyncio.create_task(
             self._outbox_retry_loop()
         )
+
+    def _kick_wake_retry(self) -> None:
+        """Start the singleton in-process async-wake backoff rescanner."""
+        existing = self._wake_retry_task
+        if existing is not None and not existing.done():
+            return
+        self._wake_retry_task = asyncio.create_task(self._wake_retry_loop())
+
+    async def _wake_retry_loop(self) -> None:
+        """Backoff-rescan unwoken async replies without a daemon restart."""
+        delay = self._wake_retry_initial_delay
+        has_pending = True
+        while has_pending:
+            await asyncio.sleep(delay)
+            try:
+                await self._recover_unwoken_async_replies()
+                rows = await self._deps.ledger.list_unwoken_detached_children(
+                    limit=1
+                )
+                has_pending = bool(rows)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Async wake retry tick failed: %s", exc)
+            delay = min(max(delay * 2, 0.05), 30.0)
 
     async def _outbox_retry_loop(self) -> None:
         """Backoff-drain deferred outbound rows until empty, then exit."""
@@ -2117,7 +2145,7 @@ class NikaScheduler:
         latest = await self._deps.ledger.get_task(task_id)
         if (
             latest is None
-            or latest.wake_retries <= MAX_ASYNC_WAKE_RETRIES
+            or latest.wake_retries != MAX_ASYNC_WAKE_RETRIES + 1
             or not str(latest.origin_call_id or "").startswith("peer_reply_")
             or self._deps.event_bus is None
         ):
@@ -2143,6 +2171,19 @@ class NikaScheduler:
                 "Failed to emit wake retry exhaustion for %s: %s", task_id, exc
             )
 
+    async def _schedule_wake_retry_or_report(self, task_id: str) -> None:
+        latest = await self._deps.ledger.get_task(task_id)
+        if (
+            latest is None
+            or latest.stop_reason
+            or not str(latest.origin_call_id or "").startswith("peer_reply_")
+        ):
+            return
+        if latest.wake_retries > MAX_ASYNC_WAKE_RETRIES:
+            await self._emit_wake_retry_exhausted(task_id)
+            return
+        self._kick_wake_retry()
+
     async def _handle_terminal_failure(
         self,
         task_id: str,
@@ -2156,7 +2197,7 @@ class NikaScheduler:
             await self._notify_task_failure(
                 task_id, error or f"Turn {status.value}", bridge
             )
-            await self._emit_wake_retry_exhausted(task_id)
+            await self._schedule_wake_retry_or_report(task_id)
         else:
             await self._settle_cancelled_card(bridge)
 
@@ -2217,6 +2258,8 @@ class NikaScheduler:
             if bridge is not None:
                 await bridge.flush()
             self._evict_owned_card(task.thread_key, task.task_id)
+            if str(task.origin_call_id or "").startswith("peer_reply_"):
+                await self._schedule_wake_retry_or_report(task.task_id)
 
     async def _redeliver_running_task(
         self,
@@ -2533,12 +2576,34 @@ class NikaScheduler:
                 try:
                     ext_id = await self._send_outbox_row(row, task)
                 except Exception as exc:  # noqa: BLE001
+                    remote_dedup = (
+                        row.reply_target is not None
+                        and row.reply_target.kind == ReplyKind.FEISHU_CARD
+                        and isinstance(
+                            self._deps.feishu_transport, IdempotentCardTransport
+                        )
+                    )
+                    failure = classify_outbox_failure(
+                        exc, attempts=row.attempts + 1, remote_dedup=remote_dedup
+                    )
                     await self._deps.ledger.mark_outbox_attempt_failed(
-                        row.outbox_id, str(exc), claim=claim
+                        row.outbox_id,
+                        failure.detail,
+                        claim=claim,
+                        terminal=failure.terminal,
                     )
-                    logger.warning(
-                        "Outbox drain deferred %s: %s", row.outbox_id, exc
-                    )
+                    if failure.terminal:
+                        logger.error(
+                            "Outbox row %s reached terminal failed state: %s",
+                            row.outbox_id,
+                            failure.detail,
+                        )
+                    else:
+                        logger.warning(
+                            "Outbox drain deferred %s: %s",
+                            row.outbox_id,
+                            failure.detail,
+                        )
                     continue
                 except BaseException:
                     await asyncio.shield(
@@ -3972,6 +4037,12 @@ class NikaScheduler:
                 self._outbox_retry_task, return_exceptions=True
             )
             self._outbox_retry_task = None
+        if self._wake_retry_task is not None:
+            self._wake_retry_task.cancel()
+            await asyncio.gather(
+                self._wake_retry_task, return_exceptions=True
+            )
+            self._wake_retry_task = None
         await self._btw_runner.close()
         await self._runs.close()
         old_wish = self._wish_provider
