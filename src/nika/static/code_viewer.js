@@ -69,14 +69,15 @@ export class CodeViewerController {
     }
   }
 
-  async openPath(path, { line = 1, endLine = 0 } = {}) {
+  async openPath(path, { line = 1, endLine = 0, expect = '' } = {}) {
     const gen = ++this._gen;
     this._winStart = 0;
     this._stale = false;
+    this._notice = '';
     this._renderStatus('正在打开 ' + path + '…');
     const wanted = Math.max(1, Math.trunc(Number(line) || 1));
-    const fetchOffset = wanted > 500 ? Math.max(1, wanted - 100) : 1;
-    const data = await this.api?.file(path, { offset: fetchOffset, limit: 500 });
+    let fetchOffset = wanted > 500 ? Math.max(1, wanted - 100) : 1;
+    let data = await this.api?.file(path, { offset: fetchOffset, limit: 500 });
     if (gen !== this._gen) {
       return;
     }
@@ -97,14 +98,74 @@ export class CodeViewerController {
       this._renderStatus(msg);
       return;
     }
-    const target = clampInt(Number(line) || 1, 1, Math.max(1, data.total_lines));
-    const targetEnd = endLine
-      ? clampInt(Number(endLine), target, Math.max(target, data.total_lines))
-      : target;
+
+    const total = Math.max(1, Number(data.total_lines) || 0);
+    const locate = (winData) => {
+      const firstLoaded = Number(winData.offset) || fetchOffset;
+      const loadedLines = winData.lines || [];
+      if (line && wanted > total) {
+        this._notice =
+          '引用的第 ' + String(wanted) + ' 行已超出当前文件范围（共 ' + String(total) + ' 行），已打开文件供查看。';
+        return { target: 1, targetEnd: 1, confirmed: false };
+      }
+      const needle = String(expect || '').trim();
+      if (needle) {
+        let found = 0;
+        for (let delta = 0; delta <= 5 && !found; delta++) {
+          const steps = delta === 0 ? [0] : [-delta, delta];
+          for (const d of steps) {
+            const cand = wanted + d;
+            const idx = cand - firstLoaded;
+            if (
+              cand >= 1 &&
+              idx >= 0 &&
+              idx < loadedLines.length &&
+              String(loadedLines[idx] || '').trim() === needle
+            ) {
+              found = cand;
+              break;
+            }
+          }
+        }
+        if (!found) {
+          this._notice = '该处改动位置可能已随后续编辑变化，无法确认原行号，已打开文件供查看。';
+          return { target: 1, targetEnd: 1, confirmed: false };
+        }
+        const shift = found - wanted;
+        return {
+          target: found,
+          targetEnd: endLine ? clampInt(Number(endLine) + shift, found, total) : found,
+          confirmed: true,
+        };
+      }
+      const target = clampInt(wanted, 1, total);
+      return {
+        target,
+        targetEnd: endLine
+          ? clampInt(Number(endLine), target, Math.max(target, total))
+          : target,
+        confirmed: true,
+      };
+    };
+
+    let { target, targetEnd, confirmed } = locate(data);
+    if (!confirmed && fetchOffset > 1) {
+      const firstScreen = await this.api.file(path, { offset: 1, limit: 500 });
+      if (gen !== this._gen) {
+        return;
+      }
+      if (firstScreen && !firstScreen.error && firstScreen.available !== false) {
+        data = firstScreen;
+        fetchOffset = 1;
+      }
+      target = 1;
+      targetEnd = 1;
+    }
+    const actualOffset = Number(data.offset) || fetchOffset;
     this.state = {
       kind: 'file',
       path,
-      firstLine: Number(data.offset) || fetchOffset,
+      firstLine: actualOffset,
       lang: data.lang || extToLang(path),
       lines: data.lines || [],
       totalLines: Number(data.total_lines) || 0,
@@ -114,11 +175,11 @@ export class CodeViewerController {
       selEnd: Math.max(target, targetEnd),
       isSnippet: false,
     };
-    const relTarget = Math.max(1, target - (Number(data.offset) || fetchOffset) + 1);
+    const relTarget = Math.max(1, target - actualOffset + 1);
     if (relTarget > MAX_DOM_LINES) {
       this._winStart = Math.floor((relTarget - 1) / MAX_DOM_LINES) * MAX_DOM_LINES;
     }
-    this._render(gen, target);
+    this._render(gen, confirmed ? target : 0);
   }
 
   openSnippet({ name = 'snippet.txt', lang = '', text = '' } = {}) {
@@ -275,6 +336,7 @@ export class CodeViewerController {
     };
     this._winStart = prevWin;
     this._stale = false;
+    this._notice = '';
     this._render(gen, 0, { keepScroll: prevScroll });
   }
 
@@ -356,6 +418,12 @@ export class CodeViewerController {
     }
     head.appendChild(quoteTop);
     frag.appendChild(head);
+    if (this._notice) {
+      const nbar = this.doc.createElement('div');
+      nbar.className = 'cv-update-bar cv-notice-bar';
+      nbar.textContent = this._notice;
+      frag.appendChild(nbar);
+    }
     if (this._stale) {
       const ubar = this.doc.createElement('div');
       ubar.className = 'cv-update-bar';
