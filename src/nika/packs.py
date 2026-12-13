@@ -283,6 +283,14 @@ def _build_loop_config(
         context_window=context_window,
         output_reserve=output_reserve,
         max_steps=None,
+        # Keep compaction from spending the remaining output budget on hidden
+        # reasoning instead of [Task summary]. `thinking.type=disabled` turns
+        # thinking off on coding-model-pro / kimi-k3.1 (OpenAI-compatible);
+        # `reasoning_effort=low` caps reasoning on models that ignore `thinking`.
+        compaction_parameters={
+            "thinking": {"type": "disabled"},
+            "reasoning_effort": "low",
+        },
         **compaction_values,
     )
 

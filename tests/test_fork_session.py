@@ -1415,7 +1415,11 @@ class _RealDispatchProvider:
                             "call_real_dp1",
                             "message_peer",
                             json.dumps(
-                                {"specialist": "coder", "message": "第一轮审查"}
+                                {
+                                    "specialist": "coder",
+                                    "message": "第一轮审查",
+                                    "wait": True,
+                                }
                             ),
                         ),
                     ),
@@ -1432,7 +1436,11 @@ class _RealDispatchProvider:
                             "call_real_dp2",
                             "message_peer",
                             json.dumps(
-                                {"specialist": "coder", "message": "第二轮审查"}
+                                {
+                                    "specialist": "coder",
+                                    "message": "第二轮审查",
+                                    "wait": True,
+                                }
                             ),
                         ),
                     ),

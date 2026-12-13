@@ -211,7 +211,7 @@ class _RoutingTestProvider:
                 ToolCall(
                     call_id="d1",
                     name="message_peer",
-                    arguments='{"specialist":"coder","message":"fix bug"}',
+                    arguments='{"specialist":"coder","message":"fix bug","wait":true}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,

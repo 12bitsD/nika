@@ -194,11 +194,16 @@ def _switch_button(
             "tag": "plain_text",
             "content": agent_button_label(spec, status),
         },
-        "value": _with_action_id({
-            "action": "switch",
-            "thread_key": thread_key,
-            "target": spec,
-        }),
+        "behaviors": [
+            {
+                "type": "callback",
+                "value": _with_action_id({
+                    "action": "switch",
+                    "thread_key": thread_key,
+                    "target": spec,
+                }),
+            }
+        ],
     }
 
 
@@ -224,12 +229,17 @@ def _card_model_switch_buttons(
                 "tag": "plain_text",
                 "content": f"{'● ' if active else ''}{alias}",
             },
-            "value": _with_action_id({
-                "action": "switch_model",
-                "thread_key": thread_key,
-                "target": alias,
-                "specialist": role,
-            }),
+            "behaviors": [
+                {
+                    "type": "callback",
+                    "value": _with_action_id({
+                        "action": "switch_model",
+                        "thread_key": thread_key,
+                        "target": alias,
+                        "specialist": role,
+                    }),
+                }
+            ],
         }
         for alias, _model_id, active in choices
     ]
@@ -294,6 +304,25 @@ def _decision_form_element(actions: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _button_row(buttons: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Lay out buttons in an auto-wrapping Card 2.0 row (`action` is V1-only)."""
+    return {
+        "tag": "column_set",
+        "flex_mode": "flow",
+        "horizontal_spacing": "8px",
+        "horizontal_align": "left",
+        "columns": [
+            {
+                "tag": "column",
+                "width": "auto",
+                "vertical_align": "top",
+                "elements": [btn],
+            }
+            for btn in buttons
+        ],
+    }
+
+
 def _card_interactive_elements(
     *,
     state: str,
@@ -307,25 +336,19 @@ def _card_interactive_elements(
     out: list[dict[str, Any]] = []
     if agents and thread_key.strip():
         out.append(
-            {
-                "tag": "action",
-                "actions": _card_agent_switch_buttons(thread_key, agents),
-            }
+            _button_row(_card_agent_switch_buttons(thread_key, agents))
         )
     if model_choices and thread_key.strip():
         out.append(
-            {
-                "tag": "action",
-                "actions": _card_model_switch_buttons(
-                    thread_key, model_role, model_choices
-                ),
-            }
+            _button_row(
+                _card_model_switch_buttons(thread_key, model_role, model_choices)
+            )
         )
     actions = _card_action_buttons(state, thread_key, approval_id)
     if actions and state == CardState.NEED_DECISION:
         out.append(_decision_form_element(actions))
     elif actions:
-        out.append({"tag": "action", "actions": actions})
+        out.append(_button_row(actions))
     if footer.strip():
         out.append(
             {
@@ -378,7 +401,7 @@ def build_cardkit2_payload(
     )
     return {
         "schema": "2.0",
-        "config": {"wide_screen_mode": True, "update_multi": True},
+        "config": {"width_mode": "default", "update_multi": True},
         "body": {"elements": elements},
     }
 
@@ -394,9 +417,14 @@ def _card_action_buttons(
                 "tag": "button",
                 "type": "danger",
                 "text": {"tag": "plain_text", "content": "停止"},
-                "value": _with_action_id(
-                    {"action": "stop", "thread_key": thread_key}
-                ),
+                "behaviors": [
+                    {
+                        "type": "callback",
+                        "value": _with_action_id(
+                            {"action": "stop", "thread_key": thread_key}
+                        ),
+                    }
+                ],
             }
         ]
     if state in (CardState.ERROR, CardState.INTERRUPTED):
@@ -409,10 +437,15 @@ def _card_action_buttons(
                     "tag": "plain_text",
                     "content": "一键续跑" if is_resume else "重试",
                 },
-                "value": _with_action_id({
-                    "action": "resume" if is_resume else "retry",
-                    "thread_key": thread_key,
-                }),
+                "behaviors": [
+                    {
+                        "type": "callback",
+                        "value": _with_action_id({
+                            "action": "resume" if is_resume else "retry",
+                            "thread_key": thread_key,
+                        }),
+                    }
+                ],
             }
         ]
     if state == CardState.NEED_DECISION:
