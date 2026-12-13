@@ -168,6 +168,15 @@ class ThreadRecord:
 
 
 @dataclass(frozen=True)
+class DreamingSessionRef:
+    """One (thread, session) unit awaiting per-session Dreaming digestion."""
+
+    thread_key: str
+    session_id: str
+    source: str
+
+
+@dataclass(frozen=True)
 class ThreadActivity:
     """Derived open-task presence for one card (independent of single-slot lock)."""
 

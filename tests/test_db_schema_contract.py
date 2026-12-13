@@ -10,11 +10,13 @@ from pathlib import Path
 from nika.db import NikaLedger
 from nika.ledger_records import SCHEMA_VERSION
 
-# Captured from a fresh NikaLedger on origin/main (5e5ff05) before splitting
-# db_migrations.py / watch_store.py out of db.py. Any intentional schema change
-# must update SCHEMA_VERSION and regenerate this digest deliberately.
+# Originally captured on origin/main (5e5ff05) before splitting db_migrations.py
+# / watch_store.py out of db.py; refreshed on 186895c3 (#127 added
+# ingress_events.actor_id/is_owner and dreamed_sessions via additive ALTER in
+# init_or_migrate, keeping user_version=18). Intentional schema changes must
+# regenerate this digest deliberately.
 _FRESH_SCHEMA_SHA256 = (
-    "2c478bd1c3de2dd1529267f1d961a22b584580c63c4148ee3fc70fb7fb9a8a7b"
+    "de0b1f1a75dc3f7db24ba9a3a8925c24bf9b7dfa52b49a6dbf1532efeaa24d6f"
 )
 
 
@@ -71,7 +73,14 @@ async def test_user_version_migration_paths_reach_current_schema(
                     f"PRAGMA table_info({tbl})"
                 ).fetchall()
             }
-            for tbl in ("tasks", "control_receipts", "watches", "local_jobs")
+            for tbl in (
+                "tasks",
+                "control_receipts",
+                "watches",
+                "local_jobs",
+                "ingress_events",
+                "dreamed_sessions",
+            )
         }
     finally:
         await ledger0.close()

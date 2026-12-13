@@ -445,6 +445,7 @@ class NikaScheduler:
         ] = {}
         self._card_sessions: dict[str, tuple[str, LiveStatusCardSession]] = {}
         self._prefixes = FrozenPrefixAssembler(deps.memory_dir)
+        self._task_memory = deps.task_memory
         self._live_prefix_sessions: set[str] = set()
         self._wish_provider: ModelProvider | None = None
         self._wish_provider_base: ModelProvider | None = None
@@ -1440,7 +1441,11 @@ class NikaScheduler:
         )
         thread = await self._deps.ledger.get_thread(task.thread_key)
         envelope = await build_turn_envelope(self._deps.ledger, task, thread)
-        if self._deps.memory_dir is None:
+        if self._task_memory is not None:
+            tail = self._task_memory.tail_notice(task.task_id)
+            if tail:
+                envelope = f"{envelope}\n\n{tail}"
+        if self._deps.memory_dir is None and self._task_memory is None:
             return f"{envelope}\n\n{body}"
         source = (
             thread.source
@@ -1663,10 +1668,42 @@ class NikaScheduler:
         if entry is not None and entry[0] == task_id:
             self._card_sessions.pop(thread_key, None)
 
+    async def _with_task_memory(
+        self, task: TaskRecord, loop_cfg: LoopConfig
+    ) -> LoopConfig:
+        tm = self._task_memory
+        if tm is None or task.kind == TaskKind.CONSULT:
+            return loop_cfg
+        from .memory_ops import MEMORY_OPS_PROMPT
+
+        thread = await self._deps.ledger.get_thread(task.thread_key)
+        ws = (thread.workspace or "") if thread is not None else ""
+        title = (thread.custom_title or "") if thread is not None else ""
+        watches = await self._deps.ledger.list_watches()
+        own = [w for w in watches if w.owner_thread_key == task.thread_key]
+        from .memory_prefix import TaskContext
+
+        snap = tm.snapshot(
+            task.task_id,
+            TaskContext(
+                role=str(task.specialist),
+                workspace=ws,
+                context_hint=f"{ws} {title} {task.prompt[:200]}",
+                watches=own,
+            ),
+        )
+        sections = [loop_cfg.system_prompt]
+        if snap:
+            sections.append(snap)
+        if task.kind == TaskKind.INGRESS:
+            sections.append(MEMORY_OPS_PROMPT)
+        return replace(loop_cfg, system_prompt="\n\n".join(sections))
+
     async def _runtime_for_task(
         self, task: TaskRecord, pack: SpecialistPack
     ) -> tuple[ToolRuntime, LoopConfig]:
         tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
+        loop_cfg = await self._with_task_memory(task, loop_cfg)
         if task.kind == TaskKind.CONSULT or str(task.specialist) in (
             SpecialistId.MAIN.value,
             WISH_SPECIALIST,
@@ -1953,6 +1990,8 @@ class NikaScheduler:
                 await self._spawn_wish_main_followup(latest)
         finally:
             USAGE_LINEAGE.reset(lineage_token)
+            if self._task_memory is not None:
+                self._task_memory.release_task(task.task_id)
             if ui_visible:
                 await self._emit_dispatch_boards_for_specialist(
                     str(task.specialist), extra_thread=task.thread_key

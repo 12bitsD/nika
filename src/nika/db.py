@@ -80,6 +80,9 @@ from .ledger_records import (
     ChildTaskSpec as ChildTaskSpec,
 )
 from .ledger_records import (
+    DreamingSessionRef as DreamingSessionRef,
+)
+from .ledger_records import (
     IngressAction as IngressAction,
 )
 from .ledger_records import (
@@ -212,8 +215,17 @@ CREATE TABLE IF NOT EXISTS ingress_events (
     source      TEXT NOT NULL CHECK (length(trim(source)) > 0),
     thread_key  TEXT NOT NULL,
     task_id     TEXT NOT NULL,
-    received_at TEXT NOT NULL
+    received_at TEXT NOT NULL,
+    actor_id    TEXT NOT NULL DEFAULT '',
+    is_owner    INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS dreamed_sessions (
+    session_id  TEXT PRIMARY KEY,
+    thread_key  TEXT NOT NULL,
+    dreamed_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dreamed_sessions_thread_idx
+    ON dreamed_sessions(thread_key);
 CREATE INDEX IF NOT EXISTS ingress_events_thread_idx
     ON ingress_events(thread_key);
 CREATE TABLE IF NOT EXISTS control_receipts (
@@ -710,6 +722,60 @@ def _row_to_queue_snapshot(row: sqlite3.Row) -> QueueRowSnapshot:
     )
 
 
+def _thread_undreamed_sids(
+    conn: sqlite3.Connection, thread_key: str
+) -> list[str]:
+    rows = conn.execute(
+        "SELECT t.session_id FROM tasks t "
+        "WHERE t.thread_key = ? AND t.kind != 'consult' "
+        "AND t.session_id != '' "
+        "AND NOT EXISTS (SELECT 1 FROM dreamed_sessions d "
+        "WHERE d.session_id = t.session_id) "
+        "GROUP BY t.session_id ORDER BY MIN(t.created_at) ASC",
+        (thread_key,),
+    ).fetchall()
+    sids = [str(r["session_id"]) for r in rows]
+    if sids:
+        return sids
+    th = conn.execute(
+        "SELECT last_session_id FROM threads WHERE thread_key = ?",
+        (thread_key,),
+    ).fetchone()
+    last_sid = str(th["last_session_id"] or "") if th is not None else ""
+    if last_sid:
+        done = conn.execute(
+            "SELECT 1 FROM dreamed_sessions WHERE session_id = ?",
+            (last_sid,),
+        ).fetchone()
+        if done is None:
+            return [last_sid]
+    return []
+
+
+def _undreamed_session_refs(
+    conn: sqlite3.Connection, limit: int | None
+) -> tuple[DreamingSessionRef, ...]:
+    threads = conn.execute(
+        "SELECT thread_key, source FROM threads "
+        "WHERE dreamed_at IS NULL AND purged_at IS NULL "
+        "AND active_task_id IS NULL "
+        f"AND {_NO_OPEN_CARD_TASKS_SQL} "
+        "AND last_session_id IS NOT NULL "
+        "ORDER BY updated_at ASC"
+    ).fetchall()
+    out: list[DreamingSessionRef] = []
+    seen: set[str] = set()
+    for th in threads:
+        tkey = str(th["thread_key"])
+        for sid in _thread_undreamed_sids(conn, tkey):
+            if sid not in seen:
+                seen.add(sid)
+                out.append(
+                    DreamingSessionRef(tkey, sid, str(th["source"] or ""))
+                )
+    return tuple(out if limit is None else out[:limit])
+
+
 class NikaLedger:
     """Thread-safe SQLite WAL ledger backing NikaScheduler and CLI tools."""
 
@@ -1048,20 +1114,28 @@ class NikaLedger:
     def _record_ingress_event_locked(
         self, envelope: IngressEnvelope, task_id: str, now: str
     ) -> None:
+        speaker = envelope.speaker
+        actor_id = (speaker.actor_id if speaker else envelope.actor_id).strip()
+        is_owner = 1 if (speaker is not None and speaker.is_owner) else 0
         self._conn.execute(
             "INSERT INTO ingress_events("
-            "event_id, source, thread_key, task_id, received_at) "
-            "VALUES (?, ?, ?, ?, ?) "
+            "event_id, source, thread_key, task_id, received_at, "
+            "actor_id, is_owner) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(event_id) DO UPDATE SET "
             "task_id = excluded.task_id, "
             "thread_key = excluded.thread_key, "
-            "source = excluded.source",
+            "source = excluded.source, "
+            "actor_id = excluded.actor_id, "
+            "is_owner = excluded.is_owner",
             (
                 envelope.event_id,
                 normalize_source(envelope.source),
                 envelope.thread_key,
                 task_id,
                 now,
+                actor_id,
+                is_owner,
             ),
         )
         if normalize_source(envelope.source) in ("feishu", "pocket"):
@@ -3957,6 +4031,75 @@ class NikaLedger:
                 _row_to_thread(row)
                 for row in self._conn.execute(sql, params).fetchall()
             )
+
+        return await self._locked(_fetch)
+
+    async def list_undreamed_sessions(
+        self, *, limit: int | None = 50
+    ) -> tuple[DreamingSessionRef, ...]:
+        """Return settled (thread, session) units not yet digested."""
+
+        def _fetch() -> tuple[DreamingSessionRef, ...]:
+            return _undreamed_session_refs(self._conn, limit)
+
+        return await self._locked(_fetch)
+
+    async def mark_session_dreamed(
+        self, thread_key: str, session_id: str
+    ) -> bool:
+        """Record one digested session; close thread once all sessions finish."""
+
+        def _mark(conn: sqlite3.Connection) -> bool:
+            now = utc_now()
+            conn.execute(
+                "INSERT OR IGNORE INTO dreamed_sessions("
+                "session_id, thread_key, dreamed_at) VALUES (?, ?, ?)",
+                (session_id, thread_key, now),
+            )
+            pending = _thread_undreamed_sids(conn, thread_key)
+            if pending:
+                return False
+            cur = conn.execute(
+                "UPDATE threads SET dreamed_at = ?, updated_at = ? "
+                "WHERE thread_key = ? AND active_task_id IS NULL "
+                f"AND {_NO_OPEN_CARD_TASKS_SQL}",
+                (now, now, thread_key),
+            )
+            return cur.rowcount > 0
+
+        return await self._run_write(_mark)
+
+    async def session_input_owner_map(
+        self, session_id: str
+    ) -> dict[str, bool]:
+        """Map input_id (ingress event_id) -> authenticated is_owner flag."""
+
+        def _fetch() -> dict[str, bool]:
+            rows = self._conn.execute(
+                "SELECT t.origin_event_id AS input_id, ie.is_owner AS is_owner "
+                "FROM tasks t JOIN ingress_events ie "
+                "ON ie.event_id = t.origin_event_id "
+                "WHERE t.session_id = ? AND t.kind = 'ingress' "
+                "AND t.origin_event_id != ''",
+                (session_id,),
+            ).fetchall()
+            return {
+                str(r["input_id"]): bool(r["is_owner"]) for r in rows
+            }
+
+        return await self._locked(_fetch)
+
+    async def task_authenticated_owner(self, task_id: str) -> bool:
+        """True when task_id is an ingress from an authenticated owner."""
+
+        def _fetch() -> bool:
+            row = self._conn.execute(
+                "SELECT ie.is_owner FROM tasks t JOIN ingress_events ie "
+                "ON ie.event_id = t.origin_event_id "
+                "WHERE t.task_id = ? AND t.kind = 'ingress'",
+                (task_id,),
+            ).fetchone()
+            return bool(row is not None and row["is_owner"])
 
         return await self._locked(_fetch)
 
