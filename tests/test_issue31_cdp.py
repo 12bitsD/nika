@@ -214,10 +214,9 @@ async def main() -> None:
             return JSONResponse({"trace": traceback.format_exc()}, status_code=500)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
-    sock.close()
-    Path(port_file).write_text(str(port))
     cfg = uvicorn.Config(
         app,
         host="127.0.0.1",
@@ -228,8 +227,9 @@ async def main() -> None:
     )
     inner.router.routes.insert(0, Route("/__test_ctl", ctl, methods=["POST"]))
     server = uvicorn.Server(cfg)
+    Path(port_file).write_text(str(port))
     try:
-        await server.serve()
+        await server.serve(sockets=[sock])
     finally:
         await ledger.close()
 
@@ -510,6 +510,21 @@ async def _run_cdp_suite() -> None:
                 raise TimeoutError("server port file timeout")
             await asyncio.sleep(0.05)
         port = int(port_file.read_text().strip())
+        # Wait until uvicorn actually accepts connections on the published port.
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                _r, _w = await asyncio.open_connection("127.0.0.1", port)
+            except OSError as exc:
+                if server_proc.poll() is not None:
+                    raise RuntimeError("server exited before listening") from exc
+                if time.monotonic() > deadline:
+                    raise TimeoutError("server listen timeout") from exc
+                await asyncio.sleep(0.05)
+            else:
+                _w.close()
+                await _w.wait_closed()
+                break
         base = f"http://127.0.0.1:{port}/"
 
         # Authenticate via real login endpoint before opening browser tabs.
@@ -978,6 +993,36 @@ async def _run_cdp_suite() -> None:
                     f"() => requestAnimationFrame(() => setTimeout(r, {ms}))))"
                 )
 
+            async def _wait_render_quiet() -> None:
+                """Wait until DOM mutations and Blink layouts stop for ~360ms."""
+                await perf_tab.eval(
+                    """(() => {
+                      window.__quietMutCount = 0;
+                      window.__quietObs?.disconnect();
+                      window.__quietObs = new MutationObserver((l) => {
+                        window.__quietMutCount += l.length;
+                      });
+                      window.__quietObs.observe(document.body, {
+                        childList: true, subtree: true, attributes: true, characterData: true,
+                      });
+                    })()"""
+                )
+                prev: tuple[float, int] | None = None
+                stable = 0
+                for _ in range(40):
+                    await asyncio.sleep(0.12)
+                    lc = _metric(
+                        (await perf_tab.call("Performance.getMetrics"))["metrics"],
+                        "LayoutCount",
+                    )
+                    mc = int(await perf_tab.eval("window.__quietMutCount"))
+                    cur = (lc, mc)
+                    stable = stable + 1 if cur == prev else 0
+                    prev = cur
+                    if stable >= 3:
+                        break
+                await perf_tab.eval("window.__quietObs?.disconnect()")
+
             async def run_burst(
                 tk: str, eid: str, *, force_layout: bool = False
             ) -> tuple[float, int]:
@@ -1074,6 +1119,7 @@ async def _run_cdp_suite() -> None:
                     desc="pre-measurement delta rendered",
                 )
                 await _settle_frames(80)
+                await _wait_render_quiet()
                 reads_before = await perf_tab.eval("window.__readPosts.length")
                 await perf_tab.eval(
                     f"window.__forceLayoutProbe = {'true' if force_layout else 'false'}"
@@ -1114,6 +1160,7 @@ async def _run_cdp_suite() -> None:
                             " return f.offsetHeight; })()"
                         )
                 await _settle_frames(80)
+                await _wait_render_quiet()
                 m2 = (await perf_tab.call("Performance.getMetrics"))["metrics"]
                 layout2 = _metric(m2, "LayoutCount")
                 await perf_tab.eval("window.__forceLayoutProbe = false")
