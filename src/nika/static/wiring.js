@@ -54,7 +54,6 @@ export function createComposerHooks(app) {
     tryBindWorkspace: (arg) => app.tryBindWorkspace(arg),
     setMobilePage: (page) => app.setMobilePage(page),
     isMobile: () => app.isMobile(),
-    hasTurns: () => app.feed.turns.size > 0,
     newSession: () => app.nav.newSession(),
     applyTheme: (id) => app.applyTheme(id),
     slashCommands: () => app.slashDefs,

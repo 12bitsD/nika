@@ -573,20 +573,6 @@ def _row_to_output(row: sqlite3.Row) -> OutputEvent:
     )
 
 
-def _row_to_schedule(row: sqlite3.Row) -> ScheduleRecord:
-    return ScheduleRecord(
-        schedule_id=str(row["schedule_id"]),
-        kind=str(row["kind"]),
-        expr=str(row["expr"]),
-        prompt=str(row["prompt"]),
-        target_source=str(row["target_source"]),
-        enabled=bool(row["enabled"]),
-        last_run_at=row["last_run_at"],
-        next_run_at=str(row["next_run_at"]),
-        created_at=str(row["created_at"]),
-    )
-
-
 def _row_to_watch(row: sqlite3.Row) -> WatchRecord:
     return WatchRecord(
         watch_id=str(row["watch_id"]),

@@ -5999,16 +5999,6 @@ class NikaLedger:
         )
         return wid
 
-    async def approve_watch_plan(
-        self, thread_key: str, plan_json: str
-    ) -> str | None:
-        """Activate a planning watch when its plan card is approved."""
-        return await self._run_write(
-            lambda conn: self._approve_watch_plan_locked(
-                conn, thread_key, plan_json
-            )
-        )
-
     async def release_watch_lease(
         self, watch_id: str, *, expected_task_id: str | None = None
     ) -> bool:
@@ -6576,17 +6566,6 @@ class NikaLedger:
             "SELECT * FROM tasks WHERE session_id = ? "
             "ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (session_id,),
-        )
-
-    async def get_previous_session_task(
-        self, session_id: str, *, exclude_task_id: str
-    ) -> TaskRecord | None:
-        """Fetch the prior non-consult task on session_id before exclude_task_id."""
-        return await self._query_one_task(
-            "SELECT * FROM tasks WHERE session_id = ? AND task_id != ? "
-            "AND kind != 'consult' "
-            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
-            (session_id, exclude_task_id),
         )
 
     async def get_tasks_by_ids(

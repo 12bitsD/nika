@@ -104,18 +104,6 @@ export class FileTreeController {
     }
   }
 
-  revealDir(dirPath) {
-    const clean = String(dirPath || '').trim();
-    if (!clean || !this.meta?.available) {
-      return Promise.resolve();
-    }
-    const parts = clean.split('/');
-    for (let i = 1; i <= parts.length; i++) {
-      this.expanded.add(parts.slice(0, i).join('/'));
-    }
-    return this.invalidatePaths([clean]);
-  }
-
   async _expandAncestors() {
     const gen = this._gen;
     const parts = this.activePath.split('/');
