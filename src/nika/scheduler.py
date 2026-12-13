@@ -115,6 +115,7 @@ from .message_context import (
 from .orchestration import (
     CONSULT_FORBIDDEN_TOOLS,
     register_specialist_orchestration,
+    with_specialist_enum,
 )
 from .packs import SpecialistPack, is_hidden_specialist
 from .plan_mode import (
@@ -373,15 +374,10 @@ def peer_specialist_names(
 
 
 def _message_peer_spec(specialists: Sequence[str]) -> ToolSpec:
-    params = dict(MESSAGE_PEER_SPEC.parameters)
-    props = dict(params["properties"])
     fallback = ["coder", "doc_research", "eval", "top_talent"]
-    props["specialist"] = {
-        **props["specialist"],
-        "enum": list(specialists) or fallback,
-    }
-    params["properties"] = props
-    return replace(MESSAGE_PEER_SPEC, parameters=params)
+    return with_specialist_enum(
+        MESSAGE_PEER_SPEC, list(specialists) or fallback
+    )
 
 
 def _parse_peer_message_request(args: Mapping[str, Any]) -> PeerMessageRequest:

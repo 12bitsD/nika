@@ -497,7 +497,7 @@ async def handle_feishu_slash_command(
     if name == "/rewind":
         if ledger is None:
             return "当前环境不支持 /rewind。"
-        from .rewind_ops import handle_rewind_command
+        from .rewind_command import handle_rewind_command
 
         store = getattr(getattr(scheduler, "_deps", None), "store", None)
         return await handle_rewind_command(

@@ -1,9 +1,8 @@
-"""Local detached bash jobs: process-group supervision, log tailing, job_ctl."""
+"""Local detached bash jobs: process-group supervision and lifecycle."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import signal
 import subprocess
@@ -17,36 +16,30 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from nextloop import (
-    Completed,
-    ToolContext,
-    ToolEffect,
-    ToolExecutionMode,
-    ToolOutcome,
-    ToolSpec,
-    utc_now,
-)
+from nextloop import utc_now
 
 from .db import NikaLedger
+from .job_ctl import (
+    JOB_CTL_ACTION_SCHEMA as JOB_CTL_ACTION_SCHEMA,
+)
+from .job_ctl import (
+    JOB_CTL_SPEC as JOB_CTL_SPEC,
+)
+from .job_ctl import (
+    MAX_LOCAL_JOB_LOG_BYTES as MAX_LOCAL_JOB_LOG_BYTES,
+)
+from .job_ctl import (
+    cap_running_log,
+    read_log_tail,
+    trim_log,
+)
+from .job_ctl import register_local_job_tools as register_local_job_tools
 from .proc import kill_and_reap_group
-from .tool_actions import ActionSchema, ActionSpec
-from .tools import NikaToolRuntime, read_only_refiner
 from .workspace import _sanitize_env
 
 DEFAULT_LOCAL_JOB_TIMEOUT = 3600
 MAX_LOCAL_JOB_TIMEOUT = 86400
-MAX_LOCAL_JOB_LOG_BYTES = 1_048_576
-_TAIL_READ_BYTES = 262_144
-_RUNNING_LOG_HIGH_WATER = 2 * MAX_LOCAL_JOB_LOG_BYTES
 _ADOPTED_POLL_SECONDS = 2.0
-_ADOPTED_END_STATUS = {
-    (True, True): "timeout",
-    (True, False): "timeout",
-    (False, True): "killed",
-    (False, False): "exited",
-}
-_POST_KILL_WAIT_SECONDS = 3.0
-_JOB_ROLES = ["main", "coder", "doc_research", "eval", "top_talent"]
 
 
 @dataclass(frozen=True)
@@ -64,6 +57,7 @@ class LocalJobRecord:
     log_path: str
     started_token: str = ""
     timeout_seconds: float | None = None
+    thread_key: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +72,7 @@ class LocalJobRecord:
             "log_path": self.log_path,
             "started_token": self.started_token,
             "timeout_seconds": self.timeout_seconds,
+            "thread_key": self.thread_key,
         }
 
 
@@ -102,6 +97,7 @@ def _row_to_job(row: Mapping[str, Any]) -> LocalJobRecord:
             if row.get("timeout_seconds") is not None
             else None
         ),
+        thread_key=str(row.get("thread_key") or ""),
     )
 
 
@@ -111,21 +107,6 @@ def _clamp_timeout(value: float | None) -> float | None:
     if value == 0:
         return None
     return max(0.1, min(float(value), float(MAX_LOCAL_JOB_TIMEOUT)))
-
-
-def _trim_log(path: Path) -> None:
-    with suppress(OSError):
-        if path.stat().st_size > MAX_LOCAL_JOB_LOG_BYTES:
-            with path.open("rb") as fp:
-                fp.seek(-MAX_LOCAL_JOB_LOG_BYTES, os.SEEK_END)
-                tail = fp.read(MAX_LOCAL_JOB_LOG_BYTES)
-            path.write_bytes(tail)
-
-
-def _cap_running_log(path: Path) -> None:
-    with suppress(OSError):
-        if path.stat().st_size > _RUNNING_LOG_HIGH_WATER:
-            _trim_log(path)
 
 
 def _ps_lines(args: list[str]) -> list[str]:
@@ -178,20 +159,6 @@ def _job_deadline(rec: LocalJobRecord) -> float | None:
     return created.timestamp() + rec.timeout_seconds
 
 
-def _read_log_tail(path: Path, tail_lines: int) -> str:
-    try:
-        size = path.stat().st_size
-    except FileNotFoundError:
-        return ""
-    with path.open("rb") as fp:
-        fp.seek(max(0, size - _TAIL_READ_BYTES))
-        raw = fp.read(_TAIL_READ_BYTES)
-    if size > _TAIL_READ_BYTES:
-        _, _, raw = raw.partition(b"\n")
-    lines = raw.decode("utf-8", errors="replace").splitlines()
-    return "\n".join(lines[-max(1, tail_lines) :])
-
-
 class LocalJobManager:
     """Supervise detached local process groups with file-backed output."""
 
@@ -224,6 +191,7 @@ class LocalJobManager:
         *,
         cwd: str = "",
         timeout_seconds: float | None = None,
+        thread_key: str = "",
     ) -> LocalJobRecord:
         """Spawn a detached shell command in its own process group."""
         self._jobs_dir.mkdir(parents=True, exist_ok=True)
@@ -253,6 +221,7 @@ class LocalJobManager:
             log_path=str(log_path),
             started_token=sorted(tokens)[0] if tokens else "",
             timeout_seconds=max_seconds,
+            thread_key=thread_key,
         )
         await self._ledger.insert_local_job(record.to_dict())
         self._procs[job_id] = proc
@@ -292,7 +261,7 @@ class LocalJobManager:
                 await self._watch_adopted(rec, leader_exit_code=proc.returncode)
                 return
         if rec is not None:
-            _trim_log(Path(rec.log_path))
+            trim_log(Path(rec.log_path))
         await self._ledger.finish_local_job(
             job_id,
             status=status,
@@ -309,8 +278,8 @@ class LocalJobManager:
         if rec is None:
             return None
         path = Path(rec.log_path)
-        await asyncio.to_thread(_cap_running_log, path)
-        return await asyncio.to_thread(_read_log_tail, path, tail_lines)
+        await asyncio.to_thread(cap_running_log, path)
+        return await asyncio.to_thread(read_log_tail, path, tail_lines)
 
     async def kill(self, job_id: str) -> LocalJobRecord | None:
         rec = await self.get(job_id)
@@ -330,7 +299,7 @@ class LocalJobManager:
             if alive:
                 with suppress(OSError):
                     os.killpg(rec.pgid, signal.SIGKILL)
-            _trim_log(Path(rec.log_path))
+            trim_log(Path(rec.log_path))
             await self._ledger.finish_local_job(
                 job_id, status="killed", exited_at=utc_now(), exit_code=-9
             )
@@ -374,10 +343,15 @@ class LocalJobManager:
                 with suppress(OSError):
                     os.killpg(rec.pgid, signal.SIGKILL)
             if timed_out or not alive:
-                _trim_log(Path(rec.log_path))
+                trim_log(Path(rec.log_path))
                 killed = rec.job_id in self._killed
                 self._killed.discard(rec.job_id)
-                status = _ADOPTED_END_STATUS[(timed_out, killed)]
+                if timed_out:
+                    status = "timeout"
+                elif killed:
+                    status = "killed"
+                else:
+                    status = "exited"
                 await self._ledger.finish_local_job(
                     rec.job_id,
                     status=status,
@@ -387,7 +361,7 @@ class LocalJobManager:
                     ),
                 )
                 return
-            _cap_running_log(Path(rec.log_path))
+            cap_running_log(Path(rec.log_path))
             await asyncio.sleep(_ADOPTED_POLL_SECONDS)
 
     async def close(self) -> None:
@@ -399,94 +373,3 @@ class LocalJobManager:
             waiter.cancel()
         await asyncio.gather(*waiters, return_exceptions=True)
         self._procs.clear()
-
-
-JOB_CTL_ACTION_SCHEMA = ActionSchema(
-    field="action",
-    actions={
-        "status": ActionSpec(
-            required=("job_id",),
-            properties={"job_id": {"type": "string", "description": "任务 ID"}},
-        ),
-        "logs": ActionSpec(
-            required=("job_id",),
-            properties={
-                "job_id": {"type": "string", "description": "任务 ID"},
-                "tail_lines": {
-                    "type": "integer",
-                    "description": "日志尾部行数，默认 100",
-                },
-            },
-        ),
-        "kill": ActionSpec(
-            required=("job_id",),
-            properties={
-                "job_id": {
-                    "type": "string",
-                    "description": "要终止的本机任务 ID",
-                }
-            },
-        ),
-    },
-)
-
-JOB_CTL_SPEC = ToolSpec(
-    name="job_ctl",
-    description="查看、读取日志或终止本机 bash(detach=true) 后台任务",
-    parameters={
-        "type": "object",
-        "properties": {
-            "action": {
-                "type": "string",
-                "enum": ["status", "logs", "kill"],
-                "description": "status 查状态，logs 读日志尾部，kill 终止进程组",
-            },
-            "job_id": {"type": "string"},
-            "tail_lines": {"type": "integer", "minimum": 1, "maximum": 5000},
-        },
-        "required": ["action"],
-        "additionalProperties": False,
-    },
-    mode=ToolExecutionMode.EXCLUSIVE,
-    effect=ToolEffect.NON_IDEMPOTENT,
-)
-_JOB_CTL_READ_ACTIONS = frozenset({"status", "logs"})
-
-
-def register_local_job_tools(
-    runtime: NikaToolRuntime, manager: LocalJobManager
-) -> None:
-    """Register job_ctl for inspecting and stopping local detached jobs."""
-
-    async def _handle(args: Mapping[str, Any], ctx: ToolContext) -> ToolOutcome:
-        del ctx
-        action = str(args["action"])
-        job_id = str(args["job_id"]).strip()
-        if not job_id:
-            return Completed("job_id is required", is_error=True)
-        if action == "logs":
-            text = await manager.tail_log(
-                job_id, int(args.get("tail_lines", 100))
-            )
-            if text is None:
-                return Completed(
-                    f"Local job not found: {job_id}", is_error=True
-                )
-            return Completed(text or "(log is empty)")
-        rec = await (
-            manager.kill(job_id) if action == "kill" else manager.get(job_id)
-        )
-        if rec is None:
-            return Completed(f"Local job not found: {job_id}", is_error=True)
-        return Completed(
-            json.dumps(rec.to_dict(), ensure_ascii=False),
-            structured=rec.to_dict(),
-        )
-
-    runtime.register(
-        JOB_CTL_SPEC,
-        _handle,
-        roles=_JOB_ROLES,
-        refiner=read_only_refiner(_JOB_CTL_READ_ACTIONS),
-        actions=JOB_CTL_ACTION_SCHEMA,
-    )

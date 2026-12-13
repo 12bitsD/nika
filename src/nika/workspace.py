@@ -1280,6 +1280,15 @@ class _WorkspaceToolSet:
             scratch_roots=scratch,
         )
 
+    async def _session_thread_key(self, ledger: Any, session_id: str) -> str:
+        if ledger is None:
+            return ""
+        identity = self._runtime.get_identity(session_id)
+        if identity is None or not identity.task_id:
+            return ""
+        task = await ledger.get_task(identity.task_id)
+        return task.thread_key if task is not None else ""
+
     async def bash(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> ToolOutcome:
@@ -1315,16 +1324,6 @@ class _WorkspaceToolSet:
         cwd = await asyncio.to_thread(_resolve_bash_cwd, raw_cwd)
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
-        command_text = str(args["command"])
-        spec_dirs = tuple(
-            d for d in self._mount.denied_write_roots if d.name == "specialists"
-        )
-        if spec_dirs:
-            from .bash_guard import protected_specialists_reason
-
-            denied = protected_specialists_reason(command_text, spec_dirs)
-            if denied:
-                return Completed(denied, is_error=True)
         if args.get("detach"):
             if self._local_jobs is None:
                 return Completed(
@@ -1333,12 +1332,14 @@ class _WorkspaceToolSet:
                     is_error=True,
                 )
             raw_timeout = args.get("timeout_seconds")
+            thread_key = await self._session_thread_key(ledger, ctx.session_id)
             job = await self._local_jobs.start(
                 str(args["command"]),
                 cwd=str(cwd),
                 timeout_seconds=(
                     float(raw_timeout) if raw_timeout is not None else None
                 ),
+                thread_key=thread_key,
             )
             return Completed(
                 f"job_id={job.job_id}\nstatus={job.status}\n"

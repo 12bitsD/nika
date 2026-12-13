@@ -13,22 +13,26 @@ from typing import Any
 from nextloop import new_id, utc_now
 
 from .db import NikaLedger
+from .file_snapshot import (
+    apply_file_plan,
+        load_blobs,
+    put_blob,
+    read_file_bytes,
+    sha256_bytes,
+)
 from .fork_ops import (
     DbTarget,
     ForkBoundaryError,
     ForkNotFoundError,
-    _connect,
-    _is_top_level_turn,
-    _max_output_seq,
-    _select_kept_tasks,
-    _select_session_prefix,
+    connect_db,
+    is_top_level_turn,
+    max_output_seq,
+    select_kept_tasks,
+    select_session_prefix,
 )
 from .history_view import HISTORY_CACHE
 from .plan_mode import invalidate_plan_cache
 from .rewind_restore import (
-    RewindBackup,
-    RewindBackupError,
-    list_rewind_backups,
     load_backup_row,
     plan_file_restore,
     prune_rewind_backups,
@@ -36,7 +40,6 @@ from .rewind_restore import (
     restore_chat_snapshot,
 )
 from .watch_guard import invalidate_watch_cache
-from .write_journal import _digest as _sha
 
 _REWIND_MODES = frozenset({"code", "chat", "both"})
 _BUSY_MESSAGE = "当前有正在运行或排队的任务，请先取消或等完成后再回退"
@@ -60,17 +63,6 @@ class RewindBoundaryError(RewindError):
 
 class RewindValidationError(RewindError):
     """Invalid rewind mode or arguments."""
-
-
-@dataclass(frozen=True)
-class CheckpointAnchor:
-    """One rewindable turn anchor shown in `/rewind` or the HTTP API."""
-
-    task_id: str
-    created_at: str
-    prompt: str
-    file_count: int
-    kind: str = "turn"
 
 
 @dataclass(frozen=True)
@@ -143,24 +135,6 @@ def _require_thread_quiet(conn: sqlite3.Connection, thread_key: str) -> None:
         raise RewindBusyError(_BUSY_MESSAGE)
 
 
-async def list_checkpoints(
-    ledger: NikaLedger, thread_key: str, *, limit: int = 20
-) -> list[CheckpointAnchor]:
-    """Return recent turn anchors for a thread, newest first."""
-    rows = await ledger.list_thread_checkpoints(thread_key, limit=limit)
-    return [
-        CheckpointAnchor(
-            task_id=str(r["task_id"]),
-            created_at=str(r["created_at"]),
-            prompt=str(r["prompt"]),
-            file_count=int(r["file_count"]),
-            kind=str(r["kind"]),
-        )
-        for r in rows
-        if str(r["kind"]) == "turn"
-    ]
-
-
 def _anchor_row(
     conn: sqlite3.Connection, thread_key: str, anchor_task_id: str
 ) -> sqlite3.Row:
@@ -212,7 +186,7 @@ def _session_cuts(
             (sid,),
         ).fetchall()
         sid_kept = [t for t in kept if str(t["session_id"]) == sid]
-        prefix, _ = _select_session_prefix(
+        prefix, _ = select_session_prefix(
             srows,
             sid_kept,
             is_anchor_session=(sid == str(anchor["session_id"])),
@@ -243,7 +217,7 @@ def _prepare_chat_cut_inner(
         (thread_key,),
     ).fetchall()
     anchor = _root_anchor(tasks, anchor_task_id)
-    kept, q_anchor = _select_kept_tasks(
+    kept, q_anchor = select_kept_tasks(
         conn, thread_key, tasks, anchor, explicit_anchor=True
     )
     kept_ids = {str(t["task_id"]) for t in kept}
@@ -262,14 +236,14 @@ def _prepare_chat_cut_inner(
     q_cut = (
         q_anchor
         if q_anchor is not None
-        else _max_output_seq(conn, thread_key, kept)
+        else max_output_seq(conn, thread_key, kept)
     )
     out_tail = conn.execute(
         "SELECT rowid, * FROM output_events WHERE thread_key = ? "
         "AND seq > ? AND kind != 'title_updated' ORDER BY seq ASC",
         (thread_key, q_cut),
     ).fetchall()
-    top_kept = [t for t in kept if _is_top_level_turn(t)]
+    top_kept = [t for t in kept if is_top_level_turn(t)]
     last = top_kept[-1] if top_kept else None
     return _ChatCut(
         removed_task_ids=tuple(removed_ids),
@@ -296,10 +270,9 @@ def _plan_code_replay(
 
     def _current(raw_path: str) -> bytes | None:
         if raw_path not in pre_images:
-            p = Path(raw_path)
-            data = p.read_bytes() if p.is_file() else None
+            data = read_file_bytes(Path(raw_path))
             pre_images[raw_path] = data
-            sim_hash[raw_path] = _sha(data)
+            sim_hash[raw_path] = sha256_bytes(data)
         return pre_images[raw_path]
 
     for raw_path, before_hash, after_hash in steps:
@@ -312,12 +285,12 @@ def _plan_code_replay(
                 f"(sha256={before_hash[:12]})"
             )
         target = blobs.get(before_hash) if before_hash else None
-        if sim_hash[raw_path] == _sha(target):
+        if sim_hash[raw_path] == sha256_bytes(target):
             continue
         if sim_hash[raw_path] != after_hash:
             conflicted.add(raw_path)
             continue
-        sim_hash[raw_path] = _sha(target)
+        sim_hash[raw_path] = sha256_bytes(target)
         if cur != target:
             planned[raw_path] = target
     return (
@@ -342,21 +315,14 @@ def _load_code_steps(
         (str(r["path"]), str(r["before_hash"]), str(r["after_hash"]))
         for r in rows
     ]
-    blobs: dict[str, bytes] = {}
-    for sha in sorted({h for _, h, _ in steps if h}):
-        blob = conn.execute(
-            "SELECT data FROM checkpoint_blobs WHERE sha256 = ?", (sha,)
-        ).fetchone()
-        if blob is not None:
-            blobs[sha] = bytes(blob["data"])
-    return steps, blobs
+    return steps, load_blobs(conn, (h for _, h, _ in steps))
 
 
 def _prepare_rewind(
     target: DbTarget, *, thread_key: str, anchor_task_id: str, mode: str
 ) -> _RewindPlan:
     """Run every read-only check (idle, chat boundary, conflicts) up front."""
-    with _connect(target, readonly=True) as conn:
+    with connect_db(target, readonly=True) as conn:
         owns_tx = not conn.in_transaction
         if owns_tx:
             conn.execute("BEGIN")
@@ -431,16 +397,6 @@ def _missing_workspace_notes(
     return notes
 
 
-def _apply_file_plan(plan: Mapping[str, bytes | None]) -> None:
-    for raw_path, data in plan.items():
-        p = Path(raw_path)
-        if data is None:
-            p.unlink(missing_ok=True)
-        else:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(data)
-
-
 def _delete_removed_tasks(
     conn: sqlite3.Connection, thread_key: str, cut: _ChatCut
 ) -> None:
@@ -491,8 +447,8 @@ def _build_backup_snapshot(
 ) -> str:
     files_meta = {
         p: {
-            "sha256": _sha(pre),
-            "post_hash": _sha(plan.file_plan.get(p, pre)),
+            "sha256": sha256_bytes(pre),
+            "post_hash": sha256_bytes(plan.file_plan.get(p, pre)),
         }
         for p, pre in plan.pre_images.items()
     }
@@ -527,17 +483,12 @@ def _commit_rewind(
     plan: _RewindPlan,
 ) -> None:
     snapshot = _build_backup_snapshot(plan)
-    with _connect(target, readonly=False) as conn:
+    with connect_db(target, readonly=False) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             _require_thread_quiet(conn, thread_key)
             for data in plan.pre_images.values():
-                if data is not None:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO checkpoint_blobs(sha256, data) "
-                        "VALUES (?, ?)",
-                        (_sha(data), data),
-                    )
+                put_blob(conn, data)
             conn.execute(
                 "INSERT INTO rewind_backups("
                 "backup_id, thread_key, anchor_task_id, snapshot_json, "
@@ -608,7 +559,7 @@ async def rewind(
         mode=cleaned_mode,
     )
     if plan.file_plan:
-        await asyncio.to_thread(_apply_file_plan, plan.file_plan)
+        await asyncio.to_thread(apply_file_plan, plan.file_plan)
     try:
         await asyncio.to_thread(
             _commit_rewind,
@@ -620,7 +571,7 @@ async def rewind(
         )
     except BaseException:
         if plan.pre_images:
-            await asyncio.to_thread(_apply_file_plan, plan.pre_images)
+            await asyncio.to_thread(apply_file_plan, plan.pre_images)
         raise
     _invalidate_rewind_caches(
         scheduler,
@@ -641,7 +592,7 @@ async def rewind(
 def _commit_restore(
     target: DbTarget, *, thread_key: str, snapshot: Mapping[str, Any]
 ) -> int:
-    with _connect(target, readonly=False) as conn:
+    with connect_db(target, readonly=False) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             _require_thread_quiet(conn, thread_key)
@@ -672,7 +623,7 @@ async def restore_backup(
     def _preflight() -> tuple[
         dict[str, bytes | None], dict[str, bytes | None], tuple[str, ...]
     ]:
-        with _connect(target, readonly=True) as conn:
+        with connect_db(target, readonly=True) as conn:
             _require_thread_quiet(conn, thread_key)
             plan, pre, conflicts = plan_file_restore(
                 snapshot.get("files") or {}, blobs
@@ -684,14 +635,14 @@ async def restore_backup(
 
     file_plan, pre_images, conflicts = await asyncio.to_thread(_preflight)
     if file_plan:
-        await asyncio.to_thread(_apply_file_plan, file_plan)
+        await asyncio.to_thread(apply_file_plan, file_plan)
     try:
         restored_tasks = await asyncio.to_thread(
             _commit_restore, target, thread_key=thread_key, snapshot=snapshot
         )
     except BaseException:
         if pre_images:
-            await asyncio.to_thread(_apply_file_plan, pre_images)
+            await asyncio.to_thread(apply_file_plan, pre_images)
         raise
     _invalidate_rewind_caches(
         scheduler, [str(s) for s in (snapshot.get("session_events") or {})]
@@ -714,128 +665,22 @@ async def restore_backup(
     )
 
 
-def format_checkpoint_list(
-    anchors: Sequence[CheckpointAnchor],
-    backups: Sequence[RewindBackup] = (),
-) -> str:
-    """Render `/rewind` turn anchors and undoable backups separately."""
-    if not anchors and not backups:
-        return "当前话题暂无可回退锚点。"
-    lines = ["可回退任务锚点（该轮结束状态，新→旧）："]
-    if not anchors:
-        lines.append("（暂无任务锚点）")
-    for idx, a in enumerate(anchors, start=1):
-        lines.append(
-            f"{idx}. {a.created_at[:19]} {a.prompt or '(无摘要)'}"
-            f" · 改动 {a.file_count} 文件"
-        )
-    lines.append("备份锚点（可 undo 反悔，新→旧）：")
-    if not backups:
-        lines.append("（暂无备份）")
-    for b in backups:
-        lines.append(
-            f"- {b.backup_id} · {b.created_at[:19]} (mode={b.mode})"
-            f" · /rewind restore {b.backup_id}"
-        )
-    lines.append(
-        "用法：/rewind <序号|task_id> [code|chat|both]"
-        "；反悔：/rewind undo 或 /rewind restore <backup_id>"
-    )
-    return "\n".join(lines)
+
+_MOVED_COMMAND_ATTRS = frozenset(
+    {
+        "CheckpointAnchor",
+        "format_checkpoint_list",
+        "format_rewind_result",
+        "handle_rewind_command",
+        "list_checkpoints",
+    }
+)
 
 
-def format_rewind_result(result: RewindResult) -> str:
-    """Render `/rewind` or `/rewind undo` execution summary."""
-    if result.mode.startswith("restore:"):
-        parts = [
-            f"已恢复备份 {result.backup_id}（还原文件 "
-            f"{len(result.restored)} 个，恢复对话任务 {result.removed_tasks} 个）"
-        ]
-        if result.conflicts:
-            names = ", ".join(result.conflicts[:5])
-            parts.append(f"⚠️ 冲突已跳过（外部已修改）：{names}")
-        return "；".join(parts)
-    parts = [f"已回退到锚点 {result.anchor_task_id}（mode={result.mode}）"]
-    if result.mode in ("code", "both"):
-        parts.append(f"还原文件 {len(result.restored)} 个")
-        if result.conflicts:
-            names = ", ".join(result.conflicts[:5])
-            parts.append(f"⚠️ 冲突已跳过（外部已修改，未覆盖）：{names}")
-    if result.mode in ("chat", "both"):
-        parts.append(f"移除后续对话任务 {result.removed_tasks} 个")
-    parts.append(f"备份锚点：{result.backup_id}（反悔：/rewind undo）")
-    return "；".join(parts)
+def __getattr__(name: str) -> Any:
+    """Lazy compatibility re-export for the rewind_command split."""
+    if name in _MOVED_COMMAND_ATTRS:
+        from . import rewind_command
 
-
-def _resolve_anchor_ref(anchors: Sequence[CheckpointAnchor], ref: str) -> str:
-    if not ref.isdigit():
-        return ref
-    idx = int(ref)
-    if idx < 1 or idx > len(anchors):
-        raise RewindValidationError(
-            f"序号超出范围（当前共 {len(anchors)} 个锚点）"
-        )
-    return anchors[idx - 1].task_id
-
-
-def _undo_backup_id(tokens: Sequence[str]) -> str | None:
-    if len(tokens) == 2 and tokens[1].lower() == "undo":
-        return ""
-    if len(tokens) == 3 and tokens[1].lower() == "restore":
-        return tokens[2]
-    return None
-
-
-async def handle_rewind_command(
-    text: str,
-    *,
-    ledger: NikaLedger,
-    thread_key: str,
-    store: Any | None = None,
-    scheduler: Any | None = None,
-) -> str:
-    """Parse `/rewind`, `/rewind undo`, `/rewind restore <id>`, or rewind."""
-    tokens = text.strip().split()
-    if len(tokens) == 1:
-        anchors, backups = await asyncio.gather(
-            list_checkpoints(ledger, thread_key),
-            list_rewind_backups(ledger, thread_key),
-        )
-        return format_checkpoint_list(anchors, backups)
-    usage = (
-        "用法：/rewind <序号|task_id> [code|chat|both]"
-        "；反悔：/rewind undo 或 /rewind restore <backup_id>"
-    )
-    undo_id = _undo_backup_id(tokens)
-    mode = tokens[2] if len(tokens) == 3 else "both"
-    try:
-        if undo_id is not None:
-            result = await restore_backup(
-                ledger,
-                store,
-                thread_key=thread_key,
-                backup_id=undo_id,
-                scheduler=scheduler,
-            )
-        else:
-            if len(tokens) > 3 or mode not in _REWIND_MODES:
-                return usage
-            anchors = await list_checkpoints(ledger, thread_key)
-            anchor = _resolve_anchor_ref(anchors, tokens[1])
-            result = await rewind(
-                ledger,
-                store,
-                thread_key=thread_key,
-                anchor_task_id=anchor,
-                mode=mode,
-                scheduler=scheduler,
-            )
-    except RewindBusyError:
-        return _BUSY_MESSAGE
-    except RewindBackupError:
-        return "未找到可恢复的备份锚点。"
-    except RewindNotFoundError:
-        return f"未找到锚点：{tokens[1]}"
-    except RewindError as exc:
-        return f"回退失败：{exc}"
-    return format_rewind_result(result)
+        return getattr(rewind_command, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

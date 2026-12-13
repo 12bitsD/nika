@@ -411,3 +411,49 @@ async def test_running_log_is_capped_when_reading_tail(tmp_path: Path) -> None:
         await manager.kill(rec.job_id)
         await manager.close()
         await ledger.close()
+
+
+async def test_bash_detach_records_thread_key_from_task_context(
+    tmp_path: Path,
+) -> None:
+    from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+
+    ledger = NikaLedger(tmp_path / "job_tk.db")
+    runtime, manager = _job_runtime(tmp_path, ledger)
+    runtime.plan_ledger = ledger
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_job_tk",
+                "web",
+                "web:job_card",
+                "run server",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        runtime.bind_session(
+            SessionIdentity(
+                session_id="s_job_tk",
+                task_id=dec.task.task_id,
+                specialist=SpecialistId.CODER,
+                kind=TaskKind.DISPATCH,
+            )
+        )
+        res = await runtime.invoke_direct(
+            "bash",
+            {"command": "sleep 30", "detach": True},
+            session_id="s_job_tk",
+        )
+        assert not res.is_error, res.content
+        job_id = str(res.structured["job_id"]) if res.structured else ""
+        row = await ledger.get_local_job(job_id)
+        assert row is not None and row["thread_key"] == "web:job_card"
+        info = await manager.get(job_id)
+        assert info is not None and info.thread_key == "web:job_card"
+        assert info.to_dict()["thread_key"] == "web:job_card"
+    finally:
+        for row in await ledger.list_running_local_jobs():
+            await manager.kill(str(row["job_id"]))
+        await manager.close()
+        await ledger.close()

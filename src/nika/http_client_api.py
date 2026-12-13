@@ -381,7 +381,7 @@ async def _dispatch_web_message(
             return JSONResponse(
                 {"error": "rewind_unavailable"}, status_code=503
             )
-        from .rewind_ops import handle_rewind_command
+        from .rewind_command import handle_rewind_command
 
         reply = await handle_rewind_command(
             stripped,
@@ -1644,7 +1644,7 @@ class ClientThreadApi:
             return JSONResponse(
                 {"ok": False, "error": "ledger_unavailable"}, status_code=503
             )
-        from .rewind_ops import list_checkpoints
+        from .rewind_command import list_checkpoints
         from .rewind_restore import list_rewind_backups
 
         raw_limit = str(request.query_params.get("limit", "20")).strip()

@@ -262,6 +262,15 @@ class _OrchestrationHandlers:
         )
 
 
+def with_specialist_enum(spec: ToolSpec, names: Sequence[str]) -> ToolSpec:
+    """Return a copy of spec with properties.specialist.enum set to names."""
+    params = dict(spec.parameters)
+    props = dict(params["properties"])
+    props["specialist"] = {**props["specialist"], "enum": list(names)}
+    params["properties"] = props
+    return replace(spec, parameters=params)
+
+
 def register_specialist_orchestration(
     runtime: NikaToolRuntime,
     ledger: NikaLedger,
@@ -285,15 +294,8 @@ def register_specialist_orchestration(
             if specialists
             else [t.value for t in CONSULT_TARGETS]
         )
-        params = dict(CONSULT_PEER_SPEC.parameters)
-        props = dict(params["properties"])
-        props["specialist"] = {
-            **props["specialist"],
-            "enum": names,
-        }
-        params["properties"] = props
         runtime.register(
-            replace(CONSULT_PEER_SPEC, parameters=params),
+            with_specialist_enum(CONSULT_PEER_SPEC, names),
             handlers.consult,
             roles=["main", "coder", "doc_research"],
         )

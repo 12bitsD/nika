@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -48,6 +47,18 @@ from .watch_fsm import (
     WatchSnapshot,
     step_watch,
 )
+from .watch_github import (
+    CI_DEFAULT_MAX_WAKES,
+    CI_FAILURE_MATCH,
+    CI_FAILURES,
+    CI_SUCCESS_UNTIL,
+    REPO_RE,
+    iso_utc,
+    parse_iso_utc,
+    poll_github_watch,
+    poller_bookmarks,
+)
+from .watch_github import GITHUB_OVERLAP_SECONDS as _GITHUB_OVERLAP_SECONDS
 from .watch_guard import invalidate_watch_cache, make_watch_guard
 
 if TYPE_CHECKING:
@@ -56,25 +67,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _CHECK_MAX_SECONDS = 15.0
 _CHECK_MAX_BYTES = 65_536
 _EVENT_TEXT_MAX = 800
-_GITHUB_MAX_PAGES = 3
-_GITHUB_OVERLAP_SECONDS = 120
 
 
-def _iso(dt: datetime) -> str:
-    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _parse_iso(raw: str) -> datetime:
-    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    return (
-        parsed.replace(tzinfo=UTC)
-        if parsed.tzinfo is None
-        else parsed.astimezone(UTC)
-    )
+_iso = iso_utc
+_parse_iso = parse_iso_utc
 
 
 def next_watch_check(
@@ -261,54 +260,6 @@ def _self_triggered(watch: WatchRecord, payload: Mapping[str, Any]) -> bool:
     return False
 
 
-_CI_FAILURES = frozenset({"failure", "timed_out", "cancelled"})
-_CI_FAILURE_MATCH = 'conclusion in ["failure", "timed_out", "cancelled"]'
-_CI_SUCCESS_UNTIL = 'conclusion == "success"'
-_CI_DEFAULT_MAX_WAKES = 10
-
-
-def _aggregate_check_runs(runs: Sequence[Mapping[str, Any]]) -> str:
-    """Aggregate latest run per check name: any failure > all green > pending."""
-    latest: dict[str, Mapping[str, Any]] = {}
-    for run in runs:
-        name = str(run.get("name") or run.get("id") or "")
-        prev = latest.get(name)
-        if prev is None or int(run.get("id") or 0) >= int(prev.get("id") or 0):
-            latest[name] = run
-    if not latest:
-        return ""
-    conclusions = [str(r.get("conclusion") or "") for r in latest.values()]
-    if any(c in _CI_FAILURES for c in conclusions):
-        return "failure"
-    green = all(
-        str(r.get("status") or "") == "completed"
-        and str(r.get("conclusion") or "") in ("success", "skipped", "neutral")
-        for r in latest.values()
-    )
-    return "success" if green else "in_progress"
-
-
-def _check_run_data(
-    repo: str, ref: str, run: Mapping[str, Any]
-) -> dict[str, Any]:
-    output = run.get("output")
-    summary = (
-        str(output.get("summary") or "")
-        if isinstance(output, Mapping)
-        else ""
-    )
-    return {
-        "repo": repo,
-        "id": run["id"],
-        "name": str(run.get("name") or ""),
-        "status": str(run.get("status") or ""),
-        "conclusion": str(run.get("conclusion") or ""),
-        "html_url": str(run.get("html_url") or ""),
-        "head_sha": str(run.get("head_sha") or ref),
-        "summary": summary[:1000],
-    }
-
-
 def _event_matches(watch: WatchRecord, ev: WatchEventRecord) -> bool:
     data = ev.payload.get("data", ev.payload)
     facts: dict[str, Any] = {
@@ -322,15 +273,7 @@ def _event_matches(watch: WatchRecord, ev: WatchEventRecord) -> bool:
     return bool(evaluate(watch.match_expr, facts))
 
 
-def _poller_bookmarks(watch: WatchRecord) -> dict[str, Any]:
-    raw = watch.cursor.get("_poller")
-    if isinstance(raw, Mapping):
-        return dict(raw)
-    return {
-        k: watch.cursor[k]
-        for k in ("event_rowid", "internal_seq", "gh_etag", "gh_since")
-        if k in watch.cursor
-    }
+_poller_bookmarks = poller_bookmarks
 
 
 def watch_thread_key(watch: WatchRecord) -> str:
@@ -495,7 +438,7 @@ class WatchRunner:
             for ev in events
             if ev.kind == "github.check_run"
             and str(ev.payload.get("data", {}).get("conclusion") or "")
-            in _CI_FAILURES
+            in CI_FAILURES
         ]
         lines = [f"[Watch 通知 | {watch.name}]"]
         if failures:
@@ -870,222 +813,9 @@ class WatchRunner:
         await self._poll_internal_all([watch])
 
     async def _poll_github(self, watch: WatchRecord) -> None:
-        spec = watch.wake_spec.get("github")
-        if not isinstance(spec, Mapping):
-            return
-        repo = str(spec.get("repo") or "").strip()
-        if not _REPO_RE.fullmatch(repo):
-            return
-        kinds = [str(k) for k in (spec.get("kinds") or ("issues", "pulls"))]
-        kinds = [k for k in kinds if k in ("issues", "pulls", "checks")]
-        bookmarks = _poller_bookmarks(watch)
-        etags = dict(bookmarks.get("gh_etag") or {})
-        sinces = dict(bookmarks.get("gh_since") or {})
-        orig_etags = dict(etags)
-        orig_sinces = dict(sinces)
-        inserted_any = False
-        env = self._env if self._env is not None else os.environ
-        token = str(
-            env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or ""
-        ).strip()
-        headers = {
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "nika-watch",
-        }
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        owns_client = self._http is None
-        client = self._http or httpx.AsyncClient(timeout=10.0)
-        try:
-            for kind in kinds:
-                if kind == "checks":
-                    inserted = await self._poll_github_checks(
-                        watch, client, headers, repo, spec, etags
-                    )
-                    inserted_any = inserted_any or inserted
-                    continue
-                cursor_key = f"{repo}:{kind}"
-                inserted = await self._poll_github_kind(
-                    watch,
-                    client,
-                    headers,
-                    repo,
-                    kind,
-                    cursor_key,
-                    etags,
-                    sinces,
-                )
-                inserted_any = inserted_any or inserted
-            if (
-                inserted_any
-                or etags != orig_etags
-                or sinces != orig_sinces
-            ):
-                bookmarks["gh_etag"] = etags
-                bookmarks["gh_since"] = sinces
-                await self._ledger.merge_watch_cursor(
-                    watch.watch_id,
-                    {"_poller": bookmarks},
-                    allow_poller=True,
-                )
-        except httpx.HTTPError as exc:
-            logger.warning(
-                "Watch %s GitHub poll failed: %s", watch.watch_id, exc
-            )
-        finally:
-            if owns_client:
-                await client.aclose()
-
-    async def _resolve_check_refs(
-        self,
-        client: httpx.AsyncClient,
-        headers: dict[str, str],
-        repo: str,
-        spec: Mapping[str, Any],
-    ) -> list[str]:
-        explicit = str(
-            spec.get("sha") or spec.get("branch") or spec.get("ref") or ""
-        ).strip()
-        if explicit:
-            return [explicit]
-        resp = await client.get(
-            f"https://api.github.com/repos/{repo}/pulls",
-            params={"state": "open", "per_page": 5},
-            headers=dict(headers),
+        await poll_github_watch(
+            self._ledger, watch, http_client=self._http, env=self._env
         )
-        items = resp.json() if resp.status_code == 200 else []
-        refs: list[str] = []
-        if isinstance(items, list):
-            for pr in items:
-                head = pr.get("head") if isinstance(pr, Mapping) else None
-                sha = (
-                    str(head.get("sha") or "")
-                    if isinstance(head, Mapping)
-                    else ""
-                )
-                if sha and sha not in refs:
-                    refs.append(sha)
-        return refs[:5]
-
-    async def _poll_github_checks(
-        self,
-        watch: WatchRecord,
-        client: httpx.AsyncClient,
-        headers: dict[str, str],
-        repo: str,
-        spec: Mapping[str, Any],
-        etags: dict[str, Any],
-    ) -> bool:
-        inserted_any = False
-        for ref in await self._resolve_check_refs(client, headers, repo, spec):
-            key = f"{repo}:checks:{ref}"
-            req_headers = dict(headers)
-            if etags.get(key):
-                req_headers["If-None-Match"] = str(etags[key])
-            resp = await client.get(
-                f"https://api.github.com/repos/{repo}/commits/{ref}/check-runs",
-                params={"per_page": 50},
-                headers=req_headers,
-            )
-            if resp.status_code != 200:
-                continue
-            if resp.headers.get("etag"):
-                etags[key] = resp.headers["etag"]
-            body = resp.json()
-            runs = body.get("check_runs") if isinstance(body, Mapping) else None
-            if not isinstance(runs, list):
-                continue
-            valid_runs = [
-                r for r in runs if isinstance(r, Mapping) and "id" in r
-            ]
-            for run in valid_runs:
-                data = _check_run_data(repo, ref, run)
-                dedup = f"{data['head_sha']}:{run['id']}:{data['conclusion']}"
-                inserted = await self._ledger.insert_watch_event(
-                    source="github",
-                    kind="github.check_run",
-                    payload={"repo": repo, "data": data},
-                    dedup_key=dedup,
-                    watch_id=watch.watch_id,
-                )
-                inserted_any = inserted_any or inserted
-            aggregate = _aggregate_check_runs(valid_runs)
-            if aggregate:
-                head_sha = str(valid_runs[-1].get("head_sha") or ref)
-                await self._ledger.merge_watch_cursor(
-                    watch.watch_id,
-                    {"conclusion": aggregate, "head_sha": head_sha},
-                    allow_poller=True,
-                )
-        return inserted_any
-
-    async def _poll_github_kind(
-        self,
-        watch: WatchRecord,
-        client: httpx.AsyncClient,
-        headers: dict[str, str],
-        repo: str,
-        kind: str,
-        cursor_key: str,
-        etags: dict[str, Any],
-        sinces: dict[str, Any],
-    ) -> bool:
-        etag = str(etags.get(cursor_key) or "")
-        since = str(sinces.get(cursor_key) or "")
-        newest = since
-        inserted_any = False
-        for page in range(1, _GITHUB_MAX_PAGES + 1):
-            params: dict[str, Any] = {
-                "state": "all",
-                "sort": "updated",
-                "direction": "desc",
-                "per_page": 50,
-                "page": page,
-            }
-            if since and kind == "issues":
-                since_dt = _parse_iso(since) - timedelta(
-                    seconds=_GITHUB_OVERLAP_SECONDS
-                )
-                params["since"] = _iso(since_dt)
-            req_headers = dict(headers)
-            if etag and page == 1:
-                req_headers["If-None-Match"] = etag
-            resp = await client.get(
-                f"https://api.github.com/repos/{repo}/{kind}",
-                params=params,
-                headers=req_headers,
-            )
-            if resp.status_code == 304:
-                break
-            if resp.status_code != 200:
-                break
-            if page == 1 and resp.headers.get("etag"):
-                etags[cursor_key] = resp.headers["etag"]
-            items = resp.json()
-            if not isinstance(items, list) or not items:
-                break
-            for item in items:
-                if not isinstance(item, Mapping) or "id" not in item:
-                    continue
-                updated = str(item.get("updated_at") or "")
-                if updated > newest:
-                    newest = updated
-                digest = hashlib.sha256(
-                    f"gh:{repo}:{kind}:{item['id']}:{updated}".encode()
-                ).hexdigest()
-                inserted = await self._ledger.insert_watch_event(
-                    source="github",
-                    kind=f"github.{kind}",
-                    payload={"repo": repo, "data": dict(item)},
-                    dedup_key=digest,
-                    watch_id=watch.watch_id,
-                )
-                inserted_any = inserted_any or inserted
-            if len(items) < 50:
-                break
-        if newest:
-            sinces[cursor_key] = newest
-        return inserted_any
 
     async def _settle_if_until_satisfied(self, watch: WatchRecord) -> bool:
         """Finish an idle watch once until_expr holds on polled state."""
@@ -1449,7 +1179,7 @@ def register_watch_tools(
         default_match, default_until, default_wakes = "true", "false", 0
         if args.get("github_repo"):
             repo = str(args["github_repo"]).strip()
-            if not _REPO_RE.fullmatch(repo):
+            if not REPO_RE.fullmatch(repo):
                 return Completed(
                     "Invalid github_repo (expected owner/name)",
                     is_error=True,
@@ -1457,7 +1187,7 @@ def register_watch_tools(
             wake_spec["github"] = {"repo": repo, "kinds": ["issues", "pulls"]}
         if ci_checks is not None:
             repo = str(args.get("github_repo") or "").strip()
-            if not _REPO_RE.fullmatch(repo):
+            if not REPO_RE.fullmatch(repo):
                 return Completed(
                     "github_checks requires a valid github_repo",
                     is_error=True,
@@ -1470,9 +1200,9 @@ def register_watch_tools(
             if ref and ref.lower() != "true":
                 gh_spec["ref"] = ref
             wake_spec["github"] = gh_spec
-            default_match = _CI_FAILURE_MATCH
-            default_until = _CI_SUCCESS_UNTIL
-            default_wakes = _CI_DEFAULT_MAX_WAKES
+            default_match = CI_FAILURE_MATCH
+            default_until = CI_SUCCESS_UNTIL
+            default_wakes = CI_DEFAULT_MAX_WAKES
         check_argv = [str(a) for a in (args.get("check_argv") or [])]
         if any("\x00" in a for a in check_argv):
             return Completed("check_argv contains NUL byte", is_error=True)
