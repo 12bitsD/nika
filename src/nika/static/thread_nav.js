@@ -512,6 +512,28 @@ export class ThreadNavigator {
     return String(data.prompt ?? '');
   }
 
+  async fetchTaskTimeline(tk, taskId) {
+    const { api } = this.deps;
+    const r = await api(
+      threadApiUrl(tk, `/tasks/${encodeURIComponent(taskId)}/timeline`)
+    );
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data.ok) {
+      throw new Error(data.error || String(r.status));
+    }
+    return data;
+  }
+
+  async fetchThreadTimeline(tk) {
+    const { api } = this.deps;
+    const r = await api(threadApiUrl(tk, '/timeline?limit=8'));
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data.ok) {
+      throw new Error(data.error || String(r.status));
+    }
+    return data;
+  }
+
   async fetchAvailableModels(tk, specialist = 'main') {
     const { api } = this.deps;
     const qs = new URLSearchParams({ specialist: specialist || 'main' });
