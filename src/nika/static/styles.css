@@ -3709,3 +3709,31 @@ mark.find-hit.active,
   .dash-filter-types { width: 100%; }
   .dash-attn-sub { display: none; }
 }
+
+.ws-browse-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  padding: 6px 10px; border-bottom: 1px solid var(--line);
+  background: var(--surface-1); font-size: 12px;
+}
+.ws-browse-btn.active { border-color: var(--accent, currentColor); font-weight: 600; }
+.ws-browse-badge { font-size: 11px; }
+.cv-prev-window {
+  display: block; margin: 6px 10px; width: calc(100% - 20px);
+}
+.diff-box {
+  position: sticky; top: 0; z-index: 3; max-height: 60vh; overflow: auto;
+  background: var(--surface-1); border: 1px solid var(--line);
+  border-radius: 6px; margin: 6px 0;
+}
+.turn-artifacts {
+  margin: 8px 0; padding: 8px 10px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--surface-1); font-size: 12px;
+}
+.turn-artifacts-head { font-weight: 600; margin-bottom: 6px; color: var(--fg-muted, var(--fg)); }
+.turn-artifact-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+.turn-artifact-open {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  text-align: left; background: none; border: 0; padding: 2px 0;
+  color: var(--accent, var(--fg)); cursor: pointer; font: inherit;
+}
+.turn-artifact-open:hover { text-decoration: underline; }

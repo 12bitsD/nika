@@ -106,7 +106,7 @@ class NikaApp {
         this.nav.refresh();
         this.wsDrawer?.onTurnActivity();
       },
-      onTurnSettled: () => this.wsDrawer?.onTurnSettled?.(),
+      onTurnSettled: (taskId) => this.wsDrawer?.onTurnSettled?.(taskId),
       onStepTools: (payload, meta) => this.wsDrawer?.onStepTools?.(payload, meta),
       onToolActivity: () => this.wsDrawer?.onTurnActivity(),
       codeActions: {
@@ -160,6 +160,13 @@ class NikaApp {
       onOpenSearch: () => this.openFiles(),
       onFocusWorkspace: () => this.focusWorkspace(),
     });
+    this.wsDrawer.onTurnArtifacts = (taskId, paths) => {
+      const view = this.feed?.turns?.get?.(taskId);
+      view?.renderArtifacts?.(paths, {
+        onPreview: (p) => this.wsDrawer.openPreviewPath(p),
+        onPopout: (p) => this.wsDrawer.preview.openPopoutPath(p),
+      });
+    };
     this.wsApi.setThread(threadFromHash());
     bindWorkspacePathLinks(byId(doc, 'feed'), {
       onOpenPath: (path, opt) => this.wsDrawer.openFile(path, opt),
@@ -907,13 +914,13 @@ class NikaApp {
     if (this.isMobile() && appEl.dataset.mobilePage !== 'chat') {
       return false;
     }
-    if (!this.wsDrawer?.isOpen()) {
-      return false;
-    }
-    return Boolean(this.wsDrawer.prepareFileSearch());
+    return Boolean(this.wsDrawer?.prepareFileSearch?.());
   }
 
   openFiles() {
+    if (this.wsDrawer && !this.wsDrawer.isOpen() && this.isMobile()) {
+      this.setMobilePage('chat');
+    }
     this.palette.open('files');
     this.syncInert();
   }

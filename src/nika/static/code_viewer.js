@@ -223,16 +223,41 @@ export class CodeViewerController {
     const gen = ++this._gen;
     const path = st.path;
     const prevWin = this._winStart;
+    const prevScroll = preserveView ? this._bodyScroll() : 0;
     const anchorLine = preserveView ? st.selStart || st.firstLine || 1 : 1;
     const fetchOffset = st.firstLine > 0 ? st.firstLine : 1;
-    const data = await this.api.file(path, {
-      offset: fetchOffset,
-      limit: Math.max(500, st.lines.length || 500),
-      refresh: true,
-    });
-    if (gen !== this._gen || !data || data.available === false || data.error) {
+    const loadedCount = Math.max(1, st.lines.length || 500);
+    const chunks = [];
+    let data = null;
+    let lastPart = null;
+    for (let got = 0; got < loadedCount; got += 500) {
+      const part = await this.api.file(path, {
+        offset: fetchOffset + got,
+        limit: Math.min(500, loadedCount - got),
+        refresh: true,
+      });
+      if (gen !== this._gen) {
+        return;
+      }
+      if (!part || part.available === false || part.error) {
+        if (got === 0) {
+          return;
+        }
+        break;
+      }
+      if (!data) {
+        data = part;
+      }
+      lastPart = part;
+      chunks.push(...(part.lines || []));
+      if (!part.next_offset || !(part.lines || []).length) {
+        break;
+      }
+    }
+    if (gen !== this._gen || !data || !lastPart) {
       return;
     }
+    data = { ...lastPart, offset: fetchOffset, lines: chunks };
     const total = Number(data.total_lines) || 0;
     const target = clampInt(anchorLine, 1, Math.max(1, total));
     const endLine = st.selEnd > st.selStart
@@ -250,7 +275,7 @@ export class CodeViewerController {
     };
     this._winStart = prevWin;
     this._stale = false;
-    this._render(gen, 0);
+    this._render(gen, 0, { keepScroll: prevScroll });
   }
 
   _makeButton(cls, label, attr, iconName = '') {
@@ -270,7 +295,41 @@ export class CodeViewerController {
     return btn;
   }
 
-  _render(gen, scrollToLine = 0) {
+  _bodyScroll() {
+    return this.root?.querySelector?.('.cv-body')?.scrollTop || 0;
+  }
+
+  _restoreBodyScroll(top) {
+    const body = this.root?.querySelector?.('.cv-body');
+    if (body && top > 0) {
+      body.scrollTop = top;
+    }
+  }
+
+  async _loadPreviousWindow() {
+    const st = this.state;
+    const first = Number(st?.firstLine) || 1;
+    if (!st || st.isSnippet || first <= 1 || this._loadingMore) {
+      return;
+    }
+    const gen = this._gen;
+    const newOffset = Math.max(1, first - 500);
+    const limit = first - newOffset;
+    const anchorLine = this._winStart + first;
+    this._loadingMore = true;
+    const data = await this.api?.file(st.path, { offset: newOffset, limit });
+    this._loadingMore = false;
+    if (gen !== this._gen || !this.state || !data?.lines?.length) {
+      return;
+    }
+    st.lines = [...data.lines, ...st.lines];
+    st.firstLine = Number(data.offset) || newOffset;
+    const shift = data.lines.length;
+    this._winStart += shift;
+    this._render(gen, Math.min(anchorLine, st.firstLine + this._winStart));
+  }
+
+  _render(gen, scrollToLine = 0, { keepScroll = 0 } = {}) {
     const st = this.state;
     if (!st || !this.root || gen !== this._gen) {
       return;
@@ -331,6 +390,14 @@ export class CodeViewerController {
     frag.appendChild(bar);
 
     const firstLine = st.firstLine || 1;
+    if (!st.isSnippet && firstLine > 1) {
+      const prevWin = this._makeButton(
+        'btn subtle sm cv-prev-window',
+        '加载前面内容（当前从第 ' + firstLine + ' 行起）',
+        'data-cv-prev-window',
+      );
+      frag.appendChild(prevWin);
+    }
     if (this._winStart > 0) {
       const prev = this._makeButton(
         'cv-page-btn', '上一段（' + (firstLine + this._winStart) + ' 行起）', 'data-cv-prev',
@@ -389,10 +456,21 @@ export class CodeViewerController {
         'data-cv-more',
       );
       foot.appendChild(more);
+      if (!st.isSnippet && firstLine > 1) {
+        const rangeNote = this.doc.createElement('span');
+        rangeNote.className = 'cv-done muted';
+        rangeNote.textContent =
+          '已显示第 ' + firstLine + '–' + (firstLine + st.lines.length - 1) + ' 行（共 ' + st.totalLines + ' 行）';
+        foot.appendChild(rangeNote);
+      }
     } else if (st.totalLines > 0) {
       const done = this.doc.createElement('span');
       done.className = 'cv-done muted';
-      done.textContent = '已显示全部 ' + st.totalLines + ' 行';
+      const lastLoaded = firstLine + st.lines.length - 1;
+      done.textContent =
+        !st.isSnippet && (firstLine > 1 || lastLoaded < st.totalLines)
+          ? '已显示第 ' + firstLine + '–' + lastLoaded + ' 行（共 ' + st.totalLines + ' 行）'
+          : '已显示全部 ' + st.totalLines + ' 行';
       foot.appendChild(done);
     }
     frag.appendChild(foot);
@@ -401,6 +479,8 @@ export class CodeViewerController {
     if (scrollToLine > 0) {
       const row = this._rowAt(scrollToLine);
       row?.scrollIntoView?.({ block: 'center' });
+    } else if (keepScroll > 0) {
+      this._restoreBodyScroll(keepScroll);
     }
     void this._highlightAsync(gen);
   }
@@ -493,6 +573,7 @@ export class CodeViewerController {
       return;
     }
     const gen = this._gen;
+    const prevScroll = this._bodyScroll();
     this._loadingMore = true;
     const data = await this.api?.file(st.path, {
       offset: st.nextOffset,
@@ -505,7 +586,7 @@ export class CodeViewerController {
     st.lines = st.lines.concat(data.lines);
     st.nextOffset = data.next_offset || null;
     st.truncated = Boolean(data.truncated);
-    this._render(gen);
+    this._render(gen, 0, { keepScroll: prevScroll });
   }
 
   _bindEvents() {
@@ -557,6 +638,10 @@ export class CodeViewerController {
         }
         return;
       }
+      if (target?.closest?.('[data-cv-prev-window]')) {
+        void this._loadPreviousWindow();
+        return;
+      }
       if (target?.closest?.('[data-cv-more]')) {
         void this._loadMore();
         return;
@@ -592,17 +677,19 @@ export class CodeViewerController {
       this._dragging = true;
       this._dragAnchor = ln;
       this._setSelection(ln, ln);
-      try {
-        gutter.setPointerCapture?.(ev.pointerId);
-      } catch {
-        // Synthetic pointer events in tests may not have an active pointer.
-      }
+      // Do not capture the pointer on the gutter: capturing retargets every
+      // pointermove to the first row and breaks multi-line drag selection.
     });
     this.root.addEventListener('pointermove', (ev) => {
       if (!this._dragging) {
         return;
       }
-      const row = ev.target?.closest?.('.cv-line');
+      const hit =
+        typeof ev.clientX === 'number' && typeof ev.clientY === 'number'
+          ? this.doc.elementFromPoint?.(ev.clientX, ev.clientY)
+          : null;
+      const row =
+        hit?.closest?.('.cv-line') || ev.target?.closest?.('.cv-line');
       const ln = Number(row?.getAttribute?.('data-line') || 0);
       if (ln) {
         this._setSelection(this._dragAnchor, ln);

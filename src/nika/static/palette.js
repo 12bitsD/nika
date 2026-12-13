@@ -137,10 +137,8 @@ export class CommandPalette {
         void this.actions.bindWorkspace?.('');
       },
     };
-    this._wsItems = [
-      autoItem,
-      { label: q ? '正在搜索文件夹…' : '正在加载工作区目录…', hint: '', serverQuery: qLower, run: () => {} },
-    ];
+    const loadingItem = { label: q ? '正在搜索文件夹…' : '正在加载工作区目录…', hint: '', serverQuery: qLower, run: () => {} };
+    this._wsItems = q ? [loadingItem, autoItem] : [autoItem, loadingItem];
     this.render();
     let data = null;
     try {
@@ -157,7 +155,7 @@ export class CommandPalette {
       return;
     }
     const rows = Array.isArray(data?.results) ? data.results : [];
-    const items = [autoItem];
+    const items = [];
     for (const r of rows) {
       if (!r || typeof r.path !== 'string' || !r.path) {
         continue;
@@ -190,8 +188,13 @@ export class CommandPalette {
         run: () => {},
       });
     }
+    if (q) {
+      items.push(autoItem);
+    } else {
+      items.unshift(autoItem);
+    }
     this._wsItems = items;
-    this.index = rows.length ? 1 : 0;
+    this.index = rows.length ? (q ? 0 : 1) : 0;
     this.render();
   }
 
