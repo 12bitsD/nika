@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from nextloop import utc_now
+from nextloop.events.summary import SessionSummary
 
 from .db import NikaLedger
-from .fork_ops import DbTarget, _connect
+from .fork_ops import DbTarget, _connect, _row_to_event
 
 _KEEP_BACKUPS_PER_THREAD = 20
 
@@ -78,6 +79,7 @@ def prune_rewind_backups(conn: sqlite3.Connection, thread_key: str) -> None:
         "ORDER BY seq DESC LIMIT ?)",
         (thread_key, thread_key, _KEEP_BACKUPS_PER_THREAD),
     )
+    NikaLedger._gc_checkpoint_blobs_locked(conn)
 
 
 def load_backup_row(
@@ -123,6 +125,19 @@ def load_backup_row(
     return meta, snap, blobs
 
 
+def _restore_target(
+    raw_path: str, meta: Mapping[str, Any], blobs: Mapping[str, bytes]
+) -> bytes | None:
+    sha = str(meta.get("sha256") or "")
+    if not sha:
+        return None
+    if sha not in blobs:
+        raise RewindBackupError(
+            f"backup blob missing for '{raw_path}' (sha256={sha[:12]})"
+        )
+    return blobs[sha]
+
+
 def plan_file_restore(
     files_meta: Mapping[str, Any], blobs: Mapping[str, bytes]
 ) -> tuple[dict[str, bytes | None], dict[str, bytes | None], tuple[str, ...]]:
@@ -133,8 +148,7 @@ def plan_file_restore(
     for raw_path, meta in files_meta.items():
         p = Path(raw_path)
         current = p.read_bytes() if p.is_file() else None
-        sha = str(meta.get("sha256") or "")
-        target = blobs.get(sha) if sha else None
+        target = _restore_target(raw_path, meta, blobs)
         if current == target:
             continue
         post_hash = str(meta.get("post_hash") or "")
@@ -229,6 +243,27 @@ def _restore_session_events(
     return min_rowid
 
 
+def refresh_session_meta(conn: sqlite3.Connection, sid: str) -> None:
+    """Re-fold nextloop's session_meta summary from surviving session_events."""
+    has_meta = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'session_meta'"
+    ).fetchone()
+    if has_meta is None:
+        return
+    rows = conn.execute(
+        "SELECT * FROM session_events WHERE session_id = ? ORDER BY seq ASC",
+        (sid,),
+    ).fetchall()
+    summary = SessionSummary.from_events(sid, [_row_to_event(r) for r in rows])
+    conn.execute(
+        "INSERT INTO session_meta(session_id, summary_json) VALUES (?, ?) "
+        "ON CONFLICT(session_id) DO UPDATE "
+        "SET summary_json = excluded.summary_json",
+        (sid, json.dumps(summary.to_dict())),
+    )
+
+
 def _restore_sessions_and_watermark(
     conn: sqlite3.Connection, sessions: Mapping[str, Any]
 ) -> None:
@@ -236,6 +271,7 @@ def _restore_sessions_and_watermark(
     for sid, rows in sessions.items():
         rid = _restore_session_events(conn, str(sid), rows)
         if rid is not None:
+            refresh_session_meta(conn, str(sid))
             candidates = [v for v in (min_restored, rid) if v is not None]
             min_restored = min(candidates)
     if min_restored is not None:

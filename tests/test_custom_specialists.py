@@ -481,3 +481,49 @@ async def test_message_peer_rejects_hidden_specialist_pack(
     finally:
         await sched.close()
         await storage.close()
+
+
+async def test_route_tools_override_cannot_restore_custom_admin_tools(
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from nextloop import SQLiteEventStore
+
+    from nika.daemon.assembly import build_configured_serve_runtime
+    from nika.extensions import FilesystemExtensionEngine
+
+    home = tmp_path / ".nika"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_user_pack(home, "reviewer", _FRONTEND_TOML.replace('"frontend"', '"reviewer"'))
+    cfg_path = home / "config.toml"
+    cfg_path.write_text(
+        f'[runtime]\nhome_dir = "{home}"\n'
+        f'[workspace]\nroots = ["{ws}"]\n'
+        '[specialists.reviewer]\n'
+        'tools = ["read", "tool_manage", "message_peer", "team_ctl"]\n',
+        encoding="utf-8",
+    )
+    cfg = load_nika_config(cfg_path)
+    db_path = tmp_path / "route_override.db"
+    store = SQLiteEventStore(str(db_path))
+    storage = build_ledger_store(db_path)
+    store.close()
+    try:
+        async with httpx.AsyncClient() as http_client:
+            configured = build_configured_serve_runtime(
+                repo_root=REPO_ROOT,
+                cfg=cfg,
+                store=storage.store,
+                ledger=storage.ledger,
+                extension_engine=FilesystemExtensionEngine(
+                    home / "extensions"
+                ),
+                env={"PATH": os.defpath},
+                callback_http=http_client,
+            )
+            tools = configured.packs["reviewer"].tools
+            assert "read" in tools
+            assert {"tool_manage", "message_peer", "team_ctl"}.isdisjoint(tools)
+    finally:
+        await storage.close()

@@ -62,7 +62,11 @@ from ..local_jobs import (
 from ..mcp_bridge import build_nextloop_mcp_configs
 from ..models import RoutingModelProvider, configured_model_alias
 from ..orchestration import CONSULT_PEER_SPEC, REPORT_TASK_SPEC
-from ..packs import SpecialistPack, load_specialist_packs
+from ..packs import (
+    SpecialistPack,
+    load_specialist_packs,
+    strip_custom_specialist_tools,
+)
 from ..pocket import (
     POCKET_TOOL_SPEC,
     PocketAdapter,
@@ -868,10 +872,13 @@ def _load_serve_packs(
             if cfg is not None
             else None
         )
-        effective = (
-            frozenset(route.tools)
-            if route is not None and route.tools
-            else pack.tools & available
+        effective = strip_custom_specialist_tools(
+            pack.specialist,
+            (
+                frozenset(route.tools)
+                if route is not None and route.tools
+                else pack.tools & available
+            ),
         )
         narrowed[key] = replace(pack, tools=effective)
     admin = skill_admin or SkillAdmin(
@@ -924,7 +931,9 @@ def _serve_specialist_tools(
     for name, route in cfg.specialists.items():
         if not route.tools:
             continue
-        configured = frozenset(route.tools)
+        configured = strip_custom_specialist_tools(
+            name, frozenset(route.tools)
+        )
         missing = sorted(configured - available)
         if missing:
             hints = sorted({_tool_backend_hint(tool) for tool in missing})

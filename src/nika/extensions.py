@@ -60,15 +60,40 @@ def _list_executables(directory: Path) -> list[Path]:
     ]
 
 
+def _hook_working_directory(script: Path, payload_bytes: bytes) -> Path:
+    raw_cwd: Any = None
+    try:
+        data = json.loads(payload_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        data = None
+    if isinstance(data, Mapping):
+        raw_cwd = data.get("cwd")
+        args = data.get("arguments")
+        if not raw_cwd and data.get("tool") == "bash" and isinstance(args, Mapping):
+            raw_cwd = args.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        try:
+            candidate = Path(raw_cwd).expanduser()
+            if candidate.is_dir():
+                return candidate
+        except (OSError, ValueError):
+            pass
+    return script.parent
+
+
 async def _exec_hook_script(
-    script: Path, payload_bytes: bytes, max_seconds: float
+    script: Path,
+    payload_bytes: bytes,
+    max_seconds: float,
+    *,
+    base_env: Mapping[str, str] | None = None,
 ) -> tuple[int | None, str, str, bool]:
     result = await run_bounded_process(
         [str(script)],
         stdin_bytes=payload_bytes,
         max_seconds=max_seconds,
-        cwd=script.parent,
-        env=_sanitize_env(os.environ),
+        cwd=_hook_working_directory(script, payload_bytes),
+        env=_sanitize_env(base_env if base_env is not None else os.environ),
     )
     if result.timed_out:
         return None, "", f"Hook timed out after {max_seconds}s", True
@@ -107,7 +132,9 @@ def _read_tool_spec(entry: Path) -> ToolSpec:
 
 
 def _extension_handler(
-    runner_path: Path, timeout: float
+    runner_path: Path,
+    timeout: float,
+    base_env: Mapping[str, str] | None = None,
 ) -> Callable[[Mapping[str, Any], ToolContext], Awaitable[Completed]]:
     async def _invoke(args: Mapping[str, Any], ctx: ToolContext) -> Completed:
         payload = json.dumps(
@@ -115,7 +142,7 @@ def _extension_handler(
             ensure_ascii=False,
         ).encode("utf-8")
         rc, out, err, timed_out = await _exec_hook_script(
-            runner_path, payload, timeout
+            runner_path, payload, timeout, base_env=base_env
         )
         if timed_out:
             return Completed(err, is_error=True)
@@ -137,10 +164,21 @@ class FilesystemExtensionEngine:
         *,
         timeout_seconds: float = 5.0,
         tool_timeout_seconds: float = 30.0,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self.root = extensions_dir.expanduser().resolve()
         self._timeout = timeout_seconds
         self._tool_timeout = tool_timeout_seconds
+        self._env = dict(env) if env is not None else None
+
+    async def _exec(
+        self, script: Path, payload: bytes, max_seconds: float
+    ) -> tuple[int | None, str, str, bool]:
+        if self._env is None:
+            return await _exec_hook_script(script, payload, max_seconds)
+        return await _exec_hook_script(
+            script, payload, max_seconds, base_env=self._env
+        )
 
     async def run_pre_tool_use(
         self,
@@ -168,7 +206,7 @@ class FilesystemExtensionEngine:
         warnings: list[str] = []
         for script in scripts:
             try:
-                rc, out, err, timed_out = await _exec_hook_script(
+                rc, out, err, timed_out = await self._exec(
                     script, payload, self._timeout
                 )
             except OSError as exc:
@@ -196,7 +234,7 @@ class FilesystemExtensionEngine:
         outputs: list[str] = []
         for script in scripts:
             try:
-                rc, out, err, timed_out = await _exec_hook_script(
+                rc, out, err, timed_out = await self._exec(
                     script, raw, budget
                 )
             except OSError as exc:
@@ -238,7 +276,7 @@ class FilesystemExtensionEngine:
         warnings: list[str] = []
         for script in scripts:
             try:
-                rc, _, err, timed_out = await _exec_hook_script(
+                rc, _, err, timed_out = await self._exec(
                     script, raw, budget
                 )
             except OSError as exc:
@@ -323,7 +361,8 @@ class FilesystemExtensionEngine:
                 continue
             taken.add(spec.name)
             runtime.register(
-                spec, _extension_handler(runner_path, self._tool_timeout)
+                spec,
+                _extension_handler(runner_path, self._tool_timeout, self._env),
             )
             registered.append(spec.name)
         return registered

@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -1981,13 +1982,29 @@ class NikaLedger:
                 f"WHERE checkpoint_id IN ({marks})",
                 ids,
             )
-            conn.execute(
-                "DELETE FROM checkpoint_blobs WHERE sha256 NOT IN ("
-                "SELECT DISTINCT before_hash FROM checkpoint_entries "
-                "WHERE before_hash != '')"
-            )
+            self._gc_checkpoint_blobs_locked(conn)
 
         await self._run_write(_write)
+
+    @staticmethod
+    def _gc_checkpoint_blobs_locked(conn: sqlite3.Connection) -> None:
+        """Drop blobs unreferenced by both checkpoint_entries and rewind_backups."""
+        backup_shas: set[str] = set()
+        sha_re = re.compile(r'"([0-9a-f]{64})"')
+        for (snap,) in conn.execute("SELECT snapshot_json FROM rewind_backups"):
+            backup_shas.update(sha_re.findall(str(snap)))
+        sql = (
+            "DELETE FROM checkpoint_blobs WHERE sha256 NOT IN ("
+            "SELECT DISTINCT before_hash FROM checkpoint_entries "
+            "WHERE before_hash != '')"
+        )
+        if backup_shas:
+            marks = ",".join("?" for _ in backup_shas)
+            conn.execute(
+                f"{sql} AND sha256 NOT IN ({marks})", tuple(backup_shas)
+            )
+        else:
+            conn.execute(sql)
 
     async def list_thread_checkpoints(
         self, thread_key: str, *, limit: int = 20

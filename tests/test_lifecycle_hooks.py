@@ -278,3 +278,45 @@ async def test_post_tool_hook_receives_workspace_cwd_and_output_summary(
     bash_payload = await asyncio.to_thread(_last_jsonl, capture)
     assert bash_payload["cwd"] == str(ws_a)
     assert len(bash_payload["output"]) == 2000
+
+
+async def test_hook_runs_in_workspace_cwd_with_injected_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ext = tmp_path / "extensions"
+    capture = tmp_path / "hook_cwd.txt"
+    _write_hook(
+        ext / "hooks" / "post_tool_use",
+        "pwd_cwd",
+        f"printf '%s|%s' \"$PWD\" \"$INJECTED_SAFE\" > '{capture}'",
+    )
+    ws = tmp_path / "repo_ws"
+    ws.mkdir()
+    monkeypatch.setenv("INJECTED_SAFE", "from_process_env")
+    engine = FilesystemExtensionEngine(
+        ext, env={"PATH": os.defpath, "INJECTED_SAFE": "from_assembly"}
+    )
+    await engine.run_post_tool_use(
+        {
+            "tool": "bash",
+            "arguments": {"command": "true", "cwd": str(ws)},
+            "cwd": str(ws),
+            "is_error": False,
+            "output": "ok",
+        }
+    )
+    assert capture.read_text(encoding="utf-8") == f"{ws}|from_assembly"
+
+    missing = tmp_path / "gone_ws"
+    await engine.run_post_tool_use(
+        {
+            "tool": "bash",
+            "arguments": {"command": "true", "cwd": str(missing)},
+            "cwd": str(missing),
+            "is_error": False,
+            "output": "ok",
+        }
+    )
+    assert capture.read_text(encoding="utf-8") == (
+        f"{ext / 'hooks' / 'post_tool_use'}|from_assembly"
+    )

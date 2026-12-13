@@ -188,7 +188,7 @@ async def test_watch_ctl_create_github_checks_sets_ci_defaults(
         watches = await storage.ledger.list_watches()
         assert len(watches) == 1
         w = watches[0]
-        assert w.wake_spec["github"]["kinds"] == ["checks"]
+        assert w.wake_spec["github"]["kinds"] == ["issues", "pulls", "checks"]
         expected = 'conclusion in ["failure", "timed_out", "cancelled"]'
         assert w.match_expr == expected
         assert w.until_expr == 'conclusion == "success"'
@@ -200,8 +200,6 @@ async def test_watch_ctl_create_github_checks_sets_ci_defaults(
 async def test_ci_watch_completes_when_check_turns_green(
     tmp_path: Path,
 ) -> None:
-    from datetime import UTC, datetime
-
     storage = build_ledger_store(tmp_path / "green.db")
     sched = NikaScheduler(
         make_scheduler_deps(
@@ -228,16 +226,91 @@ async def test_ci_watch_completes_when_check_turns_green(
         )
         await runner._poll_events(w)
         await sched.drain()
-        fresh = await storage.ledger.get_watch(w.watch_id)
-        assert fresh is not None and fresh.lease_task_id
-        task = await storage.ledger.get_task(fresh.lease_task_id)
-        await runner._settle_watch(fresh, task, datetime.now(UTC))
         done = await storage.ledger.get_watch(w.watch_id)
         assert done is not None and done.state == "done"
+        assert done.last_receipt["until_satisfied"] is True
     finally:
         await http.aclose()
         await sched.close()
         await storage.close()
+
+
+async def test_watch_ci_completes_on_poll_when_checks_turn_green(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+
+    storage = build_ledger_store(tmp_path / "watch_green_settle.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, StaticModelProvider(), NikaToolRuntime())
+    )
+    state = {"conclusion": "in_progress"}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if "/check-runs" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "check_runs": [
+                        {
+                            "id": 1,
+                            "name": "build",
+                            "status": "completed",
+                            "conclusion": state["conclusion"],
+                            "head_sha": "sha1",
+                            "html_url": "https://github.com/acme/demo/runs/1",
+                            "updated_at": "2026-12-13T02:00:00Z",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    runner = WatchRunner(
+        storage.ledger,
+        sched,
+        http_client=http,
+        env={"GITHUB_TOKEN": "token"},
+    )
+    try:
+        w = await storage.ledger.create_watch(
+            owner_thread_key="web:owner",
+            name="CI green",
+            goal="Watch CI until green",
+            wake_spec={
+                "interval_sec": 60,
+                "github": {
+                    "repo": "acme/demo",
+                    "kinds": ["checks"],
+                    "ref": "feat/ci",
+                },
+            },
+            match_expr='conclusion in ["failure", "timed_out", "cancelled"]',
+            until_expr='conclusion == "success"',
+            step_prompt="CI failed",
+        )
+        await runner.poll_due(now=datetime(2026, 12, 13, 2, 0, 0, tzinfo=UTC))
+        first = await storage.ledger.get_watch(w.watch_id)
+        assert first is not None and first.state == "sleeping"
+
+        state["conclusion"] = "success"
+        await runner.poll_due(now=datetime(2026, 12, 13, 2, 2, 0, tzinfo=UTC))
+        done = await storage.ledger.get_watch(w.watch_id)
+        assert done is not None and done.state == "done"
+        assert done.last_receipt["until_satisfied"] is True
+        assert done.next_check_at is None
+        assert await runner.wake_now(w.watch_id, "timer") is None
+    finally:
+        await http.aclose()
+        await sched.close()
+        await storage.close()
+
+
+def test_watch_ctl_schema_exposes_github_checks() -> None:
+    from nika.watches import WATCH_CTL_ACTION_SCHEMA
+
+    assert "github_checks" in WATCH_CTL_ACTION_SCHEMA.actions["create"].properties
 
 
 def _multi_check_http(runs: list[dict[str, Any]]) -> httpx.AsyncClient:

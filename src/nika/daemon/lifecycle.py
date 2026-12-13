@@ -439,7 +439,7 @@ async def serve_async(
                 bus=bus, transport=tx, ledger=ledger
             )
             extension_engine = FilesystemExtensionEngine(
-                spec.extensions_dir
+                spec.extensions_dir, env=merged_env
             )
             local_jobs = LocalJobManager(
                 spec.home_dir, ledger, base_env=merged_env

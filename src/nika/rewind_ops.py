@@ -23,6 +23,8 @@ from .fork_ops import (
     _select_kept_tasks,
     _select_session_prefix,
 )
+from .history_view import HISTORY_CACHE
+from .plan_mode import invalidate_plan_cache
 from .rewind_restore import (
     RewindBackup,
     RewindBackupError,
@@ -30,8 +32,10 @@ from .rewind_restore import (
     load_backup_row,
     plan_file_restore,
     prune_rewind_backups,
+    refresh_session_meta,
     restore_chat_snapshot,
 )
+from .watch_guard import invalidate_watch_cache
 from .write_journal import _digest as _sha
 
 _REWIND_MODES = frozenset({"code", "chat", "both"})
@@ -302,6 +306,11 @@ def _plan_code_replay(
         if raw_path in conflicted:
             continue
         cur = _current(raw_path)
+        if before_hash and before_hash not in blobs:
+            raise RewindError(
+                f"checkpoint blob missing for '{raw_path}' "
+                f"(sha256={before_hash[:12]})"
+            )
         target = blobs.get(before_hash) if before_hash else None
         if sim_hash[raw_path] == _sha(target):
             continue
@@ -371,8 +380,16 @@ def _prepare_rewind(
             conflicts: tuple[str, ...] = ()
             if mode in ("code", "both"):
                 steps, blobs = _load_code_steps(conn, thread_key, anchor)
+                missing = _missing_workspace_notes(
+                    conn, thread_key, [s[0] for s in steps]
+                )
+                if missing:
+                    steps = [s for s in steps if s[0] not in missing]
                 file_plan, pre_images, conflicts = _plan_code_replay(
                     steps, blobs
+                )
+                conflicts = tuple(
+                    dict.fromkeys((*conflicts, *missing.values()))
                 )
             return _RewindPlan(
                 mode=mode,
@@ -385,6 +402,33 @@ def _prepare_rewind(
         finally:
             if owns_tx and conn.in_transaction:
                 conn.execute("ROLLBACK")
+
+
+def _thread_workspace_roots(
+    conn: sqlite3.Connection, thread_key: str
+) -> tuple[Path, ...]:
+    th = conn.execute(
+        "SELECT workspace FROM threads WHERE thread_key = ?", (thread_key,)
+    ).fetchone()
+    if th is not None and th["workspace"]:
+        return (Path(str(th["workspace"])).expanduser().resolve(),)
+    return ()
+
+
+def _missing_workspace_notes(
+    conn: sqlite3.Connection, thread_key: str, paths: Sequence[str]
+) -> dict[str, str]:
+    """Map paths under a deleted workspace root (e.g. removed worktree) to a note."""
+    roots = _thread_workspace_roots(conn, thread_key)
+    if not roots:
+        return {}
+    notes: dict[str, str] = {}
+    for raw_path in dict.fromkeys(paths):
+        p = Path(raw_path)
+        owners = [r for r in roots if r == p or r in p.parents]
+        if owners and not any(r.is_dir() for r in owners):
+            notes[raw_path] = f"{raw_path} (workspace missing: {owners[0]})"
+    return notes
 
 
 def _apply_file_plan(plan: Mapping[str, bytes | None]) -> None:
@@ -427,7 +471,6 @@ def _delete_removed_tasks(
         "AND kind != 'title_updated'",
         (thread_key, cut.q_cut),
     )
-    has_meta = _has_table(conn, "session_meta")
     has_search = _has_table(conn, "search_docs")
     for sid, (cutoff, _) in cut.session_cuts.items():
         if has_search:
@@ -440,10 +483,7 @@ def _delete_removed_tasks(
             "DELETE FROM session_events WHERE session_id = ? AND seq > ?",
             (sid, cutoff),
         )
-        if has_meta:
-            conn.execute(
-                "DELETE FROM session_meta WHERE session_id = ?", (sid,)
-            )
+        refresh_session_meta(conn, sid)
 
 
 def _build_backup_snapshot(
@@ -530,6 +570,17 @@ def _commit_rewind(
             raise
 
 
+def _invalidate_rewind_caches(
+    scheduler: Any | None, session_ids: Sequence[str]
+) -> None:
+    HISTORY_CACHE.clear()
+    invalidate_plan_cache()
+    invalidate_watch_cache()
+    release = getattr(scheduler, "release_session_caches", None)
+    if callable(release):
+        release(session_ids)
+
+
 async def rewind(
     ledger: NikaLedger,
     store: Any | None,
@@ -537,6 +588,7 @@ async def rewind(
     thread_key: str,
     anchor_task_id: str,
     mode: str = "both",
+    scheduler: Any | None = None,
 ) -> RewindResult:
     """Validate everything first, then restore files and/or truncate chat."""
     cleaned_mode = mode.strip().lower() or "both"
@@ -570,6 +622,10 @@ async def rewind(
         if plan.pre_images:
             await asyncio.to_thread(_apply_file_plan, plan.pre_images)
         raise
+    _invalidate_rewind_caches(
+        scheduler,
+        list(plan.cut.session_cuts) if plan.cut is not None else [],
+    )
     removed = len(plan.cut.removed_task_ids) if plan.cut is not None else 0
     return RewindResult(
         thread_key=thread_key,
@@ -604,6 +660,7 @@ async def restore_backup(
     *,
     thread_key: str,
     backup_id: str = "",
+    scheduler: Any | None = None,
 ) -> RewindResult:
     """Undo a previous rewind: restore files, chat rows, and the FTS index."""
     del store
@@ -617,7 +674,13 @@ async def restore_backup(
     ]:
         with _connect(target, readonly=True) as conn:
             _require_thread_quiet(conn, thread_key)
-        return plan_file_restore(snapshot.get("files") or {}, blobs)
+            plan, pre, conflicts = plan_file_restore(
+                snapshot.get("files") or {}, blobs
+            )
+            missing = _missing_workspace_notes(conn, thread_key, list(plan))
+            filtered = {p: v for p, v in plan.items() if p not in missing}
+            notes = tuple(dict.fromkeys((*conflicts, *missing.values())))
+            return filtered, {p: pre[p] for p in filtered}, notes
 
     file_plan, pre_images, conflicts = await asyncio.to_thread(_preflight)
     if file_plan:
@@ -630,6 +693,9 @@ async def restore_backup(
         if pre_images:
             await asyncio.to_thread(_apply_file_plan, pre_images)
         raise
+    _invalidate_rewind_caches(
+        scheduler, [str(s) for s in (snapshot.get("session_events") or {})]
+    )
     if restored_tasks or snapshot.get("session_events"):
         for _ in range(10):
             indexed = await ledger.index_search_backlog(
@@ -721,7 +787,12 @@ def _undo_backup_id(tokens: Sequence[str]) -> str | None:
 
 
 async def handle_rewind_command(
-    text: str, *, ledger: NikaLedger, thread_key: str, store: Any | None = None
+    text: str,
+    *,
+    ledger: NikaLedger,
+    thread_key: str,
+    store: Any | None = None,
+    scheduler: Any | None = None,
 ) -> str:
     """Parse `/rewind`, `/rewind undo`, `/rewind restore <id>`, or rewind."""
     tokens = text.strip().split()
@@ -740,7 +811,11 @@ async def handle_rewind_command(
     try:
         if undo_id is not None:
             result = await restore_backup(
-                ledger, store, thread_key=thread_key, backup_id=undo_id
+                ledger,
+                store,
+                thread_key=thread_key,
+                backup_id=undo_id,
+                scheduler=scheduler,
             )
         else:
             if len(tokens) > 3 or mode not in _REWIND_MODES:
@@ -753,6 +828,7 @@ async def handle_rewind_command(
                 thread_key=thread_key,
                 anchor_task_id=anchor,
                 mode=mode,
+                scheduler=scheduler,
             )
     except RewindBusyError:
         return _BUSY_MESSAGE
