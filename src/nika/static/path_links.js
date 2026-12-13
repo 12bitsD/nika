@@ -171,13 +171,22 @@ export function linkifyInlineCodePaths(rootEl, doc) {
   }
 }
 
-export function bindWorkspacePathLinks(feedEl, { onOpenPath } = {}) {
+export function bindWorkspacePathLinks(
+  feedEl,
+  { onOpenPath, onPreviewPath } = {},
+) {
   if (!feedEl?.addEventListener) {
     return;
   }
   feedEl.addEventListener('click', (ev) => {
     const btn = ev.target?.closest?.('[data-ws-path]');
     if (!btn) {
+      return;
+    }
+    if (ev.button != null && ev.button !== 0) {
+      return;
+    }
+    if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) {
       return;
     }
     const path = btn.getAttribute?.('data-ws-path') || btn.dataset?.wsPath;
@@ -192,6 +201,129 @@ export function bindWorkspacePathLinks(feedEl, { onOpenPath } = {}) {
       btn.getAttribute?.('data-ws-end-line') || btn.dataset?.wsEndLine || 0,
     );
     const expect = btn.getAttribute?.('data-ws-expect') || '';
+    const anchor = btn.getAttribute?.('data-ws-anchor') || '';
+    if (btn.getAttribute?.('data-ws-preview') === '1' && onPreviewPath) {
+      onPreviewPath(path, anchor ? { anchor } : {});
+      return;
+    }
     onOpenPath?.(path, expect ? { line, endLine, expect } : { line, endLine });
   });
+}
+
+const PREVIEW_DOC_RE =
+  /\.(?:md|markdown|html?|svg|png|jpe?g|webp|gif|pdf|csv|mmd|mermaid)$/i;
+const HREF_NAME_RE = /^[\p{L}\p{N}_@+.-]+\.[A-Za-z][A-Za-z0-9]{0,9}$/u;
+const SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:/i;
+
+function isPreviewableWorkspacePath(path) {
+  return PREVIEW_DOC_RE.test(String(path || '').trim());
+}
+
+export function parseWorkspaceHref(rawHref) {
+  const raw = String(rawHref || '').trim();
+  if (!raw || raw.length > 1024 || /[\u0000-\u001f\\<>"]/.test(raw)) {
+    return null;
+  }
+  if (
+    raw.startsWith('#') ||
+    raw.startsWith('/') ||
+    raw.startsWith('~') ||
+    raw.includes('%') ||
+    SCHEME_PREFIX_RE.test(raw)
+  ) {
+    return null;
+  }
+  const qIdx = raw.indexOf('?');
+  const hIdx = raw.indexOf('#');
+  const cut =
+    qIdx < 0 && hIdx < 0
+      ? raw.length
+      : Math.min(qIdx < 0 ? raw.length : qIdx, hIdx < 0 ? raw.length : hIdx);
+  let pathPart = raw.slice(0, cut);
+  const frag = cut < raw.length ? raw.slice(cut) : '';
+  let line = 1;
+  let endLine = 0;
+  let anchor = '';
+  const hashLine = frag.match(/^#L(\d+)(?:-L?(\d+))?$/i);
+  const colonLine = hashLine
+    ? null
+    : pathPart.match(/^(.*?):(\d+)(?::(\d+)|-(\d+))?$/);
+  if (hashLine) {
+    line = Number(hashLine[1]) || 1;
+    endLine = Number(hashLine[2]) || 0;
+  } else if (colonLine) {
+    pathPart = colonLine[1];
+    line = Number(colonLine[2]) || 1;
+    endLine = Number(colonLine[3] || colonLine[4]) || 0;
+  } else if (frag.startsWith('#')) {
+    anchor = frag;
+  }
+  if (pathPart.includes(':')) {
+    return null;
+  }
+  while (pathPart.startsWith('./')) {
+    pathPart = pathPart.slice(2);
+  }
+  if (!pathPart || pathPart.endsWith('/')) {
+    return null;
+  }
+  const segs = pathPart.split('/');
+  if (segs.length > 32) {
+    return null;
+  }
+  for (const seg of segs) {
+    if (
+      !seg ||
+      seg === '.' ||
+      seg === '..' ||
+      seg.length > 255 ||
+      isSensitiveName(seg)
+    ) {
+      return null;
+    }
+  }
+  const name = segs[segs.length - 1];
+  if (!HREF_NAME_RE.test(name)) {
+    return null;
+  }
+  const path = segs.join('/');
+  const noLine = !hashLine && !colonLine;
+  return {
+    path,
+    line,
+    endLine,
+    anchor,
+    preview: noLine && isPreviewableWorkspacePath(path),
+  };
+}
+
+export function linkifyWorkspaceAnchors(rootEl, doc) {
+  if (!rootEl?.querySelectorAll) {
+    return;
+  }
+  const anchors = Array.from(rootEl.querySelectorAll('a') || []);
+  for (const a of anchors) {
+    if (a.getAttribute?.('data-ws-path') != null) {
+      continue;
+    }
+    const parsed = parseWorkspaceHref(a.getAttribute('href') || '');
+    if (!parsed) {
+      continue;
+    }
+    a.setAttribute('data-ws-path', parsed.path);
+    a.setAttribute('data-ws-line', String(parsed.line));
+    if (parsed.endLine) {
+      a.setAttribute('data-ws-end-line', String(parsed.endLine));
+    }
+    if (parsed.anchor) {
+      a.setAttribute('data-ws-anchor', parsed.anchor);
+    }
+    if (parsed.preview) {
+      a.setAttribute('data-ws-preview', '1');
+    }
+    if (!a.getAttribute('title')) {
+      const verb = parsed.preview ? '在工作区预览打开 ' : '在侧栏打开 ';
+      a.setAttribute('title', verb + parsed.path);
+    }
+  }
 }

@@ -1023,12 +1023,12 @@ export class WorkspaceDrawerController {
     void this.changes.refresh().then(() => this.changes.openDiff(path));
   }
 
-  openPreviewPath(path) {
+  openPreviewPath(path, { anchor = '' } = {}) {
     if (!path) {
       return;
     }
     this.openTab('preview');
-    return this.preview.openPath(path);
+    return this.preview.openPath(path, { anchor });
   }
 
   openSnippet({ name = 'snippet.txt', lang = '', text = '' } = {}) {
